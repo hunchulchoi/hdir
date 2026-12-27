@@ -48,7 +48,9 @@ impl App {
         self.status = None;
         self.viewer_session = None;
         self.viewer_readonly = true;
-        self.viewer = Some(Viewer::loading(shown));
+        let mut v = Viewer::loading(shown);
+        v.mask_env = self.settings.mask_env;
+        self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
@@ -67,7 +69,9 @@ impl App {
         self.status = None;
         self.viewer_session = None;
         self.viewer_readonly = false;
-        self.viewer = Some(Viewer::loading(path.clone()));
+        let mut v = Viewer::loading(path.clone());
+        v.mask_env = self.settings.mask_env;
+        self.viewer = Some(v);
         self.start_viewer_load(path);
     }
 
@@ -85,7 +89,9 @@ impl App {
         self.status = None;
         self.viewer_session = None;
         self.viewer_readonly = false;
-        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
+        v.mask_env = self.settings.mask_env;
+        self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
@@ -115,7 +121,9 @@ impl App {
         self.status = None;
         self.viewer_readonly = false;
         self.viewer_session = Some(session);
-        self.viewer = Some(Viewer::loading(path.clone()));
+        let mut v = Viewer::loading(path.clone());
+        v.mask_env = self.settings.mask_env;
+        self.viewer = Some(v);
         self.start_viewer_load(path);
     }
 
@@ -133,7 +141,9 @@ impl App {
         self.status = None;
         self.viewer_readonly = false;
         self.viewer_session = Some(Arc::clone(&session));
-        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
+        v.mask_env = self.settings.mask_env;
+        self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);

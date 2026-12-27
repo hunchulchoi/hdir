@@ -229,6 +229,8 @@ pub enum Action {
     ToggleMarkdown,
     /// Viewer / Follow: toggle or cycle JSON Lines (NDJSON) formatted view.
     ToggleJson,
+    /// Viewer: toggle masking of secret `.env` values.
+    ToggleEnvMask,
     /// Tree: open / close the folder under the cursor.
     Expand,
     Collapse,
@@ -597,6 +599,7 @@ const MDIR_VIEWER: &[(Action, &[&str])] = &[
     (A::SearchNext, &["n"]),
     (A::ToggleMarkdown, &["m"]),
     (A::ToggleJson, &["J"]),
+    (A::ToggleEnvMask, &["v"]),
     // `&` as in a followed log, where `f` is the size
     (A::FollowFilter, &["f", "Ctrl+F", "&"]),
     (A::Edit, &["F4"]),

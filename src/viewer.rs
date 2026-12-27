@@ -242,6 +242,14 @@ enum ViewerInputKind {
     Filter,
 }
 
+/// Masked view state for a secret `.env` file in the F3 viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvView {
+    masked: bool,
+    lines: Vec<String>,
+    max_width: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewer {
     pub path: PathBuf,
@@ -269,6 +277,7 @@ pub struct Viewer {
     max_width: usize,
     md: Option<MdView>,
     ndjson: Option<NdjsonView>,
+    env: Option<EnvView>,
     /// The line (1-based) to open at, taken by the first content that comes.
     goto: Option<usize>,
     /// Text the line at `goto` held when it was found (a snippet, maybe
@@ -280,6 +289,8 @@ pub struct Viewer {
     /// The parts of a log's lines in their own colours (the `log_colors`
     /// setting); only a file that is a log by its name has them.
     pub log_colours: bool,
+    /// Hide values of secret `.env` files by default (the `mask_env` setting).
+    pub mask_env: bool,
 }
 
 /// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
@@ -329,8 +340,7 @@ impl Viewer {
     /// [`set_preview`](Self::set_preview) of a part of the file that starts
     /// after `skipped` lines.
     pub fn set_preview_at(&mut self, p: Preview, skipped: usize) {
-        self.load_content(p);
-        self.skipped = skipped;
+        self.load_content(p, skipped);
         if let Some(n) = self.goto.take() {
             self.go_to_line(n);
         }
@@ -375,11 +385,18 @@ impl Viewer {
             max_width: 0,
             md: None,
             ndjson: None,
+            env: None,
             goto: None,
             expect: None,
             skipped: 0,
             log_colours: true,
+            mask_env: true,
         }
+    }
+
+    /// Whether this viewer is currently masking secret `.env` values.
+    pub fn env_masked(&self) -> bool {
+        self.env.as_ref().is_some_and(|e| e.masked)
     }
 
     /// Showing formatted Markdown (not the source).
@@ -471,7 +488,7 @@ impl Viewer {
     }
 
     /// Adopt the loaded preview.
-    fn load_content(&mut self, p: Preview) {
+    fn load_content(&mut self, p: Preview, skipped: usize) {
         self.scroll = 0;
         self.hscroll = 0;
         self.match_line = None;
@@ -480,14 +497,22 @@ impl Viewer {
         self.line_index.clear();
         self.md = None;
         self.ndjson = None;
-        // a whole file (a part sets it after: set_preview_at)
-        self.skipped = 0;
+        self.env = None;
+        self.skipped = skipped;
         // kept for set_preview_at, which knows the part it is
         let goto = self.goto;
         self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-                if crate::markdown::is_markdown(&self.path) {
+                if self.mask_env && crate::env_guard::is_secret_env_path(&self.path) {
+                    let masked = crate::envfile::mask_lines_from(&lines, skipped > 0);
+                    let max_width = masked.iter().map(|l| l.width()).max().unwrap_or(0);
+                    self.env = Some(EnvView {
+                        masked: true,
+                        lines: masked,
+                        max_width,
+                    });
+                } else if crate::markdown::is_markdown(&self.path) {
                     self.md = Some(MdView {
                         source: lines.join("\n").into(),
                         want: 0,
@@ -546,6 +571,7 @@ impl Viewer {
             self.match_line = Some(at);
             self.scroll = at.saturating_sub(self.rows / 3).min(self.max_scroll());
             let held = match self.expect.take() {
+                Some(_) if self.env_masked() => true,
                 Some(e) => still_holds(&self.lines()[at], &e),
                 None => true,
             };
@@ -578,6 +604,11 @@ impl Viewer {
     }
 
     fn lines(&self) -> &[String] {
+        if let Some(env) = &self.env
+            && env.masked
+        {
+            return &env.lines;
+        }
         if let Some(nj) = &self.ndjson {
             return &nj.plain;
         }
@@ -593,7 +624,11 @@ impl Viewer {
     }
 
     fn max_hscroll(&self) -> usize {
-        let widest = if let Some(nj) = &self.ndjson {
+        let widest = if let Some(env) = &self.env
+            && env.masked
+        {
+            env.max_width
+        } else if let Some(nj) = &self.ndjson {
             nj.max_width
         } else {
             match &self.md {
@@ -618,7 +653,7 @@ impl Viewer {
     /// Set or clear the NDJSON field filter (empty string clears it).
     /// Ignored on Markdown files so the Markdown view is never shadowed.
     pub fn set_json_filter(&mut self, expr: &str) {
-        if self.md.is_some() {
+        if self.md.is_some() || self.env_masked() {
             return;
         }
         if self.ndjson.is_none()
@@ -677,12 +712,17 @@ impl Viewer {
             "글자로 된 파일에서만 됨 (Markdown 파일은 안 됨)",
             "Only for a text file (not a Markdown one)",
         );
+        let masked_block = t(
+            "값이 가려진 상태에서는 안 됨 (v로 보기)",
+            "Not available while values are hidden (v to show)",
+        );
         match action {
             Action::Search
             | Action::SearchNext
             | Action::FollowFilter
             | Action::ToggleJson
             | Action::ToggleMarkdown
+            | Action::ToggleEnvMask
                 if self.content == Content::Loading =>
             {
                 Some(t("아직 읽는 중", "Still being read"))
@@ -694,12 +734,17 @@ impl Viewer {
                 "먼저 찾을 말을 넣으세요 (/)",
                 "Search for something first (/)",
             )),
+            Action::FollowFilter if self.env_masked() => Some(masked_block),
             Action::FollowFilter if self.md.is_some() || !text => Some(source),
+            Action::ToggleJson if self.env_masked() => Some(masked_block),
             Action::ToggleJson if self.md.is_some() || (self.ndjson.is_none() && !text) => {
                 Some(source)
             }
             Action::ToggleMarkdown if self.md.is_none() => {
                 Some(t("Markdown 파일이 아님", "Not a Markdown file"))
+            }
+            Action::ToggleEnvMask if self.env.is_none() => {
+                Some(t("가릴 .env 파일이 아님", "Not a masked .env file"))
             }
             _ => None,
         }
@@ -725,7 +770,9 @@ impl Viewer {
                 self.input = Some(String::new());
             }
             Action::FollowFilter
-                if self.md.is_none() && matches!(self.content, Content::Text { .. }) =>
+                if self.md.is_none()
+                    && !self.env_masked()
+                    && matches!(self.content, Content::Text { .. }) =>
             {
                 self.notice = None;
                 self.input_kind = ViewerInputKind::Filter;
@@ -736,7 +783,7 @@ impl Viewer {
                     .unwrap_or_default();
                 self.input = Some(cur);
             }
-            Action::ToggleJson if self.md.is_none() => {
+            Action::ToggleJson if self.md.is_none() && !self.env_masked() => {
                 if let Some(nj) = self.ndjson.as_mut() {
                     nj.mode = nj.mode.next();
                     self.rebuild_ndjson();
@@ -747,6 +794,19 @@ impl Viewer {
                     self.lower = None;
                     self.line_index.clear();
                     self.match_line = None;
+                }
+            }
+            Action::ToggleEnvMask => {
+                if let Some(env) = self.env.as_mut() {
+                    env.masked = !env.masked;
+                    if env.masked {
+                        self.ndjson = None;
+                    }
+                    self.hscroll = 0;
+                    self.lower = None;
+                    self.line_index.clear();
+                    self.match_line = None;
+                    self.notice = None;
                 }
             }
             Action::SearchNext if self.query.is_some() => {
@@ -838,6 +898,13 @@ impl Viewer {
         let n = (self.scroll + 1).min(total) + self.skipped;
         let total = total + self.skipped;
         let mut s = format!("{n}/{total}");
+        if let Some(env) = &self.env {
+            s.push_str(if env.masked {
+                t(" · [가려짐 · v 보기]", " · [hidden · v show]")
+            } else {
+                t(" · [원문 · v 가리기]", " · [plain · v hide]")
+            });
+        }
         if let Some(nj) = &self.ndjson {
             s.push_str(&format!(" · [{}]", nj.mode.badge()));
             if let Some(f) = &nj.filter {
@@ -1027,7 +1094,7 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         )
     };
     let mut lines: Vec<Line> = vec![Line::styled(fit_width(&header, w), bar)];
-    let log = v.log_colours && crate::logcolor::is_log_path(&v.path);
+    let log = v.log_colours && !v.env_masked() && crate::logcolor::is_log_path(&v.path);
     let colours = log.then(|| crate::logcolor::Colours::new(theme, theme.bg));
 
     match &v.content {
@@ -1089,6 +1156,10 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
             }
         }
         Content::Text { lines: text, .. } => {
+            let text = match &v.env {
+                Some(env) if env.masked => &env.lines,
+                _ => text,
+            };
             let visible = v.scroll..(v.scroll + v.rows).min(text.len());
             v.line_index.retain(|i, _| visible.contains(i));
             for (i, l) in text.iter().enumerate().skip(v.scroll).take(v.rows) {

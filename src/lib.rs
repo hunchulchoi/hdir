@@ -47,6 +47,8 @@ pub mod du_remote;
 pub mod du_view;
 pub mod durable;
 pub mod editor;
+pub mod env_guard;
+pub mod envfile;
 pub mod fail_box;
 pub mod fail_view;
 pub mod failure_log;

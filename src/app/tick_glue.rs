@@ -699,7 +699,12 @@ impl App {
                 });
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
+                let mask_changed = self.settings.mask_env != settings.mask_env;
                 self.settings = *settings;
+                if mask_changed {
+                    self.preview.cache.clear();
+                    self.preview_refresh();
+                }
                 self.settings_reloaded();
                 self.start_history();
                 // a set the new config no longer has falls back to the default

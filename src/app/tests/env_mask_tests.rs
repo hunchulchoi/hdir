@@ -1,0 +1,401 @@
+//! HDIR-438: masking secret `.env` values in preview (Quick View, Dev, third
+//! column, remote, archive, read-ahead) and the F3 viewer (`v` toggle, search
+//! isolation, `mask_env` config).
+
+use super::*;
+use crate::envfile::MASK;
+use std::io::Write;
+
+const FAKE_ENV: &str = "\
+# Fake app config
+API_KEY=fake_super_secret_token_123
+# OLD_KEY=fake_old_secret_456
+PRIVATE_KEY=\"-----BEGIN FAKE KEY-----
+FAKE_PEM_BODY_LINE_789
+-----END FAKE KEY-----\"
+EMPTY_VAR=
+UNPARSEABLE_RAW_SECRET_999
+";
+
+fn setup_env_dir() -> (TempDir, App) {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join(".env"), FAKE_ENV).unwrap();
+    fs::write(
+        t.path().join(".env.example"),
+        "API_KEY=example_placeholder_visible\n",
+    )
+    .unwrap();
+    fs::write(t.path().join("notes.txt"), "API_KEY=plain_note_visible\n").unwrap();
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    app.preview_debounce = Duration::ZERO;
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    (t, app)
+}
+
+fn settle_preview_here(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.tick();
+        if app.preview_shown().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("preview did not settle");
+}
+
+fn settle_viewer_here(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.tick();
+        if app
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.content != crate::viewer::Content::Loading)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("viewer did not settle");
+}
+
+fn cursor_to_name(app: &mut App, name: &str) {
+    let idx = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} not in {:?}", app.panels[0].entries));
+    app.panels[0].cursor = idx;
+}
+
+#[test]
+fn preview_masks_secret_env_but_leaves_example_and_plain_files_visible() {
+    let (_t, mut app) = setup_env_dir();
+    app.set_mode(Mode::Dev);
+
+    // .env is masked in Dev preview
+    cursor_to_name(&mut app, ".env");
+    settle_preview_here(&mut app);
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains(&format!("API_KEY={MASK}")), "{text}");
+    assert!(text.contains(&format!("# OLD_KEY={MASK}")), "{text}");
+    assert!(!text.contains("fake_super_secret_token_123"), "{text}");
+    assert!(!text.contains("fake_old_secret_456"), "{text}");
+    assert!(!text.contains("FAKE_PEM_BODY_LINE_789"), "{text}");
+    assert!(!text.contains("UNPARSEABLE_RAW_SECRET_999"), "{text}");
+
+    // .env.example is NOT masked
+    cursor_to_name(&mut app, ".env.example");
+    settle_preview_here(&mut app);
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains("example_placeholder_visible"), "{text}");
+
+    // Plain file is NOT masked
+    cursor_to_name(&mut app, "notes.txt");
+    settle_preview_here(&mut app);
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains("plain_note_visible"), "{text}");
+}
+
+#[test]
+fn quick_view_and_third_column_mask_secret_env() {
+    let (_t, mut app) = setup_env_dir();
+    // Quick View in Classic mode
+    cursor_to_name(&mut app, ".env");
+    app.panel_action(Action::QuickView);
+    settle_preview_here(&mut app);
+    let qv = draw_text(&mut app, 100, 30);
+    assert!(qv.contains(&format!("API_KEY={MASK}")), "{qv}");
+    assert!(!qv.contains("fake_super_secret_token_123"), "{qv}");
+    app.panel_action(Action::QuickView);
+
+    // Third column on a wide screen (draw once so App learns the 160-col width)
+    app.settings.ui.third_column = crate::config::ThirdColumn::On;
+    let _ = draw_text(&mut app, 160, 30);
+    app.preview_refresh();
+    settle_preview_here(&mut app);
+    let wide = draw_text(&mut app, 160, 30);
+    assert!(wide.contains(&format!("API_KEY={MASK}")), "{wide}");
+    assert!(!wide.contains("fake_super_secret_token_123"), "{wide}");
+}
+
+#[test]
+fn preview_hook_is_bypassed_for_secret_env_when_mask_env_is_on() {
+    let cfg = config_with("[[preview]]\nglob = \".env*\"\ncmd = \"echo HOOK_LEAKED_SECRET\"\n");
+    let (t, mut app) = setup_env_dir();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.set_mode(Mode::Dev);
+
+    cursor_to_name(&mut app, ".env");
+    settle_preview_here(&mut app);
+    let text = draw_text(&mut app, 100, 30);
+    assert!(!text.contains("HOOK_LEAKED_SECRET"), "{text}");
+    assert!(!text.contains("fake_super_secret_token_123"), "{text}");
+    assert!(text.contains(&format!("API_KEY={MASK}")), "{text}");
+
+    // Turning mask_env = false via reload clears cache and reveals raw preview
+    fs::write(cfg.path().join("config.toml"), "mask_env = false\n").unwrap();
+    app.reload_config();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.task.is_some() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.settings.mask_env);
+    settle_preview_here(&mut app);
+    let plain = draw_text(&mut app, 100, 30);
+    assert!(plain.contains("fake_super_secret_token_123"), "{plain}");
+    drop(t);
+}
+
+#[test]
+fn viewer_masks_env_by_default_toggles_with_v_in_mdir_and_vim_and_blocks_leaks() {
+    for preset in ["mdir", "vim"] {
+        let cfg = config_with(&format!("[keys]\npreset = \"{preset}\"\n"));
+        let (_t, mut app) = setup_env_dir();
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        app.panels[0].show_hidden = true;
+        app.reload_panel(0, None);
+        settle(&mut app);
+
+        cursor_to_name(&mut app, ".env");
+        press(&mut app, KeyCode::F(3));
+        settle_viewer_here(&mut app);
+
+        let masked = draw_text(&mut app, 100, 30);
+        assert!(
+            masked.contains(&format!("API_KEY={MASK}")),
+            "{preset}: {masked}"
+        );
+        assert!(
+            !masked.contains("fake_super_secret_token_123"),
+            "{preset}: {masked}"
+        );
+        assert!(
+            !masked.contains("FAKE_PEM_BODY_LINE_789"),
+            "{preset}: {masked}"
+        );
+        assert!(masked.contains("가려짐"), "{preset}: {masked}");
+
+        // Search while masked must NOT match secret values, only key names
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "fake_super_secret");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.viewer.as_ref().unwrap().match_line.is_none(),
+            "{preset}: secret value must not be searchable while masked"
+        );
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "API_KEY");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.viewer.as_ref().unwrap().match_line, Some(1), "{preset}");
+
+        // NDJSON toggle (J) and field filter (&) are blocked while masked
+        assert!(
+            app.viewer
+                .as_ref()
+                .unwrap()
+                .why_not(Action::ToggleJson)
+                .is_some()
+        );
+        press(&mut app, KeyCode::Char('J'));
+        assert!(app.viewer.as_ref().unwrap().json_mode().is_none());
+        let still_masked = draw_text(&mut app, 100, 30);
+        assert!(!still_masked.contains("fake_super_secret_token_123"));
+
+        // Pressing `v` reveals plain text; pressing `v` again hides it
+        press(&mut app, KeyCode::Char('v'));
+        let revealed = draw_text(&mut app, 100, 30);
+        assert!(
+            revealed.contains("fake_super_secret_token_123"),
+            "{preset}: {revealed}"
+        );
+        assert!(revealed.contains("원문"), "{preset}: {revealed}");
+
+        press(&mut app, KeyCode::Char('v'));
+        let hidden_again = draw_text(&mut app, 100, 30);
+        assert!(
+            !hidden_again.contains("fake_super_secret_token_123"),
+            "{preset}: {hidden_again}"
+        );
+    }
+}
+
+#[test]
+fn viewer_leader_menu_v_toggles_env_mask_and_non_env_explains_why_not() {
+    let (_t, mut app) = setup_env_dir();
+    cursor_to_name(&mut app, ".env");
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+
+    // Leader menu `\ v` reveals values
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('v'));
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+    press(&mut app, KeyCode::Esc);
+
+    // Non-env file reports why_not for ToggleEnvMask
+    cursor_to_name(&mut app, "notes.txt");
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(
+        app.viewer
+            .as_ref()
+            .unwrap()
+            .why_not(Action::ToggleEnvMask)
+            .is_some()
+    );
+}
+
+#[test]
+fn archive_env_is_masked_in_preview_and_f3_viewer() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("bundle.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file(".env", opts).unwrap();
+        zw.write_all(b"ARCH_SECRET=zip_secret_value_777\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    app.preview_debounce = Duration::ZERO;
+    cursor_to_name(&mut app, "bundle.zip");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+
+    cursor_to_name(&mut app, ".env");
+    app.panel_action(Action::QuickView);
+    settle_preview_here(&mut app);
+    let qv = draw_text(&mut app, 100, 30);
+    assert!(qv.contains(&format!("ARCH_SECRET={MASK}")), "{qv}");
+    assert!(!qv.contains("zip_secret_value_777"), "{qv}");
+
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    let vw = draw_text(&mut app, 100, 30);
+    assert!(vw.contains(&format!("ARCH_SECRET={MASK}")), "{vw}");
+    assert!(!vw.contains("zip_secret_value_777"), "{vw}");
+}
+
+#[test]
+fn remote_env_is_masked_in_preview_and_f3_viewer() {
+    struct FakeEnvSsh;
+    impl crate::session::Cmd for FakeEnvSsh {
+        fn run(&self, _argv: &[OsString]) -> crate::session::CmdOutput {
+            let body = b"REMOTE_KEY=remote_secret_value_888\n";
+            let mut stdout = format!("{}\n", body.len()).into_bytes();
+            stdout.extend_from_slice(body);
+            crate::session::CmdOutput {
+                code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            }
+        }
+        fn run_interactive(&self, argv: &[OsString]) -> crate::session::CmdOutput {
+            self.run(argv)
+        }
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    app.preview_debounce = Duration::ZERO;
+    let sess = Arc::new(crate::session::RemoteSession::new(
+        "srv".into(),
+        crate::remote::SshTarget {
+            host: "example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+        crate::remote::RemoteOs::Linux,
+        crate::remote::ScpMode::Sftp,
+        Arc::new(FakeEnvSsh),
+    ));
+    app.panels[0].location = crate::vfs::Location::Remote(Arc::clone(&sess));
+    app.panels[0].cwd = PathBuf::from("/srv/app");
+    app.panels[0].entries = vec![crate::panel::Entry {
+        name: ".env".into(),
+        os_name: OsString::from(".env"),
+        kind: crate::panel::EntryKind::File,
+        size: 35,
+        modified: None,
+        mode: 0o600,
+        hidden: true,
+        extra: Default::default(),
+    }];
+    app.panels[0].cursor = 0;
+
+    app.panel_action(Action::QuickView);
+    settle_preview_here(&mut app);
+    let qv = draw_text(&mut app, 100, 30);
+    assert!(qv.contains(&format!("REMOTE_KEY={MASK}")), "{qv}");
+    assert!(!qv.contains("remote_secret_value_888"), "{qv}");
+
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    let vw = draw_text(&mut app, 100, 30);
+    assert!(vw.contains(&format!("REMOTE_KEY={MASK}")), "{vw}");
+    assert!(!vw.contains("remote_secret_value_888"), "{vw}");
+}
+
+#[test]
+fn viewer_mid_file_window_masks_env_fail_closed() {
+    let mut v =
+        crate::viewer::Viewer::loading_at(PathBuf::from("/tmp/.env"), 102, Some("DB_HOST".into()))
+            .expecting(Some("DB_HOST=mid_secret".into()));
+    v.set_preview_at(
+        crate::preview::Preview::Text {
+            lines: vec![
+                "MIIEowIBAAK_PEM_MIDDLE".into(),
+                "# possibly inside multiline".into(),
+                "DB_HOST=mid_secret".into(),
+            ],
+            truncated: true,
+        },
+        100,
+    );
+    assert!(v.env_masked());
+    let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    let th = crate::theme::builtin("mdir").unwrap();
+    term.draw(|f| crate::viewer::render(f, &mut v, &th, "Esc"))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let text: String = (0..10)
+        .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("MIIEowIBAAK_PEM_MIDDLE"), "{text}");
+    assert!(!text.contains("possibly inside multiline"), "{text}");
+    assert!(!text.contains("mid_secret"), "{text}");
+    assert!(text.contains(&format!("DB_HOST={MASK}")), "{text}");
+}
+
+#[test]
+fn config_mask_env_setting_defaults_true_and_warns_on_bad_type() {
+    let s = config::load_settings(None);
+    assert!(s.mask_env);
+
+    let cfg = config_with("mask_env = false\n");
+    let s = config::load_settings(Some(cfg.path()));
+    assert!(!s.mask_env && s.warnings.is_empty(), "{:?}", s.warnings);
+
+    let bad = config_with("mask_env = \"yes\"\n");
+    let s = config::load_settings(Some(bad.path()));
+    assert!(s.mask_env);
+    assert!(
+        s.warnings.iter().any(|w| w.contains("mask_env")),
+        "{:?}",
+        s.warnings
+    );
+}

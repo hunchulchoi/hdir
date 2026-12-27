@@ -253,6 +253,7 @@ impl App {
             | Action::CollapseAll
             | Action::ToggleMarkdown
             | Action::ToggleJson
+            | Action::ToggleEnvMask
             | Action::DirToRight
             | Action::DirToLeft
             | Action::DirSkip

@@ -286,11 +286,12 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | CompareChecksum | OpenIde | OpenTerminal | Subshell | PanelShell | DirToRight
         | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
         | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
-        | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
-        | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
-        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | GoHome | Confirm | Cancel | CopyPathMenu | ToggleExec | Chmod | Chown => None,
+        | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel | CopyPathMenu
+        | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -314,11 +315,11 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
         | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde
         | OpenTerminal | Subshell | PanelShell | CopyPathMenu | ToggleEqual | ToggleMarkdown
-        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod
-        | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash | SelectOlder => None,
+        | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob
+        | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
+        | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec
+        | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash | SelectOlder => None,
     }
 }
 

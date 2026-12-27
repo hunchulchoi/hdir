@@ -193,6 +193,11 @@ impl PreviewCache {
         self.bytes
     }
 
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
     /// Present, without counting as a use.
     pub fn contains(&self, key: &CacheKey) -> bool {
         self.map.contains_key(key)

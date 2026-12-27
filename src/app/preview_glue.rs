@@ -4,11 +4,17 @@ use super::*;
 
 /// The preview hook for a target: plain local files only (a remote or
 /// archive entry gets the built-in preview, and nothing runs for it).
+/// Secret `.env` files also skip external hooks while `mask_env` is enabled so
+/// hooks cannot leak raw values.
 pub(super) fn hook_for<'a>(
     hooks: &'a crate::preview_hook::PreviewHooks,
     target: &PreviewTarget,
+    mask_env: bool,
 ) -> Option<&'a crate::preview_hook::Hook> {
-    if target.session.is_some() || target.archive.is_some() {
+    if target.session.is_some()
+        || target.archive.is_some()
+        || (mask_env && crate::env_guard::is_secret_env_path(&target.path))
+    {
         return None;
     }
     hooks.find(&target.path)
@@ -220,7 +226,8 @@ impl App {
             && !self.preview.requested
         {
             let key = self.preview_key(&target);
-            let hook = hook_for(&self.settings.preview, &target).cloned();
+            let mask_env = self.settings.mask_env;
+            let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
             // its own, and the worker is not given up before it ends
@@ -275,6 +282,7 @@ impl App {
                                 p
                             }
                         });
+                    let result = preview::mask_env_preview(&target.path, result, mask_env);
                     // a failed hook is not cached: it may work next time
                     let key = key.filter(|_| !uncached.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
@@ -311,7 +319,7 @@ impl App {
             return None;
         }
         let c = Self::local_file_candidate(panel, panel.current()?)?;
-        let rule = hook_for(&self.settings.preview, target).map(|h| h.id());
+        let rule = hook_for(&self.settings.preview, target, self.settings.mask_env).map(|h| h.id());
         (c.path == target.path).then(|| c.key.with_rule(rule))
     }
 
@@ -358,6 +366,7 @@ impl App {
         let (id, tx) = (st.latest_id, st.tx.clone());
         let runner = Arc::clone(&self.preview_runner);
         let away = Arc::clone(&self.away);
+        let mask_env = self.settings.mask_env;
         std::thread::spawn(move || {
             let mut key = Some(c.key);
             let result = preview_sched::guarded(|| {
@@ -365,7 +374,7 @@ impl App {
                 if is_away_note(&p) {
                     key = None;
                 }
-                p
+                preview::mask_env_preview(&c.path, p, mask_env)
             });
             let target = PreviewTarget {
                 path: c.path,
