@@ -28,7 +28,7 @@ use crate::packages_audit::{
 use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
 };
-use crate::packages_npm;
+use crate::packages_npm::{self, Registries};
 use crate::packages_search::{
     Found, Results, brew_list_args, mark_installed, npm_found, order, parse_found,
     parse_winget_found, search_args, text_notes,
@@ -439,9 +439,77 @@ fn fetch_npm(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesErr
     })
 }
 
+/// Whom npm asks about `ids`, as it is set up now. Asks nobody.
+fn npm_registries(r: &dyn Runner, ids: &[String], cancel: &AtomicBool) -> Registries {
+    let run = &|argv: Vec<String>| r.run(&argv, READ_TIMEOUT, cancel);
+    let (common, scopes) = std::thread::scope(|s| {
+        let scopes = packages_npm::scope_args(ids).map(|argv| s.spawn(move || run(argv)));
+        let common = run(packages_npm::registry_args());
+        let scopes = scopes.map(|s| s.join().unwrap_or_default());
+        (common, scopes)
+    });
+    let mut registries = Registries::default();
+    registries.read_common(common.code, &common.stdout);
+    if let Some(out) = scopes {
+        registries.read_scopes(ids, out.code, &out.stdout);
+    }
+    registries
+}
+
+/// What a change with npm would ask, and how it goes as root.
+pub fn npm_change(
+    r: &dyn Runner,
+    commands: &mut [Vec<String>],
+    offline: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<Option<String>>, String> {
+    let ids: Vec<String> = (commands.iter())
+        .flat_map(|c| packages_npm::fetched(c))
+        .collect();
+    let mut hosts = Vec::new();
+    if !ids.is_empty() {
+        // as it is now, not when the list was read
+        let registries = npm_registries(r, &ids, cancel);
+        let all: BTreeSet<_> = ids.iter().map(|id| registries.host(id)).collect();
+        hosts = all.into_iter().map(|h| h.map(String::from)).collect();
+        let open = |h: &Option<String>| h.as_deref().is_none_or(packages_npm::is_public);
+        if offline && hosts.iter().any(open) {
+            return Err(packages_npm::offline_why());
+        }
+    }
+    let sudo = |c: &Vec<String>| c.first().is_some_and(|w| w == "sudo");
+    if !commands.iter().any(sudo) {
+        return Ok(hosts);
+    }
+    // what is set in the person's environment does not go along
+    if offline && !ids.is_empty() {
+        return Err(crate::config::offline_msg(t(
+            "sudo로 실행하는 npm은 다른 저장소에 물을 수 있어 실행하지 않음",
+            "npm run with sudo may ask another registry: not run",
+        )));
+    }
+    let path = |argv: &Vec<String>| {
+        let out = r.run(argv, READ_TIMEOUT, cancel);
+        Some(npm_root(&out)).filter(|p| p.starts_with('/'))
+    };
+    let [settings, prefix] = packages_npm::person_args();
+    let (Some(settings), Some(prefix)) = (path(&settings), path(&prefix)) else {
+        return Err(t(
+            "npm의 설정 파일이나 전역 폴더를 알 수 없어 sudo로 실행하지 않음: 셸에서 직접 실행하세요",
+            "npm's settings file or global folder is not known, so it is not run with sudo: use a shell",
+        )
+        .into());
+    };
+    for command in commands {
+        packages_npm::with_person(command, &settings, &prefix);
+    }
+    Ok(hosts)
+}
+
 /// The list of [`fetch`] for npm with the newer versions marked, as the
 /// registries in `agreed` (hosts) tell them. **Sends them the names** of what
-/// is installed; no other registry is asked. The notes are about this check
+/// is installed; no other registry is asked. Which registry has which is read
+/// again: it can have changed since the list. The notes are about this check
 /// alone.
 pub fn check_npm(
     r: &dyn Runner,
@@ -450,6 +518,11 @@ pub fn check_npm(
     agreed: &BTreeSet<String>,
     cancel: &AtomicBool,
 ) -> Listing {
+    let ids: Vec<String> = packages.iter().map(|p| p.id.clone()).collect();
+    let setup = NpmSetup {
+        root: setup.root.clone(),
+        registries: npm_registries(r, &ids, cancel),
+    };
     let all = packages_npm::questions(&packages, &setup.registries);
     for p in &mut packages {
         p.available = None;
@@ -482,8 +555,19 @@ pub fn check_npm(
             break;
         }
         let out = r.run(&argv, DNF_CHECK_TIMEOUT, cancel);
-        match packages_npm::mark_outdated(&mut packages, out.code, &out.stdout, &out.stderr) {
-            Ok(n) => unread += n,
+        let (said, log) = (&out.stdout, &out.stderr);
+        match packages_npm::mark_outdated(&mut packages, ids, out.code, said, log) {
+            Ok(lacks) => {
+                unread += lacks.unread;
+                if !lacks.unanswered.is_empty() {
+                    checked = false;
+                    let names = lacks.unanswered.join(" ");
+                    notes.push(crate::tr!(
+                        "{host}에 없거나 거절되어 새 버전을 모름: {names}",
+                        "Not at {host} or refused, newer versions unknown: {names}"
+                    ));
+                }
+            }
             Err(e) => {
                 checked = false;
                 notes.push(format!("{host}: {}", unchecked(e)));
@@ -506,7 +590,7 @@ pub fn check_npm(
         packages,
         notes,
         checked,
-        npm: Some(setup.clone()),
+        npm: Some(setup),
         ..Listing::default()
     }
 }
@@ -699,7 +783,7 @@ pub fn search(
             .then(|| Err(PackagesError::Other(why.into())))
     };
     let mut found: Vec<Found> = Vec::new();
-    let (mut cut, mut unread) = (false, 0);
+    let (mut cut, mut unread, mut more) = (false, 0, false);
     for (kind, argv) in asked {
         if let Some(stop) = closed() {
             return stop;
@@ -711,6 +795,7 @@ pub fn search(
         match out.code {
             code if manager == Manager::Npm => {
                 let names = packages_npm::parse_found(code, &out.stdout, &out.stderr)?;
+                more = names.len() >= packages_npm::MOST;
                 found = npm_found(names);
             }
             Some(0) if manager == Manager::Winget => {
@@ -742,6 +827,13 @@ pub fn search(
         results.notes.push(crate::tr!(
             "winget의 표에서 {unread}줄을 알아보지 못함: 결과가 모자랄 수 있음",
             "{unread} rows of winget's table were not understood: some may be missing"
+        ));
+    }
+    if more {
+        let most = packages_npm::MOST;
+        results.notes.push(crate::tr!(
+            "저장소는 한 번에 {most}개까지만 알려 줌: 더 있을 수 있음",
+            "The registry tells no more than {most} at once: there may be more"
         ));
     }
     if results.found.is_empty() {
@@ -1303,12 +1395,20 @@ pub(crate) mod fake {
                 .collect();
             let newer = serde_json::Value::from(newer).to_string();
             let ends = i32::from(!outdated.is_empty());
+            let log: String = (installed.iter())
+                .map(|(n, _)| {
+                    let n = n.replace('/', "%2f");
+                    format!("npm http fetch GET 200 https://registry/{n} 9ms (cache miss)\n")
+                })
+                .collect();
             *fake.npm.lock().unwrap() = vec![
                 (" ls ", out(0, &list, "")),
                 (" root", out(0, "/npm/lib/node_modules\n", "")),
                 (" get registry", out(0, "https://registry.npmjs.org/\n", "")),
                 (" config get @", out(0, "undefined\n", "")),
-                (" outdated ", out(ends, &newer, "")),
+                (" outdated ", out(ends, &newer, &log)),
+                (" get userconfig", out(0, "/home/me/.npmrc\n", "")),
+                (" prefix", out(0, "/npm\n", "")),
             ];
             fake
         }
@@ -3048,6 +3148,81 @@ mod npm_tests {
         assert!(!said.contains("bob") && !said.contains("key"), "{said}");
     }
 
+    /// npm answers `{}` and ends well for what the registry does not know.
+    #[test]
+    fn what_the_registry_does_not_know_is_not_up_to_date() {
+        let f = Fake::npm(&[("semver", "7.0.0"), ("ours", "1.0.0")], &[]);
+        let log = "npm http fetch GET 200 https://registry/semver 9ms\n\
+npm http fetch GET 404 https://registry/ours 9ms\n";
+        f.npm_says(" outdated ", out(0, "{}", log));
+        let list = check(&f, &[HOST]);
+        assert!(!list.checked);
+        let said = list.notes.join("|");
+        assert!(said.contains("ours") && !said.contains("semver"), "{said}");
+    }
+
+    /// `.npmrc` was changed while the window was open.
+    #[test]
+    fn the_registry_is_read_again_before_it_is_asked() {
+        let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+        let list = fetch(&*f, Manager::Npm, &go()).unwrap();
+        let setup = list.npm.unwrap();
+        f.npm_says(" get registry", out(0, "https://other.example/\n", ""));
+        let list = check_npm(&*f, list.packages, &setup, &agreed(&[HOST]), &go());
+        assert!(asked_newer(&f).is_empty());
+        assert!(!list.checked);
+        let now = list.npm.unwrap();
+        assert_eq!(now.registries.host("semver"), Some("other.example"));
+    }
+
+    fn change(
+        f: &Fake,
+        sudo: bool,
+        offline: bool,
+    ) -> Result<(String, Vec<Option<String>>), String> {
+        let mut all = vec![packages_npm::install_args(["semver", "@new/x"].into_iter())];
+        if sudo {
+            all[0].insert(0, "sudo".into());
+        }
+        let hosts = npm_change(f, &mut all, offline, &go())?;
+        Ok((all[0].join(" "), hosts))
+    }
+
+    #[test]
+    fn a_change_tells_whom_it_asks_and_keeps_offline() {
+        let f = Fake::npm(&[], &[]);
+        let (_, hosts) = change(&f, false, false).unwrap();
+        assert_eq!(hosts, [Some(HOST.to_string())]);
+        assert!(change(&f, false, true).is_err());
+        // the own registry has the scope that is new, too
+        f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
+        let (line, hosts) = change(&f, false, true).unwrap();
+        assert_eq!(hosts, [Some("npm.corp".to_string())]);
+        assert!(!line.contains("--userconfig"), "{line}");
+        f.npm_says(" config get @", out(1, "", "npm error protected"));
+        let (_, hosts) = change(&f, false, false).unwrap();
+        assert_eq!(hosts, [None, Some("npm.corp".to_string())]);
+        assert!(change(&f, false, true).is_err());
+    }
+
+    /// root's settings may name another registry and another folder.
+    #[test]
+    fn sudo_takes_the_persons_settings_along() {
+        let f = Fake::npm(&[], &[]);
+        let (line, _) = change(&f, true, false).unwrap();
+        let start = "sudo npm install -g --userconfig=/home/me/.npmrc --prefix=/npm ";
+        assert!(line.starts_with(start), "{line}");
+        f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
+        assert!(change(&f, true, true).is_err());
+        // a removal asks no registry
+        let mut all = vec![packages_npm::remove_args(["semver"].into_iter())];
+        all[0].insert(0, "sudo".into());
+        assert_eq!(npm_change(&*f, &mut all, true, &go()), Ok(vec![]));
+        assert!(all[0].contains(&"--prefix=/npm".to_string()));
+        f.npm_says(" get userconfig", out(0, "undefined\n", ""));
+        assert!(change(&f, true, false).is_err());
+    }
+
     #[test]
     fn a_search_marks_what_is_installed() {
         let f = Fake::npm(&[("semver", "7.0.0")], &[]);
@@ -3103,6 +3278,37 @@ mod npm_tests {
         if !writes {
             assert_eq!(got, [Some(false), Some(true)]);
         }
+    }
+
+    /// `npm` is a script for the `node` beside it, which `PATH` need not have
+    /// (an hdir started from the Dock).
+    #[cfg(unix)]
+    #[test]
+    fn npm_finds_the_node_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // a name that no computer has in its `PATH`
+        let files = [
+            ("npm", "#!/usr/bin/env hdir-test-node\n"),
+            ("hdir-test-node", "#!/bin/sh\nshift; echo \"ran $*\"\n"),
+        ];
+        for (name, text) in files {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let r = LocalRunner::with_dirs(vec![dir.path().to_path_buf()]);
+        let argv = words(&["npm", "root", "-g"]);
+        let got = r.run(&argv, READ_TIMEOUT, &go());
+        assert_eq!(String::from_utf8_lossy(&got.stdout), "ran root -g\n");
+        let argv = r.terminal_argv(&argv);
+        let got = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output();
+        assert_eq!(
+            String::from_utf8_lossy(&got.unwrap().stdout),
+            "ran root -g\n"
+        );
     }
 
     #[test]

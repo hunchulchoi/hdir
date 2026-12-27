@@ -2377,7 +2377,7 @@ fn packages_offline_mode_leaves_winget_for_what_else_is_there() {
         read(&mut app);
         let text = draw_text(&mut app, 100, 24);
         assert!(!text.contains("Git.Git"), "{text}");
-        assert!(text.contains("winget을 쓰지 않음"), "{text}");
+        assert!(text.contains("offline_mode"), "{text}");
         assert_eq!(fake.asked(), before);
         app.panel_action(Action::Packages);
         assert!(app.packages.is_none());
@@ -2393,6 +2393,26 @@ fn packages_offline_mode_leaves_winget_for_what_else_is_there() {
         let asked = fake.asked.lock().unwrap().join("|");
         assert_eq!(asked.matches("winget list").count(), 1, "{asked}");
     });
+}
+
+/// Turned on over an open question of npm: its yes would fetch from the
+/// public registry.
+#[test]
+fn packages_offline_mode_takes_back_npm_s_question() {
+    let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[]);
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    for (key, stays) in [('u', false), ('d', true)] {
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char(key));
+        wait_for(&mut app, "the question", |a| a.dialog.is_some());
+        app.settings.offline = true;
+        app.settle_offline();
+        assert_eq!(app.dialog.is_some(), stays, "{key}");
+    }
 }
 
 /// The question about npm's registry is guarded as the one about OSV.dev.

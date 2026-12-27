@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::Value;
 
 use crate::failure_log::mask;
+use crate::i18n::t;
 use crate::packages::{Kind, Package, PackagesError, classify, field, words};
 
 /// What npm would send by itself: the question for a newer npm, the list of
@@ -25,6 +26,7 @@ fn changing(verb: &str) -> Vec<String> {
 }
 
 /// The registry gives no more for one search.
+pub const MOST: usize = 250;
 const MOST_FOUND: &str = "--searchlimit=250";
 
 /// What is installed, without what came along with it.
@@ -39,8 +41,48 @@ pub fn outdated_args(ids: &[String]) -> Option<Vec<String>> {
     let ids: Vec<&str> = (ids.iter().map(String::as_str))
         .filter(|id| valid_name(id))
         .collect();
-    let head = ["outdated", "--json", "--fetch-retries=0"];
+    // (the log of the requests: the answer leaves out silently what the
+    // registry does not know or refuses)
+    let head = ["outdated", "--json", "--fetch-retries=0", "--loglevel=http"];
     (!ids.is_empty()).then(|| asking(&[&head[..], &ids].concat()))
+}
+
+/// Where the person's settings of npm are, and what global packages are
+/// under: root has others.
+pub fn person_args() -> [Vec<String>; 2] {
+    [
+        asking(&["config", "get", "userconfig"]),
+        asking(&["prefix"]),
+    ]
+}
+
+/// The packages that `command` ([`install_args`]) fetches.
+pub fn fetched(command: &[String]) -> Vec<String> {
+    let names = command.iter().skip_while(|w| *w != "--").skip(1);
+    names
+        .filter_map(|n| n.strip_suffix("@latest"))
+        .map(String::from)
+        .collect()
+}
+
+/// `command` with the settings and the folder of the person, for `sudo`:
+/// what they set up as the registry must be asked, and no other folder
+/// changed.
+pub fn with_person(command: &mut Vec<String>, settings: &str, prefix: &str) {
+    let at = command.iter().position(|w| w == "-g").map_or(0, |i| i + 1);
+    let both = [
+        format!("--userconfig={settings}"),
+        format!("--prefix={prefix}"),
+    ];
+    command.splice(at..at, both);
+}
+
+/// Why the offline mode does not let npm ask.
+pub fn offline_why() -> String {
+    crate::config::offline_msg(t(
+        "npm의 공개 저장소나 알 수 없는 저장소에 묻지 않음",
+        "npm's public registry, or one that is not known, is not asked",
+    ))
 }
 
 /// The registry of what has no scope. Asks nobody.
@@ -88,7 +130,21 @@ pub fn host_of(url: &str) -> Option<String> {
 pub fn is_public(host: &str) -> bool {
     let name = host.split(':').next().unwrap_or(host);
     let name = name.trim_end_matches('.');
-    ["npmjs.org", "npmjs.com", "yarnpkg.com"].iter().any(|d| {
+    [
+        "npmjs.org",
+        "npmjs.com",
+        "yarnpkg.com",
+        "npmmirror.com",
+        "taobao.org",
+        "jsr.io",
+        "pkg.github.com",
+        "gitlab.com",
+        "pkg.dev",
+        "pkgs.dev.azure.com",
+        "pkgs.visualstudio.com",
+    ]
+    .iter()
+    .any(|d| {
         name.strip_suffix(d)
             .is_some_and(|r| r.is_empty() || r.ends_with('.'))
     })
@@ -285,7 +341,11 @@ fn error_of(answer: &Value) -> Option<PackagesError> {
 
 /// The JSON of a finished command, or why there is none.
 fn answer(code: Option<i32>, out: &[u8], err: &[u8]) -> Result<Value, PackagesError> {
-    let failed = || match classify(code, &String::from_utf8_lossy(err)) {
+    // (without the log of the requests)
+    let err = String::from_utf8_lossy(err);
+    let kept = err.lines().filter(|l| !l.contains(" http fetch "));
+    let err = kept.collect::<Vec<_>>().join("\n");
+    let failed = || match classify(code, &err) {
         PackagesError::Other(said) => PackagesError::Other(field(&hosts_only(&said))),
         other => other,
     };
@@ -299,9 +359,41 @@ fn answer(code: Option<i32>, out: &[u8], err: &[u8]) -> Result<Value, PackagesEr
         });
     };
     match error_of(&answer) {
+        // a list with something wrong about it is a list
+        Some(_) if answer["dependencies"].is_object() => Ok(answer),
         Some(error) => Err(error),
         None => Ok(answer),
     }
+}
+
+/// Of `asked`, what the registry did not tell anything of, by the log of the
+/// requests: it does not know it, or refuses.
+fn unanswered(asked: &[String], err: &[u8]) -> Vec<String> {
+    let err = String::from_utf8_lossy(err);
+    let answered: Vec<String> = (err.lines())
+        .filter_map(|l| l.split_once(" http fetch GET "))
+        .filter_map(|(_, rest)| {
+            let mut words = rest.split_whitespace();
+            let good = matches!(words.next(), Some("200" | "304"));
+            words.next().filter(|_| good)
+        })
+        .map(|url| url.replace("%2f", "/").replace("%2F", "/"))
+        .collect();
+    let told = |id: &String| {
+        let end = format!("/{id}");
+        answered.iter().any(|url| url.ends_with(&end))
+    };
+    asked.iter().filter(|id| !told(id)).cloned().collect()
+}
+
+/// What an answer to [`outdated_args`] lacks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lacks {
+    /// How many of its entries were not understood.
+    pub unread: usize,
+    /// The registry told nothing of these: whether there is a newer version
+    /// is not known.
+    pub unanswered: Vec<String>,
 }
 
 /// The answer to [`list_args`]. It ends with 1 when something about the
@@ -345,15 +437,16 @@ fn from_elsewhere(resolved: &str) -> bool {
     !(resolved.starts_with("https://") || resolved.starts_with("http://"))
 }
 
-/// Mark what the answer to [`outdated_args`] has a newer version of; how many
-/// of its entries were not understood. npm also names a package that is
+/// Mark what the answer to [`outdated_args`] of `asked` has a newer version
+/// of, and tell what it lacks. npm also names a package that is
 /// *newer* than the registry's `latest` (a beta): that is no update.
 pub fn mark_outdated(
     packages: &mut [Package],
+    asked: &[String],
     code: Option<i32>,
     out: &[u8],
     err: &[u8],
-) -> Result<usize, PackagesError> {
+) -> Result<Lacks, PackagesError> {
     let answer = answer(code, out, err)?;
     let entries = answer.as_object().ok_or(PackagesError::Unreadable)?;
     let at: HashMap<String, usize> = (packages.iter().enumerate())
@@ -377,7 +470,9 @@ pub fn mark_outdated(
             _ => unread += 1,
         }
     }
-    Ok(unread)
+    let mut unanswered = unanswered(asked, err);
+    unanswered.retain(|id| !entries.contains_key(id));
+    Ok(Lacks { unread, unanswered })
 }
 
 /// A part of what comes after the `-` of a version. A number is before any
@@ -429,6 +524,11 @@ pub fn parse_found(
 mod tests {
     use super::*;
 
+    /// [`mark_outdated`]: how many entries were not understood.
+    fn mark(list: &mut [Package], code: Option<i32>, out: &[u8]) -> Result<usize, PackagesError> {
+        mark_outdated(list, &[], code, out, b"npm error").map(|l| l.unread)
+    }
+
     /// npm 11.13 of an empty folder with two packages in it, and one linked.
     const LIST: &str = r#"{"name":"prefix","dependencies":{
       "@types/ms":{"version":"0.7.30","overridden":false},
@@ -479,12 +579,12 @@ mod tests {
     #[test]
     fn newer_versions_are_marked() {
         let mut list = installed(LIST);
-        let unread = mark_outdated(&mut list, Some(1), OUTDATED.as_bytes(), b"");
+        let unread = mark(&mut list, Some(1), OUTDATED.as_bytes());
         assert_eq!(unread, Ok(0));
         assert_eq!(newer(&list), [("@types/ms", "2.1.0"), ("semver", "7.8.6")]);
         // nothing newer
         let mut list = installed(LIST);
-        assert_eq!(mark_outdated(&mut list, Some(0), b"{}", b""), Ok(0));
+        assert_eq!(mark(&mut list, Some(0), b"{}"), Ok(0));
         assert!(newer(&list).is_empty());
     }
 
@@ -492,7 +592,7 @@ mod tests {
     #[test]
     fn a_failure_is_not_taken_for_an_answer() {
         let mut list = installed(LIST);
-        let failed = mark_outdated(&mut list, Some(1), REFUSED.as_bytes(), b"npm error");
+        let failed = mark(&mut list, Some(1), REFUSED.as_bytes());
         let Err(PackagesError::Other(said)) = failed else {
             panic!("{failed:?}");
         };
@@ -502,14 +602,14 @@ mod tests {
         );
         // no answer at all
         for (code, out) in [(Some(1), ""), (Some(0), ""), (Some(0), "[]"), (None, "{}")] {
-            assert!(mark_outdated(&mut list, code, out.as_bytes(), b"").is_err());
+            assert!(mark(&mut list, code, out.as_bytes()).is_err());
             assert!(parse_installed(code, out.as_bytes(), b"").is_err(), "{out}");
         }
         // a package that is called so
         let odd = r#"{"name":"p","dependencies":{"error":{"version":"1.0.0"}}}"#;
         let mut list = installed(odd);
         let new = br#"{"error":{"current":"1.0.0","latest":"2.0.0"}}"#;
-        assert_eq!(mark_outdated(&mut list, Some(1), new, b""), Ok(0));
+        assert_eq!(mark(&mut list, Some(1), new), Ok(0));
         assert_eq!(newer(&list), [("error", "2.0.0")]);
     }
 
@@ -531,21 +631,18 @@ mod tests {
                 r#"{{"dependencies":{{"a":{{"version":"{now}"}}}}}}"#
             ));
             let out = format!(r#"{{"a":{{"latest":"{latest}"}}}}"#);
-            assert_eq!(
-                mark_outdated(&mut list, Some(1), out.as_bytes(), b""),
-                Ok(0)
-            );
+            assert_eq!(mark(&mut list, Some(1), out.as_bytes()), Ok(0));
             assert_eq!(list[0].available.is_some(), update, "{now} {latest}");
         }
         // what cannot be compared, or is not in the list, is told
         let mut list = installed(r#"{"dependencies":{"a":{"version":"1.0"}}}"#);
         let out = br#"{"a":{"latest":"2.0.0"},"b":{"latest":"1.0.0"},"c":{}}"#;
-        assert_eq!(mark_outdated(&mut list, Some(1), out, b""), Ok(3));
+        assert_eq!(mark(&mut list, Some(1), out), Ok(3));
         assert!(newer(&list).is_empty());
         // several places
         let mut list = installed(r#"{"dependencies":{"a":{"version":"1.0.0"}}}"#);
         let out = br#"{"a":[{"latest":"2.0.0"},{"latest":"2.0.0"}]}"#;
-        assert_eq!(mark_outdated(&mut list, Some(1), out, b""), Ok(0));
+        assert_eq!(mark(&mut list, Some(1), out), Ok(0));
         assert_eq!(newer(&list), [("a", "2.0.0")]);
     }
 
@@ -616,12 +713,65 @@ mod tests {
         };
         assert_eq!(
             named(&["semver", "@types/ms"]).as_deref(),
-            Some("outdated --json --fetch-retries=0 semver @types/ms")
+            Some("outdated --json --fetch-retries=0 --loglevel=http semver @types/ms")
         );
         // without a name it would send all of them
         assert_eq!(named(&[]), None);
         assert_eq!(named(&["../x"]), None);
         assert!(is_npm("npm") && !is_npm("npm-check"));
+    }
+
+    /// npm 11.13: with 404 and 403 it answers `{}` and ends with 0.
+    #[test]
+    fn what_the_registry_tells_nothing_of_is_told() {
+        let log = "npm http fetch GET 404 http://me:***@npm.corp/r/gone 59ms (cache skip)\n\
+npm http fetch GET 403 http://npm.corp/r/secret 9ms (cache skip)\n\
+npm http fetch GET http://npm.corp/r/slow attempt 1 failed with 500\n\
+npm http fetch GET 200 http://npm.corp/r/@types%2fms 152ms (cache revalidated)\n\
+npm http fetch GET 304 http://npm.corp/r/semver 16ms\n\
+npm http fetch GET 200 http://npm.corp/r/not-silent 16ms\n";
+        let asked = words(&["gone", "secret", "slow", "@types/ms", "semver", "silent"]);
+        let mut list = installed(LIST);
+        let lacks = mark_outdated(&mut list, &asked, Some(0), b"{}", log.as_bytes()).unwrap();
+        assert_eq!(lacks.unanswered, ["gone", "secret", "slow", "silent"]);
+        // what has an entry was answered, whatever the log says
+        let new = br#"{"semver":{"latest":"7.8.6"}}"#;
+        let asked = words(&["semver"]);
+        let lacks = mark_outdated(&mut list, &asked, Some(1), new, b"").unwrap();
+        assert!(lacks.unanswered.is_empty());
+        // the log is not taken for the reason of a failure
+        let failed = format!("{log}npm error code E500");
+        let why = mark_outdated(&mut list, &asked, Some(1), b"", failed.as_bytes()).unwrap_err();
+        assert!(why.message().contains("E500"), "{why:?}");
+    }
+
+    #[test]
+    fn a_list_with_something_wrong_is_a_list() {
+        let odd = br#"{"dependencies":{"y":{"version":"1.0.0"}},
+          "error":{"code":"ELSPROBLEMS","summary":"missing: x@1"}}"#;
+        assert_eq!(parse_installed(Some(1), odd, b"").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn root_gets_the_persons_settings() {
+        let ids = ["semver", "@types/ms"];
+        let mut command = install_args(ids.into_iter());
+        assert_eq!(fetched(&command), ids);
+        command.insert(0, "sudo".into());
+        with_person(&mut command, "/home/a b/.npmrc", "/usr/local");
+        assert_eq!(
+            command[..6],
+            words(&[
+                "sudo",
+                "npm",
+                "install",
+                "-g",
+                "--userconfig=/home/a b/.npmrc",
+                "--prefix=/usr/local"
+            ])
+        );
+        assert_eq!(fetched(&command), ids);
+        assert!(fetched(&remove_args(ids.into_iter())).is_empty());
     }
 
     #[test]
@@ -647,6 +797,7 @@ mod tests {
             "registry.npmjs.org",
             "registry.npmjs.org:443",
             "registry.yarnpkg.com",
+            "npm.pkg.github.com",
         ] {
             assert!(is_public(public), "{public}");
         }

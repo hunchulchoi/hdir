@@ -1090,7 +1090,7 @@ fn packages_menu() -> Group {
         letter('u', "업그레이드", "Upgrade"),
         letter('U', "전부 업그레이드", "Upgrade all"),
         letter('d', "삭제", "Remove"),
-        letter('R', "색인 새로 받기", "Refresh the index"),
+        letter('R', "색인·새 버전", "Index, updates"),
         letter('i', "검색", "Search"),
         letter('I', "설치", "Install"),
         named('x', A::Quit, "닫기", "Close"),

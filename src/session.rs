@@ -430,12 +430,21 @@ fn try_through_files(
         // a batch file (npm's) that names a program must not get the one in
         // the folder hdir was started in: cmd looks there first without this
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
+        // nor may the settings of that folder be read (npm looks for them)
+        if let Some(neutral) = std::env::var_os("SystemRoot").filter(|_| dir.is_none()) {
+            command.current_dir(neutral);
+        }
     }
     #[cfg(not(windows))]
     let _ = off_console;
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
+    // what a batch file starts is stopped with it
+    #[cfg(windows)]
+    let held = off_console
+        .then(|| crate::preview_hook::contain_running(&child))
+        .flatten();
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -454,6 +463,14 @@ fn try_through_files(
             Err(_) => break Err(crate::i18n::t("실행 실패", "Failed to run")),
         }
     };
+    #[cfg(windows)]
+    if let Some(held) = held {
+        match &status {
+            // what it left running stays
+            Ok(_) => held.release(),
+            Err(_) => drop(held),
+        }
+    }
     let read_all = |f: &mut std::fs::File| -> Vec<u8> {
         let mut v = Vec::new();
         if f.rewind().is_ok() {
@@ -1700,6 +1717,40 @@ mod tests {
     use super::*;
     use crate::remote::{check_argv, exec_argv, master_argv};
     use std::sync::Mutex;
+
+    /// npm on Windows is a batch file, and what it starts must not go on
+    /// asking a registry when it is stopped.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_batch_file_started_is_stopped_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held.txt");
+        let batch = dir.path().join("long.cmd");
+        let text = "@(echo started& ping -n 120 127.0.0.1) > \"%~dp0held.txt\"\r\n";
+        std::fs::write(&batch, text).unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let argv = [batch.clone().into_os_string()];
+                run_off_console(&argv, Duration::from_secs(60), &cancel)
+            });
+            while std::fs::metadata(&held).map_or(0, |m| m.len()) == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(50),
+                    "it did not start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::SeqCst);
+            assert_eq!(run.join().unwrap().code, None);
+        });
+        // open in a program it cannot be removed
+        while std::fs::remove_file(&held).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(90), "ping runs on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     type Responder = Box<dyn Fn(&[String]) -> CmdOutput + Send + Sync>;
 

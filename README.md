@@ -417,7 +417,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 다운로드 정리 | `1` 도움말, `8` 휴지통으로, `0` 닫기 | `d` 휴지통으로, `u` 되돌리기, `a` 묶음 선택, `?` 도움말, `x` 닫기 |
 | Docker 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `e` 셸, `d` 삭제, `l` 로그, `x` 닫기 |
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
-| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인 새로 받기(npm은 새 버전 확인), `i` 검색, `I` 설치, `x` 닫기 |
+| 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인·새 버전, `i` 검색, `I` 설치, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
@@ -1416,7 +1416,7 @@ color = "#FFAF5F"
 
 인터넷이 없거나 나가면 안 되는 곳에서는 `config.toml`의 맨 위(표 `[...]`보다 앞)에 `offline_mode = true`를 적으세요. 상태 줄의 버전 옆에 `오프라인`이 나옵니다.
 
-- **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 winget(Microsoft 서버에만 물음. npm이 있으면 패키지 창은 npm으로 열림), npm의 공개 저장소(`npmjs.org`, `yarnpkg.com`)나 알 수 없는 저장소에 가는 새 버전 확인·검색·설치·업그레이드(목록은 그대로 보이고, 사내 저장소는 그대로 씀), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
+- **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 winget(Microsoft 서버에만 물음. npm이 있으면 패키지 창은 npm으로 열림), npm의 공개 저장소(`npmjs.org`, `yarnpkg.com`, GitHub·GitLab Packages처럼 알려진 곳)나 알 수 없는 저장소에 가는 새 버전 확인·검색·설치·업그레이드(목록은 그대로 보임. 그 밖의 주소는 사내 저장소로 보고 그대로 씀), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
 - **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러). brew의 목록은 이 컴퓨터에 있는 자료로 읽습니다. 그 자료가 아직 없으면 brew가 받으러 가니, 사내 미러를 환경 변수 `HOMEBREW_API_DOMAIN`에 적어 두세요.
 - hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, 외부 미리보기(`[[preview]]`), 패키지 창에서 확인한 뒤 실행하는 `brew upgrade` 같은 명령은 각자의 설정대로 나갑니다.
 - 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다(다시 읽을 때도). 시작할 때 파일이 있는데 읽을 수 없으면 켠 것으로 봅니다.
@@ -1426,7 +1426,7 @@ color = "#FFAF5F"
 
 Where there is no internet, or nothing may go out, write `offline_mode = true` at the top of `config.toml`, before any `[table]`. The status row then says `offline` beside the version.
 
-- **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); winget on Windows (it only asks Microsoft's servers; with npm there the packages window opens on that); checks for newer versions, searches, installs and upgrades of npm at a public registry (`npmjs.org`, `yarnpkg.com`) or one that is not known (the list still shows, and a registry of your own is used as ever); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
+- **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); winget on Windows (it only asks Microsoft's servers; with npm there the packages window opens on that); checks for newer versions, searches, installs and upgrades of npm at a known public registry (`npmjs.org`, `yarnpkg.com`, GitHub and GitLab packages and the like) or one that is not known (the list still shows; any other address counts as a registry of your own and is used as ever); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
 - **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own). brew reads its list from the data on this computer; without any yet brew goes to fetch it, so set the environment variable `HOMEBREW_API_DOMAIN` to a mirror of your own.
 - It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, preview commands (`[[preview]]`), and those of the packages window that it asks about first, such as `brew upgrade`, go where they are set up to.
 - It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed, also in a reload. A file that is there but cannot be read at the start counts as on.

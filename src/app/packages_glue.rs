@@ -329,6 +329,34 @@ impl App {
         !job.fits || job.size != (self.term_width, self.term_height)
     }
 
+    /// The offline mode is on, and this would fetch from the internet.
+    fn packages_kept_offline(&self, job: &PackagesJob) -> bool {
+        self.settings.offline && job.ask.is_public()
+    }
+
+    /// The offline mode was read again: a question it forbids goes, and so
+    /// does what was answered yes and has not started.
+    pub(super) fn settle_packages_question(&mut self) {
+        let forbidden = |job: &PackagesJob| self.packages_kept_offline(job);
+        let open = matches!(&self.dialog, Some((_, PendingAction::Packages(j))) if forbidden(j));
+        let waits = self.pending_packages.as_ref().is_some_and(forbidden);
+        if open {
+            self.dialog = None;
+        }
+        if waits {
+            self.pending_packages = None;
+        }
+        if open || waits {
+            self.say_npm_offline();
+        }
+    }
+
+    fn say_npm_offline(&mut self) {
+        if let Some(pane) = self.packages.as_mut() {
+            pane.tell(vec![crate::packages_npm::offline_why()]);
+        }
+    }
+
     /// The question was answered yes.
     pub(super) fn confirm_packages(&mut self, job: PackagesJob) {
         if !self.packages_is(&job) {
@@ -336,6 +364,9 @@ impl App {
         }
         if self.jobs_run() {
             return self.refuse_packages();
+        }
+        if self.packages_kept_offline(&job) {
+            return self.say_npm_offline();
         }
         self.pending_packages = Some(job);
     }

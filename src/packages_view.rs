@@ -31,7 +31,7 @@ use crate::packages::{Kind, Listing, Manager, NpmSetup, Package, PackagesError};
 use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
-use crate::packages_npm::{is_public, questions};
+use crate::packages_npm::{is_public, offline_why, questions};
 use crate::packages_run::{Runner, audit, check_npm, fetch, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
@@ -254,6 +254,8 @@ pub struct PackagesPane {
     /// or once (a worker looks), and the file that keeps it; npm's are in
     /// files beside that.
     to_send: Option<Sends>,
+    /// All of that question was on the screen: without that `y` is no yes.
+    send_seen: bool,
     /// Nothing may be sent to the internet (`offline_mode`).
     offline: bool,
     /// What the file said when the list was last read.
@@ -347,6 +349,7 @@ impl PackagesPane {
             page: 10,
             filter: String::new(),
             to_send: None,
+            send_seen: true,
             offline,
             kept: Arc::default(),
             given: false,
@@ -488,7 +491,7 @@ impl PackagesPane {
                 .and_then(|s| s.registries.common.as_deref())
                 .is_none_or(is_public);
         if self.offline && public {
-            self.said = vec![npm_offline()];
+            self.said = vec![offline_why()];
             return;
         }
         self.look(text, Look::Search, public, move |runner, stop| {
@@ -589,7 +592,7 @@ impl PackagesPane {
         }
         let hosts = self.npm_hosts();
         if hosts.is_empty() {
-            let public = self.offline.then(npm_offline);
+            let public = self.offline.then(offline_why);
             self.said = vec![public.unwrap_or_else(|| {
                 t(
                     "새 버전을 물을 저장소가 없거나 알 수 없음",
@@ -635,17 +638,6 @@ impl PackagesPane {
             }
             Looked::Newer(check_npm(runner, rows, &setup, &hosts, stop))
         });
-    }
-
-    /// Why the offline mode does not let npm fetch these: the registry of
-    /// one of them is a public one, or not known.
-    fn npm_kept_offline(&self, packages: &[Package]) -> bool {
-        let npm = self.manager == Some(Manager::Npm);
-        let registries = self.npm.as_ref().map(|s| &s.registries);
-        self.offline
-            && npm
-            && (packages.iter())
-                .any(|p| registries.and_then(|r| r.host(&p.id)).is_none_or(is_public))
     }
 
     /// Put the answer of a search where the list is.
@@ -778,7 +770,7 @@ impl PackagesPane {
         if let Some(asks) = self.searching.take_if(|s| s.public) {
             self.said = vec![match asks.what {
                 Look::Audit => audit_offline(),
-                Look::Search | Look::Newer => npm_offline(),
+                Look::Search | Look::Newer => offline_why(),
             }];
         }
         // before they were asked it may still be winget
@@ -958,22 +950,8 @@ impl PackagesPane {
             }
             self.installing = upgraded.iter().map(id_of).collect();
         }
-        let newer = || self.rows.iter().filter(|p| p.available.is_some());
-        let fetched: Vec<Package> = match verb {
-            Verb::Upgrade | Verb::Install => upgraded.clone(),
-            Verb::UpgradeAll => newer().cloned().collect(),
-            Verb::Remove | Verb::Refresh => Vec::new(),
-        };
-        if self.npm_kept_offline(&fetched) {
-            self.installing.clear();
-            self.said = vec![npm_offline()];
-            return;
-        }
-        if manager == Manager::Npm
-            && verb == Verb::UpgradeAll
-            && !self.checked
-            && fetched.is_empty()
-        {
+        let nothing_newer = !self.rows.iter().any(|p| p.available.is_some());
+        if manager == Manager::Npm && verb == Verb::UpgradeAll && !self.checked && nothing_newer {
             let how = t(
                 "새 버전을 아직 모름: R로 먼저 확인",
                 "Newer versions are not known yet: check with R first",
@@ -1000,12 +978,13 @@ impl PackagesPane {
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let alive = Arc::clone(&self.readers);
         let way = self.update_way.clone();
+        let offline = self.offline;
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
                 let _alive = alive;
                 let way = way.as_deref();
-                let asked = work_out(&*runner, manager, verb, &change, &stop, way);
+                let asked = work_out(&*runner, manager, verb, &change, &stop, way, offline);
                 let _ = tx.send(asked.map(|ask| Ask { current, ..ask }));
             });
         match started {
@@ -1326,7 +1305,7 @@ impl PackagesPane {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // only `y` is a yes; any other key is a no, and does nothing else
         if let Some(what) = self.to_send.take() {
-            if plain && key.code == KeyCode::Char('y') {
+            if plain && key.code == KeyCode::Char('y') && self.send_seen {
                 match what {
                     Sends::Vulns => {
                         self.given = true;
@@ -1338,6 +1317,9 @@ impl PackagesPane {
                         self.ask_newer(hosts);
                     }
                 }
+            } else if matches!(what, Sends::Newer(_)) {
+                // the others were agreed to before
+                self.newer_by_itself();
             }
             return Outcome::None;
         }
@@ -1688,13 +1670,6 @@ fn winget_offline() -> String {
     crate::config::offline_msg(t(
         "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
         "winget is not used (it asks Microsoft's servers)",
-    ))
-}
-
-fn npm_offline() -> String {
-    crate::config::offline_msg(t(
-        "npm의 공개 저장소나 알 수 없는 저장소에 묻지 않음",
-        "npm's public registry, or one that is not known, is not asked",
     ))
 }
 
@@ -2178,12 +2153,27 @@ fn send_text(what: &Sends) -> (String, String) {
     }
 }
 
-/// The question alone in the box, so that no part of it is cut off, and the
-/// bottom line says its keys.
-fn render_question(frame: &mut Frame, inner: Rect, what: &Sends, base: Style, theme: &Theme) {
+/// The question alone in the box, and the bottom line says its keys. Gives
+/// whether all of it could be shown.
+fn render_question(
+    frame: &mut Frame,
+    inner: Rect,
+    what: &Sends,
+    base: Style,
+    theme: &Theme,
+) -> bool {
     let w = usize::from(inner.width);
     let room = usize::from(inner.height).saturating_sub(1);
-    let (question, keys) = send_text(what);
+    let (mut question, mut keys) = send_text(what);
+    let seen = wrap(&question, w.saturating_sub(2)).len() <= room;
+    if !seen {
+        question = t(
+            "창이 작아 질문을 다 보일 수 없음: 창을 키우세요",
+            "Too small to show the question: enlarge the window",
+        )
+        .into();
+        keys = t("아무 키: 취소", "any key: cancel").into();
+    }
     let warning = base.fg(theme.error);
     let mut lines: Vec<Line> = wrap(&question, w.saturating_sub(2))
         .iter()
@@ -2194,6 +2184,7 @@ fn render_question(frame: &mut Frame, inner: Rect, what: &Sends, base: Style, th
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     lines.push(Line::styled(fit_width(&format!(" {keys}"), w), bar));
     frame.render_widget(Paragraph::new(lines), inner);
+    seen
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Theme, hint: &str) {
@@ -2220,7 +2211,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     let w = usize::from(inner.width);
     let height = usize::from(inner.height);
     if let Some(what) = &pane.to_send {
-        return render_question(frame, inner, what, base, theme);
+        pane.send_seen = render_question(frame, inner, what, base, theme);
+        return;
     }
     let text_line = |s: &str, style: Style| Line::styled(fit_width(&format!(" {s}"), w), style);
     // the hint is below
@@ -3367,6 +3359,7 @@ mod tests {
             let at = p.shown().iter().position(|r| r.id == "semver").unwrap();
             p.cursor = at;
             ch(&mut p, 'u');
+            wait(&mut p, "the refusal", |p| !p.checking());
             refused(&mut p);
             // to remove fetches nothing
             ch(&mut p, 'd');
@@ -3408,24 +3401,41 @@ mod tests {
         assert!(p.looks_for_newer());
     }
 
-    /// Half of an 80 column screen: who is told what must be there.
+    /// Half of an 80 column screen: all of it must be there, or `y` is no yes.
     #[test]
     fn the_question_about_npm_is_whole_in_a_narrow_window() {
-        for (lang, end) in [(Lang::Ko, "취소"), (Lang::En, "cancels")] {
+        for (lang, end) in [(Lang::Ko, "다른 키 취소"), (Lang::En, "else cancels")] {
             with_lang(lang, || {
                 let f = Fake::npm(&[("semver", "7.0.0")], &[]);
                 let mut p = open(&f);
                 ch(&mut p, 'R');
                 let text = draw(&mut p, 40, 18);
-                assert!(text.contains("registry.npmjs.org"), "{text}");
-                let keys = text.matches(end).count();
-                assert!(keys >= 1, "{text}");
-                assert!(text.contains(if lang == Lang::Ko {
-                    "다른 키"
-                } else {
-                    "else"
-                }));
+                let words = text.replace(['│', '\n'], " ");
+                let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains("registry.npmjs.org"), "{text}");
+                assert!(words.contains(end), "{text}");
+                // cut off
+                let text = draw(&mut p, 40, 6);
+                assert!(!text.contains("registry.npmjs.org"), "{text}");
+                ch(&mut p, 'y');
+                assert!(!p.asks_to_send() && !p.searching());
+                assert!(npm_asked(&f).is_empty());
             });
         }
+    }
+
+    /// A no to a new registry is none to one that was agreed to.
+    #[test]
+    fn a_no_to_one_registry_leaves_the_other() {
+        let f = npm();
+        let mut p = open(&f);
+        p.agreed.insert("npm.corp".into());
+        ch(&mut p, 'R');
+        assert!(p.asks_to_send());
+        ch(&mut p, 'n');
+        wait(&mut p, "the newer ones", |p| !p.searching());
+        let asked = npm_asked(&f);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].ends_with(" @corp/tool"), "{asked:?}");
     }
 }
