@@ -475,14 +475,17 @@ impl App {
     ) {
         for i in 0..2 {
             // a list holds files of many folders: the program may have
-            // changed any of them
-            if crate::platform::same_dir(&self.panels[i].cwd, &job.cwd) || self.panels[i].is_list()
+            // changed any of them; returning from a companion TUI reloads both.
+            if self.companion.is_some()
+                || crate::platform::same_dir(&self.panels[i].cwd, &job.cwd)
+                || self.panels[i].is_list()
             {
                 let focus = (i == job.panel).then(|| job.key.clone());
                 self.reload_after_op(i, focus);
             }
         }
         self.reload_git();
+        self.reload_companion();
         let name = job.name.to_string_lossy();
         if let Some(why) = not_started {
             self.tell_not_started(&job.label, &why);

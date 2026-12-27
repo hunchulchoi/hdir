@@ -214,6 +214,11 @@ impl App {
                 )
                 .into()
             }),
+            CompanionTools if self.tool_only_toggles(Kind::Companion) => None,
+            CompanionTools => not_remote(
+                "동반 도구는 이 컴퓨터에서만 쓸 수 있음",
+                "Companion tools are only available on this computer",
+            ),
             OpenIde if here.is_list() => Some(
                 t(
                     "검색 결과 목록에서는 IDE를 열 수 없음",

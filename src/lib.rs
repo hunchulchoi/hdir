@@ -20,6 +20,8 @@ pub mod clock;
 pub mod cloud;
 pub mod cmdline;
 pub mod coalesce;
+pub mod companion;
+pub mod companion_view;
 pub mod compare_view;
 pub mod complete;
 pub mod complete_run;

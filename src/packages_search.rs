@@ -45,6 +45,14 @@ const ARCHES: [&str; 7] = [
     "noarch", "x86_64", "aarch64", "i686", "ppc64le", "s390x", "armv7hl",
 ];
 
+/// Strip a trailing dnf architecture suffix (e.g. `.x86_64`, `.aarch64`,
+/// `.noarch`) when present.
+pub(crate) fn strip_dnf_arch(id: &str) -> &str {
+    id.rsplit_once('.')
+        .filter(|(_, arch)| ARCHES.contains(arch))
+        .map_or(id, |(name, _)| name)
+}
+
 /// Lower case, with nothing but what tells names apart.
 fn simplified(s: &str) -> String {
     s.chars()
@@ -305,8 +313,7 @@ pub fn order(found: Vec<Found>, text: &str) -> Results {
     let wanted = simplified(text);
     // 0: the name itself, 1: begins so, 2: holds it, 3: found otherwise
     let rank = |f: &Found| {
-        let bare = f.name.rsplit_once('.').filter(|(_, a)| ARCHES.contains(a));
-        let name = simplified(bare.map_or(f.name.as_str(), |(n, _)| n));
+        let name = simplified(strip_dnf_arch(&f.name));
         match () {
             _ if wanted.is_empty() => 3,
             _ if name == wanted => 0,
