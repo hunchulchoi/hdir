@@ -149,7 +149,7 @@ fn it_shares_the_place_with_the_other_panes_both_ways() {
 #[test]
 fn the_list_appears_with_the_running_one_first() {
     let (_f, _t, mut app) = env();
-    let s = screen(&mut app, 200, 20);
+    let s = screen(&mut app, 210, 20);
     assert!(s.contains("Docker"), "{s}");
     assert!(
         s.contains("web") && s.contains("nginx:latest") && s.contains("Up 2 hours"),
@@ -984,7 +984,7 @@ fn the_list_stays_as_it_was_left_and_a_double_press_on_a_stack_folds_it() {
     let press_at = |app: &mut App| {
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 20,
+            column: 80,
             row: row as u16,
             modifiers: KeyModifiers::NONE,
         });

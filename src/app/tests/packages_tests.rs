@@ -1389,7 +1389,7 @@ fn packages_a_success_is_no_warning() {
             .expect("the success line");
         let line: String = (0..80).map(|x| buf[(x, row)].symbol()).collect();
         assert!(!line.contains('!'), "{line}");
-        let x = (0..80).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
+        let x = (40..80).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
         assert_ne!(buf[(x, row)].fg, app.theme.error, "{line}");
     });
 }
