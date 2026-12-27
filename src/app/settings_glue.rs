@@ -508,9 +508,13 @@ impl App {
     }
 }
 
-/// Write imported Windows Terminal JSON to `<themes_dir>/<slug>.json`, picking
-/// `<slug>-2.json`, `<slug>-3.json`, ... whenever an existing file holds a
-/// different theme (or non-theme content) so nothing is ever overwritten.
+/// Write imported Windows Terminal JSON to `<themes_dir>/<slug>.json` as a
+/// private file (0600 on Unix), never overwriting any existing file or writing
+/// through a symlink:
+/// - exact same bytes already there: reuse the file without writing;
+/// - same scheme name with different content: write nothing and report the path;
+/// - symlink, different scheme name (slug collision), or non-theme file: pick
+///   the next free name (`<slug>-2.json`, `<slug>-3.json`, ...).
 fn save_imported_json(
     themes_dir: &Path,
     slug: &str,
@@ -525,11 +529,7 @@ fn save_imported_json(
             format!("{slug}-{idx}.json")
         };
         let path = themes_dir.join(&name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        match crate::platform::create_private_file(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     let _ = std::fs::remove_file(&path);
@@ -538,16 +538,22 @@ fn save_imported_json(
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A symlink counts as taken; never read or write through it.
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
                 if let Ok(existing) =
                     crate::theme::read_regular_utf8(&path, crate::theme_wt::MAX_JSON_BYTES)
                 {
-                    let (parsed, _) = crate::theme_wt::load_json_themes(&existing, slug);
-                    if parsed.len() == 1 && parsed[0].name == scheme_name {
-                        if existing.as_bytes() != bytes {
-                            let real = crate::config::real_config_path(&path)?;
-                            crate::config::write_atomic_bytes(&real, bytes)?;
-                        }
+                    if existing.as_bytes() == bytes {
                         return Ok(path);
+                    }
+                    let (parsed, _) = crate::theme_wt::load_json_themes(&existing, slug);
+                    if parsed.iter().any(|t| t.name == scheme_name) {
+                        return Err(crate::tr!(
+                            "같은 이름의 테마가 이미 있음: themes/{name} (지우거나 이름을 바꾼 뒤 다시 시도하세요)",
+                            "Theme already exists with different content: themes/{name} (remove or rename it first)"
+                        ));
                     }
                 }
             }

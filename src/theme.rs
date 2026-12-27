@@ -477,6 +477,13 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
                 let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
                 warnings.extend(ws);
                 for t in loaded {
+                    if builtin(&t.name).is_some() {
+                        warnings.push(format!(
+                            "{}: user theme {:?} hides the built-in theme of the same name",
+                            p.display(),
+                            t.name
+                        ));
+                    }
                     if let Some(existing) = json_themes.iter_mut().find(|x| x.name == t.name) {
                         warnings.push(format!(
                             "{}: duplicate user theme {:?}, replacing earlier definition",
@@ -612,7 +619,7 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
 pub(crate) fn read_regular_utf8(path: &Path, limit: u64) -> Result<String, String> {
     use crate::cloud::{Asks, Refused, open_here};
     use std::io::Read;
-    let (file, meta) = match open_here(path, &Asks::BIDDEN) {
+    let (file, meta) = match open_here(path, &Asks::UNBIDDEN) {
         Ok(opened) => opened,
         Err(Refused::Io(e)) => return Err(e.to_string()),
         Err(Refused::NotRegular) => return Err("not a regular file".into()),
@@ -1115,29 +1122,92 @@ mod tests {
 
     #[test]
     fn faded_colors_of_original_builtins_are_unchanged() {
-        // Exact faded(fg, bg) outputs of the original built-in themes (matching
-        // main's `(30..95).step_by(5)` algorithm without gray-ramp override).
-        let mdir = builtin("mdir").unwrap();
-        assert_eq!(mdir.faded(mdir.fg, mdir.bg), rgb(76, 76, 76));
-        assert_eq!(
-            mdir.faded(mdir.dialog_fg, mdir.dialog_bg),
-            rgb(102, 102, 102)
-        );
-        let mdir256 = mdir.to_256();
-        assert_eq!(mdir256.faded(mdir256.fg, mdir256.bg), Color::Indexed(239));
-
-        let dark = builtin("dark").unwrap();
-        assert_eq!(dark.faded(dark.fg, dark.bg), rgb(82, 85, 105));
-        let dark256 = dark.to_256();
-        assert_eq!(dark256.faded(dark256.fg, dark256.bg), Color::Indexed(59));
-
-        let light = builtin("light").unwrap();
-        assert_eq!(light.faded(light.fg, light.bg), rgb(167, 169, 171));
-        let light256 = light.to_256();
-        assert_eq!(
-            light256.faded(light256.fg, light256.bg),
-            Color::Indexed(248)
-        );
+        use Color::Indexed as Idx;
+        // Exact faded(fg, bg) outputs of all 6 original built-in themes (in
+        // both truecolor and 256-color) across every (fg, bg) pair the app
+        // passes to `Theme::faded`, verified identical to `origin/main`.
+        let cases: &[(&str, [Color; 5], [Color; 5])] = &[
+            (
+                "mdir",
+                [
+                    rgb(102, 102, 102),
+                    rgb(76, 76, 76),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(239), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "mdir-blue",
+                [
+                    rgb(102, 102, 102),
+                    rgb(93, 93, 170),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(76, 76, 76),
+                ],
+                [Idx(242), Idx(61), Idx(23), Idx(23), Idx(239)],
+            ),
+            (
+                "mdir-red",
+                [
+                    rgb(102, 102, 102),
+                    rgb(59, 0, 0),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(233), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "mdir-green",
+                [
+                    rgb(102, 102, 102),
+                    rgb(0, 102, 0),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(22), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "dark",
+                [
+                    rgb(103, 107, 129),
+                    rgb(82, 85, 105),
+                    rgb(103, 107, 129),
+                    rgb(110, 111, 124),
+                    rgb(88, 112, 158),
+                ],
+                [Idx(243), Idx(59), Idx(243), Idx(243), Idx(61)],
+            ),
+            (
+                "light",
+                [
+                    rgb(162, 165, 168),
+                    rgb(167, 169, 171),
+                    rgb(154, 159, 164),
+                    rgb(152, 154, 157),
+                    rgb(132, 180, 236),
+                ],
+                [Idx(248), Idx(248), Idx(247), Idx(247), Idx(74)],
+            ),
+        ];
+        for &(name, want_rgb, want_256) in cases {
+            let t = builtin(name).unwrap();
+            for (tag, th, want) in [("rgb", t.clone(), want_rgb), ("256", t.to_256(), want_256)] {
+                let pairs = [
+                    (th.dialog_fg, th.dialog_bg),
+                    (th.fg, th.bg),
+                    (th.fkey_label_fg, th.fkey_label_bg),
+                    (th.fkey_num_fg, th.fkey_label_bg),
+                    (th.fkey_num_fg, th.fkey_num_bg),
+                ];
+                let got: Vec<Color> = pairs.iter().map(|&(f, b)| th.faded(f, b)).collect();
+                assert_eq!(got, want, "{name} ({tag})");
+            }
+        }
     }
 
     #[test]

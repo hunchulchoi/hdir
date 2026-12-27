@@ -315,6 +315,83 @@ fn clipboard_theme_import_never_overwrites_different_scheme_sharing_slug() {
 }
 
 #[test]
+fn clipboard_theme_import_refuses_to_overwrite_edited_same_name_and_keeps_symlink_and_dedupes_identical()
+ {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let themes_dir = cfg.path().join("themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+
+    // 1. Same bytes imported twice -> only one file (0600 on Unix), no -2.json
+    const SAME_JSON: &str = r##"{"name":"Oceanic","background":"#1B2B34","foreground":"#D8DEE9"}"##;
+    app.clipboard_read = |_| Ok(SAME_JSON.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "Oceanic");
+    let oceanic = themes_dir.join("oceanic.json");
+    assert!(oceanic.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&oceanic).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "imported theme file must be 0600");
+    }
+
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(oceanic.exists());
+    assert!(
+        !themes_dir.join("oceanic-2.json").exists(),
+        "identical re-import must not create a duplicate file"
+    );
+
+    // 2. Edited file with same scheme name -> kept byte-for-byte, error names themes/oceanic.json
+    let edited =
+        r##"{"name":"Oceanic","background":"#101820","foreground":"#FFFFFF","customKey":true}"##;
+    fs::write(&oceanic, edited).unwrap();
+    app.clipboard_read = |_| Ok(SAME_JSON.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(
+        fs::read_to_string(&oceanic).unwrap(),
+        edited,
+        "edited file must be kept byte-for-byte"
+    );
+    assert!(!themes_dir.join("oceanic-2.json").exists());
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("themes/oceanic.json"),
+        "error should name existing file: {status}"
+    );
+
+    // 3. Symlink at themes/<slug>.json counts as taken -> target untouched, creates <slug>-2.json
+    #[cfg(unix)]
+    {
+        let outside = cfg.path().join("outside.txt");
+        fs::write(&outside, "DO NOT TOUCH").unwrap();
+        let link = themes_dir.join("linked-theme.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        app.clipboard_read = |_| {
+            Ok(r##"{"name":"Linked Theme","background":"#111111","foreground":"#EEEEEE"}"##.into())
+        };
+        open_theme_menu(&mut app);
+        pick(&mut app, "+ 클립보드에서 테마 가져오기");
+        settle_task(&mut app);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "DO NOT TOUCH");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(themes_dir.join("linked-theme-2.json").exists());
+    }
+}
+
+#[test]
 fn theme_cursor_move_previews_and_esc_restores() {
     let (_t, cfg, mut app) = app_with_dir("");
     let before = fs::read_to_string(cfg.path().join("config.toml")).unwrap();

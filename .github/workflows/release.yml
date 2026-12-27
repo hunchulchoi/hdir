@@ -13,7 +13,7 @@ on:
   push:
     tags: ["v[0-9]*"]
   pull_request:
-    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE]
+    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE, themes/THIRD_PARTY_LICENSES.md]
   workflow_dispatch:
 
 permissions:
