@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::assoc::{Plan, RunMode};
-use crate::companion_view::{CompanionPane, Outcome};
+use crate::companion_view::{CompanionPane, Outcome, PendingLaunch};
 use crate::git_run::Reader;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner};
@@ -146,39 +146,49 @@ impl App {
         self.companion_outcome(out);
     }
 
+    /// Nothing else is on top of the companion window and it currently has the keys.
+    fn companion_may_act(&self) -> bool {
+        self.companion_takes_keys()
+            && self.tool_has_the_keys()
+            && self.calm()
+            && !self.quit_asking()
+            && self.leader.is_none()
+            && self.tool_lead.is_none()
+            && self.hangul_notice.is_none()
+            && self.fail_box.is_empty()
+    }
+
+    fn launch_companion(&mut self, launch: PendingLaunch) {
+        if self.jobs_run() || self.pending_run.is_some() {
+            self.status = Some(
+                t(
+                    "작업 진행 중에는 실행할 수 없음",
+                    "Cannot run while a job is running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let name = std::ffi::OsString::from(launch.spec.display_name);
+        self.status = None;
+        self.pending_run = Some(RunJob {
+            plan: Plan::from(vec![launch.program.into_os_string()]),
+            cwd: launch.cwd,
+            mode: RunMode::Foreground,
+            panel: self.active,
+            key: name.clone(),
+            name,
+            label: launch.spec.display_name.to_string(),
+            temp: None,
+        });
+    }
+
     fn companion_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::None => {}
             Outcome::Close => self.tool_closes(Kind::Companion),
             Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
-            Outcome::AskInstall(ask) => {
-                let serial = self.companion.as_ref().map_or(0, |p| p.serial);
-                self.ask_companion_install(serial, *ask);
-            }
-            Outcome::Launch { spec, program, cwd } => {
-                if self.jobs_run() {
-                    self.status = Some(
-                        t(
-                            "작업 진행 중에는 실행할 수 없음",
-                            "Cannot run while a job is running",
-                        )
-                        .into(),
-                    );
-                    return;
-                }
-                let name = std::ffi::OsString::from(spec.display_name);
-                self.status = None;
-                self.pending_run = Some(RunJob {
-                    plan: Plan::from(vec![program.into_os_string()]),
-                    cwd,
-                    mode: RunMode::Foreground,
-                    panel: self.active,
-                    key: name.clone(),
-                    name,
-                    label: spec.display_name.to_string(),
-                    temp: None,
-                });
-            }
+            Outcome::Launch(launch) => self.launch_companion(launch),
         }
     }
 
@@ -186,10 +196,33 @@ impl App {
         let Some(pane) = self.companion.as_mut() else {
             return false;
         };
-        let (changed, out) = pane.tick();
+        let (mut changed, out) = pane.tick();
         if !matches!(out, Outcome::None) {
             self.companion_outcome(out);
-            return true;
+            changed = true;
+        }
+        if self
+            .companion
+            .as_ref()
+            .is_some_and(CompanionPane::has_pending)
+            && self.companion_may_act()
+        {
+            if let Some(ask) = self
+                .companion
+                .as_mut()
+                .and_then(CompanionPane::take_pending_ask)
+            {
+                let serial = self.companion.as_ref().map_or(0, |p| p.serial);
+                self.ask_companion_install(serial, *ask);
+                changed = true;
+            } else if let Some(launch) = self
+                .companion
+                .as_mut()
+                .and_then(CompanionPane::take_pending_launch)
+            {
+                self.launch_companion(launch);
+                changed = true;
+            }
         }
         changed
     }

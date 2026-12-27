@@ -47,18 +47,21 @@ struct GitCheckDone {
     result: Result<(), String>,
 }
 
+/// A validated TUI launch waiting until the companion pane has the keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLaunch {
+    pub spec: &'static ToolSpec,
+    pub program: PathBuf,
+    pub cwd: PathBuf,
+}
+
 /// What the app must do after a key press or worker completion in [`CompanionPane`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     None,
     Close,
     Notice(String),
-    AskInstall(Box<Ask>),
-    Launch {
-        spec: &'static ToolSpec,
-        program: PathBuf,
-        cwd: PathBuf,
-    },
+    Launch(PendingLaunch),
 }
 
 /// State of the companion tools window.
@@ -71,10 +74,13 @@ pub struct CompanionPane {
     statuses: Vec<ToolStatus>,
     manager: Option<Manager>,
     offline: bool,
-    cancel: Arc<AtomicBool>,
+    load_cancel: Arc<AtomicBool>,
+    check_cancel: Arc<AtomicBool>,
     load_rx: Option<Receiver<Loaded>>,
     check_rx: Option<Receiver<CheckDone>>,
     git_rx: Option<Receiver<GitCheckDone>>,
+    pending_ask: Option<Box<Ask>>,
+    pending_launch: Option<PendingLaunch>,
     checking_name: Option<&'static str>,
     runner: Arc<dyn Runner>,
     git_reader: Arc<git_run::Reader>,
@@ -98,10 +104,13 @@ impl CompanionPane {
             statuses: Vec::new(),
             manager: None,
             offline,
-            cancel: Arc::new(AtomicBool::new(false)),
+            load_cancel: Arc::new(AtomicBool::new(false)),
+            check_cancel: Arc::new(AtomicBool::new(false)),
             load_rx: None,
             check_rx: None,
             git_rx: None,
+            pending_ask: None,
+            pending_launch: None,
             checking_name: None,
             runner,
             git_reader,
@@ -127,6 +136,18 @@ impl CompanionPane {
         self.check_rx.is_some() || self.git_rx.is_some()
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending_ask.is_some() || self.pending_launch.is_some()
+    }
+
+    pub fn take_pending_ask(&mut self) -> Option<Box<Ask>> {
+        self.pending_ask.take()
+    }
+
+    pub fn take_pending_launch(&mut self) -> Option<PendingLaunch> {
+        self.pending_launch.take()
+    }
+
     pub fn statuses(&self) -> &[ToolStatus] {
         &self.statuses
     }
@@ -136,10 +157,11 @@ impl CompanionPane {
     }
 
     /// Re-probe installed companion tools and system package manager on a worker.
+    /// Does not cancel an in-flight repository check.
     pub fn reload(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&self.cancel);
+        self.load_cancel.store(true, Ordering::SeqCst);
+        self.load_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&self.load_cancel);
         let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -182,7 +204,10 @@ impl CompanionPane {
                     self.checking_name = None;
                     changed = true;
                     out = match done.result {
-                        RepoCheck::Ready(ask) => Outcome::AskInstall(ask),
+                        RepoCheck::Ready(ask) => {
+                            self.pending_ask = Some(ask);
+                            Outcome::None
+                        }
                         RepoCheck::NotInRepo {
                             manager, epel_hint, ..
                         } => Outcome::Notice(companion::not_in_repo_notice(
@@ -216,11 +241,14 @@ impl CompanionPane {
                     self.checking_name = None;
                     changed = true;
                     out = match done.result {
-                        Ok(()) => Outcome::Launch {
-                            spec: done.spec,
-                            program: done.program,
-                            cwd: done.dir,
-                        },
+                        Ok(()) => {
+                            self.pending_launch = Some(PendingLaunch {
+                                spec: done.spec,
+                                program: done.program,
+                                cwd: done.dir,
+                            });
+                            Outcome::None
+                        }
                         Err(why) => Outcome::Notice(why),
                     };
                 }
@@ -375,11 +403,11 @@ impl CompanionPane {
             self.checking_name = Some(item.spec.display_name);
             return Outcome::None;
         }
-        Outcome::Launch {
+        Outcome::Launch(PendingLaunch {
             spec: item.spec,
             program,
             cwd,
-        }
+        })
     }
 
     fn start_install_current(&mut self) -> Outcome {
@@ -413,7 +441,9 @@ impl CompanionPane {
         let runner = Arc::clone(&self.runner);
         let manager = self.manager;
         let offline = self.offline;
-        let cancel = Arc::clone(&self.cancel);
+        self.check_cancel.store(true, Ordering::SeqCst);
+        self.check_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&self.check_cancel);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("hdir-companion-check".into())
@@ -429,7 +459,8 @@ impl CompanionPane {
 
 impl Drop for CompanionPane {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.load_cancel.store(true, Ordering::SeqCst);
+        self.check_cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -641,12 +672,13 @@ mod tests {
         let mut p = CompanionPane::open(1, fake, missing_git(), None, false);
         wait_ready(&mut p);
 
-        // Cursor 0 is lazygit (not installed) -> Enter queries brew -> AskInstall
+        // Cursor 0 is lazygit (not installed) -> Enter queries brew -> pending_ask
         assert_eq!(
             p.key(KeyEvent::from(KeyCode::Enter), &km, None, None),
             Outcome::None
         );
         let out = wait_ready(&mut p);
-        assert!(matches!(out, Outcome::AskInstall(_)), "{out:?}");
+        assert_eq!(out, Outcome::None);
+        assert!(p.take_pending_ask().is_some());
     }
 }

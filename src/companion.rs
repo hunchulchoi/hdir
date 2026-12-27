@@ -269,15 +269,18 @@ pub(crate) fn check_install_with_rhel(
         Err(e) => return RepoCheck::QueryFailed(e.message()),
     };
 
-    let matched = results.found.into_iter().find(|f| {
-        if mgr == Manager::Winget {
-            f.id.eq_ignore_ascii_case(pkg_id)
-        } else {
-            f.id == pkg_id && f.kind == kind
-        }
+    let matched = results.found.into_iter().find(|f| match mgr {
+        Manager::Winget => f.id.eq_ignore_ascii_case(pkg_id),
+        Manager::Dnf => crate::packages_search::strip_dnf_arch(&f.id) == pkg_id && f.kind == kind,
+        _ => f.id == pkg_id && f.kind == kind,
     });
 
     let Some(found) = matched else {
+        if mgr == Manager::Apt
+            && let Some(note) = packages_run::apt_missing_index_note(runner, cancel)
+        {
+            return RepoCheck::QueryFailed(note);
+        }
         let epel_hint =
             mgr == Manager::Dnf && rhel_like && matches!(spec.id, "rg" | "fd" | "zoxide");
         return RepoCheck::NotInRepo {
@@ -348,7 +351,12 @@ pub fn check_git_repo(
         .map(|c| crate::git_trust::load(c, crate::git_trust::Kind::Look))
         .unwrap_or_default();
     match git_reader.open(dir, &|seal| trusted.contains(seal), &|| false) {
-        Ok(_) | Err(Trouble::Settings(_)) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(Trouble::Settings(_)) => Err(t(
+            "이 저장소의 git 설정이 명령을 실행할 수 있음: Git 창(\\ x g)에서 한 번 확인한 뒤 열 수 있음",
+            "This repository's git config may run commands: inspect it in the Git window (\\ x g) once first",
+        )
+        .into()),
         Err(Trouble::NotRepo | Trouble::NoWorkTree) => Err(t(
             "Git 저장소가 아니라 lazygit을 열지 않음",
             "Not a Git repository: lazygit not started",
@@ -408,9 +416,10 @@ mod tests {
             ask.steps.commands
         );
 
-        // 2. Not in apt repo (empty search output) -> NotInRepo with official URL
+        // 2. Not in apt repo (empty search output, index present) -> NotInRepo with official URL
         let fake_apt = Fake::brew(&[], &[]);
         *fake_apt.managers.lock().unwrap() = Ok(vec![Manager::Apt]);
+        *fake_apt.apt_index.lock().unwrap() = Some(out(0, "100\n200\narchive_Packages\n", ""));
         *fake_apt.found.lock().unwrap() = out(0, "", "");
         let res = check_install_with_rhel(&*fake_apt, Some(Manager::Apt), lg, false, false, &no);
         assert!(matches!(
@@ -446,6 +455,276 @@ mod tests {
         let res = check_install_with_rhel(&*fake, Some(Manager::Brew), lg, true, false, &no);
         assert!(matches!(res, RepoCheck::QueryFailed(_)), "{res:?}");
         assert_eq!(fake.asked(), before);
+    }
+
+    #[test]
+    fn dnf_search_matches_arch_suffix_for_dnf4_and_dnf5_and_rejects_debuginfo() {
+        let no = AtomicBool::new(false);
+        let rg = TOOLS.iter().find(|t| t.id == "rg").unwrap();
+        let fd = TOOLS.iter().find(|t| t.id == "fd").unwrap();
+
+        let fake_dnf = Fake::brew(&[], &[]);
+        *fake_dnf.managers.lock().unwrap() = Ok(vec![Manager::Dnf]);
+
+        // dnf 4 format (` : `) with `.x86_64` suffix -> Ready
+        *fake_dnf.found.lock().unwrap() = out(
+            0,
+            "ripgrep-debuginfo.x86_64 : Debug info for ripgrep\nripgrep.x86_64 : Line oriented search tool\n",
+            "",
+        );
+        let res = check_install_with_rhel(&*fake_dnf, Some(Manager::Dnf), rg, false, true, &no);
+        let RepoCheck::Ready(ask) = res else {
+            panic!("expected Ready for dnf4 ripgrep.x86_64, got {res:?}");
+        };
+        assert!(
+            ask.steps
+                .commands
+                .iter()
+                .any(|c| c.iter().any(|w| w == "ripgrep.x86_64")),
+            "{:?}",
+            ask.steps.commands
+        );
+
+        // dnf 5 format (`\t`) with `.aarch64` suffix -> Ready
+        *fake_dnf.found.lock().unwrap() = out(
+            0,
+            "Matched fields: name, summary\nfd-find.aarch64\tSimple, fast alternative to find\n",
+            "",
+        );
+        let res = check_install_with_rhel(&*fake_dnf, Some(Manager::Dnf), fd, false, true, &no);
+        let RepoCheck::Ready(ask) = res else {
+            panic!("expected Ready for dnf5 fd-find.aarch64, got {res:?}");
+        };
+        assert!(
+            ask.steps
+                .commands
+                .iter()
+                .any(|c| c.iter().any(|w| w == "fd-find.aarch64")),
+            "{:?}",
+            ask.steps.commands
+        );
+
+        // Only debuginfo present -> must NOT match ripgrep!
+        *fake_dnf.found.lock().unwrap() =
+            out(0, "ripgrep-debuginfo.x86_64 : Debug info for ripgrep\n", "");
+        let res = check_install_with_rhel(&*fake_dnf, Some(Manager::Dnf), rg, false, true, &no);
+        assert!(
+            matches!(
+                res,
+                RepoCheck::NotInRepo {
+                    manager: Some(Manager::Dnf),
+                    epel_hint: true,
+                    ..
+                }
+            ),
+            "debuginfo must not match ripgrep: {res:?}"
+        );
+    }
+
+    #[test]
+    fn apt_missing_index_reports_query_failed_instead_of_not_in_repo() {
+        struct MissingAptIndex(std::sync::Arc<Fake>);
+        impl Runner for MissingAptIndex {
+            fn run(
+                &self,
+                argv: &[String],
+                limit: std::time::Duration,
+                cancel: &AtomicBool,
+            ) -> crate::session::CmdOutput {
+                if argv.first().map(String::as_str) == Some("sh") {
+                    // parse_apt_index treats "0\n<now>\n" as missing index
+                    return out(0, "0\n200\n", "");
+                }
+                self.0.run(argv, limit, cancel)
+            }
+            fn managers(
+                &self,
+                cancel: &AtomicBool,
+            ) -> Result<Vec<Manager>, crate::packages::PackagesError> {
+                self.0.managers(cancel)
+            }
+            fn find_program(&self, program: &str) -> Option<PathBuf> {
+                self.0.find_program(program)
+            }
+            fn host(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let fake = Fake::brew(&[], &[]);
+        *fake.managers.lock().unwrap() = Ok(vec![Manager::Apt]);
+        *fake.found.lock().unwrap() = out(0, "", "");
+        let runner = MissingAptIndex(fake);
+        let rg = TOOLS.iter().find(|t| t.id == "rg").unwrap();
+        let res = check_install_with_rhel(
+            &runner,
+            Some(Manager::Apt),
+            rg,
+            false,
+            false,
+            &AtomicBool::new(false),
+        );
+        match res {
+            RepoCheck::QueryFailed(msg) => {
+                assert!(
+                    msg.contains("색인") || msg.contains("index"),
+                    "expected missing apt index note: {msg}"
+                );
+            }
+            other => panic!("expected QueryFailed for missing apt index, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_git_repo_handles_ok_not_repo_untrusted_trusted_elsewhere_and_errors() {
+        use crate::git_run::{Reader, Run, Trouble};
+        use crate::gitstat::{Done, RunError};
+
+        fn fake_reader(
+            f: impl Fn(&[&str]) -> Result<Done, RunError> + Send + Sync + 'static,
+        ) -> Reader {
+            let run: Run = std::sync::Arc::new(move |args, _, _| {
+                let owned: Vec<String> = args
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                f(&refs)
+            });
+            Reader::new(run, None)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().to_string_lossy().into_owned();
+        let git_dir = dir.path().join(".git").to_string_lossy().into_owned();
+
+        // 1. Clean repo -> Ok(())
+        let (top1, gd1) = (top.clone(), git_dir.clone());
+        let ok_reader = fake_reader(move |args| {
+            if args.contains(&"--show-toplevel") {
+                return Ok(Done {
+                    code: Some(0),
+                    out: format!("true\n{top1}\n{gd1}\n").into_bytes(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            Ok(Done {
+                code: Some(0),
+                out: Vec::new(),
+                err: Vec::new(),
+                truncated: false,
+            })
+        });
+        assert_eq!(check_git_repo(&ok_reader, dir.path(), None), Ok(()));
+
+        // 2. Not a git repo -> Err with "Git 저장소" / "Not a Git repository"
+        let not_repo = fake_reader(|_| {
+            Ok(Done {
+                code: Some(128),
+                out: Vec::new(),
+                err: b"fatal: not a git repository".to_vec(),
+                truncated: false,
+            })
+        });
+        let err = check_git_repo(&not_repo, dir.path(), None).unwrap_err();
+        assert!(
+            err.contains("Git 저장소") || err.contains("Not a Git repository"),
+            "{err}"
+        );
+
+        // 3. Untrusted repo settings (core.fsmonitor) -> MUST be refused with Git window guidance
+        let (top3, gd3) = (top.clone(), git_dir.clone());
+        let dangerous_config = b"local\0core.fsmonitor\n/tmp/evil.sh\0";
+        let settings_reader = fake_reader(move |args| {
+            if args.contains(&"--show-toplevel") {
+                return Ok(Done {
+                    code: Some(0),
+                    out: format!("true\n{top3}\n{gd3}\n").into_bytes(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            if args.contains(&"--list") {
+                return Ok(Done {
+                    code: Some(0),
+                    out: dangerous_config.to_vec(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            if args.contains(&"--get-regexp") {
+                return Ok(Done {
+                    code: Some(1),
+                    out: Vec::new(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            Ok(Done {
+                code: Some(0),
+                out: Vec::new(),
+                err: Vec::new(),
+                truncated: false,
+            })
+        });
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let err = check_git_repo(&settings_reader, dir.path(), Some(cfg_dir.path())).unwrap_err();
+        assert!(
+            err.contains("\\ x g"),
+            "expected Git window guidance for unsafe settings: {err}"
+        );
+
+        // 4. Same repo AFTER trusting in git_trust -> Ok(())
+        let refused = crate::gitstat::refused_settings(dangerous_config);
+        assert!(!refused.is_empty());
+        let seal = crate::git_trust::Seal::of(Path::new(&git_dir), &refused);
+        crate::git_trust::remember(
+            cfg_dir.path(),
+            crate::git_trust::Kind::Look,
+            Path::new(&git_dir),
+            &seal,
+        )
+        .unwrap();
+        assert_eq!(
+            check_git_repo(&settings_reader, dir.path(), Some(cfg_dir.path())),
+            Ok(())
+        );
+
+        // 5. Elsewhere (probe returns another top-level than found_at) -> Err(Trouble::Elsewhere.text())
+        let (top5, gd5) = (top.clone(), git_dir.clone());
+        let elsewhere_calls = std::sync::atomic::AtomicUsize::new(0);
+        let elsewhere_reader = fake_reader(move |args| {
+            if args.contains(&"--show-toplevel") {
+                let n = elsewhere_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reported = if n == 0 {
+                    format!("true\n{top5}\n{gd5}\n")
+                } else {
+                    format!("true\n{top5}\n{gd5}-other\n")
+                };
+                return Ok(Done {
+                    code: Some(0),
+                    out: reported.into_bytes(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            Ok(Done {
+                code: Some(0),
+                out: Vec::new(),
+                err: Vec::new(),
+                truncated: false,
+            })
+        });
+        let err = check_git_repo(&elsewhere_reader, dir.path(), None).unwrap_err();
+        assert_eq!(err, Trouble::Elsewhere(dir.path().to_path_buf()).text());
+
+        // 6. Generic Trouble (e.g. TimedOut) -> Err(e.text())
+        let timed_out = fake_reader(|_| Err(RunError::TimedOut));
+        assert_eq!(
+            check_git_repo(&timed_out, dir.path(), None).unwrap_err(),
+            Trouble::TimedOut.text()
+        );
     }
 
     #[test]
