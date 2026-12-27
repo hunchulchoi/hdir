@@ -820,6 +820,24 @@ pub(crate) fn first_line(stderr: &[u8], fallback: &str) -> String {
         .map_or_else(|| fallback.to_string(), str::to_string)
 }
 
+/// Why the listing of a folder (`list_cmd`) came to nothing. macOS keeps some
+/// folders of the person (`Documents`, `Desktop`, `Downloads`) from logins by
+/// ssh, whatever their rights say.
+pub(crate) fn unread_folder(os: &RemoteOs, out: &CmdOutput) -> String {
+    let why = first_line(
+        &out.stderr,
+        &crate::tr!("종료 코드 {}", "exit code {}", out.code.unwrap_or(-1)),
+    );
+    if *os == RemoteOs::Bsd && why.ends_with("Operation not permitted") {
+        return crate::i18n::t(
+            "권한 없음: 맥이 SSH 접속에 이 폴더를 막음. 그 맥의 설정 > 일반 > 공유 > 원격 로그인에서 전체 디스크 접근을 허용하세요",
+            "No permission: the Mac keeps this folder from ssh logins. Allow full disk access there: Settings > General > Sharing > Remote Login",
+        )
+        .into();
+    }
+    why
+}
+
 /// Why a remote command did not run to completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionError {
@@ -1124,10 +1142,7 @@ impl RemoteSession {
             .map_err(|e| e.message())?;
         let failed = out.code != Some(0);
         if failed && out.stdout.is_empty() {
-            return Err(first_line(
-                &out.stderr,
-                &crate::tr!("종료 코드 {}", "exit code {}", out.code.unwrap_or(-1)),
-            ));
+            return Err(unread_folder(&self.os, &out));
         }
         let (mut entries, bad) = parse_listing(&self.os, &out.stdout);
         // On Windows a remote name that would not stay one plain path
@@ -3271,6 +3286,27 @@ mod tests {
             err.contains("can't cd to /nope") && !err.contains("more"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_folder_a_mac_keeps_from_ssh_says_how_to_open_it() {
+        let refused = |os: RemoteOs, why: &'static str| {
+            let f = Fake::new(move |_| CmdOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: why.into(),
+            });
+            let s = session_with(f, os);
+            s.list(Path::new("/Users/me/Documents"), false).unwrap_err()
+        };
+        let not_permitted = "ls: .: Operation not permitted\n";
+        let said = refused(RemoteOs::Bsd, not_permitted);
+        assert!(said.starts_with("권한 없음"), "{said}");
+        assert!(said.contains("원격 로그인"), "{said}");
+        let plain = refused(RemoteOs::Bsd, "ls: .: Permission denied\n");
+        assert_eq!(plain, "ls: .: Permission denied");
+        let linux = refused(RemoteOs::Linux, not_permitted);
+        assert_eq!(linux, "ls: .: Operation not permitted");
     }
 
     #[test]
