@@ -684,10 +684,15 @@ fn installed(
     Ok((there, short))
 }
 
-/// Whether pipx may go to the network for itself, only to list or remove.
-pub fn pipx_is_old(r: &dyn Runner, cancel: &AtomicBool) -> bool {
+/// Whether pipx may go to the network for itself, only to list or remove. An
+/// error is why it did not say its version: it is not there, or the
+/// connection is gone.
+pub fn pipx_is_old(r: &dyn Runner, cancel: &AtomicBool) -> Result<bool, PackagesError> {
     let out = r.run(&packages_py::version_args(), READ_TIMEOUT, cancel);
-    !packages_py::lists_quietly(out.code, &out.stdout)
+    match out.code {
+        Some(0) => Ok(!packages_py::lists_quietly(&out.stdout)),
+        code => Err(classify(code, &String::from_utf8_lossy(&out.stderr))),
+    }
 }
 
 /// What pipx or uv installed. No name is sent anywhere.
@@ -726,7 +731,8 @@ fn fetch_py(
             "Newer versions are not checked for {name}: select packages, then u"
         ));
     }
-    if manager == Manager::Pipx && !cancel.load(Ordering::SeqCst) && pipx_is_old(r, cancel) {
+    let closed = cancel.load(Ordering::SeqCst);
+    if manager == Manager::Pipx && !closed && pipx_is_old(r, cancel).unwrap_or(true) {
         notes.push(crate::tr!(
             "1.5보다 오래된 pipx는 목록을 읽을 때도 pip를 새로 받을 수 있음",
             "A pipx older than 1.5 may fetch a newer pip even to list"

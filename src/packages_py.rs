@@ -43,11 +43,11 @@ pub fn version_args() -> Vec<String> {
 /// Whether a pipx only reads when it lists. Before 1.5 it first looks after
 /// the pip it shares among its programs, and fetches a newer one when that is
 /// a month old. A version that is not understood counts as such.
-pub fn lists_quietly(code: Option<i32>, out: &[u8]) -> bool {
+pub fn lists_quietly(out: &[u8]) -> bool {
     let said = String::from_utf8_lossy(out);
     let mut parts = said.trim().split('.').map(|p| p.parse::<u32>().ok());
     let version = (parts.next().flatten(), parts.next().flatten());
-    code == Some(0) && matches!(version, (Some(major), Some(minor)) if (major, minor) >= (1, 5))
+    matches!(version, (Some(major), Some(minor)) if (major, minor) >= (1, 5))
 }
 
 /// Why the offline mode does not even let an old pipx read its list.
@@ -428,9 +428,8 @@ mod tests {
             ("", false),
             ("pipx", false),
         ] {
-            assert_eq!(lists_quietly(Some(0), said.as_bytes()), quiet, "{said}");
+            assert_eq!(lists_quietly(said.as_bytes()), quiet, "{said}");
         }
-        assert!(!lists_quietly(Some(1), b"1.18.0"));
     }
 
     #[test]

@@ -110,7 +110,7 @@ fn read_all(
             first
         }
     };
-    if offline && manager == Manager::Pipx && pipx_is_old(runner, cancel) {
+    if offline && manager == Manager::Pipx && pipx_is_old(runner, cancel)? {
         return Err(PackagesError::Other(old_pipx_offline()));
     }
     fetch(runner, manager, cancel)
@@ -499,6 +499,8 @@ impl PackagesPane {
             return;
         }
         let offline = self.offline;
+        // (an old pipx may fetch a pip)
+        let public = public || manager == Manager::Pipx;
         self.look(text, Look::Search, public, move |runner, stop| {
             // it can be another one by now
             if offline
@@ -508,8 +510,14 @@ impl PackagesPane {
                 return Looked::Search(Err(PackagesError::Other(offline_why())));
             }
             // (it looks at what is installed)
-            if offline && manager == Manager::Pipx && pipx_is_old(runner, stop) {
-                return Looked::Search(Err(PackagesError::Other(old_pipx_offline())));
+            if offline && manager == Manager::Pipx {
+                match pipx_is_old(runner, stop) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Looked::Search(Err(PackagesError::Other(old_pipx_offline())));
+                    }
+                    Err(e) => return Looked::Search(Err(e)),
+                }
             }
             Looked::Search(search(runner, manager, &asked, stop))
         });
@@ -786,6 +794,7 @@ impl PackagesPane {
         if let Some(asks) = self.searching.take_if(|s| s.public) {
             self.said = vec![match asks.what {
                 Look::Audit => audit_offline(),
+                Look::Search if self.manager == Some(Manager::Pipx) => stopped_search(),
                 Look::Search | Look::Newer => offline_why(),
             }];
         }
@@ -805,6 +814,10 @@ impl PackagesPane {
         {
             // a change that was worked out may fetch from a public registry
             self.forget_ask();
+            // and an old pipx only to list
+            if self.manager == Some(Manager::Pipx) && self.reading.is_some() {
+                self.start();
+            }
         }
         self.managers.retain(|&m| m != Manager::Winget);
     }
@@ -1709,6 +1722,13 @@ fn winget_offline() -> String {
     crate::config::offline_msg(t(
         "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
         "winget is not used (it asks Microsoft's servers)",
+    ))
+}
+
+fn stopped_search() -> String {
+    crate::config::offline_msg(t(
+        "하던 확인을 끝냄: i로 다시 찾으세요",
+        "what was being looked for was stopped: look again with i",
     ))
 }
 
@@ -3335,10 +3355,27 @@ mod tests {
             ch(&mut p, 'd');
             wait(&mut p, "the refusal", |p| !p.checking());
             assert!(p.take_ask().is_none());
+            // it is not blamed for what else went wrong
+            f.npm_says("pipx --version", out(1, "", "ssh: gone"));
+            ch(&mut p, 'd');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            let text = draw(&mut p, 120, 20);
+            assert!(
+                text.contains("ssh: gone") && !text.contains("offline_mode"),
+                "{text}"
+            );
             f.npm_says("pipx --version", out(0, "1.5.0\n", ""));
             ch(&mut p, 'd');
             wait(&mut p, "the question", |p| !p.checking());
-            assert!(p.take_ask().is_some());
+            assert!(p.take_ask().is_some_and(|a| a.from.is_empty()));
+            // in the results `R` and `U` say the way back
+            p.set_offline(false);
+            p.search("tox".into());
+            wait(&mut p, "the name", |p| !p.searching());
+            for key in ['R', 'U'] {
+                ch(&mut p, key);
+                assert!(draw(&mut p, 120, 20).contains("Esc로 목록에"), "{key}");
+            }
         });
     }
 

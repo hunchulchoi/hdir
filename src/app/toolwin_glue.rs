@@ -566,7 +566,7 @@ impl App {
     }
 
     /// The key hint of the window, `width` columns for it.
-    fn tool_hint(&self, kind: Kind, width: usize) -> String {
+    pub(super) fn tool_hint(&self, kind: Kind, width: usize) -> String {
         let km = &self.settings.keymap;
         let leader = &self.settings.leader;
         let menu = leader.keys.first().copied();
