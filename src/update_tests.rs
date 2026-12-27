@@ -889,8 +889,9 @@ fn quiet_is_for_one_version_and_ends_unless_it_was_for_ever() {
     assert_eq!(read_quiet(&file), Some(never));
     // the first one tells of a newer one, the second does not
     assert_eq!(claim(&file, v("0.1.4"), 5_000), None);
-    assert_eq!(claim(&file, v("0.1.4"), 5_001), Some(5_000 + LATER_SECS));
-    assert_eq!(claim(&file, v("0.1.4"), 5_000 + LATER_SECS), None);
+    assert_eq!(claim(&file, v("0.1.4"), 5_001), Some(5_000 + CLAIM_SECS));
+    // it never did: another one may
+    assert_eq!(claim(&file, v("0.1.4"), 5_000 + CLAIM_SECS), None);
     // a folder that cannot be made: everyone tells it
     let blocked = file.join("under a file").join("update-quiet-site");
     assert_eq!(claim(&blocked, v("0.1.4"), 5_000), None);

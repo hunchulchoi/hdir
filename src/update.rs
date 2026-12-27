@@ -682,36 +682,72 @@ fn write_quiet(path: &Path, quiet: Quiet) -> std::io::Result<()> {
     write_line(path, &format!("{} {}", quiet.until, quiet.version))
 }
 
+/// So long is a claim good. The window opens right after it or, when
+/// something comes in between, maybe never: then another hdir may tell.
+pub const CLAIM_SECS: u64 = 120;
+
 /// Just before the window about `version` opens: says in the file that this
-/// hdir is the one that tells of it, so that no other one of the installation
-/// does for a day. `Some`: another has, or it is not to be told at all, until
-/// then. Blocks.
+/// hdir is the one that tells of it, until [`CLAIM_SECS`] later; that it was
+/// told is written when the window is there ([`keep_quiet`]). `Some`: another
+/// one tells it, or it is not to be told at all, until then. Blocks.
 pub fn claim(path: &Path, version: Version, now: u64) -> Option<u64> {
-    let later = now.saturating_add(LATER_SECS);
-    match read_quiet(path) {
-        Some(q) if q.holds(version, now) => return Some(q.until),
-        // the other one knows a newer version already
-        Some(q) if q.version > version => return Some(later),
-        _ => {}
-    }
-    let quiet = Quiet {
-        version,
-        until: later,
-    };
-    // (where it cannot be kept, each start and each hdir tells it)
-    let _ = write_quiet(path, quiet);
-    None
+    alone(path, || {
+        match read_quiet(path) {
+            Some(q) if q.holds(version, now) => return Some(q.until),
+            // the other one knows a newer version already
+            Some(q) if q.version > version => return Some(now.saturating_add(LATER_SECS)),
+            _ => {}
+        }
+        let until = now.saturating_add(CLAIM_SECS);
+        // (where it cannot be kept, each start and each hdir tells it)
+        let _ = write_quiet(path, Quiet { version, until });
+        None
+    })
 }
 
 /// Keep an answer. One about a newer version, or a "never" of another hdir
 /// about this one, stays. Blocks.
 pub fn keep_quiet(path: &Path, quiet: Quiet) {
-    let stays = read_quiet(path).is_some_and(|q| {
-        q.version > quiet.version || (q.version == quiet.version && q.until == u64::MAX)
+    alone(path, || {
+        let stays = read_quiet(path).is_some_and(|q| {
+            q.version > quiet.version || (q.version == quiet.version && q.until == u64::MAX)
+        });
+        if !stays {
+            let _ = write_quiet(path, quiet);
+        }
     });
-    if !stays {
-        let _ = write_quiet(path, quiet);
+}
+
+/// `work` on the file at `path`, no other hdir at the same time: between
+/// reading and writing it could write too. Without the lock (a folder that
+/// has none, or one that is held for long) it goes on all the same.
+fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let folder = path.parent().map(crate::config::make_cache_dir);
+    let file = (folder.is_some_and(|made| made.is_ok()))
+        .then(|| options.open(name).ok())
+        .flatten();
+    if let Some(file) = &file {
+        for _ in 0..50 {
+            match file.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    }
+    work()
 }
 
 /// Put `line` in the place of the file at `path`, in the cache folder.

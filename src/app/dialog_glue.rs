@@ -328,6 +328,13 @@ impl App {
         if let PendingAction::NewVersion(new) = act
             && !new.takes(&key, now_ms, burst)
         {
+            // (what is only typed on needs no word)
+            if !burst && update_glue::NewVersion::answers(&key) {
+                self.status = Some(crate::tr!(
+                    "창이 막 떠서 키를 넘김 · 잠시 뒤 다시 누르세요",
+                    "Key ignored: the window has just come · press it again in a moment"
+                ));
+            }
             return;
         }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });

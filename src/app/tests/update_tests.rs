@@ -992,7 +992,7 @@ fn a_window_that_was_kept_away_comes_later() {
         t.app.tick();
     }
     t.app.handle_key(key(KeyCode::Down, KeyEventKind::Press));
-    kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 86_400));
+    kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 120));
     for _ in 0..3 {
         t.app.tick();
         assert!(told(&t.app).is_none());
@@ -1000,6 +1000,76 @@ fn a_window_that_was_kept_away_comes_later() {
     pass(2_000);
     settle(&mut t.app);
     assert!(told(&t.app).is_some(), "its own mark does not keep it away");
+    kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 86_400));
+}
+
+/// One that claimed it and then never opened its window.
+#[test]
+fn a_claim_without_a_window_is_no_secret() {
+    let start = NOW.get();
+    let mut one = by_itself(BREW, &formula("0.1.3"));
+    while !one.app.update_claiming() {
+        one.app.tick();
+    }
+    kept_quiet(&one, &format!("{} 0.1.3", start + 120));
+    one.app.settings.update.check = false;
+    let mut two = started_again(&one, BREW, &formula("0.1.3"));
+    settle(&mut two.app);
+    one.app.tick();
+    assert!(told(&one.app).is_none() && told(&two.app).is_none());
+    NOW.set(start + 120);
+    pass(2_000);
+    settle(&mut two.app);
+    assert!(told(&two.app).is_some());
+    // switched on again: its old claim is none any more, it was told
+    kept_quiet(&one, &format!("{} 0.1.3", start + 120 + 86_400));
+    one.app.settings.update.check = true;
+    settle(&mut one.app);
+    assert!(told(&one.app).is_none());
+    NOW.set(start);
+}
+
+/// The folder of the shared file does not answer.
+#[test]
+fn a_claim_that_hangs_holds_the_window_up_for_seconds_only() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    while !t.app.update_claiming() {
+        t.app.tick();
+    }
+    let hangs = t.app.hang_the_claim();
+    pass(4_900);
+    t.app.tick();
+    assert!(told(&t.app).is_none());
+    pass(100);
+    t.app.tick();
+    assert!(told(&t.app).is_some());
+    drop(hangs);
+}
+
+/// A click that came too early chooses nothing for a later Enter.
+#[test]
+fn an_early_click_on_a_button_leaves_the_choice() {
+    for button in ["업데이트(u)", "이 버전 건너뛰기(s)"] {
+        let mut t = by_itself(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        let at = super::mouse::find(&mut t.app, button);
+        pass(500);
+        super::mouse::click_unseen(&mut t.app, at);
+        assert_eq!(told(&t.app).unwrap().2, 1, "{button}");
+        assert!(status(&t.app).contains("잠시 뒤"), "{}", status(&t.app));
+        pass(1_000);
+        t.app.handle_key(key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
+        kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 86_400));
+    }
+    // a later one is the answer
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    let at = super::mouse::find(&mut t.app, "이 버전 건너뛰기(s)");
+    pass(1_000);
+    super::mouse::click_unseen(&mut t.app, at);
+    assert!(t.app.dialog.is_none());
+    kept_quiet(&t, &format!("{} 0.1.3", u64::MAX));
 }
 
 #[test]
@@ -1091,6 +1161,12 @@ fn the_window_waits_until_nothing_is_in_its_way() {
     };
     t.app.handle_event(Event::Mouse(wheel));
     assert!(!after(&mut t, 1_900), "so does the wheel");
+    let drag = MouseEvent {
+        kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        ..wheel
+    };
+    t.app.handle_event(Event::Mouse(drag));
+    assert!(!after(&mut t, 1_900), "and dragging, wherever it began");
     let esc = key(KeyCode::Esc, KeyEventKind::Press);
     // the leader menu, a typed command
     for c in ['\\', ':'] {

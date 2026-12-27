@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::update::{
-    Env, Installed, LATER_SECS, Notify, Plan, Quiet, RETRY_SECS, Report, Version, shown,
+    CLAIM_SECS, Env, Installed, LATER_SECS, Notify, Plan, Quiet, RETRY_SECS, Report, Version, shown,
 };
 use std::sync::mpsc::TryRecvError;
 
@@ -38,22 +38,34 @@ impl NewVersion {
         if key.code == KeyCode::Esc || key.kind == KeyEventKind::Release {
             return true;
         }
-        let answers = !burst && key.kind == KeyEventKind::Press && now >= self.ready;
-        let typed = matches!(key.code, KeyCode::Char(c) if !"uls".contains(c.to_ascii_lowercase()));
-        if !answers || typed {
+        let taken = !burst && key.kind == KeyEventKind::Press && now >= self.ready;
+        let typed = matches!(key.code, KeyCode::Char(_)) && !Self::answers(key);
+        if !taken || typed {
             self.ready = self.ready.max(now.saturating_add(dialog::SETTLE_MS));
         }
-        answers
+        taken
+    }
+
+    pub(super) fn answers(key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => true,
+            KeyCode::Char(c) => "uls".contains(c.to_ascii_lowercase()),
+            _ => false,
+        }
     }
 }
+
+/// So long may the shared file keep the window waiting.
+const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 /// Which of the hdir that run tells of a new version: see [`claim`].
 ///
 /// [`claim`]: crate::update::claim
 enum Claim {
     No,
-    Asked(Version, mpsc::Receiver<Option<u64>>),
-    Ours(Version),
+    /// A worker is at it, since when; a yes is good until (Unix seconds).
+    Asked(Version, Instant, u64, mpsc::Receiver<Option<u64>>),
+    Ours(Version, u64),
 }
 
 /// What there is to say about a newer version and how to get it.
@@ -151,6 +163,17 @@ impl App {
     #[cfg(test)]
     pub(super) fn update_claiming(&self) -> bool {
         (self.update.as_ref()).is_some_and(|u| matches!(u.claim, Claim::Asked(..)))
+    }
+
+    /// The worker of the claim does not come back while this is kept.
+    #[cfg(test)]
+    pub(super) fn hang_the_claim(&mut self) -> mpsc::Sender<Option<u64>> {
+        let (tx, held) = mpsc::channel();
+        match self.update.as_mut().map(|u| &mut u.claim) {
+            Some(Claim::Asked(.., rx)) => *rx = held,
+            _ => panic!("no claim is under way"),
+        }
+        tx
     }
 
     fn unix_now(&self) -> u64 {
@@ -346,7 +369,7 @@ impl App {
         else {
             return false;
         };
-        let ours = matches!(u.claim, Claim::Ours(v) if v == version);
+        let ours = matches!(u.claim, Claim::Ours(v, until) if v == version && now < until);
         // (what the file says since may be only that it is ours)
         let quiet =
             (u.quiet).is_some_and(|q| q.holds(version, now) && !(ours && q.until != u64::MAX));
@@ -362,11 +385,8 @@ impl App {
         };
         if let Some(u) = self.update.as_mut() {
             u.claim = Claim::No;
-            u.quiet = Some(Quiet {
-                version,
-                until: now.saturating_add(LATER_SECS),
-            });
         }
+        self.hush(version, now.saturating_add(LATER_SECS));
         let t = crate::i18n::t;
         let mut lines = offer.lines;
         if !lines.iter().any(|l| l == crate::update::RELEASES_URL) {
@@ -401,18 +421,30 @@ impl App {
     /// Whether this hdir is the one to tell of `version`: a worker looks into
     /// the file that all of this installation share.
     fn claim_new_version(&mut self, version: Version, now: u64) -> bool {
+        let mono = (self.mono)();
         let Some(u) = self.update.as_mut() else {
             return false;
         };
         let Some(file) = u.quiet_file.clone() else {
             return true;
         };
-        let said = match &u.claim {
-            Claim::Asked(v, rx) if *v == version => match rx.try_recv() {
-                Ok(said) => said,
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => None,
-            },
+        let good = now.saturating_add(CLAIM_SECS);
+        let (said, good) = match &u.claim {
+            // (one that nobody looked at for long is asked again)
+            Claim::Asked(v, since, good, rx) if *v == version && now < *good => {
+                let said = match rx.try_recv() {
+                    Ok(said) => said,
+                    // (a folder that does not answer: told without it)
+                    Err(TryRecvError::Empty) => {
+                        if mono.saturating_duration_since(*since) < CLAIM_WAIT {
+                            return false;
+                        }
+                        None
+                    }
+                    Err(TryRecvError::Disconnected) => None,
+                };
+                (said, *good)
+            }
             _ => {
                 let (tx, rx) = mpsc::channel();
                 // without a thread the receiver says so on the next tick
@@ -421,7 +453,7 @@ impl App {
                         .name("hdir-update-claim".into())
                         .spawn(move || tx.send(crate::update::claim(&file, version, now))),
                 );
-                u.claim = Claim::Asked(version, rx);
+                u.claim = Claim::Asked(version, mono, good, rx);
                 return false;
             }
         };
@@ -430,7 +462,7 @@ impl App {
                 u.claim = Claim::No;
                 u.quiet = Some(Quiet { version, until });
             }
-            None => u.claim = Claim::Ours(version),
+            None => u.claim = Claim::Ours(version, good),
         }
         said.is_none()
     }
