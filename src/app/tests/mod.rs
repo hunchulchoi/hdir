@@ -83,6 +83,9 @@ mod dir_jump;
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
 
+#[path = "tree_boxes_tests.rs"]
+mod tree_boxes;
+
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 

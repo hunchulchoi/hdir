@@ -185,7 +185,11 @@ impl App {
                 }
                 (true, _) => crate::tree::HintMode::Search(tree.search_scope()),
                 (false, Some(n)) => crate::tree::HintMode::Walking(n),
-                (false, None) => crate::tree::HintMode::Idle,
+                (false, None) => match tree.part() {
+                    crate::tree::Part::Tree if tree.has_places() => crate::tree::HintMode::Lists,
+                    crate::tree::Part::Tree => crate::tree::HintMode::Idle,
+                    _ => crate::tree::HintMode::Place,
+                },
             };
             let hint = crate::tree::hint(&self.settings.keymap, mode, frame.area().width);
             let mut footer = crate::tree::Footer {

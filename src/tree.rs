@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 use crate::favmark::MARK;
 
+mod boxes;
+pub use boxes::Part;
+
 /// One subfolder in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sub {
@@ -133,8 +136,21 @@ pub struct TreeView {
     places: Vec<Row>,
     /// The keys named in the headings of the favorites and recent folders.
     place_keys: [Option<String>; 2],
+    /// How many of them are favorites, and how many recent.
+    place_counts: [usize; 2],
     /// The cursor is on `places[i]` instead of in the tree.
     on_place: Option<usize>,
+    /// The row the cursor was on last in each of the two lists.
+    kept: [usize; 2],
+    place_scroll: [usize; 2],
+    /// They have boxes of their own, as last drawn: the arrows stay out of
+    /// the tree there, and out of them here.
+    boxed: bool,
+    /// The `rev` that is on the screen.
+    drawn_rev: Option<u64>,
+    /// Places shown in the tree: like the start, on the way to them a link
+    /// opens and a hidden folder is listed.
+    ways: Vec<PathBuf>,
     pub scroll: usize,
     /// The favorite folders, to mark them (set before drawing).
     pub favorites: std::sync::Arc<crate::favmark::FavMarks>,
@@ -208,7 +224,13 @@ impl TreeView {
             cursor: start.to_path_buf(),
             places: Vec::new(),
             place_keys: [Some("F11".into()), Some("F12".into())],
+            place_counts: [0; 2],
             on_place: None,
+            kept: [0; 2],
+            place_scroll: [0; 2],
+            boxed: false,
+            drawn_rev: None,
+            ways: Vec::new(),
             scroll: 0,
             favorites: Default::default(),
             walk_skip: None,
@@ -263,6 +285,9 @@ impl TreeView {
             rows.push(heading(""));
         }
         self.places = rows;
+        self.place_counts = [favorites.len(), recent.len()];
+        self.kept = [0; 2];
+        self.place_scroll = [0; 2];
         self.on_place = None;
         self.changed();
     }
@@ -332,12 +357,16 @@ impl TreeView {
     fn store(&mut self, dir: &Path, result: Result<Vec<Sub>, String>) {
         let c = match result {
             Ok(mut subs) => {
-                // a hidden folder on the way to the start is always shown
-                if let Some(next) = ancestors_exact(&self.start)
-                    .into_iter()
-                    .find(|a| crate::platform::parent_exact(a).is_some_and(|p| p == dir))
-                    .filter(|n| !subs.iter().any(|s| s.path == *n))
-                {
+                // a hidden folder on the way to the start (or to a place that
+                // was shown) is always shown
+                for end in std::iter::once(&self.start).chain(&self.ways) {
+                    let Some(next) = ancestors_exact(end)
+                        .into_iter()
+                        .find(|a| crate::platform::parent_exact(a).is_some_and(|p| p == dir))
+                        .filter(|n| !subs.iter().any(|s| s.path == *n))
+                    else {
+                        continue;
+                    };
                     let s = Sub {
                         name: next
                             .file_name()
@@ -380,9 +409,13 @@ impl TreeView {
         lasts: Vec<bool>,
     ) {
         // a link never opens, except on the way to the folder the tree
-        // started on (finite: that path is a chain, not a loop)
+        // started on, or to a place that was shown (finite: such a path is a
+        // chain, not a loop)
         // That one is a folder like any other: open or closed, no link mark.
-        let link = link && !crate::platform::within(&self.start, path);
+        let link = link
+            && !std::iter::once(&self.start)
+                .chain(&self.ways)
+                .any(|end| crate::platform::within(end, path));
         let expanded = !link && self.expanded.contains(path);
         let empty =
             expanded && matches!(self.children.get(path), Some(Children::Ready(s)) if s.is_empty());
@@ -452,10 +485,14 @@ impl TreeView {
     /// skipped).
     pub fn move_by(&mut self, delta: isize) {
         let rows = self.rows();
+        let here = self.cursor_index(&rows);
+        let place = |i: usize| i < self.places.len();
         let stops: Vec<usize> = (0..rows.len())
             .filter(|&i| matches!(rows[i].kind, RowKind::Folder { .. } | RowKind::Place))
+            // (from box to box goes only from the favorites to the recent
+            // folders below them)
+            .filter(|&i| !self.boxed || place(i) == place(here))
             .collect();
-        let here = self.cursor_index(&rows);
         let at = stops.iter().position(|&i| i == here).unwrap_or(0) as isize;
         let to = (at + delta).clamp(0, stops.len() as isize - 1) as usize;
         if let Some(&i) = stops.get(to) {
@@ -467,6 +504,7 @@ impl TreeView {
     fn goto_row(&mut self, rows: &[Row], i: usize) {
         if i < self.places.len() {
             self.on_place = Some(i);
+            self.keep_place(i);
         } else {
             self.on_place = None;
             self.cursor = rows[i].path.clone();
@@ -2401,6 +2439,10 @@ fn place_text(row: &Row, w: usize) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintMode {
     Idle,
+    /// As idle, with favorites or recent folders to change to.
+    Lists,
+    /// The cursor is on one of those.
+    Place,
     /// An expand-all is running, `n` folders so far.
     Walking(usize),
     /// The search line is open.
@@ -2468,6 +2510,24 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
         (None, None) => None,
     };
     let (all, all_short) = all.unzip();
+    let next = key_text(km, Action::SwitchPanel).filter(|_| mode != HintMode::Idle);
+    if mode == HintMode::Place {
+        let open = key_text(km, Action::Expand)
+            .map(|k| if k == "Right" { "→".to_string() } else { k })
+            .map(|k| crate::tr!("{k} 트리에서 열기", "{k} open in the tree"));
+        let next = next.map(|k| crate::tr!("{k} 다음 칸", "{k} next box"));
+        let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
+        let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
+        return longest(
+            [
+                [&open, &next, &enter, &esc],
+                [&None, &next, &enter, &esc],
+                [&None, &next, &None, &esc],
+            ],
+            cols,
+        );
+    }
+    let next = next.map(|k| crate::tr!("{k} 즐겨찾기", "{k} favorites"));
     let arrows = Some(crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string());
     let up = key_text(km, Action::Parent).map(|k| crate::tr!("{k} 위로", "{k} up"));
     let top = key_text(km, Action::Home).map(|k| crate::tr!("{k} 최상위", "{k} top"));
@@ -2476,15 +2536,24 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
     // the longest of these that fits between the corners; the ways up stay
     // longest
-    let forms = [
-        [&arrows, &up, &top, &all, &search, &enter, &esc],
-        [&arrows, &up, &top, &all_short, &search, &enter, &esc],
-        [&arrows, &up, &top, &all_short, &search, &None, &esc],
-        [&None, &up, &top, &None, &search, &enter, &esc],
-        [&None, &up, &top, &None, &None, &None, &esc],
-        [&None, &None, &top, &None, &None, &None, &esc],
-    ]
-    .map(|f| {
+    longest(
+        [
+            [&next, &arrows, &up, &top, &all, &search, &enter, &esc],
+            [&next, &arrows, &up, &top, &all_short, &search, &enter, &esc],
+            [&next, &arrows, &up, &top, &all_short, &search, &None, &esc],
+            [&next, &None, &up, &top, &None, &search, &enter, &esc],
+            [&next, &None, &up, &top, &None, &None, &None, &esc],
+            [&None, &None, &up, &top, &None, &None, &None, &esc],
+            [&None, &None, &None, &top, &None, &None, &None, &esc],
+        ],
+        cols,
+    )
+}
+
+/// The first of `forms` that fits between the corners of a frame `cols` wide,
+/// or else the last.
+fn longest<const N: usize, const M: usize>(forms: [[&Option<String>; N]; M], cols: u16) -> String {
+    let forms = forms.map(|f| {
         f.into_iter()
             .flatten()
             .cloned()
@@ -2682,10 +2751,11 @@ pub fn render(
     icons: bool,
     footer: &Footer,
 ) {
-    use ratatui::layout::Rect;
     use ratatui::style::Style;
-    use ratatui::text::Line;
-    use ratatui::widgets::{Block, Borders, Paragraph};
+    use ratatui::widgets::{Block, Borders};
+    if boxes::render(frame, tree, theme, hint, icons, footer) {
+        return;
+    }
     let area = frame.area();
     let base = Style::default().fg(theme.fg).bg(theme.bg);
     let title = crate::i18n::t("디렉터리 트리", "Directory tree");
@@ -2695,8 +2765,26 @@ pub fn render(
         .title(format!(" {title} "))
         .title_bottom(format!(" {hint} "))
         .style(base);
-    let mut inner = block.inner(area);
+    let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_inside(frame, inner, tree, theme, icons, footer);
+}
+
+/// The rows, and below them the search and its message. Without boxes the
+/// places are the first of the rows.
+fn render_inside(
+    frame: &mut ratatui::Frame,
+    mut inner: ratatui::layout::Rect,
+    tree: &mut TreeView,
+    theme: &crate::theme::Theme,
+    icons: bool,
+    footer: &Footer,
+) {
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
+    use ratatui::text::Line;
+    use ratatui::widgets::Paragraph;
+    let base = Style::default().fg(theme.fg).bg(theme.bg);
     // the search line takes the last line and its message the one above,
     // when there is room beside the tree
     let room = |inner: &ratatui::layout::Rect| inner.height > 1;
@@ -2751,11 +2839,27 @@ pub fn render(
     }
     let rows = tree.rows();
     let h = inner.height as usize;
-    let cur = tree.cursor_index(&rows);
-    tree.scroll = crate::ui::visible_offset(cur, tree.scroll, h);
-    spots::note_stops(inner, tree.scroll, cur, rows.len(), |i| {
-        matches!(rows[i].kind, RowKind::Folder { .. } | RowKind::Place)
-    });
+    let first = if tree.boxed { tree.places.len() } else { 0 };
+    let here = !tree.boxed || tree.on_place.is_none();
+    let cur = match here {
+        true => tree.cursor_index(&rows),
+        // (where the cursor comes back to)
+        false => folder_index(&rows, &tree.cursor).unwrap_or(first),
+    };
+    let above = tree.scroll.saturating_sub(first);
+    tree.scroll = first + crate::ui::visible_offset(cur - first, above, h);
+    let stops = |i: usize| matches!(rows[i].kind, RowKind::Folder { .. } | RowKind::Place);
+    if tree.boxed {
+        spots::note(inner, spots::Spot::Turns);
+        for (y, i) in (inner.y..inner.bottom()).zip(tree.scroll..rows.len()) {
+            if stops(i) {
+                let row = Rect::new(inner.x, y, inner.width, 1);
+                spots::note(row, spots::Spot::Pick(i));
+            }
+        }
+    } else {
+        spots::note_stops(inner, tree.scroll, cur, rows.len(), stops);
+    }
     let w = inner.width as usize;
     let lines: Vec<Line> = rows
         .iter()
@@ -2779,7 +2883,7 @@ pub fn render(
                 _ => starred_row_text(r, icons, favorite),
             };
             let text = crate::ui::fit_width(&text, w);
-            let style = if i == cur {
+            let style = if i == cur && here {
                 Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
             } else if favorite && text.contains(MARK) {
                 base.fg(theme.favorite)
