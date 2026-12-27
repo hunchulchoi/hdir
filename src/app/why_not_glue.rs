@@ -300,8 +300,8 @@ impl App {
             | QuitNoCd | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
             | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
             | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount | Monitor
-            | ContextMenu | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList
-            | Confirm | Cancel => None,
+            | ContextMenu | FailureLog | Readme | GoToPath | CleanDownloads | CancelJob
+            | JobList | Confirm | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull
@@ -538,7 +538,7 @@ impl App {
 
     fn why_not_viewer(&self, action: Action) -> Option<String> {
         if action == Action::Edit {
-            return self.viewer_readonly.then(archive_read_only);
+            return self.viewer_readonly.map(viewer_read_only_msg);
         }
         let viewer = self.viewer.as_ref()?;
         viewer.why_not(action).map(String::from)

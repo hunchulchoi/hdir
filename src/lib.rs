@@ -199,3 +199,7 @@ pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Online README on the project repository.
+pub const README_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#readme");
+/// Bundled copy of README.md for the offline built-in viewer.
+pub const BUNDLED_README: &str = include_str!("../README.md");

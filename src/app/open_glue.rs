@@ -205,6 +205,44 @@ impl App {
         }
     }
 
+    /// Open the online GitHub README in the system default web browser. What
+    /// goes wrong is said with the address, which can be opened by hand.
+    pub(super) fn open_readme_in_browser(&mut self) {
+        let url = crate::README_URL;
+        let failed = move |e: &str| {
+            crate::tr!(
+                "브라우저를 열지 못함 ({e}): {url}",
+                "Could not open a browser ({e}): {url}"
+            )
+        };
+        let said = match crate::launcher::url_opener_argv(url) {
+            Ok(argv) => {
+                let launcher = Arc::clone(&self.launcher);
+                let tx = self.spawn_tx.clone();
+                std::thread::spawn(move || {
+                    let late = tx.clone();
+                    // (the code of `rundll32` means nothing)
+                    let on_exit = move |code: Option<i32>| {
+                        if let Some(c) = code.filter(|&c| c != 0 && cfg!(not(windows))) {
+                            let _ =
+                                late.send(failed(&crate::tr!("종료 코드 {c}", "exit code {c}")));
+                        }
+                    };
+                    let cwd = std::env::temp_dir();
+                    if let Err(e) = launcher.spawn_watched(&argv, &cwd, Box::new(on_exit)) {
+                        let _ = tx.send(failed(&e));
+                    }
+                });
+                crate::i18n::t("브라우저로 README 여는 중…", "Opening README in browser…").into()
+            }
+            Err(e) => failed(&e),
+        };
+        if let Some(v) = self.viewer.as_mut() {
+            v.notice = Some(said.clone());
+        }
+        self.status = Some(said);
+    }
+
     /// Programs run in the directory holding the file (the active panel's cwd).
     pub(super) fn run_cwd(&self, path: &Path) -> PathBuf {
         path.parent()
