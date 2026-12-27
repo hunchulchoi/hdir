@@ -893,7 +893,8 @@ fn panel_group(a: Action) -> usize {
         View | OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles
         | CompareDirs | QuickView | FollowLog | Checksum | CompareChecksum => 3,
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Git | OpenIde | OpenTerminal | Subshell | PanelShell => 4,
+        | Packages | Cron | FailureLog | Git | Env | OpenIde | OpenTerminal | Subshell
+        | PanelShell => 4,
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
         | GoToPath => 5,
         _ => 6,
