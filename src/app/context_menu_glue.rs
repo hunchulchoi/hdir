@@ -53,6 +53,14 @@ const TITLE: usize = 36;
 /// and Enter says all of it in the status line.
 const REASON: usize = 44;
 
+fn list_changed() -> String {
+    crate::i18n::t(
+        "메뉴를 연 뒤 목록이 바뀌어 실행하지 않음",
+        "Not done: the list changed while the menu was open",
+    )
+    .into()
+}
+
 impl App {
     /// `|`: for what F8 would take, the selected entries or else the one
     /// under the cursor.
@@ -195,33 +203,42 @@ impl App {
     }
 
     /// Which of its lines do nothing now, and why, looked up at every drawing
-    /// (as for the F9 menu). It is asked as the line would be run: for an
-    /// entry alone, without what else is selected.
+    /// (as for the F9 menu) and as the line would be run: with the cursor on
+    /// the menu's own entry, for one alone without what else is selected.
     pub(super) fn renew_context_menu(&mut self) {
-        let Some(MenuKind::Context(open)) = self.menu.as_ref().map(|m| &m.kind) else {
+        let Some(mut menu) = (self.menu).take_if(|m| matches!(m.kind, MenuKind::Context(_))) else {
             return;
         };
-        let (side, acts) = (open.side, open.acts.clone());
+        if let MenuKind::Context(open) = &menu.kind {
+            let off = self.context_off(open);
+            // it does not get wider and narrower as the cursor moves
+            let widest = off.iter().flatten().map(|why| why.width()).max();
+            menu.menu.room = widest.unwrap_or(0).min(REASON);
+            menu.menu.off = off;
+        }
+        self.menu = Some(menu);
+    }
+
+    fn context_off(&mut self, open: &ContextMenu) -> Vec<Option<String>> {
+        if !self.context_holds(open) {
+            let why = |act: &Option<Act>| act.map(|_| list_changed());
+            return open.acts.iter().map(why).collect();
+        }
         let ctx = match open.trash {
             true => Context::Trash,
             false => Context::Panel,
         };
         let others = matches!(open.of, Of::Row(_)).then(|| {
-            let selected = self.context_selected(side);
+            let selected = self.context_selected(open.side);
             std::mem::take(selected)
         });
-        let off: Vec<Option<String>> = (acts.iter())
+        let off = (open.acts.iter())
             .map(|act| self.why_not_act(ctx, (*act)?))
             .collect();
         if let Some(others) = others {
-            *self.context_selected(side) = others;
+            *self.context_selected(open.side) = others;
         }
-        if let Some(open) = self.menu.as_mut() {
-            // it does not get wider and narrower as the cursor moves
-            let widest = off.iter().flatten().map(|why| why.width()).max();
-            open.menu.room = widest.unwrap_or(0).min(REASON);
-            open.menu.off = off;
-        }
+        off
     }
 
     fn why_not_act(&self, ctx: Context, act: Act) -> Option<String> {
@@ -250,6 +267,11 @@ impl App {
             Anchor::Cell(x, y) => Some(Rect::new(x, y, 1, 1)),
             Anchor::Cursor => crate::spots::row_of(side, cursor),
         };
+        // a reason does not push the box over the name beside it
+        if let Some(row) = row {
+            let free = usize::from(context_menu::beside(area, row));
+            open.menu.room = open.menu.room.min(free.saturating_sub(6));
+        }
         let size = open.menu.size();
         context.shown = match row {
             Some(row) => context_menu::place(area, row, size),
@@ -311,13 +333,7 @@ impl App {
 
     fn run_context(&mut self, act: Act, open: &ContextMenu) {
         if !self.context_holds(open) {
-            self.status = Some(
-                crate::i18n::t(
-                    "메뉴를 연 뒤 목록이 바뀌어 실행하지 않음",
-                    "Not done: the list changed while the menu was open",
-                )
-                .into(),
-            );
+            self.status = Some(list_changed());
             return;
         }
         let side = open.side;
@@ -329,7 +345,7 @@ impl App {
             panel.current().map(|e| panel.entry_path(e))
         };
         match act {
-            Act::Run(action) if open.trash => self.trash_action(action, false),
+            Act::Run(action) if open.trash => self.trash_action(action),
             Act::Run(action) => self.panel_action(action),
             Act::Reload => self.reload_after_op(side, None),
             Act::OtherPanel => {

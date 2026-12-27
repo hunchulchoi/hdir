@@ -340,26 +340,45 @@ fn a_line_that_cannot_run_now_says_why() {
     assert_eq!(app.status, Some(told));
 }
 
-/// The right button beside the selection: the line is for the pressed entry
-/// alone, and so is the reason. The selection would hide it.
+/// The lines are judged as they would run: for the menu's own entry, wherever
+/// the cursor has been put, and for that one alone.
 #[test]
-fn what_is_selected_elsewhere_does_not_decide_what_is_dim() {
-    let (_t, mut app) = two_folders();
+fn what_is_dim_is_what_would_be_refused() {
+    let (t, mut app) = two_folders();
     select(&mut app, &["adir", "bdir"]);
     let row = row_of(&app, 0, "f.txt");
     right(&mut app, LEFT, row);
-    draw_app(&mut app, W, H);
-    assert_eq!(why(&app, "삭제"), None);
-    // the entry is gone, and the cursor is on `..`
+    // a finished job puts the cursor on a folder
     app.panels[0].cursor = 0;
     draw_app(&mut app, W, H);
-    assert!(why(&app, "삭제").is_some() && why(&app, "복사").is_some());
+    assert_eq!(name_at(&app, 0), "f.txt");
+    assert_eq!((why(&app, "보기"), why(&app, "삭제")), (None, None));
     assert_eq!(selected(&app, 0), 2, "drawing costs no selection");
+    // the pressed one is gone, what is selected is not
+    fs::remove_file(t.path().join("f.txt")).unwrap();
+    app.panels[0].reload();
+    draw_app(&mut app, W, H);
+    for line in ["보기", "삭제", "속성"] {
+        assert!(why(&app, line).is_some_and(|w| w.contains("바뀌어")));
+    }
+    assert_eq!(selected(&app, 0), 2);
     press(&mut app, KeyCode::Esc);
-    // the menu of all selected is not asked about the cursor
+    // the menu of all selected, and one of them is let go
     open(&mut app);
     draw_app(&mut app, W, H);
     assert_eq!(why(&app, "삭제"), None);
+    select(&mut app, &["adir"]);
+    draw_app(&mut app, W, H);
+    assert!(why(&app, "삭제").is_some_and(|w| w.contains("바뀌어")));
+    // an empty trash
+    let (_t, mut app, _fake) = fixture_trash();
+    enter_trash(&mut app);
+    open(&mut app);
+    draw_app(&mut app, W, H);
+    let told = why(&app, "휴지통 비우기");
+    assert!(told.is_some() && why(&app, "휴지통 닫기").is_none());
+    choose(&mut app, "휴지통 비우기");
+    assert_eq!(app.status, told);
 }
 
 /// What was selected is let go only when the pressed one is acted on.

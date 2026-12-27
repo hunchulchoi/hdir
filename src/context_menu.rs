@@ -107,6 +107,13 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
 /// How much of a row stays in sight to the left of the menu: the name.
 const NAME: u16 = 24;
 
+/// The widest box that fits beside `row` without covering its name.
+pub fn beside(area: Rect, row: Rect) -> u16 {
+    let after = row.x.saturating_add(NAME.min(row.width));
+    let right = area.right().saturating_sub(after);
+    right.max(row.x.saturating_sub(area.x))
+}
+
 /// Where a menu of `size` (columns, rows) stands in `area`: beside `row` (the
 /// row of the entry, or the cell that was pressed), its first line level with
 /// it. On the other side where there is no room, and always inside `area`.
@@ -137,6 +144,21 @@ mod tests {
         What::Folder,
         What::Many,
     ];
+
+    /// A box that wide leaves the start of the name free; one more may not.
+    #[test]
+    fn what_fits_beside_a_row_does_not_cover_it() {
+        for (width, x, w) in [(100, 1, 48), (100, 51, 48), (80, 41, 38), (60, 1, 58)] {
+            let area = Rect::new(0, 0, width, 24);
+            let row = Rect::new(x, 5, w, 1);
+            let free = beside(area, row);
+            let at = place(area, row, (free, 10));
+            assert!(
+                at.x >= x + NAME.min(w) || at.right() <= x,
+                "{width} {x}: {at:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_rule_is_only_between_two_groups() {
