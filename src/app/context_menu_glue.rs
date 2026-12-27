@@ -122,6 +122,8 @@ impl App {
             shown: Rect::default(),
         };
         self.status = None;
+        // (the answer about a file opened before would come too late)
+        self.invalidate_probe();
         self.menu = Some(OpenMenu {
             menu: self.context_menu_of(&open),
             kind: MenuKind::Context(open),
@@ -160,6 +162,10 @@ impl App {
             crate::ui::tail_width(&name, TITLE)
         };
         match &open.of {
+            // (what is listed for `..` is done here, not in the folder above)
+            Of::Row(_) if open.what == What::Parent => {
+                crate::i18n::t("이 폴더", "This folder").into()
+            }
             Of::Row(id) => one(id),
             Of::Selected(ids) => match ids.as_slice() {
                 // (it may be far from the cursor)
@@ -245,6 +251,13 @@ impl App {
                 };
                 if let Some(act) = open.acts.get(i).copied().flatten() {
                     self.run_context(act, &open);
+                    // as with the palette: the Enter that chose it may be
+                    // held, or pressed twice, and must not answer what the
+                    // action asks
+                    let now = Instant::now();
+                    self.palette_guard_until = Some(now + self.palette_settle);
+                    self.palette_ran_at = Some(now);
+                    self.held_no = Some(KeyCode::Enter);
                 }
             }
             MenuEvent::Cancelled => self.menu = None,
@@ -273,13 +286,9 @@ impl App {
             return;
         }
         let side = open.side;
-        if matches!(open.of, Of::Row(_)) && act.takes_selection() {
-            // the title named this one, and nothing else is to go with it
-            match self.trash_views[side].as_mut() {
-                Some(v) => v.selected.clear(),
-                None => self.panels[side].selected.clear(),
-            }
-        }
+        // the title named this one, and nothing else is to go with it
+        let alone = matches!(open.of, Of::Row(_)) && act.takes_selection();
+        let let_go = alone.then(|| std::mem::take(self.context_selected(side)));
         let folder = {
             let panel = &self.panels[side];
             panel.current().map(|e| panel.entry_path(e))
@@ -291,7 +300,13 @@ impl App {
             Act::OtherPanel => {
                 if let Some(folder) = folder {
                     self.close_trash_view(1 - side);
+                    // (it changes out of sight)
+                    let unseen = self.other_panel_hidden().then(|| {
+                        let folder = ui::tilde_path(&folder);
+                        crate::tr!("반대쪽 패널에 엶: {folder}", "In the other panel: {folder}")
+                    });
                     self.go_to_place_on(1 - side, folder, false);
+                    self.status = self.status.take().or(unseen);
                 }
             }
             Act::TerminalThere => {
@@ -299,6 +314,20 @@ impl App {
                     self.open_terminal_at(folder);
                 }
             }
+        }
+        // it was refused, or is under way: the others stay selected
+        if let Some(names) = let_go
+            && self.dialog.is_none()
+            && self.menu.is_none()
+        {
+            *self.context_selected(side) = names;
+        }
+    }
+
+    fn context_selected(&mut self, side: usize) -> &mut std::collections::HashSet<OsString> {
+        match self.trash_views[side].as_mut() {
+            Some(v) => &mut v.selected,
+            None => &mut self.panels[side].selected,
         }
     }
 
@@ -337,7 +366,7 @@ fn fits(act: Act, here: &Location) -> bool {
         Act::Run(Action::ShowFolder) => here.is_list(),
         // (refused there with a word of their own)
         Act::Run(Action::OpenTerminal) if here.is_list() || here.is_remote() => false,
-        Act::Run(Action::Pack) if here.is_remote() => false,
+        Act::Run(Action::Pack | Action::MultiRename) if here.is_remote() => false,
         Act::Run(action) => {
             archive_block(action, here.is_archive(), false).is_none()
                 && crate::feed::list_block(action, here.is_list(), false).is_none()

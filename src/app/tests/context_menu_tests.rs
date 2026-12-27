@@ -111,10 +111,11 @@ fn the_bar_key_opens_it_in_every_preset_for_panel_and_trash() {
             assert_eq!(km.lookup(ctx, &bar), Some(Action::ContextMenu), "{preset}");
         }
     }
-    // a terminal without that key has the menu of all keys
+    // a keyboard without that sign has the menu of all keys
     let (_t, mut app) = two_folders();
-    press(&mut app, KeyCode::Char('\\'));
-    press(&mut app, KeyCode::Char('b'));
+    for c in ['\\', 'v', 'b'] {
+        press(&mut app, KeyCode::Char(c));
+    }
     assert!(matches!(
         app.menu.as_ref().map(|m| &m.kind),
         Some(MenuKind::Context(_))
@@ -163,6 +164,7 @@ fn it_lists_what_can_be_done_with_the_entry_under_the_cursor() {
 
     cursor_to(&mut app, "..");
     open(&mut app);
+    assert_eq!(title(&app), "이 폴더", "new files come here, not above");
     for line in ["상위 폴더로", "새 파일", "새 폴더", "새로고침"] {
         assert!(has(&app, line), "{line}");
     }
@@ -216,6 +218,64 @@ fn a_chosen_line_is_the_same_as_its_key() {
     choose(&mut app, "들어가기");
     settle(&mut app);
     assert!(app.panels[0].cwd.ends_with("adir"));
+}
+
+/// A held Enter, or a second one at once, does not answer the question.
+#[test]
+fn the_enter_that_chose_a_line_does_nothing_more() {
+    for line in ["삭제", "이동", "복사", "압축"] {
+        let (_t, mut app) = two_folders();
+        app.palette_settle = Duration::from_secs(3600);
+        cursor_to(&mut app, "f.txt");
+        open(&mut app);
+        choose(&mut app, line);
+        assert!(app.dialog.is_some(), "{line}");
+        app.handle_key(key(KeyCode::Enter, KeyEventKind::Repeat));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_some(), "{line}");
+        assert!(app.job.is_none() && app.task.is_none(), "{line}");
+    }
+    // a press of the button holds no key: the answer after it counts
+    let (_t, mut app) = two_folders();
+    app.palette_settle = Duration::from_secs(3600);
+    let row = row_of(&app, 0, "adir");
+    right(&mut app, LEFT, row);
+    advance(600);
+    press_at(&mut app, MouseButton::Left, LEFT + 4, row);
+    settle(&mut app);
+    assert!(app.panels[0].cwd.ends_with("adir"));
+    assert!(app.palette_guard_until.is_none());
+}
+
+#[test]
+fn a_folder_opened_in_a_panel_that_is_not_shown_is_told() {
+    let (_t, mut app) = two_folders();
+    draw_app(&mut app, 60, H);
+    cursor_to(&mut app, "bdir");
+    open(&mut app);
+    choose(&mut app, "반대쪽 패널에 열기");
+    assert!(app.status.as_deref().is_some_and(|s| s.contains("bdir")));
+    settle(&mut app);
+    assert!(app.panels[1].cwd.ends_with("bdir"));
+}
+
+/// What was selected is let go only when the pressed one is acted on.
+#[test]
+fn a_refused_line_does_not_cost_the_selection() {
+    let (t, mut app) = two_folders();
+    app.panels[1].location = Location::List(Arc::new(crate::feed::ListSession::new(
+        t.path().to_path_buf(),
+        "q".into(),
+        false,
+        None,
+    )));
+    select(&mut app, &["adir", "bdir"]);
+    let row = row_of(&app, 0, "f.txt");
+    right(&mut app, LEFT, row);
+    choose(&mut app, "복사");
+    assert!(app.dialog.is_none() && app.status.is_some());
+    assert_eq!(selected(&app, 0), 2);
 }
 
 #[test]
@@ -313,6 +373,7 @@ fn the_right_button_off_the_selection_is_for_the_pressed_entry_alone() {
     // to look does not cost the selection
     press(&mut app, KeyCode::Esc);
     assert_eq!(selected(&app, 0), 2);
+    draw_app(&mut app, W, H);
     right(&mut app, LEFT, row);
     choose(&mut app, "속성");
     assert!(app.props.open.is_some());
@@ -528,6 +589,10 @@ fn a_panel_that_cannot_do_it_does_not_list_it() {
     app.panels[0].location = Location::Remote(crate::testutil::session(cmd));
     let file = offers(&mut app, "f.txt");
     assert!(file("삭제") && file("편집") && !file("압축"));
+    select(&mut app, &["adir", "bdir"]);
+    let many = offers(&mut app, "f.txt");
+    assert!(many("복사") && !many("일괄 이름 변경"));
+    app.panels[0].selected.clear();
     let folder = offers(&mut app, "adir");
     assert!(folder("들어가기") && !folder("터미널 열기") && !folder("반대쪽 패널에 열기"));
 
@@ -562,16 +627,19 @@ fn a_panel_that_cannot_do_it_does_not_list_it() {
 fn it_is_drawn_beside_the_entry_and_the_name_stays_in_sight() {
     let (t, mut app) = two_folders();
     for i in 0..30 {
-        fs::write(t.path().join(format!("n{i:02}.txt")), "").unwrap();
-        fs::write(t.path().join(format!("adir/n{i:02}.txt")), "").unwrap();
+        fs::write(t.path().join(format!("one{i:02}.txt")), "").unwrap();
+        fs::write(t.path().join(format!("adir/two{i:02}.txt")), "").unwrap();
     }
     app.panels[0].reload();
     app.panels[1].reload();
     for (w, h) in [(120, 40), (100, 24), (80, 24), (60, 24), (60, 12), (40, 10)] {
         for side in [0, 1] {
             app.active = side;
-            for name in ["n00.txt", "n07.txt", "n29.txt"] {
-                cursor_to(&mut app, name);
+            for i in ["00", "07", "29"] {
+                // (the columns set the extension apart)
+                let stem = format!("{}{i}", ["one", "two"][side]);
+                let name = format!("{stem}.txt");
+                cursor_to(&mut app, &name);
                 draw_app(&mut app, w, h);
                 let plain = draw_app(&mut app, w, h);
                 open(&mut app);
@@ -584,7 +652,7 @@ fn it_is_drawn_beside_the_entry_and_the_name_stays_in_sight() {
                 // the title, and the row of the entry
                 let count = |rows: &[String]| {
                     let all = rows.join("\n");
-                    all.matches(name).count()
+                    all.matches(&stem).count()
                 };
                 assert!(count(&shown) >= 2, "{what}");
                 assert!(count(&plain) >= 1);

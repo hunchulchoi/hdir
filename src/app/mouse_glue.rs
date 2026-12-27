@@ -133,6 +133,8 @@ impl App {
                 };
                 menu.cursor = index;
                 self.press_key(KeyEvent::from(KeyCode::Enter));
+                // (no Enter is held that could answer what comes up)
+                self.palette_guard_until = None;
                 return true;
             }
             _ => return false,
