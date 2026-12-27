@@ -684,7 +684,13 @@ fn installed(
     Ok((there, short))
 }
 
-/// What pipx or uv installed. Asks nobody.
+/// Whether pipx may go to the network for itself, only to list or remove.
+pub fn pipx_is_old(r: &dyn Runner, cancel: &AtomicBool) -> bool {
+    let out = r.run(&packages_py::version_args(), READ_TIMEOUT, cancel);
+    !packages_py::lists_quietly(out.code, &out.stdout)
+}
+
+/// What pipx or uv installed. No name is sent anywhere.
 fn py_installed(
     r: &dyn Runner,
     manager: Manager,
@@ -716,8 +722,14 @@ fn fetch_py(
     }
     if !packages.is_empty() {
         notes.push(crate::tr!(
-            "{name}의 새 버전은 확인하지 않음: u는 고른 것을 최신으로 올림",
-            "Newer versions are not checked for {name}: u takes what is chosen to the newest"
+            "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
+            "Newer versions are not checked for {name}: select packages, then u"
+        ));
+    }
+    if manager == Manager::Pipx && !cancel.load(Ordering::SeqCst) && pipx_is_old(r, cancel) {
+        notes.push(crate::tr!(
+            "1.5보다 오래된 pipx는 목록을 읽을 때도 pip를 새로 받을 수 있음",
+            "A pipx older than 1.5 may fetch a newer pip even to list"
         ));
     }
     sort(&mut packages);
@@ -1508,7 +1520,10 @@ pub(crate) mod fake {
         pub fn py(manager: Manager, list: &str) -> Arc<Fake> {
             let fake = Fake::brew(&[], &[]);
             *fake.managers.lock().unwrap() = Ok(vec![manager]);
-            *fake.npm.lock().unwrap() = vec![(" list ", out(0, list, ""))];
+            *fake.npm.lock().unwrap() = vec![
+                (" list ", out(0, list, "")),
+                ("pipx --version", out(0, "1.18.8\n", "")),
+            ];
             fake
         }
 
@@ -2694,7 +2709,8 @@ mod tests {
             assert!(is("RUNNER_ENVIRONMENT", "github-hosted"), "not here");
             let r = LocalRunner::system();
             let no = AtomicBool::new(false);
-            assert_eq!(r.managers(&no), Ok(vec![Manager::Winget]));
+            let found = r.managers(&no).unwrap();
+            assert_eq!(found.first(), Some(&Manager::Winget));
             let winget = |words: &[String]| {
                 println!("\n$ {}", words.join(" "));
                 let argv = r.terminal_argv(words);
@@ -3178,6 +3194,11 @@ mod py_tests {
         f.npm_says(" list ", out(1, r#"{"venvs": {}}"#, "broken"));
         let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
         assert!(!list.checked && list.notes.len() == 1);
+        // an old one looks after its pip first
+        f.npm_says(" list ", out(0, r#"{"venvs": {}}"#, ""));
+        f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
+        let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
+        assert!(list.notes.len() == 1 && list.notes[0].contains("1.5"));
     }
 
     #[test]

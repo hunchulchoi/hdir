@@ -592,8 +592,8 @@ impl App {
                 let several = p.is_some_and(PackagesPane::several);
                 let results = p.is_some_and(PackagesPane::in_results);
                 let audit = p.is_some_and(PackagesPane::in_audit);
-                let npm = p.and_then(PackagesPane::manager) == Some(crate::packages::Manager::Npm);
-                crate::packages_view::hint(width, menu, inside, several, results, audit, npm)
+                let manager = p.and_then(PackagesPane::manager);
+                crate::packages_view::hint(width, menu, inside, several, results, audit, manager)
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
             Kind::Git => self

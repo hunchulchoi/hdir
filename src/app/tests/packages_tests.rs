@@ -2417,6 +2417,25 @@ fn packages_offline_mode_takes_back_npm_s_question() {
     }
 }
 
+/// The same of uv, whose index is not known.
+#[test]
+fn packages_offline_mode_takes_back_uv_s_question() {
+    let fake = FakeBrew::py(crate::packages::Manager::Uv, "black v24.2.0\n- black\n");
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    for (key, stays) in [('u', false), ('d', true)] {
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char(key));
+        wait_for(&mut app, "the question", |a| a.dialog.is_some());
+        app.settings.offline = true;
+        app.settle_offline();
+        assert_eq!(app.dialog.is_some(), stays, "{key}");
+    }
+}
+
 /// The question about npm's registry is guarded as the one about OSV.dev.
 #[test]
 fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {

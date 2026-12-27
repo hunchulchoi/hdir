@@ -13,7 +13,7 @@ use crate::packages::Manager;
 use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
 use crate::packages_npm::is_public;
 use crate::packages_py;
-use crate::packages_run::{Runner, npm_change, preview, root_for};
+use crate::packages_run::{Runner, npm_change, pipx_is_old, preview, root_for};
 
 /// Which change was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,9 @@ pub fn work_out(
                 return Err(vec![packages_py::offline_why()]);
             }
             vec![None]
+        }
+        Manager::Pipx if offline && pipx_is_old(runner, cancel) => {
+            return Err(vec![packages_py::old_pipx_offline()]);
         }
         _ => Vec::new(),
     };

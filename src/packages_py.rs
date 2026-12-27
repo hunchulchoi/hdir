@@ -35,6 +35,29 @@ pub fn list_args(tool: Tool) -> Vec<String> {
     })
 }
 
+/// Which pipx it is.
+pub fn version_args() -> Vec<String> {
+    words(&["pipx", "--version"])
+}
+
+/// Whether a pipx only reads when it lists. Before 1.5 it first looks after
+/// the pip it shares among its programs, and fetches a newer one when that is
+/// a month old. A version that is not understood counts as such.
+pub fn lists_quietly(code: Option<i32>, out: &[u8]) -> bool {
+    let said = String::from_utf8_lossy(out);
+    let mut parts = said.trim().split('.').map(|p| p.parse::<u32>().ok());
+    let version = (parts.next().flatten(), parts.next().flatten());
+    code == Some(0) && matches!(version, (Some(major), Some(minor)) if (major, minor) >= (1, 5))
+}
+
+/// Why the offline mode does not even let an old pipx read its list.
+pub fn old_pipx_offline() -> String {
+    crate::config::offline_msg(t(
+        "1.5보다 오래된 pipx는 목록을 읽거나 지울 때도 pip를 새로 받을 수 있어 실행하지 않음",
+        "a pipx older than 1.5 may fetch a newer pip even to list or remove, so it is not run",
+    ))
+}
+
 /// Whether `id` may go into a command: a name of PyPI. Other words are read
 /// as a folder, a file, an address or a repository, or as an option.
 pub fn valid_name(id: &str) -> bool {
@@ -67,19 +90,21 @@ pub fn offline_why() -> String {
     ))
 }
 
-/// The commands that install the newest of these. `uv` takes one name.
+/// The commands that install the newest of these. `uv` takes one name, and so
+/// does pipx before 1.4.
 pub fn install_args(tool: Tool, ids: &[&str]) -> Vec<Vec<String>> {
     match tool {
-        Tool::Pipx => together(&["pipx", "install"], ids),
+        Tool::Pipx => each(&["pipx", "install"], ids),
         Tool::Uv => each(&["uv", "tool", "install"], ids),
     }
 }
 
-/// The commands that upgrade these. Both ask the index a package came from,
-/// and stay in the limits of its install.
+/// The commands that upgrade these. uv stays in the limits of the install;
+/// pipx drops them ([`is_held`]), and takes one name before 1.6. Older ones of
+/// both do not ask the index of the install, but the usual one.
 pub fn upgrade_args(tool: Tool, ids: &[&str]) -> Vec<Vec<String>> {
     match tool {
-        Tool::Pipx => together(&["pipx", "upgrade"], ids),
+        Tool::Pipx => each(&["pipx", "upgrade"], ids),
         Tool::Uv => together(&["uv", "tool", "upgrade"], ids),
     }
 }
@@ -169,12 +194,19 @@ fn pipx_installed(code: Option<i32>, out: &[u8], err: &[u8]) -> Result<Installed
     Ok(got)
 }
 
-/// What was asked for is one version, or comes from elsewhere than an index:
-/// an upgrade by name leaves it, or fetches from that place again.
+/// What pipx was asked for has a limit, which its upgrade would drop for
+/// good, or comes from elsewhere than an index (`name @ address`).
 fn is_held(asked: &str) -> bool {
-    let name = asked.split(['[', '<', '>', '=', '!', '~', ';', ' ']).next();
-    // (`name @ address`)
-    !name.is_some_and(valid_name) || asked.contains('@') || is_exact(asked)
+    let asked = asked.split(';').next().unwrap_or("").trim();
+    let (name, rest) = asked.split_once('[').unwrap_or((asked, "]"));
+    !valid_name(name.trim()) || !rest.ends_with(']')
+}
+
+/// The same of what uv says was required: its upgrade stays in a range, so
+/// only one version and another place are held.
+fn is_held_by_uv(required: &str) -> bool {
+    let required = required.trim();
+    is_exact(required) || !required.starts_with(['<', '>', '=', '!', '~'])
 }
 
 /// `==1.2`, but not `==1.*`.
@@ -189,15 +221,16 @@ fn uv_installed(code: Option<i32>, out: &[u8], err: &[u8]) -> Result<Installed, 
     if code != Some(0) {
         return Err(classify(code, &String::from_utf8_lossy(err)));
     }
-    // a broken one is only told of there
+    // a broken one is only told of there, not always as a warning
     let mut got = Installed {
         lacks: String::from_utf8_lossy(err)
             .lines()
-            .any(|l| l.starts_with("warning:")),
+            .any(|l| !l.trim().is_empty() && l.trim() != "No tools installed"),
         ..Installed::default()
     };
     for line in lines(out) {
-        if line.trim().is_empty() || line.starts_with("- ") {
+        // (an address can end with a line break before its `]`)
+        if line.trim().is_empty() || line.starts_with("- ") || line.trim_start().starts_with(']') {
             continue;
         }
         let mut words = line.splitn(3, ' ');
@@ -208,8 +241,8 @@ fn uv_installed(code: Option<i32>, out: &[u8], err: &[u8]) -> Result<Installed, 
             continue;
         };
         let held = words.next().is_some_and(|rest| {
-            let asked = rest.split_once("[required: ").map_or("", |(_, a)| a);
-            is_exact(asked.split(']').next().unwrap_or(""))
+            let asked = rest.split_once("[required: ").map(|(_, a)| a);
+            asked.is_some_and(|a| is_held_by_uv(a.split(']').next().unwrap_or("")))
         });
         got.packages.push(package(Kind::Uv, id, version, held));
     }
@@ -268,8 +301,14 @@ mod tests {
         let ids = ["black", "ruff"];
         let pipx = |f: fn(Tool, &[&str]) -> Vec<Vec<String>>| lines_of(f(Tool::Pipx, &ids));
         let uv = |f: fn(Tool, &[&str]) -> Vec<Vec<String>>| lines_of(f(Tool::Uv, &ids));
-        assert_eq!(pipx(install_args), ["pipx install black ruff"]);
-        assert_eq!(pipx(upgrade_args), ["pipx upgrade black ruff"]);
+        assert_eq!(
+            pipx(install_args),
+            ["pipx install black", "pipx install ruff"]
+        );
+        assert_eq!(
+            pipx(upgrade_args),
+            ["pipx upgrade black", "pipx upgrade ruff"]
+        );
         assert_eq!(
             pipx(remove_args),
             ["pipx uninstall black", "pipx uninstall ruff"]
@@ -330,18 +369,15 @@ mod tests {
 
     #[test]
     fn what_an_upgrade_would_not_move_is_held() {
-        for free in [
-            "black",
-            "black[d]",
-            "black>=24",
-            "black [d] < 25",
-            "black==24.*",
-        ] {
+        for free in ["black", "black[d]", "black[d,x]", "zope.interface"] {
             assert!(!is_held(free), "{free}");
         }
         for held in [
             "black==24.2",
             "black[d]==24.2",
+            "black<25",
+            "black [d] >= 24",
+            "black~=24.1",
             "black @ https://x/black.whl",
             "black@git+https://x/black",
             "git+https://x/black",
@@ -353,6 +389,48 @@ mod tests {
         ] {
             assert!(is_held(held), "{held}");
         }
+    }
+
+    #[test]
+    fn uv_holds_one_version_and_what_is_from_elsewhere() {
+        for (required, held) in [
+            ("<24.3.0", false),
+            (">=24, <25", false),
+            ("==4.*", false),
+            ("~=4.1", false),
+            ("==4.1", true),
+            ("===4.1", true),
+            (" git+https://x/black?rev=main", true),
+            ("file:///home/me/black", true),
+            (" https://x/black-24.whl", true),
+        ] {
+            let list = format!("black v24.2.0 [required: {required}]\n- black\n");
+            let got = parse_installed(Tool::Uv, Some(0), list.as_bytes(), b"").unwrap();
+            assert_eq!(got.packages[0].pinned, held, "{required}");
+            assert!(!got.lacks);
+        }
+        // as a folder in a repository is written
+        let list = b"x v1 [required:  git+https://x/y#subdirectory=z\n]\n- x\n";
+        let got = parse_installed(Tool::Uv, Some(0), list, b"").unwrap();
+        assert!(got.packages.len() == 1 && got.packages[0].pinned && !got.lacks);
+    }
+
+    #[test]
+    fn an_old_pipx_is_told_by_its_version() {
+        for (said, quiet) in [
+            ("1.5.0\n", true),
+            ("1.18.8", true),
+            ("1.10.0.dev0", true),
+            ("2.0.0", true),
+            ("1.4.3\n", false),
+            ("1.0.0", false),
+            ("0.15.4.0", false),
+            ("", false),
+            ("pipx", false),
+        ] {
+            assert_eq!(lists_quietly(Some(0), said.as_bytes()), quiet, "{said}");
+        }
+        assert!(!lists_quietly(Some(1), b"1.18.0"));
     }
 
     #[test]
@@ -402,6 +480,10 @@ tox v4.1.0 [required: ==4.*]\n- tox\n";
         let got = parse_installed(Tool::Uv, Some(0), b"ruff v0.3.0\n- ruff\n", err).unwrap();
         assert!(got.lacks);
         assert_eq!(got.packages.len(), 1);
+        // nor does it always say "warning"
+        let err = b"Failed find package `black` in tool environment\n";
+        let got = parse_installed(Tool::Uv, Some(0), b"", err).unwrap();
+        assert!(got.lacks);
         // words that are no row
         let got = parse_installed(Tool::Uv, Some(0), b"something else\n", b"").unwrap();
         assert!(got.lacks && got.packages.is_empty());

@@ -1213,16 +1213,13 @@ Remove  2 Packages
     /// Nothing goes by `sudo`, and what stays at its version is left out.
     #[test]
     fn pipx_and_uv_change_what_was_chosen() {
-        let pipx = ["pipx uninstall black", "pipx uninstall ruff"];
-        let uv = ["uv tool uninstall black ruff"];
+        let pipx = ["pipx upgrade black", "pipx upgrade ruff"];
+        let pipx_off = ["pipx uninstall black", "pipx uninstall ruff"];
+        let uv = ["uv tool upgrade black ruff"];
+        let uv_off = ["uv tool uninstall black ruff"];
         for (manager, kind, upgrade, remove) in [
-            (
-                Manager::Pipx,
-                Kind::Pipx,
-                "pipx upgrade black ruff",
-                &pipx[..],
-            ),
-            (Manager::Uv, Kind::Uv, "uv tool upgrade black ruff", &uv[..]),
+            (Manager::Pipx, Kind::Pipx, &pipx[..], &pipx_off[..]),
+            (Manager::Uv, Kind::Uv, &uv[..], &uv_off[..]),
         ] {
             let n = |id: &str| p(id, kind);
             let run = |ch| {
@@ -1233,7 +1230,8 @@ Remove  2 Packages
             let mut held = n("tox");
             held.pinned = true;
             let (lines, pinned) = run(Change::Upgrade(vec![n("black"), held, n("ruff")]));
-            assert_eq!((lines, pinned), (vec![upgrade.into()], vec!["tox".into()]));
+            assert_eq!(lines, upgrade);
+            assert_eq!(pinned, ["tox"]);
             let (lines, _) = run(Change::Remove(vec![n("black"), n("ruff")]));
             assert_eq!(lines, remove);
             assert!(run(Change::Refresh).0.is_empty());
