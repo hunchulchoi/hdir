@@ -83,13 +83,7 @@ impl App {
                     }
                     // the old pane's worker stops as it is dropped
                     _ => {
-                        self.du = None;
-                        self.monitor = None;
-                        self.docker = None;
-                        self.services = None;
-                        self.packages = None;
-                        self.close_cron();
-                        self.git = None;
+                        self.close_tools();
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }

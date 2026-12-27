@@ -149,7 +149,7 @@ fn it_shares_the_place_with_the_other_panes_both_ways() {
 #[test]
 fn the_list_appears_with_the_running_one_first() {
     let (_f, _t, mut app) = env();
-    let s = screen(&mut app, 200, 20);
+    let s = screen(&mut app, 210, 20);
     assert!(s.contains("Docker"), "{s}");
     assert!(
         s.contains("web") && s.contains("nginx:latest") && s.contains("Up 2 hours"),
@@ -694,7 +694,6 @@ fn the_list_is_not_asked_while_the_logs_hide_the_pane_and_is_again_after() {
 fn a_finished_checksum_waits_while_the_filter_is_typed() {
     let (_fake, _t, mut app) = env();
     screen(&mut app, 160, 24);
-    press(&mut app, KeyCode::Char('f'));
     assert!(app.docker_takes_keys() && !app.tool_full());
     press(&mut app, KeyCode::Char('/'));
     assert!(app.docker.as_ref().unwrap().typing());
@@ -734,7 +733,6 @@ fn a_failed_docker_action_opens_the_box() {
 #[test]
 fn below_the_single_panel_width_the_pane_takes_the_whole_screen() {
     let (_fake, _t, mut app) = env();
-    press(&mut app, KeyCode::Char('f'));
     screen(&mut app, 79, 20);
     assert!(app.tool_full());
     screen(&mut app, 80, 20);
@@ -986,7 +984,7 @@ fn the_list_stays_as_it_was_left_and_a_double_press_on_a_stack_folds_it() {
     let press_at = |app: &mut App| {
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 20,
+            column: 80,
             row: row as u16,
             modifiers: KeyModifiers::NONE,
         });

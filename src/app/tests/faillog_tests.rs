@@ -129,24 +129,24 @@ fn faillog_enter_shows_all_of_an_entry_wrapped_and_esc_goes_back() {
         long.details.extend((0..40).map(|i| format!("줄 {i}")));
         long.server = Some("prod".into());
         long.note = Some("일부만 됨".into());
-        let mut e = open(&[long], 80, 24);
+        let mut e = open(&[long], 160, 24);
         press(&mut e.app, KeyCode::Enter);
-        let text = draw_text(&mut e.app, 80, 24);
+        let text = draw_text(&mut e.app, 160, 24);
         for s in ["2026-12-21", "hdir 0.1.19", "prod", "요약 1", "끝"] {
             assert!(text.contains(s), "{s}\n{text}");
         }
         assert!(!text.contains("일부만 됨"), "{text}");
         press(&mut e.app, KeyCode::End);
-        let text = draw_text(&mut e.app, 80, 24);
+        let text = draw_text(&mut e.app, 160, 24);
         assert!(
             text.contains("줄 39") && text.contains("일부만 됨"),
             "{text}"
         );
         press(&mut e.app, KeyCode::Home);
-        assert!(draw_text(&mut e.app, 80, 24).contains("2026-12-21"));
+        assert!(draw_text(&mut e.app, 160, 24).contains("2026-12-21"));
         press(&mut e.app, KeyCode::Esc);
         assert_eq!(e.app.tool_window(), Some(Kind::FailureLog));
-        assert!(draw_text(&mut e.app, 80, 24).contains("12-21 11:01"));
+        assert!(draw_text(&mut e.app, 160, 24).contains("12-21 11:01"));
         press(&mut e.app, KeyCode::Esc);
         assert_eq!(e.app.tool_window(), None);
     });
@@ -647,8 +647,14 @@ fn faillog_rows_wait_while_something_is_typed() {
     draw_text(&mut e.app, 100, 24);
     super::job_window::advance(1000);
     let line = e.app.mouse.spots.lines()[1];
-    assert!(!super::mouse::click_unseen(
-        &mut e.app,
-        (line.x + 1, line.y)
-    ));
+    let at = |app: &App| {
+        let pane = app.faillog.as_ref().unwrap();
+        (pane.current().map(|e| e.summary.clone()), pane.inside())
+    };
+    let before = at(&e.app);
+    for _ in 0..2 {
+        super::mouse::click_unseen(&mut e.app, (line.x + 1, line.y));
+    }
+    assert_eq!(at(&e.app), before);
+    assert!(e.app.pane_typing());
 }

@@ -745,27 +745,35 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록)
 
-일곱 창은 두 패널 위에 뜨는 창이며 닫을 때까지 모든 키를 받습니다. 패널을 쓰려면 창을 닫으세요. 시스템 모니터(Alt+M), 파일의 로그 따라가기(Shift+F3), 셸 패널, 빠른 보기는 패널 옆에 있고, Docker·서비스의 로그는 그 창 안에 열립니다.
+일곱 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
 
-- **크기**: Git·예약 작업·Docker는 전체 화면, 서비스·패키지·디스크 사용량·실패 기록은 가운데 창(화면의 90%, 최대 160×48칸)으로 열립니다. `f` 키 하나로 둘을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다.
+- **파일과 오가기**: 열면 창이 키를 받습니다. Tab이나 파일 쪽을 향한 ←/→가 파일 패널로, 파일 패널의 Tab이나 창 쪽을 향한 ←/→가 다시 창으로 옮깁니다(로그 안에서 ←/→는 옆으로 넘기기라 Tab만). 키가 파일에 있으면 창의 테두리가 흐려지고 아래 줄에 돌아가는 키가 나옵니다. 파일 패널에서 `q`는 창을 먼저 닫습니다.
+- **여는 키를 다시 누르면**: 창에서는 닫고, 파일 패널에서는 그 창으로 갑니다. 파일 패널이 그동안 다른 서버로, 또는 (Git·디스크 사용량은) 창이 보여 주는 폴더 밖으로 옮겨 갔으면 지금 있는 곳의 것으로 새로 엽니다.
+- **`o`로 간 파일**(Git, 디스크 사용량)은 옆의 파일 패널에 보이고 키도 그리로 갑니다. 창은 그대로 있습니다(패널을 덮는 전체 화면·가운데 창이었으면 닫힙니다). 옆에서 한 복사·이동·삭제가 끝나면 Git과 디스크 사용량이 다시 읽습니다.
+
+- **크기**: `f` 키 하나로 반쪽과 전체 화면을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다. 한 패널만 쓸 때(`\ v p`)는 그 위의 가운데 창(화면의 90%, 최대 160×48칸)입니다. 전체 화면과 가운데 창은 닫을 때까지 모든 키를 받습니다.
 - **공통 키**: 모든 도구 창, 시스템 모니터, 로그 따라가기에서 같은 글자는 같은 일을 합니다. `f` 전체 화면, `q` 닫기, `Esc` 한 단계 뒤로, `?`·F1 도움말, `r` 새로고침, `/` 거르기(로그에서는 찾기, 줄 거르기는 `&`), `d`(F8·Delete) 삭제·종료(늘 묻습니다), `t`·Space 켜고 끄기(시작/중지), `R` 재시작, `o` 패널에서 보기, `y` 복사, `< > =` 정렬, `[` `]` 탭. 전체 표는 [docs/keys.md](docs/keys.md)에 있습니다.
 - **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트·연결·네트워크, Git 목록, 실패 기록은 `/`로만 거르기를 시작합니다. 모니터, Docker, 서비스에서는 쓰지 않는 글자를 누르면 상태줄에 알립니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
-- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용, 패키지의 자세히)에서 나오고, 그다음 창을 닫습니다. Esc는 크기를 바꾸지 않습니다. 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
+- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용, 패키지의 자세히)에서 나오고, 전체 화면이면 반대편 패널 자리로 돌아가고, 그다음 창을 닫습니다(`q`는 바로 닫음). 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
 - **작업 목록**: 도구 창에서도 `\ w`와 Alt+J가 작업 목록(숨긴 작업 창이 있으면 그 창)을 도구 창 위에 엽니다. 닫으면 도구 창으로 돌아옵니다. 필터를 입력하는 동안에는 Alt+J만 되고, 예약 작업의 입력 창에서는 둘 다 안 됩니다.
 - **질문·작업 창**: 덮어쓰기 질문과 작업 창은 도구 창 위에 뜹니다. 필터나 입력 칸에 글자를 치는 동안에는 뜨지 않습니다. 질문이 쓰지 않는 키는 아래 창으로 넘어가지 않습니다.
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log) lie over both panels and take every key until closed: close the window to use a panel. The system monitor (Alt+M), a followed file (Shift+F3), the panel shell and quick view stand beside the panel; the Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
+
+- **Between the window and the files**: a window has the keys when it opens. Tab, or the arrow towards the files, goes to the file panel; there Tab, or the arrow towards the window, goes back (inside a log the arrows scroll sideways, so only Tab). While the files have the keys the frame of the window is dim and its bottom line names the way back. `q` on the files closes the window first.
+- **The key that opens it**, pressed again, closes it from the window and goes to it from the files. If the files have gone to another server meanwhile, or (Git, disk usage) out of the folder the window shows, it opens anew for where they are.
+- **`o`** (Git, disk usage) shows the file in the panel beside it, with the keys; the window stays (one that covers the panels, in full screen or centred, closes). When a copy, move or delete done beside them ends, Git and disk usage read again.
 
 - **Common keys**: a letter does the same in every tool window, the system monitor and a followed log. `f` full screen, `q` close, `Esc` one step back, `?` or F1 help, `r` refresh, `/` filter (in a log: search; `&` filters its lines), `d` (F8, Delete) delete or end (it always asks), `t` or Space on and off (start/stop), `R` restart, `o` show in the panel, `y` copy, `< > =` sort, `[` `]` tabs. The whole table is in [docs/keys.md](docs/keys.md) (Korean).
 - **Filtering** starts with `/`, and only with it, in Docker, services, packages, the monitor's processes, ports, connections and network, the Git lists and the failure log. In the monitor, Docker and services a letter without a use says so on the status line.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: Git, scheduled jobs and Docker open full screen; services, packages, disk usage and the failure log open as a centred window (90% of the screen, at most 160×48). `f`, and no other key, switches between the two (F3, `+` and the `\` menu have no part in it), and each window remembers its size while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing.
-- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else closes the window. It never changes the size. In the scheduled job form, Esc closes the form.
+- **Size**: `f`, and no other key, switches between half and full screen (F3, `+` and the `\` menu have no part in it), and each window remembers it while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing. With one panel shown (`\ v p`) it is a centred window over that (90% of the screen, at most 160×48). Full screen and the centred window take every key until closed.
+- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else goes from full screen back beside the files; else closes the window (`q` closes it at once). In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
 
@@ -994,7 +1002,7 @@ For a folder the properties window (Alt+I) also shows the total size of the file
 
 - `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
 - 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
-- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기는 한 패널일 때 전체 화면이 됩니다. 도구 창은 창 너비 80칸 미만이거나 높이 20줄 미만일 때만 항상 전체 화면입니다.
+- 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기는 한 패널일 때 전체 화면이 됩니다. 도구 창은 한 패널일 때 그 위의 가운데 창이고, 창 너비 80칸 미만이거나 높이 20줄 미만이면 항상 전체 화면입니다.
 - 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업·Git 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
 
 ### One panel (narrow terminals)
@@ -1015,7 +1023,7 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 
 - `[ui] third_column`: `"auto"`(기본)는 창 너비가 `third_column_min_width`(기본 180) 이상일 때만, `true`는 120칸 이상이면 늘, `false`는 쓰지 않습니다. 120칸보다 좁으면 `true`여도 두 칸으로 두고, `third_column_min_width`를 120 아래로 줘도 120으로 칩니다. 기준보다 좁은 창에서는 화면이 예전과 똑같습니다.
 - 이번 실행에서만 켜고 끄기: 동작 `third_column`(리더 메뉴 `\ v t`, 명령 팔레트, 기본 키 없음; `[keys.bind]`의 `third_column`으로 키를 줄 수 있음). 끄면 `false`, 켜면 `true`처럼 동작합니다(좁은 창에서 켜면 넓힐 때까지 보이지 않는다고 알림).
-- 정보 열은 두 패널 화면(클래식)에서만 나옵니다. 뷰어·트리·도움말 화면·검색 결과·파일 점프·파일/폴더 비교·이름 일괄 변경 같은 전체 화면이 덮는 동안, 로그 따라가기가 패널 자리를 쓰는 동안, 도구 창이 전체 화면인 동안, 개발 모드에서는 보이지 않고 미리보기도 읽지 않습니다(뷰어는 닫으면 같은 파일을 다시 읽지 않도록 읽은 결과만 들고 있습니다). 휴지통 보기(패널 안)에서는 보이며 복원·영구 삭제 명령을 보여 줍니다.
+- 정보 열은 두 패널 화면(클래식)에서만 나옵니다. 뷰어·트리·도움말 화면·검색 결과·파일 점프·파일/폴더 비교·이름 일괄 변경 같은 전체 화면이 덮는 동안, 로그 따라가기나 도구 창이 패널 자리를 쓰는 동안, 개발 모드에서는 보이지 않고 미리보기도 읽지 않습니다(뷰어는 닫으면 같은 파일을 다시 읽지 않도록 읽은 결과만 들고 있습니다). 휴지통 보기(패널 안)에서는 보이며 복원·영구 삭제 명령을 보여 줍니다.
 - 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
 - 빠른 보기(Ctrl+Q)가 켜져 있으면 같은 미리보기가 반대편 패널에 이미 있으므로 정보 열은 명령만 보여 주고 열 전체 높이를 씁니다.
@@ -1498,7 +1506,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
 - **도구 창**(Docker, 서비스, 패키지, 모니터, Git 등)과 이동·검색 창: 줄을 누르면 커서가 가고, 두 번 누르면 Enter입니다. 폴더 비교와 정리 화면에서는 두 번 눌러도 커서만 갑니다(거기서 Enter는 복사와 삭제입니다). 글자를 입력하는 동안에는 줄이 눌리지 않습니다.
 - **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다.
-- **옆 패널의 로그·모니터·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
+- **옆 패널의 로그·도구 창·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
 - **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
 - **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
 - 아직 안 되는 것: 파일 끌어 옮기기.
@@ -1513,7 +1521,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - On macOS the click that brings the window to the front does nothing else.
 - **Tool windows** (Docker, services, packages, the monitor, Git and so on) and the jump and search windows: a click puts the cursor on the row, a double click is Enter. In the folder compare and the cleanup view a double click only moves the cursor (Enter copies or deletes there). While something is being typed the rows cannot be clicked.
 - **Viewer, help, compare, properties**: the wheel turns the text.
-- **A log, the monitor or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
+- **A log, a tool window or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
 - Not yet: dragging files.

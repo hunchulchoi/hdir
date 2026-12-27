@@ -188,8 +188,6 @@ fn a_server_panel_only_gets_a_word() {
 fn the_changes_show_at_every_width() {
     let Some(tmp) = changed() else { return };
     let mut app = open(&tmp.path().join("src"));
-    // the smaller size, where there is room for it
-    press(&mut app, KeyCode::Char('f'));
     for width in [40, 60, 79, 80, 120] {
         let shown = screen(&mut app, width, 24);
         for want in [
@@ -206,7 +204,7 @@ fn the_changes_show_at_every_width() {
         }
         assert_eq!(app.tool_full(), width < 80, "{width}");
     }
-    let shown = screen(&mut app, 120, 24);
+    let shown = screen(&mut app, 200, 24);
     assert!(shown.contains("main") && shown.contains("Enter 차이 보기"));
     // the cursor starts on a file, and its line says what it is
     assert!(shown.contains("stage됨 (그 뒤 또 바뀜)"), "{shown}");
@@ -321,17 +319,10 @@ fn o_goes_to_the_file_in_the_panel() {
         });
         // the panel can be seen and has the keys
         screen(&mut app, width, 24);
-        // the window covered it
-        assert!(app.git.is_none(), "{width}");
+        assert!(!app.git_takes_keys(), "{width}");
+        // it goes where it covered the panel
+        assert_eq!(app.git.is_some(), width == 120, "{width}");
     }
-}
-
-#[test]
-fn tab_does_not_leave_the_window() {
-    let Some(tmp) = changed() else { return };
-    let mut app = open(tmp.path());
-    press(&mut app, KeyCode::Tab);
-    assert!(app.git_takes_keys() && app.active == 0);
 }
 
 #[test]
@@ -377,11 +368,9 @@ fn the_slash_filters_what_was_read() {
     let shown = screen(&mut app, 120, 24);
     assert!(shown.contains("?  한글 이름.txt"), "{shown}");
     assert!(!shown.contains("gone.txt · ") && !shown.contains("D  gone.txt"));
-    // Esc: first the filter, then the window; the size stays
-    press(&mut app, KeyCode::Char('f'));
-    assert!(!app.tool_full());
+    // Esc: first the filter, then the window
     press(&mut app, KeyCode::Esc);
-    assert!(!app.tool_full() && screen(&mut app, 120, 24).contains("D  gone.txt"));
+    assert!(screen(&mut app, 120, 24).contains("D  gone.txt"));
     press(&mut app, KeyCode::Esc);
     assert!(app.git.is_none());
 }
@@ -847,7 +836,7 @@ fn a_yes_that_cannot_be_kept_opens_this_once() {
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
     assert!(
-        screen(&mut app, 120, 24).contains("Enter 차이 보기"),
+        screen(&mut app, 200, 24).contains("Enter 차이 보기"),
         "still open"
     );
     assert_eq!(app.git.as_ref().unwrap().rows_for_test(), 5);
