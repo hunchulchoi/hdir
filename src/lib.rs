@@ -123,6 +123,7 @@ pub mod packages_ask;
 pub mod packages_audit;
 pub mod packages_change;
 pub mod packages_npm;
+pub mod packages_py;
 pub mod packages_run;
 pub mod packages_search;
 pub mod packages_view;

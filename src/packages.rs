@@ -25,6 +25,8 @@ pub enum Kind {
     System,
     Winget,
     Npm,
+    Pipx,
+    Uv,
 }
 
 /// An installed package.

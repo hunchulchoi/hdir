@@ -1589,6 +1589,8 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::System => t("시스템", "system"),
         Kind::Winget => "winget",
         Kind::Npm => "npm",
+        Kind::Pipx => "pipx",
+        Kind::Uv => "uv",
     }
 }
 
