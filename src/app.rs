@@ -352,6 +352,12 @@ pub enum PendingAction {
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
     EnvDelete(Box<crate::env_view::Change>),
+    EnvSync(Box<crate::env_view::Change>),
+    EnvGitignore {
+        repo_top: PathBuf,
+        pattern: String,
+    },
+    EnvPermissions(PathBuf),
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and

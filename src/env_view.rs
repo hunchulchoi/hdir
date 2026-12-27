@@ -19,7 +19,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::env_run::{ContentHash, EnvFileEntry, EnvRunner, EnvSnapshot, WriteError, Written};
+use crate::env_sync::{self, SyncDiff, SyncDirection};
 use crate::envfile::{EnvDoc, LineKind, MASK, is_valid_key, way_out};
+use crate::git_run::{self, EnvGitStatus};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::spots;
@@ -35,6 +37,7 @@ pub enum Verb {
     ToggleOn,
     ToggleOff,
     Delete,
+    Sync,
 }
 
 impl Verb {
@@ -46,6 +49,7 @@ impl Verb {
             Verb::ToggleOn => crate::tr!(".env 활성화함: {key}", "Enabled in .env: {key}"),
             Verb::ToggleOff => crate::tr!(".env 주석 처리함: {key}", "Commented in .env: {key}"),
             Verb::Delete => crate::tr!(".env 삭제함: {key}", "Deleted from .env: {key}"),
+            Verb::Sync => crate::tr!(".env 동기화함: {key}", "Synced .env: {key}"),
         }
     }
 }
@@ -76,6 +80,37 @@ impl std::fmt::Debug for Change {
 pub struct DeleteAsk {
     pub change: Change,
     pub message: Vec<String>,
+}
+
+/// Confirmation prompt payload before syncing `.env` <-> `.env.example` (never includes values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAsk {
+    pub change: Change,
+    pub title: String,
+    pub confirm_label: String,
+    pub message: Vec<String>,
+}
+
+/// Confirmation prompt payload before appending a pattern to `.gitignore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitignoreAsk {
+    pub repo_top: PathBuf,
+    pub pattern: String,
+    pub message: Vec<String>,
+}
+
+/// Confirmation prompt payload before tightening Unix permissions to `0600`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermsAsk {
+    pub path: PathBuf,
+    pub message: Vec<String>,
+}
+
+/// Completed background auxiliary action (`G` `.gitignore` or `P` permissions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxDone {
+    pub status: Result<String, String>,
+    pub reload_panels: bool,
 }
 
 /// Completed background write. (No `Debug`: `bytes` hold the secrets.)
@@ -120,6 +155,8 @@ struct Loaded {
     files: Vec<EnvFileEntry>,
     tab: usize,
     snapshot: Result<EnvSnapshot, String>,
+    counterpart: Option<EnvSnapshot>,
+    git_status: EnvGitStatus,
 }
 
 /// What the app must do after a key press in [`EnvPane`].
@@ -129,6 +166,9 @@ pub enum Outcome {
     Close,
     OpenForm(EnvForm),
     AskDelete(DeleteAsk),
+    AskSync(SyncAsk),
+    AskGitignore(GitignoreAsk),
+    AskPermissions(PermsAsk),
     Copy(String),
     Notice(String),
 }
@@ -141,6 +181,9 @@ impl std::fmt::Debug for Outcome {
             Outcome::Close => f.write_str("Close"),
             Outcome::OpenForm(form) => f.debug_tuple("OpenForm").field(form).finish(),
             Outcome::AskDelete(ask) => f.debug_tuple("AskDelete").field(ask).finish(),
+            Outcome::AskSync(ask) => f.debug_tuple("AskSync").field(ask).finish(),
+            Outcome::AskGitignore(ask) => f.debug_tuple("AskGitignore").field(ask).finish(),
+            Outcome::AskPermissions(ask) => f.debug_tuple("AskPermissions").field(ask).finish(),
             Outcome::Copy(_) => f.write_str("Copy"),
             Outcome::Notice(msg) => f.debug_tuple("Notice").field(msg).finish(),
         }
@@ -362,16 +405,38 @@ pub struct EnvPane {
     revealed_item: Option<usize>,
     load_rx: Option<Receiver<Loaded>>,
     write_rx: Option<PendingWrite>,
+    aux_rx: Option<Receiver<AuxDone>>,
+    aux_done: Option<AuxDone>,
     /// The rows are not (or no longer) those of the file: no row is acted on.
     stale: bool,
     /// Other content has come than was there.
     replaced: bool,
     error: Option<String>,
+    counterpart: Option<EnvSnapshot>,
+    sync_diff: Option<SyncDiff>,
+    git_status: EnvGitStatus,
+    git_reader: Arc<git_run::Reader>,
+    config_dir: Option<PathBuf>,
     runner: Arc<dyn EnvRunner>,
 }
 
 impl EnvPane {
     pub fn open(dir: PathBuf, runner: Arc<dyn EnvRunner>) -> Self {
+        let none: git_run::Run = Arc::new(|_, _, _| Err(crate::gitstat::RunError::Missing));
+        Self::open_with_git(
+            dir,
+            runner,
+            Arc::new(git_run::Reader::new(none, None)),
+            None,
+        )
+    }
+
+    pub fn open_with_git(
+        dir: PathBuf,
+        runner: Arc<dyn EnvRunner>,
+        git_reader: Arc<git_run::Reader>,
+        config_dir: Option<PathBuf>,
+    ) -> Self {
         let mut pane = Self {
             full: false,
             dir,
@@ -389,9 +454,16 @@ impl EnvPane {
             revealed_item: None,
             load_rx: None,
             write_rx: None,
+            aux_rx: None,
+            aux_done: None,
             stale: false,
             replaced: false,
             error: None,
+            counterpart: None,
+            sync_diff: None,
+            git_status: EnvGitStatus::NotRepo,
+            git_reader,
+            config_dir,
             runner,
         };
         pane.start_load(None);
@@ -403,7 +475,11 @@ impl EnvPane {
     }
 
     pub fn busy(&self) -> bool {
-        self.write_rx.is_some()
+        self.write_rx.is_some() || self.aux_rx.is_some()
+    }
+
+    pub fn take_aux(&mut self) -> Option<AuxDone> {
+        self.aux_done.take()
     }
 
     pub fn typing(&self) -> bool {
@@ -458,6 +534,8 @@ impl EnvPane {
     fn load(&mut self, prefer_name: Option<String>) {
         let dir = self.dir.clone();
         let runner = Arc::clone(&self.runner);
+        let git_reader = Arc::clone(&self.git_reader);
+        let config_dir = self.config_dir.clone();
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("hdir-env-read".into())
@@ -473,16 +551,52 @@ impl EnvPane {
                             .map(|f| f.path.clone())
                             .unwrap_or_else(|| dir.join(".env"));
                         let snapshot = runner.read(&path);
+                        let active_is_secret = snapshot
+                            .as_ref()
+                            .map(|s| s.is_secret)
+                            .or_else(|_| files.get(tab).map(|f| f.is_secret).ok_or(()))
+                            .unwrap_or(true);
+                        let counterpart_path = if active_is_secret {
+                            files
+                                .iter()
+                                .find(|f| f.name.eq_ignore_ascii_case(".env.example"))
+                                .or_else(|| files.iter().find(|f| !f.is_secret))
+                                .map(|f| f.path.clone())
+                                .unwrap_or_else(|| dir.join(".env.example"))
+                        } else {
+                            files
+                                .iter()
+                                .find(|f| f.name.eq_ignore_ascii_case(".env"))
+                                .or_else(|| files.iter().find(|f| f.is_secret))
+                                .map(|f| f.path.clone())
+                                .unwrap_or_else(|| dir.join(".env"))
+                        };
+                        let counterpart = if counterpart_path != path {
+                            runner.read(&counterpart_path).ok()
+                        } else {
+                            None
+                        };
+                        let git_status = if active_is_secret
+                            && snapshot.as_ref().is_ok_and(|s| s.exists)
+                        {
+                            git_reader.check_env_git(&dir, &path, config_dir.as_deref(), &|| false)
+                        } else {
+                            EnvGitStatus::NotRepo
+                        };
                         Loaded {
                             files,
                             tab,
                             snapshot,
+                            counterpart,
+                            git_status,
                         }
                     }
                     Err(e) => Loaded {
                         files: Vec::new(),
                         tab: 0,
                         snapshot: Err(e),
+                        counterpart: None,
+                        git_status: EnvGitStatus::NotRepo,
                     },
                 };
                 let _ = tx.send(loaded);
@@ -519,6 +633,9 @@ impl EnvPane {
         self.doc = EnvDoc::parse("");
         self.duplicates.clear();
         self.snapshot = None;
+        self.counterpart = None;
+        self.sync_diff = None;
+        self.git_status = EnvGitStatus::NotRepo;
         self.reveal_all = false;
         self.revealed_item = None;
     }
@@ -530,7 +647,12 @@ impl EnvPane {
         self.error = Some(why);
     }
 
-    fn show(&mut self, snap: EnvSnapshot) {
+    fn show(
+        &mut self,
+        snap: EnvSnapshot,
+        counterpart: Option<EnvSnapshot>,
+        git_status: EnvGitStatus,
+    ) {
         if self
             .snapshot
             .as_ref()
@@ -541,6 +663,22 @@ impl EnvPane {
         }
         self.doc = EnvDoc::parse(&snap.text);
         self.duplicates = self.doc.duplicate_keys();
+        self.sync_diff = if snap.is_secret {
+            let ex_doc = counterpart
+                .as_ref()
+                .filter(|c| c.exists)
+                .map(|c| EnvDoc::parse(&c.text));
+            Some(env_sync::diff(&self.doc, ex_doc.as_ref()))
+        } else {
+            let sec_doc = counterpart
+                .as_ref()
+                .filter(|c| c.exists)
+                .map(|c| EnvDoc::parse(&c.text))
+                .unwrap_or_else(|| EnvDoc::parse(""));
+            Some(env_sync::diff(&sec_doc, Some(&self.doc)))
+        };
+        self.counterpart = counterpart;
+        self.git_status = git_status;
         self.snapshot = Some(snap);
         self.error = None;
         self.clamp_cursor();
@@ -577,7 +715,7 @@ impl EnvPane {
                     self.files = loaded.files;
                     self.tab = loaded.tab;
                     match loaded.snapshot {
-                        Ok(snap) => self.show(snap),
+                        Ok(snap) => self.show(snap, loaded.counterpart, loaded.git_status),
                         Err(e) => self.fail(e),
                     }
                     changed = true;
@@ -596,6 +734,27 @@ impl EnvPane {
             self.write_rx = None;
             self.saved(done);
             changed = true;
+        }
+        if let Some(rx) = &self.aux_rx {
+            match rx.try_recv() {
+                Ok(aux) => {
+                    self.aux_rx = None;
+                    if aux.status.is_ok() {
+                        self.refresh();
+                    }
+                    self.aux_done = Some(aux);
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.aux_rx = None;
+                    self.aux_done = Some(AuxDone {
+                        status: Err(t("작업이 중단됨", "Operation aborted").into()),
+                        reload_panels: false,
+                    });
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
         }
         (changed, done)
     }
@@ -648,7 +807,7 @@ impl EnvPane {
     }
 
     pub fn start_write(&mut self, change: Change) -> bool {
-        if self.write_rx.is_some() {
+        if self.busy() {
             return false;
         }
         let runner = Arc::clone(&self.runner);
@@ -672,6 +831,70 @@ impl EnvPane {
                 });
             });
         self.write_rx = Some(pending);
+        true
+    }
+
+    pub fn start_gitignore(&mut self, repo_top: PathBuf, pattern: String) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("hdir-env-gitignore".into())
+            .spawn(move || {
+                let safe = sanitize(&pattern);
+                let aux = match runner.append_gitignore(&repo_top, &pattern) {
+                    Ok(true) => AuxDone {
+                        status: Ok(crate::tr!(
+                            ".gitignore에 추가함: {safe}",
+                            "Added to .gitignore: {safe}"
+                        )),
+                        reload_panels: true,
+                    },
+                    Ok(false) => AuxDone {
+                        status: Ok(crate::tr!(
+                            "이미 .gitignore에 있음: {safe}",
+                            "Already in .gitignore: {safe}"
+                        )),
+                        reload_panels: false,
+                    },
+                    Err(e) => AuxDone {
+                        status: Err(e),
+                        reload_panels: false,
+                    },
+                };
+                let _ = tx.send(aux);
+            });
+        self.aux_rx = Some(rx);
+        true
+    }
+
+    pub fn start_permissions(&mut self, path: PathBuf) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("hdir-env-chmod".into())
+            .spawn(move || {
+                let aux = match runner.tighten_permissions(&path) {
+                    Ok(mode) => AuxDone {
+                        status: Ok(crate::tr!(
+                            "권한을 {mode:04o}으로 변경함",
+                            "Permissions set to {mode:04o}"
+                        )),
+                        reload_panels: true,
+                    },
+                    Err(e) => AuxDone {
+                        status: Err(e),
+                        reload_panels: false,
+                    },
+                };
+                let _ = tx.send(aux);
+            });
+        self.aux_rx = Some(rx);
         true
     }
 
@@ -838,6 +1061,9 @@ impl EnvPane {
             KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.ask_delete_current(),
             KeyCode::Char('y') => self.copy_current(false),
             KeyCode::Char('Y') => self.copy_current(true),
+            KeyCode::Char('S') => self.ask_sync(),
+            KeyCode::Char('G') => self.ask_gitignore(),
+            KeyCode::Char('P') => self.ask_permissions(),
             _ => return None,
         };
         Some(out)
@@ -1038,6 +1264,340 @@ impl EnvPane {
         }
     }
 
+    fn ask_sync(&self) -> Outcome {
+        if self.busy() {
+            return Outcome::Notice(busy().into());
+        }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
+        let Some(snap) = &self.snapshot else {
+            return Outcome::Notice(t("읽는 중…", "Loading…").into());
+        };
+        let (secret_path, secret_doc, secret_hash, example_path, example_doc, example_hash) =
+            if snap.is_secret {
+                let ex_path = self
+                    .counterpart
+                    .as_ref()
+                    .map(|c| c.path.clone())
+                    .unwrap_or_else(|| self.dir.join(".env.example"));
+                let ex_snap = self.counterpart.as_ref().filter(|c| c.exists);
+                let ex_doc = ex_snap.map(|c| EnvDoc::parse(&c.text));
+                let ex_hash = ex_snap.and_then(|c| c.base_hash);
+                (
+                    snap.path.clone(),
+                    self.doc.clone(),
+                    snap.base_hash,
+                    ex_path,
+                    ex_doc,
+                    ex_hash,
+                )
+            } else {
+                let sec_path = self
+                    .counterpart
+                    .as_ref()
+                    .map(|c| c.path.clone())
+                    .unwrap_or_else(|| self.dir.join(".env"));
+                let sec_snap = self.counterpart.as_ref().filter(|c| c.exists);
+                let sec_doc = sec_snap
+                    .map(|c| EnvDoc::parse(&c.text))
+                    .unwrap_or_else(|| EnvDoc::parse(""));
+                let sec_hash = sec_snap.and_then(|c| c.base_hash);
+                (
+                    sec_path,
+                    sec_doc,
+                    sec_hash,
+                    snap.path.clone(),
+                    snap.exists.then(|| self.doc.clone()),
+                    snap.base_hash,
+                )
+            };
+
+        let plan = match env_sync::plan_sync(
+            snap.is_secret,
+            &secret_path,
+            &example_path,
+            &secret_doc,
+            example_doc.as_ref(),
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Outcome::Notice(
+                    t(
+                        ".env.example과 이미 일치함",
+                        "Already in sync with .env.example",
+                    )
+                    .into(),
+                );
+            }
+            Err(_) => {
+                return Outcome::Notice(
+                    t(
+                        "복사할 수 있는 단일 줄 항목이 없음 (여러 줄 항목은 건너뜀)",
+                        "No single-line entries to copy (multiline entries are skipped)",
+                    )
+                    .into(),
+                );
+            }
+        };
+
+        let new_bytes = match env_sync::build_sync_bytes(&plan, &secret_doc, example_doc.as_ref()) {
+            Ok(b) => b,
+            Err(why) => return Outcome::Notice(why),
+        };
+        let expected = match plan.direction {
+            SyncDirection::MissingToEnv => secret_hash,
+            SyncDirection::ExtraToExample { .. } => example_hash,
+        };
+        let count = plan.keys.len();
+        let target = sanitize(&plan.target_name);
+        let preview: String = plan
+            .keys
+            .iter()
+            .take(6)
+            .map(|k| sanitize(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let shown_keys = if count > 6 {
+            let more = count - 6;
+            format!("{preview} (+{more})")
+        } else {
+            preview
+        };
+        let mut message = Vec::new();
+        match plan.direction {
+            SyncDirection::MissingToEnv => {
+                let src = sanitize(
+                    &example_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".env.example".into()),
+                );
+                message.push(crate::tr!(
+                    "{src}에 있고 {target}에 없는 키 {count}개를 추가할까요?",
+                    "Add {count} missing key(s) from {src} to {target}?"
+                ));
+                message.push(shown_keys);
+                if plan.skipped > 0 {
+                    let skipped = plan.skipped;
+                    message.push(crate::tr!(
+                        "(여러 줄·미완성 항목 {skipped}개는 건너뜀)",
+                        "({skipped} multiline or unclosed entries skipped)"
+                    ));
+                }
+            }
+            SyncDirection::ExtraToExample { create } => {
+                let src = sanitize(
+                    &secret_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".env".into()),
+                );
+                if create {
+                    message.push(crate::tr!(
+                        "{src}의 키 {count}개로 {target}을 새로 만들까요?",
+                        "Create {target} with {count} key(s) from {src}?"
+                    ));
+                } else {
+                    message.push(crate::tr!(
+                        "{src}에만 있는 키 {count}개를 {target}에 추가할까요?",
+                        "Add {count} extra key(s) from {src} to {target}?"
+                    ));
+                }
+                message.push(shown_keys);
+                message.push(
+                    t(
+                        "비밀 값과 주석은 복사하지 않고 키 이름만(KEY=) 넣습니다.",
+                        "Only key names (KEY=) are written; values and comments are never copied.",
+                    )
+                    .into(),
+                );
+            }
+        }
+        Outcome::AskSync(SyncAsk {
+            change: Change {
+                path: plan.target_path,
+                expected,
+                new_bytes,
+                verb: Verb::Sync,
+                key: format!("{target} (+{count})"),
+            },
+            title: t(".env 동기화", "Sync .env").into(),
+            confirm_label: t("동기화", "Sync").into(),
+            message,
+        })
+    }
+
+    fn ask_gitignore(&self) -> Outcome {
+        if self.busy() {
+            return Outcome::Notice(busy().into());
+        }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
+        if !self.is_secret_current() {
+            return Outcome::Notice(
+                t(
+                    "템플릿 파일은 .gitignore 대상이 아님",
+                    "Template files do not need .gitignore",
+                )
+                .into(),
+            );
+        }
+        if !self.snapshot.as_ref().is_some_and(|s| s.exists) {
+            return Outcome::Notice(t("파일이 아직 없음", "File does not exist yet").into());
+        }
+        match &self.git_status {
+            EnvGitStatus::Ignored => Outcome::Notice(
+                t("이미 .gitignore로 무시되고 있음", "Already ignored by Git").into(),
+            ),
+            EnvGitStatus::NotRepo => {
+                Outcome::Notice(t("Git 저장소가 아님", "Not inside a Git repository").into())
+            }
+            EnvGitStatus::Untrusted => Outcome::Notice(
+                t(
+                    "신뢰하지 않은 Git 저장소라 확인을 건너뜀",
+                    "Skipped: untrusted Git repository",
+                )
+                .into(),
+            ),
+            EnvGitStatus::Unknown => {
+                Outcome::Notice(t("Git 상태를 확인할 수 없음", "Could not check Git status").into())
+            }
+            EnvGitStatus::NotIgnored { repo_top, rel } => {
+                let pattern = env_sync::gitignore_pattern(rel);
+                let safe = sanitize(&pattern);
+                Outcome::AskGitignore(GitignoreAsk {
+                    repo_top: repo_top.clone(),
+                    pattern,
+                    message: vec![crate::tr!(
+                        ".gitignore에 '{safe}'을 추가할까요?",
+                        "Add '{safe}' to .gitignore?"
+                    )],
+                })
+            }
+            EnvGitStatus::Tracked { repo_top, rel } => {
+                let pattern = env_sync::gitignore_pattern(rel);
+                let safe = sanitize(&pattern);
+                Outcome::AskGitignore(GitignoreAsk {
+                    repo_top: repo_top.clone(),
+                    pattern,
+                    message: vec![
+                        crate::tr!(
+                            "경고: '{safe}'은 이미 Git이 추적 중입니다.",
+                            "Warning: '{safe}' is already tracked by Git."
+                        ),
+                        crate::tr!(
+                            ".gitignore에 '{safe}'을 추가할까요? (추적 해제는 git rm --cached 필요)",
+                            "Add '{safe}' to .gitignore? (Run git rm --cached to untrack)"
+                        ),
+                    ],
+                })
+            }
+        }
+    }
+
+    fn ask_permissions(&self) -> Outcome {
+        if self.busy() {
+            return Outcome::Notice(busy().into());
+        }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
+        #[cfg(not(unix))]
+        {
+            return Outcome::Notice(
+                t("Unix(macOS·Linux)에서만 지원", "Only supported on Unix").into(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            if !self.is_secret_current() {
+                return Outcome::Notice(
+                    t(
+                        "템플릿 파일은 권한을 조이지 않음",
+                        "Template files do not need 0600 permissions",
+                    )
+                    .into(),
+                );
+            }
+            let Some(snap) = self.snapshot.as_ref().filter(|s| s.exists) else {
+                return Outcome::Notice(t("파일이 아직 없음", "File does not exist yet").into());
+            };
+            let Some(mode) = snap.mode else {
+                return Outcome::Notice(
+                    t(
+                        "권한 정보를 읽을 수 없음",
+                        "Could not read file permissions",
+                    )
+                    .into(),
+                );
+            };
+            if mode & 0o077 == 0 {
+                return Outcome::Notice(crate::tr!(
+                    "이미 안전한 권한임 ({mode:04o})",
+                    "Permissions are already private ({mode:04o})"
+                ));
+            }
+            let file = sanitize(&snap.name);
+            let mut message = vec![crate::tr!(
+                "{file}의 권한을 {mode:04o}에서 0600으로 바꿀까요?",
+                "Change {file} permissions from {mode:04o} to 0600?"
+            )];
+            if mode & 0o040 != 0 {
+                message.push(
+                    t(
+                        "주의: 그룹 읽기 권한이 빠집니다. 다른 계정의 서비스가 이 파일을 읽고 있다면 멈출 수 있습니다.",
+                        "Note: removes group read access. Services under another account in that group may stop working.",
+                    )
+                    .into(),
+                );
+            }
+            Outcome::AskPermissions(PermsAsk {
+                path: snap.path.clone(),
+                message,
+            })
+        }
+    }
+
+    fn guard_badges(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        let exists = self.snapshot.as_ref().is_some_and(|s| s.exists);
+        if self.is_secret_current() && exists {
+            match &self.git_status {
+                EnvGitStatus::Tracked { .. } => {
+                    out.push((t("G:git추적!", "G:tracked!").into(), true));
+                }
+                EnvGitStatus::NotIgnored { .. } => {
+                    out.push(("G:gitignore!".into(), true));
+                }
+                EnvGitStatus::Untrusted => {
+                    out.push((t("git미확인", "git?").into(), false));
+                }
+                EnvGitStatus::Ignored | EnvGitStatus::NotRepo | EnvGitStatus::Unknown => {}
+            }
+            if let Some(mode) = self.snapshot.as_ref().and_then(|s| s.mode)
+                && mode & 0o077 != 0
+            {
+                out.push((format!("P:{mode:04o}!"), true));
+            }
+        }
+        if let Some(d) = &self.sync_diff
+            && !d.in_sync()
+        {
+            if !d.example_exists && !d.extra.is_empty() {
+                out.push((t("S:example없음", "S:no example").into(), false));
+            } else if !d.missing.is_empty() && !d.extra.is_empty() {
+                out.push((format!("S:-{}/+{}", d.missing.len(), d.extra.len()), true));
+            } else if !d.missing.is_empty() {
+                out.push((crate::tr!("S:누락{}", "S:miss {}", d.missing.len()), true));
+            } else if !d.extra.is_empty() {
+                out.push((crate::tr!("S:추가{}", "S:extra {}", d.extra.len()), false));
+            }
+        }
+        out
+    }
+
     fn is_revealed(&self, item_idx: usize) -> bool {
         !self.is_secret_current() || self.reveal_all || self.revealed_item == Some(item_idx)
     }
@@ -1060,6 +1620,9 @@ pub fn hint(width: usize, menu: Option<char>) -> String {
     if let Some(m) = menu {
         items.push((10, m.to_string(), t("메뉴", "menu")));
     }
+    items.push((11, "S".into(), t("동기화", "sync")));
+    items.push((12, "G".into(), ".gitignore"));
+    items.push((13, "P".into(), t("권한", "chmod")));
     toolwin::hint_line(&items, width, width < 55)
 }
 
@@ -1129,6 +1692,33 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut EnvPane, theme: &Theme, 
                 .to_string();
             used += piece.width();
             spans.push(Span::styled(piece, st));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(base),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+
+    // Compact guard/warning strip (sync diff, .gitignore, Unix permissions)
+    let badges = pane.guard_badges();
+    if !badges.is_empty() && inner.bottom().saturating_sub(y) >= 3 {
+        let mut spans = Vec::new();
+        let mut used = 0usize;
+        for (label, is_warn) in badges {
+            let need = label.width() + usize::from(used > 0);
+            if used + need > w && used > 0 {
+                break;
+            }
+            if used > 0 {
+                spans.push(Span::styled(" ", base));
+                used += 1;
+            }
+            let piece = fit_width(&label, w.saturating_sub(used))
+                .trim_end()
+                .to_string();
+            used += piece.width();
+            spans.push(Span::styled(piece, if is_warn { warn } else { dim }));
         }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(base),
@@ -1636,6 +2226,16 @@ mod tests {
         ) -> Result<Written, WriteError> {
             panic!("the writer dies (on purpose)")
         }
+        fn tighten_permissions(&self, path: &std::path::Path) -> Result<u32, String> {
+            self.0.tighten_permissions(path)
+        }
+        fn append_gitignore(
+            &self,
+            repo_top: &std::path::Path,
+            pattern: &str,
+        ) -> Result<bool, String> {
+            self.0.append_gitignore(repo_top, pattern)
+        }
     }
 
     #[test]
@@ -1651,7 +2251,7 @@ mod tests {
     #[test]
     fn debug_of_what_a_key_does_prints_no_value() {
         let (_, _, mut p) = opened("A=sec1\n");
-        for c in ['y', 'Y', 'e', 'd'] {
+        for c in ['y', 'Y', 'e', 'd', 'S', 'G', 'P'] {
             let shown = format!("{:?}", press(&mut p, c));
             assert!(!shown.contains("sec1"), "{c}: {shown}");
         }
