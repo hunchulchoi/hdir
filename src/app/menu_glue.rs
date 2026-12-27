@@ -271,6 +271,18 @@ impl App {
                 }
                 return;
             }
+            MenuKind::DockerPlaces(places) => {
+                let chosen = match event {
+                    MenuEvent::Chosen(i) => places.get(i).map(|p| p.path.clone()),
+                    MenuEvent::Cancelled => None,
+                    _ => return,
+                };
+                self.menu = None;
+                if let Some(path) = chosen {
+                    self.go_docker_place(&path);
+                }
+                return;
+            }
             MenuKind::CopyPath(choices) => {
                 let choices = choices.clone();
                 match event {

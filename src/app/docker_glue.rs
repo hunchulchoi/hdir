@@ -97,6 +97,10 @@ impl App {
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
                 &self.settings.keymap,
             ),
+            Cmd::Letter(c) => pane.key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
             _ => return,
         };
         self.docker_outcome(out);
@@ -187,12 +191,13 @@ impl App {
 
     /// Take what the pane's workers sent; true when something changed.
     pub(super) fn tick_docker(&mut self) -> bool {
+        let found = self.tick_docker_places();
         let Some(pane) = self.docker.as_mut() else {
-            return false;
+            return found;
         };
         // behind the logs nothing is shown: over ssh each ask is a session
         pane.set_paused(pane.log.is_some());
-        let mut changed = pane.log.as_mut().is_some_and(FollowPane::tick);
+        let mut changed = found | pane.log.as_mut().is_some_and(FollowPane::tick);
         changed |= pane.tick();
         let replies: Vec<_> = std::iter::from_fn(|| pane.take_reply()).collect();
         for reply in replies {

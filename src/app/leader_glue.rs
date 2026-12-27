@@ -280,7 +280,9 @@ impl App {
             (Context::Viewer, Cmd::Action(a)) => self.viewer_action(a),
             (Context::Search, Cmd::Action(a)) => self.search_action(a),
             (Context::Cleanup, Cmd::Action(a)) => self.cleanup_action(a),
-            (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.docker_command(c),
+            (Context::Docker, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
+                self.docker_command(c)
+            }
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
             (Context::Packages, c @ (Cmd::Action(_) | Cmd::Letter(_))) => self.packages_command(c),
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),

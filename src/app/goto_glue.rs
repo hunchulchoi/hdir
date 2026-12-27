@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::goto::Landing;
+use crate::toolwin::Kind;
 use std::sync::mpsc::RecvTimeoutError;
 
 /// An ssh connection on its way: what its panel was like when asked for. It
@@ -149,7 +150,7 @@ impl App {
     }
 
     /// A goto or a `cd` on a server is being looked up.
-    fn goto_waits(&self) -> bool {
+    pub(super) fn goto_waits(&self) -> bool {
         matches!(
             self.task.as_ref().map(|t| &t.kind),
             Some(BgKind::LocalGoto { .. } | BgKind::RemoteCd { .. })
@@ -162,6 +163,7 @@ impl App {
             || self.goto_waits()
             || self.pair_wanted.is_some()
             || self.place_wanted.is_some()
+            || (self.docker.as_ref()).is_some_and(|p| p.places_asked())
     }
 
     /// The user does something: a move still waited for (`cd`, Ctrl+G, a
@@ -170,7 +172,10 @@ impl App {
     /// first. True when one was given up.
     pub(super) fn cancel_cd_on_input(&mut self) -> bool {
         self.tick_cd();
-        if self.goto_waits() {
+        // (what the Docker window asked for takes the keys along: this one
+        // was pressed for the window)
+        self.window_jump.take_if(|(kind, _)| *kind == Kind::Docker);
+        if self.goto_waits() && !self.docker_goes {
             self.tick_task();
         }
         if self.pair_wanted.is_some() {
@@ -185,8 +190,11 @@ impl App {
             self.goto_waits() && self.task.take().is_some(),
             self.pair_wanted.take().is_some(),
             self.place_wanted.take().is_some(),
+            // (an answer that came just now would open a list under the key)
+            (self.docker.as_mut()).is_some_and(|p| p.forget_places()),
         ]
         .contains(&true);
+        self.docker_goes = false;
         if cancelled {
             self.status = Some(cd_cancelled_note().into());
         }
@@ -301,7 +309,10 @@ impl App {
             .as_mut()
             .filter(|p| p.panel == idx && p.older == Some(id))
         {
-            p.spot = spot;
+            // (on another computer now, the path is not of that place)
+            if p.spot.session == spot.session {
+                p.spot = spot;
+            }
             p.older = None;
         }
     }
@@ -478,11 +489,29 @@ impl App {
         res: Result<Landing, String>,
     ) {
         self.status = None;
+        let docker = std::mem::take(&mut self.docker_goes);
         if self.goto_is_stale(idx, spot, None) {
             return;
         }
+        let there = matches!(res, Ok(Landing::Dir(_) | Landing::Entry { .. }));
+        let before = self.panels[idx].loading.as_ref().map(|r| r.id);
+        // (Ctrl+G on a server's panel looks there: only the Docker window of
+        // this computer brings one back)
+        let away = docker && self.panels[idx].location.is_remote();
         match res {
             Err(e) => self.status = Some(e),
+            Ok(Landing::Dir(dir)) if away => {
+                self.change_computer(idx, Location::Local, dir, None);
+            }
+            Ok(Landing::Entry { dir, name, hidden }) if away => {
+                let note = self.show_hidden_for(idx, hidden, &name.to_string_lossy());
+                self.change_computer(idx, Location::Local, dir, Some(name));
+                self.report_missing = Some(idx);
+                if note.is_some() {
+                    self.mark_hidden_load(idx);
+                }
+                self.status = note;
+            }
             Ok(Landing::Dir(dir)) => {
                 let p = &self.panels[idx];
                 // (already there: the selection and the cursor stay)
@@ -498,6 +527,9 @@ impl App {
                 self.go_local_dir(idx, dir);
                 self.status = Some(not_found_note(&name.to_string_lossy()));
             }
+        }
+        if docker && there {
+            self.docker_went(idx, before);
         }
     }
 
@@ -571,6 +603,7 @@ impl App {
         res: Result<remote_ops::Goto, String>,
     ) {
         self.clear_cd_note();
+        let docker = std::mem::take(&mut self.docker_goes);
         if self.goto_is_stale(panel, spot, None) {
             return;
         }
@@ -579,13 +612,18 @@ impl App {
             .session()
             .is_some_and(|s| Arc::ptr_eq(s, session));
         let g = match res {
-            Ok(g) if same => g,
+            // (the window's own server: the panel may be somewhere else)
+            Ok(g) if same || docker => g,
             Ok(_) => {
                 self.status = None; // the panel left that host meanwhile
                 return;
             }
             Err(e) => {
-                self.status = Some(e);
+                self.status = Some(if docker {
+                    crate::compare_view::sanitize(&e)
+                } else {
+                    e
+                });
                 return;
             }
         };
@@ -603,15 +641,27 @@ impl App {
         let focus = g.focus.filter(|_| !g.missing);
         // (already there, nothing to put the cursor on: no reload, the
         // selection and the cursor stay)
-        if focus.is_none() && g.dir == self.panels[panel].cwd {
+        let before = self.panels[panel].loading.as_ref().map(|r| r.id);
+        if same && focus.is_none() && g.dir == self.panels[panel].cwd {
             self.status = note;
+            if docker {
+                self.docker_went(panel, before);
+            }
             return;
         }
         self.invalidate_probe();
         let has_focus = focus.is_some();
-        let id = self.next_id();
-        let req = self.panels[panel].begin_change_dir(id, g.dir, focus, LoadKind::Enter);
-        self.dispatch(panel, req);
+        if same {
+            let id = self.next_id();
+            let req = self.panels[panel].begin_change_dir(id, g.dir, focus, LoadKind::Enter);
+            self.dispatch(panel, req);
+        } else {
+            let to = Location::Remote(Arc::clone(session));
+            self.change_computer(panel, to, g.dir, focus);
+        }
+        if docker {
+            self.docker_went(panel, before);
+        }
         if has_focus {
             self.report_missing = Some(panel);
         }

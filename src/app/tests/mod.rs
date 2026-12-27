@@ -104,6 +104,9 @@ mod dircmp_app;
 #[path = "disk_usage_tests.rs"]
 mod disk_usage;
 
+#[path = "docker_places_tests.rs"]
+mod docker_places;
+
 #[path = "docker_tests.rs"]
 mod docker_pane;
 

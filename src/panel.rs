@@ -1028,7 +1028,7 @@ impl Panel {
     }
 
     /// [`Panel::begin_change_dir`] reading `dir` from `location` (None: here).
-    fn begin_change_dir_in(
+    pub fn begin_change_dir_in(
         &mut self,
         id: u64,
         dir: PathBuf,

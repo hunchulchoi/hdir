@@ -550,6 +550,9 @@ enum MenuKind {
         /// Set when `path` is on a remote host.
         session: Option<Arc<RemoteSession>>,
     },
+    /// Where a container comes from (`o` in the Docker window), parallel to
+    /// the menu items.
+    DockerPlaces(Vec<crate::docker_places::Place>),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -2391,6 +2394,8 @@ pub struct App {
     /// that is acted on.
     place_asked: Vec<(PathBuf, Instant)>,
     place_wanted: Option<PlaceChoice>,
+    /// The goto on its way is one of the Docker window's (`o`).
+    docker_goes: bool,
     pub place_check: PlaceCheck,
     pub cd_lookup: CdLookup,
     pub cd_wait: Duration,
@@ -2913,6 +2918,7 @@ impl App {
             place_rx,
             place_asked: Vec::new(),
             place_wanted: None,
+            docker_goes: false,
             pair_tx,
             pair_rx,
             pair_wanted: None,
@@ -3288,6 +3294,7 @@ mod cron_glue;
 mod delete_glue;
 mod dialog_glue;
 mod docker_glue;
+mod docker_places_glue;
 mod draw_glue;
 mod du_glue;
 mod edit_glue;
