@@ -146,6 +146,38 @@ fn the_top_folder_of_the_same_name_is_peeled() {
     assert_eq!(tree(&dest), Vec::<String>::new());
 }
 
+/// Someone makes the folder while the question waits for an answer.
+#[test]
+fn a_folder_that_appears_during_the_question_is_not_taken_for_a_new_one() {
+    let t = tempfile::tempdir().unwrap();
+    let zip = t.path().join("a.zip");
+    zip_at(&zip, &["a/x"]);
+    let dest = t.path().join("others");
+    let mut s = spec(&zip, &dest);
+    s.ask_bytes = 1;
+    let h = JobHandle::spawn_extract(s);
+    let start = Instant::now();
+    let report = 'end: loop {
+        for e in h.try_events() {
+            match e {
+                JobEvent::Large { .. } => {
+                    fs::create_dir(&dest).unwrap();
+                    fs::write(dest.join("x"), "mine").unwrap();
+                    h.answer(ConflictAnswer::Overwrite);
+                }
+                JobEvent::Conflict { .. } => h.answer(ConflictAnswer::Skip),
+                JobEvent::Finished { report } => break 'end report,
+                _ => {}
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "timeout");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(report.outcome, OpOutcome::Done);
+    assert_eq!(tree(&dest), ["a/", "a/x", "x"]);
+    assert_eq!(fs::read_to_string(dest.join("x")).unwrap(), "mine");
+}
+
 /// The archive's folder goes into a folder that has other things in it: its
 /// files are not strewn among them.
 #[test]

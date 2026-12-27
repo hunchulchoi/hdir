@@ -91,11 +91,18 @@ pub fn unpack_stem(name: &str, windows: bool) -> String {
         stem = stem.trim_end_matches(['.', ' ']);
     }
     if matches!(stem, "" | "." | "..") {
-        "archive".into()
-    } else if windows && !crate::untar::windows_part_ok(stem) {
-        format!("_{stem}")
-    } else {
-        stem.into()
+        return "archive".into();
+    }
+    if !windows || crate::untar::windows_part_ok(stem) {
+        return stem.into();
+    }
+    // (a file on a share can have a name Windows itself would not make)
+    let refused = |c: char| c < ' ' || r#"<>:"/\|?*"#.contains(c);
+    let stem = stem.replace(refused, "_");
+    match crate::untar::windows_part_ok(&stem) {
+        true => stem,
+        // a device
+        false => format!("_{stem}"),
     }
 }
 
@@ -1165,6 +1172,8 @@ mod tests {
             (" . .zip", " . ", "archive"),
             ("con.zip", "con", "_con"),
             ("LPT1.tar.gz", "LPT1", "_LPT1"),
+            ("a:b?.zip", "a:b?", "a_b_"),
+            ("con:.zip", "con:", "con_"),
         ] {
             assert_eq!(unpack_stem(name, false), unix, "{name}");
             assert_eq!(unpack_stem(name, true), windows, "{name}");

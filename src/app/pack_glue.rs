@@ -43,23 +43,31 @@ impl App {
         let called_so =
             |n: &OsString| crate::archive::kind_of(&file_name_of(&panel.path_of(n))).is_some();
         // (asked at every drawing of a menu: the listing is gone through only
-        // when the names are right)
+        // for several, all with the right names)
         if let Some(n) = names.iter().find(|n| !called_so(n)) {
             return Err(n.clone());
+        }
+        let is_file = |e: &crate::panel::Entry| {
+            matches!(
+                e.kind,
+                EntryKind::File
+                    | EntryKind::Symlink {
+                        target_is_dir: false
+                    }
+            )
+        };
+        if let ([one], Some(here)) = (names, panel.current())
+            && here.os_name == *one
+        {
+            return match is_file(here) {
+                true => Ok(vec![panel.path_of(one)]),
+                false => Err(one.clone()),
+            };
         }
         let wanted: std::collections::HashSet<&OsString> = names.iter().collect();
         let files: std::collections::HashSet<&OsString> = (panel.entries.iter())
             .chain(&panel.all)
-            .filter(|e| wanted.contains(&e.os_name))
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EntryKind::File
-                        | EntryKind::Symlink {
-                            target_is_dir: false
-                        }
-                )
-            })
+            .filter(|e| wanted.contains(&e.os_name) && is_file(e))
             .map(|e| &e.os_name)
             .collect();
         names

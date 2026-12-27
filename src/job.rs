@@ -812,22 +812,36 @@ fn unpack_whole(spec: &ExtractSpec, index: &crate::archive::Index, w: &mut Worke
             .unwrap_or_default()
     };
     let stem = crate::archive::unpack_stem(&name(archive), cfg!(windows));
-    let there = match folder_there(dest) {
+    // what is written, and whether that is the archive's own empty folder:
+    // the destination itself
+    let choose = |there: bool| {
+        let (inner, names) = crate::archive::whole_top(index, &name(dest), &stem, !there);
+        let plan = crate::archive::plan_extract(index, &inner, &names, cfg!(windows));
+        (plan, names.is_empty() && !inner.is_empty())
+    };
+    let mut there = match folder_there(dest) {
         Ok(t) => t,
         Err(why) => return OpReport::failed(why),
     };
-    let (inner, names) = crate::archive::whole_top(index, &name(dest), &stem, !there);
+    let (mut plan, mut empty_folder) = choose(there);
     let left = left_out(index);
-    // the archive's own empty folder is the destination itself
-    let empty_folder = names.is_empty() && !inner.is_empty();
-    if names.is_empty() && !empty_folder {
+    if plan.items.is_empty() && plan.refused.is_empty() && !empty_folder {
         return OpReport::failed(left.first().cloned().unwrap_or_else(|| {
             crate::i18n::t("비어 있는 압축 파일", "The archive is empty").into()
         }));
     }
-    let plan = crate::archive::plan_extract(index, &inner, &names, cfg!(windows));
     if !w.go_on(&plan, spec.ask_bytes) {
         return cancelled();
+    }
+    // the question may have waited for long: the folder can be there by now,
+    // with files of its own, or be gone
+    match folder_there(dest) {
+        Ok(now) if now != there => {
+            there = now;
+            (plan, empty_folder) = choose(there);
+        }
+        Ok(_) => {}
+        Err(why) => return OpReport::failed(why),
     }
     let disk = match dest.parent() {
         Some(parent) if !there => parent,
@@ -837,15 +851,10 @@ fn unpack_whole(spec: &ExtractSpec, index: &crate::archive::Index, w: &mut Worke
     if let Err(why) = crate::archive_io::check_room(&plan, &limits) {
         return OpReport::failed(why);
     }
-    let made = !there
-        && match crate::archive_io::make_dir_safely(dest) {
-            Ok(()) => true,
-            // made by someone else while the question waited
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dest.is_dir() => false,
-            Err(e) => {
-                return OpReport::failed(format!("{}: {e}", crate::platform::shown(dest)));
-            }
-        };
+    let made = !there;
+    if made && let Err(e) = crate::archive_io::make_dir_safely(dest) {
+        return OpReport::failed(format!("{}: {e}", crate::platform::shown(dest)));
+    }
     let mut report = w.write_plan(spec, &plan, made, &limits);
     report.skipped += left.len();
     report.warnings.extend(left);
