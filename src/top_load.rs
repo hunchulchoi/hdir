@@ -1,7 +1,6 @@
 //! How busy the computer is, beside its name in front of the Classic F-key
-//! bar: a cat that runs the faster the busier the processor is and sleeps
-//! while it has little to do (after RunCat), and the use of processor and
-//! memory in numbers.
+//! bar: dots that turn the faster the busier the processor is and stand while
+//! it has little to do, and the use of processor and memory in numbers.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +12,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoadStyle {
     #[default]
-    Cat,
-    /// Without the cat: nothing moves.
+    Spinner,
+    /// Without the dots: nothing moves.
     Numbers,
     Off,
 }
@@ -26,13 +25,12 @@ pub struct Load {
     pub mem: f32,
 }
 
-/// The cat, twelve dots by four in six cells of braille.
-const ASLEEP: &str = "⣠⣤⣤⣶⣴⣄";
-const RUN: [&str; 4] = ["⢑⢶⠶⠶⡷⡑", "⠒⡶⡶⢶⢷⠃", "⠊⠶⣶⣶⠷⠃", "⠑⣶⠶⠶⣷⠃"];
+/// One cell of braille with a gap that goes round.
+const TURN: [char; 8] = ['⣷', '⣯', '⣟', '⡿', '⢿', '⣻', '⣽', '⣾'];
 
-/// The cat gets up at the first and lies down below the second.
-const WAKES: f32 = 10.0;
-const SLEEPS: f32 = 6.0;
+/// The dots start to turn at the first and stop below the second.
+const STARTS: f32 = 10.0;
+const STOPS: f32 = 6.0;
 /// From the first on the use is shown as an alarm, until it is below the
 /// second. Memory is well filled on a healthy computer.
 const CPU_HOT: (f32, f32) = (85.0, 75.0);
@@ -55,19 +53,19 @@ fn latch(was: bool, value: f32, limits: (f32, f32)) -> bool {
     value >= if was { limits.1 } else { limits.0 }
 }
 
-/// How long the cat stays in one position: 2 a second when it just got up,
-/// 10 a second when the processor has all it can do.
+/// How long one step takes: 2 a second when the dots just started, 10 a
+/// second when the processor has all it can do.
 fn step(cpu: f32) -> Duration {
-    let busy = ((cpu - WAKES) / (100.0 - WAKES)).clamp(0.0, 1.0);
+    let busy = ((cpu - STARTS) / (100.0 - STARTS)).clamp(0.0, 1.0);
     Duration::from_secs_f32(1.0 / (2.0 + 8.0 * busy))
 }
 
 /// How much room the cell takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// The cat and named numbers.
+    /// The dots and named numbers.
     Full,
-    /// The cat alone, or the two numbers without the cat.
+    /// The dots alone, or the two numbers without them.
     Small,
 }
 
@@ -80,7 +78,7 @@ pub struct TopLoad {
     load: Option<Load>,
     cpu_hot: bool,
     mem_hot: bool,
-    awake: bool,
+    turns: bool,
     frame: usize,
     stepped: Option<Instant>,
     /// The cell is in the last picture. Nothing is measured without.
@@ -97,7 +95,7 @@ impl Default for TopLoad {
             load: None,
             cpu_hot: false,
             mem_hot: false,
-            awake: false,
+            turns: false,
             frame: 0,
             stepped: None,
             seen: Arc::new(AtomicBool::new(true)),
@@ -157,7 +155,7 @@ impl TopLoad {
         self.seen.store(self.drawn.take(), Ordering::Relaxed);
     }
 
-    /// Take what was measured and move the cat; true when the picture has to
+    /// Take what was measured and turn the dots; true when the picture has to
     /// be drawn again. `still`: something is over the files, which must not
     /// be drawn again without need (a key that comes meanwhile would not
     /// count as an answer to it).
@@ -177,7 +175,7 @@ impl TopLoad {
             };
             self.cpu_hot = latch(self.cpu_hot, load.cpu, CPU_HOT);
             self.mem_hot = latch(self.mem_hot, load.mem, MEM_HOT);
-            self.awake = latch(self.awake, load.cpu, (WAKES, SLEEPS));
+            self.turns = latch(self.turns, load.cpu, (STARTS, STOPS));
             self.load = Some(load);
         }
         if gone {
@@ -187,38 +185,40 @@ impl TopLoad {
             return false;
         }
         let mut changed = self.numbers() != before;
-        if style == LoadStyle::Cat
-            && self.awake
+        if style == LoadStyle::Spinner
+            && self.turns
             && let Some(load) = self.load
             && self
                 .stepped
                 .is_none_or(|at| now.saturating_duration_since(at) >= step(load.cpu))
         {
-            self.frame = (self.frame + 1) % RUN.len();
+            self.frame = (self.frame + 1) % TURN.len();
             self.stepped = Some(now);
             changed = true;
         }
         changed
     }
 
-    /// All of the cell but the cat's position.
-    fn numbers(&self) -> ([String; 2], bool, bool, bool) {
+    /// All of the cell but the dots: the numbers and which are an alarm.
+    fn numbers(&self) -> ([String; 2], bool, bool) {
         let of = |v: Option<f32>| v.map_or_else(|| " --%".into(), |v| format!("{v:>3.0}%"));
         let both = [self.load.map(|l| l.cpu), self.load.map(|l| l.mem)].map(of);
-        (both, self.cpu_hot, self.mem_hot, self.awake)
+        (both, self.cpu_hot, self.mem_hot)
     }
 
     /// The cell, always as wide in one style and form, whatever is measured.
     pub fn pieces(&self, style: LoadStyle, form: Form) -> Vec<Piece> {
-        let ([cpu, mem], cpu_hot, mem_hot, awake) = self.numbers();
-        let cat = if awake { RUN[self.frame] } else { ASLEEP };
+        let ([cpu, mem], cpu_hot, mem_hot) = self.numbers();
+        let dots = TURN[self.frame];
         match (style, form) {
             (LoadStyle::Off, _) => Vec::new(),
-            (LoadStyle::Cat, Form::Full) => vec![
-                (format!(" {cat} CPU {cpu} "), cpu_hot),
+            (LoadStyle::Spinner, Form::Full) => vec![
+                (format!(" [ {dots} ] CPU {cpu} "), cpu_hot),
                 (format!("RAM {mem} "), mem_hot),
             ],
-            (LoadStyle::Cat, Form::Small) => vec![(format!(" {cat} "), cpu_hot || mem_hot)],
+            (LoadStyle::Spinner, Form::Small) => {
+                vec![(format!(" [ {dots} ] "), cpu_hot || mem_hot)]
+            }
             (LoadStyle::Numbers, Form::Full) => vec![
                 (format!(" CPU {cpu} "), cpu_hot),
                 (format!("RAM {mem} "), mem_hot),

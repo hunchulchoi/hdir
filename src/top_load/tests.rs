@@ -7,7 +7,7 @@ fn text(top: &TopLoad, style: LoadStyle, form: Form) -> String {
 }
 
 fn hot(top: &TopLoad) -> Vec<bool> {
-    let pieces = top.pieces(LoadStyle::Cat, Form::Full);
+    let pieces = top.pieces(LoadStyle::Spinner, Form::Full);
     pieces.into_iter().map(|(_, hot)| hot).collect()
 }
 
@@ -20,19 +20,19 @@ fn fed() -> (std::sync::mpsc::Sender<Load>, TopLoad) {
 fn a_cell_keeps_its_width_whatever_is_measured() {
     let (tx, mut top) = fed();
     let t0 = Instant::now();
-    let styles = [LoadStyle::Cat, LoadStyle::Numbers];
+    let styles = [LoadStyle::Spinner, LoadStyle::Numbers];
     let widths =
         |top: &TopLoad| styles.map(|s| [Form::Full, Form::Small].map(|f| text(top, s, f).width()));
-    assert_eq!(widths(&top), [[26, 8], [19, 11]]);
+    assert_eq!(widths(&top), [[25, 7], [19, 11]]);
     for (i, cpu) in [0.0, 9.9, 55.5, 99.7, 100.0].into_iter().enumerate() {
         tx.send(Load { cpu, mem: 100.0 }).unwrap();
         for n in 0..5 {
             top.tick(
                 t0 + Duration::from_secs((i * 5 + n) as u64),
-                LoadStyle::Cat,
+                LoadStyle::Spinner,
                 false,
             );
-            assert_eq!(widths(&top), [[26, 8], [19, 11]], "{cpu}");
+            assert_eq!(widths(&top), [[25, 7], [19, 11]], "{cpu}");
         }
     }
     assert!(top.pieces(LoadStyle::Off, Form::Full).is_empty());
@@ -56,37 +56,61 @@ fn the_numbers_are_dashes_until_something_is_measured() {
         " CPU   7% RAM  72% "
     );
     assert_eq!(text(&top, LoadStyle::Numbers, Form::Small), "   7%  72% ");
-    assert!(text(&top, LoadStyle::Cat, Form::Small).contains(ASLEEP));
+    assert_eq!(text(&top, LoadStyle::Spinner, Form::Small), " [ ⣷ ] ");
+    assert_eq!(
+        text(&top, LoadStyle::Spinner, Form::Full),
+        " [ ⣷ ] CPU   7% RAM  72% "
+    );
 }
 
 #[test]
-fn the_cat_sleeps_without_work_and_runs_faster_with_more() {
+fn the_dots_stand_without_work_and_turn_faster_with_more() {
     let (tx, mut top) = fed();
     let t0 = Instant::now();
-    // positions in ten seconds, looked at as often as the main loop does
+    // steps in ten seconds, looked at as often as the main loop does
     let mut run = |from: u64, cpu: f32| {
         tx.send(Load { cpu, mem: 50.0 }).unwrap();
         let at = |i: u64| t0 + Duration::from_secs(from) + Duration::from_millis(i * 50);
-        top.tick(at(0), LoadStyle::Cat, false);
+        top.tick(at(0), LoadStyle::Spinner, false);
         (1..200)
-            .filter(|&i| top.tick(at(i), LoadStyle::Cat, false))
+            .filter(|&i| top.tick(at(i), LoadStyle::Spinner, false))
             .count()
     };
-    assert_eq!(run(0, 5.0), 0, "nothing is drawn for a cat that sleeps");
+    assert_eq!(run(0, 5.0), 0, "nothing is drawn while they stand");
     let (slow, half, full) = (run(100, 12.0), run(200, 50.0), run(300, 100.0));
     assert!(
         slow >= 15 && slow < half && half < full,
         "{slow} {half} {full}"
     );
     assert!(full <= 100, "no more than ten a second: {full}");
-    // it lies down later than it gets up
+    // they stop later than they start
     assert!(run(400, 8.0) > 0);
     assert_eq!(run(500, 5.0), 0);
     assert_eq!(run(600, 8.0), 0);
 }
 
+/// One dot less than all, and the gap goes round.
 #[test]
-fn without_the_cat_only_new_numbers_are_drawn() {
+fn the_gap_in_the_dots_goes_round() {
+    let (tx, mut top) = fed();
+    let t0 = Instant::now();
+    tx.send(Load {
+        cpu: 100.0,
+        mem: 50.0,
+    })
+    .unwrap();
+    let turn: String = (0..9)
+        .map(|i| {
+            top.tick(t0 + Duration::from_secs(i), LoadStyle::Spinner, false);
+            let cell = text(&top, LoadStyle::Spinner, Form::Small);
+            cell.chars().nth(3).unwrap()
+        })
+        .collect();
+    assert_eq!(turn, "⣯⣟⡿⢿⣻⣽⣾⣷⣯");
+}
+
+#[test]
+fn without_the_dots_only_new_numbers_are_drawn() {
     let (tx, mut top) = fed();
     let t0 = Instant::now();
     let mut tick = |s: u64| top.tick(t0 + Duration::from_secs(s), LoadStyle::Numbers, false);
@@ -116,7 +140,7 @@ fn a_high_use_is_an_alarm_that_does_not_flicker() {
     let (tx, mut top) = fed();
     let mut after = |cpu: f32, mem: f32| {
         tx.send(Load { cpu, mem }).unwrap();
-        top.tick(Instant::now(), LoadStyle::Cat, false);
+        top.tick(Instant::now(), LoadStyle::Spinner, false);
         hot(&top)
     };
     assert_eq!(after(84.0, 89.0), [false, false]);
@@ -135,13 +159,19 @@ fn a_cell_that_is_not_seen_or_stands_still_draws_nothing() {
         mem: 50.0,
     })
     .unwrap();
-    assert!(!top.tick(t0, LoadStyle::Cat, true), "a question is open");
+    assert!(
+        !top.tick(t0, LoadStyle::Spinner, true),
+        "a question is open"
+    );
     assert!(!top.tick(t0, LoadStyle::Off, false));
     top.end_picture();
-    assert!(!top.tick(t0, LoadStyle::Cat, false), "the viewer is open");
+    assert!(
+        !top.tick(t0, LoadStyle::Spinner, false),
+        "the viewer is open"
+    );
     top.note_seen();
     top.end_picture();
-    assert!(top.tick(t0, LoadStyle::Cat, false));
+    assert!(top.tick(t0, LoadStyle::Spinner, false));
 }
 
 #[test]

@@ -101,7 +101,7 @@ impl App {
         let window = self.tick_job_window() | finder;
         let asking = self.tick_quit_block() | self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
-        let cat = self.tick_top_load();
+        let load = self.tick_top_load();
         let news = job
             || window
             || asking
@@ -114,8 +114,8 @@ impl App {
             || pumped
             || splash
             || told;
-        self.cat_only = cat && !news;
-        news || cat
+        self.load_only = load && !news;
+        news || load
     }
 
     /// Drop the start screen when something else is open: that wins, and the

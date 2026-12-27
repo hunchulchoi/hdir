@@ -528,7 +528,7 @@ impl Default for UiConfig {
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
             show_host: true,
-            show_load: LoadStyle::Cat,
+            show_load: LoadStyle::Spinner,
             host_fg: None,
             host_bg: None,
             single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
@@ -595,12 +595,12 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 )),
             },
             "show_load" => match (val.as_bool(), val.as_str()) {
-                (Some(true), _) | (_, Some("cat")) => out.show_load = LoadStyle::Cat,
+                (Some(true), _) | (_, Some("spinner" | "cat")) => out.show_load = LoadStyle::Spinner,
                 (_, Some("numbers")) => out.show_load = LoadStyle::Numbers,
                 (Some(false), _) => out.show_load = LoadStyle::Off,
                 _ => warnings.push(crate::tr!(
-                    "config: [ui] show_load는 \"cat\"/\"numbers\"/true/false여야 함, 무시",
-                    "config: [ui] show_load must be \"cat\", \"numbers\", true or false, ignored"
+                    "config: [ui] show_load는 \"spinner\"/\"numbers\"/true/false여야 함, 무시",
+                    "config: [ui] show_load must be \"spinner\", \"numbers\", true or false, ignored"
                 )),
             },
             "host_fg" | "host_bg" => {
@@ -3025,12 +3025,14 @@ cmd = "x {}"
     }
 
     #[test]
-    fn ui_show_load_is_the_cat_the_numbers_or_nothing() {
-        use LoadStyle::{Cat, Numbers, Off};
-        assert_eq!(ui_of("").0.show_load, Cat);
+    fn ui_show_load_is_the_dots_the_numbers_or_nothing() {
+        use LoadStyle::{Numbers, Off, Spinner};
+        assert_eq!(ui_of("").0.show_load, Spinner);
         for (text, want) in [
-            ("\"cat\"", Cat),
-            ("true", Cat),
+            ("\"spinner\"", Spinner),
+            // (what 0.1.32 had and called it)
+            ("\"cat\"", Spinner),
+            ("true", Spinner),
             ("\"numbers\"", Numbers),
             ("false", Off),
         ] {
@@ -3039,7 +3041,7 @@ cmd = "x {}"
         }
         for text in ["\"dog\"", "3"] {
             let (ui, w) = ui_of(&format!("[ui]\nshow_load = {text}\n"));
-            assert_eq!(ui.show_load, Cat);
+            assert_eq!(ui.show_load, Spinner);
             assert!(w.iter().any(|w| w.contains("show_load")), "{w:?}");
         }
     }

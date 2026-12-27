@@ -1312,8 +1312,8 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
-# 그 옆의 CPU·메모리 사용량: "cat"(기본, CPU가 바쁠수록 빨리 달리고 한가하면 자는 고양이), "numbers"(숫자만), false(끔)
-show_load = "cat"
+# 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔)
+show_load = "spinner"
 # 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
 # host_fg = "white"
 # host_bg = "#AA0000"
@@ -1473,25 +1473,25 @@ Where there is no internet, or nothing may go out, write `offline_mode = true` a
 
 ### 맨 윗줄의 CPU·메모리 사용량
 
-클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 작은 고양이와 사용량이 나옵니다.
+클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 `[ ⣷ ] CPU  29% RAM  58%`처럼 도는 점과 사용량이 나옵니다.
 
-- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
+- 점은 CPU가 바쁠수록 빨리 돕니다(10%부터 1초에 두 칸, 100%에서 열 칸. 한 바퀴는 여덟 칸). CPU가 한가하면 멈추고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
 - hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
-- 고양이는 점자 문자로 그립니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요.
+- 점은 점자 문자입니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요. 0.1.32의 고양이 대신 나오며, 설정에 적어 둔 `"cat"`은 `"spinner"`와 같습니다.
 
 ### Processor and memory in the top row
 
-A small cat and the use of processor and memory stand beside the computer's name in the Classic screen's top row.
+Dots that turn and the use of processor and memory stand beside the computer's name in the Classic screen's top row, as in `[ ⣷ ] CPU  29% RAM  58%`.
 
-- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
+- The dots turn the faster the busier the processor is (from two steps a second at 10% to ten at 100%; eight make a turn). They stop while there is little to do, and then nothing is drawn for them. They also stop while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
 - The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
-- `[ui] show_load`: `"cat"` (default), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
+- `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 
 ## SSH 원격 패널
 
