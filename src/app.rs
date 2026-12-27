@@ -1644,6 +1644,14 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     None
 }
 
+/// The viewer that was open when the README came over it.
+struct ViewerBack {
+    viewer: Viewer,
+    readonly: Option<ViewerReadOnly>,
+    session: Option<Arc<RemoteSession>>,
+    load: Option<ViewerLoad>,
+}
+
 /// Why the open viewer refuses F4 editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewerReadOnly {
@@ -1996,6 +2004,7 @@ pub struct App {
     viewer_session: Option<Arc<RemoteSession>>,
     /// The viewer shows a file inside an archive or a bundled doc: no editing.
     viewer_readonly: Option<ViewerReadOnly>,
+    viewer_back: Option<Box<ViewerBack>>,
     /// The log follow pane (`tail -f`): the other panel's half, or the whole
     /// screen. Read-only, so quitting never asks because of it.
     pub follow: Option<FollowPane>,
@@ -2658,6 +2667,7 @@ impl App {
             viewer_load: None,
             viewer_session: None,
             viewer_readonly: None,
+            viewer_back: None,
             follow: None,
             du: None,
             monitor: None,

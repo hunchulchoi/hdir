@@ -504,7 +504,7 @@ fn help_f2_and_ctrl_r_open_bundled_readme_in_readonly_viewer() {
         app.handle_key(key);
         assert!(app.screen.is_none(), "help closes when README opens");
         let v = app.viewer.as_ref().expect("README viewer should open");
-        assert_eq!(v.path, PathBuf::from("README.md"));
+        assert_eq!(v.path, PathBuf::from("(hdir)/README.md"));
         let raw = match &v.content {
             crate::viewer::Content::Text { lines, truncated } => {
                 assert!(!truncated);
@@ -536,7 +536,7 @@ fn the_leader_menu_opens_the_bundled_readme() {
         press(&mut app, KeyCode::Char(c));
     }
     let v = app.viewer.as_ref().expect("README viewer should open");
-    assert_eq!(v.path, PathBuf::from("README.md"));
+    assert_eq!(v.path, PathBuf::from("(hdir)/README.md"));
     // the menus dim what the viewer refuses, with the same reason
     let why = app.why_not(Context::Viewer, Action::Edit);
     assert!(why.is_some_and(|w| w.contains("내장 문서")));
@@ -567,6 +567,96 @@ fn help_f3_and_ctrl_o_open_readme_url_in_browser() {
             spawns[0].iter().any(|a| a == crate::README_URL),
             "{spawns:?}"
         );
+    }
+}
+
+/// A browser that cannot be started, or one that ends with an error.
+struct NoBrowser(Result<Option<i32>, String>);
+
+impl crate::launcher::Launcher for NoBrowser {
+    fn run(&self, _argv: &[OsString], _cwd: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn spawn_detached(&self, _argv: &[OsString], _cwd: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn spawn_watched(
+        &self,
+        _argv: &[OsString],
+        _cwd: &Path,
+        on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
+    ) -> Result<(), String> {
+        on_exit(self.0.clone()?);
+        Ok(())
+    }
+    fn wait_key(&self) {}
+}
+
+#[test]
+fn a_browser_that_does_not_open_leaves_the_address_to_read() {
+    let mut cases = vec![(Err("os error 2".to_string()), "os error 2")];
+    if cfg!(not(windows)) {
+        cases.push((Ok(Some(3)), "3"));
+    }
+    for (end, want) in cases {
+        let (_t, mut app) = fixture();
+        app.launcher = Arc::new(NoBrowser(end));
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::F(3));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let said = |app: &App| {
+            let s = app.status.clone().unwrap_or_default();
+            s.contains(crate::README_URL) && s.contains(want)
+        };
+        while !said(&app) {
+            assert!(Instant::now() < deadline, "{want}: {:?}", app.status);
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// F1 and F2 while a file is read: it comes back where it was, also one that
+/// was still loading.
+#[test]
+fn the_file_that_was_viewed_comes_back_after_the_readme() {
+    for loaded in [true, false] {
+        let (t, mut app) = fixture();
+        let path = t.path().join("long.txt");
+        let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        fs::write(&path, text).unwrap();
+        app.view_path(path.clone());
+        let load = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.viewer_load.is_some() {
+                assert!(Instant::now() < deadline);
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        if loaded {
+            load(&mut app);
+            draw_text(&mut app, 80, 24);
+            press(&mut app, KeyCode::PageDown);
+        }
+        let before = draw_text(&mut app, 80, 24);
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::F(2));
+        // the README over itself is one README
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::F(2));
+        assert_ne!(app.viewer.as_ref().unwrap().path, path);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.viewer.as_ref().unwrap().path, path, "{loaded}");
+        assert_eq!(app.why_not(Context::Viewer, Action::Edit), None);
+        if loaded {
+            assert_eq!(draw_text(&mut app, 80, 24), before, "where it was");
+        } else {
+            load(&mut app);
+            assert!(draw_text(&mut app, 80, 24).contains("line 0"));
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.viewer.is_none());
     }
 }
 

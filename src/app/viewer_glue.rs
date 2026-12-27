@@ -71,14 +71,26 @@ impl App {
         self.start_viewer_load(path);
     }
 
-    /// Open the bundled `README.md` in the built-in Markdown viewer (read-only).
+    /// Open the bundled `README.md` in the built-in Markdown viewer
+    /// (read-only). The file that was being viewed comes back after it.
     pub(super) fn open_bundled_readme(&mut self) {
         self.status = None;
+        if self.viewer_readonly != Some(ViewerReadOnly::BundledDoc) {
+            self.viewer_back = self.viewer.take().map(|viewer| {
+                Box::new(ViewerBack {
+                    viewer,
+                    readonly: self.viewer_readonly,
+                    session: self.viewer_session.take(),
+                    load: self.viewer_load.take(),
+                })
+            });
+        }
         self.viewer_session = None;
         self.viewer_load = None;
         self.viewer_readonly = Some(ViewerReadOnly::BundledDoc);
         self.viewer = Some(Viewer::from_markdown(
-            PathBuf::from("README.md"),
+            // (no file: nothing may read or edit one of this name)
+            PathBuf::from("(hdir)/README.md"),
             crate::BUNDLED_README,
         ));
     }
@@ -189,6 +201,16 @@ impl App {
     }
 
     fn close_viewer(&mut self) {
+        if self.viewer_readonly == Some(ViewerReadOnly::BundledDoc)
+            && let Some(back) = self.viewer_back.take()
+        {
+            self.viewer = Some(back.viewer);
+            self.viewer_readonly = back.readonly;
+            self.viewer_session = back.session;
+            self.viewer_load = back.load;
+            return;
+        }
+        self.viewer_back = None;
         self.viewer = None;
         self.viewer_readonly = None;
         self.viewer_session = None;
