@@ -32,7 +32,6 @@ use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
 use crate::packages_npm::{is_public, offline_why, questions};
-use crate::packages_py;
 use crate::packages_run::{Runner, audit, check_npm, fetch, npm_registries, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;

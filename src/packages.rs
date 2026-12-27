@@ -1002,7 +1002,7 @@ pub(crate) mod tests {
     fn managers_are_found_by_their_programs_the_systems_own_first() {
         let have = |l: &'static [&'static str]| move |p: &str| l.contains(&p);
         let all = &["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
-        use Manager::{Apt, Brew, Dnf, Npm};
+        use Manager::{Apt, Brew, Dnf, Npm, Pipx, Uv};
         assert_eq!(managers(have(all), true), [Brew, Apt, Dnf]);
         assert_eq!(managers(have(all), false), [Apt, Dnf, Brew]);
         // half of a manager is none
