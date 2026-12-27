@@ -2,7 +2,7 @@
 //! that reaches the package manager and the reading of the list. Everything
 //! here blocks: a worker thread only.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use crate::docker_run::run_capped;
 use crate::i18n::t;
 use crate::monitor_remote::run_streamed_tail;
 use crate::packages::{
-    Kind, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
+    Kind, Listing, MAX_LINES, Manager, NpmSetup, PROGRAMS, Package, PackagesError, apt_index_args,
     apt_installed_args, apt_manual_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
     brew_installed_args, brew_outdated_args, brew_repository_args, classify, dnf_check_args,
     dnf_holds_args, dnf_installed_args, dnf_userinstalled_args, field, managers,
@@ -28,9 +28,10 @@ use crate::packages_audit::{
 use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
 };
+use crate::packages_npm;
 use crate::packages_search::{
-    Found, Results, brew_list_args, mark_installed, order, parse_found, parse_winget_found,
-    search_args, text_notes,
+    Found, Results, brew_list_args, mark_installed, npm_found, order, parse_found,
+    parse_winget_found, search_args, text_notes,
 };
 use crate::packages_winget::{self, NOTHING_FOUND};
 use crate::remote::SshTarget;
@@ -125,8 +126,13 @@ impl LocalRunner {
     /// started in, whose files must not choose what runs.
     fn find(&self, program: &str) -> Option<PathBuf> {
         let there = self.dirs.iter().filter(|d| d.is_absolute());
-        let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-        there.map(|d| d.join(&file)).find(|p| runs(p))
+        let mut files = vec![format!("{program}{}", std::env::consts::EXE_SUFFIX)];
+        // a batch file on Windows (Rust starts it, and refuses words that
+        // `cmd` would read as something else)
+        files.extend((cfg!(windows) && program == "npm").then(|| "npm.cmd".to_string()));
+        there
+            .flat_map(|d| files.iter().map(|f| d.join(f)))
+            .find(|p| runs(p))
     }
 }
 
@@ -155,8 +161,9 @@ impl Runner for LocalRunner {
 
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
         if cfg!(windows) {
-            let there = self.find("winget").map(|_| Manager::Winget);
-            return Ok(there.into_iter().collect());
+            let all = [("winget", Manager::Winget), ("npm", Manager::Npm)];
+            let there = all.into_iter().filter(|(p, _)| self.find(p).is_some());
+            return Ok(there.map(|(_, m)| m).collect());
         }
         Ok(managers(
             |p| self.find(p).is_some(),
@@ -173,7 +180,7 @@ impl Runner for LocalRunner {
         };
         let full: Vec<OsString> = ["/bin/sh", "-c", READ_SCRIPT, "sh"]
             .iter()
-            .filter(|_| cfg!(unix)) // there is no brew on Windows
+            .filter(|_| cfg!(unix)) // no shell and no brew on Windows
             .map(OsString::from)
             .chain([program.into_os_string()])
             .chain(args.iter().map(OsString::from))
@@ -334,6 +341,155 @@ pub fn root_of(r: &dyn Runner, cancel: &AtomicBool) -> Option<bool> {
     said.trim().parse::<u32>().ok().map(|uid| uid == 0)
 }
 
+/// Ends with 0 when its argument, or the nearest folder above it that is
+/// there, can be written, and with 1 when not.
+const WRITES: &str = "d=$1; while [ ! -e \"$d\" ]; do d=$(dirname -- \"$d\"); done; [ -w \"$d\" ]";
+
+/// Whether the commands of `manager` go without `sudo`; `None`: not known.
+/// npm's need it only where its folder is not the person's.
+pub fn root_for(r: &dyn Runner, manager: Manager, cancel: &AtomicBool) -> Option<bool> {
+    if manager != Manager::Npm {
+        return root_of(r, cancel);
+    }
+    if cfg!(windows) && r.host().is_none() {
+        return Some(true);
+    }
+    let root = npm_root(&r.run(&packages_npm::root_args(), READ_TIMEOUT, cancel));
+    if !root.starts_with('/') {
+        return Some(true);
+    }
+    let out = r.run(
+        &words(&["sh", "-c", WRITES, "sh", &root]),
+        READ_TIMEOUT,
+        cancel,
+    );
+    match out.code {
+        Some(1) => root_of(r, cancel),
+        // not known: npm says so itself when it may not write
+        _ => Some(true),
+    }
+}
+
+/// The folder of the global packages; empty: not known.
+fn npm_root(out: &CmdOutput) -> String {
+    let said = String::from_utf8_lossy(&out.stdout);
+    let root = said.lines().next().unwrap_or("").trim();
+    match out.code {
+        Some(0) => root.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// npm's list, and what it is set up to. Nothing goes to the network.
+fn fetch_npm(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, PackagesError> {
+    let run = |argv: Vec<String>| r.run(&argv, READ_TIMEOUT, cancel);
+    // each starts a node: at the same time
+    let (list, root, common) = std::thread::scope(|s| {
+        let root = s.spawn(|| run(packages_npm::root_args()));
+        let common = s.spawn(|| run(packages_npm::registry_args()));
+        let list = run(packages_npm::list_args());
+        let none = |_| CmdOutput::default();
+        (
+            list,
+            root.join().unwrap_or_else(none),
+            common.join().unwrap_or_else(none),
+        )
+    });
+    let mut packages = packages_npm::parse_installed(list.code, &list.stdout, &list.stderr)?;
+    let mut setup = NpmSetup {
+        root: field(&npm_root(&root)),
+        ..NpmSetup::default()
+    };
+    setup.registries.read_common(common.code, &common.stdout);
+    let ids: Vec<String> = packages.iter().map(|p| p.id.clone()).collect();
+    if let Some(argv) = packages_npm::scope_args(&ids)
+        && !cancel.load(Ordering::SeqCst)
+    {
+        let out = run(argv);
+        setup.registries.read_scopes(&ids, out.code, &out.stdout);
+    }
+    sort(&mut packages);
+    Ok(Listing {
+        // with nothing installed there is nothing newer
+        checked: packages.is_empty(),
+        packages,
+        npm: Some(setup),
+        ..Listing::default()
+    })
+}
+
+/// The list of [`fetch`] for npm with the newer versions marked, as the
+/// registries in `agreed` (hosts) tell them. **Sends them the names** of what
+/// is installed; no other registry is asked. The notes are about this check
+/// alone.
+pub fn check_npm(
+    r: &dyn Runner,
+    mut packages: Vec<Package>,
+    setup: &NpmSetup,
+    agreed: &BTreeSet<String>,
+    cancel: &AtomicBool,
+) -> Listing {
+    let all = packages_npm::questions(&packages, &setup.registries);
+    for p in &mut packages {
+        p.available = None;
+    }
+    let mut notes = Vec::new();
+    let mut checked = all.unknown.is_empty();
+    if !checked {
+        let names = all.unknown.join(" ");
+        notes.push(crate::tr!(
+            "저장소를 알 수 없어 새 버전을 묻지 않음: {names}",
+            "Registry not known, not asked for newer versions: {names}"
+        ));
+    }
+    let mut unread = 0;
+    for (host, ids) in &all.hosts {
+        if !agreed.contains(host) {
+            checked = false;
+            let n = ids.len();
+            notes.push(crate::tr!(
+                "{host}에는 묻지 않음 ({n}개)",
+                "{host} was not asked ({n} packages)"
+            ));
+            continue;
+        }
+        let Some(argv) = packages_npm::outdated_args(ids) else {
+            continue;
+        };
+        if cancel.load(Ordering::SeqCst) {
+            checked = false;
+            break;
+        }
+        let out = r.run(&argv, DNF_CHECK_TIMEOUT, cancel);
+        match packages_npm::mark_outdated(&mut packages, out.code, &out.stdout, &out.stderr) {
+            Ok(n) => unread += n,
+            Err(e) => {
+                checked = false;
+                notes.push(format!("{host}: {}", unchecked(e)));
+            }
+        }
+    }
+    if unread > 0 {
+        checked = false;
+        notes.push(unread_newer(unread));
+    }
+    if !all.elsewhere.is_empty() {
+        let names = all.elsewhere.join(" ");
+        notes.push(crate::tr!(
+            "저장소에서 온 것이 아니라 묻지 않음: {names}",
+            "Not from a registry, not asked about: {names}"
+        ));
+    }
+    sort(&mut packages);
+    Listing {
+        packages,
+        notes,
+        checked,
+        npm: Some(setup.clone()),
+        ..Listing::default()
+    }
+}
+
 /// `command` on the server, on a terminal where `sudo` and the manager can
 /// ask.
 pub fn server_argv(target: &SshTarget, command: &[String]) -> Vec<OsString> {
@@ -374,6 +530,14 @@ fn installed(
             let (list, unread) = winget_installed(r, cancel)?;
             short |= unread > 0;
             ids(list)
+        }
+        Manager::Npm => {
+            let out = r.run(&packages_npm::list_args(), READ_TIMEOUT, cancel);
+            ids(packages_npm::parse_installed(
+                out.code,
+                &out.stdout,
+                &out.stderr,
+            )?)
         }
     };
     Ok((there, short))
@@ -430,6 +594,7 @@ fn fetch_winget(r: &dyn Runner, cancel: &AtomicBool) -> Result<Listing, Packages
         checked: unread == 0,
         held_back: false,
         pins_unread,
+        npm: None,
     })
 }
 
@@ -523,6 +688,10 @@ pub fn search(
         let printed = String::from_utf8_lossy(&out.stdout);
         let no_match = |what: &str| said.contains(what) || printed.contains(what);
         match out.code {
+            code if manager == Manager::Npm => {
+                let names = packages_npm::parse_found(code, &out.stdout, &out.stderr)?;
+                found = npm_found(names);
+            }
             Some(0) if manager == Manager::Winget => {
                 let read = parse_winget_found(&out.stdout);
                 (found, unread) = read.ok_or(PackagesError::Unreadable)?;
@@ -599,6 +768,10 @@ pub fn audit(
         Manager::Winget => other(t(
             "winget은 취약점 검사를 지원하지 않음",
             "winget has no way to check for vulnerabilities",
+        )),
+        Manager::Npm => other(t(
+            "npm audit은 전역 패키지를 검사하지 않음",
+            "npm audit does not check global packages",
         )),
         Manager::Brew => {
             let out = r.run(&brew_vulns_args(), limit, cancel);
@@ -870,6 +1043,13 @@ fn cut(out: &[u8]) -> bool {
     out.len() >= OUTPUT_CAP || out.iter().filter(|&&b| b == b'\n').count() > MAX_LINES
 }
 
+fn unread_newer(unread: usize) -> String {
+    crate::tr!(
+        "새 버전 {unread}줄을 알아보지 못함: 업데이트가 더 있을 수 있음",
+        "{unread} lines about newer versions were not understood: there may be more updates"
+    )
+}
+
 fn cut_newer() -> String {
     crate::tr!(
         "새 버전 출력이 너무 커서 잘림: 업데이트가 더 있을 수 있음",
@@ -887,6 +1067,7 @@ pub fn fetch(
 ) -> Result<Listing, PackagesError> {
     let (argv, parse): (_, fn(&[u8]) -> _) = match manager {
         Manager::Winget => return fetch_winget(r, cancel),
+        Manager::Npm => return fetch_npm(r, cancel),
         Manager::Brew => (brew_installed_args(), parse_brew_installed),
         Manager::Apt => (apt_installed_args(), parse_apt_installed),
         Manager::Dnf => (dnf_installed_args(), parse_rpm_installed),
@@ -948,14 +1129,14 @@ pub fn fetch(
                     notes.extend(holds);
                 }
             }
-            Manager::Winget => {}
+            Manager::Winget | Manager::Npm => {}
         }
     }
     // brew's own list says it, winget does not know it
     let asked = match manager {
         Manager::Apt => Some(apt_manual_args()),
         Manager::Dnf => Some(dnf_userinstalled_args()),
-        Manager::Brew | Manager::Winget => None,
+        Manager::Brew | Manager::Winget | Manager::Npm => None,
     };
     if let Some(argv) = asked
         && !closed()
@@ -980,10 +1161,7 @@ pub fn fetch(
         ));
     }
     if unread > 0 {
-        notes.push(crate::tr!(
-            "새 버전 {unread}줄을 알아보지 못함: 업데이트가 더 있을 수 있음",
-            "{unread} lines about newer versions were not understood: there may be more updates"
-        ));
+        notes.push(unread_newer(unread));
     }
     sort(&mut packages);
     let checked = checked && unread == 0 && !cut(&out);
@@ -993,6 +1171,7 @@ pub fn fetch(
         checked,
         held_back,
         pins_unread: false,
+        npm: None,
     })
 }
 
@@ -1032,6 +1211,9 @@ pub(crate) mod fake {
         pub manual: Mutex<Option<String>>,
         /// `brew vulns`.
         pub vulns: Mutex<CmdOutput>,
+        /// What npm answers to a command that has these words in it: the
+        /// first that fits.
+        pub npm: Mutex<Vec<(&'static str, CmdOutput)>>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -1083,7 +1265,36 @@ pub(crate) mod fake {
                 winget: Mutex::default(),
                 manual: Mutex::default(),
                 vulns: Mutex::new(out(1, "", "Error: not set")),
+                npm: Mutex::default(),
             })
+        }
+
+        /// npm on its usual registry, with these installed: name, version.
+        pub fn npm(installed: &[(&str, &str)], outdated: &[(&str, &str)]) -> Arc<Fake> {
+            let fake = Fake::brew(&[], &[]);
+            *fake.managers.lock().unwrap() = Ok(vec![Manager::Npm]);
+            let all: serde_json::Map<_, _> = (installed.iter())
+                .map(|(n, v)| (n.to_string(), serde_json::json!({"version": v})))
+                .collect();
+            let list = serde_json::json!({"name": "lib", "dependencies": all}).to_string();
+            let newer: serde_json::Map<_, _> = (outdated.iter())
+                .map(|(n, v)| (n.to_string(), serde_json::json!({"latest": v})))
+                .collect();
+            let newer = serde_json::Value::from(newer).to_string();
+            let ends = i32::from(!outdated.is_empty());
+            *fake.npm.lock().unwrap() = vec![
+                (" ls ", out(0, &list, "")),
+                (" root", out(0, "/npm/lib/node_modules\n", "")),
+                (" get registry", out(0, "https://registry.npmjs.org/\n", "")),
+                (" config get @", out(0, "undefined\n", "")),
+                (" outdated ", out(ends, &newer, "")),
+            ];
+            fake
+        }
+
+        /// Answer npm's command with `words` in it so from now on.
+        pub fn npm_says(&self, words: &'static str, answer: CmdOutput) {
+            self.npm.lock().unwrap().insert(0, (words, answer));
         }
 
         /// winget with these rows: name, id, version, newer version.
@@ -1122,6 +1333,11 @@ pub(crate) mod fake {
                 return out(0, "/x\n", "");
             }
             self.asked.lock().unwrap().push(line.clone());
+            if argv[0] == "npm" {
+                let answers = self.npm.lock().unwrap();
+                let fits = answers.iter().find(|(words, _)| line.contains(words));
+                return fits.map_or_else(|| out(1, "", "npm error no"), |(_, o)| copy(o));
+            }
             if argv[0] == "apt-cache" {
                 return copy(&self.found.lock().unwrap());
             }
@@ -2704,5 +2920,181 @@ mod tests {
                 list.notes
             );
         }
+    }
+}
+
+/// npm (HDIR-433): a fake one only.
+#[cfg(test)]
+mod npm_tests {
+    use super::fake::{Fake, out};
+    use super::*;
+
+    const HOST: &str = "registry.npmjs.org";
+
+    fn go() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn agreed(hosts: &[&str]) -> BTreeSet<String> {
+        hosts.iter().map(|h| h.to_string()).collect()
+    }
+
+    fn check(f: &Fake, hosts: &[&str]) -> Listing {
+        let list = fetch(f, Manager::Npm, &go()).unwrap();
+        let setup = list.npm.unwrap();
+        check_npm(f, list.packages, &setup, &agreed(hosts), &go())
+    }
+
+    fn newer(l: &Listing) -> Vec<(&str, &str)> {
+        (l.packages.iter())
+            .filter_map(|p| Some((p.id.as_str(), p.available.as_deref()?)))
+            .collect()
+    }
+
+    fn asked_newer(f: &Fake) -> Vec<String> {
+        let asked = f.asked.lock().unwrap();
+        let newer = asked.iter().filter(|l| l.contains(" outdated "));
+        newer.cloned().collect()
+    }
+
+    /// To open the window sends nothing.
+    #[test]
+    fn the_list_is_read_without_asking_a_registry() {
+        let f = Fake::npm(&[("semver", "7.0.0"), ("@types/ms", "0.7.30")], &[]);
+        let list = fetch(&*f, Manager::Npm, &go()).unwrap();
+        assert_eq!(list.packages.len(), 2);
+        assert!(!list.checked);
+        let setup = list.npm.unwrap();
+        assert_eq!(setup.root, "/npm/lib/node_modules");
+        assert_eq!(setup.registries.host("semver"), Some(HOST));
+        assert_eq!(setup.registries.host("@types/ms"), Some(HOST));
+        let asked = f.asked.lock().unwrap();
+        let reads = [" ls ", " root", " config get "];
+        let quiet = |l: &String| reads.iter().any(|w| l.contains(w));
+        assert!(asked.iter().all(quiet), "{asked:?}");
+    }
+
+    #[test]
+    fn a_registry_is_asked_only_after_a_yes_and_only_about_its_own() {
+        let installed = [("semver", "7.0.0"), ("@corp/tool", "1.0.0")];
+        let f = Fake::npm(&installed, &[("semver", "7.8.6")]);
+        f.npm_says(" config get @", out(0, "http://key@npm.corp/x/\n", ""));
+        let list = check(&f, &[]);
+        assert!(asked_newer(&f).is_empty());
+        assert!(!list.checked && newer(&list).is_empty());
+        let said = list.notes.join("|");
+        assert!(said.contains(HOST) && said.contains("npm.corp"), "{said}");
+        assert!(!said.contains("key"), "{said}");
+
+        let list = check(&f, &[HOST]);
+        let asked = asked_newer(&f);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].ends_with(" semver"), "{asked:?}");
+        assert_eq!(newer(&list), [("semver", "7.8.6")]);
+        // the other registry was not asked
+        assert!(!list.checked);
+
+        let list = check(&f, &[HOST, "npm.corp"]);
+        assert_eq!(asked_newer(&f).len(), 3);
+        assert!(list.checked && list.notes.is_empty(), "{:?}", list.notes);
+        // it was for the other package: not lost by the second answer
+        assert_eq!(newer(&list), [("semver", "7.8.6")]);
+    }
+
+    #[test]
+    fn a_registry_that_is_not_known_is_not_asked() {
+        let f = Fake::npm(&[("semver", "7.0.0")], &[("semver", "7.8.6")]);
+        let refused = "npm error The registry option is protected";
+        f.npm_says(" get registry", out(1, "", refused));
+        let list = check(&f, &[HOST]);
+        assert!(asked_newer(&f).is_empty());
+        assert!(!list.checked);
+        assert!(list.notes.concat().contains("semver"), "{:?}", list.notes);
+    }
+
+    #[test]
+    fn a_registry_that_does_not_answer_is_not_no_update() {
+        let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+        let failed = r#"{"error":{"code":"ECONNREFUSED","summary":"request to http://bob:pw@npm.corp/key/semver failed"}}"#;
+        f.npm_says(" outdated ", out(1, failed, "npm error"));
+        let list = check(&f, &[HOST]);
+        assert!(!list.checked);
+        let said = list.notes.join("|");
+        assert!(said.contains("npm.corp failed"), "{said}");
+        assert!(!said.contains("bob") && !said.contains("key"), "{said}");
+    }
+
+    #[test]
+    fn a_search_marks_what_is_installed() {
+        let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+        let found = r#"[{"name":"semver","description":"versions"},{"name":"semver-x"}]"#;
+        f.npm_says(" search ", out(0, found, ""));
+        let got = search(&*f, Manager::Npm, "semver", &go()).unwrap();
+        let rows: Vec<_> = (got.found.iter())
+            .map(|p| (p.id.as_str(), p.installed, p.usable))
+            .collect();
+        assert_eq!(rows, [("semver", true, true), ("semver-x", false, true)]);
+        assert!(!got.installed_unknown);
+        f.npm_says(" search ", out(1, "", "npm error code E500"));
+        assert!(search(&*f, Manager::Npm, "semver", &go()).is_err());
+        assert!(audit(&*f, Manager::Npm, &go()).is_err());
+    }
+
+    /// The fake is this computer's: on Windows nothing is asked.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_tells_whether_sudo_is_needed() {
+        struct Real<'a>(&'a Path, &'a str);
+        impl Runner for Real<'_> {
+            fn run(&self, argv: &[String], _l: Duration, _c: &AtomicBool) -> CmdOutput {
+                match argv[0].as_str() {
+                    "npm" => out(0, &format!("{}\n", self.0.display()), ""),
+                    "id" => out(0, self.1, ""),
+                    program => {
+                        let run = std::process::Command::new(program)
+                            .args(&argv[1..])
+                            .output();
+                        let run = run.unwrap();
+                        CmdOutput {
+                            code: run.status.code(),
+                            stdout: run.stdout,
+                            stderr: run.stderr,
+                        }
+                    }
+                }
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = |p: &Path, uid| root_for(&Real(p, uid), Manager::Npm, &go());
+        // not there yet: the folder above it counts
+        let inside = dir.path().join("it's new/node_modules");
+        assert_eq!(root(&inside, "1000"), Some(true));
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+        let writes = std::fs::write(dir.path().join("x"), "").is_ok();
+        let got = [root(&inside, "1000"), root(&inside, "0")];
+        std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+        // (root itself writes everywhere)
+        if !writes {
+            assert_eq!(got, [Some(false), Some(true)]);
+        }
+    }
+
+    #[test]
+    fn npm_is_found_by_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        let file = dir.path().join(name);
+        std::fs::write(&file, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let r = LocalRunner::with_dirs(vec![dir.path().to_path_buf()]);
+        assert_eq!(r.managers(&go()), Ok(vec![Manager::Npm]));
+        let argv = r.terminal_argv(&words(&["npm", "ls"]));
+        assert_eq!(argv, [file.into_os_string(), "ls".into()]);
     }
 }

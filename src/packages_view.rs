@@ -751,6 +751,7 @@ impl PackagesPane {
                 checked: self.checked,
                 held_back: self.held_back,
                 pins_unread: self.pins_unread,
+                npm: None,
             }),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1331,6 +1332,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Cask => "cask",
         Kind::System => t("시스템", "system"),
         Kind::Winget => "winget",
+        Kind::Npm => "npm",
     }
 }
 

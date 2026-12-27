@@ -427,6 +427,9 @@ fn try_through_files(
     if off_console {
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // a batch file (npm's) that names a program must not get the one in
+        // the folder hdir was started in: cmd looks there first without this
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     #[cfg(not(windows))]
     let _ = off_console;

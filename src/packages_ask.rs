@@ -11,7 +11,7 @@ use crate::dialog::wrap;
 use crate::i18n::t;
 use crate::packages::Manager;
 use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
-use crate::packages_run::{Runner, preview, root_of};
+use crate::packages_run::{Runner, preview, root_for};
 
 /// Which change was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub fn work_out(
 ) -> Result<Ask, Vec<String>> {
     let root = manager
         .needs_root()
-        .then(|| root_of(runner, cancel))
+        .then(|| root_for(runner, manager, cancel))
         .flatten();
     let steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
     let host = runner.host();
@@ -247,6 +247,14 @@ fn also_part(ask: &Ask) -> Option<Part> {
                 "winget은 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않음",
                 "winget does not ask again, nor tell what else is removed",
             ),
+            Manager::Npm if ask.verb == Verb::Remove => t(
+                "npm은 다시 묻지 않고 바로 지움",
+                "npm does not ask again: it removes at once",
+            ),
+            Manager::Npm => t(
+                "npm은 다시 묻지 않음. 패키지가 가진 설치 스크립트도 실행될 수 있음",
+                "npm does not ask again, and may run the packages' own install scripts",
+            ),
             Manager::Brew => t(
                 "함께 지워지는 것은 미리 확인하지 않음",
                 "What else is removed is not checked in advance",
@@ -318,12 +326,16 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         Some(all) => parts.push(all),
         None => parts.extend(command_parts(&ask.steps.commands)),
     }
-    // winget removes without a question of its own, and one command is about
-    // one package: which must be seen here
+    // winget and npm remove without a question of their own, and winget's one
+    // command is about one package: which must be seen here
     let commands = &ask.steps.commands;
-    let whole = ask.manager == Manager::Winget
-        && !commands.is_empty()
-        && (commands.len() == 1 || ask.verb == Verb::Remove);
+    let whole = match ask.manager {
+        Manager::Winget => {
+            !commands.is_empty() && (commands.len() == 1 || ask.verb == Verb::Remove)
+        }
+        Manager::Npm => ask.verb != Verb::UpgradeAll,
+        _ => false,
+    };
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
     let way = ask.update_way.as_deref();

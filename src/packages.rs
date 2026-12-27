@@ -24,6 +24,7 @@ pub enum Kind {
     /// apt's and dnf's.
     System,
     Winget,
+    Npm,
 }
 
 /// An installed package.
@@ -64,6 +65,16 @@ pub struct Listing {
     /// What is pinned could not all be read: a pinned one may not be marked
     /// (winget).
     pub pins_unread: bool,
+    /// npm's folder and whom it asks.
+    pub npm: Option<NpmSetup>,
+}
+
+/// Where npm's global packages are, and whom it asks about them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NpmSetup {
+    /// Empty: not known.
+    pub root: String,
+    pub registries: crate::packages_npm::Registries,
 }
 
 /// Why there is no list.
@@ -107,6 +118,8 @@ pub enum Manager {
     Dnf,
     /// Only on this computer, never on a server.
     Winget,
+    /// Its global packages only.
+    Npm,
 }
 
 impl Manager {
@@ -117,15 +130,17 @@ impl Manager {
             Manager::Apt => "apt",
             Manager::Dnf => "dnf",
             Manager::Winget => "winget",
+            Manager::Npm => "npm",
         }
     }
 }
 
 /// The programs [`managers`] asks about, on a server too.
-pub const PROGRAMS: [&str; 5] = ["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
+pub const PROGRAMS: [&str; 6] = ["brew", "apt-get", "dpkg-query", "dnf", "rpm", "npm"];
 
 /// The managers that are there, `have` telling which programs are. The
-/// first is the one to open with: brew on macOS, else the system's own.
+/// first is the one to open with: brew on macOS, else the system's own; npm
+/// only where there is nothing else.
 pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
     let apt = (have("apt-get") && have("dpkg-query")).then_some(Manager::Apt);
     let dnf = (have("dnf") && have("rpm")).then_some(Manager::Dnf);
@@ -133,6 +148,9 @@ pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
     if have("brew") {
         let at = if macos { 0 } else { found.len() };
         found.insert(at, Manager::Brew);
+    }
+    if have("npm") {
+        found.push(Manager::Npm);
     }
     found
 }
@@ -955,13 +973,16 @@ pub(crate) mod tests {
     fn managers_are_found_by_their_programs_the_systems_own_first() {
         let have = |l: &'static [&'static str]| move |p: &str| l.contains(&p);
         let all = &["brew", "apt-get", "dpkg-query", "dnf", "rpm"];
-        use Manager::{Apt, Brew, Dnf};
+        use Manager::{Apt, Brew, Dnf, Npm};
         assert_eq!(managers(have(all), true), [Brew, Apt, Dnf]);
         assert_eq!(managers(have(all), false), [Apt, Dnf, Brew]);
         // half of a manager is none
         assert_eq!(managers(have(&["apt-get", "rpm"]), false), []);
         assert_eq!(managers(have(&["dpkg-query", "dnf"]), false), []);
         assert_eq!([Brew, Apt, Dnf].map(Manager::name), ["brew", "apt", "dnf"]);
+        assert_eq!(managers(have(&["npm", "brew"]), true), [Brew, Npm]);
+        assert_eq!(managers(have(&["npm", "brew"]), false), [Brew, Npm]);
+        assert_eq!(managers(have(&["npm"]), false), [Npm]);
     }
 
     #[test]
