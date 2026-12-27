@@ -2,6 +2,7 @@
 //! until they are closed.
 
 use super::*;
+use crate::toolwin::Kind;
 
 impl App {
     /// Nothing else has the keyboard: no dialog, prompt, command line, page
@@ -44,7 +45,7 @@ impl App {
         .iter()
         .rev()
         .fold(0, |bits, &open| (bits << 1) | u32::from(open))
-            | if self.git.as_ref().is_some_and(GitPane::asks) {
+            | if self.git_takes_keys() && self.git.as_ref().is_some_and(GitPane::asks) {
                 TRUST_BIT
             } else {
                 0
@@ -61,19 +62,23 @@ impl App {
             }
     }
 
-    pub(super) fn faillog_typing(&self) -> bool {
-        self.faillog_takes_keys() && self.faillog.as_ref().is_some_and(|p| p.typing())
+    /// A filter is being typed in the tool window that has the keys.
+    pub(super) fn pane_typing(&self) -> bool {
+        self.tool_window()
+            .is_some_and(|kind| self.tool_typing(kind))
     }
 
-    /// A filter is being typed in a tool window.
-    pub(super) fn pane_typing(&self) -> bool {
-        self.git_typing()
-            || self.faillog_typing()
-            || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
-            || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
-            || (self.packages_takes_keys() && self.packages.as_ref().is_some_and(|p| p.typing()))
-            || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
-            || self.tool_log().is_some_and(FollowPane::typing)
+    /// The window of `kind` is one in which something is being typed.
+    pub(super) fn tool_typing(&self, kind: Kind) -> bool {
+        (match kind {
+            Kind::Git => self.git.as_ref().is_some_and(GitPane::typing),
+            Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.typing()),
+            Kind::Docker => self.docker.as_ref().is_some_and(DockerPane::typing),
+            Kind::Services => self.services.as_ref().is_some_and(ServicesPane::typing),
+            Kind::Packages => self.packages.as_ref().is_some_and(PackagesPane::typing),
+            Kind::Monitor => self.monitor.as_ref().is_some_and(|p| p.typing_now()),
+            Kind::Cron | Kind::DiskUsage => false,
+        }) || self.open_tool_log().is_some_and(FollowPane::typing)
     }
 
     /// The login, editor or program that waits for the windows to close,

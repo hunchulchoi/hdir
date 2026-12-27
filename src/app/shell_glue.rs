@@ -269,9 +269,9 @@ impl App {
 
     /// The other panel's place is the shell's now (where there is one).
     pub(super) fn shell_shown(&self) -> bool {
-        // (a followed log and the monitor stand in the same place while open)
+        // (a followed log and a tool window stand in the same place while open)
         self.follow.is_none()
-            && !self.monitor_beside()
+            && self.tool_beside().is_none()
             && self.shell_pane.as_ref().is_some_and(|p| p.shown)
     }
 
@@ -298,7 +298,7 @@ impl App {
 
     /// It covers the panels: asked for, or no room beside one.
     pub(super) fn shell_full(&self) -> bool {
-        !self.monitor_beside()
+        self.tool_beside().is_none()
             && (self.shell_pane.as_ref())
                 .is_some_and(|p| p.shown && p.focused && (p.full || self.no_side()))
     }
@@ -370,9 +370,9 @@ impl App {
     }
 
     /// One thing stands beside the files.
-    fn close_monitor_beside(&mut self) {
-        if self.monitor_beside() {
-            self.monitor = None;
+    fn close_tool_beside(&mut self) {
+        if let Some(kind) = self.tool_beside() {
+            self.close_tool(kind);
         }
     }
 
@@ -383,7 +383,7 @@ impl App {
             p.focused = true;
             // one thing stands in that place
             self.follow = None;
-            self.close_monitor_beside();
+            self.close_tool_beside();
         }
     }
 
@@ -447,7 +447,7 @@ impl App {
             self.status = Some(why);
             return;
         }
-        self.close_monitor_beside();
+        self.close_tool_beside();
         self.shell_goes_behind();
         let started = match (&server, &self.settings.panel_shell) {
             (Some(_), _) => "ssh".into(),

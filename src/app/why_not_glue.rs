@@ -10,6 +10,7 @@
 use super::*;
 use crate::i18n::t;
 use crate::leader::Cmd;
+use crate::toolwin::Kind;
 
 /// Said for an action the screen has no use for at all.
 fn not_here() -> String {
@@ -177,7 +178,9 @@ impl App {
                 )
                 .into()
             }),
-            Git => (self.git.is_none() && !matches!(here.location, Location::Local)).then(|| {
+            // (a window that is there: its key closes it or goes to it)
+            Git if self.tool_only_toggles(Kind::Git) => None,
+            Git => (!matches!(here.location, Location::Local)).then(|| {
                 t(
                     "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
                     "Only in a folder of this computer (no server, archive or list)",
@@ -213,7 +216,7 @@ impl App {
             PanelShell => self.why_no_panel_shell(),
 
             // windows: the key that opened one closes it wherever the panel is
-            DiskUsage if self.du.is_some() => None,
+            DiskUsage if self.tool_only_toggles(Kind::DiskUsage) => None,
             DiskUsage if in_trash => Some(
                 t(
                     "휴지통에서는 용량을 분석할 수 없음",
@@ -236,10 +239,10 @@ impl App {
                 .into(),
             ),
             DiskUsage | SystemMonitor => self.why_disconnected(),
-            Docker if self.docker.is_some() => None,
-            Services if self.services.is_some() => None,
-            Packages if self.packages.is_some() => None,
-            Cron if self.cron.is_some() => None,
+            Docker if self.tool_only_toggles(Kind::Docker) => None,
+            Services if self.tool_only_toggles(Kind::Services) => None,
+            Packages if self.tool_only_toggles(Kind::Packages) => None,
+            Cron if self.tool_only_toggles(Kind::Cron) => None,
             Docker | Services | Packages | Cron => self.why_disconnected(),
 
             // the screen
@@ -297,9 +300,8 @@ impl App {
             | QuitNoCd | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
             | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
             | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount | Monitor
-            | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList | Confirm | Cancel => {
-                None
-            }
+            | ContextMenu | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList
+            | Confirm | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull
@@ -528,8 +530,8 @@ impl App {
             FollowLog => self.why_no_follow(),
             // already in it, and what the view and its windows take
             TrashView | Cancel | Parent | SwitchPanel | PanelCount | FocusLeft | FocusRight
-            | Quit | QuitNoCd | JobList | Sort | CursorUp | CursorDown | PageUp | PageDown
-            | Home | End => None,
+            | ContextMenu | Quit | QuitNoCd | JobList | Sort | CursorUp | CursorDown | PageUp
+            | PageDown | Home | End => None,
             _ => Some(t("휴지통에서는 사용할 수 없음", "Not available in trash").into()),
         }
     }

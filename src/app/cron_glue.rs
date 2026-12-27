@@ -54,8 +54,7 @@ impl App {
 
     /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_cron(&mut self) {
-        if self.cron.is_some() {
-            self.close_cron();
+        if self.tool_toggles(Kind::Cron) {
             return;
         }
         let runner: Arc<dyn Runner> = match &self.panels[self.active].location {
@@ -68,16 +67,10 @@ impl App {
                 .unwrap_or_else(|| Arc::new(LocalRunner::system_one())),
         };
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.docker = None;
-        self.services = None;
-        self.packages = None;
-        self.git = None;
-        let mut pane = CronPane::open(runner, self.cron_backups.clone());
-        pane.full = self.tool_sizes.full(Kind::Cron);
+        self.close_tools();
+        let pane = CronPane::open(runner, self.cron_backups.clone());
         self.cron = Some(pane);
+        self.tool_opened(Kind::Cron);
     }
 
     pub(super) fn handle_cron_key(&mut self, key: KeyEvent) {
@@ -113,7 +106,7 @@ impl App {
     fn cron_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::None => {}
-            Outcome::Close => self.close_cron(),
+            Outcome::Close => self.tool_closes(Kind::Cron),
             Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
             Outcome::Form(form) => {
                 self.status = None;

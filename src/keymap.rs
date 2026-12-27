@@ -204,6 +204,9 @@ pub enum Action {
     PanelShell,
     /// Open a menu to copy paths in another format (absolute, relative, name, remote host:/path) and separator.
     CopyPathMenu,
+    /// The menu of the entry under the cursor (or of the selected ones),
+    /// beside it (`|`).
+    ContextMenu,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -565,6 +568,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::OpenIde, &["Alt+E"]),
     (A::OpenTerminal, &["Alt+N"]),
     (A::CopyPathMenu, &["Alt+W"]),
+    // it reaches every terminal, and is the same with a Korean input source
+    (A::ContextMenu, &["|"]),
     // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
     // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit
     // is taken. Bind them under [keys.bind] to a key your terminal sends.
@@ -659,6 +664,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     // closes an open pane there, or says why there is none to open
     (A::FollowLog, &["Shift+F3", "Alt+V"]),
+    (A::ContextMenu, &["|"]),
     // the trash view says it cannot open the palette
     (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::JobList, &["Alt+J"]),

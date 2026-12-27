@@ -249,7 +249,8 @@ fn enter_goes_into_a_folder_backspace_up_and_jump_moves_the_panel() {
     }
     assert_eq!(app.panels[0].cwd, root.join("adir"));
     assert_eq!(name_at(&app, 0), "inner.txt");
-    assert!(app.du.is_none(), "it closes on the way");
+    // beside it, with the keys
+    assert!(app.du.is_some() && !app.du_takes_keys());
     drop(t);
 }
 
@@ -453,7 +454,7 @@ fn alt_b_on_a_remote_panel_shows_the_servers_rows_then_their_sizes() {
     );
     // closing the pane stops the du on the server
     let again = cmd.child();
-    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('q'));
     assert!(app.du.is_none());
     drop(again);
 }

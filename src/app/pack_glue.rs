@@ -123,7 +123,7 @@ impl App {
             _ => 0,
         };
         if matches!(res, Some(Ok(Some(_)))) {
-            self.du_changed();
+            self.disk_changed();
             self.reload_panel_quiet(0);
             self.reload_panel_quiet(1);
         }

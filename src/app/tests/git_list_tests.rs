@@ -112,6 +112,7 @@ fn a_narrow_list_gives_up_the_author_then_the_day() {
     let mut app = open(tmp.path());
     go(&mut app, "h");
     // (the window has the whole screen)
+    press(&mut app, KeyCode::Char('f'));
     for (width, day, author) in [
         (40, false, false),
         (60, true, false),

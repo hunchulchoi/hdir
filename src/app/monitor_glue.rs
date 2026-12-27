@@ -9,29 +9,16 @@ use crate::ports_view::{self, Outcome, Reply};
 use crate::toolwin::Kind;
 
 impl App {
-    /// Alt+M: the monitor in the other panel's place (on the tab it had last),
-    /// with the keys. From the files beside it: go to it; from it: close it.
+    /// Alt+M: the monitor, on the tab it had last. ([`App::tool_toggles`]: when
+    /// it is open already.)
     pub(super) fn toggle_monitor(&mut self) {
-        self.window_jump = None;
-        if self.tool_window().is_none()
-            && let Some(p) = self.monitor.as_mut()
-        {
-            p.focused = true;
-            return;
-        }
-        if self.monitor.take().is_some() {
+        if self.tool_toggles(Kind::Monitor) {
             return;
         }
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.docker = None;
-        self.services = None;
-        self.packages = None;
-        self.close_cron();
-        self.git = None;
+        self.close_tools();
         // a panel on a server: the monitor of that server, not of this computer
-        let mut pane = match &self.panels[self.active].location {
+        let pane = match &self.panels[self.active].location {
             Location::Remote(session) => MonitorPane::open_remote_counted(
                 Arc::clone(session),
                 self.monitor_tab,
@@ -40,33 +27,18 @@ impl App {
             ),
             _ => MonitorPane::open(self.monitor_tab),
         };
-        pane.full = self.tool_sizes.full(Kind::Monitor);
         self.monitor = Some(pane);
+        self.tool_opened(Kind::Monitor);
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {
-        let leaves = self.monitor_beside() && self.monitor_leave_key(&key);
         let Some(pane) = self.monitor.as_mut() else {
             return;
         };
-        // (a filter that was typed ends with it)
         let out = pane.key(key, &self.settings.keymap);
-        if leaves {
-            self.leave_monitor();
-            return;
-        }
         self.monitor_tab = pane.tab();
         match out {
-            // back to its place beside the files first
-            Outcome::Close if key.code == KeyCode::Esc && self.monitor_could_shrink() => {
-                if let Some(p) = self.monitor.as_mut() {
-                    p.full = false;
-                }
-            }
-            Outcome::Close => {
-                self.monitor = None;
-                self.window_jump = None;
-            }
+            Outcome::Close => self.tool_closes(Kind::Monitor),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Copy(value) => self.copy_value(&value),
             Outcome::Kill { pid, name, port } => {
@@ -85,70 +57,6 @@ impl App {
             }
             Outcome::None => {}
         }
-    }
-
-    /// Tab, and the arrow towards the files, where the pane has no use for it.
-    fn monitor_leave_key(&self, key: &KeyEvent) -> bool {
-        match self.settings.keymap.lookup(Context::Panel, key) {
-            Some(Action::SwitchPanel) => true,
-            Some(Action::FocusLeft) => self.active == 0 && !self.pane_typing(),
-            Some(Action::FocusRight) => self.active == 1 && !self.pane_typing(),
-            _ => false,
-        }
-    }
-
-    /// The keys go to the files; the monitor stays beside them.
-    pub(super) fn leave_monitor(&mut self) {
-        if let Some(p) = self.monitor.as_mut() {
-            p.focused = false;
-        }
-        // nor to a shell it stands over, once it is closed
-        self.leave_shell();
-    }
-
-    /// A key on the files with the monitor beside them: to it, or `q`, which
-    /// closes it first.
-    pub(super) fn monitor_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.monitor_beside() || self.tool_window().is_some() {
-            return false;
-        }
-        let ctx = self.files_context();
-        if follow_view::closes_from_files(&self.settings.keymap, ctx, Context::Panel, key) {
-            self.monitor = None;
-            self.window_jump = None;
-            self.closed_from_files(key);
-            return true;
-        }
-        let goes = self.towards_side(ctx, key);
-        if goes && let Some(p) = self.monitor.as_mut() {
-            p.focused = true;
-        }
-        goes
-    }
-
-    pub(super) fn draw_monitor_beside(&mut self, frame: &mut Frame) {
-        let area = ui::follow_area(self.mode, frame.area(), self.active);
-        // the box and the leading space are not for the hint
-        let width = usize::from(area.width.saturating_sub(3));
-        let Some(tab) = self.monitor.as_ref().map(MonitorPane::tab) else {
-            return;
-        };
-        let hint = if self.monitor_takes_keys() {
-            let km = &self.settings.keymap;
-            let to_files = km.keys_for(Context::Panel, Action::SwitchPanel);
-            let to_files = to_files.first().map(ToString::to_string);
-            monitor_view::hint(width, tab, to_files.as_deref())
-        } else {
-            let to = crate::i18n::t("모니터로", "to the monitor");
-            self.side_hint(Context::Panel, to, width)
-        };
-        crate::dialog::clear_place(frame, area);
-        ui::cover_side(self.mode, frame.area(), self.active);
-        if let Some(p) = self.monitor.as_mut() {
-            monitor_view::render(frame, area, p, &self.theme, &hint);
-        }
-        let label = crate::i18n::t("모니터", "Monitor");
-        ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
     }
 
     /// The two-button question before a process is asked to end: a bare
