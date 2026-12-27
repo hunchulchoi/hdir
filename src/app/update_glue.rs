@@ -22,6 +22,38 @@ pub struct NewVersion {
     version: Version,
     /// The first button, where the commands can run from here.
     job: Option<UpdateJob>,
+    /// No key but Esc is an answer before this ([`App::mono_ms`]).
+    ready: u64,
+}
+
+impl NewVersion {
+    pub(super) fn runs(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Whether `key` may answer. Nobody asked for this window, so what is
+    /// being typed, pasted or held when it comes was meant for something
+    /// else: it is passed over until the keys stop.
+    pub(super) fn takes(&mut self, key: &KeyEvent, now: u64, burst: bool) -> bool {
+        if key.code == KeyCode::Esc || key.kind == KeyEventKind::Release {
+            return true;
+        }
+        let answers = !burst && key.kind == KeyEventKind::Press && now >= self.ready;
+        let typed = matches!(key.code, KeyCode::Char(c) if !"uls".contains(c.to_ascii_lowercase()));
+        if !answers || typed {
+            self.ready = self.ready.max(now.saturating_add(dialog::SETTLE_MS));
+        }
+        answers
+    }
+}
+
+/// Which of the hdir that run tells of a new version: see [`claim`].
+///
+/// [`claim`]: crate::update::claim
+enum Claim {
+    No,
+    Asked(Version, mpsc::Receiver<Option<u64>>),
+    Ours(Version),
 }
 
 /// What there is to say about a newer version and how to get it.
@@ -32,8 +64,8 @@ struct Offer {
     job: Option<UpdateJob>,
 }
 
-/// So long without a key or a click, and the window about a new version comes
-/// between nothing.
+/// So long without a key or the mouse, and the window about a new version
+/// comes between nothing.
 const IDLE: Duration = Duration::from_secs(2);
 
 pub(super) struct Updates {
@@ -51,8 +83,8 @@ pub(super) struct Updates {
     /// No window by itself about this version, and where that is kept.
     quiet: Option<Quiet>,
     quiet_file: Option<PathBuf>,
-    /// The last key or click seen here, and when; how long to wait after it.
-    idle: (u64, Instant),
+    claim: Claim,
+    /// How long nothing has to be pressed before it.
     pub(super) idle_wait: Duration,
     /// The person asked for an update, after this many key presses.
     asked: Option<u64>,
@@ -76,6 +108,13 @@ fn check_failed_msg() -> String {
     .into()
 }
 
+#[cfg(test)]
+impl Updates {
+    pub(super) fn not_quiet(&self) -> bool {
+        self.quiet.is_none()
+    }
+}
+
 impl App {
     /// Turn the check on for the real program; `new` leaves it
     /// off, so tests never ask a server.
@@ -96,7 +135,7 @@ impl App {
             noticed: None,
             quiet: None,
             quiet_file: None,
-            idle: (self.keys_seen, (self.mono)()),
+            claim: Claim::No,
             idle_wait: IDLE,
             asked: None,
             upgraded: false,
@@ -106,6 +145,12 @@ impl App {
     /// Whether a check is under way.
     pub fn update_checking(&self) -> bool {
         self.update.as_ref().is_some_and(|u| u.rx.is_some())
+    }
+
+    /// Whether it is being asked if another hdir tells of the new version.
+    #[cfg(test)]
+    pub(super) fn update_claiming(&self) -> bool {
+        (self.update.as_ref()).is_some_and(|u| matches!(u.claim, Claim::Asked(..)))
     }
 
     fn unix_now(&self) -> u64 {
@@ -287,30 +332,41 @@ impl App {
     }
 
     /// The window about a new version, by itself: not while something else is
-    /// open, runs or is being typed, and not for a day after the last one.
+    /// open, runs or is being typed, and not for a day after the last one, in
+    /// whichever hdir that was.
     fn show_new_version(&mut self) -> bool {
-        let (mono, now, seen) = ((self.mono)(), self.unix_now(), self.keys_seen);
+        let now = self.unix_now();
+        let last = self.last_input.unwrap_or(self.mono_epoch);
+        let idle = (self.mono)().saturating_duration_since(last);
         let wanted = self.settings.update.check;
-        let Some(u) = self.update.as_mut().filter(|u| !u.upgraded && !u.env.off) else {
+        let Some(u) = (self.update.as_ref()).filter(|u| !u.upgraded && !u.env.off) else {
             return false;
         };
-        if u.idle.0 != seen {
-            u.idle = (seen, mono);
-        }
         let Some((version, how)) = u.known.filter(|(_, how)| wanted && *how != Installed::Dev)
         else {
             return false;
         };
-        if u.quiet.is_some_and(|q| q.holds(version, now))
-            || mono.saturating_duration_since(u.idle.1) < u.idle_wait
+        let ours = matches!(u.claim, Claim::Ours(v) if v == version);
+        // (what the file says since may be only that it is ours)
+        let quiet =
+            (u.quiet).is_some_and(|q| q.holds(version, now) && !(ours && q.until != u64::MAX));
+        if quiet
+            || idle < u.idle_wait
             || !self.new_version_may_ask()
+            || !(ours || self.claim_new_version(version, now))
         {
             return false;
         }
         let Some(offer) = self.update_offer(version, how) else {
             return false;
         };
-        self.hush(version, now.saturating_add(LATER_SECS));
+        if let Some(u) = self.update.as_mut() {
+            u.claim = Claim::No;
+            u.quiet = Some(Quiet {
+                version,
+                until: now.saturating_add(LATER_SECS),
+            });
+        }
         let t = crate::i18n::t;
         let mut lines = offer.lines;
         if !lines.iter().any(|l| l == crate::update::RELEASES_URL) {
@@ -330,26 +386,57 @@ impl App {
         }
         // it comes by itself: an Enter meant for something else is "later"
         let title = t("새 버전", "New version");
-        let mut dialog = Dialog::choice_with_default(title, lines, options, usize::from(runs))
+        let dialog = Dialog::choice_with_default(title, lines, options, usize::from(runs))
             .cut_lines(vec![0])
             .exact_lines(offer.commands.collect());
-        if runs {
-            dialog = dialog.guarded(dialog::ALIAS_SETTLE_MS);
-            dialog.note_key(self.mono_ms());
-        }
-        let job = offer.job;
-        self.dialog = Some((
-            dialog,
-            PendingAction::NewVersion(NewVersion { version, job }),
-        ));
-        let now = Instant::now();
-        self.palette_ran_at = Some(now);
-        self.palette_guard_until = Some(now + self.palette_settle);
+        let new = NewVersion {
+            version,
+            job: offer.job,
+            ready: self.mono_ms().saturating_add(dialog::ALIAS_SETTLE_MS),
+        };
+        self.dialog = Some((dialog, PendingAction::NewVersion(new)));
         true
     }
 
+    /// Whether this hdir is the one to tell of `version`: a worker looks into
+    /// the file that all of this installation share.
+    fn claim_new_version(&mut self, version: Version, now: u64) -> bool {
+        let Some(u) = self.update.as_mut() else {
+            return false;
+        };
+        let Some(file) = u.quiet_file.clone() else {
+            return true;
+        };
+        let said = match &u.claim {
+            Claim::Asked(v, rx) if *v == version => match rx.try_recv() {
+                Ok(said) => said,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => None,
+            },
+            _ => {
+                let (tx, rx) = mpsc::channel();
+                // without a thread the receiver says so on the next tick
+                drop(
+                    std::thread::Builder::new()
+                        .name("hdir-update-claim".into())
+                        .spawn(move || tx.send(crate::update::claim(&file, version, now))),
+                );
+                u.claim = Claim::Asked(version, rx);
+                return false;
+            }
+        };
+        match said {
+            Some(until) => {
+                u.claim = Claim::No;
+                u.quiet = Some(Quiet { version, until });
+            }
+            None => u.claim = Claim::Ours(version),
+        }
+        said.is_none()
+    }
+
     /// Nothing else is open, runs or has a key or the mouse.
-    fn new_version_may_ask(&self) -> bool {
+    pub(super) fn new_version_may_ask(&self) -> bool {
         self.running
             && self.splash.is_none()
             && self.calm()
@@ -358,11 +445,13 @@ impl App {
             && self.hangul_notice.is_none()
             && self.fail_box.is_empty()
             && !self.has_pending_run()
+            // (a question inside its window)
+            && !(self.packages.as_ref()).is_some_and(PackagesPane::asks_to_send)
             && !self.jobs_run()
     }
 
     pub(super) fn answer_new_version(&mut self, new: NewVersion, answer: &DialogResult) {
-        let NewVersion { version, job } = new;
+        let NewVersion { version, job, .. } = new;
         // the first button is there only with a job
         let button = match (answer, &job) {
             (DialogResult::Chosen(i), Some(_)) => *i,
@@ -386,6 +475,7 @@ impl App {
                 ));
             }
             _ => {
+                self.hush(version, self.unix_now().saturating_add(LATER_SECS));
                 self.status = Some(crate::tr!(
                     "내일 다시 알림 ({way}: 지금 업데이트)",
                     "You will be reminded tomorrow ({way}: update now)"
@@ -403,11 +493,10 @@ impl App {
         let quiet = Quiet { version, until };
         u.quiet = Some(quiet);
         if let Some(file) = u.quiet_file.clone() {
-            // (one that cannot be written is asked again at the next start)
             drop(
                 std::thread::Builder::new()
                     .name("hdir-update-quiet".into())
-                    .spawn(move || crate::update::write_quiet(&file, quiet)),
+                    .spawn(move || crate::update::keep_quiet(&file, quiet)),
             );
         }
     }
@@ -490,10 +579,14 @@ impl App {
         let Some(offer) = self.update_offer(version, how) else {
             return;
         };
+        // these replace the program (the answer of a check comes here too)
+        if offer.job.is_some() && self.jobs_run() {
+            return self.refuse_update();
+        }
         // asked for, so not told by itself soon after
-        let until = self.unix_now().saturating_add(LATER_SECS);
-        if !(self.update.as_ref().and_then(|u| u.quiet)).is_some_and(|q| q.holds(version, 0)) {
-            self.hush(version, until);
+        let quiet = self.update.as_ref().and_then(|u| u.quiet);
+        if quiet.is_none_or(|q| q.version != version || q.until != u64::MAX) {
+            self.hush(version, self.unix_now().saturating_add(LATER_SECS));
         }
         let title = crate::i18n::t("업데이트", "Update hdir");
         let Some(job) = offer.job else {
@@ -503,10 +596,6 @@ impl App {
             ));
             return;
         };
-        // these replace the program (the answer of a check comes here too)
-        if self.jobs_run() {
-            return self.refuse_update();
-        }
         self.dialog = Some((
             Dialog::confirm(title, offer.lines).wrapped(),
             PendingAction::Update(job),

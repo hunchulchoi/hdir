@@ -678,9 +678,40 @@ fn read_quiet(path: &Path) -> Option<Quiet> {
     Some(Quiet { version, until })
 }
 
-/// Best effort: where it cannot be kept, the next start asks again. Blocks.
-pub fn write_quiet(path: &Path, quiet: Quiet) -> std::io::Result<()> {
+fn write_quiet(path: &Path, quiet: Quiet) -> std::io::Result<()> {
     write_line(path, &format!("{} {}", quiet.until, quiet.version))
+}
+
+/// Just before the window about `version` opens: says in the file that this
+/// hdir is the one that tells of it, so that no other one of the installation
+/// does for a day. `Some`: another has, or it is not to be told at all, until
+/// then. Blocks.
+pub fn claim(path: &Path, version: Version, now: u64) -> Option<u64> {
+    let later = now.saturating_add(LATER_SECS);
+    match read_quiet(path) {
+        Some(q) if q.holds(version, now) => return Some(q.until),
+        // the other one knows a newer version already
+        Some(q) if q.version > version => return Some(later),
+        _ => {}
+    }
+    let quiet = Quiet {
+        version,
+        until: later,
+    };
+    // (where it cannot be kept, each start and each hdir tells it)
+    let _ = write_quiet(path, quiet);
+    None
+}
+
+/// Keep an answer. One about a newer version, or a "never" of another hdir
+/// about this one, stays. Blocks.
+pub fn keep_quiet(path: &Path, quiet: Quiet) {
+    let stays = read_quiet(path).is_some_and(|q| {
+        q.version > quiet.version || (q.version == quiet.version && q.until == u64::MAX)
+    });
+    if !stays {
+        let _ = write_quiet(path, quiet);
+    }
 }
 
 /// Put `line` in the place of the file at `path`, in the cache folder.

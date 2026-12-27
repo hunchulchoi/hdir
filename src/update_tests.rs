@@ -881,6 +881,20 @@ fn quiet_is_for_one_version_and_ends_unless_it_was_for_ever() {
         write_quiet(&file, q).unwrap();
         assert_eq!(read_quiet(&file), Some(q));
     }
+    // "never" stays, and so does what is known of a newer one
+    keep_quiet(&file, day);
+    assert_eq!(read_quiet(&file), Some(never));
+    assert_eq!(claim(&file, v("0.1.3"), 5_000), Some(u64::MAX));
+    assert_eq!(claim(&file, v("0.1.2"), 5_000), Some(5_000 + LATER_SECS));
+    assert_eq!(read_quiet(&file), Some(never));
+    // the first one tells of a newer one, the second does not
+    assert_eq!(claim(&file, v("0.1.4"), 5_000), None);
+    assert_eq!(claim(&file, v("0.1.4"), 5_001), Some(5_000 + LATER_SECS));
+    assert_eq!(claim(&file, v("0.1.4"), 5_000 + LATER_SECS), None);
+    // a folder that cannot be made: everyone tells it
+    let blocked = file.join("under a file").join("update-quiet-site");
+    assert_eq!(claim(&blocked, v("0.1.4"), 5_000), None);
+    assert_eq!(claim(&blocked, v("0.1.4"), 5_000), None);
     for bad in ["", "x 0.1.3", "5", "5 0.1", "-1 0.1.3"] {
         std::fs::write(&file, bad).unwrap();
         assert_eq!(read_quiet(&file), None, "{bad}");

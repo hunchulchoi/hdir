@@ -96,19 +96,39 @@ fn on_status(exe: &str, body: &str) -> T {
     setup_with(exe, Fake::answering(body), config, |_| {})
 }
 
-/// The window comes as soon as nothing is in its way.
-fn by_itself(exe: &str, body: &str) -> T {
-    let mut t = setup(exe, body);
-    t.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
+thread_local! {
+    static MS: Cell<u64> = const { Cell::new(1_000_000) };
+    static BASE: Instant = Instant::now();
+}
+
+fn mono() -> Instant {
+    BASE.with(|b| *b) + Duration::from_millis(MS.get())
+}
+
+/// The monotonic clock goes on.
+fn pass(ms: u64) {
+    MS.set(MS.get() + ms);
+}
+
+/// The window comes by itself; nothing was pressed for a while.
+fn may_come(mut t: T) -> T {
+    t.app.mono = mono;
+    t.app.mono_epoch = mono();
+    t.app.update.as_mut().unwrap().idle_wait = Duration::from_secs(2);
+    pass(2_000);
     t
+}
+
+fn by_itself(exe: &str, body: &str) -> T {
+    may_come(setup(exe, body))
 }
 
 /// Another start of the same installation, with the same cache folder.
 fn started_again(t: &T, exe: &str, body: &str) -> T {
     let state = t.dir.path().join("상태 'x'").join("update-check");
-    let mut next = setup_with(exe, Fake::answering(body), "", |e| e.state = Some(state));
-    next.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
-    next
+    may_come(setup_with(exe, Fake::answering(body), "", |e| {
+        e.state = Some(state)
+    }))
 }
 
 /// The window about a new version: its lines, its buttons, the chosen one.
@@ -141,12 +161,12 @@ fn kept_quiet(t: &T, until: &str) {
     }
 }
 
-/// Tick until no check is under way.
+/// Tick until no check is under way, nor the look at what other hdir told.
 fn settle(app: &mut App) {
     let start = Instant::now();
     loop {
         app.tick();
-        if !app.update_checking() {
+        if !app.update_checking() && !app.update_claiming() {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(30), "check timed out");
@@ -857,6 +877,7 @@ fn a_newer_version_opens_a_window_by_itself() {
         let drawn = screen(&mut t.app, 80, 24);
         assert!(drawn.contains("이 버전 건너뛰기(s)"), "{drawn}");
         assert!(drawn.contains("↑0.1.3"), "{drawn}");
+        pass(700);
         t.app.handle_key(key(KeyCode::Enter, KeyEventKind::Press));
         assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
         assert!(status(&t.app).contains("\\ U"), "{}", status(&t.app));
@@ -868,15 +889,7 @@ fn update_in_that_window_runs_the_commands() {
     let mut t = by_itself(BREW, &formula("0.1.3"));
     settle(&mut t.app);
     screen(&mut t.app, 80, 24);
-    // right after it came a letter is no answer yet
-    press(&mut t.app, 'u');
-    assert!(told(&t.app).is_some());
-    let Some((dialog, _)) = &mut t.app.dialog else {
-        unreachable!()
-    };
-    if let Dialog::Choice { last_key_ms, .. } = dialog {
-        *last_key_ms = None;
-    }
+    pass(700);
     press(&mut t.app, 'u');
     assert!(t.app.dialog.is_none());
     *t.server.version.lock().unwrap() = Some("hdir 0.1.3\n".into());
@@ -895,12 +908,98 @@ fn update_in_that_window_needs_a_screen_that_shows_the_commands() {
     let mut t = by_itself(BREW, &formula("0.1.3"));
     settle(&mut t.app);
     screen(&mut t.app, 80, 7);
-    if let Some((Dialog::Choice { last_key_ms, .. }, _)) = &mut t.app.dialog {
-        *last_key_ms = None;
-    }
+    pass(700);
     press(&mut t.app, 'u');
     assert!(told(&t.app).is_some());
     assert!(!t.app.has_pending_run());
+    // later and the other buttons agree to no command
+    press(&mut t.app, 'l');
+    assert!(t.app.dialog.is_none());
+}
+
+/// What is typed, held or pasted when it comes was meant for something else.
+#[test]
+fn keys_on_their_way_do_not_answer_that_window() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    // "sudo ls⏎" at a common speed
+    for c in "sudo ls".chars() {
+        press(&mut t.app, c);
+        assert!(told(&t.app).is_some(), "{c}");
+        pass(200);
+    }
+    let enter = key(KeyCode::Enter, KeyEventKind::Press);
+    t.app.handle_key(enter);
+    assert!(told(&t.app).is_some());
+    // a paste, however long the window was there
+    pass(5_000);
+    t.app.burst = true;
+    for c in ['s', 'u', 'l'] {
+        press(&mut t.app, c);
+    }
+    t.app.handle_key(enter);
+    t.app.burst = false;
+    // a letter that is no button starts the wait over; a held key is none
+    pass(5_000);
+    press(&mut t.app, 'x');
+    press(&mut t.app, 's');
+    pass(5_000);
+    t.app
+        .handle_key(key(KeyCode::Char('s'), KeyEventKind::Repeat));
+    assert!(told(&t.app).is_some());
+    kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 86_400));
+    // an arrow and Enter right after it are an answer
+    pass(300);
+    t.app.handle_key(key(KeyCode::Right, KeyEventKind::Press));
+    t.app.handle_key(enter);
+    assert!(t.app.dialog.is_none());
+    kept_quiet(&t, &format!("{} 0.1.3", u64::MAX));
+}
+
+/// Two hdir of one installation, open side by side.
+#[test]
+fn one_of_the_hdir_that_run_tells_it() {
+    let start = NOW.get();
+    let mut one = by_itself(BREW, &formula("0.1.3"));
+    // it has found the version too, but something was in its way
+    let mut two = started_again(&one, BREW, &formula("0.1.3"));
+    let late = two.app.mono;
+    two.app.update.as_mut().unwrap().idle_wait = Duration::MAX;
+    settle(&mut two.app);
+    settle(&mut one.app);
+    assert!(told(&one.app).is_some());
+    two.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
+    assert_eq!(late(), mono());
+    settle(&mut two.app);
+    assert!(told(&two.app).is_none(), "the other one tells it");
+    pass(700);
+    press(&mut one.app, 's');
+    kept_quiet(&one, &format!("{} 0.1.3", u64::MAX));
+    // the day of the other is over: what was said to the first one counts
+    NOW.set(start + 86_401);
+    settle(&mut two.app);
+    assert!(told(&two.app).is_none());
+    kept_quiet(&one, &format!("{} 0.1.3", u64::MAX));
+    NOW.set(start);
+}
+
+/// Something came up between the look at the file and the window.
+#[test]
+fn a_window_that_was_kept_away_comes_later() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    while !t.app.update_claiming() {
+        assert!(told(&t.app).is_none());
+        t.app.tick();
+    }
+    t.app.handle_key(key(KeyCode::Down, KeyEventKind::Press));
+    kept_quiet(&t, &format!("{} 0.1.3", NOW.get() + 86_400));
+    for _ in 0..3 {
+        t.app.tick();
+        assert!(told(&t.app).is_none());
+    }
+    pass(2_000);
+    settle(&mut t.app);
+    assert!(told(&t.app).is_some(), "its own mark does not keep it away");
 }
 
 #[test]
@@ -918,10 +1017,11 @@ fn later_is_a_day_also_for_the_next_start() {
     let mut next = started_again(&t, BREW, &formula("0.1.3"));
     NOW.set(start + 86_399);
     settle(&mut next.app);
-    assert!(told(&next.app).is_none(), "the next start asks again");
+    assert!(told(&next.app).is_none(), "the next start is quiet");
     assert!(screen(&mut next.app, 80, 24).contains("↑0.1.3"));
     // the day is over, in the hdir that stayed open too
     NOW.set(start + 86_401);
+    pass(2_000);
     settle(&mut t.app);
     assert!(told(&t.app).is_some());
     // a newer one than that is told at once (a check of the
@@ -938,6 +1038,7 @@ fn a_skipped_version_is_never_told_again_but_can_be_asked_for() {
     let start = NOW.get();
     let mut t = by_itself(BREW, &formula("0.1.3"));
     settle(&mut t.app);
+    pass(700);
     press(&mut t.app, 's');
     assert!(t.app.dialog.is_none());
     kept_quiet(&t, &format!("{} 0.1.3", u64::MAX));
@@ -971,43 +1072,42 @@ fn next_dir(t: &T, next: T) -> T {
 /// Not between two keys, nor over anything that is open or runs.
 #[test]
 fn the_window_waits_until_nothing_is_in_its_way() {
-    thread_local! {
-        static MS: Cell<u64> = const { Cell::new(0) };
-        static BASE: Instant = Instant::now();
-    }
-    fn mono() -> Instant {
-        BASE.with(|b| *b) + Duration::from_millis(MS.get())
-    }
-    let mut t = setup(BREW, &formula("0.1.3"));
-    t.app.mono = mono;
-    let e = env(t.dir.path(), t.server.clone(), BREW);
-    t.app.enable_updates(e);
-    settle(&mut t.app);
-    let passes = |t: &mut T, ms: u64| {
-        MS.set(MS.get() + ms);
-        t.app.tick();
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    let down = key(KeyCode::Down, KeyEventKind::Press);
+    t.app.handle_key(down);
+    let after = |t: &mut T, ms: u64| {
+        pass(ms);
+        settle(&mut t.app);
         told(&t.app).is_some()
     };
-    assert!(!passes(&mut t, 1_900));
-    t.app.handle_key(key(KeyCode::Down, KeyEventKind::Press));
-    assert!(!passes(&mut t, 0));
-    assert!(!passes(&mut t, 1_900), "a key starts the wait over");
-    // the leader menu, a typed command, a running job
-    press(&mut t.app, '\\');
-    assert!(!passes(&mut t, 5_000));
-    t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
-    press(&mut t.app, ':');
-    assert!(!passes(&mut t, 5_000));
-    t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+    assert!(!after(&mut t, 1_900));
+    t.app.handle_key(down);
+    assert!(!after(&mut t, 1_900), "a key starts the wait over");
+    let wheel = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 3,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    t.app.handle_event(Event::Mouse(wheel));
+    assert!(!after(&mut t, 1_900), "so does the wheel");
+    let esc = key(KeyCode::Esc, KeyEventKind::Press);
+    // the leader menu, a typed command
+    for c in ['\\', ':'] {
+        press(&mut t.app, c);
+        assert!(!after(&mut t, 5_000), "{c}");
+        t.app.handle_key(esc);
+    }
+    // a running job
     let hold = busy(&mut t.app);
-    assert!(!passes(&mut t, 5_000));
+    assert!(!after(&mut t, 5_000));
     drop(hold);
     let start = Instant::now();
-    while !passes(&mut t, 5_000) {
+    while !after(&mut t, 5_000) {
         assert!(start.elapsed() < Duration::from_secs(30), "never told");
         // what the end of the job says is closed first
         if t.app.dialog.is_some() {
-            t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+            t.app.handle_key(esc);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1025,6 +1125,9 @@ fn an_installation_without_a_command_gets_the_page_in_the_window() {
             (buttons.join("|"), chosen),
             ("나중에(l)|이 버전 건너뛰기(s)".into(), 0)
         );
+        // a low screen hides no command here: every button answers
+        screen(&mut t.app, 80, 7);
+        pass(700);
         press(&mut t.app, 's');
         assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
         assert!(status(&t.app).contains("다시 알리지 않음"));
@@ -1033,21 +1136,31 @@ fn an_installation_without_a_command_gets_the_page_in_the_window() {
 
 #[test]
 fn no_window_by_itself_when_the_check_is_off_or_after_asking() {
+    let start = NOW.get();
     let mut t = by_itself(BREW, &formula("0.1.3"));
     t.app.settings.update.check = false;
     ask(&mut t.app);
     press(&mut t.app, 'n');
-    NOW.set(NOW.get() + 90_000);
-    t.app.tick();
+    NOW.set(start + 90_000);
+    pass(5_000);
+    settle(&mut t.app);
     assert!(told(&t.app).is_none(), "the check is off");
-    NOW.set(NOW.get() - 90_000);
+    NOW.set(start);
     let mut t = by_itself(BREW, &formula("0.1.3"));
-    t.app.update.as_mut().unwrap().idle_wait = Duration::MAX;
     ask(&mut t.app);
     press(&mut t.app, 'n');
-    t.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
-    t.app.tick();
+    pass(5_000);
+    settle(&mut t.app);
     assert!(told(&t.app).is_none(), "it was just shown");
+    // one that was refused showed nothing
+    let mut t = setup(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    t = may_come(t);
+    let hold = busy(&mut t.app);
+    press(&mut t.app, '\\');
+    press(&mut t.app, 'U');
+    assert!(t.app.update.as_ref().unwrap().not_quiet());
+    drop(hold);
 }
 
 #[test]

@@ -59,7 +59,6 @@ impl App {
     pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
         let before = self.mouse.pressed.take();
         if matches!(event.kind, MouseEventKind::Down(_)) {
-            self.keys_seen += 1;
             if self.splash.take().is_some() {
                 return true;
             }

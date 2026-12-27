@@ -325,6 +325,11 @@ impl App {
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
+        if let PendingAction::NewVersion(new) = act
+            && !new.takes(&key, now_ms, burst)
+        {
+            return;
+        }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
         let is_update = matches!(act, PendingAction::Update(_));
         // a key read together with others is part of a paste, not a decision
@@ -368,10 +373,11 @@ impl App {
             result == DialogResult::Chosen(0) && matches!(dlg, Dialog::Choice { danger: true, .. });
         // nor is a command of which only a part shows
         let cut_command = result == DialogResult::Chosen(0)
-            && matches!(
-                act,
-                PendingAction::RunAlias { .. } | PendingAction::NewVersion(_)
-            )
+            && match act {
+                PendingAction::RunAlias { .. } => true,
+                PendingAction::NewVersion(new) => new.runs(),
+                _ => false,
+            }
             && !dialog::shows_whole(dlg, seen);
         if (red_yes || (is_update && result == DialogResult::Confirmed))
             && !dialog::can_answer_in(dlg, seen)
