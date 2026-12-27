@@ -737,14 +737,22 @@ fn what_a_hook_writes_is_shown_and_not_kept_on_the_disk() {
     }
 }
 
+/// What git says when it may not write into `.git/objects`: until 2.97, and
+/// since 2.98.
+#[cfg(unix)]
+const NO_OBJECTS: [&str; 2] = [
+    "insufficient permission",
+    "unable to create temporary object directory",
+];
+
 #[cfg(unix)]
 #[test]
 fn what_git_itself_says_is_kept_where_nothing_else_runs() {
     use std::os::unix::fs::PermissionsExt;
     // its words begin with `error:` for the one, with `fatal:` for the other
     for (folder, below, says) in [
-        (".git/objects", true, "insufficient permission"),
-        (".git", false, "Unable to create"),
+        (".git/objects", true, &NO_OBJECTS[..]),
+        (".git", false, &["Unable to create"][..]),
     ] {
         let Some(tmp) = three() else { return };
         let d = tmp.path();
@@ -766,8 +774,8 @@ fn what_git_itself_says_is_kept_where_nothing_else_runs() {
         let told = (!root).then(|| failed(d));
         set(0o755);
         if let Some((shown, kept)) = told {
-            assert!(shown.contains(says), "{shown}");
-            assert!(kept.contains(says), "{kept}");
+            let said = says.iter().find(|s| shown.contains(**s));
+            assert!(said.is_some_and(|s| kept.contains(s)), "{shown}\n{kept}");
         }
     }
 }
@@ -1108,7 +1116,7 @@ fn what_git_says_of_a_commit_that_failed_is_kept() {
     assert!(app.flush_failure_log(Duration::from_secs(60)));
     let kept = crate::failure_log::folder(conf.path()).join("failures.jsonl");
     let kept = std::fs::read_to_string(kept).unwrap();
-    assert!(kept.contains("insufficient permission"), "{kept}");
+    assert!(NO_OBJECTS.iter().any(|s| kept.contains(s)), "{kept}");
     // (what was typed is not)
     assert!(!kept.contains("mine"), "{kept}");
 }

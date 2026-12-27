@@ -618,6 +618,16 @@ fn a_message_set_on_the_results_page_is_shown_there() {
 }
 
 #[test]
+fn a_mac_calls_the_keys_of_the_results_opt() {
+    crate::keymap::with_mac_names(|| {
+        let (_t, mut app) = find_app();
+        find(&mut app, "*.rs", "");
+        let text = draw_text(&mut app, 160, 12);
+        assert!(text.contains("Opt+O") && !text.contains("Alt"), "{text}");
+    });
+}
+
+#[test]
 fn the_title_names_the_folder_searched() {
     let (_t, mut app) = find_app();
     find(&mut app, "*.rs", "");

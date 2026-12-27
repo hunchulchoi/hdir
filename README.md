@@ -446,6 +446,10 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 macOS의 iTerm2 등에서는 기본 설정으로 F키가 밝기·음량 같은 미디어 키가 되고 Option은 특수 문자를 입력하므로, F키와 Alt 조합이 hdir에 닿지 않을 수 있습니다.
 
+맥 자판의 Option이 Alt입니다. 맥에서 도는 hdir은 화면에 `Opt+M`처럼 보이고, 이 문서의 `Alt+M`과 같은 키입니다. 설정의 `[keys.bind]`에는 `Alt`, `Opt`, `Option` 중 아무것이나 쓸 수 있습니다(어느 운영체제에서나 같음). 맥에서 ssh로 접속한 리눅스의 hdir은 `Alt`로 보입니다. Cmd 조합은 보통 터미널이 자기 단축키로 쓰고 hdir에 보내지 않으므로 hdir은 쓰지 않습니다. `hdir-gui` 창에서는 복사·붙여넣기·글자 크기·종료가 Cmd입니다.
+
+(English: Option is Alt on a Mac. hdir running on a Mac shows `Opt+M` for what this document calls `Alt+M`; the settings take `Alt`, `Opt` and `Option` everywhere. Terminals usually keep Cmd for themselves, so only the `hdir-gui` window uses it.)
+
 - Alt: iTerm2 Settings > Profiles > Keys에서 "Left Option key"를 `Esc+`로 바꿉니다.
 - F키: macOS 설정 > 키보드에서 "F1, F2 등의 키를 표준 기능 키로 사용"(Use F1, F2, etc. keys as standard function keys)을 켜거나, `fn`을 함께 누릅니다(`fn`+`F5`).
 - 둘 다 바꾸지 않아도 F키·Alt 키의 기능은 `\` 메뉴에 있습니다.
@@ -1182,7 +1186,7 @@ With the log switched off the window says how to switch it on, and old entries s
 
 - **안전 우선(fail-closed)**: `KEY=값`과 `export KEY=값`의 값(빈 값은 그대로; 단 밑줄 없는 8자 이상 비-대문자 빈 키 `S3BUCKET=`·`hostname=` 등은 base64 끝줄 오인을 막기 위해 줄 전체를 가림), 주석 처리된 변수(`# KEY=값`), 그 밖의 주석 줄, 여러 줄 값(따옴표·PEM 키·줄 끝 `\`), 닫히지 않은 따옴표, base64 끝 패딩 줄, 해석할 수 없는 줄, 큰 파일의 중간부터 읽은 창까지 모두 가립니다. `mask_env = true`인 동안 외부 미리보기 훅(`[[preview]]`)도 건너뛰어 원문이 새지 않도록 합니다.
 - **F3 뷰어**: 처음에는 가린 상태로 열리고, `v`(또는 `\ v`, `[keys.viewer]`의 `toggle_env_mask`)로 원문과 가리기 상태를 오갑니다. 가린 상태에서는 `/` 검색이 보이는 키 이름만 찾고(비밀 값은 찾지 않음), JSON 보기(`J`)와 필드 필터(`f`/`&`)는 막힙니다.
-- **`.env` 도구 창**(`\ x E` 또는 명령 팔레트 `Ctrl+E`에서 `env`): 로컬 폴더의 `.env*` 파일을 반대편 패널 자리에 열어 표로 보고 편집합니다(기본 가림). `v`/`V`(한 줄·전체 보기 토글), `a`/`F7`(추가), `e`/`Enter`/`F4`(수정), `t`/`Space`/`F2`(주석 전환), `d`/`F8`/`Delete`(삭제, 취소 기본), `y`/`Y`(값·`KEY=VALUE` 복사, 상태 줄에 값 미표시), `/`(필터, 비밀 파일은 키만 검색), `[`/`]`(파일 전환), `f`(전체 화면), `r`/`F5`(새로고침). 수정 창에는 값이 그대로 보입니다. 저장 시 기존 권한(예: `0640`)을 유지하고, 새로 만드는 파일은 `0600`으로 생성하며(root로 실행하면 폴더 소유자의 것으로 만듦), 외부 변경이 감지되면 덮어쓰지 않고 알립니다. 여러 줄에 걸친 값은 창을 닫고(`q`) 패널에서 `F4` 편집기로 바꾸며, Windows에서 새로 만든 `.env`는 폴더의 권한을 받습니다.
+- **`.env` 도구 창**(`\ x E` 또는 명령 팔레트 `Ctrl+E`에서 `env`): 로컬 폴더의 `.env*` 파일을 반대편 패널 자리에 열어 표로 보고 편집합니다(기본 가림). `v`/`V`(한 줄·전체 보기 토글), `a`/`F7`(추가), `e`/`Enter`/`F4`(수정), `t`/`Space`/`F2`(주석 전환), `d`/`F8`/`Delete`(삭제, 취소 기본), `y`/`Y`(값·`KEY=VALUE` 복사, 상태 줄에 값 미표시), `/`(필터, 비밀 파일은 키만 검색), `[`/`]`(파일 전환), `S`(`.env`↔`.env.example` 키 동기화, 취소 기본; `.env.example`에는 비밀 값·주석 없이 `KEY=`만 기록), `I`(`.gitignore` 추가, 취소 기본; 파일 위의 가장 가까운 `.gitignore`에, 없으면 저장소 맨 위에 그 파일만 가리키는 규칙을 적음. 링크인 `.gitignore`는 쓰지 않고, 뒤의 `!` 규칙 때문에 여전히 무시되지 않으면 알림. 신뢰하지 않은 Git 저장소는 건너뜀). `S`·`I`·`P`는 리더 메뉴에도 있음, `P`(Unix에서 나만 보게: 소유자의 읽기·쓰기 권한만 남김. `.env`는 프로그램이 아니므로 실행 권한도 뺌. `0644`→`0600`, `0750`→`0600`, `0440`→`0400`, 취소 기본; 질문에 보인 권한이 바뀌었으면 그대로 둠), `f`(전체 화면), `r`/`F5`(새로고침). 수정 창에는 값이 그대로 보입니다. 상단 경고 줄에 `.env.example` 누락·추가 키 수, `.gitignore` 누락·Git 추적 여부, 느슨한 권한(`0644!`/`0640!`)을 표시합니다. 저장 시 기존 권한(예: `0640`)을 유지하고, 새로 만드는 비밀 파일은 `0600`(템플릿·`.gitignore`는 `0644`)으로 생성하며(root로 실행하면 폴더 소유자의 것으로 만듦), 외부 변경이 감지되면 덮어쓰지 않고 알립니다. 여러 줄에 걸친 값은 창을 닫고(`q`) 패널에서 `F4` 편집기로 바꾸며, Windows에서 새로 만든 `.env`는 폴더의 권한을 받습니다.
 - **파일 내용 찾기(`Alt+F7`)**: `mask_env = true`인 동안 로컬·원격 내용 찾기에서 비밀 `.env` 파일은 가린 줄에서만 일치 여부를 검사하므로 비밀 값으로 검색되지 않으며, 결과 줄과 오른쪽 미리보기 창도 모두 가려 표시됩니다. 서버에서 찾을 때는 앞줄을 알 수 없어 주석 처리된 변수(`# KEY=값`)의 이름은 찾지 않습니다.
 - **가리지 않는 화면**: 파일 비교(`Ctrl+K`), Git 창의 diff, 로그 따라가기(`Shift+F3`), 편집기(`F4`)는 값을 가리지 않습니다.
 - **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시·현재 표시 중인 미리보기·열려 있는 F3 뷰어에 바로 반영되고, 열려 있는 내용 찾기는 처음부터 다시 찾습니다.
@@ -1193,7 +1197,7 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 
 - **Fail-closed**: masks values of `KEY=value`, `export KEY=value`, commented assignments (`# KEY=value`), other comment lines, multiline values (quoted strings, PEM blocks, backslash continuations), unclosed quotes, base64 padding tails (for safety, empty non-all-uppercase keys of 8+ chars without `_`, such as `S3BUCKET=` or `hostname=`, are also masked in full), unparseable lines, and mid-file windows of large files. While `mask_env = true`, external preview hooks (`[[preview]]`) are skipped for secret `.env` files (and symlinks to them) so they cannot leak raw output.
 - **F3 viewer**: opens hidden; press `v` (or `\ v`, `toggle_env_mask` under `[keys.viewer]`) to toggle plain text. While hidden, `/` searches only visible text (keys, never hidden values), and JSON mode (`J`) and field filters (`f`/`&`) are disabled.
-- **`.env` tool window** (`\ x E` or `env` in the command palette `Ctrl+E`): opens local `.env*` files in a table beside the files (values hidden by default). Keys: `v`/`V` (reveal one/all), `a`/`F7` (add), `e`/`Enter`/`F4` (edit), `t`/`Space`/`F2` (toggle comment), `d`/`F8`/`Delete` (delete, Cancel default), `y`/`Y` (copy value or `KEY=VALUE`, status never shows the value), `/` (filter; keys only on secret files), `[`/`]` (switch files), `f` (full screen), `r`/`F5` (reload). The edit box shows the value itself. Saving preserves existing permissions (e.g. `0640`), creates new files as `0600` (run as root: owned by the owner of the folder), and refuses to overwrite if the file changed on disk. Values over several lines are changed in the editor (`q`, then `F4` in the panel), and on Windows a new `.env` gets the rights of its folder.
+- **`.env` tool window** (`\ x E` or `env` in the command palette `Ctrl+E`): opens local `.env*` files in a table beside the files (values hidden by default). Keys: `v`/`V` (reveal one/all), `a`/`F7` (add), `e`/`Enter`/`F4` (edit), `t`/`Space`/`F2` (toggle comment), `d`/`F8`/`Delete` (delete, Cancel default), `y`/`Y` (copy value or `KEY=VALUE`, status never shows the value), `/` (filter; keys only on secret files), `[`/`]` (switch files), `S` (sync `.env` ↔ `.env.example`, Cancel default; `.env.example` receives only `KEY=` names, never secret values or comments), `I` (add to `.gitignore`, Cancel default; a rule for exactly this file in the nearest `.gitignore` above it, else at the top of the repository; a `.gitignore` that is a link is not written, and it says so when a later `!` rule still wins; skips untrusted Git repositories), `P` (only me, on Unix: only the owner's read and write stay, so the rights of others and the owner's execute go, a `.env` being no program; `0644` to `0600`, `0750` to `0600`, `0440` to `0400`, Cancel default; left as it is if the mode is no longer the one asked about), `f` (full screen), `r`/`F5` (reload). The edit box shows the value itself. A compact guard strip flags missing/extra keys vs `.env.example`, unignored or Git-tracked secret files, and loose Unix permissions (`0644!`/`0640!`). Saving preserves existing permissions (e.g. `0640`), creates new secret files as `0600` (and templates/`.gitignore` as `0644`; run as root: owned by the owner of the folder), and refuses to overwrite if the file changed on disk. Values over several lines are changed in the editor (`q`, then `F4` in the panel), and on Windows a new `.env` gets the rights of its folder.
 - **Content search (`Alt+F7`)**: while `mask_env = true`, both local and remote content searches match secret `.env` files only against their masked lines (so secret values cannot be probed or shown in hit lines), and the search result preview pane masks values too. On a server the lines before a match are not known, so names of commented-out variables (`# KEY=value`) are not found there.
 - **Not masked**: file compare (`Ctrl+K`), Git pane diffs, log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
 - **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately; an open content search starts again.
@@ -1312,8 +1316,8 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
-# 그 옆의 CPU·메모리 사용량: "cat"(기본, CPU가 바쁠수록 빨리 달리고 한가하면 자는 고양이), "numbers"(숫자만), false(끔)
-show_load = "cat"
+# 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔)
+show_load = "spinner"
 # 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
 # host_fg = "white"
 # host_bg = "#AA0000"
@@ -1426,11 +1430,11 @@ macOS 터미널은 시스템 언어가 영어면 `LANG=en_US.UTF-8`이라 영어
 
 ### 테마
 
-내장 테마: `mdir`(기본, 검은 목록과 청록 막대), `mdir-blue`(예전 hdir의 파란 화면), `mdir-red`, `mdir-green`, `dark`, `light`.
+내장 테마: `mdir`(기본, 검은 목록과 청록 막대), `mdir-blue`(예전 hdir의 파란 화면), `mdir-red`, `mdir-green`, `dark`, `light`, `dracula`, `night-owl`, `nord`, `tokyo-night`, `gruvbox-dark` (외부 팔레트 출처·MIT 라이선스는 [`themes/THIRD_PARTY_LICENSES.md`](themes/THIRD_PARTY_LICENSES.md) 참고).
 
 클래식 화면은 위에서부터 F2~F9 막대, 패널별 경로, 목록(오른쪽에 스크롤바), 파일·폴더 수와 남은 용량, 현재 항목 정보·오늘 날짜·시각·F1/F10 순서입니다. 목록 열은 화면이 좁아지면 시간, 날짜, 확장자 순으로 빠집니다.
 
-사용자 테마는 설정 폴더의 `themes/*.toml`에 둡니다(예: `~/.config/hdir/themes/my-blue.toml`). 같은 이름이면 내장 테마보다 우선합니다. `base`를 지정하면 적지 않은 색은 그 테마에서 가져옵니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
+사용자 테마는 설정 폴더의 `themes/*.toml` 또는 [Windows Terminal 테마](https://windowsterminalthemes.dev) 형식의 `themes/*.json`으로 둡니다(예: `~/.config/hdir/themes/my-blue.toml`, `~/.config/hdir/themes/cobalt2.json`). JSON은 단일 테마 객체, 테마 배열(`themes.json`), Windows Terminal `settings.json`의 `"schemes"` 배열(`//`·`/* */` 주석과 끝 쉼표, UTF-8 BOM 포함)을 모두 지원하며, 사이트에서 **Get theme**으로 복사한 뒤 `F9 → 테마 선택 → + 클립보드에서 테마 가져오기`로 바로 저장하고 적용할 수도 있습니다(SSH 원격 세션 안에서 실행할 때는 hdir이 도는 서버의 클립보드를 읽습니다). 같은 이름이면 내장 테마보다 우선합니다. TOML에서 `base`를 지정하면 적지 않은 색은 그 테마(내장·사용자 TOML·사용자 JSON 포함)에서 가져옵니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
 
 <!-- example: themes/my-blue.toml -->
 ```toml
@@ -1450,6 +1454,12 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### Themes
+
+Built-in themes: `mdir` (default), `mdir-blue`, `mdir-red`, `mdir-green`, `dark`, `light`, `dracula`, `night-owl`, `nord`, `tokyo-night`, `gruvbox-dark` (see [`themes/THIRD_PARTY_LICENSES.md`](themes/THIRD_PARTY_LICENSES.md) for upstream MIT notices).
+
+User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.json`, compatible with [windowsterminalthemes.dev](https://windowsterminalthemes.dev)) inside the config directory. JSON files accept a single scheme object, an array of schemes (`themes.json`), or a Windows Terminal `settings.json` with `"schemes"` (including UTF-8 BOM, `//`/`/* */` comments, and trailing commas). You can also copy a scheme via **Get theme** and choose `F9 → Choose theme → + Import theme from clipboard` to save and apply it immediately without overwriting unrelated files (note: when running `hdir` over SSH, clipboard import reads the server's clipboard). A user theme overrides a built-in of the same name, and a TOML theme's `base` can inherit from built-in, user TOML, or user JSON themes.
 
 ### 오프라인 모드 (폐쇄망)
 
@@ -1473,25 +1483,25 @@ Where there is no internet, or nothing may go out, write `offline_mode = true` a
 
 ### 맨 윗줄의 CPU·메모리 사용량
 
-클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 작은 고양이와 사용량이 나옵니다.
+클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 `[ ⣷ ] CPU  29% RAM  58%`처럼 도는 점과 사용량이 나옵니다.
 
-- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
+- 점은 CPU가 바쁠수록 빨리 돕니다(10%부터 1초에 두 칸, 100%에서 열 칸. 한 바퀴는 여덟 칸). CPU가 한가하면 멈추고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
 - hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
-- 고양이는 점자 문자로 그립니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요.
+- 점은 점자 문자입니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요. 0.1.32의 고양이 대신 나오며, 설정에 적어 둔 `"cat"`은 `"spinner"`와 같습니다.
 
 ### Processor and memory in the top row
 
-A small cat and the use of processor and memory stand beside the computer's name in the Classic screen's top row.
+Dots that turn and the use of processor and memory stand beside the computer's name in the Classic screen's top row, as in `[ ⣷ ] CPU  29% RAM  58%`.
 
-- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
+- The dots turn the faster the busier the processor is (from two steps a second at 10% to ten at 100%; eight make a turn). They stop while there is little to do, and then nothing is drawn for them. They also stop while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
 - The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
-- `[ui] show_load`: `"cat"` (default), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
+- `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 
 ## SSH 원격 패널
 
@@ -1510,6 +1520,7 @@ Alt+F1(왼쪽) / Alt+F2(오른쪽), 또는 활성 패널은 `\` `g` `d`(F9 메�
 
 - 연결은 OpenSSH ControlMaster 하나를 패널들이 함께 씁니다. 비밀번호나 호스트 키 확인이 필요하면 한 번만 터미널에서 묻습니다.
   - 마스터가 강제로 끝나 남은 소켓은 다음 연결 때 지우고 다시 만듭니다(내 소켓이 세 번 연속 연결을 거절할 때만). 소켓 자리에 지울 수 없는 것(일반 파일, 링크, root의 소켓)이 있으면 공유 없이 연결하고 한 줄로 알립니다. 공유 없는 연결은 명령마다 로그인하므로 키 인증이 필요합니다.
+- 맥 서버의 문서·데스크탑·다운로드 폴더에서 "권한 없음"이 나오면, macOS가 SSH로 들어온 프로그램에 그 폴더를 막은 것입니다. 그 맥의 시스템 설정 > 일반 > 공유 > 원격 로그인(ⓘ)에서 "원격 사용자의 전체 디스크 접근 허용"을 켜고 다시 접속하세요.
 - 연결 소켓을 쓸 수 없으면(상태줄에 `연결 공유 안 함`과 이유) 공유 없이 접속합니다. 키 인증(ssh-agent)이 필요하고, 터미널에서 실행하는 명령(`ssh -t`: 명령줄, 모니터, 셸 등)은 비밀번호를 쓰는 서버라면 매번 비밀번호를 묻습니다.
 - 연결이 끊기면 패널에 "연결 끊김"이 뜹니다. Enter로 다시 연결합니다.
 - F3 보기, F4 편집: 편집은 내려받아 로컬 `$EDITOR`로 열고 저장하면 다시 올립니다. 편집하는 동안 원격 파일이 바뀌었거나, 다른 사용자가 쓸 수 있는 폴더라 바꿔치기될 수 있으면 올리지 않고 로컬 사본을 남깁니다.

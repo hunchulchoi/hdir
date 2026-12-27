@@ -475,10 +475,10 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
         " 이름 일괄 변경 · {total}개 중 {changes}개 변경 · {dir} ",
         " Rename many · {changes} of {total} change · {dir} "
     );
-    let hint = crate::i18n::t(
+    let hint = crate::keymap::with_key_names(crate::i18n::t(
         " Tab·Space 켜기 · Enter 적용 · Esc 취소 · F5/Alt+X 정규식 · F6/Alt+I 대소문자 ",
         " Tab·Space toggle · Enter apply · Esc cancel · F5/Alt+X regex · F6/Alt+I case ",
-    );
+    ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))

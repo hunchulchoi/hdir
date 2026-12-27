@@ -110,6 +110,16 @@ fn holding_alt_opens_the_list_after_the_delay_and_releasing_closes_it() {
 }
 
 #[test]
+fn a_mac_calls_it_opt_in_the_list_of_the_held_key() {
+    crate::keymap::with_mac_names(|| {
+        let (_t, mut app) = app();
+        hold_alt(&mut app);
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("Opt+M") && !text.contains("Alt"), "{text}");
+    });
+}
+
+#[test]
 fn a_modifier_let_go_early_never_shows() {
     let (_t, mut app) = app();
     alt_down(&mut app);

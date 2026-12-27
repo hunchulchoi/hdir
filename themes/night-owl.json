@@ -1,0 +1,23 @@
+{
+  "name": "night-owl",
+  "background": "#011627",
+  "foreground": "#D6DEEB",
+  "cursorColor": "#80A4C2",
+  "selectionBackground": "#1D3B53",
+  "black": "#011627",
+  "blue": "#82AAFF",
+  "cyan": "#7FDBCA",
+  "green": "#22DA6E",
+  "purple": "#C792EA",
+  "red": "#EF5350",
+  "white": "#FFFFFF",
+  "yellow": "#ADDB67",
+  "brightBlack": "#575656",
+  "brightBlue": "#82AAFF",
+  "brightCyan": "#7FDBCA",
+  "brightGreen": "#22DA6E",
+  "brightPurple": "#C792EA",
+  "brightRed": "#EF5350",
+  "brightWhite": "#FFFFFF",
+  "brightYellow": "#FFEB95"
+}

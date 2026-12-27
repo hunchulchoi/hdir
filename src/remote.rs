@@ -521,20 +521,24 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
 
-/// Remote shell command that prints NUL-terminated listing records.
+/// Remote shell command that prints NUL-terminated listing records. It fails
+/// with a reason when the folder cannot be read.
 pub fn list_cmd(os: &RemoteOs, dir: &[u8], show_hidden: bool) -> Vec<u8> {
     let q = sh_quote(dir);
     match os {
         RemoteOs::Bsd => {
             let globs: &[u8] = if show_hidden { b"* .[!.]* ..?*" } else { b"*" };
+            // (a glob finds nothing in a folder that may be entered but not
+            // read: where it found nothing, `ls` tells whether that is so)
             cat(&[
                 b"cd -- ",
                 &q,
-                b" && for f in ",
+                b" && n= && for f in ",
                 globs,
-                b"; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+                b"; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=1; \
 t=$(stat -L -f %HT -- \"./$f\" 2>/dev/null) || t=; \
-stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\" && printf '%s\\t%s\\0' \"$t\" \"$f\"; done",
+stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\" && printf '%s\\t%s\\0' \"$t\" \"$f\"; done \
+&& { [ -n \"$n\" ] || LC_ALL=C ls -f . >/dev/null; }",
             ])
         }
         _ => {
@@ -2304,12 +2308,12 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
     #[test]
     fn list_cmd_bsd() {
         let c = s(list_cmd(&RemoteOs::Bsd, b"/Users/a b", true));
-        assert!(c.starts_with("cd -- '/Users/a b' && for f in * .[!.]* ..?*; do "));
-        assert!(c.contains("[ -e \"$f\" ] || [ -L \"$f\" ] || continue;"));
+        assert!(c.starts_with("cd -- '/Users/a b' && n= && for f in * .[!.]* ..?*; do "));
+        assert!(c.contains("[ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=1;"));
         assert!(c.contains("t=$(stat -L -f %HT -- \"./$f\" 2>/dev/null) || t=;"));
         assert!(c.contains("stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\""));
         assert!(c.contains("printf '%s\\t%s\\0' \"$t\" \"$f\""));
-        assert!(c.ends_with("done"));
+        assert!(c.ends_with("done && { [ -n \"$n\" ] || LC_ALL=C ls -f . >/dev/null; }"));
         let c = s(list_cmd(&RemoteOs::Bsd, b"/it's", false));
         assert!(c.contains("'/it'\\''s'"));
         assert!(c.contains("for f in *; do"));
@@ -2490,6 +2494,43 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert_eq!(bad, 0);
         assert_eq!(visible.len(), 6);
         assert!(visible.iter().all(|x| x.name != ".hid"));
+    }
+
+    /// A Mac lets a login by ssh into `Documents`, but not read it: the shell
+    /// finds no names then and calls that a success.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_may_be_entered_but_not_read_is_no_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
+        let list = |hidden| {
+            let cmd = list_cmd(&RemoteOs::Bsd, &os_bytes(d.path().as_os_str()), hidden);
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.arg("-c").arg(os_from_bytes(cmd)).output()
+        };
+        for hidden in [false, true] {
+            let out = list(hidden).unwrap();
+            assert!(out.status.success(), "an empty one: {out:?}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        }
+        // one that shows nothing but has a hidden entry
+        std::fs::write(d.path().join(".a"), "").unwrap();
+        let out = list(false).unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        mode(0o311).unwrap();
+        let refused = std::fs::read_dir(d.path()).is_err();
+        let got = [list(false), list(true)];
+        mode(0o755).unwrap();
+        if !refused {
+            eprintln!("not tested: root reads every folder");
+            return;
+        }
+        for out in got.map(Result::unwrap) {
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("ermission"), "{said}");
+        }
     }
 
     #[cfg(target_os = "macos")]

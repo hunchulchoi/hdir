@@ -24,7 +24,7 @@ try {
         if ($text -match '(?i)(vcruntime|msvcp)\d+\w*\.dll') { throw "$exe needs $($Matches[0])" }
         Copy-Item $from $work
     }
-    Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'README.md') $work
+    Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'themes\THIRD_PARTY_LICENSES.md'), (Join-Path $repo 'README.md') $work
     Copy-Item (Join-Path $repo 'shell\hdir.ps1') (Join-Path $work 'shell')
     New-Item -ItemType Directory -Force $Out | Out-Null
     $zip = Join-Path $Out "hdir-$Version-$target.zip"

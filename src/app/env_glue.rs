@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::env_run::{EnvRunner, LocalEnvRunner};
-use crate::env_view::{self, Change, DeleteAsk, Done, FormEvent, Outcome};
+use crate::env_view::{
+    self, AuxDone, Change, DeleteAsk, Done, FormEvent, GitignoreAsk, Outcome, PermsAsk, SyncAsk,
+};
+use crate::git_run::Reader;
 use crate::i18n::t;
 use crate::toolwin::Kind;
 
@@ -45,9 +48,14 @@ impl App {
             .env_local
             .clone()
             .unwrap_or_else(|| Arc::new(LocalEnvRunner));
+        let git_reader = Arc::clone(
+            self.git_reader
+                .get_or_insert_with(|| Arc::new(Reader::system())),
+        );
+        let config_dir = self.config_dir.clone();
         self.status = None;
         self.close_tools();
-        self.env = Some(EnvPane::open(dir, runner));
+        self.env = Some(EnvPane::open_with_git(dir, runner, git_reader, config_dir));
         self.tool_opened(Kind::Env);
     }
 
@@ -66,7 +74,8 @@ impl App {
         self.env_outcome(out);
     }
 
-    /// An entry of the `.env` pane's leader menu: an action or an F key.
+    /// An entry of the `.env` pane's leader menu: an action, an F key or a
+    /// letter.
     pub(super) fn env_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
         let Some(pane) = self.env.as_mut() else {
@@ -76,6 +85,10 @@ impl App {
             Cmd::Action(a) => pane.act(a),
             Cmd::Key(n) => pane.key(
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
+            Cmd::Letter(c) => pane.key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
                 &self.settings.keymap,
             ),
             _ => return,
@@ -97,6 +110,9 @@ impl App {
                 }
             }
             Outcome::AskDelete(ask) => self.ask_env_delete(ask),
+            Outcome::AskSync(ask) => self.ask_env_sync(ask),
+            Outcome::AskGitignore(ask) => self.ask_env_gitignore(ask),
+            Outcome::AskPermissions(ask) => self.ask_env_permissions(ask),
             // Never place the copied secret value in the status line.
             Outcome::Copy(text) => {
                 self.copy_raw_text(&text, t("복사함", "Copied").into());
@@ -117,10 +133,81 @@ impl App {
         self.dialog = Some((dialog, PendingAction::EnvDelete(Box::new(ask.change))));
     }
 
+    /// Sync confirmation (`S`) where Cancel is default (bare Enter cancels).
+    fn ask_env_sync(&mut self, ask: SyncAsk) {
+        let dialog = Dialog::choice_with_default(
+            &ask.title,
+            ask.message,
+            vec![ask.confirm_label, t("취소", "Cancel").into()],
+            1,
+        )
+        .reflow();
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::EnvSync(Box::new(ask.change))));
+    }
+
+    /// `.gitignore` confirmation (`I`) where Cancel is default.
+    fn ask_env_gitignore(&mut self, ask: GitignoreAsk) {
+        let dialog = Dialog::choice_with_default(
+            t(".gitignore에 추가", "Add to .gitignore"),
+            ask.message,
+            vec![t("추가", "Add").into(), t("취소", "Cancel").into()],
+            1,
+        )
+        .reflow();
+        self.status = None;
+        self.dialog = Some((
+            dialog,
+            PendingAction::EnvGitignore {
+                repo_top: ask.repo_top,
+                rel: ask.rel,
+            },
+        ));
+    }
+
+    /// Permission tightening confirmation (`P`) where Cancel is default.
+    fn ask_env_permissions(&mut self, ask: PermsAsk) {
+        let dialog = Dialog::choice_with_default(
+            t(".env 권한 변경", "Tighten .env permissions"),
+            ask.message,
+            vec![
+                {
+                    let now = ask.mode & 0o600;
+                    crate::tr!("{now:04o}(으)로 변경", "Set {now:04o}")
+                },
+                t("취소", "Cancel").into(),
+            ],
+            1,
+        )
+        .reflow();
+        self.status = None;
+        let pending = PendingAction::EnvPermissions {
+            path: ask.path,
+            mode: ask.mode,
+        };
+        self.dialog = Some((dialog, pending));
+    }
+
     /// Start a background write on the open `.env` pane.
     pub(super) fn run_env_write(&mut self, change: Change) {
         if let Some(pane) = self.env.as_mut()
             && !pane.start_write(change)
+        {
+            self.status = Some(env_view::busy().into());
+        }
+    }
+
+    pub(super) fn run_env_gitignore(&mut self, repo_top: PathBuf, rel: PathBuf) {
+        if let Some(pane) = self.env.as_mut()
+            && !pane.start_gitignore(repo_top, rel)
+        {
+            self.status = Some(env_view::busy().into());
+        }
+    }
+
+    pub(super) fn run_env_permissions(&mut self, path: PathBuf, mode: u32) {
+        if let Some(pane) = self.env.as_mut()
+            && !pane.start_permissions(path, mode)
         {
             self.status = Some(env_view::busy().into());
         }
@@ -178,11 +265,16 @@ impl App {
             return orphaned;
         };
         let (mut changed, done) = pane.tick();
+        let aux = pane.take_aux();
         let replaced = pane.take_replaced();
         changed |= orphaned;
         if let Some(done) = done {
             changed = true;
             self.env_done(done);
+        }
+        if let Some(aux) = aux {
+            changed = true;
+            self.env_aux_done(aux);
         }
         if replaced {
             self.drop_env_questions();
@@ -190,10 +282,44 @@ impl App {
         changed
     }
 
-    /// The form and the delete question are about lines of what was there.
+    fn env_aux_done(&mut self, aux: AuxDone) {
+        match aux.status {
+            Ok(msg) => {
+                self.status = Some(crate::compare_view::sanitize(&msg));
+                if aux.reload_panels {
+                    self.reload_both();
+                }
+            }
+            Err(why) => {
+                let msg = crate::compare_view::sanitize(&why);
+                let what = self
+                    .env
+                    .as_ref()
+                    .map(EnvPane::current_file_name)
+                    .unwrap_or_else(|| ".env".into());
+                self.tell_item_failure(
+                    t(".env 작업 실패", ".env action failed"),
+                    &crate::compare_view::sanitize(&what),
+                    &msg,
+                );
+                self.status = Some(msg);
+            }
+        }
+    }
+
+    /// The form and pending questions are about what was on disk before reload.
     fn drop_env_questions(&mut self) {
         let form = self.env_form.take().is_some();
-        let asks = matches!(self.dialog, Some((_, PendingAction::EnvDelete(_))));
+        let asks = matches!(
+            self.dialog,
+            Some((
+                _,
+                PendingAction::EnvDelete(_)
+                    | PendingAction::EnvSync(_)
+                    | PendingAction::EnvGitignore { .. }
+                    | PendingAction::EnvPermissions { .. }
+            ))
+        );
         if asks {
             self.dialog = None;
         }

@@ -350,6 +350,7 @@ impl Cmd {
                     )
             }
             (Context::Env, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 7 | 8),
+            (Context::Env, Cmd::Letter(c)) => matches!(c, 'S' | 'I' | 'P'),
             (Context::Env, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -1216,6 +1217,9 @@ fn env_menu() -> Group {
         kk('d', 8, "삭제", "Delete"),
         named('/', A::Filter, "거르기", "Filter"),
         kk('r', 5, "새로고침", "Reload"),
+        letter('S', ".env.example 맞추기", "Match .env.example"),
+        letter('I', ".gitignore에 추가", "Add to .gitignore"),
+        letter('P', "나만 보게 (권한)", "Only me (rights)"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }
@@ -2079,11 +2083,11 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
     };
     let mut rows = vec![
         Row::Note(
-            t(
+            crate::keymap::with_key_names(t(
                 "터미널 멀티플렉서가 Ctrl/Alt를 가로챌 때: 리더 키를 누른 뒤 키 하나",
                 "When a multiplexer takes Ctrl/Alt: press the leader key, then one key",
-            )
-            .to_string(),
+            ))
+            .into_owned(),
         ),
         Row::Note(
             t(

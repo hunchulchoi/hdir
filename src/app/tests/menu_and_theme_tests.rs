@@ -129,10 +129,266 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
     let items = menu_items(&app);
     assert_eq!(
         items,
-        ["mdir", "mdir-red", "mdir-green", "dark", "light", "mine"],
+        [
+            "mdir",
+            "mdir-red",
+            "mdir-green",
+            "dark",
+            "light",
+            "dracula",
+            "night-owl",
+            "nord",
+            "tokyo-night",
+            "gruvbox-dark",
+            "mine",
+            "+ 클립보드에서 테마 가져오기",
+        ],
         "built-ins first, user themes after; same name is listed once"
     );
     assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 3, "current theme");
+}
+
+#[test]
+fn user_windows_terminal_json_themes_load_and_clipboard_import_applies_and_persists() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    fs::create_dir_all(cfg.path().join("themes")).unwrap();
+    fs::write(
+        cfg.path().join("themes/custom-wt.json"),
+        r##"{
+            "name": "One Half Dark",
+            "background": "#282C34",
+            "foreground": "#DCDFE4",
+            "blue": "#61AFEF",
+            "green": "#98C379",
+            "red": "#E06C75",
+            "yellow": "#E5C07B"
+        }"##,
+    )
+    .unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+
+    open_theme_menu(&mut app);
+    let items = menu_items(&app);
+    assert!(items.contains(&"One Half Dark".to_string()), "{items:?}");
+    press(&mut app, KeyCode::Esc);
+
+    // Import a Windows Terminal JSON scheme from the clipboard via the theme menu
+    app.clipboard_read = |_| {
+        Ok(r##"{
+            "name": "SynthWave 84",
+            "background": "#262335",
+            "foreground": "#FFFFFF",
+            "selectionBackground": "#463465",
+            "blue": "#36F9F6",
+            "red": "#FE4450",
+            "green": "#72F1B8",
+            "yellow": "#FEDE5D"
+        }"##
+        .into())
+    };
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+
+    assert_eq!(app.theme.name, "SynthWave 84");
+    assert_eq!(app.settings.config.theme.classic, "SynthWave 84");
+    assert!(cfg.path().join("themes/synthwave-84.json").exists());
+    // Survives reload from disk
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "SynthWave 84");
+}
+
+#[test]
+fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_theme() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    assert_eq!(app.theme.name, "mdir");
+
+    // 1. Empty clipboard
+    app.clipboard_read = |_| Ok("   \n".into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("비어") || s.contains("empty")),
+        "{:?}",
+        app.status
+    );
+
+    // 2. Plain text that is not a theme JSON
+    app.clipboard_read = |_| Ok("not a theme at all".into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("JSON") || s.contains("실패")),
+        "{:?}",
+        app.status
+    );
+
+    // 3. Oversized (> 1 MiB) payload
+    app.clipboard_read = |_| Ok("x".repeat(crate::clipboard::MAX_READ + 1));
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status.as_deref().is_some_and(|s| s.contains("1 MiB")),
+        "{:?}",
+        app.status
+    );
+    assert!(
+        !cfg.path().join("themes").exists()
+            || fs::read_dir(cfg.path().join("themes")).unwrap().count() == 0
+    );
+}
+
+#[test]
+fn clipboard_theme_import_never_overwrites_different_scheme_sharing_slug() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    fs::create_dir_all(cfg.path().join("themes")).unwrap();
+    // Pre-existing user file with the fallback slug must NOT be clobbered
+    fs::write(
+        cfg.path().join("themes/imported-theme.json"),
+        "{ \"note\": 1 }",
+    )
+    .unwrap();
+
+    // Two distinct all-Hangul theme names both slug to `imported-theme`
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"내테마하나","background":"#101010","foreground":"#EEEEEE"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "내테마하나");
+    assert!(cfg.path().join("themes/imported-theme-2.json").exists());
+    assert_eq!(
+        fs::read_to_string(cfg.path().join("themes/imported-theme.json")).unwrap(),
+        "{ \"note\": 1 }"
+    );
+
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"내테마둘","background":"#202020","foreground":"#DDDDDD"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "내테마둘");
+    assert!(cfg.path().join("themes/imported-theme-3.json").exists());
+
+    // `Night Owl` vs `night-owl` share slug `night-owl` -> both preserved!
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"Night Owl","background":"#011627","foreground":"#D6DEEB"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(cfg.path().join("themes/night-owl.json").exists());
+
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"night-owl","background":"#022030","foreground":"#FFFFFF"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(cfg.path().join("themes/night-owl-2.json").exists());
+
+    // All 4 imported themes reload cleanly from disk
+    app.reload_config();
+    settle_task(&mut app);
+    let loaded: Vec<&str> = app
+        .settings
+        .user_themes
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    for expected in ["내테마하나", "내테마둘", "Night Owl", "night-owl"] {
+        assert!(
+            loaded.contains(&expected),
+            "missing {expected} in {loaded:?}"
+        );
+    }
+}
+
+#[test]
+fn clipboard_theme_import_refuses_to_overwrite_edited_same_name_and_keeps_symlink_and_dedupes_identical()
+ {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let themes_dir = cfg.path().join("themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+
+    // 1. Same bytes imported twice -> only one file (0600 on Unix), no -2.json
+    const SAME_JSON: &str = r##"{"name":"Oceanic","background":"#1B2B34","foreground":"#D8DEE9"}"##;
+    app.clipboard_read = |_| Ok(SAME_JSON.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "Oceanic");
+    let oceanic = themes_dir.join("oceanic.json");
+    assert!(oceanic.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&oceanic).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "imported theme file must be 0600");
+    }
+
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(oceanic.exists());
+    assert!(
+        !themes_dir.join("oceanic-2.json").exists(),
+        "identical re-import must not create a duplicate file"
+    );
+
+    // 2. Edited file with same scheme name -> kept byte-for-byte, error names themes/oceanic.json
+    let edited =
+        r##"{"name":"Oceanic","background":"#101820","foreground":"#FFFFFF","customKey":true}"##;
+    fs::write(&oceanic, edited).unwrap();
+    app.clipboard_read = |_| Ok(SAME_JSON.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(
+        fs::read_to_string(&oceanic).unwrap(),
+        edited,
+        "edited file must be kept byte-for-byte"
+    );
+    assert!(!themes_dir.join("oceanic-2.json").exists());
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("themes/oceanic.json"),
+        "error should name existing file: {status}"
+    );
+
+    // 3. Symlink at themes/<slug>.json counts as taken -> target untouched, creates <slug>-2.json
+    #[cfg(unix)]
+    {
+        let outside = cfg.path().join("outside.txt");
+        fs::write(&outside, "DO NOT TOUCH").unwrap();
+        let link = themes_dir.join("linked-theme.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        app.clipboard_read = |_| {
+            Ok(r##"{"name":"Linked Theme","background":"#111111","foreground":"#EEEEEE"}"##.into())
+        };
+        open_theme_menu(&mut app);
+        pick(&mut app, "+ 클립보드에서 테마 가져오기");
+        settle_task(&mut app);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "DO NOT TOUCH");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(themes_dir.join("linked-theme-2.json").exists());
+    }
 }
 
 #[test]

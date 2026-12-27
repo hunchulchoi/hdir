@@ -364,6 +364,8 @@ impl App {
                 let cursor = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
                 if let Some(n) = names.get(cursor) {
                     self.preview_theme(n);
+                } else {
+                    self.apply_theme();
                 }
             }
             (MenuEvent::Cancelled, kind) => {
@@ -376,6 +378,8 @@ impl App {
                 self.menu = None;
                 if let Some(n) = names.get(i) {
                     self.commit_theme(n);
+                } else if i == names.len() {
+                    self.import_theme_from_clipboard();
                 }
             }
             (MenuEvent::Chosen(i), None) => {

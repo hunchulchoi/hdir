@@ -227,10 +227,10 @@ impl crate::app::App {
     /// All that the last tick changed is the computer's load in the top row:
     /// a picture that says nothing a key could be the answer to.
     pub fn only_the_load_changed(&self) -> bool {
-        self.cat_only
+        self.load_only
     }
 
-    /// The cell with the computer's load: what was measured, the cat's step.
+    /// The cell with the computer's load: what was measured, a step of the dots.
     pub(crate) fn tick_top_load(&mut self) -> bool {
         let still = !self.files_take_presses();
         let now = (self.mono)();
