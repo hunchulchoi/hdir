@@ -2423,6 +2423,8 @@ fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {
     use crate::leader::Cmd;
     let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[("semver", "7.8.6")]);
     let (_f, _t, mut app) = env();
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
     app.packages_local = Some(fake.clone());
     app.panel_action(Action::Packages);
     read(&mut app);
@@ -2439,12 +2441,14 @@ fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {
     app.tick();
     assert!(!asks(&app) && !app.packages.as_ref().unwrap().searching());
     assert_eq!(fake.asked(), before);
-    // nor is a pasted one
+    // nor is one that comes with the `R`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
     press(&mut app, KeyCode::Char('R'));
+    assert!(asks(&app));
     draw_text(&mut app, 100, 24);
-    app.burst = true;
+    after_ms(1);
     press(&mut app, KeyCode::Char('y'));
-    app.burst = false;
     app.tick();
     assert!(!app.packages.as_ref().unwrap().searching());
     assert_eq!(fake.asked(), before);
