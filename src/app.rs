@@ -1985,6 +1985,8 @@ pub struct App {
     pub monitor_tab: monitor_view::Tab,
     /// The size each tool window was left in.
     tool_sizes: crate::toolwin::Sizes,
+    /// The Docker pane was left as one list, not under stacks (`s`).
+    docker_flat: bool,
     /// How many keys of the leader menu's way to the jobs a tool window has
     /// had (`None`: none under way).
     tool_lead: Option<usize>,
@@ -2638,6 +2640,7 @@ impl App {
             monitor: None,
             monitor_tab: monitor_view::Tab::default(),
             tool_sizes: Default::default(),
+            docker_flat: false,
             tool_lead: None,
             window_jump: None,
             docker: None,
