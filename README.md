@@ -446,6 +446,10 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 macOS의 iTerm2 등에서는 기본 설정으로 F키가 밝기·음량 같은 미디어 키가 되고 Option은 특수 문자를 입력하므로, F키와 Alt 조합이 hdir에 닿지 않을 수 있습니다.
 
+맥 자판의 Option이 Alt입니다. 맥에서 도는 hdir은 화면에 `Opt+M`처럼 보이고, 이 문서의 `Alt+M`과 같은 키입니다. 설정의 `[keys.bind]`에는 `Alt`, `Opt`, `Option` 중 아무것이나 쓸 수 있습니다(어느 운영체제에서나 같음). 맥에서 ssh로 접속한 리눅스의 hdir은 `Alt`로 보입니다. Cmd 조합은 보통 터미널이 자기 단축키로 쓰고 hdir에 보내지 않으므로 hdir은 쓰지 않습니다. `hdir-gui` 창에서는 복사·붙여넣기·글자 크기·종료가 Cmd입니다.
+
+(English: Option is Alt on a Mac. hdir running on a Mac shows `Opt+M` for what this document calls `Alt+M`; the settings take `Alt`, `Opt` and `Option` everywhere. Terminals usually keep Cmd for themselves, so only the `hdir-gui` window uses it.)
+
 - Alt: iTerm2 Settings > Profiles > Keys에서 "Left Option key"를 `Esc+`로 바꿉니다.
 - F키: macOS 설정 > 키보드에서 "F1, F2 등의 키를 표준 기능 키로 사용"(Use F1, F2, etc. keys as standard function keys)을 켜거나, `fn`을 함께 누릅니다(`fn`+`F5`).
 - 둘 다 바꾸지 않아도 F키·Alt 키의 기능은 `\` 메뉴에 있습니다.

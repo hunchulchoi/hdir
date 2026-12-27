@@ -1760,6 +1760,27 @@ mod tests {
     }
 
     #[test]
+    fn a_key_can_be_written_as_a_mac_calls_it() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(
+            tmp.path(),
+            "[keys.bind]\nhelp = [\"Opt+F11\", \"Option+F12\"]\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        for code in [KeyCode::F(11), KeyCode::F(12)] {
+            assert_eq!(
+                s.keymap.lookup(
+                    crate::keymap::Context::Panel,
+                    &KeyEvent::new(code, KeyModifiers::ALT)
+                ),
+                Some(crate::keymap::Action::Help)
+            );
+        }
+    }
+
+    #[test]
     fn leader_key_beside_a_leader_table_keeps_the_other_bindings() {
         let tmp = tempfile::tempdir().unwrap();
         write_cfg(

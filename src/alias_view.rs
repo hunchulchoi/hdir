@@ -318,7 +318,7 @@ impl Keys {
 
     fn empty_note(&self) -> String {
         let add = if self.add.is_empty() {
-            "Alt+A".to_string()
+            crate::keymap::with_key_names("Alt+A").into_owned()
         } else {
             self.add.clone()
         };

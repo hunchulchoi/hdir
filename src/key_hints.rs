@@ -43,7 +43,7 @@ impl Mod {
 
     pub fn name(self) -> &'static str {
         match self {
-            Mod::Alt => "Alt",
+            Mod::Alt => crate::keymap::alt_name(),
             Mod::Ctrl => "Ctrl",
         }
     }
@@ -823,6 +823,7 @@ mod tests {
     #[test]
     fn mod_helpers() {
         assert_eq!(Mod::Alt.name(), "Alt");
+        crate::keymap::with_mac_names(|| assert_eq!(Mod::Alt.name(), "Opt"));
         assert_eq!(Mod::Ctrl.name(), "Ctrl");
         assert_eq!(Mod::Alt.flag(), KeyModifiers::ALT);
         assert_eq!(

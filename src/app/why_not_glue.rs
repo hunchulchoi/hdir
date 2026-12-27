@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::i18n::t;
+use crate::keymap::with_key_names;
 use crate::leader::Cmd;
 use crate::toolwin::Kind;
 
@@ -294,17 +295,17 @@ impl App {
 
             // the trash view has them
             EmptyTrash => Some(
-                t(
+                with_key_names(t(
                     "휴지통 보기(Alt+F8)에서 비울 수 있음",
                     "Empty it from the trash view (Alt+F8)",
-                )
+                ))
                 .into(),
             ),
             SelectOlder => Some(
-                t(
+                with_key_names(t(
                     "휴지통 보기(Alt+F8)에서 쓸 수 있음",
                     "Available in the trash view (Alt+F8)",
-                )
+                ))
                 .into(),
             ),
 
