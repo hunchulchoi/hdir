@@ -475,6 +475,8 @@ pub struct Builder {
     needle: Option<Needle>,
     mask_env: bool,
     lines: HashMap<Vec<u8>, usize>,
+    /// The lines that came of each masked file.
+    secret: HashMap<Vec<u8>, usize>,
     /// Files with more matching lines than [`PER_FILE`].
     pub trimmed: usize,
 }
@@ -487,6 +489,7 @@ impl Builder {
             needle,
             mask_env: true,
             lines: HashMap::new(),
+            secret: HashMap::new(),
             trimmed: 0,
         }
     }
@@ -519,6 +522,13 @@ impl Builder {
             // Remote grep streams individual matching lines without earlier
             // multiline quote context, so fail closed with `from_middle = true`.
             let masked = crate::envfile::LineMasker::new(true).mask_line(&raw);
+            // the server stopped at its limit, maybe at values alone: a name
+            // further down is not known of
+            let sent = self.secret.entry(rec.path.clone()).or_insert(0);
+            *sent += 1;
+            if *sent == PER_FILE + 1 {
+                self.trimmed += 1;
+            }
             if let Some(nd) = &self.needle {
                 // Drop hits that only matched a hidden secret value.
                 nd.first(&masked)?;
@@ -539,7 +549,7 @@ impl Builder {
                 let seen = self.lines.entry(rec.path.clone()).or_insert(0);
                 *seen += 1;
                 if *seen > PER_FILE {
-                    if *seen == PER_FILE + 1 {
+                    if *seen == PER_FILE + 1 && !secret_env {
                         self.trimmed += 1;
                     }
                     return None;

@@ -233,12 +233,21 @@ impl App {
             self.status = Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"));
             return;
         }
-        let (root, pattern) = (view.root.clone(), view.pattern.clone());
-        let session = view.session.clone();
         self.search_flags = flags;
-        // dropping the old page stops its walk
-        self.search = None;
-        self.spawn_search(root, pattern, Some(text), session);
+        self.search_again();
+    }
+
+    /// The same text once more, with the flags and settings of now. Of the
+    /// old page nothing stays: neither what it found nor its walk.
+    pub(super) fn search_again(&mut self) {
+        // (names alone show no line of a file)
+        let Some(view) = self.search.take_if(|v| v.text.is_some()) else {
+            return;
+        };
+        let (root, pattern) = (view.root.clone(), view.pattern.clone());
+        let (text, session) = (view.text.clone(), view.session.clone());
+        drop(view);
+        self.spawn_search(root, pattern, text, session);
     }
 
     /// Tab on the search results: show them in the active panel as a list

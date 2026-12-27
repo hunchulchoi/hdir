@@ -497,7 +497,13 @@ fn is_empty_rhs(rhs: &str) -> bool {
 /// Detect base64 / PEM padding tails (`MIIEowIBAAKCAQEAabc123==`,
 /// `QUJDREVGRzA=`, `ABCDEFGH12345678=`, etc.) that would otherwise look like a
 /// `KEY=` assignment.
-fn looks_like_base64_tail(exported: bool, key: &str, rhs: &str, space_before_eq: bool) -> bool {
+fn looks_like_base64_tail(
+    exported: bool,
+    key: &str,
+    rhs: &str,
+    space_before_eq: bool,
+    from_middle: bool,
+) -> bool {
     if exported || space_before_eq {
         return false;
     }
@@ -508,6 +514,10 @@ fn looks_like_base64_tail(exported: bool, key: &str, rhs: &str, space_before_eq:
     let has_underscore = key.contains('_');
     let all_upper = key.bytes().all(|b| b.is_ascii_uppercase());
 
+    // (in the middle of a file any `...==` may be the end of a key's body)
+    if from_middle && rhs.starts_with('=') {
+        return true;
+    }
     // `...==` base64 double-padding
     if rhs_trimmed == "=" {
         return key.len() >= 8
@@ -641,7 +651,13 @@ impl LineMasker {
                     }
                     if let Some((exported, key, rhs, space_before_eq)) =
                         split_assignment_raw(after_hash)
-                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
+                        && !looks_like_base64_tail(
+                            exported,
+                            key,
+                            rhs,
+                            space_before_eq,
+                            self.from_middle,
+                        )
                     {
                         let prefix = if exported {
                             format!("# export {key}=")
@@ -659,7 +675,13 @@ impl LineMasker {
                     return MASK.to_string();
                 }
                 if let Some((exported, key, rhs, space_before_eq)) = split_assignment_raw(effective)
-                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
+                    && !looks_like_base64_tail(
+                        exported,
+                        key,
+                        rhs,
+                        space_before_eq,
+                        self.from_middle,
+                    )
                 {
                     let (masked, next) = mask_assignment(exported, key, rhs);
                     self.state = next;
@@ -694,6 +716,18 @@ mod tests {
 
     fn ss(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn a_short_base64_end_in_the_middle_shows_nothing() {
+        for line in ["ABCDEF==", "abc==", "ABCDEF==  "] {
+            assert_eq!(LineMasker::new(true).mask_line(line), MASK, "{line}");
+        }
+        // from the start of a file it is a name with an odd value
+        assert_eq!(
+            LineMasker::new(false).mask_line("ABCDEF=="),
+            format!("ABCDEF={MASK}")
+        );
     }
 
     #[test]

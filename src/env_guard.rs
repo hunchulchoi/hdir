@@ -62,6 +62,11 @@ pub fn is_secret_env_resolved(path: &Path) -> bool {
     if is_secret_env_path(path) {
         return true;
     }
+    // one look for the many files that are no link (a folder on the way that
+    // is one does not change the name)
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     std::fs::canonicalize(path)
         .ok()
         .is_some_and(|real| is_secret_env_path(&real))

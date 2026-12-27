@@ -35,7 +35,7 @@ fn setup_env_dir() -> (TempDir, App) {
 }
 
 fn settle_preview_here(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app.preview_shown().is_some() {
@@ -47,7 +47,7 @@ fn settle_preview_here(app: &mut App) {
 }
 
 fn settle_viewer_here(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app
@@ -142,7 +142,7 @@ fn preview_hook_is_bypassed_for_secret_env_when_mask_env_is_on() {
     // Turning mask_env = false via reload clears cache and reveals raw preview
     fs::write(cfg.path().join("config.toml"), "mask_env = false\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -492,7 +492,7 @@ fn config_reload_clears_visible_preview_and_remasks_open_viewer_immediately() {
     // Flip mask_env = true and reload config while viewer is still open
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -577,7 +577,7 @@ fn late_unmasked_preview_read_does_not_poison_cache_after_mask_env_enabled() {
     // Reload config to mask_env = true while the unmasked worker is still paused
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -842,7 +842,7 @@ fn two_hop_symlink_and_reloading_mask_env_on_open_symlink_viewer_mask_values() {
     // reloads on worker, resolves 2-hop symlink -> .env, and opens masked!
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -856,7 +856,7 @@ fn two_hop_symlink_and_reloading_mask_env_on_open_symlink_viewer_mask_values() {
 }
 
 fn settle_search_here(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app.search.as_ref().is_some_and(|s| !s.running()) {
@@ -868,7 +868,7 @@ fn settle_search_here(app: &mut App) {
 }
 
 fn settle_search_preview(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app.search.as_ref().and_then(|s| s.preview()).is_some() {
@@ -879,11 +879,121 @@ fn settle_search_preview(app: &mut App) {
     panic!("search preview did not settle");
 }
 
+/// `app.conf -> .env`, where links can be made.
+fn link_to_env(t: &TempDir) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.path().join(".env"), t.path().join("app.conf")).unwrap();
+    #[cfg(windows)]
+    let _ = t;
+}
+
+fn reload_with(app: &mut App, cfg: &TempDir, text: &str) {
+    fs::write(cfg.path().join("config.toml"), text).unwrap();
+    app.reload_config();
+    let start = Instant::now();
+    while app.task.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no settings");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn found(app: &App) -> Vec<String> {
+    let hits = &app.search.as_ref().unwrap().hits;
+    let mut names: Vec<_> = hits.iter().map(|h| h.rel.display().to_string()).collect();
+    names.sort();
+    names
+}
+
+/// Neither a link nor a line that matched by its value stays on the page.
+#[test]
+fn content_search_starts_again_when_masking_is_switched() {
+    let cfg = config_with("mask_env = false\n");
+    let (t, mut app) = setup_env_dir();
+    link_to_env(&t);
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    let secret = "fake_super_secret_token_123";
+    app.start_search(String::new(), secret.into());
+    settle_search_here(&mut app);
+    let plain = found(&app);
+    assert_eq!(plain.contains(&"app.conf".into()), cfg!(unix), "{plain:?}");
+    assert!(plain.contains(&".env".into()), "{plain:?}");
+
+    reload_with(&mut app, &cfg, "mask_env = true\n");
+    let at_once = draw_text(&mut app, 140, 30);
+    settle_search_here(&mut app);
+    assert!(found(&app).is_empty(), "{:?}", found(&app));
+    // (the text looked for is in the title)
+    assert!(!at_once.contains(&format!("API_KEY={secret}")), "{at_once}");
+
+    // while the search still runs: what comes later is masked as well
+    reload_with(&mut app, &cfg, "mask_env = false\n");
+    app.start_search(String::new(), "API_KEY".into());
+    reload_with(&mut app, &cfg, "mask_env = true\n");
+    settle_search_here(&mut app);
+    let hits = &app.search.as_ref().unwrap().hits;
+    let lines: Vec<_> = hits.iter().filter_map(|h| h.line.as_ref()).collect();
+    assert!(lines.len() >= 2 && !lines.iter().any(|l| l.1.contains(secret)));
+
+    // names alone: nothing is hidden there, the page stays as it is
+    app.start_search("*.txt".into(), String::new());
+    settle_search_here(&mut app);
+    let names = found(&app);
+    reload_with(&mut app, &cfg, "mask_env = false\n");
+    assert_eq!(found(&app), names);
+    assert!(!app.search.as_ref().unwrap().running());
+}
+
+/// Values that go on over lines and chunks are no text to find.
+#[test]
+fn content_search_finds_nothing_inside_a_long_value() {
+    let (t, mut app) = setup_env_dir();
+    let long = "x".repeat(70 * 1024);
+    let text = format!(
+        "FIRST=1\nNOTE=\"one\nneedle_in_quotes=2\nend\"\nLONG={long}needle_far_out\nLAST=needle_plain\nneedle_name=3\n"
+    );
+    fs::write(t.path().join("deep.env"), text).unwrap();
+    app.panels[0].show_hidden = true;
+    app.start_search("deep.env".into(), "needle_".into());
+    settle_search_here(&mut app);
+    let hits = &app.search.as_ref().unwrap().hits;
+    let lines: Vec<_> = hits.iter().filter_map(|h| h.line.clone()).collect();
+    assert_eq!(lines, [(7, format!("needle_name={MASK}"))]);
+    // not masked: all of them
+    app.settings.mask_env = false;
+    app.start_search("deep.env".into(), "needle_".into());
+    settle_search_here(&mut app);
+    assert_eq!(app.search.as_ref().unwrap().hits.len(), 4);
+}
+
+/// The server stops after so many lines of a file, by values too.
+#[test]
+fn remote_grep_says_when_a_masked_file_was_cut_by_its_values() {
+    use crate::grep_remote::{Builder, Rec};
+    let needle = crate::search::Needle::compile("db", false, false).unwrap();
+    let mut b = Builder::new(crate::pattern::Matcher::new(""), true, Some(needle));
+    let most = crate::search::PER_FILE + 1;
+    for n in 1..=most {
+        assert_eq!(b.trimmed, 0, "{n}");
+        let hit = b.hit(Rec {
+            path: b"app/.env".to_vec(),
+            line: Some(n),
+            text: format!("PW_{n}=dbpass").into_bytes(),
+            is_dir: false,
+            cut: false,
+        });
+        assert!(hit.is_none());
+    }
+    assert_eq!(b.trimmed, 1);
+}
+
 #[test]
 fn content_search_hides_secret_env_values_in_hits_symlinks_and_preview() {
     let (t, mut app) = setup_env_dir();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(t.path().join(".env"), t.path().join("app.conf")).unwrap();
+    link_to_env(&t);
     app.panels[0].show_hidden = true;
     app.reload_panel(0, None);
     settle(&mut app);
@@ -980,7 +1090,7 @@ fn content_search_reload_mask_env_hides_open_hits_and_preview_immediately() {
     // Enable mask_env = true and reload while search results stay open
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));

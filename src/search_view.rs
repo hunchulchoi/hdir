@@ -128,7 +128,7 @@ pub struct SearchView {
     /// The results on the left half (the active panel's side).
     pub results_left: bool,
     /// Hide secret `.env` values in search hits and the preview pane.
-    mask_env: Arc<AtomicBool>,
+    mask_env: bool,
     pv: PreviewState,
 }
 
@@ -188,7 +188,7 @@ fn preview_reader(
     closed: Arc<AtomicBool>,
     tx: mpsc::Sender<Read>,
     (away, opened): (crate::cloud::AwayPath, crate::cloud::AwayOpened),
-    mask_env: Arc<AtomicBool>,
+    mask_env: bool,
 ) {
     loop {
         let (num, key, path) = {
@@ -219,7 +219,7 @@ fn preview_reader(
             &stale,
         )
         .map(|mut w| {
-            if mask_env.load(Ordering::Relaxed) && crate::env_guard::is_secret_env_resolved(&path) {
+            if mask_env && crate::env_guard::is_secret_env_resolved(&path) {
                 w.lines = crate::envfile::mask_lines_from(&w.lines, w.first > 1);
             }
             Window {
@@ -423,7 +423,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
-            mask_env: Arc::new(AtomicBool::new(true)),
+            mask_env: true,
             pv: PreviewState::default(),
         };
         (view, tx)
@@ -557,7 +557,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
-            mask_env: Arc::new(AtomicBool::new(mask_env)),
+            mask_env,
             pv: PreviewState {
                 needle,
                 ..PreviewState::default()
@@ -679,34 +679,9 @@ impl SearchView {
             Arc::clone(&self.pv.closed),
         );
         let away = (Arc::clone(&self.away), Arc::clone(&self.opened));
-        let mask_env = Arc::clone(&self.mask_env);
+        let mask_env = self.mask_env;
         std::thread::spawn(move || preview_reader(slot, newest, closed, tx, away, mask_env));
         self.pv.threads += 1;
-    }
-
-    /// Apply a live `mask_env` config reload to an open search page: drop any
-    /// shown preview immediately so it re-reads under the new setting, and when
-    /// turning masking on, mask any already-collected secret `.env` hit lines.
-    pub fn set_mask_env(&mut self, mask_env: bool) {
-        self.mask_env.store(mask_env, Ordering::Relaxed);
-        self.pv.got = None;
-        self.pv.want = None;
-        if mask_env {
-            for h in &mut self.hits {
-                if !h.is_dir
-                    && crate::env_guard::is_secret_env_path(&h.rel)
-                    && let Some((_, snippet)) = h.line.as_mut()
-                {
-                    *snippet = crate::envfile::LineMasker::new(true).mask_line(snippet);
-                    h.spans = self
-                        .pv
-                        .needle
-                        .as_ref()
-                        .map(|nd| nd.spans(snippet))
-                        .unwrap_or_default();
-                }
-            }
-        }
     }
 
     /// The lines around the hit under the cursor, once read.
@@ -956,7 +931,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
-            mask_env: Arc::new(AtomicBool::new(mask_env)),
+            mask_env,
             pv: PreviewState {
                 needle,
                 ..PreviewState::default()
@@ -1428,7 +1403,7 @@ mod tests {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
-            mask_env: Arc::new(AtomicBool::new(true)),
+            mask_env: true,
             pv: PreviewState::default(),
         };
         (view, tx)
