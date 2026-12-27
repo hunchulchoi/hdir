@@ -865,6 +865,9 @@ mod moving {
         fn add_ignore_rule(&self, top: &Path, rel: &Path) -> Result<Added, String> {
             LocalEnvRunner.add_ignore_rule(top, rel)
         }
+        fn disk(&self) -> &dyn crate::env_run::EnvDisk {
+            &LocalEnvRunner
+        }
     }
 
     fn gated(app: &mut App) -> mpsc::Sender<()> {

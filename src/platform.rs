@@ -221,6 +221,18 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Shut others out of the new, still empty file at `path`, where
+/// [`create_private_file`] does not: on Windows it has what its folder hands
+/// down until its own rules are set (a disk that keeps none, as FAT, has
+/// nothing to set).
+#[cfg(unix)]
+pub fn keep_to_owner(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub use private_win::keep_to_owner;
+
 /// Whether hdir of user `euid` goes where a link of `link_owner` leads. Root
 /// could be led to any file of the system by a link in a user's folder.
 #[cfg(unix)]
@@ -2522,6 +2534,11 @@ mod private_win {
 
     /// Whether the disk `f` is on keeps access rules (FAT and exFAT do not).
     fn keeps_rules(f: &fs::File) -> bool {
+        rules_kept(f).unwrap_or(false)
+    }
+
+    /// The same; `None`: it does not say.
+    fn rules_kept(f: &fs::File) -> Option<bool> {
         let mut flags = 0u32;
         // SAFETY: a live handle; the buffers not wanted are null.
         let ok = unsafe {
@@ -2536,7 +2553,7 @@ mod private_win {
                 0,
             )
         };
-        ok != 0 && flags & FILE_PERSISTENT_ACLS != 0
+        (ok != 0).then_some(flags & FILE_PERSISTENT_ACLS != 0)
     }
 
     /// `acl` becomes the item's own rules; what inherits from it follows.
@@ -2585,6 +2602,16 @@ mod private_win {
     /// and what is in it. A link is refused.
     pub fn make_private(path: &Path) -> io::Result<()> {
         make_private_open(&open_for_dacl(path)?)
+    }
+
+    /// [`make_private`] of a file, but no error on a disk that says it keeps no
+    /// rules.
+    pub fn keep_to_owner(path: &Path) -> io::Result<()> {
+        let f = open_for_dacl(path)?;
+        make_private_open(&f).or_else(|e| match rules_kept(&f) {
+            Some(false) => Ok(()),
+            _ => Err(e),
+        })
     }
 
     /// [`make_private`] on an item already open for its rules. An item whose

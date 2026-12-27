@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::env_guard::{ignore_rule, no_ignore_rule};
+use crate::env_profile::{self, Ask as SwitchAsk, BACKUP, Job as SwitchJob};
 use crate::env_run::{
     Added, ContentHash, EnvFileEntry, EnvRunner, EnvSnapshot, WriteError, Written,
 };
@@ -44,6 +45,8 @@ pub enum Verb {
     Sync,
     /// From the other file of a `.env` comparison.
     Move,
+    /// A profile into the place of `.env` (the key is the profile's name).
+    Switch,
 }
 
 impl Verb {
@@ -57,6 +60,7 @@ impl Verb {
             Verb::Delete => crate::tr!(".env 삭제함: {key}", "Deleted from .env: {key}"),
             Verb::Sync => crate::tr!(".env 동기화함: {key}", "Synced .env: {key}"),
             Verb::Move => crate::tr!("파일에 씀: {key}", "Written to the file: {key}"),
+            Verb::Switch => crate::tr!(".env를 {key} 내용으로 바꿈", ".env now holds {key}"),
         }
     }
 }
@@ -132,6 +136,41 @@ pub struct Done {
     /// What was to be written; empty when the worker died.
     pub bytes: Vec<u8>,
     pub result: Result<Written, WriteError>,
+    /// What else a profile switch that went well has to say.
+    pub switched: Option<SwitchNote>,
+}
+
+/// See [`env_profile::Switched`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchNote {
+    pub kept: bool,
+    pub leftover: Option<PathBuf>,
+    pub warning: Option<String>,
+}
+
+impl SwitchNote {
+    /// What the status line says after [`Verb::Switch`]'s words.
+    pub fn told(&self) -> String {
+        let mut said = String::new();
+        if self.kept {
+            said.push_str(&crate::tr!(
+                " · 전 것은 {BACKUP} (그 탭에서 u로 되돌림)",
+                " · the old one is kept as {BACKUP} (u on its tab brings it back)"
+            ));
+        }
+        if let Some(left) = &self.leftover {
+            let left = sanitize(&left.file_name().unwrap_or_default().to_string_lossy());
+            said.push_str(&crate::tr!(
+                " · 임시 사본 {left}이 남음",
+                " · the spare copy {left} is still there"
+            ));
+        }
+        if let Some(warning) = &self.warning {
+            said.push_str(" · ");
+            said.push_str(warning);
+        }
+        said
+    }
 }
 
 /// A write under way.
@@ -156,6 +195,7 @@ impl PendingWrite {
                 result: Err(WriteError::Io(
                     t("저장 작업이 중단됨", "The save was cut off").into(),
                 )),
+                switched: None,
             }),
         }
     }
@@ -181,6 +221,46 @@ pub fn spawn_write(runner: Arc<dyn EnvRunner>, change: Change) -> PendingWrite {
                 key: change.key,
                 bytes: change.new_bytes,
                 result,
+                switched: None,
+            });
+        });
+    pending
+}
+
+/// [`env_profile::switch`] on a worker; it goes on to its end whoever waits.
+pub fn spawn_switch(runner: Arc<dyn EnvRunner>, job: SwitchJob) -> PendingWrite {
+    let (tx, rx) = mpsc::channel();
+    let path = job.dir.join(".env");
+    let pending = PendingWrite {
+        rx,
+        path: path.clone(),
+        verb: Verb::Switch,
+        key: job.name.clone(),
+    };
+    // (its words are in the language of who asked)
+    let lang = crate::i18n::lang();
+    let _ = std::thread::Builder::new()
+        .name("hdir-env-switch".into())
+        .spawn(move || {
+            let done = crate::i18n::with_lang(lang, || env_profile::switch(runner.disk(), &job));
+            let (result, switched) = match done {
+                Ok(done) => (
+                    Ok(done.written),
+                    Some(SwitchNote {
+                        kept: done.kept,
+                        leftover: done.leftover,
+                        warning: job.warning,
+                    }),
+                ),
+                Err(why) => (Err(why), None),
+            };
+            let _ = tx.send(Done {
+                path,
+                verb: Verb::Switch,
+                key: job.name,
+                bytes: job.bytes,
+                result,
+                switched,
             });
         });
     pending
@@ -216,6 +296,8 @@ pub enum Outcome {
     AskPermissions(PermsAsk),
     Copy(String),
     Notice(String),
+    /// `u`: look into putting the shown profile into `.env`.
+    Switch,
 }
 
 /// (`Copy` holds a value: it is not printed.)
@@ -230,6 +312,7 @@ impl std::fmt::Debug for Outcome {
             Outcome::AskGitignore(ask) => f.debug_tuple("AskGitignore").field(ask).finish(),
             Outcome::AskPermissions(ask) => f.debug_tuple("AskPermissions").field(ask).finish(),
             Outcome::Copy(_) => f.write_str("Copy"),
+            Outcome::Switch => f.write_str("Switch"),
             Outcome::Notice(msg) => f.debug_tuple("Notice").field(msg).finish(),
         }
     }
@@ -422,6 +505,15 @@ impl EnvForm {
     }
 }
 
+/// Said when the answer about a switch is about what is shown no longer.
+fn switch_outdated() -> String {
+    t(
+        "파일이나 탭이 바뀌어 묻지 않음: 다시 u",
+        "The file or the tab has changed: press u again",
+    )
+    .into()
+}
+
 /// What the status says once `I` has written.
 fn ignore_done(done: &Added) -> String {
     let safe = sanitize(&done.rule);
@@ -525,6 +617,10 @@ pub struct EnvPane {
     git_stop: StopGit,
     verdict_stop: StopGit,
     write_rx: Option<PendingWrite>,
+    /// A profile switch being looked into, and what has come of it.
+    switch_rx: Option<Receiver<Result<SwitchAsk, String>>>,
+    switch_stop: StopGit,
+    switch_said: Option<Result<SwitchAsk, String>>,
     aux_rx: Option<Receiver<AuxDone>>,
     aux_done: Option<AuxDone>,
     /// The rows are not (or no longer) those of the file: no row is acted on.
@@ -582,6 +678,9 @@ impl EnvPane {
             git_stop: StopGit::default(),
             verdict_stop: StopGit::default(),
             write_rx: None,
+            switch_rx: None,
+            switch_stop: StopGit::default(),
+            switch_said: None,
             aux_rx: None,
             aux_done: None,
             stale: false,
@@ -611,6 +710,102 @@ impl EnvPane {
 
     pub fn busy(&self) -> bool {
         self.write_rx.is_some() || self.aux_rx.is_some()
+    }
+
+    /// A profile switch is being looked into, not yet asked about.
+    pub fn asking_switch(&self) -> bool {
+        self.switch_rx.is_some()
+    }
+
+    /// The end of [`Self::ask_switch`], once.
+    pub fn take_switch(&mut self) -> Option<Result<SwitchAsk, String>> {
+        self.switch_said.take()
+    }
+
+    /// Why the shown file cannot be put into `.env`, as far as memory tells.
+    fn why_no_switch(&self) -> Option<String> {
+        if self.busy() {
+            return Some(busy().into());
+        }
+        if let Some(why) = self.why_not_ready() {
+            return Some(why);
+        }
+        if self.asking_switch() {
+            return Some(t("확인 중…", "Checking…").into());
+        }
+        let Some(snap) = self.snapshot.as_ref().filter(|s| s.exists) else {
+            return Some(t("파일이 없음", "The file is not there").into());
+        };
+        let why = if snap.name == ".env" {
+            t(
+                "다른 프로필 탭에서 누름 ([ ]로 이동)",
+                "Press it on a profile's tab ([ ] to move)",
+            )
+        } else if snap.name.eq_ignore_ascii_case(".envrc") {
+            t(
+                ".envrc는 스크립트: 프로필이 아님",
+                ".envrc is a script, not a profile",
+            )
+        } else if !snap.is_secret {
+            t(
+                "템플릿에는 값이 없음: S로 맞추기",
+                "A template has no values: S matches the two",
+            )
+        } else {
+            return None;
+        };
+        Some(why.into())
+    }
+
+    /// Read both files anew and ask git, on a worker.
+    pub fn ask_switch(&mut self) {
+        if self.why_no_switch().is_some() {
+            return;
+        }
+        let Some((profile, shown)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| Some((s.path.clone(), s.base_hash?)))
+        else {
+            return;
+        };
+        let dir = self.dir.clone();
+        let runner = Arc::clone(&self.runner);
+        let git_reader = Arc::clone(&self.git_reader);
+        let config_dir = self.config_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.switch_stop = StopGit::default();
+        let stop = Arc::clone(&self.switch_stop.0);
+        let lang = crate::i18n::lang();
+        let _ = std::thread::Builder::new()
+            .name("hdir-env-look".into())
+            .spawn(move || {
+                let git = |path: &Path| {
+                    git_reader.check_env_git(&dir, path, config_dir.as_deref(), &|| {
+                        stop.load(Ordering::Relaxed)
+                    })
+                };
+                let _ = tx.send(crate::i18n::with_lang(lang, || {
+                    env_profile::look(runner.disk(), &dir, &profile, shown, &git)
+                }));
+            });
+        self.switch_rx = Some(rx);
+    }
+
+    /// The tab or the content is about to be another: nothing is asked.
+    fn cancel_switch(&mut self) {
+        if self.switch_rx.take().is_some() {
+            self.switch_stop = StopGit::default();
+            self.switch_said = Some(Err(switch_outdated()));
+        }
+    }
+
+    pub fn start_switch(&mut self, job: SwitchJob) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.write_rx = Some(spawn_switch(Arc::clone(&self.runner), job));
+        true
     }
 
     pub fn take_aux(&mut self) -> Option<AuxDone> {
@@ -750,6 +945,7 @@ impl EnvPane {
     }
 
     fn reload(&mut self) {
+        self.cancel_switch();
         let name = self.current_file_name();
         self.error = None;
         self.start_load(Some(name));
@@ -764,6 +960,7 @@ impl EnvPane {
         if next == self.tab {
             return;
         }
+        self.cancel_switch();
         self.tab = next;
         self.forget();
         self.error = None;
@@ -838,6 +1035,10 @@ impl EnvPane {
     /// The end of a write of our own: what was written is what is there now.
     fn saved(&mut self, done: &Done) {
         let Ok(written) = &done.result else {
+            // (a switch that failed may have written the backup)
+            if done.verb == Verb::Switch {
+                self.refresh();
+            }
             return;
         };
         if let Some(snap) = self.snapshot.as_mut().filter(|s| s.path == done.path) {
@@ -846,7 +1047,7 @@ impl EnvPane {
             snap.exists = true;
             self.doc = EnvDoc::parse(&snap.text);
             self.duplicates = self.doc.duplicate_keys();
-            if done.verb == Verb::Delete {
+            if matches!(done.verb, Verb::Delete | Verb::Switch) {
                 // (the lines below it have moved up)
                 self.revealed_item = None;
             }
@@ -896,6 +1097,31 @@ impl EnvPane {
                 changed = true;
             }
         }
+        // (only once the content it is about is shown)
+        if self.load_rx.is_none()
+            && let Some(rx) = &self.switch_rx
+        {
+            let answer = match rx.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(t("확인이 중단됨", "The check was cut off").into()))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(answer) = answer {
+                self.switch_rx = None;
+                let shown = |ask: &SwitchAsk| {
+                    self.snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.path == ask.profile && s.base_hash == Some(ask.shown))
+                };
+                self.switch_said = Some(match answer {
+                    Ok(ask) if !shown(&ask) => Err(switch_outdated()),
+                    answer => answer,
+                });
+            }
+        }
+        changed |= self.switch_said.is_some();
         let done = self.write_rx.as_ref().and_then(PendingWrite::poll);
         if let Some(done) = &done {
             self.write_rx = None;
@@ -1200,9 +1426,10 @@ impl EnvPane {
         }
     }
 
-    /// Why the key `c` (`S`, `I` or `P`) does nothing now.
+    /// Why the key `c` (`u`, `S`, `I` or `P`) does nothing now.
     pub fn why_not(&self, c: char) -> Option<String> {
         let out = match c {
+            'u' => return self.why_no_switch(),
             'S' if self.busy() => return Some(busy().into()),
             'S' => return self.why_not_ready().or_else(|| self.sync_why.clone()),
             'I' => self.ask_gitignore(),
@@ -1255,6 +1482,9 @@ impl EnvPane {
             KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.ask_delete_current(),
             KeyCode::Char('y') => self.copy_current(false),
             KeyCode::Char('Y') => self.copy_current(true),
+            KeyCode::Char('u') => self
+                .why_no_switch()
+                .map_or(Outcome::Switch, Outcome::Notice),
             KeyCode::Char('S') => self.ask_sync(),
             KeyCode::Char('I') => self.ask_gitignore(),
             KeyCode::Char('P') => self.ask_permissions(),
@@ -2421,6 +2651,9 @@ mod tests {
             rel: &std::path::Path,
         ) -> Result<crate::env_run::Added, String> {
             self.0.add_ignore_rule(repo_top, rel)
+        }
+        fn disk(&self) -> &dyn crate::env_run::EnvDisk {
+            self.0.disk()
         }
     }
 

@@ -368,6 +368,9 @@ impl crate::env_run::EnvRunner for Gated {
     fn add_ignore_rule(&self, top: &Path, rel: &Path) -> Result<crate::env_run::Added, String> {
         self.fake.add_ignore_rule(top, rel)
     }
+    fn disk(&self) -> &dyn crate::env_run::EnvDisk {
+        self.fake.disk()
+    }
 }
 
 /// An app over a fake disk with one `.env`, its window open.
@@ -595,6 +598,9 @@ fn a_writer_that_dies_leaves_the_form_with_an_error() {
         }
         fn add_ignore_rule(&self, top: &Path, rel: &Path) -> Result<crate::env_run::Added, String> {
             self.0.add_ignore_rule(top, rel)
+        }
+        fn disk(&self) -> &dyn crate::env_run::EnvDisk {
+            self.0.disk()
         }
     }
     let (_t, mut app) = setup_local_env(&[]);
