@@ -281,6 +281,11 @@ pub struct LocalPty {
 /// How long the last output is waited for after the end.
 const LAST_WORDS: Duration = Duration::from_millis(200);
 
+/// How long the programs on a closed console have: Windows itself gives them
+/// five seconds.
+#[cfg(windows)]
+const CLOSED: Duration = Duration::from_millis(5500);
+
 /// How long an answer about the shell's programs is good for: hdir asks many
 /// times a second, and all processes have to be gone through.
 #[cfg(windows)]
@@ -659,6 +664,8 @@ impl Pty for LocalPty {
         };
         self.queue.close();
         let shell = self.shell.clone();
+        #[cfg(windows)]
+        let pid = self.pid;
 
         // hung up here and now: hdir may be about to leave
         #[cfg(unix)]
@@ -692,10 +699,16 @@ impl Pty for LocalPty {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
+            #[cfg(windows)]
+            let mut console = None;
             #[cfg(not(unix))]
             {
                 let mut shell = lock(&shell);
                 if shell.poll().is_none() {
+                    #[cfg(windows)]
+                    {
+                        console = pid.and_then(super::win::Console::of);
+                    }
                     let _ = shell.child.kill();
                 }
             }
@@ -703,8 +716,21 @@ impl Pty for LocalPty {
             while lock(&shell).poll().is_none() && Instant::now() < until + GRACE {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // (beside the closing: some versions of Windows wait there until
+            // the last program has left)
+            #[cfg(windows)]
+            let clearing = console.map(|console| {
+                let clear = move || console.clear(CLOSED);
+                std::thread::Builder::new()
+                    .name("shell-clear".into())
+                    .spawn(clear)
+            });
             // on Windows closing it can wait for the output to be read
             drop(master);
+            #[cfg(windows)]
+            if let Some(Ok(clearing)) = clearing {
+                let _ = clearing.join();
+            }
         };
         // without a thread it is done here, late as that makes the caller
         let thread = std::thread::Builder::new().name("shell-end".into());
@@ -1055,6 +1081,25 @@ mod tests {
                 assert!(Instant::now() < end, "something is left");
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+
+        /// As one that came to the console only when it was closed.
+        #[test]
+        fn what_stays_on_the_console_of_a_shell_is_ended_and_nothing_else() {
+            let (_dir, at) = folder();
+            let (mut pty, other) = (cmd(&at), cmd(&at));
+            assert!(pty.send(b"ping -n 60 127.0.0.1\r"));
+            until("an answer", &pty, || text(&pty).contains("TTL="));
+            let shell = pty.pid().unwrap();
+            let ran = crate::shellpane::win::children(shell);
+            assert!(!ran.is_empty());
+            let console = crate::shellpane::win::Console::of(shell).unwrap();
+            // (nothing closed it: it does not go by itself)
+            console.clear(Duration::ZERO);
+            until("the end", &pty, || {
+                !(ran.iter().chain([&shell])).any(|&p| crate::shellpane::win::is_there(p))
+            });
+            assert!(crate::shellpane::win::is_there(other.pid().unwrap()));
         }
 
         #[test]

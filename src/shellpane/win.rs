@@ -36,10 +36,10 @@ pub fn opens_windows(exe: &[u8]) -> Option<bool> {
     Some(subsystem == 2)
 }
 
+#[cfg(windows)]
+pub use system::{Console, folder, let_ctrl_c_work, runs_program, with_trusted_libraries};
 #[cfg(all(test, windows))]
 pub(in crate::shellpane) use system::{children, is_there, opens_windows as file_opens_windows};
-#[cfg(windows)]
-pub use system::{folder, let_ctrl_c_work, runs_program, with_trusted_libraries};
 
 #[cfg(windows)]
 mod system {
@@ -49,9 +49,11 @@ mod system {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
 
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -59,7 +61,8 @@ mod system {
     };
     use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -111,6 +114,72 @@ mod system {
         })
     }
 
+    /// The console a shell runs on. It tells its programs when it is closed,
+    /// but not one that comes to it only then: that one goes on, unseen, and
+    /// keeps the console's own process.
+    pub struct Console {
+        /// Held open, so that its number stays its own.
+        host: OwnedHandle,
+        pid: u32,
+    }
+
+    impl Console {
+        /// That of the process `shell`, unless it is the one of hdir.
+        pub fn of(shell: u32) -> Option<Console> {
+            let pid = host_of(&open(shell)?)?;
+            if open(std::process::id()).and_then(|own| host_of(&own)) == Some(pid) {
+                return None;
+            }
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            let host = open_for(access, pid)?;
+            Some(Console { host, pid })
+        }
+
+        /// Waits at most `most` for it to be gone, then ends what is left on
+        /// it.
+        pub fn clear(&self, most: Duration) {
+            let most = u32::try_from(most.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: an open process
+            if unsafe { WaitForSingleObject(self.host.as_raw_handle(), most) } == WAIT_OBJECT_0 {
+                return;
+            }
+            let own = std::process::id();
+            for pid in processes(|_| true) {
+                if pid == own || pid == self.pid {
+                    continue;
+                }
+                let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+                let Some(process) = open_for(access, pid) else {
+                    continue;
+                };
+                if host_of(&process) == Some(self.pid) {
+                    // SAFETY: an open process, just seen to be on this console
+                    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                }
+            }
+        }
+    }
+
+    /// The process that is the console of `process`.
+    fn host_of(process: &OwnedHandle) -> Option<u32> {
+        /// `ProcessConsoleHostProcess`, which windows-sys does not name.
+        const CONSOLE_HOST: i32 = 49;
+        let mut host = 0usize;
+        // SAFETY: an open process and room for the one number that is asked
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                CONSOLE_HOST,
+                (&raw mut host).cast(),
+                size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        // (the two lowest bits are marks)
+        let host = u32::try_from(host & !3).ok()?;
+        (status >= 0 && host != 0).then_some(host)
+    }
+
     /// The folder the process itself is in.
     pub fn folder(pid: u32) -> Option<PathBuf> {
         let pid = Pid::from_u32(pid);
@@ -146,11 +215,19 @@ mod system {
     }
 
     fn open(pid: u32) -> Option<OwnedHandle> {
+        open_for(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+    }
+
+    fn open_for(access: u32, pid: u32) -> Option<OwnedHandle> {
         // SAFETY: a plain call, the handle is checked
-        owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        owned(unsafe { OpenProcess(access, 0, pid) })
     }
 
     pub(in crate::shellpane) fn children(parent: u32) -> Vec<u32> {
+        processes(|p| p.th32ParentProcessID == parent && p.th32ProcessID != parent)
+    }
+
+    fn processes(wanted: impl Fn(&PROCESSENTRY32W) -> bool) -> Vec<u32> {
         // SAFETY: a snapshot of all processes; the number is not used
         let Some(all) = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
             return Vec::new();
@@ -163,7 +240,7 @@ mod system {
         // SAFETY: an open snapshot and an entry with its size set
         let mut more = unsafe { Process32FirstW(all.as_raw_handle(), &mut entry) };
         while more != 0 {
-            if entry.th32ParentProcessID == parent && entry.th32ProcessID != parent {
+            if wanted(&entry) {
                 found.push(entry.th32ProcessID);
             }
             // SAFETY: as for `Process32FirstW`
