@@ -3,6 +3,7 @@
 //! while it has little to do (after RunCat), and the use of processor and
 //! memory in numbers.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Weak};
@@ -84,6 +85,8 @@ pub struct TopLoad {
     stepped: Option<Instant>,
     /// The cell is in the last picture. Nothing is measured without.
     seen: Arc<AtomicBool>,
+    /// It is in the picture that is being drawn.
+    drawn: Cell<bool>,
 }
 
 impl Default for TopLoad {
@@ -98,6 +101,7 @@ impl Default for TopLoad {
             frame: 0,
             stepped: None,
             seen: Arc::new(AtomicBool::new(true)),
+            drawn: Cell::new(false),
         }
     }
 }
@@ -142,13 +146,15 @@ impl TopLoad {
         self.news.is_some()
     }
 
-    /// A new picture is begun: the cell is not in it yet.
-    pub(crate) fn begin_picture(&self) {
-        self.seen.store(false, Ordering::Relaxed);
+    /// The cell is drawn.
+    pub(crate) fn note_seen(&self) {
+        self.drawn.set(true);
     }
 
-    pub(crate) fn note_seen(&self) {
-        self.seen.store(true, Ordering::Relaxed);
+    /// A picture is finished. (Only now, so that the measuring never takes a
+    /// half finished one for one without the cell.)
+    pub(crate) fn end_picture(&self) {
+        self.seen.store(self.drawn.take(), Ordering::Relaxed);
     }
 
     /// Take what was measured and move the cat; true when the picture has to
@@ -229,8 +235,7 @@ impl TopLoad {
 /// time out of sight (as behind the start screen) only begins it.
 fn plan(seen: bool, begun: bool, every: Duration) -> (bool, Duration) {
     match (seen, begun) {
-        (false, _) => (false, every / 10),
-        (true, false) => (false, every / 4),
+        (_, false) | (false, _) => (false, every / 4),
         (true, true) => (true, every),
     }
 }

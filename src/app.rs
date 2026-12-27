@@ -1546,8 +1546,9 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
-    /// A reload of a config that can not be read or parsed.
-    SettingsKept(config::Unread),
+    /// A reload of a config that can not be read or parsed, and whether it
+    /// may turn the offline mode on.
+    SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.

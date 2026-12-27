@@ -417,6 +417,8 @@ pub trait System: Send + Sync {
     fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>>;
     /// Kill what runs and start nothing any more (hdir is quitting).
     fn stop(&self) {}
+    /// Start programs again after a `stop`.
+    fn resume(&self) {}
 }
 
 #[derive(Default)]
@@ -524,6 +526,10 @@ impl System for Processes {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn resume(&self) {
+        self.lock().stopped = false;
     }
 }
 

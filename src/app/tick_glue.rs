@@ -726,8 +726,11 @@ impl App {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
                     }),
                 );
+                self.settle_offline();
             }
-            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(why),
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why, offline))) => {
+                self.keep_settings(why, offline)
+            }
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
