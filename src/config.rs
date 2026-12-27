@@ -778,6 +778,14 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
                     "config: [update] interval_hours must be an integer of at least 1, ignored"
                 )),
             },
+            "notify" => match val.as_str() {
+                Some("window") => out.notify = crate::update::Notify::Window,
+                Some("status") => out.notify = crate::update::Notify::Status,
+                _ => warnings.push(crate::tr!(
+                    "config: [update] notify는 \"window\" 또는 \"status\"여야 함, 무시",
+                    "config: [update] notify must be \"window\" or \"status\", ignored"
+                )),
+            },
             other => warnings.push(crate::tr!(
                 "config: [update]의 알 수 없는 키 '{other}' 무시",
                 "config: ignoring unknown [update] key '{other}'"
@@ -3169,16 +3177,21 @@ update_zoxide = false
         let default = crate::update::UpdateConfig {
             check: true,
             interval_hours: 6,
+            notify: crate::update::Notify::Window,
         };
         assert_eq!(read(""), (default, Vec::new()));
         let (c, w) = read("[update]\ncheck = false\ninterval_hours = 1\n");
         assert_eq!((c.check, c.interval_hours, w.len()), (false, 1, 0));
+        let (c, w) = read("[update]\nnotify = \"status\"\n");
+        assert_eq!((c.notify, w.len()), (crate::update::Notify::Status, 0));
         for bad in [
             "update = 1",
             "[update]\ncheck = \"no\"",
             "[update]\ninterval_hours = 0",
             "[update]\ninterval_hours = -3",
             "[update]\ninterval_hours = 1.5",
+            "[update]\nnotify = \"modal\"",
+            "[update]\nnotify = false",
             "[update]\nchek = false",
         ] {
             let (c, w) = read(bad);
