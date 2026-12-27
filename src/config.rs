@@ -1727,6 +1727,7 @@ fn write_atomic_bytes_as(
     let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
     let (tmp, mut file) = new_temp(real).map_err(err)?;
     let result = (|| {
+        crate::platform::keep_rules(&tmp, real)?;
         file.write_all(bytes)?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;

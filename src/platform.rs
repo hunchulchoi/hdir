@@ -233,6 +233,17 @@ pub fn keep_to_owner(_path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub use private_win::keep_to_owner;
 
+/// Give the new, still empty file at `new` the access rules of the file at
+/// `of` that it is to replace, or to be a copy of. (On unix the mode is all:
+/// [`same_access`].)
+#[cfg(unix)]
+pub fn keep_rules(_new: &Path, _of: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub use private_win::keep_rules;
+
 /// Whether hdir of user `euid` goes where a link of `link_owner` leads. Root
 /// could be led to any file of the system by a link in a user's folder.
 #[cfg(unix)]
@@ -2614,6 +2625,50 @@ mod private_win {
         })
     }
 
+    /// [`copy_dacl`](super::copy_dacl) for a save, from the file at `of` to the
+    /// new one that takes its place. No file at `of`: nothing to do.
+    ///
+    /// When it fails the save has to, or a file closed to others would be
+    /// open to them after it. Not on disks that keep no rules, and not on a
+    /// file server (some let nobody change rules) unless the file was shut
+    /// off from its folder on purpose.
+    pub fn keep_rules(new: &Path, of: &Path) -> io::Result<()> {
+        let Err(e) = super::copy_dacl(of, new) else {
+            return Ok(());
+        };
+        // (`open_item` wants a path without `..`)
+        let open = |p: &Path, access| open_item(&std::path::absolute(p)?, access);
+        let keeps = open(new, FILE_READ_ATTRIBUTES).map_or(None, |f| rules_kept(&f));
+        let cut_off = open(of, FILE_READ_ATTRIBUTES | READ_CONTROL).and_then(|f| is_protected(&f));
+        if e.kind() == io::ErrorKind::NotFound
+            || goes_without_rules(keeps, is_remote(new), cut_off.ok())
+        {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+
+    /// Whether a save goes on without the old file's rules: on a disk that says
+    /// it keeps none, and on a file server for a file that is known to follow
+    /// its folder. `None`: that could not be read.
+    fn goes_without_rules(keeps: Option<bool>, remote: bool, cut_off: Option<bool>) -> bool {
+        keeps == Some(false) || (remote && cut_off == Some(false))
+    }
+
+    #[test]
+    fn what_is_not_known_of_the_rules_stops_a_save() {
+        for cut_off in [None, Some(true), Some(false)] {
+            assert!(goes_without_rules(Some(false), true, cut_off));
+            assert!(goes_without_rules(Some(false), false, cut_off));
+            for keeps in [None, Some(true)] {
+                assert!(!goes_without_rules(keeps, false, cut_off));
+                let follows = cut_off == Some(false);
+                assert_eq!(goes_without_rules(keeps, true, cut_off), follows);
+            }
+        }
+    }
+
     /// [`make_private`] on an item already open for its rules. An item whose
     /// rules were just emptied cannot be opened again (its owner keeps only
     /// the right to read and change the rules), so this one acts on the
@@ -2886,6 +2941,133 @@ pub fn test_sddl(p: &Path) -> String {
         LocalFree(sd);
     }
     out
+}
+
+/// A save puts a new file in the place of the old one: it has the rules that
+/// somebody gave the old one itself.
+#[cfg(all(test, windows))]
+mod kept_rules_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// The rules, without the mark that they came about by inheriting.
+    fn rules(p: &Path) -> String {
+        let sddl = test_sddl(p);
+        let sddl = sddl.trim_end_matches('\0');
+        let (head, entries) = sddl.split_once('(').expect("some rules");
+        format!("{}({entries}", head.replace("AI", ""))
+    }
+
+    fn icacls(p: &Path, args: &[&str]) {
+        let done = std::process::Command::new("icacls")
+            .arg(p)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    /// Everyone may read, as a rule of the file itself.
+    const EVERYONE: [&str; 2] = ["/grant", "*S-1-1-0:(R)"];
+
+    fn saved(p: &Path) -> String {
+        crate::config::write_atomic_bytes(p, b"A=new\n").unwrap();
+        assert_eq!(fs::read(p).unwrap(), b"A=new\n");
+        rules(p)
+    }
+
+    fn env_in(t: &tempfile::TempDir) -> PathBuf {
+        let p = t.path().join(".env");
+        fs::write(&p, "A=old\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_save_keeps_a_file_that_is_shut_off_shut_off() {
+        let t = tempfile::tempdir().unwrap();
+        let p = env_in(&t);
+        make_private(&p).unwrap();
+        let before = rules(&p);
+        assert!(before.starts_with("D:P"), "{before}");
+        assert_eq!(saved(&p), before);
+        // and again, over the file that hdir wrote
+        assert_eq!(saved(&p), before);
+    }
+
+    #[test]
+    fn a_save_keeps_a_rule_that_was_added_to_those_of_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let p = env_in(&t);
+        let plain = rules(&p);
+        icacls(&p, &EVERYONE);
+        let before = rules(&p);
+        assert_ne!(before, plain);
+        assert_eq!(saved(&p), before);
+        assert!(!has_own_rules(&p).unwrap(), "still follows its folder");
+    }
+
+    #[test]
+    fn a_save_of_a_file_without_rules_of_its_own_leaves_those_of_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let p = env_in(&t);
+        let before = rules(&p);
+        assert_eq!(saved(&p), before);
+        // a new file, too
+        let new = t.path().join("new.env");
+        assert_eq!(saved(&new), before);
+        // the folder's rules changed since: the file still follows
+        icacls(t.path(), &["/grant", "*S-1-1-0:(OI)(R)"]);
+        let follows = rules(&p);
+        assert_ne!(follows, before);
+        assert_eq!(saved(&p), follows);
+    }
+
+    /// A move leaves the rules of the folder a file came from: a save puts
+    /// those of the folder it is in, beside the file's own.
+    #[test]
+    fn a_save_takes_no_rules_of_a_folder_the_file_has_left() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        icacls(&a, &["/grant", "*S-1-1-0:(OI)(R)"]);
+        let p = b.join(".env");
+        fs::write(a.join(".env"), "A=old\n").unwrap();
+        // Users may read, as a rule of the file itself
+        icacls(&a.join(".env"), &["/grant", "*S-1-5-32-545:(R)"]);
+        fs::rename(a.join(".env"), &p).unwrap();
+        assert!(rules(&p).contains(";WD)"), "{}", rules(&p));
+        let after = saved(&p);
+        assert!(!after.contains(";WD)"), "{after}");
+        assert!(after.contains(";;;BU)"), "{after}");
+    }
+
+    #[test]
+    fn a_save_that_cannot_carry_the_rules_over_leaves_the_file_as_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let p = env_in(&t);
+        make_private(&p).unwrap();
+        let before = rules(&p);
+        let refused = refuse_xattr_writes(|| crate::config::write_atomic_bytes(&p, b"A=new\n"));
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"A=old\n");
+        assert_eq!(rules(&p), before);
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1, "nothing left");
+    }
+
+    /// `..` in the path does not stop it.
+    #[test]
+    fn a_save_by_a_roundabout_path_keeps_the_rules_too() {
+        let t = tempfile::tempdir().unwrap();
+        let p = env_in(&t);
+        fs::create_dir(t.path().join("d")).unwrap();
+        make_private(&p).unwrap();
+        let before = rules(&p);
+        let round = t.path().join("d").join("..").join(".env");
+        crate::config::write_atomic_bytes(&round, b"A=new\n").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"A=new\n");
+        assert_eq!(rules(&p), before);
+    }
 }
 
 #[cfg(all(test, windows))]
