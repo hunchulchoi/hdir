@@ -18,6 +18,8 @@ pub enum Tool {
     Uv,
 }
 
+const LIMITS: &str = "--show-version-specifiers";
+
 /// What is installed. Asks nobody.
 pub fn list_args(tool: Tool) -> Vec<String> {
     words(match tool {
@@ -27,11 +29,24 @@ pub fn list_args(tool: Tool) -> Vec<String> {
             "uv",
             "tool",
             "list",
-            "--show-version-specifiers",
+            LIMITS,
             "--offline",
             "--color",
             "never",
         ],
+    })
+}
+
+/// [`list_args`] for a uv that does not know the option for the limits
+/// (0.4.0); `None`: that is not what `code` and `err` say.
+pub fn old_uv_list_args(tool: Tool, code: Option<i32>, err: &[u8]) -> Option<Vec<String>> {
+    let said = String::from_utf8_lossy(err);
+    let unknown = said.contains("unexpected argument") && said.contains(LIMITS);
+    let old = tool == Tool::Uv && code != Some(0) && unknown;
+    old.then(|| {
+        let mut args = list_args(tool);
+        args.retain(|a| a != LIMITS);
+        args
     })
 }
 
@@ -137,6 +152,8 @@ pub struct Installed {
     /// Something is there that could not be read, or is broken: the list may
     /// lack it.
     pub lacks: bool,
+    /// Which of them have a limit was not told ([`old_uv_list_args`]).
+    pub limits_unknown: bool,
 }
 
 /// The answer to [`list_args`].
@@ -205,8 +222,10 @@ fn is_held(asked: &str) -> bool {
 /// The same of what uv says was required: its upgrade stays in a range, so
 /// only one version and another place are held.
 fn is_held_by_uv(required: &str) -> bool {
+    // (0.4.10 to 0.5 write `[required: ]` where there is no limit)
     let required = required.trim();
-    is_exact(required) || !required.starts_with(['<', '>', '=', '!', '~'])
+    let range = required.is_empty() || required.starts_with(['<', '>', '=', '!', '~']);
+    is_exact(required) || !range
 }
 
 /// `==1.2`, but not `==1.*`.
@@ -394,6 +413,7 @@ mod tests {
     #[test]
     fn uv_holds_one_version_and_what_is_from_elsewhere() {
         for (required, held) in [
+            ("", false),
             ("<24.3.0", false),
             (">=24, <25", false),
             ("==4.*", false),
@@ -413,6 +433,17 @@ mod tests {
         let list = b"x v1 [required:  git+https://x/y#subdirectory=z\n]\n- x\n";
         let got = parse_installed(Tool::Uv, Some(0), list, b"").unwrap();
         assert!(got.packages.len() == 1 && got.packages[0].pinned && !got.lacks);
+    }
+
+    #[test]
+    fn an_old_uv_is_asked_without_the_limits() {
+        let err = b"error: unexpected argument '--show-version-specifiers' found\n";
+        let args = old_uv_list_args(Tool::Uv, Some(2), err).unwrap().join(" ");
+        assert_eq!(args, "uv tool list --offline --color never");
+        assert_eq!(old_uv_list_args(Tool::Uv, Some(0), err), None);
+        assert_eq!(old_uv_list_args(Tool::Pipx, Some(2), err), None);
+        let other = b"error: unexpected argument '--color' found\n";
+        assert_eq!(old_uv_list_args(Tool::Uv, Some(2), other), None);
     }
 
     #[test]

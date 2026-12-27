@@ -706,8 +706,13 @@ fn py_installed(
     cancel: &AtomicBool,
 ) -> Result<packages_py::Installed, PackagesError> {
     let tool = manager.py().ok_or(PackagesError::Missing)?;
-    let out = r.run(&packages_py::list_args(tool), READ_TIMEOUT, cancel);
+    let mut out = r.run(&packages_py::list_args(tool), READ_TIMEOUT, cancel);
+    let old = packages_py::old_uv_list_args(tool, out.code, &out.stderr);
+    if let Some(args) = &old {
+        out = r.run(args, READ_TIMEOUT, cancel);
+    }
     let mut list = packages_py::parse_installed(tool, out.code, &out.stdout, &out.stderr)?;
+    list.limits_unknown = old.is_some();
     list.lacks |= cut(&out.stdout);
     Ok(list)
 }
@@ -736,6 +741,12 @@ fn fetch_py(
         ));
     }
     let closed = cancel.load(Ordering::SeqCst);
+    if list.limits_unknown && !packages.is_empty() {
+        notes.push(crate::tr!(
+            "이 uv는 오래되어 버전 제한이나 git에서 온 것을 알려 주지 않음: u가 빼지 않음",
+            "This uv is too old to tell version limits or what is from git: u leaves nothing out"
+        ));
+    }
     if manager == Manager::Pipx && !closed && pipx_is_old(r, cancel).unwrap_or(true) {
         notes.push(crate::tr!(
             "1.5보다 오래된 pipx는 목록을 읽을 때도 pip를 새로 받을 수 있음",
@@ -3222,6 +3233,21 @@ mod py_tests {
         f.npm_says("pipx --version", out(0, "1.4.3\n", ""));
         let list = fetch(&*f, Manager::Pipx, &go()).unwrap();
         assert!(list.notes.len() == 1 && list.notes[0].contains("1.5"));
+    }
+
+    /// uv 0.4.0 refuses the option that shows the limits.
+    #[test]
+    fn an_old_uv_is_listed_and_said_to_tell_no_limits() {
+        let f = Fake::py(Manager::Uv, UV);
+        let err = "error: unexpected argument '--show-version-specifiers' found\n";
+        f.npm_says("--show-version-specifiers", out(2, "", err));
+        let list = fetch(&*f, Manager::Uv, &go()).unwrap();
+        assert_eq!(list.packages.len(), 2);
+        assert_eq!(list.notes.len(), 2, "{:?}", list.notes);
+        assert_eq!(f.asked.lock().unwrap().len(), 2);
+        // and what is installed is known in a search too
+        let got = search(&*f, Manager::Uv, "ruff", &go()).unwrap();
+        assert!(got.found[0].installed && !got.installed_unknown);
     }
 
     #[test]
