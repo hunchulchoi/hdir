@@ -100,11 +100,16 @@ pub fn is_public(host: &str) -> bool {
 pub struct Registries {
     /// `None`: not known.
     pub common: Option<String>,
-    /// The scopes that have their own.
-    scopes: BTreeMap<String, Option<String>>,
-    /// The scopes could not be asked about: whose registry is their own is
-    /// not known.
-    pub scopes_unknown: bool,
+    /// The scopes that were asked about.
+    scopes: BTreeMap<String, Scope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    /// It has no registry of its own.
+    Common,
+    /// `None`: not known.
+    Own(Option<String>),
 }
 
 impl Registries {
@@ -120,7 +125,6 @@ impl Registries {
         let scopes: BTreeSet<&str> = ids.iter().filter_map(|id| scope_of(id)).collect();
         let said = String::from_utf8_lossy(out);
         self.scopes.clear();
-        self.scopes_unknown = code != Some(0);
         for scope in &scopes {
             let key = format!("{scope}:registry=");
             let mut lines = said.lines();
@@ -128,26 +132,30 @@ impl Registries {
                 1 => lines.next().map(|l| l.strip_prefix(&key).unwrap_or(l)),
                 _ => lines.find_map(|l| l.strip_prefix(&key)),
             };
-            match address.map(str::trim) {
-                // it has none of its own
-                Some("undefined") => {}
-                Some(address) => {
-                    self.scopes.insert((*scope).into(), host_of(address));
-                }
-                None => {
-                    self.scopes.insert((*scope).into(), None);
-                }
-            }
+            let of = match address.map(str::trim).filter(|_| code == Some(0)) {
+                Some("undefined") => Scope::Common,
+                address => Scope::Own(address.and_then(host_of)),
+            };
+            self.scopes.insert((*scope).into(), of);
         }
     }
 
-    /// The host asked about the package `id`; `None`: not known.
+    /// Every host that is known.
+    pub fn hosts(&self) -> BTreeSet<String> {
+        let own = self.scopes.values().filter_map(|s| match s {
+            Scope::Own(host) => host.clone(),
+            Scope::Common => None,
+        });
+        own.chain(self.common.clone()).collect()
+    }
+
+    /// The host asked about the package `id`; `None`: not known (its scope
+    /// was not asked about, too).
     pub fn host(&self, id: &str) -> Option<&str> {
-        let own = scope_of(id).map(|s| (self.scopes_unknown, self.scopes.get(s)));
-        match own {
-            Some((true, _)) => None,
-            Some((false, Some(host))) => host.as_deref(),
-            _ => self.common.as_deref(),
+        match scope_of(id).map(|s| self.scopes.get(s)) {
+            None | Some(Some(Scope::Common)) => self.common.as_deref(),
+            Some(Some(Scope::Own(host))) => host.as_deref(),
+            Some(None) => None,
         }
     }
 }
@@ -697,6 +705,8 @@ mod tests {
         let mut r = Registries::default();
         r.read_common(Some(1), b"https://registry.npmjs.org/");
         assert_eq!(r.host("semver"), None);
+        // a scope that was not asked about
+        assert_eq!(r.host("@new/x"), None);
         // half an answer
         let r = registries("https://a/", &ids, 0, "@types:registry=undefined\n");
         assert_eq!(r.host("@corp/tool"), None);

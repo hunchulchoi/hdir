@@ -2,14 +2,14 @@
 //! [`crate::packages_run::fetch`] reads, the filter, the sort, the selection,
 //! the details of one, and the drawing. The package manager is read on a
 //! worker thread, when the window opens, on `r`, on `m` and after a change;
-//! never by itself. A change (`u`, `U`, `d`, `R`, `I`) is only worked out
+//! never by itself (npm's newer versions too, once that was agreed to). A change (`u`, `U`, `d`, `R`, `I`) is only worked out
 //! here ([`crate::packages_ask`]): the app asks, and runs it on the terminal.
 //! A search (`i`) is a worker's too; its results take the place of the list,
 //! which is put aside until Esc. An audit (`A`) shows its rows the same way.
 
 use crate::spots;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtOrd};
@@ -27,11 +27,12 @@ use unicode_width::UnicodeWidthStr;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::packages::{Kind, Listing, Manager, Package, PackagesError};
+use crate::packages::{Kind, Listing, Manager, NpmSetup, Package, PackagesError};
 use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
-use crate::packages_run::{Runner, audit, fetch, search};
+use crate::packages_npm::{is_public, questions};
+use crate::packages_run::{Runner, audit, check_npm, fetch, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -58,7 +59,17 @@ pub enum Outcome {
 
 enum Message {
     Managers(Vec<Manager>),
-    Listing(Result<Listing, PackagesError>),
+    /// With it the registries of npm that a yes is kept for.
+    Listing(Result<Listing, PackagesError>, BTreeSet<String>),
+}
+
+/// What a yes is waited for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sends {
+    /// brew's audit: names and versions to OSV.dev.
+    Vulns,
+    /// npm's newer versions: names to these registries (hosts).
+    Newer(BTreeSet<String>),
 }
 
 /// One reading on a worker. Dropped (the window closed, another manager
@@ -77,13 +88,22 @@ impl Drop for Reading {
 fn read_all(
     runner: &dyn Runner,
     manager: Option<Manager>,
+    offline: bool,
     cancel: &AtomicBool,
     tx: &Sender<Message>,
 ) -> Result<Listing, PackagesError> {
     let manager = match manager {
         Some(m) => m,
         None => {
-            let found = runner.managers(cancel)?;
+            let mut found = runner.managers(cancel)?;
+            // winget has nothing but a source on the internet, which it asks
+            // even for what is installed
+            if offline && found.contains(&Manager::Winget) {
+                found.retain(|&m| m != Manager::Winget);
+                if found.is_empty() {
+                    return Err(PackagesError::Other(winget_offline()));
+                }
+            }
             let first = found.first().copied().ok_or(PackagesError::Missing)?;
             let _ = tx.send(Message::Managers(found));
             first
@@ -108,6 +128,15 @@ impl Drop for Working {
 enum Looked {
     Search(Result<Results, PackagesError>),
     Audit(Result<Audit, PackagesError>),
+    /// npm's list with the newer versions.
+    Newer(Listing),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Search,
+    Audit,
+    Newer,
 }
 
 /// A search or an audit on a worker. Dropped it is cancelled.
@@ -115,7 +144,9 @@ struct Searching {
     rx: Receiver<Looked>,
     cancel: Arc<AtomicBool>,
     text: String,
-    audit: bool,
+    what: Look,
+    /// It asks a server on the internet that is not the person's own.
+    public: bool,
 }
 
 impl Drop for Searching {
@@ -219,10 +250,10 @@ pub struct PackagesPane {
     /// Rows the last drawing showed (what PageUp / PageDown move by).
     page: usize,
     filter: String,
-    /// A yes is waited for before the first audit of brew, which sends names
-    /// to OSV.dev; it was given, now or once (a worker looks); and the file
-    /// that keeps it.
-    to_send: bool,
+    /// A yes is waited for before names are sent. That for OSV.dev: given now
+    /// or once (a worker looks), and the file that keeps it; npm's are in
+    /// files beside that.
+    to_send: Option<Sends>,
     /// Nothing may be sent to the internet (`offline_mode`).
     offline: bool,
     /// What the file said when the list was last read.
@@ -230,6 +261,12 @@ pub struct PackagesPane {
     /// A yes given in this window.
     given: bool,
     consent: Option<PathBuf>,
+    /// npm's folder and registries, and the hosts a yes was given for: here
+    /// or, on this computer or server, before.
+    npm: Option<NpmSetup>,
+    agreed: BTreeSet<String>,
+    /// Those of a yes in this window.
+    given_to: BTreeSet<String>,
     /// What only came with another package is listed too (`a`).
     all: bool,
     /// Keys go into the filter.
@@ -273,6 +310,17 @@ impl PackagesPane {
         readers: &Arc<()>,
         consent: Option<PathBuf>,
     ) -> Self {
+        Self::open_set(runner, readers, consent, false)
+    }
+
+    /// As [`open_keeping`](Self::open_keeping), the `offline_mode` known
+    /// before anything is asked.
+    pub fn open_set(
+        runner: Arc<dyn Runner>,
+        readers: &Arc<()>,
+        consent: Option<PathBuf>,
+        offline: bool,
+    ) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let mut pane = Self {
             serial: SERIAL.fetch_add(1, AtOrd::Relaxed),
@@ -298,11 +346,14 @@ impl PackagesPane {
             top: 0,
             page: 10,
             filter: String::new(),
-            to_send: false,
-            offline: false,
+            to_send: None,
+            offline,
             kept: Arc::default(),
             given: false,
             consent,
+            npm: None,
+            agreed: BTreeSet::new(),
+            given_to: BTreeSet::new(),
             all: false,
             typing: false,
             sort: SortKey::Update,
@@ -326,7 +377,7 @@ impl PackagesPane {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
-        let manager = self.manager;
+        let (manager, offline) = (self.manager, self.offline);
         let alive = Arc::clone(&self.readers);
         let (file, kept) = (self.consent.clone(), Arc::clone(&self.kept));
         self.error = None;
@@ -335,9 +386,17 @@ impl PackagesPane {
             .spawn(move || {
                 // until the command has been stopped or has ended
                 let _alive = alive;
-                kept.store(file.is_some_and(|f| f.is_file()), AtOrd::SeqCst);
-                let result = read_all(&*runner, manager, &stop, &tx);
-                let _ = tx.send(Message::Listing(result));
+                let there = file.as_deref().is_some_and(Path::is_file);
+                kept.store(there, AtOrd::SeqCst);
+                let result = read_all(&*runner, manager, offline, &stop, &tx);
+                let setup = result.as_ref().ok().and_then(|l| l.npm.as_ref());
+                let mut agreed = BTreeSet::new();
+                if let (Some(file), Some(setup)) = (file, setup) {
+                    let host = runner.host();
+                    agreed = setup.registries.hosts();
+                    agreed.retain(|to| npm_consent(&file, host.as_deref(), to).is_file());
+                }
+                let _ = tx.send(Message::Listing(result, agreed));
             });
         match started {
             Ok(_) => self.reading = Some(Reading { rx, cancel }),
@@ -357,9 +416,16 @@ impl PackagesPane {
                     self.manager = found.first().copied();
                     self.managers = found;
                 }
-                Ok(Message::Listing(result)) => {
+                Ok(Message::Listing(result, agreed)) => {
                     self.reading = None;
+                    // (one taken back on the disk is asked again)
+                    self.agreed = agreed;
+                    self.agreed.extend(self.given_to.iter().cloned());
+                    let read = result.is_ok();
                     self.apply(result);
+                    if read {
+                        self.newer_by_itself();
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -384,10 +450,14 @@ impl PackagesPane {
             Err(TryRecvError::Disconnected) => {
                 let why = t("검색이 중단됨", "the search was interrupted");
                 let why = Err(PackagesError::Other(why.into()));
-                if searching.audit {
-                    Looked::Audit(why.map(|()| Audit::default()))
-                } else {
-                    Looked::Search(why.map(|()| Results::default()))
+                match searching.what {
+                    Look::Audit => Looked::Audit(why.map(|()| Audit::default())),
+                    Look::Search => Looked::Search(why.map(|()| Results::default())),
+                    Look::Newer => {
+                        self.searching = None;
+                        self.said = vec![t("확인이 중단됨", "the check was interrupted").into()];
+                        return true;
+                    }
                 }
             }
         };
@@ -396,6 +466,7 @@ impl PackagesPane {
         match looked {
             Looked::Search(result) => self.show_results(text, result),
             Looked::Audit(result) => self.show_audit(result),
+            Looked::Newer(listing) => self.apply(Ok(listing)),
         }
         true
     }
@@ -411,7 +482,16 @@ impl PackagesPane {
         self.hush();
         self.last = text.clone();
         let asked = text.clone();
-        self.look(text, false, move |runner, stop| {
+        let setup = self.npm.as_ref().filter(|_| manager == Manager::Npm);
+        let public = manager == Manager::Npm
+            && setup
+                .and_then(|s| s.registries.common.as_deref())
+                .is_none_or(is_public);
+        if self.offline && public {
+            self.said = vec![npm_offline()];
+            return;
+        }
+        self.look(text, Look::Search, public, move |runner, stop| {
             Looked::Search(search(runner, manager, &asked, stop))
         });
     }
@@ -437,12 +517,12 @@ impl PackagesPane {
             return;
         }
         if sends && !self.given && !self.kept.load(AtOrd::SeqCst) {
-            self.to_send = true;
+            self.to_send = Some(Sends::Vulns);
             return;
         }
         // written only for a yes given here: one taken back stays so
         let keep = self.consent.clone().filter(|_| sends && self.given);
-        self.look(String::new(), true, move |runner, stop| {
+        self.look(String::new(), Look::Audit, sends, move |runner, stop| {
             if let Some(file) = keep {
                 remember(&file);
             }
@@ -453,7 +533,8 @@ impl PackagesPane {
     fn look(
         &mut self,
         text: String,
-        audit: bool,
+        what: Look,
+        public: bool,
         job: impl FnOnce(&dyn Runner, &AtomicBool) -> Looked + Send + 'static,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -472,11 +553,99 @@ impl PackagesPane {
                     rx,
                     cancel,
                     text,
-                    audit,
+                    what,
+                    public,
                 });
             }
             Err(e) => self.said = vec![e.to_string()],
         }
+    }
+
+    /// npm's packages by the registry that would be told of them, without
+    /// those the offline mode keeps from it.
+    fn npm_hosts(&self) -> BTreeSet<String> {
+        let Some(setup) = &self.npm else {
+            return BTreeSet::new();
+        };
+        let rows = self.searched.as_ref().map_or(&self.rows, |s| &s.rows);
+        let mut hosts: BTreeSet<String> = questions(rows, &setup.registries)
+            .hosts
+            .into_keys()
+            .collect();
+        hosts.retain(|h| !(self.offline && is_public(h)));
+        hosts
+    }
+
+    /// Look for newer versions of npm's packages (`R`: it has no index to
+    /// refresh). That tells their registries what is installed: asked once.
+    fn check_newer(&mut self) {
+        if self.wait_for_search() || self.not_in_results() {
+            return;
+        }
+        self.hush();
+        if self.reading.is_some() {
+            self.said = vec![still_reading()];
+            return;
+        }
+        let hosts = self.npm_hosts();
+        if hosts.is_empty() {
+            let public = self.offline.then(npm_offline);
+            self.said = vec![public.unwrap_or_else(|| {
+                t(
+                    "새 버전을 물을 저장소가 없거나 알 수 없음",
+                    "There is no known registry to ask for newer versions",
+                )
+                .into()
+            })];
+            return;
+        }
+        let new: BTreeSet<String> = hosts.difference(&self.agreed).cloned().collect();
+        if new.is_empty() {
+            self.ask_newer(BTreeSet::new());
+        } else {
+            self.to_send = Some(Sends::Newer(new));
+        }
+    }
+
+    /// The list was read: what was agreed to is asked without a question.
+    fn newer_by_itself(&mut self) {
+        let free = self.searching.is_none() && self.searched.is_none();
+        if free && !self.npm_hosts().is_disjoint(&self.agreed) {
+            self.ask_newer(BTreeSet::new());
+        }
+    }
+
+    /// Ask the registries that are agreed to; the yes for `new` is kept.
+    fn ask_newer(&mut self, new: BTreeSet<String>) {
+        let Some(setup) = self.npm.clone() else {
+            return;
+        };
+        self.working = None;
+        self.ready = None;
+        let mut hosts = self.npm_hosts();
+        hosts.retain(|h| self.agreed.contains(h));
+        let public = hosts.iter().any(|h| is_public(h));
+        let rows = self.rows.clone();
+        let (file, computer) = (self.consent.clone(), self.host.clone());
+        self.look(String::new(), Look::Newer, public, move |runner, stop| {
+            for host in &new {
+                if let Some(file) = &file {
+                    remember(&npm_consent(file, computer.as_deref(), host));
+                }
+            }
+            Looked::Newer(check_npm(runner, rows, &setup, &hosts, stop))
+        });
+    }
+
+    /// Why the offline mode does not let npm fetch these: the registry of
+    /// one of them is a public one, or not known.
+    fn npm_kept_offline(&self, packages: &[Package]) -> bool {
+        let npm = self.manager == Some(Manager::Npm);
+        let registries = self.npm.as_ref().map(|s| &s.registries);
+        self.offline
+            && npm
+            && (packages.iter())
+                .any(|p| registries.and_then(|r| r.host(&p.id)).is_none_or(is_public))
     }
 
     /// Put the answer of a search where the list is.
@@ -596,35 +765,47 @@ impl PackagesPane {
     }
 
     /// The `offline_mode` setting, as it is now. Turned on, it takes back a
-    /// question about sending, and ends a check that asks OSV.dev.
+    /// question about sending, ends what asks a public server, and leaves
+    /// winget for another manager, if there is one.
     pub fn set_offline(&mut self, on: bool) {
+        let turned_on = on && !self.offline;
         self.offline = on;
-        self.to_send &= !on;
-        let asks = self.searching.as_ref().is_some_and(|s| s.audit);
-        if on && asks && self.manager == Some(Manager::Brew) {
-            // (dropping it stops the program)
+        if !turned_on {
+            return;
+        }
+        self.to_send = None;
+        // (dropping them stops the program)
+        if let Some(asks) = self.searching.take_if(|s| s.public) {
+            self.said = vec![match asks.what {
+                Look::Audit => audit_offline(),
+                Look::Search | Look::Newer => npm_offline(),
+            }];
+        }
+        // before they were asked it may still be winget
+        if self.manager.is_none_or(|m| m == Manager::Winget) {
+            self.managers.clear();
+            self.manager = None;
+            self.prompt = None;
             self.searching = None;
-            self.said = vec![audit_offline()];
+            self.searched = None;
+            self.filter.clear();
+            self.typing = false;
+            self.reset();
+        } else if self.manager == Some(Manager::Npm) {
+            // a change that was worked out may fetch from a public registry
+            self.forget_ask();
         }
+        self.managers.retain(|&m| m != Manager::Winget);
     }
 
-    /// Whether it is about winget: also before it was asked, on a computer
-    /// that can have no other.
-    pub fn is_winget(&self) -> bool {
-        match self.manager {
-            Some(manager) => manager == Manager::Winget,
-            None => cfg!(windows) && self.host().is_none(),
-        }
-    }
-
-    /// Waiting for a yes before brew's names go to OSV.dev.
+    /// Waiting for a yes before names are sent.
     pub fn asks_to_send(&self) -> bool {
-        self.to_send
+        self.to_send.is_some()
     }
 
     /// The question about sending is answered no.
     pub fn refuse_send(&mut self) {
-        self.to_send = false;
+        self.to_send = None;
     }
 
     /// The rows are an audit's.
@@ -659,7 +840,12 @@ impl PackagesPane {
     }
 
     fn auditing(&self) -> bool {
-        self.searching.as_ref().is_some_and(|s| s.audit)
+        (self.searching.as_ref()).is_some_and(|s| s.what == Look::Audit)
+    }
+
+    /// npm's registries are being asked for newer versions.
+    pub fn looks_for_newer(&self) -> bool {
+        (self.searching.as_ref()).is_some_and(|s| s.what == Look::Newer)
     }
 
     /// The rows are what a search found.
@@ -716,6 +902,9 @@ impl PackagesPane {
         let Some(manager) = self.manager else {
             return;
         };
+        if manager == Manager::Npm && verb == Verb::Refresh {
+            return self.check_newer();
+        }
         if verb != Verb::Install && self.not_in_results() {
             return;
         }
@@ -769,6 +958,29 @@ impl PackagesPane {
             }
             self.installing = upgraded.iter().map(id_of).collect();
         }
+        let newer = || self.rows.iter().filter(|p| p.available.is_some());
+        let fetched: Vec<Package> = match verb {
+            Verb::Upgrade | Verb::Install => upgraded.clone(),
+            Verb::UpgradeAll => newer().cloned().collect(),
+            Verb::Remove | Verb::Refresh => Vec::new(),
+        };
+        if self.npm_kept_offline(&fetched) {
+            self.installing.clear();
+            self.said = vec![npm_offline()];
+            return;
+        }
+        if manager == Manager::Npm
+            && verb == Verb::UpgradeAll
+            && !self.checked
+            && fetched.is_empty()
+        {
+            let how = t(
+                "새 버전을 아직 모름: R로 먼저 확인",
+                "Newer versions are not known yet: check with R first",
+            );
+            self.said = vec![how.into()];
+            return;
+        }
         let change = match verb {
             Verb::Upgrade => Change::Upgrade(upgraded),
             Verb::Install => Change::Install(upgraded),
@@ -780,7 +992,7 @@ impl PackagesPane {
                 checked: self.checked,
                 held_back: self.held_back,
                 pins_unread: self.pins_unread,
-                npm: None,
+                npm: self.npm.clone(),
             }),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -908,6 +1120,7 @@ impl PackagesPane {
                 self.checked = listing.checked;
                 self.held_back = listing.held_back;
                 self.pins_unread = listing.pins_unread;
+                self.npm = listing.npm;
                 let there: HashSet<Id> = self.rows.iter().map(id_of).collect();
                 self.selected.retain(|id| there.contains(id));
                 if let Some(id) = goto.into_iter().find(|id| there.contains(id)) {
@@ -930,6 +1143,7 @@ impl PackagesPane {
         self.checked = false;
         self.held_back = false;
         self.pins_unread = false;
+        self.npm = None;
     }
 
     /// Only Esc ends a search: its results would land on another list.
@@ -938,10 +1152,13 @@ impl PackagesPane {
             return false;
         }
         self.hush();
-        let why = if self.auditing() {
-            t("검사 중 (Esc 취소)", "Checking (Esc cancels)")
-        } else {
-            t("검색 중 (Esc 취소)", "Searching (Esc cancels)")
+        let why = match self.searching.as_ref().map(|s| s.what) {
+            Some(Look::Audit) => t("검사 중 (Esc 취소)", "Checking (Esc cancels)"),
+            Some(Look::Newer) => t(
+                "새 버전 확인 중 (Esc 취소)",
+                "Checking for newer versions (Esc cancels)",
+            ),
+            _ => t("검색 중 (Esc 취소)", "Searching (Esc cancels)"),
         };
         self.said = vec![why.into()];
         true
@@ -967,6 +1184,11 @@ impl PackagesPane {
         }
         let at = self.managers.iter().position(|&m| Some(m) == self.manager);
         self.manager = Some(self.managers[(at.unwrap_or(0) + 1) % self.managers.len()]);
+        self.reset();
+    }
+
+    /// Read another manager's list in the place of this one.
+    fn reset(&mut self) {
         self.clear_list();
         self.selected.clear();
         // a change of the other manager's packages
@@ -1103,10 +1325,19 @@ impl PackagesPane {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // only `y` is a yes; any other key is a no, and does nothing else
-        if std::mem::take(&mut self.to_send) {
+        if let Some(what) = self.to_send.take() {
             if plain && key.code == KeyCode::Char('y') {
-                self.given = true;
-                self.start_audit();
+                match what {
+                    Sends::Vulns => {
+                        self.given = true;
+                        self.start_audit();
+                    }
+                    Sends::Newer(hosts) => {
+                        self.agreed.extend(hosts.iter().cloned());
+                        self.given_to.extend(hosts.iter().cloned());
+                        self.ask_newer(hosts);
+                    }
+                }
             }
             return Outcome::None;
         }
@@ -1438,6 +1669,35 @@ fn audit_offline() -> String {
     ))
 }
 
+/// Where a yes to telling the registry `to` what npm has installed on
+/// `computer` (`None`: this one) is kept: beside `file`. No name of either
+/// is in it.
+fn npm_consent(file: &Path, computer: Option<&str>, to: &str) -> PathBuf {
+    let mut sum = crate::checksum::Sha256::new();
+    // (which computer it is comes first: a server can have any name)
+    let of = match computer {
+        Some(server) => format!("server\n{server}\n{to}"),
+        None => format!("here\n{to}"),
+    };
+    sum.update(of.as_bytes());
+    let name = sum.finalize_hex();
+    file.with_file_name(format!("npm-send-{}", &name[..32]))
+}
+
+fn winget_offline() -> String {
+    crate::config::offline_msg(t(
+        "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
+        "winget is not used (it asks Microsoft's servers)",
+    ))
+}
+
+fn npm_offline() -> String {
+    crate::config::offline_msg(t(
+        "npm의 공개 저장소나 알 수 없는 저장소에 묻지 않음",
+        "npm's public registry, or one that is not known, is not asked",
+    ))
+}
+
 fn still_reading() -> String {
     t(
         "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
@@ -1555,11 +1815,17 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
     }
     if p.auditing() {
         parts.push(t("검사 중", "auditing").into());
+    } else if p.looks_for_newer() {
+        parts.push(t("새 버전 확인 중", "checking for newer").into());
     } else if p.searching() {
         parts.push(t("검색 중", "searching").into());
     }
     if p.checking() {
         parts.push(t("확인 중", "checking").into());
+    }
+    // each Node of nvm or fnm has its own
+    if let Some(setup) = p.npm.as_ref().filter(|s| !s.root.is_empty()) {
+        parts.push(crate::dialog::middle(&sanitize(&setup.root), 40));
     }
     // in a narrow window an audit's count comes before what is cut off
     if let Some(at) = count_at
@@ -1580,6 +1846,7 @@ pub fn hint(
     several: bool,
     results: bool,
     audit: bool,
+    npm: bool,
 ) -> String {
     let out = if inside {
         t("위로", "up")
@@ -1610,7 +1877,15 @@ pub fn hint(
             (2, "i".into(), t("검색", "search")),
             (7, "U".into(), t("전부", "all")),
             (10, "r".into(), t("다시 읽기", "reload")),
-            (11, "R".into(), t("색인", "index")),
+            (
+                11,
+                "R".into(),
+                if npm {
+                    t("새 버전", "newer")
+                } else {
+                    t("색인", "index")
+                },
+            ),
             (12, "Space".into(), t("선택", "select")),
             (13, "s".into(), t("정렬", "sort")),
             (14, "y".into(), t("이름 복사", "copy name")),
@@ -1618,6 +1893,10 @@ pub fn hint(
     };
     if audit {
         items.retain(|i| i.1 != "I");
+    }
+    if npm {
+        // it cannot
+        items.retain(|i| i.1 != "A");
     }
     if several && !results {
         items.push((9, "m".into(), t("관리자", "manager")));
@@ -1758,11 +2037,30 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
         } else {
             t("검사 중… (Esc 취소)", "Checking… (Esc cancels)").into()
         });
+    } else if p.looks_for_newer() {
+        notes.push(
+            t(
+                "새 버전 확인 중… (Esc 취소)",
+                "Checking for newer versions… (Esc cancels)",
+            )
+            .into(),
+        );
     } else if p.searching() {
         notes.push(t("검색 중… (Esc 취소)", "Searching… (Esc cancels)").into());
     }
     if let Some(found) = &p.searched {
         notes.extend(found.notes.iter().cloned());
+    } else if p.npm.is_some() && !p.checked && p.notes.is_empty() {
+        // nobody was asked yet
+        if !p.looks_for_newer() {
+            notes.push(
+                t(
+                    "새 버전은 아직 확인하지 않음: R (npm 저장소에 물음)",
+                    "Not checked for newer versions: R (asks the npm registry)",
+                )
+                .into(),
+            );
+        }
     } else if !p.checked && !p.rows.is_empty() {
         notes.push(
             t(
@@ -1851,26 +2149,48 @@ fn detail_lines(p: &Package, checked: bool, held_back: bool, width: usize) -> Ve
         .collect()
 }
 
-/// The question before names are sent: nothing else is in the box, so that
-/// no part of it is cut off, and the bottom line says its keys.
-fn render_question(frame: &mut Frame, inner: Rect, base: Style, theme: &Theme) {
+/// The question before names are sent, and what its bottom line says.
+fn send_text(what: &Sends) -> (String, String) {
+    match what {
+        Sends::Vulns => (
+            t(
+                "설치한 formula의 이름과 버전을 OSV.dev에 보낼까요? 동의는 기억하며 서버 패널에도 씁니다. y 보내기, 다른 키 취소",
+                "Send installed formula names and versions to OSV.dev? A yes is remembered, for server panels too. y sends, else cancels",
+            )
+            .into(),
+            t(
+                "y: OSV.dev에 보내기 · 다른 키: 취소",
+                "y: send to OSV.dev · else: cancel",
+            )
+            .into(),
+        ),
+        Sends::Newer(hosts) => {
+            let to = hosts.iter().map(|h| sanitize(h)).collect::<Vec<_>>();
+            let to = to.join(", ");
+            (
+                crate::tr!(
+                    "{to}: 이 npm 저장소에 전역 패키지의 이름을 보내 새 버전을 확인할까요? 파일로 설치한 것의 이름도 갈 수 있음. 동의는 이 컴퓨터(서버)와 저장소에만 기억함. y 보내기, 다른 키 취소",
+                    "{to}: send the names of the global packages to this npm registry to check for newer versions? Names of ones installed from a file may go too. A yes is remembered for this computer or server and registry. y sends, else cancels"
+                ),
+                t("y: 이름 보내기 · 다른 키: 취소", "y: send names · else: cancel").into(),
+            )
+        }
+    }
+}
+
+/// The question alone in the box, so that no part of it is cut off, and the
+/// bottom line says its keys.
+fn render_question(frame: &mut Frame, inner: Rect, what: &Sends, base: Style, theme: &Theme) {
     let w = usize::from(inner.width);
     let room = usize::from(inner.height).saturating_sub(1);
-    let question = t(
-        "설치한 formula의 이름과 버전을 OSV.dev에 보낼까요? 동의는 기억하며 서버 패널에도 씁니다. y 보내기, 다른 키 취소",
-        "Send installed formula names and versions to OSV.dev? A yes is remembered, for server panels too. y sends, else cancels",
-    );
+    let (question, keys) = send_text(what);
     let warning = base.fg(theme.error);
-    let mut lines: Vec<Line> = wrap(question, w.saturating_sub(2))
+    let mut lines: Vec<Line> = wrap(&question, w.saturating_sub(2))
         .iter()
         .take(room)
         .map(|l| Line::styled(fit_width(&format!(" {l}"), w), warning))
         .collect();
     lines.resize(room, Line::styled(" ".repeat(w), base));
-    let keys = t(
-        "y: OSV.dev에 보내기 · 다른 키: 취소",
-        "y: send to OSV.dev · else: cancel",
-    );
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     lines.push(Line::styled(fit_width(&format!(" {keys}"), w), bar));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1899,8 +2219,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     }
     let w = usize::from(inner.width);
     let height = usize::from(inner.height);
-    if pane.to_send {
-        return render_question(frame, inner, base, theme);
+    if let Some(what) = &pane.to_send {
+        return render_question(frame, inner, what, base, theme);
     }
     let text_line = |s: &str, style: Style| Line::styled(fit_width(&format!(" {s}"), w), style);
     // the hint is below
@@ -1945,7 +2265,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
             let mut d = if let Some(found) = &pane.searched {
                 found_lines(p, found.there(p), w)
             } else {
-                detail_lines(p, pane.checked, pane.held_back, w)
+                // of a linked folder no registry was asked
+                let asked = pane.checked && !(p.kind == Kind::Npm && p.pinned);
+                detail_lines(p, asked, pane.held_back, w)
             };
             // at least a few rows of the list stay
             d.truncate(body.saturating_sub(4));
@@ -2160,6 +2482,7 @@ mod tests {
                 p.several(),
                 p.in_results(),
                 p.in_audit(),
+                p.manager() == Some(Manager::Npm),
             );
             render(f, f.area(), p, &th(), &hint);
         })
@@ -2489,7 +2812,7 @@ mod tests {
     #[test]
     fn packages_hint_names_the_keys_there_are() {
         with_lang(Lang::En, || {
-            let long = hint(200, Some('\\'), false, true, false, false);
+            let long = hint(200, Some('\\'), false, true, false, false, false);
             for want in [
                 "Esc close",
                 "Enter details",
@@ -2502,9 +2825,9 @@ mod tests {
             ] {
                 assert!(long.contains(want), "{long}");
             }
-            assert!(!hint(200, None, false, false, false, false).contains("manager"));
-            assert!(hint(200, None, true, false, false, false).contains("Esc up"));
-            assert!(hint(12, None, false, false, false, false).width() <= 12);
+            assert!(!hint(200, None, false, false, false, false, false).contains("manager"));
+            assert!(hint(200, None, true, false, false, false, false).contains("Esc up"));
+            assert!(hint(12, None, false, false, false, false, false).width() <= 12);
         });
     }
 
@@ -2903,5 +3226,206 @@ mod tests {
         read(&mut p);
         ch(&mut p, 'A');
         assert!(p.asks_to_send());
+    }
+
+    fn npm() -> Arc<Fake> {
+        let installed = [("semver", "7.0.0"), ("@corp/tool", "1.0.0")];
+        let fake = Fake::npm(&installed, &[("semver", "7.8.6")]);
+        fake.npm_says(" config get @", out(0, "http://key@npm.corp/\n", ""));
+        fake
+    }
+
+    fn npm_asked(f: &Fake) -> Vec<String> {
+        let asked = f.asked.lock().unwrap();
+        let sends = asked.iter().filter(|l| l.contains(" outdated "));
+        sends.cloned().collect()
+    }
+
+    fn newer_of(p: &PackagesPane) -> Vec<&str> {
+        let newer = p.rows.iter().filter(|r| r.available.is_some());
+        newer.map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn npm_s_registries_are_told_the_names_only_after_a_yes_that_is_kept() {
+        with_lang(Lang::Ko, || {
+            let dir = tempfile::tempdir().unwrap();
+            let kept = dir.path().join("osv-send");
+            let open_it = |f: &Arc<Fake>| {
+                PackagesPane::open_keeping(f.clone(), &Arc::default(), Some(kept.clone()))
+            };
+            let f = npm();
+            let mut p = open_it(&f);
+            read(&mut p);
+            let text = draw(&mut p, 120, 20);
+            assert!(text.contains("R (npm 저장소에 물음)"), "{text}");
+            assert!(text.contains("업데이트 확인 안 됨"), "{text}");
+            assert!(text.contains("/npm/lib/node_modules"), "{text}");
+            // an update of all is not known to be nothing
+            ch(&mut p, 'U');
+            assert!(draw(&mut p, 120, 20).contains("R로 먼저 확인"));
+            ch(&mut p, 'R');
+            assert!(p.asks_to_send());
+            let text = draw(&mut p, 120, 20);
+            assert!(text.contains("npm.corp, registry.npmjs.org"), "{text}");
+            assert!(!text.contains("key"), "{text}");
+            // any other key is a no
+            ch(&mut p, 'R');
+            assert!(!p.asks_to_send() && !p.searching());
+            assert!(npm_asked(&f).is_empty());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+            ch(&mut p, 'R');
+            ch(&mut p, 'y');
+            assert!(p.looks_for_newer());
+            wait(&mut p, "the newer ones", |p| !p.searching());
+            assert_eq!(npm_asked(&f).len(), 2);
+            assert_eq!(newer_of(&p), ["semver"]);
+            assert!(p.checked);
+            // a file for each registry, naming none
+            let names: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names.len(), 2);
+            assert!(
+                names.iter().all(|n| n.starts_with("npm-send-")),
+                "{names:?}"
+            );
+            // not asked again: here, nor in the next window, which checks by
+            // itself
+            ch(&mut p, 'R');
+            assert!(!p.asks_to_send() && p.looks_for_newer());
+            wait(&mut p, "the newer ones", |p| !p.searching());
+            let mut p = open_it(&f);
+            read(&mut p);
+            wait(&mut p, "the newer ones", |p| !p.searching());
+            assert_eq!(npm_asked(&f).len(), 6);
+            assert_eq!(newer_of(&p), ["semver"]);
+
+            // a server's npm is another matter
+            let mut other = Arc::into_inner(npm()).unwrap();
+            other.host = Some("web1".into());
+            let other = Arc::new(other);
+            let mut p = open_it(&other);
+            read(&mut p);
+            assert!(!p.looks_for_newer());
+            ch(&mut p, 'R');
+            assert!(p.asks_to_send());
+
+            // taken back on the disk
+            for name in names {
+                std::fs::remove_file(dir.path().join(name)).unwrap();
+            }
+            let mut p = open_it(&f);
+            read(&mut p);
+            assert!(!p.looks_for_newer());
+        });
+    }
+
+    #[test]
+    fn a_check_of_npm_that_is_stopped_leaves_the_list() {
+        let f = npm();
+        let mut p = open(&f);
+        ch(&mut p, 'R');
+        ch(&mut p, 'y');
+        assert!(p.looks_for_newer());
+        // nothing else starts over it
+        ch(&mut p, 'u');
+        assert!(p.working.is_none());
+        p.act(Action::Cancel);
+        assert!(!p.searching());
+        assert_eq!(p.shown().len(), 2);
+        assert!(!p.checked);
+    }
+
+    #[test]
+    fn the_offline_mode_keeps_npm_from_public_registries_alone() {
+        with_lang(Lang::Ko, || {
+            let f = npm();
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, true);
+            read(&mut p);
+            // the own one may be asked
+            ch(&mut p, 'R');
+            let text = draw(&mut p, 120, 20);
+            assert!(text.contains("npm.corp:"), "{text}");
+            assert!(!text.contains("registry.npmjs.org"), "{text}");
+            ch(&mut p, 'y');
+            wait(&mut p, "the newer ones", |p| !p.searching());
+            let asked = npm_asked(&f);
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].ends_with(" @corp/tool"), "{asked:?}");
+
+            let refused = |p: &mut PackagesPane| {
+                let text = draw(p, 120, 20);
+                assert!(text.contains("offline_mode"), "{text}");
+                assert!(!p.checking() && !p.searching() && !p.has_ask());
+            };
+            // the search is the common registry's
+            p.search("semver".into());
+            refused(&mut p);
+            p.hush();
+            let at = p.shown().iter().position(|r| r.id == "semver").unwrap();
+            p.cursor = at;
+            ch(&mut p, 'u');
+            refused(&mut p);
+            // to remove fetches nothing
+            ch(&mut p, 'd');
+            assert!(p.checking());
+            p.forget_ask();
+
+            // all of it at a public one
+            let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, true);
+            read(&mut p);
+            ch(&mut p, 'R');
+            assert!(!p.asks_to_send());
+            refused(&mut p);
+            assert!(npm_asked(&f).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_offline_mode_ends_a_check_of_a_public_registry() {
+        let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+        let mut p = open(&f);
+        ch(&mut p, 'R');
+        assert!(p.asks_to_send());
+        p.set_offline(true);
+        assert!(!p.asks_to_send());
+        p.set_offline(false);
+        ch(&mut p, 'R');
+        ch(&mut p, 'y');
+        assert!(p.looks_for_newer());
+        p.set_offline(true);
+        assert!(!p.searching());
+        // one of the own network goes on
+        let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+        f.npm_says(" get registry", out(0, "http://npm.corp/", ""));
+        let mut p = open(&f);
+        ch(&mut p, 'R');
+        ch(&mut p, 'y');
+        p.set_offline(true);
+        assert!(p.looks_for_newer());
+    }
+
+    /// Half of an 80 column screen: who is told what must be there.
+    #[test]
+    fn the_question_about_npm_is_whole_in_a_narrow_window() {
+        for (lang, end) in [(Lang::Ko, "취소"), (Lang::En, "cancels")] {
+            with_lang(lang, || {
+                let f = Fake::npm(&[("semver", "7.0.0")], &[]);
+                let mut p = open(&f);
+                ch(&mut p, 'R');
+                let text = draw(&mut p, 40, 18);
+                assert!(text.contains("registry.npmjs.org"), "{text}");
+                let keys = text.matches(end).count();
+                assert!(keys >= 1, "{text}");
+                assert!(text.contains(if lang == Lang::Ko {
+                    "다른 키"
+                } else {
+                    "else"
+                }));
+            });
+        }
     }
 }

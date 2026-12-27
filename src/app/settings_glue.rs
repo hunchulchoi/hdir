@@ -67,11 +67,6 @@ impl App {
         self.settle_update(offline);
         if let Some(pane) = self.packages.as_mut() {
             pane.set_offline(offline);
-            // (its question goes with it)
-            if offline && pane.is_winget() {
-                self.close_tool(crate::toolwin::Kind::Packages);
-                self.status = Some(packages_glue::winget_offline());
-            }
         }
     }
 

@@ -37,13 +37,6 @@ pub(super) fn default_consent() -> Option<PathBuf> {
     cache.map(|c| c.join(crate::APP_NAME).join("osv-send"))
 }
 
-pub(super) fn winget_offline() -> String {
-    config::offline_msg(crate::i18n::t(
-        "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
-        "winget is not used (it asks Microsoft's servers)",
-    ))
-}
-
 /// A change that was asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackagesJob {
@@ -57,13 +50,6 @@ pub struct PackagesJob {
 }
 
 impl App {
-    /// winget has nothing but a source on the internet, which it asks even
-    /// for what is installed. The others go where they are set up to.
-    pub(super) fn why_no_winget(&self, windows: bool) -> Option<String> {
-        let remote = self.panels[self.active].location.is_remote();
-        (self.settings.offline && windows && !remote).then(winget_offline)
-    }
-
     /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_packages(&mut self) {
         if self.tool_toggles(Kind::Packages) {
@@ -79,8 +65,8 @@ impl App {
         self.status = None;
         self.close_tools();
         let consent = self.packages_consent.clone();
-        let mut pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
-        pane.set_offline(self.settings.offline);
+        let offline = self.settings.offline;
+        let pane = PackagesPane::open_set(runner, &self.list_readers, consent, offline);
         self.packages = Some(pane);
         self.tool_opened(Kind::Packages);
         // a key of the window before is no part of a paste into this one

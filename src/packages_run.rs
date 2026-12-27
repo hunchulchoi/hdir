@@ -102,7 +102,13 @@ impl LocalRunner {
         if let (Some(first), Some(name)) = (argv.first_mut(), command.first())
             && let Some(program) = self.find(name)
         {
+            let path = (name == "npm").then(|| path_with(&program)).flatten();
             *first = program.into_os_string();
+            if let Some(path) = path {
+                let mut set = OsString::from("PATH=");
+                set.push(path);
+                argv.splice(0..0, ["/usr/bin/env".into(), set]);
+            }
         }
         argv
     }
@@ -136,6 +142,20 @@ impl LocalRunner {
     }
 }
 
+/// `PATH` with the folder of `npm` after the rest, where it has not got it:
+/// npm is a script that looks for `node` there, which is beside it. Not on
+/// Windows: its batch file looks beside itself.
+fn path_with(npm: &Path) -> Option<OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let dir = npm.parent().filter(|_| cfg!(unix))?.to_path_buf();
+    if dirs.contains(&dir) {
+        return None;
+    }
+    dirs.push(dir);
+    std::env::join_paths(dirs).ok()
+}
+
 #[cfg(unix)]
 fn runs(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -151,7 +171,7 @@ fn runs(p: &Path) -> bool {
 /// that is gone, as hdir's own may be), in plain text, brew updating nothing
 /// and telling nobody that hdir has run it
 /// (dnf does download metadata that has expired).
-const READ_SCRIPT: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
+const READ_SCRIPT: &str = "cd /; PATH=$PATH:${1%/*}; export PATH; unset HOMEBREW_COLOR; LC_ALL=C; \
 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_ANALYTICS=1; \
 export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR HOMEBREW_NO_ANALYTICS; exec \"$@\"";
 
@@ -3099,6 +3119,14 @@ mod npm_tests {
         let r = LocalRunner::with_dirs(vec![dir.path().to_path_buf()]);
         assert_eq!(r.managers(&go()), Ok(vec![Manager::Npm]));
         let argv = r.terminal_argv(&words(&["npm", "ls"]));
-        assert_eq!(argv, [file.into_os_string(), "ls".into()]);
+        // npm looks for `node` in `PATH`: it is beside it
+        #[cfg(unix)]
+        {
+            assert_eq!(argv[0], "/usr/bin/env");
+            let path = argv[1].to_string_lossy().into_owned();
+            let dir = dir.path().display().to_string();
+            assert!(path.starts_with("PATH=") && path.ends_with(&dir), "{path}");
+        }
+        assert_eq!(argv[argv.len() - 2..], [file.into_os_string(), "ls".into()]);
     }
 }
