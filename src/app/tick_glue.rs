@@ -43,6 +43,7 @@ impl App {
             | self.tick_favorites()
             | self.tick_locations()
             | self.tick_owner()
+            | self.tick_top_load()
             | self.tick_servers()
             | self.tick_compare()
             | self.tick_dircmp()

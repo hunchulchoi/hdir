@@ -14,7 +14,7 @@ use crate::classic::Columns;
 use crate::config::Mode;
 use crate::favmark::{FavMarks, MARK};
 use crate::gitstat::Badge;
-use crate::host_name::{Host, Owners};
+use crate::host_name::{Owners, Top};
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::panels_layout::{Input, OtherView, PanelsLayout, Place, Rule, compute};
@@ -1190,7 +1190,7 @@ fn side_mark(side: Option<&str>) -> String {
 
 pub fn draw(frame: &mut Frame, view: &View) {
     if view.mode == Mode::Classic {
-        return draw_classic(frame, view, None, &Default::default());
+        return draw_classic(frame, view, &Top::default(), &Default::default());
     }
     let area = frame.area();
     let theme = view.theme;
@@ -1652,12 +1652,45 @@ fn info_line(
     Line::from(spans)
 }
 
-/// The computer's cell and its divider: the bar's colours turned round
-/// (title on background), so that it does not read as a key.
-fn host_spans(text: String, theme: &Theme) -> Vec<Span<'static>> {
-    let name = Style::default().fg(theme.bg).bg(theme.title);
+/// The cells of the computer's name and its load, each with its divider: the
+/// bar's colours turned round (title on background) unless the config has its
+/// own, so that they do not read as keys. A high load stands out as danger.
+/// Beside them where the load is.
+fn top_cells(
+    top: &Top,
+    width: usize,
+    keys: &[(String, String)],
+    theme: &Theme,
+) -> (Vec<Span<'static>>, Option<std::ops::Range<usize>>) {
+    let own = Style::default()
+        .fg(top.colors.0.unwrap_or(theme.bg))
+        .bg(top.colors.1.unwrap_or(theme.title));
+    let alarm = Style::default()
+        .fg(theme.danger_fg)
+        .bg(theme.danger_bg)
+        .add_modifier(Modifier::BOLD);
     let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
-    vec![Span::styled(text, name), Span::styled("│", sep)]
+    let pieces = |form| {
+        top.load
+            .map_or_else(Vec::new, |(load, style)| load.pieces(style, form))
+    };
+    let room = |form| pieces(form).iter().map(|(t, _)| t.width()).sum();
+    let (name, form) = crate::host_name::cells(top.host, room, width, keys);
+    let mut spans = Vec::new();
+    let mut used = 0;
+    if let Some(name) = name {
+        used = name.width() + 1;
+        spans.push(Span::styled(name, own));
+        spans.push(Span::styled("│", sep));
+    }
+    let Some(form) = form else {
+        return (spans, None);
+    };
+    for (text, hot) in pieces(form) {
+        spans.push(Span::styled(text, if hot { alarm } else { own }));
+    }
+    spans.push(Span::styled("│", sep));
+    (spans, Some(used..used + room(form)))
 }
 
 /// The columns for key and label in each of `n` slots of a bar `width` wide:
@@ -1776,24 +1809,31 @@ fn status_with_version(status: &str, version: &str, update: Option<&str>, width:
 
 /// [`draw`] with the computer named in front of the Classic F-key bar, and
 /// owners in the bottom bar.
-pub fn draw_hosted(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Owners) {
+pub fn draw_hosted(frame: &mut Frame, view: &View, top: &Top, owners: &Owners) {
     if view.mode != Mode::Classic {
         return draw(frame, view);
     }
-    draw_classic(frame, view, host, owners)
+    draw_classic(frame, view, top, owners)
 }
 
 /// The Classic (Mdir) screen.
-fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Owners) {
+fn draw_classic(frame: &mut Frame, view: &View, ahead: &Top, owners: &Owners) {
     let area = frame.area();
     let theme = view.theme;
     let a = classic_areas_with(area, view.third.map_or(0, |t| t.width));
     let w = area.width as usize;
 
     let top: Vec<(String, String)> = view.fkeys.iter().skip(1).take(8).cloned().collect();
-    let mut named = host
-        .and_then(|h| crate::host_name::cell(h, w, &top))
-        .map_or_else(Vec::new, |text| host_spans(text, theme));
+    let (mut named, load) = top_cells(ahead, w, &top, theme);
+    if let (Some(at), Some((shown, _))) = (load, ahead.load) {
+        shown.note_seen();
+        let at = Rect {
+            x: a.fkeys.x + at.start as u16,
+            width: at.len() as u16,
+            ..a.fkeys
+        };
+        spots::note(at.intersection(a.fkeys), Spot::Load);
+    }
     let used: usize = named.iter().map(Span::width).sum();
     let off = view.fkeys_off.get(1..).unwrap_or_default();
     named.extend(classic_fkey_line(w - used, &top, off, theme).spans);

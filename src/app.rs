@@ -1952,6 +1952,8 @@ pub struct App {
     /// Named in front of the Classic F-key bar; none until
     /// [`App::enable_host_info`], so tests look the same on every computer.
     pub(crate) host: Option<crate::host_name::Host>,
+    /// How busy it is, beside the name.
+    pub(crate) top_load: crate::top_load::TopLoad,
     /// Owner names for the bottom bar, none asked for until then either.
     pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
@@ -1960,7 +1962,7 @@ pub struct App {
     /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
     icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
-    truecolor: bool,
+    pub(crate) truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
     pub screen: Option<TextScreen>,
     /// `($VISUAL, $EDITOR)` as read at startup; tests inject values.
@@ -2645,6 +2647,7 @@ impl App {
             settings: config::load_settings(None),
             icons_on: false,
             host: None,
+            top_load: Default::default(),
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {

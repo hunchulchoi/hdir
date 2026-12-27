@@ -5,7 +5,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
-- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
+- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`, 색은 `host_fg`·`host_bg`)과 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
 - 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ v ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
 - 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
@@ -1268,6 +1268,11 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
+# 그 옆의 CPU·메모리 사용량: "cat"(기본, CPU가 바쁠수록 빨리 달리고 한가하면 자는 고양이), "numbers"(숫자만), false(끔)
+show_load = "cat"
+# 이름과 사용량 칸의 글자색과 바탕색(없으면 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
+host_fg = "white"
+host_bg = "#AA0000"
 # 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
 single_panel_width = 80
 
@@ -1401,6 +1406,28 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### 맨 윗줄의 CPU·메모리 사용량
+
+클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 작은 고양이와 사용량이 나옵니다.
+
+- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 다른 창이 떠 있는 동안에는 멈춥니다.
+- CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
+- hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
+- 자리가 모자라면 OS 이름, 숫자, 고양이 순서로 빠지고, 기능키 줄의 글자는 줄지 않습니다.
+- 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
+- 고양이는 점자 문자로 그립니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요.
+
+### Processor and memory in the top row
+
+A small cat and the use of processor and memory stand beside the computer's name in the Classic screen's top row.
+
+- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while a question or another window is open.
+- From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
+- The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
+- Where there is no room, first the name of the OS goes, then the numbers, then the cat. The key bar keeps its labels.
+- It is measured every two seconds, and only while it is on the screen.
+- `[ui] show_load`: `"cat"` (default), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 
 ## SSH 원격 패널
 

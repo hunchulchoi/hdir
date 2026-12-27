@@ -4,9 +4,15 @@ use crate::classic::Columns;
 use crate::keymap::{Context, Keymap};
 use crate::panel::{Entry, EntryKind, Extra, Panel};
 use crate::theme::Theme;
+use crate::top_load::Load;
 use crate::ui::{View, draw_hosted, fkey_bar};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use unicode_width::UnicodeWidthStr;
+
+/// The name's cell where no load is shown.
+fn cell(host: &Host, width: usize, keys: &[(String, String)]) -> Option<String> {
+    cells(Some(host), |_| 0, width, keys).0
+}
 
 fn mac() -> Host {
     Host::new("macOS", "macbook.local").unwrap()
@@ -77,7 +83,11 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         icons: false,
     };
     let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
-    t.draw(|f| draw_hosted(f, &view, host, &Owners::default()))
+    let top = Top {
+        host,
+        ..Top::default()
+    };
+    t.draw(|f| draw_hosted(f, &view, &top, &Owners::default()))
         .unwrap();
     t.backend().buffer().clone()
 }
@@ -301,9 +311,145 @@ fn the_app_shows_host_and_owner_and_the_setting_hides_the_host() {
     #[cfg(not(unix))]
     let _ = info;
 
-    let (_d, _c, mut app) = app_screen("[ui]\nshow_host = false\n");
+    let (_d, _c, mut app) = app_screen("[ui]\nshow_host = false\nshow_load = false\n");
     let (top, _) = top_and_info(&mut app);
     assert!(top.starts_with('2'), "{top}");
+}
+
+/// The app with a load that the test feeds.
+fn app_with_load(config: &str) -> (AppDirs, std::sync::mpsc::Sender<Load>, crate::app::App) {
+    let (d, c, mut app) = app_screen(config);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.top_load = TopLoad::fed(rx);
+    ((d, c), tx, app)
+}
+
+type AppDirs = (tempfile::TempDir, tempfile::TempDir);
+
+fn picture(app: &mut crate::app::App, w: u16) -> Buffer {
+    let mut t = Terminal::new(TestBackend::new(w, 20)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    t.backend().buffer().clone()
+}
+
+#[test]
+fn the_load_stands_beside_the_name_and_a_high_one_is_an_alarm() {
+    let (_dirs, tx, mut app) = app_with_load("[ui]\nshow_load = \"numbers\"\n");
+    let start = " macOS macbook │ CPU  --% RAM  --% │2";
+    assert!(row(&picture(&mut app, 120), 0).starts_with(start));
+    tx.send(Load {
+        cpu: 97.0,
+        mem: 41.0,
+    })
+    .unwrap();
+    assert!(app.tick_top_load());
+    let buf = picture(&mut app, 120);
+    let top = row(&buf, 0);
+    assert!(
+        top.starts_with(" macOS macbook │ CPU  97% RAM  41% │2"),
+        "{top}"
+    );
+    let (danger, title) = (app.theme.danger_bg, app.theme.title);
+    let bg = |x: u16| buf[(x, 0)].bg;
+    assert_eq!([bg(1), bg(17), bg(24)], [title, danger, danger]);
+    assert_eq!([bg(26), bg(33)], [title, title], "memory has room");
+}
+
+/// The name comes first, then the load; the keys keep all they show.
+#[test]
+fn a_narrow_screen_drops_the_os_then_the_numbers_then_the_load() {
+    let h = mac();
+    let load = |f| match f {
+        Form::Full => 26,
+        Form::Small => 8,
+    };
+    let k = english();
+    let mut seen = Vec::new();
+    for w in (40..200).rev() {
+        let (name, form) = cells(Some(&h), load, w, &k);
+        let taken = name.as_ref().map_or(0, |t| t.width() + 1) + form.map_or(0, |f| load(f) + 1);
+        assert!(keys_fit(w, taken, &k), "{w}");
+        let now = (name.map(|t| t.trim().to_string()), form);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+    }
+    let long = || Some("macOS macbook".to_string());
+    let short = || Some("macbook".to_string());
+    let want = [
+        (long(), Some(Form::Full)),
+        (short(), Some(Form::Full)),
+        (long(), Some(Form::Small)),
+        (short(), Some(Form::Small)),
+        (long(), None),
+        (short(), None),
+        (None, None),
+    ];
+    assert_eq!(seen, want);
+    // the load alone, where the name is turned off
+    assert_eq!(cells(None, load, 160, &k), (None, Some(Form::Full)));
+}
+
+#[test]
+fn the_config_colors_the_name_and_the_load() {
+    let config = "[ui]\nhost_fg = \"white\"\nhost_bg = \"#AA0000\"\n";
+    let (_dirs, _tx, mut app) = app_with_load(config);
+    use ratatui::style::Color::{Indexed, Rgb, White};
+    let red = Rgb(0xAA, 0, 0);
+    let buf = picture(&mut app, 120);
+    for x in [1, 8, 17, 24, 40] {
+        assert_eq!((buf[(x, 0)].fg, buf[(x, 0)].bg), (White, red), "{x}");
+    }
+    // a terminal of 256 colours gets the nearest of them
+    app.truecolor = false;
+    assert_eq!(picture(&mut app, 120)[(1, 0)].bg, Indexed(124));
+}
+
+/// The cat runs only where it is seen and nothing asks for a key.
+#[test]
+fn the_cat_stands_still_under_a_question_and_a_viewer() {
+    use crossterm::event::{KeyCode, KeyEvent};
+    let (_dirs, tx, mut app) = app_with_load("");
+    tx.send(Load {
+        cpu: 100.0,
+        mem: 41.0,
+    })
+    .unwrap();
+    let runs = |app: &mut crate::app::App| {
+        picture(app, 120);
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        let mut moved = 0;
+        while std::time::Instant::now() < end {
+            moved += usize::from(app.tick_top_load());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        moved
+    };
+    assert!(runs(&mut app) > 0);
+    app.handle_key(KeyEvent::from(KeyCode::F(7)));
+    assert!(app.dialog.is_some());
+    assert_eq!(runs(&mut app), 0, "a question");
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(runs(&mut app) > 0);
+    app.handle_key(KeyEvent::from(KeyCode::Down));
+    app.handle_key(KeyEvent::from(KeyCode::F(3)));
+    assert!(app.viewer.is_some());
+    assert_eq!(runs(&mut app), 0, "the viewer");
+}
+
+#[test]
+fn a_press_on_the_load_opens_the_monitor() {
+    use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_dirs, _tx, mut app) = app_with_load("");
+    picture(&mut app, 120);
+    let press = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 20,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_event(Event::Mouse(press));
+    assert!(app.monitor.is_some());
 }
 
 #[test]

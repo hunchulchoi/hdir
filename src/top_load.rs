@@ -1,0 +1,226 @@
+//! How busy the computer is, beside its name in front of the Classic F-key
+//! bar: a cat that runs the faster the busier the processor is and sleeps
+//! while it has little to do (after RunCat), and the use of processor and
+//! memory in numbers.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+/// What `[ui] show_load` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadStyle {
+    #[default]
+    Cat,
+    /// Without the cat: nothing moves.
+    Numbers,
+    Off,
+}
+
+/// How much is in use, in percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Load {
+    pub cpu: f32,
+    pub mem: f32,
+}
+
+/// The cat, twelve dots by four in six cells of braille.
+const ASLEEP: &str = "⣠⣤⣤⣶⣴⣄";
+const RUN: [&str; 4] = ["⢑⢶⠶⠶⡷⡑", "⠒⡶⡶⢶⢷⠃", "⠊⠶⣶⣶⠷⠃", "⠑⣶⠶⠶⣷⠃"];
+
+/// The cat gets up at the first and lies down below the second.
+const WAKES: f32 = 10.0;
+const SLEEPS: f32 = 6.0;
+/// From the first on the use is shown as an alarm, until it is below the
+/// second. Memory is well filled on a healthy computer.
+const CPU_HOT: (f32, f32) = (85.0, 75.0);
+const MEM_HOT: (f32, f32) = (90.0, 85.0);
+
+/// How often the use is measured, and how long after the first look the
+/// second one comes (the use of a processor is what lies between two).
+const EVERY: Duration = Duration::from_secs(2);
+const FIRST: Duration = Duration::from_millis(500);
+
+/// `was`, turned on from `limits.0` and off below `limits.1`: a use around
+/// one limit does not flicker.
+fn latch(was: bool, value: f32, limits: (f32, f32)) -> bool {
+    value >= if was { limits.1 } else { limits.0 }
+}
+
+/// How long the cat stays in one position: 2 a second when it just got up,
+/// 10 a second when the processor has all it can do.
+fn step(cpu: f32) -> Duration {
+    let busy = ((cpu - WAKES) / (100.0 - WAKES)).clamp(0.0, 1.0);
+    Duration::from_secs_f32(1.0 / (2.0 + 8.0 * busy))
+}
+
+/// How much room the cell takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// The cat and named numbers.
+    Full,
+    /// The cat alone, or the two numbers without the cat.
+    Small,
+}
+
+/// A piece of the cell, and whether it is shown as an alarm.
+pub type Piece = (String, bool);
+
+/// The cell beside the name and what moves it.
+pub struct TopLoad {
+    news: Option<Receiver<Load>>,
+    load: Option<Load>,
+    cpu_hot: bool,
+    mem_hot: bool,
+    awake: bool,
+    frame: usize,
+    stepped: Option<Instant>,
+    /// The cell is in the last picture. Nothing is measured without.
+    seen: Arc<AtomicBool>,
+}
+
+impl Default for TopLoad {
+    /// Measures nothing and is not shown.
+    fn default() -> Self {
+        TopLoad {
+            news: None,
+            load: None,
+            cpu_hot: false,
+            mem_hot: false,
+            awake: false,
+            frame: 0,
+            stepped: None,
+            seen: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl TopLoad {
+    /// This computer, measured on a thread of its own.
+    pub fn this_computer() -> TopLoad {
+        let mut top = TopLoad::default();
+        let (tx, rx) = channel();
+        let seen = Arc::downgrade(&top.seen);
+        let spawned = std::thread::Builder::new()
+            .name("hdir-load".into())
+            .spawn(move || {
+                let Ok(mut sys) = sysinfo::System::new() else {
+                    return;
+                };
+                sys.refresh_cpu_usage();
+                std::thread::sleep(FIRST);
+                let measure = move || {
+                    sys.refresh_cpu_usage();
+                    sys.refresh_memory();
+                    let total = sys.total_memory().max(1) as f64;
+                    Load {
+                        cpu: sys.global_cpu_usage(),
+                        mem: (sys.used_memory() as f64 * 100.0 / total) as f32,
+                    }
+                };
+                keep_measuring(measure, &seen, EVERY, |load| tx.send(load).is_ok());
+            });
+        top.news = spawned.is_ok().then_some(rx);
+        top
+    }
+
+    /// Fed by a test.
+    #[cfg(test)]
+    pub(crate) fn fed(news: Receiver<Load>) -> TopLoad {
+        TopLoad {
+            news: Some(news),
+            ..TopLoad::default()
+        }
+    }
+
+    pub(crate) fn runs(&self) -> bool {
+        self.news.is_some()
+    }
+
+    /// A new picture is begun: the cell is not in it yet.
+    pub(crate) fn begin_picture(&self) {
+        self.seen.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_seen(&self) {
+        self.seen.store(true, Ordering::Relaxed);
+    }
+
+    /// Take what was measured and move the cat; true when the picture has to
+    /// be drawn again. `still`: something is over the files, which must not
+    /// be drawn again without need (a key that comes meanwhile would not
+    /// count as an answer to it).
+    pub(crate) fn tick(&mut self, now: Instant, style: LoadStyle, still: bool) -> bool {
+        let before = self.numbers();
+        while let Some(Ok(load)) = self.news.as_ref().map(Receiver::try_recv) {
+            self.cpu_hot = latch(self.cpu_hot, load.cpu, CPU_HOT);
+            self.mem_hot = latch(self.mem_hot, load.mem, MEM_HOT);
+            self.awake = latch(self.awake, load.cpu, (WAKES, SLEEPS));
+            self.load = Some(load);
+        }
+        if still || style == LoadStyle::Off || !self.seen.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut changed = self.numbers() != before;
+        if style == LoadStyle::Cat
+            && self.awake
+            && let Some(load) = self.load
+            && self
+                .stepped
+                .is_none_or(|at| now.saturating_duration_since(at) >= step(load.cpu))
+        {
+            self.frame = (self.frame + 1) % RUN.len();
+            self.stepped = Some(now);
+            changed = true;
+        }
+        changed
+    }
+
+    /// All of the cell but the cat's position.
+    fn numbers(&self) -> ([String; 2], bool, bool, bool) {
+        let of = |v: Option<f32>| v.map_or_else(|| " --%".into(), |v| format!("{v:>3.0}%"));
+        let both = [self.load.map(|l| l.cpu), self.load.map(|l| l.mem)].map(of);
+        (both, self.cpu_hot, self.mem_hot, self.awake)
+    }
+
+    /// The cell, always as wide in one style and form, whatever is measured.
+    pub fn pieces(&self, style: LoadStyle, form: Form) -> Vec<Piece> {
+        let ([cpu, mem], cpu_hot, mem_hot, awake) = self.numbers();
+        let cat = if awake { RUN[self.frame] } else { ASLEEP };
+        match (style, form) {
+            (LoadStyle::Off, _) => Vec::new(),
+            (LoadStyle::Cat, Form::Full) => vec![
+                (format!(" {cat} CPU {cpu} "), cpu_hot),
+                (format!("RAM {mem} "), mem_hot),
+            ],
+            (LoadStyle::Cat, Form::Small) => vec![(format!(" {cat} "), cpu_hot || mem_hot)],
+            (LoadStyle::Numbers, Form::Full) => vec![
+                (format!(" CPU {cpu} "), cpu_hot),
+                (format!("RAM {mem} "), mem_hot),
+            ],
+            (LoadStyle::Numbers, Form::Small) => {
+                vec![(format!(" {cpu} "), cpu_hot), (format!("{mem} "), mem_hot)]
+            }
+        }
+    }
+}
+
+/// Measure while the cell is seen, until nobody has it or wants the answers.
+fn keep_measuring(
+    mut measure: impl FnMut() -> Load,
+    seen: &Weak<AtomicBool>,
+    every: Duration,
+    mut tell: impl FnMut(Load) -> bool,
+) {
+    while let Some(seen) = seen.upgrade() {
+        if seen.load(Ordering::Relaxed) && !tell(measure()) {
+            return;
+        }
+        drop(seen);
+        std::thread::sleep(every);
+    }
+}
+
+#[cfg(test)]
+mod tests;

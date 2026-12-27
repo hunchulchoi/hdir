@@ -21,6 +21,8 @@ pub(crate) enum Spot {
     Side(usize),
     /// A slot of the key bar: the key as it is written there.
     Bar(String),
+    /// The computer's load in front of the key bar.
+    Load,
     /// The same as this key. `of` tells the window it is in from others.
     Key { code: KeyCode, of: u64 },
     /// A button of a question.

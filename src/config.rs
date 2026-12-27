@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use ratatui::style::Color;
 use serde::Deserialize;
 
 use crate::assoc::{AssocRule, AssocTable};
@@ -16,6 +17,7 @@ use crate::icons::{self, IconMode};
 use crate::keymap::{self, Keymap, KeysConfig};
 use crate::servers::ServerConfig;
 use crate::theme::{self, Theme};
+use crate::top_load::LoadStyle;
 
 /// Layout mode; the color comes from the per-mode theme setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -504,6 +506,11 @@ pub struct UiConfig {
     pub git_status: bool,
     /// The OS and the computer name in front of the Classic F-key bar.
     pub show_host: bool,
+    /// The use of processor and memory beside it.
+    pub show_load: LoadStyle,
+    /// The colours of these cells; `None`: the theme's.
+    pub host_fg: Option<Color>,
+    pub host_bg: Option<Color>,
     /// Narrower than this shows only the active panel; 0: always two.
     pub single_panel_width: u16,
 }
@@ -516,6 +523,9 @@ impl Default for UiConfig {
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
             show_host: true,
+            show_load: LoadStyle::Cat,
+            host_fg: None,
+            host_bg: None,
             single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
         }
     }
@@ -579,6 +589,29 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                     "config: [ui] show_host must be true or false, ignored"
                 )),
             },
+            "show_load" => match (val.as_bool(), val.as_str()) {
+                (Some(true), _) | (_, Some("cat")) => out.show_load = LoadStyle::Cat,
+                (_, Some("numbers")) => out.show_load = LoadStyle::Numbers,
+                (Some(false), _) => out.show_load = LoadStyle::Off,
+                _ => warnings.push(crate::tr!(
+                    "config: [ui] show_load는 \"cat\"/\"numbers\"/true/false여야 함, 무시",
+                    "config: [ui] show_load must be \"cat\", \"numbers\", true or false, ignored"
+                )),
+            },
+            "host_fg" | "host_bg" => {
+                let color = val.as_str().ok_or_else(|| {
+                    crate::i18n::t("글자(\"red\", \"#AA0000\")여야 함", "must be text (\"red\", \"#AA0000\")")
+                        .to_string()
+                });
+                match color.and_then(crate::theme::parse_color) {
+                    Ok(c) if key == "host_fg" => out.host_fg = Some(c),
+                    Ok(c) => out.host_bg = Some(c),
+                    Err(e) => warnings.push(crate::tr!(
+                        "config: [ui] {key} 색을 읽을 수 없음, 무시: {e}",
+                        "config: [ui] {key} is not a color, ignored: {e}"
+                    )),
+                }
+            }
             "git_status" => match val.as_bool() {
                 Some(b) => out.git_status = b,
                 None => warnings.push(crate::tr!(
@@ -2780,6 +2813,41 @@ cmd = "x {}"
         let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
         assert!(ui.show_host);
         assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
+    }
+
+    #[test]
+    fn ui_show_load_is_the_cat_the_numbers_or_nothing() {
+        use LoadStyle::{Cat, Numbers, Off};
+        assert_eq!(ui_of("").0.show_load, Cat);
+        for (text, want) in [
+            ("\"cat\"", Cat),
+            ("true", Cat),
+            ("\"numbers\"", Numbers),
+            ("false", Off),
+        ] {
+            let (ui, w) = ui_of(&format!("[ui]\nshow_load = {text}\n"));
+            assert_eq!((ui.show_load, w.len()), (want, 0), "{text}");
+        }
+        for text in ["\"dog\"", "3"] {
+            let (ui, w) = ui_of(&format!("[ui]\nshow_load = {text}\n"));
+            assert_eq!(ui.show_load, Cat);
+            assert!(w.iter().any(|w| w.contains("show_load")), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn ui_the_name_has_colors_of_its_own_when_set() {
+        let (ui, w) = ui_of("");
+        assert_eq!((ui.host_fg, ui.host_bg, w.len()), (None, None, 0));
+        let (ui, w) = ui_of("[ui]\nhost_fg = \"white\"\nhost_bg = \"#AA0000\"\n");
+        let red = Color::Rgb(0xAA, 0, 0);
+        assert_eq!((ui.host_fg, ui.host_bg), (Some(Color::White), Some(red)));
+        assert!(w.is_empty(), "{w:?}");
+        for text in ["\"reddish\"", "\"#12\"", "7", "\"\""] {
+            let (ui, w) = ui_of(&format!("[ui]\nhost_bg = {text}\n"));
+            assert_eq!(ui.host_bg, None, "{text}");
+            assert!(w.iter().any(|w| w.contains("host_bg")), "{text}: {w:?}");
+        }
     }
 
     #[test]
