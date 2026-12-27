@@ -108,6 +108,15 @@ impl App {
                 ),
             ));
         }
+        if let Some((ticket, _)) = &self.sudo_delete_ask {
+            return Some((
+                Ticket::Ask(*ticket),
+                crate::tr!(
+                    "sudo 삭제 확인이 기다림",
+                    "The question about deleting with sudo waits"
+                ),
+            ));
+        }
         if let Some(w) = &self.waiting_edit
             && !self.clear_for(w)
         {

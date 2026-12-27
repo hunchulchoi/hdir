@@ -344,6 +344,12 @@ pub enum PendingAction {
         path: PathBuf,
         session: Option<Arc<RemoteSession>>,
     },
+    /// A permanent delete lacked rights: run `exe` under sudo for these
+    /// (HDIR-429).
+    SudoDelete {
+        exe: PathBuf,
+        targets: Vec<PermTarget>,
+    },
     /// End a process listed by the monitor (a bare Enter cancels).
     KillProcess {
         pid: u32,
@@ -988,6 +994,10 @@ struct MonitorJob {
     /// What the status line says when it ended well (none: "System
     /// monitor closed").
     done: Option<String>,
+    /// The status line for an exit code that is not 0 (none: the code).
+    failed: Option<String>,
+    /// How many items it deletes for good (`sudo` delete).
+    deletes: Option<usize>,
 }
 
 /// An in-flight text-or-not decision for a file without a rule.
@@ -2036,6 +2046,11 @@ pub struct App {
     /// A program on a downloaded copy, waiting the same way, with its ticket.
     waiting_run: Option<(u64, RunJob)>,
     waiting_ask: Option<WaitingAsk>,
+    /// Whether this is a system and a user for which `sudo` delete is
+    /// offered.
+    sudo_gate: sudo_delete_glue::SudoGate,
+    /// The sudo delete question, waiting for the windows to close.
+    sudo_delete_ask: Option<(u64, Box<crate::sudo_delete::Denied>)>,
     /// What the waiting edit or program with this ticket took the place of.
     waiting_instead: Option<(Ticket, String)>,
     /// Uploads of edited remote files in flight.
@@ -2743,6 +2758,8 @@ impl App {
             waiting_edit: None,
             waiting_run: None,
             waiting_ask: None,
+            sudo_gate: sudo_delete_glue::SudoGate::system(),
+            sudo_delete_ask: None,
             waiting_instead: None,
             undone_gone: Default::default(),
             uploads: Vec::new(),
@@ -3402,6 +3419,7 @@ mod shell_glue;
 mod ssh_glue;
 mod start_glue;
 mod subshell_glue;
+mod sudo_delete_glue;
 mod sudoedit_glue;
 mod sysmon_glue;
 mod tick_glue;

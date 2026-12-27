@@ -286,6 +286,9 @@ mod ssh_setup;
 #[path = "start_screen_tests.rs"]
 mod start_screen;
 
+#[path = "sudo_delete_flow_tests.rs"]
+mod sudo_delete_flow;
+
 #[path = "sudoedit_flow_tests.rs"]
 mod sudoedit_flow;
 

@@ -14,6 +14,10 @@ use ratatui::crossterm::event::{self, Event};
 use std::cell::RefCell;
 
 fn main() -> ExitCode {
+    // first of all: as root this process only deletes (HDIR-429)
+    if let Some(code) = hdir::sudo_delete::from_args(std::env::args_os().skip(1)) {
+        return ExitCode::from(code);
+    }
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
     // macOS may start it with only 256 open files (HDIR-267)

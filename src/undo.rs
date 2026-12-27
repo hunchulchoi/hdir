@@ -173,6 +173,11 @@ impl UndoStack {
         }
     }
 
+    /// The latest op.
+    pub fn last(&self) -> Option<&UndoOp> {
+        self.ops.last()
+    }
+
     /// Remove and return the latest op without touching the filesystem.
     pub fn pop(&mut self) -> Option<UndoOp> {
         self.ops.pop()
@@ -373,6 +378,14 @@ fn apply_with(
         }
         // Nothing to reverse. This press is spent on saying so; the next one
         // reaches whatever was done before.
+        // a `sudo` delete that did not take everything: no number is known
+        UndoOp::PermanentDelete {
+            count: 0,
+            partial: 0,
+        } => done(Err(crate::tr!(
+            "영구 삭제는 되돌릴 수 없음 (한 번 더 누르면 그 앞의 작업을 되돌림)",
+            "a permanent delete cannot be undone (press again to undo the operation before)"
+        ))),
         UndoOp::PermanentDelete { count, partial } if partial > 0 => done(Err(crate::tr!(
             "영구 삭제 {count}개와 일부만 지워진 폴더 {partial}개는 되돌릴 수 없음 (한 번 더 누르면 그 앞의 작업을 되돌림)",
             "{count} permanently deleted items and {partial} partly deleted folders cannot be undone (press again to undo the operation before)"
