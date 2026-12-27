@@ -1,9 +1,10 @@
 //! The full-screen comparison of two `.env` files by variable (HDIR-441):
 //! both are read on a worker thread; this holds what came, the cursor and what
-//! is revealed, and draws it. Look only: nothing here writes or copies.
+//! is revealed, and draws it. Nothing here writes or copies: `>` and `<` give
+//! the question and the change for the app to run.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -15,7 +16,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::compare_view::{sanitize, sanitize_fit};
-use crate::env_compare::{self, Cell, Flaws, Kind, Row};
+use crate::env_compare::{self, Cell, Flaws, How, Kind, Row};
+use crate::env_guard::{is_env_filename, is_secret_env_name};
+use crate::env_run::ContentHash;
+use crate::env_view::{Change, Verb};
 use crate::envfile::{EnvDoc, MASK};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
@@ -39,19 +43,63 @@ pub enum Outcome {
     None,
     Close,
     Help,
+    /// `r`
+    ReadAgain,
+    /// `>` (`right`) or `<`: the variable under the cursor to that side.
+    Move {
+        right: bool,
+    },
+}
+
+/// What is asked before a variable goes to the other file (never a value).
+#[derive(Debug)]
+pub struct Question {
+    pub title: String,
+    pub message: Vec<String>,
+    /// The lines that are cut in the middle when too long: names and paths.
+    pub cut: Vec<usize>,
+    pub change: Change,
+}
+
+/// A file as it was read.
+struct Read {
+    doc: EnvDoc,
+    /// Of the bytes: a target is written only while it is still these.
+    hash: ContentHash,
+    /// No value ever goes into it.
+    template: bool,
+}
+
+/// Never the text.
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Read")
+    }
 }
 
 /// What the worker read.
 struct Report {
     rows: Vec<Row>,
     flaws: [Flaws; 2],
+    sides: [Read; 2],
+}
+
+/// Never a text of the files.
+impl std::fmt::Debug for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Report({} rows)", self.rows.len())
+    }
 }
 
 impl Report {
-    fn new(left: &EnvDoc, right: &EnvDoc) -> Report {
+    fn new(left: Read, right: Read) -> Report {
         Report {
-            rows: env_compare::compare(left, right),
-            flaws: [env_compare::flaws(left), env_compare::flaws(right)],
+            rows: env_compare::compare(&left.doc, &right.doc),
+            flaws: [
+                env_compare::flaws(&left.doc),
+                env_compare::flaws(&right.doc),
+            ],
+            sides: [left, right],
         }
     }
 
@@ -63,21 +111,41 @@ impl Report {
 enum State {
     Reading(Receiver<Result<Report, Vec<String>>>),
     Failed(Vec<String>),
-    Ready(Report),
+    Ready(Box<Report>),
 }
 
-/// The text of one side, or why it is refused.
-fn load(source: &Source) -> Result<EnvDoc, String> {
+/// Whether `S` of the `.env` window would take the file for a template. A link
+/// is one too when the file it points to is.
+fn is_template(source: &Source) -> bool {
+    let name = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    !is_secret_env_name(&name(&source.path))
+        || source.session.is_none()
+            && std::fs::canonicalize(&source.path).is_ok_and(|real| {
+                let real = name(&real);
+                is_env_filename(&real) && !is_secret_env_name(&real)
+            })
+}
+
+/// One side, or why it is refused.
+fn load(source: &Source) -> Result<Read, String> {
     let bytes = match &source.session {
         Some(s) => remote_ops::read_whole(s, &source.path, env_run::MAX_BYTES)?
             .ok_or_else(env_run::too_large)?,
         None => env_run::read_bytes(&source.path)?
             .ok_or_else(|| crate::tr!("파일 없음", "File not found"))?,
     };
+    let hash = ContentHash::of(&bytes);
     String::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))
-        .map(|text| EnvDoc::parse(&text))
+        .map(|text| Read {
+            doc: EnvDoc::parse(&text),
+            hash,
+            template: is_template(source),
+        })
         .ok_or_else(|| t("텍스트(UTF-8) 파일이 아님", "Not a text (UTF-8) file").into())
 }
 
@@ -101,7 +169,7 @@ fn read(sources: [Source; 2], labels: [String; 2]) -> State {
             });
             let b = b.unwrap_or_else(|_| Err(stopped()));
             let result = match (a, b) {
-                (Ok(a), Ok(b)) => Ok(Report::new(&a, &b)),
+                (Ok(a), Ok(b)) => Ok(Report::new(a, b)),
                 (a, b) => Err([a.err(), b.err()]
                     .into_iter()
                     .zip(&labels)
@@ -139,6 +207,8 @@ pub struct EnvCompareView {
     /// Its index among the rows shown, for when the name is gone.
     at: usize,
     scroll: usize,
+    /// The name just written: listed though it is the same now.
+    kept: Option<String>,
     /// Rows of the list at the last draw.
     body_h: usize,
 }
@@ -170,6 +240,7 @@ impl EnvCompareView {
             cursor: String::new(),
             at: 0,
             scroll: 0,
+            kept: None,
             body_h: 0,
         }
     }
@@ -186,8 +257,13 @@ impl EnvCompareView {
 
     /// Two texts that are there already (no worker).
     pub fn of_texts(labels: [&str; 2], left: &str, right: &str, mask: bool) -> EnvCompareView {
-        let report = Report::new(&EnvDoc::parse(left), &EnvDoc::parse(right));
-        EnvCompareView::new(labels.map(clean), State::Ready(report), mask)
+        let side = |text: &str| Read {
+            doc: EnvDoc::parse(text),
+            hash: ContentHash::of(text.as_bytes()),
+            template: false,
+        };
+        let report = Report::new(side(left), side(right));
+        EnvCompareView::new(labels.map(clean), State::Ready(Box::new(report)), mask)
     }
 
     pub fn running(&self) -> bool {
@@ -205,7 +281,7 @@ impl EnvCompareView {
             return false;
         };
         self.state = match rx.try_recv() {
-            Ok(Ok(report)) => State::Ready(report),
+            Ok(Ok(report)) => State::Ready(Box::new(report)),
             Ok(Err(why)) => State::Failed(why),
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => State::Failed(vec![stopped()]),
@@ -215,13 +291,102 @@ impl EnvCompareView {
 
     /// Both files again, everything masked as at first. The answer to the
     /// read before this one has no receiver any more.
-    fn read_again(&mut self) {
+    pub fn read_again(&mut self) {
+        self.kept = None;
         let Some(sources) = &self.sources else {
             return;
         };
         self.state = read(sources.clone(), self.labels.clone());
         self.show_all = !self.mask;
         self.turned.clear();
+    }
+
+    /// `name` has been written into `path`: when that is one of the two, both
+    /// are read again and the cursor stays on the name.
+    pub fn written(&mut self, path: &Path, name: &str) {
+        let ours = self.sources.as_ref().is_some_and(|sources| {
+            let here = |s: &Source| s.session.is_none() && s.path == path;
+            sources.iter().any(here)
+        });
+        if ours {
+            self.read_again();
+            self.cursor = name.to_string();
+            self.kept = Some(name.to_string());
+        }
+    }
+
+    /// The question for the variable under the cursor, to the right file or
+    /// to the left one; or why nothing is asked.
+    pub fn question(&mut self, right: bool) -> Result<Question, String> {
+        let Some(sources) = &self.sources else {
+            return Err(t("파일이 아닌 글의 비교", "These are texts, not files").into());
+        };
+        let report = match &self.state {
+            State::Ready(report) => report,
+            State::Reading(_) => return Err(t("읽는 중…", "Loading…").into()),
+            State::Failed(_) => return Err(t("비교할 수 없음", "Cannot compare").into()),
+        };
+        let rows = self.visible();
+        let Some(row) = rows.get(self.index(&rows)) else {
+            return Err(t("옮길 변수가 없음", "No variable to copy").into());
+        };
+        let (from, to) = if right { (0, 1) } else { (1, 0) };
+        let target = &sources[to];
+        if target.session.is_some() {
+            return Err(t(
+                "서버의 파일에는 아직 쓰지 못함",
+                "Cannot write to a file on a server yet",
+            )
+            .into());
+        }
+        let side = &report.sides[to];
+        let put = env_compare::put(&report.sides[from].doc, &side.doc, &row.name, side.template)?;
+        let name = sanitize(&row.name);
+        let (source, dest) = (&self.labels[from], &self.labels[to]);
+        let mut message = vec![
+            crate::tr!("변수: {name}", "Name: {name}"),
+            crate::tr!("원본: {source}", "From: {source}"),
+            crate::tr!("대상: {dest}", "Into: {dest}"),
+        ];
+        message.push(
+            match put.how {
+                How::Replace => t("지금 있는 값을 바꿈", "It replaces the value there"),
+                How::Add => t("맨 끝에 추가", "It is added at the end"),
+                How::AddName => t(
+                    "템플릿: 값 없이 KEY= 만 맨 끝에 추가",
+                    "Template: only KEY= is added at the end",
+                ),
+            }
+            .into(),
+        );
+        if put.times > 1 {
+            let n = put.times;
+            message.push(crate::tr!(
+                "대상에 {n}번 있음: 마지막 것만 바뀜",
+                "Only the last one changes ({n})"
+            ));
+        }
+        if put.commented {
+            message.push(
+                t(
+                    "주석 줄은 그대로 두고 새 줄을 추가",
+                    "The commented line stays",
+                )
+                .into(),
+            );
+        }
+        Ok(Question {
+            title: t("변수 옮기기", "Copy a variable").into(),
+            message,
+            cut: vec![0, 1, 2],
+            change: Change {
+                path: target.path.clone(),
+                expected: Some(side.hash),
+                new_bytes: put.bytes,
+                verb: Verb::Move,
+                key: row.name.clone(),
+            },
+        })
     }
 
     fn same_shown(&self) -> bool {
@@ -241,7 +406,7 @@ impl EnvCompareView {
         let want = self.filter.to_lowercase();
         r.rows
             .iter()
-            .filter(|row| same || row.kind != Kind::Same)
+            .filter(|row| same || row.kind != Kind::Same || self.kept.as_deref() == Some(&row.name))
             .filter(|row| row.name.to_lowercase().contains(&want))
             .collect()
     }
@@ -307,9 +472,10 @@ impl EnvCompareView {
                     self.typing = true;
                     return Outcome::None;
                 }
-                'r' => {
-                    self.read_again();
-                    return Outcome::None;
+                'r' => return Outcome::ReadAgain,
+                '>' | '<' => {
+                    self.move_to(|i| i);
+                    return Outcome::Move { right: c == '>' };
                 }
                 _ => {}
             }
@@ -340,6 +506,7 @@ impl EnvCompareView {
     fn toggle_same(&mut self) {
         if matches!(self.state, State::Ready(_)) {
             self.show_same = Some(!self.same_shown());
+            self.kept = None;
         }
     }
 }
@@ -488,8 +655,8 @@ pub fn render(frame: &mut Frame, view: &mut EnvCompareView, theme: &Theme, said:
     let hint = match said {
         Some(said) => clean(said),
         None => t(
-            "Esc 닫기 · v 값 · V 모두 · a 같은 것 · / 이름 · r 다시 · ? 도움말",
-            "Esc close · v value · V all · a same · / name · r again · ? help",
+            "Esc 닫기 · > < 옮기기 · v 값 · V 모두 · a 같음 · / 이름 · r 다시 · ? 도움말",
+            "Esc close · > < copy · v value · V all · a same · / name · r again · ? help",
         )
         .into(),
     };

@@ -66,6 +66,8 @@ pub enum Dialog {
         /// Option 0 is picked by `y` only, as in a red question, without
         /// the red ([`Dialog::yes_by_y`]).
         y_only: bool,
+        /// See [`Dialog::only_y`].
+        only_y: bool,
         /// Red style: option 0 is the destructive one. `y` only highlights
         /// it, `n` cancels, other letters put the highlight back on Cancel
         /// ([`Dialog::danger_choice`]).
@@ -192,6 +194,7 @@ impl Dialog {
             selected,
             danger: false,
             y_only: false,
+            only_y: false,
             last_key_ms: None,
             guarded: None,
             exact: Vec::new(),
@@ -212,6 +215,7 @@ impl Dialog {
             selected: 1,
             danger: true,
             y_only: false,
+            only_y: false,
             last_key_ms: None,
             guarded: None,
             exact: Vec::new(),
@@ -228,6 +232,18 @@ impl Dialog {
     pub fn yes_by_y(mut self) -> Self {
         if let Dialog::Choice { y_only, .. } = &mut self {
             *y_only = true;
+        }
+        self
+    }
+
+    /// Only `y` answers yes, and at once: Enter takes the highlighted button,
+    /// which stays the last one (no arrows move it), `n` and Esc are no, and
+    /// every other key is nothing. A click on a button presses it. A
+    /// [`guarded`](Self::guarded) one takes no `y` out of a burst of keys
+    /// (pasted text).
+    pub fn only_y(mut self) -> Self {
+        if let Dialog::Choice { only_y, .. } = &mut self {
+            *only_y = true;
         }
         self
     }
@@ -424,6 +440,7 @@ impl Dialog {
                 selected,
                 danger,
                 y_only,
+                only_y,
                 wrap,
                 guarded,
                 ..
@@ -435,6 +452,14 @@ impl Dialog {
                 let combo = key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+                if *only_y {
+                    return match key.code {
+                        KeyCode::Char('y' | 'Y') if !combo && settled => DialogResult::Chosen(0),
+                        KeyCode::Char('n' | 'N') if !combo => DialogResult::Cancelled,
+                        KeyCode::Enter => DialogResult::Chosen(*selected),
+                        _ => DialogResult::Pending,
+                    };
+                }
                 match key.code {
                     // a red question: no first-letter shortcuts. `y` only
                     // moves to the delete button (pasted text arrives as
@@ -1385,6 +1410,34 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::KeyEventState;
+
+    #[test]
+    fn only_y_says_yes_and_a_click_on_the_button_still_does() {
+        let options = vec!["Write(y)".to_string(), "Cancel(n)".to_string()];
+        let new = || Dialog::choice_with_default("t", vec![], options.clone(), 1).only_y();
+        let answer = |code: KeyCode| new().handle_key(KeyEvent::from(code));
+        assert_eq!(answer(KeyCode::Char('y')), DialogResult::Chosen(0));
+        assert_eq!(answer(KeyCode::Enter), DialogResult::Chosen(1));
+        assert_eq!(answer(KeyCode::Char('n')), DialogResult::Cancelled);
+        assert_eq!(answer(KeyCode::Esc), DialogResult::Cancelled);
+        for code in [
+            KeyCode::Left,
+            KeyCode::Tab,
+            KeyCode::Char('w'),
+            KeyCode::Char(' '),
+        ] {
+            assert_eq!(answer(code), DialogResult::Pending, "{code:?}");
+        }
+        let chord = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+        assert_eq!(new().handle_key(chord), DialogResult::Pending);
+        let mut clicked = new();
+        let id = clicked.id();
+        clicked.choose(0, id);
+        assert_eq!(
+            clicked.handle_key(KeyEvent::from(KeyCode::Enter)),
+            DialogResult::Chosen(0)
+        );
+    }
 
     const GRAY: Color = Color::Rgb(0xAA, 0xAA, 0xAA);
     const RED: Color = Color::Rgb(0xAA, 0x00, 0x00);

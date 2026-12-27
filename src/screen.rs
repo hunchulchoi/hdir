@@ -1049,6 +1049,13 @@ pub(crate) fn env_compare_section() -> Section {
         t(".env 변수 비교", ".env comparison"),
         &[
             (
+                "> / <",
+                t(
+                    "커서의 변수를 오른쪽 / 왼쪽 파일에 넣기 (묻고)",
+                    "Put the variable into the right / left file (asks)",
+                ),
+            ),
+            (
                 "v / V",
                 t("가린 값 한 줄 / 모두 보기", "Show one value row / all"),
             ),

@@ -353,6 +353,8 @@ pub enum PendingAction {
     CronDelete(Box<crate::cron_view::Change>),
     EnvDelete(Box<crate::env_view::Change>),
     EnvSync(Box<crate::env_view::Change>),
+    /// A variable of the `.env` comparison into the other file (HDIR-441).
+    EnvMove(Box<crate::env_view::Change>),
     EnvGitignore {
         repo_top: PathBuf,
         rel: PathBuf,
