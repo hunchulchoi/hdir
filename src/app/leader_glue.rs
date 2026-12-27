@@ -73,6 +73,7 @@ impl App {
         if self.jump.is_some()
             || self.dir_jump.is_some()
             || self.compare.is_some()
+            || self.env_compare.is_some()
             || self.dircmp.is_some()
         {
             return None;

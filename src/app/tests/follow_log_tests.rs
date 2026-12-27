@@ -905,7 +905,8 @@ fn the_worker_stops_when_the_pane_closes_and_when_the_app_ends() {
 fn the_keys_are_in_the_help_the_menu_and_the_follow_section_can_be_remapped() {
     let (_t, mut app) = env();
     app.open_help();
-    let help = draw_text(&mut app, 100, 400);
+    // (the whole help at once: 500 lines, in 85% of the height)
+    let help = draw_text(&mut app, 100, 1000);
     assert!(help.contains("Shift+F3, Alt+V"), "{help}");
     let (_t, mut app) = configured("[keys.follow]\nfollow_pause = [\"p\"]\n", Some("truecolor"));
     let tx = attach_in(&mut app);

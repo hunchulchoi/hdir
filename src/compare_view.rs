@@ -172,9 +172,29 @@ impl Computed {
     }
 }
 
-/// The whole job of the worker: compare, then build the layouts.
-pub fn compute(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Result<Computed, String> {
-    let outcome = diff::compare_files(a, b, cap, cancel)?;
+/// The whole job of the worker: compare, then build the layouts. With `mask`
+/// the lines of a secret `.env` (by its name, or by where a link leads) are
+/// kept with their values hidden.
+pub fn compute(
+    a: &Path,
+    b: &Path,
+    cap: u64,
+    mask: bool,
+    cancel: &AtomicBool,
+) -> Result<Computed, String> {
+    let mut outcome = diff::compare_files(a, b, cap, cancel)?;
+    if mask {
+        let secret = [a, b].map(crate::env_guard::is_secret_env_resolved);
+        match &mut outcome {
+            Outcome::Lines(lines) => lines.mask(secret),
+            Outcome::Bytes(_, cmp) if secret.contains(&true) => {
+                if matches!(cmp, ByteCmp::DiffersAt(_)) {
+                    *cmp = ByteCmp::Differs;
+                }
+            }
+            _ => {}
+        }
+    }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Computed {
             outcome: Outcome::Cancelled,
@@ -219,9 +239,18 @@ impl CompareView {
         Self::spawn_capped(left, right, diff::MAX_BYTES)
     }
 
+    /// [`spawn`](Self::spawn) with the `mask_env` setting: see [`compute`].
+    pub fn spawn_masking(left: PathBuf, right: PathBuf, mask: bool) -> CompareView {
+        Self::spawn_with(left, right, diff::MAX_BYTES, mask)
+    }
+
     pub fn spawn_capped(left: PathBuf, right: PathBuf, cap: u64) -> CompareView {
+        Self::spawn_with(left, right, cap, false)
+    }
+
+    fn spawn_with(left: PathBuf, right: PathBuf, cap: u64, mask: bool) -> CompareView {
         let (a, b) = (left.clone(), right.clone());
-        let work = Box::new(move |flag: &AtomicBool| compute(&a, &b, cap, flag));
+        let work = Box::new(move |flag: &AtomicBool| compute(&a, &b, cap, mask, flag));
         Self::spawn_work(left, right, work)
     }
 
@@ -498,6 +527,7 @@ impl CompareView {
                         "{what}: 비교 중 파일이 바뀐 듯함",
                         "{what}: the file seems to have changed while comparing"
                     ),
+                    ByteCmp::Differs => crate::tr!("{what}: 다름", "{what}: differs"),
                     ByteCmp::DiffersAt(n) => crate::tr!(
                         "{what}: 바이트 {n}에서 다름 (0부터, 0x{n:X})",
                         "{what}: differs at byte {n} (from 0, 0x{n:X})"
@@ -1451,6 +1481,40 @@ mod tests {
         ] {
             assert_eq!(sanitize(&format!("a{c}b")), "a?b", "{c:?}");
             assert_eq!(crate::search_view::clean(&format!("a{c}b")), "a?b", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn with_masking_a_byte_compare_of_a_secret_env_names_no_place() {
+        let t = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &[u8]| {
+            let p = t.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        // binary, over the cap, and bytes that decode to the same characters
+        let cases: [(&[u8], &[u8], u64); 3] = [
+            (b"A=\0x\n", b"A=\0y\n", 1000),
+            (b"A=abcx\n", b"A=abcy\n", 3),
+            (b"A=\xfe\n", b"A=\xff\n", 1000),
+        ];
+        for (i, (l, r, cap)) in cases.into_iter().enumerate() {
+            let other = file("b.txt", r);
+            for (name, mask, secret) in [
+                (".env", true, true),
+                (".env", false, false),
+                ("a.txt", true, false),
+            ] {
+                let a = file(name, l);
+                for pair in [[&a, &other], [&other, &a]] {
+                    let stop = AtomicBool::new(false);
+                    let got = compute(pair[0], pair[1], cap, mask, &stop).unwrap();
+                    let v = CompareView::with_outcome(a.clone(), other.clone(), got.outcome);
+                    let said = v.summary();
+                    assert!(said.contains("다름"), "{i} {name}: {said}");
+                    assert_eq!(said.contains("바이트 "), !secret, "{i} {name}: {said}");
+                }
+            }
         }
     }
 }

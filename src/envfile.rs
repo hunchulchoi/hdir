@@ -217,12 +217,135 @@ impl EnvDoc {
                 i += 1;
             }
         }
-        Self {
+        let mut doc = Self {
             items,
             has_bom,
             eol: default_eol,
             in_key: pem == Some(false),
+        };
+        doc.in_key |= doc.hide_key_body();
+        doc.hide_stray_key_ends();
+        doc
+    }
+
+    /// Whether item `i`, read as a variable, has the form of the last line of
+    /// a key (`abc=`) and stands where one may: `EMPTY=` has that form too, so
+    /// what looks like the name of a variable is one, unless a whole line of
+    /// a key comes before it.
+    fn may_be_key_end(&self, i: usize) -> bool {
+        let raw = match &self.items[i] {
+            LineKind::Entry { raw_lines, .. } if raw_lines.len() == 1 => &raw_lines[0],
+            LineKind::Disabled { raw, .. } => raw,
+            _ => return false,
+        };
+        let before = match i.checked_sub(1).map(|b| &self.items[b]) {
+            Some(LineKind::Invalid { raw, .. } | LineKind::Comment { raw, .. }) => raw,
+            _ => "",
+        };
+        let whole_line = is_base64_line(before) && bare_line(before).len() >= 60;
+        is_key_end(raw) && (whole_line || !has_usual_name(raw))
+    }
+
+    /// The last line of a key (`abc=`) where nothing told that a key is here
+    /// (no BEGIN, or a commented one without END): right after the header or a
+    /// line of base64 letters alone it is no name. A comment before it counts
+    /// only for a commented line, so that a heading does not take the variable
+    /// below it.
+    fn hide_stray_key_ends(&mut self) {
+        for i in 1..self.items.len() {
+            let before = &self.items[i - 1];
+            let body_before = match before {
+                _ if before.opens_key() && before.is_commented() => Some((true, false)),
+                LineKind::Invalid { raw, .. } => Some((is_base64_line(raw), false)),
+                LineKind::Comment { raw, .. } => Some((is_base64_line(raw), true)),
+                _ => None,
+            };
+            let Some((true, a_comment)) = body_before else {
+                continue;
+            };
+            if !self.may_be_key_end(i) {
+                continue;
+            }
+            let item = &mut self.items[i];
+            match item {
+                LineKind::Entry {
+                    raw_lines,
+                    line_eols,
+                    ..
+                } if !a_comment => {
+                    *item = LineKind::Invalid {
+                        raw: raw_lines.remove(0),
+                        eol: line_eols[0],
+                    };
+                }
+                LineKind::Disabled { raw, eol, .. } => {
+                    *item = LineKind::Comment {
+                        raw: std::mem::take(raw),
+                        eol,
+                    };
+                }
+                _ => {}
+            }
         }
+    }
+
+    /// Which items are lines of the body of a key: all that follows a line
+    /// that opens `-----BEGIN …` without quotes (commented out or not, with or
+    /// without more behind it), up to and including the `-----END` line, or to
+    /// the end. A commented-out one may just stand in a note: it takes in
+    /// other lines only where its end line does follow, and of these no
+    /// variable (see [`may_be_key_end`](Self::may_be_key_end)). The flag says
+    /// that the last key has no end.
+    pub fn key_body(&self) -> (Vec<bool>, bool) {
+        let (mut open, mut noted) = (false, false);
+        let ends = |from: usize| {
+            let mut rest = self.items[from..].iter();
+            let next = rest.find(|i| i.ends_key() || i.opens_key());
+            next.is_some_and(LineKind::ends_key)
+        };
+        let body = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let inside = open;
+                open = match inside {
+                    true => !item.ends_key(),
+                    false => {
+                        noted = item.is_commented();
+                        item.opens_key() && (!noted || ends(i + 1))
+                    }
+                };
+                inside && (!noted || !item.is_variable() || self.may_be_key_end(i))
+            })
+            .collect();
+        (body, open)
+    }
+
+    /// No line of a key is a variable, whatever it reads like: its letters
+    /// would be shown, and copied, as a name. Gives whether a key has no end.
+    fn hide_key_body(&mut self) -> bool {
+        let (body, open) = self.key_body();
+        let items = std::mem::take(&mut self.items);
+        for (item, inside) in items.into_iter().zip(body) {
+            match item {
+                LineKind::Entry {
+                    raw_lines,
+                    line_eols,
+                    ..
+                } if inside => self.items.extend(
+                    raw_lines
+                        .into_iter()
+                        .zip(line_eols)
+                        .map(|(raw, eol)| LineKind::Invalid { raw, eol }),
+                ),
+                LineKind::Disabled { raw, eol, .. } if inside => {
+                    self.items.push(LineKind::Comment { raw, eol });
+                }
+                item => self.items.push(item),
+            }
+        }
+        open
     }
 
     /// Reconstruct the exact text (including original BOM and per-line endings).
@@ -253,6 +376,23 @@ impl EnvDoc {
             }
         }
         out
+    }
+
+    /// Whether what is shown as the value of item `idx` may not be all of it:
+    /// a quote that is not closed (or closed by what is likely the quote of
+    /// another line), text behind the closing quote, or the first line of a
+    /// key without quotes.
+    pub fn end_unknown(&self, idx: usize) -> bool {
+        let Some(item @ LineKind::Entry { quote, .. }) = self.items.get(idx) else {
+            return false;
+        };
+        match item.shape() {
+            _ if item.opens_key() => true,
+            Shape::Key | Shape::Mixed => true,
+            // (a `\` at the end of the file has the whole value)
+            Shape::Open => *quote != Quote::None,
+            _ => false,
+        }
     }
 
     /// Why item `idx` cannot be edited here. Changing it would rewrite all of
@@ -288,6 +428,9 @@ impl EnvDoc {
 
     /// Whether item `idx` is a line of a key without quotes.
     fn is_in_key(&self, idx: usize) -> bool {
+        if self.key_body().0.get(idx) == Some(&true) {
+            return true;
+        }
         let Some(LineKind::Invalid { raw, .. }) = self.items.get(idx) else {
             return false;
         };
@@ -662,6 +805,52 @@ impl LineKind {
             (false, true) => Shape::Lines,
             // (it was likely the quote of another line)
             (false, false) => Shape::Open,
+        }
+    }
+
+    fn is_commented(&self) -> bool {
+        match self {
+            LineKind::Comment { .. } | LineKind::Disabled { .. } => true,
+            LineKind::Invalid { raw, .. } => raw.trim_start().starts_with('#'),
+            _ => false,
+        }
+    }
+
+    /// Read as a variable, commented out or not.
+    fn is_variable(&self) -> bool {
+        matches!(self, LineKind::Entry { .. } | LineKind::Disabled { .. })
+    }
+
+    /// A key without quotes starts here and goes on below.
+    fn opens_key(&self) -> bool {
+        let text = match self {
+            LineKind::Entry {
+                value,
+                quote: Quote::None,
+                ..
+            }
+            | LineKind::Disabled {
+                value,
+                quote: Quote::None,
+                ..
+            } => value,
+            LineKind::Comment { raw, .. } | LineKind::Invalid { raw, .. } => {
+                raw.trim().trim_start_matches(['#', ' ', '\t'])
+            }
+            _ => return false,
+        };
+        text.starts_with("-----BEGIN ") && !text.contains("-----END ")
+    }
+
+    /// The line that ends such a key.
+    fn ends_key(&self) -> bool {
+        let end = |line: &String| line.contains("-----END ");
+        match self {
+            LineKind::Entry { raw_lines, .. } => raw_lines.iter().any(end),
+            LineKind::Blank { raw, .. }
+            | LineKind::Comment { raw, .. }
+            | LineKind::Disabled { raw, .. }
+            | LineKind::Invalid { raw, .. } => end(raw),
         }
     }
 
@@ -1121,9 +1310,44 @@ enum MaskState {
     InPem,
 }
 
+/// A line that opens a key: one that also holds its end opens nothing.
 fn is_pem_begin(s: &str) -> bool {
     let t = s.trim();
-    t.starts_with("-----BEGIN ") && t.ends_with("-----")
+    t.starts_with("-----BEGIN ") && t.ends_with("-----") && !t.contains("-----END ")
+}
+
+/// A line without its `#`, spaces aside.
+fn bare_line(line: &str) -> &str {
+    line.trim().trim_start_matches(['#', ' ', '\t'])
+}
+
+fn is_base64(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+/// A line of the middle of a key: 16 or more base64 letters and nothing else
+/// (a divider of `/` or `+` alone is none, nor is a checksum).
+fn is_base64_line(line: &str) -> bool {
+    let bare = bare_line(line);
+    let hex = |b: u8| b.is_ascii_hexdigit() || matches!(b, b'/' | b'+');
+    bare.len() >= 16 && is_base64(bare) && !bare.bytes().all(hex)
+}
+
+/// `NAME=`, as nearly all variables are written: capitals and digits, or a
+/// word in small letters.
+fn has_usual_name(line: &str) -> bool {
+    let name = bare_line(line).strip_suffix('=').unwrap_or("=");
+    let capitals = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && (name.bytes()).all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    capitals || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The form of the last line of a key: base64 letters, then `=` or `==`.
+fn is_key_end(line: &str) -> bool {
+    let bare = bare_line(line);
+    let letters = bare.trim_end_matches('=');
+    !letters.is_empty() && (1..=2).contains(&(bare.len() - letters.len())) && is_base64(letters)
 }
 
 fn is_pem_end(s: &str) -> bool {
@@ -2224,5 +2448,175 @@ mod sync_tests {
         let all = missing_keys(&new, &secret);
         assert_eq!(new.add_names(&secret, &all), Ok(3));
         assert_eq!(new.serialize(), "A=\nexport B=\nC=\n");
+    }
+
+    fn active(doc: &EnvDoc) -> Vec<&str> {
+        doc.items
+            .iter()
+            .filter_map(|i| match i {
+                LineKind::Entry { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_line_of_a_key_body_is_never_a_variable() {
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const END: &str = "-----END PRIVATE KEY-----";
+        for head in [
+            format!("K={BEGIN}"),
+            format!("# K={BEGIN}"),
+            format!("#{BEGIN}"),
+            format!("K={BEGIN} x"),
+            format!("K={BEGIN}MIIE"),
+            format!("export K={BEGIN}\\n"),
+        ] {
+            for body in ["Q0lHS0EzQ=", "Q0lHS0EzQ==", "Q0lHS0EzQ", "A=Q0lHS0EzQ"] {
+                if head.starts_with('#') && body.starts_with("A=") {
+                    continue; // no line of a key: `a_commented_header_takes_no_variable`
+                }
+                let text = format!("{head}\n{body}\n\n{body}\n{END}\nREAL=1\n");
+                let doc = EnvDoc::parse(&text);
+                let want: &[&str] = if head.starts_with('#') {
+                    &["REAL"]
+                } else {
+                    &["K", "REAL"]
+                };
+                assert_eq!(active(&doc), want, "{text:?}");
+                assert_eq!(doc.serialize(), text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_an_end_takes_the_rest_of_the_file() {
+        for head in ["K=-----BEGIN KEY----- x", "K=-----BEGIN KEY-----"] {
+            let text = format!("{head}\nQ0lHS0EzQ=\nREAL=1\n");
+            let doc = EnvDoc::parse(&text);
+            assert!(!active(&doc).contains(&"REAL"), "{text:?}");
+            assert!(!active(&doc).contains(&"Q0lHS0EzQ"), "{text:?}");
+            // what is added would be a line of the key
+            assert!(doc.add_refusal().is_some(), "{text:?}");
+            assert_eq!(doc.serialize(), text);
+        }
+    }
+
+    #[test]
+    fn the_last_line_of_a_key_after_a_line_of_its_body_is_no_name() {
+        let long = "MIIEvQIBADANBgkqhkiG9w0BAQ";
+        for head in ["# -----BEGIN KEY-----\n", "# K=-----BEGIN KEY-----\n", ""] {
+            for (body, last) in [
+                (long.to_string(), "Q0lHS0EzQ="),
+                (long.to_string(), "abcdefgh=="),
+                (format!("# {long}"), "# Q0lHS0EzQ="),
+            ] {
+                let end = if head.is_empty() {
+                    "-----END KEY-----\n"
+                } else {
+                    ""
+                };
+                let text = format!("{head}{body}\n{last}\n{end}REAL=\n");
+                let doc = EnvDoc::parse(&text);
+                assert_eq!(active(&doc), ["REAL"], "{text:?}");
+                assert!(
+                    !format!("{:?}", doc.items).contains("Q0lHS0EzQ"),
+                    "{text:?}"
+                );
+                assert_eq!(doc.serialize(), text);
+            }
+        }
+        // an empty value stays a variable: what stands before it decides
+        for before in [
+            "",
+            "A=1\n",
+            "a short line\n",
+            "MIIEshort\n",
+            "words that are not base64 at all\n",
+            "# a note about the next one\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQ\n\n",
+            "# DatabaseSettings\n",
+            "#////////////////////\n",
+        ] {
+            let text = format!("{before}NAME=\n");
+            assert!(active(&EnvDoc::parse(&text)).contains(&"NAME"), "{text:?}");
+        }
+        // and a name with a value is one, whatever stands before it
+        let text = format!("{long}\nNAME=x\n");
+        assert_eq!(active(&EnvDoc::parse(&text)), ["NAME"]);
+    }
+
+    /// A header that is commented out may stand in a note: what cannot be a
+    /// line of a key stays what it is.
+    #[test]
+    fn a_commented_header_takes_no_variable() {
+        for (text, on, off) in [
+            (
+                "# -----BEGIN CERT-----\nDB_PASSWORD=real\n# -----END CERT-----\n",
+                &["DB_PASSWORD"][..],
+                &[][..],
+            ),
+            (
+                "# -----BEGIN CERT-----\n# a note\nHOST=\n# PORT=\n# -----END CERT-----\n",
+                &["HOST"],
+                &["PORT"],
+            ),
+            // without END: the one line of its body is no name
+            (
+                "# K=-----BEGIN KEY-----\nQ0lHS0EzQ=\nREAL=1\n",
+                &["REAL"],
+                &["K"],
+            ),
+        ] {
+            let doc = EnvDoc::parse(text);
+            assert_eq!(active(&doc), on, "{text:?}");
+            let found: Vec<&str> = (doc.items.iter())
+                .filter_map(|i| match i {
+                    LineKind::Disabled { key, .. } => Some(key.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(found, off, "{text:?}");
+            assert_eq!(doc.serialize(), text);
+        }
+    }
+
+    /// `EMPTY=` has the form of a key's last line too: only a whole line of a
+    /// key (64 letters) before it makes it one.
+    #[test]
+    fn an_empty_variable_below_a_token_stays() {
+        let hash = "0123456789abcdef".repeat(4);
+        for before in ["abcdefgh12345678", hash.as_str()] {
+            for name in ["EMPTY", "token"] {
+                let doc = EnvDoc::parse(&format!("{before}\n{name}=\n"));
+                assert_eq!(active(&doc), [name], "{before}");
+            }
+            let doc = EnvDoc::parse(&format!("# {before}\n# DEBUG=\n"));
+            assert!(
+                matches!(&doc.items[1], LineKind::Disabled { key, .. } if key == "DEBUG"),
+                "{before}"
+            );
+        }
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        assert_eq!(line.len(), 64);
+        let doc = EnvDoc::parse(&format!("{line}\nQUJD=\nREAL=\n"));
+        assert_eq!(active(&doc), ["REAL"]);
+    }
+
+    #[test]
+    fn a_key_that_ends_on_its_own_line_takes_nothing_below() {
+        let one = "-----BEGIN KEY-----\\nabc\\n-----END KEY-----";
+        for head in [
+            format!("K={one}"),
+            format!("K={one}\\n"),
+            format!("# K={one}"),
+            one.to_string(),
+        ] {
+            let text = format!("{head}\nB=1\nC=2\n");
+            let doc = EnvDoc::parse(&text);
+            let names = active(&doc);
+            assert!(names.ends_with(&["B", "C"]), "{text:?}: {names:?}");
+            assert!(doc.add_refusal().is_none(), "{text:?}");
+        }
     }
 }

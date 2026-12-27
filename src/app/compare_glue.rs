@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// One of the two files to compare.
+pub(super) struct CompareTarget {
+    pub panel: usize,
+    pub path: PathBuf,
+}
+
+impl CompareTarget {
+    fn is_env(&self) -> bool {
+        let name = self.path.file_name();
+        name.is_some_and(|n| crate::env_guard::is_env_filename(&n.to_string_lossy()))
+    }
+}
+
 impl App {
     /// Ctrl+K: the two files to compare (see [`App::compare_targets`]) open in
     /// the compare view; the diff itself runs on a worker.
@@ -232,29 +245,52 @@ impl App {
 
     pub(super) fn open_compare(&mut self) {
         match self.compare_targets() {
-            Ok((left, right)) => {
+            Ok(pair) => {
                 self.status = None;
-                self.compare = Some(crate::compare_view::CompareView::spawn(left, right));
+                // by variable, and never line by line: that shows the values
+                if pair.iter().all(CompareTarget::is_env) {
+                    self.open_env_compare(pair);
+                } else {
+                    let [left, right] = pair.map(|t| t.path);
+                    let mask = self.settings.mask_env;
+                    let view = crate::compare_view::CompareView::spawn_masking(left, right, mask);
+                    self.compare = Some(view);
+                }
             }
             Err(msg) => self.status = Some(msg),
+        }
+    }
+
+    /// The two files to compare (see [`App::picked_to_compare`]); on a
+    /// server only two `.env` files.
+    pub(super) fn compare_targets(&self) -> Result<[CompareTarget; 2], String> {
+        let remote = |i: usize| self.panels[i].location.is_remote();
+        let two = self.active_panel().selected.len() == 2;
+        let on_a_server = remote(self.active) || (!two && remote(1 - self.active));
+        match self.picked_to_compare() {
+            Ok(pair) if !on_a_server || pair.iter().all(CompareTarget::is_env) => Ok(pair),
+            // (a trash view here is told before the server over there)
+            _ if on_a_server
+                && (remote(self.active) || self.trash_views[self.active].is_none()) =>
+            {
+                Err(crate::i18n::t(
+                    "원격 패널에서는 아직 지원하지 않음",
+                    "Not supported on remote panels yet",
+                )
+                .to_string())
+            }
+            other => other,
         }
     }
 
     /// Exactly two files selected in the active panel, else the cursor files
     /// of both panels. Returned in panel order (left panel's file first).
     /// Only entry kinds are looked at here; the worker checks the files.
-    pub(super) fn compare_targets(&self) -> Result<(PathBuf, PathBuf), String> {
+    fn picked_to_compare(&self) -> Result<[CompareTarget; 2], String> {
         let not_file = || {
             crate::i18n::t(
                 "비교는 일반 파일끼리만 가능함",
                 "Only regular files can be compared",
-            )
-            .to_string()
-        };
-        let remote = || {
-            crate::i18n::t(
-                "원격 패널에서는 아직 지원하지 않음",
-                "Not supported on remote panels yet",
             )
             .to_string()
         };
@@ -268,9 +304,10 @@ impl App {
             )
         };
         let active = self.active_panel();
-        if active.location.is_remote() {
-            return Err(remote());
-        }
+        let of = |panel: usize, e: &crate::panel::Entry| CompareTarget {
+            panel,
+            path: self.panels[panel].entry_path(e),
+        };
         if self.trash_views[self.active].is_some() {
             return Err(not_file());
         }
@@ -303,13 +340,10 @@ impl App {
             if !picked.iter().all(|e| regular(e)) {
                 return Err(not_file());
             }
-            return Ok((active.entry_path(picked[0]), active.entry_path(picked[1])));
+            return Ok([of(self.active, picked[0]), of(self.active, picked[1])]);
         }
         let other_idx = 1 - self.active;
         let other = &self.panels[other_idx];
-        if other.location.is_remote() {
-            return Err(remote());
-        }
         if self.trash_views[other_idx].is_some() {
             return Err(not_file());
         }
@@ -319,8 +353,8 @@ impl App {
         if !regular(mine) || !regular(theirs) {
             return Err(not_file());
         }
-        let (a, b) = (active.entry_path(mine), other.entry_path(theirs));
-        Ok(if self.active == 0 { (a, b) } else { (b, a) })
+        let (a, b) = (of(self.active, mine), of(other_idx, theirs));
+        Ok(if self.active == 0 { [a, b] } else { [b, a] })
     }
 
     pub(super) fn tick_compare(&mut self) -> bool {

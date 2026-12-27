@@ -92,6 +92,9 @@ mod tree_boxes;
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 
+#[path = "env_compare_tests.rs"]
+mod env_compare;
+
 #[path = "env_mask_tests.rs"]
 mod env_mask;
 
