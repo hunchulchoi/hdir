@@ -399,3 +399,206 @@ fn config_mask_env_setting_defaults_true_and_warns_on_bad_type() {
         s.warnings
     );
 }
+
+#[test]
+fn envrc_is_masked_and_revealing_one_file_does_not_leak_the_next() {
+    let (t, mut app) = setup_env_dir();
+    fs::write(
+        t.path().join(".envrc"),
+        "export DIRENV_SECRET=direnv_tok_555\n",
+    )
+    .unwrap();
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+
+    // Open `.env` and reveal with `v`
+    cursor_to_name(&mut app, ".env");
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    press(&mut app, KeyCode::Char('v'));
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+    press(&mut app, KeyCode::Esc);
+
+    // Opening the next secret file (`.envrc`) must start masked again
+    cursor_to_name(&mut app, ".envrc");
+    app.set_mode(Mode::Dev);
+    settle_preview_here(&mut app);
+    let pv = draw_text(&mut app, 100, 30);
+    assert!(pv.contains(&format!("export DIRENV_SECRET={MASK}")), "{pv}");
+    assert!(!pv.contains("direnv_tok_555"), "{pv}");
+
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+    let vw = draw_text(&mut app, 100, 30);
+    assert!(vw.contains(&format!("export DIRENV_SECRET={MASK}")), "{vw}");
+    assert!(!vw.contains("direnv_tok_555"), "{vw}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_to_secret_env_is_masked_in_preview_hooks_and_f3_viewer() {
+    let cfg = config_with("[[preview]]\nglob = \"*.conf\"\ncmd = \"echo SYMLINK_HOOK_LEAK\"\n");
+    let (t, mut app) = setup_env_dir();
+    std::os::unix::fs::symlink(t.path().join(".env"), t.path().join("app.conf")).unwrap();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.set_mode(Mode::Dev);
+
+    // Preview of `app.conf -> .env` skips the `*.conf` hook and masks values
+    cursor_to_name(&mut app, "app.conf");
+    settle_preview_here(&mut app);
+    let pv = draw_text(&mut app, 100, 30);
+    assert!(!pv.contains("SYMLINK_HOOK_LEAK"), "{pv}");
+    assert!(!pv.contains("fake_super_secret_token_123"), "{pv}");
+    assert!(pv.contains(&format!("API_KEY={MASK}")), "{pv}");
+
+    // F3 viewer of `app.conf -> .env` also opens masked and supports `v` toggle
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+    let vw = draw_text(&mut app, 100, 30);
+    assert!(!vw.contains("fake_super_secret_token_123"), "{vw}");
+    assert!(vw.contains(&format!("API_KEY={MASK}")), "{vw}");
+    press(&mut app, KeyCode::Char('v'));
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+}
+
+#[test]
+fn config_reload_clears_visible_preview_and_remasks_open_viewer_immediately() {
+    let cfg = config_with("mask_env = false\n");
+    let (_t, mut app) = setup_env_dir();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.set_mode(Mode::Dev);
+
+    // With mask_env = false, preview and open F3 viewer both show raw secret
+    cursor_to_name(&mut app, ".env");
+    settle_preview_here(&mut app);
+    let raw_pv = draw_text(&mut app, 100, 30);
+    assert!(raw_pv.contains("fake_super_secret_token_123"), "{raw_pv}");
+
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+    let raw_vw = draw_text(&mut app, 100, 30);
+    assert!(raw_vw.contains("fake_super_secret_token_123"), "{raw_vw}");
+
+    // Flip mask_env = true and reload config while viewer is still open
+    fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
+    app.reload_config();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.task.is_some() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.settings.mask_env);
+    // M7: previously shown raw preview is cleared immediately (not left on screen)
+    assert!(app.preview_shown().is_none());
+    // M8: already-open F3 viewer is masked immediately without reopening
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+    let masked_vw = draw_text(&mut app, 100, 30);
+    assert!(
+        !masked_vw.contains("fake_super_secret_token_123"),
+        "{masked_vw}"
+    );
+    assert!(
+        masked_vw.contains(&format!("API_KEY={MASK}")),
+        "{masked_vw}"
+    );
+
+    // Close viewer: fresh preview settles masked (never hits stale unmasked cache)
+    press(&mut app, KeyCode::Esc);
+    settle_preview_here(&mut app);
+    let masked_pv = draw_text(&mut app, 100, 30);
+    assert!(
+        !masked_pv.contains("fake_super_secret_token_123"),
+        "{masked_pv}"
+    );
+    assert!(
+        masked_pv.contains(&format!("API_KEY={MASK}")),
+        "{masked_pv}"
+    );
+}
+
+#[test]
+fn late_unmasked_preview_read_does_not_poison_cache_after_mask_env_enabled() {
+    use std::sync::{Condvar, Mutex};
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_worker = Arc::clone(&gate);
+    let cfg = config_with("mask_env = false\n");
+    let (_t, mut app) = setup_env_dir();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.set_mode(Mode::Dev);
+
+    let first_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let first_started_w = Arc::clone(&first_started);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_w = Arc::clone(&calls);
+    app.preview_runner = Arc::new(move |path| {
+        let n = calls_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            {
+                let (m, cv) = &*first_started_w;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*gate_worker;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        crate::preview::preview_path(path)
+    });
+
+    // Start first read while mask_env = false (it pauses inside the worker)
+    cursor_to_name(&mut app, ".env");
+    app.tick();
+    {
+        let (m, cv) = &*first_started;
+        let mut s = m.lock().unwrap();
+        while !*s {
+            s = cv.wait(s).unwrap();
+        }
+    }
+
+    // Reload config to mask_env = true while the unmasked worker is still paused
+    fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
+    app.reload_config();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.task.is_some() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.settings.mask_env);
+
+    // Release the stale unmasked worker and let ticks settle
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    settle_preview_here(&mut app);
+    let pv = draw_text(&mut app, 100, 30);
+    assert!(!pv.contains("fake_super_secret_token_123"), "{pv}");
+    assert!(pv.contains(&format!("API_KEY={MASK}")), "{pv}");
+
+    // Moving away and back must STILL hit masked preview (stale unmasked read never poisoned cache)
+    cursor_to_name(&mut app, "notes.txt");
+    settle_preview_here(&mut app);
+    cursor_to_name(&mut app, ".env");
+    settle_preview_here(&mut app);
+    let pv2 = draw_text(&mut app, 100, 30);
+    assert!(!pv2.contains("fake_super_secret_token_123"), "{pv2}");
+    assert!(pv2.contains(&format!("API_KEY={MASK}")), "{pv2}");
+}

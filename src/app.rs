@@ -1571,12 +1571,16 @@ enum BgResult {
     LocalGoto(Result<crate::goto::Landing, String>),
 }
 
+/// Result produced by a viewer-loading worker thread (content, skipped lines,
+/// whether the target or its resolved local symlink is a secret `.env` file,
+/// and any precomputed masked lines built off the UI thread).
+pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::MaskedEnv>);
+
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
 /// Closing the viewer or starting another load drops the receiver, so a late
 /// result of an abandoned load has nowhere to go.
 struct ViewerLoad {
-    /// What was read, and how many lines of the file come before it.
-    rx: Receiver<(Preview, usize)>,
+    rx: Receiver<ViewerLoaded>,
 }
 
 /// A short blocking filesystem operation (trash, undo) running on a worker

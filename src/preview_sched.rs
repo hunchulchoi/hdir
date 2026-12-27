@@ -124,6 +124,8 @@ pub struct CacheKey {
     /// The preview hook that made it ([`crate::preview_hook::Hook::id`]);
     /// `None`: the built-in preview.
     rule: Option<u64>,
+    /// Whether `.env` value masking was enabled when this preview was produced.
+    mask_env: bool,
 }
 
 impl CacheKey {
@@ -134,6 +136,7 @@ impl CacheKey {
             size,
             modified: modified?,
             rule: None,
+            mask_env: true,
         })
     }
 
@@ -141,6 +144,17 @@ impl CacheKey {
     pub fn with_rule(mut self, rule: Option<u64>) -> Self {
         self.rule = rule;
         self
+    }
+
+    /// Tag the cache key with the active `mask_env` setting so late reads from
+    /// before a config reload cannot collide with or overwrite current entries.
+    pub fn with_mask_env(mut self, mask_env: bool) -> Self {
+        self.mask_env = mask_env;
+        self
+    }
+
+    pub fn mask_env(&self) -> bool {
+        self.mask_env
     }
 }
 
@@ -431,6 +445,21 @@ mod tests {
             c.get(&key("a", 5, 1).with_rule(Some(8))),
             None,
             "other rule"
+        );
+    }
+
+    #[test]
+    fn mask_env_is_part_of_the_key() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        c.put(key(".env", 5, 1).with_mask_env(false), text("raw"));
+        assert_eq!(
+            c.get(&key(".env", 5, 1).with_mask_env(true)),
+            None,
+            "unmasked entry must never satisfy a masked lookup"
+        );
+        assert_eq!(
+            c.get(&key(".env", 5, 1).with_mask_env(false)),
+            Some(text("raw"))
         );
     }
 

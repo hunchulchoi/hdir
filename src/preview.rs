@@ -53,10 +53,9 @@ impl Preview {
     }
 }
 
-/// Hide secret `.env` values in a preview when `mask_env` is enabled and `path`
-/// names a secret `.env` file (local, remote, or inside an archive).
-pub fn mask_env_preview(path: &Path, preview: Preview, mask_env: bool) -> Preview {
-    if !mask_env || !crate::env_guard::is_secret_env_path(path) {
+/// Hide secret `.env` values in a preview when `mask` is `true`.
+pub fn mask_env_preview_if(mask: bool, preview: Preview) -> Preview {
+    if !mask {
         return preview;
     }
     match preview.into_plain() {
@@ -77,6 +76,15 @@ pub fn mask_env_preview(path: &Path, preview: Preview, mask_env: bool) -> Previe
         }
         other => other,
     }
+}
+
+/// Hide secret `.env` values in a preview when `mask_env` is enabled and `path`
+/// names a secret `.env` file (remote or archive path; no local symlink I/O).
+pub fn mask_env_preview(path: &Path, preview: Preview, mask_env: bool) -> Preview {
+    mask_env_preview_if(
+        mask_env && crate::env_guard::is_secret_env_path(path),
+        preview,
+    )
 }
 
 /// Read caps for a preview (`PREVIEW` for the panel, `VIEWER` for F3).

@@ -48,8 +48,9 @@ impl App {
         self.status = None;
         self.viewer_session = None;
         self.viewer_readonly = true;
-        let mut v = Viewer::loading(shown);
-        v.mask_env = self.settings.mask_env;
+        let mut v = Viewer::loading(shown.clone());
+        let mask_env = self.settings.mask_env;
+        v.mask_env = mask_env;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
@@ -57,10 +58,12 @@ impl App {
             // one byte more than the viewer shows: it marks the cut
             let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
             let never = std::sync::atomic::AtomicBool::new(false);
-            let _ = tx.send((
-                archive_entry_preview(&sess, &inner, &name, &loader, max, &never),
-                0,
-            ));
+            let preview = archive_entry_preview(&sess, &inner, &name, &loader, max, &never);
+            let env_secret = crate::env_guard::is_secret_env_path(&shown);
+            let masked = (mask_env && env_secret)
+                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, 0))
+                .flatten();
+            let _ = tx.send((preview, 0, env_secret, masked));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -90,15 +93,17 @@ impl App {
         self.viewer_session = None;
         self.viewer_readonly = false;
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
-        v.mask_env = self.settings.mask_env;
+        let mask_env = self.settings.mask_env;
+        v.mask_env = mask_env;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
+            let env_secret = crate::env_guard::is_secret_env_resolved(&path);
             let whole = loader(&path);
             let short =
                 matches!(&whole, Preview::Text { lines, truncated: true } if lines.len() < line);
-            let got = match short {
+            let (preview, skipped) = match short {
                 false => (whole, 0),
                 true => match crate::search_view::read_view_window(&path, line) {
                     Ok(w) => (
@@ -111,7 +116,10 @@ impl App {
                     Err(_) => (whole, 0),
                 },
             };
-            let _ = tx.send(got);
+            let masked = (mask_env && env_secret)
+                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, skipped))
+                .flatten();
+            let _ = tx.send((preview, skipped, env_secret, masked));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -142,14 +150,16 @@ impl App {
         self.viewer_readonly = false;
         self.viewer_session = Some(Arc::clone(&session));
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
-        v.mask_env = self.settings.mask_env;
+        let mask_env = self.settings.mask_env;
+        v.mask_env = mask_env;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let env_secret = crate::env_guard::is_secret_env_path(&path);
             let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);
             let short =
                 matches!(&head, Preview::Text { lines, truncated: true } if lines.len() < line);
-            let got = if short {
+            let (preview, skipped) = if short {
                 let bytes = crate::platform::remote_bytes(path.as_os_str());
                 let (cmd, first) = crate::grep_remote::window_cmd(&bytes, line);
                 match session.exec(&cmd) {
@@ -165,7 +175,10 @@ impl App {
             } else {
                 (head, 0)
             };
-            let _ = tx.send(got);
+            let masked = (mask_env && env_secret)
+                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, skipped))
+                .flatten();
+            let _ = tx.send((preview, skipped, env_secret, masked));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -176,12 +189,21 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         let session = self.viewer_session.clone();
+        let mask_env = self.settings.mask_env;
         std::thread::spawn(move || {
+            let env_secret = if session.is_some() {
+                crate::env_guard::is_secret_env_path(&path)
+            } else {
+                crate::env_guard::is_secret_env_resolved(&path)
+            };
             let preview = match session {
                 Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),
                 None => loader(&path),
             };
-            let _ = tx.send((preview, 0));
+            let masked = (mask_env && env_secret)
+                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, 0))
+                .flatten();
+            let _ = tx.send((preview, 0, env_secret, masked));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -208,18 +230,20 @@ impl App {
         let Some(load) = self.viewer_load.as_ref() else {
             return false;
         };
-        let (preview, skipped) = match load.rx.try_recv() {
+        let (preview, skipped, env_secret, masked) = match load.rx.try_recv() {
             Ok(got) => got,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => (
                 Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into()),
                 0,
+                false,
+                None,
             ),
         };
         self.viewer_load = None;
         match self.viewer.as_mut() {
             Some(v) => {
-                v.set_preview_at(preview, skipped);
+                v.set_preview_at_with_env(preview, skipped, env_secret, masked);
                 true
             }
             None => false,

@@ -14,10 +14,10 @@ const TEMPLATE_SUFFIXES: [&str; 6] = [
 /// Whether `name` (a file basename, case-insensitive) is a `.env` file whose
 /// values should be treated as secrets and masked by default.
 ///
-/// Matches `.env`, `.env.*`, and `*.env`, while excluding template files whose
-/// final suffix (or stem suffix before `.env`) is in [`TEMPLATE_SUFFIXES`]
-/// (e.g. `.env.example`, `.env.local.example`, `.env.sample`, `example.env`,
-/// `app.template.env`).
+/// Matches `.env`, `.envrc`, `.env.*`, and `*.env`, while excluding template
+/// files whose final suffix (or stem suffix before `.env`) is in
+/// [`TEMPLATE_SUFFIXES`] (e.g. `.env.example`, `.env.local.example`,
+/// `.env.sample`, `example.env`, `app.template.env`).
 ///
 /// Fails closed on ambiguous names like `.env.` or `.env.example.local`.
 fn is_template_token(tok: &str) -> bool {
@@ -26,7 +26,7 @@ fn is_template_token(tok: &str) -> bool {
 
 pub fn is_secret_env_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower == ".env" {
+    if lower == ".env" || lower == ".envrc" {
         return true;
     }
     if let Some(rest) = lower.strip_prefix(".env.") {
@@ -53,6 +53,20 @@ pub fn is_secret_env_path(path: &Path) -> bool {
     is_secret_env_name(&name.to_string_lossy())
 }
 
+/// Like [`is_secret_env_path`], and also checks the canonicalized target of a
+/// local symlink (for example `app.conf -> .env`).
+///
+/// Performs filesystem I/O, so call only from worker threads (never on the UI
+/// thread) and only for local paths.
+pub fn is_secret_env_resolved(path: &Path) -> bool {
+    if is_secret_env_path(path) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|real| is_secret_env_path(&real))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +76,8 @@ mod tests {
         for name in [
             ".env",
             ".ENV",
+            ".envrc",
+            ".ENVRC",
             ".env.local",
             ".env.production",
             ".env.prod",

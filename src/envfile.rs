@@ -5,9 +5,15 @@
 //!
 //! Masking fails closed:
 //! - Active assignments (`KEY=val`, `export KEY=val`): value is replaced with
-//!   [`MASK`]; empty values (`KEY=`, `KEY=""`, `KEY=''`) stay empty.
-//! - Commented-out assignments (`# KEY=val`, `# export KEY=val`, or any `# ...=...`):
-//!   everything after `=` is replaced with [`MASK`].
+//!   [`MASK`]; empty values (`KEY=`, `KEY=""`, `KEY=''`, `KEY= # note`) stay
+//!   empty (`KEY=`).
+//! - Commented-out assignments (`# KEY=val`, `# export KEY=val`, only when the
+//!   key is a valid identifier): value is replaced with [`MASK`].
+//! - All other non-empty `#` comment lines (which may hold pasted URLs,
+//!   credentials, or passwords) are masked in full as [`MASK`].
+//! - Base64 / PEM padding tails (`MIIEow...==`, long mixed-case `...=`) and
+//!   unquoted `-----BEGIN ...-----` ... `-----END ...-----` blocks are masked
+//!   in full as [`MASK`].
 //! - Multiline values (single/double quoted PEM keys, backslash continuations)
 //!   and unclosed quotes mask every subsequent line until cleanly closed (or EOF).
 //! - Unparseable / unknown non-empty lines are masked in full as [`MASK`].
@@ -26,14 +32,17 @@ pub enum Quote {
     Double,
 }
 
-/// One logical item of a `.env` file, retaining raw lines for lossless round-trip.
+/// One logical item of a `.env` file, retaining raw lines and per-line endings
+/// for lossless round-trip even on files with mixed CRLF/LF endings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
     Blank {
         raw: String,
+        eol: &'static str,
     },
     Comment {
         raw: String,
+        eol: &'static str,
     },
     /// Commented-out variable (`# KEY=VALUE` or `# export KEY=VALUE`).
     Disabled {
@@ -42,6 +51,7 @@ pub enum LineKind {
         exported: bool,
         quote: Quote,
         raw: String,
+        eol: &'static str,
     },
     /// Active assignment (`KEY=VALUE` or `export KEY=VALUE`), possibly spanning
     /// multiple physical lines (multiline quoted value or backslash continuation).
@@ -52,49 +62,74 @@ pub enum LineKind {
         quote: Quote,
         inline_comment: Option<String>,
         raw_lines: Vec<String>,
+        line_eols: Vec<&'static str>,
         /// True when a quoted value reached EOF without a closing quote.
         unclosed: bool,
     },
     /// Line that could not be parsed as blank, comment, or assignment.
     Invalid {
         raw: String,
+        eol: &'static str,
     },
 }
 
-/// A parsed `.env` document that preserves original line endings and formatting.
+/// A parsed `.env` document that preserves original BOM, per-line endings, and formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvDoc {
     pub items: Vec<LineKind>,
+    /// Whether the source began with a UTF-8 BOM (`\u{FEFF}`).
+    pub has_bom: bool,
+    /// Default line ending for newly inserted lines (`"\r\n"` or `"\n"`).
     pub eol: &'static str,
-    pub trailing_newline: bool,
+}
+
+/// Split `text` into `(line_without_eol, eol)` pairs, preserving mixed `\r\n`,
+/// `\n`, and a missing trailing newline at EOF.
+fn split_lines_with_eol(text: &str) -> Vec<(&str, &'static str)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > start && bytes[i - 1] == b'\r' {
+                out.push((&text[start..i - 1], "\r\n"));
+            } else {
+                out.push((&text[start..i], "\n"));
+            }
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        out.push((&text[start..], ""));
+    }
+    out
 }
 
 impl EnvDoc {
     /// Parse raw `.env` text into a lossless [`EnvDoc`].
     pub fn parse(text: &str) -> Self {
-        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let trailing_newline = text.ends_with('\n');
-        if text.is_empty() {
-            return Self {
-                items: Vec::new(),
-                eol,
-                trailing_newline: false,
-            };
-        }
-        let body = text.strip_suffix(eol).or_else(|| text.strip_suffix('\n'));
-        let raw_lines: Vec<&str> = match body {
-            Some("") => vec![""],
-            Some(rest) => rest.split(eol).collect(),
-            None => text.split(eol).collect(),
+        let (has_bom, body) = match text.strip_prefix('\u{FEFF}') {
+            Some(rest) => (true, rest),
+            None => (false, text),
         };
+        let raw_lines = split_lines_with_eol(body);
+        let default_eol = raw_lines
+            .iter()
+            .map(|(_, e)| *e)
+            .find(|e| !e.is_empty())
+            .unwrap_or("\n");
         let mut items = Vec::new();
         let mut i = 0;
         while i < raw_lines.len() {
-            let line = raw_lines[i];
+            let (line, eol) = raw_lines[i];
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 items.push(LineKind::Blank {
                     raw: line.to_string(),
+                    eol,
                 });
                 i += 1;
                 continue;
@@ -108,10 +143,12 @@ impl EnvDoc {
                         exported,
                         quote,
                         raw: line.to_string(),
+                        eol,
                     });
                 } else {
                     items.push(LineKind::Comment {
                         raw: line.to_string(),
+                        eol,
                     });
                 }
                 i += 1;
@@ -124,39 +161,44 @@ impl EnvDoc {
             } else {
                 items.push(LineKind::Invalid {
                     raw: line.to_string(),
+                    eol,
                 });
                 i += 1;
             }
         }
         Self {
             items,
-            eol,
-            trailing_newline,
+            has_bom,
+            eol: default_eol,
         }
     }
 
-    /// Reconstruct the exact text (including original EOL and trailing newline).
+    /// Reconstruct the exact text (including original BOM and per-line endings).
     pub fn serialize(&self) -> String {
-        if self.items.is_empty() {
-            return String::new();
+        let mut out = String::new();
+        if self.has_bom {
+            out.push('\u{FEFF}');
         }
-        let mut lines: Vec<&str> = Vec::new();
         for item in &self.items {
             match item {
-                LineKind::Blank { raw }
-                | LineKind::Comment { raw }
-                | LineKind::Disabled { raw, .. }
-                | LineKind::Invalid { raw } => lines.push(raw),
-                LineKind::Entry { raw_lines, .. } => {
-                    for l in raw_lines {
-                        lines.push(l);
+                LineKind::Blank { raw, eol }
+                | LineKind::Comment { raw, eol }
+                | LineKind::Disabled { raw, eol, .. }
+                | LineKind::Invalid { raw, eol } => {
+                    out.push_str(raw);
+                    out.push_str(eol);
+                }
+                LineKind::Entry {
+                    raw_lines,
+                    line_eols,
+                    ..
+                } => {
+                    for (l, eol) in raw_lines.iter().zip(line_eols.iter()) {
+                        out.push_str(l);
+                        out.push_str(eol);
                     }
                 }
             }
-        }
-        let mut out = lines.join(self.eol);
-        if self.trailing_newline {
-            out.push_str(self.eol);
         }
         out
     }
@@ -172,8 +214,9 @@ pub fn is_valid_key(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Split `[export ]KEY=RHS` when `KEY` is a valid env identifier.
-fn split_assignment(s: &str) -> Option<(bool, &str, &str)> {
+/// Split `[export ]KEY=RHS` when `KEY` is a valid env identifier, also
+/// reporting whether whitespace appeared immediately before `=`.
+fn split_assignment_raw(s: &str) -> Option<(bool, &str, &str, bool)> {
     let s = s.trim_start_matches([' ', '\t']);
     let (exported, rest) = match s.strip_prefix("export") {
         Some(after) if after.starts_with([' ', '\t']) => {
@@ -182,8 +225,14 @@ fn split_assignment(s: &str) -> Option<(bool, &str, &str)> {
         _ => (false, s),
     };
     let (left, rhs) = rest.split_once('=')?;
+    let space_before_eq = left.ends_with([' ', '\t']);
     let key = left.trim_end_matches([' ', '\t']);
-    is_valid_key(key).then_some((exported, key, rhs))
+    is_valid_key(key).then_some((exported, key, rhs, space_before_eq))
+}
+
+fn split_assignment(s: &str) -> Option<(bool, &str, &str)> {
+    let (exported, key, rhs, _) = split_assignment_raw(s)?;
+    Some((exported, key, rhs))
 }
 
 fn trailing_backslash_odd(s: &str) -> bool {
@@ -281,7 +330,13 @@ fn parse_single_line_value(rhs: &str) -> (String, Quote, Option<String>, bool) {
     (val.to_string(), Quote::None, comment, false)
 }
 
-fn parse_entry(exported: bool, key: &str, rhs: &str, rest_lines: &[&str]) -> (LineKind, usize) {
+fn parse_entry(
+    exported: bool,
+    key: &str,
+    rhs: &str,
+    rest_lines: &[(&str, &'static str)],
+) -> (LineKind, usize) {
+    let (first_line, first_eol) = rest_lines[0];
     let trimmed = rhs.trim_start_matches([' ', '\t']);
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         let quote_ch = trimmed.chars().next().expect("checked");
@@ -306,21 +361,24 @@ fn parse_entry(exported: bool, key: &str, rhs: &str, rest_lines: &[&str]) -> (Li
                     exported,
                     quote,
                     inline_comment,
-                    raw_lines: vec![rest_lines[0].to_string()],
+                    raw_lines: vec![first_line.to_string()],
+                    line_eols: vec![first_eol],
                     unclosed: false,
                 },
                 1,
             );
         }
         // Multiline quoted value: consume until matching closing quote or EOF.
-        let mut raw_lines = vec![rest_lines[0].to_string()];
+        let mut raw_lines = vec![first_line.to_string()];
+        let mut line_eols = vec![first_eol];
         let mut acc = after_open.to_string();
         let mut consumed = 1;
         let mut inline_comment = None;
         let mut unclosed = true;
         while consumed < rest_lines.len() {
-            let next = rest_lines[consumed];
+            let (next, next_eol) = rest_lines[consumed];
             raw_lines.push(next.to_string());
+            line_eols.push(next_eol);
             consumed += 1;
             acc.push('\n');
             if let Some(end) = find_closing_quote(next, quote_ch) {
@@ -344,6 +402,7 @@ fn parse_entry(exported: bool, key: &str, rhs: &str, rest_lines: &[&str]) -> (Li
                 quote,
                 inline_comment,
                 raw_lines,
+                line_eols,
                 unclosed,
             },
             consumed,
@@ -351,14 +410,16 @@ fn parse_entry(exported: bool, key: &str, rhs: &str, rest_lines: &[&str]) -> (Li
     }
 
     // Unquoted value, possibly with backslash line continuations.
-    let mut raw_lines = vec![rest_lines[0].to_string()];
+    let mut raw_lines = vec![first_line.to_string()];
+    let mut line_eols = vec![first_eol];
     let mut consumed = 1;
     let mut cur = trimmed;
     let mut joined = String::new();
     while trailing_backslash_odd(cur) && consumed < rest_lines.len() {
         joined.push_str(&cur[..cur.len() - 1]);
-        let next = rest_lines[consumed];
+        let (next, next_eol) = rest_lines[consumed];
         raw_lines.push(next.to_string());
+        line_eols.push(next_eol);
         consumed += 1;
         cur = next;
     }
@@ -372,6 +433,7 @@ fn parse_entry(exported: bool, key: &str, rhs: &str, rest_lines: &[&str]) -> (Li
             quote: Quote::None,
             inline_comment,
             raw_lines,
+            line_eols,
             unclosed: false,
         },
         consumed,
@@ -383,11 +445,90 @@ enum MaskState {
     Normal,
     InQuote(char),
     InBackslash,
+    InPem,
 }
 
+fn is_pem_begin(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("-----BEGIN ") && t.ends_with("-----")
+}
+
+fn is_pem_end(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("-----END ") && t.ends_with("-----")
+}
+
+/// Whether `rhs` represents an empty value (`KEY=`, `KEY=""`, `KEY=''`,
+/// `KEY= # comment`, `KEY="" # comment`). Fails closed on `KEY=#secret`
+/// (no whitespace before `#`).
 fn is_empty_rhs(rhs: &str) -> bool {
-    let t = rhs.trim();
-    t.is_empty() || t == "\"\"" || t == "''"
+    let has_leading_ws = rhs.starts_with([' ', '\t']);
+    let t = rhs.trim_start_matches([' ', '\t']);
+    if t.is_empty() {
+        return true;
+    }
+    if has_leading_ws && t.starts_with('#') {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix('"')
+        && let Some(end) = find_closing_quote(rest, '"')
+    {
+        let after = rest[end + 1..].trim();
+        return rest[..end].is_empty() && (after.is_empty() || after.starts_with('#'));
+    }
+    if let Some(rest) = t.strip_prefix('\'')
+        && let Some(end) = find_closing_quote(rest, '\'')
+    {
+        let after = rest[end + 1..].trim();
+        return rest[..end].is_empty() && (after.is_empty() || after.starts_with('#'));
+    }
+    false
+}
+
+/// Detect base64 / PEM padding tails (`MIIEowIBAAKCAQEAabc123==`, long
+/// mixed-case `...=`) that would otherwise look like a `KEY=` assignment.
+fn looks_like_base64_tail(
+    exported: bool,
+    key: &str,
+    rhs: &str,
+    space_before_eq: bool,
+    from_middle: bool,
+) -> bool {
+    if exported || space_before_eq {
+        return false;
+    }
+    let rhs_trimmed = rhs.trim_end();
+    let has_lower = key.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = key.bytes().any(|b| b.is_ascii_uppercase());
+    let has_digit = key.bytes().any(|b| b.is_ascii_digit());
+    let has_underscore = key.contains('_');
+
+    // `...==` base64 double-padding
+    if rhs_trimmed == "=" {
+        return key.len() >= 8
+            || (has_lower && has_upper)
+            || (has_lower && has_digit)
+            || (has_upper && has_digit);
+    }
+    // Value starting with `=` on a long or mixed-case/digit "key"
+    if rhs.starts_with('=') {
+        return key.len() >= 40
+            || (has_lower && has_digit)
+            || (has_upper && has_lower && key.len() >= 12);
+    }
+    // `...=` base64 single-padding (empty rhs)
+    if rhs_trimmed.is_empty() {
+        if key.len() >= 40 && ((has_lower && has_digit) || (has_upper && has_lower)) {
+            return true;
+        }
+        if !has_underscore && has_upper && has_lower && has_digit && key.len() >= 16 {
+            return true;
+        }
+        if from_middle && !has_underscore && has_upper && has_lower && key.len() >= 8 {
+            return true;
+        }
+    }
+    false
 }
 
 fn mask_assignment(exported: bool, key: &str, rhs: &str) -> (String, MaskState) {
@@ -427,10 +568,13 @@ fn mask_assignment(exported: bool, key: &str, rhs: &str) -> (String, MaskState) 
             None => (format!("{prefix}{MASK}"), MaskState::InQuote('\'')),
         };
     }
+    if is_pem_begin(trimmed) {
+        return (format!("{prefix}{MASK}"), MaskState::InPem);
+    }
     if trailing_backslash_odd(trimmed) {
         return (format!("{prefix}{MASK}"), MaskState::InBackslash);
     }
-    if trimmed.trim().is_empty() {
+    if is_empty_rhs(rhs) {
         (prefix, MaskState::Normal)
     } else {
         (format!("{prefix}{MASK}"), MaskState::Normal)
@@ -468,6 +612,12 @@ pub fn mask_lines_from(lines: &[String], from_middle: bool) -> Vec<String> {
                     state = MaskState::Normal;
                 }
             }
+            MaskState::InPem => {
+                out.push(MASK.to_string());
+                if is_pem_end(line) {
+                    state = MaskState::Normal;
+                }
+            }
             MaskState::Normal => {
                 let effective = line.strip_prefix('\u{FEFF}').unwrap_or(line);
                 let trimmed = effective.trim();
@@ -475,19 +625,38 @@ pub fn mask_lines_from(lines: &[String], from_middle: bool) -> Vec<String> {
                     out.push(line.clone());
                     continue;
                 }
-                if !from_middle && trimmed.starts_with('#') {
-                    if let Some((before, after)) = effective.split_once('=') {
-                        if is_empty_rhs(after) {
-                            out.push(format!("{}=", before.trim_end()));
+                if is_pem_begin(trimmed) {
+                    out.push(MASK.to_string());
+                    state = MaskState::InPem;
+                    continue;
+                }
+                if !from_middle && let Some(after_hash) = trimmed.strip_prefix('#') {
+                    if after_hash.trim().is_empty() {
+                        out.push("#".to_string());
+                    } else if let Some((exported, key, rhs, space_before_eq)) =
+                        split_assignment_raw(after_hash)
+                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq, false)
+                    {
+                        let prefix = if exported {
+                            format!("# export {key}=")
                         } else {
-                            out.push(format!("{}={MASK}", before.trim_end()));
+                            format!("# {key}=")
+                        };
+                        if is_empty_rhs(rhs) {
+                            out.push(prefix);
+                        } else {
+                            out.push(format!("{prefix}{MASK}"));
                         }
                     } else {
-                        out.push(line.clone());
+                        // Fail closed on all non-assignment comments (may hold
+                        // pasted URLs, credentials, or secret notes).
+                        out.push(MASK.to_string());
                     }
                     continue;
                 }
-                if let Some((exported, key, rhs)) = split_assignment(effective) {
+                if let Some((exported, key, rhs, space_before_eq)) = split_assignment_raw(effective)
+                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq, from_middle)
+                {
                     let (masked, next) = mask_assignment(exported, key, rhs);
                     out.push(masked);
                     state = next;
@@ -519,10 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn parser_round_trips_losslessly() {
+    fn parser_round_trips_losslessly_including_mixed_eol_and_bom() {
         let samples = [
             "",
             "\n",
+            "\u{FEFF}",
+            "\u{FEFF}FIRST=1\nSECOND=2\n",
+            "\u{FEFF}FIRST=1\r\nSECOND=2",
+            "A=1\r\nB=2\nC=3\n",
+            "A=1\nB=2\r\nC=3",
             "# Header comment\n\nAPI_KEY=secret123\nexport DB_PASS=\"p@ss#word\" # inline\n# OLD_KEY=old_secret\nEMPTY=\nSINGLE='hello world'\n",
             "A=1\r\nB=\"line1\r\nline2\"\r\n# comment",
             "PRIVATE_KEY=\"-----BEGIN KEY-----\nMIIEowIBAAK\n-----END KEY-----\"\nNEXT=ok\n",
@@ -534,6 +708,36 @@ mod tests {
             let doc = EnvDoc::parse(src);
             assert_eq!(doc.serialize(), src, "round-trip failed for:\n{src:?}");
         }
+    }
+
+    #[test]
+    fn parser_finds_all_keys_with_mixed_eol_and_bom() {
+        // M9: mixed CRLF and LF finds every key (A, B, C)
+        let mixed = EnvDoc::parse("A=1\r\nB=2\nC=3\n");
+        let keys: Vec<&str> = mixed
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                LineKind::Entry { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, ["A", "B", "C"]);
+        assert_eq!(mixed.serialize(), "A=1\r\nB=2\nC=3\n");
+
+        // M10: UTF-8 BOM parses first key properly and preserves BOM on serialize
+        let bom = EnvDoc::parse("\u{FEFF}FIRST_KEY=val1\nSECOND_KEY=val2\n");
+        assert!(bom.has_bom);
+        let bom_keys: Vec<&str> = bom
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                LineKind::Entry { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bom_keys, ["FIRST_KEY", "SECOND_KEY"]);
+        assert_eq!(bom.serialize(), "\u{FEFF}FIRST_KEY=val1\nSECOND_KEY=val2\n");
     }
 
     #[test]
@@ -568,18 +772,21 @@ BAD LINE
             LineKind::Entry { key, value, raw_lines, unclosed: false, .. }
             if key == "MULTI" && value == "line1\nline2" && raw_lines.len() == 2
         ));
-        assert!(matches!(&doc.items[5], LineKind::Invalid { raw } if raw == "BAD LINE"));
+        assert!(matches!(&doc.items[5], LineKind::Invalid { raw, .. } if raw == "BAD LINE"));
     }
 
     #[test]
-    fn masks_active_values_preserves_keys_and_empty_values() {
+    fn masks_active_values_preserves_keys_and_empty_values_including_inline_comments() {
         let input = ss(&[
-            "# App config",
+            "#",
             "",
             "API_KEY=supersecret",
             "export DB_PASS=\"s3cr3t!\" # comment",
             "EMPTY=",
+            "EMPTY_WITH_COMMENT= # 설명",
+            "HASH_VALUE=#not_a_comment_secret",
             "EMPTY_DQ=\"\"",
+            "EMPTY_DQ_COMMENT=\"\" # note",
             "EMPTY_SQ=''",
             "SPACED = secret_val",
         ]);
@@ -587,12 +794,15 @@ BAD LINE
         assert_eq!(
             got,
             ss(&[
-                "# App config",
+                "#",
                 "",
                 &format!("API_KEY={MASK}"),
                 &format!("export DB_PASS={MASK}"),
                 "EMPTY=",
+                "EMPTY_WITH_COMMENT=",
+                &format!("HASH_VALUE={MASK}"),
                 "EMPTY_DQ=",
+                "EMPTY_DQ_COMMENT=",
                 "EMPTY_SQ=",
                 &format!("SPACED={MASK}"),
             ])
@@ -600,23 +810,70 @@ BAD LINE
     }
 
     #[test]
-    fn masks_commented_out_variables_and_comments_with_equals() {
+    fn masks_commented_out_variables_and_fails_closed_on_other_comments() {
+        // H2: only valid `# [export ]KEY=...` reveals the key name; all other
+        // comments (including URLs, credentials, query strings, or plain notes)
+        // are masked in full.
         let input = ss(&[
             "# Database settings",
+            "# db: postgres://app:hunter2@h/x",
+            "# see postgres://app:hunter2@h/x?a=b",
             "# OLD_TOKEN=ghp_1234567890",
             "# export OLD_PASS=\"hunter2\"",
             "# note: fallback_secret=xyz",
             "# EMPTY_COMMENTED=",
+            "# EMPTY_COMMENTED_NOTE= # note",
         ]);
         let got = mask_lines(&input);
         assert_eq!(
             got,
             ss(&[
-                "# Database settings",
+                MASK,
+                MASK,
+                MASK,
                 &format!("# OLD_TOKEN={MASK}"),
                 &format!("# export OLD_PASS={MASK}"),
-                &format!("# note: fallback_secret={MASK}"),
+                MASK,
                 "# EMPTY_COMMENTED=",
+                "# EMPTY_COMMENTED_NOTE=",
+            ])
+        );
+    }
+
+    #[test]
+    fn masks_base64_padding_tails_and_unquoted_pem_blocks_in_full() {
+        // H3: base64 padding tails (`==` or long `=`) and unquoted PEM blocks
+        // must never be misread as KEY= assignments.
+        let input = ss(&[
+            "MIIEowIBAAKCAQEAabc123==",
+            "MIIEowIBAAKCAQEAabc1234567890abcdefGHIJKL=",
+            "abcd1234efgh5678ijkl9012mnop3456qrst7890=",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA1234567890==",
+            "EVEN_LOOKS_LIKE_KEY=inside_pem",
+            "-----END RSA PRIVATE KEY-----",
+            "AFTER_PEM=secret",
+            "RAW_PEM=-----BEGIN PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAxyz987==",
+            "-----END PRIVATE KEY-----",
+            "AFTER_RAW_PEM=secret2",
+        ]);
+        let got = mask_lines(&input);
+        assert_eq!(
+            got,
+            ss(&[
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                &format!("AFTER_PEM={MASK}"),
+                &format!("RAW_PEM={MASK}"),
+                MASK,
+                MASK,
+                &format!("AFTER_RAW_PEM={MASK}"),
             ])
         );
     }
@@ -708,11 +965,13 @@ BAD LINE
 
     #[test]
     fn masks_mid_file_window_fail_closed() {
-        // Window starting inside a PEM key: continuation lines, closing quote,
-        // and even `#` lines (which could be inside an open quote) are masked;
-        // valid `KEY=` lines still reveal only the key name.
+        // Window starting inside a PEM key: continuation lines, base64 padding,
+        // closing quote, and even `#` lines are masked; valid `KEY=` lines
+        // still reveal only the key name.
         let input = ss(&[
             "MIIEowIBAAKCAQEA_middle_of_pem",
+            "MIIEowIBAAKCAQEAabc123==",
+            "aBcDeFg1=",
             "# maybe inside multiline string",
             "-----END RSA PRIVATE KEY-----\"",
             "",
@@ -724,6 +983,8 @@ BAD LINE
         assert_eq!(
             got,
             ss(&[
+                MASK,
+                MASK,
                 MASK,
                 MASK,
                 MASK,

@@ -1149,21 +1149,21 @@ With the log switched off the window says how to switch it on, and old entries s
 
 ### `.env` 값 가리기
 
-`.env`, `.env.*`, `*.env` 파일(로컬·SSH 원격 패널·압축 파일 안 모두 포함)은 화면 공유나 탐색 중 비밀 값이 노출되지 않도록 미리보기(빠른 보기·개발자 모드·넓은 화면 정보 열)와 F3 뷰어에서 값을 기본으로 가립니다(`••••••••`). `.env.example`·`.env.sample`·`.env.template`·`.env.dist`·`.env.schema`·`.env.defaults`(및 `*.example.env` 같은 템플릿 이름)는 가리지 않습니다.
+`.env`, `.envrc`, `.env.*`, `*.env` 파일(로컬과 이를 가리키는 심볼릭 링크, SSH 원격 패널, 압축 파일 안 모두 포함)은 화면 공유나 탐색 중 비밀 값이 노출되지 않도록 미리보기(빠른 보기·개발자 모드·넓은 화면 정보 열)와 F3 뷰어에서 값을 기본으로 가립니다(`••••••••`). `.env.example`·`.env.sample`·`.env.template`·`.env.dist`·`.env.schema`·`.env.defaults`(및 `*.example.env` 같은 템플릿 이름)는 가리지 않습니다.
 
-- **안전 우선(fail-closed)**: `KEY=값`과 `export KEY=값`의 값(빈 값은 그대로), 주석 처리된 변수(`# KEY=값`), 여러 줄 값(따옴표·PEM 키·줄 끝 `\`), 닫히지 않은 따옴표, 해석할 수 없는 줄, 큰 파일의 중간부터 읽은 창까지 모두 가립니다. `mask_env = true`인 동안 외부 미리보기 훅(`[[preview]]`)도 건너뛰어 원문이 새지 않도록 합니다.
+- **안전 우선(fail-closed)**: `KEY=값`과 `export KEY=값`의 값(빈 값은 그대로), 주석 처리된 변수(`# KEY=값`), 그 밖의 주석 줄, 여러 줄 값(따옴표·PEM 키·줄 끝 `\`), 닫히지 않은 따옴표, base64 끝 패딩 줄, 해석할 수 없는 줄, 큰 파일의 중간부터 읽은 창까지 모두 가립니다. `mask_env = true`인 동안 외부 미리보기 훅(`[[preview]]`)도 건너뛰어 원문이 새지 않도록 합니다.
 - **F3 뷰어**: 처음에는 가린 상태로 열리고, `v`(또는 `\ v`, `[keys.viewer]`의 `toggle_env_mask`)로 원문과 가리기 상태를 오갑니다. 가린 상태에서는 `/` 검색이 보이는 키 이름만 찾고(비밀 값은 찾지 않음), JSON 보기(`J`)와 필드 필터(`f`/`&`)는 막힙니다.
 - **가리지 않는 화면**: 파일 비교(`Ctrl+K`), Git 창의 diff, 파일 내용 찾기 결과(`Alt+F7`), 로그 따라가기(`Shift+F3`), 편집기(`F4`)는 값을 가리지 않습니다.
-- **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시도 비우고 바로 반영됩니다.
+- **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시·현재 표시 중인 미리보기·열려 있는 F3 뷰어에 바로 반영됩니다.
 
 ### Hiding `.env` values
 
-Files named `.env`, `.env.*` or `*.env` (local, on an SSH server, or inside an archive) have their values hidden as `••••••••` by default in previews (Quick View, Dev mode, wide-screen info column) and the F3 viewer. Template files ending in `example`, `sample`, `template`, `dist`, `schema` or `defaults` (such as `.env.example` or `app.template.env`) are left plain.
+Files named `.env`, `.envrc`, `.env.*` or `*.env` (local files and symlinks pointing to them, on an SSH server, or inside an archive) have their values hidden as `••••••••` by default in previews (Quick View, Dev mode, wide-screen info column) and the F3 viewer. Template files ending in `example`, `sample`, `template`, `dist`, `schema` or `defaults` (such as `.env.example` or `app.template.env`) are left plain.
 
-- **Fail-closed**: masks values of `KEY=value`, `export KEY=value`, commented assignments (`# KEY=value`), multiline quoted values (such as PEM keys) and backslash continuations, unclosed quotes, unparseable lines, and mid-file windows of large files. While `mask_env = true`, external preview hooks (`[[preview]]`) are skipped for secret `.env` files so they cannot leak raw output.
+- **Fail-closed**: masks values of `KEY=value`, `export KEY=value`, commented assignments (`# KEY=value`), other comment lines, multiline values (quoted strings, PEM blocks, backslash continuations), unclosed quotes, base64 padding tails, unparseable lines, and mid-file windows of large files. While `mask_env = true`, external preview hooks (`[[preview]]`) are skipped for secret `.env` files (and symlinks to them) so they cannot leak raw output.
 - **F3 viewer**: opens hidden; press `v` (or `\ v`, `toggle_env_mask` under `[keys.viewer]`) to toggle plain text. While hidden, `/` searches only visible text (keys, never hidden values), and JSON mode (`J`) and field filters (`f`/`&`) are disabled.
 - **Not masked**: file compare (`Ctrl+K`), Git pane diffs, content search results (`Alt+F7`), log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
-- **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and applies immediately.
+- **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately.
 
 ## 설정
 

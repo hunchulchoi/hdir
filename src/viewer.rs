@@ -242,6 +242,37 @@ enum ViewerInputKind {
     Filter,
 }
 
+/// Precomputed masked lines for a secret `.env` file, built on the viewer
+/// loading worker thread so large files never stall the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedEnv {
+    pub lines: Vec<String>,
+    pub max_width: usize,
+}
+
+impl MaskedEnv {
+    pub fn from_lines(lines: &[String], from_middle: bool) -> Self {
+        let masked = crate::envfile::mask_lines_from(lines, from_middle);
+        let max_width = masked.iter().map(|l| l.width()).max().unwrap_or(0);
+        Self {
+            lines: masked,
+            max_width,
+        }
+    }
+
+    pub fn from_preview(preview: &Preview, skipped: usize) -> Option<Self> {
+        let from_middle = skipped > 0;
+        match preview {
+            Preview::Text { lines, .. } => Some(Self::from_lines(lines, from_middle)),
+            Preview::Styled { lines, .. } => {
+                let plain: Vec<String> = lines.iter().map(crate::ansi::plain).collect();
+                Some(Self::from_lines(&plain, from_middle))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Masked view state for a secret `.env` file in the F3 viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EnvView {
@@ -291,6 +322,8 @@ pub struct Viewer {
     pub log_colours: bool,
     /// Hide values of secret `.env` files by default (the `mask_env` setting).
     pub mask_env: bool,
+    /// Whether this file (or its resolved local symlink target) is a secret `.env` file.
+    pub env_secret: bool,
 }
 
 /// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
@@ -340,9 +373,57 @@ impl Viewer {
     /// [`set_preview`](Self::set_preview) of a part of the file that starts
     /// after `skipped` lines.
     pub fn set_preview_at(&mut self, p: Preview, skipped: usize) {
-        self.load_content(p, skipped);
+        let env_secret = self.env_secret || crate::env_guard::is_secret_env_path(&self.path);
+        self.set_preview_at_with_env(p, skipped, env_secret, None);
+    }
+
+    /// Like [`set_preview_at`](Self::set_preview_at), using the secret
+    /// classification and precomputed [`MaskedEnv`] produced on the worker
+    /// thread (off the UI thread).
+    pub fn set_preview_at_with_env(
+        &mut self,
+        p: Preview,
+        skipped: usize,
+        env_secret: bool,
+        precomputed: Option<MaskedEnv>,
+    ) {
+        self.env_secret = env_secret;
+        self.load_content(p, skipped, precomputed);
         if let Some(n) = self.goto.take() {
             self.go_to_line(n);
+        }
+    }
+
+    /// Apply a live `mask_env` config change to an already-open viewer.
+    pub fn set_mask_env(&mut self, mask_env: bool) {
+        self.mask_env = mask_env;
+        if !self.env_secret {
+            return;
+        }
+        if mask_env {
+            if let Some(env) = self.env.as_mut() {
+                env.masked = true;
+            } else if let Content::Text { lines, .. } = &self.content {
+                let m = MaskedEnv::from_lines(lines, self.skipped > 0);
+                self.env = Some(EnvView {
+                    masked: true,
+                    lines: m.lines,
+                    max_width: m.max_width,
+                });
+            }
+            self.md = None;
+            self.ndjson = None;
+            self.hscroll = 0;
+            self.lower = None;
+            self.line_index.clear();
+            self.match_line = None;
+            self.notice = None;
+        } else if self.env.take().is_some() {
+            self.hscroll = 0;
+            self.lower = None;
+            self.line_index.clear();
+            self.match_line = None;
+            self.notice = None;
         }
     }
 
@@ -366,6 +447,7 @@ impl Viewer {
     }
 
     pub fn loading(path: PathBuf) -> Self {
+        let env_secret = crate::env_guard::is_secret_env_path(&path);
         Self {
             path,
             content: Content::Loading,
@@ -391,6 +473,7 @@ impl Viewer {
             skipped: 0,
             log_colours: true,
             mask_env: true,
+            env_secret,
         }
     }
 
@@ -488,7 +571,7 @@ impl Viewer {
     }
 
     /// Adopt the loaded preview.
-    fn load_content(&mut self, p: Preview, skipped: usize) {
+    fn load_content(&mut self, p: Preview, skipped: usize, precomputed: Option<MaskedEnv>) {
         self.scroll = 0;
         self.hscroll = 0;
         self.match_line = None;
@@ -504,13 +587,13 @@ impl Viewer {
         self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-                if self.mask_env && crate::env_guard::is_secret_env_path(&self.path) {
-                    let masked = crate::envfile::mask_lines_from(&lines, skipped > 0);
-                    let max_width = masked.iter().map(|l| l.width()).max().unwrap_or(0);
+                if self.mask_env && self.env_secret {
+                    let m =
+                        precomputed.unwrap_or_else(|| MaskedEnv::from_lines(&lines, skipped > 0));
                     self.env = Some(EnvView {
                         masked: true,
-                        lines: masked,
-                        max_width,
+                        lines: m.lines,
+                        max_width: m.max_width,
                     });
                 } else if crate::markdown::is_markdown(&self.path) {
                     self.md = Some(MdView {

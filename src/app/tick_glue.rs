@@ -703,7 +703,11 @@ impl App {
                 self.settings = *settings;
                 if mask_changed {
                     self.preview.cache.clear();
+                    self.preview.shown = None;
                     self.preview_refresh();
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.set_mask_env(self.settings.mask_env);
+                    }
                 }
                 self.settings_reloaded();
                 self.start_history();
