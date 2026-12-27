@@ -1,0 +1,378 @@
+//! HDIR-15: the preview.
+
+use super::*;
+
+/// The preview hook for a target: plain local files only (a remote or
+/// archive entry gets the built-in preview, and nothing runs for it).
+pub(super) fn hook_for<'a>(
+    hooks: &'a crate::preview_hook::PreviewHooks,
+    target: &PreviewTarget,
+) -> Option<&'a crate::preview_hook::Hook> {
+    if target.session.is_some() || target.archive.is_some() {
+        return None;
+    }
+    hooks.find(&target.path)
+}
+
+/// What the preview shows instead of reading `path`, when reading it would
+/// download it (blocking: ask on a worker).
+fn away_note(away: &crate::cloud::AwayPath, path: &std::path::Path) -> Option<Preview> {
+    away(path).then(|| {
+        // (looking at the entry itself could open it)
+        let dir = crate::cloud::listed_away(path).map_or_else(|| path.is_dir(), |e| e.dir);
+        Preview::Info(crate::cloud::not_downloaded_note(dir))
+    })
+}
+
+/// One local preview read, on a worker: the hook's output when a rule
+/// matches a plain file, else (or when the hook fails) the built-in read;
+/// neither for what is not downloaded. The flag says the result is shown but
+/// not cached: the hook failed, or the content may arrive without the size
+/// or time of the file changing.
+pub(super) fn read_local(
+    away: &crate::cloud::AwayPath,
+    opened: &dyn Fn(&std::fs::Metadata) -> bool,
+    runner: &PreviewRunner,
+    hook: Option<&crate::preview_hook::Hook>,
+    path: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Preview, bool) {
+    if let Some(note) = away_note(away, path) {
+        return (note, true);
+    }
+    match hook {
+        // a folder named like a match is not run through the command
+        Some(h) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
+            // asked again of the opened file: the command opens it itself,
+            // which nothing here can ask about
+            let asks = crate::cloud::Asks {
+                path: &|_| false,
+                opened,
+            };
+            let now = crate::cloud::open_here(path, &asks);
+            if matches!(now, Err(crate::cloud::Refused::NotDownloaded)) {
+                return (
+                    Preview::Info(crate::cloud::not_downloaded_note(false)),
+                    true,
+                );
+            }
+            drop(now);
+            let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
+            (r.preview, r.failed)
+        }
+        _ => {
+            let p = runner(path);
+            // the read itself may find it gone to the cloud
+            let keep_out = is_away_note(&p);
+            (p, keep_out)
+        }
+    }
+}
+
+impl App {
+    /// The finished preview for the entry under the cursor, if any.
+    pub fn preview_shown(&self) -> Option<&Preview> {
+        self.preview.shown_for_wanted()
+    }
+
+    /// The flag the running preview worker watches (tests).
+    #[cfg(test)]
+    pub(super) fn preview_cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.preview.cancel)
+    }
+
+    /// A preview is on screen (Dev's area or Quick View's half), so it is
+    /// worth computing. Otherwise nothing is read.
+    pub(super) fn preview_enabled(&self) -> bool {
+        !self.tool_full()
+            && (self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted())
+    }
+
+    /// A preview is wanted and has not arrived yet.
+    pub fn preview_pending(&self) -> bool {
+        self.preview_enabled() && self.preview.wanted.is_some() && self.preview_shown().is_none()
+    }
+
+    /// Path the preview should show: the active panel's cursor entry.
+    pub(super) fn preview_target(&self) -> Option<PreviewTarget> {
+        if !self.preview_enabled() || self.trash_views[self.active].is_some() {
+            return None;
+        }
+        if self.viewer.is_some() {
+            // Keep the answer while the viewer covers the screen: closing it
+            // on the same file needs no second read.
+            return self.preview.wanted.clone();
+        }
+        if let Some(jump) = &self.jump
+            && self.quick_live()
+        {
+            // the popup covers the panels: the preview follows its cursor
+            return jump.current().map(|hit| PreviewTarget {
+                path: jump.path_of(hit),
+                session: None,
+                archive: None,
+            });
+        }
+        let panel = self.active_panel();
+        if panel.location.is_archive() && self.mode == Mode::Dev {
+            return None;
+        }
+        if panel.loading.is_some() {
+            // Navigating: keep what we had instead of flickering.
+            return self.preview.wanted.clone();
+        }
+        let e = panel.current().filter(|e| e.kind != EntryKind::Parent)?;
+        let archive = match panel.location.archive() {
+            Some(sess) => Some(ArchiveItem {
+                sess: Arc::clone(sess),
+                inner: crate::archive::inner_of(&panel.cwd, &sess.path)?,
+                name: e.name.clone(),
+                file: e.kind == EntryKind::File,
+            }),
+            None => None,
+        };
+        Some(PreviewTarget {
+            path: panel.entry_path(e),
+            session: panel.location.session().cloned(),
+            archive,
+        })
+    }
+
+    /// Drop in-flight results and recompute for the current target (the old
+    /// result stays on screen until the new one lands).
+    pub(super) fn preview_refresh(&mut self) {
+        self.preview.latest_id += 1;
+        self.preview.cancel_in_flight();
+        self.preview.requested = false;
+        self.preview.wanted_at = Instant::now();
+    }
+
+    /// Track the cursor, dispatch a debounced worker for the latest position
+    /// and apply fresh results; returns true when a result changed the screen.
+    pub(super) fn tick_preview(&mut self) -> bool {
+        let target = self.preview_target();
+        let visible = target.is_some();
+        let st = &mut self.preview;
+        if target != st.wanted {
+            st.wanted = target;
+            st.wanted_at = Instant::now();
+            st.requested = false;
+            st.wanted_worker = None;
+            st.latest_id += 1; // anything in flight is now stale
+            st.cancel_in_flight();
+            st.preloader.reset();
+            if st.wanted.is_none() {
+                st.shown = None;
+            }
+        }
+        let mut changed = false;
+        while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
+            let reader = match read {
+                PreviewRead::Ahead(r) => {
+                    st.preloader.finish(r);
+                    None
+                }
+                PreviewRead::Shown(w) => {
+                    st.workers.finish(w);
+                    Some(w)
+                }
+            };
+            let current = reader.filter(|_| id == st.latest_id);
+            if current.is_some_and(|w| w <= st.answered) {
+                continue; // a read that was given up, and a newer one has answered
+            }
+            if let Some(k) = key {
+                if matches!(result, Preview::Error(_)) {
+                    if current.is_some() {
+                        st.cache.remove(&k); // an older answer: no longer so
+                    }
+                } else if current.is_some() || !st.cache.contains(&k) {
+                    // (a read for an earlier position may be the older one)
+                    st.cache.put(k, result.clone());
+                }
+            }
+            if let Some(w) = current {
+                // (also when the read had been given up: here is its answer.
+                // The read that took its place is not waited for, unless
+                // the answer is an error: that one may do better)
+                if st.wanted.as_ref() == Some(&path) {
+                    st.requested = true;
+                    st.answered = w;
+                    if st.wanted_worker == Some(w) || !matches!(result, Preview::Error(_)) {
+                        st.wanted_worker = None;
+                    }
+                }
+                st.shown = Some((path, result));
+                changed = true;
+            }
+        }
+        let now = self.preview.now();
+        let gave_up = self.preview.workers.expire(now);
+        if let Some(w) = self.preview.wanted_worker
+            && gave_up.contains(&w)
+        {
+            // the read for this position is stuck: ask again on a free slot
+            self.preview.wanted_worker = None;
+            self.preview.requested = false;
+        }
+        if let Some(target) = self.preview.wanted.clone()
+            && self.viewer.is_none()
+            && !self.preview.requested
+        {
+            let key = self.preview_key(&target);
+            let hook = hook_for(&self.settings.preview, &target).cloned();
+            let st = &mut self.preview;
+            // remote and archive reads carry their own timeouts; a hook has
+            // its own, and the worker is not given up before it ends
+            let limit = if target.session.is_some() || target.archive.is_some() {
+                preview_sched::REMOTE_STUCK_AFTER
+            } else if let Some(h) = &hook {
+                st.stuck_after.max(h.timeout() + Duration::from_secs(1))
+            } else {
+                st.stuck_after
+            };
+            if let Some(hit) = key.as_ref().and_then(|k| st.cache.get(k)) {
+                st.shown = Some((target, hit));
+                st.requested = true;
+                changed = true;
+            } else if st.wanted_at.elapsed() >= self.preview_debounce
+                && let Some(w) = st.workers.try_start(now, limit)
+            {
+                st.requested = true;
+                st.wanted_worker = Some(w);
+                let (id, tx) = (st.latest_id, st.tx.clone());
+                let runner = Arc::clone(&self.preview_runner);
+                let away = Arc::clone(&self.away);
+                let cancel = Arc::clone(&st.cancel);
+                std::thread::spawn(move || {
+                    let uncached = std::cell::Cell::new(false);
+                    let result =
+                        preview_sched::guarded(|| match (&target.archive, &target.session) {
+                            (Some(a), _) if !a.file => Preview::Info(
+                                crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive")
+                                    .into(),
+                            ),
+                            (Some(a), _) => away_note(&away, &a.sess.path).unwrap_or_else(|| {
+                                // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
+                                let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
+                                archive_entry_preview(
+                                    &a.sess, &a.inner, &a.name, &runner, max, &cancel,
+                                )
+                            }),
+                            (None, Some(sess)) => {
+                                remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
+                            }
+                            (None, None) => {
+                                let (p, keep_out) = read_local(
+                                    &away,
+                                    &crate::cloud::is_not_downloaded,
+                                    &runner,
+                                    hook.as_ref(),
+                                    &target.path,
+                                    &cancel,
+                                );
+                                uncached.set(keep_out);
+                                p
+                            }
+                        });
+                    // a failed hook is not cached: it may work next time
+                    let key = key.filter(|_| !uncached.get());
+                    let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
+                });
+            } else if st.workers.locked() && st.shown_for_wanted().is_none() {
+                // say why nothing comes, instead of "reading" forever
+                st.shown = Some((
+                    target,
+                    Preview::Info(
+                        crate::i18n::t(
+                            "이전 미리보기 읽기가 끝나지 않아 기다리는 중 (느린 디스크·마운트)",
+                            "Waiting: earlier preview reads have not ended (slow disk or mount)",
+                        )
+                        .into(),
+                    ),
+                ));
+                changed = true;
+            }
+        }
+        if visible
+            && self.viewer.is_none()
+            && self.preview.shown_for_wanted().is_some()
+            && self.preview.wanted_at.elapsed() >= self.preview.ahead_delay
+        {
+            self.start_read_ahead();
+        }
+        changed
+    }
+
+    /// The cursor entry's cache key when it is a plain local file.
+    fn preview_key(&self, target: &PreviewTarget) -> Option<CacheKey> {
+        let panel = self.active_panel();
+        if panel.loading.is_some() {
+            return None;
+        }
+        let c = Self::local_file_candidate(panel, panel.current()?)?;
+        let rule = hook_for(&self.settings.preview, target).map(|h| h.id());
+        (c.path == target.path).then(|| c.key.with_rule(rule))
+    }
+
+    /// A local, plain-file entry as something to read and cache.
+    fn local_file_candidate(panel: &Panel, e: &crate::panel::Entry) -> Option<Candidate> {
+        if e.kind != EntryKind::File
+            || panel.location.session().is_some()
+            || panel.location.is_archive()
+        {
+            return None;
+        }
+        // the same path preview_target reads, so cache keys match it
+        let path = panel.entry_path(e);
+        let key = CacheKey::new(path.clone(), e.size, e.modified)?;
+        Some(Candidate { path, key })
+    }
+
+    /// The idle screen reads the file below the cursor, then the one above.
+    fn start_read_ahead(&mut self) {
+        let panel = self.active_panel();
+        if panel.loading.is_some()
+            || self.trash_views[self.active].is_some()
+            // the cursor of the popup moves, not the one of the panel behind it
+            || self.jump.is_some()
+            // (asked on every tick: before anything is gathered)
+            || self.preview.preloader.busy(self.preview.now())
+        {
+            return;
+        }
+        let at = panel.cursor;
+        let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| panel.entries.get(i))
+            .filter_map(|e| Self::local_file_candidate(panel, e))
+            // a hook runs only for the shown file, never ahead of the cursor
+            .filter(|c| self.settings.preview.find(&c.path).is_none())
+            .collect();
+        let st = &mut self.preview;
+        let now = st.now();
+        let Some((r, c)) = st.preloader.next(&cands, &st.cache, now, st.stuck_after) else {
+            return;
+        };
+        let (id, tx) = (st.latest_id, st.tx.clone());
+        let runner = Arc::clone(&self.preview_runner);
+        let away = Arc::clone(&self.away);
+        std::thread::spawn(move || {
+            let mut key = Some(c.key);
+            let result = preview_sched::guarded(|| {
+                let p = away_note(&away, &c.path).unwrap_or_else(|| runner(&c.path));
+                if is_away_note(&p) {
+                    key = None;
+                }
+                p
+            });
+            let target = PreviewTarget {
+                path: c.path,
+                session: None,
+                archive: None,
+            };
+            let _ = tx.send((id, target, result, key, PreviewRead::Ahead(r)));
+        });
+    }
+}

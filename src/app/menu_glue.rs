@@ -1,0 +1,361 @@
+//! The F9 menu and the lists opened from it.
+
+use super::*;
+
+/// Main menu entries (label prefixes are matched by tests).
+pub(super) const MENU_THEME: usize = 0;
+
+const MENU_HIDDEN: usize = 1;
+
+const MENU_KEYS: usize = 2;
+
+const MENU_RELOAD: usize = 3;
+
+const MENU_WARNINGS: usize = 4;
+
+const MENU_OPEN_WITH: usize = 5;
+
+pub(super) const MENU_FAVORITES: usize = 6;
+
+pub(super) const MENU_HISTORY: usize = 7;
+
+pub(super) const MENU_TREE: usize = 8;
+
+pub(super) const MENU_SORT: usize = 9;
+
+pub(super) const MENU_FIND: usize = 10;
+
+pub(super) const MENU_RENAME: usize = 11;
+
+pub(super) const MENU_COMPARE: usize = 12;
+
+pub(super) const MENU_DIRCMP: usize = 13;
+
+pub(super) const MENU_QUICK: usize = 14;
+
+pub(super) const MENU_FOLLOW: usize = 15;
+
+pub(super) const MENU_COLUMNS: usize = 16;
+
+pub(super) const MENU_JUMP: usize = 17;
+
+pub(super) const MENU_DIRJUMP: usize = 18;
+
+pub(super) const MENU_JOBS: usize = 19;
+
+pub(super) const MENU_FAILURES: usize = 20;
+
+pub(super) const MENU_ALIASES: usize = 21;
+
+pub(super) const MENU_PALETTE: usize = 22;
+
+pub(super) const MENU_PURGE: usize = 23;
+
+pub(super) const MENU_PLACES: usize = 24;
+
+pub(super) const MENU_SUBSHELL: usize = 25;
+
+impl App {
+    pub fn open_main_menu(&mut self) {
+        use crate::i18n::t;
+        let mut warnings = crate::i18n::t("설정 경고 보기", "View config warnings").to_string();
+        if !self.settings.warnings.is_empty() {
+            warnings.push_str(&format!(" ({})", self.settings.warnings.len()));
+        }
+        let mut items: Vec<String> = [
+            crate::i18n::t("테마 선택", "Choose theme"),
+            crate::i18n::t("숨김 파일 보기 토글", "Toggle hidden files"),
+            crate::i18n::t("키 설정 보기", "View key settings"),
+            crate::i18n::t("설정 다시 읽기", "Reload config"),
+        ]
+        .map(String::from)
+        .to_vec();
+        items.push(warnings);
+        items.push(choose_program_title().to_string());
+        let of = |action| self.label_for(Context::Panel, action);
+        items.extend(
+            [
+                (t("즐겨찾기", "Favorites"), of(Action::Favorites)),
+                (t("최근 경로", "History"), of(Action::History)),
+                (t("디렉터리 트리", "Directory tree"), of(Action::Tree)),
+                (t("정렬", "Sort"), of(Action::Sort)),
+                (t("파일 찾기", "Find files"), of(Action::FindFiles)),
+                (t("이름 일괄 변경", "Rename many"), of(Action::MultiRename)),
+                (
+                    t("파일 내용 비교", "Compare files"),
+                    of(Action::CompareFiles),
+                ),
+                (t("폴더 비교", "Compare folders"), of(Action::CompareDirs)),
+                (t("빠른 보기", "Quick view"), of(Action::QuickView)),
+                (t("로그 따라가기", "Follow log"), of(Action::FollowLog)),
+                (
+                    t("열 구성 전환", "Next column set"),
+                    of(Action::CycleColumns),
+                ),
+                (t("파일 점프", "Jump to file"), of(Action::FileJump)),
+                (t("폴더 점프", "Jump to folder"), of(Action::DirJump)),
+                (t("작업 목록", "Job list"), of(Action::JobList)),
+                (t("실패 기록", "Failure log"), of(Action::FailureLog)),
+                (t("별칭 관리", "Aliases"), of(Action::Aliases)),
+                (
+                    t("명령 팔레트", "Command palette"),
+                    of(Action::CommandPalette),
+                ),
+                (
+                    t("영구 삭제", "Delete permanently"),
+                    of(Action::DeletePermanent),
+                ),
+                (
+                    t("드라이브·서버", "Drives & servers"),
+                    of(Action::Locations),
+                ),
+                (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
+            ]
+            .map(|(label, keys)| crate::leader::with_keys(label, keys)),
+        );
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
+            kind: MenuKind::Main,
+        });
+    }
+
+    /// Ctrl+S: the sort keys, the cursor on the current one (choosing it
+    /// again turns the order round).
+    pub(super) fn open_sort(&mut self) {
+        let now = self.active_panel().sort;
+        let items = crate::panel::SortKey::ALL
+            .iter()
+            .map(|&k| {
+                if k == now.key {
+                    format!("✓ {}", now.label())
+                } else {
+                    format!("  {}", k.label())
+                }
+            })
+            .collect();
+        let at = crate::panel::SortKey::ALL
+            .iter()
+            .position(|&k| k == now.key)
+            .unwrap_or(0);
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("정렬", "Sort"), items, at),
+            kind: MenuKind::Sort,
+        });
+    }
+
+    pub(super) fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.server_actions_left(&key) {
+            return;
+        }
+        if self.server_list_key(&key) || self.location_menu_typed(&key) {
+            return;
+        }
+        let in_favorites = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::Favorites)
+        );
+        if in_favorites
+            && let KeyCode::Char(c @ '1'..='9') = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.favorites_digit(c as usize - '0' as usize);
+            return;
+        }
+        match self.settings.keymap.lookup(Context::Menu, &key) {
+            Some(action) => self.menu_action(action),
+            None if in_favorites => {
+                self.open_leader(&key, Context::Favorites);
+            }
+            None => {}
+        }
+    }
+
+    /// A menu-context action on the open menu (also from the favorites'
+    /// leader menu).
+    pub(super) fn menu_action(&mut self, action: Action) {
+        let in_favorites = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::Favorites)
+        );
+        if in_favorites {
+            let row = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
+            if self.favorites_menu_action(action, row) {
+                return;
+            }
+        }
+        let Some(open) = self.menu.as_mut() else {
+            return;
+        };
+        let before = open.menu.cursor;
+        let event = open.menu.apply(action);
+        let theme_names = match &open.kind {
+            MenuKind::Theme(names) => Some(names.clone()),
+            MenuKind::Main => None,
+            MenuKind::Favorites => {
+                match event {
+                    MenuEvent::Chosen(0) => {
+                        self.menu = None;
+                        self.add_favorite();
+                    }
+                    MenuEvent::Chosen(i) => {
+                        let entry = self.favorites.entries().get(i - 1).cloned();
+                        self.menu = None;
+                        if let Some(e) = entry {
+                            self.go_to_entry(e);
+                        }
+                    }
+                    MenuEvent::Delete(i) if i > 0 => self.delete_favorite(i),
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+            MenuKind::Sort => {
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(&key) = crate::panel::SortKey::ALL.get(i) {
+                            self.sort_by(key);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+            MenuKind::CopyPath(choices) => {
+                let choices = choices.clone();
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(&(format, sep)) = choices.get(i) {
+                            self.copy_paths_as(format, sep);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+            MenuKind::History(paths) => {
+                let paths = paths.clone();
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(p) = paths.get(i) {
+                            self.go_to_place(p.clone());
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+            MenuKind::ServerActions { .. } => {
+                self.server_actions_event(event);
+                return;
+            }
+            MenuKind::Location { panel, rows, .. } => {
+                use crate::locations::Row;
+                let panel = *panel;
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        let row = rows.get(i).cloned();
+                        self.menu = None;
+                        match row {
+                            Some(Row::Local) => self.switch_local(panel),
+                            Some(Row::Drive(d)) => self.go_to_drive(panel, d.root),
+                            Some(Row::Host { server, .. } | Row::Server { server, .. }) => {
+                                self.connect_server(panel, server, None)
+                            }
+                            Some(Row::Rule) | None => {}
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => self.step_over_rule(before),
+                }
+                return;
+            }
+            MenuKind::OpenWith {
+                path,
+                choices,
+                session,
+            } => {
+                let (path, choices, session) = (path.clone(), choices.clone(), session.clone());
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(c) = choices.get(i) {
+                            self.run_choice(c, path, session);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+        };
+        match (event, theme_names) {
+            (MenuEvent::Moved, Some(names)) => {
+                let cursor = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
+                if let Some(n) = names.get(cursor) {
+                    self.preview_theme(n);
+                }
+            }
+            (MenuEvent::Cancelled, kind) => {
+                self.menu = None;
+                if kind.is_some() {
+                    self.apply_theme();
+                }
+            }
+            (MenuEvent::Chosen(i), Some(names)) => {
+                self.menu = None;
+                if let Some(n) = names.get(i) {
+                    self.commit_theme(n);
+                }
+            }
+            (MenuEvent::Chosen(i), None) => {
+                self.menu = None;
+                match i {
+                    MENU_THEME => self.open_theme_menu(),
+                    MENU_HIDDEN => self.panel_action(Action::ToggleHidden),
+                    MENU_KEYS => self.open_key_settings(),
+                    MENU_RELOAD => self.reload_config(),
+                    MENU_WARNINGS => self.open_warnings(),
+                    MENU_OPEN_WITH => self.panel_action(Action::OpenWith),
+                    MENU_FAVORITES => self.panel_action(Action::Favorites),
+                    MENU_HISTORY => self.panel_action(Action::History),
+                    MENU_TREE => self.panel_action(Action::Tree),
+                    MENU_SORT => self.open_sort(),
+                    MENU_FIND => self.panel_action(Action::FindFiles),
+                    MENU_RENAME => self.panel_action(Action::MultiRename),
+                    MENU_COMPARE => self.panel_action(Action::CompareFiles),
+                    MENU_DIRCMP => self.panel_action(Action::CompareDirs),
+                    MENU_QUICK => self.panel_action(Action::QuickView),
+                    MENU_FOLLOW => self.panel_action(Action::FollowLog),
+                    MENU_COLUMNS => self.panel_action(Action::CycleColumns),
+                    MENU_JUMP => self.panel_action(Action::FileJump),
+                    MENU_DIRJUMP => self.panel_action(Action::DirJump),
+                    MENU_JOBS => self.open_job_list(),
+                    MENU_ALIASES => self.panel_action(Action::Aliases),
+                    MENU_FAILURES => self.panel_action(Action::FailureLog),
+                    MENU_PALETTE => {
+                        self.panel_action(Action::CommandPalette);
+                        // the Enter that chose it may be held: it must not
+                        // run the first row
+                        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+                    }
+                    MENU_PURGE => self.panel_action(Action::DeletePermanent),
+                    MENU_PLACES => self.panel_action(Action::Locations),
+                    MENU_SUBSHELL => self.panel_action(Action::Subshell),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -340,6 +340,48 @@ impl App {
         self.open_favorites(row);
         self.status = status;
     }
+
+    /// Whether a favorites save is still in flight.
+    pub fn favorites_saving(&self) -> bool {
+        self.fav_pending.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether the last favorites save that ended had failed.
+    pub fn favorites_unsaved(&self) -> bool {
+        self.fav_unsaved.load(Ordering::SeqCst)
+    }
+
+    /// Wait (at most `max`) for favorites saves still in flight, before
+    /// the program ends, and try what failed once more, waiting longer for
+    /// another hdir's lock. `false` when that did not finish or failed too.
+    pub fn flush_favorites(&mut self, max: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
+            return false;
+        }
+        loop {
+            while self.fav_pending.load(Ordering::SeqCst) > 0 {
+                if start.elapsed() >= max {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !self.fav_unsaved.load(Ordering::SeqCst) {
+                return true;
+            }
+            // only a lock that was not had is worth waiting for again: an IO
+            // error (a full disk, a read-only folder) has had its tries
+            let left = max.saturating_sub(start.elapsed());
+            if self.fav_retried
+                || !self.fav_locked_out.load(Ordering::SeqCst)
+                || left.is_zero()
+                || !self.retry_favorites(left)
+            {
+                return false;
+            }
+            self.fav_retried = true;
+        }
+    }
 }
 
 #[cfg(test)]

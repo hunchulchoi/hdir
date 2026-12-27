@@ -379,7 +379,7 @@
 | `gitcloud.rs`, `cloud.rs` | §7 |
 | `compare_view.rs`, `diff.rs` | diff 화면. 두 파일 대신 두 내용을 받는 입구를 더한다 |
 | `cron_view.rs`, `cron_run.rs`, `app/cron_glue.rs` | 창, 작업 스레드와 `CloseGuard`, 바뀜 결과 알림, 시험용 가짜 실행기 |
-| `app/services_glue.rs`, `App::run_monitor` | 터미널 넘기기 |
+| `app/services_glue.rs`, `app/sysmon_glue.rs`의 `run_monitor` | 터미널 넘기기 |
 | 휴지통, 확인 창, 실패 상자, 편집기 실행 | 그대로 |
 
 | 새 파일 | 내용 |

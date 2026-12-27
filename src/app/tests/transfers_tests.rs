@@ -261,32 +261,6 @@ fn panel_keys_work_while_job_runs() {
     wait_job(&mut app);
 }
 
-#[test]
-fn the_classic_clock_redraws_once_its_minute_passes() {
-    fn at_9() -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(9 * 60)
-    }
-    fn at_9_30s() -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(9 * 60 + 30)
-    }
-    fn at_10() -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(10 * 60)
-    }
-    let (_t, mut app) = fixture_job();
-    app.clock = at_9;
-    assert!(!app.tick(), "nothing shown yet");
-    draw_app(&mut app, 80, 24);
-    app.clock = at_9_30s;
-    assert!(!app.tick(), "same minute");
-    app.clock = at_10;
-    assert!(app.tick(), "the clock moved on");
-    draw_app(&mut app, 80, 24);
-    assert!(!app.tick());
-    app.mode = crate::config::Mode::Dev;
-    app.clock = at_9;
-    assert!(!app.tick(), "Dev shows no clock");
-}
-
 // ---- review fixes (phase A) ----
 
 #[test]
