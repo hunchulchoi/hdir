@@ -725,6 +725,9 @@ impl App {
                     if let Some(back) = self.viewer_back.as_mut() {
                         back.viewer.set_mask_env(self.settings.mask_env);
                     }
+                    if let Some(search) = self.search.as_mut() {
+                        search.set_mask_env(self.settings.mask_env);
+                    }
                 }
                 self.settings_reloaded();
                 self.start_history();

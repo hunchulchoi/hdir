@@ -54,12 +54,13 @@ impl App {
             self.search_flags.regex = false;
         }
         let results_left = self.active == 0;
+        let mask_env = self.settings.mask_env;
         let spawned = match session {
-            Some(s) => Ok(crate::search_view::SearchView::spawn_remote(
-                s, root, pattern, text, hidden, flags,
+            Some(s) => Ok(crate::search_view::SearchView::spawn_remote_env(
+                s, root, pattern, text, hidden, flags, mask_env,
             )),
-            None => crate::search_view::SearchView::spawn_flagged(
-                root, pattern, text, hidden, flags, slots,
+            None => crate::search_view::SearchView::spawn_flagged_env(
+                root, pattern, text, hidden, flags, slots, mask_env,
             ),
         };
         match spawned {

@@ -584,6 +584,94 @@ fn mask_assignment(exported: bool, key: &str, rhs: &str) -> (String, MaskState) 
     }
 }
 
+/// Stateful line-by-line `.env` masker (shared by whole-slice masking and
+/// streaming content search).
+#[derive(Debug, Clone)]
+pub struct LineMasker {
+    state: MaskState,
+    from_middle: bool,
+}
+
+impl LineMasker {
+    pub fn new(from_middle: bool) -> Self {
+        Self {
+            state: MaskState::Normal,
+            from_middle,
+        }
+    }
+
+    pub fn mask_line(&mut self, line: &str) -> String {
+        match self.state {
+            MaskState::InQuote(q) => {
+                if let Some(end) = find_closing_quote(line, q) {
+                    let after = line[end + 1..].trim();
+                    if after.is_empty() || after.starts_with('#') {
+                        self.state = MaskState::Normal;
+                    }
+                }
+                MASK.to_string()
+            }
+            MaskState::InBackslash => {
+                if !trailing_backslash_odd(line) {
+                    self.state = MaskState::Normal;
+                }
+                MASK.to_string()
+            }
+            MaskState::InPem => {
+                if is_pem_end(line) {
+                    self.state = MaskState::Normal;
+                }
+                MASK.to_string()
+            }
+            MaskState::Normal => {
+                let effective = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+                let trimmed = effective.trim();
+                if trimmed.is_empty() {
+                    return line.to_string();
+                }
+                if is_pem_begin(trimmed) {
+                    self.state = MaskState::InPem;
+                    return MASK.to_string();
+                }
+                if !self.from_middle
+                    && let Some(after_hash) = trimmed.strip_prefix('#')
+                {
+                    if after_hash.trim().is_empty() {
+                        return "#".to_string();
+                    }
+                    if let Some((exported, key, rhs, space_before_eq)) =
+                        split_assignment_raw(after_hash)
+                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
+                    {
+                        let prefix = if exported {
+                            format!("# export {key}=")
+                        } else {
+                            format!("# {key}=")
+                        };
+                        return if is_empty_rhs(rhs) {
+                            prefix
+                        } else {
+                            format!("{prefix}{MASK}")
+                        };
+                    }
+                    // Fail closed on all non-assignment comments (may hold
+                    // pasted URLs, credentials, or secret notes).
+                    return MASK.to_string();
+                }
+                if let Some((exported, key, rhs, space_before_eq)) = split_assignment_raw(effective)
+                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
+                {
+                    let (masked, next) = mask_assignment(exported, key, rhs);
+                    self.state = next;
+                    masked
+                } else {
+                    MASK.to_string()
+                }
+            }
+        }
+    }
+}
+
 /// Mask secret values in `.env` lines from the beginning of a file.
 pub fn mask_lines(lines: &[String]) -> Vec<String> {
     mask_lines_from(lines, false)
@@ -596,80 +684,8 @@ pub fn mask_lines(lines: &[String]) -> Vec<String> {
 /// non-blank line without a clear `KEY=` prefix (including `# ...` lines) is
 /// masked in full.
 pub fn mask_lines_from(lines: &[String], from_middle: bool) -> Vec<String> {
-    let mut out = Vec::with_capacity(lines.len());
-    let mut state = MaskState::Normal;
-    for line in lines {
-        match state {
-            MaskState::InQuote(q) => {
-                out.push(MASK.to_string());
-                if let Some(end) = find_closing_quote(line, q) {
-                    let after = line[end + 1..].trim();
-                    if after.is_empty() || after.starts_with('#') {
-                        state = MaskState::Normal;
-                    }
-                }
-            }
-            MaskState::InBackslash => {
-                out.push(MASK.to_string());
-                if !trailing_backslash_odd(line) {
-                    state = MaskState::Normal;
-                }
-            }
-            MaskState::InPem => {
-                out.push(MASK.to_string());
-                if is_pem_end(line) {
-                    state = MaskState::Normal;
-                }
-            }
-            MaskState::Normal => {
-                let effective = line.strip_prefix('\u{FEFF}').unwrap_or(line);
-                let trimmed = effective.trim();
-                if trimmed.is_empty() {
-                    out.push(line.clone());
-                    continue;
-                }
-                if is_pem_begin(trimmed) {
-                    out.push(MASK.to_string());
-                    state = MaskState::InPem;
-                    continue;
-                }
-                if !from_middle && let Some(after_hash) = trimmed.strip_prefix('#') {
-                    if after_hash.trim().is_empty() {
-                        out.push("#".to_string());
-                    } else if let Some((exported, key, rhs, space_before_eq)) =
-                        split_assignment_raw(after_hash)
-                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
-                    {
-                        let prefix = if exported {
-                            format!("# export {key}=")
-                        } else {
-                            format!("# {key}=")
-                        };
-                        if is_empty_rhs(rhs) {
-                            out.push(prefix);
-                        } else {
-                            out.push(format!("{prefix}{MASK}"));
-                        }
-                    } else {
-                        // Fail closed on all non-assignment comments (may hold
-                        // pasted URLs, credentials, or secret notes).
-                        out.push(MASK.to_string());
-                    }
-                    continue;
-                }
-                if let Some((exported, key, rhs, space_before_eq)) = split_assignment_raw(effective)
-                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
-                {
-                    let (masked, next) = mask_assignment(exported, key, rhs);
-                    out.push(masked);
-                    state = next;
-                } else {
-                    out.push(MASK.to_string());
-                }
-            }
-        }
-    }
-    out
+    let mut masker = LineMasker::new(from_middle);
+    lines.iter().map(|line| masker.mask_line(line)).collect()
 }
 
 #[cfg(test)]
