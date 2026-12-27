@@ -24,15 +24,27 @@ impl App {
         };
         let path = config::config_file(&dir);
         self.pending_edit = None;
-        if std::fs::symlink_metadata(&path).is_ok() {
-            self.edit_or_sudoedit(path);
-        } else {
+        // (on the UI thread, as F4's check is: `why_not` holds this off while
+        // the folder does not answer)
+        if path.is_dir() {
+            self.status = Some(crate::tr!(
+                "{}: 폴더라 편집할 수 없음",
+                "{}: a folder, it cannot be edited",
+                path.display()
+            ));
+            return;
+        }
+        // decided here alone: the worker makes no file that was there now
+        let create = std::fs::symlink_metadata(&path).is_err();
+        if create {
             self.queue_edit(&path);
+        } else {
+            self.edit_or_sudoedit(path);
         }
         let local = !self.active_panel().location.is_remote();
         if let Some(job) = self.pending_edit.as_mut() {
             job.listed &= local;
-            job.config = Some(dir);
+            job.config = Some(ConfigEdit { dir, create });
         }
     }
 
@@ -43,7 +55,9 @@ impl App {
         }
         self.config_reread = false;
         self.reload_config();
-        // (refused: it says why, and the note is not for a later reload)
+        // the note goes with the answer of this reload, not of one that was
+        // under way before (refused: it says why, and the note beside it)
+        self.config_telling = self.config_note.take();
         if self.task.is_none() {
             self.tell_config_note();
         }
@@ -52,7 +66,7 @@ impl App {
     /// The reload has answered: what the edit had to say goes with it, and
     /// after a warning, which a long path must not push out of sight.
     pub(super) fn tell_config_note(&mut self) {
-        if let Some(note) = self.config_note.take() {
+        if let Some(note) = self.config_telling.take() {
             let warned = !self.settings.warnings.is_empty();
             self.status = Some(match self.status.take() {
                 Some(answer) if warned => format!("{answer} · {note}"),
@@ -247,27 +261,26 @@ impl App {
                     hands.discard();
                 }
                 let made = match &job.config {
-                    Some(dir) => match config::create_starter(dir) {
+                    Some(ConfigEdit { dir, create: true }) => match config::create_starter(dir) {
                         Ok(made) => made,
                         // (the editor was not started)
                         Err(why) => return (Err(why), None),
                     },
-                    None => false,
+                    _ => None,
                 };
                 let came = (hands.editor)(&job.argv);
                 // an editor that never ran leaves nothing behind
-                if made
-                    && let (Some(dir), Err(e)) = (&job.config, &came)
+                if let (Some(file), Err(e)) = (&made, &came)
                     && crate::editor::did_not_start(e)
                 {
-                    let _ = std::fs::remove_file(config::config_file(dir));
+                    let _ = std::fs::remove_file(file);
                     return (came, None);
                 }
                 let ran = came
                     .as_ref()
                     .err()
                     .is_none_or(|e| !crate::editor::did_not_start(e));
-                (came, ran.then_some(made))
+                (came, ran.then_some(made.is_some()))
             },
             move |app, (job, remote), came, left| {
                 // `ran`: the editor did, and whether the file was made for it
@@ -275,14 +288,13 @@ impl App {
                     Some((came, ran)) => (Some(came), ran),
                     None => (None, None),
                 };
-                let outcome = left.map(|()| or_not_run(came));
-                // (read again only after an editor that ran)
-                let after = match (&job.config, ran, &outcome) {
-                    (Some(dir), Some(made), Ok(_)) => Some((config::config_file(dir), made)),
-                    _ => None,
-                };
-                let failed = outcome.as_ref().ok().and_then(|r| r.clone().err());
-                app.edited(job, remote, &from, outcome);
+                // read again after an editor that ran, whether or not the
+                // screen came back: it may have saved
+                let after = (job.config.as_ref().zip(ran))
+                    .map(|(edit, made)| (config::config_file(&edit.dir), made));
+                let failed = came.as_ref().and_then(|r| r.clone().err());
+                let unrestored = left.as_ref().err().map(restore_failed);
+                app.edited(job, remote, &from, left.map(|()| or_not_run(came)));
                 let Some((path, made)) = after else {
                     return;
                 };
@@ -293,7 +305,7 @@ impl App {
                         path.display()
                     )
                 });
-                let said: Vec<String> = made.into_iter().chain(failed).collect();
+                let said: Vec<String> = [made, failed, unrestored].into_iter().flatten().collect();
                 app.config_note = (!said.is_empty()).then(|| said.join(" · "));
                 app.config_reread = true;
                 app.reread_edited_config();
@@ -350,7 +362,7 @@ impl App {
         let mut status = match outcome {
             Ok(Ok(())) => crate::tr!("편집 완료: {name}", "Edited: {name}"),
             Ok(Err(msg)) => msg,
-            Err(e) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
+            Err(e) => restore_failed(&e),
         };
         if let Some(ctx) = remote {
             // Even after an editor error the user may have saved: a worker
@@ -363,4 +375,8 @@ impl App {
         }
         self.status = Some(status);
     }
+}
+
+fn restore_failed(e: &std::io::Error) -> String {
+    crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}")
 }

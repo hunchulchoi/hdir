@@ -465,6 +465,12 @@ impl App {
         self.start.settings || self.start.favorites || self.start.aliases || self.start.visits
     }
 
+    /// A start whose favorites have not come.
+    #[cfg(test)]
+    pub(super) fn leave_favorites_unread(&mut self) {
+        self.start.favorites = true;
+    }
+
     /// The settings are not known, nor what they allow.
     pub(super) fn starts_blind(&self) -> bool {
         self.start.settings

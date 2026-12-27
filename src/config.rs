@@ -1739,12 +1739,24 @@ pub fn starter_text() -> String {
 }
 
 /// Make `<dir>/config.toml` (and the folder) with [`starter_text`], private as
-/// the other files hdir writes there. `false` when something is at that path
-/// already, a link included: it is neither followed nor written.
-pub fn create_starter(dir: &Path) -> Result<bool, String> {
-    use std::io::Write;
+/// the other files hdir writes there and owned as they are ([`Heir`]): the
+/// path of the file made. `None` when something is at that path already, a
+/// link included: it is neither followed nor written. Blocking.
+///
+/// [`Heir`]: crate::platform::Heir
+pub fn create_starter(dir: &Path) -> Result<Option<PathBuf>, String> {
+    // (first: a file that is there needs nothing of its folder)
+    if std::fs::symlink_metadata(config_file(dir)).is_ok() {
+        return Ok(None);
+    }
     make_dir(dir)?;
-    let file = config_file(&real_dir(dir)?);
+    let real = real_dir(dir)?;
+    let heir = crate::platform::Heir::of(&real);
+    create_starter_as(&config_file(&real), heir)
+}
+
+fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<PathBuf>, String> {
+    use std::io::Write;
     let failed = |e: std::io::Error| {
         crate::tr!(
             "{} 생성 실패: {e}",
@@ -1752,17 +1764,18 @@ pub fn create_starter(dir: &Path) -> Result<bool, String> {
             file.display()
         )
     };
-    let mut made = match crate::platform::create_private_file(&file) {
+    let mut made = match crate::platform::create_private_file(file) {
         Ok(f) => f,
         // (Windows says something else for a folder in the way)
-        Err(_) if std::fs::symlink_metadata(&file).is_ok() => return Ok(false),
+        Err(_) if std::fs::symlink_metadata(file).is_ok() => return Ok(None),
         Err(e) => return Err(failed(e)),
     };
     if let Err(e) = made.write_all(starter_text().as_bytes()) {
-        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(file);
         return Err(failed(e));
     }
-    Ok(true)
+    heir.give(&made);
+    Ok(Some(file.to_path_buf()))
 }
 
 /// Persist `theme.<mode> = name` into `<dir>/config.toml` (created if missing;
@@ -2694,12 +2707,51 @@ cmd = "x {}"
     fn cfgedit_create_starter_makes_only_a_missing_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("새 '폴더'").join("hdir");
-        assert_eq!(create_starter(&dir), Ok(true));
         let file = config_file(&dir);
+        assert_eq!(create_starter(&dir), Ok(Some(file.clone())));
         assert_eq!(fs::read_to_string(&file).unwrap(), starter_text());
         fs::write(&file, "mine").unwrap();
-        assert_eq!(create_starter(&dir), Ok(false));
+        assert_eq!(create_starter(&dir), Ok(None));
         assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn cfgedit_create_starter_leaves_whatever_is_at_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = config_file(tmp.path());
+        fs::create_dir(&file).unwrap();
+        assert_eq!(create_starter(tmp.path()), Ok(None));
+        assert!(file.is_dir());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&file).unwrap();
+            let target = tmp.path().join("없는 'a' b.toml");
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert_eq!(create_starter(tmp.path()), Ok(None));
+            assert!(file.is_symlink() && !target.exists());
+        }
+    }
+
+    /// As [`a_new_private_file_goes_to_the_heir_of_its_folder`].
+    #[cfg(unix)]
+    #[test]
+    fn cfgedit_the_starter_goes_to_the_heir_of_its_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let usual = fs::metadata(d.path()).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many groups as said.
+        let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let Some(&other) = groups[..n.max(0) as usize].iter().find(|&&g| g != usual) else {
+            eprintln!("skipped: no second group");
+            return;
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let heir = crate::platform::Heir::to(unsafe { libc::geteuid() }, other);
+        let file = config_file(d.path());
+        assert_eq!(create_starter_as(&file, heir), Ok(Some(file.clone())));
+        let made = fs::metadata(&file).unwrap();
+        assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
     }
 
     #[test]

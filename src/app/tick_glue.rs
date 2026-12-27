@@ -863,6 +863,8 @@ impl App {
                 self.notice_stranded(&msg, &done.stranded);
             }
             _ => {
+                // (a reload that died: its note is not for another one)
+                self.config_telling = None;
                 let mut msg =
                     crate::i18n::t("오류: 작업이 중단됨", "Error: operation aborted").to_string();
                 if let Some(id) = queued {

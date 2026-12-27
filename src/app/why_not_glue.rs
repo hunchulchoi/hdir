@@ -122,8 +122,9 @@ impl App {
             EditConfig if self.config_dir.is_none() => {
                 Some(t("설정 폴더를 알 수 없음", "The config folder is unknown").into())
             }
+            // (the file is looked at on the UI thread)
             EditConfig => self
-                .starts_blind()
+                .config_hangs()
                 .then(|| super::start_glue::not_answering().into()),
 
             // the entry under the cursor
