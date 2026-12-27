@@ -67,6 +67,7 @@ impl App {
         let every = crate::docker_run::LIST_EVERY;
         let mut pane = DockerPane::open_counted(transport, every, &self.list_readers);
         pane.full = self.tool_sizes.full(Kind::Docker);
+        pane.by_stack = !self.docker_flat;
         self.docker = Some(pane);
     }
 
@@ -82,6 +83,7 @@ impl App {
             return;
         };
         let out = pane.key(key, &self.settings.keymap);
+        self.docker_flat = !pane.by_stack;
         self.docker_outcome(out);
         // (the question a letter opened is not answered by its repeat)
         if matches!(key.code, KeyCode::Char(_)) {
