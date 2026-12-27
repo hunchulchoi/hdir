@@ -1,8 +1,10 @@
-//! Comparing two `.env` files by variable (HDIR-441). Pure: no IO, no drawing.
+//! Comparing two `.env` files by variable, and putting one of them into the
+//! other file (HDIR-441). Pure: no IO, no drawing.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::envfile::{EnvDoc, LineKind};
+use crate::envfile::{EnvDoc, LineKind, way_out};
+use crate::i18n::t;
 
 /// How a variable stands. The order is the order of the rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,6 +187,133 @@ pub fn compare(left: &EnvDoc, right: &EnvDoc) -> Vec<Row> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+/// What putting a variable into the other file does there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Replace,
+    Add,
+    /// `KEY=` only: the target is a template.
+    AddName,
+}
+
+/// The target as it is to be.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Put {
+    pub bytes: Vec<u8>,
+    pub how: How,
+    /// How often the name was active in the target.
+    pub times: usize,
+    /// A commented line of the name stays beside the added one.
+    pub commented: bool,
+}
+
+/// Never the bytes: they hold the values.
+impl std::fmt::Debug for Put {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Put({:?})", self.how)
+    }
+}
+
+/// The active lines of `name`: where each is and its value.
+fn active<'a>(doc: &'a EnvDoc, name: &str) -> Vec<(usize, &'a str)> {
+    doc.items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            LineKind::Entry { key, value, .. } if key == name => Some((i, value.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The active lines of all other names, in order.
+fn others<'a>(doc: &'a EnvDoc, name: &str) -> Vec<(&'a str, &'a str)> {
+    doc.items
+        .iter()
+        .filter_map(|item| match item {
+            LineKind::Entry { key, value, .. } if key != name => {
+                Some((key.as_str(), value.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `target` with the variable `name` of `source` in it: the last active line
+/// gets the value as `source` writes it, else the line of `source` is added at the end. Into a
+/// `template` only a missing name goes, as `KEY=`. `Err`: why not (never with
+/// a value).
+pub fn put(source: &EnvDoc, target: &EnvDoc, name: &str, template: bool) -> Result<Put, String> {
+    let Some(&(from, value)) = active(source, name).last() else {
+        return Err(t("주는 쪽에 값이 없음", "The giving side has no value").into());
+    };
+    let there = active(target, name);
+    let last = there.last().copied();
+    if last.is_some_and(|(_, v)| v == value) {
+        return Err(t("양쪽이 이미 같음", "Both are the same already").into());
+    }
+    if template && last.is_some() {
+        return Err(t(
+            "템플릿 파일에는 값을 쓰지 않음 (없는 이름만 추가)",
+            "No value goes into a template (only a missing name)",
+        )
+        .into());
+    }
+    if let Some(why) = source.edit_refusal(from) {
+        return Err(why);
+    }
+    let unwritable = || -> String {
+        let out = way_out();
+        crate::tr!(
+            "그대로 옮길 수 없는 값: {out}",
+            "This value cannot be carried over as it is: {out}"
+        )
+    };
+    let mut next = target.clone();
+    let how = match last {
+        Some((at, _)) => {
+            if let Some(why) = next.edit_refusal(at) {
+                return Err(why);
+            }
+            next.take_value(at, source, from).ok_or_else(unwritable)?;
+            How::Replace
+        }
+        None => {
+            let (added, how) = match template {
+                true => (next.add_names(source, &[from])?, How::AddName),
+                false => (next.add_from(source, &[from])?, How::Add),
+            };
+            if added == 0 {
+                return Err(unwritable());
+            }
+            how
+        }
+    };
+    let text = next.serialize();
+    if text.len() as u64 > crate::env_run::MAX_BYTES {
+        return Err(crate::env_run::too_large());
+    }
+    // what is read back has to be what was compared, and the rest as it was
+    let want = if template { "" } else { value };
+    let read = EnvDoc::parse(&text);
+    if active(&read, name).last().map(|a| a.1) != Some(want)
+        || others(&read, name) != others(target, name)
+    {
+        return Err(unwritable());
+    }
+    let commented = last.is_none()
+        && target
+            .items
+            .iter()
+            .any(|i| matches!(i, LineKind::Disabled { key, .. } if key == name));
+    Ok(Put {
+        bytes: text.into_bytes(),
+        how,
+        times: there.len(),
+        commented,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +483,162 @@ mod tests {
         assert_eq!(flaws(&EnvDoc::parse(l)).joined, ["A"]);
         // a value that goes on with no name in it is nothing to say
         assert!(flaws(&EnvDoc::parse("A=foo\\\nbar\n")).joined.is_empty());
+    }
+
+    fn moved(
+        source: &str,
+        target: &str,
+        template: bool,
+    ) -> Result<(String, How, usize, bool), String> {
+        let (s, t) = (EnvDoc::parse(source), EnvDoc::parse(target));
+        put(&s, &t, "A", template).map(|p| {
+            let text = String::from_utf8(p.bytes).unwrap();
+            (text, p.how, p.times, p.commented)
+        })
+    }
+
+    #[test]
+    fn put_replaces_the_last_active_line_or_adds_one_at_the_end() {
+        for (source, target, want, how) in [
+            ("A=2", "A=1", "A=2", How::Replace),
+            ("export A=2", "A=1 # c\n", "A=2 # c\n", How::Replace),
+            (
+                "A=2",
+                "\u{feff}export A=1\r\n",
+                "\u{feff}export A=2\r\n",
+                How::Replace,
+            ),
+            ("A=2", "A=0\nA=1\nB=1\n", "A=0\nA=2\nB=1\n", How::Replace),
+            ("A=2\r\n", "B=1", "B=1\nA=2\n", How::Add),
+            (
+                "A='a b' # why\n",
+                "B=1\r\n",
+                "B=1\r\nA='a b' # why\r\n",
+                How::Add,
+            ),
+            ("A=2", "", "A=2\n", How::Add),
+            ("A=", "A=1", "A=", How::Replace),
+        ] {
+            let got = moved(source, target, false).unwrap();
+            assert_eq!(
+                (got.0.as_str(), got.1),
+                (want, how),
+                "{source:?} {target:?}"
+            );
+        }
+        assert_eq!(moved("A=2", "A=0\nA=1\n", false).unwrap().2, 2);
+        assert!(moved("A=2", "# A=1\n", false).unwrap().3);
+        assert!(!moved("A=2", "A=1\n# A=1\n", false).unwrap().3);
+    }
+
+    #[test]
+    fn put_into_a_template_is_the_name_alone() {
+        let got = moved("export A=hush # hush\n", "B=1\n", true).unwrap();
+        assert_eq!((got.0.as_str(), got.1), ("B=1\nexport A=\n", How::AddName));
+        let why = moved("A=hush", "A=sample", true).unwrap_err();
+        assert!(why.contains("템플릿") && !why.contains("hush"), "{why}");
+    }
+
+    #[test]
+    fn put_refuses_with_a_reason_that_holds_no_value() {
+        for (source, target, want) in [
+            ("B=1", "A=hush", "주는 쪽에 값이 없음"),
+            ("# A=hush", "", "주는 쪽에 값이 없음"),
+            ("A='hush'", "A=hush", "이미 같음"),
+            ("A=\"hush\nx\"", "A=1", "여러 줄"),
+            ("A=hush", "A=\"1\n2\"", "여러 줄"),
+            ("A=\"hush\nx\"", "", "여러 줄"),
+            ("A=hush", "B=\"open", "닫히지 않은"),
+            ("A=hush", "B=-----BEGIN KEY-----\nabc", "키"),
+            ("A=\"hush", "A=1", "닫히지 않은"),
+            ("A=hush", "A=\"x\"y", "따옴표 뒤"),
+        ] {
+            let why = moved(source, target, false).unwrap_err();
+            assert!(why.contains(want), "{source:?} {target:?}: {why}");
+            assert!(!why.contains("hush"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_put_as_its_own_file_writes_it() {
+        for (source, target, want) in [
+            // plain text there: no variable here
+            ("A='ab$cdef'", "A=\"${OLD}\" # c\n", "A='ab$cdef' # c\n"),
+            ("A=\"p\\$HOME\"", "A=$OLD\n", "A=\"p\\$HOME\"\n"),
+            // a variable or a command there: here too
+            ("A=\"${HOST}:80\"", "A='x'\n", "A=\"${HOST}:80\"\n"),
+            ("A=$HOST", "export A=\"x\"\n", "export A=$HOST\n"),
+            ("A=\"`date`\" # why", "A=1\n", "A=\"`date`\"\n"),
+            ("A=~/x", "A='y'\r\n", "A=~/x\r\n"),
+            ("A = 'x y'", "A=1", "A='x y'"),
+            // what a shell would not take without quotes gets them
+            ("A = x y # c", "A=1", "A='x y'"),
+            ("A=it's", "A=1", "A=\"it's\""),
+            (
+                "A=http://x/?a=1&b=2",
+                "A=\"1\" # c",
+                "A='http://x/?a=1&b=2' # c",
+            ),
+            ("A=a\\b", "A=1", "A='a\\b'"),
+            ("A=a#b", "A=1", "A='a#b'"),
+            // (with a variable in it only as it stands does it mean the same)
+            ("A=$HOST x", "A=1", "A=$HOST x"),
+        ] {
+            let got = moved(source, target, false).unwrap();
+            assert_eq!(got.0, want, "{source:?} {target:?}");
+        }
+    }
+
+    #[test]
+    fn put_is_refused_when_another_name_would_change_by_it() {
+        // the added line would end the noted key: `abcD=` would be its last
+        // line and no variable any more
+        let target = "# -----BEGIN X-----\nB=1\nabcD=\nC=2\n";
+        let left = "A=\"-----END Q-----\"";
+        assert!(rows(target, "").iter().any(|r| r.name == "abcD"));
+        let why = moved(left, target, false).unwrap_err();
+        assert!(why.contains("그대로 옮길 수 없는"), "{why}");
+    }
+
+    #[test]
+    fn put_does_not_make_a_file_that_is_too_large_to_be_read_again() {
+        let max = crate::env_run::MAX_BYTES as usize;
+        let full = |n: usize| format!("B={}\n", "x".repeat(n - 3));
+        let add = "A=12345\n";
+        let fits = full(max - add.len());
+        assert_eq!(moved(add, &fits, false).unwrap().0.len(), max);
+        let why = moved(add, &full(max - add.len() + 1), false).unwrap_err();
+        assert!(why.contains("1 MiB"), "{why}");
+    }
+
+    #[test]
+    fn what_is_put_reads_as_the_value_that_was_compared() {
+        for value in [
+            "a b",
+            "x # y",
+            "p$HOME",
+            "q'\"r",
+            "한글 $(x) `y`",
+            "a\\b",
+            "~x y",
+            "",
+        ] {
+            let quoted = crate::envfile::format_value(value, crate::envfile::Quote::Double).1;
+            let source = format!("A={quoted}\n");
+            for target in [
+                "A=old\n",
+                "A='old'\n",
+                "A=\"old\"\n",
+                "A=\"${OLD}\"\n",
+                "B=1\n",
+            ] {
+                let text = moved(&source, target, false).unwrap().0;
+                let row = compare(&EnvDoc::parse(&source), &EnvDoc::parse(&text))
+                    .into_iter()
+                    .find(|r| r.name == "A")
+                    .unwrap();
+                assert_eq!(row.kind, Kind::Same, "{value:?} {target:?} {text:?}");
+            }
+        }
     }
 }

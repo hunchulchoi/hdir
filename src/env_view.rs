@@ -42,6 +42,8 @@ pub enum Verb {
     ToggleOff,
     Delete,
     Sync,
+    /// From the other file of a `.env` comparison.
+    Move,
 }
 
 impl Verb {
@@ -54,6 +56,7 @@ impl Verb {
             Verb::ToggleOff => crate::tr!(".env 주석 처리함: {key}", "Commented in .env: {key}"),
             Verb::Delete => crate::tr!(".env 삭제함: {key}", "Deleted from .env: {key}"),
             Verb::Sync => crate::tr!(".env 동기화함: {key}", "Synced .env: {key}"),
+            Verb::Move => crate::tr!("파일에 씀: {key}", "Written to the file: {key}"),
         }
     }
 }
@@ -156,6 +159,31 @@ impl PendingWrite {
             }),
         }
     }
+}
+
+/// Write `change` on a worker: one atomic write, which goes on to its end
+/// whoever waits for it.
+pub fn spawn_write(runner: Arc<dyn EnvRunner>, change: Change) -> PendingWrite {
+    let (tx, rx) = mpsc::channel();
+    let pending = PendingWrite {
+        rx,
+        path: change.path.clone(),
+        verb: change.verb,
+        key: change.key.clone(),
+    };
+    let _ = std::thread::Builder::new()
+        .name("hdir-env-write".into())
+        .spawn(move || {
+            let result = runner.write(&change.path, change.expected, &change.new_bytes);
+            let _ = tx.send(Done {
+                path: change.path,
+                verb: change.verb,
+                key: change.key,
+                bytes: change.new_bytes,
+                result,
+            });
+        });
+    pending
 }
 
 /// Ends a git question when it is dropped: nobody waits for its answer.
@@ -966,27 +994,7 @@ impl EnvPane {
         if self.busy() {
             return false;
         }
-        let runner = Arc::clone(&self.runner);
-        let (tx, rx) = mpsc::channel();
-        let pending = PendingWrite {
-            rx,
-            path: change.path.clone(),
-            verb: change.verb,
-            key: change.key.clone(),
-        };
-        let _ = std::thread::Builder::new()
-            .name("hdir-env-write".into())
-            .spawn(move || {
-                let result = runner.write(&change.path, change.expected, &change.new_bytes);
-                let _ = tx.send(Done {
-                    path: change.path,
-                    verb: change.verb,
-                    key: change.key,
-                    bytes: change.new_bytes,
-                    result,
-                });
-            });
-        self.write_rx = Some(pending);
+        self.write_rx = Some(spawn_write(Arc::clone(&self.runner), change));
         true
     }
 

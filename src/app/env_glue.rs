@@ -7,6 +7,7 @@ use super::*;
 use crate::env_run::{EnvRunner, LocalEnvRunner};
 use crate::env_view::{
     self, AuxDone, Change, DeleteAsk, Done, FormEvent, GitignoreAsk, Outcome, PermsAsk, SyncAsk,
+    Verb,
 };
 use crate::git_run::Reader;
 use crate::i18n::t;
@@ -346,6 +347,12 @@ impl App {
         let changed = !ended.is_empty();
         for done in ended {
             self.tell_env(&done);
+            if done.verb == Verb::Move
+                && done.result.is_ok()
+                && let Some(view) = self.env_compare.as_mut()
+            {
+                view.written(&done.path, &done.key);
+            }
             if let Some(pane) = self.env.as_mut()
                 && done.path.parent() == Some(pane.dir.as_path())
             {
@@ -387,12 +394,18 @@ impl App {
             .env
             .as_ref()
             .is_some_and(|p| done.path.parent() == Some(p.dir.as_path()));
-        let what = if here {
+        // (a comparison has two files: which one is always said)
+        let moved = done.verb == Verb::Move;
+        let what = if here && !moved {
             done.key.clone()
         } else {
             format!("{} ({})", done.key, done.path.display())
         };
         match &done.result {
+            Ok(_) if moved => {
+                let file = crate::dialog::middle(&crate::ui::tilde_path(&done.path), 40);
+                self.status = Some(done.verb.done(&format!("{} → {file}", done.key)));
+            }
             Ok(_) => self.status = Some(done.verb.done(&what)),
             Err(why) => {
                 let msg = crate::compare_view::sanitize(&why.message());
