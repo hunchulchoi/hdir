@@ -145,18 +145,18 @@ mod tests {
         What::Many,
     ];
 
-    /// A box that wide leaves the start of the name free; one more may not.
+    /// A box that wide leaves the start of the name free, and no wider one.
     #[test]
     fn what_fits_beside_a_row_does_not_cover_it() {
         for (width, x, w) in [(100, 1, 48), (100, 51, 48), (80, 41, 38), (60, 1, 58)] {
             let area = Rect::new(0, 0, width, 24);
             let row = Rect::new(x, 5, w, 1);
             let free = beside(area, row);
-            let at = place(area, row, (free, 10));
-            assert!(
-                at.x >= x + NAME.min(w) || at.right() <= x,
-                "{width} {x}: {at:?}"
-            );
+            let clear = |wide| {
+                let at = place(area, row, (wide, 10));
+                at.x >= x + NAME.min(w) || at.right() <= x
+            };
+            assert!(clear(free) && !clear(free + 1), "{width} {x}: {free}");
         }
     }
 

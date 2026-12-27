@@ -367,7 +367,7 @@ fn what_is_dim_is_what_would_be_refused() {
     open(&mut app);
     draw_app(&mut app, W, H);
     assert_eq!(why(&app, "삭제"), None);
-    select(&mut app, &["adir"]);
+    app.panels[0].selected.remove(OsStr::new("adir"));
     draw_app(&mut app, W, H);
     assert!(why(&app, "삭제").is_some_and(|w| w.contains("바뀌어")));
     // an empty trash
