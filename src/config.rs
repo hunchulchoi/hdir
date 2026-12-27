@@ -111,6 +111,9 @@ pub struct Config {
     /// `true` (default) or `false`: colours for the parts of a log line; see
     /// [`crate::logcolor`]. Read like `confirm_quit`.
     pub log_colors: Option<toml::Value>,
+    /// `true` (default) or `false`: hide `.env` values in preview and the F3
+    /// viewer; see [`crate::envfile`]. Read like `confirm_quit`.
+    pub mask_env: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
@@ -857,6 +860,9 @@ pub struct Settings {
     /// The `log_colors` setting: levels, times, addresses … of a log line in
     /// their own colours (default on).
     pub log_colors: bool,
+    /// The `mask_env` setting: hide secret `.env` values in preview and F3
+    /// viewer by default (default on).
+    pub mask_env: bool,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -1085,6 +1091,18 @@ fn resolve_log_colors(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `mask_env` value, read the same way.
+fn resolve_mask_env(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: mask_env는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: mask_env must be true or false, using the default (true)"
+        )),
+    }
+}
+
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     settings_from(dir, read_config(dir))
 }
@@ -1215,6 +1233,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let mask_env = match resolve_mask_env(config.mask_env.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
         Ok(m) => m,
         Err(w) => {
@@ -1290,6 +1315,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         splash,
         hangul_notice,
         log_colors,
+        mask_env,
         restore,
         columns,
         dir_jump,

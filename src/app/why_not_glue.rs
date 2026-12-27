@@ -311,9 +311,9 @@ impl App {
             | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
             | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
             | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson
-            | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search
-            | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
-            | AddPairLabeled => Some(not_here()),
+            | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
+            | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
+            | AddPair | AddPairLabeled => Some(not_here()),
         }
     }
 

@@ -792,6 +792,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Formatted / source (Markdown)",
         ),
         Action::ToggleJson => ("JSON 로그 보기 전환", "Toggle JSON log view"),
+        Action::ToggleEnvMask => ("값 가리기 / 보기 (.env)", "Hide / show values (.env)"),
         Action::Expand => ("펼치기", "Expand"),
         Action::Collapse => ("접기 / 상위", "Collapse / up"),
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),

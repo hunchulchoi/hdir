@@ -411,7 +411,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 `y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 이 프리셋이 새로 쓰는 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `b` 파일 메뉴, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `b` 파일 메뉴, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `v` `.env` 값 가리기/보기, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다). 서버 연결 실패 창에서는 `c`(한글 상태의 `ㅊ`도)를 누르면 어디서 막혔는지 확인합니다. ssh 설정, 이름 찾기, 포트, SSH 응답을 차례로 본 결과가 같은 창에 한 줄씩 붙고(서버에 아무것도 보내지 않으며, 중간 서버를 거치는 설정은 직접 확인하지 않습니다), 다시 누르면 처음부터 확인합니다.
 
@@ -1172,6 +1172,24 @@ With the log switched off the window says how to switch it on, and old entries s
 - Under `sudo hdir`, nothing is written when the config folder (or a folder above it) belongs to another user, or is writable by group or others without the sticky bit.
 - Off: `failure_log = false` in `config.toml` (default `true`). What is there stays. A wrong line elsewhere in `config.toml` does not turn it off; nothing is written while the file cannot be read or parsed at all, since what you asked for is unknown.
 
+### `.env` 값 가리기
+
+`.env`, `.envrc`, `.env.*`, `*.env` 파일(로컬·SSH 원격 패널과 이를 가리키는 심볼릭 링크, 압축 파일 안 모두 포함; 단 하드 링크는 이름만 다르므로 알아볼 수 없음)은 화면 공유나 탐색 중 비밀 값이 노출되지 않도록 미리보기(빠른 보기·개발자 모드·넓은 화면 정보 열)와 F3 뷰어에서 값을 기본으로 가립니다(`••••••••`). `.env.example`·`.env.sample`·`.env.template`·`.env.dist`·`.env.schema`·`.env.defaults`(및 `*.example.env` 같은 템플릿 이름)는 가리지 않습니다.
+
+- **안전 우선(fail-closed)**: `KEY=값`과 `export KEY=값`의 값(빈 값은 그대로; 단 밑줄 없는 8자 이상 비-대문자 빈 키 `S3BUCKET=`·`hostname=` 등은 base64 끝줄 오인을 막기 위해 줄 전체를 가림), 주석 처리된 변수(`# KEY=값`), 그 밖의 주석 줄, 여러 줄 값(따옴표·PEM 키·줄 끝 `\`), 닫히지 않은 따옴표, base64 끝 패딩 줄, 해석할 수 없는 줄, 큰 파일의 중간부터 읽은 창까지 모두 가립니다. `mask_env = true`인 동안 외부 미리보기 훅(`[[preview]]`)도 건너뛰어 원문이 새지 않도록 합니다.
+- **F3 뷰어**: 처음에는 가린 상태로 열리고, `v`(또는 `\ v`, `[keys.viewer]`의 `toggle_env_mask`)로 원문과 가리기 상태를 오갑니다. 가린 상태에서는 `/` 검색이 보이는 키 이름만 찾고(비밀 값은 찾지 않음), JSON 보기(`J`)와 필드 필터(`f`/`&`)는 막힙니다.
+- **가리지 않는 화면**: 파일 비교(`Ctrl+K`), Git 창의 diff, 파일 내용 찾기 결과(`Alt+F7`), 로그 따라가기(`Shift+F3`), 편집기(`F4`)는 값을 가리지 않습니다.
+- **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시·현재 표시 중인 미리보기·열려 있는 F3 뷰어에 바로 반영됩니다.
+
+### Hiding `.env` values
+
+Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as well as symlinks pointing to them, plus files inside archives; hard links cannot be detected by name) have their values hidden as `••••••••` by default in previews (Quick View, Dev mode, wide-screen info column) and the F3 viewer. Template files ending in `example`, `sample`, `template`, `dist`, `schema` or `defaults` (such as `.env.example` or `app.template.env`) are left plain.
+
+- **Fail-closed**: masks values of `KEY=value`, `export KEY=value`, commented assignments (`# KEY=value`), other comment lines, multiline values (quoted strings, PEM blocks, backslash continuations), unclosed quotes, base64 padding tails (for safety, empty non-all-uppercase keys of 8+ chars without `_`, such as `S3BUCKET=` or `hostname=`, are also masked in full), unparseable lines, and mid-file windows of large files. While `mask_env = true`, external preview hooks (`[[preview]]`) are skipped for secret `.env` files (and symlinks to them) so they cannot leak raw output.
+- **F3 viewer**: opens hidden; press `v` (or `\ v`, `toggle_env_mask` under `[keys.viewer]`) to toggle plain text. While hidden, `/` searches only visible text (keys, never hidden values), and JSON mode (`J`) and field filters (`f`/`&`) are disabled.
+- **Not masked**: file compare (`Ctrl+K`), Git pane diffs, content search results (`Alt+F7`), log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
+- **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately.
+
 ## 설정
 
 설정 파일은 다음 위치에 있습니다. 없으면 기본값으로 동작합니다.
@@ -1252,6 +1270,9 @@ failure_log = true
 
 # 로그의 수준·시각·주소 등을 색으로: true(기본) 또는 false
 log_colors = true
+
+# 미리보기·F3 뷰어에서 .env 비밀 값 가리기: true(기본) 또는 false
+mask_env = true
 
 # 외부 변경 자동 새로고침: true(기본) 또는 false
 auto_refresh = true
