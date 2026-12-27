@@ -3241,6 +3241,13 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         f.npm_says("env -i ", out(0, "https://registry.npmjs.org/\n", ""));
         assert!(change(&f, false, false).is_ok());
         assert!(change(&f, true, false).is_err());
+        // asked with the settings the change runs with
+        let asked = f.asked.lock().unwrap().clone();
+        let bare: Vec<_> = asked.iter().filter(|l| l.contains("env -i ")).collect();
+        let end = " config get registry";
+        let one = bare.iter().find(|l| l.ends_with(end)).unwrap();
+        let start = "npm -g --userconfig=/home/me/.npmrc --prefix=/npm ";
+        assert!(one.contains(start), "{one}");
         // a removal asks no registry
         let mut all = vec![packages_npm::remove_args(["semver"].into_iter())];
         all[0].insert(0, "sudo".into());
@@ -3248,6 +3255,30 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         assert!(all[0].contains(&"--prefix=/npm".to_string()));
         f.npm_says(" get userconfig", out(0, "undefined\n", ""));
         assert!(change(&f, true, false).is_err());
+    }
+
+    /// Both ways the same hosts are asked, but not for the same packages.
+    #[test]
+    fn sudo_is_refused_when_one_package_would_come_from_elsewhere() {
+        const PUBLIC: &str = "https://registry.npmjs.org/\n";
+        let run = |bare: &'static str| {
+            let f = Fake::npm(&[], &[]);
+            f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
+            let scopes = "@corp:registry=http://npm.corp/\n\
+@types:registry=https://registry.npmjs.org/\n";
+            f.npm_says(" get @corp:registry @types:registry", out(0, scopes, ""));
+            // only this one is without the person's environment
+            let line = "--prefix=/npm --no-update-notifier --no-audit --no-fund \
+config get registry";
+            f.npm_says(line, out(0, bare, ""));
+            let names = ["tool", "@corp/x", "@types/y"];
+            let mut all = vec![packages_npm::install_args(names.into_iter())];
+            all[0].insert(0, "sudo".into());
+            npm_change(&*f, &mut all, false, &go())
+        };
+        let hosts = run("http://npm.corp/\n").unwrap();
+        assert_eq!(hosts, [Some("npm.corp".into()), Some(HOST.into())]);
+        assert!(run(PUBLIC).is_err());
     }
 
     #[cfg(unix)]

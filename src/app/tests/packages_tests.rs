@@ -2461,6 +2461,8 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     let dir = TempDir::new().unwrap();
     let kept = dir.path().join("osv-send");
     let (fake, _t, mut app) = env();
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
     app.packages_consent = Some(kept.clone());
     app.panel_action(Action::Packages);
     read(&mut app);
@@ -2484,6 +2486,17 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     draw_text(&mut app, 100, 24);
     app.packages_command(Cmd::Letter('y'));
     nothing_left(&mut app);
+    // nor one that comes with the `A`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
+    press(&mut app, KeyCode::Char('A'));
+    draw_text(&mut app, 100, 24);
+    after_ms(1);
+    press(&mut app, KeyCode::Char('y'));
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    assert!(!kept.exists());
 }
 
 /// Half of the smallest screen that shows two panels: the names come first.
