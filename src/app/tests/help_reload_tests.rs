@@ -21,7 +21,10 @@ fn land(app: &mut App, cfg: &TempDir, tx: std::sync::mpsc::Sender<BgResult>, tex
     fs::write(cfg.path().join("config.toml"), text).unwrap();
     let result = match config::reload_settings(Some(cfg.path())) {
         Ok(settings) => BgResult::Settings(Box::new(settings), false),
-        Err(why) => BgResult::SettingsKept(why),
+        Err(why) => {
+            let offline = config::offline_in_broken(cfg.path()) == Some(true);
+            BgResult::SettingsKept(why, offline)
+        }
     };
     tx.send(result).ok().unwrap();
     app.tick();

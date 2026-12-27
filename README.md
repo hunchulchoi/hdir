@@ -5,7 +5,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
-- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
+- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`, 색은 `host_fg`·`host_bg`)과 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
 - 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ v ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
 - 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
@@ -1234,6 +1234,9 @@ job_window = true
 # 패널 셸이 남겨 두는 지난 출력의 줄 수: 0~10000, 기본 2000
 # panel_shell_lines = 5000
 
+# 오프라인 모드(폐쇄망): true면 인터넷에 아무것도 묻지 않음. 사내 네트워크는 그대로 씀. 기본 false
+offline_mode = false
+
 # 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
 failure_log = true
 
@@ -1268,6 +1271,11 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
+# 그 옆의 CPU·메모리 사용량: "cat"(기본, CPU가 바쁠수록 빨리 달리고 한가하면 자는 고양이), "numbers"(숫자만), false(끔)
+show_load = "cat"
+# 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
+# host_fg = "white"
+# host_bg = "#AA0000"
 # 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
 single_panel_width = 80
 
@@ -1401,6 +1409,48 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### 오프라인 모드 (폐쇄망)
+
+인터넷이 없거나 나가면 안 되는 곳에서는 `config.toml`의 맨 위(표 `[...]`보다 앞)에 `offline_mode = true`를 적으세요. 상태 줄의 버전 옆에 `오프라인`이 나옵니다.
+
+- **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 패키지 창(winget은 Microsoft 서버에만 물음), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
+- **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러). brew의 목록은 이 컴퓨터에 있는 자료로 읽습니다. 그 자료가 아직 없으면 brew가 받으러 가니, 사내 미러를 환경 변수 `HOMEBREW_API_DOMAIN`에 적어 두세요.
+- hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, 외부 미리보기(`[[preview]]`), 패키지 창에서 확인한 뒤 실행하는 `brew upgrade` 같은 명령은 각자의 설정대로 나갑니다.
+- 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다(다시 읽을 때도). 시작할 때 파일이 있는데 읽을 수 없으면 켠 것으로 봅니다.
+- 설정을 다시 읽으면 바로 바뀝니다. 그때 돌던 새 버전 확인과 취약점 확인은 끝내고, 떠 있던 업데이트 질문과 winget 창은 닫습니다.
+
+### Offline mode (closed networks)
+
+Where there is no internet, or nothing may go out, write `offline_mode = true` at the top of `config.toml`, before any `[table]`. The status row then says `offline` beside the version.
+
+- **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); the packages window on Windows (winget only asks Microsoft's servers); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
+- **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own). brew reads its list from the data on this computer; without any yet brew goes to fetch it, so set the environment variable `HOMEBREW_API_DOMAIN` to a mirror of your own.
+- It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, preview commands (`[[preview]]`), and those of the packages window that it asks about first, such as `brew upgrade`, go where they are set up to.
+- It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed, also in a reload. A file that is there but cannot be read at the start counts as on.
+- Reloading the config changes it at once: a check for a new version or for vulnerabilities that is under way is ended, and an open question about an update and the window of winget are closed.
+
+### 맨 윗줄의 CPU·메모리 사용량
+
+클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 작은 고양이와 사용량이 나옵니다.
+
+- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
+- CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
+- hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
+- 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
+- 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
+- 고양이는 점자 문자로 그립니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요.
+
+### Processor and memory in the top row
+
+A small cat and the use of processor and memory stand beside the computer's name in the Classic screen's top row.
+
+- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
+- From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
+- The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
+- The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
+- It is measured every two seconds, and only while it is on the screen.
+- `[ui] show_load`: `"cat"` (default), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 
 ## SSH 원격 패널
 
