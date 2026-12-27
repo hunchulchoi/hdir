@@ -100,6 +100,10 @@ mod env_mask;
 
 #[path = "companion_tests.rs"]
 mod companion;
+
+#[path = "env_switch_tests.rs"]
+mod env_switch;
+
 #[path = "env_window_tests.rs"]
 mod env_window;
 

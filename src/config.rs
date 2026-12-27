@@ -1636,16 +1636,9 @@ pub(crate) fn write_atomic_bytes_if(
     write_atomic_bytes_with(real, bytes, true, still)
 }
 
-fn write_atomic_bytes_as(
-    real: &Path,
-    bytes: &[u8],
-    heir: crate::platform::Heir,
-    private_if_new: bool,
-    still: impl FnOnce() -> bool,
-) -> Result<bool, String> {
-    use std::io::Write;
-    let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
-    let (tmp, mut file) = (0..16)
+/// A new private file beside `real`, to be written and renamed over it.
+fn new_temp(real: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    (0..16)
         .find_map(|_| {
             let tmp = crate::fs_ops::temp_sibling(real);
             match crate::platform::create_private_file(&tmp) {
@@ -1663,7 +1656,76 @@ fn write_atomic_bytes_as(
                 ),
             ))
         })
-        .map_err(err)?;
+}
+
+/// Fill the private file `file` just made at `path`, which stays the owner's
+/// to read and write only, whatever the umask took (on Windows: whatever its
+/// folder hands down). Nothing is written when that cannot be seen to.
+fn fill_private(
+    path: &Path,
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    heir: &crate::platform::Heir,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    crate::platform::keep_to_owner(path)?;
+    file.write_all(bytes)?;
+    heir.give(file);
+    file.sync_all()
+}
+
+/// Atomically put `bytes` at `real` for the owner alone, whatever the rights of
+/// a file there were; a link there is replaced, never written through. `false`:
+/// `still` said no once the new file was written.
+pub(crate) fn write_owner_only(
+    real: &Path,
+    bytes: &[u8],
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
+    let heir = crate::platform::Heir::of(real.parent().unwrap_or(Path::new(".")));
+    let (tmp, mut file) = new_temp(real).map_err(err)?;
+    let result = (|| {
+        fill_private(&tmp, &mut file, bytes, &heir)?;
+        drop(file);
+        if !still() {
+            std::fs::remove_file(&tmp)?;
+            return Ok(false);
+        }
+        crate::platform::rename_saved(&tmp, real)?;
+        Ok(true)
+    })();
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err(e)
+    })
+}
+
+/// A new file at `path` for the owner alone; nothing that is there, a link
+/// included, is touched.
+pub(crate) fn create_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let heir = crate::platform::Heir::of(path.parent().unwrap_or(Path::new(".")));
+    let mut file = crate::platform::create_private_file(path)?;
+    fill_private(path, &mut file, bytes, &heir).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn write_atomic_bytes_as(
+    real: &Path,
+    bytes: &[u8],
+    heir: crate::platform::Heir,
+    private_if_new: bool,
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
+    let (tmp, mut file) = new_temp(real).map_err(err)?;
     let result = (|| {
         file.write_all(bytes)?;
         if let Ok(meta) = std::fs::metadata(real) {

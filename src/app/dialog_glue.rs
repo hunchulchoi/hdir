@@ -804,6 +804,8 @@ impl App {
                 self.run_env_write(*change)
             }
             (PendingAction::EnvSync(_), _) => {}
+            (PendingAction::EnvSwitch(job), DialogResult::Chosen(0)) => self.run_env_switch(*job),
+            (PendingAction::EnvSwitch(_), _) => {}
             (PendingAction::EnvMove(change), DialogResult::Chosen(0)) => self.run_env_move(*change),
             (PendingAction::EnvMove(_), _) => {}
             (PendingAction::EnvGitignore { repo_top, rel }, DialogResult::Chosen(0)) => {

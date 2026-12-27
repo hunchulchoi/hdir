@@ -241,6 +241,18 @@ pub fn ignored_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsStrin
     a
 }
 
+/// Whether git's rules ignore `path` (from the top), which need not exist:
+/// exit 0 yes, 1 no. (`check-ignore` takes no pathspec magic; the `./` keeps
+/// a name that starts with `:` from being read as one.)
+pub fn check_ignore_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words(["check-ignore", "-q", "--"]));
+    let mut only = OsString::from("./");
+    only.push(path);
+    a.push(only);
+    a
+}
+
 /// The content of `oid`, as git stores it (no filter, no textconv).
 pub fn blob_args(top: &Path, oid: &Oid) -> Vec<OsString> {
     let mut a = read_args(top, &[]);

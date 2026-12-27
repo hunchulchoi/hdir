@@ -54,6 +54,7 @@ pub mod editor;
 pub mod env_compare;
 pub mod env_compare_view;
 pub mod env_guard;
+pub mod env_profile;
 pub mod env_run;
 pub mod env_sync;
 pub mod env_view;

@@ -588,13 +588,28 @@ impl Reader {
             Err(_) => return EnvGitStatus::Unknown,
             Ok(_) => {}
         }
-        match self.ok(&self.ignored_args(&repo, rel_arg), PLAIN, stop) {
-            Ok(done) if !done.out.is_empty() => EnvGitStatus::Ignored,
-            Ok(_) => EnvGitStatus::NotIgnored {
+        // `ls-files` lists files that are there; of one still to be made,
+        // only `check-ignore` can tell
+        let there = std::fs::symlink_metadata(&full).is_ok();
+        let ignored = if there {
+            self.ok(&self.ignored_args(&repo, rel_arg), PLAIN, stop)
+                .map(|done| !done.out.is_empty())
+                .ok()
+        } else {
+            let args = git::check_ignore_args(&repo.top, &repo.filters, rel_arg);
+            match (self.run)(&args, PLAIN, stop).map(|done| done.code) {
+                Ok(Some(0)) => Some(true),
+                Ok(Some(1)) => Some(false),
+                _ => None,
+            }
+        };
+        match ignored {
+            Some(true) => EnvGitStatus::Ignored,
+            Some(false) => EnvGitStatus::NotIgnored {
                 repo_top: repo.top,
                 rel: rel_buf,
             },
-            Err(_) => EnvGitStatus::Unknown,
+            None => EnvGitStatus::Unknown,
         }
     }
 

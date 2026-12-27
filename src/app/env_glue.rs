@@ -4,6 +4,7 @@
 //! polling background reads/writes.
 
 use super::*;
+use crate::env_profile::{Ask as SwitchAsk, Job as SwitchJob};
 use crate::env_run::{EnvRunner, LocalEnvRunner};
 use crate::env_view::{
     self, AuxDone, Change, DeleteAsk, Done, FormEvent, GitignoreAsk, Outcome, PermsAsk, SyncAsk,
@@ -114,10 +115,75 @@ impl App {
             Outcome::AskSync(ask) => self.ask_env_sync(ask),
             Outcome::AskGitignore(ask) => self.ask_env_gitignore(ask),
             Outcome::AskPermissions(ask) => self.ask_env_permissions(ask),
+            Outcome::Switch => self.look_env_switch(),
             // Never place the copied secret value in the status line.
             Outcome::Copy(text) => {
                 self.copy_raw_text(&text, t("복사함", "Copied").into());
             }
+        }
+    }
+
+    /// Why the key `c` does nothing in the `.env` window now.
+    pub(super) fn env_why_not(&self, c: char) -> Option<String> {
+        let pane = self.env.as_ref()?;
+        // (also a write of a window that has been closed since)
+        pane.why_not(c)
+            .or_else(|| (c == 'u' && self.env_writing()).then(|| env_view::busy().into()))
+    }
+
+    /// `u`: read the files anew on a worker; the question comes after.
+    fn look_env_switch(&mut self) {
+        if self.env_writing() {
+            self.status = Some(env_view::busy().into());
+        } else if let Some(pane) = self.env.as_mut() {
+            pane.ask_switch();
+            self.status = Some(t("확인 중…", "Checking…").into());
+        }
+    }
+
+    /// The question of `u`, which only `y` answers with yes.
+    fn ask_env_switch(&mut self, ask: SwitchAsk) {
+        // the answer comes by itself: not over what the user has opened since
+        let free = self.leader.is_none()
+            && !self.quit_block.is_open()
+            && self.leader_view() == Some(Context::Env)
+            && !self.env_writing();
+        if !free {
+            self.status = Some(
+                t(
+                    "다른 창이 열려 있어 묻지 않음: 다시 u",
+                    "Something else is open: press u again",
+                )
+                .into(),
+            );
+            return;
+        }
+        let mut dialog = Dialog::choice_with_default(
+            t("프로필 전환", "Switch profile"),
+            ask.message,
+            vec![
+                t("전환(y)", "Switch(y)").into(),
+                t("취소(n)", "Cancel(n)").into(),
+            ],
+            1,
+        )
+        .only_y()
+        .guarded(dialog::SETTLE_MS)
+        .reflow();
+        dialog.note_key(self.mono_ms());
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::EnvSwitch(Box::new(ask.job))));
+    }
+
+    /// `y` on it.
+    pub(super) fn run_env_switch(&mut self, job: SwitchJob) {
+        if let Some(pane) = self.env.as_mut()
+            && pane.dir == job.dir
+            && pane.start_switch(job)
+        {
+            self.status = Some(env_view::busy().into());
+        } else {
+            self.status = Some(t("바꾸지 않음: 다시 u", "Not switched: press u again").into());
         }
     }
 
@@ -268,6 +334,7 @@ impl App {
         let (mut changed, done) = pane.tick();
         let aux = pane.take_aux();
         let replaced = pane.take_replaced();
+        let switch = pane.take_switch();
         changed |= orphaned;
         if let Some(done) = done {
             changed = true;
@@ -279,6 +346,11 @@ impl App {
         }
         if replaced {
             self.drop_env_questions();
+        }
+        match switch {
+            Some(Ok(ask)) => self.ask_env_switch(ask),
+            Some(Err(why)) => self.status = Some(crate::compare_view::sanitize(&why)),
+            None => {}
         }
         changed
     }
@@ -317,6 +389,7 @@ impl App {
                 _,
                 PendingAction::EnvDelete(_)
                     | PendingAction::EnvSync(_)
+                    | PendingAction::EnvSwitch(_)
                     | PendingAction::EnvGitignore { .. }
                     | PendingAction::EnvPermissions { .. }
             ))
@@ -347,6 +420,9 @@ impl App {
         let changed = !ended.is_empty();
         for done in ended {
             self.tell_env(&done);
+            if done.verb == Verb::Switch && matches!(&done.result, Ok(w) if w.created) {
+                self.reload_both();
+            }
             if done.verb == Verb::Move
                 && done.result.is_ok()
                 && let Some(view) = self.env_compare.as_mut()
@@ -406,7 +482,10 @@ impl App {
                 let file = crate::dialog::middle(&crate::ui::tilde_path(&done.path), 40);
                 self.status = Some(done.verb.done(&format!("{} → {file}", done.key)));
             }
-            Ok(_) => self.status = Some(done.verb.done(&what)),
+            Ok(_) => {
+                let note = done.switched.as_ref().map(env_view::SwitchNote::told);
+                self.status = Some(done.verb.done(&what) + &note.unwrap_or_default());
+            }
             Err(why) => {
                 let msg = crate::compare_view::sanitize(&why.message());
                 self.tell_item_failure(

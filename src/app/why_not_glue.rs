@@ -64,7 +64,7 @@ impl App {
     fn why_not_window(&self, ctx: Context, cmd: Cmd) -> Option<String> {
         match ctx {
             Context::Env => match cmd {
-                Cmd::Letter(c) => self.env.as_ref()?.why_not(c),
+                Cmd::Letter(c) => self.env_why_not(c),
                 _ => None,
             },
             Context::Docker => self.docker.as_ref()?.why_not(cmd),

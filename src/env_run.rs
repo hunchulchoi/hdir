@@ -139,6 +139,48 @@ pub fn sort_env_entries(entries: &mut [EnvFileEntry]) {
     });
 }
 
+/// What stands at a name, a link not followed. (No `Debug`: the bytes are
+/// secrets.)
+pub enum At {
+    Absent,
+    File(Vec<u8>),
+    Link,
+    /// A folder, a pipe, a socket.
+    Other,
+}
+
+/// The single steps of putting a profile into the place of `.env`
+/// ([`crate::env_profile`]). None of them writes through a link.
+pub trait EnvDisk {
+    fn look_at(&self, path: &Path) -> Result<At, String>;
+    /// The bytes of the regular file that `path` leads to.
+    fn read_through(&self, path: &Path) -> Result<Option<Vec<u8>>, String>;
+    /// Whether both names lead to one file.
+    fn same_file(&self, a: &Path, b: &Path) -> bool;
+    /// Atomically, readable by the owner alone whatever was there, and only
+    /// while `path` still holds `expected` and `also` says yes.
+    fn keep_private(
+        &self,
+        path: &Path,
+        expected: Option<ContentHash>,
+        bytes: &[u8],
+        also: &dyn Fn() -> bool,
+    ) -> Result<(), WriteError>;
+    /// Atomically, with the rights of the file there (a new one is private),
+    /// and only while `path` still holds `expected` and `also` says yes.
+    fn put_in_place(
+        &self,
+        path: &Path,
+        expected: Option<ContentHash>,
+        bytes: &[u8],
+        also: &dyn Fn() -> bool,
+    ) -> Result<(), WriteError>;
+    /// A new private file in `dir` that holds `bytes`; no file is replaced.
+    fn set_aside(&self, dir: &Path, bytes: &[u8]) -> Result<PathBuf, String>;
+    /// Remove what [`Self::set_aside`] made.
+    fn discard(&self, path: &Path) -> Result<(), String>;
+}
+
 /// Injectable backend for `.env` discovery, reads, and writes (mocked in tests).
 pub trait EnvRunner: Send + Sync {
     fn discover(&self, dir: &Path) -> Result<Vec<EnvFileEntry>, String>;
@@ -157,6 +199,8 @@ pub trait EnvRunner: Send + Sync {
     /// Have git ignore the file `rel` of the work tree `repo_top`: a rule in
     /// the nearest `.gitignore` above it, else in a new one at the top.
     fn add_ignore_rule(&self, repo_top: &Path, rel: &Path) -> Result<Added, String>;
+    /// The steps of a profile switch on the same files.
+    fn disk(&self) -> &dyn EnvDisk;
 }
 
 /// Real local filesystem runner.
@@ -267,6 +311,121 @@ impl EnvRunner for LocalEnvRunner {
     fn add_ignore_rule(&self, repo_top: &Path, rel: &Path) -> Result<Added, String> {
         add_rule_checked(repo_top, rel, || {})
     }
+
+    fn disk(&self) -> &dyn EnvDisk {
+        self
+    }
+}
+
+impl EnvDisk for LocalEnvRunner {
+    fn look_at(&self, path: &Path) -> Result<At, String> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(At::Absent),
+            Err(e) => Err(e.to_string()),
+            Ok(m) if m.file_type().is_symlink() => Ok(At::Link),
+            Ok(m) if !m.is_file() => Ok(At::Other),
+            Ok(_) => Ok(read_bytes(path)?.map_or(At::Absent, At::File)),
+        }
+    }
+
+    fn read_through(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        return read_as(path, unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        read_bytes(path)
+    }
+
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |p| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+            id(a).is_some_and(|a| id(b) == Some(a))
+        }
+        #[cfg(not(unix))]
+        {
+            let real = |p| std::fs::canonicalize(p).ok();
+            real(a).is_some_and(|a| real(b) == Some(a))
+        }
+    }
+
+    fn keep_private(
+        &self,
+        path: &Path,
+        expected: Option<ContentHash>,
+        bytes: &[u8],
+        also: &dyn Fn() -> bool,
+    ) -> Result<(), WriteError> {
+        replace_if_unchanged(self, path, expected, also, |unchanged| {
+            crate::config::write_owner_only(path, bytes, unchanged)
+        })
+    }
+
+    fn put_in_place(
+        &self,
+        path: &Path,
+        expected: Option<ContentHash>,
+        bytes: &[u8],
+        also: &dyn Fn() -> bool,
+    ) -> Result<(), WriteError> {
+        replace_if_unchanged(self, path, expected, also, |unchanged| {
+            crate::config::write_atomic_bytes_with(path, bytes, true, unchanged)
+        })
+    }
+
+    fn set_aside(&self, dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        use crate::env_profile::SPARE;
+        for n in 0..100 {
+            let path = dir.join(match n {
+                0 => SPARE.to_string(),
+                n => format!("{SPARE}-{n}"),
+            });
+            match crate::config::create_owner_only(&path, bytes) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(crate::tr!(
+            "{SPARE} 파일이 너무 많음",
+            "Too many {SPARE} files"
+        ))
+    }
+
+    fn discard(&self, path: &Path) -> Result<(), String> {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+/// The bytes that `path` leads to, for the user `euid`. As root, a link that
+/// another user made is not followed (as for a save,
+/// [`crate::config::real_path_as`]): it could lead to any file of the system.
+#[cfg(unix)]
+pub(crate) fn read_as(path: &Path, euid: u32) -> Result<Option<Vec<u8>>, String> {
+    read_bytes(&crate::config::real_path_as(path, euid)?)
+}
+
+/// Run `write`, which replaces `path` (never through a link), only while
+/// `path` holds `expected`, is no link, and `also` says yes: looked at first
+/// and again right before the rename.
+fn replace_if_unchanged(
+    disk: &dyn EnvDisk,
+    path: &Path,
+    expected: Option<ContentHash>,
+    also: &dyn Fn() -> bool,
+    write: impl FnOnce(&dyn Fn() -> bool) -> Result<bool, String>,
+) -> Result<(), WriteError> {
+    let mine = || match disk.look_at(path) {
+        Ok(At::Absent) => expected.is_none(),
+        Ok(At::File(bytes)) => expected == Some(ContentHash::of(&bytes)),
+        _ => false,
+    };
+    let unchanged = || mine() && also();
+    if !unchanged() || !write(&unchanged).map_err(WriteError::Io)? {
+        return Err(WriteError::ChangedOnDisk);
+    }
+    Ok(())
 }
 
 fn file_mode(path: &Path) -> Option<u32> {
@@ -547,6 +706,61 @@ pub mod fake {
                 rule,
                 added,
             })
+        }
+
+        fn disk(&self) -> &dyn EnvDisk {
+            self
+        }
+    }
+
+    impl EnvDisk for Fake {
+        fn look_at(&self, path: &Path) -> Result<At, String> {
+            Ok(self.read_through(path)?.map_or(At::Absent, At::File))
+        }
+        fn read_through(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+            if let Some(e) = self.read_error.lock().unwrap().clone() {
+                return Err(e);
+            }
+            Ok(self.files.lock().unwrap().get(path).cloned())
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            a == b
+        }
+        fn keep_private(
+            &self,
+            path: &Path,
+            expected: Option<ContentHash>,
+            bytes: &[u8],
+            _also: &dyn Fn() -> bool,
+        ) -> Result<(), WriteError> {
+            self.put_in_place(path, expected, bytes, _also)?;
+            self.set_mode(path, 0o600);
+            Ok(())
+        }
+        fn put_in_place(
+            &self,
+            path: &Path,
+            expected: Option<ContentHash>,
+            bytes: &[u8],
+            also: &dyn Fn() -> bool,
+        ) -> Result<(), WriteError> {
+            if !also() {
+                return Err(WriteError::ChangedOnDisk);
+            }
+            EnvRunner::write(self, path, expected, bytes).map(drop)
+        }
+        fn set_aside(&self, dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+            let path = dir.join(crate::env_profile::SPARE);
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.clone(), bytes.to_vec());
+            self.set_mode(&path, 0o600);
+            Ok(path)
+        }
+        fn discard(&self, path: &Path) -> Result<(), String> {
+            self.files.lock().unwrap().remove(path);
+            Ok(())
         }
     }
 }
