@@ -331,3 +331,271 @@ fn refuses_to_edit_or_overwrite_non_utf8_env_file() {
     assert!(app.env_form.is_none());
     assert_eq!(fs::read(t.path().join(".env")).unwrap(), raw_bytes);
 }
+
+/// A fake whose writes wait until they are let go.
+struct Gated {
+    fake: std::sync::Arc<crate::env_run::fake::Fake>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::env_run::EnvRunner for Gated {
+    fn discover(&self, dir: &Path) -> Result<Vec<crate::env_run::EnvFileEntry>, String> {
+        self.fake.discover(dir)
+    }
+    fn read(&self, path: &Path) -> Result<crate::env_run::EnvSnapshot, String> {
+        self.fake.read(path)
+    }
+    fn write(
+        &self,
+        path: &Path,
+        expected: Option<crate::env_run::ContentHash>,
+        bytes: &[u8],
+    ) -> Result<crate::env_run::Written, crate::env_run::WriteError> {
+        let _ = self
+            .go
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        self.fake.write(path, expected, bytes)
+    }
+}
+
+/// An app over a fake disk with one `.env`, its window open.
+fn fake_env(text: &str) -> (TempDir, App, std::sync::Arc<crate::env_run::fake::Fake>) {
+    let (t, mut app) = setup_local_env(&[]);
+    let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", text)]);
+    app.env_local = Some(fake.clone());
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    (t, app, fake)
+}
+
+#[test]
+fn a_form_left_open_over_an_old_document_closes_when_the_old_save_arrives() {
+    let (_t, mut app) = setup_local_env(&[]);
+    let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\nB=2\n")]);
+    let (go, gate) = std::sync::mpsc::channel();
+    app.env_local = Some(std::sync::Arc::new(Gated {
+        fake: fake.clone(),
+        go: std::sync::Mutex::new(gate),
+    }));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('d'));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    // the delete is under way: close the window and open it anew
+    app.panel_action(Action::Env);
+    assert!(app.env.is_none() && app.env_writing());
+    app.panel_action(Action::Env);
+    let end = Instant::now() + Duration::from_secs(5);
+    while app.env.as_ref().is_some_and(|p| p.loading()) && Instant::now() < end {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.env_form.is_some());
+    go.send(()).unwrap();
+    settle_env(&mut app);
+    assert!(app.env_form.is_none(), "the form is for a line that moved");
+    assert!(app.status.is_some());
+    assert_eq!(fake.text(&app.panels[0].cwd.join(".env")).unwrap(), "B=2\n");
+}
+
+#[test]
+fn a_save_that_ends_over_another_folder_names_its_file() {
+    let (t, mut app) = setup_local_env(&[]);
+    fs::create_dir(t.path().join("sub")).unwrap();
+    let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
+    let (go, gate) = std::sync::mpsc::channel();
+    app.env_local = Some(std::sync::Arc::new(Gated {
+        fake,
+        go: std::sync::Mutex::new(gate),
+    }));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('t'));
+    app.panel_action(Action::Env);
+    let file = app.panels[0].cwd.join(".env").display().to_string();
+    app.panels[0].cwd = app.panels[0].cwd.join("sub");
+    app.panel_action(Action::Env);
+    go.send(()).unwrap();
+    settle_env(&mut app);
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains(&file), "{said}");
+}
+
+#[test]
+fn a_delete_question_closes_when_the_file_under_it_is_another() {
+    let (_t, mut app, fake) = fake_env("A=1\nB=2\n");
+    let other = crate::env_run::EnvRunner::write(
+        &*fake,
+        &app.panels[0].cwd.join(".env"),
+        Some(crate::env_run::ContentHash::of(b"A=1\nB=2\n")),
+        b"B=2\n",
+    );
+    other.unwrap();
+    // (asked over the old rows, before the new ones of a refresh arrive)
+    app.env.as_mut().unwrap().refresh();
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.dialog.is_some());
+    settle_env(&mut app);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn a_pasted_enter_saves_from_no_field_of_the_form() {
+    let (_t, mut app, fake) = fake_env("A=1\n");
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "NEW_KEY");
+    app.burst = true;
+    press(&mut app, KeyCode::Enter);
+    app.burst = false;
+    settle_env(&mut app);
+    assert!(app.env_form.is_some());
+    assert_eq!(fake.text(&app.panels[0].cwd.join(".env")).unwrap(), "A=1\n");
+}
+
+#[test]
+fn an_edit_that_changes_nothing_writes_nothing() {
+    let (_t, mut app, fake) = fake_env("A=a;b\n");
+    // (a write would be told)
+    *fake.write_error.lock().unwrap() = Some(crate::env_run::WriteError::ChangedOnDisk);
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    assert!(app.env_form.is_none());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(!said.is_empty() && !said.contains("a;b"), "{said}");
+}
+
+#[test]
+fn a_continued_line_opens_neither_form_nor_question() {
+    let text = "DIR=C:\\foo\\\nB=sec1\n";
+    let (_t, mut app, fake) = fake_env(text);
+    for c in ['e', 'd', 't', 'a'] {
+        app.status = None;
+        press(&mut app, KeyCode::Char(c));
+        assert!(app.env_form.is_none() && app.dialog.is_none(), "{c}");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("F4") && said.contains('q'), "{c}: {said}");
+        assert!(!said.contains("sec1"), "{said}");
+    }
+    settle_env(&mut app);
+    assert_eq!(fake.text(&app.panels[0].cwd.join(".env")).unwrap(), text);
+}
+
+#[test]
+fn a_line_that_cannot_be_read_names_a_way_that_works() {
+    let (_t, mut app, _) = fake_env("no assignment here\n");
+    press(&mut app, KeyCode::Char('e'));
+    let said = app.status.clone().unwrap_or_default();
+    // F4 inside the window is no editor: the window is left first
+    assert!(said.contains('q') && said.contains("F4"), "{said}");
+}
+
+#[test]
+fn no_form_opens_on_a_screen_too_small_to_draw_it() {
+    let (_t, mut app, _) = fake_env("A=1\n");
+    for (w, h) in [(18, 24), (80, 6)] {
+        let _ = draw_text(&mut app, w, h);
+        for c in ['a', 'e'] {
+            app.status = None;
+            press(&mut app, KeyCode::Char(c));
+            assert!(app.env_form.is_none(), "{w}x{h} {c}");
+            assert!(app.status.is_some(), "{w}x{h} {c}");
+        }
+    }
+    // and the smallest one that has it shows its fields
+    let _ = draw_text(&mut app, 20, 7);
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Enter);
+    let shown = draw_text(&mut app, 20, 7);
+    assert!(shown.contains("KEY") && shown.contains("VALUE"), "{shown}");
+}
+
+#[test]
+fn a_form_that_no_longer_fits_saves_nothing_and_can_be_left() {
+    let (_t, mut app, fake) = fake_env("A=1\n");
+    let _ = draw_text(&mut app, 80, 24);
+    press(&mut app, KeyCode::Char('e'));
+    type_text(&mut app, "2");
+    let _ = draw_text(&mut app, 80, 6);
+    type_text(&mut app, "3");
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    assert_eq!(fake.text(&app.panels[0].cwd.join(".env")).unwrap(), "A=1\n");
+    assert!(app.status.is_some() && app.env_form.is_some());
+    // what was typed is there again with the room for it
+    let _ = draw_text(&mut app, 80, 24);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    assert_eq!(
+        fake.text(&app.panels[0].cwd.join(".env")).unwrap(),
+        "A=12\n"
+    );
+    press(&mut app, KeyCode::Char('e'));
+    let _ = draw_text(&mut app, 80, 6);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.env_form.is_none());
+}
+
+#[test]
+fn a_form_saves_nothing_while_the_file_is_read_anew() {
+    let (_t, mut app, fake) = fake_env("A=1\n");
+    press(&mut app, KeyCode::Char('e'));
+    type_text(&mut app, "2");
+    app.env.as_mut().unwrap().start_load(None);
+    press(&mut app, KeyCode::Enter);
+    let form = app.env_form.as_ref().unwrap();
+    assert!(form.error.is_some() && !form.saving);
+    settle_env(&mut app);
+    assert_eq!(fake.text(&app.panels[0].cwd.join(".env")).unwrap(), "A=1\n");
+    // the same content came: the form goes on
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    assert_eq!(
+        fake.text(&app.panels[0].cwd.join(".env")).unwrap(),
+        "A=12\n"
+    );
+}
+
+#[test]
+fn a_writer_that_dies_leaves_the_form_with_an_error() {
+    struct Dies(std::sync::Arc<crate::env_run::fake::Fake>);
+    impl crate::env_run::EnvRunner for Dies {
+        fn discover(&self, dir: &Path) -> Result<Vec<crate::env_run::EnvFileEntry>, String> {
+            self.0.discover(dir)
+        }
+        fn read(&self, path: &Path) -> Result<crate::env_run::EnvSnapshot, String> {
+            self.0.read(path)
+        }
+        fn write(
+            &self,
+            _: &Path,
+            _: Option<crate::env_run::ContentHash>,
+            _: &[u8],
+        ) -> Result<crate::env_run::Written, crate::env_run::WriteError> {
+            panic!("the writer dies (on purpose)")
+        }
+    }
+    let (_t, mut app) = setup_local_env(&[]);
+    let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
+    app.env_local = Some(std::sync::Arc::new(Dies(fake)));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('e'));
+    type_text(&mut app, "2");
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    let form = app.env_form.as_ref().expect("form");
+    assert!(!form.saving && form.error.is_some());
+}
+
+#[test]
+fn env_rows_take_the_mouse() {
+    let (_t, mut app, _) = fake_env("A=1\nB=2\nC=3\nD=4\n");
+    super::mouse::rows_take_the_cursor(&mut app, 3);
+}

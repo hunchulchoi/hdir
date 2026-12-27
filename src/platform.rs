@@ -273,6 +273,12 @@ impl Heir {
         Heir(of.and_then(|m| heir(euid, m.uid(), m.gid())))
     }
 
+    /// What root would find in a folder of `owner` and `group`.
+    #[cfg(test)]
+    pub(crate) fn to(owner: u32, group: u32) -> Heir {
+        Heir(Some((owner, group)))
+    }
+
     /// Best effort.
     pub fn give(&self, made: &fs::File) {
         if let Some((owner, group)) = self.0 {

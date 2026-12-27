@@ -34,7 +34,7 @@ pub enum Quote {
 
 /// One logical item of a `.env` file, retaining raw lines and per-line endings
 /// for lossless round-trip even on files with mixed CRLF/LF endings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LineKind {
     Blank {
         raw: String,
@@ -50,6 +50,7 @@ pub enum LineKind {
         value: String,
         exported: bool,
         quote: Quote,
+        inline_comment: Option<String>,
         raw: String,
         eol: &'static str,
     },
@@ -73,6 +74,20 @@ pub enum LineKind {
     },
 }
 
+/// Names the kind and the key only: values, comments and unparsed lines may
+/// all hold secrets.
+impl std::fmt::Debug for LineKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LineKind::Blank { .. } => f.write_str("Blank"),
+            LineKind::Comment { .. } => f.write_str("Comment"),
+            LineKind::Disabled { key, .. } => write!(f, "Disabled({key})"),
+            LineKind::Entry { key, .. } => write!(f, "Entry({key})"),
+            LineKind::Invalid { .. } => f.write_str("Invalid"),
+        }
+    }
+}
+
 /// A parsed `.env` document that preserves original BOM, per-line endings, and formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvDoc {
@@ -81,6 +96,8 @@ pub struct EnvDoc {
     pub has_bom: bool,
     /// Default line ending for newly inserted lines (`"\r\n"` or `"\n"`).
     pub eol: &'static str,
+    /// The end lies inside an unquoted key (`-----BEGIN …`).
+    in_key: bool,
 }
 
 /// Split `text` into `(line_without_eol, eol)` pairs, preserving mixed `\r\n`,
@@ -131,10 +148,16 @@ impl EnvDoc {
             .find(|e| !e.is_empty())
             .unwrap_or("\n");
         let mut items = Vec::new();
+        // inside an unquoted key; `Some(true)`: one that is commented out
+        let mut pem = None;
         let mut i = 0;
         while i < raw_lines.len() {
             let (line, eol) = raw_lines[i];
             let trimmed = line.trim();
+            let hash = trimmed.starts_with('#');
+            if pem == Some(true) && !hash && !trimmed.is_empty() {
+                pem = None;
+            }
             if trimmed.is_empty() {
                 items.push(LineKind::Blank {
                     raw: line.to_string(),
@@ -143,14 +166,30 @@ impl EnvDoc {
                 i += 1;
                 continue;
             }
+            // (its last line reads like a variable: `ABCd12==`)
+            let bare = trimmed.trim_start_matches(['#', ' ', '\t']);
+            if pem.is_some() || is_pem_begin(bare) {
+                let raw = line.to_string();
+                items.push(match hash {
+                    true => LineKind::Comment { raw, eol },
+                    false => LineKind::Invalid { raw, eol },
+                });
+                pem = (!is_pem_end(bare)).then(|| pem.unwrap_or(hash));
+                i += 1;
+                continue;
+            }
             if let Some(after_hash) = trimmed.strip_prefix('#') {
-                if let Some((exported, key, rhs)) = split_assignment(after_hash) {
-                    let (value, quote, _, _) = parse_single_line_value(rhs);
+                if let Some((exported, key, rhs)) = split_variable(after_hash) {
+                    let (value, quote, inline_comment, _) = parse_single_line_value(rhs);
+                    if quote == Quote::None && is_pem_begin(&value) {
+                        pem = Some(true);
+                    }
                     items.push(LineKind::Disabled {
                         key: key.to_string(),
                         value,
                         exported,
                         quote,
+                        inline_comment,
                         raw: line.to_string(),
                         eol,
                     });
@@ -163,8 +202,11 @@ impl EnvDoc {
                 i += 1;
                 continue;
             }
-            if let Some((exported, key, rhs)) = split_assignment(line) {
+            if let Some((exported, key, rhs)) = split_variable(line) {
                 let (item, consumed) = parse_entry(exported, key, rhs, &raw_lines[i..]);
+                if item.begins_key() {
+                    pem = Some(false);
+                }
                 items.push(item);
                 i += consumed;
             } else {
@@ -179,6 +221,7 @@ impl EnvDoc {
             items,
             has_bom,
             eol: default_eol,
+            in_key: pem == Some(false),
         }
     }
 
@@ -212,12 +255,91 @@ impl EnvDoc {
         out
     }
 
+    /// Why item `idx` cannot be edited here. Changing it would rewrite all of
+    /// its lines as one.
+    pub fn edit_refusal(&self, idx: usize) -> Option<String> {
+        let item = self.items.get(idx)?;
+        let shape = match item {
+            // (a commented-out line ends where it ends)
+            LineKind::Disabled { raw, .. } => match commented_in(raw)?.shape() {
+                Shape::Mixed => Shape::Mixed,
+                _ => Shape::Line,
+            },
+            _ => item.shape(),
+        };
+        match shape {
+            Shape::Line => None,
+            Shape::Mixed => Some(mixed_msg()),
+            Shape::Lines => Some(over_lines_msg()),
+            Shape::Key => Some(key_msg()),
+            Shape::Open => Some(open_msg()),
+        }
+    }
+
+    /// Why item `idx` cannot be deleted here: where it ends is not known, or
+    /// it is one line of a key.
+    pub fn delete_refusal(&self, idx: usize) -> Option<String> {
+        match self.items.get(idx)?.shape() {
+            Shape::Open => Some(open_msg()),
+            Shape::Key => Some(key_msg()),
+            _ => self.is_in_key(idx).then(key_msg),
+        }
+    }
+
+    /// Whether item `idx` is a line of a key without quotes.
+    fn is_in_key(&self, idx: usize) -> bool {
+        let Some(LineKind::Invalid { raw, .. }) = self.items.get(idx) else {
+            return false;
+        };
+        if is_pem_begin(raw.trim()) {
+            return true;
+        }
+        for item in self.items[..idx].iter().rev() {
+            match item {
+                LineKind::Blank { .. } | LineKind::Comment { .. } => {}
+                LineKind::Invalid { raw, .. } if is_pem_end(raw.trim()) => return false,
+                LineKind::Invalid { raw, .. } if is_pem_begin(raw.trim()) => return true,
+                LineKind::Invalid { .. } => {}
+                LineKind::Entry { .. } => return item.begins_key(),
+                LineKind::Disabled { .. } => return false,
+            }
+        }
+        false
+    }
+
+    /// Why item `idx` cannot be commented out or in here.
+    pub fn toggle_refusal(&self, idx: usize) -> Option<String> {
+        let item = self.items.get(idx)?;
+        let shape = match item {
+            // (an open line that comes back would swallow those below it)
+            LineKind::Disabled { raw, .. } => commented_in(raw)?.shape(),
+            _ => item.shape(),
+        };
+        match shape {
+            Shape::Line | Shape::Mixed => None,
+            Shape::Lines => Some(over_lines_msg()),
+            Shape::Key => Some(key_msg()),
+            Shape::Open => Some(open_msg()),
+        }
+    }
+
+    /// Why nothing can be added: the new line would become part of the last one.
+    pub fn add_refusal(&self) -> Option<String> {
+        if self.in_key {
+            return Some(key_msg());
+        }
+        (self.items.last()?.shape() == Shape::Open).then(open_msg)
+    }
+
     /// Add a new active `KEY=VALUE` entry at the end of the document,
     /// returning its index in [`Self::items`].
     pub fn add_entry(&mut self, key: &str, value: &str) -> Result<usize, String> {
         let key = key.trim();
         if !is_valid_key(key) {
             return Err(invalid_key_msg(key));
+        }
+        if let Some(why) = self.add_refusal() {
+            return Err(why);
         }
         // Ensure the preceding item ends with a newline before appending.
         let default_eol = self.eol;
@@ -258,13 +380,15 @@ impl EnvDoc {
 
     /// Update an existing active (`Entry`) or commented (`Disabled`) variable
     /// at `item_idx`, preserving `export`, quote preference, inline comments,
-    /// and line ending.
+    /// and line ending. With neither key nor value new, nothing changes.
     pub fn update_entry(&mut self, item_idx: usize, key: &str, value: &str) -> Result<(), String> {
         let key = key.trim();
         if !is_valid_key(key) {
             return Err(invalid_key_msg(key));
         }
-        let default_eol = self.eol;
+        if let Some(why) = self.edit_refusal(item_idx) {
+            return Err(why);
+        }
         let Some(slot) = self.items.get_mut(item_idx) else {
             return Err(crate::i18n::t("항목이 없음", "Entry not found").to_string());
         };
@@ -276,18 +400,22 @@ impl EnvDoc {
                 quote,
                 inline_comment,
                 raw_lines,
-                line_eols,
-                unclosed,
+                ..
             } => {
-                let (new_quote, formatted) = format_value(value, *quote);
-                let raw = format_assignment(*exported, key, &formatted, inline_comment.as_deref());
-                let keep_eol = line_eols.last().copied().unwrap_or(default_eol);
+                if cur_key == key && cur_val == value {
+                    return Ok(());
+                }
+                let expands = raw_lines.first().is_some_and(|l| expands(l, *quote));
+                let (new_quote, formatted) = format_new(value, *quote, cur_val, expands)?;
+                *raw_lines = vec![format_assignment(
+                    *exported,
+                    key,
+                    &formatted,
+                    inline_comment.as_deref(),
+                )];
                 *cur_key = key.to_string();
                 *cur_val = value.to_string();
                 *quote = new_quote;
-                *raw_lines = vec![raw];
-                *line_eols = vec![keep_eol];
-                *unclosed = false;
                 Ok(())
             }
             LineKind::Disabled {
@@ -295,14 +423,20 @@ impl EnvDoc {
                 value: cur_val,
                 exported,
                 quote,
+                inline_comment,
                 raw,
                 ..
             } => {
-                let (new_quote, formatted) = format_value(value, *quote);
+                if cur_key == key && cur_val == value {
+                    return Ok(());
+                }
+                let expands = uncommented(raw).is_some_and(|l| expands(&l, *quote));
+                let (new_quote, formatted) = format_new(value, *quote, cur_val, expands)?;
+                let line = format_assignment(*exported, key, &formatted, inline_comment.as_deref());
+                *raw = format!("# {line}");
                 *cur_key = key.to_string();
                 *cur_val = value.to_string();
                 *quote = new_quote;
-                *raw = format!("# {}", format_assignment(*exported, key, &formatted, None));
                 Ok(())
             }
             _ => {
@@ -312,17 +446,23 @@ impl EnvDoc {
     }
 
     /// Remove item at `item_idx`.
-    pub fn remove_item(&mut self, item_idx: usize) -> Option<LineKind> {
+    pub fn remove_item(&mut self, item_idx: usize) -> Result<LineKind, String> {
+        if let Some(why) = self.delete_refusal(item_idx) {
+            return Err(why);
+        }
         if item_idx < self.items.len() {
-            Some(self.items.remove(item_idx))
+            Ok(self.items.remove(item_idx))
         } else {
-            None
+            Err(crate::i18n::t("항목이 없음", "Entry not found").to_string())
         }
     }
 
     /// Toggle an entry between active (`KEY=VALUE`) and commented (`# KEY=VALUE`).
     /// Returns `Ok(true)` if now active, `Ok(false)` if now commented.
     pub fn toggle_comment(&mut self, item_idx: usize) -> Result<bool, String> {
+        if let Some(why) = self.toggle_refusal(item_idx) {
+            return Err(why);
+        }
         let default_eol = self.eol;
         let Some(slot) = self.items.get_mut(item_idx) else {
             return Err(crate::i18n::t("항목이 없음", "Entry not found").to_string());
@@ -333,27 +473,19 @@ impl EnvDoc {
                 value,
                 exported,
                 quote,
+                inline_comment,
                 raw_lines,
                 line_eols,
                 ..
             } => {
-                let (new_quote, raw) = if raw_lines.len() == 1 {
-                    (*quote, format!("# {}", raw_lines[0]))
-                } else {
-                    let (q, formatted) = format_value(value, *quote);
-                    (
-                        q,
-                        format!("# {}", format_assignment(*exported, key, &formatted, None)),
-                    )
-                };
-                let eol = line_eols.last().copied().unwrap_or(default_eol);
                 *slot = LineKind::Disabled {
                     key: key.clone(),
                     value: value.clone(),
                     exported: *exported,
-                    quote: new_quote,
-                    raw,
-                    eol,
+                    quote: *quote,
+                    inline_comment: inline_comment.clone(),
+                    raw: format!("# {}", raw_lines.concat()),
+                    eol: line_eols.last().copied().unwrap_or(default_eol),
                 };
                 Ok(false)
             }
@@ -362,38 +494,26 @@ impl EnvDoc {
                 value,
                 exported,
                 quote,
+                inline_comment,
                 raw,
                 eol,
             } => {
-                let uncommented = raw
-                    .trim_start_matches([' ', '\t'])
-                    .strip_prefix('#')
-                    .map(|s| s.strip_prefix(' ').unwrap_or(s))
-                    .map(str::to_string);
-                let (new_quote, line) = match uncommented {
-                    Some(l) if !l.trim().is_empty() => (*quote, l),
-                    _ => {
-                        let (q, formatted) = format_value(value, *quote);
-                        (q, format_assignment(*exported, key, &formatted, None))
-                    }
+                let Some(line) = uncommented(raw) else {
+                    return Err(cannot_toggle_msg());
                 };
-                let keep_eol = *eol;
                 *slot = LineKind::Entry {
                     key: key.clone(),
                     value: value.clone(),
                     exported: *exported,
-                    quote: new_quote,
-                    inline_comment: None,
+                    quote: *quote,
+                    inline_comment: inline_comment.clone(),
                     raw_lines: vec![line],
-                    line_eols: vec![keep_eol],
+                    line_eols: vec![*eol],
                     unclosed: false,
                 };
                 Ok(true)
             }
-            _ => Err(
-                crate::i18n::t("주석 전환할 수 없는 줄임", "Cannot toggle comment here")
-                    .to_string(),
-            ),
+            _ => Err(cannot_toggle_msg()),
         }
     }
 
@@ -412,6 +532,145 @@ impl EnvDoc {
     }
 }
 
+/// How far an item reaches.
+#[derive(Debug, PartialEq, Eq)]
+enum Shape {
+    Line,
+    /// One line, with more behind the closing quote (`"x"y`): that is no part
+    /// of the value that is shown.
+    Mixed,
+    /// A quoted value over several lines, closed.
+    Lines,
+    /// The beginning of a key without quotes.
+    Key,
+    /// A quote that is not closed, or a `\` at the end of the line.
+    Open,
+}
+
+impl LineKind {
+    fn shape(&self) -> Shape {
+        let LineKind::Entry {
+            quote,
+            raw_lines,
+            unclosed,
+            ..
+        } = self
+        else {
+            return Shape::Line;
+        };
+        let (Some(first), Some(last)) = (raw_lines.first(), raw_lines.last()) else {
+            return Shape::Line;
+        };
+        let one = raw_lines.len() == 1;
+        let quote = match quote {
+            _ if self.begins_key() => return Shape::Key,
+            _ if *unclosed => return Shape::Open,
+            Quote::None if trailing_backslash_odd(first) => return Shape::Open,
+            Quote::None => return Shape::Line,
+            Quote::Single => '\'',
+            Quote::Double => '"',
+        };
+        let rest = match split_assignment(first) {
+            Some((.., rhs)) if one => rhs.trim_start_matches([' ', '\t']).get(1..).unwrap_or(""),
+            _ => last,
+        };
+        let clean = find_closing_quote(rest, quote).is_some_and(|end| {
+            let after = rest[end + 1..].trim();
+            after.is_empty() || after.starts_with('#')
+        });
+        match (one, clean) {
+            (true, true) => Shape::Line,
+            (true, false) => Shape::Mixed,
+            (false, true) => Shape::Lines,
+            // (it was likely the quote of another line)
+            (false, false) => Shape::Open,
+        }
+    }
+
+    /// `KEY=-----BEGIN …` without quotes: the lines below belong to it.
+    fn begins_key(&self) -> bool {
+        matches!(self, LineKind::Entry { value, quote: Quote::None, .. } if is_pem_begin(value))
+    }
+}
+
+/// The line that commenting in `raw` gives.
+fn uncommented(raw: &str) -> Option<String> {
+    let rest = raw.trim_start_matches([' ', '\t']).strip_prefix('#')?;
+    let line = rest.strip_prefix(' ').unwrap_or(rest);
+    (!line.trim().is_empty()).then(|| line.to_string())
+}
+
+/// What commenting in `raw` gives.
+fn commented_in(raw: &str) -> Option<LineKind> {
+    EnvDoc::parse(&uncommented(raw)?).items.into_iter().next()
+}
+
+/// Whether a shell would expand a `$` in the value of the assignment `line`.
+fn expands(line: &str, quote: Quote) -> bool {
+    let Some((_, _, rhs)) = split_assignment(line) else {
+        return false;
+    };
+    let rhs = rhs.trim_start_matches([' ', '\t']);
+    let value = match quote {
+        Quote::Single => return false,
+        Quote::None => split_inline_comment(rhs).0,
+        Quote::Double => {
+            let inner = rhs.strip_prefix('"').unwrap_or(rhs);
+            find_closing_quote(inner, '"').map_or(inner, |end| &inner[..end])
+        }
+    };
+    let mut escaped = false;
+    value.chars().any(|c| {
+        let live = c == '$' && !escaped;
+        escaped = c == '\\' && !escaped;
+        live
+    })
+}
+
+/// The way out of what the window will not change. (F4 inside it edits here.)
+pub fn way_out() -> &'static str {
+    crate::i18n::t("q로 닫고 패널에서 F4", "press q, then F4 on the file")
+}
+
+fn open_msg() -> String {
+    let out = way_out();
+    crate::tr!(
+        "닫히지 않은 따옴표나 끝의 \\: {out}",
+        "Unclosed quote or trailing \\: {out}"
+    )
+}
+
+fn key_msg() -> String {
+    let out = way_out();
+    crate::tr!("따옴표 없는 여러 줄 키: {out}", "Key without quotes: {out}")
+}
+
+fn mixed_msg() -> String {
+    let out = way_out();
+    crate::tr!(
+        "따옴표 뒤에 글자가 더 있음: {out}",
+        "Text behind the closing quote: {out}"
+    )
+}
+
+/// In quotes `~` is no folder any more.
+fn home_msg() -> String {
+    let out = way_out();
+    crate::tr!(
+        "~ 경로에는 공백과 기호를 쓸 수 없음: {out}",
+        "No spaces or signs in a ~ path: {out}"
+    )
+}
+
+fn over_lines_msg() -> String {
+    let out = way_out();
+    crate::tr!("여러 줄 값: {out}", "Value over several lines: {out}")
+}
+
+fn cannot_toggle_msg() -> String {
+    crate::i18n::t("주석 전환할 수 없는 줄임", "Cannot toggle comment here").to_string()
+}
+
 fn invalid_key_msg(key: &str) -> String {
     if key.is_empty() {
         crate::i18n::t("키 이름을 입력하세요", "Enter a key name").to_string()
@@ -424,13 +683,34 @@ fn invalid_key_msg(key: &str) -> String {
     }
 }
 
-fn escape_double(value: &str) -> String {
+/// Whether the `$` before `rest` only stands for a variable: `$NAME`,
+/// `${NAME}`, or one with a text for when it is not set (`${NAME:-text}`).
+/// Everything else runs or computes something: `$(…)`, `${NAME[…]}`.
+fn names_variable(rest: &str) -> bool {
+    let (braced, rest) = match rest.strip_prefix('{') {
+        Some(inner) => (true, inner),
+        None => (false, rest),
+    };
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let otherwise = |s: &str| s.starts_with(['-', '+']) && s.contains('}');
+    !braced || after.starts_with('}') || otherwise(after.strip_prefix(':').unwrap_or(after))
+}
+
+fn escape_double(value: &str, expands: bool) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
-    for c in value.chars() {
+    for (at, c) in value.char_indices() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '`' => out.push_str("\\`"),
+            '$' if !(expands && names_variable(&value[at + 1..])) => out.push_str("\\$"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -441,25 +721,54 @@ fn escape_double(value: &str) -> String {
     out
 }
 
-fn needs_quoting(value: &str) -> bool {
-    value
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '#' | '"' | '\'' | '\\'))
+/// Whether a shell that sources the file would not take `c` as it stands.
+fn special(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || "#\"'\\$`;&|()<>*?[]{}~!".contains(c)
 }
 
-/// Format `value` safely for a `.env` assignment, respecting `preferred` when safe.
+/// Format `value` safely for a `.env` assignment, respecting `preferred` when
+/// safe. Nothing in it is run or expanded by a shell.
 pub fn format_value(value: &str, preferred: Quote) -> (Quote, String) {
     if value.is_empty() {
         return (Quote::None, String::new());
     }
-    let has_ctrl = value.chars().any(|c| c.is_control());
-    if preferred == Quote::Single && !has_ctrl && !value.contains('\'') {
+    if preferred == Quote::None && !value.chars().any(special) {
+        return (Quote::None, value.to_string());
+    }
+    let can_single = !value.chars().any(|c| c.is_control() || c == '\'');
+    if preferred != Quote::Double && can_single {
         return (Quote::Single, format!("'{value}'"));
     }
-    if preferred == Quote::Double || has_ctrl || needs_quoting(value) {
-        return (Quote::Double, escape_double(value));
+    (Quote::Double, escape_double(value, false))
+}
+
+/// [`format_value`] for a value that replaces `old`: where that `expands`
+/// variables or begins with the home folder, the new one does too.
+fn format_new(
+    value: &str,
+    preferred: Quote,
+    old: &str,
+    expands: bool,
+) -> Result<(Quote, String), String> {
+    let plain = match value.strip_prefix('~') {
+        Some(rest) if old.starts_with('~') => rest,
+        _ => value,
+    };
+    let quoted = |(at, c): (usize, char)| match c {
+        '$' => !(expands && names_variable(&plain[at + 1..])),
+        _ => special(c),
+    };
+    if preferred == Quote::None && !plain.char_indices().any(quoted) {
+        return Ok((Quote::None, value.to_string()));
     }
-    (Quote::None, value.to_string())
+    let home = |v: &str| v == "~" || v.starts_with("~/");
+    if preferred == Quote::None && home(old) && home(value) {
+        return Err(home_msg());
+    }
+    if !expands || value.is_empty() {
+        return Ok(format_value(value, preferred));
+    }
+    Ok((Quote::Double, escape_double(value, true)))
 }
 
 fn format_assignment(
@@ -510,6 +819,14 @@ fn split_assignment(s: &str) -> Option<(bool, &str, &str)> {
     Some((exported, key, rhs))
 }
 
+/// [`split_assignment`], but not of what is the end of a key (`ABCd12==`): its
+/// letters would be shown as a name.
+fn split_variable(s: &str) -> Option<(bool, &str, &str)> {
+    let (exported, key, rhs, space_before_eq) = split_assignment_raw(s)?;
+    let tail = rhs.trim_end() == "=" && looks_like_base64_tail(exported, key, rhs, space_before_eq);
+    (!tail).then_some((exported, key, rhs))
+}
+
 fn trailing_backslash_odd(s: &str) -> bool {
     s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
@@ -547,6 +864,8 @@ fn unescape_double(raw: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
+                Some('$') => out.push('$'),
+                Some('`') => out.push('`'),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -1314,7 +1633,7 @@ BAD LINE
         let idx = doc.add_entry("PLAIN", "2").unwrap();
         assert!(doc.duplicate_keys().contains("PLAIN"));
         assert!(doc.serialize().ends_with("PLAIN=1\r\nPLAIN=2\r\n"));
-        assert!(doc.remove_item(idx).is_some());
+        assert!(doc.remove_item(idx).is_ok());
         assert!(doc.duplicate_keys().is_empty());
 
         // Invalid key is rejected
@@ -1360,5 +1679,346 @@ BAD LINE
                 MASK,
             ])
         );
+    }
+
+    /// Every change there is to make to item `idx`, each on a fresh document.
+    fn refused_changes(src: &str, idx: usize) -> [bool; 3] {
+        let same = |change: &dyn Fn(&mut EnvDoc)| {
+            let mut doc = EnvDoc::parse(src);
+            change(&mut doc);
+            doc.serialize() == src
+        };
+        [
+            same(&|d| assert!(d.update_entry(idx, "NEW", "new").is_err())),
+            same(&|d| assert!(d.toggle_comment(idx).is_err())),
+            same(&|d| {
+                let _ = d.remove_item(idx);
+            }),
+        ]
+    }
+
+    #[test]
+    fn unclosed_and_continued_entries_are_left_as_they_are() {
+        for src in [
+            "DIR=C:\\foo\\\nB=1\n",
+            "DIR=C:\\foo\\",
+            "A=\"open\nB=1\n",
+            "A='open\nB=1\n",
+            // (closed by the quote of another line, with junk behind it)
+            "A=\"open\nB=\"x\"\n",
+        ] {
+            assert_eq!(refused_changes(src, 0), [true; 3], "{src:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_added_behind_an_unclosed_or_continued_entry() {
+        for src in ["DIR=C:\\foo\\\n", "A=1\nB=\"open\nC=1\n"] {
+            let mut doc = EnvDoc::parse(src);
+            assert!(doc.add_entry("NEW", "v").is_err(), "{src:?}");
+            assert_eq!(doc.serialize(), src);
+        }
+    }
+
+    #[test]
+    fn a_closed_value_over_lines_can_only_be_deleted() {
+        let src = "A=\"one\ntwo\" # note\nB=1\n";
+        let mut doc = EnvDoc::parse(src);
+        assert!(doc.update_entry(0, "A", "x").is_err());
+        assert!(doc.toggle_comment(0).is_err());
+        assert_eq!(doc.serialize(), src);
+        let _ = doc.remove_item(0);
+        assert_eq!(doc.serialize(), "B=1\n");
+    }
+
+    #[test]
+    fn commenting_in_never_swallows_the_next_line() {
+        for src in ["# A=x\\\nB=1\n", "# A=\"open\nB=1\n"] {
+            let mut doc = EnvDoc::parse(src);
+            assert!(doc.toggle_comment(0).is_err(), "{src:?}");
+            assert_eq!(doc.serialize(), src);
+        }
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_leaves_every_byte() {
+        for src in [
+            "A=a;b\n",
+            "export  A = \"x\"   #c\r\n",
+            "A='x'#c",
+            "  # A=1 # prod\n",
+        ] {
+            let mut doc = EnvDoc::parse(src);
+            let (key, value) = match &doc.items[0] {
+                LineKind::Entry { key, value, .. } | LineKind::Disabled { key, value, .. } => {
+                    (key.clone(), value.clone())
+                }
+                other => panic!("{other:?}"),
+            };
+            doc.update_entry(0, &key, &value).unwrap();
+            assert_eq!(doc.serialize(), src);
+        }
+    }
+
+    const NASTY: &[&str] = &[
+        "$(echo x)",
+        "x;echo id",
+        "`echo y`",
+        "a&b",
+        "a|b",
+        "(p)",
+        "<in>",
+        "a*b?",
+        "[x]{y}",
+        "~/z",
+        "wow!",
+        "it's $HOME `echo z` \\ \"q\"",
+        "sp ace",
+        "#hash",
+        "pa$$word",
+        "back\\slash",
+        "end\\",
+        "한글 값",
+        "'",
+        "\"",
+        "a=b,c:d@e%f+g",
+    ];
+
+    fn value_of(doc: &EnvDoc, idx: usize) -> String {
+        match &doc.items[idx] {
+            LineKind::Entry { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The text written for each nasty value, added and edited in.
+    fn written() -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for &value in NASTY {
+            let mut doc = EnvDoc::parse("");
+            doc.add_entry("K", value).unwrap();
+            out.push((value, doc.serialize()));
+            for old in ["K=old\n", "K=\"old\"\n", "K='old'\n"] {
+                let mut doc = EnvDoc::parse(old);
+                doc.update_entry(0, "K", value).unwrap();
+                out.push((value, doc.serialize()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn nasty_values_are_read_back_as_written() {
+        for (value, text) in written() {
+            let doc = EnvDoc::parse(&text);
+            assert_eq!(value_of(&doc, 0), value, "{text:?}");
+            let lines = [text.trim_end().to_string(), "NEXT=1".to_string()];
+            assert_eq!(
+                mask_lines(&lines),
+                [format!("K={MASK}"), format!("NEXT={MASK}")],
+                "{text:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_sources_the_file_gets_the_value_and_runs_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        for (value, text) in written() {
+            std::fs::write(t.path().join("f"), &text).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", ". ./f; printf %s \"$K\""])
+                .current_dir(t.path())
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), value, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_expands_keeps_its_kind_of_quoting() {
+        for (old, new, want) in [
+            ("K=$HOME/a\n", "$HOME/b", "K=$HOME/b\n"),
+            ("K=$HOME\n", "$HOME/my dir", "K=\"$HOME/my dir\"\n"),
+            ("K=\"$A x\"\n", "$A y", "K=\"$A y\"\n"),
+            ("K='$lit'\n", "$lit2", "K='$lit2'\n"),
+            ("K=$A\n", "$A`x`", "K=\"$A\\`x\\`\"\n"),
+            // only a variable is one: nothing that runs or computes
+            ("K=$A\n", "$(id)$A", "K=\"\\$(id)$A\"\n"),
+            ("K=\"$A\"\n", "$((1+1)) $1", "K=\"\\$((1+1)) \\$1\"\n"),
+            ("K=$A\n", "a$", "K=\"a\\$\"\n"),
+            ("K=$A\n", "${A}/b", "K=\"${A}/b\"\n"),
+            ("K=$A\n", "${A:-/b}", "K=\"${A:-/b}\"\n"),
+            ("K=$A\n", "${A:-$(id)}", "K=\"${A:-\\$(id)}\"\n"),
+            ("K=$A\n", "${A[$(id)]}", "K=\"\\${A[\\$(id)]}\"\n"),
+            ("K=$A\n", "${A@P}", "K=\"\\${A@P}\"\n"),
+            ("K=$A\n", "${A", "K=\"\\${A\"\n"),
+            // (an escaped `$` was never expanded)
+            ("K=\"pa\\$w\"\n", "pa$w2", "K=\"pa\\$w2\"\n"),
+        ] {
+            let mut doc = EnvDoc::parse(old);
+            doc.update_entry(0, "K", new).unwrap();
+            assert_eq!(doc.serialize(), want, "{old:?}");
+        }
+        assert_eq!(value_of(&EnvDoc::parse("K=\"a\\$b\\`c\"\n"), 0), "a$b`c");
+    }
+
+    /// What was typed over an expanding value is sourced by a real shell.
+    #[cfg(unix)]
+    #[test]
+    fn no_edit_of_a_value_that_expands_makes_a_shell_run_something() {
+        let t = tempfile::tempdir().unwrap();
+        for (new, want) in [
+            ("$(echo ran)", "$(echo ran)"),
+            ("`echo ran`", "`echo ran`"),
+            ("${NO:-$(echo ran)}", "$(echo ran)"),
+            ("${NO:-`echo ran`}", "`echo ran`"),
+            ("${NO:-${A}}$A", "aa"),
+            ("$((1+1))", "$((1+1))"),
+        ] {
+            let mut doc = EnvDoc::parse("A=a\nK=$A\n");
+            doc.update_entry(1, "K", new).unwrap();
+            let text = doc.serialize();
+            assert_eq!(value_of(&EnvDoc::parse(&text), 1), new, "{text:?}");
+            std::fs::write(t.path().join("f"), &text).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", ". ./f; printf %s \"$K\""])
+                .current_dir(t.path())
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_in_the_middle_of_a_key_cannot_be_deleted() {
+        let pem = "-----BEGIN FAKE KEY-----\nabc\n\n# x\ndef=\n-----END FAKE KEY-----\n";
+        for (src, of_key) in [(format!("K={pem}"), 6), (pem.to_string(), 6)] {
+            let mut doc = EnvDoc::parse(&format!("{src}not a line\nB=1\n"));
+            for at in [0, 1, 4, 5] {
+                assert!(doc.delete_refusal(at).is_some(), "{at} of {src}");
+                assert!(doc.remove_item(at).is_err());
+            }
+            // what stands behind the key is no part of it
+            assert!(matches!(doc.items[of_key], LineKind::Invalid { .. }));
+            assert!(doc.delete_refusal(of_key).is_none() && doc.remove_item(of_key).is_ok());
+            assert_eq!(doc.serialize(), format!("{src}B=1\n"));
+        }
+    }
+
+    #[test]
+    fn a_blank_line_does_not_end_a_key_that_is_commented_out() {
+        let src = "# K=-----BEGIN FAKE KEY-----\n# Info: x\n\n# ABCdef=\n\
+                   # -----END FAKE KEY-----\n# A=1\nB=2\n";
+        let doc = EnvDoc::parse(src);
+        assert_eq!(doc.serialize(), src);
+        assert!(matches!(doc.items[3], LineKind::Comment { .. }));
+        assert!(matches!(&doc.items[5], LineKind::Disabled { key, .. } if key == "A"));
+        // a variable does, also when the key has no end
+        let open = EnvDoc::parse("# -----BEGIN FAKE KEY-----\n\nB=2\n# A=1\n");
+        assert!(matches!(&open.items[2], LineKind::Entry { key, .. } if key == "B"));
+        assert!(matches!(&open.items[3], LineKind::Disabled { .. }));
+    }
+
+    #[test]
+    fn a_value_that_begins_with_an_equals_sign_is_a_variable() {
+        let mut doc = EnvDoc::parse("Pass1==secret\nABCd12==\n");
+        assert_eq!(value_of(&doc, 0), "=secret");
+        assert!(matches!(doc.items[1], LineKind::Invalid { .. }));
+        doc.update_entry(0, "Pass1", "x").unwrap();
+        assert_eq!(doc.serialize(), "Pass1=x\nABCd12==\n");
+    }
+
+    /// Names are shown: nothing of a key may be taken for one.
+    #[test]
+    fn the_lines_of_an_unquoted_key_are_no_variables() {
+        let pem =
+            "-----BEGIN FAKE KEY-----\nMIIEabc=\nABCDEF==\n# abc=1\n\n-----END FAKE KEY-----\n";
+        let names = |doc: &EnvDoc| -> Vec<String> {
+            let of = |i: &LineKind| match i {
+                LineKind::Entry { key, .. } | LineKind::Disabled { key, .. } => Some(key.clone()),
+                _ => None,
+            };
+            doc.items.iter().filter_map(of).collect()
+        };
+        let src = format!("A=1\n{pem}B=2\nKEY={pem}hostname=\nABCdef12==\nC=3\n");
+        let mut doc = EnvDoc::parse(&src);
+        assert_eq!(doc.serialize(), src);
+        assert_eq!(names(&doc), ["A", "B", "KEY", "hostname", "C"]);
+        // the variable goes on over lines that would be left behind
+        let key = |i: &LineKind| matches!(i, LineKind::Entry { key, .. } if key == "KEY");
+        let at = doc.items.iter().position(key).unwrap();
+        assert!(doc.update_entry(at, "KEY", "x").is_err());
+        assert!(doc.toggle_comment(at).is_err() && doc.remove_item(at).is_err());
+        assert_eq!(doc.serialize(), src);
+        // one that never ends takes what is added
+        assert!(
+            EnvDoc::parse("-----BEGIN FAKE KEY-----\nabc=\n")
+                .add_refusal()
+                .is_some()
+        );
+        assert!(EnvDoc::parse(pem).add_refusal().is_none());
+    }
+
+    #[test]
+    fn what_stands_behind_a_quote_is_not_dropped_by_an_edit() {
+        for src in ["A=\"x\"y\n", "A='x'$B\n", "# A=\"x\"y\n"] {
+            let mut doc = EnvDoc::parse(src);
+            assert!(doc.edit_refusal(0).is_some(), "{src}");
+            assert!(doc.update_entry(0, "A", "z").is_err());
+            assert_eq!(doc.serialize(), src);
+            // the line as it is can be commented out or in, and deleted
+            assert!(doc.toggle_refusal(0).is_none() && doc.delete_refusal(0).is_none());
+        }
+        assert!(EnvDoc::parse("A=\"x\" # note\n").edit_refusal(0).is_none());
+    }
+
+    #[test]
+    fn a_home_folder_stays_one() {
+        for (old, new, want) in [
+            ("P=~/bin\n", "~/sbin", "P=~/sbin\n"),
+            ("P=~/bin\n", "/x~y", "P='/x~y'\n"),
+            ("P='~/bin'\n", "~/sbin", "P='~/sbin'\n"),
+            ("P=x\n", "~/bin", "P='~/bin'\n"),
+        ] {
+            let mut doc = EnvDoc::parse(old);
+            doc.update_entry(0, "P", new).unwrap();
+            assert_eq!(doc.serialize(), want, "{old:?}");
+        }
+        // in quotes it would be none any more
+        let mut doc = EnvDoc::parse("P=~/bin\n");
+        let why = doc.update_entry(0, "P", "~/a b").unwrap_err();
+        assert!(why.contains('~'), "{why}");
+        assert_eq!(doc.serialize(), "P=~/bin\n");
+        // (a value that only begins with the sign is no folder)
+        let mut doc = EnvDoc::parse("P=~x\n");
+        doc.update_entry(0, "P", "~x y").unwrap();
+        assert_eq!(doc.serialize(), "P='~x y'\n");
+    }
+
+    #[test]
+    fn a_commented_variable_keeps_its_inline_comment() {
+        let mut doc = EnvDoc::parse("API_KEY=x # prod\n");
+        doc.toggle_comment(0).unwrap();
+        assert_eq!(doc.serialize(), "# API_KEY=x # prod\n");
+        doc.update_entry(0, "API_KEY", "y").unwrap();
+        assert_eq!(doc.serialize(), "# API_KEY=y # prod\n");
+        doc.toggle_comment(0).unwrap();
+        assert_eq!(doc.serialize(), "API_KEY=y # prod\n");
+        doc.update_entry(0, "API_KEY", "z").unwrap();
+        assert_eq!(doc.serialize(), "API_KEY=z # prod\n");
+    }
+
+    #[test]
+    fn debug_of_a_document_prints_no_value() {
+        let doc = EnvDoc::parse(
+            "# note sec1\nA=sec2 # sec3\n# B=sec4\nbad sec5\nC=\"sec6\nsec7\"\n\nD=sec8\\\nsec9\n",
+        );
+        let shown = format!("{doc:?}");
+        assert!(!shown.contains("sec"), "{shown}");
+        assert!(shown.contains('A') && shown.contains('B'), "{shown}");
     }
 }

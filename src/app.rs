@@ -2082,7 +2082,7 @@ pub struct App {
     /// The add / edit modal form over the `.env` window.
     pub env_form: Option<EnvForm>,
     /// `.env` writes still running after the `.env` window was closed.
-    env_orphans: Vec<mpsc::Receiver<crate::env_view::Done>>,
+    env_orphans: Vec<crate::env_view::PendingWrite>,
     /// Runner for `.env` reads/writes; tests may inject a fake (`None`: local disk).
     pub env_local: Option<Arc<dyn crate::env_run::EnvRunner>>,
     pub cron_backups: Option<PathBuf>,

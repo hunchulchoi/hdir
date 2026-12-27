@@ -1,13 +1,16 @@
 //! Async `.env` file discovery, reading, and conflict-checked atomic saving.
 //!
 //! Uses [`crate::config::real_config_path`] (follows symlinks to edit the
-//! target in place) and [`crate::config::write_atomic_bytes_with`] (preserves
-//! existing file permissions such as `0640`, and keeps `0600` only for newly
-//! created secret `.env` files).
+//! target in place) and [`crate::config::write_atomic_bytes_if`] (preserves
+//! existing file permissions such as `0640`; a new file is `0600`).
 
 use std::path::{Path, PathBuf};
 
-use crate::env_guard::{is_env_filename, is_secret_env_name, is_secret_env_path};
+use crate::env_guard::{is_env_filename, is_secret_env_name};
+use crate::i18n::t;
+
+/// A larger file is no settings file; it is not read into the window.
+const MAX_BYTES: u64 = 1 << 20;
 
 /// 128-bit digest + byte length used to detect external changes on disk
 /// without retaining secret bytes in memory.
@@ -46,7 +49,7 @@ pub struct EnvFileEntry {
 }
 
 /// Loaded content and conflict-detection metadata for one `.env` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvSnapshot {
     pub path: PathBuf,
     pub name: String,
@@ -54,6 +57,16 @@ pub struct EnvSnapshot {
     pub exists: bool,
     pub text: String,
     pub base_hash: Option<ContentHash>,
+}
+
+/// (Without the text: it holds the secrets.)
+impl std::fmt::Debug for EnvSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSnapshot")
+            .field("path", &self.path)
+            .field("exists", &self.exists)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outcome of an atomic `.env` write.
@@ -131,7 +144,8 @@ impl EnvRunner for LocalEnvRunner {
         let mut out = Vec::new();
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_env_filename(&name) {
+            // (nor the half written file of a save)
+            if !is_env_filename(&name) || name.starts_with(".hdir-tmp-") {
                 continue;
             }
             let path = entry.path();
@@ -154,12 +168,11 @@ impl EnvRunner for LocalEnvRunner {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".env".into());
         let is_secret = is_secret_env_name(&name);
-        match std::fs::read(path) {
-            Ok(bytes) => {
+        match read_bytes(path)? {
+            Some(bytes) => {
                 let hash = ContentHash::of(&bytes);
                 let text = String::from_utf8(bytes).map_err(|_| {
-                    crate::i18n::t("UTF-8 텍스트 파일이 아님", "File is not valid UTF-8")
-                        .to_string()
+                    t("UTF-8 텍스트 파일이 아님", "File is not valid UTF-8").to_string()
                 })?;
                 Ok(EnvSnapshot {
                     path: path.to_path_buf(),
@@ -170,7 +183,7 @@ impl EnvRunner for LocalEnvRunner {
                     base_hash: Some(hash),
                 })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(EnvSnapshot {
+            None => Ok(EnvSnapshot {
                 path: path.to_path_buf(),
                 name,
                 is_secret,
@@ -178,7 +191,6 @@ impl EnvRunner for LocalEnvRunner {
                 text: String::new(),
                 base_hash: None,
             }),
-            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -188,23 +200,64 @@ impl EnvRunner for LocalEnvRunner {
         expected: Option<ContentHash>,
         bytes: &[u8],
     ) -> Result<Written, WriteError> {
-        let real = crate::config::real_config_path(path).map_err(WriteError::Io)?;
-        let current = match std::fs::read(&real) {
-            Ok(cur) => Some(ContentHash::of(&cur)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(WriteError::Io(e.to_string())),
-        };
-        if current != expected {
-            return Err(WriteError::ChangedOnDisk);
-        }
-        let private_if_new = is_secret_env_path(path) || is_secret_env_path(&real);
-        crate::config::write_atomic_bytes_with(&real, bytes, private_if_new)
-            .map_err(WriteError::Io)?;
-        Ok(Written {
-            hash: ContentHash::of(bytes),
-            created: current.is_none(),
-        })
+        write_checked(path, expected, bytes, || {})
     }
+}
+
+/// The bytes of the regular file at `path`; `None`: there is none. Opening
+/// never waits, so a pipe cannot hold the worker.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use crate::cloud::{Asks, Refused, open_here};
+    use std::io::Read;
+    let too_large = || t("1 MiB를 넘는 파일", "File is larger than 1 MiB").to_string();
+    let (file, meta) = match open_here(path, &Asks::BIDDEN) {
+        Ok(opened) => opened,
+        Err(Refused::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(Refused::Io(e)) => return Err(e.to_string()),
+        Err(Refused::NotRegular) => {
+            return Err(t("일반 파일이 아님", "Not a regular file").to_string());
+        }
+        Err(Refused::NotDownloaded) => return Err(crate::cloud::not_downloaded_note(false)),
+    };
+    if meta.len() > MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_large());
+    }
+    Ok(Some(bytes))
+}
+
+/// [`EnvRunner::write`] on the local disk; `written` runs once the new file is
+/// written and not yet in place.
+fn write_checked(
+    path: &Path,
+    expected: Option<ContentHash>,
+    bytes: &[u8],
+    written: impl FnOnce(),
+) -> Result<Written, WriteError> {
+    let real = crate::config::real_config_path(path).map_err(WriteError::Io)?;
+    let on_disk = || read_bytes(&real).map(|b| b.map(|b| ContentHash::of(&b)));
+    if on_disk().map_err(WriteError::Io)? != expected {
+        return Err(WriteError::ChangedOnDisk);
+    }
+    // looked at again right before the rename: the file may have changed while
+    // the new one was written
+    let unchanged = || {
+        written();
+        on_disk().is_ok_and(|now| now == expected)
+    };
+    if !crate::config::write_atomic_bytes_if(&real, bytes, unchanged).map_err(WriteError::Io)? {
+        return Err(WriteError::ChangedOnDisk);
+    }
+    Ok(Written {
+        hash: ContentHash::of(bytes),
+        created: expected.is_none(),
+    })
 }
 
 #[cfg(test)]
@@ -217,6 +270,7 @@ pub mod fake {
     pub struct Fake {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         pub write_error: Mutex<Option<WriteError>>,
+        pub read_error: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -228,6 +282,7 @@ pub mod fake {
             Arc::new(Self {
                 files: Mutex::new(map),
                 write_error: Mutex::new(None),
+                read_error: Mutex::new(None),
             })
         }
 
@@ -265,6 +320,9 @@ pub mod fake {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| ".env".into());
             let is_secret = is_secret_env_name(&name);
+            if let Some(e) = self.read_error.lock().unwrap().clone() {
+                return Err(e);
+            }
             let files = self.files.lock().unwrap();
             match files.get(path) {
                 Some(bytes) => Ok(EnvSnapshot {
@@ -395,5 +453,82 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "A=2\n");
+    }
+
+    /// What `job` says, or a panic when it waits for ever.
+    #[cfg(unix)]
+    fn in_time<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(job()));
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("waits on the pipe")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_env_is_neither_waited_on_nor_replaced() {
+        use std::os::unix::fs::FileTypeExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        let made = std::process::Command::new("mkfifo").arg(&p).status();
+        assert!(made.unwrap().success());
+        let read = p.clone();
+        assert!(in_time(move || LocalEnvRunner.read(&read)).is_err());
+        let write = p.clone();
+        let wrote = in_time(move || LocalEnvRunner.write(&write, None, b"A=1\n"));
+        assert!(matches!(wrote, Err(WriteError::Io(_))), "{wrote:?}");
+        assert!(fs::symlink_metadata(&p).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_and_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        let big = vec![b'#'; 1024 * 1024 + 1];
+        fs::write(&p, &big).unwrap();
+        assert!(LocalEnvRunner.read(&p).is_err());
+        assert!(
+            LocalEnvRunner
+                .write(&p, Some(ContentHash::of(&big)), b"A=1\n")
+                .is_err()
+        );
+        assert_eq!(fs::read(&p).unwrap().len(), big.len());
+        fs::write(&p, &big[1..]).unwrap();
+        assert!(LocalEnvRunner.read(&p).is_ok());
+    }
+
+    #[test]
+    fn a_temporary_file_of_a_save_is_no_tab() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join(".env"), "A=1\n").unwrap();
+        fs::write(t.path().join(".hdir-tmp-1-2-.env"), "A=1\n").unwrap();
+        let list = LocalEnvRunner.discover(t.path()).unwrap();
+        let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, [".env"]);
+    }
+
+    #[test]
+    fn a_change_made_while_the_new_file_is_written_is_not_lost() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        fs::write(&p, "A=1\n").unwrap();
+        let base = Some(ContentHash::of(b"A=1\n"));
+        let other = p.clone();
+        let err = write_checked(&p, base, b"A=ours\n", move || {
+            fs::write(&other, "A=theirs\n").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(err, WriteError::ChangedOnDisk);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "A=theirs\n");
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1, "no temp left");
+    }
+
+    #[test]
+    fn debug_of_a_snapshot_prints_no_value() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        fs::write(&p, "A=sec1\n").unwrap();
+        let shown = format!("{:?}", LocalEnvRunner.read(&p).unwrap());
+        assert!(!shown.contains("sec1"), "{shown}");
     }
 }

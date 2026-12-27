@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::env_run::{ContentHash, EnvFileEntry, EnvRunner, EnvSnapshot, WriteError, Written};
-use crate::envfile::{EnvDoc, LineKind, MASK, is_valid_key};
+use crate::envfile::{EnvDoc, LineKind, MASK, is_valid_key, way_out};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::spots;
@@ -78,12 +78,41 @@ pub struct DeleteAsk {
     pub message: Vec<String>,
 }
 
-/// Completed background write.
+/// Completed background write. (No `Debug`: `bytes` hold the secrets.)
 pub struct Done {
     pub path: PathBuf,
     pub verb: Verb,
     pub key: String,
+    /// What was to be written; empty when the worker died.
+    pub bytes: Vec<u8>,
     pub result: Result<Written, WriteError>,
+}
+
+/// A write under way.
+pub struct PendingWrite {
+    rx: Receiver<Done>,
+    path: PathBuf,
+    verb: Verb,
+    key: String,
+}
+
+impl PendingWrite {
+    /// Its end, once: also that of a worker that died without a word.
+    pub fn poll(&self) -> Option<Done> {
+        match self.rx.try_recv() {
+            Ok(done) => Some(done),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Done {
+                path: self.path.clone(),
+                verb: self.verb,
+                key: self.key.clone(),
+                bytes: Vec::new(),
+                result: Err(WriteError::Io(
+                    t("저장 작업이 중단됨", "The save was cut off").into(),
+                )),
+            }),
+        }
+    }
 }
 
 /// Result of a background discovery + file read.
@@ -94,7 +123,7 @@ struct Loaded {
 }
 
 /// What the app must do after a key press in [`EnvPane`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Outcome {
     None,
     Close,
@@ -102,6 +131,20 @@ pub enum Outcome {
     AskDelete(DeleteAsk),
     Copy(String),
     Notice(String),
+}
+
+/// (`Copy` holds a value: it is not printed.)
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::None => f.write_str("None"),
+            Outcome::Close => f.write_str("Close"),
+            Outcome::OpenForm(form) => f.debug_tuple("OpenForm").field(form).finish(),
+            Outcome::AskDelete(ask) => f.debug_tuple("AskDelete").field(ask).finish(),
+            Outcome::Copy(_) => f.write_str("Copy"),
+            Outcome::Notice(msg) => f.debug_tuple("Notice").field(msg).finish(),
+        }
+    }
 }
 
 /// Which input box is focused in [`EnvForm`].
@@ -190,10 +233,6 @@ impl EnvForm {
             error: None,
             saving: false,
         }
-    }
-
-    pub fn on_last_field(&self) -> bool {
-        self.field == Field::Value
     }
 
     fn active_mut(&mut self) -> (&mut String, &mut usize) {
@@ -300,6 +339,11 @@ pub fn busy() -> &'static str {
     t("저장 중입니다…", "Saving…")
 }
 
+/// Whether a screen of this size has room for the fields of [`EnvForm`].
+pub fn form_fits(width: u16, height: u16) -> bool {
+    width >= 20 && height >= 7
+}
+
 /// State of the `.env` tool window.
 pub struct EnvPane {
     pub full: bool,
@@ -317,7 +361,11 @@ pub struct EnvPane {
     reveal_all: bool,
     revealed_item: Option<usize>,
     load_rx: Option<Receiver<Loaded>>,
-    write_rx: Option<Receiver<Done>>,
+    write_rx: Option<PendingWrite>,
+    /// The rows are not (or no longer) those of the file: no row is acted on.
+    stale: bool,
+    /// Other content has come than was there.
+    replaced: bool,
     error: Option<String>,
     runner: Arc<dyn EnvRunner>,
 }
@@ -341,6 +389,8 @@ impl EnvPane {
             revealed_item: None,
             load_rx: None,
             write_rx: None,
+            stale: false,
+            replaced: false,
             error: None,
             runner,
         };
@@ -360,7 +410,7 @@ impl EnvPane {
         self.typing
     }
 
-    pub fn take_write(&mut self) -> Option<Receiver<Done>> {
+    pub fn take_write(&mut self) -> Option<PendingWrite> {
         self.write_rx.take()
     }
 
@@ -388,8 +438,24 @@ impl EnvPane {
             .unwrap_or(true)
     }
 
-    /// Start async discovery + read; preserves `prefer_name` if still present.
+    /// Whether other content has come since this was asked last.
+    pub fn take_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.replaced)
+    }
+
+    /// Read anew, when the rows may be those of the file no longer.
     pub fn start_load(&mut self, prefer_name: Option<String>) {
+        self.stale = true;
+        self.load(prefer_name);
+    }
+
+    /// Read anew after a save of our own: the rows are right meanwhile.
+    pub fn refresh(&mut self) {
+        self.load(Some(self.current_file_name()));
+    }
+
+    /// Start async discovery + read; preserves `prefer_name` if still present.
+    fn load(&mut self, prefer_name: Option<String>) {
         let dir = self.dir.clone();
         let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
@@ -440,12 +506,64 @@ impl EnvPane {
             return;
         }
         self.tab = next;
-        self.reveal_all = false;
-        self.revealed_item = None;
+        self.forget();
+        self.error = None;
         self.cursor = 0;
         self.scroll = 0;
         let name = self.files[next].name.clone();
         self.start_load(Some(name));
+    }
+
+    /// Drop all that was read.
+    fn forget(&mut self) {
+        self.doc = EnvDoc::parse("");
+        self.duplicates.clear();
+        self.snapshot = None;
+        self.reveal_all = false;
+        self.revealed_item = None;
+    }
+
+    /// The file could not be read.
+    fn fail(&mut self, why: String) {
+        self.forget();
+        self.replaced = true;
+        self.error = Some(why);
+    }
+
+    fn show(&mut self, snap: EnvSnapshot) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|old| old.path != snap.path || old.text != snap.text)
+        {
+            self.replaced = true;
+            self.revealed_item = None;
+        }
+        self.doc = EnvDoc::parse(&snap.text);
+        self.duplicates = self.doc.duplicate_keys();
+        self.snapshot = Some(snap);
+        self.error = None;
+        self.clamp_cursor();
+    }
+
+    /// The end of a write of our own: what was written is what is there now.
+    fn saved(&mut self, done: &Done) {
+        let Ok(written) = &done.result else {
+            return;
+        };
+        if let Some(snap) = self.snapshot.as_mut().filter(|s| s.path == done.path) {
+            snap.text = String::from_utf8_lossy(&done.bytes).into_owned();
+            snap.base_hash = Some(written.hash);
+            snap.exists = true;
+            self.doc = EnvDoc::parse(&snap.text);
+            self.duplicates = self.doc.duplicate_keys();
+            if done.verb == Verb::Delete {
+                // (the lines below it have moved up)
+                self.revealed_item = None;
+            }
+            self.clamp_cursor();
+        }
+        self.refresh();
     }
 
     /// Poll background load and write workers. Returns `(changed, completed_write)`.
@@ -455,47 +573,29 @@ impl EnvPane {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.load_rx = None;
+                    self.stale = false;
                     self.files = loaded.files;
                     self.tab = loaded.tab;
                     match loaded.snapshot {
-                        Ok(snap) => {
-                            self.doc = EnvDoc::parse(&snap.text);
-                            self.duplicates = self.doc.duplicate_keys();
-                            self.snapshot = Some(snap);
-                            self.error = None;
-                            self.clamp_cursor();
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                        }
+                        Ok(snap) => self.show(snap),
+                        Err(e) => self.fail(e),
                     }
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.load_rx = None;
-                    self.error = Some(t("읽기 중단됨", "Read aborted").to_string());
+                    self.stale = false;
+                    self.fail(t("읽기 중단됨", "Read aborted").to_string());
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let mut done = None;
-        if let Some(rx) = &self.write_rx {
-            match rx.try_recv() {
-                Ok(d) => {
-                    self.write_rx = None;
-                    if d.result.is_ok() {
-                        self.reload();
-                    }
-                    done = Some(d);
-                    changed = true;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.write_rx = None;
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+        let done = self.write_rx.as_ref().and_then(PendingWrite::poll);
+        if let Some(done) = &done {
+            self.write_rx = None;
+            self.saved(done);
+            changed = true;
         }
         (changed, done)
     }
@@ -553,6 +653,12 @@ impl EnvPane {
         }
         let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
+        let pending = PendingWrite {
+            rx,
+            path: change.path.clone(),
+            verb: change.verb,
+            key: change.key.clone(),
+        };
         let _ = std::thread::Builder::new()
             .name("hdir-env-write".into())
             .spawn(move || {
@@ -561,20 +667,24 @@ impl EnvPane {
                     path: change.path,
                     verb: change.verb,
                     key: change.key,
+                    bytes: change.new_bytes,
                     result,
                 });
             });
-        self.write_rx = Some(rx);
+        self.write_rx = Some(pending);
         true
     }
 
-    /// Build a [`Change`] from submitting [`EnvForm`].
+    /// Build a [`Change`] from submitting [`EnvForm`]; `None`: nothing is new.
     pub fn build_form_change(
         &self,
         item_idx: Option<usize>,
         key: &str,
         value: &str,
-    ) -> Result<Change, String> {
+    ) -> Result<Option<Change>, String> {
+        if let Some(why) = self.why_not_ready() {
+            return Err(why);
+        }
         let mut next = self.doc.clone();
         let verb = match item_idx {
             Some(idx) => {
@@ -586,13 +696,16 @@ impl EnvPane {
                 Verb::Add
             }
         };
-        Ok(Change {
+        if next == self.doc {
+            return Ok(None);
+        }
+        Ok(Some(Change {
             path: self.current_path(),
             expected: self.base_hash(),
             new_bytes: next.serialize().into_bytes(),
             verb,
             key: key.to_string(),
-        })
+        }))
     }
 
     /// Handle a key press inside the `.env` window.
@@ -660,6 +773,31 @@ impl EnvPane {
         Outcome::None
     }
 
+    /// Why no row can be acted on just now.
+    fn not_ready(&self) -> Option<Outcome> {
+        self.why_not_ready().map(Outcome::Notice)
+    }
+
+    fn why_not_ready(&self) -> Option<String> {
+        if self.stale {
+            return Some(t("읽는 중…", "Loading…").to_string());
+        }
+        self.error.clone()
+    }
+
+    fn add_form(&self) -> Outcome {
+        if self.busy() {
+            return Outcome::Notice(busy().into());
+        }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
+        match self.doc.add_refusal() {
+            Some(why) => Outcome::Notice(why),
+            None => Outcome::OpenForm(EnvForm::add(self.current_file_name())),
+        }
+    }
+
     fn command_key(&mut self, code: KeyCode) -> Option<Outcome> {
         let out = match code {
             KeyCode::Esc => {
@@ -694,15 +832,7 @@ impl EnvPane {
             }
             KeyCode::Char('v') => self.toggle_reveal_one(),
             KeyCode::Char('V') => self.toggle_reveal_all(),
-            KeyCode::Char('a') | KeyCode::F(7) => {
-                if self.busy() {
-                    Outcome::Notice(busy().into())
-                } else if let Some(err) = &self.error {
-                    Outcome::Notice(err.clone())
-                } else {
-                    Outcome::OpenForm(EnvForm::add(self.current_file_name()))
-                }
-            }
+            KeyCode::Char('a') | KeyCode::F(7) => self.add_form(),
             KeyCode::Char('e') | KeyCode::Enter | KeyCode::F(4) => self.open_edit_form(),
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle_comment_current(),
             KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.ask_delete_current(),
@@ -786,20 +916,26 @@ impl EnvPane {
         if self.busy() {
             return Outcome::Notice(busy().into());
         }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
         let Some(idx) = self.current_item_index() else {
             return Outcome::None;
         };
+        if let Some(why) = self.doc.edit_refusal(idx) {
+            return Outcome::Notice(why);
+        }
         match &self.doc.items[idx] {
             LineKind::Entry { key, value, .. } | LineKind::Disabled { key, value, .. } => {
                 Outcome::OpenForm(EnvForm::edit(self.current_file_name(), idx, key, value))
             }
-            LineKind::Invalid { .. } => Outcome::Notice(
-                t(
-                    "해석할 수 없는 줄은 여기서 편집할 수 없음 (F4 편집기 사용)",
-                    "Unparseable line cannot be edited here (use F4 editor)",
-                )
-                .into(),
-            ),
+            LineKind::Invalid { .. } => {
+                let out = way_out();
+                Outcome::Notice(crate::tr!(
+                    "해석할 수 없는 줄: {out}",
+                    "Unparseable line: {out}"
+                ))
+            }
             _ => Outcome::None,
         }
     }
@@ -807,6 +943,9 @@ impl EnvPane {
     fn toggle_comment_current(&mut self) -> Outcome {
         if self.busy() {
             return Outcome::Notice(busy().into());
+        }
+        if let Some(why) = self.not_ready() {
+            return why;
         }
         let Some(idx) = self.current_item_index() else {
             return Outcome::None;
@@ -846,6 +985,9 @@ impl EnvPane {
         if self.busy() {
             return Outcome::Notice(busy().into());
         }
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
         let Some(idx) = self.current_item_index() else {
             return Outcome::None;
         };
@@ -855,7 +997,9 @@ impl EnvPane {
             _ => return Outcome::None,
         };
         let mut next = self.doc.clone();
-        next.remove_item(idx);
+        if let Err(why) = next.remove_item(idx) {
+            return Outcome::Notice(why);
+        }
         let file = sanitize(&self.current_file_name());
         let safe_label = sanitize(&label);
         let message = vec![crate::tr!(
@@ -875,6 +1019,9 @@ impl EnvPane {
     }
 
     fn copy_current(&self, with_key: bool) -> Outcome {
+        if let Some(why) = self.not_ready() {
+            return why;
+        }
         let Some(idx) = self.current_item_index() else {
             return Outcome::None;
         };
@@ -1406,5 +1553,107 @@ mod tests {
                 value: "my val".into(),
             }
         );
+    }
+
+    fn press(p: &mut EnvPane, c: char) -> Outcome {
+        let km = Keymap::preset("mdir").unwrap();
+        p.key(KeyEvent::from(KeyCode::Char(c)), &km)
+    }
+
+    fn opened(text: &str) -> (PathBuf, Arc<Fake>, EnvPane) {
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", text)]);
+        let mut p = EnvPane::open(dir.clone(), fake.clone());
+        wait_load(&mut p);
+        (dir, fake, p)
+    }
+
+    /// No row is there to act on, and no form or question comes.
+    fn rows_refused(p: &mut EnvPane) {
+        for c in ['a', 'e', 'd', 't', 'y', 'Y'] {
+            let out = press(p, c);
+            assert!(
+                matches!(out, Outcome::Notice(_) | Outcome::None),
+                "{c}: {out:?}"
+            );
+        }
+        assert!(!p.busy());
+    }
+
+    #[test]
+    fn a_reload_that_fails_leaves_no_rows_and_shows_why() {
+        let (_, fake, mut p) = opened("A=sec1\n");
+        press(&mut p, 'v');
+        *fake.read_error.lock().unwrap() = Some("gone away".into());
+        press(&mut p, 'r');
+        rows_refused(&mut p);
+        wait_load(&mut p);
+        assert!(p.visible_items().is_empty());
+        rows_refused(&mut p);
+        let text = render_text(&mut p, 60, 12);
+        assert!(
+            text.contains("gone away") && !text.contains("sec1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_rows_of_the_tab_left_behind_are_gone_at_once() {
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n"), (".env.local", "B=2\n")]);
+        let mut p = EnvPane::open(dir, fake);
+        wait_load(&mut p);
+        press(&mut p, ']');
+        assert!(p.visible_items().is_empty());
+        rows_refused(&mut p);
+    }
+
+    #[test]
+    fn a_second_save_right_after_the_first_is_no_conflict() {
+        let (dir, fake, mut p) = opened("A=1\nB=2\n");
+        press(&mut p, 't');
+        wait_write(&mut p).result.unwrap();
+        p.act(Action::CursorDown);
+        press(&mut p, 't');
+        wait_write(&mut p).result.unwrap();
+        assert_eq!(fake.text(&dir.join(".env")).unwrap(), "# A=1\n# B=2\n");
+    }
+
+    struct Dies(Arc<Fake>);
+
+    impl EnvRunner for Dies {
+        fn discover(&self, dir: &std::path::Path) -> Result<Vec<EnvFileEntry>, String> {
+            self.0.discover(dir)
+        }
+        fn read(&self, path: &std::path::Path) -> Result<EnvSnapshot, String> {
+            self.0.read(path)
+        }
+        fn write(
+            &self,
+            _: &std::path::Path,
+            _: Option<ContentHash>,
+            _: &[u8],
+        ) -> Result<Written, WriteError> {
+            panic!("the writer dies (on purpose)")
+        }
+    }
+
+    #[test]
+    fn a_writer_that_dies_ends_as_an_error() {
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n")]);
+        let mut p = EnvPane::open(dir, Arc::new(Dies(fake)));
+        wait_load(&mut p);
+        press(&mut p, 't');
+        assert!(matches!(wait_write(&mut p).result, Err(WriteError::Io(_))));
+    }
+
+    #[test]
+    fn debug_of_what_a_key_does_prints_no_value() {
+        let (_, _, mut p) = opened("A=sec1\n");
+        for c in ['y', 'Y', 'e', 'd'] {
+            let shown = format!("{:?}", press(&mut p, c));
+            assert!(!shown.contains("sec1"), "{c}: {shown}");
+        }
     }
 }
