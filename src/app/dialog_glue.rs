@@ -784,6 +784,18 @@ impl App {
                 self.run_env_write(*change)
             }
             (PendingAction::EnvDelete(_), _) => {}
+            (PendingAction::EnvSync(change), DialogResult::Chosen(0)) => {
+                self.run_env_write(*change)
+            }
+            (PendingAction::EnvSync(_), _) => {}
+            (PendingAction::EnvGitignore { repo_top, pattern }, DialogResult::Chosen(0)) => {
+                self.run_env_gitignore(repo_top, pattern)
+            }
+            (PendingAction::EnvGitignore { .. }, _) => {}
+            (PendingAction::EnvPermissions(path), DialogResult::Chosen(0)) => {
+                self.run_env_permissions(path)
+            }
+            (PendingAction::EnvPermissions(_), _) => {}
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
                 self.clear_failures(seen)
             }

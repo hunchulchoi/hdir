@@ -358,6 +358,12 @@ impl crate::env_run::EnvRunner for Gated {
             .recv_timeout(Duration::from_secs(20));
         self.fake.write(path, expected, bytes)
     }
+    fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
+        self.fake.tighten_permissions(path)
+    }
+    fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
+        self.fake.append_gitignore(repo_top, pattern)
+    }
 }
 
 /// An app over a fake disk with one `.env`, its window open.
@@ -580,6 +586,12 @@ fn a_writer_that_dies_leaves_the_form_with_an_error() {
         ) -> Result<crate::env_run::Written, crate::env_run::WriteError> {
             panic!("the writer dies (on purpose)")
         }
+        fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
+            self.0.tighten_permissions(path)
+        }
+        fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
+            self.0.append_gitignore(repo_top, pattern)
+        }
     }
     let (_t, mut app) = setup_local_env(&[]);
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
@@ -598,4 +610,243 @@ fn a_writer_that_dies_leaves_the_form_with_an_error() {
 fn env_rows_take_the_mouse() {
     let (_t, mut app, _) = fake_env("A=1\nB=2\nC=3\nD=4\n");
     super::mouse::rows_take_the_cursor(&mut app, 3);
+}
+
+#[test]
+fn sync_s_cancels_on_bare_enter_and_syncs_both_directions_without_leaking_secrets() {
+    let (t, mut app) = setup_local_env(&[
+        (
+            ".env",
+            "# secret note: hunter2\nAPI_KEY=super_secret_123\nexport EXTRA_KEY=top_secret_456 # secret inline\n",
+        ),
+        (
+            ".env.example",
+            "# Example template\nAPI_KEY=example_api\nMISSING_KEY=default_val # note\n",
+        ),
+    ]);
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+
+    let screen = draw_text(&mut app, 100, 24);
+    assert!(screen.contains("S:-1/+1"), "shows sync diff:\n{screen}");
+
+    // Press S -> asks confirmation with Cancel default; bare Enter cancels
+    press(&mut app, KeyCode::Char('S'));
+    assert!(matches!(app.dialog, Some((_, PendingAction::EnvSync(_)))));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    settle_env(&mut app);
+    assert!(
+        !fs::read_to_string(t.path().join(".env"))
+            .unwrap()
+            .contains("MISSING_KEY"),
+        "bare Enter must cancel sync"
+    );
+
+    // Confirm S (Left -> Enter): copies MISSING_KEY line from .env.example into .env
+    press(&mut app, KeyCode::Char('S'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    let env_after = fs::read_to_string(t.path().join(".env")).unwrap();
+    assert!(
+        env_after.contains("MISSING_KEY=default_val # note"),
+        "{env_after}"
+    );
+    assert!(env_after.contains("API_KEY=super_secret_123"));
+
+    // Press S again: now pushes EXTRA_KEY to .env.example as `export EXTRA_KEY=` (no values/comments!)
+    press(&mut app, KeyCode::Char('S'));
+    let Some((dlg, PendingAction::EnvSync(_))) = &app.dialog else {
+        panic!("expected second EnvSync dialog");
+    };
+    let dlg_debug = format!("{dlg:?}");
+    assert!(!dlg_debug.contains("top_secret_456"), "{dlg_debug}");
+    assert!(!dlg_debug.contains("hunter2"), "{dlg_debug}");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+
+    let ex_after = fs::read_to_string(t.path().join(".env.example")).unwrap();
+    assert!(ex_after.contains("export EXTRA_KEY=\n"), "{ex_after}");
+    assert!(!ex_after.contains("top_secret_456"), "{ex_after}");
+    assert!(!ex_after.contains("hunter2"), "{ex_after}");
+    assert!(!ex_after.contains("secret inline"), "{ex_after}");
+
+    // Already in sync -> S shows notice and opens no dialog
+    press(&mut app, KeyCode::Char('S'));
+    assert!(app.dialog.is_none());
+    assert!(app.status.is_some());
+}
+
+#[test]
+fn sync_s_creates_missing_env_example_with_only_key_names_and_0644_mode() {
+    let (t, mut app) = setup_local_env(&[(
+        ".env",
+        "# private comment: db_pass\nDB_URL=postgres://secret\nTOKEN=tok_999\n",
+    )]);
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+
+    press(&mut app, KeyCode::Char('S'));
+    assert!(matches!(app.dialog, Some((_, PendingAction::EnvSync(_)))));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+
+    let ex_path = t.path().join(".env.example");
+    let ex = fs::read_to_string(&ex_path).unwrap();
+    assert_eq!(ex, "DB_URL=\nTOKEN=\n");
+    assert!(!ex.contains("db_pass") && !ex.contains("secret") && !ex.contains("tok_999"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ex_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "new .env.example should be 0644");
+    }
+}
+
+#[test]
+fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let sub = repo.path().join("services/api");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join(".env.local"), "SECRET=val_123\n").unwrap();
+
+    let mut app = App::new(sub.clone(), sub.clone());
+    app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+
+    let screen = draw_text(&mut app, 100, 24);
+    assert!(
+        screen.contains("G:gitignore!"),
+        "expected gitignore warning:\n{screen}"
+    );
+
+    // Bare Enter cancels without creating .gitignore
+    press(&mut app, KeyCode::Char('G'));
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::EnvGitignore { .. }))
+    ));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert!(!repo.path().join(".gitignore").exists());
+
+    // Confirm adds `/services/api/.env.local` to repo root .gitignore and clears warning
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+
+    let gi = fs::read_to_string(repo.path().join(".gitignore")).unwrap();
+    assert_eq!(gi, "/services/api/.env.local\n");
+    let after = draw_text(&mut app, 100, 24);
+    assert!(
+        !after.contains("G:gitignore!"),
+        "warning should clear:\n{after}"
+    );
+
+    // Pressing G again reports already ignored (no dialog)
+    press(&mut app, KeyCode::Char('G'));
+    assert!(app.dialog.is_none());
+
+    // Tracked .env shows tracked warning and warns about `git rm --cached`
+    fs::write(repo.path().join(".env"), "KEY=val\n").unwrap();
+    crate::git_run::testrepo::commit_all(repo.path(), "track env");
+    let mut app2 = App::new(repo.path().to_path_buf(), repo.path().to_path_buf());
+    app2.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app2.panel_action(Action::Env);
+    settle_env(&mut app2);
+    let tracked_screen = draw_text(&mut app2, 100, 24);
+    assert!(
+        tracked_screen.contains("git추적!") || tracked_screen.contains("tracked!"),
+        "{tracked_screen}"
+    );
+    press(&mut app2, KeyCode::Char('G'));
+    assert!(matches!(
+        app2.dialog,
+        Some((_, PendingAction::EnvGitignore { .. }))
+    ));
+    let dlg_text = draw_text(&mut app2, 100, 24);
+    assert!(dlg_text.contains("git rm --cached"), "{dlg_text}");
+    press(&mut app2, KeyCode::Esc);
+
+    // Untrusted repo config (fsmonitor) must NOT execute programs and must skip cleanly
+    let Some(bad) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let marker = bad.path().join("pwned");
+    fs::write(bad.path().join(".env"), "A=1\n").unwrap();
+    let cfg_path = bad.path().join(".git/config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str(&format!(
+        "\n[core]\n\tfsmonitor = touch {}\n",
+        marker.display()
+    ));
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let mut app3 = App::new(bad.path().to_path_buf(), bad.path().to_path_buf());
+    app3.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app3.panel_action(Action::Env);
+    settle_env(&mut app3);
+    assert!(
+        !marker.exists(),
+        "fsmonitor must never execute in untrusted repo"
+    );
+    press(&mut app3, KeyCode::Char('G'));
+    assert!(app3.dialog.is_none(), "must refuse G in untrusted repo");
+}
+
+#[cfg(unix)]
+#[test]
+fn permissions_guard_warns_cancels_on_enter_and_tightens_0640_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, mut app) = setup_local_env(&[(".env", "API_KEY=secret_perm\n")]);
+    let env_path = t.path().join(".env");
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+
+    let screen = draw_text(&mut app, 100, 24);
+    assert!(screen.contains("P:0640!"), "shows loose mode:\n{screen}");
+
+    // Press P -> warns about group read (0640) and defaults to Cancel
+    press(&mut app, KeyCode::Char('P'));
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::EnvPermissions(_)))
+    ));
+    let dlg = draw_text(&mut app, 100, 24);
+    assert!(
+        dlg.contains("그룹") || dlg.contains("group"),
+        "0640 dialog should mention group access:\n{dlg}"
+    );
+    assert!(!dlg.contains("secret_perm"), "{dlg}");
+
+    // Bare Enter cancels and leaves 0640 untouched
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    let still = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(still, 0o640);
+
+    // Confirm (Left -> Enter) tightens to 0600 and clears warning
+    press(&mut app, KeyCode::Char('P'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+
+    let tightened = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(tightened, 0o600);
+    let after = draw_text(&mut app, 100, 24);
+    assert!(!after.contains("P:0640!"), "{after}");
+
+    // Pressing P when already 0600 shows notice without dialog
+    press(&mut app, KeyCode::Char('P'));
+    assert!(app.dialog.is_none());
+    assert!(app.status.is_some());
 }

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::env_guard::{is_env_filename, is_secret_env_name};
+use crate::env_guard::{is_env_filename, is_secret_env_name, is_secret_env_path};
 use crate::i18n::t;
 
 /// A larger file is no settings file; it is not read into the window.
@@ -57,6 +57,8 @@ pub struct EnvSnapshot {
     pub exists: bool,
     pub text: String,
     pub base_hash: Option<ContentHash>,
+    /// Unix permission mode bits (`0o777` mask) of the target file, if existing on Unix.
+    pub mode: Option<u32>,
 }
 
 /// (Without the text: it holds the secrets.)
@@ -133,6 +135,11 @@ pub trait EnvRunner: Send + Sync {
         expected: Option<ContentHash>,
         bytes: &[u8],
     ) -> Result<Written, WriteError>;
+    /// Tighten a secret `.env` file's Unix permissions to `0600` (following symlinks).
+    fn tighten_permissions(&self, path: &Path) -> Result<u32, String>;
+    /// Append `pattern` to `<repo_top>/.gitignore` atomically (preserving permissions).
+    /// Returns `Ok(true)` if added, `Ok(false)` if already present.
+    fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String>;
 }
 
 /// Real local filesystem runner.
@@ -181,6 +188,7 @@ impl EnvRunner for LocalEnvRunner {
                     exists: true,
                     text,
                     base_hash: Some(hash),
+                    mode: file_mode(path),
                 })
             }
             None => Ok(EnvSnapshot {
@@ -190,6 +198,7 @@ impl EnvRunner for LocalEnvRunner {
                 exists: false,
                 text: String::new(),
                 base_hash: None,
+                mode: None,
             }),
         }
     }
@@ -201,6 +210,49 @@ impl EnvRunner for LocalEnvRunner {
         bytes: &[u8],
     ) -> Result<Written, WriteError> {
         write_checked(path, expected, bytes, || {})
+    }
+
+    fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let real = crate::config::real_config_path(path)?;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            Ok(0o600)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(t("Unix(macOS·Linux)에서만 지원", "Only supported on Unix").into())
+        }
+    }
+
+    fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
+        let target = repo_top.join(".gitignore");
+        let real = crate::config::real_config_path(&target)?;
+        let existing = read_bytes(&real)?;
+        let Some(next) = crate::env_sync::append_gitignore_bytes(existing.as_deref(), pattern)
+        else {
+            return Ok(false);
+        };
+        crate::config::write_atomic_bytes_with(&real, &next, false, || true)?;
+        Ok(true)
+    }
+}
+
+fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -251,7 +303,10 @@ fn write_checked(
         written();
         on_disk().is_ok_and(|now| now == expected)
     };
-    if !crate::config::write_atomic_bytes_if(&real, bytes, unchanged).map_err(WriteError::Io)? {
+    let private_if_new = is_secret_env_path(path) || is_secret_env_path(&real);
+    if !crate::config::write_atomic_bytes_with(&real, bytes, private_if_new, unchanged)
+        .map_err(WriteError::Io)?
+    {
         return Err(WriteError::ChangedOnDisk);
     }
     Ok(Written {
@@ -269,6 +324,7 @@ pub mod fake {
     #[derive(Default)]
     pub struct Fake {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        modes: Mutex<HashMap<PathBuf, u32>>,
         pub write_error: Mutex<Option<WriteError>>,
         pub read_error: Mutex<Option<String>>,
     }
@@ -276,14 +332,22 @@ pub mod fake {
     impl Fake {
         pub fn with(dir: &Path, pairs: &[(&str, &str)]) -> Arc<Self> {
             let mut map = HashMap::new();
+            let mut modes = HashMap::new();
             for &(name, text) in pairs {
-                map.insert(dir.join(name), text.as_bytes().to_vec());
+                let p = dir.join(name);
+                map.insert(p.clone(), text.as_bytes().to_vec());
+                modes.insert(p, 0o600);
             }
             Arc::new(Self {
                 files: Mutex::new(map),
+                modes: Mutex::new(modes),
                 write_error: Mutex::new(None),
                 read_error: Mutex::new(None),
             })
+        }
+
+        pub fn set_mode(&self, path: &Path, mode: u32) {
+            self.modes.lock().unwrap().insert(path.to_path_buf(), mode);
         }
 
         pub fn text(&self, path: &Path) -> Option<String> {
@@ -332,6 +396,7 @@ pub mod fake {
                     exists: true,
                     text: String::from_utf8_lossy(bytes).into_owned(),
                     base_hash: Some(ContentHash::of(bytes)),
+                    mode: self.modes.lock().unwrap().get(path).copied(),
                 }),
                 None => Ok(EnvSnapshot {
                     path: path.to_path_buf(),
@@ -340,6 +405,7 @@ pub mod fake {
                     exists: false,
                     text: String::new(),
                     base_hash: None,
+                    mode: None,
                 }),
             }
         }
@@ -359,10 +425,34 @@ pub mod fake {
                 return Err(WriteError::ChangedOnDisk);
             }
             files.insert(path.to_path_buf(), bytes.to_vec());
+            if current.is_none() {
+                let m = if is_secret_env_path(path) {
+                    0o600
+                } else {
+                    0o644
+                };
+                self.modes.lock().unwrap().insert(path.to_path_buf(), m);
+            }
             Ok(Written {
                 hash: ContentHash::of(bytes),
                 created: current.is_none(),
             })
+        }
+
+        fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
+            self.modes.lock().unwrap().insert(path.to_path_buf(), 0o600);
+            Ok(0o600)
+        }
+
+        fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
+            let mut files = self.files.lock().unwrap();
+            let target = repo_top.join(".gitignore");
+            let existing = files.get(&target).map(Vec::as_slice);
+            let Some(next) = crate::env_sync::append_gitignore_bytes(existing, pattern) else {
+                return Ok(false);
+            };
+            files.insert(target, next);
+            Ok(true)
         }
     }
 }
@@ -431,6 +521,56 @@ mod tests {
             .unwrap();
         let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "newly created secret .env must be 0600");
+
+        // Brand-new template .env.example is created 0644 (non-secret)
+        let example = t.path().join(".env.example");
+        LocalEnvRunner.write(&example, None, b"SECRET=\n").unwrap();
+        let mode = fs::metadata(&example).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "newly created .env.example must be 0644");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tighten_permissions_follows_symlink_and_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("real.env");
+        let link = t.path().join(".env");
+        fs::write(&target, "A=1\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let snap = LocalEnvRunner.read(&link).unwrap();
+        assert_eq!(snap.mode, Some(0o644));
+        assert_eq!(LocalEnvRunner.tighten_permissions(&link).unwrap(), 0o600);
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn append_gitignore_creates_appends_and_is_idempotent() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(LocalEnvRunner.append_gitignore(t.path(), ".env").unwrap());
+        assert_eq!(
+            fs::read_to_string(t.path().join(".gitignore")).unwrap(),
+            ".env\n"
+        );
+        assert!(!LocalEnvRunner.append_gitignore(t.path(), ".env").unwrap());
+        assert!(
+            LocalEnvRunner
+                .append_gitignore(t.path(), ".env.local")
+                .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(t.path().join(".gitignore")).unwrap(),
+            ".env\n.env.local\n"
+        );
     }
 
     #[cfg(unix)]

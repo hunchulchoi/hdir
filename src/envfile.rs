@@ -341,27 +341,8 @@ impl EnvDoc {
         if let Some(why) = self.add_refusal() {
             return Err(why);
         }
-        // Ensure the preceding item ends with a newline before appending.
         let default_eol = self.eol;
-        if let Some(last) = self.items.last_mut() {
-            match last {
-                LineKind::Blank { eol, .. }
-                | LineKind::Comment { eol, .. }
-                | LineKind::Disabled { eol, .. }
-                | LineKind::Invalid { eol, .. } => {
-                    if eol.is_empty() {
-                        *eol = default_eol;
-                    }
-                }
-                LineKind::Entry { line_eols, .. } => {
-                    if let Some(last_eol) = line_eols.last_mut()
-                        && last_eol.is_empty()
-                    {
-                        *last_eol = default_eol;
-                    }
-                }
-            }
-        }
+        self.end_last_line();
         let (quote, formatted) = format_value(value, Quote::None);
         let raw = format!("{key}={formatted}");
         let idx = self.items.len();
@@ -443,6 +424,77 @@ impl EnvDoc {
                 Err(crate::i18n::t("편집할 수 없는 줄임", "This line cannot be edited").to_string())
             }
         }
+    }
+
+    /// The last item gets a line end, so that what comes is a line of its own.
+    fn end_last_line(&mut self) {
+        let default_eol = self.eol;
+        let end = match self.items.last_mut() {
+            Some(
+                LineKind::Blank { eol, .. }
+                | LineKind::Comment { eol, .. }
+                | LineKind::Disabled { eol, .. }
+                | LineKind::Invalid { eol, .. },
+            ) => Some(eol),
+            Some(LineKind::Entry { line_eols, .. }) => line_eols.last_mut(),
+            None => None,
+        };
+        if let Some(eol) = end.filter(|e| e.is_empty()) {
+            *eol = default_eol;
+        }
+    }
+
+    /// Append the lines of the entries `idx` of `other` as they are there
+    /// (value, quotes, comment), with this document's line ends. Those over
+    /// several lines or not closed are left out. Gives how many were added.
+    pub fn add_from(&mut self, other: &EnvDoc, idx: &[usize]) -> Result<usize, String> {
+        if let Some(why) = self.add_refusal() {
+            return Err(why);
+        }
+        let mut added = 0;
+        for item in idx.iter().filter_map(|&i| other.items.get(i)) {
+            if !matches!(item.shape(), Shape::Line | Shape::Mixed) {
+                continue;
+            }
+            let mut item = item.clone();
+            let LineKind::Entry { line_eols, .. } = &mut item else {
+                continue;
+            };
+            line_eols.fill(self.eol);
+            self.end_last_line();
+            self.items.push(item);
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    /// Append `KEY=` (with `export` where `other` has it) for the entries
+    /// `idx` of `other`: never a value nor a comment of it, which may be
+    /// secrets. Gives how many were added.
+    pub fn add_names(&mut self, other: &EnvDoc, idx: &[usize]) -> Result<usize, String> {
+        if let Some(why) = self.add_refusal() {
+            return Err(why);
+        }
+        let mut added = 0;
+        for item in idx.iter().filter_map(|&i| other.items.get(i)) {
+            let LineKind::Entry { key, exported, .. } = item else {
+                continue;
+            };
+            let export = if *exported { "export " } else { "" };
+            self.end_last_line();
+            self.items.push(LineKind::Entry {
+                key: key.clone(),
+                value: String::new(),
+                exported: *exported,
+                quote: Quote::None,
+                inline_comment: None,
+                raw_lines: vec![format!("{export}{key}=")],
+                line_eols: vec![self.eol],
+                unclosed: false,
+            });
+            added += 1;
+        }
+        Ok(added)
     }
 
     /// Remove item at `item_idx`.
@@ -530,6 +582,32 @@ impl EnvDoc {
         }
         dups
     }
+}
+
+/// Active entries of `want` whose key stands in `have` neither active nor
+/// commented out: each key once, by its last line (which is the one that
+/// counts for a shell), in the order of those lines.
+pub fn missing_keys(have: &EnvDoc, want: &EnvDoc) -> Vec<usize> {
+    let mut seen: std::collections::HashSet<&str> = have
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            LineKind::Entry { key, .. } | LineKind::Disabled { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut missing: Vec<usize> = want
+        .items
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, item)| match item {
+            LineKind::Entry { key, .. } => seen.insert(key).then_some(i),
+            _ => None,
+        })
+        .collect();
+    missing.reverse();
+    missing
 }
 
 /// How far an item reaches.
@@ -2071,5 +2149,80 @@ BAD LINE
         let shown = format!("{doc:?}");
         assert!(!shown.contains("sec"), "{shown}");
         assert!(shown.contains('A') && shown.contains('B'), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    fn names(doc: &EnvDoc, idx: &[usize]) -> Vec<String> {
+        idx.iter()
+            .map(|&i| match &doc.items[i] {
+                LineKind::Entry { key, .. } => key.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn missing_keys_are_those_neither_active_nor_commented_once_each() {
+        let have = EnvDoc::parse("\u{FEFF}A=1\r\n# B=old\r\nexport C=3\r\n");
+        let want = EnvDoc::parse(
+            "A=x\nB=x\nC=x\nD=1\n# E=commented\nexport F=2\nD=2\nnot a key *=1\nG H=1\n",
+        );
+        let missing = missing_keys(&have, &want);
+        assert_eq!(names(&want, &missing), ["F", "D"]);
+        // of two lines for one key the last one counts, as for a shell
+        assert!(matches!(&want.items[missing[1]], LineKind::Entry { value, .. } if value == "2"));
+        assert!(missing_keys(&want, &want).is_empty());
+    }
+
+    #[test]
+    fn filled_lines_keep_the_bytes_of_the_example_with_our_line_ends() {
+        let mut have = EnvDoc::parse("\u{FEFF}A=1\r\nZ=9");
+        let want = EnvDoc::parse("A=x\n  export B=\"two words\"  # the note\nC='q'\n");
+        let idx = missing_keys(&have, &want);
+        assert_eq!(have.add_from(&want, &idx), Ok(2));
+        assert_eq!(
+            have.serialize(),
+            "\u{FEFF}A=1\r\nZ=9\r\n  export B=\"two words\"  # the note\r\nC='q'\r\n"
+        );
+    }
+
+    #[test]
+    fn lines_over_several_or_open_ones_are_not_copied() {
+        let mut have = EnvDoc::parse("");
+        let want = EnvDoc::parse(
+            "A=\"one\ntwo\"\nB=1\nK=-----BEGIN KEY-----\nabc\n-----END KEY-----\nC=\"open\n",
+        );
+        let idx = missing_keys(&have, &want);
+        assert_eq!(idx.len(), 4);
+        assert_eq!(have.add_from(&want, &idx), Ok(1));
+        assert_eq!(have.serialize(), "B=1\n");
+    }
+
+    #[test]
+    fn nothing_is_added_behind_an_open_quote() {
+        let want = EnvDoc::parse("B=2\n");
+        let idx = missing_keys(&EnvDoc::parse(""), &want);
+        let mut have = EnvDoc::parse("A=\"open\n");
+        assert!(have.add_from(&want, &idx).is_err());
+        assert!(have.add_names(&want, &idx).is_err());
+        assert_eq!(have.serialize(), "A=\"open\n");
+    }
+
+    #[test]
+    fn names_are_added_without_value_or_comment() {
+        let mut example = EnvDoc::parse("# head\nA=1\n");
+        let secret =
+            EnvDoc::parse("A=sec0\n# password is sec1\nexport B=sec2 # sec3\nC=\"sec4\nsec5\"\n");
+        let idx = missing_keys(&example, &secret);
+        assert_eq!(example.add_names(&secret, &idx), Ok(2));
+        assert_eq!(example.serialize(), "# head\nA=1\nexport B=\nC=\n");
+        let mut new = EnvDoc::parse("");
+        let all = missing_keys(&new, &secret);
+        assert_eq!(new.add_names(&secret, &all), Ok(3));
+        assert_eq!(new.serialize(), "A=\nexport B=\nC=\n");
     }
 }
