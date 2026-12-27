@@ -396,9 +396,9 @@ mod tests {
             .collect()
     }
 
-    /// Where the cursor is, as list and folder.
+    /// Where the cursor is, as list and folder (joined with `\\` on Windows).
     fn at(t: &TreeView) -> (Part, String) {
-        (t.part(), t.shown().to_string_lossy().into_owned())
+        (t.part(), t.shown().to_string_lossy().replace('\\', "/"))
     }
 
     #[test]
