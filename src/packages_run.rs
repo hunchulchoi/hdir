@@ -143,10 +143,11 @@ fn runs(p: &Path) -> bool {
 
 /// Runs its arguments for reading: from `/` (brew refuses to run in a folder
 /// that is gone, as hdir's own may be), in plain text, brew updating nothing
+/// and telling nobody that hdir has run it
 /// (dnf does download metadata that has expired).
 const READ_SCRIPT: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
-HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1; \
-export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; exec \"$@\"";
+HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_ANALYTICS=1; \
+export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR HOMEBREW_NO_ANALYTICS; exec \"$@\"";
 
 impl Runner for LocalRunner {
     fn on_terminal(&self, command: &[String]) -> Option<Vec<OsString>> {
@@ -215,8 +216,8 @@ PATH=${{P:+$P:}}{dirs}; export PATH; "
 
 /// As [`READ_SCRIPT`], on the server.
 const REMOTE_HEAD: &str = "cd /; unset HOMEBREW_COLOR; LC_ALL=C; \
-HOMEBREW_NO_AUTO_UPDATE=1; HOMEBREW_NO_COLOR=1; \
-export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR; ";
+HOMEBREW_NO_AUTO_UPDATE=1; HOMEBREW_NO_COLOR=1; HOMEBREW_NO_ANALYTICS=1; \
+export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR HOMEBREW_NO_ANALYTICS; ";
 
 impl RemoteRunner {
     pub fn new(session: Arc<RemoteSession>) -> Self {
@@ -1387,7 +1388,7 @@ mod tests {
             program(
                 b.path(),
                 "brew",
-                r#"printf '%s|' "$HOMEBREW_NO_AUTO_UPDATE" "$HOMEBREW_NO_COLOR" "${HOMEBREW_COLOR-unset}" "$PWD" "$@""#,
+                r#"printf '%s|' "$HOMEBREW_NO_AUTO_UPDATE" "$HOMEBREW_NO_COLOR" "$HOMEBREW_NO_ANALYTICS" "${HOMEBREW_COLOR-unset}" "$PWD" "$@""#,
                 0o755,
             );
             let r = LocalRunner::with_dirs(vec![a.path().into(), b.path().into()]);
@@ -1397,7 +1398,10 @@ mod tests {
                 &AtomicBool::new(false),
             );
             assert_eq!(o.code, Some(0), "{}", String::from_utf8_lossy(&o.stderr));
-            assert_eq!(String::from_utf8_lossy(&o.stdout), "1|1|unset|/|info|a b|");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                "1|1|1|unset|/|info|a b|"
+            );
         }
 
         #[test]
@@ -1839,12 +1843,12 @@ mod tests {
             sh.program(
                 "bin",
                 "rpm",
-                r#"printf '%s|' "$LC_ALL" "$HOMEBREW_NO_AUTO_UPDATE" "$PWD" "$@""#,
+                r#"printf '%s|' "$LC_ALL" "$HOMEBREW_NO_AUTO_UPDATE" "$HOMEBREW_NO_ANALYTICS" "$PWD" "$@""#,
             );
             let odd = ["rpm", "a b", "it's", "$(x);|&", "한글\n", "%{NAME}\\t", "*"];
             let o = run(&r, &odd);
             assert_eq!(o.code, Some(0), "{}", String::from_utf8_lossy(&o.stderr));
-            let want = format!("C|1|/|{}|", odd[1..].join("|"));
+            let want = format!("C|1|1|/|{}|", odd[1..].join("|"));
             assert_eq!(String::from_utf8_lossy(&o.stdout), want);
             assert_eq!(r.host().as_deref(), Some("web"));
         }

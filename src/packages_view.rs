@@ -433,10 +433,7 @@ impl PackagesPane {
         }
         let sends = manager == Manager::Brew;
         if sends && self.offline {
-            self.said = vec![crate::config::offline_msg(t(
-                "취약점을 확인하지 않음 (OSV.dev에 물음)",
-                "vulnerabilities are not looked for (it asks OSV.dev)",
-            ))];
+            self.said = vec![audit_offline()];
             return;
         }
         if sends && !self.given && !self.kept.load(AtOrd::SeqCst) {
@@ -599,10 +596,25 @@ impl PackagesPane {
     }
 
     /// The `offline_mode` setting, as it is now. Turned on, it takes back a
-    /// question about sending.
+    /// question about sending, and ends a check that asks OSV.dev.
     pub fn set_offline(&mut self, on: bool) {
         self.offline = on;
         self.to_send &= !on;
+        let asks = self.searching.as_ref().is_some_and(|s| s.audit);
+        if on && asks && self.manager == Some(Manager::Brew) {
+            // (dropping it stops the program)
+            self.searching = None;
+            self.said = vec![audit_offline()];
+        }
+    }
+
+    /// Whether it is about winget: also before it was asked, on a computer
+    /// that can have no other.
+    pub fn is_winget(&self) -> bool {
+        match self.manager {
+            Some(manager) => manager == Manager::Winget,
+            None => cfg!(windows) && self.host().is_none(),
+        }
     }
 
     /// Waiting for a yes before brew's names go to OSV.dev.
@@ -1415,6 +1427,13 @@ fn remember(file: &Path) {
             .open(dir.join(name));
         drop(new);
     }
+}
+
+fn audit_offline() -> String {
+    crate::config::offline_msg(t(
+        "취약점을 확인하지 않음 (OSV.dev에 물음)",
+        "vulnerabilities are not looked for (it asks OSV.dev)",
+    ))
 }
 
 fn still_reading() -> String {

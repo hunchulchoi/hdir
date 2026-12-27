@@ -955,18 +955,26 @@ fn failure_log_in_broken(dir: &Path) -> bool {
 }
 
 /// `offline_mode` of a config that could not be taken whole, or not even be
-/// parsed: on where a line of it may mean so.
-fn offline_in_broken(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(config_file(dir)) else {
-        return false;
+/// parsed: on where a line of it may mean so. `None`: it cannot be read.
+pub(crate) fn offline_in_broken(dir: &Path) -> Option<bool> {
+    let bytes = match std::fs::read(config_file(dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
-    if let Ok(table) = toml::from_str::<toml::Table>(&text) {
-        return resolve_offline_mode(table.get("offline_mode")).unwrap_or(true);
+    // (a comment in another encoding spoils the file, not this line)
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    if let Ok(table) = toml::from_str::<toml::Table>(text) {
+        let on = resolve_offline_mode(table.get("offline_mode"));
+        return Some(on.unwrap_or(true));
     }
-    text.lines()
+    let on = text
+        .lines()
         .filter_map(|l| l.trim_start().strip_prefix("offline_mode"))
         .filter_map(|l| l.trim_start().strip_prefix('='))
-        .any(|value| !value.trim_start().starts_with("false"))
+        .any(|value| !value.trim_start().starts_with("false"));
+    Some(on)
 }
 
 /// Why nothing is asked of the internet, `what` being left undone.
@@ -1229,7 +1237,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     update.check &= !broken;
     if broken {
         failure_log = dir.is_some_and(failure_log_in_broken);
-        offline = dir.is_some_and(offline_in_broken);
+        offline = dir.is_some_and(|d| offline_in_broken(d).unwrap_or(true));
     }
     warnings.extend(w);
     Settings {
@@ -2167,6 +2175,26 @@ cmd = "x {}"
             assert_eq!(s.offline, on, "{text}");
             assert_eq!(!s.warnings.is_empty(), warns, "{text}: {:?}", s.warnings);
         }
+        // a Korean comment as an old editor saves it (CP949)
+        for (line, on) in [
+            ("offline_mode = true", true),
+            ("offline_mode = false", false),
+        ] {
+            let mut bytes = b"# \xc6\xf3\xbc\xe2\xb8\xc1\n".to_vec();
+            bytes.extend_from_slice(line.as_bytes());
+            std::fs::write(tmp.path().join("config.toml"), bytes).unwrap();
+            assert_eq!(load_settings(Some(tmp.path())).offline, on, "{line}");
+        }
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "\u{FEFF}offline_mode = true\n]",
+        )
+        .unwrap();
+        assert!(load_settings(Some(tmp.path())).offline);
+        // it is there and cannot be read (a folder: no rights are needed)
+        std::fs::remove_file(tmp.path().join("config.toml")).unwrap();
+        std::fs::create_dir(tmp.path().join("config.toml")).unwrap();
+        assert!(load_settings(Some(tmp.path())).offline);
     }
 
     #[test]

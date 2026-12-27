@@ -1416,9 +1416,9 @@ color = "#FFAF5F"
 
 - **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 패키지 창(winget은 Microsoft 서버에만 물음), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
 - **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러).
-- hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, `brew upgrade`처럼 물어본 뒤 실행하는 명령은 각자의 설정대로 나갑니다.
-- 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다. 설정을 읽지 못했으면 새 버전을 묻지 않습니다.
-- 설정을 다시 읽으면 바로 바뀝니다.
+- hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, 외부 미리보기(`[[preview]]`), 패키지 창에서 확인한 뒤 실행하는 `brew upgrade` 같은 명령은 각자의 설정대로 나갑니다.
+- 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다(다시 읽을 때도). 시작할 때 파일이 있는데 읽을 수 없으면 켠 것으로 봅니다.
+- 설정을 다시 읽으면 바로 바뀝니다. 그때 돌던 새 버전 확인과 취약점 확인은 끝내고, 떠 있던 업데이트 질문과 winget 창은 닫습니다.
 
 ### Offline mode (closed networks)
 
@@ -1426,8 +1426,9 @@ Where there is no internet, or nothing may go out, write `offline_mode = true` a
 
 - **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); the packages window on Windows (winget only asks Microsoft's servers); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
 - **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own).
-- It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, and commands it asks about first, such as `brew upgrade`, go where they are set up to.
-- It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed. Where the settings could not be read, no new version is looked for.
+- It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, preview commands (`[[preview]]`), and those of the packages window that it asks about first, such as `brew upgrade`, go where they are set up to.
+- It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed, also in a reload. A file that is there but cannot be read at the start counts as on.
+- Reloading the config changes it at once: a check for a new version or for vulnerabilities that is under way is ended, and an open question about an update and the window of winget are closed.
 
 ### 맨 윗줄의 CPU·메모리 사용량
 

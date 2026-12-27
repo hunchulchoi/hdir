@@ -211,8 +211,8 @@ impl App {
         let url = crate::README_URL;
         if self.settings.offline {
             let said = config::offline_msg(crate::i18n::t(
-                "GitHub를 열지 않음: 도움말의 F2(\\ v ?)로 내장 README를 볼 수 있음",
-                "GitHub is not opened; F2 in the help (\\ v ?) shows the built-in README",
+                "GitHub를 열지 않음. 내장 README는 도움말의 F2나 \\ v ?",
+                "GitHub is not opened. The built-in README: F2 in the help, or \\ v ?",
             ));
             if let Some(v) = self.viewer.as_mut() {
                 v.notice = Some(said.clone());

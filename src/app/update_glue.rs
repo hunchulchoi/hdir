@@ -90,6 +90,25 @@ impl App {
         u.known.map(|(v, _)| format!("↑{v}"))
     }
 
+    /// The offline mode as it is now: turned on, a check under way is killed
+    /// and the question about an update goes.
+    pub(super) fn settle_update(&mut self, offline: bool) {
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        if !offline {
+            u.env.system.resume();
+            return;
+        }
+        u.env.system.stop();
+        u.rx = None;
+        u.asked = None;
+        if matches!(&self.dialog, Some((_, PendingAction::Update(_)))) {
+            self.dialog = None;
+            self.status = self.why_no_update();
+        }
+    }
+
     /// Quitting: whatever the check runs is killed, not waited for.
     pub(super) fn stop_update_check(&mut self) {
         if let Some(u) = &self.update {
@@ -124,9 +143,6 @@ impl App {
             return false;
         };
         if offline {
-            // (turned on while a check ran: it ends unheard)
-            u.rx = None;
-            u.asked = None;
             return false;
         }
         let mut changed = false;
@@ -385,6 +401,11 @@ impl App {
     /// its version: here, while the terminal is still the commands' own, and
     /// within [`crate::update::System::output`]'s deadline.
     pub(super) fn update_work(&mut self) -> Option<Work> {
+        if self.pending_update.is_some() && self.settings.offline {
+            self.pending_update = None;
+            self.status = self.why_no_update();
+            return None;
+        }
         // a job may have started since the question was answered
         if self.pending_update.is_some() && self.jobs_run() {
             self.pending_update = None;

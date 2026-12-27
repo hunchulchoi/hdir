@@ -713,19 +713,73 @@ fn offline_mode_never_asks_for_a_new_version() {
     });
 }
 
-/// Turned on by a reload while a check is under way.
+/// Read `config.toml` again with this text.
+fn reload(t: &mut T, config: &str) {
+    fs::write(t._cfg.path().join("config.toml"), config).unwrap();
+    t.app.reload_config();
+    let start = Instant::now();
+    while t.app.task.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "not read");
+        t.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Turned on by a reload while a check is under way: that is killed. A file
+/// that cannot be parsed keeps the settings, but not the line about this.
 #[test]
-fn offline_mode_forgets_a_check_under_way() {
+fn offline_mode_ends_a_check_under_way() {
+    for config in ["offline_mode = true\n", "offline_mode = true\n[ui\n"] {
+        let server = Arc::new(Fake {
+            hang: Some(Duration::from_secs(60)),
+            ..Fake::default()
+        });
+        let mut t = setup_with(BREW, server, "", |_| {});
+        t.app.tick();
+        assert!(t.app.update_checking());
+        reload(&mut t, config);
+        assert!(!t.app.update_checking(), "{config}");
+        assert!(t.server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+        for _ in 0..3 {
+            t.app.tick();
+            assert!(!t.app.update_checking(), "{config}");
+        }
+        // off again it is made up for
+        reload(&mut t, "");
+        t.app.tick();
+        assert!(t.app.update_checking());
+        assert!(!t.server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+        crate::update::System::stop(&*t.server);
+    }
+}
+
+#[test]
+fn offline_mode_takes_back_the_question_about_an_update() {
     let mut t = setup(BREW, &formula("0.1.2"));
     t.app.tick();
-    assert!(t.app.update_checking());
-    t.app.settings.offline = true;
-    t.app.tick();
-    assert!(!t.app.update_checking());
+    settle(&mut t.app);
+    ask(&mut t.app);
+    assert!(matches!(&t.app.dialog, Some((_, PendingAction::Update(_)))));
+    reload(&mut t, "offline_mode = true\n");
+    assert!(t.app.dialog.is_none());
+    assert!(
+        status(&t.app).contains("offline_mode"),
+        "{}",
+        status(&t.app)
+    );
     assert!(!t.app.update_mark().unwrap().contains("0.1.2"));
-    // and off again it is made up for
-    t.app.settings.offline = false;
+}
+
+/// Said yes to just before: nothing runs.
+#[test]
+fn offline_mode_runs_no_update_that_was_said_yes_to() {
+    let mut t = setup(BREW, &formula("0.1.2"));
     t.app.tick();
     settle(&mut t.app);
-    assert!(t.app.update_mark().unwrap().contains("0.1.2"));
+    ask(&mut t.app);
+    t.app.handle_key(key(KeyCode::Enter, KeyEventKind::Press));
+    assert!(t.app.pending_update.is_some());
+    t.app.settings.offline = true;
+    assert!(t.app.update_work().is_none());
+    assert!(t.app.pending_update.is_none());
 }

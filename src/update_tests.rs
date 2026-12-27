@@ -66,6 +66,11 @@ impl System for Fake {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn resume(&self) {
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// An installation at `exe` (not on disk), running 0.1.1.

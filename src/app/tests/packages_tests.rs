@@ -2336,6 +2336,7 @@ fn packages_offline_mode_asks_osv_nothing_not_even_with_a_kept_yes() {
         let before = fake.asked();
         // turned on while the window is open
         app.settings.offline = true;
+        app.settle_offline();
         press(&mut app, KeyCode::Char('A'));
         app.tick();
         let pane = app.packages.as_ref().unwrap();
@@ -2344,9 +2345,32 @@ fn packages_offline_mode_asks_osv_nothing_not_even_with_a_kept_yes() {
         let text = draw_text(&mut app, 100, 24);
         assert!(text.contains("offline_mode"), "{text}");
         app.settings.offline = false;
-        audited(&mut app);
-        assert_eq!(fake.asked(), before + 1);
+        app.settle_offline();
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.packages.as_ref().unwrap().searching());
+        // turned on while it is being asked
+        app.settings.offline = true;
+        app.settle_offline();
+        assert!(!app.packages.as_ref().unwrap().searching());
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("offline_mode"), "{text}");
     });
+}
+
+/// Its window is closed: a reload in it would ask Microsoft's servers.
+#[test]
+fn packages_offline_mode_closes_an_open_window_of_winget() {
+    let fake = FakeBrew::winget(&[&["Git", "Git.Git", "2.0", ""]]);
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    app.settle_offline();
+    assert!(app.packages.is_some(), "it is off");
+    app.settings.offline = true;
+    app.settle_offline();
+    assert!(app.packages.is_none());
+    assert!(app.status.clone().unwrap().contains("winget"));
 }
 
 /// winget knows only its source on the internet; apt and dnf may have a
