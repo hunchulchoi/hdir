@@ -423,6 +423,12 @@ pub struct Report {
     /// Left alone because the batch was cancelled before their turn.
     pub untouched: usize,
     pub cancelled: bool,
+    /// Those of `failed` that the system refused for lack of rights, in the
+    /// removal or in listing a folder (never a refusal of this module, and
+    /// not a read-only file system).
+    pub denied: Vec<PathBuf>,
+    /// One of `denied` is a folder whose removal began.
+    pub denied_partly: bool,
 }
 
 /// Delete `targets` in order. `cancel` is looked at before each item and
@@ -567,8 +573,10 @@ pub fn delete_all_with(
     )
 }
 
+/// Every way in, with the filesystem questions explicit: the `held` paths are
+/// left alone, `after` is told of each item as it is done with.
 #[allow(clippy::too_many_arguments)]
-fn run_all(
+pub(crate) fn run_all(
     targets: &[Target],
     home: Option<&Path>,
     system: &[PathBuf],
@@ -683,8 +691,16 @@ fn run_all(
         ) {
             Ok(()) => report.deleted.push(t.path.clone()),
             Err(Stop::Failed(why)) => report.failed.push((t.path.clone(), why)),
-            Err(Stop::FailedPartly(why, inside)) => {
+            Err(Stop::Denied(why)) => {
+                report.denied.push(t.path.clone());
+                report.failed.push((t.path.clone(), why));
+            }
+            Err(Stop::FailedPartly(why, inside, for_rights)) => {
                 report.partial += 1;
+                if for_rights {
+                    report.denied.push(t.path.clone());
+                    report.denied_partly = true;
+                }
                 if let Some(inside) = inside {
                     report.inside.push((t.path.clone(), inside));
                 }
@@ -762,10 +778,53 @@ enum Stop {
     /// Nothing was removed by this item's attempt (a refusal, a changed
     /// kind, a missing item, a single file or link that would not go).
     Failed(String),
+    /// As `Failed`, and it was for lack of rights (see [`denied`]).
+    Denied(String),
     /// A folder's removal began and failed: part of it may be gone. With
-    /// the path inside it that stopped it, when that is known.
-    FailedPartly(String, Option<PathBuf>),
+    /// the path inside it that stopped it, when that is known, and whether
+    /// it was for lack of rights.
+    FailedPartly(String, Option<PathBuf>, bool),
     Cancelled,
+}
+
+/// The system refused for lack of rights (`EACCES`, `EPERM`).
+fn denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Whether the item at `p`, or the folder it is in, is held by a flag of
+/// macOS (locked in the Finder's Get Info, or by the system): more rights do
+/// not help, so it is not one of [`denied`]. With what to say about it.
+#[cfg(target_os = "macos")]
+fn held_by_a_flag(p: &Path) -> Option<&'static str> {
+    use std::os::macos::fs::MetadataExt;
+    // (with SF_RESTRICTED: System Integrity Protection)
+    const SYSTEMS: u32 = libc::SF_IMMUTABLE | libc::SF_APPEND | 0x0008_0000;
+    let flags = |p: &Path| fs::symlink_metadata(p).map_or(0, |m| m.st_flags());
+    let all = flags(p) | p.parent().map_or(0, flags);
+    if all & SYSTEMS != 0 {
+        Some(crate::i18n::t(
+            " · 시스템 잠금 플래그가 있음",
+            " · held by a system flag",
+        ))
+    } else if all & libc::UF_APPEND != 0 {
+        Some(crate::i18n::t(
+            " · 추가만 되게 잠겨 있음 (chflags nouappend로 해제)",
+            " · append-only (chflags nouappend ends that)",
+        ))
+    } else if all & libc::UF_IMMUTABLE != 0 {
+        Some(crate::i18n::t(
+            " · 잠겨 있음 (Finder의 정보 가져오기에서 잠금 해제)",
+            " · locked (unlock it in the Finder's Get Info)",
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn held_by_a_flag(_: &Path) -> Option<&'static str> {
+    None
 }
 
 fn failed<T>(why: impl Into<String>) -> Result<T, Stop> {
@@ -960,9 +1019,22 @@ fn delete_one(
                 .and_then(|inner| inner.downcast_ref::<At>())
                 .map(|at| at.path.clone());
             #[cfg(not(unix))]
-            let inside = None;
-            Stop::FailedPartly(format!("{e}{}", partly_note()), inside)
+            let inside: Option<PathBuf> = None;
+            let held = denied(&e)
+                .then(|| match &inside {
+                    // (named from the folder being emptied)
+                    Some(inside) => held_by_a_flag(&at.join(inside)),
+                    None => held_by_a_flag(&at),
+                })
+                .flatten();
+            let for_rights = denied(&e) && held.is_none();
+            let held = held.unwrap_or_default();
+            Stop::FailedPartly(format!("{e}{held}{}", partly_note()), inside, for_rights)
         }
+        RemoveAt::Io(e) | RemoveAt::Unopened(e) if denied(&e) => match held_by_a_flag(&at) {
+            Some(held) => Stop::Failed(format!("{e}{held}")),
+            None => Stop::Denied(e.to_string()),
+        },
         RemoveAt::Io(e) | RemoveAt::Unopened(e) => io_failed(e),
     })
 }
@@ -978,18 +1050,23 @@ fn no_mounts(
     // the system's own list of mount points: bind mounts of the same
     // filesystem share the device number and are only found here
     check_mounts(at, probe).map_err(Stop::Failed)?;
-    let unreadable = |p: &Path, e: &dyn std::fmt::Display| {
-        Stop::Failed(crate::tr!(
+    let unreadable = |p: &Path, e: &dyn std::fmt::Display, for_rights: bool| {
+        let why = crate::tr!(
             "삭제 거부: 읽을 수 없는 폴더가 있어 안을 확인할 수 없음: {}: {e}",
             "Refused: a folder could not be read, so what is inside is unknown: {}: {e}",
             p.display()
-        ))
+        );
+        if for_rights {
+            Stop::Denied(why)
+        } else {
+            Stop::Failed(why)
+        }
     };
     // `Ok(None)`: this system has no device numbers (Windows)
     let own = match (probe.stat)(at) {
         Ok(Some(id)) => id.0,
         Ok(None) => return Ok(()),
-        Err(e) => return Err(unreadable(at, &e)),
+        Err(e) => return Err(unreadable(at, &e, denied(&e))),
     };
     if let Some(up) = at.parent() {
         match (probe.stat)(up) {
@@ -1000,17 +1077,13 @@ fn no_mounts(
                 ));
             }
             Ok(_) => {}
-            Err(e) => return Err(unreadable(up, &e)),
+            Err(e) => return Err(unreadable(up, &e, denied(&e))),
         }
     }
     match other_filesystem_in(at, own, probe, danger, cancel) {
         MountScan::Clean => Ok(()),
         MountScan::Cancelled => Err(Stop::Cancelled),
-        MountScan::Unreadable(p, why) => Err(Stop::Failed(crate::tr!(
-            "삭제 거부: 읽을 수 없는 폴더가 있어 안을 확인할 수 없음: {}: {why}",
-            "Refused: a folder could not be read, so what is inside is unknown: {}: {why}",
-            p.display()
-        ))),
+        MountScan::Unreadable(p, why, for_rights) => Err(unreadable(&p, &why, for_rights)),
         MountScan::Found(inner) => failed(crate::tr!(
             "삭제 거부: 안에 다른 파일 시스템(마운트)이 있음: {}",
             "Refused: another filesystem (a mount) is inside: {}",
@@ -1499,6 +1572,13 @@ pub fn read_mounts() -> Mounts {
 /// The account's home folder as the system names it, not `$HOME`.
 #[cfg(unix)]
 pub fn account_home() -> Option<PathBuf> {
+    // SAFETY: getuid has no preconditions.
+    account_home_of(unsafe { libc::getuid() })
+}
+
+/// The home folder of the user `uid` as the account database names it.
+#[cfg(unix)]
+pub fn account_home_of(uid: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     grow_buffer(libc::ERANGE, |buf| {
         // SAFETY: `pwd` and `buf` outlive the call; `result` points into them.
@@ -1506,7 +1586,7 @@ pub fn account_home() -> Option<PathBuf> {
             let mut pwd: libc::passwd = std::mem::zeroed();
             let mut result: *mut libc::passwd = std::ptr::null_mut();
             let rc = libc::getpwuid_r(
-                libc::getuid(),
+                uid,
                 &mut pwd,
                 buf.as_mut_ptr().cast(),
                 buf.len(),
@@ -1579,9 +1659,13 @@ pub enum MountScan {
     /// This folder inside is on another one.
     Found(PathBuf),
     /// A folder could not be read, so what is inside it is not known:
-    /// the folder and why.
-    Unreadable(PathBuf, String),
+    /// the folder, why, and whether for lack of rights.
+    Unreadable(PathBuf, String, bool),
     Cancelled,
+}
+
+fn unreadable(path: PathBuf, e: &io::Error) -> MountScan {
+    MountScan::Unreadable(path, e.to_string(), denied(e))
 }
 
 /// Look for a folder inside `root` that is on another filesystem than
@@ -1600,7 +1684,7 @@ pub fn other_filesystem_in(
     // is in: a folder swapped for another while it was read does not pass
     let mut stack: Vec<(PathBuf, Option<FileId>)> = match (probe.stat)(root) {
         Ok(id) => vec![(root.to_path_buf(), id)],
-        Err(e) => return MountScan::Unreadable(root.to_path_buf(), e.to_string()),
+        Err(e) => return unreadable(root.to_path_buf(), &e),
     };
     while let Some((dir, before)) = stack.pop() {
         if cancel() {
@@ -1608,20 +1692,21 @@ pub fn other_filesystem_in(
         }
         let entries = match (probe.list)(&dir) {
             Ok(v) => v,
-            Err(e) => return MountScan::Unreadable(dir, e.to_string()),
+            Err(e) => return unreadable(dir, &e),
         };
         match (probe.stat)(&dir) {
             Ok(after) if after == before => {}
             Ok(_) => {
-                return MountScan::Unreadable(dir, "it changed while it was read".to_string());
+                let why = "it changed while it was read".to_string();
+                return MountScan::Unreadable(dir, why, false);
             }
-            Err(e) => return MountScan::Unreadable(dir, e.to_string()),
+            Err(e) => return unreadable(dir, &e),
         }
         for e in entries {
             match e.is_dir {
                 Ok(false) => continue,
                 Ok(true) => {}
-                Err(err) => return MountScan::Unreadable(e.path, err.to_string()),
+                Err(err) => return unreadable(e.path, &err),
             }
             let path = e.path;
             match (probe.stat)(&path) {
@@ -1629,7 +1714,7 @@ pub fn other_filesystem_in(
                     return MountScan::Found(path);
                 }
                 Ok(id) => stack.push((path, id)),
-                Err(err) => return MountScan::Unreadable(path, err.to_string()),
+                Err(err) => return unreadable(path, &err),
             }
         }
     }
@@ -1689,6 +1774,134 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use tempfile::{TempDir, tempdir};
+
+    #[cfg(unix)]
+    #[test]
+    fn only_lack_of_rights_counts_as_denied() {
+        let os = io::Error::from_raw_os_error;
+        assert!(denied(&os(libc::EACCES)) && denied(&os(libc::EPERM)));
+        for other in [libc::EROFS, libc::ENOENT, libc::EBUSY, libc::ENOTEMPTY] {
+            assert!(!denied(&os(other)), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_could_not_go_for_lack_of_rights_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let home = tempdir().unwrap();
+        let t = tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        for d in ["keeps", "closed", "blind"] {
+            fs::create_dir_all(root.join(d).join("sub")).unwrap();
+            fs::write(root.join(d).join("f"), "x").unwrap();
+        }
+        fs::write(root.join("free"), "x").unwrap();
+        let t = |p: &Path, kind| Target {
+            path: p.to_path_buf(),
+            kind,
+            record: Some(record_of(p, &Probe::real()).unwrap()),
+            listing_stale: false,
+        };
+        let targets = [
+            t(&root.join("keeps/f"), Kind::File),
+            t(&root.join("closed"), Kind::Dir),
+            t(&root.join("blind"), Kind::Dir),
+            t(&root.join("free"), Kind::File),
+        ];
+        mode(&root.join("keeps"), 0o500);
+        // cannot be listed, and listed but not looked into
+        mode(&root.join("closed"), 0o000);
+        mode(&root.join("blind"), 0o600);
+        let r = delete_all(&targets, Some(home.path()), &[], &|| false, &mut |_, _| {});
+        for d in ["keeps", "closed", "blind"] {
+            mode(&root.join(d), 0o700);
+        }
+        let all: Vec<PathBuf> = targets[..3].iter().map(|t| t.path.clone()).collect();
+        assert_eq!(r.denied, all, "{r:?}");
+        assert!(!r.denied_partly, "{r:?}");
+
+        // the folder itself is kept: emptied first, so partly gone
+        let parent = root.join("keeps");
+        let sub = parent.join("sub");
+        fs::write(sub.join("g"), "x").unwrap();
+        let targets = [t(&sub, Kind::Dir)];
+        mode(&parent, 0o500);
+        let r = delete_all(&targets, Some(home.path()), &[], &|| false, &mut |_, _| {});
+        mode(&parent, 0o700);
+        assert_eq!(r.denied, [sub.as_path()], "{r:?}");
+        assert!(r.denied_partly, "{r:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_item_is_no_lack_of_rights() {
+        use std::os::unix::ffi::OsStrExt;
+        let lock = |p: &Path, flags| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a valid path that ends in NUL.
+            assert_eq!(unsafe { libc::chflags(c.as_ptr(), flags) }, 0);
+        };
+        let home = tempdir().unwrap();
+        let t = tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let locked = [root.join("f"), root.join("d/g")];
+        for f in &locked {
+            fs::write(f, "x").unwrap();
+            lock(f, libc::UF_IMMUTABLE);
+        }
+        let target = |name: &str, kind| Target {
+            path: root.join(name),
+            kind,
+            record: Some(record_of(&root.join(name), &Probe::real()).unwrap()),
+            listing_stale: false,
+        };
+        let targets = [target("f", Kind::File), target("d", Kind::Dir)];
+        let r = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            delete_all(&targets, Some(home.path()), &[], &|| false, &mut |_, _| {})
+        });
+        let there = locked.each_ref().map(|f| f.exists());
+        for f in &locked {
+            lock(f, 0);
+        }
+        assert_eq!(there, [true, true]);
+        assert!(r.denied.is_empty() && !r.denied_partly, "{r:?}");
+        assert_eq!(r.failed.len(), 2, "{r:?}");
+        for (_, why) in &r.failed {
+            assert!(why.contains("Get Info"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_hdirs_own_is_not_denied() {
+        let home = tempdir().unwrap();
+        let t = tempdir().unwrap();
+        fs::write(t.path().join("f"), "x").unwrap();
+        let mut target = Target {
+            path: t.path().join("f"),
+            kind: Kind::File,
+            record: None,
+            listing_stale: false,
+        };
+        let r = delete_all(
+            &[target.clone()],
+            Some(home.path()),
+            &[],
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
+        target.record = Some(record_of(&target.path, &Probe::real()).unwrap());
+        target.listing_stale = true;
+        let r = delete_all(&[target], Some(home.path()), &[], &|| false, &mut |_, _| {});
+        assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
+    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -3246,7 +3459,7 @@ mod tests {
             Ok(Some(FileId(1, 1)))
         };
         match other_filesystem_in(t.path(), 1, &with_stat(&stat), &[], &|| false) {
-            MountScan::Unreadable(p, why) => {
+            MountScan::Unreadable(p, why, _) => {
                 assert_eq!(p, t.path().join("a"));
                 assert!(!why.is_empty());
             }
@@ -3579,7 +3792,7 @@ mod tests {
             list_dir(p)
         };
         match other_filesystem_in(t.path(), 1, &scan_probe(&list, &fake_stat), &[], &|| false) {
-            MountScan::Unreadable(p, why) => {
+            MountScan::Unreadable(p, why, _) => {
                 assert_eq!(p, t.path().join("a").join("b"));
                 assert!(why.contains("boom"));
             }

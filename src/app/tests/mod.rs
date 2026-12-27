@@ -286,6 +286,11 @@ mod ssh_setup;
 #[path = "start_screen_tests.rs"]
 mod start_screen;
 
+// (Windows has no sudo delete)
+#[cfg(unix)]
+#[path = "sudo_delete_flow_tests.rs"]
+mod sudo_delete_flow;
+
 #[path = "sudoedit_flow_tests.rs"]
 mod sudoedit_flow;
 

@@ -188,6 +188,7 @@ pub mod ssh_store;
 pub mod start_files;
 pub mod startup;
 pub mod subshell;
+pub mod sudo_delete;
 pub mod sudoedit;
 pub mod sysmon;
 pub mod tasks;

@@ -310,6 +310,11 @@ impl App {
         if job.kind == JobKind::Move && host.is_none() {
             self.follow_favorites(report.moved.clone());
         }
+        if job.kind == JobKind::Delete
+            && let Some(note) = self.offer_sudo_delete(&report, host.is_none())
+        {
+            status.push_str(&note);
+        }
         let end = ending(exact, itemized, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
@@ -331,7 +336,11 @@ impl App {
         let label = self.queue.get(job.id).map_or("", |j| j.meta.kind.label());
         if let Some(failure) = fail_glue::job_failure(job.kind, label, &report, &status) {
             let failure = self.about_job(job.id, failure.on(host));
-            self.tell_failure(failure);
+            if self.sudo_question_tells(&report) {
+                self.record_failure(&failure);
+            } else {
+                self.tell_failure(failure);
+            }
         }
         self.status = Some(status);
         self.pump_queue();

@@ -792,6 +792,10 @@ impl App {
                 self.run_sudoedit(path, session)
             }
             (PendingAction::SudoEdit { .. }, _) => {}
+            (PendingAction::SudoDelete { exe, targets }, DialogResult::Chosen(0)) => {
+                self.run_sudo_delete(exe, targets)
+            }
+            (PendingAction::SudoDelete { .. }, _) => {}
             (PendingAction::CronDelete(change), DialogResult::Chosen(0)) => {
                 self.run_cron_write(*change)
             }

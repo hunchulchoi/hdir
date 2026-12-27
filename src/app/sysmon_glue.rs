@@ -121,6 +121,10 @@ impl App {
         if job.reload {
             self.reload_both();
         }
+        let nothing_deleted = match (job.deletes, &result) {
+            (Some(items), Ok(code)) => !self.sudo_delete_ran(items, *code),
+            _ => false,
+        };
         if outcome.is_ok() {
             match &result {
                 Err(e) => self.tell_item_not_started(&job.label, e),
@@ -150,9 +154,14 @@ impl App {
                     job.label
                 )
             }),
-            (Ok(_), Ok(code)) => {
+            (Ok(_), Ok(_)) if nothing_deleted => crate::i18n::t(
+                "sudo로 지우지 않음: 아무것도 지워지지 않음",
+                "Not deleted with sudo: nothing is gone",
+            )
+            .into(),
+            (Ok(_), Ok(code)) => job.failed.clone().unwrap_or_else(|| {
                 crate::tr!("종료 코드 {code}: {}", "Exit code {code}: {}", job.label)
-            }
+            }),
             (Ok(_), Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
         });
     }

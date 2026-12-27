@@ -92,6 +92,8 @@ fn a_permanent_delete_stopped_inside_a_folder_names_the_item_in_it() {
     let _locked = Locked::new(root.join("project/locked"));
     let mut app = App::new(root.to_path_buf(), root.to_path_buf());
     app.home_dir = Some(home.path().to_path_buf());
+    // no question about sudo in place of the box
+    app.sudo_gate.root = true;
     perm_delete::use_fake_time(&mut app);
     cursor_to(&mut app, "project");
     press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);

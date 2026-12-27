@@ -110,6 +110,8 @@ impl Check {
     }
 }
 
+// (`Finished` comes once a job: its size is nothing to box for)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum JobEvent {
     Started {
@@ -440,6 +442,22 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
             }
         })
         .collect();
+    // the records are those of the question the person answered
+    if !done.denied.is_empty() && !done.cancelled {
+        let (sudo, exe, shared) = crate::sudo_delete::tools();
+        report.denied = Some(Box::new(crate::sudo_delete::Denied {
+            targets: spec
+                .targets
+                .iter()
+                .filter(|t| done.denied.contains(&t.path))
+                .cloned()
+                .collect(),
+            partly: done.denied_partly,
+            sudo,
+            exe,
+            shared,
+        }));
+    }
     report.done_sources = done.deleted;
     report
 }

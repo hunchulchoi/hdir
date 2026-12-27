@@ -86,6 +86,9 @@ pub struct OpReport {
     pub changed: usize,
     /// Items left undone that no warning names, one line each.
     pub unfinished: Vec<String>,
+    /// What a permanent delete could not delete for lack of rights
+    /// (HDIR-429).
+    pub denied: Option<Box<crate::sudo_delete::Denied>>,
 }
 
 impl OpReport {
@@ -103,6 +106,7 @@ impl OpReport {
             done_sources: vec![],
             changed: 0,
             unfinished: vec![],
+            denied: None,
             not_on_disk: false,
         }
     }
@@ -768,6 +772,7 @@ impl Acc {
             warnings: self.warnings,
             done_sources: self.done_sources,
             unfinished: self.unfinished,
+            denied: None,
             changed: 0,
             not_on_disk: self.not_on_disk,
         }

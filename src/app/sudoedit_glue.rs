@@ -175,6 +175,7 @@ impl App {
                     done,
                     label: name,
                     reload: true,
+                    ..Default::default()
                 }
             }
         });

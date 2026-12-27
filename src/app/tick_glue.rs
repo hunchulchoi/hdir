@@ -29,7 +29,11 @@ impl App {
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
         // (a task may have been in the way of it)
         self.reread_edited_config();
-        let task = task | self.tick_cd() | self.open_waiting_ask() | self.note_waiting();
+        let task = task
+            | self.tick_cd()
+            | self.open_waiting_ask()
+            | self.open_sudo_delete_ask()
+            | self.note_waiting();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.start_queued_place()

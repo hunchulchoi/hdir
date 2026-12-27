@@ -216,6 +216,10 @@ impl App {
                 t("sudo 편집 질문", "sudo edit question"),
             ),
             (
+                self.sudo_delete_ask.is_some(),
+                t("sudo 삭제 질문", "sudo delete question"),
+            ),
+            (
                 !self.pending_master.is_empty(),
                 t("ssh 로그인", "ssh login"),
             ),
