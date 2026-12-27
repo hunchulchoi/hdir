@@ -2433,9 +2433,20 @@ fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {
     press(&mut app, KeyCode::Char('\\'));
     assert!(app.leader.is_none() && !asks(&app));
     press(&mut app, KeyCode::Char('R'));
+    // on the screen: the key itself would be a yes now
+    draw_text(&mut app, 100, 24);
     app.packages_command(Cmd::Letter('y'));
     app.tick();
     assert!(!asks(&app) && !app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    // nor is a pasted one
+    press(&mut app, KeyCode::Char('R'));
+    draw_text(&mut app, 100, 24);
+    app.burst = true;
+    press(&mut app, KeyCode::Char('y'));
+    app.burst = false;
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
     assert_eq!(fake.asked(), before);
 }
 
@@ -2465,6 +2476,8 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     nothing_left(&mut app);
     // nor a `y` that comes as a menu's entry
     press(&mut app, KeyCode::Char('A'));
+    // (on the screen: the key itself would be a yes now)
+    draw_text(&mut app, 100, 24);
     app.packages_command(Cmd::Letter('y'));
     nothing_left(&mut app);
 }

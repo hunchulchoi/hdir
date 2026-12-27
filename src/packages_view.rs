@@ -3447,7 +3447,10 @@ mod tests {
                 assert!(!text.contains("registry.npmjs.org"), "{text}");
                 press(&mut p, KeyCode::Char('y'));
                 assert!(!p.asks_to_send() && !p.searching());
-                // nor before it was drawn
+                // nor before it was drawn, though the last one was
+                ch(&mut p, 'R');
+                draw(&mut p, 40, 18);
+                press(&mut p, KeyCode::Char('n'));
                 ch(&mut p, 'R');
                 press(&mut p, KeyCode::Char('y'));
                 assert!(!p.asks_to_send() && !p.searching());

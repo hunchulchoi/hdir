@@ -474,9 +474,10 @@ pub fn npm_change(
     let ids: Vec<String> = (commands.iter())
         .flat_map(|c| packages_npm::fetched(c))
         .collect();
+    // of each package, in the order of `ids`
     let hosts_of = |registries: Registries| -> Vec<Option<String>> {
-        let all: BTreeSet<_> = ids.iter().map(|id| registries.host(id)).collect();
-        all.into_iter().map(|h| h.map(String::from)).collect()
+        let host = |id: &String| registries.host(id).map(String::from);
+        ids.iter().map(host).collect()
     };
     let mut hosts = Vec::new();
     if !ids.is_empty() {
@@ -487,9 +488,11 @@ pub fn npm_change(
             return Err(packages_npm::offline_why());
         }
     }
+    let shown = hosts.iter().cloned().collect::<BTreeSet<_>>();
+    let shown = shown.into_iter().collect();
     let sudo = |c: &Vec<String>| c.first().is_some_and(|w| w == "sudo");
     if !commands.iter().any(sudo) {
-        return Ok(hosts);
+        return Ok(shown);
     }
     let path = |argv: &Vec<String>| {
         let out = r.run(argv, READ_TIMEOUT, cancel);
@@ -513,15 +516,15 @@ pub fn npm_change(
     };
     if !ids.is_empty() && hosts_of(registries_by(&ids, &bare)) != hosts {
         return Err(t(
-            "sudo로 실행하면 npm이 다른 저장소에서 받을 수 있어 실행하지 않음: 저장소를 ~/.npmrc에 적거나 셸에서 직접 실행하세요",
-            "With sudo npm may fetch from another registry, so it is not run: set the registry in ~/.npmrc, or use a shell",
+            "sudo로 실행하면 npm이 다른 저장소에서 받을 수 있어 실행하지 않음: 저장소를 ~/.npmrc에 적고 npm이 PATH에 있는지 확인하세요",
+            "With sudo npm may fetch from another registry, so it is not run: set the registry in ~/.npmrc, and see that npm is in PATH",
         )
         .into());
     }
     for command in commands {
         packages_npm::with_person(command, &settings, &prefix);
     }
-    Ok(hosts)
+    Ok(shown)
 }
 
 /// The list of [`fetch`] for npm with the newer versions marked, as the
