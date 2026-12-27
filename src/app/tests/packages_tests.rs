@@ -2156,6 +2156,8 @@ fn audited(app: &mut App) {
         .as_ref()
         .is_some_and(PackagesPane::asks_to_send)
     {
+        // (a yes counts once the question is on the screen)
+        draw_text(app, 100, 24);
         press(app, KeyCode::Char('y'));
     }
     wait_for(app, "the audit", |a| {
@@ -2322,6 +2324,136 @@ fn packages_a_yes_to_osv_is_kept_and_a_no_is_asked_again() {
     assert!(asks(&app));
 }
 
+#[test]
+fn packages_offline_mode_asks_osv_nothing_not_even_with_a_kept_yes() {
+    with_lang(Lang::Ko, || {
+        let dir = TempDir::new().unwrap();
+        let kept = dir.path().join("osv-send");
+        std::fs::write(&kept, "").unwrap();
+        let (fake, _t, mut app) = env();
+        app.packages_consent = Some(kept);
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        says(&fake, 1, WGET_IS_BAD, "");
+        let before = fake.asked();
+        // turned on while the window is open
+        app.settings.offline = true;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char('A'));
+        app.tick();
+        let pane = app.packages.as_ref().unwrap();
+        assert!(!pane.asks_to_send() && !pane.searching());
+        assert_eq!(fake.asked(), before);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("offline_mode"), "{text}");
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.packages.as_ref().unwrap().searching());
+        // turned on while it is being asked
+        app.settings.offline = true;
+        app.settle_offline();
+        assert!(!app.packages.as_ref().unwrap().searching());
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("offline_mode"), "{text}");
+    });
+}
+
+/// A reload in its window would ask Microsoft's servers.
+#[test]
+fn packages_offline_mode_leaves_winget_for_what_else_is_there() {
+    with_lang(Lang::Ko, || {
+        let fake = FakeBrew::winget(&[&["Git", "Git.Git", "2.0", ""]]);
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(fake.clone());
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        app.settle_offline();
+        let manager = |app: &App| app.packages.as_ref().unwrap().manager();
+        assert_eq!(manager(&app), Some(Manager::Winget), "it is off");
+        let before = fake.asked();
+        app.settings.offline = true;
+        app.settle_offline();
+        read(&mut app);
+        press(&mut app, KeyCode::Char('r'));
+        read(&mut app);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(!text.contains("Git.Git"), "{text}");
+        assert!(text.contains("offline_mode"), "{text}");
+        assert_eq!(fake.asked(), before);
+        app.panel_action(Action::Packages);
+        assert!(app.packages.is_none());
+
+        // npm's list is on this computer
+        *fake.managers.lock().unwrap() = Ok(vec![Manager::Winget, Manager::Npm]);
+        let list = r#"{"dependencies":{"semver":{"version":"7.0.0"}}}"#;
+        fake.npm_says(" ls ", crate::packages_run::fake::out(0, list, ""));
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        assert_eq!(manager(&app), Some(Manager::Npm));
+        assert!(!app.packages.as_ref().unwrap().several());
+        let asked = fake.asked.lock().unwrap().join("|");
+        assert_eq!(asked.matches("winget list").count(), 1, "{asked}");
+    });
+}
+
+/// Turned on over an open question of npm: its yes would fetch from the
+/// public registry.
+#[test]
+fn packages_offline_mode_takes_back_npm_s_question() {
+    let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[]);
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    for (key, stays) in [('u', false), ('d', true)] {
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char(key));
+        wait_for(&mut app, "the question", |a| a.dialog.is_some());
+        app.settings.offline = true;
+        app.settle_offline();
+        assert_eq!(app.dialog.is_some(), stays, "{key}");
+    }
+}
+
+/// The question about npm's registry is guarded as the one about OSV.dev.
+#[test]
+fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {
+    use crate::leader::Cmd;
+    let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[("semver", "7.8.6")]);
+    let (_f, _t, mut app) = env();
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    let before = fake.asked();
+    let asks = |app: &App| app.packages.as_ref().unwrap().asks_to_send();
+    press(&mut app, KeyCode::Char('R'));
+    assert!(asks(&app));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none() && !asks(&app));
+    press(&mut app, KeyCode::Char('R'));
+    // on the screen: the key itself would be a yes now
+    draw_text(&mut app, 100, 24);
+    app.packages_command(Cmd::Letter('y'));
+    app.tick();
+    assert!(!asks(&app) && !app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    // nor is one that comes with the `R`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
+    press(&mut app, KeyCode::Char('R'));
+    assert!(asks(&app));
+    draw_text(&mut app, 100, 24);
+    after_ms(1);
+    press(&mut app, KeyCode::Char('y'));
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+}
+
 /// `\` opens no menu over the question: its `y` (copy the name) is no yes.
 #[test]
 fn packages_the_menu_s_y_is_no_yes_to_osv() {
@@ -2329,6 +2461,8 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     let dir = TempDir::new().unwrap();
     let kept = dir.path().join("osv-send");
     let (fake, _t, mut app) = env();
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
     app.packages_consent = Some(kept.clone());
     app.panel_action(Action::Packages);
     read(&mut app);
@@ -2348,8 +2482,21 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     nothing_left(&mut app);
     // nor a `y` that comes as a menu's entry
     press(&mut app, KeyCode::Char('A'));
+    // (on the screen: the key itself would be a yes now)
+    draw_text(&mut app, 100, 24);
     app.packages_command(Cmd::Letter('y'));
     nothing_left(&mut app);
+    // nor one that comes with the `A`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
+    press(&mut app, KeyCode::Char('A'));
+    draw_text(&mut app, 100, 24);
+    after_ms(1);
+    press(&mut app, KeyCode::Char('y'));
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    assert!(!kept.exists());
 }
 
 /// Half of the smallest screen that shows two panels: the names come first.
@@ -2376,4 +2523,20 @@ fn packages_the_smallest_half_has_room_for_the_names() {
             line(&text, want);
         }
     });
+}
+
+/// The window about a new version of hdir would take the answer.
+#[test]
+fn packages_question_about_sending_keeps_the_new_version_window_away() {
+    let fake = FakeBrew::brew(&[("zsh", "5.9")], &[]);
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    assert!(app.new_version_may_ask(), "over the list it may");
+    press(&mut app, KeyCode::Char('A'));
+    assert!(app.packages.as_ref().unwrap().asks_to_send());
+    assert!(!app.new_version_may_ask());
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.new_version_may_ask());
 }

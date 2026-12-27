@@ -100,7 +100,9 @@ impl App {
         let window = self.tick_job_window() | finder;
         let asking = self.tick_quit_block() | self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
-        job || window
+        let cat = self.tick_top_load();
+        let news = job
+            || window
             || asking
             || loaded
             || task
@@ -110,7 +112,9 @@ impl App {
             || asked
             || pumped
             || splash
-            || told
+            || told;
+        self.cat_only = cat && !news;
+        news || cat
     }
 
     /// Drop the start screen when something else is open: that wins, and the
@@ -749,8 +753,11 @@ impl App {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
                     }),
                 );
+                self.settle_offline();
             }
-            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(why),
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why, offline))) => {
+                self.keep_settings(why, offline)
+            }
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(

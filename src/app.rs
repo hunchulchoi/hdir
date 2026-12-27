@@ -238,6 +238,9 @@ pub enum PendingAction {
     },
     /// Run the commands that install a newer hdir.
     Update(update_glue::UpdateJob),
+    /// The window that tells of a new version by itself: the commands (none
+    /// where they cannot run from here), later, or never.
+    NewVersion(update_glue::NewVersion),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// Alt+F5: archive destination path input.
@@ -545,6 +548,9 @@ enum MenuKind {
         /// Set when `path` is on a remote host.
         session: Option<Arc<RemoteSession>>,
     },
+    /// Where a container comes from (`o` in the Docker window), parallel to
+    /// the menu items.
+    DockerPlaces(Vec<crate::docker_places::Place>),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -1548,8 +1554,9 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
-    /// A reload of a config that can not be read or parsed.
-    SettingsKept(config::Unread),
+    /// A reload of a config that can not be read or parsed, and whether it
+    /// may turn the offline mode on.
+    SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -1958,6 +1965,10 @@ pub struct App {
     /// Named in front of the Classic F-key bar; none until
     /// [`App::enable_host_info`], so tests look the same on every computer.
     pub(crate) host: Option<crate::host_name::Host>,
+    /// How busy it is, beside the name.
+    pub(crate) top_load: crate::top_load::TopLoad,
+    /// See [`App::only_the_load_changed`].
+    pub(crate) cat_only: bool,
     /// Owner names for the bottom bar, none asked for until then either.
     pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
@@ -1966,7 +1977,7 @@ pub struct App {
     /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
     icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
-    truecolor: bool,
+    pub(crate) truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
     pub screen: Option<TextScreen>,
     /// `($VISUAL, $EDITOR)` as read at startup; tests inject values.
@@ -2137,7 +2148,7 @@ pub struct App {
     probe_next: Option<ProbeReq>,
     probe_gen: u64,
     /// Results of background spawns, shown by `tick`.
-    spawn_tx: Sender<String>,
+    pub(crate) spawn_tx: Sender<String>,
     /// What the clipboard can use here (SSH, tmux, OS command).
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
@@ -2373,6 +2384,8 @@ pub struct App {
     /// that is acted on.
     place_asked: Vec<(PathBuf, Instant)>,
     place_wanted: Option<PlaceChoice>,
+    /// The goto on its way is one of the Docker window's (`o`).
+    docker_goes: bool,
     pub place_check: PlaceCheck,
     pub cd_lookup: CdLookup,
     pub cd_wait: Duration,
@@ -2651,6 +2664,8 @@ impl App {
             settings: config::load_settings(None),
             icons_on: false,
             host: None,
+            top_load: Default::default(),
+            cat_only: false,
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
@@ -2889,6 +2904,7 @@ impl App {
             place_rx,
             place_asked: Vec::new(),
             place_wanted: None,
+            docker_goes: false,
             pair_tx,
             pair_rx,
             pair_wanted: None,
@@ -3264,6 +3280,7 @@ mod cron_glue;
 mod delete_glue;
 mod dialog_glue;
 mod docker_glue;
+mod docker_places_glue;
 mod draw_glue;
 mod du_glue;
 mod edit_glue;

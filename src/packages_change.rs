@@ -10,6 +10,7 @@ use crate::packages::{
     Kind, Listing, Manager, Package, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name,
     words,
 };
+use crate::packages_npm;
 use crate::packages_winget::{UNKNOWN_VERSION, valid_id};
 
 /// What the person asked for. The packages are those of the list.
@@ -69,6 +70,8 @@ pub enum Refused {
     Unusable(String),
     /// Removing hdir itself.
     Hdir(String),
+    /// Removing npm with npm.
+    Npm,
     /// Removing what is installed in several versions under one name.
     Versions(String, usize),
     /// Nothing is marked newer, but that could not be checked.
@@ -93,6 +96,11 @@ impl Refused {
                     "{id}: hdir does not remove itself"
                 )
             }
+            Refused::Npm => t(
+                "npm 자신은 여기서 지우지 않음",
+                "npm is not removed with npm itself",
+            )
+            .into(),
             Refused::Unchecked => t(
                 "새 버전을 확인하지 못해 전부 업그레이드할 것이 있는지 알 수 없음",
                 "Could not check for newer versions: whether there is anything to upgrade is unknown",
@@ -110,9 +118,10 @@ impl Refused {
 }
 
 impl Manager {
-    /// Whether changing needs root. brew refuses to run as root.
+    /// Whether changing needs root, or (npm) can need it, by whose the
+    /// folder is. brew refuses to run as root.
     pub fn needs_root(self) -> bool {
-        matches!(self, Manager::Apt | Manager::Dnf)
+        matches!(self, Manager::Apt | Manager::Dnf | Manager::Npm)
     }
 }
 
@@ -129,6 +138,7 @@ fn check(manager: Manager, id: &str) -> Result<(), Refused> {
         Manager::Apt => valid_apt_name(id),
         Manager::Dnf => valid_dnf_name(id),
         Manager::Winget => valid_id(id),
+        Manager::Npm => packages_npm::valid_name(id),
     };
     if valid {
         Ok(())
@@ -169,6 +179,7 @@ fn is_hdir(manager: Manager, id: &str, kind: Kind) -> bool {
         Manager::Apt => id.split(':').next() == Some("hdir"),
         Manager::Dnf => id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
         Manager::Winget => id.eq_ignore_ascii_case(crate::update::WINGET_ID),
+        Manager::Npm => false,
     }
 }
 
@@ -245,6 +256,13 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
             };
             targets.iter().map(|(id, _)| one(id)).collect()
         }
+        Manager::Npm => {
+            let ids = targets.iter().map(|(id, _)| id.as_str());
+            vec![match act {
+                Act::Upgrade | Act::Install => packages_npm::install_args(ids),
+                Act::Remove => packages_npm::remove_args(ids),
+            }]
+        }
     }
 }
 
@@ -253,7 +271,7 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
 /// of a command, or, for brew, hdir. apt and dnf upgrade a running hdir with
 /// the rest: Linux replaces the file and the running program goes on. winget
 /// gets a command for each: its `--all` takes in hdir and what is pinned
-/// loosely.
+/// loosely. npm's own (`npm update -g`) would stay below what is newest.
 fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     let mut seen = HashSet::new();
     let outdated: Vec<&Package> = list
@@ -280,7 +298,8 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     if targets.is_empty() {
         return;
     }
-    if manager == Manager::Winget || steps.hdir || !steps.unusable.is_empty() {
+    if matches!(manager, Manager::Winget | Manager::Npm) || steps.hdir || !steps.unusable.is_empty()
+    {
         steps.commands = named(manager, Act::Upgrade, &targets);
         return;
     }
@@ -290,7 +309,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
         Manager::Brew => &["brew", "upgrade"],
         Manager::Apt => &["apt-get", "upgrade", "--with-new-pkgs"],
         Manager::Dnf => &["dnf", "upgrade"],
-        Manager::Winget => return,
+        Manager::Winget | Manager::Npm => return,
     };
     steps.commands.push(words(all));
 }
@@ -307,6 +326,8 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
                 // without `--refresh` what has not expired is kept
                 Manager::Dnf => &["dnf", "makecache", "--refresh"],
                 Manager::Winget => &["winget", "source", "update", "--name", "winget"],
+                // it keeps no index: nothing to run
+                Manager::Npm => return Ok(steps),
             };
             steps.commands.push(words(refresh));
         }
@@ -336,6 +357,9 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
             let chosen = chosen(manager, list)?;
             if let Some(p) = chosen.iter().find(|p| is_hdir(manager, &p.id, p.kind)) {
                 return Err(Refused::Hdir(p.id.clone()));
+            }
+            if manager == Manager::Npm && chosen.iter().any(|p| packages_npm::is_npm(&p.id)) {
+                return Err(Refused::Npm);
             }
             if let Some(p) = chosen.iter().find(|p| p.versions_of_id > 1) {
                 return Err(Refused::Versions(p.id.clone(), p.versions_of_id));
@@ -394,8 +418,8 @@ pub fn parse_preview(manager: Manager, command: &[String], out: &[u8]) -> Option
         Manager::Dnf if dnf_nothing(&lines) => Some(Vec::new()),
         Manager::Dnf => dnf_removed(&lines),
         Manager::Brew => brew_removed(command, &lines),
-        // it has no dry run
-        Manager::Winget => None,
+        // they have no dry run
+        Manager::Winget | Manager::Npm => None,
     }
 }
 
@@ -1173,6 +1197,62 @@ Remove  2 Packages
         assert_eq!(got, Ok(vec!["hdirstat".into()]));
         // a chosen one is told apart by its full name
         run(Manager::Brew, Change::Remove(vec![f("other/tap/hdir")]));
+    }
+
+    const NPM: &str = "npm install -g --no-update-notifier --no-audit --no-fund --";
+
+    #[test]
+    fn npm_is_told_every_name_and_its_newest() {
+        let n = |id: &str| p(id, Kind::Npm);
+        let run = |ch| commands(Manager::Npm, &ch, Some(true)).unwrap();
+        let steps = run(Change::Upgrade(vec![
+            n("@types/ms"),
+            n("semver"),
+            n("semver"),
+        ]));
+        assert_eq!(
+            lines(&steps),
+            [format!("{NPM} @types/ms@latest semver@latest")]
+        );
+        let steps = run(Change::Install(vec![n("semver")]));
+        assert_eq!(lines(&steps), [format!("{NPM} semver@latest")]);
+        let steps = run(Change::Remove(vec![n("semver")]));
+        let remove = NPM.replace("install", "uninstall");
+        assert_eq!(lines(&steps), [format!("{remove} semver")]);
+        assert_eq!(run(Change::Refresh).commands, Vec::<Vec<String>>::new());
+        // all: by name, what is linked from a folder left alone
+        let mut linked = n("my-linked");
+        linked.pinned = true;
+        let mut current = n("current");
+        current.available = None;
+        let steps = run(all(vec![n("semver"), linked.clone(), current, n("npm")]));
+        assert_eq!(lines(&steps), [format!("{NPM} semver@latest npm@latest")]);
+        assert_eq!(steps.pinned, ["my-linked"]);
+        let steps = run(Change::Upgrade(vec![linked]));
+        assert!(steps.commands.is_empty());
+    }
+
+    #[test]
+    fn npm_takes_sudo_only_where_the_folder_is_not_the_persons() {
+        let one = Change::Upgrade(vec![p("semver", Kind::Npm)]);
+        for (root, sudo) in [(Some(true), false), (Some(false), true)] {
+            let steps = commands(Manager::Npm, &one, root).unwrap();
+            assert_eq!(steps.commands[0][0] == "sudo", sudo);
+        }
+    }
+
+    #[test]
+    fn npm_does_not_remove_itself_nor_take_an_address_for_a_name() {
+        let n = |id: &str| p(id, Kind::Npm);
+        let no = |ch| commands(Manager::Npm, &ch, Some(true)).unwrap_err();
+        assert_eq!(
+            no(Change::Remove(vec![n("semver"), n("npm")])),
+            Refused::Npm
+        );
+        for bad in ["../x", "a/b", "git+ssh://x", "-x"] {
+            let refused = no(Change::Install(vec![n(bad)]));
+            assert_eq!(refused, Refused::Unusable(bad.into()));
+        }
     }
 
     fn unchecked(packages: Vec<Package>) -> Change {

@@ -11,7 +11,8 @@ use crate::dialog::wrap;
 use crate::i18n::t;
 use crate::packages::Manager;
 use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
-use crate::packages_run::{Runner, preview, root_of};
+use crate::packages_npm::is_public;
+use crate::packages_run::{Runner, npm_change, preview, root_for};
 
 /// Which change was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct Ask {
     pub manager: Manager,
     /// The server it runs on (`None`: this computer).
     pub host: Option<String>,
+    /// The hosts npm fetches from (`None`: one that is not known).
+    pub from: Vec<Option<String>>,
     /// The commands and what is to be told about them.
     pub steps: Steps,
     /// What the terminal runs for each command of `steps`.
@@ -42,6 +45,13 @@ pub struct Ask {
     pub update_way: Option<String>,
 }
 
+impl Ask {
+    /// It fetches from the internet, or may: not in the offline mode.
+    pub fn is_public(&self) -> bool {
+        self.from.iter().any(|h| h.as_deref().is_none_or(is_public))
+    }
+}
+
 /// The commands of `change` and what they take away, or why there is no
 /// question to ask. Blocks: a worker thread only.
 pub fn work_out(
@@ -51,12 +61,13 @@ pub fn work_out(
     change: &Change,
     cancel: &AtomicBool,
     update_way: Option<&str>,
+    offline: bool,
 ) -> Result<Ask, Vec<String>> {
     let root = manager
         .needs_root()
-        .then(|| root_of(runner, cancel))
+        .then(|| root_for(runner, manager, cancel))
         .flatten();
-    let steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
+    let mut steps = commands(manager, change, root).map_err(|e| vec![e.message()])?;
     let host = runner.host();
     if steps.commands.is_empty() {
         let mut why = left_out(&steps, host.is_some(), update_way);
@@ -67,6 +78,12 @@ pub fn work_out(
         }
         return Err(why);
     }
+    let from = match manager {
+        Manager::Npm => {
+            npm_change(runner, &mut steps.commands, offline, cancel).map_err(|why| vec![why])?
+        }
+        _ => Vec::new(),
+    };
     let also = preview(runner, manager, change, cancel).map_err(|e| vec![e.message()])?;
     let argv: Option<Vec<_>> = steps
         .commands
@@ -82,6 +99,7 @@ pub fn work_out(
         verb,
         manager,
         host,
+        from,
         steps,
         argv,
         also,
@@ -247,6 +265,14 @@ fn also_part(ask: &Ask) -> Option<Part> {
                 "winget은 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않음",
                 "winget does not ask again, nor tell what else is removed",
             ),
+            Manager::Npm if ask.verb == Verb::Remove => t(
+                "npm은 다시 묻지 않고 바로 지움",
+                "npm does not ask again: it removes at once",
+            ),
+            Manager::Npm => t(
+                "npm은 다시 묻지 않음. 패키지가 가진 설치 스크립트도 실행될 수 있음",
+                "npm does not ask again, and may run the packages' own install scripts",
+            ),
             Manager::Brew => t(
                 "함께 지워지는 것은 미리 확인하지 않음",
                 "What else is removed is not checked in advance",
@@ -314,16 +340,30 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         return None;
     }
     let mut parts = vec![Part::text(place(ask.host.as_deref()))];
+    let before = usize::from(!ask.from.is_empty());
+    if before > 0 {
+        let from: Vec<String> = (ask.from.iter())
+            .map(|h| {
+                h.clone()
+                    .unwrap_or_else(|| t("알 수 없음", "unknown").into())
+            })
+            .collect();
+        parts.push(Part::names(t("저장소:", "Registry:"), &from));
+    }
     match winget_part(ask.verb, &ask.steps.commands) {
         Some(all) => parts.push(all),
         None => parts.extend(command_parts(&ask.steps.commands)),
     }
-    // winget removes without a question of its own, and one command is about
-    // one package: which must be seen here
+    // winget and npm remove without a question of their own, and winget's one
+    // command is about one package: which must be seen here
     let commands = &ask.steps.commands;
-    let whole = ask.manager == Manager::Winget
-        && !commands.is_empty()
-        && (commands.len() == 1 || ask.verb == Verb::Remove);
+    let whole = match ask.manager {
+        Manager::Winget => {
+            !commands.is_empty() && (commands.len() == 1 || ask.verb == Verb::Remove)
+        }
+        Manager::Npm => ask.verb != Verb::UpgradeAll,
+        _ => false,
+    };
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
     let way = ask.update_way.as_deref();
@@ -331,7 +371,11 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
         let rows = |(i, p): (usize, &Part)| {
-            let most = if whole && i == 1 { usize::MAX } else { each };
+            let most = if whole && i == 1 + before {
+                usize::MAX
+            } else {
+                each
+            };
             p.rows(width, most)
         };
         let rows: Vec<String> = parts.iter().enumerate().flat_map(rows).collect();
@@ -371,6 +415,7 @@ mod tests {
         Ask {
             verb: Verb::Remove,
             manager: Manager::Apt,
+            from: Vec::new(),
             host: Some("web\u{202e}1".into()),
             steps: Steps {
                 commands: vec![command],
@@ -408,6 +453,30 @@ mod tests {
                     "함께 지워지는 것 2개: lib0 lib1",
                 ]
             );
+        });
+    }
+
+    /// npm asks nothing itself: all that goes must be seen here.
+    #[test]
+    fn npm_s_question_names_the_registry_and_everything_it_changes() {
+        with_lang(Lang::Ko, || {
+            let mut q = ask(0);
+            (q.manager, q.host, q.also) = (Manager::Npm, None, AlsoRemoved::NotAsked);
+            q.from = vec![None, Some("npm.corp".into())];
+            assert!(q.is_public());
+            let mut command = vec!["npm".to_string(), "uninstall".into(), "--".into()];
+            command.extend((0..40).map(|i| format!("package-{i}")));
+            q.steps.commands = vec![command];
+            let text = lines(&q, 72, 18).unwrap().join("\n");
+            assert!(text.contains("저장소: 알 수 없음 npm.corp"), "{text}");
+            assert!(
+                text.contains("package-39") && !text.contains("외 "),
+                "{text}"
+            );
+            assert!(text.contains("다시 묻지 않고"), "{text}");
+            assert_eq!(lines(&q, 72, 6), None);
+            q.from = vec![Some("npm.corp".into())];
+            assert!(!q.is_public());
         });
     }
 

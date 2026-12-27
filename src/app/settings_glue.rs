@@ -51,15 +51,30 @@ impl App {
                     let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
                     BgResult::Settings(Box::new(settings), icons_on)
                 }
-                Err(why) => BgResult::SettingsKept(why),
+                Err(why) => {
+                    let offline = dir.as_deref().and_then(config::offline_in_broken);
+                    BgResult::SettingsKept(why, offline == Some(true))
+                }
             }
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
     }
 
+    /// `offline_mode` as it is now has been read: what it forbids and is
+    /// under way or asked about ends, and says so.
+    pub(super) fn settle_offline(&mut self) {
+        let offline = self.settings.offline;
+        self.settle_update(offline);
+        if let Some(pane) = self.packages.as_mut() {
+            pane.set_offline(offline);
+            self.settle_packages_question();
+        }
+    }
+
     /// A reload found a config that can not be read or parsed: nothing
-    /// changes but the warnings, which say so once.
-    pub(super) fn keep_settings(&mut self, why: config::Unread) {
+    /// changes but the warnings, which say so once, and the offline mode
+    /// where a line of the file turns it on.
+    pub(super) fn keep_settings(&mut self, why: config::Unread, offline: bool) {
         let note = match why {
             config::Unread::Io(e) => crate::tr!(
                 "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",
@@ -76,6 +91,11 @@ impl App {
         }
         settings.warnings.insert(0, note);
         self.status = config::warning_summary(&settings.warnings);
+        if offline {
+            self.settings.offline = true;
+            // (what it closed says why)
+            self.settle_offline();
+        }
     }
 
     pub(super) fn close_hint(&self) -> String {

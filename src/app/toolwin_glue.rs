@@ -167,6 +167,16 @@ impl App {
         }
     }
 
+    /// Panel `idx` is where the window of `kind` sent it. Beside the files the
+    /// window stays, and they get the keys; over them it closes.
+    pub(super) fn tool_hands_over(&mut self, kind: Kind, idx: usize) {
+        if idx == self.active && self.tool_beside() == Some(kind) {
+            self.leave_tool();
+        } else {
+            self.close_tool(kind);
+        }
+    }
+
     /// The keys go to the files; the window stays beside them.
     pub(super) fn leave_tool(&mut self) {
         self.tool_away = true;
@@ -592,7 +602,8 @@ impl App {
                 let several = p.is_some_and(PackagesPane::several);
                 let results = p.is_some_and(PackagesPane::in_results);
                 let audit = p.is_some_and(PackagesPane::in_audit);
-                crate::packages_view::hint(width, menu, inside, several, results, audit)
+                let npm = p.and_then(PackagesPane::manager) == Some(crate::packages::Manager::Npm);
+                crate::packages_view::hint(width, menu, inside, several, results, audit, npm)
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
             Kind::Git => self
