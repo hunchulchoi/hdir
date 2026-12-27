@@ -874,6 +874,77 @@ pub fn help_sections(km: &Keymap) -> Vec<Section> {
     help_sections_with(km, &Leader::default())
 }
 
+/// Which table of the panel's keys an action stands in: a place in
+/// [`panel_group_titles`]. Every action is named, so a new one does not
+/// compile until it has a group.
+fn panel_group(a: Action) -> usize {
+    use Action::*;
+    if a.hotlist_number().is_some() {
+        return 5;
+    }
+    match a {
+        // files (the Mdir F3-F8 keys stay together)
+        View | Edit | Copy | Move | Mkdir | NewFile | Rename | MultiRename | Delete
+        | DeletePermanent | TrashView | EmptyTrash | Undo | CopyPath | CopyPathMenu | Pack
+        | ToggleExec | Chmod | Chown | MakeSymlink | Properties | JobList | CancelJob => 0,
+        // moving
+        CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
+        | FocusLeft | FocusRight => 1,
+        // selection and view
+        ToggleSelect | SelectAll | SelectOlder | SelectPattern | UnselectPattern | InvertSelect
+        | SelectSameExt | UnselectSameExt | ToggleHidden | Sort | Filter | CycleColumns
+        | ThirdColumn | PanelCount | ToggleMode => 2,
+        // find and look
+        OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
+        | QuickView | FollowLog | Checksum | CompareChecksum => 3,
+        // tools
+        DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
+        | Packages | Cron | FailureLog | Git | Env | OpenIde | OpenTerminal | Subshell
+        | PanelShell | Aliases | Update => 4,
+        // places and servers (the hotlist returned above)
+        ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
+        | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
+        | Hotlist8 | Hotlist9 => 5,
+        // others, and what only other views bind
+        Menu | Help | Quit | QuitNoCd | CommandLine | CommandPalette | ContextMenu | Readme
+        | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear
+        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll
+        | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | SearchRegex
+        | SearchCase | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
+        | Confirm | Cancel => 6,
+    }
+}
+
+fn panel_group_titles() -> [&'static str; 7] {
+    [
+        t("파일 작업", "Files"),
+        t("이동", "Moving"),
+        t("선택·화면", "Selection and view"),
+        t("찾기·보기", "Find and look"),
+        t("도구", "Tools"),
+        t("위치·원격", "Places and servers"),
+        t("기타", "Others"),
+    ]
+}
+
+/// The panel's keys, a table for each group; a group with no key is left out.
+/// A search for the panel's name brings them all, one for a group's name only
+/// the rows that have it.
+fn grouped_panel(km: &Keymap, off: Off) -> Vec<Section> {
+    let panel = context_label(Context::Panel);
+    let mut groups = panel_group_titles().map(|name| Section {
+        title: format!("{panel} · {name}"),
+        whole_by: Some(panel.to_string()),
+        rows: Vec::new(),
+    });
+    for (action, row) in key_rows(km, Context::Panel, off) {
+        groups[panel_group(action)].rows.push(row);
+    }
+    groups.into_iter().filter(|g| !g.rows.is_empty()).collect()
+}
+
 /// [`help_sections`] with the leader menus in force, for the titles that
 /// name the way to a window.
 pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
@@ -886,10 +957,10 @@ pub type Off<'a> = &'a dyn Fn(Context, Action) -> bool;
 /// [`help_sections_with`], what `off` names drawn dim.
 pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section> {
     let label = |action| leader.label_for(km, Context::Panel, action);
-    let mut out = keymap_sections(
+    let mut out = grouped_panel(km, off);
+    out.extend(keymap_sections(
         km,
         &[
-            Context::Panel,
             Context::Trash,
             Context::Viewer,
             Context::Dialog,
@@ -901,7 +972,7 @@ pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section>
             Context::Follow,
         ],
         off,
-    );
+    ));
     out.extend([
         rule_section(),
         location_section(leader),
@@ -1254,6 +1325,7 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
     ];
     Section {
         title: t("업데이트", "Updates").to_string(),
+        whole_by: None,
         rows: notes
             .iter()
             .map(|note| Row::Note(note.to_string()))
@@ -1484,6 +1556,7 @@ pub(crate) fn rule_section() -> Section {
 fn pairs(title: &str, rows: &[(&str, &str)]) -> Section {
     Section {
         title: title.to_string(),
+        whole_by: None,
         rows: rows
             .iter()
             .map(|(key, text)| Row::Pair {
@@ -1551,22 +1624,31 @@ fn rule_help_rows() -> [(&'static str, &'static str); 9] {
     ]
 }
 
+/// A row for every bound action of a context, in the keymap's order.
+fn key_rows<'a>(
+    km: &'a Keymap,
+    ctx: Context,
+    off: Off<'a>,
+) -> impl Iterator<Item = (Action, Row)> + 'a {
+    km.describe(ctx).into_iter().map(move |(key, action)| {
+        let row = Row::Pair {
+            key,
+            text: action_label(action).to_string(),
+            off: off(ctx, action),
+        };
+        (action, row)
+    })
+}
+
 /// The bindings of just the given contexts.
 pub(crate) fn keymap_sections(km: &Keymap, contexts: &[Context], off: Off) -> Vec<Section> {
     contexts
         .iter()
         .filter_map(|&ctx| {
-            let rows: Vec<Row> = km
-                .describe(ctx)
-                .into_iter()
-                .map(|(key, action)| Row::Pair {
-                    key,
-                    text: action_label(action).to_string(),
-                    off: off(ctx, action),
-                })
-                .collect();
+            let rows: Vec<Row> = key_rows(km, ctx, off).map(|(_, row)| row).collect();
             (!rows.is_empty()).then(|| Section {
                 title: context_label(ctx).to_string(),
+                whole_by: None,
                 rows,
             })
         })
@@ -1583,6 +1665,7 @@ pub fn key_settings_sections(
 ) -> Vec<Section> {
     let head = Section {
         title: String::new(),
+        whole_by: None,
         rows: key_settings_head(config_path, file_exists, preset)
             .into_iter()
             .map(Row::Note)
@@ -1690,6 +1773,151 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_keys_are_in_groups_and_none_is_lost() {
+        let km = Keymap::preset("mdir").unwrap();
+        let all = help_sections(&km);
+        let groups: Vec<&Section> = all
+            .iter()
+            .filter(|s| {
+                s.title
+                    .starts_with(&format!("{} · ", context_label(Context::Panel)))
+            })
+            .collect();
+        assert_eq!(
+            groups.len(),
+            7,
+            "{:?}",
+            groups.iter().map(|s| &s.title).collect::<Vec<_>>()
+        );
+        let rows: usize = groups.iter().map(|s| s.rows.len()).sum();
+        assert_eq!(rows, km.describe(Context::Panel).len());
+        let of = |action: Action| {
+            let text = action_label(action);
+            let has = |r: &Row| matches!(r, Row::Pair { text: t, .. } if t == text);
+            groups.iter().position(|s| s.rows.iter().any(has))
+        };
+        assert_eq!(of(Action::Copy), Some(0));
+        assert_eq!(of(Action::View), Some(0));
+        assert_eq!(of(Action::CursorUp), Some(1));
+        assert_eq!(of(Action::ToggleSelect), Some(2));
+        assert_eq!(of(Action::ToggleMode), Some(2));
+        assert_eq!(of(Action::FindFiles), Some(3));
+        assert_eq!(of(Action::Monitor), Some(4));
+        assert_eq!(of(Action::History), Some(5));
+        assert_eq!(of(Action::Quit), Some(6));
+    }
+
+    /// The panel's groups of the help page.
+    fn panel_groups(km: &Keymap) -> Vec<Section> {
+        let prefix = format!("{} · ", context_label(Context::Panel));
+        let mut all = help_sections(km);
+        all.retain(|s| s.title.starts_with(&prefix));
+        all
+    }
+
+    /// The group an action's row stands in, without the context part.
+    fn group_of(groups: &[Section], action: Action) -> Option<&str> {
+        let text = action_label(action);
+        let has = |r: &Row| matches!(r, Row::Pair { text: t, .. } if t == text);
+        groups
+            .iter()
+            .find(|s| s.rows.iter().any(has))
+            .and_then(|s| s.title.split_once(" · "))
+            .map(|(_, name)| name)
+    }
+
+    #[test]
+    fn the_panel_groups_start_with_files() {
+        let groups = panel_groups(&Keymap::preset("mdir").unwrap());
+        let titles: Vec<&str> = groups.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "패널 · 파일 작업",
+                "패널 · 이동",
+                "패널 · 선택·화면",
+                "패널 · 찾기·보기",
+                "패널 · 도구",
+                "패널 · 위치·원격",
+                "패널 · 기타",
+            ]
+        );
+    }
+
+    #[test]
+    fn aliases_and_update_are_tools_and_a_hotlist_key_is_a_place() {
+        let map = km("[bind]\nupdate = [\"ctrl+y\"]\nhotlist1 = [\"ctrl+1\"]\n");
+        let groups = panel_groups(&map);
+        assert_eq!(group_of(&groups, Action::Aliases), Some("도구"));
+        assert_eq!(group_of(&groups, Action::Update), Some("도구"));
+        assert_eq!(group_of(&groups, Action::Hotlist1), Some("위치·원격"));
+    }
+
+    #[test]
+    fn the_vim_preset_is_grouped_without_losing_a_row() {
+        let map = Keymap::preset("vim").unwrap();
+        let rows: usize = panel_groups(&map).iter().map(|s| s.rows.len()).sum();
+        assert_eq!(rows, map.describe(Context::Panel).len());
+    }
+
+    #[test]
+    fn a_dim_row_stays_dim_in_its_group() {
+        let map = Keymap::preset("mdir").unwrap();
+        let off = |c: Context, a: Action| c == Context::Panel && a == Action::Copy;
+        let all = help_sections_off(&map, &Leader::default(), &off);
+        let dim: Vec<(&str, &str)> = all
+            .iter()
+            .flat_map(|s| s.rows.iter().map(move |r| (s, r)))
+            .filter_map(|(s, r)| match r {
+                Row::Pair {
+                    text, off: true, ..
+                } => Some((s.title.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dim, [("패널 · 파일 작업", "복사")]);
+    }
+
+    #[test]
+    fn a_group_name_does_not_bring_its_whole_group() {
+        use crate::i18n::{Lang, with_lang};
+        let ko: &[&str] = &["이동", "보기", "파일", "작업", "선택", "화면", "찾기"];
+        let en: &[&str] = &["files", "view", "find"];
+        for (lang, queries) in [(Lang::Ko, ko), (Lang::En, en)] {
+            with_lang(lang, || {
+                let groups = panel_groups(&Keymap::preset("mdir").unwrap());
+                for q in queries {
+                    let hit = |s: &str| !match_ranges(s, q).is_empty();
+                    let own = |r: &&Row| matches!(r, Row::Pair { key, text, .. } if hit(key) || hit(text));
+                    let want: Vec<&Row> = groups.iter().flat_map(|s| &s.rows).filter(own).collect();
+                    let (found, matches) = help_table::filter(&groups, q);
+                    let got: Vec<&Row> = found.iter().flat_map(|s| &s.rows).collect();
+                    assert_eq!(got, want, "{q}");
+                    assert_eq!(matches, want.len(), "{q}");
+                }
+            });
+        }
+        let groups = panel_groups(&Keymap::preset("mdir").unwrap());
+        let (found, _) = help_table::filter(&groups, "이동");
+        assert!(found.iter().flat_map(|s| &s.rows).any(
+            |r| matches!(r, Row::Pair { key, text, .. } if key.starts_with("F6") && text == "이동")
+        ));
+    }
+
+    #[test]
+    fn the_context_name_still_brings_every_panel_group() {
+        use crate::i18n::{Lang, with_lang};
+        for (lang, q) in [(Lang::Ko, "패널"), (Lang::En, "panel")] {
+            with_lang(lang, || {
+                let map = Keymap::preset("mdir").unwrap();
+                let (found, matches) = help_table::filter(&panel_groups(&map), q);
+                assert_eq!(found, panel_groups(&map), "{q}");
+                assert_eq!(matches, map.describe(Context::Panel).len(), "{q}");
+            });
+        }
+    }
+
+    #[test]
     fn render_shows_title_footer_and_first_lines() {
         let mut s = numbered(50);
         let rows = draw(&mut s, 40, 8);
@@ -1784,7 +2012,7 @@ mod tests {
     #[test]
     fn help_lists_default_bindings_with_labels() {
         let h = help_lines(&Keymap::preset("mdir").unwrap());
-        assert_eq!(h[0], "[패널]");
+        assert_eq!(h[0], "[패널 · 파일 작업]");
         let copy = h.iter().find(|l| l.trim_end().ends_with("  복사")).unwrap();
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
@@ -1934,6 +2162,7 @@ mod tests {
     fn rows_screen(n: usize) -> TextScreen {
         let notes = Section {
             title: String::new(),
+            whole_by: None,
             rows: (0..n).map(|i| Row::Note(format!("row{i:02}"))).collect(),
         };
         TextScreen::table("h", vec![notes], String::new(), true)
@@ -2266,8 +2495,8 @@ mod en_tests {
             let mut s = TextScreen::new("Help", help_lines(&km), "Esc/q/F3/F10: close".into());
             let r = rows(&mut s, 50, 8);
             assert!(r[0].starts_with("┌ Help "), "{:?}", r[0]);
-            assert_eq!(r[1].trim_matches(['│', ' ']), "[Panel]");
-            assert!(r[2].contains("Move up"), "{:?}", r[2]);
+            assert_eq!(r[1].trim_matches(['│', ' ']), "[Panel · Files]");
+            assert!(r[2].contains("View"), "{:?}", r[2]);
             assert!(r[7].contains("Esc/q/F3/F10: close"), "{:?}", r[7]);
         });
     }
