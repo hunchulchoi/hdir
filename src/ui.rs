@@ -4223,6 +4223,7 @@ mod tests {
                 theme: &t,
                 panel_themes: [&t, &t],
                 fkeys: &fk,
+                fkeys_off: &[],
                 cmdline,
                 now: None,
                 update,

@@ -528,6 +528,22 @@ fn help_f2_and_ctrl_r_open_bundled_readme_in_readonly_viewer() {
     }
 }
 
+/// Terminals that keep the F keys for themselves: the leader menu has it too.
+#[test]
+fn the_leader_menu_opens_the_bundled_readme() {
+    let (_t, mut app) = fixture();
+    for c in ['\\', 'v', '?'] {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let v = app.viewer.as_ref().expect("README viewer should open");
+    assert_eq!(v.path, PathBuf::from("README.md"));
+    // the menus dim what the viewer refuses, with the same reason
+    let why = app.why_not(Context::Viewer, Action::Edit);
+    assert!(why.is_some_and(|w| w.contains("내장 문서")));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.viewer.is_none() && app.screen.is_none());
+}
+
 #[test]
 fn help_f3_and_ctrl_o_open_readme_url_in_browser() {
     for key in [

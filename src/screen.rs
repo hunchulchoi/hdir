@@ -721,6 +721,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
         ),
+        Action::Readme => ("설명서 (README) 읽기", "The manual (README)"),
         Action::FailureLog => (
             "실패 기록 (보기·복사·비우기)",
             "Failure log (read, copy, clear)",

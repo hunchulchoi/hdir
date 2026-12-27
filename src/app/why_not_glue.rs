@@ -297,9 +297,8 @@ impl App {
             | QuitNoCd | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
             | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
             | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount | Monitor
-            | FailureLog | GoToPath | CleanDownloads | CancelJob | JobList | Confirm | Cancel => {
-                None
-            }
+            | FailureLog | Readme | GoToPath | CleanDownloads | CancelJob | JobList | Confirm
+            | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull

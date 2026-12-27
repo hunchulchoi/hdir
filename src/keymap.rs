@@ -164,6 +164,9 @@ pub enum Action {
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
+    /// The README that is built in, in the viewer. No default key: the leader
+    /// menu `\ v ?`, the palette, or F2 in the help.
+    Readme,
     /// The Git pane (the changed files of the folder's repository) in a tool
     /// window (again: close it). No default key: the leader menu
     /// `\ x g` or the palette.
