@@ -232,6 +232,7 @@ impl App {
         {
             let key = self.preview_key(&target);
             let mask_env = self.settings.mask_env;
+            let pictures = self.settings.image_preview;
             let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
@@ -288,14 +289,18 @@ impl App {
                                 remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                             }
                             (None, None) => {
-                                let (p, keep_out) = read_local(
-                                    &away,
-                                    &crate::cloud::is_not_downloaded,
-                                    &runner,
-                                    effective_hook,
-                                    &target.path,
-                                    &cancel,
-                                );
+                                // a secret file is not even decoded
+                                let (p, keep_out) =
+                                    crate::picture::asked_if(pictures && !is_secret, || {
+                                        read_local(
+                                            &away,
+                                            &crate::cloud::is_not_downloaded,
+                                            &runner,
+                                            effective_hook,
+                                            &target.path,
+                                            &cancel,
+                                        )
+                                    });
                                 uncached.set(keep_out);
                                 p
                             }
@@ -339,7 +344,12 @@ impl App {
         }
         let c = Self::local_file_candidate(panel, panel.current()?)?;
         let rule = hook_for(&self.settings.preview, target, self.settings.mask_env).map(|h| h.id());
-        (c.path == target.path).then(|| c.key.with_rule(rule).with_mask_env(self.settings.mask_env))
+        (c.path == target.path).then(|| {
+            c.key
+                .with_rule(rule)
+                .with_mask_env(self.settings.mask_env)
+                .with_pictures(self.settings.image_preview)
+        })
     }
 
     /// A local, plain-file entry as something to read and cache.
@@ -370,13 +380,14 @@ impl App {
         }
         let at = panel.cursor;
         let mask_env = self.settings.mask_env;
+        let pictures = self.settings.image_preview;
         let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
             .into_iter()
             .flatten()
             .filter_map(|i| panel.entries.get(i))
             .filter_map(|e| Self::local_file_candidate(panel, e))
             .map(|mut c| {
-                c.key = c.key.with_mask_env(mask_env);
+                c.key = c.key.with_mask_env(mask_env).with_pictures(pictures);
                 c
             })
             // a hook runs only for the shown file, never ahead of the cursor
@@ -393,11 +404,13 @@ impl App {
         std::thread::spawn(move || {
             let mut key = Some(c.key);
             let result = preview_sched::guarded(|| {
-                let p = away_note(&away, &c.path).unwrap_or_else(|| runner(&c.path));
+                let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
+                let p = away_note(&away, &c.path).unwrap_or_else(|| {
+                    crate::picture::asked_if(pictures && !is_secret, || runner(&c.path))
+                });
                 if is_away_note(&p) {
                     key = None;
                 }
-                let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
                 preview::mask_env_preview_if(is_secret, p)
             });
             let target = PreviewTarget {

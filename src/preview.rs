@@ -31,6 +31,8 @@ pub enum Preview {
     },
     Empty,
     Error(String),
+    /// A picture file, shown as a picture ([`crate::picture`]).
+    Picture(std::sync::Arc<crate::picture::Picture>),
     /// A one-line note (e.g. a remote directory summary).
     Info(String),
     /// Coloured lines from a preview hook (see [`crate::preview_hook`]).
@@ -41,13 +43,15 @@ pub enum Preview {
 }
 
 impl Preview {
-    /// A styled preview as plain text (for views that do not draw colours).
+    /// A styled preview or a picture as plain text (for views that draw
+    /// neither).
     pub fn into_plain(self) -> Preview {
         match self {
             Preview::Styled { lines, truncated } => Preview::Text {
                 lines: lines.iter().map(crate::ansi::plain).collect(),
                 truncated,
             },
+            Preview::Picture(p) => Preview::Info(p.line()),
             other => other,
         }
     }
@@ -156,11 +160,18 @@ fn read(path: &Path, limits: Limits, away: &dyn Fn(&fs::Metadata) -> bool) -> Pr
     if file.metadata().is_ok_and(|m| away(&m)) {
         return Preview::Info(crate::cloud::not_downloaded_note(false));
     }
-    match file
+    match (&file)
         .take((limits.max_bytes + 3) as u64)
         .read_to_end(&mut buf)
     {
-        Ok(_) => classify_with(&buf, meta.len(), limits),
+        // a picture, when the preview asks: read on from the same handle
+        Ok(_) => match crate::picture::sniff(&buf).filter(|_| crate::picture::wanted()) {
+            Some(format) => {
+                let caps = &crate::picture::Caps::DEFAULT;
+                crate::picture::load(buf, &file, format, meta.len(), caps)
+            }
+            None => classify_with(&buf, meta.len(), limits),
+        },
         Err(e) => Preview::Error(e.to_string()),
     }
 }

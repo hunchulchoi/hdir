@@ -1589,6 +1589,7 @@ mod tests {
             let pv = crate::ui::PreviewView {
                 title: "app.rs".into(),
                 body: crate::ui::PreviewBody::Ready(&p),
+                truecolor: true,
             };
             let rows = drawn(&mut v, 80, 9, Some(pv.clone()));
             assert!(rows[3].contains("src/app.rs"), "{}", rows[3]);

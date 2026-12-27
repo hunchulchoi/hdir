@@ -24,7 +24,7 @@ pub const REMOTE_STUCK_AFTER: Duration = Duration::from_secs(40);
 /// Cached previews kept (a preview is at most ~200 short lines).
 pub const CACHE_ENTRIES: usize = 64;
 /// Rough bytes the cached previews may hold together.
-pub const CACHE_BYTES: usize = 4 * 1024 * 1024;
+pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Runs a read; a panic becomes an error result, so the worker still
 /// reports back and frees its slot.
@@ -126,6 +126,8 @@ pub struct CacheKey {
     rule: Option<u64>,
     /// Whether `.env` value masking was enabled when this preview was produced.
     mask_env: bool,
+    /// Whether pictures were shown when this preview was produced.
+    pictures: bool,
 }
 
 impl CacheKey {
@@ -137,6 +139,7 @@ impl CacheKey {
             modified: modified?,
             rule: None,
             mask_env: true,
+            pictures: true,
         })
     }
 
@@ -150,6 +153,12 @@ impl CacheKey {
     /// before a config reload cannot collide with or overwrite current entries.
     pub fn with_mask_env(mut self, mask_env: bool) -> Self {
         self.mask_env = mask_env;
+        self
+    }
+
+    /// Tag the key with the `image_preview` setting, for the same reason.
+    pub fn with_pictures(mut self, pictures: bool) -> Self {
+        self.pictures = pictures;
         self
     }
 
@@ -169,6 +178,7 @@ fn approx_bytes(p: &Preview) -> usize {
                 .sum::<usize>()
         }
         Preview::Error(s) | Preview::Info(s) => base + s.len(),
+        Preview::Picture(p) => base + p.rgba.len(),
         _ => base,
     }
 }
@@ -354,6 +364,29 @@ mod tests {
             lines: vec![s.into()],
             truncated: false,
         }
+    }
+
+    #[test]
+    fn a_picture_counts_with_its_pixels_and_the_setting_is_part_of_the_key() {
+        let picture = |bytes: usize| {
+            Preview::Picture(std::sync::Arc::new(crate::picture::Picture {
+                format: crate::picture::Format::Png,
+                width: 1,
+                height: 1,
+                size: 1,
+                thumb_width: 1,
+                thumb_height: 1,
+                rgba: vec![0; bytes],
+            }))
+        };
+        let mut c = PreviewCache::new(CACHE_ENTRIES, CACHE_BYTES);
+        c.put(key("a", 1, 1), picture(640 * 640 * 4));
+        assert!(c.bytes() >= 640 * 640 * 4, "{}", c.bytes());
+        for i in 0..20 {
+            c.put(key(&format!("p{i}"), 1, 1), picture(640 * 640 * 4));
+        }
+        assert!(c.bytes() <= 16 * 1024 * 1024 && c.len() >= 9, "{}", c.len());
+        assert_ne!(key("a", 1, 1), key("a", 1, 1).with_pictures(false));
     }
 
     #[test]

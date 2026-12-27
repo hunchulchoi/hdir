@@ -98,6 +98,9 @@ mod env_compare;
 #[path = "env_mask_tests.rs"]
 mod env_mask;
 
+#[path = "picture_tests.rs"]
+mod picture_app;
+
 #[path = "companion_tests.rs"]
 mod companion;
 

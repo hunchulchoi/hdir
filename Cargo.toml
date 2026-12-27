@@ -44,6 +44,8 @@ ab_glyph = { version = "0.2", optional = true }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network", "user"] }
 tailspin = { version = "7", default-features = false }
+# pictures in the preview (picture.rs): these formats only, and no threads
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]

@@ -718,8 +718,9 @@ impl App {
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 let mask_changed = self.settings.mask_env != settings.mask_env;
+                let pictures_changed = self.settings.image_preview != settings.image_preview;
                 self.settings = *settings;
-                if mask_changed {
+                if mask_changed || pictures_changed {
                     self.preview.cache.clear();
                     self.preview.shown = None;
                     self.preview_refresh();

@@ -83,7 +83,11 @@ impl App {
                     (Some(_), None) => PreviewBody::Loading,
                 }
             };
-            PreviewView { title, body }
+            PreviewView {
+                title,
+                body,
+                truecolor: self.truecolor,
+            }
         });
         let notice = self.ask_notice();
         let spared = self.esc_hint();
