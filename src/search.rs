@@ -269,7 +269,13 @@ enum Scan {
 }
 
 /// The lines of `path` that `needle` matches.
-fn scan(path: &Path, needle: &Needle, asks: &Asks, stop: &dyn Fn() -> bool) -> Scan {
+fn scan(
+    path: &Path,
+    needle: &Needle,
+    asks: &Asks,
+    stop: &dyn Fn() -> bool,
+    mask_env: bool,
+) -> Scan {
     use std::io::{BufRead, BufReader, Read};
     // a file swapped for a FIFO since it was listed does not hold the open
     let file = match crate::cloud::open_here(path, asks) {
@@ -280,6 +286,8 @@ fn scan(path: &Path, needle: &Needle, asks: &Asks, stop: &dyn Fn() -> bool) -> S
         Err(Refused::NotRegular) => return Scan::Miss,
         Err(Refused::Io(_)) => return Scan::Skipped,
     };
+    let mut masker = (mask_env && crate::env_guard::is_secret_env_resolved(path))
+        .then(|| crate::envfile::LineMasker::new(false));
     let mut reader = BufReader::with_capacity(MAX_CHUNK as usize, file);
     match reader.fill_buf() {
         Ok(head) if head[..head.len().min(SNIFF)].contains(&0) => return Scan::Miss,
@@ -303,6 +311,7 @@ fn scan(path: &Path, needle: &Needle, asks: &Asks, stop: &dyn Fn() -> bool) -> S
             // binary after all: lines found before it are dropped too
             return Scan::Miss;
         }
+        let was_continued = continued;
         if !continued {
             line += 1;
         }
@@ -313,7 +322,14 @@ fn scan(path: &Path, needle: &Needle, asks: &Asks, stop: &dyn Fn() -> bool) -> S
         if hits.last().is_some_and(|h| h.0 == line) {
             continue;
         }
-        let text = line_text(&chunk);
+        let raw_text = line_text(&chunk);
+        let text = match masker.as_mut() {
+            // Tail chunk of a >64 KiB line in a secret `.env`: never search or
+            // re-parse it as a new assignment.
+            Some(_) if was_continued => continue,
+            Some(m) => m.mask_line(&raw_text),
+            None => raw_text,
+        };
         if let Some(col) = needle.first(&text) {
             if hits.len() == PER_FILE {
                 return Scan::Hits(hits, true);
@@ -365,6 +381,8 @@ pub struct Env {
     pub opened: crate::cloud::AwayOpened,
     /// See [`crate::pwalk::Rules::away`].
     pub folder: Option<crate::cloud::AwayEntry>,
+    /// Mask secret `.env` values during content search (`mask_env` config).
+    pub mask_env: bool,
 }
 
 impl Env {
@@ -376,6 +394,7 @@ impl Env {
             away: Arc::new(crate::cloud::path_not_downloaded),
             opened: Arc::new(crate::cloud::is_not_downloaded),
             folder: crate::cloud::entry_rule(crate::cloud::here()),
+            mask_env: true,
         }
     }
 }
@@ -391,6 +410,7 @@ struct Finder {
     sink: Sink,
     away: crate::cloud::AwayPath,
     opened: crate::cloud::AwayOpened,
+    mask_env: bool,
     /// Hits reserved (at most [`MAX_RESULTS`]).
     found: AtomicUsize,
     skipped: AtomicUsize,
@@ -419,6 +439,7 @@ impl Finder {
             sink,
             away: Arc::clone(&env.away),
             opened: Arc::clone(&env.opened),
+            mask_env: env.mask_env,
             found: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
             not_downloaded: AtomicUsize::new(0),
@@ -558,7 +579,7 @@ impl crate::pwalk::Visit for Finder {
             path: &*self.away,
             opened: &*self.opened,
         };
-        match scan(path, needle, &asks, &|| self.stopped()) {
+        match scan(path, needle, &asks, &|| self.stopped(), self.mask_env) {
             Scan::Hits(lines, more) => {
                 let stat = stat_of(path, false);
                 for line in lines {
@@ -898,6 +919,7 @@ mod tests {
             away: Arc::new(|_| false),
             opened: Arc::new(|_| false),
             folder: None,
+            mask_env: true,
         }
     }
 
@@ -1468,6 +1490,7 @@ mod tests {
             &folded("needle"),
             &Asks::BIDDEN,
             &stop,
+            true,
         );
         assert!(matches!(r, Scan::Stopped));
         assert!(polls.load(Ordering::SeqCst) <= 5, "stopped inside the file");
@@ -1476,6 +1499,7 @@ mod tests {
             &folded("needle"),
             &Asks::BIDDEN,
             &|| false,
+            true,
         );
         assert!(matches!(r, Scan::Miss));
     }

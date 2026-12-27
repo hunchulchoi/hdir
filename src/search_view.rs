@@ -127,6 +127,8 @@ pub struct SearchView {
     pub preview_full: bool,
     /// The results on the left half (the active panel's side).
     pub results_left: bool,
+    /// Hide secret `.env` values in search hits and the preview pane.
+    mask_env: bool,
     pv: PreviewState,
 }
 
@@ -186,6 +188,7 @@ fn preview_reader(
     closed: Arc<AtomicBool>,
     tx: mpsc::Sender<Read>,
     (away, opened): (crate::cloud::AwayPath, crate::cloud::AwayOpened),
+    mask_env: bool,
 ) {
     loop {
         let (num, key, path) = {
@@ -215,9 +218,14 @@ fn preview_reader(
             &asks,
             &stale,
         )
-        .map(|w| Window {
-            key: key.clone(),
-            ..w
+        .map(|mut w| {
+            if mask_env && crate::env_guard::is_secret_env_resolved(&path) {
+                w.lines = crate::envfile::mask_lines_from(&w.lines, w.first > 1);
+            }
+            Window {
+                key: key.clone(),
+                ..w
+            }
         });
         if stale() {
             continue;
@@ -415,6 +423,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
+            mask_env: true,
             pv: PreviewState::default(),
         };
         (view, tx)
@@ -449,19 +458,25 @@ impl SearchView {
         flags: Flags,
         slots: Slots,
     ) -> Result<SearchView, String> {
+        Self::spawn_flagged_env(root, pattern, text, hidden, flags, slots, true)
+    }
+
+    /// [`SearchView::spawn_flagged`] with an explicit `mask_env` setting.
+    pub fn spawn_flagged_env(
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        hidden: bool,
+        flags: Flags,
+        slots: Slots,
+        mask_env: bool,
+    ) -> Result<SearchView, String> {
         if let Some(t) = &text {
             search::Needle::compile(t, flags.regex, flags.case)?;
         }
-        let mut view = Self::spawn_inner(
-            root,
-            pattern,
-            text,
-            hidden,
-            slots,
-            search::Env::system(),
-            QUEUE,
-            flags,
-        );
+        let mut env = search::Env::system();
+        env.mask_env = mask_env;
+        let mut view = Self::spawn_inner(root, pattern, text, hidden, slots, env, QUEUE, flags);
         view.try_start();
         Ok(view)
     }
@@ -514,6 +529,7 @@ impl SearchView {
             .filter(|t| !t.is_empty())
             .and_then(|t| search::Needle::compile(t, flags.regex, flags.case).ok());
         let (tx, rx) = mpsc::sync_channel(queue);
+        let mask_env = env.mask_env;
         SearchView {
             root,
             pattern,
@@ -541,6 +557,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
+            mask_env,
             pv: PreviewState {
                 needle,
                 ..PreviewState::default()
@@ -662,7 +679,8 @@ impl SearchView {
             Arc::clone(&self.pv.closed),
         );
         let away = (Arc::clone(&self.away), Arc::clone(&self.opened));
-        std::thread::spawn(move || preview_reader(slot, newest, closed, tx, away));
+        let mask_env = self.mask_env;
+        std::thread::spawn(move || preview_reader(slot, newest, closed, tx, away, mask_env));
         self.pv.threads += 1;
     }
 
@@ -872,6 +890,19 @@ impl SearchView {
         hidden: bool,
         flags: Flags,
     ) -> SearchView {
+        Self::spawn_remote_env(session, root, pattern, text, hidden, flags, true)
+    }
+
+    /// [`SearchView::spawn_remote`] with an explicit `mask_env` setting.
+    pub fn spawn_remote_env(
+        session: Arc<crate::session::RemoteSession>,
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        hidden: bool,
+        flags: Flags,
+        mask_env: bool,
+    ) -> SearchView {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let text = text.filter(|t| !t.is_empty());
         let needle = text
@@ -900,6 +931,7 @@ impl SearchView {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
+            mask_env,
             pv: PreviewState {
                 needle,
                 ..PreviewState::default()
@@ -912,6 +944,7 @@ impl SearchView {
             text,
             flags,
             hidden,
+            mask_env,
         };
         let (cancel, waited) = (Arc::clone(&view.cancel), Arc::clone(&view.waited));
         let failed = tx.clone();
@@ -1370,6 +1403,7 @@ mod tests {
             opened: Arc::new(crate::cloud::is_not_downloaded),
             preview_full: false,
             results_left: true,
+            mask_env: true,
             pv: PreviewState::default(),
         };
         (view, tx)
