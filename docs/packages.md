@@ -1,6 +1,6 @@
 # 패키지 창 (HDIR-340)
 
-설치된 패키지를 보고 업그레이드, 삭제, 검색, 설치하는 도구 창이다. brew, apt, dnf, npm(전역 패키지)은 이 컴퓨터와 ssh 패널의 서버에서, winget은 이 컴퓨터(Windows)에서만 쓴다.
+설치된 패키지를 보고 업그레이드, 삭제, 검색, 설치하는 도구 창이다. brew, apt, dnf, npm(전역 패키지), pipx, uv(`uv tool`)는 이 컴퓨터와 ssh 패널의 서버에서, winget은 이 컴퓨터(Windows)에서만 쓴다.
 
 하지 않는 것: 버전 고정(pin, hold), 저장소(tap, PPA) 관리, `purge`와 `autoremove`, snap, flatpak, pacman, cargo, 프로젝트의 `node_modules`, 원격 Windows.
 
@@ -101,6 +101,16 @@
 - 검색은 `winget search --query=<글> --source winget --disable-interactivity`다. `=`로 붙여 `-`로 시작하는 글도 옵션이 되지 않는다. 한 글자는 1만 6천 줄, 5초였다.
 - 프로그램은 `PATH`, 그다음 `%LOCALAPPDATA%\Microsoft\WindowsApps`에서 찾는다.
 
+### pipx, uv (`packages_py.rs`, HDIR-434)
+
+**pipx 1.18 이후와 uv 0.14의 소스와 문서로 만들었다. 실제 프로그램으로 재지 않았다.**
+
+- 목록은 `pipx list --json`과 `uv tool list --show-version-specifiers --offline`. 저장소에 묻지 않는다.
+- `pipx list --json`에는 설치할 때의 `pip_args`가 그대로 있어 저장소 비밀번호가 들어 있을 수 있다. 이름과 버전 말고는 화면, 안내, 오류에 쓰지 않는다.
+- 새 버전은 확인하지 않는다. `--outdated`는 둘 다 이름을 고를 수 없어 전부를 묻고, 저장소가 도구마다 다를 수 있는데 미리 알 방법을 확인하지 못했다. uv는 저장소가 모르는 이름을 말없이 뺀다. `R`과 `U`는 안내만 한다.
+- 검색이 없다. `i`에 적은 이름을 그대로 결과로 보인다. 아무 데도 묻지 않으며, 있는 패키지인지는 설치할 때 알 수 있다.
+- 프로그램은 `PATH` 다음에 `~/.local/bin`에서도 찾는다(서버도).
+
 ### npm (`packages_npm.rs`, HDIR-433, 2026-12-27에 11.13으로 잼)
 
 - `npm install -g`로 설치한 것만 본다. 다른 관리자 뒤에 놓이고, npm만 있으면 처음에 나온다.
@@ -147,6 +157,14 @@
 - 삭제하는 이름과 명령 하나의 ID는 확인 창에 전부 보여야 한다. 들어가지 않으면 창을 키우라고 하고 답을 받지 않는다. 삭제는 winget이 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않는다. 한 ID가 여러 번 설치된 것의 삭제는 거절한다.
 - 실제 winget으로 한 시험(2026-12-25, GitHub 러너, v1.11): hdir가 만든 명령으로 `sharkdp.fd`의 옛 버전 설치, 고정, 업그레이드, 삭제, 원본 새로 받기, 설치를 하고 단계마다 읽은 목록을 비교했다. 사람이 `winget` 워크플로(`.github/workflows/winget.yml`, `workflow_dispatch`)로 다시 돌릴 수 있다. 테스트는 쓰고 버리는 러너가 아니면 아무것도 하지 않는다.
 - 재지 못한 것: Ctrl-C와 UAC 거절의 실제 코드, 화면 앞에서 실행한 것.
+
+### pipx, uv
+
+- `pipx install|upgrade <이름…>`, `pipx uninstall <이름>`(하나씩), `uv tool install <이름>`(하나씩), `uv tool upgrade|uninstall <이름…>`. `sudo`는 붙이지 않고 `--global`은 다루지 않는다.
+- 이름은 PyPI의 이름만 된다(`packages_py::valid_name`). 다른 글은 폴더, 파일, 주소, 옵션으로 읽힐 수 있다. `--`를 받는지 확인하지 못해 쓰지 않는다.
+- 둘 다 다시 묻지 않으므로 확인 창에 명령이 전부 보여야 한다.
+- 어느 저장소에 묻는지 알 수 없어 확인 창에 "저장소: 알 수 없음"으로 적고, 오프라인 모드에서는 설치와 업그레이드를 막는다.
+- 버전을 하나로 정했거나(`==`) 저장소가 아닌 곳(git, 폴더, 주소)에서 온 것, `pipx pin`한 것은 고정으로 보고 업그레이드에서 뺀다.
 
 ### npm
 
@@ -258,6 +276,7 @@
 | `packages_search.rs` | 검색 명령, 파서, 순서 (순수 함수) |
 | `packages_winget.rs` | winget의 표 |
 | `packages_npm.rs` | npm의 명령과 답, 저장소의 호스트 |
+| `packages_py.rs` | pipx와 `uv tool`의 명령과 답 |
 | `packages_run.rs` | `Runner`(이 컴퓨터, 서버, 시험용 `Unavailable`), 목록 읽기, 검색, 서버의 `ssh -t` |
 | `packages_view.rs` | 창 |
 | `packages_ask.rs` | 확인에 필요한 것 알아내기(작업 스레드), 확인 창의 줄 |

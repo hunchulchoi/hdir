@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::packages::{Kind, Package, PackagesError, classify, field, lines, words};
 
 /// Which of the two.
@@ -47,6 +48,23 @@ pub fn valid_name(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !file.iter().any(|end| lower.ends_with(end))
         && id.len() <= 200
+}
+
+/// `text` as PyPI writes a name; `None`: it is none. There is no search:
+/// what was typed is the one thing that is found.
+pub fn named(text: &str) -> Option<String> {
+    let text = text.trim();
+    let parts = text.split(['-', '_', '.']).filter(|p| !p.is_empty());
+    valid_name(text).then(|| parts.collect::<Vec<_>>().join("-").to_ascii_lowercase())
+}
+
+/// Why the offline mode does not let them fetch: which index they ask is not
+/// known.
+pub fn offline_why() -> String {
+    crate::config::offline_msg(t(
+        "pipx와 uv가 묻는 저장소를 알 수 없어 받지 않음",
+        "the index pipx and uv ask is not known, so nothing is fetched",
+    ))
 }
 
 /// The commands that install the newest of these. `uv` takes one name.
@@ -233,6 +251,15 @@ mod tests {
             "$(id)",
         ] {
             assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_was_typed_is_a_name_or_nothing() {
+        assert_eq!(named(" My_Tool.x "), Some("my-tool-x".into()));
+        assert_eq!(named("a--b"), Some("a-b".into()));
+        for none in ["", "  ", "two words", "black==1", "-e", "./x", "한글"] {
+            assert_eq!(named(none), None, "{none}");
         }
     }
 

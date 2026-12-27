@@ -353,7 +353,11 @@ impl App {
 
     fn say_npm_offline(&mut self) {
         if let Some(pane) = self.packages.as_mut() {
-            pane.tell(vec![crate::packages_npm::offline_why()]);
+            let why = match pane.manager().and_then(crate::packages::Manager::py) {
+                Some(_) => crate::packages_py::offline_why(),
+                None => crate::packages_npm::offline_why(),
+            };
+            pane.tell(vec![why]);
         }
     }
 

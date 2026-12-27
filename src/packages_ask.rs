@@ -12,6 +12,7 @@ use crate::i18n::t;
 use crate::packages::Manager;
 use crate::packages_change::{AlsoRemoved, Change, Steps, commands, shown_lines};
 use crate::packages_npm::is_public;
+use crate::packages_py;
 use crate::packages_run::{Runner, npm_change, preview, root_for};
 
 /// Which change was asked for.
@@ -81,6 +82,13 @@ pub fn work_out(
     let from = match manager {
         Manager::Npm => {
             npm_change(runner, &mut steps.commands, offline, cancel).map_err(|why| vec![why])?
+        }
+        // which index they ask is not known
+        Manager::Pipx | Manager::Uv if verb != Verb::Remove => {
+            if offline {
+                return Err(vec![packages_py::offline_why()]);
+            }
+            vec![None]
         }
         _ => Vec::new(),
     };
@@ -273,6 +281,14 @@ fn also_part(ask: &Ask) -> Option<Part> {
                 "npm은 다시 묻지 않음. 패키지가 가진 설치 스크립트도 실행될 수 있음",
                 "npm does not ask again, and may run the packages' own install scripts",
             ),
+            Manager::Pipx | Manager::Uv if ask.verb == Verb::Remove => t(
+                "다시 묻지 않고 바로 지움",
+                "It does not ask again: it removes at once",
+            ),
+            Manager::Pipx | Manager::Uv => t(
+                "다시 묻지 않음. 받은 패키지의 빌드 코드가 실행될 수 있음",
+                "It does not ask again, and may run build code of what it fetches",
+            ),
             Manager::Brew => t(
                 "함께 지워지는 것은 미리 확인하지 않음",
                 "What else is removed is not checked in advance",
@@ -361,8 +377,14 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
         Manager::Winget => {
             !commands.is_empty() && (commands.len() == 1 || ask.verb == Verb::Remove)
         }
-        Manager::Npm => ask.verb != Verb::UpgradeAll,
+        Manager::Npm | Manager::Pipx | Manager::Uv => ask.verb != Verb::UpgradeAll,
         _ => false,
+    };
+    // of pipx and uv each command: there can be one for every name
+    let last = if ask.manager.py().is_some() {
+        before + commands.len()
+    } else {
+        before + 1
     };
     parts.extend(also_part(ask));
     parts.extend(current_part(ask));
@@ -371,7 +393,7 @@ pub fn lines(ask: &Ask, width: usize, most: usize) -> Option<Vec<String>> {
     // fewer rows for each until it all fits
     (1..=most.min(8)).rev().find_map(|each| {
         let rows = |(i, p): (usize, &Part)| {
-            let most = if whole && i == 1 + before {
+            let most = if whole && (before + 1..=last).contains(&i) {
                 usize::MAX
             } else {
                 each
@@ -478,6 +500,27 @@ mod tests {
             q.from = vec![Some("npm.corp".into())];
             assert!(!q.is_public());
         });
+    }
+
+    /// Neither asks again, and there can be a command for each: all are seen.
+    #[test]
+    fn pipx_s_question_shows_every_command() {
+        with_lang(Lang::Ko, || {
+            let mut q = ask(0);
+            (q.manager, q.host, q.also) = (Manager::Pipx, None, AlsoRemoved::NotAsked);
+            q.from = Vec::new();
+            let one = |i| words_of_line(&format!("pipx uninstall package-{i}"));
+            q.steps.commands = (0..6).map(one).collect();
+            let text = lines(&q, 72, 18).unwrap().join("\n");
+            for i in 0..6 {
+                assert!(text.contains(&format!("package-{i}")), "{text}");
+            }
+            assert_eq!(lines(&q, 72, 6), None);
+        });
+    }
+
+    fn words_of_line(line: &str) -> Vec<String> {
+        line.split(' ').map(String::from).collect()
     }
 
     #[test]

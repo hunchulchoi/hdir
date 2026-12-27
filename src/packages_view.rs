@@ -32,6 +32,7 @@ use crate::packages_ask::{Ask, Verb, work_out};
 use crate::packages_audit::Audit;
 use crate::packages_change::Change;
 use crate::packages_npm::{is_public, offline_why, questions};
+use crate::packages_py;
 use crate::packages_run::{Runner, audit, check_npm, fetch, npm_registries, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
@@ -791,7 +792,10 @@ impl PackagesPane {
             self.filter.clear();
             self.typing = false;
             self.reset();
-        } else if self.manager == Some(Manager::Npm) {
+        } else if self
+            .manager
+            .is_some_and(|m| m == Manager::Npm || m.py().is_some())
+        {
             // a change that was worked out may fetch from a public registry
             self.forget_ask();
         }
@@ -910,6 +914,15 @@ impl PackagesPane {
         };
         if manager == Manager::Npm && verb == Verb::Refresh {
             return self.check_newer();
+        }
+        if manager.py().is_some() && matches!(verb, Verb::Refresh | Verb::UpgradeAll) {
+            let name = manager.name();
+            self.hush();
+            self.said = vec![crate::tr!(
+                "{name}의 새 버전은 확인하지 않음: 고른 뒤 u로 업그레이드",
+                "Newer versions are not checked for {name}: select packages, then u"
+            )];
+            return;
         }
         if verb != Verb::Install && self.not_in_results() {
             return;
@@ -2052,7 +2065,7 @@ fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
                 .into(),
             );
         }
-    } else if !p.checked && !p.rows.is_empty() {
+    } else if !p.checked && !p.rows.is_empty() && !p.manager.is_some_and(|m| m.py().is_some()) {
         notes.push(
             t(
                 "새 버전을 다 확인하지 못함 (?: 알 수 없음)",
@@ -3245,6 +3258,42 @@ mod tests {
         let fake = Fake::npm(&installed, &[("semver", "7.8.6")]);
         fake.npm_says(" config get @", out(0, "http://key@npm.corp/\n", ""));
         fake
+    }
+
+    #[test]
+    fn uv_changes_what_is_chosen_and_nothing_in_the_offline_mode() {
+        with_lang(Lang::Ko, || {
+            let f = Fake::py(Manager::Uv, "black v24.2.0\n- black\nruff v0.3.0\n- ruff\n");
+            let mut p = PackagesPane::open_set(f.clone(), &Arc::default(), None, false);
+            read(&mut p);
+            for key in ['R', 'U'] {
+                ch(&mut p, key);
+                assert!(!p.checking() && !p.searching(), "{key}");
+                assert!(draw(&mut p, 120, 20).contains("고른 뒤 u"), "{key}");
+            }
+            ch(&mut p, 'u');
+            wait(&mut p, "the question", |p| !p.checking());
+            let ask = p.take_ask().unwrap();
+            assert_eq!(ask.steps.commands, [["uv", "tool", "upgrade", "black"]]);
+            // whom it asks is not known
+            assert_eq!(ask.from, [None]);
+            p.set_offline(true);
+            ch(&mut p, 'u');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            assert!(p.take_ask().is_none());
+            assert!(draw(&mut p, 120, 20).contains("offline_mode"));
+            // to remove fetches nothing
+            ch(&mut p, 'd');
+            wait(&mut p, "the question", |p| !p.checking());
+            assert!(p.take_ask().is_some());
+            // nor does the "search", which is the name that was typed
+            p.search("tox".into());
+            wait(&mut p, "the name", |p| !p.searching());
+            assert_eq!(p.shown()[0].id, "tox");
+            ch(&mut p, 'I');
+            wait(&mut p, "the refusal", |p| !p.checking());
+            assert!(p.take_ask().is_none());
+        });
     }
 
     fn npm_asked(f: &Fake) -> Vec<String> {

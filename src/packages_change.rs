@@ -11,6 +11,7 @@ use crate::packages::{
     words,
 };
 use crate::packages_npm;
+use crate::packages_py;
 use crate::packages_winget::{UNKNOWN_VERSION, valid_id};
 
 /// What the person asked for. The packages are those of the list.
@@ -139,6 +140,7 @@ fn check(manager: Manager, id: &str) -> Result<(), Refused> {
         Manager::Dnf => valid_dnf_name(id),
         Manager::Winget => valid_id(id),
         Manager::Npm => packages_npm::valid_name(id),
+        Manager::Pipx | Manager::Uv => packages_py::valid_name(id),
     };
     if valid {
         Ok(())
@@ -179,7 +181,7 @@ fn is_hdir(manager: Manager, id: &str, kind: Kind) -> bool {
         Manager::Apt => id.split(':').next() == Some("hdir"),
         Manager::Dnf => id.rsplit_once('.').map(|(name, _)| name) == Some("hdir"),
         Manager::Winget => id.eq_ignore_ascii_case(crate::update::WINGET_ID),
-        Manager::Npm => false,
+        Manager::Npm | Manager::Pipx | Manager::Uv => false,
     }
 }
 
@@ -263,6 +265,15 @@ fn named(manager: Manager, act: Act, targets: &[(&String, Kind)]) -> Vec<Vec<Str
                 Act::Remove => packages_npm::remove_args(ids),
             }]
         }
+        Manager::Pipx | Manager::Uv => {
+            let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+            let run = match act {
+                Act::Upgrade => packages_py::upgrade_args,
+                Act::Remove => packages_py::remove_args,
+                Act::Install => packages_py::install_args,
+            };
+            manager.py().map_or_else(Vec::new, |tool| run(tool, &ids))
+        }
     }
 }
 
@@ -298,8 +309,8 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
     if targets.is_empty() {
         return;
     }
-    if matches!(manager, Manager::Winget | Manager::Npm) || steps.hdir || !steps.unusable.is_empty()
-    {
+    let by_name = matches!(manager, Manager::Winget | Manager::Npm) || manager.py().is_some();
+    if by_name || steps.hdir || !steps.unusable.is_empty() {
         steps.commands = named(manager, Act::Upgrade, &targets);
         return;
     }
@@ -309,7 +320,7 @@ fn upgrade_all(manager: Manager, list: &[Package], steps: &mut Steps) {
         Manager::Brew => &["brew", "upgrade"],
         Manager::Apt => &["apt-get", "upgrade", "--with-new-pkgs"],
         Manager::Dnf => &["dnf", "upgrade"],
-        Manager::Winget | Manager::Npm => return,
+        Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => return,
     };
     steps.commands.push(words(all));
 }
@@ -327,7 +338,7 @@ pub fn commands(manager: Manager, change: &Change, root: Option<bool>) -> Result
                 Manager::Dnf => &["dnf", "makecache", "--refresh"],
                 Manager::Winget => &["winget", "source", "update", "--name", "winget"],
                 // it keeps no index: nothing to run
-                Manager::Npm => return Ok(steps),
+                Manager::Npm | Manager::Pipx | Manager::Uv => return Ok(steps),
             };
             steps.commands.push(words(refresh));
         }
@@ -419,7 +430,7 @@ pub fn parse_preview(manager: Manager, command: &[String], out: &[u8]) -> Option
         Manager::Dnf => dnf_removed(&lines),
         Manager::Brew => brew_removed(command, &lines),
         // they have no dry run
-        Manager::Winget | Manager::Npm => None,
+        Manager::Winget | Manager::Npm | Manager::Pipx | Manager::Uv => None,
     }
 }
 
@@ -1197,6 +1208,40 @@ Remove  2 Packages
         assert_eq!(got, Ok(vec!["hdirstat".into()]));
         // a chosen one is told apart by its full name
         run(Manager::Brew, Change::Remove(vec![f("other/tap/hdir")]));
+    }
+
+    /// Nothing goes by `sudo`, and what stays at its version is left out.
+    #[test]
+    fn pipx_and_uv_change_what_was_chosen() {
+        let pipx = ["pipx uninstall black", "pipx uninstall ruff"];
+        let uv = ["uv tool uninstall black ruff"];
+        for (manager, kind, upgrade, remove) in [
+            (
+                Manager::Pipx,
+                Kind::Pipx,
+                "pipx upgrade black ruff",
+                &pipx[..],
+            ),
+            (Manager::Uv, Kind::Uv, "uv tool upgrade black ruff", &uv[..]),
+        ] {
+            let n = |id: &str| p(id, kind);
+            let run = |ch| {
+                let steps = commands(manager, &ch, None).unwrap();
+                let lines: Vec<_> = steps.commands.iter().map(|c| c.join(" ")).collect();
+                (lines, steps.pinned)
+            };
+            let mut held = n("tox");
+            held.pinned = true;
+            let (lines, pinned) = run(Change::Upgrade(vec![n("black"), held, n("ruff")]));
+            assert_eq!((lines, pinned), (vec![upgrade.into()], vec!["tox".into()]));
+            let (lines, _) = run(Change::Remove(vec![n("black"), n("ruff")]));
+            assert_eq!(lines, remove);
+            assert!(run(Change::Refresh).0.is_empty());
+            for bad in ["--global", "../x", "black==1", "https://x/y"] {
+                let ch = Change::Install(vec![n(bad)]);
+                assert!(commands(manager, &ch, None).is_err(), "{bad}");
+            }
+        }
     }
 
     const NPM: &str = "npm install -g --no-update-notifier --no-audit --no-fund --";

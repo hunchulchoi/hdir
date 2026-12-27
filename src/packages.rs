@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::docker::clip;
 use crate::i18n::t;
+use crate::packages_py::Tool;
 use crate::services::MISSING_CODE;
 
 /// What a package is to its manager.
@@ -122,6 +123,10 @@ pub enum Manager {
     Winget,
     /// Its global packages only.
     Npm,
+    /// Command line programs from PyPI.
+    Pipx,
+    /// The same with `uv tool`.
+    Uv,
 }
 
 impl Manager {
@@ -133,16 +138,36 @@ impl Manager {
             Manager::Dnf => "dnf",
             Manager::Winget => "winget",
             Manager::Npm => "npm",
+            Manager::Pipx => "pipx",
+            Manager::Uv => "uv",
+        }
+    }
+
+    /// pipx or uv, which have most in common.
+    pub fn py(self) -> Option<Tool> {
+        match self {
+            Manager::Pipx => Some(Tool::Pipx),
+            Manager::Uv => Some(Tool::Uv),
+            _ => None,
         }
     }
 }
 
 /// The programs [`managers`] asks about, on a server too.
-pub const PROGRAMS: [&str; 6] = ["brew", "apt-get", "dpkg-query", "dnf", "rpm", "npm"];
+pub const PROGRAMS: [&str; 8] = [
+    "brew",
+    "apt-get",
+    "dpkg-query",
+    "dnf",
+    "rpm",
+    "npm",
+    "pipx",
+    "uv",
+];
 
 /// The managers that are there, `have` telling which programs are. The
-/// first is the one to open with: brew on macOS, else the system's own; npm
-/// only where there is nothing else.
+/// first is the one to open with: brew on macOS, else the system's own; npm,
+/// pipx and uv only where there is nothing else.
 pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
     let apt = (have("apt-get") && have("dpkg-query")).then_some(Manager::Apt);
     let dnf = (have("dnf") && have("rpm")).then_some(Manager::Dnf);
@@ -154,6 +179,8 @@ pub fn managers(have: impl Fn(&str) -> bool, macos: bool) -> Vec<Manager> {
     if have("npm") {
         found.push(Manager::Npm);
     }
+    let py = [("pipx", Manager::Pipx), ("uv", Manager::Uv)];
+    found.extend(py.into_iter().filter(|(p, _)| have(p)).map(|(_, m)| m));
     found
 }
 
@@ -985,6 +1012,11 @@ pub(crate) mod tests {
         assert_eq!(managers(have(&["npm", "brew"]), true), [Brew, Npm]);
         assert_eq!(managers(have(&["npm", "brew"]), false), [Brew, Npm]);
         assert_eq!(managers(have(&["npm"]), false), [Npm]);
+        assert_eq!(
+            managers(have(&["uv", "pipx", "npm", "brew"]), true),
+            [Brew, Npm, Pipx, Uv]
+        );
+        assert_eq!(managers(have(&["uv"]), false), [Uv]);
     }
 
     #[test]
