@@ -13,6 +13,9 @@ use crate::ui::fit_width;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub title: String,
+    /// The part of the title a search must match to bring the whole section;
+    /// `None` is all of the title.
+    pub whole_by: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -88,14 +91,14 @@ pub fn to_lines(sections: &[Section]) -> Vec<String> {
 }
 
 /// The rows that contain `query` (case-insensitive) in their key or meaning,
-/// each in its section; a section name that matches brings all of it. With
-/// the number of matches.
+/// each in its section; a section name (its [`Section::whole_by`], when it has
+/// one) that matches brings all of it. With the number of matches.
 pub fn filter(sections: &[Section], query: &str) -> (Vec<Section>, usize) {
     let hit = |s: &str| !match_ranges(s, query).is_empty();
     let mut matches = 0;
     let mut out = Vec::new();
     for s in sections {
-        let all = hit(&s.title);
+        let all = hit(s.whole_by.as_deref().unwrap_or(&s.title));
         let rows: Vec<Row> = s
             .rows
             .iter()
@@ -111,6 +114,7 @@ pub fn filter(sections: &[Section], query: &str) -> (Vec<Section>, usize) {
             matches += if all { rows.len().max(1) } else { rows.len() };
             out.push(Section {
                 title: s.title.clone(),
+                whole_by: s.whole_by.clone(),
                 rows,
             });
         }
@@ -420,6 +424,7 @@ pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
         .iter()
         .map(|s| Section {
             title: clean(&s.title),
+            whole_by: s.whole_by.clone(),
             rows: s
                 .rows
                 .iter()
@@ -519,6 +524,7 @@ mod tests {
     fn section(title: &str, rows: Vec<Row>) -> Section {
         Section {
             title: title.into(),
+            whole_by: None,
             rows,
         }
     }

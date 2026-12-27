@@ -516,6 +516,60 @@ pub fn preview(s: &RemoteSession, path: &Path, limits: Limits) -> Preview {
     preview::classify_with(&out.stdout[nl + 1..], size, limits)
 }
 
+/// All the bytes of the regular file `path` (links followed), for a caller
+/// that must have the whole file or nothing. Nothing is written on the server;
+/// here, on Windows, ssh's answer passes through an unnamed temporary file
+/// that is deleted when closed, as for every preview
+/// ([`crate::session::run_through_files`]). `Ok(None)`: it has more than
+/// `limit` bytes.
+pub fn read_whole(s: &RemoteSession, path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let bytes = remote_bytes(path.as_os_str());
+    let max = usize::try_from(limit).unwrap_or(usize::MAX - 1) + 1;
+    let out = s
+        .exec_long(&preview_cmd(&s.os, &bytes, max))
+        .map_err(|e| e.message())?;
+    match out.code {
+        Some(0) => {}
+        Some(PREVIEW_DIR) => return Err(crate::tr!("디렉터리", "Directory")),
+        Some(PREVIEW_SPECIAL) => return Err(special_file().into()),
+        Some(PREVIEW_MISSING) => return Err(crate::tr!("파일 없음", "File not found")),
+        Some(PREVIEW_BROKEN) => return Err(crate::tr!("깨진 링크", "Broken link")),
+        c => {
+            return Err(first_line(
+                &out.stderr,
+                &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+            ));
+        }
+    }
+    let bad = || {
+        crate::tr!(
+            "원격 응답을 해석할 수 없음",
+            "Cannot parse the remote response"
+        )
+    };
+    let nl = out
+        .stdout
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(bad)?;
+    let size: u64 = std::str::from_utf8(&out.stdout[..nl])
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .ok_or_else(bad)?;
+    let body = out.stdout[nl + 1..].to_vec();
+    if size > limit || body.len() as u64 > limit {
+        return Ok(None);
+    }
+    // a part of the file would tell of names that are missing
+    if (body.len() as u64) < size {
+        return Err(crate::tr!(
+            "읽는 동안 파일이 바뀜",
+            "The file changed while it was read"
+        ));
+    }
+    Ok(Some(body))
+}
+
 /// The preview script counts a directory's entries on the server (unsorted
 /// `find -print0`, one NUL per entry whatever the name), capped one past
 /// [`REMOTE_DIR_CAP`], so a huge directory never crosses the wire.
@@ -1320,6 +1374,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(f.remote_cmds()[0].contains("head -c 4194307 -- '/srv/big'"));
+    }
+
+    #[test]
+    fn a_whole_file_is_all_its_bytes_or_nothing() {
+        let name = "/srv/it's 한 \"q\"/.env";
+        let f = serving(4, b"A=1\n");
+        let s = session(Arc::clone(&f));
+        assert_eq!(read_whole(&s, &p(name), 4), Ok(Some(b"A=1\n".to_vec())));
+        assert!(f.remote_cmds()[0].contains("head -c 5 -- '/srv/it'\\''s 한 \"q\"/.env'"));
+        assert_eq!(read_whole(&s, &p(name), 3), Ok(None));
+        // limited like a transfer, as other whole-file reads are
+        assert_eq!(f.transfers.lock().unwrap().len(), 2);
+        // grown past the limit since its size was taken
+        let f = serving(2, b"A=1\n");
+        assert_eq!(read_whole(&session(f), &p(name), 3), Ok(None));
+        // cut short: never taken for the file
+        let f = serving(9, b"A=1\n");
+        assert!(read_whole(&session(f), &p(name), 100).is_err());
     }
 
     #[test]

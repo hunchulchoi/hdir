@@ -73,6 +73,7 @@ impl App {
         if self.jump.is_some()
             || self.dir_jump.is_some()
             || self.compare.is_some()
+            || self.env_compare.is_some()
             || self.dircmp.is_some()
         {
             return None;
@@ -383,6 +384,7 @@ impl App {
             // of its own: it is not about the section before it
             sections.push(Section {
                 title: String::new(),
+                whole_by: None,
                 rows: vec![note],
             });
         }

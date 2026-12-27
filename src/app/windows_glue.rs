@@ -31,7 +31,7 @@ impl App {
             self.palette.is_some(),
             self.dir_jump.is_some(),
             // the diff over the Git window is a view inside it
-            self.compare.is_some() && self.git.is_none(),
+            self.compare.is_some() && self.git.is_none() || self.env_compare.is_some(),
             self.dircmp.is_some(),
             self.cleanup.is_some(),
             self.rename.is_some(),

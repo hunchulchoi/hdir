@@ -1122,3 +1122,21 @@ fn the_question_of_p_on_a_link_names_the_file_it_leads_to() {
             .is_symlink()
     );
 }
+
+#[test]
+fn the_body_of_a_commented_key_is_not_listed_copied_or_synced_as_a_variable() {
+    let body = "# K=-----BEGIN PRIVATE KEY-----\nQ0lHS0EzQ=\n-----END PRIVATE KEY-----\n";
+    let (t, mut app) = setup_local_env(&[(".env", body), (".env.example", "")]);
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    let s = draw_text(&mut app, 120, 30);
+    assert!(s.contains("K"), "{s}");
+    assert!(!s.contains("Q0lHS0EzQ"), "{s}");
+    press(&mut app, KeyCode::Char('S'));
+    later(&mut app);
+    assert!(!format!("{:?}", app.status).contains("Q0lHS0EzQ"));
+    let shown = draw_text(&mut app, 120, 30);
+    assert!(!shown.contains("Q0lHS0EzQ"), "{shown}");
+    let example = fs::read_to_string(t.path().join(".env.example")).unwrap();
+    assert!(!example.contains("Q0lHS0EzQ"), "{example}");
+}

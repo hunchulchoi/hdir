@@ -2417,6 +2417,55 @@ fn packages_offline_mode_takes_back_npm_s_question() {
     }
 }
 
+/// The same of uv, whose index is not known.
+#[test]
+fn packages_offline_mode_takes_back_uv_s_question() {
+    let fake = FakeBrew::py(crate::packages::Manager::Uv, "black v24.2.0\n- black\n");
+    let (_f, _t, mut app) = env();
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    for (key, stays) in [('u', false), ('d', true)] {
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char(key));
+        wait_for(&mut app, "the question", |a| a.dialog.is_some());
+        app.settings.offline = true;
+        app.settle_offline();
+        assert_eq!(app.dialog.is_some(), stays, "{key}");
+    }
+}
+
+/// An old pipx may fetch a pip to remove, too; and the keys under the window
+/// are those it has.
+#[test]
+fn packages_offline_mode_takes_back_an_old_pipx_s_removal() {
+    const LIST: &str = r#"{"venvs": {"black": {"metadata": {"main_package":
+{"package_or_url": "black", "package_version": "24.2.0"}}}}}"#;
+    with_lang(Lang::Ko, || {
+        for (version, stays) in [("1.4.3\n", false), ("1.18.8\n", true)] {
+            let fake = FakeBrew::py(crate::packages::Manager::Pipx, LIST);
+            let said = crate::packages_run::fake::out(0, version, "");
+            fake.npm_says("pipx --version", said);
+            let (_f, _t, mut app) = env();
+            app.packages_local = Some(fake.clone());
+            app.panel_action(Action::Packages);
+            read(&mut app);
+            let keys = app.tool_hint(crate::toolwin::Kind::Packages, 200);
+            assert!(!keys.contains("색인") && !keys.contains("취약점"), "{keys}");
+            press(&mut app, KeyCode::Char('d'));
+            wait_for(&mut app, "the question", |a| a.dialog.is_some());
+            app.settings.offline = true;
+            app.settle_offline();
+            assert_eq!(app.dialog.is_some(), stays, "{version}");
+            let text = draw_text(&mut app, 120, 24);
+            assert_eq!(text.contains("offline_mode"), !stays, "{text}");
+            // (the reason is not the one of an upgrade: the unknown index)
+            assert!(!text.contains("uv가 묻는"), "{text}");
+        }
+    });
+}
+
 /// The question about npm's registry is guarded as the one about OSV.dev.
 #[test]
 fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {

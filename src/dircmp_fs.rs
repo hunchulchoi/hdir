@@ -296,7 +296,7 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
     }
     match crate::diff::compare_bytes(fa, fb, cancel).ok()?? {
         crate::diff::ByteCmp::Same => Some(true),
-        crate::diff::ByteCmp::DiffersAt(_) => Some(false),
+        crate::diff::ByteCmp::DiffersAt(_) | crate::diff::ByteCmp::Differs => Some(false),
         crate::diff::ByteCmp::Unknown => None,
     }
 }
