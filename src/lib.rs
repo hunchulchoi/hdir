@@ -49,6 +49,8 @@ pub mod du_remote;
 pub mod du_view;
 pub mod durable;
 pub mod editor;
+pub mod env_compare;
+pub mod env_compare_view;
 pub mod env_guard;
 pub mod env_run;
 pub mod env_sync;

@@ -912,6 +912,7 @@ pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section>
         cleanup_section(leader),
         update_section(leader),
         readme_section(),
+        env_compare_section(),
         common_section(),
         pane_section(leader),
         log_filter_section(),
@@ -969,6 +970,26 @@ pub(crate) fn readme_section() -> Section {
     );
     section.rows.push(Row::Note(crate::README_URL.to_string()));
     section
+}
+
+/// The keys of the `.env` comparison (HDIR-441).
+pub(crate) fn env_compare_section() -> Section {
+    pairs(
+        t(".env 변수 비교", ".env comparison"),
+        &[
+            (
+                "v / V",
+                t("가린 값 한 줄 / 모두 보기", "Show one value row / all"),
+            ),
+            (
+                "a, e",
+                t("같은 것 숨기기·보기", "Hide or show the same ones"),
+            ),
+            ("/", t("이름으로 거르기", "Filter by name")),
+            ("r", t("두 파일 다시 읽기", "Read both files again")),
+            ("Esc, q", t("닫기", "Close")),
+        ],
+    )
 }
 
 /// The fixed keys of the `:` line (HDIR-350), for the help page.

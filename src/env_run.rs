@@ -12,7 +12,7 @@ use crate::env_guard::{
 use crate::i18n::t;
 
 /// A larger file is no settings file; it is not read into the window.
-const MAX_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_BYTES: u64 = 1 << 20;
 
 /// 128-bit digest + byte length used to detect external changes on disk
 /// without retaining secret bytes in memory.
@@ -297,10 +297,14 @@ fn open_regular(path: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)
     }
 }
 
+/// What is said of a file over [`MAX_BYTES`].
+pub(crate) fn too_large() -> String {
+    t("1 MiB를 넘는 파일", "File is larger than 1 MiB").into()
+}
+
 /// The bytes of the regular file at `path`; `None`: there is none.
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
-    let too_large = || t("1 MiB를 넘는 파일", "File is larger than 1 MiB").to_string();
     let Some((file, meta)) = open_regular(path)? else {
         return Ok(None);
     };

@@ -297,6 +297,9 @@ impl App {
                 frame.area().width.into(),
             );
             crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
+        } else if let Some(ev) = self.env_compare.as_mut() {
+            let said = status_text.as_deref();
+            crate::env_compare_view::render(frame, ev, &self.theme, said);
         } else if let Some(cv) = self.compare.as_mut() {
             // over the Git window it is a view inside it
             let hint = if self.git.is_some() {

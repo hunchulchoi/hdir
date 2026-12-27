@@ -4366,6 +4366,8 @@ mod tests {
         // `every_action_behind_f_alt_or_ctrl_keys_only_is_in_the_menu` reads
         let by_table = [
             "compare_view.rs",
+            // letters only, and the keys of the file compare
+            "env_compare_view.rs",
             "dircmp_view.rs",
             "search_view.rs",
             // no keys of its own beside the pager's

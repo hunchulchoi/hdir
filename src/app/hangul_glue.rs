@@ -206,6 +206,9 @@ impl App {
         if self.jump.is_some() || self.dir_jump.is_some() {
             return false;
         }
+        if self.env_compare.is_some() {
+            return true;
+        }
         if self.compare.is_some() || self.dircmp.is_some() || self.cleanup.is_some() {
             return true;
         }
