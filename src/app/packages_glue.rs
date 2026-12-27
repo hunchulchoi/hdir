@@ -42,6 +42,8 @@ pub(super) fn default_consent() -> Option<PathBuf> {
 pub struct PackagesJob {
     /// The window it was asked from.
     serial: u64,
+    /// True when started from the companion tools window (`HDIR-456`).
+    companion: bool,
     ask: Ask,
     /// The screen the question was made for.
     size: (u16, u16),
@@ -249,9 +251,15 @@ impl App {
 
     /// Whether the window that asked is still there, on the same manager.
     fn packages_is(&self, job: &PackagesJob) -> bool {
-        self.packages
-            .as_ref()
-            .is_some_and(|p| p.serial() == job.serial && p.manager() == Some(job.ask.manager))
+        if job.companion {
+            self.companion
+                .as_ref()
+                .is_some_and(|p| p.serial == job.serial && p.manager() == Some(job.ask.manager))
+        } else {
+            self.packages
+                .as_ref()
+                .is_some_and(|p| p.serial() == job.serial && p.manager() == Some(job.ask.manager))
+        }
     }
 
     /// Nothing else is on top of the window or has the keys.
@@ -267,14 +275,22 @@ impl App {
     }
 
     fn ask_packages(&mut self, ask: Ask) {
+        let Some(serial) = self.packages.as_ref().map(PackagesPane::serial) else {
+            return;
+        };
+        self.open_packages_dialog(serial, false, ask);
+    }
+
+    pub(super) fn ask_companion_install(&mut self, serial: u64, ask: Ask) {
+        self.open_packages_dialog(serial, true, ask);
+    }
+
+    fn open_packages_dialog(&mut self, serial: u64, companion: bool, ask: Ask) {
         let (title, yes) = words_of(ask.verb);
         // the terminal is taken from what runs
         if self.jobs_run() {
             return self.refuse_packages();
         }
-        let Some(serial) = self.packages.as_ref().map(PackagesPane::serial) else {
-            return;
-        };
         let size = (self.term_width, self.term_height);
         let (message, fits) = question(&ask, size);
         let cancel = t("취소", "Cancel");
@@ -293,6 +309,7 @@ impl App {
         self.status = None;
         let job = PackagesJob {
             serial,
+            companion,
             ask,
             size,
             fits,
@@ -405,7 +422,7 @@ impl App {
                     said.extend(done.take());
                     said.push(no_terminal(started, &e));
                 }
-                app.packages_ran(job.serial, said, done);
+                app.packages_ran(job.serial, job.companion, said, done);
             },
         );
         Some(work.titled(title).alone())
@@ -422,7 +439,13 @@ impl App {
     /// in one box, and recorded once.
     fn each_work(&mut self, job: PackagesJob) -> Work {
         let home = self.packages_folder();
-        let runner = self.packages.as_ref().map(PackagesPane::runner);
+        let runner = if job.companion {
+            self.companion
+                .as_ref()
+                .map(crate::companion_view::CompanionPane::runner)
+        } else {
+            self.packages.as_ref().map(PackagesPane::runner)
+        };
         Work::new(
             job,
             move |job, hands| run_each(&job.ask, &home, runner.as_deref(), hands),
@@ -462,11 +485,25 @@ impl App {
             failure.items = failed.into_iter().map(|(what, _)| what).collect();
             self.tell_failure(failure);
         }
-        self.packages_ran(job.serial, said, good);
+        self.packages_ran(job.serial, job.companion, said, good);
     }
 
     /// Tell the window that asked, or the status line, how it went.
-    fn packages_ran(&mut self, serial: u64, mut said: Vec<String>, done: Option<String>) {
+    fn packages_ran(
+        &mut self,
+        serial: u64,
+        companion: bool,
+        mut said: Vec<String>,
+        done: Option<String>,
+    ) {
+        if companion {
+            if let Some(pane) = self.companion.as_mut().filter(|p| p.serial == serial) {
+                pane.reload();
+            }
+            said.extend(done);
+            self.status = Some(said.join(" · "));
+            return;
+        }
         match self.packages.as_mut().filter(|p| p.serial() == serial) {
             Some(pane) => pane.after_run(said, done),
             None => {

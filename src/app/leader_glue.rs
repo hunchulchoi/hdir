@@ -119,6 +119,9 @@ impl App {
             let typing = self.env.as_ref().is_some_and(EnvPane::typing);
             return (!typing).then_some(Context::Env);
         }
+        if self.companion_takes_keys() {
+            return Some(Context::Companion);
+        }
         if self.git_takes_keys() {
             return (!self.git_typing()).then_some(Context::Git);
         }
@@ -288,6 +291,9 @@ impl App {
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
             (Context::Env, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.env_command(c)
+            }
+            (Context::Companion, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
+                self.companion_command(c)
             }
             (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {

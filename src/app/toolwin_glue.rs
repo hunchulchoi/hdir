@@ -47,6 +47,8 @@ impl App {
             Some(Kind::Cron)
         } else if self.env.is_some() {
             Some(Kind::Env)
+        } else if self.companion.is_some() {
+            Some(Kind::Companion)
         } else if self.git.is_some() {
             Some(Kind::Git)
         } else {
@@ -141,6 +143,7 @@ impl App {
             Kind::Packages => self.packages = None,
             Kind::Cron => self.close_cron(),
             Kind::Env => self.close_env(),
+            Kind::Companion => self.close_companion(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
         }
@@ -304,6 +307,10 @@ impl App {
         self.tool_window() == Some(Kind::Env)
     }
 
+    pub(super) fn companion_takes_keys(&self) -> bool {
+        self.tool_window() == Some(Kind::Companion)
+    }
+
     pub(super) fn git_takes_keys(&self) -> bool {
         self.tool_window() == Some(Kind::Git)
     }
@@ -318,6 +325,7 @@ impl App {
             Kind::Packages => self.packages.as_mut().map(|p| &mut p.full),
             Kind::Cron => self.cron.as_mut().map(|p| &mut p.full),
             Kind::Env => self.env.as_mut().map(|p| &mut p.full),
+            Kind::Companion => self.companion.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
         }
@@ -333,6 +341,7 @@ impl App {
             Kind::Packages => self.packages.as_ref().is_some_and(|p| p.full),
             Kind::Cron => self.cron.as_ref().is_some_and(|p| p.full),
             Kind::Env => self.env.as_ref().is_some_and(|p| p.full),
+            Kind::Companion => self.companion.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
         }
@@ -583,6 +592,7 @@ impl App {
             Kind::Packages => self.handle_packages_key(key),
             Kind::Cron => self.handle_cron_key(key),
             Kind::Env => self.handle_env_key(key),
+            Kind::Companion => self.handle_companion_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
         }
@@ -620,6 +630,7 @@ impl App {
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
             Kind::Env => crate::env_view::hint(width, menu),
+            Kind::Companion => crate::companion_view::hint(width, menu),
             Kind::Git => self
                 .git
                 .as_ref()
@@ -763,6 +774,11 @@ impl App {
             Kind::Env => {
                 if let Some(p) = self.env.as_mut() {
                     crate::env_view::render(frame, area, p, theme, hint);
+                }
+            }
+            Kind::Companion => {
+                if let Some(p) = self.companion.as_mut() {
+                    crate::companion_view::render(frame, area, p, theme, hint);
                 }
             }
             Kind::Git => {

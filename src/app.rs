@@ -2111,6 +2111,11 @@ pub struct App {
     env_orphans: Vec<crate::env_view::PendingWrite>,
     /// Runner for `.env` reads/writes; tests may inject a fake (`None`: local disk).
     pub env_local: Option<Arc<dyn crate::env_run::EnvRunner>>,
+    /// The companion tools window (`HDIR-456`).
+    pub companion: Option<crate::companion_view::CompanionPane>,
+    companion_serial: u64,
+    /// Runner for companion tool probing/installs; tests may inject a fake.
+    pub companion_local: Option<Arc<dyn crate::packages_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
     /// The Git pane, in the inactive panel's half.
     pub git: Option<GitPane>,
@@ -2755,6 +2760,9 @@ impl App {
             env_form: None,
             env_orphans: Vec::new(),
             env_local: None,
+            companion: None,
+            companion_serial: 0,
+            companion_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
             git_reader: git_glue::default_reader(),
@@ -3304,6 +3312,7 @@ mod box_glue;
 mod checksum_glue;
 mod cleanup_glue;
 mod cmdline_glue;
+mod companion_glue;
 mod compare_glue;
 mod complete_glue;
 mod context_menu_glue;

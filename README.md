@@ -428,6 +428,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | Docker 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 셸, `8` 삭제, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `e` 셸, `d` 삭제, `l` 로그, `o` 폴더·설정 파일, `x` 닫기 |
 | 서비스 창 | `2` 시작, `4` 중지, `5` 재시작, `6` 시스템/사용자, `0` 닫기 | `u` 시작, `s` 중지, `R` 재시작, `c` 시스템/사용자, `l` 로그, `x` 닫기 |
 | 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인·새 버전, `i` 검색, `I` 설치, `x` 닫기 |
+| 동반 도구 창 | `5` 새로고침, `0` 닫기 | `e` 실행/설치, `i` 설치, `r` 새로고침, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
@@ -891,6 +892,22 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
   scope = "user"   # default: "system"
   ```
 - Not there yet: enable / disable, socket and timer units.
+
+### 동반 도구 창
+
+동반 도구 창(리더 키 `\ x z`, 명령 팔레트 `동반 도구`, F9 메뉴 `동반 도구`, `[keys.bind]`의 `companion_tools`): 이 컴퓨터에서 `lazygit`, `lazydocker`, `ripgrep`(`rg`), `fd`(`fd`·`fdfind`), `zoxide` 다섯 도구의 설치 여부를 작업 스레드에서 확인하고, 설치된 TUI 도구는 바로 실행하며, 없는 도구는 패키지 창과 같은 경로(`brew`, `apt`, `dnf`, `winget`, 취소 기본 확인창, `sudo`, `offline_mode` 준수)로 설치합니다.
+
+- `lazygit`·`lazydocker`: 설치되어 있으면 `Enter`로 현재 로컬 폴더를 작업 폴더로 삼아 바로 실행하고, 닫으면 두 패널을 다시 읽습니다. `lazygit`은 현재 폴더가 Git 저장소가 아니면 실행하지 않고 이유를 알립니다. 압축 파일 안·휴지통·찾은 목록 패널에서는 실행하지 않습니다.
+- `ripgrep`(`rg`)·`fd`: 명령줄에서 쓰는 빠른 검색·찾기 도구입니다. `zoxide`는 폴더 점프(`Alt+Z`)에 함께 쓰입니다.
+- 설치(`Enter` 또는 `i`): 확인창을 열기 전에 먼저 현재 패키지 관리자의 저장소에 그 패키지가 있는지 확인합니다. 저장소에 없으면 설치 명령 대신 공식 안내 주소를 보여 주며(Rocky/RHEL `dnf`에서 EPEL 패키지인 경우 "EPEL에 있음"만 알리고 저장소를 대신 켜지 않음), 오프라인이나 오류로 묻지 못했을 때는 물어보지 못했다고 알립니다.
+
+### Companion tools window
+
+Companion tools (`\ x z`, command palette `Companion tools`, F9 menu, `[keys.bind]` `companion_tools`): checks local installation status of `lazygit`, `lazydocker`, `ripgrep` (`rg`), `fd` (`fd`/`fdfind`), and `zoxide` on a worker thread.
+
+- `lazygit` and `lazydocker`: press `Enter` when installed to launch the full executable path with the active local folder as working directory, reloading both panels on return (`lazygit` checks that the folder is a Git repository first; launching is disabled inside archives, trash, and search results).
+- `ripgrep` (`rg`) and `fd` are standalone CLI tools for command-line use; `zoxide` integrates with `Alt+Z` folder jump.
+- Installing (`Enter` or `i`) queries the active system package manager (`brew`, `apt`, `dnf`, `winget`) before prompting through the packages confirmation dialog (Cancel default, `sudo`, `offline_mode` respected). If the package is not in active repos, the official install guide URL is shown instead (and on Rocky/RHEL without EPEL, it notes EPEL availability without enabling repos).
 
 ### 패키지 창
 

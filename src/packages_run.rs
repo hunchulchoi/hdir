@@ -55,6 +55,11 @@ pub trait Runner: Send + Sync {
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
         Ok(Vec::new())
     }
+    /// Locate an executable in the runner's safe search folders (absolute
+    /// `PATH`, Homebrew prefixes, and WindowsApps / WinGet Links on Windows).
+    fn find_program(&self, _program: &str) -> Option<PathBuf> {
+        None
+    }
     /// The connection this goes over is gone.
     fn lost(&self) -> bool {
         false
@@ -114,13 +119,21 @@ impl LocalRunner {
     }
 
     /// The folders of `PATH`, then where Homebrew is by default (an hdir
-    /// started from the Dock has a short `PATH`) and winget.
+    /// started from the Dock has a short `PATH`) and winget / WinGet Links.
     pub fn system() -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let brew = crate::update::BREW_PREFIXES.map(|p| Path::new(p).join("bin"));
-        let apps = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows));
-        let apps = apps.map(|d| Path::new(&d).join("Microsoft").join("WindowsApps"));
-        let dirs = std::env::split_paths(&path).chain(brew).chain(apps);
+        let local_app = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows));
+        let apps = local_app
+            .as_ref()
+            .map(|d| Path::new(d).join("Microsoft").join("WindowsApps"));
+        let winget_links = local_app
+            .as_ref()
+            .map(|d| Path::new(d).join("Microsoft").join("WinGet").join("Links"));
+        let dirs = std::env::split_paths(&path)
+            .chain(brew)
+            .chain(apps)
+            .chain(winget_links);
         Self::with_dirs(dirs.collect())
     }
 
@@ -178,6 +191,10 @@ export LC_ALL HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_COLOR HOMEBREW_NO_ANALYTICS; e
 impl Runner for LocalRunner {
     fn on_terminal(&self, command: &[String]) -> Option<Vec<OsString>> {
         Some(self.terminal_argv(command))
+    }
+
+    fn find_program(&self, program: &str) -> Option<PathBuf> {
+        self.find(program)
     }
 
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
@@ -1352,6 +1369,8 @@ pub(crate) mod fake {
         /// What npm answers to a command that has these words in it: the
         /// first that fits.
         pub npm: Mutex<Vec<(&'static str, CmdOutput)>>,
+        /// Fake installed executables returned by [`Runner::find_program`].
+        pub programs: Mutex<std::collections::HashMap<String, PathBuf>>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -1404,7 +1423,15 @@ pub(crate) mod fake {
                 manual: Mutex::default(),
                 vulns: Mutex::new(out(1, "", "Error: not set")),
                 npm: Mutex::default(),
+                programs: Mutex::default(),
             })
+        }
+
+        pub fn set_program(&self, name: &str, path: impl Into<PathBuf>) {
+            self.programs
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), path.into());
         }
 
         /// npm on its usual registry, with these installed: name, version.
@@ -1501,6 +1528,9 @@ pub(crate) mod fake {
                 return out(0, &self.rpm.lock().unwrap(), "");
             }
             if argv[0] == "dnf" {
+                if argv.iter().any(|a| a == "search" || a == "repoquery") {
+                    return copy(&self.found.lock().unwrap());
+                }
                 let newer = self.dnf.lock().unwrap();
                 return out(if newer.is_empty() { 0 } else { 100 }, &newer, "");
             }
@@ -1544,6 +1574,10 @@ pub(crate) mod fake {
 
         fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
             self.managers.lock().unwrap().clone()
+        }
+
+        fn find_program(&self, program: &str) -> Option<PathBuf> {
+            self.programs.lock().unwrap().get(program).cloned()
         }
 
         fn host(&self) -> Option<String> {

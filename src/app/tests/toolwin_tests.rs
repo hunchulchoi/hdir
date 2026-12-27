@@ -94,6 +94,7 @@ fn action(kind: Kind) -> Action {
         Kind::Git => Action::Git,
         Kind::Cron => Action::Cron,
         Kind::Env => Action::Env,
+        Kind::Companion => Action::CompanionTools,
         Kind::Docker => Action::Docker,
         Kind::Services => Action::Services,
         Kind::Packages => Action::Packages,
@@ -109,6 +110,7 @@ fn loading(app: &App) -> bool {
         || app.packages.as_ref().is_some_and(|p| p.loading())
         || app.cron.as_ref().is_some_and(|p| p.loading())
         || app.env.as_ref().is_some_and(|p| p.loading())
+        || app.companion.as_ref().is_some_and(|p| p.loading())
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
         || app.faillog.as_ref().is_some_and(|p| p.loading())
@@ -130,7 +132,7 @@ fn open_at(kind: Kind, w: u16, h: u16) -> Env {
 
 /// The windows with a filter. Cron and disk usage have none.
 fn has_filter(kind: Kind) -> bool {
-    !matches!(kind, Kind::Cron | Kind::DiskUsage)
+    !matches!(kind, Kind::Cron | Kind::DiskUsage | Kind::Companion)
 }
 
 /// Goes into the window's inner view; false: it has none. Docker and
@@ -160,7 +162,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
         Kind::Env => press(&mut e.app, KeyCode::Char('a')),
         Kind::FailureLog | Kind::Packages => press(&mut e.app, KeyCode::Enter),
-        Kind::Monitor => return false,
+        Kind::Monitor | Kind::Companion => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
     true
@@ -178,7 +180,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::Env => e.app.env_form.is_some(),
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
-        Kind::Monitor => false,
+        Kind::Monitor | Kind::Companion => false,
     }
 }
 
@@ -191,7 +193,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
         Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
-        Kind::Cron | Kind::DiskUsage => String::new(),
+        Kind::Cron | Kind::DiskUsage | Kind::Companion => String::new(),
     }
 }
 
@@ -896,7 +898,10 @@ fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
                 assert!(says(&text, "Esc", close), "{kind:?}\n{text}");
                 // the form is typed in, and the monitor has nothing inside;
                 // the git list's `inside` is read off the Korean hint
-                if matches!(kind, Kind::Cron | Kind::Env | Kind::Monitor) {
+                if matches!(
+                    kind,
+                    Kind::Cron | Kind::Env | Kind::Companion | Kind::Monitor
+                ) {
                     continue;
                 }
                 if kind == Kind::Git {

@@ -721,6 +721,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             ".env 관리 (환경 변수 보기·추가·편집·주석)",
             ".env manager (view, add, edit, toggle env vars)",
         ),
+        Action::CompanionTools => (
+            "동반 도구 (lazygit·lazydocker 실행 및 CLI 도구 설치)",
+            "Companion tools (run lazygit, lazydocker, install CLI tools)",
+        ),
         Action::Git => (
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
@@ -860,6 +864,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Env => ".env",
+        Context::Companion => t("동반 도구", "Companion tools"),
         Context::Git => "Git",
         Context::Shell => t("패널 셸", "Panel shell"),
         Context::Favorites => t("즐겨찾기", "Favorites"),

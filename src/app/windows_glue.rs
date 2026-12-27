@@ -78,7 +78,7 @@ impl App {
             Kind::Packages => self.packages.as_ref().is_some_and(PackagesPane::typing),
             Kind::Env => self.env.as_ref().is_some_and(EnvPane::typing),
             Kind::Monitor => self.monitor.as_ref().is_some_and(|p| p.typing_now()),
-            Kind::Cron | Kind::DiskUsage => false,
+            Kind::Cron | Kind::DiskUsage | Kind::Companion => false,
         }) || self.open_tool_log().is_some_and(FollowPane::typing)
     }
 
