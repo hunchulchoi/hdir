@@ -51,6 +51,7 @@ pub mod durable;
 pub mod editor;
 pub mod env_guard;
 pub mod env_run;
+pub mod env_sync;
 pub mod env_view;
 pub mod envfile;
 pub mod fail_box;
@@ -188,6 +189,7 @@ pub mod term;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;
+pub mod theme_wt;
 pub mod third;
 pub mod toolwin;
 pub mod top_load;

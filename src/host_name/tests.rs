@@ -295,7 +295,7 @@ fn bars(app: &mut crate::app::App) -> (String, String) {
 fn the_app_shows_host_and_owner_and_the_setting_hides_the_host() {
     let (_d, _c, mut app) = app_screen("");
     let (top, info) = top_and_info(&mut app);
-    assert!(top.starts_with(" macOS macbook │"), "{top}");
+    assert!(top.starts_with(" macbook │ [ ⣷ ] CPU "), "{top}");
     #[cfg(unix)]
     {
         let me = crate::panel::owner_for(unsafe { libc::getuid() });
@@ -360,8 +360,8 @@ fn the_load_stands_beside_the_name_and_a_high_one_is_an_alarm() {
 fn a_narrow_screen_shows_what_has_room_beside_the_keys() {
     let h = mac();
     let load = |f| match f {
-        Form::Full => 26,
-        Form::Small => 8,
+        Form::Full => 25,
+        Form::Small => 7,
     };
     let k = english();
     let mut seen = Vec::new();
@@ -405,9 +405,9 @@ fn the_config_colors_the_name_and_the_load() {
     assert_eq!(picture(&mut app, 120)[(1, 0)].bg, Indexed(124));
 }
 
-/// The cat runs only where it is seen and nothing asks for a key.
+/// The dots turn only where they are seen and nothing asks for a key.
 #[test]
-fn the_cat_stands_still_under_a_question_and_a_viewer() {
+fn the_dots_stand_still_under_a_question_and_a_viewer() {
     use crossterm::event::{KeyCode, KeyEvent};
     thread_local! {
         static NOW: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
@@ -445,7 +445,7 @@ fn the_cat_stands_still_under_a_question_and_a_viewer() {
 }
 
 /// The main loop takes a key that waited for a picture as no answer to it: a
-/// step of the cat is no such picture.
+/// step of the dots is no such picture.
 #[test]
 fn a_tick_tells_whether_the_load_alone_has_changed() {
     let (_dirs, tx, mut app) = app_with_load("[ui]\nshow_load = \"numbers\"\n");

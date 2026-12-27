@@ -154,11 +154,23 @@ impl Theme {
                 _ => to_256(c),
             }
         };
-        (30..95)
+        let picked = (30..95)
             .step_by(5)
             .map(mix)
-            .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE))
-            .unwrap_or(fg)
+            .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE));
+        // On a 256-color palette, a saturated tint (e.g. Tokyo Night) can jump
+        // over the readable-but-faded band (> 3.2) onto a bright cube cell;
+        // existing built-ins stay <= 3.2 so their colors are unchanged.
+        if let Some(c @ Color::Indexed(_)) = picked
+            && contrast(c, bg).is_some_and(|r| r > 3.2)
+            && let Some(gray) = (232u8..=255).map(Color::Indexed).find(|&g| {
+                contrast(g, bg).is_some_and(|r| (READABLE..=3.2).contains(&r))
+                    && contrast(g, fg).is_some_and(|r| r >= 1.8)
+            })
+        {
+            return gray;
+        }
+        picked.unwrap_or(fg)
     }
 
     /// Copy with every RGB color approximated by the nearest xterm-256 index
@@ -398,33 +410,99 @@ const BUILTINS: [(&str, &str); 6] = [
     ("light", include_str!("../themes/light.toml")),
 ];
 
+const BUILTINS_WT: [(&str, &str); 5] = [
+    ("dracula", include_str!("../themes/dracula.json")),
+    ("night-owl", include_str!("../themes/night-owl.json")),
+    ("nord", include_str!("../themes/nord.json")),
+    ("tokyo-night", include_str!("../themes/tokyo-night.json")),
+    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.json")),
+];
+
 pub fn builtin_names() -> &'static [&'static str] {
-    &["mdir", "mdir-red", "mdir-green", "dark", "light"]
+    &[
+        "mdir",
+        "mdir-red",
+        "mdir-green",
+        "dark",
+        "light",
+        "dracula",
+        "night-owl",
+        "nord",
+        "tokyo-night",
+        "gruvbox-dark",
+    ]
 }
 
 pub fn builtin(name: &str) -> Option<Theme> {
-    let (_, src) = BUILTINS.iter().find(|(n, _)| *n == name)?;
-    // Built-in bases only point at other built-ins and form no cycles.
-    Some(from_toml_named(src, name, builtin).0)
+    if let Some((_, src)) = BUILTINS.iter().find(|(n, _)| *n == name) {
+        // Built-in bases only point at other built-ins and form no cycles.
+        return Some(from_toml_named(src, name, builtin).0);
+    }
+    let (_, src) = BUILTINS_WT.iter().find(|(n, _)| *n == name)?;
+    crate::theme_wt::load_json_themes(src, name)
+        .0
+        .into_iter()
+        .next()
 }
 
-/// Load `*.toml` themes from `dir`. A missing directory is not an error.
-/// A theme's `base` may be another user theme or a built-in (a user theme may
-/// extend the built-in of the same name).
+/// Load `*.toml` and Windows Terminal `*.json` themes from `dir`. A missing
+/// directory is not an error. A TOML theme's `base` may be another user theme
+/// or a built-in (a user theme may extend the built-in of the same name).
 pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     let mut warnings = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return (Vec::new(), warnings);
     };
-    let mut paths: Vec<_> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
-    paths.sort();
+    let mut toml_paths: Vec<_> = Vec::new();
+    let mut json_paths: Vec<_> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        match p.extension().and_then(|x| x.to_str()) {
+            Some("toml") => toml_paths.push(p),
+            Some("json") => json_paths.push(p),
+            _ => {}
+        }
+    }
+    toml_paths.sort();
+    json_paths.sort();
+
+    let mut json_themes: Vec<Theme> = Vec::new();
+    for p in json_paths {
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match read_regular_utf8(&p, crate::theme_wt::MAX_JSON_BYTES) {
+            Ok(src) => {
+                let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
+                warnings.extend(ws);
+                for t in loaded {
+                    if builtin(&t.name).is_some() {
+                        warnings.push(format!(
+                            "{}: user theme {:?} hides the built-in theme of the same name",
+                            p.display(),
+                            t.name
+                        ));
+                    }
+                    if let Some(existing) = json_themes.iter_mut().find(|x| x.name == t.name) {
+                        warnings.push(format!(
+                            "{}: duplicate user theme {:?}, replacing earlier definition",
+                            p.display(),
+                            t.name
+                        ));
+                        *existing = t;
+                    } else {
+                        json_themes.push(t);
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("{}: {e}", p.display())),
+        }
+    }
 
     // name -> (source, base)
     let mut sources: Vec<(String, String)> = Vec::new();
-    for p in paths {
+    for p in toml_paths {
         let stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -478,24 +556,35 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     fn build(
         name: &str,
         sources: &[(String, String)],
+        json_themes: &[Theme],
         cyclic: &[String],
         parent: Option<&str>,
         sink: &std::cell::RefCell<Vec<String>>,
     ) -> Option<Theme> {
-        // A theme extending its own name means the built-in.
+        // A theme extending its own name means the built-in (or user JSON of that name).
         if parent == Some(name) {
-            return builtin(name);
+            return json_themes
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .or_else(|| builtin(name));
         }
-        // Not a user theme: fall through to the built-in of that name.
+        // Not a user TOML theme: fall through to user JSON themes, then built-ins.
         let Some((_, src)) = sources.iter().find(|(n, _)| n == name) else {
-            return builtin(name);
+            return json_themes
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .or_else(|| builtin(name));
         };
         if cyclic.iter().any(|c| c == name) {
             let mut t = builtin("mdir")?;
             t.name = name.to_string();
             return Some(t);
         }
-        let (t, w) = from_toml_named(src, name, |b| build(b, sources, cyclic, Some(name), sink));
+        let (t, w) = from_toml_named(src, name, |b| {
+            build(b, sources, json_themes, cyclic, Some(name), sink)
+        });
         sink.borrow_mut().extend(w);
         Some(t)
     }
@@ -503,14 +592,50 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     let sink = std::cell::RefCell::new(Vec::new());
     let mut themes = Vec::new();
     for (name, _) in &sources {
-        if let Some(t) = build(name, &sources, &cyclic, None, &sink) {
+        if let Some(t) = build(name, &sources, &json_themes, &cyclic, None, &sink) {
             themes.push(t);
         }
     }
     // Base resolution for names that are not user themes falls through to
     // built-ins.
     warnings.extend(sink.into_inner());
+
+    for t in json_themes {
+        if themes.iter().any(|x| x.name == t.name) {
+            warnings.push(format!(
+                "theme {:?}: JSON theme ignored because a user TOML theme has the same name",
+                t.name
+            ));
+        } else {
+            themes.push(t);
+        }
+    }
+
     (themes, warnings)
+}
+
+/// Read a regular UTF-8 file up to `limit` bytes without blocking on a FIFO
+/// or triggering a cloud download.
+pub(crate) fn read_regular_utf8(path: &Path, limit: u64) -> Result<String, String> {
+    use crate::cloud::{Asks, Refused, open_here};
+    use std::io::Read;
+    let (file, meta) = match open_here(path, &Asks::UNBIDDEN) {
+        Ok(opened) => opened,
+        Err(Refused::Io(e)) => return Err(e.to_string()),
+        Err(Refused::NotRegular) => return Err("not a regular file".into()),
+        Err(Refused::NotDownloaded) => return Err(crate::cloud::not_downloaded_note(false)),
+    };
+    if meta.len() > limit {
+        return Err(format!("exceeds {} MiB limit", limit / (1024 * 1024)));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("exceeds {} MiB limit", limit / (1024 * 1024)));
+    }
+    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".into())
 }
 
 /// Pick a theme by name: user themes override built-ins; unknown -> mdir + warning.
@@ -993,5 +1118,145 @@ mod tests {
                 assert_ne!(t.favorite, other, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn faded_colors_of_original_builtins_are_unchanged() {
+        use Color::Indexed as Idx;
+        // Exact faded(fg, bg) outputs of all 6 original built-in themes (in
+        // both truecolor and 256-color) across every (fg, bg) pair the app
+        // passes to `Theme::faded`, verified identical to `origin/main`.
+        let cases: &[(&str, [Color; 5], [Color; 5])] = &[
+            (
+                "mdir",
+                [
+                    rgb(102, 102, 102),
+                    rgb(76, 76, 76),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(239), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "mdir-blue",
+                [
+                    rgb(102, 102, 102),
+                    rgb(93, 93, 170),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(76, 76, 76),
+                ],
+                [Idx(242), Idx(61), Idx(23), Idx(23), Idx(239)],
+            ),
+            (
+                "mdir-red",
+                [
+                    rgb(102, 102, 102),
+                    rgb(59, 0, 0),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(233), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "mdir-green",
+                [
+                    rgb(102, 102, 102),
+                    rgb(0, 102, 0),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                    rgb(0, 102, 102),
+                ],
+                [Idx(242), Idx(22), Idx(23), Idx(23), Idx(23)],
+            ),
+            (
+                "dark",
+                [
+                    rgb(103, 107, 129),
+                    rgb(82, 85, 105),
+                    rgb(103, 107, 129),
+                    rgb(110, 111, 124),
+                    rgb(88, 112, 158),
+                ],
+                [Idx(243), Idx(59), Idx(243), Idx(243), Idx(61)],
+            ),
+            (
+                "light",
+                [
+                    rgb(162, 165, 168),
+                    rgb(167, 169, 171),
+                    rgb(154, 159, 164),
+                    rgb(152, 154, 157),
+                    rgb(132, 180, 236),
+                ],
+                [Idx(248), Idx(248), Idx(247), Idx(247), Idx(74)],
+            ),
+        ];
+        for &(name, want_rgb, want_256) in cases {
+            let t = builtin(name).unwrap();
+            for (tag, th, want) in [("rgb", t.clone(), want_rgb), ("256", t.to_256(), want_256)] {
+                let pairs = [
+                    (th.dialog_fg, th.dialog_bg),
+                    (th.fg, th.bg),
+                    (th.fkey_label_fg, th.fkey_label_bg),
+                    (th.fkey_num_fg, th.fkey_label_bg),
+                    (th.fkey_num_fg, th.fkey_num_bg),
+                ];
+                let got: Vec<Color> = pairs.iter().map(|&(f, b)| th.faded(f, b)).collect();
+                assert_eq!(got, want, "{name} ({tag})");
+            }
+        }
+    }
+
+    #[test]
+    fn user_toml_theme_can_inherit_from_user_json_theme() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("base-wt.json"),
+            r##"{"name":"MyJsonBase","background":"#102030","foreground":"#E0E8F0","blue":"#66AAFF"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("child.toml"),
+            "name = \"ChildToml\"\nbase = \"MyJsonBase\"\n[colors]\nerror = \"#FF0055\"\n",
+        )
+        .unwrap();
+        let (themes, warnings) = load_user_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let child = themes.iter().find(|t| t.name == "ChildToml").unwrap();
+        assert_eq!(child.bg, rgb(0x10, 0x20, 0x30));
+        assert_eq!(child.error, rgb(0xFF, 0x00, 0x55));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_theme_loader_skips_fifo_and_oversized_files_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("pipe.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let big = d.path().join("huge.json");
+        std::fs::write(
+            &big,
+            vec![b' '; (crate::theme_wt::MAX_JSON_BYTES as usize) + 16],
+        )
+        .unwrap();
+
+        let dir_path = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_user_themes(&dir_path));
+        });
+        let (themes, warnings) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("load_user_themes hung on FIFO");
+        assert!(themes.is_empty());
+        assert!(warnings.len() >= 2, "{warnings:?}");
     }
 }

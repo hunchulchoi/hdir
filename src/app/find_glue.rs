@@ -191,10 +191,10 @@ impl App {
             }
             Action::Edit => {
                 self.status = Some(
-                    crate::i18n::t(
+                    crate::keymap::with_key_names(crate::i18n::t(
                         "서버의 파일: Alt+O로 그 폴더에 가서 F4",
                         "A file on the server: Alt+O to its folder, then F4",
-                    )
+                    ))
                     .into(),
                 );
             }

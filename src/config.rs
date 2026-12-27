@@ -528,7 +528,7 @@ impl Default for UiConfig {
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
             git_status: true,
             show_host: true,
-            show_load: LoadStyle::Cat,
+            show_load: LoadStyle::Spinner,
             host_fg: None,
             host_bg: None,
             single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
@@ -595,12 +595,12 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 )),
             },
             "show_load" => match (val.as_bool(), val.as_str()) {
-                (Some(true), _) | (_, Some("cat")) => out.show_load = LoadStyle::Cat,
+                (Some(true), _) | (_, Some("spinner" | "cat")) => out.show_load = LoadStyle::Spinner,
                 (_, Some("numbers")) => out.show_load = LoadStyle::Numbers,
                 (Some(false), _) => out.show_load = LoadStyle::Off,
                 _ => warnings.push(crate::tr!(
-                    "config: [ui] show_load는 \"cat\"/\"numbers\"/true/false여야 함, 무시",
-                    "config: [ui] show_load must be \"cat\", \"numbers\", true or false, ignored"
+                    "config: [ui] show_load는 \"spinner\"/\"numbers\"/true/false여야 함, 무시",
+                    "config: [ui] show_load must be \"spinner\", \"numbers\", true or false, ignored"
                 )),
             },
             "host_fg" | "host_bg" => {
@@ -1611,6 +1611,21 @@ pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String
     write_atomic_bytes_if(real, bytes, || true).map(drop)
 }
 
+/// [`write_atomic_bytes_if`] with explicit permissions for a newly created
+/// file: `private_if_new = true` keeps `0600` (secrets), `false` uses standard
+/// `0644` (e.g. `.gitignore`, `.env.example`). Existing files always keep
+/// their current permissions via `same_access`.
+pub(crate) fn write_atomic_bytes_with(
+    real: &Path,
+    bytes: &[u8],
+    private_if_new: bool,
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let folder = real.parent().unwrap_or(Path::new("."));
+    let heir = crate::platform::Heir::of(folder);
+    write_atomic_bytes_as(real, bytes, heir, private_if_new, still)
+}
+
 /// [`write_atomic_bytes`], unless `still` says no once the new file is written:
 /// `false` then, and `real` is left as it is.
 pub(crate) fn write_atomic_bytes_if(
@@ -1618,15 +1633,14 @@ pub(crate) fn write_atomic_bytes_if(
     bytes: &[u8],
     still: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    let folder = real.parent().unwrap_or(Path::new("."));
-    let heir = crate::platform::Heir::of(folder);
-    write_atomic_bytes_as(real, bytes, heir, still)
+    write_atomic_bytes_with(real, bytes, true, still)
 }
 
 fn write_atomic_bytes_as(
     real: &Path,
     bytes: &[u8],
     heir: crate::platform::Heir,
+    private_if_new: bool,
     still: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
     use std::io::Write;
@@ -1655,6 +1669,13 @@ fn write_atomic_bytes_as(
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
         } else {
+            if !private_if_new {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                }
+            }
             heir.give(&file);
         }
         file.sync_all()?;
@@ -1757,6 +1778,27 @@ mod tests {
         assert_eq!(c.theme, ThemeConfig::default());
         let (_, w) = load_config(None);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn a_key_can_be_written_as_a_mac_calls_it() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(
+            tmp.path(),
+            "[keys.bind]\nhelp = [\"Opt+F11\", \"Option+F12\"]\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        for code in [KeyCode::F(11), KeyCode::F(12)] {
+            assert_eq!(
+                s.keymap.lookup(
+                    crate::keymap::Context::Panel,
+                    &KeyEvent::new(code, KeyModifiers::ALT)
+                ),
+                Some(crate::keymap::Action::Help)
+            );
+        }
     }
 
     #[test]
@@ -3025,12 +3067,14 @@ cmd = "x {}"
     }
 
     #[test]
-    fn ui_show_load_is_the_cat_the_numbers_or_nothing() {
-        use LoadStyle::{Cat, Numbers, Off};
-        assert_eq!(ui_of("").0.show_load, Cat);
+    fn ui_show_load_is_the_dots_the_numbers_or_nothing() {
+        use LoadStyle::{Numbers, Off, Spinner};
+        assert_eq!(ui_of("").0.show_load, Spinner);
         for (text, want) in [
-            ("\"cat\"", Cat),
-            ("true", Cat),
+            ("\"spinner\"", Spinner),
+            // (what 0.1.32 had and called it)
+            ("\"cat\"", Spinner),
+            ("true", Spinner),
             ("\"numbers\"", Numbers),
             ("false", Off),
         ] {
@@ -3039,7 +3083,7 @@ cmd = "x {}"
         }
         for text in ["\"dog\"", "3"] {
             let (ui, w) = ui_of(&format!("[ui]\nshow_load = {text}\n"));
-            assert_eq!(ui.show_load, Cat);
+            assert_eq!(ui.show_load, Spinner);
             assert!(w.iter().any(|w| w.contains("show_load")), "{w:?}");
         }
     }
@@ -3266,7 +3310,7 @@ update_zoxide = false
         // SAFETY: geteuid has no preconditions and cannot fail.
         let heir = crate::platform::Heir::to(unsafe { libc::geteuid() }, other);
         let file = d.path().join(".env");
-        assert!(write_atomic_bytes_as(&file, b"A=1\n", heir, || true).unwrap());
+        assert!(write_atomic_bytes_as(&file, b"A=1\n", heir, true, || true).unwrap());
         let made = fs::metadata(&file).unwrap();
         assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
     }

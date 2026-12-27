@@ -352,6 +352,15 @@ pub enum PendingAction {
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
     EnvDelete(Box<crate::env_view::Change>),
+    EnvSync(Box<crate::env_view::Change>),
+    EnvGitignore {
+        repo_top: PathBuf,
+        rel: PathBuf,
+    },
+    EnvPermissions {
+        path: PathBuf,
+        mode: u32,
+    },
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -1509,6 +1518,10 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
+    /// Import a Windows Terminal JSON theme from the clipboard and apply it.
+    ThemeImport {
+        mode: Mode,
+    },
     TrashList {
         panel: usize,
     },
@@ -1536,6 +1549,7 @@ impl BgKind {
             | BgKind::RemoteRename { .. }
             | BgKind::RemoteDelete { .. }
             | BgKind::ThemeSave { .. }
+            | BgKind::ThemeImport { .. }
             | BgKind::TrashRestore { .. }
             | BgKind::TrashPurge { .. } => true,
             BgKind::RemoteFetch { .. }
@@ -1560,6 +1574,7 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
+    ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
     TrashRestore(RestoreResult, usize, TrashListing),
@@ -1970,7 +1985,7 @@ pub struct App {
     /// How busy it is, beside the name.
     pub(crate) top_load: crate::top_load::TopLoad,
     /// See [`App::only_the_load_changed`].
-    pub(crate) cat_only: bool,
+    pub(crate) load_only: bool,
     /// Owner names for the bottom bar, none asked for until then either.
     pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
@@ -2115,6 +2130,8 @@ pub struct App {
     pub launcher: SharedLauncher,
     /// Text detection for Enter on a file without a rule; tests inject fakes.
     pub text_probe: TextProbe,
+    /// Reads plain text from the OS clipboard (injectable for tests).
+    pub(crate) clipboard_read: fn(Duration) -> Result<String, String>,
     pending_run: Option<RunJob>,
     /// The new version check (HDIR-268); `None` until real start-up turns
     /// it on ([`App::enable_update_check`]), so tests never have one.
@@ -2675,7 +2692,7 @@ impl App {
             icons_on: false,
             host: None,
             top_load: Default::default(),
-            cat_only: false,
+            load_only: false,
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
@@ -2748,6 +2765,7 @@ impl App {
             menu: None,
             launcher: launcher::system_launcher(),
             text_probe: Arc::new(probe_text),
+            clipboard_read: crate::clipboard::read_text,
             pending_run: None,
             update: None,
             pending_update: None,

@@ -742,3 +742,41 @@ fn clicking_help_readme_badges_opens_viewer_and_browser() {
     }
     assert_eq!(rec.spawns.lock().unwrap().len(), 1);
 }
+
+/// A Mac's keyboard has no key called Alt.
+#[test]
+fn a_mac_shows_opt_and_never_alt() {
+    crate::keymap::with_mac_names(|| {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        let mut seen = String::new();
+        for _ in 0..40 {
+            seen += &draw_text(&mut app, 120, 40);
+            press(&mut app, KeyCode::PageDown);
+        }
+        assert!(seen.contains("Opt+F7"), "{seen}");
+        let alt = seen.lines().find(|l| l.contains("Alt"));
+        assert_eq!(alt, None, "the help");
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Down);
+        press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("F5/Opt+X") && !text.contains("Alt"), "{text}");
+        press(&mut app, KeyCode::Esc);
+
+        press_mods(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let text = draw_text(&mut app, 120, 40);
+        assert!(text.contains("Opt+") && !text.contains("Alt"), "{text}");
+        press(&mut app, KeyCode::Esc);
+
+        press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+        assert!(app.alias_view.is_some());
+        let text = draw_text(&mut app, 120, 30);
+        assert!(!text.contains("Alt"), "{text}");
+        press(&mut app, KeyCode::Esc);
+
+        let why = app.why_not(Context::Panel, Action::EmptyTrash).unwrap();
+        assert!(why.contains("Opt+F8"), "{why}");
+    });
+}

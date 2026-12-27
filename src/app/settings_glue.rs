@@ -307,10 +307,18 @@ impl App {
         }
         let current = self.settings.config.theme.name_for(self.mode);
         let cursor = names.iter().position(|n| n == current).unwrap_or(0);
+        let mut items = names.clone();
+        items.push(
+            crate::i18n::t(
+                "+ 클립보드에서 테마 가져오기",
+                "+ Import theme from clipboard",
+            )
+            .to_string(),
+        );
         self.menu = Some(OpenMenu {
             menu: Menu::new(
                 &crate::tr!("테마 선택 ({})", "Choose theme ({})", self.mode.key()),
-                names.clone(),
+                items,
                 cursor,
             ),
             kind: MenuKind::Theme(names),
@@ -369,6 +377,76 @@ impl App {
         self.status = Some(crate::i18n::t("테마 저장 중…", "Saving theme…").into());
     }
 
+    /// Read a Windows Terminal JSON theme from the clipboard, save it under
+    /// `<config_dir>/themes/<slug>.json` without overwriting unrelated files,
+    /// and apply it to the current mode.
+    pub(super) fn import_theme_from_clipboard(&mut self) {
+        if self.task.is_some() {
+            self.apply_theme();
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let Some(dir) = self.config_dir.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "테마 가져오기 실패: 설정 디렉터리를 알 수 없음",
+                    "Theme import failed: config directory unknown",
+                )
+                .into(),
+            );
+            return;
+        };
+        let mode = self.mode;
+        let read_clip = self.clipboard_read;
+        self.task = Some(BgTask::spawn(BgKind::ThemeImport { mode }, move || {
+            let res = (|| -> Result<(Vec<crate::theme::Theme>, String), String> {
+                let text = read_clip(Duration::from_secs(3))?;
+                if text.trim().is_empty() {
+                    return Err(crate::i18n::t(
+                        "클립보드가 비어 있음 (windowsterminalthemes.dev에서 Get theme으로 복사하세요)",
+                        "Clipboard is empty (copy a theme via Get theme on windowsterminalthemes.dev)",
+                    )
+                    .into());
+                }
+                if text.len() > crate::clipboard::MAX_READ {
+                    return Err(crate::i18n::t(
+                        "클립보드 JSON 크기가 1 MiB를 넘음",
+                        "Clipboard JSON exceeds 1 MiB limit",
+                    )
+                    .into());
+                }
+                let (themes, warnings) = crate::theme_wt::load_json_themes(&text, "imported");
+                if themes.is_empty() {
+                    let hint = crate::i18n::t(
+                        "Windows Terminal 테마 JSON이 아님 (Get theme으로 복사한 JSON을 넣어 주세요)",
+                        "Not a Windows Terminal theme JSON (copy a scheme via Get theme)",
+                    );
+                    let why = if warnings.is_empty() {
+                        hint.to_string()
+                    } else {
+                        format!("{hint}: {}", warnings[0])
+                    };
+                    return Err(why);
+                }
+                let first_name = themes[0].name.clone();
+                let slug = crate::theme_wt::slug_for_filename(&first_name);
+                let themes_dir = dir.join("themes");
+                std::fs::create_dir_all(&themes_dir).map_err(|e| e.to_string())?;
+                save_imported_json(&themes_dir, &slug, &first_name, text.as_bytes())?;
+                crate::config::save_theme(&dir, mode, &first_name)?;
+                Ok((themes, first_name))
+            })();
+            BgResult::ThemeImported(res)
+        }));
+        self.status = Some(
+            crate::i18n::t(
+                "클립보드에서 테마 가져오는 중…",
+                "Importing theme from clipboard…",
+            )
+            .into(),
+        );
+    }
+
     /// Switch layout mode; the theme follows the per-mode setting.
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
@@ -424,4 +502,63 @@ impl App {
             base.to_256()
         };
     }
+}
+
+/// Write imported Windows Terminal JSON to `<themes_dir>/<slug>.json` as a
+/// private file (0600 on Unix), never overwriting any existing file or writing
+/// through a symlink:
+/// - exact same bytes already there: reuse the file without writing;
+/// - same scheme name with different content: write nothing and report the path;
+/// - symlink, different scheme name (slug collision), or non-theme file: pick
+///   the next free name (`<slug>-2.json`, `<slug>-3.json`, ...).
+fn save_imported_json(
+    themes_dir: &Path,
+    slug: &str,
+    scheme_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for idx in 1u32..=1000 {
+        let name = if idx == 1 {
+            format!("{slug}.json")
+        } else {
+            format!("{slug}-{idx}.json")
+        };
+        let path = themes_dir.join(&name);
+        match crate::platform::create_private_file(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A symlink counts as taken; never read or write through it.
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+                if let Ok(existing) =
+                    crate::theme::read_regular_utf8(&path, crate::theme_wt::MAX_JSON_BYTES)
+                {
+                    if existing.as_bytes() == bytes {
+                        return Ok(path);
+                    }
+                    let (parsed, _) = crate::theme_wt::load_json_themes(&existing, slug);
+                    if parsed.iter().any(|t| t.name == scheme_name) {
+                        return Err(crate::tr!(
+                            "같은 이름의 테마가 이미 있음: themes/{name} (지우거나 이름을 바꾼 뒤 다시 시도하세요)",
+                            "Theme already exists with different content: themes/{name} (remove or rename it first)"
+                        ));
+                    }
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(crate::i18n::t(
+        "저장할 빈 파일 이름을 찾지 못함",
+        "Could not find a free filename",
+    )
+    .into())
 }

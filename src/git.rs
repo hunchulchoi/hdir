@@ -206,6 +206,17 @@ pub fn tracked_args(top: &Path, filters: &[String]) -> Vec<OsString> {
     a
 }
 
+/// Check whether a single repo-relative `path` is tracked by git (safe
+/// read-only args: filters/fsmonitor/hooks disabled).
+pub fn tracked_path_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
+    let mut a = read_args(top, filters);
+    a.extend(words(["ls-files", "-z", "--"]));
+    let mut only = OsString::from(":(top,literal)");
+    only.push(path);
+    a.push(only);
+    a
+}
+
 /// The files below the folder `path` that are neither tracked nor ignored.
 pub fn untracked_args(top: &Path, filters: &[String], path: &OsStr) -> Vec<OsString> {
     let mut a = read_args(top, filters);

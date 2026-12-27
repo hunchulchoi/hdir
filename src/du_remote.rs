@@ -24,7 +24,7 @@ use crate::du::{Kind, Msg, Row, Scan};
 use crate::follow_remote::Lines;
 use crate::follow_src::Kill;
 use crate::remote::{RemoteEntry, RemoteKind, list_cmd, parse_listing, sh_quote};
-use crate::session::{RemoteSession, SessionError, Stream, disconnected_msg, first_line};
+use crate::session::{RemoteSession, SessionError, Stream, disconnected_msg, unread_folder};
 
 /// First line of the output: the records end with NUL (GNU `du -0`).
 pub const HEADER_NUL: &[u8] = b"hdir-du:0";
@@ -683,10 +683,7 @@ fn list_rows(
         .exec_cancellable_quiet(&list_cmd(&session.os, dir, true), cancel)
         .map_err(|e| e.message())?;
     if out.code != Some(0) && out.stdout.is_empty() {
-        return Err(first_line(
-            &out.stderr,
-            &crate::tr!("종료 코드 {}", "exit code {}", out.code.unwrap_or(-1)),
-        ));
+        return Err(unread_folder(&session.os, &out));
     }
     let (mut entries, _bad) = parse_listing(&session.os, &out.stdout);
     if cfg!(windows) {

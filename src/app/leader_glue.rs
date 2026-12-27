@@ -286,7 +286,9 @@ impl App {
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
             (Context::Packages, c @ (Cmd::Action(_) | Cmd::Letter(_))) => self.packages_command(c),
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
-            (Context::Env, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.env_command(c),
+            (Context::Env, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
+                self.env_command(c)
+            }
             (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.git_command(c)

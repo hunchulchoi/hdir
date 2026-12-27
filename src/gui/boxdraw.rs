@@ -2,7 +2,7 @@
 //! shapes instead of font glyphs, so neighbouring cells join without gaps or
 //! seams at any cell size. Every cell of one size uses the same integer line
 //! positions, so the ends of two neighbours always meet. Braille patterns
-//! (U+2800-28FF) are drawn too: the cat of the top row is made of them, and
+//! (U+2800-28FF) are drawn too: the top row has one that turns, and
 //! not every font has them.
 
 use super::mask::Mask;

@@ -27,6 +27,7 @@ for f in bash zsh fish; do
   install -D -m 644 "$repo/shell/hdir.$f" "$root/usr/share/hdir/shell/hdir.$f"
 done
 install -D -m 644 "$repo/LICENSE" "$root/usr/share/doc/hdir/copyright"
+install -D -m 644 "$repo/themes/THIRD_PARTY_LICENSES.md" "$root/usr/share/doc/hdir/THIRD_PARTY_LICENSES.md"
 
 # the C library version the binary needs
 printf 'Source: hdir\n\nPackage: hdir\nArchitecture: any\n' > "$work/debian/control"

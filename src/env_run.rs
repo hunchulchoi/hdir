@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::env_guard::{is_env_filename, is_secret_env_name};
+use crate::env_guard::{
+    ignore_rule, is_env_filename, is_secret_env_name, is_secret_env_path, no_ignore_rule,
+};
 use crate::i18n::t;
 
 /// A larger file is no settings file; it is not read into the window.
@@ -57,6 +59,10 @@ pub struct EnvSnapshot {
     pub exists: bool,
     pub text: String,
     pub base_hash: Option<ContentHash>,
+    /// Unix permission mode bits (`0o777` mask) of the target file, if existing on Unix.
+    pub mode: Option<u32>,
+    /// Where `path` leads, when it is a link.
+    pub link_to: Option<PathBuf>,
 }
 
 /// (Without the text: it holds the secrets.)
@@ -75,6 +81,16 @@ pub struct Written {
     pub hash: ContentHash,
     /// True when the write created a file that did not exist before.
     pub created: bool,
+}
+
+/// What [`EnvRunner::add_ignore_rule`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    /// The `.gitignore` the rule belongs in.
+    pub file: PathBuf,
+    pub rule: String,
+    /// False: the line stood there already.
+    pub added: bool,
 }
 
 /// Why a write failed (never includes secret values).
@@ -133,6 +149,14 @@ pub trait EnvRunner: Send + Sync {
         expected: Option<ContentHash>,
         bytes: &[u8],
     ) -> Result<Written, WriteError>;
+    /// Only the owner's read and write stay on the file at `path` (also the
+    /// owner's execute goes: a `.env` is no program). A link is followed, and
+    /// nothing is done unless the mode is still `expected`. `None`: there was
+    /// nothing to take. Unix only.
+    fn set_private(&self, path: &Path, expected: u32) -> Result<Option<u32>, String>;
+    /// Have git ignore the file `rel` of the work tree `repo_top`: a rule in
+    /// the nearest `.gitignore` above it, else in a new one at the top.
+    fn add_ignore_rule(&self, repo_top: &Path, rel: &Path) -> Result<Added, String>;
 }
 
 /// Real local filesystem runner.
@@ -181,6 +205,11 @@ impl EnvRunner for LocalEnvRunner {
                     exists: true,
                     text,
                     base_hash: Some(hash),
+                    mode: file_mode(path),
+                    link_to: std::fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                        .then(|| std::fs::canonicalize(path).ok())
+                        .flatten(),
                 })
             }
             None => Ok(EnvSnapshot {
@@ -190,6 +219,8 @@ impl EnvRunner for LocalEnvRunner {
                 exists: false,
                 text: String::new(),
                 base_hash: None,
+                mode: None,
+                link_to: None,
             }),
         }
     }
@@ -202,22 +233,76 @@ impl EnvRunner for LocalEnvRunner {
     ) -> Result<Written, WriteError> {
         write_checked(path, expected, bytes, || {})
     }
+
+    fn set_private(&self, path: &Path, expected: u32) -> Result<Option<u32>, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // the mode is read and changed on the one file that was opened
+            let Some((file, meta)) = open_regular(path)? else {
+                return Err(t("파일이 없음", "The file is not there").into());
+            };
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != expected {
+                return Err(crate::tr!(
+                    "그 사이 권한이 {mode:04o}(으)로 바뀜: 바꾸지 않음",
+                    "The mode is {mode:04o} by now: left as it is"
+                ));
+            }
+            let now = mode & 0o600;
+            if now == mode {
+                return Ok(None);
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(now))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(now))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, expected);
+            Err(t("Unix(macOS·Linux)에서만 지원", "Only supported on Unix").into())
+        }
+    }
+
+    fn add_ignore_rule(&self, repo_top: &Path, rel: &Path) -> Result<Added, String> {
+        add_rule_checked(repo_top, rel, || {})
+    }
 }
 
-/// The bytes of the regular file at `path`; `None`: there is none. Opening
-/// never waits, so a pipe cannot hold the worker.
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The regular file at `path`, opened; `None`: there is none. Opening never
+/// waits, so a pipe cannot hold the worker.
+fn open_regular(path: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>, String> {
     use crate::cloud::{Asks, Refused, open_here};
+    match open_here(path, &Asks::BIDDEN) {
+        Ok(opened) => Ok(Some(opened)),
+        Err(Refused::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(Refused::Io(e)) => Err(e.to_string()),
+        Err(Refused::NotRegular) => Err(t("일반 파일이 아님", "Not a regular file").into()),
+        Err(Refused::NotDownloaded) => Err(crate::cloud::not_downloaded_note(false)),
+    }
+}
+
+/// The bytes of the regular file at `path`; `None`: there is none.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     let too_large = || t("1 MiB를 넘는 파일", "File is larger than 1 MiB").to_string();
-    let (file, meta) = match open_here(path, &Asks::BIDDEN) {
-        Ok(opened) => opened,
-        Err(Refused::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(Refused::Io(e)) => return Err(e.to_string()),
-        Err(Refused::NotRegular) => {
-            return Err(t("일반 파일이 아님", "Not a regular file").to_string());
-        }
-        Err(Refused::NotDownloaded) => return Err(crate::cloud::not_downloaded_note(false)),
+    let Some((file, meta)) = open_regular(path)? else {
+        return Ok(None);
     };
     if meta.len() > MAX_BYTES {
         return Err(too_large());
@@ -251,13 +336,54 @@ fn write_checked(
         written();
         on_disk().is_ok_and(|now| now == expected)
     };
-    if !crate::config::write_atomic_bytes_if(&real, bytes, unchanged).map_err(WriteError::Io)? {
+    let private_if_new = is_secret_env_path(path) || is_secret_env_path(&real);
+    if !crate::config::write_atomic_bytes_with(&real, bytes, private_if_new, unchanged)
+        .map_err(WriteError::Io)?
+    {
         return Err(WriteError::ChangedOnDisk);
     }
     Ok(Written {
         hash: ContentHash::of(bytes),
         created: expected.is_none(),
     })
+}
+
+/// [`EnvRunner::add_ignore_rule`] on the local disk; `written` as for
+/// [`write_checked`].
+fn add_rule_checked(repo_top: &Path, rel: &Path, written: impl FnOnce()) -> Result<Added, String> {
+    let (folder, within) = gitignore_for(rel, |folder| {
+        std::fs::symlink_metadata(repo_top.join(folder).join(".gitignore")).is_ok()
+    });
+    let file = repo_top.join(folder).join(".gitignore");
+    // (a link put there between this look and the write would be followed)
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(t(
+            ".gitignore가 링크라 쓰지 않음 (git은 링크를 따라가지 않음)",
+            ".gitignore is a link: not written (git does not follow it)",
+        )
+        .into());
+    }
+    let rule = ignore_rule(within).ok_or_else(no_ignore_rule)?;
+    let existing = read_bytes(&file)?;
+    let next = crate::env_sync::append_gitignore_bytes(existing.as_deref(), &rule);
+    let added = next.is_some();
+    if let Some(next) = next {
+        let read = existing.as_deref().map(ContentHash::of);
+        write_checked(&file, read, &next, written).map_err(|why| why.message())?;
+    }
+    Ok(Added { file, rule, added })
+}
+
+/// The folder (from the top of the work tree) whose `.gitignore` takes the
+/// rule for `rel`: the nearest one above it that `has` one, else the top; and
+/// `rel` from there.
+fn gitignore_for(rel: &Path, has: impl Fn(&Path) -> bool) -> (&Path, &Path) {
+    let folder = rel
+        .ancestors()
+        .skip(1)
+        .find(|folder| has(folder))
+        .unwrap_or(Path::new(""));
+    (folder, rel.strip_prefix(folder).unwrap_or(rel))
 }
 
 #[cfg(test)]
@@ -269,6 +395,7 @@ pub mod fake {
     #[derive(Default)]
     pub struct Fake {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        modes: Mutex<HashMap<PathBuf, u32>>,
         pub write_error: Mutex<Option<WriteError>>,
         pub read_error: Mutex<Option<String>>,
     }
@@ -276,14 +403,22 @@ pub mod fake {
     impl Fake {
         pub fn with(dir: &Path, pairs: &[(&str, &str)]) -> Arc<Self> {
             let mut map = HashMap::new();
+            let mut modes = HashMap::new();
             for &(name, text) in pairs {
-                map.insert(dir.join(name), text.as_bytes().to_vec());
+                let p = dir.join(name);
+                map.insert(p.clone(), text.as_bytes().to_vec());
+                modes.insert(p, 0o600);
             }
             Arc::new(Self {
                 files: Mutex::new(map),
+                modes: Mutex::new(modes),
                 write_error: Mutex::new(None),
                 read_error: Mutex::new(None),
             })
+        }
+
+        pub fn set_mode(&self, path: &Path, mode: u32) {
+            self.modes.lock().unwrap().insert(path.to_path_buf(), mode);
         }
 
         pub fn text(&self, path: &Path) -> Option<String> {
@@ -332,6 +467,8 @@ pub mod fake {
                     exists: true,
                     text: String::from_utf8_lossy(bytes).into_owned(),
                     base_hash: Some(ContentHash::of(bytes)),
+                    mode: self.modes.lock().unwrap().get(path).copied(),
+                    link_to: None,
                 }),
                 None => Ok(EnvSnapshot {
                     path: path.to_path_buf(),
@@ -340,6 +477,8 @@ pub mod fake {
                     exists: false,
                     text: String::new(),
                     base_hash: None,
+                    mode: None,
+                    link_to: None,
                 }),
             }
         }
@@ -359,9 +498,50 @@ pub mod fake {
                 return Err(WriteError::ChangedOnDisk);
             }
             files.insert(path.to_path_buf(), bytes.to_vec());
+            if current.is_none() {
+                let m = if is_secret_env_path(path) {
+                    0o600
+                } else {
+                    0o644
+                };
+                self.modes.lock().unwrap().insert(path.to_path_buf(), m);
+            }
             Ok(Written {
                 hash: ContentHash::of(bytes),
                 created: current.is_none(),
+            })
+        }
+
+        fn set_private(&self, path: &Path, expected: u32) -> Result<Option<u32>, String> {
+            let mut modes = self.modes.lock().unwrap();
+            if modes.get(path) != Some(&expected) {
+                return Err("the mode has changed".into());
+            }
+            let now = expected & 0o600;
+            if now == expected {
+                return Ok(None);
+            }
+            modes.insert(path.to_path_buf(), now);
+            Ok(Some(now))
+        }
+
+        fn add_ignore_rule(&self, repo_top: &Path, rel: &Path) -> Result<Added, String> {
+            let mut files = self.files.lock().unwrap();
+            let (folder, within) = gitignore_for(rel, |folder| {
+                files.contains_key(&repo_top.join(folder).join(".gitignore"))
+            });
+            let target = repo_top.join(folder).join(".gitignore");
+            let existing = files.get(&target).map(Vec::as_slice);
+            let rule = ignore_rule(within).ok_or_else(no_ignore_rule)?;
+            let next = crate::env_sync::append_gitignore_bytes(existing, &rule);
+            let added = next.is_some();
+            if let Some(next) = next {
+                files.insert(target.clone(), next);
+            }
+            Ok(Added {
+                file: target,
+                rule,
+                added,
             })
         }
     }
@@ -431,6 +611,150 @@ mod tests {
             .unwrap();
         let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "newly created secret .env must be 0600");
+
+        // Brand-new template .env.example is created 0644 (non-secret)
+        let example = t.path().join(".env.example");
+        LocalEnvRunner.write(&example, None, b"SECRET=\n").unwrap();
+        let mode = fs::metadata(&example).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "newly created .env.example must be 0644");
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_private_follows_a_link_and_only_takes_rights_away() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("real.env");
+        let link = t.path().join(".env");
+        fs::write(&target, "A=1\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for (before, after) in [(0o644, 0o600), (0o440, 0o400), (0o750, 0o600)] {
+            set_mode(&target, before);
+            let got = LocalEnvRunner.set_private(&link, before);
+            assert_eq!(got, Ok(Some(after)), "{before:o}");
+            assert_eq!(mode_of(&target), after, "{before:o}");
+        }
+        for kept in [0o400, 0o600] {
+            set_mode(&target, kept);
+            assert_eq!(LocalEnvRunner.set_private(&link, kept), Ok(None));
+            assert_eq!(mode_of(&target), kept);
+        }
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_private_leaves_a_mode_that_is_not_the_one_shown() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        fs::write(&p, "A=1\n").unwrap();
+        set_mode(&p, 0o660);
+        let why = LocalEnvRunner.set_private(&p, 0o640).unwrap_err();
+        assert!(why.contains("0660"), "{why}");
+        assert_eq!(mode_of(&p), 0o660);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_private_neither_waits_on_a_pipe_nor_touches_it() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(".env");
+        let made = std::process::Command::new("mkfifo").arg(&p).status();
+        assert!(made.unwrap().success());
+        set_mode(&p, 0o644);
+        let path = p.clone();
+        assert!(in_time(move || LocalEnvRunner.set_private(&path, 0o644)).is_err());
+        assert_eq!(mode_of(&p), 0o644);
+    }
+
+    #[test]
+    fn an_ignore_rule_makes_a_new_gitignore_at_the_top_once() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join(".gitignore");
+        let done = LocalEnvRunner
+            .add_ignore_rule(t.path(), Path::new("a/.env"))
+            .unwrap();
+        assert!(done.added && done.file == file, "{done:?}");
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text, format!("{}\n", done.rule));
+        let again = LocalEnvRunner
+            .add_ignore_rule(t.path(), Path::new("a/.env"))
+            .unwrap();
+        assert!(!again.added);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn the_nearest_gitignore_above_the_file_takes_the_rule() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a/b")).unwrap();
+        fs::write(t.path().join(".gitignore"), "top\n").unwrap();
+        fs::write(t.path().join("a/.gitignore"), "mid\n").unwrap();
+        let done = LocalEnvRunner
+            .add_ignore_rule(t.path(), Path::new("a/b/.env"))
+            .unwrap();
+        assert_eq!(done.file, t.path().join("a/.gitignore"));
+        assert_eq!(
+            fs::read_to_string(&done.file).unwrap(),
+            format!("mid\n{}\n", done.rule)
+        );
+        assert!(done.rule.ends_with("b/.env") && !done.rule.contains("a/"));
+        assert_eq!(
+            fs::read_to_string(t.path().join(".gitignore")).unwrap(),
+            "top\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gitignore_that_is_a_link_is_not_written() {
+        let t = tempfile::tempdir().unwrap();
+        let other = t.path().join("shared-ignore");
+        fs::write(&other, "x\n").unwrap();
+        fs::create_dir(t.path().join("a")).unwrap();
+        let link = t.path().join("a/.gitignore");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let why = LocalEnvRunner
+            .add_ignore_rule(t.path(), Path::new("a/.env"))
+            .unwrap_err();
+        assert!(why.contains("링크") || why.contains("link"), "{why}");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "x\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!t.path().join(".gitignore").exists(), "nothing else either");
+    }
+
+    #[test]
+    fn a_gitignore_changed_meanwhile_is_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join(".gitignore");
+        fs::write(&file, "a\n").unwrap();
+        let other = file.clone();
+        let done = add_rule_checked(t.path(), Path::new(".env"), move || {
+            fs::write(&other, "theirs\n").unwrap();
+        });
+        assert!(done.is_err(), "{done:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
     }
 
     #[cfg(unix)]
