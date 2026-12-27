@@ -239,13 +239,51 @@ fn the_enter_that_chose_a_line_does_nothing_more() {
     // a press of the button holds no key: the answer after it counts
     let (_t, mut app) = two_folders();
     app.palette_settle = Duration::from_secs(3600);
-    let row = row_of(&app, 0, "adir");
+    app.palette_paste_gap = Duration::ZERO;
+    let row = row_of(&app, 0, "f.txt");
     right(&mut app, LEFT, row);
     advance(600);
-    press_at(&mut app, MouseButton::Left, LEFT + 4, row);
-    settle(&mut app);
-    assert!(app.panels[0].cwd.ends_with("adir"));
-    assert!(app.palette_guard_until.is_none());
+    let lines = menu(&app).1;
+    let at = lines.iter().position(|l| starts(l, "삭제")).unwrap();
+    press_at(&mut app, MouseButton::Left, LEFT + 4, row + at as u16);
+    assert_eq!(asked(&app), ["f.txt"]);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+}
+
+/// The same in the trash, and what was selected there stays so when
+/// another entry is restored.
+#[test]
+fn in_the_trash_one_enter_does_one_thing() {
+    let (_t, mut app, fake) = fixture_trash();
+    let root = app.panels[0].cwd.clone();
+    for name in ["one", "two"] {
+        fs::write(root.join(name), "x").unwrap();
+        trash_files(&fake, &[root.join(name)]);
+    }
+    enter_trash(&mut app);
+    app.mono = fake_mono;
+    app.palette_settle = Duration::from_secs(3600);
+    draw_app(&mut app, W, H);
+    let names = view_names(&app, 0);
+    open(&mut app);
+    choose(&mut app, "영구 삭제");
+    app.handle_key(key(KeyCode::Enter, KeyEventKind::Repeat));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(view_names(&app, 0), names);
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Char(' '));
+    draw_app(&mut app, W, H);
+    right(&mut app, LEFT, TOP + 1);
+    assert_eq!(title(&app), names[1]);
+    choose(&mut app, "복원");
+    wait_idle(&mut app);
+    assert!(root.join(&names[1]).exists() && !root.join(&names[0]).exists());
+    assert_eq!(view_names(&app, 0), names[..1]);
+    assert_eq!(app.trash_views[0].as_ref().unwrap().selected.len(), 1);
 }
 
 #[test]

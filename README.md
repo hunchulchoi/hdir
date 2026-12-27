@@ -331,14 +331,14 @@ Hold Alt or Ctrl alone for about half a second and a list of the keys that use i
 
 ### 파일 메뉴
 
-`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ v b`로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
+`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ v b`(`vim` 프리셋은 `\ z b`, 휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
 
 - 파일, 폴더, 압축 파일, 빈 자리, 휴지통 항목에 따라 줄이 다릅니다. 그 패널에서 할 수 없는 일(예: 서버의 파일 압축)은 나오지 않습니다.
 - 여러 개를 골라 두었으면 F8처럼 고른 것 모두의 메뉴입니다. 제목이 언제나 대상(이름이나 개수)을 말합니다.
 - 고르면 그 일의 키를 누른 것과 같습니다. 삭제, 복사 등의 확인 창도 그대로 뜹니다.
 - 메뉴가 떠 있는 동안 그 파일이 없어지거나 선택이 달라졌으면 아무것도 하지 않고 알립니다.
 
-**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ v b` and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
+**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ v b` (`\ z b` in the `vim` preset, `\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
 
 ### 리더 키 (`\`)
 
@@ -384,7 +384,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 `y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 이 프리셋이 새로 쓰는 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
 
-휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `b` 파일 메뉴, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 **작업 실패 창**: 복사·이동·삭제·복원·이름 바꾸기·권한·압축·업로드, 서버 접속·서비스·Docker·프로세스 종료·프로그램 실행처럼 시킨 작업이 실패했거나 일부만 끝나면 실패한 항목과 이유를 창으로 보여 줍니다(↑↓·PageUp/PageDown으로 넘기고 Enter·Esc·Space·`q`로 닫습니다. 입력·질문·파일 보기 중에는 끝난 뒤에 뜹니다). 서버 연결 실패 창에서는 `c`(한글 상태의 `ㅊ`도)를 누르면 어디서 막혔는지 확인합니다. ssh 설정, 이름 찾기, 포트, SSH 응답을 차례로 본 결과가 같은 창에 한 줄씩 붙고(서버에 아무것도 보내지 않으며, 중간 서버를 거치는 설정은 직접 확인하지 않습니다), 다시 누르면 처음부터 확인합니다.
 

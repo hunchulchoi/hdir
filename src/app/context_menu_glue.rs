@@ -300,10 +300,13 @@ impl App {
             Act::OtherPanel => {
                 if let Some(folder) = folder {
                     self.close_trash_view(1 - side);
-                    // (it changes out of sight)
+                    // it changes out of sight, and may still fail
                     let unseen = self.other_panel_hidden().then(|| {
                         let folder = ui::tilde_path(&folder);
-                        crate::tr!("반대쪽 패널에 엶: {folder}", "In the other panel: {folder}")
+                        crate::tr!(
+                            "반대쪽 패널에서 여는 중: {folder}",
+                            "Opening in the other panel: {folder}"
+                        )
                     });
                     self.go_to_place_on(1 - side, folder, false);
                     self.status = self.status.take().or(unseen);
