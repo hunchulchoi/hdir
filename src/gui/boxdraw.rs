@@ -1,7 +1,9 @@
 //! Box-drawing lines (U+2500-257F) and block elements (U+2580-259F) drawn as
 //! shapes instead of font glyphs, so neighbouring cells join without gaps or
 //! seams at any cell size. Every cell of one size uses the same integer line
-//! positions, so the ends of two neighbours always meet.
+//! positions, so the ends of two neighbours always meet. Braille patterns
+//! (U+2800-28FF) are drawn too: the cat of the top row is made of them, and
+//! not every font has them.
 
 use super::mask::Mask;
 
@@ -24,10 +26,30 @@ pub fn mask(ch: char, w: u32, h: u32) -> Option<Mask> {
         for &(x0, y0, x1, y1) in rects {
             m.fill(xs[x0], ys[y0], xs[x1], ys[y1], 255);
         }
+    } else if let 0x2800..=0x28FF = ch as u32 {
+        braille(&mut m, ch as u32 - 0x2800, wi, hi);
     } else if !block(&mut m, ch, wi, hi) {
         return None;
     }
     Some(m)
+}
+
+/// The dots of a braille pattern, two by four, as evenly spread as whole
+/// pixels allow: each a square in the middle of its part of the cell, with a
+/// gap around it where the cell is large enough.
+fn braille(m: &mut Mask, bits: u32, w: i32, h: i32) {
+    // left column from the top: bits 0 1 2 6, right column: 3 4 5 7
+    const DOTS: [[u32; 4]; 2] = [[0, 1, 2, 6], [3, 4, 5, 7]];
+    let size = ((w / 2).min(h / 4) * 3 / 4).max(1);
+    for (x, column) in (0..).zip(DOTS) {
+        for (y, bit) in (0..).zip(column) {
+            if bits & (1 << bit) != 0 {
+                let x0 = (w * (2 * x + 1) / 2 - size) / 2;
+                let y0 = (h * (2 * y + 1) / 4 - size) / 2;
+                m.fill(x0.max(0), y0.max(0), x0 + size, y0 + size, 255);
+            }
+        }
+    }
 }
 
 /// Thickness of a light line for a cell `h` pixels high.
@@ -225,6 +247,46 @@ mod tests {
 
     fn m(ch: char, w: u32, h: u32) -> Mask {
         mask(ch, w, h).unwrap_or_else(|| panic!("{ch} at {w}x{h} is drawn"))
+    }
+
+    #[test]
+    fn braille_dots_stand_apart_in_their_places() {
+        for (w, h) in [(7, 14), (8, 17), (10, 20), (16, 34), (21, 44)] {
+            // each dot alone is in its own eighth of the cell
+            for (bit, (col, row)) in [
+                (0, (0, 0)),
+                (1, (0, 1)),
+                (2, (0, 2)),
+                (3, (1, 0)),
+                (4, (1, 1)),
+                (5, (1, 2)),
+                (6, (0, 3)),
+                (7, (1, 3)),
+            ] {
+                let one = m(char::from_u32(0x2800 + (1 << bit)).unwrap(), w, h);
+                let inked: Vec<(i32, i32)> = (0..w as i32)
+                    .flat_map(|x| (0..h as i32).map(move |y| (x, y)))
+                    .filter(|&(x, y)| ink(&one, x, y))
+                    .collect();
+                let n = inked.len() as i32;
+                assert!(n >= 4, "bit {bit} at {w}x{h}: {n}");
+                // twice the middle of it
+                let x = inked.iter().map(|p| 2 * p.0 + 1).sum::<i32>() / n;
+                let y = inked.iter().map(|p| 2 * p.1 + 1).sum::<i32>() / n;
+                let at = (x / w as i32, y * 2 / h as i32);
+                assert_eq!(at, (col, row), "bit {bit} at {w}x{h}");
+            }
+            // all eight: lines without ink between them
+            let all = m('\u{28FF}', w, h);
+            let runs = |empty: Vec<bool>| empty.windows(2).filter(|p| p[0] && !p[1]).count();
+            let column = |x: i32| (0..h as i32).all(|y| !ink(&all, x, y));
+            let line = |y: i32| (0..w as i32).all(|x| !ink(&all, x, y));
+            let columns = runs((-1..w as i32).map(|x| x < 0 || column(x)).collect());
+            let lines = runs((-1..h as i32).map(|y| y < 0 || line(y)).collect());
+            assert_eq!((columns, lines), (2, 4), "{w}x{h}");
+        }
+        let none = m('\u{2800}', 10, 20);
+        assert!((0..10).all(|x| (0..20).all(|y| !ink(&none, x, y))));
     }
 
     fn ink(m: &Mask, x: i32, y: i32) -> bool {
