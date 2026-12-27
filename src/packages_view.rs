@@ -5,11 +5,12 @@
 //! never by itself. A change (`u`, `U`, `d`, `R`, `I`) is only worked out
 //! here ([`crate::packages_ask`]): the app asks, and runs it on the terminal.
 //! A search (`i`) is a worker's too; its results take the place of the list,
-//! which is put aside until Esc.
+//! which is put aside until Esc. An audit (`A`) shows its rows the same way.
 
 use crate::spots;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtOrd};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -28,8 +29,9 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::packages::{Kind, Listing, Manager, Package, PackagesError};
 use crate::packages_ask::{Ask, Verb, work_out};
+use crate::packages_audit::Audit;
 use crate::packages_change::Change;
-use crate::packages_run::{Runner, fetch, search};
+use crate::packages_run::{Runner, audit, fetch, search};
 use crate::packages_search::{Results, search_args};
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -102,11 +104,18 @@ impl Drop for Working {
     }
 }
 
-/// A search on a worker. Dropped it is cancelled.
+/// What a worker looked for.
+enum Looked {
+    Search(Result<Results, PackagesError>),
+    Audit(Result<Audit, PackagesError>),
+}
+
+/// A search or an audit on a worker. Dropped it is cancelled.
 struct Searching {
-    rx: Receiver<Result<Results, PackagesError>>,
+    rx: Receiver<Looked>,
     cancel: Arc<AtomicBool>,
     text: String,
+    audit: bool,
 }
 
 impl Drop for Searching {
@@ -118,6 +127,9 @@ impl Drop for Searching {
 /// What is known about the results on screen, and the list of the installed
 /// put aside for them: its keys cannot reach what is not there.
 struct Searched {
+    /// The rows are an audit's: how many it looked at, and whether that was
+    /// all.
+    audit: Option<(Option<usize>, bool)>,
     text: String,
     /// The manager could look for the text.
     asked: bool,
@@ -207,6 +219,14 @@ pub struct PackagesPane {
     /// Rows the last drawing showed (what PageUp / PageDown move by).
     page: usize,
     filter: String,
+    /// A yes is waited for before the first audit of brew, which sends names
+    /// to OSV.dev; it was given, now or once (a worker looks); and the file
+    /// that keeps it.
+    to_send: bool,
+    may_send: Arc<AtomicBool>,
+    consent: Option<PathBuf>,
+    /// What only came with another package is listed too (`a`).
+    all: bool,
     /// Keys go into the filter.
     typing: bool,
     sort: SortKey,
@@ -238,6 +258,16 @@ impl PackagesPane {
     /// As [`open`](Self::open), `readers` counting the workers still alive:
     /// its count beyond one. Quitting waits for them.
     pub fn open_counted(runner: Arc<dyn Runner>, readers: &Arc<()>) -> Self {
+        Self::open_keeping(runner, readers, None)
+    }
+
+    /// As [`open_counted`](Self::open_counted), a yes to sending names to
+    /// OSV.dev kept in the file `consent`.
+    pub fn open_keeping(
+        runner: Arc<dyn Runner>,
+        readers: &Arc<()>,
+        consent: Option<PathBuf>,
+    ) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let mut pane = Self {
             serial: SERIAL.fetch_add(1, AtOrd::Relaxed),
@@ -263,6 +293,10 @@ impl PackagesPane {
             top: 0,
             page: 10,
             filter: String::new(),
+            to_send: false,
+            may_send: Arc::default(),
+            consent,
+            all: false,
             typing: false,
             sort: SortKey::Update,
             reverse: false,
@@ -287,12 +321,16 @@ impl PackagesPane {
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let manager = self.manager;
         let alive = Arc::clone(&self.readers);
+        let (kept, may_send) = (self.consent.clone(), Arc::clone(&self.may_send));
         self.error = None;
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
                 // until the command has been stopped or has ended
                 let _alive = alive;
+                if kept.is_some_and(|f| f.is_file()) {
+                    may_send.store(true, AtOrd::SeqCst);
+                }
                 let result = read_all(&*runner, manager, &stop, &tx);
                 let _ = tx.send(Message::Listing(result));
             });
@@ -335,17 +373,25 @@ impl PackagesPane {
         let Some(searching) = &self.searching else {
             return false;
         };
-        let result = match searching.rx.try_recv() {
-            Ok(result) => result,
+        let looked = match searching.rx.try_recv() {
+            Ok(looked) => looked,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 let why = t("검색이 중단됨", "the search was interrupted");
-                Err(PackagesError::Other(why.into()))
+                let why = Err(PackagesError::Other(why.into()));
+                if searching.audit {
+                    Looked::Audit(why.map(|()| Audit::default()))
+                } else {
+                    Looked::Search(why.map(|()| Results::default()))
+                }
             }
         };
         let text = searching.text.clone();
         self.searching = None;
-        self.show_results(text, result);
+        match looked {
+            Looked::Search(result) => self.show_results(text, result),
+            Looked::Audit(result) => self.show_audit(result),
+        }
         true
     }
 
@@ -359,19 +405,66 @@ impl PackagesPane {
         self.ready = None;
         self.hush();
         self.last = text.clone();
+        let asked = text.clone();
+        self.look(text, false, move |runner, stop| {
+            Looked::Search(search(runner, manager, &asked, stop))
+        });
+    }
+
+    /// Ask what is wrong with what is installed (`A`), on a worker.
+    fn start_audit(&mut self) {
+        let Some(manager) = self.manager else {
+            return;
+        };
+        if self.wait_for_search() {
+            return;
+        }
+        self.working = None;
+        self.ready = None;
+        self.hush();
+        if self.reading.is_some() {
+            self.said = vec![still_reading()];
+            return;
+        }
+        let sends = manager == Manager::Brew;
+        if sends && !self.may_send.load(AtOrd::SeqCst) {
+            self.to_send = true;
+            return;
+        }
+        let keep = self.consent.clone().filter(|_| sends);
+        self.look(String::new(), true, move |runner, stop| {
+            if let Some(file) = keep {
+                remember(&file);
+            }
+            Looked::Audit(audit(runner, manager, stop))
+        });
+    }
+
+    fn look(
+        &mut self,
+        text: String,
+        audit: bool,
+        job: impl FnOnce(&dyn Runner, &AtomicBool) -> Looked + Send + 'static,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let alive = Arc::clone(&self.readers);
-        let asked = text.clone();
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
                 let _alive = alive;
-                let _ = tx.send(search(&*runner, manager, &asked, &stop));
+                let _ = tx.send(job(&*runner, &stop));
             });
         match started {
-            Ok(_) => self.searching = Some(Searching { rx, cancel, text }),
+            Ok(_) => {
+                self.searching = Some(Searching {
+                    rx,
+                    cancel,
+                    text,
+                    audit,
+                });
+            }
             Err(e) => self.said = vec![e.to_string()],
         }
     }
@@ -387,25 +480,8 @@ impl PackagesPane {
             Ok(results) => (results, None),
             Err(e) => (Results::default(), Some(e.message())),
         };
-        let mut aside = match self.searched.take() {
-            Some(before) => before,
-            None => Searched {
-                text: String::new(),
-                asked: false,
-                total: 0,
-                notes: Vec::new(),
-                error: None,
-                there: HashSet::new(),
-                others: HashMap::new(),
-                unknown: false,
-                rows: std::mem::take(&mut self.rows),
-                selected: std::mem::take(&mut self.selected),
-                filter: std::mem::take(&mut self.filter),
-                cursor: self.cursor,
-                top: self.top,
-                details: self.details,
-            },
-        };
+        let mut aside = self.set_aside();
+        aside.audit = None;
         aside.there = results
             .found
             .iter()
@@ -437,6 +513,7 @@ impl PackagesPane {
                     pinned: false,
                     usable: f.usable,
                     versions_of_id: 1,
+                    requested: true,
                 }
             })
             .collect();
@@ -447,6 +524,36 @@ impl PackagesPane {
         aside.notes = results.notes;
         aside.unknown = results.installed_unknown;
         aside.error = error;
+        self.put_up(aside);
+    }
+
+    /// The list of the installed, to put aside for other rows; or what was
+    /// put aside already.
+    fn set_aside(&mut self) -> Searched {
+        match self.searched.take() {
+            Some(before) => before,
+            None => Searched {
+                audit: None,
+                text: String::new(),
+                asked: false,
+                total: 0,
+                notes: Vec::new(),
+                error: None,
+                there: HashSet::new(),
+                others: HashMap::new(),
+                unknown: false,
+                rows: std::mem::take(&mut self.rows),
+                selected: std::mem::take(&mut self.selected),
+                filter: std::mem::take(&mut self.filter),
+                cursor: self.cursor,
+                top: self.top,
+                details: self.details,
+            },
+        }
+    }
+
+    /// Show the rows now in place, from the top.
+    fn put_up(&mut self, aside: Searched) {
         self.searched = Some(aside);
         self.selected.clear();
         self.filter.clear();
@@ -455,6 +562,37 @@ impl PackagesPane {
         self.cursor = 0;
         self.top = 0;
         self.rebuild(None);
+    }
+
+    fn show_audit(&mut self, result: Result<Audit, PackagesError>) {
+        self.working = None;
+        self.ready = None;
+        let (audit, error) = match result {
+            Ok(audit) => (audit, None),
+            Err(e) => (Audit::default(), Some(e.message())),
+        };
+        let mut aside = self.set_aside();
+        aside.audit = Some((audit.checked, audit.complete));
+        aside.there = audit.rows.iter().map(id_of).collect();
+        aside.others = HashMap::new();
+        aside.unknown = false;
+        aside.asked = true;
+        aside.text = String::new();
+        aside.total = audit.rows.len();
+        aside.notes = audit.notes;
+        aside.error = error;
+        self.rows = audit.rows;
+        self.put_up(aside);
+    }
+
+    /// Waiting for a yes before brew's names go to OSV.dev.
+    pub fn asks_to_send(&self) -> bool {
+        self.to_send
+    }
+
+    /// The rows are an audit's.
+    pub fn in_audit(&self) -> bool {
+        self.searched.as_ref().is_some_and(|s| s.audit.is_some())
     }
 
     /// Back to the list of the installed, as it was left.
@@ -483,6 +621,10 @@ impl PackagesPane {
         self.searching.is_some()
     }
 
+    fn auditing(&self) -> bool {
+        self.searching.as_ref().is_some_and(|s| s.audit)
+    }
+
     /// The rows are what a search found.
     pub fn in_results(&self) -> bool {
         self.searched.is_some()
@@ -494,13 +636,18 @@ impl PackagesPane {
             return false;
         }
         self.done = None;
-        self.said = vec![
+        let why = if self.in_audit() {
+            t(
+                "취약점 목록에서는 안 됨: Esc로 목록에 돌아가서",
+                "Not in the audit: Esc goes back to the list",
+            )
+        } else {
             t(
                 "검색 결과에서는 안 됨: Esc로 목록에 돌아가서",
                 "Not in the search results: Esc goes back to the list",
             )
-            .into(),
-        ];
+        };
+        self.said = vec![why.into()];
         true
     }
 
@@ -539,7 +686,7 @@ impl PackagesPane {
             return;
         }
         self.hush();
-        if verb == Verb::Install && self.searched.is_none() {
+        if verb == Verb::Install && (self.searched.is_none() || self.in_audit()) {
             let how = t(
                 "설치는 i로 검색한 결과에서 I",
                 "To install, search with i, then press I",
@@ -549,13 +696,7 @@ impl PackagesPane {
         }
         // the rows may be those of before, and a reading dnf may hold the lock
         if self.reading.is_some() {
-            self.said = vec![
-                t(
-                    "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
-                    "Still reading the list: press again when it is there",
-                )
-                .into(),
-            ];
+            self.said = vec![still_reading()];
             return;
         }
         let mut upgraded = self.chosen();
@@ -759,7 +900,12 @@ impl PackagesPane {
             return false;
         }
         self.hush();
-        self.said = vec![t("검색 중 (Esc 취소)", "Searching (Esc cancels)").into()];
+        let why = if self.auditing() {
+            t("검사 중 (Esc 취소)", "Checking (Esc cancels)")
+        } else {
+            t("검색 중 (Esc 취소)", "Searching (Esc cancels)")
+        };
+        self.said = vec![why.into()];
         true
     }
 
@@ -863,11 +1009,31 @@ impl PackagesPane {
         self.current().map(|p| (id_of(p), p.installed.clone()))
     }
 
+    /// Whether the list has this row: what only came with another package is
+    /// left out unless asked for. A search shows all it found.
+    fn lists(&self, p: &Package) -> bool {
+        self.all || p.requested || self.searched.is_some()
+    }
+
+    /// How many rows are left out for having only come with another.
+    fn left_out(&self) -> usize {
+        self.rows.iter().filter(|p| !self.lists(p)).count()
+    }
+
+    fn toggle_all(&mut self) {
+        if self.not_in_results() {
+            return;
+        }
+        let keep = self.cursor_key();
+        self.all = !self.all;
+        self.rebuild(keep);
+    }
+
     /// Order and filter the rows; the cursor stays on the package `keep`.
     fn rebuild(&mut self, keep: Option<(Id, String)>) {
         let needle = self.filter.to_lowercase();
         let mut order: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| matches(&self.rows[i], &needle))
+            .filter(|&i| self.lists(&self.rows[i]) && matches(&self.rows[i], &needle))
             .collect();
         // what a search found keeps its order
         if self.searched.is_none() {
@@ -898,6 +1064,14 @@ impl PackagesPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // only `y` is a yes; any other key is a no, and does nothing else
+        if std::mem::take(&mut self.to_send) {
+            if plain && key.code == KeyCode::Char('y') {
+                self.may_send.store(true, AtOrd::SeqCst);
+                self.start_audit();
+            }
+            return Outcome::None;
+        }
         if self.prompt.is_some() {
             if let Some(out) = self.prompt_key(&key, plain) {
                 return out;
@@ -947,6 +1121,8 @@ impl PackagesPane {
             KeyCode::Char('d') => self.request(Verb::Remove),
             KeyCode::Char('R') => self.request(Verb::Refresh),
             KeyCode::Char('m') => self.next_manager(),
+            KeyCode::Char('a') => self.toggle_all(),
+            KeyCode::Char('A') => self.start_audit(),
             KeyCode::Char('i') => self.open_prompt(),
             KeyCode::Char('I') => self.request(Verb::Install),
             KeyCode::Char('s' | '>' | '<' | '=') if self.searched.is_some() => {
@@ -980,13 +1156,7 @@ impl PackagesPane {
         }
         self.hush();
         if self.reading.is_some() {
-            self.said = vec![
-                t(
-                    "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
-                    "Still reading the list: press again when it is there",
-                )
-                .into(),
-            ];
+            self.said = vec![still_reading()];
             return;
         }
         self.prompt = Some(self.last.clone());
@@ -1203,6 +1373,67 @@ fn found_text(p: &PackagesPane, found: &Searched) -> String {
     }
 }
 
+/// Keep the yes in `file`. Best effort: it is asked again otherwise.
+fn remember(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return;
+    };
+    if crate::config::make_cache_dir(dir).is_err() {
+        return;
+    }
+    // (for root, where its links were seen to lead)
+    if let Ok(dir) = crate::config::real_dir(dir) {
+        // never through a link that is there already
+        let new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(name));
+        drop(new);
+    }
+}
+
+fn still_reading() -> String {
+    t(
+        "목록을 읽는 중: 다 읽은 뒤에 다시 누르세요",
+        "Still reading the list: press again when it is there",
+    )
+    .into()
+}
+
+/// What an audit's title says: never a count for one that failed or did not
+/// look at all and found nothing.
+fn audit_text(p: &PackagesPane, found: &Searched, all: bool) -> String {
+    let n = p.rows.len();
+    if found.error.is_some() {
+        t("검사 실패", "check failed").into()
+    } else if n == 0 && !all {
+        t("다 검사하지 못함", "not all checked").into()
+    } else {
+        crate::tr!("{n}개에 있음", "{n} affected")
+    }
+}
+
+/// Why an audit's list is empty.
+fn audit_empty(p: &PackagesPane, checked: Option<usize>, complete: bool) -> String {
+    match checked {
+        Some(n) if complete && n > 0 && p.manager == Some(Manager::Brew) => crate::tr!(
+            "검사한 {n}개에서 알려진 취약점을 찾지 못함 (없다는 보장은 아님)",
+            "No known vulnerabilities in the {n} checked (no guarantee there are none)"
+        ),
+        Some(n) if complete && n > 0 => {
+            crate::tr!(
+                "설치된 {n}개에 대기 중인 보안 업데이트 없음",
+                "No security updates pending for the {n} installed"
+            )
+        }
+        _ => t(
+            "찾은 취약점 없음 · 다 검사하지 못함",
+            "Nothing found, but not all was checked",
+        )
+        .into(),
+    }
+}
+
 /// The title: manager, computer, counts, and what narrows or orders the list.
 pub fn title_text(p: &PackagesPane, width: usize) -> String {
     let mut parts = vec![t("패키지", "Packages").to_string()];
@@ -1212,20 +1443,32 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
         None => t("이 컴퓨터", "this computer").into(),
     });
     if let Some(found) = &p.searched {
-        parts[0] = t("검색", "Search").to_string();
-        parts.push(format!(
-            "/{}",
-            crate::dialog::middle(&sanitize(&found.text), 24)
-        ));
-        parts.push(found_text(p, found));
+        if let Some((_, complete)) = found.audit {
+            parts[0] = t("취약점", "Audit").to_string();
+            parts.push(audit_text(p, found, complete));
+        } else {
+            parts[0] = t("검색", "Search").to_string();
+            parts.push(format!(
+                "/{}",
+                crate::dialog::middle(&sanitize(&found.text), 24)
+            ));
+            parts.push(found_text(p, found));
+        }
     } else if p.error.is_none() && !(p.loading() && p.rows.is_empty()) {
-        let all = p.rows.len();
+        let left_out = p.left_out();
+        let all = p.rows.len() - left_out;
         let count = if p.filter.is_empty() {
             all.to_string()
         } else {
             format!("{}/{all}", p.order.len())
         };
         parts.push(crate::tr!("{count}개", "{count} packages"));
+        if left_out > 0 {
+            parts.push(crate::tr!(
+                "의존성 {left_out}개 숨김 (a)",
+                "{left_out} dependencies hidden (a)"
+            ));
+        }
         parts.push(update_text(p));
     }
     let n = p.selected_count();
@@ -1251,7 +1494,9 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
     if p.loading() {
         parts.push(t("읽는 중", "loading").into());
     }
-    if p.searching() {
+    if p.auditing() {
+        parts.push(t("검사 중", "auditing").into());
+    } else if p.searching() {
         parts.push(t("검색 중", "searching").into());
     }
     if p.checking() {
@@ -1268,6 +1513,7 @@ pub fn hint(
     inside: bool,
     several: bool,
     results: bool,
+    audit: bool,
 ) -> String {
     let out = if inside {
         t("위로", "up")
@@ -1292,6 +1538,8 @@ pub fn hint(
             (6, "f".into(), t("전체", "full")),
             (4, "/".into(), t("거르기", "filter")),
             (3, "u".into(), t("업그레이드", "upgrade")),
+            (15, "a".into(), t("의존성", "dependencies")),
+            (16, "A".into(), t("취약점", "audit")),
             (5, "d".into(), t("삭제", "remove")),
             (2, "i".into(), t("검색", "search")),
             (7, "U".into(), t("전부", "all")),
@@ -1302,6 +1550,9 @@ pub fn hint(
             (14, "y".into(), t("이름 복사", "copy name")),
         ]
     };
+    if audit {
+        items.retain(|i| i.1 != "I");
+    }
     if several && !results {
         items.push((9, "m".into(), t("관리자", "manager")));
     }
@@ -1419,10 +1670,30 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Each with whether it is a warning.
 fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
     let mut notes = p.said.clone();
+    if p.asks_to_send() {
+        notes.insert(
+            0,
+            t(
+                "설치한 formula의 이름과 버전을 OSV.dev에 보냅니다: y 보내기, 다른 키 취소",
+                "Sends installed formula names and versions to OSV.dev: y sends, else cancels",
+            )
+            .into(),
+        );
+    }
     if p.checking() {
         notes.push(t("확인 중… (Esc 취소)", "Checking… (Esc cancels)").into());
     }
-    if p.searching() {
+    if p.auditing() {
+        notes.push(if p.manager == Some(Manager::Brew) {
+            t(
+                "검사 중… 설치한 formula의 이름과 버전을 OSV.dev에 물음 (Esc 취소)",
+                "Checking… asks OSV.dev about installed formulae (Esc cancels)",
+            )
+            .into()
+        } else {
+            t("검사 중… (Esc 취소)", "Checking… (Esc cancels)").into()
+        });
+    } else if p.searching() {
         notes.push(t("검색 중… (Esc 취소)", "Searching… (Esc cancels)").into());
     }
     if let Some(found) = &p.searched {
@@ -1467,7 +1738,11 @@ fn found_lines(p: &Package, there: There, width: usize) -> Vec<String> {
         ),
         sanitize(&p.description),
     ];
+    // only an audit's row has one
+    let mended = p.available.as_deref();
+    let mended = mended.map(|v| format!("{}: {}", t("수정 버전", "Fixed in"), sanitize(v)));
     text.iter()
+        .chain(mended.iter())
         .flat_map(|l| wrap(l, width.saturating_sub(1)))
         .collect()
 }
@@ -1620,6 +1895,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         let message = if let Some(found) = &pane.searched {
             if let Some(e) = &found.error {
                 sanitize(e)
+            } else if let Some((checked, complete)) = found.audit
+                && pane.filter.is_empty()
+            {
+                audit_empty(pane, checked, complete)
             } else if !found.asked {
                 t("검색하지 않음", "Not searched").into()
             } else if !pane.filter.is_empty() {
@@ -1636,7 +1915,17 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         } else if pane.loading() {
             t("읽는 중…", "Loading…").into()
         } else if !pane.filter.is_empty() {
-            t("일치하는 항목 없음", "Nothing matches").into()
+            let needle = pane.filter.to_lowercase();
+            let hidden = |p: &Package| !pane.lists(p) && matches(p, &needle);
+            if pane.rows.iter().any(hidden) {
+                t(
+                    "일치하는 항목 없음 · a 의존성까지 보기",
+                    "Nothing matches · a shows dependencies",
+                )
+                .into()
+            } else {
+                t("일치하는 항목 없음", "Nothing matches").into()
+            }
         } else {
             t("설치된 패키지가 없음", "No packages installed").into()
         };
@@ -1696,6 +1985,7 @@ mod tests {
             pinned: false,
             usable: true,
             versions_of_id: 1,
+            requested: true,
         };
         crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
             assert_eq!(there_text(&p, There::Other("i386")), "i386만");
@@ -1769,6 +2059,7 @@ mod tests {
                 p.details(),
                 p.several(),
                 p.in_results(),
+                p.in_audit(),
             );
             render(f, f.area(), p, &th(), &hint);
         })
@@ -2098,7 +2389,7 @@ mod tests {
     #[test]
     fn packages_hint_names_the_keys_there_are() {
         with_lang(Lang::En, || {
-            let long = hint(200, Some('\\'), false, true, false);
+            let long = hint(200, Some('\\'), false, true, false, false);
             for want in [
                 "Esc close",
                 "Enter details",
@@ -2111,9 +2402,9 @@ mod tests {
             ] {
                 assert!(long.contains(want), "{long}");
             }
-            assert!(!hint(200, None, false, false, false).contains("manager"));
-            assert!(hint(200, None, true, false, false).contains("Esc up"));
-            assert!(hint(12, None, false, false, false).width() <= 12);
+            assert!(!hint(200, None, false, false, false, false).contains("manager"));
+            assert!(hint(200, None, true, false, false, false).contains("Esc up"));
+            assert!(hint(12, None, false, false, false, false).width() <= 12);
         });
     }
 
@@ -2328,5 +2619,63 @@ mod tests {
             .chain(foot.iter().copied())
             .collect();
         assert_eq!(text.lines().collect::<Vec<_>>(), want, "{w}x{h}\n{text}");
+    }
+
+    /// ripgrep and zulu were asked for; freetds (with an update) and the long
+    /// one came with another.
+    fn pulled_in() -> Arc<Fake> {
+        let fake = fake();
+        let formula = |n: &str, asked: bool| {
+            serde_json::json!({"name": n, "full_name": n, "linked_keg": "1",
+                "installed": [{"version": "1", "installed_on_request": asked}]})
+        };
+        let all = [
+            formula("ripgrep", true),
+            formula("freetds", false),
+            formula("zulu", true),
+            formula("libpulled", false),
+        ];
+        *fake.installed.lock().unwrap() = out(
+            0,
+            &serde_json::json!({"formulae": all, "casks": []}).to_string(),
+            "",
+        );
+        fake
+    }
+
+    #[test]
+    fn at_first_only_what_was_asked_for_is_listed() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&pulled_in());
+            assert_eq!(names(&p), ["zulu", "ripgrep"]);
+            let title = title_text(&p, 200);
+            assert!(title.contains("2개 · 의존성 2개 숨김 (a)"), "{title}");
+            // the updates are of all, the hidden ones too
+            assert!(title.contains("업데이트 2개"), "{title}");
+            ch(&mut p, 'a');
+            assert_eq!(names(&p), ["freetds", "zulu", "libpulled", "ripgrep"]);
+            let title = title_text(&p, 200);
+            assert!(title.contains("4개") && !title.contains("숨김"), "{title}");
+            ch(&mut p, 'a');
+            assert_eq!(names(&p), ["zulu", "ripgrep"]);
+            assert!(draw(&mut p, 100, 20).contains("숨김 (a)"));
+        });
+    }
+
+    #[test]
+    fn a_filter_that_only_a_hidden_one_matches_says_how_to_see_it() {
+        with_lang(Lang::Ko, || {
+            let mut p = open(&pulled_in());
+            ch(&mut p, '/');
+            for c in "libp".chars() {
+                ch(&mut p, c);
+            }
+            assert!(names(&p).is_empty());
+            let text = draw(&mut p, 100, 20);
+            assert!(text.contains("a 의존성까지 보기"), "{text}");
+            press(&mut p, KeyCode::Enter);
+            ch(&mut p, 'a');
+            assert_eq!(names(&p), ["libpulled"]);
+        });
     }
 }

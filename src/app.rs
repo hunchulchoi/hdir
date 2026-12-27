@@ -2005,6 +2005,9 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
+    /// The file that says a yes was given to sending names to OSV.dev
+    /// (`None`: it is not kept).
+    pub packages_consent: Option<PathBuf>,
     /// Held once by each list reader (packages, Docker, services, a
     /// server's monitor) still alive, and once by an open services window or
     /// server's monitor, for the readers it starts later. The windows are
@@ -2646,6 +2649,7 @@ impl App {
             services_local: services_glue::default_local(),
             packages: None,
             packages_local: packages_glue::default_local(),
+            packages_consent: packages_glue::default_consent(),
             list_readers: Arc::default(),
             reader_stop: toolwin_glue::READER_STOP,
             cron: None,

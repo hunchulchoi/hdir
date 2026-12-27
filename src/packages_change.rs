@@ -567,6 +567,7 @@ mod tests {
             pinned: false,
             usable: true,
             versions_of_id: 1,
+            requested: true,
         }
     }
     fn f(id: &str) -> Package {

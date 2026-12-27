@@ -119,6 +119,7 @@ mod orphan;
 pub mod owner;
 pub mod packages;
 pub mod packages_ask;
+pub mod packages_audit;
 pub mod packages_change;
 pub mod packages_run;
 pub mod packages_search;

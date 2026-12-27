@@ -15,11 +15,15 @@ use crate::i18n::t;
 use crate::monitor_remote::run_streamed_tail;
 use crate::packages::{
     Kind, Listing, MAX_LINES, Manager, PROGRAMS, Package, PackagesError, apt_index_args,
-    apt_installed_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
+    apt_installed_args, apt_manual_args, apt_unfinished, apt_upgradable_args, brew_fetched_args,
     brew_installed_args, brew_outdated_args, brew_repository_args, classify, dnf_check_args,
-    dnf_holds_args, dnf_installed_args, managers, mark_apt_upgradable, mark_brew_outdated,
-    mark_dnf_updates, parse_age_days, parse_apt_index, parse_apt_installed, parse_brew_installed,
-    parse_dnf_holds, parse_rpm_installed, sort, words,
+    dnf_holds_args, dnf_installed_args, dnf_userinstalled_args, field, managers,
+    mark_apt_upgradable, mark_brew_outdated, mark_dnf_updates, mark_requested, parse_age_days,
+    parse_apt_index, parse_apt_installed, parse_brew_installed, parse_dnf_holds,
+    parse_rpm_installed, sort, words,
+};
+use crate::packages_audit::{
+    Audit, apt_security, brew_vulns_args, dnf_advisories, dnf_advisory_args, parse_brew_vulns,
 };
 use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
@@ -582,6 +586,119 @@ pub fn search(
     Ok(results)
 }
 
+/// What is known to be wrong with what is installed. Blocking: a worker's.
+pub fn audit(
+    r: &dyn Runner,
+    manager: Manager,
+    cancel: &AtomicBool,
+) -> Result<Audit, PackagesError> {
+    let other = |why: &str| Err(PackagesError::Other(why.into()));
+    let closed = || cancel.load(Ordering::SeqCst);
+    let limit = DNF_CHECK_TIMEOUT;
+    match manager {
+        Manager::Winget => other(t(
+            "winget은 취약점 검사를 지원하지 않음",
+            "winget has no way to check for vulnerabilities",
+        )),
+        Manager::Brew => {
+            let out = r.run(&brew_vulns_args(), limit, cancel);
+            if cut(&out.stdout) {
+                return other(t(
+                    "출력이 너무 커서 잘림",
+                    "The output was too long and was cut",
+                ));
+            }
+            // 1: it found something, or could not look at all
+            let read = matches!(out.code, Some(0 | 1))
+                .then(|| parse_brew_vulns(&out.stdout))
+                .flatten();
+            let Some((mut audit, unseen)) = read else {
+                let said = String::from_utf8_lossy(&out.stderr);
+                if said.contains("Unknown command") {
+                    return other(t(
+                        "이 brew에는 vulns 명령이 없음: brew update 후 다시",
+                        "This brew has no vulns command: run brew update",
+                    ));
+                }
+                return Err(match out.code {
+                    Some(0) => PackagesError::Unreadable,
+                    code => classify(code, &said),
+                });
+            };
+            // what brew itself says is missing from its answer
+            let said = String::from_utf8_lossy(&out.stderr);
+            let warned = said.lines().filter_map(|l| l.strip_prefix("Warning: "));
+            audit.notes.extend(warned.map(field));
+            if !unseen.is_empty() {
+                let names = unseen.join(" ");
+                audit
+                    .notes
+                    .push(crate::tr!("검사하지 못함: {names}", "Not checked: {names}"));
+            }
+            audit
+                .notes
+                .push(t("cask는 검사하지 않음", "Casks are not checked").to_string());
+            Ok(audit)
+        }
+        Manager::Apt | Manager::Dnf => {
+            let apt = manager == Manager::Apt;
+            let (list, ask) = if apt {
+                (apt_installed_args(), apt_upgradable_args())
+            } else {
+                (dnf_installed_args(), dnf_advisory_args())
+            };
+            let list = answer(r, &list, READ_TIMEOUT, &[0], cancel)?;
+            let installed = if apt {
+                parse_apt_installed(&list)?
+            } else {
+                parse_rpm_installed(&list)?
+            };
+            if closed() {
+                return other(t("취소됨", "Cancelled"));
+            }
+            let said = answer(r, &ask, limit, &[0], cancel)?;
+            let mut notes = Vec::new();
+            let mut sure = !cut(&list) && !cut(&said);
+            let (rows, unread) = if apt {
+                if let Some(index) = apt_index_note(r, cancel) {
+                    sure &= !index.unsure;
+                    notes.push(index.note);
+                }
+                notes.push(
+                    t(
+                        "apt는 보안 저장소의 새 버전만 앎: 수정판이 없거나 일반 업데이트에 가려진 것은 모름",
+                        "apt only knows of security updates: not of unfixed ones, nor of ones a newer update hides",
+                    )
+                    .to_string(),
+                );
+                apt_security(&installed, &said)
+            } else {
+                notes.push(
+                    t(
+                        "dnf는 저장소의 보안 공지만 앎: 공지가 없는 저장소는 비어 보임",
+                        "dnf only knows the repositories' advisories: without them it is empty",
+                    )
+                    .to_string(),
+                );
+                dnf_advisories(&installed, &said)
+            };
+            if unread > 0 {
+                sure = false;
+                notes.push(crate::tr!(
+                    "{unread}줄을 알아보지 못함",
+                    "{unread} lines were not understood"
+                ));
+            }
+            Ok(Audit {
+                rows,
+                notes,
+                checked: sure.then_some(installed.len()),
+                complete: sure,
+            })
+        }
+    }
+}
+
 /// The output of a command that ended with one of `good`, or why it did not.
 fn answer(
     r: &dyn Runner,
@@ -826,6 +943,24 @@ pub fn fetch(
             Manager::Winget => {}
         }
     }
+    // brew's own list says it, winget does not know it
+    let asked = match manager {
+        Manager::Apt => Some(apt_manual_args()),
+        Manager::Dnf => Some(dnf_userinstalled_args()),
+        Manager::Brew | Manager::Winget => None,
+    };
+    if let Some(argv) = asked
+        && !closed()
+    {
+        let told = answer(r, &argv, READ_TIMEOUT, &[0], cancel)
+            .is_ok_and(|out| !cut(&out) && mark_requested(&mut packages, &out));
+        if !told {
+            notes.push(crate::tr!(
+                "직접 설치한 것을 알 수 없어 의존성까지 모두 보임",
+                "What was asked for is not known: dependencies show too"
+            ));
+        }
+    }
     let unfinished = match manager {
         Manager::Apt => apt_unfinished(&out),
         _ => 0,
@@ -885,6 +1020,10 @@ pub(crate) mod fake {
         pub listed: Mutex<String>,
         /// `winget list`.
         pub winget: Mutex<String>,
+        /// `apt-mark showmanual` and dnf's userinstalled; `None`: it fails.
+        pub manual: Mutex<Option<String>>,
+        /// `brew vulns`.
+        pub vulns: Mutex<CmdOutput>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -934,6 +1073,8 @@ pub(crate) mod fake {
                 casks: Mutex::new(out(0, "", "")),
                 listed: Mutex::new(installed.iter().map(|(n, _)| format!("{n}\n")).collect()),
                 winget: Mutex::default(),
+                manual: Mutex::default(),
+                vulns: Mutex::new(out(1, "", "Error: not set")),
             })
         }
 
@@ -979,6 +1120,12 @@ pub(crate) mod fake {
             if argv[0] == "dpkg-query" {
                 return out(0, &self.apt.lock().unwrap(), "");
             }
+            if argv[0] == "apt-mark" || line.contains("--userinstalled") {
+                return match &*self.manual.lock().unwrap() {
+                    Some(names) => out(0, names, ""),
+                    None => out(1, "", "E: no"),
+                };
+            }
             if argv[0] == "rpm" {
                 return out(0, &self.rpm.lock().unwrap(), "");
             }
@@ -1003,6 +1150,9 @@ pub(crate) mod fake {
             }
             if argv[0] != "brew" {
                 return out(1, "", "E: no");
+            }
+            if argv.get(1).is_some_and(|a| a == "vulns") {
+                return copy(&self.vulns.lock().unwrap());
             }
             while self.hold.load(Ordering::SeqCst) {
                 if cancel.load(Ordering::SeqCst) {
@@ -1264,10 +1414,24 @@ mod tests {
             /// What the `sh` probes answer, and how many there were.
             probe: (i32, &'static str),
             probed: std::sync::atomic::AtomicUsize,
+            /// Every name in the queued lists, as apt-mark and dnf give them.
+            everything: String,
         }
 
         fn seq(a: Vec<CmdOutput>) -> Seq {
+            // all of them were asked for, so no note is added to the others'
+            let mut everything = String::new();
+            for o in &a {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    everything.extend(f.iter().filter(|w| w.len() < 80).map(|w| format!("{w}\n")));
+                    if let [name, .., arch, _] = f[..] {
+                        everything.push_str(&format!("{name}.{arch}\n{name}:{arch}\n"));
+                    }
+                }
+            }
             Seq {
+                everything,
                 answers: Mutex::new(a.into()),
                 asked: Mutex::default(),
                 cancel_at: 0,
@@ -1282,6 +1446,9 @@ mod tests {
                 if argv[0] == "sh" {
                     self.probed.fetch_add(1, Ordering::SeqCst);
                     return out(self.probe.0, self.probe.1, "");
+                }
+                if argv[0] == "apt-mark" || argv.iter().any(|a| a == "--userinstalled") {
+                    return out(0, &self.everything, "");
                 }
                 let mut asked = self.asked.lock().unwrap();
                 asked.push(argv.to_vec());
@@ -2084,6 +2251,7 @@ mod tests {
                 pinned: false,
                 usable: f.usable,
                 versions_of_id: 1,
+                requested: true,
             };
 
             assert_eq!(look("before").0, None);
@@ -2315,6 +2483,7 @@ mod tests {
             pinned: false,
             usable: true,
             versions_of_id: 1,
+            requested: true,
         }])
     }
 
@@ -2458,5 +2627,41 @@ mod tests {
         // not found: as it is, for the terminal to say so
         let other: Vec<String> = ["sudo", "apt-get"].map(String::from).into();
         assert_eq!(local.terminal_argv(&other), ["sudo", "apt-get"]);
+    }
+
+    #[test]
+    fn apt_and_dnf_are_asked_what_was_asked_for() {
+        use super::fake::Fake;
+        let none = AtomicBool::new(false);
+        let apt = Fake::brew(&[], &[]);
+        *apt.apt.lock().unwrap() = "installed\tinstall\tdpkg\tamd64\t1\td\n\
+                                    installed\tinstall\tvim\tamd64\t9\te\n"
+            .into();
+        let rpm = Fake::brew(&[], &[]);
+        *rpm.rpm.lock().unwrap() = "dpkg\t0\t1\t1\tx86_64\td\nvim\t0\t9\t1\tx86_64\te\n".into();
+        for (fake, manager, vim) in [
+            (apt, Manager::Apt, "vim\n"),
+            (rpm, Manager::Dnf, "vim.x86_64\n"),
+        ] {
+            let asked = |l: &Listing| {
+                let mut ids: Vec<bool> = l.packages.iter().map(|p| p.requested).collect();
+                ids.sort();
+                ids
+            };
+            *fake.manual.lock().unwrap() = Some(vim.into());
+            let list = fetch(&*fake, manager, &none).unwrap();
+            assert_eq!(asked(&list), [false, true], "{manager:?}");
+            // not told: everything shows, and why is said
+            *fake.manual.lock().unwrap() = None;
+            let list = fetch(&*fake, manager, &none).unwrap();
+            assert_eq!(asked(&list), [true, true], "{manager:?}");
+            assert!(
+                list.notes
+                    .iter()
+                    .any(|n| n.contains("직접 설치") || n.contains("asked for")),
+                "{:?}",
+                list.notes
+            );
+        }
     }
 }
