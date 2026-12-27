@@ -473,7 +473,10 @@ pub struct Builder {
     name: Matcher,
     hidden: bool,
     needle: Option<Needle>,
+    mask_env: bool,
     lines: HashMap<Vec<u8>, usize>,
+    /// The lines that came of each masked file.
+    secret: HashMap<Vec<u8>, usize>,
     /// Files with more matching lines than [`PER_FILE`].
     pub trimmed: usize,
 }
@@ -484,9 +487,16 @@ impl Builder {
             name,
             hidden,
             needle,
+            mask_env: true,
             lines: HashMap::new(),
+            secret: HashMap::new(),
             trimmed: 0,
         }
+    }
+
+    pub fn with_mask_env(mut self, mask_env: bool) -> Builder {
+        self.mask_env = mask_env;
+        self
     }
 
     pub fn hit(&mut self, rec: Rec) -> Option<Hit> {
@@ -505,19 +515,41 @@ impl Builder {
         if !self.name.filters(&name, rec.is_dir) {
             return None;
         }
-        // the line as the local search reads it (no `\r`, composed) must
-        // match too: the server's tool may differ (`a.` takes the `\r`
-        // of a CRLF line; a text with a newline is two patterns to grep)
-        if let (Some(_), Some(nd), false) = (rec.line, &self.needle, rec.cut) {
-            nd.first(&crate::search::line_text(&rec.text))?;
-        }
+        let secret_env =
+            self.mask_env && !rec.is_dir && crate::env_guard::is_secret_env_name(&name);
+        let masked_text = if secret_env && rec.line.is_some() {
+            let raw = crate::search::line_text(&rec.text);
+            // Remote grep streams individual matching lines without earlier
+            // multiline quote context, so fail closed with `from_middle = true`.
+            let masked = crate::envfile::LineMasker::new(true).mask_line(&raw);
+            // the server stopped at its limit, maybe at values alone: a name
+            // further down is not known of
+            let sent = self.secret.entry(rec.path.clone()).or_insert(0);
+            *sent += 1;
+            if *sent == PER_FILE + 1 {
+                self.trimmed += 1;
+            }
+            if let Some(nd) = &self.needle {
+                // Drop hits that only matched a hidden secret value.
+                nd.first(&masked)?;
+            }
+            Some(masked)
+        } else {
+            // the line as the local search reads it (no `\r`, composed) must
+            // match too: the server's tool may differ (`a.` takes the `\r`
+            // of a CRLF line; a text with a newline is two patterns to grep)
+            if let (Some(_), Some(nd), false) = (rec.line, &self.needle, rec.cut) {
+                nd.first(&crate::search::line_text(&rec.text))?;
+            }
+            None
+        };
         let line = match rec.line {
             None => None,
             Some(n) => {
                 let seen = self.lines.entry(rec.path.clone()).or_insert(0);
                 *seen += 1;
                 if *seen > PER_FILE {
-                    if *seen == PER_FILE + 1 {
+                    if *seen == PER_FILE + 1 && !secret_env {
                         self.trimmed += 1;
                     }
                     return None;
@@ -528,7 +560,7 @@ impl Builder {
         let (line, spans) = match line {
             None => (None, Vec::new()),
             Some(n) => {
-                let text = crate::search::line_text(&rec.text);
+                let text = masked_text.unwrap_or_else(|| crate::search::line_text(&rec.text));
                 let col = self
                     .needle
                     .as_ref()
@@ -562,6 +594,7 @@ pub struct Job {
     pub text: Option<String>,
     pub flags: Flags,
     pub hidden: bool,
+    pub mask_env: bool,
 }
 
 /// Run `job`, sending hits and the end to `tx` (as the local worker does).
@@ -607,7 +640,7 @@ pub(crate) fn run(
         .name("hdir-grep-err".into())
         .spawn(move || read_some(stderr));
     let mut reader = Reader::default();
-    let mut builder = Builder::new(job.name, job.hidden, needle);
+    let mut builder = Builder::new(job.name, job.hidden, needle).with_mask_env(job.mask_env);
     let (mut found, mut capped) = (0usize, false);
     let mut buf = vec![0u8; CHUNK];
     let mut told = false;

@@ -930,6 +930,7 @@ mod tests {
                 away: Arc::new(|_| false),
                 opened: Arc::new(|_| false),
                 folder: None,
+                mask_env: true,
             },
         }
     }

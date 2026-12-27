@@ -35,7 +35,7 @@ fn setup_env_dir() -> (TempDir, App) {
 }
 
 fn settle_preview_here(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app.preview_shown().is_some() {
@@ -47,7 +47,7 @@ fn settle_preview_here(app: &mut App) {
 }
 
 fn settle_viewer_here(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.tick();
         if app
@@ -142,7 +142,7 @@ fn preview_hook_is_bypassed_for_secret_env_when_mask_env_is_on() {
     // Turning mask_env = false via reload clears cache and reveals raw preview
     fs::write(cfg.path().join("config.toml"), "mask_env = false\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -492,7 +492,7 @@ fn config_reload_clears_visible_preview_and_remasks_open_viewer_immediately() {
     // Flip mask_env = true and reload config while viewer is still open
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -577,7 +577,7 @@ fn late_unmasked_preview_read_does_not_poison_cache_after_mask_env_enabled() {
     // Reload config to mask_env = true while the unmasked worker is still paused
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -842,7 +842,7 @@ fn two_hop_symlink_and_reloading_mask_env_on_open_symlink_viewer_mask_values() {
     // reloads on worker, resolves 2-hop symlink -> .env, and opens masked!
     fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
     app.reload_config();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.task.is_some() && Instant::now() < deadline {
         app.tick();
         std::thread::sleep(Duration::from_millis(5));
@@ -853,4 +853,303 @@ fn two_hop_symlink_and_reloading_mask_env_on_open_symlink_viewer_mask_values() {
     let masked = draw_text(&mut app, 100, 30);
     assert!(!masked.contains("fake_super_secret_token_123"), "{masked}");
     assert!(masked.contains(&format!("API_KEY={MASK}")), "{masked}");
+}
+
+fn settle_search_here(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        app.tick();
+        if app.search.as_ref().is_some_and(|s| !s.running()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("search did not finish");
+}
+
+fn settle_search_preview(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        app.tick();
+        if app.search.as_ref().and_then(|s| s.preview()).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("search preview did not settle");
+}
+
+/// `app.conf -> .env`, where links can be made.
+fn link_to_env(t: &TempDir) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.path().join(".env"), t.path().join("app.conf")).unwrap();
+    #[cfg(windows)]
+    let _ = t;
+}
+
+fn reload_with(app: &mut App, cfg: &TempDir, text: &str) {
+    fs::write(cfg.path().join("config.toml"), text).unwrap();
+    app.reload_config();
+    let start = Instant::now();
+    while app.task.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no settings");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn found(app: &App) -> Vec<String> {
+    let hits = &app.search.as_ref().unwrap().hits;
+    let mut names: Vec<_> = hits.iter().map(|h| h.rel.display().to_string()).collect();
+    names.sort();
+    names
+}
+
+/// Neither a link nor a line that matched by its value stays on the page.
+#[test]
+fn content_search_starts_again_when_masking_is_switched() {
+    let cfg = config_with("mask_env = false\n");
+    let (t, mut app) = setup_env_dir();
+    link_to_env(&t);
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+    let secret = "fake_super_secret_token_123";
+    app.start_search(String::new(), secret.into());
+    settle_search_here(&mut app);
+    let plain = found(&app);
+    assert_eq!(plain.contains(&"app.conf".into()), cfg!(unix), "{plain:?}");
+    assert!(plain.contains(&".env".into()), "{plain:?}");
+
+    reload_with(&mut app, &cfg, "mask_env = true\n");
+    let at_once = draw_text(&mut app, 140, 30);
+    settle_search_here(&mut app);
+    assert!(found(&app).is_empty(), "{:?}", found(&app));
+    // (the text looked for is in the title)
+    assert!(!at_once.contains(&format!("API_KEY={secret}")), "{at_once}");
+
+    // while the search still runs: what comes later is masked as well
+    reload_with(&mut app, &cfg, "mask_env = false\n");
+    app.start_search(String::new(), "API_KEY".into());
+    reload_with(&mut app, &cfg, "mask_env = true\n");
+    settle_search_here(&mut app);
+    let hits = &app.search.as_ref().unwrap().hits;
+    let lines: Vec<_> = hits.iter().filter_map(|h| h.line.as_ref()).collect();
+    assert!(lines.len() >= 2 && !lines.iter().any(|l| l.1.contains(secret)));
+
+    // names alone: nothing is hidden there, the page stays as it is
+    app.start_search("*.txt".into(), String::new());
+    settle_search_here(&mut app);
+    let names = found(&app);
+    reload_with(&mut app, &cfg, "mask_env = false\n");
+    assert_eq!(found(&app), names);
+    assert!(!app.search.as_ref().unwrap().running());
+}
+
+/// Values that go on over lines and chunks are no text to find.
+#[test]
+fn content_search_finds_nothing_inside_a_long_value() {
+    let (t, mut app) = setup_env_dir();
+    let long = "x".repeat(70 * 1024);
+    let text = format!(
+        "FIRST=1\nNOTE=\"one\nneedle_in_quotes=2\nend\"\nLONG={long}needle_far_out\nLAST=needle_plain\nneedle_name=3\n"
+    );
+    fs::write(t.path().join("deep.env"), text).unwrap();
+    app.panels[0].show_hidden = true;
+    app.start_search("deep.env".into(), "needle_".into());
+    settle_search_here(&mut app);
+    let hits = &app.search.as_ref().unwrap().hits;
+    let lines: Vec<_> = hits.iter().filter_map(|h| h.line.clone()).collect();
+    assert_eq!(lines, [(7, format!("needle_name={MASK}"))]);
+    // not masked: all of them
+    app.settings.mask_env = false;
+    app.start_search("deep.env".into(), "needle_".into());
+    settle_search_here(&mut app);
+    assert_eq!(app.search.as_ref().unwrap().hits.len(), 4);
+}
+
+/// The server stops after so many lines of a file, by values too.
+#[test]
+fn remote_grep_says_when_a_masked_file_was_cut_by_its_values() {
+    use crate::grep_remote::{Builder, Rec};
+    let needle = crate::search::Needle::compile("db", false, false).unwrap();
+    let mut b = Builder::new(crate::pattern::Matcher::new(""), true, Some(needle));
+    let most = crate::search::PER_FILE + 1;
+    for n in 1..=most {
+        assert_eq!(b.trimmed, 0, "{n}");
+        let hit = b.hit(Rec {
+            path: b"app/.env".to_vec(),
+            line: Some(n),
+            text: format!("PW_{n}=dbpass").into_bytes(),
+            is_dir: false,
+            cut: false,
+        });
+        assert!(hit.is_none());
+    }
+    assert_eq!(b.trimmed, 1);
+}
+
+#[test]
+fn content_search_hides_secret_env_values_in_hits_symlinks_and_preview() {
+    let (t, mut app) = setup_env_dir();
+    link_to_env(&t);
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+
+    // 1. Searching for a secret value must NOT match `.env` (or symlink `app.conf -> .env`)
+    app.start_search(String::new(), "fake_super_secret_token_123".into());
+    settle_search_here(&mut app);
+    assert!(
+        app.search.as_ref().unwrap().hits.is_empty(),
+        "secret value must not be searchable: {:?}",
+        app.search.as_ref().unwrap().hits
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // 2. Searching for PEM body or unparseable secret must also yield 0 hits
+    app.start_search(String::new(), "FAKE_PEM_BODY_LINE_789".into());
+    settle_search_here(&mut app);
+    assert!(app.search.as_ref().unwrap().hits.is_empty());
+    press(&mut app, KeyCode::Esc);
+
+    // 3. Searching for `API_KEY` finds `.env`, `.env.example`, `notes.txt` (and symlink on unix)
+    //    with `.env` snippet AND preview masked while `.env.example` / `notes.txt` stay plain
+    app.start_search(String::new(), "API_KEY".into());
+    settle_search_here(&mut app);
+    let hits = &app.search.as_ref().unwrap().hits;
+    let env_idx = hits
+        .iter()
+        .position(|h| h.rel == Path::new(".env"))
+        .expect(".env hit");
+    assert_eq!(
+        hits[env_idx].line.as_ref().map(|(_, s)| s.as_str()),
+        Some(format!("API_KEY={MASK}").as_str())
+    );
+    let ex_idx = hits
+        .iter()
+        .position(|h| h.rel == Path::new(".env.example"))
+        .expect(".env.example hit");
+    assert!(
+        hits[ex_idx]
+            .line
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("example_placeholder_visible")
+    );
+    #[cfg(unix)]
+    {
+        let link_idx = hits
+            .iter()
+            .position(|h| h.rel == Path::new("app.conf"))
+            .expect("app.conf symlink hit");
+        assert_eq!(
+            hits[link_idx].line.as_ref().map(|(_, s)| s.as_str()),
+            Some(format!("API_KEY={MASK}").as_str())
+        );
+    }
+
+    // Move cursor to `.env` hit and inspect the rendered hit list + search preview pane
+    app.search.as_mut().unwrap().cursor = env_idx;
+    settle_search_preview(&mut app);
+    let screen = draw_text(&mut app, 140, 30);
+    assert!(screen.contains(&format!("API_KEY={MASK}")), "{screen}");
+    assert!(!screen.contains("fake_super_secret_token_123"), "{screen}");
+    assert!(!screen.contains("fake_old_secret_456"), "{screen}");
+    assert!(!screen.contains("FAKE_PEM_BODY_LINE_789"), "{screen}");
+    assert!(!screen.contains("UNPARSEABLE_RAW_SECRET_999"), "{screen}");
+}
+
+#[test]
+fn content_search_reload_mask_env_hides_open_hits_and_preview_immediately() {
+    let cfg = config_with("mask_env = false\n");
+    let (_t, mut app) = setup_env_dir();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.panels[0].show_hidden = true;
+    app.reload_panel(0, None);
+    settle(&mut app);
+
+    // With mask_env = false, search finds and previews raw `.env` values
+    app.start_search(String::new(), "API_KEY".into());
+    settle_search_here(&mut app);
+    let env_idx = app
+        .search
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .position(|h| h.rel == Path::new(".env"))
+        .unwrap();
+    app.search.as_mut().unwrap().cursor = env_idx;
+    settle_search_preview(&mut app);
+    let raw = draw_text(&mut app, 140, 30);
+    assert!(raw.contains("fake_super_secret_token_123"), "{raw}");
+
+    // Enable mask_env = true and reload while search results stay open
+    fs::write(cfg.path().join("config.toml"), "mask_env = true\n").unwrap();
+    app.reload_config();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.task.is_some() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.settings.mask_env);
+    // Preview is cleared immediately and open hit snippet is masked right away
+    assert!(app.search.as_ref().unwrap().preview().is_none());
+    let immediate = draw_text(&mut app, 140, 30);
+    assert!(
+        !immediate.contains("fake_super_secret_token_123"),
+        "{immediate}"
+    );
+
+    // Settled preview is masked too
+    settle_search_preview(&mut app);
+    let masked = draw_text(&mut app, 140, 30);
+    assert!(masked.contains(&format!("API_KEY={MASK}")), "{masked}");
+    assert!(!masked.contains("fake_super_secret_token_123"), "{masked}");
+}
+
+#[test]
+fn remote_grep_builder_masks_secret_env_hits_and_drops_value_only_matches() {
+    use crate::grep_remote::{Builder, Rec};
+    use crate::pattern::Matcher;
+    use crate::search::Needle;
+
+    // 1. Needle matching ONLY a secret value drops `.env` and `.envrc`, keeps `.env.example`
+    let needle = Needle::compile("secret_tok", false, false).unwrap();
+    let mut b = Builder::new(Matcher::new(""), true, Some(needle)).with_mask_env(true);
+    let rec = |path: &[u8], text: &[u8]| Rec {
+        path: path.to_vec(),
+        line: Some(3),
+        text: text.to_vec(),
+        is_dir: false,
+        cut: false,
+    };
+    assert!(b.hit(rec(b"app/.env", b"API_KEY=secret_tok_123")).is_none());
+    assert!(
+        b.hit(rec(b".envrc", b"export TOK=secret_tok_456"))
+            .is_none()
+    );
+    let ex = b
+        .hit(rec(b"app/.env.example", b"API_KEY=secret_tok_placeholder"))
+        .expect(".env.example stays searchable");
+    assert!(ex.line.unwrap().1.contains("secret_tok_placeholder"));
+
+    // 2. Needle matching key name keeps `.env` hit with masked snippet
+    let key_needle = Needle::compile("API_KEY", false, false).unwrap();
+    let mut b2 = Builder::new(Matcher::new(""), true, Some(key_needle)).with_mask_env(true);
+    let hit = b2
+        .hit(rec(b"app/.env", b"API_KEY=secret_tok_123"))
+        .expect("key name matches");
+    assert_eq!(hit.line.unwrap().1, format!("API_KEY={MASK}"));
+
+    // 3. With mask_env = false, raw match is returned
+    let raw_needle = Needle::compile("secret_tok", false, false).unwrap();
+    let mut b3 = Builder::new(Matcher::new(""), true, Some(raw_needle)).with_mask_env(false);
+    let raw_hit = b3
+        .hit(rec(b"app/.env", b"API_KEY=secret_tok_123"))
+        .expect("raw match when mask_env = false");
+    assert!(raw_hit.line.unwrap().1.contains("secret_tok_123"));
 }

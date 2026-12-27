@@ -1164,23 +1164,25 @@ With the log switched off the window says how to switch it on, and old entries s
 
 ### `.env` 값 가리기
 
-`.env`, `.envrc`, `.env.*`, `*.env` 파일(로컬·SSH 원격 패널과 이를 가리키는 심볼릭 링크, 압축 파일 안 모두 포함; 단 하드 링크는 이름만 다르므로 알아볼 수 없음)은 화면 공유나 탐색 중 비밀 값이 노출되지 않도록 미리보기(빠른 보기·개발자 모드·넓은 화면 정보 열)와 F3 뷰어에서 값을 기본으로 가립니다(`••••••••`). `.env.example`·`.env.sample`·`.env.template`·`.env.dist`·`.env.schema`·`.env.defaults`(및 `*.example.env` 같은 템플릿 이름)는 가리지 않습니다.
+`.env`, `.envrc`, `.env.*`, `*.env` 파일(로컬·SSH 원격 패널과 이를 가리키는 심볼릭 링크, 압축 파일 안 모두 포함; 단 하드 링크는 이름만 다르므로 알아볼 수 없음)은 화면 공유나 탐색 중 비밀 값이 노출되지 않도록 미리보기(빠른 보기·개발자 모드·넓은 화면 정보 열), F3 뷰어, 파일 내용 찾기(`Alt+F7`) 결과·미리보기에서 값을 기본으로 가립니다(`••••••••`). `.env.example`·`.env.sample`·`.env.template`·`.env.dist`·`.env.schema`·`.env.defaults`(및 `*.example.env` 같은 템플릿 이름)는 가리지 않습니다.
 
 - **안전 우선(fail-closed)**: `KEY=값`과 `export KEY=값`의 값(빈 값은 그대로; 단 밑줄 없는 8자 이상 비-대문자 빈 키 `S3BUCKET=`·`hostname=` 등은 base64 끝줄 오인을 막기 위해 줄 전체를 가림), 주석 처리된 변수(`# KEY=값`), 그 밖의 주석 줄, 여러 줄 값(따옴표·PEM 키·줄 끝 `\`), 닫히지 않은 따옴표, base64 끝 패딩 줄, 해석할 수 없는 줄, 큰 파일의 중간부터 읽은 창까지 모두 가립니다. `mask_env = true`인 동안 외부 미리보기 훅(`[[preview]]`)도 건너뛰어 원문이 새지 않도록 합니다.
 - **F3 뷰어**: 처음에는 가린 상태로 열리고, `v`(또는 `\ v`, `[keys.viewer]`의 `toggle_env_mask`)로 원문과 가리기 상태를 오갑니다. 가린 상태에서는 `/` 검색이 보이는 키 이름만 찾고(비밀 값은 찾지 않음), JSON 보기(`J`)와 필드 필터(`f`/`&`)는 막힙니다.
 - **`.env` 도구 창**(`\ x E` 또는 명령 팔레트 `Ctrl+E`에서 `env`): 로컬 폴더의 `.env*` 파일을 반대편 패널 자리에 열어 표로 보고 편집합니다(기본 가림). `v`/`V`(한 줄·전체 보기 토글), `a`/`F7`(추가), `e`/`Enter`/`F4`(수정), `t`/`Space`/`F2`(주석 전환), `d`/`F8`/`Delete`(삭제, 취소 기본), `y`/`Y`(값·`KEY=VALUE` 복사, 상태 줄에 값 미표시), `/`(필터, 비밀 파일은 키만 검색), `[`/`]`(파일 전환), `f`(전체 화면), `r`/`F5`(새로고침). 수정 창에는 값이 그대로 보입니다. 저장 시 기존 권한(예: `0640`)을 유지하고, 새로 만드는 파일은 `0600`으로 생성하며(root로 실행하면 폴더 소유자의 것으로 만듦), 외부 변경이 감지되면 덮어쓰지 않고 알립니다. 여러 줄에 걸친 값은 창을 닫고(`q`) 패널에서 `F4` 편집기로 바꾸며, Windows에서 새로 만든 `.env`는 폴더의 권한을 받습니다.
-- **가리지 않는 화면**: 파일 비교(`Ctrl+K`), Git 창의 diff, 파일 내용 찾기 결과(`Alt+F7`), 로그 따라가기(`Shift+F3`), 편집기(`F4`)는 값을 가리지 않습니다.
-- **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시·현재 표시 중인 미리보기·열려 있는 F3 뷰어에 바로 반영됩니다.
+- **파일 내용 찾기(`Alt+F7`)**: `mask_env = true`인 동안 로컬·원격 내용 찾기에서 비밀 `.env` 파일은 가린 줄에서만 일치 여부를 검사하므로 비밀 값으로 검색되지 않으며, 결과 줄과 오른쪽 미리보기 창도 모두 가려 표시됩니다. 서버에서 찾을 때는 앞줄을 알 수 없어 주석 처리된 변수(`# KEY=값`)의 이름은 찾지 않습니다.
+- **가리지 않는 화면**: 파일 비교(`Ctrl+K`), Git 창의 diff, 로그 따라가기(`Shift+F3`), 편집기(`F4`)는 값을 가리지 않습니다.
+- **끄기**: `config.toml`에 `mask_env = false`(기본 `true`)를 넣으세요. 설정을 다시 읽으면 미리보기 캐시·현재 표시 중인 미리보기·열려 있는 F3 뷰어에 바로 반영되고, 열려 있는 내용 찾기는 처음부터 다시 찾습니다.
 
 ### Hiding `.env` values
 
-Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as well as symlinks pointing to them, plus files inside archives; hard links cannot be detected by name) have their values hidden as `••••••••` by default in previews (Quick View, Dev mode, wide-screen info column) and the F3 viewer. Template files ending in `example`, `sample`, `template`, `dist`, `schema` or `defaults` (such as `.env.example` or `app.template.env`) are left plain.
+Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as well as symlinks pointing to them, plus files inside archives; hard links cannot be detected by name) have their values hidden as `••••••••` by default in previews (Quick View, Dev mode, wide-screen info column), the F3 viewer, and content search (`Alt+F7`) results and preview. Template files ending in `example`, `sample`, `template`, `dist`, `schema` or `defaults` (such as `.env.example` or `app.template.env`) are left plain.
 
 - **Fail-closed**: masks values of `KEY=value`, `export KEY=value`, commented assignments (`# KEY=value`), other comment lines, multiline values (quoted strings, PEM blocks, backslash continuations), unclosed quotes, base64 padding tails (for safety, empty non-all-uppercase keys of 8+ chars without `_`, such as `S3BUCKET=` or `hostname=`, are also masked in full), unparseable lines, and mid-file windows of large files. While `mask_env = true`, external preview hooks (`[[preview]]`) are skipped for secret `.env` files (and symlinks to them) so they cannot leak raw output.
 - **F3 viewer**: opens hidden; press `v` (or `\ v`, `toggle_env_mask` under `[keys.viewer]`) to toggle plain text. While hidden, `/` searches only visible text (keys, never hidden values), and JSON mode (`J`) and field filters (`f`/`&`) are disabled.
 - **`.env` tool window** (`\ x E` or `env` in the command palette `Ctrl+E`): opens local `.env*` files in a table beside the files (values hidden by default). Keys: `v`/`V` (reveal one/all), `a`/`F7` (add), `e`/`Enter`/`F4` (edit), `t`/`Space`/`F2` (toggle comment), `d`/`F8`/`Delete` (delete, Cancel default), `y`/`Y` (copy value or `KEY=VALUE`, status never shows the value), `/` (filter; keys only on secret files), `[`/`]` (switch files), `f` (full screen), `r`/`F5` (reload). The edit box shows the value itself. Saving preserves existing permissions (e.g. `0640`), creates new files as `0600` (run as root: owned by the owner of the folder), and refuses to overwrite if the file changed on disk. Values over several lines are changed in the editor (`q`, then `F4` in the panel), and on Windows a new `.env` gets the rights of its folder.
-- **Not masked**: file compare (`Ctrl+K`), Git pane diffs, content search results (`Alt+F7`), log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
-- **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately.
+- **Content search (`Alt+F7`)**: while `mask_env = true`, both local and remote content searches match secret `.env` files only against their masked lines (so secret values cannot be probed or shown in hit lines), and the search result preview pane masks values too. On a server the lines before a match are not known, so names of commented-out variables (`# KEY=value`) are not found there.
+- **Not masked**: file compare (`Ctrl+K`), Git pane diffs, log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
+- **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately; an open content search starts again.
 
 ## 설정
 
