@@ -1,4 +1,5 @@
-//! Quitting while work goes on: the questions, what is ended, what is said.
+//! Quitting while work goes on: what is ended, what is cut short, what is said.
+//! When quitting is refused and "cancel all" are in `quit_glue.rs`.
 
 use super::*;
 
@@ -57,11 +58,6 @@ impl App {
             && !self.quit_asking()
             && !self.quit_block.is_open()
             && !self.cancel_all_asking()
-    }
-
-    /// "Cancel all and quit?" is open.
-    pub(super) fn cancel_all_asking(&self) -> bool {
-        matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })))
     }
 
     /// The person is on the way out, so no job may start: "cancel all and

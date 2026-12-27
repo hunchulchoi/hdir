@@ -1,4 +1,5 @@
-//! Trash and deleting for good.
+//! Trash and deleting for good (Shift+F8). `perm` here is the permanent delete;
+//! permissions are in `perm_glue.rs`.
 
 use super::*;
 

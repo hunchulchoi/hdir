@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// The viewer's bit of `App::windows_in_the_way`.
-const VIEWER_WINDOW: u32 = 1 << 1;
-
 impl App {
     /// F4: queue an edit of the current file; the main loop runs it through
     /// [`App::run_edit`] (it needs the terminal handle).

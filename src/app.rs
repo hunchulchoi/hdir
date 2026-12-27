@@ -876,11 +876,23 @@ enum Ticket {
     Run(u64),
 }
 
+/// The viewer's bit of `App::windows_in_the_way`.
+const VIEWER_WINDOW: u32 = 1 << 1;
+
 /// The name of the full screen view in the way, when nothing else is (see
 /// `App::windows_in_the_way`).
 fn view_name(windows: u32) -> Option<&'static str> {
     (windows == 1).then(|| crate::i18n::t("로그", "log"))
 }
+
+/// The bits of `windows_in_the_way` that are a filter being typed: in the log
+/// follow, and in a tool window.
+const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
+
+/// The bit of `windows_in_the_way` for the Git window's trust screen: its
+/// Enter is an answer, so no question and no job window opens over it, and what
+/// comes by itself (a login, a late editor) waits: the Enter is not for it.
+const TRUST_BIT: u32 = 1 << 29;
 
 /// The bit of `windows_in_the_way` for the panel shell with the keys: what is
 /// typed there answers nothing.
@@ -2167,7 +2179,7 @@ pub struct App {
     /// `visits.toml`.
     pub(crate) visits: crate::frecency::Frecency,
     /// Per panel: the folder being watched and since when (unix seconds):
-    /// it counts as a visit once the user stayed [`VISIT_DWELL_SECS`].
+    /// it counts as a visit once the user stayed `VISIT_DWELL_SECS`.
     visit_watch: [Option<VisitWatch>; 2],
     /// A folder chosen from the popup: counted as soon as the panel is there.
     visit_now: Option<(usize, PathBuf)>,
@@ -3255,6 +3267,7 @@ mod update_glue;
 mod upload_glue;
 mod viewer_glue;
 mod visits_glue;
+mod windows_glue;
 mod work;
 
 #[cfg(test)]

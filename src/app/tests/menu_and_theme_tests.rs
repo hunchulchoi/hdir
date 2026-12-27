@@ -1,4 +1,5 @@
-//! HDIR-16/24: the F9 menu and choosing a theme.
+//! HDIR-16/24: the F9 menu, choosing a theme, icons, and reading the settings again
+//! on a worker.
 
 use super::*;
 
@@ -390,49 +391,4 @@ fn menu_keys_are_remappable() {
     assert!(app.menu.is_some(), "Esc was rebound away");
     press(&mut app, KeyCode::Char('x'));
     assert!(app.menu.is_none());
-}
-
-#[test]
-fn new_app_is_running() {
-    let (_t, app) = fixture();
-    assert!(app.running);
-    assert_eq!(app.active, 0);
-    assert!(!app.shell.is_empty());
-}
-
-#[test]
-fn f10_quits() {
-    let (_t, mut app) = fixture();
-    press(&mut app, KeyCode::F(10));
-    assert!(app.running, "it asks first");
-    press(&mut app, KeyCode::Enter);
-    assert!(!app.running);
-}
-
-#[test]
-fn q_quits() {
-    let (_t, mut app) = fixture();
-    press(&mut app, KeyCode::Char('q'));
-    press(&mut app, KeyCode::Char('y'));
-    assert!(!app.running);
-}
-
-#[test]
-fn repeat_is_handled() {
-    let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
-    app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
-    assert!(!app.running);
-    // with the question on, a Repeat opens it like a press does
-    let (_t, mut app) = fixture();
-    app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
-    assert!(app.running && app.dialog.is_some());
-}
-
-#[test]
-fn other_keys_do_not_quit() {
-    let (_t, mut app) = fixture();
-    press(&mut app, KeyCode::Char('x'));
-    press(&mut app, KeyCode::F(1));
-    press(&mut app, KeyCode::Enter);
-    assert!(app.running);
 }

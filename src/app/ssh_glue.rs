@@ -32,10 +32,6 @@ fn another_made_master(cmd: &dyn Cmd, job: &mut ConnectJob) -> bool {
     false
 }
 
-/// The bits of `windows_in_the_way` that are a filter being typed: in the log
-/// follow, and in a tool window.
-const TYPING_BITS: u32 = (1 << 8) | (1 << 9);
-
 impl App {
     // ---- ssh panels (HDIR-35/43/44) ----
 
@@ -259,88 +255,6 @@ impl App {
     /// open: what is being typed there must not become a password.
     pub fn has_pending_master(&self) -> bool {
         !self.pending_master.is_empty() && self.terminal_free() && self.windows_in_the_way() == 0
-    }
-
-    /// The login, editor or program that waits for the windows to close,
-    /// and how the note says it.
-    fn what_waits(&self) -> Option<(Ticket, String)> {
-        let clean = |name: &OsStr| crate::search_view::clean(&name.to_string_lossy());
-        if let Some(job) = self.pending_master.front()
-            && self.connecting[job.idx] == Some(job.attempt)
-        {
-            let name = crate::search_view::clean(job.name());
-            return Some((
-                Ticket::Login(job.attempt),
-                crate::tr!(
-                    "{name} 연결이 비밀번호 입력을 기다림",
-                    "{name} waits for a password"
-                ),
-            ));
-        }
-        if let Some(ask) = &self.waiting_ask {
-            let name = clean(ask.remote.file_name().unwrap_or_default());
-            return Some((
-                Ticket::Ask(ask.ticket),
-                crate::tr!(
-                    "{name} sudoedit 확인이 기다림",
-                    "The sudoedit question for {name} waits"
-                ),
-            ));
-        }
-        if let Some(w) = &self.waiting_edit
-            && !self.clear_for(w)
-        {
-            let name = clean(&w.job.name);
-            return Some((
-                Ticket::Edit(w.ticket),
-                crate::tr!("{name} 편집기가 기다림", "The editor for {name} waits"),
-            ));
-        }
-        let (ticket, job) = self.waiting_run.as_ref()?;
-        let name = clean(&job.name);
-        Some((
-            Ticket::Run(*ticket),
-            crate::tr!("{name} 실행이 기다림", "{name} waits to be run"),
-        ))
-    }
-
-    /// Say that something waits for the windows to close: once, and again
-    /// when the windows in the way are other ones.
-    pub(super) fn note_waiting(&mut self) -> bool {
-        let windows = self.windows_in_the_way();
-        if windows == 0 {
-            return false;
-        }
-        let Some((ticket, what)) = self.what_waits() else {
-            return false;
-        };
-        if self.waiting_said == Some((ticket, windows)) {
-            return false;
-        }
-        self.waiting_said = Some((ticket, windows));
-        let what = match &self.waiting_instead {
-            Some((t, gone)) if *t == ticket => format!("{gone} · {what}"),
-            _ => what,
-        };
-        let close = match view_name(windows) {
-            Some(view) => crate::tr!(
-                "{view} 화면을 닫으면 계속",
-                "close the {view} view to go on"
-            ),
-            None if windows == SHELL_BIT => crate::i18n::t(
-                "셸에서 파일로 나가면 계속: \\ Tab",
-                "goes on when you leave the shell: \\ Tab",
-            )
-            .to_string(),
-            None if windows & !TYPING_BITS == 0 => crate::i18n::t(
-                "검색·필터 입력을 끝내면 계속: Enter·Esc",
-                "goes on when the search or filter input ends: Enter or Esc",
-            )
-            .to_string(),
-            None => crate::i18n::t("창을 닫으면 계속", "close the window to go on").to_string(),
-        };
-        self.status = Some(format!("{what} ({close})"));
-        true
     }
 
     /// Run the queued `ssh -fN` on the real terminal (password / host key

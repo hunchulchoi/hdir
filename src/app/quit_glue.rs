@@ -407,6 +407,11 @@ impl App {
         self.dialog = Some((dialog, PendingAction::CancelAllQuit { cd, ctx }));
     }
 
+    /// "Cancel all and quit?" is open.
+    pub(super) fn cancel_all_asking(&self) -> bool {
+        matches!(self.dialog, Some((_, PendingAction::CancelAllQuit { .. })))
+    }
+
     /// Ask every job to stop; quit when they have.
     pub(super) fn cancel_all_and_quit(&mut self, cd: bool, ctx: Context) {
         // the waiting ones first: nothing of them may start

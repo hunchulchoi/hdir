@@ -32,7 +32,7 @@
 - `compute()`에는 화면을 하나만 넘긴다. 순서는 로그 따라가기, 그다음 디스크 사용량/모니터/Docker/서비스/예약 작업(서로 배타적이고, 로그를 따라가는 동안 Docker, 서비스, 예약 작업은 가려진다), 마지막이 빠른 보기(다른 화면이 하나도 없을 때만, 지금의 `quick_live`와 같다).
 - Full인 화면은 명령줄이나 빠른 필터가 열려 있으면 Hidden이 되어 패널이 보인다(지금의 `follow_makes_way`).
 - 사용자가 F3 등으로 전체 화면을 고른 것(`pane.full`)은 호출자가 처리한다. `full = pane.full || place == Place::Full`.
-- `term_width < ui::QUICK_VIEW_MIN_WIDTH`를 쓰던 화면 자리(`app.rs`의 `follow_full`, `du_full`, rect 3곳, `monitor_glue`, `services_glue` 2곳, `docker_glue` 2곳)은 `App::no_side()` 하나를 읽는다. `quick_live()`와 `toggle_quick_view`의 60칸 조건과 안내 문구는 지금 그대로 맞다.
+- `term_width < ui::QUICK_VIEW_MIN_WIDTH`를 쓰던 화면 자리(`app/follow_glue.rs`의 `follow_full`, 화면 자리를 정하는 곳들, `monitor_glue`, `services_glue` 2곳, `docker_glue` 2곳)은 `App::no_side()` 하나를 읽는다. `quick_live()`와 `toggle_quick_view`의 60칸 조건과 안내 문구는 지금 그대로 맞다.
 - Tab: 화면이 Full이면 그 화면이 키를 가진다(`follow_takes_keys`). 따라서 Tab은 화면을 닫기 전까지 패널을 바꾸지 않는다. 지금 60칸 미만과 같다. 화면이 없으면 Tab은 반대 패널로 바꾼다.
 - 트리, 뷰어, 검색, 점프, 비교, 폴더 비교, 다운로드 정리, 이름 바꾸기, 팝업은 원래 전체 화면이나 모달이라 영향이 없다.
 - 3열은 화면이 열리면 지금처럼 사라진다. 넓은 화면에서 One을 고르면 3열은 한 패널 옆에 남는다.

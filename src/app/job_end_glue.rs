@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// The bit of `windows_in_the_way` for the Git window's trust screen: its
-/// Enter is an answer, so no question and no job window opens over it, and what
-/// comes by itself (a login, a late editor) waits: the Enter is not for it.
-const TRUST_BIT: u32 = 1 << 29;
-
 /// The lines of the dialog shown when a failed batch could not be put back
 /// completely: what is left under which name, and what to do.
 fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
@@ -354,78 +349,6 @@ impl App {
             ui::tail_width(&j.meta.from, 24),
             ui::tail_width(&j.meta.to, 30)
         )
-    }
-
-    /// Nothing else has the keyboard: no dialog, prompt, command line, page
-    /// or menu a question could take keys from, nor one about to come back.
-    pub(super) fn calm(&self) -> bool {
-        self.windows_in_the_way() == 0
-    }
-
-    /// The windows that have the screen or the keyboard, a bit for each. The
-    /// lowest bit is the full screen log follow (see [`view_name`]). The
-    /// tool windows are not among them: a question opens over those.
-    pub(super) fn windows_in_the_way(&self) -> u32 {
-        [
-            self.follow_full(),
-            self.viewer.is_some(),
-            self.dialog.is_some(),
-            self.under_quit.is_some(),
-            self.cmdline.is_some(),
-            self.filter_input.is_some(),
-            self.tree.is_some(),
-            self.screen.is_some(),
-            self.follow.as_ref().is_some_and(|f| f.core.input.is_some()),
-            self.pane_typing(),
-            self.search.is_some(),
-            self.jump.is_some(),
-            self.palette.is_some(),
-            self.dir_jump.is_some(),
-            // the diff over the Git window is a view inside it
-            self.compare.is_some() && self.git.is_none(),
-            self.dircmp.is_some(),
-            self.cleanup.is_some(),
-            self.rename.is_some(),
-            self.menu.is_some(),
-            self.job_list.is_some(),
-            self.alias_view.is_some(),
-            self.props.open.is_some(),
-            self.server_ui.form.is_some(),
-            self.cron_form.is_some() || self.git_write.form.is_some(),
-        ]
-        .iter()
-        .rev()
-        .fold(0, |bits, &open| (bits << 1) | u32::from(open))
-            | if self.git.as_ref().is_some_and(GitPane::asks) {
-                TRUST_BIT
-            } else {
-                0
-            }
-            | if self.shell_takes_keys() {
-                SHELL_BIT
-            } else {
-                0
-            }
-            | if self.jobwin.is_open() || self.quit_block.is_open() {
-                jobwin_glue::WINDOW_BIT
-            } else {
-                0
-            }
-    }
-
-    fn faillog_typing(&self) -> bool {
-        self.faillog_takes_keys() && self.faillog.as_ref().is_some_and(|p| p.typing())
-    }
-
-    /// A filter is being typed in a tool window.
-    pub(super) fn pane_typing(&self) -> bool {
-        self.git_typing()
-            || self.faillog_typing()
-            || (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
-            || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
-            || (self.packages_takes_keys() && self.packages.as_ref().is_some_and(|p| p.typing()))
-            || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
-            || self.tool_log().is_some_and(FollowPane::typing)
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then

@@ -68,7 +68,9 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes choi@am
 | 파일 | 역할 |
 |---|---|
 | `main.rs`, `cli.rs`, `term.rs` | 인자(`--cwd-file`, START_DIR), 이벤트 루프, 터미널 init/restore/suspend (`term::reenter`로 커서 질의 없이 복귀) |
-| `app.rs` | 앱 상태·키 디스패치·BgTask·job·dialog·각종 플로우 (가장 큼) |
+| `app.rs` | 앱의 상태(`struct App`)와 만드는 곳, `PendingAction`·`BgTask`처럼 여러 곳이 쓰는 타입 |
+| `app/*_glue.rs` | 주제별 `impl App`. 첫 줄 설명에 맡은 일이 있다. 키는 `input_glue.rs`, 패널 동작은 `action_glue.rs`, 확인 창의 답은 `dialog_glue.rs`, 끝난 작업은 `tick_glue.rs`·`job_end_glue.rs`, 화면은 `draw_glue.rs` |
+| `app/tests/` | 앱 전체 테스트. 주제별 파일, 같이 쓰는 도우미는 `mod.rs` |
 | `panel.rs`, `loader.rs`, `vfs.rs` | 패널 목록·탐색, 비동기 로딩(패널당 1+1, 최대 4), Local/Ssh Vfs |
 | `fs_ops.rs`, `platform.rs`, `job.rs`, `undo.rs` | 안전한 복사·이동(O_EXCL 임시, no-replace rename, 백업), 플랫폼 원시 함수, 워커, undo |
 | `trash.rs` | OS 휴지통만 사용 (Linux `trash::os_limited`, macOS Finder) |

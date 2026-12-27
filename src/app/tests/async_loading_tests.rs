@@ -1,4 +1,4 @@
-//! Folders are read on workers.
+//! What a tick brings: folders read on workers, disk space, the clock.
 
 use super::*;
 
@@ -185,4 +185,30 @@ fn load_failure_shows_error_status_and_keeps_cwd() {
     settle(&mut app);
     assert_eq!(app.panels[0].cwd, root);
     assert!(app.status.as_deref().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn the_classic_clock_redraws_once_its_minute_passes() {
+    fn at_9() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(9 * 60)
+    }
+    fn at_9_30s() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(9 * 60 + 30)
+    }
+    fn at_10() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(10 * 60)
+    }
+    let (_t, mut app) = fixture_job();
+    app.clock = at_9;
+    assert!(!app.tick(), "nothing shown yet");
+    draw_app(&mut app, 80, 24);
+    app.clock = at_9_30s;
+    assert!(!app.tick(), "same minute");
+    app.clock = at_10;
+    assert!(app.tick(), "the clock moved on");
+    draw_app(&mut app, 80, 24);
+    assert!(!app.tick());
+    app.mode = crate::config::Mode::Dev;
+    app.clock = at_9;
+    assert!(!app.tick(), "Dev shows no clock");
 }

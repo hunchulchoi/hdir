@@ -1,4 +1,5 @@
-//! System monitors that take the terminal over.
+//! A system monitor of its own (`btop`, `top`) that takes the terminal over. The
+//! monitor beside the files is in `monitor_glue.rs`.
 
 use super::*;
 
