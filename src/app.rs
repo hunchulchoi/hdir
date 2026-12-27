@@ -1518,6 +1518,10 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
+    /// Import a Windows Terminal JSON theme from the clipboard and apply it.
+    ThemeImport {
+        mode: Mode,
+    },
     TrashList {
         panel: usize,
     },
@@ -1545,6 +1549,7 @@ impl BgKind {
             | BgKind::RemoteRename { .. }
             | BgKind::RemoteDelete { .. }
             | BgKind::ThemeSave { .. }
+            | BgKind::ThemeImport { .. }
             | BgKind::TrashRestore { .. }
             | BgKind::TrashPurge { .. } => true,
             BgKind::RemoteFetch { .. }
@@ -1569,6 +1574,7 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
+    ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
     TrashRestore(RestoreResult, usize, TrashListing),
@@ -2124,6 +2130,8 @@ pub struct App {
     pub launcher: SharedLauncher,
     /// Text detection for Enter on a file without a rule; tests inject fakes.
     pub text_probe: TextProbe,
+    /// Reads plain text from the OS clipboard (injectable for tests).
+    pub(crate) clipboard_read: fn(Duration) -> Result<String, String>,
     pending_run: Option<RunJob>,
     /// The new version check (HDIR-268); `None` until real start-up turns
     /// it on ([`App::enable_update_check`]), so tests never have one.
@@ -2757,6 +2765,7 @@ impl App {
             menu: None,
             launcher: launcher::system_launcher(),
             text_probe: Arc::new(probe_text),
+            clipboard_read: crate::clipboard::read_text,
             pending_run: None,
             update: None,
             pending_update: None,

@@ -1430,11 +1430,11 @@ macOS 터미널은 시스템 언어가 영어면 `LANG=en_US.UTF-8`이라 영어
 
 ### 테마
 
-내장 테마: `mdir`(기본, 검은 목록과 청록 막대), `mdir-blue`(예전 hdir의 파란 화면), `mdir-red`, `mdir-green`, `dark`, `light`.
+내장 테마: `mdir`(기본, 검은 목록과 청록 막대), `mdir-blue`(예전 hdir의 파란 화면), `mdir-red`, `mdir-green`, `dark`, `light`, `dracula`, `night-owl`, `nord`, `tokyo-night`, `gruvbox-dark` (외부 팔레트 출처·MIT 라이선스는 [`themes/THIRD_PARTY_LICENSES.md`](themes/THIRD_PARTY_LICENSES.md) 참고).
 
 클래식 화면은 위에서부터 F2~F9 막대, 패널별 경로, 목록(오른쪽에 스크롤바), 파일·폴더 수와 남은 용량, 현재 항목 정보·오늘 날짜·시각·F1/F10 순서입니다. 목록 열은 화면이 좁아지면 시간, 날짜, 확장자 순으로 빠집니다.
 
-사용자 테마는 설정 폴더의 `themes/*.toml`에 둡니다(예: `~/.config/hdir/themes/my-blue.toml`). 같은 이름이면 내장 테마보다 우선합니다. `base`를 지정하면 적지 않은 색은 그 테마에서 가져옵니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
+사용자 테마는 설정 폴더의 `themes/*.toml` 또는 [Windows Terminal 테마](https://windowsterminalthemes.dev) 형식의 `themes/*.json`으로 둡니다(예: `~/.config/hdir/themes/my-blue.toml`, `~/.config/hdir/themes/cobalt2.json`). JSON은 단일 테마 객체, 테마 배열(`themes.json`), Windows Terminal `settings.json`의 `"schemes"` 배열(`//`·`/* */` 주석과 끝 쉼표, UTF-8 BOM 포함)을 모두 지원하며, 사이트에서 **Get theme**으로 복사한 뒤 `F9 → 테마 선택 → + 클립보드에서 테마 가져오기`로 바로 저장하고 적용할 수도 있습니다(SSH 원격 세션 안에서 실행할 때는 hdir이 도는 서버의 클립보드를 읽습니다). 같은 이름이면 내장 테마보다 우선합니다. TOML에서 `base`를 지정하면 적지 않은 색은 그 테마(내장·사용자 TOML·사용자 JSON 포함)에서 가져옵니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
 
 <!-- example: themes/my-blue.toml -->
 ```toml
@@ -1454,6 +1454,12 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### Themes
+
+Built-in themes: `mdir` (default), `mdir-blue`, `mdir-red`, `mdir-green`, `dark`, `light`, `dracula`, `night-owl`, `nord`, `tokyo-night`, `gruvbox-dark` (see [`themes/THIRD_PARTY_LICENSES.md`](themes/THIRD_PARTY_LICENSES.md) for upstream MIT notices).
+
+User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.json`, compatible with [windowsterminalthemes.dev](https://windowsterminalthemes.dev)) inside the config directory. JSON files accept a single scheme object, an array of schemes (`themes.json`), or a Windows Terminal `settings.json` with `"schemes"` (including UTF-8 BOM, `//`/`/* */` comments, and trailing commas). You can also copy a scheme via **Get theme** and choose `F9 → Choose theme → + Import theme from clipboard` to save and apply it immediately without overwriting unrelated files (note: when running `hdir` over SSH, clipboard import reads the server's clipboard). A user theme overrides a built-in of the same name, and a TOML theme's `base` can inherit from built-in, user TOML, or user JSON themes.
 
 ### 오프라인 모드 (폐쇄망)
 
