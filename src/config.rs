@@ -954,17 +954,35 @@ fn failure_log_in_broken(dir: &Path) -> bool {
         .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
 }
 
+/// The text of a file that need not be UTF-8: UTF-16 where it says so, as
+/// Windows PowerShell writes what is sent to a file, or else with what cannot
+/// be read replaced (a comment in another encoding spoils the file, not the
+/// lines in plain letters).
+fn any_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let unit: fn([u8; 2]) -> u16 = match bytes {
+        [0xFF, 0xFE, ..] => u16::from_le_bytes,
+        [0xFE, 0xFF, ..] => u16::from_be_bytes,
+        _ => return String::from_utf8_lossy(bytes),
+    };
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| unit(*b)).collect();
+    String::from_utf16_lossy(&units).into()
+}
+
 /// `offline_mode` of a config that could not be taken whole, or not even be
 /// parsed: on where a line of it may mean so. `None`: it cannot be read.
 pub(crate) fn offline_in_broken(dir: &Path) -> Option<bool> {
-    let bytes = match std::fs::read(config_file(dir)) {
+    let path = config_file(dir);
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(e) if no_file(&path, &e) => return Some(false),
         Err(_) => return None,
     };
-    // (a comment in another encoding spoils the file, not this line)
-    let text = String::from_utf8_lossy(&bytes);
+    let text = any_text(&bytes);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    // (UTF-16 that does not say so, or no text at all)
+    if text.contains('\0') {
+        return Some(true);
+    }
     if let Ok(table) = toml::from_str::<toml::Table>(text) {
         let on = resolve_offline_mode(table.get("offline_mode"));
         return Some(on.unwrap_or(true));
@@ -2191,10 +2209,36 @@ cmd = "x {}"
         )
         .unwrap();
         assert!(load_settings(Some(tmp.path())).offline);
+        // UTF-16, as `'offline_mode = true' > config.toml` writes in Windows
+        // PowerShell
+        for (line, on) in [
+            ("offline_mode = true\r\n", true),
+            ("lang = \"ko\"\r\n", false),
+        ] {
+            let units = || "\u{FEFF}".encode_utf16().chain(line.encode_utf16());
+            let le: Vec<u8> = units().flat_map(u16::to_le_bytes).collect();
+            let be: Vec<u8> = units().flat_map(u16::to_be_bytes).collect();
+            for bytes in [le, be] {
+                std::fs::write(tmp.path().join("config.toml"), bytes).unwrap();
+                assert_eq!(load_settings(Some(tmp.path())).offline, on, "{line}");
+            }
+            // without the mark it is not looked into
+            let bare: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            std::fs::write(tmp.path().join("config.toml"), bare).unwrap();
+            assert!(load_settings(Some(tmp.path())).offline, "{line}");
+        }
         // it is there and cannot be read (a folder: no rights are needed)
         std::fs::remove_file(tmp.path().join("config.toml")).unwrap();
         std::fs::create_dir(tmp.path().join("config.toml")).unwrap();
         assert!(load_settings(Some(tmp.path())).offline);
+        // a link to where nothing is, such as a drive that is not there
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(tmp.path().join("config.toml")).unwrap();
+            let gone = tmp.path().join("gone").join("config.toml");
+            std::os::unix::fs::symlink(gone, tmp.path().join("config.toml")).unwrap();
+            assert!(load_settings(Some(tmp.path())).offline);
+        }
     }
 
     #[test]
