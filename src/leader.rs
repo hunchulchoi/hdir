@@ -350,6 +350,7 @@ impl Cmd {
                     )
             }
             (Context::Env, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 7 | 8),
+            (Context::Env, Cmd::Letter(c)) => matches!(c, 'S' | 'I' | 'P'),
             (Context::Env, Cmd::Action(a)) => {
                 moves(a)
                     || matches!(
@@ -1216,6 +1217,9 @@ fn env_menu() -> Group {
         kk('d', 8, "삭제", "Delete"),
         named('/', A::Filter, "거르기", "Filter"),
         kk('r', 5, "새로고침", "Reload"),
+        letter('S', ".env.example 맞추기", "Match .env.example"),
+        letter('I', ".gitignore에 추가", "Add to .gitignore"),
+        letter('P', "나만 보게 (권한)", "Only me (rights)"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }

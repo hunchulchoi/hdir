@@ -80,9 +80,122 @@ pub fn is_secret_env_resolved(path: &Path) -> bool {
         .is_some_and(|real| is_secret_env_path(&real))
 }
 
+/// The `.gitignore` rule for exactly the file `rel` (from the folder of that
+/// `.gitignore`): anchored there, with all that a rule reads otherwise
+/// escaped. `None` for a name that no line can hold.
+pub fn ignore_rule(rel: &Path) -> Option<String> {
+    let mut rule = String::new();
+    for part in rel.components() {
+        let name = part.as_os_str().to_str()?;
+        if name.contains(['\n', '\r']) {
+            return None;
+        }
+        let first = rule.is_empty();
+        rule.push('/');
+        for (i, c) in name.chars().enumerate() {
+            if matches!(c, '\\' | '*' | '?' | '[') || (first && i == 0 && matches!(c, '!' | '#')) {
+                rule.push('\\');
+            }
+            rule.push(c);
+        }
+    }
+    // git drops the spaces at the end of a line unless each is escaped
+    let body = rule.trim_end_matches(' ').len();
+    let spaces = rule.len() - body;
+    rule.truncate(body);
+    rule.push_str(&"\\ ".repeat(spaces));
+    (!rule.is_empty()).then_some(rule)
+}
+
+/// Said where [`ignore_rule`] has none.
+pub fn no_ignore_rule() -> String {
+    crate::i18n::t(
+        "줄바꿈이 있거나 UTF-8이 아닌 이름은 .gitignore에 적을 수 없음",
+        "A name with a line break or not UTF-8 cannot be written in .gitignore",
+    )
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ignore_rule_is_anchored_and_escaped() {
+        for (rel, rule) in [
+            (".env", "/.env"),
+            ("a/b/.env", "/a/b/.env"),
+            ("a*b?[c].env", r"/a\*b\?\[c].env"),
+            ("!x.env", r"/\!x.env"),
+            ("#x.env", r"/\#x.env"),
+            ("x.env  ", r"/x.env\ \ "),
+            ("내 설정/it's \"q\".env", "/내 설정/it's \"q\".env"),
+        ] {
+            assert_eq!(
+                ignore_rule(Path::new(rel)).as_deref(),
+                Some(rule),
+                "{rel:?}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            ignore_rule(Path::new(r"a\b.env")).as_deref(),
+            Some(r"/a\\b.env")
+        );
+    }
+
+    #[test]
+    fn a_name_no_line_can_hold_has_no_ignore_rule() {
+        for rel in ["a\nb.env", "a\rb.env", "d\n/.env", ""] {
+            assert_eq!(ignore_rule(Path::new(rel)), None, "{rel:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff.env");
+            assert_eq!(ignore_rule(Path::new(name)), None);
+        }
+    }
+
+    /// git itself says what each rule hides.
+    #[cfg(unix)]
+    #[test]
+    fn git_hides_each_escaped_name_and_no_other() {
+        let Some(repo) = crate::git_run::testrepo::repo() else {
+            return;
+        };
+        let hidden = |name: &str| {
+            let done = std::process::Command::new("git")
+                .envs(crate::gitstat::testgit::alone())
+                .arg("-C")
+                .arg(repo.path())
+                .args(["check-ignore", "-q", "--no-index", "--", name])
+                .status()
+                .unwrap();
+            match done.code() {
+                Some(0) => true,
+                Some(1) => false,
+                other => panic!("check-ignore {name:?}: {other:?}"),
+            }
+        };
+        // each with a name that the unescaped or unanchored line would hide
+        for (name, other) in [
+            (".env", "sub/.env"),
+            ("a*b.env", "aXb.env"),
+            ("q?.env", "qX.env"),
+            ("[x].env", "x.env"),
+            ("!bang.env", "bang.env"),
+            ("#hash.env", "hash.env"),
+            ("tail.env ", "tail.env"),
+            (r"back\slash.env", "backslash.env"),
+            ("공백 이름's.env", "sub/공백 이름's.env"),
+        ] {
+            let rule = ignore_rule(Path::new(name)).unwrap();
+            crate::git_run::testrepo::write(repo.path(), ".gitignore", &format!("{rule}\n"));
+            assert!(hidden(name), "{name:?} by {rule:?}");
+            assert!(!hidden(other), "{other:?} by {rule:?}");
+        }
+    }
 
     #[test]
     fn detects_secret_env_names_case_insensitively() {

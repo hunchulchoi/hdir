@@ -40,7 +40,11 @@ fn settle_env(app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         app.tick();
-        let busy = app.env.as_ref().is_some_and(|p| p.loading() || p.busy()) || app.env_writing();
+        let busy = app
+            .env
+            .as_ref()
+            .is_some_and(|p| p.loading() || p.asking_git() || p.busy())
+            || app.env_writing();
         if !busy {
             return;
         }
@@ -358,11 +362,11 @@ impl crate::env_run::EnvRunner for Gated {
             .recv_timeout(Duration::from_secs(20));
         self.fake.write(path, expected, bytes)
     }
-    fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
-        self.fake.tighten_permissions(path)
+    fn set_private(&self, path: &Path, mode: u32) -> Result<Option<u32>, String> {
+        self.fake.set_private(path, mode)
     }
-    fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
-        self.fake.append_gitignore(repo_top, pattern)
+    fn add_ignore_rule(&self, top: &Path, rel: &Path) -> Result<crate::env_run::Added, String> {
+        self.fake.add_ignore_rule(top, rel)
     }
 }
 
@@ -586,11 +590,11 @@ fn a_writer_that_dies_leaves_the_form_with_an_error() {
         ) -> Result<crate::env_run::Written, crate::env_run::WriteError> {
             panic!("the writer dies (on purpose)")
         }
-        fn tighten_permissions(&self, path: &Path) -> Result<u32, String> {
-            self.0.tighten_permissions(path)
+        fn set_private(&self, path: &Path, mode: u32) -> Result<Option<u32>, String> {
+            self.0.set_private(path, mode)
         }
-        fn append_gitignore(&self, repo_top: &Path, pattern: &str) -> Result<bool, String> {
-            self.0.append_gitignore(repo_top, pattern)
+        fn add_ignore_rule(&self, top: &Path, rel: &Path) -> Result<crate::env_run::Added, String> {
+            self.0.add_ignore_rule(top, rel)
         }
     }
     let (_t, mut app) = setup_local_env(&[]);
@@ -722,12 +726,12 @@ fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
 
     let screen = draw_text(&mut app, 100, 24);
     assert!(
-        screen.contains("G:gitignore!"),
+        screen.contains("I:무시안됨!"),
         "expected gitignore warning:\n{screen}"
     );
 
     // Bare Enter cancels without creating .gitignore
-    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('I'));
     assert!(matches!(
         app.dialog,
         Some((_, PendingAction::EnvGitignore { .. }))
@@ -737,7 +741,7 @@ fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
     assert!(!repo.path().join(".gitignore").exists());
 
     // Confirm adds `/services/api/.env.local` to repo root .gitignore and clears warning
-    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('I'));
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Enter);
     settle_env(&mut app);
@@ -746,12 +750,12 @@ fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
     assert_eq!(gi, "/services/api/.env.local\n");
     let after = draw_text(&mut app, 100, 24);
     assert!(
-        !after.contains("G:gitignore!"),
+        !after.contains("I:무시안됨!"),
         "warning should clear:\n{after}"
     );
 
-    // Pressing G again reports already ignored (no dialog)
-    press(&mut app, KeyCode::Char('G'));
+    // Pressing I again reports already ignored (no dialog)
+    press(&mut app, KeyCode::Char('I'));
     assert!(app.dialog.is_none());
 
     // Tracked .env shows tracked warning and warns about `git rm --cached`
@@ -766,13 +770,15 @@ fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
         tracked_screen.contains("git추적!") || tracked_screen.contains("tracked!"),
         "{tracked_screen}"
     );
-    press(&mut app2, KeyCode::Char('G'));
+    press(&mut app2, KeyCode::Char('I'));
     assert!(matches!(
         app2.dialog,
         Some((_, PendingAction::EnvGitignore { .. }))
     ));
     let dlg_text = draw_text(&mut app2, 100, 24);
     assert!(dlg_text.contains("git rm --cached"), "{dlg_text}");
+    let said = format!("{:?}", app2.dialog.as_ref().map(|(d, _)| d));
+    assert!(said.contains("기록") && said.contains("바꾸"), "{said}");
     press(&mut app2, KeyCode::Esc);
 
     // Untrusted repo config (fsmonitor) must NOT execute programs and must skip cleanly
@@ -797,8 +803,8 @@ fn gitignore_guard_detects_unignored_tracked_and_skips_untrusted_repos() {
         !marker.exists(),
         "fsmonitor must never execute in untrusted repo"
     );
-    press(&mut app3, KeyCode::Char('G'));
-    assert!(app3.dialog.is_none(), "must refuse G in untrusted repo");
+    press(&mut app3, KeyCode::Char('I'));
+    assert!(app3.dialog.is_none(), "must refuse I in untrusted repo");
 }
 
 #[cfg(unix)]
@@ -819,7 +825,7 @@ fn permissions_guard_warns_cancels_on_enter_and_tightens_0640_to_0600() {
     press(&mut app, KeyCode::Char('P'));
     assert!(matches!(
         app.dialog,
-        Some((_, PendingAction::EnvPermissions(_)))
+        Some((_, PendingAction::EnvPermissions { .. }))
     ));
     let dlg = draw_text(&mut app, 100, 24);
     assert!(
@@ -849,4 +855,270 @@ fn permissions_guard_warns_cancels_on_enter_and_tightens_0640_to_0600() {
     press(&mut app, KeyCode::Char('P'));
     assert!(app.dialog.is_none());
     assert!(app.status.is_some());
+}
+
+#[test]
+fn g_goes_to_the_end_with_the_vim_preset_and_i_is_the_key_of_gitignore() {
+    let (_t, mut app, _) = fake_env("A=1\nB=2\nC=3\n");
+    app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+    press(&mut app, KeyCode::Char('G'));
+    assert!(
+        app.dialog.is_none() && app.status.is_none(),
+        "{:?}",
+        app.status
+    );
+    assert_eq!(app.env.as_ref().unwrap().cursor, 2);
+    // (no git over the fake: the key tells why)
+    press(&mut app, KeyCode::Char('I'));
+    assert_eq!(app.status.as_deref(), Some("Git 저장소가 아님"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_changed_while_the_question_stands_is_left_and_shown() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, mut app) = setup_local_env(&[(".env", "A=1\n")]);
+    let p = t.path().join(".env");
+    let set = |mode| fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o440);
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('P'));
+    let asked = format!("{:?}", app.dialog.as_ref().map(|(d, _)| d));
+    assert!(asked.contains("0400") && !asked.contains("0600"), "{asked}");
+    set(0o644);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    assert_eq!(
+        fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let screen = draw_text(&mut app, 100, 24);
+    assert!(screen.contains("0644!"), "the mode there now:\n{screen}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_no_gitignore_line_can_hold_gets_a_notice_and_no_question() {
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    fs::write(repo.path().join(".env.a\nb"), "A=1\n").unwrap();
+    let mut app = App::new(repo.path().to_path_buf(), repo.path().to_path_buf());
+    app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('I'));
+    assert!(app.dialog.is_none(), "{:?}", app.status);
+    let why = app.status.clone().unwrap_or_default();
+    assert!(why.contains(".gitignore"), "{why}");
+}
+
+#[test]
+fn the_leader_menu_has_s_i_and_p_and_says_why_one_does_nothing() {
+    use crate::leader::Cmd;
+    // a private file, no example of it, and no git
+    let (_t, mut app, _) = fake_env("A=1\n");
+    let why = |app: &App, c| app.why_not_cmd(Context::Env, Cmd::Letter(c));
+    assert_eq!(why(&app, 'S'), None);
+    assert_eq!(why(&app, 'I').as_deref(), Some("Git 저장소가 아님"));
+    assert!(why(&app, 'P').is_some());
+
+    for (key, label) in [
+        ('S', ".env.example"),
+        ('I', ".gitignore"),
+        ('P', "나만 보게 (권한)"),
+    ] {
+        press(&mut app, KeyCode::Char('\\'));
+        let menu = draw_text(&mut app, 100, 30);
+        assert!(menu.contains(label), "{key}:\n{menu}");
+        app.status = None;
+        press(&mut app, KeyCode::Char(key));
+        if key == 'S' {
+            assert!(matches!(app.dialog, Some((_, PendingAction::EnvSync(_)))));
+            press(&mut app, KeyCode::Esc);
+        } else {
+            assert!(app.dialog.is_none());
+            // (the reason, the same as the key itself gives)
+            let said = app.status.take();
+            assert_eq!(said, why(&app, key), "{key}");
+        }
+    }
+}
+
+#[test]
+fn a_later_bang_rule_is_told_instead_of_added() {
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let rules = "/.env\n!/.env\n";
+    fs::write(repo.path().join(".env"), "A=1\n").unwrap();
+    fs::write(repo.path().join(".gitignore"), rules).unwrap();
+    let mut app = App::new(repo.path().to_path_buf(), repo.path().to_path_buf());
+    app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('I'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("아직 무시되지 않음"), "{said}");
+    assert!(!said.contains("추가함"), "{said}");
+}
+
+/// Unignored, open to others and without an example: the fullest strip.
+#[cfg(unix)]
+#[test]
+fn the_warnings_stand_whole_in_38_and_80_columns_in_both_languages() {
+    use crate::i18n::{Lang, with_lang};
+    use std::os::unix::fs::PermissionsExt;
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let p = repo.path().join(".env");
+    fs::write(&p, "A=sec1\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    for (lang, want) in [
+        (Lang::Ko, ["I:무시안됨!", "P:0644!", "S:example없음"]),
+        (Lang::En, ["I:not ignored!", "P:0644!", "S:no example"]),
+    ] {
+        with_lang(lang, || {
+            let mut app = App::new(repo.path().to_path_buf(), repo.path().to_path_buf());
+            app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+            let _ = draw_text(&mut app, 80, 24);
+            app.panel_action(Action::Env);
+            settle_env(&mut app);
+            // beside the files: 38 columns inside; then the whole screen
+            for full in [false, true] {
+                let screen = draw_text(&mut app, 80, 24);
+                for badge in want {
+                    assert!(screen.contains(badge), "{badge} {full}:\n{screen}");
+                }
+                assert!(!screen.contains("sec1"), "{screen}");
+                press(&mut app, KeyCode::Char('f'));
+            }
+        });
+    }
+}
+
+#[test]
+fn s_i_and_p_wait_for_a_save_and_for_a_reload() {
+    let (_t, mut app) = setup_local_env(&[]);
+    let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
+    fake.set_mode(&app.panels[0].cwd.join(".env"), 0o644);
+    let (go, gate) = std::sync::mpsc::channel();
+    app.env_local = Some(std::sync::Arc::new(Gated {
+        fake,
+        go: std::sync::Mutex::new(gate),
+    }));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    let refused = |app: &mut App, want: &str| {
+        for c in ['S', 'I', 'P'] {
+            app.status = None;
+            press(app, KeyCode::Char(c));
+            assert!(app.dialog.is_none(), "{c}");
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.contains(want), "{c}: {said}");
+        }
+    };
+    press(&mut app, KeyCode::Char('t'));
+    refused(&mut app, "저장 중");
+    go.send(()).unwrap();
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('r'));
+    refused(&mut app, "읽는 중");
+    settle_env(&mut app);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancelled_s_i_or_p_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let p = repo.path().join(".env");
+    fs::write(&p, "A=1\n").unwrap();
+    fs::write(repo.path().join(".env.example"), "B=2\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut app = App::new(repo.path().to_path_buf(), repo.path().to_path_buf());
+    app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    for c in ['S', 'I', 'P'] {
+        // Enter is on Cancel; Esc leaves too
+        for way in [KeyCode::Enter, KeyCode::Esc] {
+            press(&mut app, KeyCode::Char(c));
+            assert!(app.dialog.is_some(), "{c}: {:?}", app.status);
+            press(&mut app, way);
+            assert!(app.dialog.is_none(), "{c}");
+            settle_env(&mut app);
+        }
+    }
+    assert_eq!(fs::read_to_string(&p).unwrap(), "A=1\n");
+    let example = fs::read_to_string(repo.path().join(".env.example")).unwrap();
+    assert_eq!(example, "B=2\n");
+    assert!(!repo.path().join(".gitignore").exists());
+    assert_eq!(
+        fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+/// The rule of `I` for a file below a `.gitignore` of its own.
+#[test]
+fn i_writes_to_the_nearest_gitignore_and_git_then_ignores_the_file() {
+    let Some(repo) = crate::git_run::testrepo::repo() else {
+        return;
+    };
+    let sub = repo.path().join("a/b");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(repo.path().join("a/.gitignore"), "x\n").unwrap();
+    fs::write(sub.join(".env"), "A=1\n").unwrap();
+    let mut app = App::new(sub.clone(), sub.clone());
+    app.git_reader = Some(std::sync::Arc::new(crate::git_run::testrepo::reader()));
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('I'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    let rules = fs::read_to_string(repo.path().join("a/.gitignore")).unwrap();
+    assert_eq!(rules, "x\n/b/.env\n");
+    assert!(!repo.path().join(".gitignore").exists());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("추가함"), "{said}");
+    press(&mut app, KeyCode::Char('I'));
+    assert!(app.dialog.is_none(), "ignored by now");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_question_of_p_on_a_link_names_the_file_it_leads_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, mut app) = setup_local_env(&[("real-secrets", "A=1\n")]);
+    let target = t.path().join("real-secrets");
+    let link = t.path().join(".env");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    app.panel_action(Action::Env);
+    settle_env(&mut app);
+    press(&mut app, KeyCode::Char('P'));
+    let asked = format!("{:?}", app.dialog.as_ref().map(|(d, _)| d));
+    let real = fs::canonicalize(&target).unwrap();
+    assert!(asked.contains(&real.display().to_string()), "{asked}");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    settle_env(&mut app);
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }

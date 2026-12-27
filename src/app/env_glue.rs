@@ -74,7 +74,8 @@ impl App {
         self.env_outcome(out);
     }
 
-    /// An entry of the `.env` pane's leader menu: an action or an F key.
+    /// An entry of the `.env` pane's leader menu: an action, an F key or a
+    /// letter.
     pub(super) fn env_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
         let Some(pane) = self.env.as_mut() else {
@@ -84,6 +85,10 @@ impl App {
             Cmd::Action(a) => pane.act(a),
             Cmd::Key(n) => pane.key(
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
+            Cmd::Letter(c) => pane.key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
                 &self.settings.keymap,
             ),
             _ => return,
@@ -141,7 +146,7 @@ impl App {
         self.dialog = Some((dialog, PendingAction::EnvSync(Box::new(ask.change))));
     }
 
-    /// `.gitignore` confirmation (`G`) where Cancel is default.
+    /// `.gitignore` confirmation (`I`) where Cancel is default.
     fn ask_env_gitignore(&mut self, ask: GitignoreAsk) {
         let dialog = Dialog::choice_with_default(
             t(".gitignore에 추가", "Add to .gitignore"),
@@ -155,7 +160,7 @@ impl App {
             dialog,
             PendingAction::EnvGitignore {
                 repo_top: ask.repo_top,
-                pattern: ask.pattern,
+                rel: ask.rel,
             },
         ));
     }
@@ -166,14 +171,21 @@ impl App {
             t(".env 권한 변경", "Tighten .env permissions"),
             ask.message,
             vec![
-                t("0600으로 변경", "Set 0600").into(),
+                {
+                    let now = ask.mode & 0o600;
+                    crate::tr!("{now:04o}(으)로 변경", "Set {now:04o}")
+                },
                 t("취소", "Cancel").into(),
             ],
             1,
         )
         .reflow();
         self.status = None;
-        self.dialog = Some((dialog, PendingAction::EnvPermissions(ask.path)));
+        let pending = PendingAction::EnvPermissions {
+            path: ask.path,
+            mode: ask.mode,
+        };
+        self.dialog = Some((dialog, pending));
     }
 
     /// Start a background write on the open `.env` pane.
@@ -185,17 +197,17 @@ impl App {
         }
     }
 
-    pub(super) fn run_env_gitignore(&mut self, repo_top: PathBuf, pattern: String) {
+    pub(super) fn run_env_gitignore(&mut self, repo_top: PathBuf, rel: PathBuf) {
         if let Some(pane) = self.env.as_mut()
-            && !pane.start_gitignore(repo_top, pattern)
+            && !pane.start_gitignore(repo_top, rel)
         {
             self.status = Some(env_view::busy().into());
         }
     }
 
-    pub(super) fn run_env_permissions(&mut self, path: PathBuf) {
+    pub(super) fn run_env_permissions(&mut self, path: PathBuf, mode: u32) {
         if let Some(pane) = self.env.as_mut()
-            && !pane.start_permissions(path)
+            && !pane.start_permissions(path, mode)
         {
             self.status = Some(env_view::busy().into());
         }
@@ -305,7 +317,7 @@ impl App {
                 PendingAction::EnvDelete(_)
                     | PendingAction::EnvSync(_)
                     | PendingAction::EnvGitignore { .. }
-                    | PendingAction::EnvPermissions(_)
+                    | PendingAction::EnvPermissions { .. }
             ))
         );
         if asks {

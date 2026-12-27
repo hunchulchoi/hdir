@@ -355,9 +355,12 @@ pub enum PendingAction {
     EnvSync(Box<crate::env_view::Change>),
     EnvGitignore {
         repo_top: PathBuf,
-        pattern: String,
+        rel: PathBuf,
     },
-    EnvPermissions(PathBuf),
+    EnvPermissions {
+        path: PathBuf,
+        mode: u32,
+    },
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and

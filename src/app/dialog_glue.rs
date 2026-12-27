@@ -804,14 +804,14 @@ impl App {
                 self.run_env_write(*change)
             }
             (PendingAction::EnvSync(_), _) => {}
-            (PendingAction::EnvGitignore { repo_top, pattern }, DialogResult::Chosen(0)) => {
-                self.run_env_gitignore(repo_top, pattern)
+            (PendingAction::EnvGitignore { repo_top, rel }, DialogResult::Chosen(0)) => {
+                self.run_env_gitignore(repo_top, rel)
             }
             (PendingAction::EnvGitignore { .. }, _) => {}
-            (PendingAction::EnvPermissions(path), DialogResult::Chosen(0)) => {
-                self.run_env_permissions(path)
+            (PendingAction::EnvPermissions { path, mode }, DialogResult::Chosen(0)) => {
+                self.run_env_permissions(path, mode)
             }
-            (PendingAction::EnvPermissions(_), _) => {}
+            (PendingAction::EnvPermissions { .. }, _) => {}
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
                 self.clear_failures(seen)
             }

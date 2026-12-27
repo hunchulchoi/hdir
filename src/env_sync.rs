@@ -1,5 +1,5 @@
-//! Pure `.env` <-> `.env.example` key diffing, sync planning, and `.gitignore`
-//! pattern helpers (`HDIR-440`).
+//! Pure `.env` <-> `.env.example` key diffing, sync planning, and appending to
+//! `.gitignore` (`HDIR-440`).
 //!
 //! No IO lives here. Secret values and raw `.env` comments are NEVER copied
 //! into `.env.example` (only key names with empty `KEY=` placeholders via
@@ -166,10 +166,16 @@ pub fn plan_sync(
     };
 
     if current_is_secret {
-        if let Some(plan) = make_missing()? {
-            return Ok(Some(plan));
+        match make_missing() {
+            Ok(Some(plan)) => Ok(Some(plan)),
+            Ok(None) => Ok(make_extra()),
+            // none of the missing can be copied: the other way still can
+            Err(why) => {
+                let skipped = d.missing.len();
+                let other = make_extra().map(|plan| SyncPlan { skipped, ..plan });
+                other.map(Some).ok_or(why)
+            }
         }
-        Ok(make_extra())
     } else {
         if let Some(plan) = make_extra() {
             return Ok(Some(plan));
@@ -178,40 +184,35 @@ pub fn plan_sync(
     }
 }
 
-/// Apply `plan` to build updated file bytes, preserving untouched lines, BOM,
+/// Apply `plan` to build updated file bytes (and how many entries it adds), preserving untouched lines, BOM,
 /// and per-line endings. Refuses if the target file ends with an unclosed quote.
 pub fn build_sync_bytes(
     plan: &SyncPlan,
     secret_doc: &EnvDoc,
     example_doc: Option<&EnvDoc>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     match plan.direction {
         SyncDirection::MissingToEnv => {
             let ex = example_doc.ok_or_else(|| "missing template".to_string())?;
             let mut next = secret_doc.clone();
-            next.add_from(ex, &plan.source_indices)?;
-            Ok(next.serialize().into_bytes())
+            let added = next.add_from(ex, &plan.source_indices)?;
+            Ok((next.serialize().into_bytes(), added))
         }
         SyncDirection::ExtraToExample { .. } => {
             let mut next = example_doc.cloned().unwrap_or_else(|| EnvDoc::parse(""));
-            next.add_names(secret_doc, &plan.source_indices)?;
-            Ok(next.serialize().into_bytes())
+            let added = next.add_names(secret_doc, &plan.source_indices)?;
+            Ok((next.serialize().into_bytes(), added))
         }
     }
 }
 
-/// Repo-relative `.gitignore` pattern for a secret `.env` file (`rel` is
-/// relative to the repository root).
-pub fn gitignore_pattern(rel: &Path) -> String {
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.len() <= 1 {
-        parts.into_iter().next().unwrap_or_else(|| ".env".into())
-    } else {
-        format!("/{}", parts.join("/"))
-    }
+/// A line of `.gitignore` as git reads it: without the spaces at its end,
+/// but with an escaped one (behind an odd number of backslashes).
+fn as_git_reads(line: &str) -> &str {
+    let body = line.trim_end_matches(' ');
+    let backslashes = body.len() - body.trim_end_matches('\\').len();
+    let kept = usize::from(backslashes % 2 == 1 && body.len() < line.len());
+    &line[..body.len() + kept]
 }
 
 /// Append `pattern` to `.gitignore` bytes, preserving existing EOL style.
@@ -224,15 +225,18 @@ pub fn append_gitignore_bytes(existing: Option<&[u8]>, pattern: &str) -> Option<
         .strip_prefix('/')
         .map(str::to_string)
         .unwrap_or_else(|| format!("/{pattern}"));
-    for line in text.lines() {
-        let trimmed = line.trim();
+    for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
+        let trimmed = as_git_reads(line);
         if trimmed == pattern || trimmed == alt {
             return None;
         }
     }
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = raw.to_vec();
-    if !out.is_empty() && !out.ends_with(b"\n") && !out.ends_with(b"\r") {
+    if out.ends_with(b"\r") {
+        // git ends no line at a lone one
+        out.push(b'\n');
+    } else if !out.is_empty() && !out.ends_with(b"\n") {
         out.extend_from_slice(eol.as_bytes());
     }
     out.extend_from_slice(pattern.as_bytes());
@@ -273,7 +277,8 @@ mod tests {
         assert_eq!(plan1.direction, SyncDirection::MissingToEnv);
         assert_eq!(plan1.keys, vec!["MISSING_KEY"]);
         let bytes1 =
-            String::from_utf8(build_sync_bytes(&plan1, &secret, Some(&example)).unwrap()).unwrap();
+            String::from_utf8(build_sync_bytes(&plan1, &secret, Some(&example)).unwrap().0)
+                .unwrap();
         assert!(bytes1.ends_with("# DISABLED_KEY=old\nMISSING_KEY=placeholder # example note\n"));
 
         // Generating new .env.example from secret .env copies ONLY key names (no values, no comments!)
@@ -290,7 +295,7 @@ mod tests {
             plan2.direction,
             SyncDirection::ExtraToExample { create: true }
         );
-        let bytes2 = String::from_utf8(build_sync_bytes(&plan2, &secret, None).unwrap()).unwrap();
+        let bytes2 = String::from_utf8(build_sync_bytes(&plan2, &secret, None).unwrap().0).unwrap();
         assert_eq!(bytes2, "API_KEY=\nexport EXTRA_KEY=\n");
         assert!(!bytes2.contains("hunter2"));
         assert!(!bytes2.contains("super_secret_123"));
@@ -299,22 +304,73 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_pattern_and_append_are_idempotent_and_preserve_eol() {
-        assert_eq!(gitignore_pattern(Path::new(".env")), ".env");
-        assert_eq!(
-            gitignore_pattern(Path::new("services/api/.env.local")),
-            "/services/api/.env.local"
-        );
-
+    fn appending_a_rule_is_idempotent_and_preserves_eol() {
         let created = append_gitignore_bytes(None, ".env").unwrap();
         assert_eq!(created, b".env\n");
 
         // Already present (exact or with leading `/`) -> None
         assert!(append_gitignore_bytes(Some(b".env\n"), ".env").is_none());
         assert!(append_gitignore_bytes(Some(b"/.env\n"), ".env").is_none());
+        assert!(append_gitignore_bytes(Some(b"\xef\xbb\xbf.env  \n"), "/.env").is_none());
+        // (git reads another name in these)
+        assert!(append_gitignore_bytes(Some(b"  .env\n"), "/.env").is_some());
+        assert!(append_gitignore_bytes(Some(b"/x\\ \n"), "/x").is_some());
 
         // Appends after missing trailing newline and preserves CRLF
         let crlf = append_gitignore_bytes(Some(b"target/\r\n*.log"), ".env.local").unwrap();
         assert_eq!(crlf, b"target/\r\n*.log\r\n.env.local\r\n");
+    }
+
+    fn planned(secret: &str, example: &str) -> Result<Option<SyncPlan>, &'static str> {
+        plan_sync(
+            true,
+            Path::new("/app/.env"),
+            Path::new("/app/.env.example"),
+            &EnvDoc::parse(secret),
+            Some(&EnvDoc::parse(example)),
+        )
+    }
+
+    #[test]
+    fn the_count_is_of_what_was_really_added() {
+        let example = EnvDoc::parse("A=1\nB=\"two\nlines\"\n");
+        let secret = EnvDoc::parse("");
+        let mut plan = planned("", "A=1\n").unwrap().unwrap();
+        // one more than can be copied
+        plan.source_indices = vec![0, 1];
+        plan.keys = vec!["A".into(), "B".into()];
+        let (_, added) = build_sync_bytes(&plan, &secret, Some(&example)).unwrap();
+        assert_eq!(added, 1);
+    }
+
+    #[test]
+    fn missing_entries_that_cannot_be_copied_do_not_hide_the_other_direction() {
+        let example = "B=\"two\nlines\"\n";
+        let plan = planned("OWN=1\n", example).unwrap().unwrap();
+        assert_eq!(
+            plan.direction,
+            SyncDirection::ExtraToExample { create: false }
+        );
+        assert_eq!((plan.keys, plan.skipped), (vec!["OWN".to_string()], 1));
+        // with nothing the other way the reason is told
+        assert_eq!(planned("", example), Err("multiline_only"));
+    }
+
+    #[test]
+    fn a_rule_gets_a_line_of_its_own_after_a_lone_carriage_return() {
+        let add = |old: &[u8]| append_gitignore_bytes(Some(old), "/.env").unwrap();
+        assert_eq!(add(b"a\r"), b"a\r\n/.env\n");
+        assert_eq!(add(b"a\r\nb\r"), b"a\r\nb\r\n/.env\r\n");
+    }
+
+    #[test]
+    fn a_space_after_two_backslashes_is_one_git_drops() {
+        let there = |line: &[u8]| append_gitignore_bytes(Some(line), r"/x\\").is_none();
+        // the pair is one backslash of the name, so the spaces are dropped
+        assert!(there(b"/x\\\\ \n"));
+        assert!(there(b"/x\\\\  \n"));
+        // three: the first space behind them belongs to the name
+        assert!(!there(b"/x\\\\\\ \n"));
+        assert!(append_gitignore_bytes(Some(b"/x\\\\\\  \n"), r"/x\\\ ").is_none());
     }
 }

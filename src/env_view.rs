@@ -5,8 +5,9 @@
 //! All disk reads and writes run on worker threads via [`EnvRunner`].
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ratatui::Frame;
@@ -18,7 +19,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
-use crate::env_run::{ContentHash, EnvFileEntry, EnvRunner, EnvSnapshot, WriteError, Written};
+use crate::env_guard::{ignore_rule, no_ignore_rule};
+use crate::env_run::{
+    Added, ContentHash, EnvFileEntry, EnvRunner, EnvSnapshot, WriteError, Written,
+};
 use crate::env_sync::{self, SyncDiff, SyncDirection};
 use crate::envfile::{EnvDoc, LineKind, MASK, is_valid_key, way_out};
 use crate::git_run::{self, EnvGitStatus};
@@ -95,18 +99,22 @@ pub struct SyncAsk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitignoreAsk {
     pub repo_top: PathBuf,
-    pub pattern: String,
+    /// The file, from the top of the work tree.
+    pub rel: PathBuf,
     pub message: Vec<String>,
 }
 
-/// Confirmation prompt payload before tightening Unix permissions to `0600`.
+/// Confirmation prompt payload before `P`: only the owner's read and write
+/// stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermsAsk {
     pub path: PathBuf,
+    /// The mode the question shows.
+    pub mode: u32,
     pub message: Vec<String>,
 }
 
-/// Completed background auxiliary action (`G` `.gitignore` or `P` permissions).
+/// Completed background auxiliary action (`I` `.gitignore` or `P` permissions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuxDone {
     pub status: Result<String, String>,
@@ -150,13 +158,22 @@ impl PendingWrite {
     }
 }
 
+/// Ends a git question when it is dropped: nobody waits for its answer.
+#[derive(Default)]
+struct StopGit(Arc<AtomicBool>);
+
+impl Drop for StopGit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Result of a background discovery + file read.
 struct Loaded {
     files: Vec<EnvFileEntry>,
     tab: usize,
     snapshot: Result<EnvSnapshot, String>,
     counterpart: Option<EnvSnapshot>,
-    git_status: EnvGitStatus,
 }
 
 /// What the app must do after a key press in [`EnvPane`].
@@ -377,6 +394,73 @@ impl EnvForm {
     }
 }
 
+/// What the status says once `I` has written.
+fn ignore_done(done: &Added) -> String {
+    let safe = sanitize(&done.rule);
+    if done.added {
+        crate::tr!(".gitignore에 추가함: {safe}", "Added to .gitignore: {safe}")
+    } else {
+        crate::tr!(
+            "이미 .gitignore에 있음: {safe}",
+            "Already in .gitignore: {safe}"
+        )
+    }
+}
+
+/// What it says instead, when git then tells that the rule has not done it.
+fn ignore_verdict(done: &Added, now: &EnvGitStatus) -> Option<String> {
+    let safe = sanitize(&done.rule);
+    match now {
+        EnvGitStatus::NotIgnored { .. } => Some(crate::tr!(
+            "아직 무시되지 않음: {safe} (뒤의 ! 규칙 확인)",
+            "Still not ignored: {safe} (check for a later ! rule)"
+        )),
+        EnvGitStatus::Tracked { .. } => Some(crate::tr!(
+            "{safe} 있음, 하지만 git이 계속 추적 중 (git rm --cached)",
+            "{safe} is there, but git still tracks the file (git rm --cached)"
+        )),
+        _ => None,
+    }
+}
+
+/// The question of `I` for the file `rel` of the work tree `repo_top`.
+fn ask_ignore(repo_top: &Path, rel: &Path, tracked: bool) -> Outcome {
+    if ignore_rule(rel).is_none() {
+        return Outcome::Notice(no_ignore_rule());
+    }
+    let safe = sanitize(&rel.display().to_string());
+    let mut message = Vec::new();
+    if tracked {
+        message.push(crate::tr!(
+            "경고: '{safe}'은 이미 Git이 추적 중입니다.",
+            "Warning: '{safe}' is already tracked by Git."
+        ));
+        message.push(
+            t(
+                "추적 해제는 git rm --cached로 직접 해야 합니다.",
+                "Untrack it yourself with git rm --cached.",
+            )
+            .into(),
+        );
+        message.push(
+            t(
+                "비밀 값은 이미 git 기록에 남아 있으니 값을 바꾸세요.",
+                "The secrets are in the git history: change them.",
+            )
+            .into(),
+        );
+    }
+    message.push(crate::tr!(
+        "'{safe}'을 무시하는 규칙을 .gitignore에 추가할까요?",
+        "Add a rule to .gitignore that ignores '{safe}'?"
+    ));
+    Outcome::AskGitignore(GitignoreAsk {
+        repo_top: repo_top.to_path_buf(),
+        rel: rel.to_path_buf(),
+        message,
+    })
+}
+
 /// Message shown while a background save is still in flight.
 pub fn busy() -> &'static str {
     t("저장 중입니다…", "Saving…")
@@ -404,6 +488,14 @@ pub struct EnvPane {
     reveal_all: bool,
     revealed_item: Option<usize>,
     load_rx: Option<Receiver<Loaded>>,
+    /// git's answer about the file of the last load, which comes after it.
+    git_rx: Option<Receiver<EnvGitStatus>>,
+    /// What git says after `I`, when the status has to say something else
+    /// than that the rule was added.
+    verdict_rx: Option<Receiver<String>>,
+    /// For the question behind `git_rx` and the one behind `verdict_rx`.
+    git_stop: StopGit,
+    verdict_stop: StopGit,
     write_rx: Option<PendingWrite>,
     aux_rx: Option<Receiver<AuxDone>>,
     aux_done: Option<AuxDone>,
@@ -414,7 +506,11 @@ pub struct EnvPane {
     error: Option<String>,
     counterpart: Option<EnvSnapshot>,
     sync_diff: Option<SyncDiff>,
-    git_status: EnvGitStatus,
+    /// Why `S` has nothing to do with what was read: the menu asks on every
+    /// frame.
+    sync_why: Option<String>,
+    /// `None`: git has not answered yet.
+    git_status: Option<EnvGitStatus>,
     git_reader: Arc<git_run::Reader>,
     config_dir: Option<PathBuf>,
     runner: Arc<dyn EnvRunner>,
@@ -453,6 +549,10 @@ impl EnvPane {
             reveal_all: false,
             revealed_item: None,
             load_rx: None,
+            git_rx: None,
+            verdict_rx: None,
+            git_stop: StopGit::default(),
+            verdict_stop: StopGit::default(),
             write_rx: None,
             aux_rx: None,
             aux_done: None,
@@ -461,7 +561,8 @@ impl EnvPane {
             error: None,
             counterpart: None,
             sync_diff: None,
-            git_status: EnvGitStatus::NotRepo,
+            sync_why: None,
+            git_status: None,
             git_reader,
             config_dir,
             runner,
@@ -472,6 +573,12 @@ impl EnvPane {
 
     pub fn loading(&self) -> bool {
         self.load_rx.is_some()
+    }
+
+    /// git has not said yet what it thinks of the file shown, or of a rule
+    /// that was just added.
+    pub fn asking_git(&self) -> bool {
+        self.git_rx.is_some() || self.verdict_rx.is_some()
     }
 
     pub fn busy(&self) -> bool {
@@ -537,10 +644,14 @@ impl EnvPane {
         let git_reader = Arc::clone(&self.git_reader);
         let config_dir = self.config_dir.clone();
         let (tx, rx) = mpsc::channel();
+        let (git_tx, git_rx) = mpsc::channel();
+        // (the question of the load before is dropped with its flag)
+        self.git_stop = StopGit::default();
+        let stop = Arc::clone(&self.git_stop.0);
         let _ = std::thread::Builder::new()
             .name("hdir-env-read".into())
             .spawn(move || {
-                let loaded = match runner.discover(&dir) {
+                let (loaded, ask_git) = match runner.discover(&dir) {
                     Ok(files) => {
                         let tab = prefer_name
                             .as_deref()
@@ -576,32 +687,38 @@ impl EnvPane {
                         } else {
                             None
                         };
-                        let git_status = if active_is_secret
-                            && snapshot.as_ref().is_ok_and(|s| s.exists)
-                        {
-                            git_reader.check_env_git(&dir, &path, config_dir.as_deref(), &|| false)
-                        } else {
-                            EnvGitStatus::NotRepo
-                        };
-                        Loaded {
+                        let ask_git = (active_is_secret
+                            && snapshot.as_ref().is_ok_and(|s| s.exists))
+                        .then_some(path);
+                        let loaded = Loaded {
                             files,
                             tab,
                             snapshot,
                             counterpart,
-                            git_status,
-                        }
+                        };
+                        (loaded, ask_git)
                     }
-                    Err(e) => Loaded {
-                        files: Vec::new(),
-                        tab: 0,
-                        snapshot: Err(e),
-                        counterpart: None,
-                        git_status: EnvGitStatus::NotRepo,
-                    },
+                    Err(e) => {
+                        let loaded = Loaded {
+                            files: Vec::new(),
+                            tab: 0,
+                            snapshot: Err(e),
+                            counterpart: None,
+                        };
+                        (loaded, None)
+                    }
                 };
                 let _ = tx.send(loaded);
+                // git is asked afterwards: the rows do not wait for it
+                let status = ask_git.map_or(EnvGitStatus::NotRepo, |path| {
+                    git_reader.check_env_git(&dir, &path, config_dir.as_deref(), &|| {
+                        stop.load(Ordering::Relaxed)
+                    })
+                });
+                let _ = git_tx.send(status);
             });
         self.load_rx = Some(rx);
+        self.git_rx = Some(git_rx);
     }
 
     fn reload(&mut self) {
@@ -635,7 +752,8 @@ impl EnvPane {
         self.snapshot = None;
         self.counterpart = None;
         self.sync_diff = None;
-        self.git_status = EnvGitStatus::NotRepo;
+        self.sync_why = None;
+        self.git_status = None;
         self.reveal_all = false;
         self.revealed_item = None;
     }
@@ -643,16 +761,12 @@ impl EnvPane {
     /// The file could not be read.
     fn fail(&mut self, why: String) {
         self.forget();
+        self.git_rx = None;
         self.replaced = true;
         self.error = Some(why);
     }
 
-    fn show(
-        &mut self,
-        snap: EnvSnapshot,
-        counterpart: Option<EnvSnapshot>,
-        git_status: EnvGitStatus,
-    ) {
+    fn show(&mut self, snap: EnvSnapshot, counterpart: Option<EnvSnapshot>) {
         if self
             .snapshot
             .as_ref()
@@ -678,10 +792,19 @@ impl EnvPane {
             Some(env_sync::diff(&sec_doc, Some(&self.doc)))
         };
         self.counterpart = counterpart;
-        self.git_status = git_status;
+        self.git_status = None;
         self.snapshot = Some(snap);
         self.error = None;
+        self.note_sync();
         self.clamp_cursor();
+    }
+
+    /// Work out once what [`Self::why_not`] says of `S`.
+    fn note_sync(&mut self) {
+        self.sync_why = match self.sync_question() {
+            Outcome::Notice(why) => Some(why),
+            _ => None,
+        };
     }
 
     /// The end of a write of our own: what was written is what is there now.
@@ -699,6 +822,7 @@ impl EnvPane {
                 // (the lines below it have moved up)
                 self.revealed_item = None;
             }
+            self.note_sync();
             self.clamp_cursor();
         }
         self.refresh();
@@ -715,7 +839,7 @@ impl EnvPane {
                     self.files = loaded.files;
                     self.tab = loaded.tab;
                     match loaded.snapshot {
-                        Ok(snap) => self.show(snap, loaded.counterpart, loaded.git_status),
+                        Ok(snap) => self.show(snap, loaded.counterpart),
                         Err(e) => self.fail(e),
                     }
                     changed = true;
@@ -729,6 +853,21 @@ impl EnvPane {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        // (only once the content it is about is shown)
+        if self.load_rx.is_none()
+            && let Some(rx) = &self.git_rx
+        {
+            let answer = match rx.try_recv() {
+                Ok(status) => Some(status),
+                Err(TryRecvError::Disconnected) => Some(EnvGitStatus::Unknown),
+                Err(TryRecvError::Empty) => None,
+            };
+            if answer.is_some() {
+                self.git_rx = None;
+                self.git_status = answer;
+                changed = true;
+            }
+        }
         let done = self.write_rx.as_ref().and_then(PendingWrite::poll);
         if let Some(done) = &done {
             self.write_rx = None;
@@ -739,9 +878,8 @@ impl EnvPane {
             match rx.try_recv() {
                 Ok(aux) => {
                     self.aux_rx = None;
-                    if aux.status.is_ok() {
-                        self.refresh();
-                    }
+                    // (also after a refusal: it says that something is new)
+                    self.refresh();
                     self.aux_done = Some(aux);
                     changed = true;
                 }
@@ -753,6 +891,24 @@ impl EnvPane {
                     });
                     changed = true;
                 }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        // (after the app has been told of the write itself)
+        if self.aux_rx.is_none()
+            && self.aux_done.is_none()
+            && let Some(rx) = &self.verdict_rx
+        {
+            match rx.try_recv() {
+                Ok(said) => {
+                    self.verdict_rx = None;
+                    self.aux_done = Some(AuxDone {
+                        status: Ok(said),
+                        reload_panels: false,
+                    });
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => self.verdict_rx = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -834,43 +990,50 @@ impl EnvPane {
         true
     }
 
-    pub fn start_gitignore(&mut self, repo_top: PathBuf, pattern: String) -> bool {
+    pub fn start_gitignore(&mut self, repo_top: PathBuf, rel: PathBuf) -> bool {
         if self.busy() {
             return false;
         }
         let runner = Arc::clone(&self.runner);
+        let git_reader = Arc::clone(&self.git_reader);
+        let config_dir = self.config_dir.clone();
         let (tx, rx) = mpsc::channel();
+        let (verdict_tx, verdict_rx) = mpsc::channel();
+        self.verdict_stop = StopGit::default();
+        let stop = Arc::clone(&self.verdict_stop.0);
         let _ = std::thread::Builder::new()
             .name("hdir-env-gitignore".into())
             .spawn(move || {
-                let safe = sanitize(&pattern);
-                let aux = match runner.append_gitignore(&repo_top, &pattern) {
-                    Ok(true) => AuxDone {
-                        status: Ok(crate::tr!(
-                            ".gitignore에 추가함: {safe}",
-                            "Added to .gitignore: {safe}"
-                        )),
-                        reload_panels: true,
-                    },
-                    Ok(false) => AuxDone {
-                        status: Ok(crate::tr!(
-                            "이미 .gitignore에 있음: {safe}",
-                            "Already in .gitignore: {safe}"
-                        )),
-                        reload_panels: false,
+                let done = runner.add_ignore_rule(&repo_top, &rel);
+                let _ = tx.send(match &done {
+                    Ok(done) => AuxDone {
+                        status: Ok(ignore_done(done)),
+                        reload_panels: done.added,
                     },
                     Err(e) => AuxDone {
-                        status: Err(e),
+                        status: Err(e.clone()),
                         reload_panels: false,
                     },
+                });
+                let Ok(done) = done else {
+                    return;
                 };
-                let _ = tx.send(aux);
+                // what git says of the file now is what counts; it may take long
+                let file = repo_top.join(&rel);
+                let dir = file.parent().unwrap_or(&repo_top);
+                let now = git_reader.check_env_git(dir, &file, config_dir.as_deref(), &|| {
+                    stop.load(Ordering::Relaxed)
+                });
+                if let Some(said) = ignore_verdict(&done, &now) {
+                    let _ = verdict_tx.send(said);
+                }
             });
+        self.verdict_rx = Some(verdict_rx);
         self.aux_rx = Some(rx);
         true
     }
 
-    pub fn start_permissions(&mut self, path: PathBuf) -> bool {
+    pub fn start_permissions(&mut self, path: PathBuf, mode: u32) -> bool {
         if self.busy() {
             return false;
         }
@@ -879,13 +1042,21 @@ impl EnvPane {
         let _ = std::thread::Builder::new()
             .name("hdir-env-chmod".into())
             .spawn(move || {
-                let aux = match runner.tighten_permissions(&path) {
-                    Ok(mode) => AuxDone {
+                let aux = match runner.set_private(&path, mode) {
+                    Ok(Some(now)) => AuxDone {
                         status: Ok(crate::tr!(
-                            "권한을 {mode:04o}으로 변경함",
-                            "Permissions set to {mode:04o}"
+                            "권한을 {now:04o}으로 변경함",
+                            "Permissions set to {now:04o}"
                         )),
                         reload_panels: true,
+                    },
+                    Ok(None) => AuxDone {
+                        status: Ok(t(
+                            "바꿀 권한이 없음 (이미 소유자만)",
+                            "Nothing to change (already the owner's only)",
+                        )
+                        .into()),
+                        reload_panels: false,
                     },
                     Err(e) => AuxDone {
                         status: Err(e),
@@ -1021,6 +1192,21 @@ impl EnvPane {
         }
     }
 
+    /// Why the key `c` (`S`, `I` or `P`) does nothing now.
+    pub fn why_not(&self, c: char) -> Option<String> {
+        let out = match c {
+            'S' if self.busy() => return Some(busy().into()),
+            'S' => return self.why_not_ready().or_else(|| self.sync_why.clone()),
+            'I' => self.ask_gitignore(),
+            'P' => self.ask_permissions(),
+            _ => return None,
+        };
+        match out {
+            Outcome::Notice(why) => Some(why),
+            _ => None,
+        }
+    }
+
     fn command_key(&mut self, code: KeyCode) -> Option<Outcome> {
         let out = match code {
             KeyCode::Esc => {
@@ -1062,7 +1248,7 @@ impl EnvPane {
             KeyCode::Char('y') => self.copy_current(false),
             KeyCode::Char('Y') => self.copy_current(true),
             KeyCode::Char('S') => self.ask_sync(),
-            KeyCode::Char('G') => self.ask_gitignore(),
+            KeyCode::Char('I') => self.ask_gitignore(),
             KeyCode::Char('P') => self.ask_permissions(),
             _ => return None,
         };
@@ -1271,6 +1457,11 @@ impl EnvPane {
         if let Some(why) = self.not_ready() {
             return why;
         }
+        self.sync_question()
+    }
+
+    /// What `S` asks or says of what was read.
+    fn sync_question(&self) -> Outcome {
         let Some(snap) = &self.snapshot else {
             return Outcome::Notice(t("읽는 중…", "Loading…").into());
         };
@@ -1341,10 +1532,11 @@ impl EnvPane {
             }
         };
 
-        let new_bytes = match env_sync::build_sync_bytes(&plan, &secret_doc, example_doc.as_ref()) {
-            Ok(b) => b,
-            Err(why) => return Outcome::Notice(why),
-        };
+        let (new_bytes, added) =
+            match env_sync::build_sync_bytes(&plan, &secret_doc, example_doc.as_ref()) {
+                Ok(b) => b,
+                Err(why) => return Outcome::Notice(why),
+            };
         let expected = match plan.direction {
             SyncDirection::MissingToEnv => secret_hash,
             SyncDirection::ExtraToExample { .. } => example_hash,
@@ -1378,13 +1570,6 @@ impl EnvPane {
                     "Add {count} missing key(s) from {src} to {target}?"
                 ));
                 message.push(shown_keys);
-                if plan.skipped > 0 {
-                    let skipped = plan.skipped;
-                    message.push(crate::tr!(
-                        "(여러 줄·미완성 항목 {skipped}개는 건너뜀)",
-                        "({skipped} multiline or unclosed entries skipped)"
-                    ));
-                }
             }
             SyncDirection::ExtraToExample { create } => {
                 let src = sanitize(
@@ -1414,13 +1599,20 @@ impl EnvPane {
                 );
             }
         }
+        if plan.skipped > 0 {
+            let skipped = plan.skipped;
+            message.push(crate::tr!(
+                "(여러 줄·미완성 항목 {skipped}개는 건너뜀)",
+                "({skipped} multiline or unclosed entries skipped)"
+            ));
+        }
         Outcome::AskSync(SyncAsk {
             change: Change {
                 path: plan.target_path,
                 expected,
                 new_bytes,
                 verb: Verb::Sync,
-                key: format!("{target} (+{count})"),
+                key: format!("{target} (+{added})"),
             },
             title: t(".env 동기화", "Sync .env").into(),
             confirm_label: t("동기화", "Sync").into(),
@@ -1447,7 +1639,10 @@ impl EnvPane {
         if !self.snapshot.as_ref().is_some_and(|s| s.exists) {
             return Outcome::Notice(t("파일이 아직 없음", "File does not exist yet").into());
         }
-        match &self.git_status {
+        let Some(status) = &self.git_status else {
+            return Outcome::Notice(t("Git 상태 확인 중…", "Still asking Git…").into());
+        };
+        match status {
             EnvGitStatus::Ignored => Outcome::Notice(
                 t("이미 .gitignore로 무시되고 있음", "Already ignored by Git").into(),
             ),
@@ -1464,36 +1659,8 @@ impl EnvPane {
             EnvGitStatus::Unknown => {
                 Outcome::Notice(t("Git 상태를 확인할 수 없음", "Could not check Git status").into())
             }
-            EnvGitStatus::NotIgnored { repo_top, rel } => {
-                let pattern = env_sync::gitignore_pattern(rel);
-                let safe = sanitize(&pattern);
-                Outcome::AskGitignore(GitignoreAsk {
-                    repo_top: repo_top.clone(),
-                    pattern,
-                    message: vec![crate::tr!(
-                        ".gitignore에 '{safe}'을 추가할까요?",
-                        "Add '{safe}' to .gitignore?"
-                    )],
-                })
-            }
-            EnvGitStatus::Tracked { repo_top, rel } => {
-                let pattern = env_sync::gitignore_pattern(rel);
-                let safe = sanitize(&pattern);
-                Outcome::AskGitignore(GitignoreAsk {
-                    repo_top: repo_top.clone(),
-                    pattern,
-                    message: vec![
-                        crate::tr!(
-                            "경고: '{safe}'은 이미 Git이 추적 중입니다.",
-                            "Warning: '{safe}' is already tracked by Git."
-                        ),
-                        crate::tr!(
-                            ".gitignore에 '{safe}'을 추가할까요? (추적 해제는 git rm --cached 필요)",
-                            "Add '{safe}' to .gitignore? (Run git rm --cached to untrack)"
-                        ),
-                    ],
-                })
-            }
+            EnvGitStatus::NotIgnored { repo_top, rel } => ask_ignore(repo_top, rel, false),
+            EnvGitStatus::Tracked { repo_top, rel } => ask_ignore(repo_top, rel, true),
         }
     }
 
@@ -1539,10 +1706,21 @@ impl EnvPane {
                     "Permissions are already private ({mode:04o})"
                 ));
             }
-            let file = sanitize(&snap.name);
+            // a link: the mode is that of the file it leads to, so that one
+            // is named and changed
+            let path = snap.link_to.as_ref().unwrap_or(&snap.path);
+            let file = match &snap.link_to {
+                Some(to) => {
+                    let (name, to) = (&snap.name, to.display());
+                    sanitize(&format!("{name} → {to}"))
+                }
+                None => sanitize(&snap.name),
+            };
+            // only takes rights away
+            let now = mode & 0o600;
             let mut message = vec![crate::tr!(
-                "{file}의 권한을 {mode:04o}에서 0600으로 바꿀까요?",
-                "Change {file} permissions from {mode:04o} to 0600?"
+                "{file}의 권한을 {mode:04o}에서 {now:04o}(으)로 바꿀까요?",
+                "Change {file} permissions from {mode:04o} to {now:04o}?"
             )];
             if mode & 0o040 != 0 {
                 message.push(
@@ -1554,7 +1732,8 @@ impl EnvPane {
                 );
             }
             Outcome::AskPermissions(PermsAsk {
-                path: snap.path.clone(),
+                path: path.clone(),
+                mode,
                 message,
             })
         }
@@ -1564,12 +1743,13 @@ impl EnvPane {
         let mut out = Vec::new();
         let exists = self.snapshot.as_ref().is_some_and(|s| s.exists);
         if self.is_secret_current() && exists {
-            match &self.git_status {
+            let status = self.git_status.as_ref().unwrap_or(&EnvGitStatus::NotRepo);
+            match status {
                 EnvGitStatus::Tracked { .. } => {
-                    out.push((t("G:git추적!", "G:tracked!").into(), true));
+                    out.push((t("I:git추적!", "I:tracked!").into(), true));
                 }
                 EnvGitStatus::NotIgnored { .. } => {
-                    out.push(("G:gitignore!".into(), true));
+                    out.push((t("I:무시안됨!", "I:not ignored!").into(), true));
                 }
                 EnvGitStatus::Untrusted => {
                     out.push((t("git미확인", "git?").into(), false));
@@ -1621,7 +1801,7 @@ pub fn hint(width: usize, menu: Option<char>) -> String {
         items.push((10, m.to_string(), t("메뉴", "menu")));
     }
     items.push((11, "S".into(), t("동기화", "sync")));
-    items.push((12, "G".into(), ".gitignore"));
+    items.push((12, "I".into(), ".gitignore"));
     items.push((13, "P".into(), t("권한", "chmod")));
     toolwin::hint_line(&items, width, width < 55)
 }
@@ -2226,15 +2406,15 @@ mod tests {
         ) -> Result<Written, WriteError> {
             panic!("the writer dies (on purpose)")
         }
-        fn tighten_permissions(&self, path: &std::path::Path) -> Result<u32, String> {
-            self.0.tighten_permissions(path)
+        fn set_private(&self, path: &std::path::Path, mode: u32) -> Result<Option<u32>, String> {
+            self.0.set_private(path, mode)
         }
-        fn append_gitignore(
+        fn add_ignore_rule(
             &self,
             repo_top: &std::path::Path,
-            pattern: &str,
-        ) -> Result<bool, String> {
-            self.0.append_gitignore(repo_top, pattern)
+            rel: &std::path::Path,
+        ) -> Result<crate::env_run::Added, String> {
+            self.0.add_ignore_rule(repo_top, rel)
         }
     }
 
@@ -2251,9 +2431,193 @@ mod tests {
     #[test]
     fn debug_of_what_a_key_does_prints_no_value() {
         let (_, _, mut p) = opened("A=sec1\n");
-        for c in ['y', 'Y', 'e', 'd', 'S', 'G', 'P'] {
+        for c in ['y', 'Y', 'e', 'd', 'S', 'I', 'P'] {
             let shown = format!("{:?}", press(&mut p, c));
             assert!(!shown.contains("sec1"), "{c}: {shown}");
         }
+    }
+
+    #[test]
+    fn rows_come_before_git_answers_and_a_git_that_hangs_changes_nothing_else() {
+        let (let_go, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let run: git_run::Run = Arc::new(move |_, _, _| {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            Err(crate::gitstat::RunError::Missing)
+        });
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n")]);
+        let reader = Arc::new(git_run::Reader::new(run, None));
+        let mut p = EnvPane::open_with_git(dir.clone(), fake.clone(), reader, None);
+        wait_load(&mut p);
+        assert_eq!(p.visible_items().len(), 1);
+        assert!(p.asking_git());
+        let Outcome::Notice(why) = press(&mut p, 'I') else {
+            panic!("no question while git has not answered");
+        };
+        assert_eq!(why, "Git 상태 확인 중…");
+        let badges = p.guard_badges();
+        let about_git = |(b, _): &(String, bool)| b.starts_with("I:") || b.starts_with("git");
+        assert!(
+            !badges.is_empty() && !badges.iter().any(about_git),
+            "{badges:?}"
+        );
+        assert!(matches!(press(&mut p, 'S'), Outcome::AskSync(_)));
+        press(&mut p, 't');
+        wait_write(&mut p).result.unwrap();
+        assert_eq!(fake.text(&dir.join(".env")).unwrap(), "# A=1\n");
+
+        drop(let_go);
+        let end = Instant::now() + Duration::from_secs(5);
+        while (p.loading() || p.asking_git()) && Instant::now() < end {
+            p.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Outcome::Notice(why) = press(&mut p, 'I') else {
+            panic!("no repository");
+        };
+        assert_eq!(why, "Git 저장소가 아님");
+    }
+
+    /// A git that answers nothing until the sender is dropped.
+    fn hanging_git() -> (mpsc::Sender<()>, Arc<git_run::Reader>) {
+        let (let_go, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let run: git_run::Run = Arc::new(move |_, _, _| {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            Err(crate::gitstat::RunError::Missing)
+        });
+        (let_go, Arc::new(git_run::Reader::new(run, None)))
+    }
+
+    #[test]
+    fn a_slow_git_after_i_holds_no_other_key() {
+        let (let_go, reader) = hanging_git();
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n")]);
+        let mut p = EnvPane::open_with_git(dir.clone(), fake.clone(), reader, None);
+        wait_load(&mut p);
+        assert!(p.start_gitignore(dir.clone(), ".env".into()));
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut aux = None;
+        while aux.is_none() && Instant::now() < end {
+            p.tick();
+            aux = p.take_aux();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = aux.expect("told right after the write").status.unwrap();
+        assert!(status.contains("추가함"), "{status}");
+        assert!(!p.busy());
+        wait_load(&mut p);
+        assert!(matches!(press(&mut p, 'S'), Outcome::AskSync(_)));
+        press(&mut p, 't');
+        wait_write(&mut p).result.unwrap();
+        drop(let_go);
+    }
+
+    #[test]
+    fn a_narrow_pane_draws_every_warning_whole_in_both_languages() {
+        use crate::i18n::{Lang, with_lang};
+        for (lang, want) in [
+            (Lang::Ko, ["I:무시안됨!", "P:0644!", "S:example없음"]),
+            (Lang::En, ["I:not ignored!", "P:0644!", "S:no example"]),
+        ] {
+            with_lang(lang, || {
+                let dir = PathBuf::from("/fake");
+                let fake = Fake::with(&dir, &[(".env", "A=sec1\n")]);
+                fake.set_mode(&dir.join(".env"), 0o644);
+                let mut p = EnvPane::open(dir.clone(), fake);
+                wait_load(&mut p);
+                // (as git would answer for a file no rule hides)
+                p.git_rx = None;
+                p.git_status = Some(EnvGitStatus::NotIgnored {
+                    repo_top: dir,
+                    rel: ".env".into(),
+                });
+                // 38 columns of pane, and 38 inside its border
+                for width in [38, 40] {
+                    let text = render_text(&mut p, width, 12);
+                    // (a wide character is followed by an empty cell)
+                    let text = text.replace(' ', "");
+                    for badge in want {
+                        let badge = badge.replace(' ', "");
+                        assert!(text.contains(&badge), "{badge} {width}:\n{text}");
+                    }
+                    assert!(!text.contains("sec1"), "{text}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_git_question_nobody_waits_for_is_told_to_stop() {
+        // answers once it is told to stop, or gives up; says which it was
+        let (told_tx, told) = mpsc::channel::<bool>();
+        let told_tx = std::sync::Mutex::new(told_tx);
+        let run: git_run::Run = Arc::new(move |_, _, stop| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !stop() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = told_tx.lock().unwrap().send(stop());
+            Err(crate::gitstat::RunError::Missing)
+        });
+        let next = || told.recv_timeout(Duration::from_secs(10)).unwrap();
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n")]);
+        let reader = Arc::new(git_run::Reader::new(run, None));
+        let mut p = EnvPane::open_with_git(dir.clone(), fake, reader, None);
+        wait_load(&mut p);
+        press(&mut p, 'r');
+        assert!(next(), "loaded again");
+        wait_load(&mut p);
+        // the question after `I` is not ended by the reload that follows it
+        assert!(p.start_gitignore(dir, ".env".into()));
+        let end = Instant::now() + Duration::from_secs(2);
+        while p.take_aux().is_none() && Instant::now() < end {
+            p.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_load(&mut p);
+        assert!(next(), "the load before it");
+        assert!(told.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(p);
+        assert!(next() && next(), "the pane is gone");
+    }
+
+    /// The reason on the menu's `S` is the one the key gives, also after the
+    /// file has changed.
+    #[test]
+    fn the_menu_and_the_key_give_one_reason_for_s() {
+        for (secret, example, does) in [
+            ("A=1\n", "A=\n", false),
+            ("A=1\n", "A=\nB=\n", true),
+            ("", "B=\"two\nlines\"\n", false),
+            ("A=\"open\n", "B=\n", false),
+        ] {
+            let dir = PathBuf::from("/fake");
+            let fake = Fake::with(&dir, &[(".env", secret), (".env.example", example)]);
+            let mut p = EnvPane::open(dir, fake);
+            wait_load(&mut p);
+            let why = p.why_not('S');
+            assert_eq!(why.is_none(), does, "{secret:?} {example:?}: {why:?}");
+            match press(&mut p, 'S') {
+                Outcome::Notice(said) => assert_eq!(why, Some(said)),
+                Outcome::AskSync(_) => assert_eq!(why, None),
+                other => panic!("{other:?}"),
+            }
+        }
+        // switched off, A is still known; deleted, it is missing
+        let dir = PathBuf::from("/fake");
+        let fake = Fake::with(&dir, &[(".env", "A=1\n"), (".env.example", "A=\n")]);
+        let mut p = EnvPane::open(dir, fake);
+        wait_load(&mut p);
+        let Outcome::AskDelete(ask) = press(&mut p, 'd') else {
+            panic!("no delete question");
+        };
+        assert!(p.start_write(ask.change));
+        wait_write(&mut p).result.unwrap();
+        wait_load(&mut p);
+        assert_eq!(p.why_not('S'), None);
     }
 }
