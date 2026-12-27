@@ -258,10 +258,7 @@ impl App {
             Services if self.tool_only_toggles(Kind::Services) => None,
             Packages if self.tool_only_toggles(Kind::Packages) => None,
             Cron if self.tool_only_toggles(Kind::Cron) => None,
-            Packages => self
-                .why_disconnected()
-                .or_else(|| self.why_no_winget(cfg!(windows))),
-            Docker | Services | Cron => self.why_disconnected(),
+            Packages | Docker | Services | Cron => self.why_disconnected(),
 
             // the screen
             QuickView => (self.mode == Mode::Dev).then(|| {

@@ -2156,6 +2156,8 @@ fn audited(app: &mut App) {
         .as_ref()
         .is_some_and(PackagesPane::asks_to_send)
     {
+        // (a yes counts once the question is on the screen)
+        draw_text(app, 100, 24);
         press(app, KeyCode::Char('y'));
     }
     wait_for(app, "the audit", |a| {
@@ -2357,34 +2359,99 @@ fn packages_offline_mode_asks_osv_nothing_not_even_with_a_kept_yes() {
     });
 }
 
-/// Its window is closed: a reload in it would ask Microsoft's servers.
+/// A reload in its window would ask Microsoft's servers.
 #[test]
-fn packages_offline_mode_closes_an_open_window_of_winget() {
-    let fake = FakeBrew::winget(&[&["Git", "Git.Git", "2.0", ""]]);
+fn packages_offline_mode_leaves_winget_for_what_else_is_there() {
+    with_lang(Lang::Ko, || {
+        let fake = FakeBrew::winget(&[&["Git", "Git.Git", "2.0", ""]]);
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(fake.clone());
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        app.settle_offline();
+        let manager = |app: &App| app.packages.as_ref().unwrap().manager();
+        assert_eq!(manager(&app), Some(Manager::Winget), "it is off");
+        let before = fake.asked();
+        app.settings.offline = true;
+        app.settle_offline();
+        read(&mut app);
+        press(&mut app, KeyCode::Char('r'));
+        read(&mut app);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(!text.contains("Git.Git"), "{text}");
+        assert!(text.contains("offline_mode"), "{text}");
+        assert_eq!(fake.asked(), before);
+        app.panel_action(Action::Packages);
+        assert!(app.packages.is_none());
+
+        // npm's list is on this computer
+        *fake.managers.lock().unwrap() = Ok(vec![Manager::Winget, Manager::Npm]);
+        let list = r#"{"dependencies":{"semver":{"version":"7.0.0"}}}"#;
+        fake.npm_says(" ls ", crate::packages_run::fake::out(0, list, ""));
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        assert_eq!(manager(&app), Some(Manager::Npm));
+        assert!(!app.packages.as_ref().unwrap().several());
+        let asked = fake.asked.lock().unwrap().join("|");
+        assert_eq!(asked.matches("winget list").count(), 1, "{asked}");
+    });
+}
+
+/// Turned on over an open question of npm: its yes would fetch from the
+/// public registry.
+#[test]
+fn packages_offline_mode_takes_back_npm_s_question() {
+    let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[]);
     let (_f, _t, mut app) = env();
     app.packages_local = Some(fake.clone());
     app.panel_action(Action::Packages);
     read(&mut app);
-    app.settle_offline();
-    assert!(app.packages.is_some(), "it is off");
-    app.settings.offline = true;
-    app.settle_offline();
-    assert!(app.packages.is_none());
-    assert!(app.status.clone().unwrap().contains("winget"));
+    for (key, stays) in [('u', false), ('d', true)] {
+        app.settings.offline = false;
+        app.settle_offline();
+        press(&mut app, KeyCode::Char(key));
+        wait_for(&mut app, "the question", |a| a.dialog.is_some());
+        app.settings.offline = true;
+        app.settle_offline();
+        assert_eq!(app.dialog.is_some(), stays, "{key}");
+    }
 }
 
-/// winget knows only its source on the internet; apt and dnf may have a
-/// mirror of the own network, and a server has its own managers.
+/// The question about npm's registry is guarded as the one about OSV.dev.
 #[test]
-fn packages_offline_mode_refuses_winget_alone() {
+fn packages_the_menu_s_y_is_no_yes_to_npm_s_registry() {
+    use crate::leader::Cmd;
+    let fake = FakeBrew::npm(&[("semver", "7.0.0")], &[("semver", "7.8.6")]);
     let (_f, _t, mut app) = env();
-    assert_eq!(app.why_no_winget(true), None);
-    app.settings.offline = true;
-    assert!(app.why_no_winget(true).unwrap().contains("winget"));
-    assert_eq!(app.why_no_winget(false), None);
-    let side = app.active;
-    super::why_not::server(&mut app, side, true);
-    assert_eq!(app.why_no_winget(true), None);
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    app.packages_local = Some(fake.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    let before = fake.asked();
+    let asks = |app: &App| app.packages.as_ref().unwrap().asks_to_send();
+    press(&mut app, KeyCode::Char('R'));
+    assert!(asks(&app));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none() && !asks(&app));
+    press(&mut app, KeyCode::Char('R'));
+    // on the screen: the key itself would be a yes now
+    draw_text(&mut app, 100, 24);
+    app.packages_command(Cmd::Letter('y'));
+    app.tick();
+    assert!(!asks(&app) && !app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    // nor is one that comes with the `R`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
+    press(&mut app, KeyCode::Char('R'));
+    assert!(asks(&app));
+    draw_text(&mut app, 100, 24);
+    after_ms(1);
+    press(&mut app, KeyCode::Char('y'));
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
 }
 
 /// `\` opens no menu over the question: its `y` (copy the name) is no yes.
@@ -2394,6 +2461,8 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     let dir = TempDir::new().unwrap();
     let kept = dir.path().join("osv-send");
     let (fake, _t, mut app) = env();
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
     app.packages_consent = Some(kept.clone());
     app.panel_action(Action::Packages);
     read(&mut app);
@@ -2413,8 +2482,21 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     nothing_left(&mut app);
     // nor a `y` that comes as a menu's entry
     press(&mut app, KeyCode::Char('A'));
+    // (on the screen: the key itself would be a yes now)
+    draw_text(&mut app, 100, 24);
     app.packages_command(Cmd::Letter('y'));
     nothing_left(&mut app);
+    // nor one that comes with the `A`, as pasted text does
+    later();
+    app.palette_paste_gap = Duration::from_millis(30);
+    press(&mut app, KeyCode::Char('A'));
+    draw_text(&mut app, 100, 24);
+    after_ms(1);
+    press(&mut app, KeyCode::Char('y'));
+    app.tick();
+    assert!(!app.packages.as_ref().unwrap().searching());
+    assert_eq!(fake.asked(), before);
+    assert!(!kept.exists());
 }
 
 /// Half of the smallest screen that shows two panels: the names come first.
