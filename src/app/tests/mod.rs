@@ -292,6 +292,9 @@ mod viewport_fetch;
 #[path = "waiting_tests.rs"]
 mod waiting;
 
+#[path = "why_not_tests.rs"]
+mod why_not;
+
 #[path = "work_on_workers_tests.rs"]
 mod work_on_workers;
 

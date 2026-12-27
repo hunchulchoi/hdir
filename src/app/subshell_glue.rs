@@ -196,11 +196,7 @@ impl App {
     /// question that waits is shown first; a front end without a terminal
     /// opens a new one instead.
     pub(super) fn open_subshell(&mut self) {
-        if self.trash_views[self.active].is_some() {
-            self.say_no_shell_in_trash();
-            return;
-        }
-        if (self.pending_conflict.is_some() || self.pending_large.is_some())
+        if self.question_for_the_shell_key()
             && let Some(id) = self.job.as_ref().map(|j| j.id)
         {
             self.ask_put_aside = false;
@@ -214,22 +210,8 @@ impl App {
             self.open_in_terminal();
             return;
         }
-        if panel.location.is_list() {
-            self.status = Some(
-                crate::i18n::t(
-                    "검색 결과 목록에서는 셸을 열 수 없음",
-                    "Cannot open a shell on a search result list",
-                )
-                .into(),
-            );
-            return;
-        }
         let cwd = panel.cwd.clone();
         match &remote {
-            Some(s) if !s.is_alive() => {
-                self.status = Some(disconnected_msg().into());
-                return;
-            }
             Some(_) => {}
             None => {
                 if let Err(why) = crate::platform::plain_only(&cwd) {
@@ -245,15 +227,10 @@ impl App {
         });
     }
 
-    /// The trash view shows no folder a shell could be in.
-    pub(super) fn say_no_shell_in_trash(&mut self) {
-        self.status = Some(
-            crate::i18n::t(
-                "휴지통에서는 셸을 열 수 없음",
-                "Cannot open a shell in the trash",
-            )
-            .into(),
-        );
+    /// A running job waits for an answer: the shell key brings its question
+    /// back before it opens a shell.
+    pub(super) fn question_for_the_shell_key(&self) -> bool {
+        (self.pending_conflict.is_some() || self.pending_large.is_some()) && self.job.is_some()
     }
 
     /// hdir was started inside a shell that hdir opened (`value` of

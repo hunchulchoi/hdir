@@ -669,6 +669,42 @@ impl Viewer {
         self.ndjson.as_ref().map(|nj| nj.mode)
     }
 
+    /// Why `action` does nothing with what is shown.
+    pub fn why_not(&self, action: Action) -> Option<&'static str> {
+        use crate::i18n::t;
+        let text = matches!(self.content, Content::Text { .. });
+        let source = t(
+            "글자로 된 파일에서만 됨 (Markdown 파일은 안 됨)",
+            "Only for a text file (not a Markdown one)",
+        );
+        match action {
+            Action::Search
+            | Action::SearchNext
+            | Action::FollowFilter
+            | Action::ToggleJson
+            | Action::ToggleMarkdown
+                if self.content == Content::Loading =>
+            {
+                Some(t("아직 읽는 중", "Still being read"))
+            }
+            Action::Search if self.lines().is_empty() => {
+                Some(t("찾을 글자가 없음", "There is no text to search"))
+            }
+            Action::SearchNext if self.query.is_none() => Some(t(
+                "먼저 찾을 말을 넣으세요 (/)",
+                "Search for something first (/)",
+            )),
+            Action::FollowFilter if self.md.is_some() || !text => Some(source),
+            Action::ToggleJson if self.md.is_some() || (self.ndjson.is_none() && !text) => {
+                Some(source)
+            }
+            Action::ToggleMarkdown if self.md.is_none() => {
+                Some(t("Markdown 파일이 아님", "Not a Markdown file"))
+            }
+            _ => None,
+        }
+    }
+
     /// Apply a viewer-context action; returns true when the viewer should close.
     pub fn apply(&mut self, action: Action) -> bool {
         let max = self.max_scroll();

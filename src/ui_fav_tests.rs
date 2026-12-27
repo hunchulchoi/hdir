@@ -77,6 +77,7 @@ fn render(mode: Mode, panels: [&Panel; 2], list: &Hotlist, rule: Rule, w: u16) -
         theme: &theme,
         panel_themes: [&theme, &theme],
         fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+        fkeys_off: &[],
         cmdline: None,
         now: None,
         update: None,

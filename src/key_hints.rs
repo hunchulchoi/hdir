@@ -19,7 +19,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::i18n::t;
-use crate::keymap::{Context, Keymap};
+use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
@@ -86,15 +86,20 @@ fn sort_rank(code: KeyCode) -> (u8, u32) {
 
 /// `(key, label)` of every binding of `ctx` that uses `m`; see [`sort_rank`]
 /// for the order.
-pub fn modifier_bindings(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, String)> {
+pub fn modifier_actions(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, Action)> {
     let mut rows: Vec<_> = km
         .bindings(ctx)
         .iter()
         .filter(|(k, _)| k.mods.contains(m.flag()))
         .collect();
     rows.sort_by_key(|(k, _)| sort_rank(k.code));
-    rows.into_iter()
-        .map(|(k, a)| (k.to_string(), crate::screen::action_label(*a).to_string()))
+    rows.into_iter().map(|(k, a)| (k.to_string(), *a)).collect()
+}
+
+/// The rows with the actions' names, for the list.
+pub fn labelled(rows: &[(String, Action)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(k, a)| (k.clone(), crate::screen::action_label(*a).to_string()))
         .collect()
 }
 
@@ -117,19 +122,25 @@ pub fn flag_of_modifier(m: ModifierKeyCode) -> Option<KeyModifiers> {
     }
 }
 
-/// The 10 function-key slots with exactly `mods` held: `mods`+F1..F10 where
-/// bound, blank where not.
-pub fn fkey_bar(km: &Keymap, ctx: Context, mods: KeyModifiers) -> Vec<(String, String)> {
+/// What the 10 function keys do with exactly `mods` held: `mods`+F1..F10
+/// where bound.
+pub fn fkey_actions(km: &Keymap, ctx: Context, mods: KeyModifiers) -> Vec<Option<Action>> {
     (1..=10u8)
         .map(|n| {
-            let label = km
-                .bindings(ctx)
+            km.bindings(ctx)
                 .iter()
                 .find(|(k, _)| k.code == KeyCode::F(n) && k.mods == mods)
-                .map(|(_, a)| crate::screen::action_label(*a).to_string())
-                .unwrap_or_default();
-            (n.to_string(), label)
+                .map(|(_, a)| *a)
         })
+        .collect()
+}
+
+/// The slots of the bar for them, blank where nothing is bound.
+pub fn fkey_slots(actions: &[Option<Action>]) -> Vec<(String, String)> {
+    let label = |a: &Option<Action>| a.map(crate::screen::action_label).unwrap_or_default();
+    (1..)
+        .zip(actions)
+        .map(|(n, a): (usize, _)| (n.to_string(), label(a).to_string()))
         .collect()
 }
 
@@ -474,10 +485,12 @@ const MAX_ROWS: usize = 16;
 
 /// Draw the list of `m` over the bottom of the screen. `leader` is the key
 /// of the leader menu (HDIR-247), named in the hint of a sticky list.
+/// `off`, parallel to `items`: it does nothing now and is drawn dim.
 pub fn render(
     frame: &mut Frame,
     m: Mod,
     items: &[(String, String)],
+    off: &[bool],
     sticky: bool,
     leader: Option<char>,
     theme: &Theme,
@@ -496,6 +509,12 @@ pub fn render(
     }
     let empty_note = t("이 키에 묶인 동작 없음", "No keys use this");
     render_box(frame, m.name(), &hint, items, empty_note, theme);
+    let dim = Style::default().fg(theme.faded(theme.dialog_fg, theme.dialog_bg));
+    for (i, place) in box_cells(frame.area(), m.name(), &hint, ("", &[]), items) {
+        if off.get(i) == Some(&true) {
+            frame.buffer_mut().set_style(place, dim);
+        }
+    }
 }
 
 /// Draw `items` as a titled box over the bottom of the screen: the shared
@@ -509,7 +528,16 @@ pub fn render_box(
     empty_note: &str,
     theme: &Theme,
 ) {
-    render_box_with_head(frame, title, hint, ("", &[]), items, empty_note, theme);
+    render_box_with_head(
+        frame,
+        title,
+        hint,
+        None,
+        ("", &[]),
+        items,
+        empty_note,
+        theme,
+    );
 }
 
 /// `items` run one after another under the tag `tag`, wrapped to `width`:
@@ -644,10 +672,12 @@ pub fn box_cells(
 
 /// [`render_box`] with a compact block above the columns: `head` is its tag
 /// and its `(key, label)` pairs, set side by side.
+#[allow(clippy::too_many_arguments)]
 pub fn render_box_with_head(
     frame: &mut Frame,
     title: &str,
     hint: &str,
+    said: Option<&str>,
     head: (&str, &[(String, String)]),
     items: &[(String, String)],
     empty_note: &str,
@@ -670,6 +700,11 @@ pub fn render_box_with_head(
     else {
         return;
     };
+    // (a line of its own in the hint's place, cut to the box)
+    let hint = said.map_or(hint, |s| {
+        let room = usize::from(rect.width.saturating_sub(4));
+        format!(" {} ", fit_width(s, room).trim_end())
+    });
     let (tag, head) = head;
     let empty = items.is_empty() && head.is_empty();
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
@@ -744,6 +779,14 @@ pub(crate) fn bar_key(text: &str, held: KeyModifiers) -> Option<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn modifier_bindings(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, String)> {
+        labelled(&modifier_actions(km, ctx, m))
+    }
+
+    fn fkey_bar(km: &Keymap, ctx: Context, mods: KeyModifiers) -> Vec<(String, String)> {
+        fkey_slots(&fkey_actions(km, ctx, mods))
+    }
 
     #[test]
     fn a_slot_is_its_key_with_what_is_held() {
@@ -1272,7 +1315,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, m, list, sticky, Some('\\'), &theme))
+        t.draw(|f| render(f, m, list, &[], sticky, Some('\\'), &theme))
             .unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)

@@ -9,7 +9,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
@@ -377,6 +377,8 @@ fn table_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let hit = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+    let of = |c: Option<Color>, or| c.unwrap_or(or);
+    let off = base.fg(theme.faded(of(base.fg, theme.fg), of(base.bg, theme.bg)));
     screen
         .page
         .iter()
@@ -390,6 +392,7 @@ fn table_lines(
                     let style = match part {
                         Part::Title | Part::Key => accent,
                         Part::Hit => hit,
+                        Part::Off => off,
                         Part::Frame | Part::Text => base,
                     };
                     Span::styled(text.clone(), style)
@@ -799,6 +802,14 @@ pub fn help_sections(km: &Keymap) -> Vec<Section> {
 /// [`help_sections`] with the leader menus in force, for the titles that
 /// name the way to a window.
 pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
+    help_sections_off(km, leader, &|_, _| false)
+}
+
+/// Whether an action does nothing now, for the pages that show it dim.
+pub type Off<'a> = &'a dyn Fn(Context, Action) -> bool;
+
+/// [`help_sections_with`], what `off` names drawn dim.
+pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section> {
     let label = |action| leader.label_for(km, Context::Panel, action);
     let mut out = keymap_sections(
         km,
@@ -814,6 +825,7 @@ pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
             Context::DirCompare,
             Context::Follow,
         ],
+        off,
     );
     out.extend([
         rule_section(),
@@ -831,10 +843,27 @@ pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
     out
 }
 
+/// Say at the top what a dim entry is, when there is one.
+pub fn explain_dim(sections: &mut [Section]) {
+    let dim = |r: &Row| matches!(r, Row::Pair { off: true, .. });
+    if sections.iter().any(|s| s.rows.iter().any(dim)) {
+        let note = Row::Note(
+            crate::i18n::t(
+                "흐린 항목: 지금 안 되는 기능 (그 키를 누르면 이유가 나옴)",
+                "Dim: does not work now (its key says why)",
+            )
+            .into(),
+        );
+        if let Some(first) = sections.first_mut() {
+            first.rows.insert(0, note);
+        }
+    }
+}
+
 /// The viewer's help: its own keys and the log filter; `leader` is the
 /// leader menu's section, between the two.
-pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>) -> Vec<Section> {
-    let mut out = keymap_sections(km, &[Context::Viewer]);
+pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>, off: Off) -> Vec<Section> {
+    let mut out = keymap_sections(km, &[Context::Viewer], off);
     out.extend(leader);
     out.push(log_filter_section());
     out
@@ -1330,6 +1359,7 @@ fn pairs(title: &str, rows: &[(&str, &str)]) -> Section {
             .map(|(key, text)| Row::Pair {
                 key: key.to_string(),
                 text: text.to_string(),
+                off: false,
             })
             .collect(),
     }
@@ -1392,7 +1422,7 @@ fn rule_help_rows() -> [(&'static str, &'static str); 9] {
 }
 
 /// The bindings of just the given contexts.
-pub(crate) fn keymap_sections(km: &Keymap, contexts: &[Context]) -> Vec<Section> {
+pub(crate) fn keymap_sections(km: &Keymap, contexts: &[Context], off: Off) -> Vec<Section> {
     contexts
         .iter()
         .filter_map(|&ctx| {
@@ -1402,6 +1432,7 @@ pub(crate) fn keymap_sections(km: &Keymap, contexts: &[Context]) -> Vec<Section>
                 .map(|(key, action)| Row::Pair {
                     key,
                     text: action_label(action).to_string(),
+                    off: off(ctx, action),
                 })
                 .collect();
             (!rows.is_empty()).then(|| Section {
@@ -1613,7 +1644,7 @@ mod tests {
     }
 
     fn help_lines_for(km: &Keymap, contexts: &[Context]) -> Vec<String> {
-        help_table::to_lines(&keymap_sections(km, contexts))
+        help_table::to_lines(&keymap_sections(km, contexts, &|_, _| false))
     }
 
     fn find<'a>(lines: &'a [String], needle: &str) -> Option<&'a String> {

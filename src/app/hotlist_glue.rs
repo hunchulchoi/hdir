@@ -70,14 +70,8 @@ impl App {
 
     /// Ctrl+1..9: go to favorite number `n` without opening the list.
     pub(super) fn jump_favorite(&mut self, n: usize) {
-        match self.favorites.numbered_entry(n).cloned() {
-            Some(e) => self.go_to_entry(e),
-            None => {
-                self.status = Some(crate::tr!(
-                    "즐겨찾기 {n}번이 없음",
-                    "There is no favorite number {n}"
-                ));
-            }
+        if let Some(e) = self.favorites.numbered_entry(n).cloned() {
+            self.go_to_entry(e);
         }
     }
 

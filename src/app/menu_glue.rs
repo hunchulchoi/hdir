@@ -55,7 +55,51 @@ pub(super) const MENU_PLACES: usize = 24;
 
 pub(super) const MENU_SUBSHELL: usize = 25;
 
+/// The panel action a row of the F9 menu runs; `None` for the rows that open
+/// something of the menu's own.
+fn main_menu_action(row: usize) -> Option<Action> {
+    Some(match row {
+        MENU_HIDDEN => Action::ToggleHidden,
+        MENU_OPEN_WITH => Action::OpenWith,
+        MENU_FAVORITES => Action::Favorites,
+        MENU_HISTORY => Action::History,
+        MENU_TREE => Action::Tree,
+        MENU_SORT => Action::Sort,
+        MENU_FIND => Action::FindFiles,
+        MENU_RENAME => Action::MultiRename,
+        MENU_COMPARE => Action::CompareFiles,
+        MENU_DIRCMP => Action::CompareDirs,
+        MENU_QUICK => Action::QuickView,
+        MENU_FOLLOW => Action::FollowLog,
+        MENU_COLUMNS => Action::CycleColumns,
+        MENU_JUMP => Action::FileJump,
+        MENU_DIRJUMP => Action::DirJump,
+        MENU_ALIASES => Action::Aliases,
+        MENU_FAILURES => Action::FailureLog,
+        MENU_PALETTE => Action::CommandPalette,
+        MENU_PURGE => Action::DeletePermanent,
+        MENU_PLACES => Action::Locations,
+        MENU_SUBSHELL => Action::Subshell,
+        _ => return None,
+    })
+}
+
 impl App {
+    /// What does nothing now in an open F9 menu, looked up at every drawing:
+    /// a job may end while it is open.
+    pub(super) fn renew_main_menu(&mut self) {
+        let rows = match &self.menu {
+            Some(open) if matches!(open.kind, MenuKind::Main) => open.menu.items.len(),
+            _ => return,
+        };
+        let off = (0..rows)
+            .map(|i| self.why_not(Context::Panel, main_menu_action(i)?))
+            .collect();
+        if let Some(open) = self.menu.as_mut() {
+            open.menu.off = off;
+        }
+    }
+
     pub fn open_main_menu(&mut self) {
         use crate::i18n::t;
         let mut warnings = crate::i18n::t("설정 경고 보기", "View config warnings").to_string();
@@ -322,37 +366,20 @@ impl App {
                 self.menu = None;
                 match i {
                     MENU_THEME => self.open_theme_menu(),
-                    MENU_HIDDEN => self.panel_action(Action::ToggleHidden),
                     MENU_KEYS => self.open_key_settings(),
                     MENU_RELOAD => self.reload_config(),
                     MENU_WARNINGS => self.open_warnings(),
-                    MENU_OPEN_WITH => self.panel_action(Action::OpenWith),
-                    MENU_FAVORITES => self.panel_action(Action::Favorites),
-                    MENU_HISTORY => self.panel_action(Action::History),
-                    MENU_TREE => self.panel_action(Action::Tree),
-                    MENU_SORT => self.open_sort(),
-                    MENU_FIND => self.panel_action(Action::FindFiles),
-                    MENU_RENAME => self.panel_action(Action::MultiRename),
-                    MENU_COMPARE => self.panel_action(Action::CompareFiles),
-                    MENU_DIRCMP => self.panel_action(Action::CompareDirs),
-                    MENU_QUICK => self.panel_action(Action::QuickView),
-                    MENU_FOLLOW => self.panel_action(Action::FollowLog),
-                    MENU_COLUMNS => self.panel_action(Action::CycleColumns),
-                    MENU_JUMP => self.panel_action(Action::FileJump),
-                    MENU_DIRJUMP => self.panel_action(Action::DirJump),
                     MENU_JOBS => self.open_job_list(),
-                    MENU_ALIASES => self.panel_action(Action::Aliases),
-                    MENU_FAILURES => self.panel_action(Action::FailureLog),
-                    MENU_PALETTE => {
-                        self.panel_action(Action::CommandPalette);
-                        // the Enter that chose it may be held: it must not
-                        // run the first row
-                        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+                    _ => {
+                        if let Some(action) = main_menu_action(i) {
+                            self.panel_action(action);
+                        }
+                        if i == MENU_PALETTE {
+                            // the Enter that chose it may be held: it must
+                            // not run the first row
+                            self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+                        }
                     }
-                    MENU_PURGE => self.panel_action(Action::DeletePermanent),
-                    MENU_PLACES => self.panel_action(Action::Locations),
-                    MENU_SUBSHELL => self.panel_action(Action::Subshell),
-                    _ => {}
                 }
             }
             _ => {}

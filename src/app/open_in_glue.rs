@@ -6,26 +6,6 @@ impl App {
     /// Alt+E: open the active panel's folder in the configured (or default) IDE.
     pub(super) fn open_in_ide(&mut self) {
         let panel = self.active_panel();
-        if panel.location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 IDE를 열 수 없음",
-                    "Cannot open an IDE on a remote panel",
-                )
-                .into(),
-            );
-            return;
-        }
-        if panel.location.is_list() {
-            self.status = Some(
-                crate::i18n::t(
-                    "검색 결과 목록에서는 IDE를 열 수 없음",
-                    "Cannot open an IDE on a search result list",
-                )
-                .into(),
-            );
-            return;
-        }
         let cwd = panel.cwd.clone();
         if let Err(msg) = crate::platform::plain_only(&cwd) {
             self.status = Some(msg);
@@ -66,26 +46,6 @@ impl App {
     /// Alt+N: open a new terminal window at the active panel's folder.
     pub(super) fn open_in_terminal(&mut self) {
         let panel = self.active_panel();
-        if panel.location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 새 터미널을 열 수 없음",
-                    "Cannot open a terminal on a remote panel",
-                )
-                .into(),
-            );
-            return;
-        }
-        if panel.location.is_list() {
-            self.status = Some(
-                crate::i18n::t(
-                    "검색 결과 목록에서는 새 터미널을 열 수 없음",
-                    "Cannot open a terminal on a search result list",
-                )
-                .into(),
-            );
-            return;
-        }
         let cwd = panel.cwd.clone();
         self.open_terminal_at(cwd);
     }

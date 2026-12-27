@@ -579,7 +579,7 @@ pub fn contrast(a: ratatui::style::Color, b: ratatui::style::Color) -> Option<f6
 
 /// A colour as RGB, whatever way the theme holds it (truecolor, xterm-256
 /// index, one of the 16 ANSI colours).
-fn rgb_of(c: ratatui::style::Color) -> Option<(u8, u8, u8)> {
+pub(crate) fn rgb_of(c: ratatui::style::Color) -> Option<(u8, u8, u8)> {
     use ratatui::style::Color as C;
     const ANSI: [(u8, u8, u8); 16] = [
         (0, 0, 0),

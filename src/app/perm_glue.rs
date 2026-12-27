@@ -153,20 +153,7 @@ impl App {
 
     /// Quick execute permission toggle (+x / -x) on selected or cursor entries.
     pub(super) fn run_toggle_exec(&mut self) {
-        if !crate::perms::panel_caps(&self.active_panel().location).chmod {
-            self.status = Some(
-                crate::i18n::t(
-                    "현재 패널에서는 실행 권한 토글을 지원하지 않음",
-                    "Execute permission toggle is not supported on this panel",
-                )
-                .into(),
-            );
-            return;
-        }
         let (paths, remote) = self.selected_perm_targets();
-        if paths.is_empty() {
-            return;
-        }
         let n = paths.len();
         let what = perm_what("+x/-x", &paths);
         let log = Arc::clone(&self.perm_failed);
@@ -197,20 +184,7 @@ impl App {
 
     /// Open `chmod` input dialog for selected or cursor entries.
     pub(super) fn open_chmod(&mut self) {
-        if !crate::perms::panel_caps(&self.active_panel().location).chmod {
-            self.status = Some(
-                crate::i18n::t(
-                    "현재 패널에서는 chmod를 지원하지 않음",
-                    "chmod is not supported on this panel",
-                )
-                .into(),
-            );
-            return;
-        }
         let (paths, remote) = self.selected_perm_targets();
-        if paths.is_empty() {
-            return;
-        }
         let initial = self
             .active_panel()
             .current()
@@ -232,20 +206,7 @@ impl App {
 
     /// Open `chown` input dialog for selected or cursor entries.
     pub(super) fn open_chown(&mut self) {
-        if !crate::perms::panel_caps(&self.active_panel().location).chown {
-            self.status = Some(
-                crate::i18n::t(
-                    "현재 패널에서는 chown을 지원하지 않음",
-                    "chown is not supported on this panel",
-                )
-                .into(),
-            );
-            return;
-        }
         let (paths, remote) = self.selected_perm_targets();
-        if paths.is_empty() {
-            return;
-        }
         self.dialog = Some((
             Dialog::input(
                 crate::i18n::t("소유자 변경 (chown)", "Change owner (chown)"),
@@ -264,22 +225,9 @@ impl App {
     /// the cursor entry.
     pub(super) fn open_make_symlink(&mut self) {
         let active = self.active_panel();
-        if !crate::perms::panel_caps(&active.location).symlink {
-            self.status = Some(
-                crate::i18n::t(
-                    "현재 패널에서는 심볼릭 링크 생성을 지원하지 않음",
-                    "Creating symbolic links is not supported on this panel",
-                )
-                .into(),
-            );
-            return;
-        }
         let Some(entry) = active.current() else {
             return;
         };
-        if entry.kind == EntryKind::Parent {
-            return;
-        }
         let remote = active.location.session().cloned();
         let target = if remote.is_some() {
             crate::clipboard::full_path(&active.cwd, &entry.os_name, true)
