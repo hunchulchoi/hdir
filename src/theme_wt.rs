@@ -1,7 +1,8 @@
-//! Windows Terminal color scheme JSON parser and `hdir` [`Theme`] mapper.
+//! Windows Terminal color scheme JSON/JSONC parser and `hdir` [`Theme`] mapper.
 //!
 //! Supports the exact JSON format exported by `https://windowsterminalthemes.dev`
-//! and Windows Terminal `settings.json`:
+//! and Windows Terminal `settings.json` (including UTF-8 BOM, `//` and `/* */`
+//! comments, and trailing commas):
 //! - a single scheme object (`{ "name": "Dracula", "background": ..., ... }`),
 //! - an array of scheme objects (`themes.json`),
 //! - or a Windows Terminal `settings.json` object containing `"schemes": [...]`.
@@ -41,21 +42,125 @@ pub struct WtScheme {
     pub bright_white: Option<Color>,
 }
 
+/// Strip a leading UTF-8 BOM, `//` and `/* */` JSONC comments, and trailing
+/// commas before `}` or `]`, while preserving string literals (including URLs
+/// containing `//` and escaped quotes).
+pub fn strip_jsonc(src: &str) -> String {
+    let s = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let mut no_comments = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if in_str {
+            no_comments.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            no_comments.push(c);
+            continue;
+        }
+        if c == '/' {
+            if chars.peek() == Some(&'/') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc == '\n' {
+                        no_comments.push('\n');
+                        break;
+                    }
+                }
+                continue;
+            }
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                let mut prev = '\0';
+                for nc in chars.by_ref() {
+                    if nc == '\n' {
+                        no_comments.push('\n');
+                    }
+                    if prev == '*' && nc == '/' {
+                        break;
+                    }
+                    prev = nc;
+                }
+                continue;
+            }
+        }
+        no_comments.push(c);
+    }
+
+    // Second pass: remove trailing commas before `}` or `]` outside strings.
+    let mut out = String::with_capacity(no_comments.len());
+    let mut chars = no_comments.chars().peekable();
+    in_str = false;
+    escaped = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            continue;
+        }
+        if c == ',' {
+            let mut look = chars.clone();
+            let mut next_sig = None;
+            for lc in look.by_ref() {
+                if !lc.is_whitespace() {
+                    next_sig = Some(lc);
+                    break;
+                }
+            }
+            if matches!(next_sig, Some('}' | ']')) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Parse `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (alpha ignored) into [`Color::Rgb`].
 pub fn parse_hex_color(s: &str) -> Result<Color, String> {
     let t = s.trim();
     let Some(h) = t.strip_prefix('#') else {
-        return Err(format!("expected #hex color, got {s:?}"));
+        return Err("expected #hex color".into());
     };
     if !h.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("invalid hex color {s:?}"));
+        return Err("invalid hex color".into());
     }
     let v = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).unwrap_or(0);
     match h.len() {
         6 | 8 => Ok(Color::Rgb(v(0, 2), v(2, 2), v(4, 2))),
         3 => Ok(Color::Rgb(v(0, 1) * 17, v(1, 1) * 17, v(2, 1) * 17)),
-        _ => Err(format!("invalid hex color {s:?}")),
+        _ => Err("invalid hex color".into()),
     }
+}
+
+fn clean_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn opt_color(
@@ -84,21 +189,31 @@ fn parse_one_scheme(
     let name = obj
         .get("name")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(clean_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_name)
-        .to_string();
+        .unwrap_or_else(|| {
+            let fallback = clean_name(default_name);
+            if fallback.is_empty() {
+                "imported".into()
+            } else {
+                fallback
+            }
+        });
 
     let background = obj
         .get("background")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("scheme {name:?}: missing \"background\""))
-        .and_then(parse_hex_color)?;
+        .and_then(|s| {
+            parse_hex_color(s).map_err(|e| format!("scheme {name:?}: background: {e}"))
+        })?;
     let foreground = obj
         .get("foreground")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("scheme {name:?}: missing \"foreground\""))
-        .and_then(parse_hex_color)?;
+        .and_then(|s| {
+            parse_hex_color(s).map_err(|e| format!("scheme {name:?}: foreground: {e}"))
+        })?;
 
     let mut warnings = Vec::new();
     let scheme = WtScheme {
@@ -127,15 +242,17 @@ fn parse_one_scheme(
     Ok((scheme, warnings))
 }
 
-/// Load one or more Windows Terminal themes from JSON text.
+/// Load one or more Windows Terminal themes from JSON or JSONC text.
 ///
 /// Accepts:
 /// 1. A single scheme object (`{ "name": ..., "background": ..., "foreground": ... }`),
 /// 2. A JSON array of scheme objects (`themes.json`),
-/// 3. A Windows Terminal `settings.json` object with `"schemes": [...]`.
+/// 3. A Windows Terminal `settings.json` object with `"schemes": [...]` (with
+///    optional UTF-8 BOM, `//`/`/* */` comments, and trailing commas).
 pub fn load_json_themes(src: &str, default_name: &str) -> (Vec<Theme>, Vec<String>) {
     let mut warnings = Vec::new();
-    let root: Value = match serde_json::from_str(src) {
+    let cleaned = strip_jsonc(src);
+    let root: Value = match serde_json::from_str(&cleaned) {
         Ok(v) => v,
         Err(e) => {
             warnings.push(format!("theme {default_name}: invalid JSON: {e}"));
@@ -408,8 +525,36 @@ pub fn scheme_to_theme(s: &WtScheme) -> Theme {
     }
 }
 
+fn is_windows_reserved(stem: &str) -> bool {
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 /// Convert a theme name into a safe lowercase filename stem (no path
-/// separators, no `..`, ASCII alphanumeric + `-`).
+/// separators, no `..`, no Windows reserved device names, ASCII alphanumeric + `-`).
 pub fn slug_for_filename(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -422,11 +567,13 @@ pub fn slug_for_filename(name: &str) -> String {
             prev_dash = true;
         }
     }
-    let trimmed = out.trim_matches('-');
+    let trimmed: String = out.trim_matches('-').chars().take(60).collect();
     if trimmed.is_empty() {
         "imported-theme".into()
+    } else if is_windows_reserved(&trimmed) {
+        format!("{trimmed}-theme")
     } else {
-        trimmed.chars().take(60).collect()
+        trimmed
     }
 }
 
@@ -458,7 +605,7 @@ mod tests {
     }"##;
 
     #[test]
-    fn parses_single_array_and_windows_terminal_settings_json() {
+    fn parses_single_array_and_windows_terminal_settings_jsonc_with_bom() {
         let (t1, w1) = load_json_themes(SAMPLE_SINGLE, "fallback");
         assert!(w1.is_empty(), "{w1:?}");
         assert_eq!(t1.len(), 1);
@@ -472,7 +619,17 @@ mod tests {
         assert!(w2.is_empty(), "{w2:?}");
         assert_eq!(t2, t1);
 
-        let settings = format!(r#"{{"$schema": "x", "schemes": [{SAMPLE_SINGLE}]}}"#);
+        // Realistic Windows Terminal settings.json with BOM, URL `//`, comments, trailing commas
+        let settings = format!(
+            "\u{FEFF}{{
+                // Windows Terminal settings comment
+                \"$schema\": \"https://aka.ms/terminal-profiles-schema\",
+                /* block comment with \"quotes\" and // */
+                \"schemes\": [
+                    {SAMPLE_SINGLE},
+                ],
+            }}"
+        );
         let (t3, w3) = load_json_themes(&settings, "settings");
         assert!(w3.is_empty(), "{w3:?}");
         assert_eq!(t3, t1);
@@ -481,7 +638,7 @@ mod tests {
     #[test]
     fn supports_short_and_alpha_hex_and_guarantees_contrast_on_light_schemes() {
         let light = r##"{
-            "name": "Paper Light",
+            "name": "Paper\u001b[31m Light\n",
             "background": "#FFF",
             "foreground": "#24292FFF",
             "blue": "#0969DA",
@@ -493,9 +650,9 @@ mod tests {
         let (themes, warnings) = load_json_themes(light, "paper");
         assert!(warnings.is_empty(), "{warnings:?}");
         let t = &themes[0];
+        assert!(!t.name.chars().any(char::is_control), "{:?}", t.name);
         assert_eq!(t.bg, Color::Rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(t.fg, Color::Rgb(0x24, 0x29, 0x2F));
-        // brightBlack (#EEEEEE) is unreadable on #FFFFFF -> fallback nudged!
         assert!(contrast(t.border, t.bg).unwrap() >= 2.2);
         assert!(contrast(t.cursor_fg, t.cursor_bg).unwrap() >= 4.5);
         assert!(contrast(t.fkey_num_fg, t.fkey_num_bg).unwrap() >= 4.5);
@@ -512,9 +669,13 @@ mod tests {
     }
 
     #[test]
-    fn slug_for_filename_strips_unsafe_characters() {
+    fn slug_for_filename_strips_unsafe_and_windows_reserved_names() {
         assert_eq!(slug_for_filename("Night Owl"), "night-owl");
         assert_eq!(slug_for_filename("../../etc/passwd"), "etc-passwd");
         assert_eq!(slug_for_filename("   "), "imported-theme");
+        assert_eq!(slug_for_filename("CON"), "con-theme");
+        assert_eq!(slug_for_filename("nul"), "nul-theme");
+        assert_eq!(slug_for_filename("COM1"), "com1-theme");
+        assert_eq!(slug_for_filename("lpt9"), "lpt9-theme");
     }
 }

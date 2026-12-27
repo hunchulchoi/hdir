@@ -299,7 +299,11 @@ pub fn read_text(timeout: Duration) -> Result<String, String> {
     {
         let env = ClipEnv::detect();
         let copy = env.os.as_ref().ok_or_else(|| {
-            crate::i18n::t("클립보드 도구를 찾을 수 없음", "No clipboard tool found").to_string()
+            crate::i18n::t(
+                "클립보드 도구를 찾을 수 없음 (wl-paste·xclip·xsel 중 하나를 설치하세요)",
+                "No clipboard tool found (install wl-paste, xclip, or xsel)",
+            )
+            .to_string()
         })?;
         let cmd = read_command(copy).ok_or_else(|| {
             crate::i18n::t(

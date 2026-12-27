@@ -20,7 +20,7 @@ out=$(CDPATH='' cd -- "$out" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/SOURCES"
-cp "$bin" "$repo/LICENSE" "$repo"/shell/hdir.bash "$repo"/shell/hdir.zsh "$repo"/shell/hdir.fish "$work/SOURCES/"
+cp "$bin" "$repo/LICENSE" "$repo/themes/THIRD_PARTY_LICENSES.md" "$repo"/shell/hdir.bash "$repo"/shell/hdir.zsh "$repo"/shell/hdir.fish "$work/SOURCES/"
 # rpmbuild finds the C library version the binary needs by itself
 cat > "$work/hdir.spec" <<SPEC
 %global debug_package %{nil}
@@ -39,6 +39,7 @@ file search, archives, and remote panels over SSH.
 
 %prep
 cp %{_sourcedir}/LICENSE .
+cp %{_sourcedir}/THIRD_PARTY_LICENSES.md .
 
 %install
 install -D -m 755 %{_sourcedir}/hdir %{buildroot}%{_bindir}/hdir
@@ -48,6 +49,7 @@ done
 
 %files
 %license LICENSE
+%license THIRD_PARTY_LICENSES.md
 %{_bindir}/hdir
 %{_datadir}/hdir
 SPEC

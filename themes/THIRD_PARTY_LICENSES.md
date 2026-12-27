@@ -6,8 +6,8 @@ The built-in Windows Terminal color schemes bundled in `themes/*.json` are deriv
 
 ## Dracula (`themes/dracula.json`)
 - Upstream: https://github.com/dracula/dracula-theme
-- License: MIT License
-- Copyright (c) 2013 Dracula Theme
+- License: The MIT License (MIT)
+- Copyright (c) 2023 Dracula Theme
 
 ## Night Owl (`themes/night-owl.json`)
 - Upstream: https://github.com/sdras/night-owl-vscode-theme
@@ -16,18 +16,18 @@ The built-in Windows Terminal color schemes bundled in `themes/*.json` are deriv
 
 ## Nord (`themes/nord.json`)
 - Upstream: https://github.com/nordtheme/nord
-- License: MIT License
-- Copyright (c) 2016-present Arctic Ice Studio & Sven Greb
+- License: MIT License (MIT)
+- Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
 
 ## Tokyo Night (`themes/tokyo-night.json`)
 - Upstream: https://github.com/enkia/tokyo-night-vscode-theme
-- License: MIT License
-- Copyright (c) 2020 Enkia
+- License: The MIT License (MIT)
+- Copyright (c) 2018-present Enkia
 
 ## Gruvbox Dark (`themes/gruvbox-dark.json`)
 - Upstream: https://github.com/morhetz/gruvbox
-- License: MIT License
-- Copyright (c) 2012 Pavel Pertsev
+- License: MIT/X11 License
+- Author: Pavel Pertsev (morhetz)
 
 ---
 

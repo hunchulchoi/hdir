@@ -382,7 +382,8 @@ impl App {
     }
 
     /// Read a Windows Terminal JSON theme from the clipboard, save it under
-    /// `<config_dir>/themes/<slug>.json`, and apply it to the current mode.
+    /// `<config_dir>/themes/<slug>.json` without overwriting unrelated files,
+    /// and apply it to the current mode.
     pub(super) fn import_theme_from_clipboard(&mut self) {
         if self.task.is_some() {
             self.apply_theme();
@@ -405,25 +406,29 @@ impl App {
             let res = (|| -> Result<(Vec<crate::theme::Theme>, String), String> {
                 let text = read_clip(Duration::from_secs(3))?;
                 if text.trim().is_empty() {
-                    return Err(crate::i18n::t("클립보드가 비어 있음", "Clipboard is empty").into());
-                }
-                if text.len() as u64 > crate::theme_wt::MAX_JSON_BYTES {
                     return Err(crate::i18n::t(
-                        "JSON 크기가 2 MiB를 넘음",
-                        "JSON exceeds 2 MiB limit",
+                        "클립보드가 비어 있음 (windowsterminalthemes.dev에서 Get theme으로 복사하세요)",
+                        "Clipboard is empty (copy a theme via Get theme on windowsterminalthemes.dev)",
+                    )
+                    .into());
+                }
+                if text.len() > crate::clipboard::MAX_READ {
+                    return Err(crate::i18n::t(
+                        "클립보드 JSON 크기가 1 MiB를 넘음",
+                        "Clipboard JSON exceeds 1 MiB limit",
                     )
                     .into());
                 }
                 let (themes, warnings) = crate::theme_wt::load_json_themes(&text, "imported");
                 if themes.is_empty() {
+                    let hint = crate::i18n::t(
+                        "Windows Terminal 테마 JSON이 아님 (Get theme으로 복사한 JSON을 넣어 주세요)",
+                        "Not a Windows Terminal theme JSON (copy a scheme via Get theme)",
+                    );
                     let why = if warnings.is_empty() {
-                        crate::i18n::t(
-                            "Windows Terminal 테마 JSON이 아님",
-                            "Not a Windows Terminal theme JSON",
-                        )
-                        .to_string()
+                        hint.to_string()
                     } else {
-                        warnings.join("; ")
+                        format!("{hint}: {}", warnings[0])
                     };
                     return Err(why);
                 }
@@ -431,9 +436,7 @@ impl App {
                 let slug = crate::theme_wt::slug_for_filename(&first_name);
                 let themes_dir = dir.join("themes");
                 std::fs::create_dir_all(&themes_dir).map_err(|e| e.to_string())?;
-                let target = themes_dir.join(format!("{slug}.json"));
-                let real = crate::config::real_config_path(&target)?;
-                crate::config::write_atomic_bytes(&real, text.as_bytes())?;
+                save_imported_json(&themes_dir, &slug, &first_name, text.as_bytes())?;
                 crate::config::save_theme(&dir, mode, &first_name)?;
                 Ok((themes, first_name))
             })();
@@ -503,4 +506,57 @@ impl App {
             base.to_256()
         };
     }
+}
+
+/// Write imported Windows Terminal JSON to `<themes_dir>/<slug>.json`, picking
+/// `<slug>-2.json`, `<slug>-3.json`, ... whenever an existing file holds a
+/// different theme (or non-theme content) so nothing is ever overwritten.
+fn save_imported_json(
+    themes_dir: &Path,
+    slug: &str,
+    scheme_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for idx in 1u32..=1000 {
+        let name = if idx == 1 {
+            format!("{slug}.json")
+        } else {
+            format!("{slug}-{idx}.json")
+        };
+        let path = themes_dir.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(existing) =
+                    crate::theme::read_regular_utf8(&path, crate::theme_wt::MAX_JSON_BYTES)
+                {
+                    let (parsed, _) = crate::theme_wt::load_json_themes(&existing, slug);
+                    if parsed.len() == 1 && parsed[0].name == scheme_name {
+                        if existing.as_bytes() != bytes {
+                            let real = crate::config::real_config_path(&path)?;
+                            crate::config::write_atomic_bytes(&real, bytes)?;
+                        }
+                        return Ok(path);
+                    }
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(crate::i18n::t(
+        "저장할 빈 파일 이름을 찾지 못함",
+        "Could not find a free filename",
+    )
+    .into())
 }

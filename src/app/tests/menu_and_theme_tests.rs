@@ -201,6 +201,120 @@ fn user_windows_terminal_json_themes_load_and_clipboard_import_applies_and_persi
 }
 
 #[test]
+fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_theme() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    assert_eq!(app.theme.name, "mdir");
+
+    // 1. Empty clipboard
+    app.clipboard_read = |_| Ok("   \n".into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("비어") || s.contains("empty")),
+        "{:?}",
+        app.status
+    );
+
+    // 2. Plain text that is not a theme JSON
+    app.clipboard_read = |_| Ok("not a theme at all".into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("JSON") || s.contains("실패")),
+        "{:?}",
+        app.status
+    );
+
+    // 3. Oversized (> 1 MiB) payload
+    app.clipboard_read = |_| Ok("x".repeat(crate::clipboard::MAX_READ + 1));
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert!(
+        app.status.as_deref().is_some_and(|s| s.contains("1 MiB")),
+        "{:?}",
+        app.status
+    );
+    assert!(
+        !cfg.path().join("themes").exists()
+            || fs::read_dir(cfg.path().join("themes")).unwrap().count() == 0
+    );
+}
+
+#[test]
+fn clipboard_theme_import_never_overwrites_different_scheme_sharing_slug() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    fs::create_dir_all(cfg.path().join("themes")).unwrap();
+    // Pre-existing user file with the fallback slug must NOT be clobbered
+    fs::write(
+        cfg.path().join("themes/imported-theme.json"),
+        "{ \"note\": 1 }",
+    )
+    .unwrap();
+
+    // Two distinct all-Hangul theme names both slug to `imported-theme`
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"내테마하나","background":"#101010","foreground":"#EEEEEE"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "내테마하나");
+    assert!(cfg.path().join("themes/imported-theme-2.json").exists());
+    assert_eq!(
+        fs::read_to_string(cfg.path().join("themes/imported-theme.json")).unwrap(),
+        "{ \"note\": 1 }"
+    );
+
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"내테마둘","background":"#202020","foreground":"#DDDDDD"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "내테마둘");
+    assert!(cfg.path().join("themes/imported-theme-3.json").exists());
+
+    // `Night Owl` vs `night-owl` share slug `night-owl` -> both preserved!
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"Night Owl","background":"#011627","foreground":"#D6DEEB"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(cfg.path().join("themes/night-owl.json").exists());
+
+    app.clipboard_read =
+        |_| Ok(r##"{"name":"night-owl","background":"#022030","foreground":"#FFFFFF"}"##.into());
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+    assert!(cfg.path().join("themes/night-owl-2.json").exists());
+
+    // All 4 imported themes reload cleanly from disk
+    app.reload_config();
+    settle_task(&mut app);
+    let loaded: Vec<&str> = app
+        .settings
+        .user_themes
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    for expected in ["내테마하나", "내테마둘", "Night Owl", "night-owl"] {
+        assert!(
+            loaded.contains(&expected),
+            "missing {expected} in {loaded:?}"
+        );
+    }
+}
+
+#[test]
 fn theme_cursor_move_previews_and_esc_restores() {
     let (_t, cfg, mut app) = app_with_dir("");
     let before = fs::read_to_string(cfg.path().join("config.toml")).unwrap();

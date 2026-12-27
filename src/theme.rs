@@ -154,16 +154,17 @@ impl Theme {
                 _ => to_256(c),
             }
         };
-        let picked = (20..95)
+        let picked = (30..95)
+            .step_by(5)
             .map(mix)
             .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE));
-        // On a 256-color palette, a saturated tint can jump straight over the
-        // readable-but-faded band onto a bright cube cell; the 24-step gray
-        // ramp has finer steps around the target contrast.
+        // On a 256-color palette, a saturated tint (e.g. Tokyo Night) can jump
+        // over the readable-but-faded band (> 3.2) onto a bright cube cell;
+        // existing built-ins stay <= 3.2 so their colors are unchanged.
         if let Some(c @ Color::Indexed(_)) = picked
-            && contrast(c, bg).is_some_and(|r| r > 3.1)
+            && contrast(c, bg).is_some_and(|r| r > 3.2)
             && let Some(gray) = (232u8..=255).map(Color::Indexed).find(|&g| {
-                contrast(g, bg).is_some_and(|r| (READABLE..=3.1).contains(&r))
+                contrast(g, bg).is_some_and(|r| (READABLE..=3.2).contains(&r))
                     && contrast(g, fg).is_some_and(|r| r >= 1.8)
             })
         {
@@ -465,6 +466,33 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     toml_paths.sort();
     json_paths.sort();
 
+    let mut json_themes: Vec<Theme> = Vec::new();
+    for p in json_paths {
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match read_regular_utf8(&p, crate::theme_wt::MAX_JSON_BYTES) {
+            Ok(src) => {
+                let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
+                warnings.extend(ws);
+                for t in loaded {
+                    if let Some(existing) = json_themes.iter_mut().find(|x| x.name == t.name) {
+                        warnings.push(format!(
+                            "{}: duplicate user theme {:?}, replacing earlier definition",
+                            p.display(),
+                            t.name
+                        ));
+                        *existing = t;
+                    } else {
+                        json_themes.push(t);
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("{}: {e}", p.display())),
+        }
+    }
+
     // name -> (source, base)
     let mut sources: Vec<(String, String)> = Vec::new();
     for p in toml_paths {
@@ -521,24 +549,35 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     fn build(
         name: &str,
         sources: &[(String, String)],
+        json_themes: &[Theme],
         cyclic: &[String],
         parent: Option<&str>,
         sink: &std::cell::RefCell<Vec<String>>,
     ) -> Option<Theme> {
-        // A theme extending its own name means the built-in.
+        // A theme extending its own name means the built-in (or user JSON of that name).
         if parent == Some(name) {
-            return builtin(name);
+            return json_themes
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .or_else(|| builtin(name));
         }
-        // Not a user theme: fall through to the built-in of that name.
+        // Not a user TOML theme: fall through to user JSON themes, then built-ins.
         let Some((_, src)) = sources.iter().find(|(n, _)| n == name) else {
-            return builtin(name);
+            return json_themes
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .or_else(|| builtin(name));
         };
         if cyclic.iter().any(|c| c == name) {
             let mut t = builtin("mdir")?;
             t.name = name.to_string();
             return Some(t);
         }
-        let (t, w) = from_toml_named(src, name, |b| build(b, sources, cyclic, Some(name), sink));
+        let (t, w) = from_toml_named(src, name, |b| {
+            build(b, sources, json_themes, cyclic, Some(name), sink)
+        });
         sink.borrow_mut().extend(w);
         Some(t)
     }
@@ -546,7 +585,7 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     let sink = std::cell::RefCell::new(Vec::new());
     let mut themes = Vec::new();
     for (name, _) in &sources {
-        if let Some(t) = build(name, &sources, &cyclic, None, &sink) {
+        if let Some(t) = build(name, &sources, &json_themes, &cyclic, None, &sink) {
             themes.push(t);
         }
     }
@@ -554,34 +593,42 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     // built-ins.
     warnings.extend(sink.into_inner());
 
-    for p in json_paths {
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Ok(meta) = std::fs::metadata(&p)
-            && meta.len() > crate::theme_wt::MAX_JSON_BYTES
-        {
-            warnings.push(format!("{}: JSON theme file exceeds 2 MiB", p.display()));
-            continue;
-        }
-        match std::fs::read_to_string(&p) {
-            Ok(src) => {
-                let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
-                warnings.extend(ws);
-                for t in loaded {
-                    if let Some(existing) = themes.iter_mut().find(|x| x.name == t.name) {
-                        *existing = t;
-                    } else {
-                        themes.push(t);
-                    }
-                }
-            }
-            Err(e) => warnings.push(format!("{}: {e}", p.display())),
+    for t in json_themes {
+        if themes.iter().any(|x| x.name == t.name) {
+            warnings.push(format!(
+                "theme {:?}: JSON theme ignored because a user TOML theme has the same name",
+                t.name
+            ));
+        } else {
+            themes.push(t);
         }
     }
 
     (themes, warnings)
+}
+
+/// Read a regular UTF-8 file up to `limit` bytes without blocking on a FIFO
+/// or triggering a cloud download.
+pub(crate) fn read_regular_utf8(path: &Path, limit: u64) -> Result<String, String> {
+    use crate::cloud::{Asks, Refused, open_here};
+    use std::io::Read;
+    let (file, meta) = match open_here(path, &Asks::BIDDEN) {
+        Ok(opened) => opened,
+        Err(Refused::Io(e)) => return Err(e.to_string()),
+        Err(Refused::NotRegular) => return Err("not a regular file".into()),
+        Err(Refused::NotDownloaded) => return Err(crate::cloud::not_downloaded_note(false)),
+    };
+    if meta.len() > limit {
+        return Err(format!("exceeds {} MiB limit", limit / (1024 * 1024)));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("exceeds {} MiB limit", limit / (1024 * 1024)));
+    }
+    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".into())
 }
 
 /// Pick a theme by name: user themes override built-ins; unknown -> mdir + warning.
@@ -1064,5 +1111,82 @@ mod tests {
                 assert_ne!(t.favorite, other, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn faded_colors_of_original_builtins_are_unchanged() {
+        // Exact faded(fg, bg) outputs of the original built-in themes (matching
+        // main's `(30..95).step_by(5)` algorithm without gray-ramp override).
+        let mdir = builtin("mdir").unwrap();
+        assert_eq!(mdir.faded(mdir.fg, mdir.bg), rgb(76, 76, 76));
+        assert_eq!(
+            mdir.faded(mdir.dialog_fg, mdir.dialog_bg),
+            rgb(102, 102, 102)
+        );
+        let mdir256 = mdir.to_256();
+        assert_eq!(mdir256.faded(mdir256.fg, mdir256.bg), Color::Indexed(239));
+
+        let dark = builtin("dark").unwrap();
+        assert_eq!(dark.faded(dark.fg, dark.bg), rgb(82, 85, 105));
+        let dark256 = dark.to_256();
+        assert_eq!(dark256.faded(dark256.fg, dark256.bg), Color::Indexed(59));
+
+        let light = builtin("light").unwrap();
+        assert_eq!(light.faded(light.fg, light.bg), rgb(167, 169, 171));
+        let light256 = light.to_256();
+        assert_eq!(
+            light256.faded(light256.fg, light256.bg),
+            Color::Indexed(248)
+        );
+    }
+
+    #[test]
+    fn user_toml_theme_can_inherit_from_user_json_theme() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("base-wt.json"),
+            r##"{"name":"MyJsonBase","background":"#102030","foreground":"#E0E8F0","blue":"#66AAFF"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("child.toml"),
+            "name = \"ChildToml\"\nbase = \"MyJsonBase\"\n[colors]\nerror = \"#FF0055\"\n",
+        )
+        .unwrap();
+        let (themes, warnings) = load_user_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let child = themes.iter().find(|t| t.name == "ChildToml").unwrap();
+        assert_eq!(child.bg, rgb(0x10, 0x20, 0x30));
+        assert_eq!(child.error, rgb(0xFF, 0x00, 0x55));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_theme_loader_skips_fifo_and_oversized_files_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("pipe.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let big = d.path().join("huge.json");
+        std::fs::write(
+            &big,
+            vec![b' '; (crate::theme_wt::MAX_JSON_BYTES as usize) + 16],
+        )
+        .unwrap();
+
+        let dir_path = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_user_themes(&dir_path));
+        });
+        let (themes, warnings) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("load_user_themes hung on FIFO");
+        assert!(themes.is_empty());
+        assert!(warnings.len() >= 2, "{warnings:?}");
     }
 }
