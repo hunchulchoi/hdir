@@ -223,7 +223,10 @@ pub struct PackagesPane {
     /// to OSV.dev; it was given, now or once (a worker looks); and the file
     /// that keeps it.
     to_send: bool,
-    may_send: Arc<AtomicBool>,
+    /// What the file said when the list was last read.
+    kept: Arc<AtomicBool>,
+    /// A yes given in this window.
+    given: bool,
     consent: Option<PathBuf>,
     /// What only came with another package is listed too (`a`).
     all: bool,
@@ -294,7 +297,8 @@ impl PackagesPane {
             page: 10,
             filter: String::new(),
             to_send: false,
-            may_send: Arc::default(),
+            kept: Arc::default(),
+            given: false,
             consent,
             all: false,
             typing: false,
@@ -321,16 +325,14 @@ impl PackagesPane {
         let (runner, stop) = (Arc::clone(&self.runner), Arc::clone(&cancel));
         let manager = self.manager;
         let alive = Arc::clone(&self.readers);
-        let (kept, may_send) = (self.consent.clone(), Arc::clone(&self.may_send));
+        let (file, kept) = (self.consent.clone(), Arc::clone(&self.kept));
         self.error = None;
         let started = std::thread::Builder::new()
             .name("hdir-packages".into())
             .spawn(move || {
                 // until the command has been stopped or has ended
                 let _alive = alive;
-                if kept.is_some_and(|f| f.is_file()) {
-                    may_send.store(true, AtOrd::SeqCst);
-                }
+                kept.store(file.is_some_and(|f| f.is_file()), AtOrd::SeqCst);
                 let result = read_all(&*runner, manager, &stop, &tx);
                 let _ = tx.send(Message::Listing(result));
             });
@@ -427,11 +429,12 @@ impl PackagesPane {
             return;
         }
         let sends = manager == Manager::Brew;
-        if sends && !self.may_send.load(AtOrd::SeqCst) {
+        if sends && !self.given && !self.kept.load(AtOrd::SeqCst) {
             self.to_send = true;
             return;
         }
-        let keep = self.consent.clone().filter(|_| sends);
+        // written only for a yes given here: one taken back stays so
+        let keep = self.consent.clone().filter(|_| sends && self.given);
         self.look(String::new(), true, move |runner, stop| {
             if let Some(file) = keep {
                 remember(&file);
@@ -588,6 +591,11 @@ impl PackagesPane {
     /// Waiting for a yes before brew's names go to OSV.dev.
     pub fn asks_to_send(&self) -> bool {
         self.to_send
+    }
+
+    /// The question about sending is answered no.
+    pub fn refuse_send(&mut self) {
+        self.to_send = false;
     }
 
     /// The rows are an audit's.
@@ -1067,7 +1075,7 @@ impl PackagesPane {
         // only `y` is a yes; any other key is a no, and does nothing else
         if std::mem::take(&mut self.to_send) {
             if plain && key.code == KeyCode::Char('y') {
-                self.may_send.store(true, AtOrd::SeqCst);
+                self.given = true;
                 self.start_audit();
             }
             return Outcome::None;
@@ -1406,7 +1414,7 @@ fn audit_text(p: &PackagesPane, found: &Searched, all: bool) -> String {
     let n = p.rows.len();
     if found.error.is_some() {
         t("검사 실패", "check failed").into()
-    } else if n == 0 && !all {
+    } else if n == 0 && (!all || matches!(found.audit, Some((Some(0), _)))) {
         t("다 검사하지 못함", "not all checked").into()
     } else {
         crate::tr!("{n}개에 있음", "{n} affected")
@@ -1434,6 +1442,17 @@ fn audit_empty(p: &PackagesPane, checked: Option<usize>, complete: bool) -> Stri
     }
 }
 
+/// Under this many columns an audit's rows are the name and what was found.
+const NARROW: usize = 48;
+
+/// An audit's row where there is room for two things only. What was found
+/// begins with how many and how bad.
+fn narrow_row(mark: char, name: &str, said: &str, width: usize) -> String {
+    let nw = width.saturating_sub(4) * 45 / 100;
+    let name = fit_width(&sanitize(name), nw);
+    fit_width(&format!(" {mark} {name} {}", sanitize(said)), width)
+}
+
 /// The title: manager, computer, counts, and what narrows or orders the list.
 pub fn title_text(p: &PackagesPane, width: usize) -> String {
     let mut parts = vec![t("패키지", "Packages").to_string()];
@@ -1442,8 +1461,10 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
         Some(h) => sanitize(h),
         None => t("이 컴퓨터", "this computer").into(),
     });
+    let mut count_at = None;
     if let Some(found) = &p.searched {
         if let Some((_, complete)) = found.audit {
+            count_at = Some(parts.len());
             parts[0] = t("취약점", "Audit").to_string();
             parts.push(audit_text(p, found, complete));
         } else {
@@ -1501,6 +1522,13 @@ pub fn title_text(p: &PackagesPane, width: usize) -> String {
     }
     if p.checking() {
         parts.push(t("확인 중", "checking").into());
+    }
+    // in a narrow window an audit's count comes before what is cut off
+    if let Some(at) = count_at
+        && parts.join(" · ").width() + 2 > width
+    {
+        let count = parts.remove(at);
+        parts.insert(1, count);
     }
     fit_width(&format!(" {} ", parts.join(" · ")), width)
 }
@@ -1670,16 +1698,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Each with whether it is a warning.
 fn note_lines(p: &PackagesPane, width: usize) -> Vec<(String, bool)> {
     let mut notes = p.said.clone();
-    if p.asks_to_send() {
-        notes.insert(
-            0,
-            t(
-                "설치한 formula의 이름과 버전을 OSV.dev에 보냅니다: y 보내기, 다른 키 취소",
-                "Sends installed formula names and versions to OSV.dev: y sends, else cancels",
-            )
-            .into(),
-        );
-    }
     if p.checking() {
         notes.push(t("확인 중… (Esc 취소)", "Checking… (Esc cancels)").into());
     }
@@ -1786,6 +1804,31 @@ fn detail_lines(p: &Package, checked: bool, held_back: bool, width: usize) -> Ve
         .collect()
 }
 
+/// The question before names are sent: nothing else is in the box, so that
+/// no part of it is cut off, and the bottom line says its keys.
+fn render_question(frame: &mut Frame, inner: Rect, base: Style, theme: &Theme) {
+    let w = usize::from(inner.width);
+    let room = usize::from(inner.height).saturating_sub(1);
+    let question = t(
+        "설치한 formula의 이름과 버전을 OSV.dev에 보낼까요? 동의는 기억하며 서버 패널에도 씁니다. y 보내기, 다른 키 취소",
+        "Send installed formula names and versions to OSV.dev? A yes is remembered, for server panels too. y sends, else cancels",
+    );
+    let warning = base.fg(theme.error);
+    let mut lines: Vec<Line> = wrap(question, w.saturating_sub(2))
+        .iter()
+        .take(room)
+        .map(|l| Line::styled(fit_width(&format!(" {l}"), w), warning))
+        .collect();
+    lines.resize(room, Line::styled(" ".repeat(w), base));
+    let keys = t(
+        "y: OSV.dev에 보내기 · 다른 키: 취소",
+        "y: send to OSV.dev · else: cancel",
+    );
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    lines.push(Line::styled(fit_width(&format!(" {keys}"), w), bar));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Theme, hint: &str) {
     let area = area.intersection(frame.area());
     if area.width == 0 || area.height == 0 {
@@ -1809,6 +1852,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
     }
     let w = usize::from(inner.width);
     let height = usize::from(inner.height);
+    if pane.to_send {
+        return render_question(frame, inner, base, theme);
+    }
     let text_line = |s: &str, style: Style| Line::styled(fit_width(&format!(" {s}"), w), style);
     // the hint is below
     let room = height.saturating_sub(1);
@@ -1839,10 +1885,13 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
         third,
         t("종류", "Kind"),
     ];
-    lines.push(Line::styled(
-        line_of(' ', header, cols, w),
-        base.add_modifier(Modifier::BOLD),
-    ));
+    let narrow = pane.in_audit() && w < NARROW;
+    let header = if narrow {
+        narrow_row(' ', header[0], header[2], w)
+    } else {
+        line_of(' ', header, cols, w)
+    };
+    lines.push(Line::styled(header, base.add_modifier(Modifier::BOLD)));
     let mut body = room.saturating_sub(lines.len());
     let details = match pane.current() {
         Some(p) if pane.details => {
@@ -1886,6 +1935,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PackagesPane, theme: &Th
             base
         };
         let text = match there {
+            Some(_) if narrow => {
+                let mark = if selected { '*' } else { ' ' };
+                narrow_row(mark, &p.name, &p.description, w)
+            }
             Some(there) => found_row(p, selected, there, w),
             None => row_text(p, selected, pane.checked && !pane.held_back, w),
         };
@@ -2677,5 +2730,131 @@ mod tests {
             ch(&mut p, 'a');
             assert_eq!(names(&p), ["libpulled"]);
         });
+    }
+
+    /// The other panel's place of an 80-column screen is 38 columns inside.
+    #[test]
+    fn the_audit_is_readable_in_38_columns() {
+        let finding = |id: &str, severity: &str| {
+            format!(r#"{{"id":"{id}","severity":"{severity}","summary":"a long summary"}}"#)
+        };
+        let found = [finding("CVE-1", "CRITICAL"), finding("CVE-2", "LOW")].join(",");
+        let json = format!(
+            r#"{{"checked":4,"complete":true,"findings":[{{"formula":"imagemagick","version":"7.1.2","vulnerabilities":[{found}]}}]}}"#
+        );
+        for (lang, asks, header, affected) in [
+            (Lang::Ko, "y: OSV.dev에 보내기", "이름", "1개에 있음"),
+            (Lang::En, "y: send to OSV.dev", "Name", "1 affected"),
+        ] {
+            with_lang(lang, || {
+                let f = fake();
+                *f.vulns.lock().unwrap() = out(1, &json, "");
+                let mut p = open(&f);
+                ch(&mut p, 'A');
+                let question = draw(&mut p, 40, 20);
+                assert!(question.contains("OSV.dev"), "{question}");
+                assert!(question.contains(asks), "{question}");
+                ch(&mut p, 'y');
+                wait(&mut p, "the audit", |p| !p.searching());
+                let text = draw(&mut p, 40, 20);
+                assert!(text.lines().next().unwrap().contains(affected), "{text}");
+                let head = text.lines().find(|l| l.contains(header)).unwrap();
+                assert!(!head.contains("Kind") && !head.contains("종류"), "{text}");
+                let row = text
+                    .lines()
+                    .find(|l| l.contains("imagemagick"))
+                    .expect(&text);
+                assert!(row.contains("CRITICAL"), "{text}");
+                assert!(text.contains("Esc"), "{text}");
+            });
+        }
+        // where there is room it is as it was
+        with_lang(Lang::Ko, || {
+            let f = fake();
+            *f.vulns.lock().unwrap() = out(1, &json, "");
+            let mut p = open(&f);
+            ch(&mut p, 'A');
+            ch(&mut p, 'y');
+            wait(&mut p, "the audit", |p| !p.searching());
+            let text = draw(&mut p, 100, 20);
+            assert!(text.contains("취약점 · brew"), "{text}");
+            assert!(text.contains("7.1.2") && text.contains("종류"), "{text}");
+        });
+    }
+
+    /// The text of the box, its lines joined.
+    fn said(text: &str) -> String {
+        let words = text.replace(['│', '\n'], " ");
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_question_about_sending_is_whole_in_a_small_window() {
+        for (lang, parts) in [
+            (
+                Lang::Ko,
+                [
+                    "OSV.dev",
+                    "이름과 버전",
+                    "기억",
+                    "서버",
+                    "y 보내기",
+                    "y: OSV.dev에 보내기",
+                ],
+            ),
+            (
+                Lang::En,
+                [
+                    "OSV.dev",
+                    "names and versions",
+                    "remembered",
+                    "server",
+                    "y sends",
+                    "y: send to OSV.dev",
+                ],
+            ),
+        ] {
+            with_lang(lang, || {
+                for (w, h) in [(40, 8), (40, 20), (100, 12)] {
+                    let mut p = open(&fake());
+                    ch(&mut p, 'A');
+                    let text = draw(&mut p, w, h);
+                    let all = said(&text);
+                    for part in parts {
+                        assert!(all.contains(part), "{w}x{h} {part}: {text}");
+                    }
+                    assert!(!all.contains("y:이름") && !all.contains("y:copy"), "{text}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_check_of_nothing_is_not_said_to_affect_none() {
+        with_lang(Lang::Ko, || {
+            let f = fake();
+            *f.vulns.lock().unwrap() = out(0, r#"{"findings":[],"checked":0,"complete":true}"#, "");
+            let mut p = open(&f);
+            ch(&mut p, 'A');
+            ch(&mut p, 'y');
+            wait(&mut p, "the audit", |p| !p.searching());
+            let text = draw(&mut p, 100, 20);
+            assert!(!text.contains("0개에 있음"), "{text}");
+            assert!(text.contains("다 검사하지 못함"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_yes_taken_back_on_disk_is_asked_again_after_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("osv-send");
+        std::fs::write(&kept, "").unwrap();
+        let mut p = PackagesPane::open_keeping(fake(), &Arc::default(), Some(kept.clone()));
+        read(&mut p);
+        std::fs::remove_file(&kept).unwrap();
+        ch(&mut p, 'r');
+        read(&mut p);
+        ch(&mut p, 'A');
+        assert!(p.asks_to_send());
     }
 }

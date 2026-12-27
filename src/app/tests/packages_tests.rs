@@ -2261,6 +2261,7 @@ fn packages_nothing_is_sent_to_osv_without_a_yes() {
         press(&mut app, KeyCode::Esc);
         app.tick();
         assert!(app.packages.is_some());
+        assert!(!app.packages.as_ref().unwrap().searching());
         assert_eq!(fake.asked(), before);
         audited(&mut app);
         assert_eq!(fake.asked(), before + 1);
@@ -2318,4 +2319,34 @@ fn packages_a_yes_to_osv_is_kept_and_a_no_is_asked_again() {
     let (_f, _t, mut app) = fresh();
     press(&mut app, KeyCode::Char('A'));
     assert!(asks(&app));
+}
+
+/// `\` opens no menu over the question: its `y` (copy the name) is no yes.
+#[test]
+fn packages_the_menu_s_y_is_no_yes_to_osv() {
+    use crate::leader::Cmd;
+    let dir = TempDir::new().unwrap();
+    let kept = dir.path().join("osv-send");
+    let (fake, _t, mut app) = env();
+    app.packages_consent = Some(kept.clone());
+    app.panel_action(Action::Packages);
+    read(&mut app);
+    says(&fake, 1, WGET_IS_BAD, "");
+    let before = fake.asked();
+    let nothing_left = |app: &mut App| {
+        app.tick();
+        let pane = app.packages.as_ref().unwrap();
+        assert!(!pane.searching() && !pane.asks_to_send());
+        assert_eq!(fake.asked(), before);
+        assert!(!kept.exists());
+    };
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Char('\\'));
+    assert!(app.leader.is_none());
+    press(&mut app, KeyCode::Char('y'));
+    nothing_left(&mut app);
+    // nor a `y` that comes as a menu's entry
+    press(&mut app, KeyCode::Char('A'));
+    app.packages_command(Cmd::Letter('y'));
+    nothing_left(&mut app);
 }

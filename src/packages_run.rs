@@ -659,6 +659,14 @@ pub fn audit(
             let said = answer(r, &ask, limit, &[0], cancel)?;
             let mut notes = Vec::new();
             let mut sure = !cut(&list) && !cut(&said);
+            // apt always heads its list; dnf says nothing for no advisory
+            // and for a repository that has none to give
+            let answered = String::from_utf8_lossy(&said);
+            sure &= if apt {
+                answered.lines().any(|l| l.starts_with("Listing"))
+            } else {
+                !answered.trim().is_empty()
+            };
             let (rows, unread) = if apt {
                 if let Some(index) = apt_index_note(r, cancel) {
                     sure &= !index.unsure;
@@ -1682,6 +1690,39 @@ mod tests {
             let f = seq(vec![out(0, list, ""), out(0, "Listing...\n", "")]);
             let l = get(&f, Manager::Apt).unwrap();
             assert_eq!((l.packages.len(), l.notes.len()), (2, 1));
+        }
+
+        #[test]
+        fn an_apt_audit_is_clean_only_when_apt_said_its_list() {
+            let listed = "Listing...\n";
+            let bad = "Listing...\nman-db/noble-security 2 arm64 [upgradable from: 1]\n";
+            let run = |second: CmdOutput| {
+                let f = seq(vec![out(0, DPKG, ""), second]);
+                audit(&f, Manager::Apt, &AtomicBool::new(false))
+            };
+            let clean = run(out(0, listed, "")).unwrap();
+            assert!(clean.checked.is_some() && clean.complete);
+            assert!(clean.rows.is_empty());
+            for unsure in [
+                run(out(0, "", "")).unwrap(),
+                run(out(0, "?\n", "")).unwrap(),
+            ] {
+                assert_eq!((unsure.checked, unsure.complete), (None, false));
+            }
+            assert!(run(out(100, "", "E: locked")).is_err());
+            assert!(run(out(0, bad, "")).unwrap().complete);
+        }
+
+        #[test]
+        fn a_dnf_audit_with_no_answer_is_not_clean() {
+            let run = |second: CmdOutput| {
+                let f = seq(vec![out(0, RPM, ""), second]);
+                audit(&f, Manager::Dnf, &AtomicBool::new(false))
+            };
+            // no advisory, or a repository that has none to give
+            let empty = run(out(0, "", "")).unwrap();
+            assert_eq!((empty.checked, empty.complete), (None, false));
+            assert!(run(out(1, "", "Error: no repo")).is_err());
         }
 
         #[test]

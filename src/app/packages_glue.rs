@@ -165,6 +165,8 @@ impl App {
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
             && !self.packages.as_ref().is_some_and(PackagesPane::typing)
+            // every key answers the question about sending: no menu over it
+            && !self.packages.as_ref().is_some_and(PackagesPane::asks_to_send)
             && self.open_leader(&key, Context::Packages)
         {
             return;
@@ -199,6 +201,8 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        // a menu's entry is no answer to the question: it is a no
+        pane.refuse_send();
         pane.update_way = way;
         let was_checking = pane.checking();
         let out = match cmd {

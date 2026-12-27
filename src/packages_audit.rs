@@ -29,7 +29,15 @@ pub fn brew_vulns_args() -> Vec<String> {
 }
 
 pub fn dnf_advisory_args() -> Vec<String> {
-    words(&["dnf", "-q", "updateinfo", "list", "--security"])
+    // a repository that cannot be read is a failure, as for `check-update`
+    words(&[
+        "dnf",
+        "-q",
+        "--setopt=*.skip_if_unavailable=False",
+        "updateinfo",
+        "list",
+        "--security",
+    ])
 }
 
 /// How bad a severity word is, the higher the worse.
@@ -41,6 +49,33 @@ fn rank(severity: &str) -> u8 {
         "low" => 1,
         _ => 0,
     }
+}
+
+/// Whether version `a` comes after `b`: their runs of digits as numbers,
+/// their runs of letters as text, a number after a word.
+fn newer(a: &str, b: &str) -> bool {
+    fn runs(v: &str) -> Vec<(bool, usize, &str)> {
+        let mut out = Vec::new();
+        let mut rest = v;
+        while let Some(at) = rest.find(|c: char| c.is_ascii_alphanumeric()) {
+            rest = &rest[at..];
+            let number = rest.starts_with(|c: char| c.is_ascii_digit());
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() || c.is_ascii_digit() != number)
+                .unwrap_or(rest.len());
+            let run = &rest[..end];
+            let run = if number {
+                run.trim_start_matches('0')
+            } else {
+                run
+            };
+            // of two numbers the longer is the greater
+            out.push((number, if number { run.len() } else { 0 }, run));
+            rest = &rest[end..];
+        }
+        out
+    }
+    runs(a) > runs(b)
 }
 
 /// A word of an advisory on one line.
@@ -153,7 +188,9 @@ pub fn apt_security(installed: &[Package], out: &[u8]) -> (Vec<Package>, usize) 
     let all = lines(out);
     let kept: Vec<&str> = all.iter().filter(secure).map(String::as_str).collect();
     let mut packages = installed.to_vec();
-    let unread = mark_apt_upgradable(&mut packages, kept.join("\n").as_bytes());
+    mark_apt_upgradable(&mut packages, kept.join("\n").as_bytes());
+    // counted over all of them: a shape that changed may hide its suite
+    let unread = mark_apt_upgradable(&mut installed.to_vec(), out);
     packages.retain(|p| p.available.is_some());
     for p in &mut packages {
         p.requested = true;
@@ -172,6 +209,7 @@ pub fn dnf_advisories(installed: &[Package], out: &[u8]) -> (Vec<Package>, usize
         let mut parts = left.rsplitn(3, '-');
         let (release, version, name) = (parts.next()?, parts.next()?, parts.next()?);
         let p = by_id.get(format!("{name}.{arch}").as_str())?;
+        // (the epoch is not shown, and is the same for one package)
         let version = version.split_once(':').map_or(version, |(_, v)| v);
         Some((*p, field(&format!("{version}-{release}"))))
     };
@@ -204,8 +242,12 @@ pub fn dnf_advisories(installed: &[Package], out: &[u8]) -> (Vec<Package>, usize
             }
         };
         let (p, advisories) = &mut found[at];
-        // the newest advisory is listed last
-        p.available = Some(version);
+        if p.available
+            .as_deref()
+            .is_none_or(|had| newer(&version, had))
+        {
+            p.available = Some(version);
+        }
         advisories.push((rank(severity), advisory));
     }
     let rows = found.into_iter().map(|(mut p, mut advisories)| {
@@ -353,5 +395,27 @@ nothing to see here\n";
         assert_eq!(rows[0].available.as_deref(), Some("3.0.7-27.el9"));
         assert_eq!(rows[1].description, "Important FEDORA-2024-ab");
         assert_eq!(rows[1].available.as_deref(), Some("9.1-1.fc40"));
+    }
+
+    #[test]
+    fn dnf_is_told_to_fail_on_a_repository_it_cannot_read() {
+        let args = dnf_advisory_args();
+        assert!(args.contains(&"--setopt=*.skip_if_unavailable=False".to_string()));
+    }
+
+    #[test]
+    fn a_line_apt_changed_is_unread_even_without_a_security_suite() {
+        let installed = [package("curl", "1")];
+        let (rows, unread) = apt_security(&installed, b"Listing...\ncurl 2 is newer\n");
+        assert_eq!((rows.len(), unread), (0, 1));
+    }
+
+    #[test]
+    fn dnf_s_highest_version_is_the_mending_one_whatever_the_order() {
+        let installed = [package("vim.x86_64", "9-1")];
+        let out = b"A-2 Important/Sec. vim-2:9.10-1.el9.x86_64\n\
+A-1 Important/Sec. vim-2:9.9-3.el9.x86_64\n";
+        let (rows, _) = dnf_advisories(&installed, out);
+        assert_eq!(rows[0].available.as_deref(), Some("9.10-1.el9"));
     }
 }

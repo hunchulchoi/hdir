@@ -1069,7 +1069,13 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
                 "packages: upgrade, all, remove, index; asks",
             ),
         ),
-        ("A", t("패키지: 취약점 검사", "packages: audit")),
+        (
+            "a A",
+            t(
+                "패키지: 의존성 보기, 취약점 검사",
+                "packages: dependencies, audit",
+            ),
+        ),
         (
             "i I",
             t(
