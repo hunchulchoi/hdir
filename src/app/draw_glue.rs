@@ -401,6 +401,9 @@ impl App {
         if let (Some(form), Some(pane)) = (&self.cron_form, &self.cron) {
             crate::cron_view::render_form(frame, form, pane, &self.theme);
         }
+        if let Some(form) = &self.env_form {
+            crate::env_view::render_form(frame, form, &self.theme);
+        }
         if let Some(open) = self.git_write.form.as_mut() {
             crate::git_forms::render(frame, &mut open.form, &self.theme);
         }

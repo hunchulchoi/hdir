@@ -187,6 +187,21 @@ impl App {
                 )
                 .into()
             }),
+            Env if self.tool_only_toggles(Kind::Env) => None,
+            Env if in_trash => Some(
+                t(
+                    "휴지통에서는 .env 창을 열 수 없음",
+                    "Cannot open the .env window in the trash",
+                )
+                .into(),
+            ),
+            Env => (!matches!(here.location, Location::Local)).then(|| {
+                t(
+                    "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
+                    "Only in a folder of this computer (no server, archive or list)",
+                )
+                .into()
+            }),
             OpenIde if here.is_list() => Some(
                 t(
                     "검색 결과 목록에서는 IDE를 열 수 없음",

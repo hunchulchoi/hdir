@@ -208,6 +208,7 @@ impl App {
             Action::Services => self.toggle_services(),
             Action::Packages => self.toggle_packages(),
             Action::Cron => self.toggle_cron(),
+            Action::Env => self.toggle_env(),
             Action::FailureLog => self.toggle_faillog(),
             Action::Readme => self.open_bundled_readme(),
             Action::Git => self.toggle_git(),

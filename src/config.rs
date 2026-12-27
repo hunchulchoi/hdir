@@ -1491,6 +1491,18 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
 
 /// [`write_atomic`] of what need not be text.
 pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_bytes_with(real, bytes, false)
+}
+
+/// Like [`write_atomic_bytes`], except when `private_if_new` is `true` and
+/// `real` does not exist yet, the new file keeps the `0600` permissions of
+/// [`crate::platform::create_private_file`] instead of inheriting folder access.
+/// Existing files always preserve their current permissions (`same_access`).
+pub(crate) fn write_atomic_bytes_with(
+    real: &Path,
+    bytes: &[u8],
+    private_if_new: bool,
+) -> Result<(), String> {
     use std::io::Write;
     let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
     let folder = real.parent().unwrap_or(Path::new("."));
@@ -1518,7 +1530,7 @@ pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String
         file.write_all(bytes)?;
         if let Ok(meta) = std::fs::metadata(real) {
             crate::platform::same_access(&file, &meta)?;
-        } else {
+        } else if !private_if_new {
             heir.give(&file);
         }
         file.sync_all()?;

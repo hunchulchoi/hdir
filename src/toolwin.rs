@@ -24,6 +24,7 @@ pub const MODAL_MAX_HEIGHT: u16 = 48;
 pub enum Kind {
     Git,
     Cron,
+    Env,
     Docker,
     Services,
     Packages,
@@ -33,9 +34,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Git,
         Kind::Cron,
+        Kind::Env,
         Kind::Docker,
         Kind::Services,
         Kind::Packages,
@@ -49,6 +51,7 @@ impl Kind {
         match self {
             Kind::Git => "Git",
             Kind::Cron => t("예약 작업", "Scheduled jobs"),
+            Kind::Env => ".env",
             Kind::Docker => "Docker",
             Kind::Services => t("서비스", "Services"),
             Kind::Packages => t("패키지", "Packages"),

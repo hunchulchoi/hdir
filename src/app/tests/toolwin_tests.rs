@@ -53,6 +53,11 @@ fn env() -> Env {
     app.git_reader = Some(Arc::new(reader()));
     app.cron_local = Some(FakeCron::with("1 * * * * a\n"));
     app.cron_backups = Some(backups.path().to_path_buf());
+    let env_dir = app.panels[0].cwd.clone();
+    app.env_local = Some(crate::env_run::fake::Fake::with(
+        &env_dir,
+        &[(".env", "API_KEY=fake_secret_val\nDB_HOST=localhost\n")],
+    ));
     app.docker_local = Some(docker.clone());
     app.services_local = Some(services.clone());
     app.packages_local = Some(FakeBrew::brew(
@@ -88,6 +93,7 @@ fn action(kind: Kind) -> Action {
     match kind {
         Kind::Git => Action::Git,
         Kind::Cron => Action::Cron,
+        Kind::Env => Action::Env,
         Kind::Docker => Action::Docker,
         Kind::Services => Action::Services,
         Kind::Packages => Action::Packages,
@@ -102,6 +108,7 @@ fn loading(app: &App) -> bool {
         || app.services.as_ref().is_some_and(|p| p.loading())
         || app.packages.as_ref().is_some_and(|p| p.loading())
         || app.cron.as_ref().is_some_and(|p| p.loading())
+        || app.env.as_ref().is_some_and(|p| p.loading())
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
         || app.faillog.as_ref().is_some_and(|p| p.loading())
@@ -151,6 +158,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             settle(&mut e.app);
         }
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
+        Kind::Env => press(&mut e.app, KeyCode::Char('a')),
         Kind::FailureLog | Kind::Packages => press(&mut e.app, KeyCode::Enter),
         Kind::Monitor => return false,
     }
@@ -167,6 +175,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
             e.app.du.as_ref().is_some_and(|p| !same_dir(&p.root, &top))
         }
         Kind::Cron => e.app.cron_form.is_some(),
+        Kind::Env => e.app.env_form.is_some(),
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Monitor => false,
@@ -180,6 +189,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Packages => app.packages.as_ref().unwrap().filter().to_string(),
         Kind::Monitor => app.monitor.as_ref().unwrap().filter().to_string(),
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
+        Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
         Kind::Cron | Kind::DiskUsage => String::new(),
     }
@@ -504,6 +514,7 @@ fn toolwin_table_keys_under_a_question_never_reach_the_window() {
             assert!(e.app.dialog.is_none(), "{kind:?}: {:?}", e.app.dialog);
             assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}");
             assert!(e.app.cron_form.is_none(), "{kind:?}");
+            assert!(e.app.env_form.is_none(), "{kind:?}");
             e.app.job.as_ref().unwrap().handle.cancel();
             wait_idle(&mut e.app);
         }
@@ -885,7 +896,7 @@ fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
                 assert!(says(&text, "Esc", close), "{kind:?}\n{text}");
                 // the form is typed in, and the monitor has nothing inside;
                 // the git list's `inside` is read off the Korean hint
-                if matches!(kind, Kind::Cron | Kind::Monitor) {
+                if matches!(kind, Kind::Cron | Kind::Env | Kind::Monitor) {
                     continue;
                 }
                 if kind == Kind::Git {
@@ -985,7 +996,7 @@ fn takes_the_terminal(app: &App) -> [bool; 4] {
 #[test]
 fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
     with_lang(Lang::Ko, || {
-        let cases: [(Kind, &str, KeyCode); 12] = [
+        let cases: [(Kind, &str, KeyCode); 15] = [
             (Kind::FailureLog, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "confirm", KeyCode::Char('c')),
             (Kind::Docker, "filter", KeyCode::Char('/')),
@@ -995,6 +1006,9 @@ fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
             (Kind::Git, "filter", KeyCode::Char('/')),
             (Kind::Cron, "form", KeyCode::Char('a')),
             (Kind::Cron, "confirm", KeyCode::F(8)),
+            (Kind::Env, "filter", KeyCode::Char('/')),
+            (Kind::Env, "form", KeyCode::Char('a')),
+            (Kind::Env, "confirm", KeyCode::F(8)),
             (Kind::Docker, "confirm", KeyCode::F(8)),
             (Kind::Docker, "log filter", KeyCode::Enter),
             (Kind::Services, "confirm", KeyCode::F(4)),

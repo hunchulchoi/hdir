@@ -211,6 +211,272 @@ impl EnvDoc {
         }
         out
     }
+
+    /// Add a new active `KEY=VALUE` entry at the end of the document,
+    /// returning its index in [`Self::items`].
+    pub fn add_entry(&mut self, key: &str, value: &str) -> Result<usize, String> {
+        let key = key.trim();
+        if !is_valid_key(key) {
+            return Err(invalid_key_msg(key));
+        }
+        // Ensure the preceding item ends with a newline before appending.
+        let default_eol = self.eol;
+        if let Some(last) = self.items.last_mut() {
+            match last {
+                LineKind::Blank { eol, .. }
+                | LineKind::Comment { eol, .. }
+                | LineKind::Disabled { eol, .. }
+                | LineKind::Invalid { eol, .. } => {
+                    if eol.is_empty() {
+                        *eol = default_eol;
+                    }
+                }
+                LineKind::Entry { line_eols, .. } => {
+                    if let Some(last_eol) = line_eols.last_mut()
+                        && last_eol.is_empty()
+                    {
+                        *last_eol = default_eol;
+                    }
+                }
+            }
+        }
+        let (quote, formatted) = format_value(value, Quote::None);
+        let raw = format!("{key}={formatted}");
+        let idx = self.items.len();
+        self.items.push(LineKind::Entry {
+            key: key.to_string(),
+            value: value.to_string(),
+            exported: false,
+            quote,
+            inline_comment: None,
+            raw_lines: vec![raw],
+            line_eols: vec![default_eol],
+            unclosed: false,
+        });
+        Ok(idx)
+    }
+
+    /// Update an existing active (`Entry`) or commented (`Disabled`) variable
+    /// at `item_idx`, preserving `export`, quote preference, inline comments,
+    /// and line ending.
+    pub fn update_entry(&mut self, item_idx: usize, key: &str, value: &str) -> Result<(), String> {
+        let key = key.trim();
+        if !is_valid_key(key) {
+            return Err(invalid_key_msg(key));
+        }
+        let default_eol = self.eol;
+        let Some(slot) = self.items.get_mut(item_idx) else {
+            return Err(crate::i18n::t("항목이 없음", "Entry not found").to_string());
+        };
+        match slot {
+            LineKind::Entry {
+                key: cur_key,
+                value: cur_val,
+                exported,
+                quote,
+                inline_comment,
+                raw_lines,
+                line_eols,
+                unclosed,
+            } => {
+                let (new_quote, formatted) = format_value(value, *quote);
+                let raw = format_assignment(*exported, key, &formatted, inline_comment.as_deref());
+                let keep_eol = line_eols.last().copied().unwrap_or(default_eol);
+                *cur_key = key.to_string();
+                *cur_val = value.to_string();
+                *quote = new_quote;
+                *raw_lines = vec![raw];
+                *line_eols = vec![keep_eol];
+                *unclosed = false;
+                Ok(())
+            }
+            LineKind::Disabled {
+                key: cur_key,
+                value: cur_val,
+                exported,
+                quote,
+                raw,
+                ..
+            } => {
+                let (new_quote, formatted) = format_value(value, *quote);
+                *cur_key = key.to_string();
+                *cur_val = value.to_string();
+                *quote = new_quote;
+                *raw = format!("# {}", format_assignment(*exported, key, &formatted, None));
+                Ok(())
+            }
+            _ => {
+                Err(crate::i18n::t("편집할 수 없는 줄임", "This line cannot be edited").to_string())
+            }
+        }
+    }
+
+    /// Remove item at `item_idx`.
+    pub fn remove_item(&mut self, item_idx: usize) -> Option<LineKind> {
+        if item_idx < self.items.len() {
+            Some(self.items.remove(item_idx))
+        } else {
+            None
+        }
+    }
+
+    /// Toggle an entry between active (`KEY=VALUE`) and commented (`# KEY=VALUE`).
+    /// Returns `Ok(true)` if now active, `Ok(false)` if now commented.
+    pub fn toggle_comment(&mut self, item_idx: usize) -> Result<bool, String> {
+        let default_eol = self.eol;
+        let Some(slot) = self.items.get_mut(item_idx) else {
+            return Err(crate::i18n::t("항목이 없음", "Entry not found").to_string());
+        };
+        match slot {
+            LineKind::Entry {
+                key,
+                value,
+                exported,
+                quote,
+                raw_lines,
+                line_eols,
+                ..
+            } => {
+                let (new_quote, raw) = if raw_lines.len() == 1 {
+                    (*quote, format!("# {}", raw_lines[0]))
+                } else {
+                    let (q, formatted) = format_value(value, *quote);
+                    (
+                        q,
+                        format!("# {}", format_assignment(*exported, key, &formatted, None)),
+                    )
+                };
+                let eol = line_eols.last().copied().unwrap_or(default_eol);
+                *slot = LineKind::Disabled {
+                    key: key.clone(),
+                    value: value.clone(),
+                    exported: *exported,
+                    quote: new_quote,
+                    raw,
+                    eol,
+                };
+                Ok(false)
+            }
+            LineKind::Disabled {
+                key,
+                value,
+                exported,
+                quote,
+                raw,
+                eol,
+            } => {
+                let uncommented = raw
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix('#')
+                    .map(|s| s.strip_prefix(' ').unwrap_or(s))
+                    .map(str::to_string);
+                let (new_quote, line) = match uncommented {
+                    Some(l) if !l.trim().is_empty() => (*quote, l),
+                    _ => {
+                        let (q, formatted) = format_value(value, *quote);
+                        (q, format_assignment(*exported, key, &formatted, None))
+                    }
+                };
+                let keep_eol = *eol;
+                *slot = LineKind::Entry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    exported: *exported,
+                    quote: new_quote,
+                    inline_comment: None,
+                    raw_lines: vec![line],
+                    line_eols: vec![keep_eol],
+                    unclosed: false,
+                };
+                Ok(true)
+            }
+            _ => Err(
+                crate::i18n::t("주석 전환할 수 없는 줄임", "Cannot toggle comment here")
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Active keys that appear more than once in this document.
+    pub fn duplicate_keys(&self) -> std::collections::HashSet<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = std::collections::HashSet::new();
+        for item in &self.items {
+            if let LineKind::Entry { key, .. } = item
+                && !seen.insert(key.as_str())
+            {
+                dups.insert(key.clone());
+            }
+        }
+        dups
+    }
+}
+
+fn invalid_key_msg(key: &str) -> String {
+    if key.is_empty() {
+        crate::i18n::t("키 이름을 입력하세요", "Enter a key name").to_string()
+    } else {
+        crate::i18n::t(
+            "키 이름은 영문·숫자·밑줄만 가능하며 숫자로 시작할 수 없음",
+            "Key must use ASCII letters, digits, or _ and not start with a digit",
+        )
+        .to_string()
+    }
+}
+
+fn escape_double(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn needs_quoting(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '#' | '"' | '\'' | '\\'))
+}
+
+/// Format `value` safely for a `.env` assignment, respecting `preferred` when safe.
+pub fn format_value(value: &str, preferred: Quote) -> (Quote, String) {
+    if value.is_empty() {
+        return (Quote::None, String::new());
+    }
+    let has_ctrl = value.chars().any(|c| c.is_control());
+    if preferred == Quote::Single && !has_ctrl && !value.contains('\'') {
+        return (Quote::Single, format!("'{value}'"));
+    }
+    if preferred == Quote::Double || has_ctrl || needs_quoting(value) {
+        return (Quote::Double, escape_double(value));
+    }
+    (Quote::None, value.to_string())
+}
+
+fn format_assignment(
+    exported: bool,
+    key: &str,
+    formatted_val: &str,
+    comment: Option<&str>,
+) -> String {
+    let prefix = if exported {
+        format!("export {key}=")
+    } else {
+        format!("{key}=")
+    };
+    match comment {
+        Some(c) if !c.is_empty() => format!("{prefix}{formatted_val} {c}"),
+        _ => format!("{prefix}{formatted_val}"),
+    }
 }
 
 /// Whether `key` is a valid `.env` identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -1024,6 +1290,43 @@ BAD LINE
         // Leading UTF-8 BOM on Windows `.env` still reveals key and masks value.
         let bom = ss(&["\u{FEFF}API_KEY=win_secret"]);
         assert_eq!(mask_lines(&bom), ss(&[&format!("API_KEY={MASK}")]));
+    }
+
+    #[test]
+    fn mutations_preserve_comments_bom_and_mixed_eol_cleanly() {
+        let src = "\u{FEFF}# Header\r\n\nexport API_KEY=\"old\" # keep note\n# DISABLED=off_val\r\nPLAIN=1";
+        let mut doc = EnvDoc::parse(src);
+
+        // Update preserves export, double quotes, inline comment, and per-line EOL
+        doc.update_entry(2, "API_KEY", "new val #1").unwrap();
+        assert_eq!(
+            doc.serialize(),
+            "\u{FEFF}# Header\r\n\nexport API_KEY=\"new val #1\" # keep note\n# DISABLED=off_val\r\nPLAIN=1"
+        );
+
+        // Toggle disabled -> active -> disabled preserves CRLF
+        assert!(doc.toggle_comment(3).unwrap());
+        assert!(doc.serialize().contains("\nDISABLED=off_val\r\n"));
+        assert!(!doc.toggle_comment(3).unwrap());
+        assert!(doc.serialize().contains("\n# DISABLED=off_val\r\n"));
+
+        // Add new entry appends newline after previous no-EOL line and detects duplicates
+        let idx = doc.add_entry("PLAIN", "2").unwrap();
+        assert!(doc.duplicate_keys().contains("PLAIN"));
+        assert!(doc.serialize().ends_with("PLAIN=1\r\nPLAIN=2\r\n"));
+        assert!(doc.remove_item(idx).is_some());
+        assert!(doc.duplicate_keys().is_empty());
+
+        // Invalid key is rejected
+        assert!(doc.add_entry("1BAD", "x").is_err());
+        assert!(doc.update_entry(0, "OK", "x").is_err());
+
+        // Editing one key leaves untouched lines (including quoted bare `\r`
+        // and bare `\r` line endings) byte-for-byte identical.
+        let cr_src = "\u{FEFF}A=\"x\ry\"\nB=old\rC=keep\r\n";
+        let mut cr_doc = EnvDoc::parse(cr_src);
+        cr_doc.update_entry(1, "B", "new").unwrap();
+        assert_eq!(cr_doc.serialize(), "\u{FEFF}A=\"x\ry\"\nB=new\rC=keep\r\n");
     }
 
     #[test]

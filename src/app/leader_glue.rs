@@ -53,6 +53,7 @@ impl App {
             || self.splash.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
         {
             return None;
@@ -113,6 +114,10 @@ impl App {
         }
         if self.cron_takes_keys() {
             return Some(Context::Cron);
+        }
+        if self.env_takes_keys() {
+            let typing = self.env.as_ref().is_some_and(EnvPane::typing);
+            return (!typing).then_some(Context::Env);
         }
         if self.git_takes_keys() {
             return (!self.git_typing()).then_some(Context::Git);
@@ -279,6 +284,7 @@ impl App {
             (Context::Services, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.services_command(c),
             (Context::Packages, c @ (Cmd::Action(_) | Cmd::Letter(_))) => self.packages_command(c),
             (Context::Cron, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.cron_command(c),
+            (Context::Env, c @ (Cmd::Action(_) | Cmd::Key(_))) => self.env_command(c),
             (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.git_command(c)

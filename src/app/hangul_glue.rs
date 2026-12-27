@@ -173,6 +173,7 @@ impl App {
         }
         if self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.palette.is_some()
         {
