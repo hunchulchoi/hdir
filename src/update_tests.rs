@@ -901,3 +901,31 @@ fn quiet_is_for_one_version_and_ends_unless_it_was_for_ever() {
         assert_eq!(read_quiet(&file), None, "{bad}");
     }
 }
+
+/// Windows replaces no file that somebody reads: another hdir that looks at
+/// it just then takes the answer away from nobody.
+#[test]
+fn an_answer_is_kept_while_another_one_reads_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("update-quiet");
+    let version = Version::parse("0.1.3").unwrap();
+    let day = Quiet {
+        version,
+        until: 86_400,
+    };
+    keep_quiet(&file, day);
+    let reader = std::fs::File::open(&file).unwrap();
+    let never = Quiet {
+        version,
+        until: u64::MAX,
+    };
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || keep_quiet(&file, never))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    drop(reader);
+    writer.join().unwrap();
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(kept, format!("{} 0.1.3\n", u64::MAX));
+}
