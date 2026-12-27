@@ -828,10 +828,12 @@ pub(crate) fn unread_folder(os: &RemoteOs, out: &CmdOutput) -> String {
         &out.stderr,
         &crate::tr!("종료 코드 {}", "exit code {}", out.code.unwrap_or(-1)),
     );
-    if *os == RemoteOs::Bsd && why.ends_with("Operation not permitted") {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let kept = |l: &str| l.trim_end().ends_with("Operation not permitted");
+    if *os == RemoteOs::Bsd && stderr.lines().any(kept) {
         return crate::i18n::t(
-            "권한 없음: 맥이 SSH 접속에 이 폴더를 막음. 그 맥의 설정 > 일반 > 공유 > 원격 로그인에서 전체 디스크 접근을 허용하세요",
-            "No permission: the Mac keeps this folder from ssh logins. Allow full disk access there: Settings > General > Sharing > Remote Login",
+            "권한 없음: 서버가 SSH 접속에 이 폴더를 막음. 맥이면 그 맥의 설정 > 일반 > 공유 > 원격 로그인에서 전체 디스크 접근을 허용하세요",
+            "No permission: the server keeps this folder from ssh logins. On a Mac, allow full disk access there: Settings > General > Sharing > Remote Login",
         )
         .into();
     }
@@ -3300,6 +3302,9 @@ mod tests {
             s.list(Path::new("/Users/me/Documents"), false).unwrap_err()
         };
         let not_permitted = "ls: .: Operation not permitted\n";
+        let after_another = "sh: warning: setlocale\nls: .: Operation not permitted\n";
+        let said = refused(RemoteOs::Bsd, after_another);
+        assert!(said.starts_with("권한 없음"), "{said}");
         let said = refused(RemoteOs::Bsd, not_permitted);
         assert!(said.starts_with("권한 없음"), "{said}");
         assert!(said.contains("원격 로그인"), "{said}");

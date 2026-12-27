@@ -528,16 +528,17 @@ pub fn list_cmd(os: &RemoteOs, dir: &[u8], show_hidden: bool) -> Vec<u8> {
     match os {
         RemoteOs::Bsd => {
             let globs: &[u8] = if show_hidden { b"* .[!.]* ..?*" } else { b"*" };
-            // (`ls`: a glob finds nothing in a folder that may be entered but
-            // not read, and that would look like an empty one)
+            // (a glob finds nothing in a folder that may be entered but not
+            // read: where it found nothing, `ls` tells whether that is so)
             cat(&[
                 b"cd -- ",
                 &q,
-                b" && ls -f . >/dev/null && for f in ",
+                b" && n= && for f in ",
                 globs,
-                b"; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+                b"; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=1; \
 t=$(stat -L -f %HT -- \"./$f\" 2>/dev/null) || t=; \
-stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\" && printf '%s\\t%s\\0' \"$t\" \"$f\"; done",
+stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\" && printf '%s\\t%s\\0' \"$t\" \"$f\"; done \
+&& { [ -n \"$n\" ] || LC_ALL=C ls -f . >/dev/null; }",
             ])
         }
         _ => {
@@ -2307,14 +2308,12 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
     #[test]
     fn list_cmd_bsd() {
         let c = s(list_cmd(&RemoteOs::Bsd, b"/Users/a b", true));
-        assert!(c.starts_with(
-            "cd -- '/Users/a b' && ls -f . >/dev/null && for f in * .[!.]* ..?*; do "
-        ));
-        assert!(c.contains("[ -e \"$f\" ] || [ -L \"$f\" ] || continue;"));
+        assert!(c.starts_with("cd -- '/Users/a b' && n= && for f in * .[!.]* ..?*; do "));
+        assert!(c.contains("[ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=1;"));
         assert!(c.contains("t=$(stat -L -f %HT -- \"./$f\" 2>/dev/null) || t=;"));
         assert!(c.contains("stat -n -f '%HT%t%z%t%m%t%Lp%t' -- \"./$f\""));
         assert!(c.contains("printf '%s\\t%s\\0' \"$t\" \"$f\""));
-        assert!(c.ends_with("done"));
+        assert!(c.ends_with("done && { [ -n \"$n\" ] || LC_ALL=C ls -f . >/dev/null; }"));
         let c = s(list_cmd(&RemoteOs::Bsd, b"/it's", false));
         assert!(c.contains("'/it'\\''s'"));
         assert!(c.contains("for f in *; do"));
@@ -2508,20 +2507,26 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         let list = |hidden| {
             let cmd = list_cmd(&RemoteOs::Bsd, &os_bytes(d.path().as_os_str()), hidden);
             let mut sh = std::process::Command::new("/bin/sh");
-            sh.arg("-c").arg(os_from_bytes(cmd)).output().unwrap()
+            sh.arg("-c").arg(os_from_bytes(cmd)).output()
         };
         for hidden in [false, true] {
-            let out = list(hidden);
+            let out = list(hidden).unwrap();
             assert!(out.status.success(), "an empty one: {out:?}");
             assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
         }
-        std::fs::write(d.path().join("a"), "").unwrap();
+        // one that shows nothing but has a hidden entry
+        std::fs::write(d.path().join(".a"), "").unwrap();
+        let out = list(false).unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
         mode(0o311).unwrap();
-        // (root reads it all the same)
         let refused = std::fs::read_dir(d.path()).is_err();
         let got = [list(false), list(true)];
         mode(0o755).unwrap();
-        for out in got.iter().filter(|_| refused) {
+        if !refused {
+            eprintln!("not tested: root reads every folder");
+            return;
+        }
+        for out in got.map(Result::unwrap) {
             assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
             let said = String::from_utf8_lossy(&out.stderr);
             assert!(said.contains("ermission"), "{said}");
