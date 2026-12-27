@@ -45,6 +45,8 @@ impl App {
             Some(Kind::Packages)
         } else if self.cron.is_some() {
             Some(Kind::Cron)
+        } else if self.env.is_some() {
+            Some(Kind::Env)
         } else if self.git.is_some() {
             Some(Kind::Git)
         } else {
@@ -112,6 +114,7 @@ impl App {
         match kind {
             Kind::FailureLog => true,
             Kind::DiskUsage => host == *of && within(dir),
+            Kind::Env => host == *of && cwd == *dir,
             Kind::Git => {
                 let top = self.git.as_ref().and_then(GitPane::top);
                 host == *of && (within(dir) || top.is_some_and(|t| within(t)))
@@ -137,6 +140,7 @@ impl App {
             Kind::Services => self.services = None,
             Kind::Packages => self.packages = None,
             Kind::Cron => self.close_cron(),
+            Kind::Env => self.close_env(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
         }
@@ -296,6 +300,10 @@ impl App {
         self.tool_window() == Some(Kind::Cron)
     }
 
+    pub(super) fn env_takes_keys(&self) -> bool {
+        self.tool_window() == Some(Kind::Env)
+    }
+
     pub(super) fn git_takes_keys(&self) -> bool {
         self.tool_window() == Some(Kind::Git)
     }
@@ -309,6 +317,7 @@ impl App {
             Kind::Services => self.services.as_mut().map(|p| &mut p.full),
             Kind::Packages => self.packages.as_mut().map(|p| &mut p.full),
             Kind::Cron => self.cron.as_mut().map(|p| &mut p.full),
+            Kind::Env => self.env.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
         }
@@ -323,6 +332,7 @@ impl App {
             Kind::Services => self.services.as_ref().is_some_and(|p| p.full),
             Kind::Packages => self.packages.as_ref().is_some_and(|p| p.full),
             Kind::Cron => self.cron.as_ref().is_some_and(|p| p.full),
+            Kind::Env => self.env.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
         }
@@ -365,6 +375,7 @@ impl App {
         self.tool_window().is_some()
             && (self.pane_typing()
                 || self.cron_form.is_some()
+                || self.env_form.is_some()
                 || self.git_write.form.is_some()
                 || self.dialog.is_some())
     }
@@ -375,6 +386,7 @@ impl App {
             && self.dialog.is_none()
             && !self.jobwin.is_open()
             && self.cron_form.is_none()
+            && self.env_form.is_none()
             && self.git_write.form.is_none()
             && !self.quit_block.is_open()
             && self.palette.is_none()
@@ -570,6 +582,7 @@ impl App {
             Kind::Services => self.handle_services_key(key),
             Kind::Packages => self.handle_packages_key(key),
             Kind::Cron => self.handle_cron_key(key),
+            Kind::Env => self.handle_env_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
         }
@@ -606,6 +619,7 @@ impl App {
                 crate::packages_view::hint(width, menu, inside, several, results, audit, manager)
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
+            Kind::Env => crate::env_view::hint(width, menu),
             Kind::Git => self
                 .git
                 .as_ref()
@@ -744,6 +758,11 @@ impl App {
             Kind::Cron => {
                 if let Some(p) = self.cron.as_mut() {
                     crate::cron_view::render(frame, area, p, theme, hint);
+                }
+            }
+            Kind::Env => {
+                if let Some(p) = self.env.as_mut() {
+                    crate::env_view::render(frame, area, p, theme, hint);
                 }
             }
             Kind::Git => {

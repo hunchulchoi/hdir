@@ -669,7 +669,8 @@ impl Viewer {
             self.match_line = Some(at);
             self.scroll = at.saturating_sub(self.rows / 3).min(self.max_scroll());
             let held = match self.expect.take() {
-                Some(_) if self.env_masked() => true,
+                // (found or shown masked: the two are not alike)
+                Some(e) if self.env_masked() || e.contains(crate::envfile::MASK) => true,
                 Some(e) => still_holds(&self.lines()[at], &e),
                 None => true,
             };
@@ -1810,6 +1811,14 @@ mod tests {
             truncated: false,
         });
         assert_eq!(v.notice, None, "a control char as the viewer shows it");
+        // found masked, and masking was switched off before the file was read
+        let found = format!("KEY={}", crate::envfile::MASK);
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 1, None).expecting(Some(found));
+        v.set_preview(Preview::Text {
+            lines: vec!["KEY=fake".into()],
+            truncated: false,
+        });
+        assert_eq!(v.notice, None, "nobody changed the file");
     }
 
     #[test]

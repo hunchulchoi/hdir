@@ -796,6 +796,10 @@ impl App {
                 self.run_cron_write(*change)
             }
             (PendingAction::CronDelete(_), _) => {}
+            (PendingAction::EnvDelete(change), DialogResult::Chosen(0)) => {
+                self.run_env_write(*change)
+            }
+            (PendingAction::EnvDelete(_), _) => {}
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
                 self.clear_failures(seen)
             }

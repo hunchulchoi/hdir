@@ -48,7 +48,7 @@ pub fn offer(action: Action) -> Offer {
         | Aliases | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | PanelCount | FollowLog | DiskUsage | Monitor
-        | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog | Readme
+        | SystemMonitor | Docker | Services | Packages | Cron | Env | Git | FailureLog | Readme
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
@@ -155,6 +155,7 @@ pub const ORDER: &[Action] = &{
         Services,
         Packages,
         Cron,
+        Env,
         Git,
         FailureLog,
         Readme,
@@ -605,6 +606,7 @@ mod tests {
             Services,
             Packages,
             Cron,
+            Env,
             Git,
             FailureLog,
             Readme,

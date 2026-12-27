@@ -95,6 +95,9 @@ mod dir_tree_search;
 #[path = "env_mask_tests.rs"]
 mod env_mask;
 
+#[path = "env_window_tests.rs"]
+mod env_window;
+
 #[path = "dircmp_app_tests.rs"]
 mod dircmp_app;
 

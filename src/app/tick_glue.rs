@@ -62,6 +62,7 @@ impl App {
             | self.tick_services()
             | self.tick_packages()
             | self.tick_cron()
+            | self.tick_env()
             | self.tick_faillog()
             | self.tick_git()
             | self.tick_git_write()
@@ -729,6 +730,7 @@ impl App {
                     if let Some(back) = self.viewer_back.as_mut() {
                         back.viewer.set_mask_env(self.settings.mask_env);
                     }
+                    self.search_again();
                 }
                 self.settings_reloaded();
                 self.start_history();

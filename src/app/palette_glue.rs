@@ -76,6 +76,7 @@ impl App {
             || self.follow_takes_keys()
             || self.tool_window().is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.tree.is_some()

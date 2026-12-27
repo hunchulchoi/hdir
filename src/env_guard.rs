@@ -24,6 +24,14 @@ fn is_template_token(tok: &str) -> bool {
     TEMPLATE_SUFFIXES.contains(&tok)
 }
 
+/// Whether `name` is any `.env*` / `*.env` / `.envrc` file (both secret files
+/// and template files like `.env.example`), used by the `.env` tool window to
+/// discover files in a folder.
+pub fn is_env_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".env" || lower == ".envrc" || lower.starts_with(".env.") || lower.ends_with(".env")
+}
+
 pub fn is_secret_env_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower == ".env" || lower == ".envrc" {
@@ -61,6 +69,11 @@ pub fn is_secret_env_path(path: &Path) -> bool {
 pub fn is_secret_env_resolved(path: &Path) -> bool {
     if is_secret_env_path(path) {
         return true;
+    }
+    // one look for the many files that are no link (a folder on the way that
+    // is one does not change the name)
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
     }
     std::fs::canonicalize(path)
         .ok()

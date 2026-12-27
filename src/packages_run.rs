@@ -484,22 +484,26 @@ pub fn npm_change(
     let ids: Vec<String> = (commands.iter())
         .flat_map(|c| packages_npm::fetched(c))
         .collect();
-    // of each package, in the order of `ids`
+    // of each package, in the order of `ids`, and the common one: what they
+    // need comes from there, unless it has a scope with its own
     let hosts_of = |registries: Registries| -> Vec<Option<String>> {
         let host = |id: &String| registries.host(id).map(String::from);
-        ids.iter().map(host).collect()
+        let common = registries.common.clone();
+        ids.iter().map(host).chain([common]).collect()
     };
+    let open = |h: &Option<String>| h.as_deref().is_none_or(packages_npm::is_public);
     let mut hosts = Vec::new();
     if !ids.is_empty() {
         // as it is now, not when the list was read
         hosts = hosts_of(npm_registries(r, &ids, cancel));
-        let open = |h: &Option<String>| h.as_deref().is_none_or(packages_npm::is_public);
         if offline && hosts.iter().any(open) {
             return Err(packages_npm::offline_why());
         }
     }
     let shown = hosts.iter().cloned().collect::<BTreeSet<_>>();
-    let shown = shown.into_iter().collect();
+    let mut shown: Vec<_> = shown.into_iter().collect();
+    // (where there is little room the last ones are only counted)
+    shown.sort_by_key(|h| !open(h));
     let sudo = |c: &Vec<String>| c.first().is_some_and(|w| w == "sudo");
     if !commands.iter().any(sudo) {
         return Ok(shown);
@@ -3394,6 +3398,40 @@ npm http fetch GET 404 https://registry/ours 9ms\n";
         assert!(change(&f, false, true).is_err());
     }
 
+    /// What a package of the own registry needs comes from the common one.
+    #[test]
+    fn a_change_tells_where_what_comes_along_is_fetched_from() {
+        let f = Fake::npm(&[], &[]);
+        f.npm_says(" config get @", out(0, "http://npm.corp/\n", ""));
+        let ask = |offline: bool, root: &str| {
+            let mut all = vec![packages_npm::install_args(["@corp/x"].into_iter())];
+            if !root.is_empty() {
+                all[0].insert(0, root.into());
+            }
+            npm_change(&*f, &mut all, offline, &go())
+        };
+        let own = Some("npm.corp".to_string());
+        // (the public one first)
+        assert_eq!(ask(false, ""), Ok(vec![Some(HOST.into()), own.clone()]));
+        let offline = Err(packages_npm::offline_why());
+        assert_eq!(ask(true, ""), offline);
+        // npm does not tell an address with a password in it
+        f.npm_says(" get registry", out(1, "", "npm error protected"));
+        assert_eq!(ask(false, ""), Ok(vec![None, own.clone()]));
+        assert_eq!(ask(true, ""), offline);
+        f.npm_says(" get registry", out(0, "http://npm.corp/\n", ""));
+        assert_eq!(ask(true, ""), Ok(vec![own]));
+        // root's npm would fetch that from elsewhere
+        assert!(ask(false, "sudo").is_ok());
+        f.npm_says("env -i ", out(0, "https://registry.npmjs.org/\n", ""));
+        f.npm_says(" config get @", out(0, "http://npm.corp/\n", ""));
+        let refused = ask(false, "sudo").unwrap_err();
+        assert!(refused.contains("~/.npmrc"), "{refused}");
+        // to remove fetches nothing
+        let mut all = vec![packages_npm::remove_args(["@corp/x"].into_iter())];
+        assert_eq!(npm_change(&*f, &mut all, true, &go()), Ok(vec![]));
+    }
+
     /// root's settings may name another registry and another folder.
     #[test]
     fn sudo_takes_the_persons_settings_along() {
@@ -3444,7 +3482,7 @@ config get registry";
             npm_change(&*f, &mut all, false, &go())
         };
         let hosts = run("http://npm.corp/\n").unwrap();
-        assert_eq!(hosts, [Some("npm.corp".into()), Some(HOST.into())]);
+        assert_eq!(hosts, [Some(HOST.into()), Some("npm.corp".into())]);
         assert!(run(PUBLIC).is_err());
     }
 

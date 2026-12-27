@@ -24,6 +24,7 @@ pub(super) enum BlockId {
     Git,
     Upload(PathBuf),
     Cron,
+    Env,
     /// A program in the panel shell.
     Shell,
     /// Work in the window's box (see `box_glue`).
@@ -260,6 +261,10 @@ impl App {
         if self.cron_writing() {
             let name = t("crontab 쓰기", "Writing the crontab");
             out.push(row(BlockId::Cron, name.into()));
+        }
+        if self.env_writing() {
+            let name = t(".env 저장", "Saving .env");
+            out.push(row(BlockId::Env, name.into()));
         }
         out
     }

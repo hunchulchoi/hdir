@@ -41,6 +41,7 @@ impl App {
             || self.alias_view.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.props.open.is_some()
             || self.tree.is_some()
@@ -71,6 +72,7 @@ impl App {
             || self.alias_view.is_some()
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.props.open.is_some()
         {
@@ -158,8 +160,10 @@ impl App {
             || self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.git_typing()
+            || self.env.as_ref().is_some_and(EnvPane::typing)
             || self.faillog.as_ref().is_some_and(|p| p.typing())
             || (self.packages_takes_keys()
                 && self
