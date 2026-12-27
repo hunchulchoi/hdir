@@ -85,6 +85,7 @@ fn picks(s: &Situation) -> Vec<Pick> {
         }
         (Place::OnArchive, 0) => vec![
             named(A::Enter, "압축 파일 열기", "Open archive"),
+            plain(A::Unpack),
             plain(A::View),
             plain(A::Copy),
             plain(A::Properties),

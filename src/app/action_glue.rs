@@ -220,6 +220,7 @@ impl App {
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
+            Action::Unpack => self.open_unpack(),
             Action::ToggleExec => self.run_toggle_exec(),
             Action::Chmod => self.open_chmod(),
             Action::Chown => self.open_chown(),

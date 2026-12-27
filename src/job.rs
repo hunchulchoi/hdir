@@ -629,22 +629,55 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     total
 }
 
-/// What to take out of an archive: `names` of folder `inner` (recursively)
-/// into `dest_dir`.
+/// What an extraction takes out of the archive.
+#[derive(Debug, Clone)]
+pub enum Take {
+    /// `names` of folder `inner` (recursively), picked in the panel.
+    Names {
+        inner: Vec<String>,
+        names: Vec<String>,
+        /// The panel folder they were picked in (the archive's own path
+        /// plus the folders in it): finished ones are reported as paths
+        /// there.
+        src_cwd: PathBuf,
+    },
+    /// All of it, into a folder that is made when it is missing.
+    Whole,
+}
+
+/// What to take out of an archive into `dest_dir`.
 #[derive(Debug, Clone)]
 pub struct ExtractSpec {
     pub session: Arc<crate::archive_io::ArchiveSession>,
-    pub inner: Vec<String>,
-    pub names: Vec<String>,
+    pub take: Take,
     pub dest_dir: PathBuf,
-    /// The panel folder the names were picked in (the archive's own path
-    /// plus the folders in it): finished ones are reported as paths there.
-    pub src_cwd: PathBuf,
     /// An extraction of at least this many bytes asks first.
     pub ask_bytes: u64,
 }
 
 impl Worker {
+    /// Whether to start: a big extraction asks first.
+    fn go_on(&mut self, plan: &crate::archive::Plan, ask_bytes: u64) -> bool {
+        plan.overflow || plan.bytes < ask_bytes || self.confirm_large(plan.bytes)
+    }
+
+    fn write_plan(
+        &mut self,
+        spec: &ExtractSpec,
+        plan: &crate::archive::Plan,
+        made: bool,
+        limits: &crate::archive_io::Limits,
+    ) -> OpReport {
+        let _ = self.events.send(JobEvent::Started {
+            totals: fs_ops::Totals {
+                files: plan.files,
+                bytes: plan.bytes,
+            },
+        });
+        let (path, kind) = (&spec.session.path, spec.session.kind);
+        crate::archive_io::extract(path, kind, plan, &spec.dest_dir, made, self, limits)
+    }
+
     /// Ask the UI whether to go on with a big extraction; false on "no" or
     /// a cancel.
     fn confirm_large(&mut self, bytes: u64) -> bool {
@@ -668,36 +701,173 @@ fn run_extract(spec: &ExtractSpec, w: &mut Worker) -> OpReport {
         Ok(i) => i,
         Err(e) => return OpReport::failed(e),
     };
-    let plan = crate::archive::plan_extract(&index, &spec.inner, &spec.names, cfg!(windows));
-    if !plan.overflow && plan.bytes >= spec.ask_bytes && !w.confirm_large(plan.bytes) {
-        return OpReport {
-            outcome: OpOutcome::Cancelled,
-            ..OpReport::failed("")
-        };
+    match &spec.take {
+        Take::Names {
+            inner,
+            names,
+            src_cwd,
+        } => {
+            let plan = crate::archive::plan_extract(&index, inner, names, cfg!(windows));
+            if !w.go_on(&plan, spec.ask_bytes) {
+                return cancelled();
+            }
+            let limits = room_at(&spec.dest_dir);
+            let mut report = w.write_plan(spec, &plan, false, &limits);
+            report.done_sources = report
+                .done_sources
+                .iter()
+                .map(|p| src_cwd.join(p))
+                .collect();
+            w.send_progress();
+            report
+        }
+        Take::Whole => unpack_whole(spec, &index, w),
     }
-    let limits = crate::archive_io::Limits {
-        free_bytes: crate::platform::disk_space(&spec.dest_dir).map(|(free, _)| free),
+}
+
+fn cancelled() -> OpReport {
+    OpReport {
+        outcome: OpOutcome::Cancelled,
+        ..OpReport::failed("")
+    }
+}
+
+/// The limits of an extraction into a folder on the disk of `folder`.
+fn room_at(folder: &Path) -> crate::archive_io::Limits {
+    crate::archive_io::Limits {
+        free_bytes: crate::platform::disk_space(folder).map(|(free, _)| free),
         ..crate::archive_io::Limits::default()
+    }
+}
+
+/// Whether `dest` is there as a folder; an error when it cannot become one.
+/// Only its last part is ever made: a typing error makes no tree.
+fn folder_there(dest: &Path) -> Result<bool, String> {
+    let in_the_way = || {
+        crate::tr!(
+            "폴더가 아닌 것이 그 이름으로 있음: {}",
+            "Something that is not a folder is in the way: {}",
+            crate::platform::shown(dest)
+        )
     };
-    let _ = w.events.send(JobEvent::Started {
-        totals: fs_ops::Totals {
-            files: plan.files,
-            bytes: plan.bytes,
-        },
-    });
-    let mut report = crate::archive_io::extract(
-        &spec.session.path,
-        spec.session.kind,
-        &plan,
-        &spec.dest_dir,
-        w,
-        &limits,
-    );
-    report.done_sources = report
-        .done_sources
-        .iter()
-        .map(|p| spec.src_cwd.join(p))
-        .collect();
+    match std::fs::metadata(dest) {
+        Ok(m) if m.is_dir() => return Ok(true),
+        Ok(_) => return Err(in_the_way()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", crate::platform::shown(dest)));
+        }
+        // a link that leads nowhere
+        Err(_) if std::fs::symlink_metadata(dest).is_ok() => return Err(in_the_way()),
+        Err(_) => {}
+    }
+    match dest.parent() {
+        Some(parent) if parent.is_dir() => Ok(false),
+        parent => Err(crate::tr!(
+            "상위 폴더가 없어 만들 수 없음: {}",
+            "Cannot make the folder, its parent is missing: {}",
+            crate::platform::shown(parent.unwrap_or(dest))
+        )),
+    }
+}
+
+/// What the index left out of a whole unpack: said, so that it does not end
+/// "done" without them.
+fn left_out(index: &crate::archive::Index) -> Vec<String> {
+    let mut out = Vec::new();
+    if index.unsafe_skipped > 0 {
+        out.push(crate::tr!(
+            "안전하지 않은 경로의 항목 {}개는 풀지 않음",
+            "{} entries with unsafe paths are not unpacked",
+            index.unsafe_skipped
+        ));
+    }
+    if index.truncated {
+        out.push(
+            crate::i18n::t(
+                "압축 파일이 너무 커서 일부만 풂",
+                "The archive is too big: only part of it is unpacked",
+            )
+            .into(),
+        );
+    }
+    if index.lost {
+        out.push(
+            crate::i18n::t(
+                "이름이 겹치는 항목은 하나만 풂",
+                "Of entries with one name only one is unpacked",
+            )
+            .into(),
+        );
+    }
+    out
+}
+
+/// [`Take::Whole`]: nothing is made until it is known that it can start.
+fn unpack_whole(spec: &ExtractSpec, index: &crate::archive::Index, w: &mut Worker) -> OpReport {
+    let archive = &spec.session.path;
+    let dest = &spec.dest_dir;
+    let name = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let stem = crate::archive::unpack_stem(&name(archive), cfg!(windows));
+    // what is written, and whether that is the archive's own empty folder:
+    // the destination itself
+    let choose = |there: bool| {
+        let (inner, names) = crate::archive::whole_top(index, &name(dest), &stem, !there);
+        let plan = crate::archive::plan_extract(index, &inner, &names, cfg!(windows));
+        (plan, names.is_empty() && !inner.is_empty())
+    };
+    let mut there = match folder_there(dest) {
+        Ok(t) => t,
+        Err(why) => return OpReport::failed(why),
+    };
+    let (mut plan, mut empty_folder) = choose(there);
+    let left = left_out(index);
+    if plan.items.is_empty() && plan.refused.is_empty() && !empty_folder {
+        return OpReport::failed(left.first().cloned().unwrap_or_else(|| {
+            crate::i18n::t("비어 있는 압축 파일", "The archive is empty").into()
+        }));
+    }
+    if !w.go_on(&plan, spec.ask_bytes) {
+        return cancelled();
+    }
+    // the question may have waited for long: the folder can be there by now,
+    // with files of its own, or be gone
+    match folder_there(dest) {
+        Ok(now) if now != there => {
+            there = now;
+            (plan, empty_folder) = choose(there);
+        }
+        Ok(_) => {}
+        Err(why) => return OpReport::failed(why),
+    }
+    let disk = match dest.parent() {
+        Some(parent) if !there => parent,
+        _ => dest.as_path(),
+    };
+    let limits = room_at(disk);
+    if let Err(why) = crate::archive_io::check_room(&plan, &limits) {
+        return OpReport::failed(why);
+    }
+    let made = !there;
+    if made && let Err(e) = crate::archive_io::make_dir_safely(dest) {
+        return OpReport::failed(format!("{}: {e}", crate::platform::shown(dest)));
+    }
+    let mut report = w.write_plan(spec, &plan, made, &limits);
+    report.skipped += left.len();
+    report.warnings.extend(left);
+    let whole = report.outcome == OpOutcome::Done && report.skipped == 0 && report.partial == 0;
+    // what this job made and left empty goes; never more than that
+    if made && !(empty_folder && whole) {
+        let _ = std::fs::remove_dir(dest);
+    }
+    report.done_sources = if whole {
+        vec![archive.clone()]
+    } else {
+        Vec::new()
+    };
     w.send_progress();
     report
 }
@@ -1204,10 +1374,12 @@ mod tests {
         ));
         let h = JobHandle::spawn_extract(ExtractSpec {
             session,
-            inner: vec![],
-            names: vec!["d".into(), "top.txt".into()],
+            take: Take::Names {
+                inner: vec![],
+                names: vec!["d".into(), "top.txt".into()],
+                src_cwd: z.clone(),
+            },
             dest_dir: dest.clone(),
-            src_cwd: z.clone(),
             ask_bytes: u64::MAX,
         });
         let mut events = Vec::new();
@@ -2459,3 +2631,7 @@ mod transfer_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "job_unpack_tests.rs"]
+mod unpack_tests;

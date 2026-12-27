@@ -839,8 +839,9 @@ fn signal_stray(hdir: &Stray, sig: libc::c_int) {
 }
 
 /// `(parent, is in the foreground group of its terminal)`, so that the job
-/// control tests cannot pass with hdir still in front.
-fn job_of(hdir: &Stray) -> (libc::pid_t, bool) {
+/// control tests cannot pass with hdir still in front. `None` when it has
+/// ended.
+fn job_of(hdir: &Stray) -> Option<(libc::pid_t, bool)> {
     let out = Command::new("ps")
         .args(["-o", "ppid=,pgid=,tpgid=", "-p", &hdir.0.to_string()])
         .output()
@@ -849,7 +850,10 @@ fn job_of(hdir: &Stray) -> (libc::pid_t, bool) {
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
-    (n[0], n[1] == n[2])
+    match n[..] {
+        [parent, group, front] => Some((parent, group == front)),
+        _ => None,
+    }
 }
 
 fn wait_gone(p: &mut Pty, hdir: &Stray) {
@@ -866,7 +870,7 @@ fn hdir_in_the_background_of_a_living_terminal_is_left_alone() {
     let home = Home::new();
     let (mut p, hdir) = start_job(&home);
     ask(&mut p, &home, "take", "taken");
-    assert!(!job_of(&hdir).1, "still in the foreground");
+    assert!(!job_of(&hdir).unwrap().1, "still in the foreground");
     p.drain(Duration::from_secs(4));
     assert!(hdir.running(), "ended in the background");
     signal_stray(&hdir, libc::SIGSTOP);
@@ -901,14 +905,17 @@ fn orphaned_hdir_ends(home: &Home, type_a_key: bool) {
     let shell_in_front = !other_in_front || home.path("as-login").exists();
     let (mut p, hdir) = start_job(home);
     ask(&mut p, home, "take", "taken");
-    let parent = job_of(&hdir).0;
+    let (parent, foreground) = job_of(&hdir).unwrap();
+    assert!(!foreground, "still in the foreground");
     let master = p.master.as_ref().unwrap().as_raw_fd();
     p.drain(Duration::from_millis(50));
     let seen = p.seen.len();
     ask(&mut p, home, "orphan", "orphaned");
     let _other = other_in_front.then(|| Stray(read_pid(&home.path("other"))));
-    let (now, foreground) = job_of(&hdir);
-    assert!(now != parent && !foreground, "not an orphan in the back");
+    // (it ends two seconds later: on a busy computer that can be before `ps`)
+    if let Some((now, foreground)) = job_of(&hdir) {
+        assert!(now != parent && !foreground, "not an orphan in the back");
+    }
     let before = flags(&settings(master));
     if type_a_key {
         // crossterm spins on the EIO this gives

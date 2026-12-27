@@ -759,10 +759,12 @@ mod tests {
         ));
         let h = JobHandle::spawn_extract(crate::job::ExtractSpec {
             session,
-            inner: vec![],
-            names: vec!["dir".into(), "it's.txt".into()],
+            take: crate::job::Take::Names {
+                inner: vec![],
+                names: vec!["dir".into(), "it's.txt".into()],
+                src_cwd: z,
+            },
             dest_dir: d,
-            src_cwd: z,
             ask_bytes: u64::MAX,
         });
         let (b, _) = finish(&h);

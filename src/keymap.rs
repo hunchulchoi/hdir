@@ -194,6 +194,8 @@ pub enum Action {
     CopyPath,
     /// Pack the selection (or cursor entry) into a .zip or .tar.gz archive (Alt+F5).
     Pack,
+    /// Unpack the archive files chosen into folders, without opening them.
+    Unpack,
     /// Toggle execute permission (+x / -x) on Unix targets.
     ToggleExec,
     /// Change Unix permission bits (chmod, with optional -R).

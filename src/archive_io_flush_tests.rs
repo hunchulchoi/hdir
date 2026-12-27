@@ -71,7 +71,7 @@ fn unpack(arc: &Path, entry: &str, dest: &Path, r: &Arc<Recorder>, ctl: &mut Ctl
     let idx = read_index(arc, Kind::Zip, false, 100).unwrap();
     let plan = plan_extract(&idx, &[], &[entry.to_string()], false);
     with_disk(r.clone(), || {
-        extract(arc, Kind::Zip, &plan, dest, ctl, &Limits::default())
+        extract(arc, Kind::Zip, &plan, dest, false, ctl, &Limits::default())
     })
 }
 

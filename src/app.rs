@@ -22,6 +22,7 @@ use crate::fs_ops::{self};
 use crate::fs_ops::{OpOutcome, OpReport};
 use crate::job::{
     ConflictAnswer, DeleteSpec, ExtractSpec, JobEvent, JobHandle, JobKind, JobSpec, ProgressView,
+    Take,
 };
 use crate::keymap::{Action, Context};
 use crate::launcher::{self, SharedLauncher};
@@ -244,6 +245,13 @@ pub enum PendingAction {
     NewVersion(update_glue::NewVersion),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
+    /// The folder to unpack `archives` into (one), or below (several).
+    /// `base` is what is typed against, `suggested` the value shown.
+    Unpack {
+        archives: Vec<PathBuf>,
+        base: PathBuf,
+        suggested: PathBuf,
+    },
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -1687,7 +1695,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
             | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | Subshell
-            | PanelShell | CopyPathMenu => Some(ArchiveBlock::Unsupported),
+            | PanelShell | CopyPathMenu | Unpack => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -3179,6 +3187,24 @@ mod job_summary_tests {
 /// Status-bar text for a finished copy/move job.
 fn job_summary(kind: JobKind, report: &OpReport) -> String {
     let n = report.copied;
+    let done = match kind {
+        JobKind::Copy => crate::tr!("복사 완료: {n}개", "Copied {n} items"),
+        JobKind::Move => crate::tr!("이동 완료: {n}개", "Moved {n} items"),
+        JobKind::Delete => String::new(),
+    };
+    summary_with(done, kind, report)
+}
+
+/// The same for an extraction into the folder `to`.
+fn extract_summary(to: &str, report: &OpReport) -> String {
+    let (n, to) = (report.copied, ui::tail_width(to, 40));
+    let done = crate::tr!("압축 풀기 완료: {n}개 → {to}", "Unpacked {n} items → {to}");
+    summary_with(done, JobKind::Copy, report)
+}
+
+/// `done` is said when it is done; what else came of it follows.
+fn summary_with(done: String, kind: JobKind, report: &OpReport) -> String {
+    let n = report.copied;
     let mut status = match &report.outcome {
         // never "copied N" for what a power cut or a pulled drive could undo
         OpOutcome::Cancelled if report.not_on_disk => crate::tr!(
@@ -3199,11 +3225,7 @@ fn job_summary(kind: JobKind, report: &OpReport) -> String {
             s
         }
         OpOutcome::Done => {
-            let mut s = match kind {
-                JobKind::Copy => crate::tr!("복사 완료: {n}개", "Copied {n} items"),
-                JobKind::Move => crate::tr!("이동 완료: {n}개", "Moved {n} items"),
-                JobKind::Delete => String::new(),
-            };
+            let mut s = done;
             if report.skipped > 0 {
                 s.push_str(&crate::tr!(", 건너뜀 {}개", ", {} skipped", report.skipped));
             }
