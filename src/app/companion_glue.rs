@@ -169,6 +169,21 @@ impl App {
             );
             return;
         }
+        let (now_cwd, refusal) = self.companion_launch_context();
+        if let Some(why) = refusal {
+            self.status = Some(why);
+            return;
+        }
+        if now_cwd.as_deref() != Some(launch.cwd.as_path()) {
+            self.status = Some(
+                t(
+                    "폴더가 바뀌어 열지 않음: 다시 Enter",
+                    "Folder changed, not started: press Enter again",
+                )
+                .into(),
+            );
+            return;
+        }
         let name = std::ffi::OsString::from(launch.spec.display_name);
         self.status = None;
         self.pending_run = Some(RunJob {

@@ -29,7 +29,6 @@ fn opens_via_leader_x_z_shows_fdfind_and_checks_repo_before_install() {
     let (_t, mut app) = fixture();
     let fake = Fake::brew(&[], &[]);
     *fake.managers.lock().unwrap() = Ok(vec![Manager::Apt]);
-    *fake.apt_index.lock().unwrap() = Some(out(0, "100\n200\narchive_Packages\n", ""));
     fake.set_program("fdfind", "/usr/bin/fdfind");
     *fake.found.lock().unwrap() = out(0, "", "");
     app.companion_local = Some(fake.clone());
@@ -356,10 +355,29 @@ fn pending_install_does_not_clobber_other_dialog_and_r_does_not_cancel_check_and
     );
     press(&mut app, KeyCode::Esc);
 
-    // Stale serial test: start slow check, close and reopen companion pane (new serial), release old check
+    // Open install dialog, then reopen companion pane with a new serial -> keep_packages_question closes stale dialog
+    press(&mut app, KeyCode::Enter);
+    settle_companion(&mut app);
+    assert!(matches!(app.dialog, Some((_, PendingAction::Packages(_)))));
+    let old_serial = app.companion.as_ref().unwrap().serial;
+    let new_runner = app.companion.as_ref().unwrap().runner();
+    let git_reader = std::sync::Arc::new(crate::git_run::Reader::system());
+    app.companion_serial = app.companion_serial.wrapping_add(1).max(1);
+    let new_serial = app.companion_serial;
+    assert_ne!(old_serial, new_serial);
+    app.companion = Some(crate::companion_view::CompanionPane::open(
+        new_serial, new_runner, git_reader, None, false,
+    ));
+    app.tick();
+    assert!(
+        app.dialog.is_none(),
+        "stale Packages dialog for old serial must be closed"
+    );
+    settle_companion(&mut app);
+
+    // Closing the pane while a slow check is in flight drops its receiver cleanly
     *gate.0.lock().unwrap() = false;
     entered.store(false, std::sync::atomic::Ordering::SeqCst);
-    let old_serial = app.companion.as_ref().unwrap().serial;
     press(&mut app, KeyCode::Enter);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !entered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
@@ -368,8 +386,6 @@ fn pending_install_does_not_clobber_other_dialog_and_r_does_not_cancel_check_and
     press(&mut app, KeyCode::Esc);
     assert!(app.companion.is_none());
     app.panel_action(Action::CompanionTools);
-    let new_serial = app.companion.as_ref().unwrap().serial;
-    assert_ne!(old_serial, new_serial);
     {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -378,8 +394,34 @@ fn pending_install_does_not_clobber_other_dialog_and_r_does_not_cancel_check_and
     settle_companion(&mut app);
     assert!(
         app.dialog.is_none(),
-        "stale worker from closed pane must not open a dialog"
+        "worker from closed pane must not open a dialog"
     );
+
+    // `r` clears a held pending_ask so returning to the pane does not open it
+    *gate.0.lock().unwrap() = false;
+    entered.store(false, std::sync::atomic::Ordering::SeqCst);
+    press(&mut app, KeyCode::Enter);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    press(&mut app, KeyCode::Tab);
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.companion.as_ref().is_some_and(|p| p.busy()) && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.companion.as_ref().unwrap().has_pending());
+    app.companion.as_mut().unwrap().reload();
+    assert!(!app.companion.as_ref().unwrap().has_pending());
+    press(&mut app, KeyCode::Tab);
+    settle_companion(&mut app);
+    assert!(app.dialog.is_none(), "reload must discard held pending_ask");
 
     // Leader menu `\ x` closes the companion pane cleanly
     press(&mut app, KeyCode::Char('\\'));
@@ -461,6 +503,41 @@ fn pending_lazygit_launch_waits_while_user_left_companion_pane() {
     assert_eq!(
         app.pending_run.as_ref().map(|j| j.label.as_str()),
         Some("lazygit")
+    );
+    app.pending_run = None;
+
+    // Now test changing folder while git check is in flight -> refuses with "폴더가 바뀌어 열지 않음: 다시 Enter"
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    *gate.0.lock().unwrap() = false;
+    entered.store(false, std::sync::atomic::Ordering::SeqCst);
+    press(&mut app, KeyCode::Enter);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    press(&mut app, KeyCode::Tab);
+    app.panels[app.active].cwd = sub;
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.companion.as_ref().is_some_and(|p| p.busy()) && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    press(&mut app, KeyCode::Tab);
+    app.tick();
+    assert!(
+        app.pending_run.is_none(),
+        "must not launch lazygit for stale cwd"
+    );
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("폴더가 바뀌어 열지 않음") || status.contains("Folder changed"),
+        "{status}"
     );
 }
 

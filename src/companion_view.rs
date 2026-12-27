@@ -157,8 +157,11 @@ impl CompanionPane {
     }
 
     /// Re-probe installed companion tools and system package manager on a worker.
-    /// Does not cancel an in-flight repository check.
+    /// Does not cancel an in-flight repository check, but discards any already
+    /// finished pending install prompt or launch.
     pub fn reload(&mut self) {
+        self.pending_ask = None;
+        self.pending_launch = None;
         self.load_cancel.store(true, Ordering::SeqCst);
         self.load_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.load_cancel);

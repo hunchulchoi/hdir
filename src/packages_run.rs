@@ -1378,8 +1378,6 @@ pub(crate) mod fake {
         pub npm: Mutex<Vec<(&'static str, CmdOutput)>>,
         /// Fake installed executables returned by [`Runner::find_program`].
         pub programs: Mutex<std::collections::HashMap<String, PathBuf>>,
-        /// Optional override for `apt_index_args` (`sh -c ...`).
-        pub apt_index: Mutex<Option<CmdOutput>>,
     }
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
@@ -1433,7 +1431,6 @@ pub(crate) mod fake {
                 vulns: Mutex::new(out(1, "", "Error: not set")),
                 npm: Mutex::default(),
                 programs: Mutex::default(),
-                apt_index: Mutex::default(),
             })
         }
 
@@ -1509,10 +1506,8 @@ pub(crate) mod fake {
             if argv[0] == "sh" && !bare {
                 return if line.contains("versionlock") {
                     out(0, &self.holds.lock().unwrap(), "")
-                } else if let Some(custom) = self.apt_index.lock().unwrap().as_ref() {
-                    copy(custom)
                 } else {
-                    out(0, "100\n200\n", "")
+                    out(0, "100\n200\nx_Packages\n", "")
                 };
             }
             if line == "brew --repository" {

@@ -290,16 +290,21 @@ pub(crate) fn check_install_with_rhel(
         };
     };
 
+    let (install_id, install_name) = if mgr == Manager::Dnf {
+        (pkg_id.to_string(), pkg_id.to_string())
+    } else {
+        (found.id, found.name)
+    };
     let usable = match mgr {
-        Manager::Brew => packages::valid_brew_name(&found.id),
-        Manager::Apt => packages::valid_apt_name(&found.id),
-        Manager::Dnf => packages::valid_dnf_name(&found.id),
-        Manager::Winget => crate::packages_winget::valid_id(&found.id),
+        Manager::Brew => packages::valid_brew_name(&install_id),
+        Manager::Apt => packages::valid_apt_name(&install_id),
+        Manager::Dnf => packages::valid_dnf_name(&install_id),
+        Manager::Winget => crate::packages_winget::valid_id(&install_id),
         Manager::Npm => false,
     };
     let pkg = Package {
-        name: found.name,
-        id: found.id,
+        name: install_name,
+        id: install_id,
         kind: found.kind,
         installed: String::new(),
         available: None,
@@ -352,11 +357,20 @@ pub fn check_git_repo(
         .unwrap_or_default();
     match git_reader.open(dir, &|seal| trusted.contains(seal), &|| false) {
         Ok(_) => Ok(()),
-        Err(Trouble::Settings(_)) => Err(t(
-            "이 저장소의 git 설정이 명령을 실행할 수 있음: Git 창(\\ x g)에서 한 번 확인한 뒤 열 수 있음",
-            "This repository's git config may run commands: inspect it in the Git window (\\ x g) once first",
-        )
-        .into()),
+        Err(Trouble::Settings(refused)) => {
+            let msg = if refused.ask.is_some() {
+                t(
+                    "이 저장소의 git 설정이 명령을 실행할 수 있음: Git 창(\\ x g)에서 한 번 확인한 뒤 열 수 있음",
+                    "This repository's git config may run commands: inspect it in the Git window (\\ x g) once first",
+                )
+            } else {
+                t(
+                    "이 저장소의 git 설정 때문에 hdir에서는 열지 않음",
+                    "Not opened from hdir because of this repository's git config",
+                )
+            };
+            Err(msg.into())
+        }
         Err(Trouble::NotRepo | Trouble::NoWorkTree) => Err(t(
             "Git 저장소가 아니라 lazygit을 열지 않음",
             "Not a Git repository: lazygit not started",
@@ -419,7 +433,6 @@ mod tests {
         // 2. Not in apt repo (empty search output, index present) -> NotInRepo with official URL
         let fake_apt = Fake::brew(&[], &[]);
         *fake_apt.managers.lock().unwrap() = Ok(vec![Manager::Apt]);
-        *fake_apt.apt_index.lock().unwrap() = Some(out(0, "100\n200\narchive_Packages\n", ""));
         *fake_apt.found.lock().unwrap() = out(0, "", "");
         let res = check_install_with_rhel(&*fake_apt, Some(Manager::Apt), lg, false, false, &no);
         assert!(matches!(
@@ -466,26 +479,33 @@ mod tests {
         let fake_dnf = Fake::brew(&[], &[]);
         *fake_dnf.managers.lock().unwrap() = Ok(vec![Manager::Dnf]);
 
-        // dnf 4 format (` : `) with `.x86_64` suffix -> Ready
+        // dnf 4 format (` : `) with `.i686` before `.x86_64` -> Ready using bare `ripgrep` (lets dnf pick host arch)
         *fake_dnf.found.lock().unwrap() = out(
             0,
-            "ripgrep-debuginfo.x86_64 : Debug info for ripgrep\nripgrep.x86_64 : Line oriented search tool\n",
+            "ripgrep-debuginfo.x86_64 : Debug info for ripgrep\nripgrep.i686 : Line oriented search tool\nripgrep.x86_64 : Line oriented search tool\n",
             "",
         );
         let res = check_install_with_rhel(&*fake_dnf, Some(Manager::Dnf), rg, false, true, &no);
         let RepoCheck::Ready(ask) = res else {
-            panic!("expected Ready for dnf4 ripgrep.x86_64, got {res:?}");
+            panic!("expected Ready for dnf4 ripgrep, got {res:?}");
         };
         assert!(
             ask.steps
                 .commands
                 .iter()
-                .any(|c| c.iter().any(|w| w == "ripgrep.x86_64")),
+                .any(|c| c.iter().any(|w| w == "ripgrep")),
             "{:?}",
             ask.steps.commands
         );
+        assert!(
+            !ask.steps.commands.iter().any(|c| c
+                .iter()
+                .any(|w| w.contains(".i686") || w.contains(".x86_64"))),
+            "dnf install must use bare package name: {:?}",
+            ask.steps.commands
+        );
 
-        // dnf 5 format (`\t`) with `.aarch64` suffix -> Ready
+        // dnf 5 format (`\t`) with `.aarch64` suffix -> Ready using bare `fd-find`
         *fake_dnf.found.lock().unwrap() = out(
             0,
             "Matched fields: name, summary\nfd-find.aarch64\tSimple, fast alternative to find\n",
@@ -499,8 +519,16 @@ mod tests {
             ask.steps
                 .commands
                 .iter()
-                .any(|c| c.iter().any(|w| w == "fd-find.aarch64")),
+                .any(|c| c.iter().any(|w| w == "fd-find")),
             "{:?}",
+            ask.steps.commands
+        );
+        assert!(
+            !ask.steps
+                .commands
+                .iter()
+                .any(|c| c.iter().any(|w| w.contains(".aarch64"))),
+            "dnf install must use bare fd-find: {:?}",
             ask.steps.commands
         );
 
@@ -689,6 +717,42 @@ mod tests {
         assert_eq!(
             check_git_repo(&settings_reader, dir.path(), Some(cfg_dir.path())),
             Ok(())
+        );
+
+        // 4b. Un-trustable settings (truncated config -> Refused.ask == None) -> dead-end notice without Git window hint
+        let (top4b, gd4b) = (top.clone(), git_dir.clone());
+        let truncated_reader = fake_reader(move |args| {
+            if args.contains(&"--show-toplevel") {
+                return Ok(Done {
+                    code: Some(0),
+                    out: format!("true\n{top4b}\n{gd4b}\n").into_bytes(),
+                    err: Vec::new(),
+                    truncated: false,
+                });
+            }
+            if args.contains(&"--list") {
+                return Ok(Done {
+                    code: Some(0),
+                    out: Vec::new(),
+                    err: Vec::new(),
+                    truncated: true,
+                });
+            }
+            Ok(Done {
+                code: Some(0),
+                out: Vec::new(),
+                err: Vec::new(),
+                truncated: false,
+            })
+        });
+        let err = check_git_repo(&truncated_reader, dir.path(), None).unwrap_err();
+        assert!(
+            err.contains("hdir에서는 열지 않음") || err.contains("Not opened from hdir"),
+            "expected non-trustable refusal: {err}"
+        );
+        assert!(
+            !err.contains("\\ x g"),
+            "must not point to Git window: {err}"
         );
 
         // 5. Elsewhere (probe returns another top-level than found_at) -> Err(Trouble::Elsewhere.text())
