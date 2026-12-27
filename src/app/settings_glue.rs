@@ -141,8 +141,11 @@ impl App {
                 let mut sections =
                     screen::help_sections_off(&self.settings.keymap, &self.settings.leader, &off);
                 self.add_leader_help(&mut sections, Context::Panel);
+                sections.extend(crate::leader::help_other_sections(
+                    &self.settings.leader,
+                    &|ctx, cmd| self.why_not_cmd(ctx, cmd).is_some(),
+                ));
                 screen::explain_dim(&mut sections);
-                sections.extend(crate::leader::help_other_sections(&self.settings.leader));
                 (crate::i18n::t("도움말", "Help"), sections)
             }
             Page::ViewerHelp => {

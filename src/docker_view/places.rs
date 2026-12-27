@@ -27,9 +27,9 @@ impl Drop for Asked {
 }
 
 impl DockerPane {
-    /// Ask where what is under the cursor comes from.
-    pub(super) fn ask_places(&mut self) -> Outcome {
-        let (name, ids) = match self.lines.get(self.cursor) {
+    /// Whose places `o` would ask for, or why of none.
+    fn what_to_ask(&self) -> Result<(String, Vec<String>), Outcome> {
+        Ok(match self.lines.get(self.cursor) {
             Some(Line::One(i)) => {
                 let c = &self.rows[*i];
                 (c.name.clone(), vec![c.id.clone()])
@@ -42,10 +42,30 @@ impl DockerPane {
                 let ids = of_it.take(OF_A_STACK).map(|c| c.id.clone());
                 (name.clone(), ids.collect())
             }
-            _ => return self.on_a_stack(),
+            _ => return Err(self.on_a_stack()),
+        })
+    }
+
+    /// Too many workers still answer what was asked before.
+    fn askers_full(&self) -> bool {
+        Arc::strong_count(&self.askers) > AT_ONCE
+    }
+
+    pub(super) fn why_no_places(&self) -> Option<String> {
+        match self.what_to_ask() {
+            Err(Outcome::Notice(why)) => Some(why),
+            _ => self.askers_full().then(|| busy().into()),
+        }
+    }
+
+    /// Ask where what is under the cursor comes from.
+    pub(super) fn ask_places(&mut self) -> Outcome {
+        let (name, ids) = match self.what_to_ask() {
+            Ok(what) => what,
+            Err(out) => return out,
         };
         self.asked = None;
-        if Arc::strong_count(&self.askers) > AT_ONCE {
+        if self.askers_full() {
             return Outcome::Notice(busy().into());
         }
         // (quitting waits for it as for a reader of the list)

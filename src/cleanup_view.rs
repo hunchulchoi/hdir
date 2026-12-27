@@ -362,7 +362,7 @@ impl CleanupView {
     fn toggle_group(&mut self) -> Outcome {
         let g = match self.rows.get(self.cursor) {
             Some(Row::Header(g) | Row::Kept(g, _) | Row::Item(g, _)) => *g,
-            None => return Outcome::None,
+            None => return Outcome::Notice(self.no_rows()),
         };
         let paths: Vec<PathBuf> = self
             .groups()
@@ -385,17 +385,38 @@ impl CleanupView {
     }
 
     fn ask(&self) -> Outcome {
-        let items: Vec<Candidate> = self.chosen().cloned().collect();
-        if items.is_empty() {
-            return Outcome::Notice(
-                t(
-                    "선택한 항목이 없음 (Space로 선택)",
-                    "Nothing is selected (select with Space)",
-                )
-                .into(),
-            );
+        match self.why_nothing_chosen() {
+            Some(why) => Outcome::Notice(why),
+            None => Outcome::Delete(self.chosen().cloned().collect()),
         }
-        Outcome::Delete(items)
+    }
+
+    fn why_nothing_chosen(&self) -> Option<String> {
+        self.chosen().next().is_none().then(|| {
+            t(
+                "선택한 항목이 없음 (Space로 선택)",
+                "Nothing is selected (select with Space)",
+            )
+            .into()
+        })
+    }
+
+    /// Why there is no row to act on.
+    fn no_rows(&self) -> String {
+        match &self.failed {
+            Some(why) => why.clone(),
+            None if self.scan.is_some() => looking().into(),
+            None => nothing_to_clean().into(),
+        }
+    }
+
+    /// Why a command does nothing now.
+    pub fn why_not(&self, action: Action) -> Option<String> {
+        match action {
+            Action::Delete => self.why_nothing_chosen(),
+            Action::SelectAll if self.rows.is_empty() => Some(self.no_rows()),
+            _ => None,
+        }
     }
 
     /// Keys are looked up in the panel's table, so user remaps apply.
@@ -670,16 +691,24 @@ impl CleanupView {
                     human_size(*size)
                 ),
                 (None, Some(n)) => crate::tr!("항목 {n}개 확인함", "{n} entries listed"),
-                (None, None) => t("검사 중…", "Looking…").to_string(),
+                (None, None) => looking().to_string(),
             });
         }
         if let Some(why) = &self.failed {
             notes.push(why.clone());
         } else if self.scan.is_none() && self.report.is_some() && self.rows.is_empty() {
-            notes.push(t("정리할 것이 없음", "Nothing to clean up").to_string());
+            notes.push(nothing_to_clean().to_string());
         }
         notes
     }
+}
+
+fn looking() -> &'static str {
+    t("검사 중…", "Looking…")
+}
+
+fn nothing_to_clean() -> &'static str {
+    t("정리할 것이 없음", "Nothing to clean up")
 }
 
 /// The keys, short enough for `width`.

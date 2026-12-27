@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
+use crate::i18n::t;
+use crate::keymap::Action;
 use crate::search::{self, Flags, Hit, Query, Summary};
 
 /// Hits (and the end message) a search can have waiting for the UI: all it
@@ -608,6 +610,80 @@ impl SearchView {
         let hits = self.poll_hits();
         let preview = self.poll_preview();
         hits || preview
+    }
+
+    /// Why a command does nothing on these results. (Sending them to a panel
+    /// is the app's to say.)
+    pub fn why_not(&self, action: Action) -> Option<String> {
+        let remote = self.session.is_some();
+        match action {
+            // (a server's file is not opened by the editor from here)
+            Action::Edit if remote && self.current().is_some() => Some(
+                crate::keymap::with_key_names(t(
+                    "서버의 파일: Alt+O로 그 폴더에 가서 F4",
+                    "A file on the server: Alt+O to its folder, then F4",
+                ))
+                .into(),
+            ),
+            Action::View | Action::Edit => match self.current() {
+                None => Some(self.no_hit()),
+                Some(hit) => hit.is_dir.then(|| {
+                    t(
+                        "폴더에는 못 씀: o로 그 자리에 가기",
+                        "Not for a folder: o goes there",
+                    )
+                    .into()
+                }),
+            },
+            Action::ShowFolder => self.current().is_none().then(|| self.no_hit()),
+            Action::SearchRegex | Action::SearchCase => {
+                let Some(text) = &self.text else {
+                    return Some(
+                        t(
+                            "이름만 찾은 결과: 정규식·대소문자는 글자 찾기에만 씀",
+                            "A name search: regex and case are for finding text",
+                        )
+                        .into(),
+                    );
+                };
+                let mut flags = self.flags;
+                if action == Action::SearchRegex {
+                    flags.regex = !flags.regex;
+                } else {
+                    flags.case = !flags.case;
+                }
+                let e = search::Needle::compile(text, flags.regex, flags.case).err()?;
+                let e = clean(&e.replace('\n', " "));
+                Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"))
+            }
+            Action::QuickView if !self.preview_on && self.session.is_some() => Some(
+                t(
+                    "서버에서 찾은 결과: 미리보기 없음",
+                    "Results from a server: there is no preview",
+                )
+                .into(),
+            ),
+            Action::QuickView => (!self.preview_on).then(|| {
+                t(
+                    "이름만 찾은 결과: 미리보기 없음",
+                    "A name search: there is no preview",
+                )
+                .into()
+            }),
+            _ => None,
+        }
+    }
+
+    fn no_hit(&self) -> String {
+        if self.running() {
+            t(
+                "검색 중: 결과가 나온 뒤에",
+                "Searching: when there are results",
+            )
+            .into()
+        } else {
+            t("찾은 결과가 없음", "Nothing was found").into()
+        }
     }
 
     /// The hit under the cursor as a preview key: a file and its line.

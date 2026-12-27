@@ -1421,3 +1421,74 @@ fn the_mouse_goes_to_a_row_of_the_cleanup_and_deletes_nothing() {
     let at = app.mouse.spots.at(lines[0].x, lines[0].y);
     assert_eq!(at, Some((&crate::spots::Spot::Line { steps: 0 }, 0)));
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+const WHY_ACTIONS: [Action; 4] = [
+    Action::Delete,
+    Action::SelectAll,
+    Action::Undo,
+    Action::Quit,
+];
+const UNSELECTED: &str = "선택한 항목이 없음 (Space로 선택)";
+
+fn why_check(app: &App, state: &str, want: [Option<&str>; 4]) {
+    use crate::leader::Cmd;
+    for (a, want) in WHY_ACTIONS.iter().zip(want) {
+        let got = app.why_not_cmd(Context::Cleanup, Cmd::Action(*a));
+        assert_eq!(got.as_deref(), want, "{state}: {a:?}");
+    }
+}
+
+#[test]
+fn why_not_the_cleanup_menu_table() {
+    let (u, undo) = (Some(UNSELECTED), Some("되돌릴 작업 없음"));
+    let (_t, _d, mut app, _fake) = opened();
+    why_check(&app, "nothing selected", [u, None, undo, None]);
+    press(&mut app, KeyCode::Char(' '));
+    why_check(&app, "selected", [None, None, undo, None]);
+    // (the sender is kept: the task never ends here)
+    let (_hold, wait) = mpsc::channel::<()>();
+    app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+        let _ = wait.recv();
+        BgResult::Settings(Box::new(config::load_settings(None)), false)
+    }));
+    let busy = Some("작업 진행 중");
+    why_check(&app, "a job runs", [busy, None, busy, None]);
+
+    let (_t, mut app, _fake) = fixture_trash();
+    let empty = tempfile::tempdir().unwrap();
+    inject(&mut app, empty.path());
+    app.panel_action(Action::CleanDownloads);
+    let looking = Some("검사 중…");
+    why_check(&app, "looking", [u, looking, undo, None]);
+    settle_scan(&mut app);
+    why_check(&app, "empty", [u, Some("정리할 것이 없음"), undo, None]);
+}
+
+#[test]
+fn why_not_a_dim_cleanup_entry_only_says_why_and_a_bright_one_works() {
+    use crate::leader::Cmd;
+    let (_t, mut app, _fake) = fixture_trash();
+    let empty = tempfile::tempdir().unwrap();
+    inject(&mut app, empty.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    for (key, a) in [
+        ('d', Action::Delete),
+        ('a', Action::SelectAll),
+        ('u', Action::Undo),
+    ] {
+        let why = app.why_not_cmd(Context::Cleanup, Cmd::Action(a));
+        assert!(why.is_some(), "{key}");
+        app.status = None;
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status, why, "{key}");
+        assert!(app.dialog.is_none() && app.cleanup.is_some(), "{key}");
+    }
+    let (_t, _d, mut app, _fake) = opened();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(!selected(&app).is_empty(), "the group is selected");
+}

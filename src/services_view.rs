@@ -21,7 +21,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::leader::Leader;
+use crate::leader::{Cmd, Leader};
 use crate::ports_view::is_cursor_action;
 use crate::services::{Active, Op, Scope, Unit};
 use crate::services_run::{Answer, ListResult, Lister, Transport, run_op};
@@ -414,17 +414,50 @@ impl ServicesPane {
             }
             KeyCode::Esc => self.back(),
             KeyCode::Char('q') => Outcome::Close,
-            KeyCode::Char('t' | ' ') => self.toggle_request(),
-            KeyCode::F(2) => self.start_request(),
-            KeyCode::F(4) => self.stop_request(),
-            KeyCode::Char('R') | KeyCode::F(5) => self.restart_request(),
             KeyCode::F(6) => {
                 self.toggle_scope();
                 Outcome::None
             }
-            _ => return None,
+            code => return self.asks(code),
         };
         Some(out)
+    }
+
+    /// What a key for one unit asks for, or why it does nothing: nothing is
+    /// changed by finding out.
+    fn asks(&self, code: KeyCode) -> Option<Outcome> {
+        Some(match code {
+            KeyCode::Char('t' | ' ') => self.toggle_request(),
+            KeyCode::F(2) => self.start_request(),
+            KeyCode::F(4) => self.stop_request(),
+            KeyCode::Char('R') | KeyCode::F(5) => self.restart_request(),
+            _ => return None,
+        })
+    }
+
+    /// Why a command of the leader menu does nothing now.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        let out = match cmd {
+            Cmd::Action(Action::Enter) => Some(self.logs_request()),
+            _ => cmd.key_code().and_then(|code| self.asks(code)),
+        };
+        match out? {
+            Outcome::Notice(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// What is said where there is no row.
+    fn no_rows(&self) -> String {
+        if let Some(e) = &self.error {
+            sanitize(e)
+        } else if self.loading {
+            t("읽는 중…", "Loading…").into()
+        } else if !self.filter.is_empty() {
+            t("일치하는 항목 없음", "Nothing matches").into()
+        } else {
+            t("서비스가 없음", "No services").into()
+        }
     }
 
     /// Esc: the filter first, then the window.
@@ -502,7 +535,7 @@ impl ServicesPane {
                 unit: u.name.clone(),
                 scope: self.scope,
             },
-            None => Outcome::None,
+            None => Outcome::Notice(self.no_rows()),
         }
     }
 
@@ -510,7 +543,7 @@ impl ServicesPane {
     /// still runs.
     fn ask(&self, op: Op) -> Outcome {
         let Some(u) = self.selected() else {
-            return Outcome::None;
+            return Outcome::Notice(self.no_rows());
         };
         if self.op_pending {
             return Outcome::Notice(busy().into());
@@ -807,15 +840,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut ServicesPane, theme: &Th
     }
     if pane.order.is_empty() {
         let mut msgs: Vec<String> = Vec::new();
-        if let Some(e) = &pane.error {
-            msgs.push(e.clone());
-        } else if pane.loading {
-            msgs.push(t("읽는 중…", "Loading…").into());
-        } else if !pane.filter.is_empty() {
-            msgs.push(t("일치하는 항목 없음", "Nothing matches").into());
-        } else {
-            msgs.push(t("서비스가 없음", "No services").into());
-        }
+        msgs.push(pane.no_rows());
         msgs.extend(pane.notes.iter().cloned());
         for m in msgs.iter().take(body) {
             lines.push(Line::styled(
@@ -1359,11 +1384,12 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_listed_the_action_keys_do_nothing() {
+    fn with_nothing_listed_the_action_keys_only_say_why() {
         let f = Fake::listing("");
         let mut p = pane_over(&f, Scope::System);
         for k in [KeyCode::Enter, KeyCode::F(2), KeyCode::F(4), KeyCode::F(5)] {
-            assert_eq!(press(&mut p, key(k)), Outcome::None, "{k:?}");
+            let why = Outcome::Notice("서비스가 없음".into());
+            assert_eq!(press(&mut p, key(k)), why, "{k:?}");
         }
     }
 

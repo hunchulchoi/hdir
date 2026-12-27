@@ -157,14 +157,8 @@ impl DockerPane {
 
     /// `s`: under their stacks, or one list.
     pub(super) fn toggle_stacks(&mut self) -> Outcome {
-        if !self.rows.iter().any(|c| c.stack.is_some()) {
-            return Outcome::Notice(
-                t(
-                    "compose나 swarm 스택에 속한 컨테이너가 없음",
-                    "No container belongs to a compose or swarm stack",
-                )
-                .into(),
-            );
+        if let Some(why) = self.why_no_stacks() {
+            return Outcome::Notice(why);
         }
         let keep = self.at();
         self.by_stack = !self.by_stack;
@@ -172,19 +166,38 @@ impl DockerPane {
         Outcome::None
     }
 
+    pub(super) fn why_no_stacks(&self) -> Option<String> {
+        (!self.rows.iter().any(|c| c.stack.is_some())).then(|| {
+            t(
+                "compose나 swarm 스택에 속한 컨테이너가 없음",
+                "No container belongs to a compose or swarm stack",
+            )
+            .into()
+        })
+    }
+
+    /// Why Enter neither folds nor shows a log.
+    pub(super) fn why_no_enter(&self) -> Option<String> {
+        match self.lines.get(self.cursor) {
+            Some(Line::Stack(_)) => (!self.filter.is_empty()).then(|| {
+                t(
+                    "거르는 동안에는 접지 않음 (Esc로 거르기를 지움)",
+                    "Not folded while a filter is on (Esc clears it)",
+                )
+                .into()
+            }),
+            Some(Line::One(_)) => None,
+            None => Some(self.no_rows()),
+        }
+    }
+
     /// Enter: the logs of a container; a stack folds and opens.
     pub(super) fn enter(&mut self) -> Outcome {
         let Some(Line::Stack(head)) = self.lines.get(self.cursor) else {
             return self.logs_request();
         };
-        if !self.filter.is_empty() {
-            return Outcome::Notice(
-                t(
-                    "거르는 동안에는 접지 않음 (Esc로 거르기를 지움)",
-                    "Not folded while a filter is on (Esc clears it)",
-                )
-                .into(),
-            );
+        if let Some(why) = self.why_no_enter() {
+            return Outcome::Notice(why);
         }
         let name = head.name.clone();
         if !self.folded.remove(&name) {
@@ -197,7 +210,7 @@ impl DockerPane {
     /// What a key for one container says where there is none.
     pub(super) fn on_a_stack(&self) -> Outcome {
         if self.lines.is_empty() {
-            return Outcome::None;
+            return Outcome::Notice(self.no_rows());
         }
         Outcome::Notice(
             t(

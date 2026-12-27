@@ -339,6 +339,11 @@ fn a_server_panel_writes_its_own_crontab_and_no_system_file() {
     assert!(!shown.contains("· 읽기 전용"), "{shown}");
     // the system's job beside it takes no change
     press(&mut app, KeyCode::Down);
+    for n in [4, 2, 8] {
+        let cmd = crate::leader::Cmd::Key(n);
+        let got = app.why_not_cmd(Context::Cron, cmd);
+        assert_eq!(got.as_deref(), Some("읽기 전용 항목"), "F{n}");
+    }
     for c in ['e', 't', 'd'] {
         app.status = None;
         press(&mut app, KeyCode::Char(c));
@@ -641,4 +646,62 @@ fn cron_the_mouse_goes_to_a_job() {
     let tab = "# one\n0 1 * * * a\nMAILTO=x\n0 2 * * * b\n\n0 3 * * * c\n";
     let (_fake, _t, _b, mut app) = open(tab);
     super::mouse::rows_take_the_cursor(&mut app, 3);
+}
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+const WHY_CMDS: [crate::leader::Cmd; 6] = [
+    crate::leader::Cmd::Key(7),
+    crate::leader::Cmd::Key(4),
+    crate::leader::Cmd::Key(2),
+    crate::leader::Cmd::Key(8),
+    crate::leader::Cmd::Key(5),
+    crate::leader::Cmd::Action(Action::Quit),
+];
+
+#[test]
+fn why_not_the_cron_menu_table() {
+    let check = |app: &App, state: &str, want: [Option<&str>; 6]| {
+        for (cmd, want) in WHY_CMDS.iter().zip(want) {
+            let got = app.why_not_cmd(Context::Cron, *cmd);
+            assert_eq!(got.as_deref(), want, "{state}: {cmd:?}");
+        }
+    };
+    let (_f, _t, _b, mut app) = open("1 * * * * a\n");
+    check(&app, "a job", [None; 6]);
+    // written on a worker whose answer is not taken yet
+    press(&mut app, KeyCode::Char('t'));
+    let b = Some(crate::cron_view::busy());
+    check(&app, "writing", [b, b, b, b, None, None]);
+    loaded(&mut app);
+    app.cron.as_mut().unwrap().reload();
+    let l = Some("읽는 중…");
+    check(&app, "loading", [l, l, l, l, None, None]);
+
+    let (_f, _t, _b, app) = open("");
+    let n = Some("고른 작업이 없음: a로 추가");
+    check(&app, "empty", [None, n, n, n, None, None]);
+
+    let (_f, _t, _b, app) = open("not a job\n");
+    let u = Some("hdir가 읽을 수 없는 줄. cron은 실행할 수 있음");
+    check(&app, "unreadable", [None, u, u, u, None, None]);
+}
+
+#[test]
+fn why_not_a_dim_cron_entry_only_says_why_and_a_bright_one_works() {
+    use crate::leader::Cmd;
+    let (fake, _t, _b, mut app) = open("");
+    for (key, cmd) in [('e', Cmd::Key(4)), ('t', Cmd::Key(2)), ('d', Cmd::Key(8))] {
+        let why = app.why_not_cmd(Context::Cron, cmd);
+        assert!(why.is_some(), "{key}");
+        app.status = None;
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status, why, "{key}");
+        assert!(app.dialog.is_none() && app.cron_form.is_none(), "{key}");
+    }
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.cron_form.is_some(), "add opens its form");
+    drop(fake);
 }
