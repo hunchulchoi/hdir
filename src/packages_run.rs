@@ -23,7 +23,8 @@ use crate::packages::{
     parse_rpm_installed, sort, words,
 };
 use crate::packages_audit::{
-    Audit, apt_security, brew_vulns_args, dnf_advisories, dnf_advisory_args, parse_brew_vulns,
+    Audit, apt_security, brew_vulns_args, dnf_advisories, dnf_advisory_args, dnf_mended_args,
+    names_an_advisory, parse_brew_vulns,
 };
 use crate::packages_change::{
     AlsoRemoved, Change, Refused, also_removed, parse_preview, preview_commands,
@@ -1069,13 +1070,20 @@ pub fn audit(
             let mut notes = Vec::new();
             let mut sure = !cut(&list) && !cut(&said);
             // apt always heads its list; dnf says nothing for no advisory
-            // and for a repository that has none to give
+            // and for a repository that has none to give: then what is
+            // mended already tells which it is
             let answered = String::from_utf8_lossy(&said);
             sure &= if apt {
                 answered.lines().any(|l| l.starts_with("Listing"))
             } else {
+                // (what the repositories say was fetched for the first question)
                 !answered.trim().is_empty()
+                    || answer(r, &dnf_mended_args(), READ_TIMEOUT, &[0], cancel)
+                        .is_ok_and(|mended| names_an_advisory(&mended))
             };
+            if closed() {
+                return other(t("취소됨", "Cancelled"));
+            }
             let (rows, unread) = if apt {
                 if let Some(index) = apt_index_note(r, cancel) {
                     sure &= !index.unsure;
@@ -2204,14 +2212,53 @@ mod tests {
 
         #[test]
         fn a_dnf_audit_with_no_answer_is_not_clean() {
-            let run = |second: CmdOutput| {
-                let f = seq(vec![out(0, RPM, ""), second]);
+            let run = |list: CmdOutput, mended: CmdOutput| {
+                let f = seq(vec![out(0, RPM, ""), list, mended]);
                 audit(&f, Manager::Dnf, &AtomicBool::new(false))
             };
-            // no advisory, or a repository that has none to give
-            let empty = run(out(0, "", "")).unwrap();
-            assert_eq!((empty.checked, empty.complete), (None, false));
-            assert!(run(out(1, "", "Error: no repo")).is_err());
+            let none = || out(0, "", "");
+            // the repositories know of advisories that are mended here
+            for said in [
+                "RLSA-2023:0340  Moderate/Sec.  bash-5.1.8-6.el9_1.aarch64\n",
+                "Name                   Type     Severity  Package  Issued\n\
+                 FEDORA-2026-589138efb1 security Moderate  libgcc-16.2.1-3.fc45.aarch64 2026-10-31\n",
+            ] {
+                let clean = run(none(), out(0, said, "")).unwrap();
+                assert!(clean.rows.is_empty());
+                assert!(clean.checked.is_some() && clean.complete, "{said}");
+            }
+            // none at all, only the heading, or a dnf that cannot say
+            for mended in [
+                none(),
+                out(0, "Name Type Severity Package Issued\n", ""),
+                out(2, "", "unrecognized arguments"),
+            ] {
+                let empty = run(none(), mended).unwrap();
+                assert_eq!((empty.checked, empty.complete), (None, false));
+            }
+            assert!(run(out(1, "", "Error: no repo"), none()).is_err());
+        }
+
+        #[test]
+        fn dnf_is_asked_again_only_when_it_named_nothing() {
+            let bad = "RLSA-2026:1 Important/Sec. bash-5.1.8-9.el9.aarch64\n";
+            for (said, asked) in [(bad, 2), ("", 3)] {
+                let f = seq(vec![out(0, RPM, ""), out(0, said, ""), out(0, "", "")]);
+                audit(&f, Manager::Dnf, &AtomicBool::new(false)).unwrap();
+                let all = [dnf_installed_args(), dnf_advisory_args(), dnf_mended_args()];
+                assert_eq!(*f.asked.lock().unwrap(), all[..asked], "{said:?}");
+            }
+            assert_eq!(dnf_mended_args().last().unwrap(), "--installed");
+        }
+
+        #[test]
+        fn a_dnf_audit_closed_on_the_way_is_cancelled() {
+            for at in [2, 3] {
+                let mut f = seq(vec![out(0, RPM, ""), out(0, "", ""), out(0, "", "")]);
+                f.cancel_at = at;
+                let said = audit(&f, Manager::Dnf, &AtomicBool::new(false));
+                assert!(said.is_err(), "{at}: {said:?}");
+            }
         }
 
         #[test]

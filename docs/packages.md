@@ -255,13 +255,13 @@
 |---|---|---|
 | brew | `brew vulns --json` (끝 코드 0 또는 1) | OSV.dev의 열린 취약점. 설치한 formula의 이름과 버전이 전송된다. 처음에는 `y`로 동의해야 보내고, 동의는 캐시의 `hdir/osv-send`에 기억한다(지우면 다시 묻는다). 서버 패널의 검사도 같은 동의를 쓴다. cask 제외 |
 | apt | `dpkg-query`, `apt list --upgradable` | `*-security` 저장소의 새 버전. 더 새로운 일반 업데이트가 가리면 빠질 수 있다 |
-| dnf | `rpm -qa`, `dnf -q --setopt=*.skip_if_unavailable=False updateinfo list --security` (빈 답은 "다 검사하지 못함") | 저장소의 보안 공지 |
+| dnf | `rpm -qa`, `dnf -q --setopt=*.skip_if_unavailable=False updateinfo list --security` (답이 비면 `--installed`를 붙여 다시 물음: 이미 고친 공지가 있으면 저장소가 아는 열린 공지는 없음, 그것도 없으면 "다 검사하지 못함") | 저장소의 보안 공지 |
 | winget | 없음 | 지원하지 않음 |
 | npm | 없음 | 지원하지 않음 (`npm audit`는 전역 패키지를 보지 않는다) |
 
 - brew의 `fixed_versions`는 대부분 커밋 해시다(2026-12-26, ffmpeg 등으로 확인). 점이 있는 것만 설명에 "수정 X"로 적고 새 버전 칸에는 쓰지 않는다. 설명은 8000자까지이고, 자세히 칸에 다 들어가지 않으면 잘린다(건수는 앞에 적는다).
 - 실패, 알아보지 못한 줄, 검사하지 못한 패키지, 색인 없음은 "찾지 못함"으로 보이지 않는다.
-- 확인하지 않은 것: dnf의 공지 출력(실제 컴퓨터에서 확인 전).
+- dnf의 공지 출력은 일회용 컨테이너의 Rocky Linux 9.9(dnf 4)와 Fedora 45(dnf 5)에서 확인했습니다. 공지가 없는 저장소만 켜면 두 쪽 모두 빈 답에 rc 0입니다.
 
 ## 4. 이름
 
