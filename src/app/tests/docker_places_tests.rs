@@ -1,7 +1,7 @@
 //! `o` in the Docker window (HDIR-444): the files panel goes to where a
 //! container comes from. Docker itself is never run.
 
-use super::docker_pane::{id, open_with, screen, wait_for};
+use super::docker_pane::{id, later, open_with, screen, wait_for};
 use super::*;
 use crate::docker_run::fake::Fake as FakeDocker;
 use crate::i18n::{Lang, with_lang};
@@ -299,10 +299,13 @@ fn a_stack_asks_about_all_of_its_containers() {
 fn the_menu_has_it_and_hangul_does_not() {
     let mut e = env();
     e.answers(&answer(&e.path("adir"), "", &[]));
+    later(&mut e.app);
     press(&mut e.app, KeyCode::Char('ㅐ'));
     assert!(e.app.hangul_notice.is_some());
+    // (a key right behind it is taken for the end of the composing)
+    later(&mut e.app);
     press(&mut e.app, KeyCode::Esc);
-    assert!(!asking(&e.app));
+    assert!(e.app.hangul_notice.is_none() && !asking(&e.app));
     press(&mut e.app, KeyCode::Char('\\'));
     press(&mut e.app, KeyCode::Char('o'));
     answered(&mut e.app);
