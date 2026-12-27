@@ -35,6 +35,7 @@ use work::{Hands, Work, or_not_run};
 use crate::cron_view::{CronForm, CronPane};
 use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
+use crate::env_view::{EnvForm, EnvPane};
 use crate::follow_view::{self, FollowPane};
 use crate::git_view::GitPane;
 use crate::help_table;
@@ -350,6 +351,7 @@ pub enum PendingAction {
     },
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
+    EnvDelete(Box<crate::env_view::Change>),
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -2086,6 +2088,14 @@ pub struct App {
     /// This computer's cron (`None`: the real `crontab`), and where replaced
     /// crontabs are kept.
     pub cron_local: Option<Arc<dyn crate::cron_run::Runner>>,
+    /// The `.env` manager window (`HDIR-439`).
+    pub env: Option<EnvPane>,
+    /// The add / edit modal form over the `.env` window.
+    pub env_form: Option<EnvForm>,
+    /// `.env` writes still running after the `.env` window was closed.
+    env_orphans: Vec<crate::env_view::PendingWrite>,
+    /// Runner for `.env` reads/writes; tests may inject a fake (`None`: local disk).
+    pub env_local: Option<Arc<dyn crate::env_run::EnvRunner>>,
     pub cron_backups: Option<PathBuf>,
     /// The Git pane, in the inactive panel's half.
     pub git: Option<GitPane>,
@@ -2724,6 +2734,10 @@ impl App {
             cron_form: None,
             cron_orphans: Vec::new(),
             cron_local: cron_glue::default_local(),
+            env: None,
+            env_form: None,
+            env_orphans: Vec::new(),
+            env_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
             git_reader: git_glue::default_reader(),
@@ -3284,6 +3298,7 @@ mod docker_places_glue;
 mod draw_glue;
 mod du_glue;
 mod edit_glue;
+mod env_glue;
 mod fail_glue;
 mod faillog_glue;
 mod fav_glue;

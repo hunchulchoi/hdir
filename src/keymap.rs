@@ -161,6 +161,8 @@ pub enum Action {
     Packages,
     /// The scheduled jobs pane (crontab) in a tool window (again: close it). No default key: the leader menu `\ x e` or the palette.
     Cron,
+    /// The `.env` manager pane (view, filter, add, edit, delete, comment toggle) in a tool window (again: close it). Local folder only in Phase 1. No default key: the leader menu `\ x E` or the palette.
+    Env,
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
@@ -344,6 +346,8 @@ pub enum Context {
     Packages,
     /// The scheduled jobs pane.
     Cron,
+    /// The `.env` manager pane.
+    Env,
     /// The Git pane.
     Git,
     /// The shell in a panel's place: every key but the leader is its own.
@@ -980,6 +984,7 @@ pub struct KeysConfig {
     pub leader_services: Option<toml::Value>,
     pub leader_packages: Option<toml::Value>,
     pub leader_cron: Option<toml::Value>,
+    pub leader_env: Option<toml::Value>,
     pub leader_git: Option<toml::Value>,
     pub leader_shell: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,

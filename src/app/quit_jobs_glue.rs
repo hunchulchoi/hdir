@@ -443,6 +443,15 @@ impl App {
                 .into(),
             );
         }
+        if self.env_writing() {
+            lines.push(
+                crate::i18n::t(
+                    ".env 파일을 저장하는 중입니다. 끝내면 저장되지 않았거나 결과를 확인하지 못할 수 있습니다.",
+                    "A .env file is being saved. Quitting may leave it unsaved or unconfirmed.",
+                )
+                .into(),
+            );
+        }
         if self.server_ui.saving() {
             lines.push(
                 crate::i18n::t("ssh 설정을 저장하는 중", "The ssh config is being saved").into(),

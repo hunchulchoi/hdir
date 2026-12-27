@@ -225,6 +225,7 @@ fn what_opens_from_the_files_takes_its_place() {
                 e.app.services.is_some(),
                 e.app.packages.is_some(),
                 e.app.cron.is_some(),
+                e.app.env.is_some(),
                 e.app.git.is_some(),
             ];
             assert_eq!(open.iter().filter(|o| **o).count(), 1, "{kind:?} {other:?}");
@@ -404,6 +405,7 @@ fn the_smallest_half_shows_what_each_window_is_about() {
         for (kind, want) in [
             (Kind::Git, "a.txt"),
             (Kind::Cron, "1 * * * *"),
+            (Kind::Env, "API_KEY"),
             (Kind::Docker, "web"),
             (Kind::Services, "ssh"),
             (Kind::Packages, "wget"),

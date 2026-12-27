@@ -717,6 +717,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",
             "Scheduled jobs (view, add, edit, switch crontab entries)",
         ),
+        Action::Env => (
+            ".env 관리 (환경 변수 보기·추가·편집·주석)",
+            ".env manager (view, add, edit, toggle env vars)",
+        ),
         Action::Git => (
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
@@ -855,6 +859,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Services => t("서비스", "Services"),
         Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
+        Context::Env => ".env",
         Context::Git => "Git",
         Context::Shell => t("패널 셸", "Panel shell"),
         Context::Favorites => t("즐겨찾기", "Favorites"),

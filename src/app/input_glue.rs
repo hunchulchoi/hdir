@@ -194,6 +194,7 @@ impl App {
             || self.follow_full()
             || self.tool_window().is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
@@ -297,6 +298,10 @@ impl App {
         }
         if self.cron_form.is_some() {
             self.handle_cron_form_key(key);
+            return;
+        }
+        if self.env_form.is_some() {
+            self.handle_env_form_key(key);
             return;
         }
         // drawn over everything but a dialog, so it takes keys before the rest

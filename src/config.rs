@@ -1608,10 +1608,29 @@ pub(crate) fn write_atomic(real: &Path, text: &str) -> Result<(), String> {
 
 /// [`write_atomic`] of what need not be text.
 pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
+    write_atomic_bytes_if(real, bytes, || true).map(drop)
+}
+
+/// [`write_atomic_bytes`], unless `still` says no once the new file is written:
+/// `false` then, and `real` is left as it is.
+pub(crate) fn write_atomic_bytes_if(
+    real: &Path,
+    bytes: &[u8],
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
     let folder = real.parent().unwrap_or(Path::new("."));
     let heir = crate::platform::Heir::of(folder);
+    write_atomic_bytes_as(real, bytes, heir, still)
+}
+
+fn write_atomic_bytes_as(
+    real: &Path,
+    bytes: &[u8],
+    heir: crate::platform::Heir,
+    still: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let err = |e: std::io::Error| crate::tr!("저장 실패: {e}", "Save failed: {e}");
     let (tmp, mut file) = (0..16)
         .find_map(|_| {
             let tmp = crate::fs_ops::temp_sibling(real);
@@ -1640,7 +1659,12 @@ pub(crate) fn write_atomic_bytes(real: &Path, bytes: &[u8]) -> Result<(), String
         }
         file.sync_all()?;
         drop(file);
-        crate::platform::rename_saved(&tmp, real)
+        if !still() {
+            std::fs::remove_file(&tmp)?;
+            return Ok(false);
+        }
+        crate::platform::rename_saved(&tmp, real)?;
+        Ok(true)
     })();
     result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -3223,5 +3247,27 @@ update_zoxide = false
             let (c, w) = read(bad);
             assert_eq!((c, w.len()), (default, 1), "{bad}");
         }
+    }
+
+    /// Root makes the file for the owner of the folder; here a group of the
+    /// user's own stands in for that owner.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_private_file_goes_to_the_heir_of_its_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let usual = fs::metadata(d.path()).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many groups as said.
+        let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let Some(&other) = groups[..n.max(0) as usize].iter().find(|&&g| g != usual) else {
+            return;
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let heir = crate::platform::Heir::to(unsafe { libc::geteuid() }, other);
+        let file = d.path().join(".env");
+        assert!(write_atomic_bytes_as(&file, b"A=1\n", heir, || true).unwrap());
+        let made = fs::metadata(&file).unwrap();
+        assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
     }
 }
