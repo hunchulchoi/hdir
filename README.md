@@ -1234,6 +1234,9 @@ job_window = true
 # 패널 셸이 남겨 두는 지난 출력의 줄 수: 0~10000, 기본 2000
 # panel_shell_lines = 5000
 
+# 오프라인 모드(폐쇄망): true면 인터넷에 아무것도 묻지 않음. 사내 네트워크는 그대로 씀. 기본 false
+offline_mode = false
+
 # 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
 failure_log = true
 
@@ -1406,6 +1409,25 @@ color = "#FFAF5F"
 ```
 
 색 이름 전체는 [`themes/mdir.toml`](themes/mdir.toml)을 참고하세요.
+
+### 오프라인 모드 (폐쇄망)
+
+인터넷이 없거나 나가면 안 되는 곳에서는 `config.toml`의 맨 위(표 `[...]`보다 앞)에 `offline_mode = true`를 적으세요. 상태 줄의 버전 옆에 `오프라인`이 나옵니다.
+
+- **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 패키지 창(winget은 Microsoft 서버에만 물음), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
+- **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러).
+- hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, `brew upgrade`처럼 물어본 뒤 실행하는 명령은 각자의 설정대로 나갑니다.
+- 안전한 쪽으로 읽습니다. 값이 `true`나 `false`가 아니면 켠 것으로 보고 경고하며, `config.toml`을 해석하지 못해도 이 줄은 지킵니다. 설정을 읽지 못했으면 새 버전을 묻지 않습니다.
+- 설정을 다시 읽으면 바로 바뀝니다.
+
+### Offline mode (closed networks)
+
+Where there is no internet, or nothing may go out, write `offline_mode = true` at the top of `config.toml`, before any `[table]`. The status row then says `offline` beside the version.
+
+- **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); the packages window on Windows (winget only asks Microsoft's servers); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
+- **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own).
+- It is about what hdir asks by itself. Commands run with `:` or in the shell, programs opened for a file, and commands it asks about first, such as `brew upgrade`, go where they are set up to.
+- It is read on the safe side: a value other than `true` or `false` counts as on, with a warning, and the line is kept to even when `config.toml` cannot be parsed. Where the settings could not be read, no new version is looked for.
 
 ### 맨 윗줄의 CPU·메모리 사용량
 

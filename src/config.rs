@@ -117,6 +117,8 @@ pub struct Config {
     /// `true` (default) or `false`: keep a record of failures; see
     /// [`crate::failure_log`]. Read like `confirm_quit`.
     pub failure_log: Option<toml::Value>,
+    /// Ask nothing of the internet; see [`resolve_offline_mode`].
+    pub offline_mode: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -836,6 +838,9 @@ pub struct Settings {
     pub panel_shell_lines: usize,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
+    /// The `offline_mode` setting (default off): this computer has no
+    /// internet, or must not ask it anything. Its own network is used.
+    pub offline: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
     /// The `hangul_notice` setting: say that the Korean input source is on
@@ -947,6 +952,42 @@ fn failure_log_in_broken(dir: &Path) -> bool {
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
         .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
+}
+
+/// `offline_mode` of a config that could not be taken whole, or not even be
+/// parsed: on where a line of it may mean so.
+fn offline_in_broken(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(config_file(dir)) else {
+        return false;
+    };
+    if let Ok(table) = toml::from_str::<toml::Table>(&text) {
+        return resolve_offline_mode(table.get("offline_mode")).unwrap_or(true);
+    }
+    text.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("offline_mode"))
+        .filter_map(|l| l.trim_start().strip_prefix('='))
+        .any(|value| !value.trim_start().starts_with("false"))
+}
+
+/// Why nothing is asked of the internet, `what` being left undone.
+pub(crate) fn offline_msg(what: &str) -> String {
+    crate::tr!(
+        "오프라인 모드(offline_mode)라 {what}",
+        "Offline mode (offline_mode): {what}"
+    )
+}
+
+/// The `offline_mode` value: absent means off. Whoever wrote it wants nothing
+/// to go out, so anything but a boolean is a warning (the `Err`) and on.
+fn resolve_offline_mode(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(crate::tr!(
+            "config: offline_mode는 true 또는 false여야 함, true로 봄",
+            "config: offline_mode must be true or false, taken as true"
+        )),
+    }
 }
 
 /// The `failure_log` value, read like `confirm_quit`.
@@ -1105,6 +1146,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         warnings.push(w);
         crate::shellpane::screen::SCROLLBACK
     });
+    let mut offline = match resolve_offline_mode(config.offline_mode.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let mut failure_log = match resolve_failure_log(config.failure_log.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1181,6 +1229,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     update.check &= !broken;
     if broken {
         failure_log = dir.is_some_and(failure_log_in_broken);
+        offline = dir.is_some_and(offline_in_broken);
     }
     warnings.extend(w);
     Settings {
@@ -1203,6 +1252,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         panel_shell,
         panel_shell_lines,
         failure_log,
+        offline,
         splash,
         hangul_notice,
         log_colors,
@@ -2087,6 +2137,35 @@ cmd = "x {}"
             let s = load_settings(Some(tmp.path()));
             assert!(!s.warnings.is_empty(), "{text}");
             assert_eq!(s.failure_log, on, "{text}");
+        }
+    }
+
+    /// Read wrongly, it must not send anything out of a closed network.
+    #[test]
+    fn offline_mode_is_off_until_set_and_a_doubtful_one_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!load_settings(None).offline);
+        assert!(!load_settings(Some(tmp.path())).offline);
+        for (text, on, warns) in [
+            ("offline_mode = true\n", true, false),
+            ("offline_mode = false\n", false, false),
+            ("offline_mode = \"yes\"\n", true, true),
+            ("offline_mode = 1\n", true, true),
+            // a wrong type elsewhere: the whole file is not taken
+            ("lang = 3\noffline_mode = true\n", true, true),
+            ("lang = 3\noffline_mode = \"on\"\n", true, true),
+            ("lang = 3\noffline_mode = false\n", false, true),
+            ("lang = 3\n", false, true),
+            // no TOML at all
+            ("offline_mode = true\n]", true, true),
+            ("  offline_mode=true # here\n[ui\n", true, true),
+            ("offline_mode = false\n]", false, true),
+            ("# offline_mode = true\n]", false, true),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.offline, on, "{text}");
+            assert_eq!(!s.warnings.is_empty(), warns, "{text}: {:?}", s.warnings);
         }
     }
 

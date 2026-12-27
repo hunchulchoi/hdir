@@ -2322,6 +2322,47 @@ fn packages_a_yes_to_osv_is_kept_and_a_no_is_asked_again() {
     assert!(asks(&app));
 }
 
+#[test]
+fn packages_offline_mode_asks_osv_nothing_not_even_with_a_kept_yes() {
+    with_lang(Lang::Ko, || {
+        let dir = TempDir::new().unwrap();
+        let kept = dir.path().join("osv-send");
+        std::fs::write(&kept, "").unwrap();
+        let (fake, _t, mut app) = env();
+        app.packages_consent = Some(kept);
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        says(&fake, 1, WGET_IS_BAD, "");
+        let before = fake.asked();
+        // turned on while the window is open
+        app.settings.offline = true;
+        press(&mut app, KeyCode::Char('A'));
+        app.tick();
+        let pane = app.packages.as_ref().unwrap();
+        assert!(!pane.asks_to_send() && !pane.searching());
+        assert_eq!(fake.asked(), before);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("offline_mode"), "{text}");
+        app.settings.offline = false;
+        audited(&mut app);
+        assert_eq!(fake.asked(), before + 1);
+    });
+}
+
+/// winget knows only its source on the internet; apt and dnf may have a
+/// mirror of the own network, and a server has its own managers.
+#[test]
+fn packages_offline_mode_refuses_winget_alone() {
+    let (_f, _t, mut app) = env();
+    assert_eq!(app.why_no_winget(true), None);
+    app.settings.offline = true;
+    assert!(app.why_no_winget(true).unwrap().contains("winget"));
+    assert_eq!(app.why_no_winget(false), None);
+    let side = app.active;
+    super::why_not::server(&mut app, side, true);
+    assert_eq!(app.why_no_winget(true), None);
+}
+
 /// `\` opens no menu over the question: its `y` (copy the name) is no yes.
 #[test]
 fn packages_the_menu_s_y_is_no_yes_to_osv() {

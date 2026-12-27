@@ -570,6 +570,27 @@ fn help_f3_and_ctrl_o_open_readme_url_in_browser() {
     }
 }
 
+#[test]
+fn offline_mode_opens_the_built_in_readme_but_no_browser() {
+    let (_t, mut app) = fixture();
+    let rec = Arc::new(RecordingLauncher::default());
+    app.launcher = Arc::clone(&rec) as crate::launcher::SharedLauncher;
+    app.settings.offline = true;
+    press(&mut app, KeyCode::F(1));
+    press(&mut app, KeyCode::F(3));
+    let said = app.status.clone().unwrap();
+    assert!(said.contains("offline_mode"), "{said}");
+    assert!(said.contains("F2"), "{said}");
+    for _ in 0..10 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rec.spawns.lock().unwrap().is_empty());
+    press(&mut app, KeyCode::F(1));
+    press(&mut app, KeyCode::F(2));
+    assert!(app.viewer.is_some());
+}
+
 /// A browser that cannot be started, or one that ends with an error.
 struct NoBrowser(Result<Option<i32>, String>);
 

@@ -688,3 +688,44 @@ fn the_program_that_did_not_answer_is_named() {
         }
     });
 }
+
+#[test]
+fn offline_mode_never_asks_for_a_new_version() {
+    with_lang(Lang::Ko, || {
+        let config = "offline_mode = true\n[update]\ncheck = true\n";
+        let mut t = setup_with(BREW, Fake::answering(&formula("0.1.2")), config, |_| {});
+        for _ in 0..3 {
+            t.app.tick();
+            assert!(!t.app.update_checking());
+            NOW.set(NOW.get() + 24 * 3600);
+        }
+        // nor when asked to
+        ask(&mut t.app);
+        assert!(
+            status(&t.app).contains("offline_mode"),
+            "{}",
+            status(&t.app)
+        );
+        assert!(t.app.dialog.is_none());
+        assert_eq!(t.server.curls(), 0);
+        let text = screen(&mut t.app, 120, 24);
+        assert!(text.contains("오프라인"), "{text}");
+    });
+}
+
+/// Turned on by a reload while a check is under way.
+#[test]
+fn offline_mode_forgets_a_check_under_way() {
+    let mut t = setup(BREW, &formula("0.1.2"));
+    t.app.tick();
+    assert!(t.app.update_checking());
+    t.app.settings.offline = true;
+    t.app.tick();
+    assert!(!t.app.update_checking());
+    assert!(!t.app.update_mark().unwrap().contains("0.1.2"));
+    // and off again it is made up for
+    t.app.settings.offline = false;
+    t.app.tick();
+    settle(&mut t.app);
+    assert!(t.app.update_mark().unwrap().contains("0.1.2"));
+}

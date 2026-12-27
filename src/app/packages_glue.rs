@@ -50,6 +50,18 @@ pub struct PackagesJob {
 }
 
 impl App {
+    /// winget has nothing but a source on the internet, which it asks even
+    /// for what is installed. The others go where they are set up to.
+    pub(super) fn why_no_winget(&self, windows: bool) -> Option<String> {
+        let remote = self.panels[self.active].location.is_remote();
+        (self.settings.offline && windows && !remote).then(|| {
+            config::offline_msg(crate::i18n::t(
+                "winget을 쓰지 않음 (Microsoft의 서버에 물음)",
+                "winget is not used (it asks Microsoft's servers)",
+            ))
+        })
+    }
+
     /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_packages(&mut self) {
         if self.tool_toggles(Kind::Packages) {
@@ -65,7 +77,8 @@ impl App {
         self.status = None;
         self.close_tools();
         let consent = self.packages_consent.clone();
-        let pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
+        let mut pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
+        pane.set_offline(self.settings.offline);
         self.packages = Some(pane);
         self.tool_opened(Kind::Packages);
         // a key of the window before is no part of a paste into this one
@@ -102,6 +115,10 @@ impl App {
     }
 
     pub(super) fn handle_packages_key(&mut self, key: KeyEvent) {
+        if let Some(pane) = self.packages.as_mut() {
+            // (the settings may have been read again)
+            pane.set_offline(self.settings.offline);
+        }
         let now = (self.mono)();
         let text = of_text(&key);
         let last = self.packages_last_key.take();

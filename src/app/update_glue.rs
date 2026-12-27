@@ -80,8 +80,12 @@ impl App {
         u64::try_from(crate::clock::unix_secs((self.clock)())).unwrap_or(0)
     }
 
-    /// `↑0.1.3` while a newer version is not installed yet.
+    /// `↑0.1.3` while a newer version is not installed yet; in the offline
+    /// mode that it is on.
     pub(super) fn update_mark(&self) -> Option<String> {
+        if self.settings.offline {
+            return Some(crate::i18n::t("오프라인", "offline").into());
+        }
         let u = self.update.as_ref().filter(|u| !u.upgraded)?;
         u.known.map(|(v, _)| format!("↑{v}"))
     }
@@ -113,11 +117,18 @@ impl App {
 
     pub(super) fn tick_update(&mut self) -> bool {
         let now = self.unix_now();
-        let auto = self.settings.update.check;
+        let offline = self.settings.offline;
+        let auto = self.settings.update.check && !offline;
         let interval = self.settings.update.interval_hours.saturating_mul(3600);
         let Some(u) = self.update.as_mut() else {
             return false;
         };
+        if offline {
+            // (turned on while a check ran: it ends unheard)
+            u.rx = None;
+            u.asked = None;
+            return false;
+        }
         let mut changed = false;
         match u.rx.as_ref().map(mpsc::Receiver::try_recv) {
             Some(Ok(report)) => {
@@ -244,6 +255,12 @@ impl App {
     /// The `Update` action.
     /// Why an update cannot be asked for in this run.
     pub(super) fn why_no_update(&self) -> Option<String> {
+        if self.settings.offline {
+            return Some(config::offline_msg(crate::i18n::t(
+                "새 버전을 확인하지 않음",
+                "new versions are not looked for",
+            )));
+        }
         let Some(u) = &self.update else {
             return Some(
                 crate::i18n::t(
@@ -257,6 +274,10 @@ impl App {
     }
 
     pub(super) fn open_update(&mut self) {
+        if self.settings.offline {
+            self.status = self.why_no_update();
+            return;
+        }
         let keys = self.keys_seen;
         let Some(u) = self.update.as_mut() else {
             return;
