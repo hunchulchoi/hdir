@@ -437,7 +437,7 @@ fn quit_during_a_remote_delete(answer: Option<Result<(), String>>) -> (bool, Str
             paths: vec![PathBuf::from("/srv/a b"), PathBuf::from("/srv/한")],
         },
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     if let Some(a) = answer {
         tx.send(BgResult::RemoteDelete(a)).unwrap();
     }
@@ -473,7 +473,7 @@ fn quitting_prints_the_items_of_a_permission_change_one_per_line() {
     let (tx, rx) = mpsc::channel();
     tx.send(end).unwrap();
     pm.rx = rx;
-    app.quit(true);
+    app.quit(Leaving::Cd);
     let mut out = Vec::new();
     assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
     let out = String::from_utf8(out).unwrap();

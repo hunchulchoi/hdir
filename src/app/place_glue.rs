@@ -77,26 +77,34 @@ impl App {
     /// Look for the folders of the `saved` place on workers; the window is up
     /// on the start folder meanwhile.
     pub(super) fn begin_restore(&mut self, saved: Option<crate::restore::Saved>) {
-        let Some(run) = self.restore.run else {
-            return;
-        };
-        let Some(dir) = self.config_dir.clone() else {
-            return;
-        };
-        if !self.settings.restore.applies(run.program) {
-            return;
+        let run = (self.restore.run).filter(|r| self.settings.restore.applies(r.program));
+        let run = run.filter(|_| self.config_dir.is_some());
+        if let Some(swept) = self.config_dir.clone().filter(|_| run.is_some()) {
+            // nobody waits for it; a thread that cannot start leaves the files
+            let _ = std::thread::Builder::new()
+                .name("hdir-restore-sweep".into())
+                .spawn(move || crate::restore::sweep_stale(&swept, std::time::SystemTime::now()));
         }
-        let swept = dir;
-        // nobody waits for it; a thread that cannot start leaves the files
-        let _ = std::thread::Builder::new()
-            .name("hdir-restore-sweep".into())
-            .spawn(move || crate::restore::sweep_stale(&swept, std::time::SystemTime::now()));
-        let Some(saved) = saved else {
-            return;
+        // the place of the process before (a restart) goes first, whatever
+        // the setting and the command line say
+        let (saved, keep_start) = match (self.restore.handed.take(), run) {
+            (Some(handed), _) => {
+                // (the file fills in only what was not handed over)
+                let filed = saved.filter(|_| run.is_some()).and_then(|s| s.window);
+                self.restore.window = handed.window.or(self.restore.window).or(filed);
+                (handed, false)
+            }
+            (None, Some(run)) => {
+                let Some(saved) = saved else {
+                    return;
+                };
+                // (a window that was made meanwhile is as it is)
+                self.restore.window = self.restore.window.or(saved.window);
+                (saved, run.keeps_start())
+            }
+            (None, None) => return,
         };
-        // (a window that was made meanwhile is as it is)
-        self.restore.window = self.restore.window.or(saved.window);
-        let plan = crate::restore::plan(&saved, run.keeps_start());
+        let plan = crate::restore::plan(&saved, keep_start);
         if plan.places.iter().all(Option::is_none) {
             return;
         }
@@ -216,12 +224,18 @@ impl App {
     /// The place to save at the end of the run: `None` when this program does
     /// not restore (the `restore` setting), or there is nowhere to save.
     pub fn place_to_save(&self) -> Option<(PathBuf, crate::restore::Saved)> {
-        use crate::restore::{Showing, keep_unreached, place_of};
         let run = self.restore.run?;
         if !self.settings.restore.applies(run.program) || self.place_unread() {
             return None;
         }
         let dir = self.config_dir.clone()?;
+        Some((dir, self.place_now()))
+    }
+
+    /// Where the panels are, whatever the setting says: what
+    /// [`App::place_to_save`] saves, and what a restart hands on.
+    pub fn place_now(&self) -> crate::restore::Saved {
+        use crate::restore::{Showing, keep_unreached, place_of};
         let mut panels = [None, None];
         for (i, slot) in panels.iter_mut().enumerate() {
             let p = &self.panels[i];
@@ -257,14 +271,11 @@ impl App {
                 self.restore.held[i].as_ref(),
             );
         }
-        Some((
-            dir,
-            crate::restore::Saved {
-                active: self.active.min(1),
-                panels,
-                window: self.restore.window,
-            },
-        ))
+        crate::restore::Saved {
+            active: self.active.min(1),
+            panels,
+            window: self.restore.window,
+        }
     }
 
     /// Take the active panel to the local folder `dir`. A missing folder is

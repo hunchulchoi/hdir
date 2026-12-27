@@ -522,7 +522,7 @@ fn quitting_asks_only_while_something_runs_in_it() {
     assert!(app.running, "a program runs in the shell");
     let shot = draw_text(&mut app, 120, 30);
     assert!(shot.contains("셸"), "{shot}");
-    app.cancel_all_and_quit(true, Context::Panel);
+    app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
     until(&mut app, |a| !a.running);
     assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
 

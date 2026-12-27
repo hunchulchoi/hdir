@@ -3654,13 +3654,13 @@ fn quit_text(app: &App) -> Option<(bool, bool, String)> {
                 danger, message, ..
             },
             PendingAction::Quit { cd, .. },
-        )) => Some((*cd, *danger, message.join("\n"))),
+        )) => Some((*cd == Leaving::Cd, *danger, message.join("\n"))),
         Some((
             Dialog::Choice {
                 message, danger, ..
             },
             PendingAction::Quit { cd, .. },
-        )) => Some((*cd, *danger, message.join(" "))),
+        )) => Some((*cd == Leaving::Cd, *danger, message.join(" "))),
         _ => None,
     }
 }
@@ -3839,7 +3839,7 @@ fn a_failed_file_job_fails_the_exit_and_says_so_once() {
         src_cwd: PathBuf::new(),
         src_server: None,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     let mut out = Vec::new();
     assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
     let said = String::from_utf8(out).unwrap();
@@ -3862,7 +3862,7 @@ fn a_trash_job_that_fails_during_the_exit_wait_lists_every_item_once() {
         rx,
         kind: BgKind::Trash,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     tx.send(BgResult::Trash(crate::trash::TrackedDelete {
         results: vec![
             (PathBuf::from("a b"), Err("busy one".into())),
@@ -3903,7 +3903,7 @@ fn a_delete_that_fails_during_the_exit_wait_is_reported_and_fails_the_exit() {
         rx,
         kind: BgKind::Trash,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     tx.send(BgResult::Trash(crate::trash::TrackedDelete {
         results: vec![(
             PathBuf::from("x"),
@@ -3944,7 +3944,7 @@ fn a_delete_whose_worker_dies_during_the_exit_wait_is_reported_too() {
         rx,
         kind: BgKind::Trash,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     drop(tx);
     let mut out = Vec::new();
     assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
@@ -4006,7 +4006,7 @@ fn the_delete_shares_the_one_exit_deadline_with_the_file_job() {
         rx,
         kind: BgKind::Trash,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     // the file job lets go when quitting says that it waits for it:
     // the deadline is set by then, however slow the machine is
     struct LetGo(Option<std::sync::mpsc::Sender<()>>, Option<Instant>);
@@ -4130,7 +4130,7 @@ fn a_held_y_or_enter_never_answers_the_quit_question() {
 #[test]
 fn a_rename_notice_after_the_quit_is_kept_for_the_exit_not_opened() {
     let (_tmp, mut app) = fixture_job();
-    app.quit(true);
+    app.quit(Leaving::Cd);
     app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
     assert!(app.dialog.is_none());
     assert_eq!(app.leftover_notices().len(), 1);
@@ -4138,7 +4138,7 @@ fn a_rename_notice_after_the_quit_is_kept_for_the_exit_not_opened() {
     let (_tmp, mut app) = fixture_job();
     app.stranded_waiting
         .push(("boom".into(), vec![("a.tmp".into(), "a.txt".into())]));
-    app.quit(true);
+    app.quit(Leaving::Cd);
     app.tick();
     assert!(app.dialog.is_none());
     assert_eq!(app.leftover_notices().len(), 1);
@@ -4153,12 +4153,12 @@ fn nothing_starts_or_opens_in_a_tick_once_the_app_is_stopping() {
     app.pending_conflict = Some(tmp.path().join("dst/a.txt"));
     app.ask_fresh = Some(id);
     app.ask_wanted = Some(id);
-    app.quit(true);
+    app.quit(Leaving::Cd);
     app.tick();
     assert!(app.dialog.is_none(), "{:?}", app.dialog);
     // a job that turns up in the queue after the quit never starts
     let (_t2, mut app) = fixture_job();
-    app.quit(true);
+    app.quit(Leaving::Cd);
     let id = app.queue.enqueue(tasks::Meta::default(), dummy_queued()).id;
     app.tick();
     assert!(app.job.is_none() && app.task.is_none());
@@ -4311,7 +4311,7 @@ fn the_exit_wait_reports_each_thing_once() {
         rx,
         kind: BgKind::Trash,
     });
-    app.quit(true);
+    app.quit(Leaving::Cd);
     let started = Instant::now();
     assert!(!app.quit_jobs(Duration::from_millis(100), &mut out));
     assert!(

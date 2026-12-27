@@ -823,6 +823,9 @@ pub struct Session {
     pub landed: [Option<PathBuf>; 2],
     /// How the window was, and is: a terminal run only hands it on.
     pub window: Option<Window>,
+    /// The place of the process that restarted into this one: taken instead
+    /// of the saved file's.
+    pub handed: Option<Saved>,
     /// How long a saved folder may take.
     pub wait: Duration,
     /// Where a failed save is noted for the next start (the window has no
@@ -840,6 +843,7 @@ impl Default for Session {
             held: [None, None],
             landed: [None, None],
             window: None,
+            handed: None,
             wait: FIND_WAIT,
             report: None,
         }

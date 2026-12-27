@@ -203,7 +203,13 @@ fn a_key_with_a_modifier_closes_it_and_works_as_always() {
     assert!(!app.splash_active());
     assert!(matches!(
         &app.dialog,
-        Some((_, PendingAction::Quit { cd: false, .. }))
+        Some((
+            _,
+            PendingAction::Quit {
+                cd: Leaving::NoCd,
+                ..
+            }
+        ))
     ));
 }
 

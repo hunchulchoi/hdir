@@ -629,7 +629,7 @@ fn the_shell_follows_the_folder_that_holds_the_archive() {
     let src = app.panels[0].cwd.clone();
     open_zip(&mut app);
     enter_folder(&mut app, "docs");
-    app.quit(true);
+    app.quit(Leaving::Cd);
     assert_eq!(app.exit_cwd(), Some(src.as_path()));
 }
 

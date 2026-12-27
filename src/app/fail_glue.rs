@@ -144,7 +144,7 @@ impl App {
         self.fail_box.owns(key)
             || !matches!(
                 self.settings.keymap.lookup(context, key),
-                Some(Action::Quit | Action::QuitNoCd)
+                Some(Action::Quit | Action::QuitNoCd | Action::Restart)
             )
     }
 

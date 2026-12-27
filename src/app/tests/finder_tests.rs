@@ -332,7 +332,7 @@ fn cancel_all_and_quit_stops_a_finder_that_is_slow() {
     for first in [0, SLOW] {
         let (tmp, mut app, _trash) = silent();
         later(&mut app, first);
-        app.cancel_all_and_quit(true, Context::Panel);
+        app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
         if first == 0 {
             assert!(app.running && app.task.is_some());
             later(&mut app, SLOW);
@@ -392,14 +392,14 @@ fn a_cleanup_that_waits_for_the_finder_says_so_and_stops() {
 fn the_quit_window_agrees_with_the_job_window() {
     let (tmp, mut app, _trash) = silent();
     press(&mut app, KeyCode::Esc);
-    app.refuse_quit(true, Context::Panel);
+    app.refuse_quit(Leaving::Cd, Context::Panel);
     let fixed = "취소할 수 없음";
     let shot = screen(&mut app);
     assert!(shot.contains(fixed), "{shot}");
     later(&mut app, SLOW);
     let shot = screen(&mut app);
     assert!(shot.contains("#1 삭제") && !shot.contains(fixed), "{shot}");
-    app.cancel_all_and_quit(true, Context::Panel);
+    app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
     let shot = screen(&mut app);
     assert!(shot.contains("· 취소 중…"), "{shot}");
     wait_for(&mut app, "quit", |a| !a.running);

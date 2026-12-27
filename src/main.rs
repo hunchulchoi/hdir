@@ -6,6 +6,7 @@ use hdir::burst::{Filter, Step};
 use hdir::config;
 use hdir::console_symbols;
 use hdir::key_hints;
+use hdir::restart;
 use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Leave, Prepared};
 use hdir::term;
@@ -18,6 +19,9 @@ fn main() -> ExitCode {
     if let Some(code) = hdir::sudo_delete::from_args(std::env::args_os().skip(1)) {
         return ExitCode::from(code);
     }
+    // then, before any thread: takes the place a restart handed over out of
+    // the environment (HDIR-428)
+    let mut began = restart::begin();
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
     // macOS may start it with only 256 open files (HDIR-267)
@@ -32,6 +36,7 @@ fn main() -> ExitCode {
         Prepared::Exit(code, _) => return ExitCode::from(code),
     };
     let startup::Launch { mut app, cwd_file } = *launch;
+    began.hand_to(&mut app);
     let result = run_app(&mut app);
     let code = startup::finish_as(
         Leave::Asked,
@@ -42,7 +47,12 @@ fn main() -> ExitCode {
     );
     // nothing is left to wait for: a signal ends what may still hang
     term::remove_signal_handlers();
-    ExitCode::from(code)
+    ExitCode::from(restart::end_in_terminal(
+        &began,
+        app,
+        cwd_file.as_deref(),
+        code,
+    ))
 }
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {

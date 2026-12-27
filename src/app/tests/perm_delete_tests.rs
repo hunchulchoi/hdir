@@ -2123,7 +2123,7 @@ fn the_quit_question_counts_it_as_a_running_job_also_without_confirm_quit() {
     app.settings.confirm_quit = false;
     let (_e, release) = held(&mut app, &root, &["f.txt", "g.txt"], "g.txt");
     app.give_up_on_jobs();
-    app.quit_or_ask(true, Context::Panel);
+    app.quit_or_ask(Leaving::Cd, Context::Panel);
     assert!(app.running, "asked, not quit");
     let Some((d, PendingAction::Quit { .. })) = &app.dialog else {
         panic!("expected the quit question: {:?}", app.dialog);

@@ -208,7 +208,7 @@ fn quitting_names_the_servers_and_ends_every_shell() {
         keys(&mut app, ";q");
         assert_eq!(shells.seen(0).take_sent(), "q");
         assert_eq!(shells.seen(1).take_sent(), "");
-        app.cancel_all_and_quit(true, Context::Panel);
+        app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
         until(&mut app, |a| !a.running);
         app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
         for i in 0..2 {

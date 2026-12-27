@@ -258,6 +258,9 @@ mod quick_view;
 #[path = "quit_tests.rs"]
 mod quit_blocked;
 
+#[path = "restart_tests.rs"]
+mod restart;
+
 #[path = "select_tests.rs"]
 mod select;
 

@@ -93,9 +93,9 @@ impl App {
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(),
             Action::DeletePermanent => self.open_delete_permanent(),
-            Action::Quit | Action::QuitNoCd => {
-                self.quit_or_ask(action == Action::Quit, Context::Panel)
-            }
+            Action::Quit => self.quit_or_ask(Leaving::Cd, Context::Panel),
+            Action::QuitNoCd => self.quit_or_ask(Leaving::NoCd, Context::Panel),
+            Action::Restart => self.quit_or_ask(Leaving::Restart, Context::Panel),
             Action::SwitchPanel => {
                 self.invalidate_probe();
                 self.active = 1 - self.active;

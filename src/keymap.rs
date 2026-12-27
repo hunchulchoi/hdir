@@ -66,6 +66,8 @@ pub enum Action {
     Help,
     Quit,
     QuitNoCd,
+    /// Start hdir again, the panels where they are (HDIR-428).
+    Restart,
     Undo,
     CommandLine,
     ToggleMode,

@@ -231,6 +231,22 @@ struct Quit<'a> {
     saves: Option<Instant>,
     /// The last wait for the favorites did not see them saved.
     fav_failed: bool,
+    /// A step said something.
+    said: bool,
+}
+
+/// stderr, noting that something was said.
+struct Heard<'a>(&'a mut bool);
+
+impl std::io::Write for Heard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        *self.0 |= !buf.is_empty();
+        std::io::stderr().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
 }
 
 impl Quit<'_> {
@@ -306,6 +322,7 @@ fn visits(q: &mut Quit) {
     q.app.finish_visits();
     let wait = q.config_wait(WRITE_WAIT);
     if !q.app.flush_visits(wait) {
+        q.said = true;
         say!(
             "hdir: {}",
             crate::tr!(
@@ -324,6 +341,7 @@ fn favorites(q: &mut Quit) {
 /// Said once, after the last wait: a later save takes an earlier one with it.
 fn favorites_note(q: &mut Quit) {
     if q.fav_failed {
+        q.said = true;
         say!(
             "hdir: {}",
             crate::tr!(
@@ -337,6 +355,7 @@ fn favorites_note(q: &mut Quit) {
 fn aliases(q: &mut Quit) {
     let wait = q.config_wait(crate::aliases::SAVE_WAIT);
     if !q.app.flush_aliases(wait) {
+        q.said = true;
         say!(
             "hdir: {}",
             crate::tr!(
@@ -411,6 +430,7 @@ fn place(q: &mut Quit) {
     if q.result.is_ok()
         && let Err(e) = crate::restore::save_reported(q.app.restore.report.as_deref(), wait, save)
     {
+        q.said = true;
         say!(
             "hdir: {}: {e}",
             crate::tr!("마지막 위치를 저장하지 못함", "last place not saved")
@@ -429,7 +449,7 @@ fn zoxide(q: &mut Quit) {
 fn save(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
     let limit = wait_left(by, SERVER_SAVE_WAIT);
-    q.ok &= q.app.quit_server_write(limit, &mut std::io::stderr());
+    q.ok &= q.app.quit_server_write(limit, &mut Heard(&mut q.said));
 }
 
 /// One wait for everything the quit stopped: a cancelled copy removes its
@@ -439,7 +459,7 @@ fn save(q: &mut Quit) {
 fn jobs(q: &mut Quit) {
     let by = hurry(&mut q.by, q.stopped);
     let limit = wait_left(by, JOBS_WAIT);
-    q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
+    q.ok &= q.app.quit_jobs(limit, &mut Heard(&mut q.said));
     // a move that ended just now has its favorites to write
     if q.fav_failed || q.app.favorites_saving() || q.app.favorites_unsaved() {
         favorites(q);
@@ -449,6 +469,7 @@ fn jobs(q: &mut Quit) {
 /// Rename failures that never got their turn on screen.
 fn notices(q: &mut Quit) {
     for line in q.app.leftover_notices() {
+        q.said = true;
         say!(
             "hdir: {}: {line}",
             crate::tr!("이름 변경 실패", "rename failed")
@@ -470,11 +491,12 @@ fn uploads(q: &mut Quit) {
     let limit = wait_left(by, Duration::from_secs(120));
     let by = &mut q.by;
     let until = &mut || hurry(by, stopped);
-    q.ok &= q.app.quit_uploads(limit, until, &mut std::io::stderr());
+    q.ok &= q.app.quit_uploads(limit, until, &mut Heard(&mut q.said));
 }
 
 fn report(q: &mut Quit) {
     if let Err(e) = std::mem::replace(&mut q.result, Ok(())) {
+        q.said = true;
         say!("hdir: {e}");
         q.ok = false;
     }
@@ -482,14 +504,28 @@ fn report(q: &mut Quit) {
 
 fn cwd(q: &mut Quit) {
     let Some(path) = q.cwd_file else { return };
-    // on a thread: its disk may not answer
-    let (file, dir) = (path.to_path_buf(), q.app.exit_cwd().map(Path::to_path_buf));
-    if let Err(e) = crate::restore::save_within(CWD_WAIT, move || {
-        cli::write_cwd_file(&file, dir.as_deref()).map_err(|e| e.to_string())
-    }) {
-        say!("hdir: --cwd-file {}: {e}", path.display());
+    // the new process writes it at its own end (see `crate::restart`); not
+    // when hdir may be killed first
+    if q.app.restart_wanted() && !(q.stopped)() {
+        return;
+    }
+    if !write_cwd(path, q.app.exit_cwd()) {
+        q.said = true;
         q.ok = false;
     }
+}
+
+/// Write `--cwd-file`; a failure is said and gives `false`.
+pub(crate) fn write_cwd(path: &Path, dir: Option<&Path>) -> bool {
+    // on a thread: its disk may not answer
+    let (file, dir) = (path.to_path_buf(), dir.map(Path::to_path_buf));
+    let written = crate::restore::save_within(CWD_WAIT, move || {
+        cli::write_cwd_file(&file, dir.as_deref()).map_err(|e| e.to_string())
+    });
+    if let Err(e) = &written {
+        say!("hdir: --cwd-file {}: {e}", path.display());
+    }
+    written.is_ok()
 }
 
 /// After the loop: wait for the folder history and favorites to be saved, zoxide (briefly) to be told,
@@ -523,8 +559,10 @@ pub fn finish_as(
         ok: true,
         saves: None,
         fav_failed: false,
+        said: false,
     };
     run_steps(&mut q, &steps());
+    q.app.exit_said = q.said || !q.ok;
     u8::from(!q.ok)
 }
 
@@ -878,6 +916,7 @@ mod tests {
             ok: true,
             saves: None,
             fav_failed: false,
+            said: false,
         };
         run_steps(&mut q, &[("boom", |_| panic!("boom")), cwd]);
         assert!(!q.ok, "exit code 1");
@@ -915,6 +954,7 @@ mod tests {
             ok: true,
             saves: None,
             fav_failed: false,
+            said: false,
         };
         run_steps(&mut q, &[step("favorites")]);
         assert!(q.fav_failed);
@@ -960,6 +1000,7 @@ mod tests {
             ok: true,
             saves: None,
             fav_failed: false,
+            said: false,
         };
         let step = *steps().iter().find(|s| s.0 == "favorites").expect("step");
         run_steps(&mut q, &[step]);

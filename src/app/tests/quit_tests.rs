@@ -1046,7 +1046,7 @@ fn quit_with_pack(
         }
         None => Some(tx),
     };
-    app.quit(false);
+    app.quit(Leaving::NoCd);
     let mut out = Vec::new();
     let clean = app.quit_jobs(Duration::from_millis(100), &mut out);
     (clean, String::from_utf8(out).unwrap())

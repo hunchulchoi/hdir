@@ -612,6 +612,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Help => ("도움말", "Help"),
         Action::Quit => ("종료", "Quit"),
         Action::QuitNoCd => ("종료 (cd 안 함)", "Quit (no cd)"),
+        Action::Restart => ("hdir 다시 시작", "Restart hdir"),
         Action::Undo => ("되돌리기", "Undo"),
         Action::CommandLine => ("명령줄", "Command line"),
         Action::ToggleMode => ("모드 전환", "Switch mode"),
@@ -912,9 +913,9 @@ fn panel_group(a: Action) -> usize {
         | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
         | Hotlist8 | Hotlist9 => 5,
         // others, and what only other views bind
-        Menu | Help | Quit | QuitNoCd | CommandLine | CommandPalette | ContextMenu | Readme
-        | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear
-        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        Menu | Help | Quit | QuitNoCd | Restart | CommandLine | CommandPalette | ContextMenu
+        | Readme | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip
+        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
         | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
         | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll
         | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | SearchRegex
@@ -1321,6 +1322,14 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
         "업데이트: {way}(명령을 보여 주고 묻습니다).",
         "Update: {way} (shows the command and asks)."
     );
+    let again = match leader.path_text(Context::Panel, Action::Restart) {
+        Some(path) => crate::tr!("{path} 또는 명령 팔레트", "{path} or the palette"),
+        None => t("명령 팔레트", "the command palette").to_string(),
+    };
+    let restart = crate::tr!(
+        "hdir 다시 시작: {again}(두 패널의 폴더 그대로).",
+        "Restart hdir: {again} (both folders kept)."
+    );
     let notes = [
         t(
             "시작할 때와 6시간마다 새 버전 번호만 https로 읽습니다(보내는 정보 없음).",
@@ -1331,6 +1340,7 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
             "A newer one is told in a window and marked as ↑version.",
         ),
         update.as_str(),
+        restart.as_str(),
         t(
             "끄기: config.toml [update] check = false, HDIR_NO_UPDATE_CHECK=1",
             "Off: config.toml [update] check = false, or HDIR_NO_UPDATE_CHECK=1",

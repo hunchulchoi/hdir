@@ -47,7 +47,7 @@ pub(super) struct Blocker {
 #[derive(Debug, Clone, Copy)]
 enum Refused {
     Quit {
-        cd: bool,
+        cd: Leaving,
         ctx: Context,
         /// "Cancel all and quit" was answered yes.
         cancel_all: bool,
@@ -287,7 +287,7 @@ impl App {
     }
 
     /// Quit, unless a job has started since the question was put.
-    pub(super) fn quit_unless_refused(&mut self, cd: bool, ctx: Context) {
+    pub(super) fn quit_unless_refused(&mut self, cd: Leaving, ctx: Context) {
         if self.quit_refused() {
             self.refuse_quit_again(cd, ctx);
         } else {
@@ -298,7 +298,7 @@ impl App {
     /// Something new blocks a quit that was already asked about. After
     /// "cancel all" the person still wants to leave, but did not agree to
     /// cancel what came since: the refusal window, and the question again.
-    fn refuse_quit_again(&mut self, cd: bool, ctx: Context) {
+    fn refuse_quit_again(&mut self, cd: Leaving, ctx: Context) {
         let again = std::mem::take(&mut self.quit_block.after_cancel_all);
         self.refuse_quit(cd, ctx);
         // (a job's own question, if it just opened, stays: after it, only
@@ -316,7 +316,7 @@ impl App {
         }
     }
 
-    pub(super) fn refuse_quit(&mut self, cd: bool, ctx: Context) {
+    pub(super) fn refuse_quit(&mut self, cd: Leaving, ctx: Context) {
         let cancel_all = matches!(
             self.quit_block.refused,
             Some(Refused::Quit {
@@ -379,20 +379,27 @@ impl App {
         }
     }
 
-    pub(super) fn ask_cancel_all(&mut self, cd: bool, ctx: Context) {
+    pub(super) fn ask_cancel_all(&mut self, cd: Leaving, ctx: Context) {
         if !self.blockers().is_empty() {
             self.put_cancel_all_question(cd, ctx, None);
         }
     }
 
-    fn put_cancel_all_question(&mut self, cd: bool, ctx: Context, news: Option<&str>) {
+    fn put_cancel_all_question(&mut self, cd: Leaving, ctx: Context, news: Option<&str>) {
         let t = crate::i18n::t;
-        let mut lines = vec![
+        let question = if cd == Leaving::Restart {
+            t(
+                "모든 작업을 취소하고 hdir를 다시 시작할까요?",
+                "Cancel every job and restart hdir?",
+            )
+        } else {
             t(
                 "모든 작업을 취소하고 hdir를 끝낼까요?",
                 "Cancel every job and quit hdir?",
             )
-            .to_string(),
+        };
+        let mut lines = vec![
+            question.to_string(),
             t(
                 "이미 처리한 것은 되돌아가지 않습니다.",
                 "What is already done is not undone.",
@@ -419,7 +426,7 @@ impl App {
     }
 
     /// Ask every job to stop; quit when they have.
-    pub(super) fn cancel_all_and_quit(&mut self, cd: bool, ctx: Context) {
+    pub(super) fn cancel_all_and_quit(&mut self, cd: Leaving, ctx: Context) {
         // the waiting ones first: nothing of them may start
         self.cancel_waiting_jobs();
         if let Some(job) = self.job.as_mut() {
@@ -530,6 +537,13 @@ impl App {
                         "작업이 끝남: 이제 패키지를 바꿀 수 있음",
                         "The jobs are over: you can change packages now",
                     ),
+                    Refused::Quit {
+                        cd: Leaving::Restart,
+                        ..
+                    } => crate::i18n::t(
+                        "작업이 끝남: 이제 다시 시작할 수 있음",
+                        "The jobs are over: you can restart now",
+                    ),
                     Refused::Quit { .. } => crate::i18n::t(
                         "작업이 끝남: 이제 끝낼 수 있음",
                         "The jobs are over: you can quit now",
@@ -582,10 +596,9 @@ impl App {
             }
             return;
         }
-        if let Some(a @ (Action::Quit | Action::QuitNoCd)) = self.settings.keymap.lookup(ctx, &key)
-        {
+        if let Some(how) = self.settings.keymap.lookup(ctx, &key).and_then(Leaving::of) {
             if key.kind == KeyEventKind::Press {
-                self.quit_or_ask(a == Action::Quit, ctx);
+                self.quit_or_ask(how, ctx);
             }
             return;
         }
@@ -628,6 +641,24 @@ impl App {
         };
         let t = crate::i18n::t;
         let (title, mut head, mut keys) = match refused {
+            Refused::Quit {
+                cd: Leaving::Restart,
+                cancel_all,
+                ..
+            } => {
+                let mut head = vec![t(
+                    "작업이 끝나면 hdir를 다시 시작할 수 있습니다",
+                    "hdir can restart after the jobs finish",
+                )];
+                if cancel_all {
+                    head.push(t(
+                        "취소하는 중: 멈추면 다시 시작합니다 (5초가 넘으면 다시 묻습니다)",
+                        "Cancelling: restarts when they stop (asks again after 5 s)",
+                    ));
+                }
+                let all = t("X 모두 취소하고 다시 시작", "X cancel all and restart");
+                (t("다시 시작", "Restart"), head, vec![all])
+            }
             Refused::Quit { cancel_all, .. } => {
                 let mut head = vec![t(
                     "작업이 끝나면 hdir를 끝낼 수 있습니다",

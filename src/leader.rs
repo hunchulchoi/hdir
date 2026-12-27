@@ -490,6 +490,7 @@ impl Cmd {
                     | A::FocusRight
                     | A::Quit
                     | A::QuitNoCd
+                    | A::Restart
                     | A::TrashView
                     | A::JobList
                     | A::QuickView
@@ -704,6 +705,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::JobList => ("작업 목록", "Jobs"),
         A::DeletePermanent => ("영구 삭제", "Delete for good"),
         A::QuitNoCd => ("이동 없이 종료", "Quit, stay here"),
+        A::Restart => ("다시 시작", "Restart"),
         A::ShowFolder => ("항목의 폴더", "Go to its folder"),
         A::Chmod => ("권한 (chmod)", "chmod"),
         A::Chown => ("소유자 (chown)", "chown"),
@@ -847,6 +849,8 @@ fn panel_menu() -> Group {
         act('U', A::Update),
         // not `q`: that is how one tries to leave a menu
         act('Q', A::QuitNoCd),
+        // beside Q; a Korean layout has a shifted letter for it too
+        act('W', A::Restart),
         group(
             's',
             "정렬",
@@ -1018,6 +1022,7 @@ fn trash_menu() -> Group {
         act('j', A::JobList),
         named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
         act('Q', A::QuitNoCd),
+        act('W', A::Restart),
     ])
 }
 
@@ -2387,6 +2392,7 @@ mod tests {
             act("D", A::DeletePermanent),
             act("U", A::Update),
             act("Q", A::QuitNoCd),
+            act("W", A::Restart),
             sub("s"),
             run("sn", Cmd::Sort(SortKey::Name)),
             run("ss", Cmd::Sort(SortKey::Size)),
@@ -2493,6 +2499,7 @@ mod tests {
             "D 영구 삭제|Delete for good",
             "U 업데이트|Update hdir",
             "Q 이동 없이 종료|Quit, stay here",
+            "W 다시 시작|Restart",
             "s 정렬|Sort > 정렬|Sort",
             "sn -",
             "ss -",
@@ -4002,9 +4009,9 @@ mod tests {
             assert!(at("\u{251c}\u{2500} 명령 ") < at("\u{251c}\u{2500} 하위 메뉴 "));
             // 13 rows of entries, 3 band names, the top and the bottom
             assert_eq!(box_lines(&text), 18, "{text}");
-            // 100x30: 10 rows, with a line between each two
+            // 100x30: 11 rows, with a line between each two
             let text = screen(&l, Context::Panel, "", 100, 30);
-            assert_eq!(box_lines(&text), 22, "{text}");
+            assert_eq!(box_lines(&text), 24, "{text}");
         });
         with_lang(Lang::En, || {
             let text = screen(&l, Context::Panel, "", 100, 30);
