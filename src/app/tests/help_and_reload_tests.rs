@@ -471,3 +471,146 @@ fn warnings_view_lists_every_warning() {
     app.open_warnings();
     assert!(page_text(&app).contains("경고 없음"));
 }
+
+#[derive(Default)]
+struct RecordingLauncher {
+    spawns: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl crate::launcher::Launcher for RecordingLauncher {
+    fn run(&self, _argv: &[OsString], _cwd: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn spawn_detached(&self, argv: &[OsString], _cwd: &Path) -> Result<(), String> {
+        self.spawns.lock().unwrap().push(
+            argv.iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect(),
+        );
+        Ok(())
+    }
+    fn wait_key(&self) {}
+}
+
+#[test]
+fn help_f2_and_ctrl_r_open_bundled_readme_in_readonly_viewer() {
+    for key in [
+        KeyEvent::from(KeyCode::F(2)),
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+    ] {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        assert!(app.screen.is_some());
+        app.handle_key(key);
+        assert!(app.screen.is_none(), "help closes when README opens");
+        let v = app.viewer.as_ref().expect("README viewer should open");
+        assert_eq!(v.path, PathBuf::from("README.md"));
+        let raw = match &v.content {
+            crate::viewer::Content::Text { lines, truncated } => {
+                assert!(!truncated);
+                lines.join("\n")
+            }
+            other => panic!("expected README text, got {other:?}"),
+        };
+        assert!(raw.contains("# hdir"), "bundled README loaded");
+        // read-only: F4 edit must not queue an editor run
+        press(&mut app, KeyCode::F(4));
+        assert!(!app.has_pending_run());
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("편집할 수 없음")),
+            "{:?}",
+            app.status
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.viewer.is_none());
+    }
+}
+
+#[test]
+fn help_f3_and_ctrl_o_open_readme_url_in_browser() {
+    for key in [
+        KeyEvent::from(KeyCode::F(3)),
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+    ] {
+        let (_t, mut app) = fixture();
+        let rec = Arc::new(RecordingLauncher::default());
+        app.launcher = Arc::clone(&rec) as crate::launcher::SharedLauncher;
+        press(&mut app, KeyCode::F(1));
+        app.handle_key(key);
+        assert!(app.screen.is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rec.spawns.lock().unwrap().is_empty() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let spawns = rec.spawns.lock().unwrap().clone();
+        assert_eq!(spawns.len(), 1, "{spawns:?}");
+        assert!(
+            spawns[0].iter().any(|a| a == crate::README_URL),
+            "{spawns:?}"
+        );
+    }
+}
+
+#[test]
+fn clicking_help_readme_badges_opens_viewer_and_browser() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let click = |app: &mut App, x: u16, y: u16| {
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    };
+    let find_col = |text: &str, needle: &str| -> (u16, u16) {
+        for (y, row) in text.lines().enumerate() {
+            if let Some(byte) = row.find(needle) {
+                let col = unicode_width::UnicodeWidthStr::width(&row[..byte]);
+                return (col as u16 + 1, y as u16);
+            }
+        }
+        panic!("{needle:?} not found in:\n{text}");
+    };
+
+    thread_local! {
+        static BASE: Instant = Instant::now();
+        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    fn mono() -> Instant {
+        BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+    }
+
+    // Click [F2 README]
+    let (_t, mut app) = fixture();
+    MS.with(|m| m.set(0));
+    app.mono = mono;
+    press(&mut app, KeyCode::F(1));
+    let text = draw_text(&mut app, 100, 30);
+    let (x, y) = find_col(&text, "[F2 README]");
+    MS.with(|m| m.set(1000));
+    click(&mut app, x, y);
+    assert!(app.screen.is_none());
+    assert!(app.viewer.is_some());
+
+    // Click [F3 웹]
+    let (_t, mut app) = fixture();
+    let rec = Arc::new(RecordingLauncher::default());
+    app.launcher = Arc::clone(&rec) as crate::launcher::SharedLauncher;
+    MS.with(|m| m.set(0));
+    app.mono = mono;
+    press(&mut app, KeyCode::F(1));
+    let text = draw_text(&mut app, 100, 30);
+    let (x, y) = find_col(&text, "[F3 웹]");
+    MS.with(|m| m.set(1000));
+    click(&mut app, x, y);
+    assert!(app.screen.is_none());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rec.spawns.lock().unwrap().is_empty() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rec.spawns.lock().unwrap().len(), 1);
+}

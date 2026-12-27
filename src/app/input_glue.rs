@@ -8,13 +8,24 @@ impl App {
         let Some(scr) = self.screen.as_mut() else {
             return;
         };
-        let close = if scr.is_modal() {
-            scr.help_key(&key, action)
+        let outcome = if scr.is_modal() {
+            scr.help_event(&key, action)
+        } else if action.is_some_and(|a| scr.apply(a)) {
+            screen::HelpOutcome::Close
         } else {
-            action.is_some_and(|a| scr.apply(a))
+            screen::HelpOutcome::Stay
         };
-        if close {
-            self.screen = None;
+        match outcome {
+            screen::HelpOutcome::Stay => {}
+            screen::HelpOutcome::Close => self.screen = None,
+            screen::HelpOutcome::OpenReadmeViewer => {
+                self.screen = None;
+                self.open_bundled_readme();
+            }
+            screen::HelpOutcome::OpenReadmeBrowser => {
+                self.screen = None;
+                self.open_readme_in_browser();
+            }
         }
     }
 

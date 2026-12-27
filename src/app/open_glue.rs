@@ -205,6 +205,40 @@ impl App {
         }
     }
 
+    /// Open the online GitHub README in the system default web browser.
+    pub(super) fn open_readme_in_browser(&mut self) {
+        let url = crate::README_URL;
+        let cwd = self.active_panel().cwd.clone();
+        let cwd = if cwd.is_dir() {
+            cwd
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        match crate::launcher::url_opener_argv(url) {
+            Ok(argv) => {
+                let label = argv
+                    .first()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "browser".into());
+                if self.launch(argv.into(), RunMode::Background, label, Path::new(url), cwd) {
+                    let msg: String =
+                        crate::i18n::t("브라우저로 README 여는 중…", "Opening README in browser…")
+                            .into();
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.notice = Some(msg.clone());
+                    }
+                    self.status = Some(msg);
+                }
+            }
+            Err(e) => {
+                if let Some(v) = self.viewer.as_mut() {
+                    v.notice = Some(e.clone());
+                }
+                self.status = Some(e);
+            }
+        }
+    }
+
     /// Programs run in the directory holding the file (the active panel's cwd).
     pub(super) fn run_cwd(&self, path: &Path) -> PathBuf {
         path.parent()

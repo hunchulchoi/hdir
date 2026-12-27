@@ -536,7 +536,7 @@ impl App {
 
     fn why_not_viewer(&self, action: Action) -> Option<String> {
         if action == Action::Edit {
-            return self.viewer_readonly.then(archive_read_only);
+            return self.viewer_readonly.map(viewer_read_only_msg);
         }
         let viewer = self.viewer.as_ref()?;
         viewer.why_not(action).map(String::from)

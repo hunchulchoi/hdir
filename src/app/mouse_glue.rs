@@ -102,6 +102,8 @@ impl App {
                     self.fail_box.id() == Some(of)
                 } else if let Some((dialog, _)) = &self.dialog {
                     dialog.id() == of
+                } else if let Some(screen) = &self.screen {
+                    screen.id() == of
                 } else {
                     self.leader.is_some()
                 };
