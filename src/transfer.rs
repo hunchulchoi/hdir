@@ -12631,7 +12631,10 @@ mod tests {
                 assert!(attempt < 1000, "the file system's clock does not move");
                 let new = fs::File::create(&path).unwrap();
                 new.set_modified(std::time::UNIX_EPOCH).unwrap();
-                if changed_at(&new.metadata().unwrap()) >= start {
+                // (the clock may tick between the two: the folder's time is
+                // that of the first)
+                let folder = fs::metadata(t.path().join("d")).unwrap();
+                if changed_at(&new.metadata().unwrap()).min(changed_at(&folder)) >= start {
                     break;
                 }
                 fs::remove_file(&path).unwrap();
