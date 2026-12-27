@@ -75,6 +75,8 @@ fn setup_with(
     let mut e = env(dir.path(), server.clone(), exe);
     change(&mut e);
     app.enable_updates(e);
+    // the window by itself has tests of its own (`by_itself`)
+    app.update.as_mut().unwrap().idle_wait = Duration::MAX;
     T {
         dir,
         _cfg: cfg,
@@ -86,6 +88,57 @@ fn setup_with(
 
 fn setup(exe: &str, body: &str) -> T {
     setup_with(exe, Fake::answering(body), "", |_| {})
+}
+
+/// Told on the status line, as before the window.
+fn on_status(exe: &str, body: &str) -> T {
+    let config = "[update]\nnotify = \"status\"\n";
+    setup_with(exe, Fake::answering(body), config, |_| {})
+}
+
+/// The window comes as soon as nothing is in its way.
+fn by_itself(exe: &str, body: &str) -> T {
+    let mut t = setup(exe, body);
+    t.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
+    t
+}
+
+/// Another start of the same installation, with the same cache folder.
+fn started_again(t: &T, exe: &str, body: &str) -> T {
+    let state = t.dir.path().join("상태 'x'").join("update-check");
+    let mut next = setup_with(exe, Fake::answering(body), "", |e| e.state = Some(state));
+    next.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
+    next
+}
+
+/// The window about a new version: its lines, its buttons, the chosen one.
+fn told(app: &App) -> Option<(Vec<String>, Vec<String>, usize)> {
+    match &app.dialog {
+        Some((
+            Dialog::Choice {
+                message,
+                options,
+                selected,
+                ..
+            },
+            PendingAction::NewVersion(_),
+        )) => Some((message.clone(), options.clone(), *selected)),
+        _ => None,
+    }
+}
+
+/// What the cache folder keeps, once it is written.
+fn kept_quiet(t: &T, until: &str) {
+    let file = t.dir.path().join("상태 'x'").join("update-quiet-formula");
+    let start = Instant::now();
+    loop {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        if text.starts_with(until) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{text:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Tick until no check is under way.
@@ -175,7 +228,7 @@ fn an_app_checks_nothing_unless_start_up_turns_it_on() {
 #[test]
 fn a_newer_version_is_told_once_and_marked() {
     with_lang(Lang::Ko, || {
-        let mut t = setup(BREW, &formula("0.1.3"));
+        let mut t = on_status(BREW, &formula("0.1.3"));
         settle(&mut t.app);
         assert!(
             status(&t.app).contains("새 버전 0.1.3"),
@@ -205,7 +258,7 @@ fn a_newer_version_is_told_once_and_marked() {
 #[test]
 fn the_notice_waits_for_a_free_status_line() {
     with_lang(Lang::Ko, || {
-        let mut t = setup(BREW, &formula("0.1.3"));
+        let mut t = on_status(BREW, &formula("0.1.3"));
         t.app.status = Some("다른 말".into());
         settle(&mut t.app);
         assert_eq!(status(&t.app), "다른 말");
@@ -218,7 +271,7 @@ fn the_notice_waits_for_a_free_status_line() {
 #[test]
 fn an_unknown_installation_is_given_the_release_page() {
     with_lang(Lang::Ko, || {
-        let mut t = setup(PLAIN, "0.1.3");
+        let mut t = on_status(PLAIN, "0.1.3");
         settle(&mut t.app);
         assert!(
             status(&t.app).contains(crate::update::RELEASES_URL),
@@ -782,4 +835,226 @@ fn offline_mode_runs_no_update_that_was_said_yes_to() {
     t.app.settings.offline = true;
     assert!(t.app.update_work().is_none());
     assert!(t.app.pending_update.is_none());
+}
+
+#[test]
+fn a_newer_version_opens_a_window_by_itself() {
+    with_lang(Lang::Ko, || {
+        let mut t = by_itself(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        let (lines, buttons, chosen) = told(&t.app).expect("the window");
+        let text = lines.join("\n");
+        for part in [
+            "새 버전 0.1.3 (지금 0.1.1)",
+            "brew update",
+            "brew upgrade hunchulchoi/tap/hdir",
+            "releases/tag/v0.1.3",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(buttons, ["업데이트(u)", "나중에(l)", "이 버전 건너뛰기(s)"]);
+        assert_eq!(chosen, 1, "Enter alone installs nothing");
+        let drawn = screen(&mut t.app, 80, 24);
+        assert!(drawn.contains("이 버전 건너뛰기(s)"), "{drawn}");
+        assert!(drawn.contains("↑0.1.3"), "{drawn}");
+        t.app.handle_key(key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
+        assert!(status(&t.app).contains("\\ U"), "{}", status(&t.app));
+    });
+}
+
+#[test]
+fn update_in_that_window_runs_the_commands() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    screen(&mut t.app, 80, 24);
+    // right after it came a letter is no answer yet
+    press(&mut t.app, 'u');
+    assert!(told(&t.app).is_some());
+    let Some((dialog, _)) = &mut t.app.dialog else {
+        unreachable!()
+    };
+    if let Dialog::Choice { last_key_ms, .. } = dialog {
+        *last_key_ms = None;
+    }
+    press(&mut t.app, 'u');
+    assert!(t.app.dialog.is_none());
+    *t.server.version.lock().unwrap() = Some("hdir 0.1.3\n".into());
+    let log = run_update(&mut t);
+    assert!(log.iter().any(|l| l.contains("brew upgrade")), "{log:?}");
+    // the new one is there: nothing more to say
+    for _ in 0..3 {
+        t.app.tick();
+    }
+    assert!(told(&t.app).is_none());
+}
+
+/// Half of the commands are not on the screen: they are not agreed to.
+#[test]
+fn update_in_that_window_needs_a_screen_that_shows_the_commands() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    screen(&mut t.app, 80, 7);
+    if let Some((Dialog::Choice { last_key_ms, .. }, _)) = &mut t.app.dialog {
+        *last_key_ms = None;
+    }
+    press(&mut t.app, 'u');
+    assert!(told(&t.app).is_some());
+    assert!(!t.app.has_pending_run());
+}
+
+#[test]
+fn later_is_a_day_also_for_the_next_start() {
+    let start = NOW.get();
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+    assert!(t.app.dialog.is_none());
+    kept_quiet(&t, &format!("{} 0.1.3", start + 86_400));
+    for _ in 0..3 {
+        t.app.tick();
+        assert!(told(&t.app).is_none(), "not again");
+    }
+    let mut next = started_again(&t, BREW, &formula("0.1.3"));
+    NOW.set(start + 86_399);
+    settle(&mut next.app);
+    assert!(told(&next.app).is_none(), "the next start asks again");
+    assert!(screen(&mut next.app, 80, 24).contains("↑0.1.3"));
+    // the day is over, in the hdir that stayed open too
+    NOW.set(start + 86_401);
+    settle(&mut t.app);
+    assert!(told(&t.app).is_some());
+    // a newer one than that is told at once (a check of the
+    // last ten minutes would be used again)
+    NOW.set(start + 87_100);
+    let mut newer = started_again(&t, BREW, &formula("0.1.4"));
+    settle(&mut newer.app);
+    assert!(told(&newer.app).is_some());
+    NOW.set(start);
+}
+
+#[test]
+fn a_skipped_version_is_never_told_again_but_can_be_asked_for() {
+    let start = NOW.get();
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    press(&mut t.app, 's');
+    assert!(t.app.dialog.is_none());
+    kept_quiet(&t, &format!("{} 0.1.3", u64::MAX));
+    NOW.set(start + 40 * 86_400);
+    let mut next = started_again(&t, BREW, &formula("0.1.3"));
+    settle(&mut next.app);
+    assert!(told(&next.app).is_none());
+    ask(&mut next.app);
+    assert!(matches!(
+        next.app.dialog,
+        Some((_, PendingAction::Update(_)))
+    ));
+    // asking does not take the "never" back
+    press(&mut next.app, 'n');
+    kept_quiet(&next_dir(&t, next), &format!("{} 0.1.3", u64::MAX));
+    NOW.set(start);
+}
+
+/// `next` with the folder of `t`, whose cache it uses.
+fn next_dir(t: &T, next: T) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let from = t.dir.path().join("상태 'x'");
+    let to = dir.path().join("상태 'x'");
+    fs::create_dir(&to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+    T { dir, ..next }
+}
+
+/// Not between two keys, nor over anything that is open or runs.
+#[test]
+fn the_window_waits_until_nothing_is_in_its_way() {
+    thread_local! {
+        static MS: Cell<u64> = const { Cell::new(0) };
+        static BASE: Instant = Instant::now();
+    }
+    fn mono() -> Instant {
+        BASE.with(|b| *b) + Duration::from_millis(MS.get())
+    }
+    let mut t = setup(BREW, &formula("0.1.3"));
+    t.app.mono = mono;
+    let e = env(t.dir.path(), t.server.clone(), BREW);
+    t.app.enable_updates(e);
+    settle(&mut t.app);
+    let passes = |t: &mut T, ms: u64| {
+        MS.set(MS.get() + ms);
+        t.app.tick();
+        told(&t.app).is_some()
+    };
+    assert!(!passes(&mut t, 1_900));
+    t.app.handle_key(key(KeyCode::Down, KeyEventKind::Press));
+    assert!(!passes(&mut t, 0));
+    assert!(!passes(&mut t, 1_900), "a key starts the wait over");
+    // the leader menu, a typed command, a running job
+    press(&mut t.app, '\\');
+    assert!(!passes(&mut t, 5_000));
+    t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+    press(&mut t.app, ':');
+    assert!(!passes(&mut t, 5_000));
+    t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+    let hold = busy(&mut t.app);
+    assert!(!passes(&mut t, 5_000));
+    drop(hold);
+    let start = Instant::now();
+    while !passes(&mut t, 5_000) {
+        assert!(start.elapsed() < Duration::from_secs(30), "never told");
+        // what the end of the job says is closed first
+        if t.app.dialog.is_some() {
+            t.app.handle_key(key(KeyCode::Esc, KeyEventKind::Press));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Where the commands cannot run from here there is no button for them.
+#[test]
+fn an_installation_without_a_command_gets_the_page_in_the_window() {
+    with_lang(Lang::Ko, || {
+        let mut t = by_itself(PLAIN, "0.1.3");
+        settle(&mut t.app);
+        let (lines, buttons, chosen) = told(&t.app).expect("the window");
+        assert!(lines.iter().any(|l| l == crate::update::RELEASES_URL));
+        assert_eq!(
+            (buttons.join("|"), chosen),
+            ("나중에(l)|이 버전 건너뛰기(s)".into(), 0)
+        );
+        press(&mut t.app, 's');
+        assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
+        assert!(status(&t.app).contains("다시 알리지 않음"));
+    });
+}
+
+#[test]
+fn no_window_by_itself_when_the_check_is_off_or_after_asking() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    t.app.settings.update.check = false;
+    ask(&mut t.app);
+    press(&mut t.app, 'n');
+    NOW.set(NOW.get() + 90_000);
+    t.app.tick();
+    assert!(told(&t.app).is_none(), "the check is off");
+    NOW.set(NOW.get() - 90_000);
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    t.app.update.as_mut().unwrap().idle_wait = Duration::MAX;
+    ask(&mut t.app);
+    press(&mut t.app, 'n');
+    t.app.update.as_mut().unwrap().idle_wait = Duration::ZERO;
+    t.app.tick();
+    assert!(told(&t.app).is_none(), "it was just shown");
+}
+
+#[test]
+fn offline_mode_takes_back_the_window_too() {
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    assert!(told(&t.app).is_some());
+    reload(&mut t, "offline_mode = true\n");
+    assert!(t.app.dialog.is_none());
 }

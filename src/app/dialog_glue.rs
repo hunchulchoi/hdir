@@ -368,7 +368,10 @@ impl App {
             result == DialogResult::Chosen(0) && matches!(dlg, Dialog::Choice { danger: true, .. });
         // nor is a command of which only a part shows
         let cut_command = result == DialogResult::Chosen(0)
-            && matches!(act, PendingAction::RunAlias { .. })
+            && matches!(
+                act,
+                PendingAction::RunAlias { .. } | PendingAction::NewVersion(_)
+            )
             && !dialog::shows_whole(dlg, seen);
         if (red_yes || (is_update && result == DialogResult::Confirmed))
             && !dialog::can_answer_in(dlg, seen)
@@ -974,6 +977,7 @@ impl App {
                     self.pending_update = Some(job);
                 }
             }
+            (PendingAction::NewVersion(new), result) => self.answer_new_version(new, &result),
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
             (PendingAction::ExtractLarge, result) => {

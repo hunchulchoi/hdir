@@ -851,3 +851,38 @@ fn the_kept_answer_of_an_older_hdir_is_removed() {
         .collect();
     assert_eq!(left, ["update-check-site"]);
 }
+
+#[test]
+fn quiet_is_for_one_version_and_ends_unless_it_was_for_ever() {
+    let v = |s: &str| Version::parse(s).unwrap();
+    let day = Quiet {
+        version: v("0.1.3"),
+        until: 1_000 + LATER_SECS,
+    };
+    for (version, now, holds) in [
+        ("0.1.3", 1_000, true),
+        ("0.1.3", 999 + LATER_SECS, true),
+        ("0.1.3", 1_000 + LATER_SECS, false),
+        ("0.1.4", 1_000, false),
+        // the clock went back: not quiet for longer than a day
+        ("0.1.3", 0, false),
+    ] {
+        assert_eq!(day.holds(v(version), now), holds, "{version} {now}");
+    }
+    let never = Quiet {
+        until: u64::MAX,
+        ..day
+    };
+    assert!(never.holds(v("0.1.3"), 0) && never.holds(v("0.1.3"), u64::MAX - 1));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("새 폴더").join("update-quiet-site");
+    assert_eq!(read_quiet(&file), None);
+    for q in [day, never] {
+        write_quiet(&file, q).unwrap();
+        assert_eq!(read_quiet(&file), Some(q));
+    }
+    for bad in ["", "x 0.1.3", "5", "5 0.1", "-1 0.1.3"] {
+        std::fs::write(&file, bad).unwrap();
+        assert_eq!(read_quiet(&file), None, "{bad}");
+    }
+}

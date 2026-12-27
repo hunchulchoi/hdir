@@ -2,7 +2,9 @@
 //! the mark, the question and the commands. The check is [`crate::update`].
 
 use super::*;
-use crate::update::{Env, Installed, Plan, RETRY_SECS, Report, Version, shown};
+use crate::update::{
+    Env, Installed, LATER_SECS, Notify, Plan, Quiet, RETRY_SECS, Report, Version, shown,
+};
 use std::sync::mpsc::TryRecvError;
 
 /// Commands that install a newer version.
@@ -13,6 +15,26 @@ pub struct UpdateJob {
     program: PathBuf,
     commands: Vec<Vec<OsString>>,
 }
+
+/// What the window about a new version was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewVersion {
+    version: Version,
+    /// The first button, where the commands can run from here.
+    job: Option<UpdateJob>,
+}
+
+/// What there is to say about a newer version and how to get it.
+struct Offer {
+    lines: Vec<String>,
+    /// Which of them are commands.
+    commands: std::ops::Range<usize>,
+    job: Option<UpdateJob>,
+}
+
+/// So long without a key or a click, and the window about a new version comes
+/// between nothing.
+const IDLE: Duration = Duration::from_secs(2);
 
 pub(super) struct Updates {
     env: Arc<Env>,
@@ -26,6 +48,12 @@ pub(super) struct Updates {
     program: Option<PathBuf>,
     /// The version the status line has told about.
     noticed: Option<Version>,
+    /// No window by itself about this version, and where that is kept.
+    quiet: Option<Quiet>,
+    quiet_file: Option<PathBuf>,
+    /// The last key or click seen here, and when; how long to wait after it.
+    idle: (u64, Instant),
+    pub(super) idle_wait: Duration,
     /// The person asked for an update, after this many key presses.
     asked: Option<u64>,
     /// The commands ran: the new version waits for a restart.
@@ -66,6 +94,10 @@ impl App {
             known: None,
             program: None,
             noticed: None,
+            quiet: None,
+            quiet_file: None,
+            idle: (self.keys_seen, (self.mono)()),
+            idle_wait: IDLE,
             asked: None,
             upgraded: false,
         }));
@@ -103,7 +135,10 @@ impl App {
         u.env.system.stop();
         u.rx = None;
         u.asked = None;
-        if matches!(&self.dialog, Some((_, PendingAction::Update(_)))) {
+        if matches!(
+            &self.dialog,
+            Some((_, PendingAction::Update(_) | PendingAction::NewVersion(_)))
+        ) {
             self.dialog = None;
             self.status = self.why_no_update();
         }
@@ -189,6 +224,13 @@ impl App {
             };
             report.checked.saturating_add(wait)
         });
+        // (an answer given here since that file was read counts more)
+        if let Some(q) = report.quiet
+            && (u.quiet).is_none_or(|m| m.version != q.version || m.until < q.until)
+        {
+            u.quiet = Some(q);
+        }
+        u.quiet_file = report.quiet_file;
         if report.newer.is_some() {
             u.known = report.newer;
             u.program = report.program;
@@ -237,8 +279,141 @@ impl App {
             .unwrap_or_else(|| crate::i18n::t("명령 팔레트", "palette").into())
     }
 
-    /// The status line, once per version, when nothing else is on it.
     fn tell_update(&mut self) -> bool {
+        match self.settings.update.notify {
+            Notify::Window => self.show_new_version(),
+            Notify::Status => self.tell_on_status(),
+        }
+    }
+
+    /// The window about a new version, by itself: not while something else is
+    /// open, runs or is being typed, and not for a day after the last one.
+    fn show_new_version(&mut self) -> bool {
+        let (mono, now, seen) = ((self.mono)(), self.unix_now(), self.keys_seen);
+        let wanted = self.settings.update.check;
+        let Some(u) = self.update.as_mut().filter(|u| !u.upgraded && !u.env.off) else {
+            return false;
+        };
+        if u.idle.0 != seen {
+            u.idle = (seen, mono);
+        }
+        let Some((version, how)) = u.known.filter(|(_, how)| wanted && *how != Installed::Dev)
+        else {
+            return false;
+        };
+        if u.quiet.is_some_and(|q| q.holds(version, now))
+            || mono.saturating_duration_since(u.idle.1) < u.idle_wait
+            || !self.new_version_may_ask()
+        {
+            return false;
+        }
+        let Some(offer) = self.update_offer(version, how) else {
+            return false;
+        };
+        self.hush(version, now.saturating_add(LATER_SECS));
+        let t = crate::i18n::t;
+        let mut lines = offer.lines;
+        if !lines.iter().any(|l| l == crate::update::RELEASES_URL) {
+            lines.push(crate::tr!(
+                "바뀐 점: {}/tag/v{version}",
+                "What is new: {}/tag/v{version}",
+                crate::update::RELEASES_URL
+            ));
+        }
+        let mut options = vec![
+            t("나중에(l)", "Later").to_string(),
+            t("이 버전 건너뛰기(s)", "Skip this version").to_string(),
+        ];
+        let runs = offer.job.is_some();
+        if runs {
+            options.insert(0, t("업데이트(u)", "Update").into());
+        }
+        // it comes by itself: an Enter meant for something else is "later"
+        let title = t("새 버전", "New version");
+        let mut dialog = Dialog::choice_with_default(title, lines, options, usize::from(runs))
+            .cut_lines(vec![0])
+            .exact_lines(offer.commands.collect());
+        if runs {
+            dialog = dialog.guarded(dialog::ALIAS_SETTLE_MS);
+            dialog.note_key(self.mono_ms());
+        }
+        let job = offer.job;
+        self.dialog = Some((
+            dialog,
+            PendingAction::NewVersion(NewVersion { version, job }),
+        ));
+        let now = Instant::now();
+        self.palette_ran_at = Some(now);
+        self.palette_guard_until = Some(now + self.palette_settle);
+        true
+    }
+
+    /// Nothing else is open, runs or has a key or the mouse.
+    fn new_version_may_ask(&self) -> bool {
+        self.running
+            && self.splash.is_none()
+            && self.calm()
+            && self.leader.is_none()
+            && self.tool_lead.is_none()
+            && self.hangul_notice.is_none()
+            && self.fail_box.is_empty()
+            && !self.has_pending_run()
+            && !self.jobs_run()
+    }
+
+    pub(super) fn answer_new_version(&mut self, new: NewVersion, answer: &DialogResult) {
+        let NewVersion { version, job } = new;
+        // the first button is there only with a job
+        let button = match (answer, &job) {
+            (DialogResult::Chosen(i), Some(_)) => *i,
+            (DialogResult::Chosen(i), None) => i + 1,
+            _ => 1,
+        };
+        let way = self.update_way();
+        match (button, job) {
+            (0, Some(job)) => {
+                if self.jobs_run() {
+                    self.refuse_update();
+                } else {
+                    self.pending_update = Some(job);
+                }
+            }
+            (2, _) => {
+                self.hush(version, u64::MAX);
+                self.status = Some(crate::tr!(
+                    "버전 {version}: 다시 알리지 않음 ({way}: 업데이트)",
+                    "Version {version} will not be mentioned again ({way}: update)"
+                ));
+            }
+            _ => {
+                self.status = Some(crate::tr!(
+                    "내일 다시 알림 ({way}: 지금 업데이트)",
+                    "You will be reminded tomorrow ({way}: update now)"
+                ));
+            }
+        }
+    }
+
+    /// No window by itself about `version` before `until`, here and in the
+    /// other hdir of this installation.
+    fn hush(&mut self, version: Version, until: u64) {
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        let quiet = Quiet { version, until };
+        u.quiet = Some(quiet);
+        if let Some(file) = u.quiet_file.clone() {
+            // (one that cannot be written is asked again at the next start)
+            drop(
+                std::thread::Builder::new()
+                    .name("hdir-update-quiet".into())
+                    .spawn(move || crate::update::write_quiet(&file, quiet)),
+            );
+        }
+    }
+
+    /// The status line, once per version, when nothing else is on it.
+    fn tell_on_status(&mut self) -> bool {
         let Some((v, how)) = self
             .update
             .as_ref()
@@ -312,16 +487,39 @@ impl App {
     }
 
     fn ask_update(&mut self, version: Version, how: Installed) {
-        let Some(u) = &self.update else {
+        let Some(offer) = self.update_offer(version, how) else {
             return;
         };
+        // asked for, so not told by itself soon after
+        let until = self.unix_now().saturating_add(LATER_SECS);
+        if !(self.update.as_ref().and_then(|u| u.quiet)).is_some_and(|q| q.holds(version, 0)) {
+            self.hush(version, until);
+        }
+        let title = crate::i18n::t("업데이트", "Update hdir");
+        let Some(job) = offer.job else {
+            self.dialog = Some((
+                Dialog::confirm(title, offer.lines).wrapped(),
+                PendingAction::Notice,
+            ));
+            return;
+        };
+        // these replace the program (the answer of a check comes here too)
+        if self.jobs_run() {
+            return self.refuse_update();
+        }
+        self.dialog = Some((
+            Dialog::confirm(title, offer.lines).wrapped(),
+            PendingAction::Update(job),
+        ));
+    }
+
+    fn update_offer(&self, version: Version, how: Installed) -> Option<Offer> {
+        let u = self.update.as_ref()?;
         let (current, windows, root) = (u.env.current, u.env.windows, u.env.root);
-        let program = u.program.clone();
         let mut lines = vec![crate::tr!(
             "새 버전 {version} (지금 {current})",
             "New version {version} (now {current})"
         )];
-        let title = crate::i18n::t("업데이트", "Update hdir");
         let commands = match crate::update::plan(how, version, windows, root) {
             Plan::Run(commands) => commands,
             Plan::AfterQuit(commands) => {
@@ -340,12 +538,21 @@ impl App {
                     )
                 };
                 lines.push(text.into());
+                let first = lines.len();
                 lines.extend(commands.iter().map(|c| shown(c)));
-                return self.update_notice(title, lines);
+                return Some(Offer {
+                    commands: first..lines.len(),
+                    lines,
+                    job: None,
+                });
             }
             Plan::Recopy => {
                 lines.extend(crate::update::recopy_lines());
-                return self.update_notice(title, lines);
+                return Some(Offer {
+                    commands: 0..0,
+                    lines,
+                    job: None,
+                });
             }
             Plan::Page => {
                 lines.push(
@@ -356,13 +563,13 @@ impl App {
                     .into(),
                 );
                 lines.push(crate::update::RELEASES_URL.into());
-                return self.update_notice(title, lines);
+                return Some(Offer {
+                    commands: 0..0,
+                    lines,
+                    job: None,
+                });
             }
         };
-        // these replace the program (the answer of a check comes here too)
-        if self.jobs_run() {
-            return self.refuse_update();
-        }
         lines.push(
             crate::i18n::t(
                 "다음 명령으로 업데이트할까요?",
@@ -370,27 +577,19 @@ impl App {
             )
             .into(),
         );
+        let first = lines.len();
         lines.extend(commands.iter().map(|c| shown(c)));
-        // without a path there is nothing to check the result with: the
-        // installation is unknown then, and has no commands anyway
-        let Some(program) = program else {
-            return;
-        };
-        self.dialog = Some((
-            Dialog::confirm(title, lines).wrapped(),
-            PendingAction::Update(UpdateJob {
+        Some(Offer {
+            commands: first..lines.len(),
+            lines,
+            job: Some(UpdateJob {
                 version,
-                program,
+                // without a path there is nothing to check the result with:
+                // the installation is unknown then, and has no commands anyway
+                program: u.program.clone()?,
                 commands,
             }),
-        ));
-    }
-
-    fn update_notice(&mut self, title: &str, lines: Vec<String>) {
-        self.dialog = Some((
-            Dialog::confirm(title, lines).wrapped(),
-            PendingAction::Notice,
-        ));
+        })
     }
 
     /// The confirmed commands on the terminal, one after the other; the

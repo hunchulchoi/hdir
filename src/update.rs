@@ -34,6 +34,8 @@ const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
 pub const FRESH_SECS: u64 = 10 * 60;
 /// The next try after a failed check (offline at start, say).
 pub const RETRY_SECS: u64 = 15 * 60;
+/// "Later" in the window about a new version: it is shown again after this.
+pub const LATER_SECS: u64 = 24 * 60 * 60;
 /// The most read from a server or a package database.
 const LIMIT: usize = 64 * 1024;
 /// A program that has not ended by then is killed (curl has its own, shorter
@@ -46,6 +48,17 @@ pub struct UpdateConfig {
     /// Check by itself (at start and every `interval_hours`).
     pub check: bool,
     pub interval_hours: u64,
+    pub notify: Notify,
+}
+
+/// How a check that hdir made by itself tells of a new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Notify {
+    /// A window with the question.
+    #[default]
+    Window,
+    /// Once on the status line.
+    Status,
 }
 
 impl Default for UpdateConfig {
@@ -53,6 +66,7 @@ impl Default for UpdateConfig {
         UpdateConfig {
             check: true,
             interval_hours: 6,
+            notify: Notify::Window,
         }
     }
 }
@@ -623,15 +637,62 @@ fn read_kept(path: &Path, source: Source) -> Option<Kept> {
 
 /// Best effort: a check that cannot be kept is made again next time.
 fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
+    let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
+    write_line(
+        path,
+        &format!("{} {} {latest}", kept.checked, source.name()),
+    )
+}
+
+/// No window about `version` before `until` (unix seconds; `u64::MAX`: never).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quiet {
+    pub version: Version,
+    pub until: u64,
+}
+
+impl Quiet {
+    pub fn holds(&self, version: Version, now: u64) -> bool {
+        let left = self.until.saturating_sub(now);
+        // further off than one "later": the clock went back
+        self.version == version && (self.until == u64::MAX || (1..=LATER_SECS).contains(&left))
+    }
+}
+
+/// Beside the kept answer of the same source.
+fn quiet_path(state: &Path, source: Source) -> PathBuf {
+    let name = format!("update-quiet-{}", source.name());
+    state.with_file_name(name)
+}
+
+fn read_quiet(path: &Path) -> Option<Quiet> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(200)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let until = words.next()?.parse().ok()?;
+    let version = Version::parse(words.next()?)?;
+    Some(Quiet { version, until })
+}
+
+/// Best effort: where it cannot be kept, the next start asks again. Blocks.
+pub fn write_quiet(path: &Path, quiet: Quiet) -> std::io::Result<()> {
+    write_line(path, &format!("{} {}", quiet.until, quiet.version))
+}
+
+/// Put `line` in the place of the file at `path`, in the cache folder.
+fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
     // (for root, where its links were seen to lead)
     let dir = crate::config::real_dir(dir).map_err(std::io::Error::other)?;
-    let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
     let heir = crate::platform::Heir::of(&dir);
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
+    writeln!(file, "{line}")?;
     heir.give(file.as_file());
     file.persist(dir.join(path.file_name().unwrap_or_default()))?;
     Ok(())
@@ -660,6 +721,10 @@ pub struct Report {
     pub skipped: bool,
     /// Where a newer version will be once installed ([`installed_program`]).
     pub program: Option<PathBuf>,
+    /// What the person last said to the window about a new version, in this
+    /// or another hdir of the same installation, and the file that keeps it.
+    pub quiet: Option<Quiet>,
+    pub quiet_file: Option<PathBuf>,
 }
 
 /// One check at `now` (unix seconds). `force`: the person asked, so neither
@@ -677,6 +742,8 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             checked: now,
             skipped: true,
             program: None,
+            quiet: None,
+            quiet_file: None,
         };
     }
     let source = match by_path {
@@ -728,12 +795,15 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         };
         link.unwrap_or_else(|| installed_program(e, how))
     });
+    let quiet_file = env.state.as_deref().map(|p| quiet_path(p, source));
     Report {
         newer,
         ok,
         checked,
         skipped: false,
         program,
+        quiet: quiet_file.as_deref().and_then(read_quiet),
+        quiet_file,
     }
 }
 
