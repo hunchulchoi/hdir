@@ -32,6 +32,185 @@ impl App {
         ));
     }
 
+    /// The archive files among `names` of the panel on `side`: the first
+    /// name that is not one, else all their paths.
+    pub(super) fn archives_among(
+        &self,
+        side: usize,
+        names: &[OsString],
+    ) -> Result<Vec<PathBuf>, OsString> {
+        let panel = &self.panels[side];
+        let called_so =
+            |n: &OsString| crate::archive::kind_of(&file_name_of(&panel.path_of(n))).is_some();
+        // (asked at every drawing of a menu: the listing is gone through only
+        // when the names are right)
+        if let Some(n) = names.iter().find(|n| !called_so(n)) {
+            return Err(n.clone());
+        }
+        let wanted: std::collections::HashSet<&OsString> = names.iter().collect();
+        let files: std::collections::HashSet<&OsString> = (panel.entries.iter())
+            .chain(&panel.all)
+            .filter(|e| wanted.contains(&e.os_name))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EntryKind::File
+                        | EntryKind::Symlink {
+                            target_is_dir: false
+                        }
+                )
+            })
+            .map(|e| &e.os_name)
+            .collect();
+        names
+            .iter()
+            .map(|n| match files.contains(n) {
+                true => Ok(panel.path_of(n)),
+                false => Err(n.clone()),
+            })
+            .collect()
+    }
+
+    /// What `Unpack` would take, or why it does nothing.
+    pub(super) fn unpack_targets(&self) -> Result<Vec<PathBuf>, String> {
+        if self.active_panel().location.is_remote() {
+            return Err(crate::i18n::t(
+                "서버의 압축 파일은 아직 풀 수 없음 (이 컴퓨터의 파일만)",
+                "Archives on a server cannot be unpacked yet (files of this computer only)",
+            )
+            .into());
+        }
+        if let Some(why) = self.why_nothing_taken() {
+            return Err(why);
+        }
+        self.archives_among(self.active, &self.selected_or_current())
+            .map_err(|name| {
+                let name = crate::search_view::clean(&name.to_string_lossy());
+                crate::tr!(
+                    "압축 파일이 아님: {name} (.zip .tar .tar.gz .tgz만)",
+                    "Not an archive: {name} (.zip .tar .tar.gz .tgz only)"
+                )
+            })
+    }
+
+    /// Ask where to unpack the chosen archives.
+    pub(super) fn open_unpack(&mut self) {
+        let archives = match self.unpack_targets() {
+            Ok(a) => a,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
+        };
+        let Some(first) = archives.first() else {
+            return;
+        };
+        let side = 1 - self.active;
+        let other = &self.panels[side];
+        let base = match (&other.location, &self.trash_views[side]) {
+            (Location::Local, None) => other.cwd.clone(),
+            _ => first.parent().map_or_else(PathBuf::new, Path::to_path_buf),
+        };
+        let (prompt, suggested) = if archives.len() == 1 {
+            let prompt = crate::i18n::t(
+                "이 폴더에 풀기 (없으면 만듦):",
+                "Into this folder (made when missing):",
+            );
+            let name = folder_for(first, &self.names_shown_in(&base));
+            (prompt, base.join(name))
+        } else {
+            let prompt = crate::i18n::t(
+                "이 폴더 아래에 하나씩 폴더를 만들어 풀기:",
+                "Below this folder, one folder for each:",
+            );
+            (prompt, base.clone())
+        };
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("압축 풀기", "Unpack"),
+                prompt,
+                &crate::platform::shown(&suggested),
+            ),
+            PendingAction::Unpack {
+                archives,
+                base,
+                suggested,
+            },
+        ));
+    }
+
+    /// The names (as [`crate::archive::name_key`] tells them apart) that a
+    /// panel showing `base` lists; the disk is not asked.
+    fn names_shown_in(&self, base: &Path) -> std::collections::HashSet<String> {
+        (self.panels.iter())
+            .filter(|p| matches!(p.location, Location::Local) && p.cwd == base)
+            .flat_map(|p| p.entries.iter().chain(&p.all))
+            .map(|e| crate::archive::name_key(&e.name))
+            .collect()
+    }
+
+    /// One job for each archive: into the folder typed, or with several into
+    /// a folder of its own below it.
+    pub(super) fn start_unpack(
+        &mut self,
+        archives: Vec<PathBuf>,
+        base: &Path,
+        suggested: &Path,
+        input: &str,
+    ) {
+        if input.trim().is_empty() {
+            self.status = Some(
+                crate::i18n::t(
+                    "풀 폴더를 입력하지 않아 풀지 않음",
+                    "No folder typed: nothing is unpacked",
+                )
+                .into(),
+            );
+            return;
+        }
+        // unchanged: the very path, which its text may not say exactly
+        let typed = if input == crate::platform::shown(suggested) {
+            suggested.to_path_buf()
+        } else {
+            resolve_dest(input, base)
+        };
+        let several = archives.len() > 1;
+        let mut taken = self.names_shown_in(&typed);
+        let mut jobs = Vec::new();
+        for archive in archives {
+            let dest = if several {
+                let name = folder_for(&archive, &taken);
+                taken.insert(crate::archive::name_key(&name));
+                typed.join(name)
+            } else {
+                typed.clone()
+            };
+            if let Err(why) = crate::platform::misread(&dest) {
+                self.status = Some(why);
+                return;
+            }
+            jobs.push((archive, dest));
+        }
+        for (archive, dest_dir) in jobs {
+            let Some(kind) = crate::archive::kind_of(&file_name_of(&archive)) else {
+                continue;
+            };
+            let spec = ExtractSpec {
+                session: Arc::new(crate::archive_io::ArchiveSession::new(
+                    archive.clone(),
+                    kind,
+                )),
+                take: Take::Whole,
+                dest_dir,
+                ask_bytes: self.archive_ask_bytes,
+            };
+            // the line is full: the rest stays selected
+            if !self.begin_extract(spec, None) {
+                break;
+            }
+        }
+    }
+
     pub(super) fn start_pack(
         &mut self,
         sources: Vec<PathBuf>,
@@ -172,14 +351,16 @@ impl App {
             .collect();
         let spec = ExtractSpec {
             session,
-            inner,
-            names,
+            take: Take::Names {
+                inner,
+                names,
+                src_cwd: cwd,
+            },
             dest_dir,
-            src_cwd: cwd,
             ask_bytes: self.archive_ask_bytes,
         };
         // the worker plans it, and asks when it is big, before writing
-        self.begin_extract(spec, sources);
+        self.begin_extract(spec, Some(sources));
     }
 
     /// "It is big, go on?" The default is to stop: the question may come
@@ -210,28 +391,42 @@ impl App {
         )
     }
 
-    fn begin_extract(&mut self, spec: ExtractSpec, sources: &[PathBuf]) {
-        let from = format!(
-            "{} · {}",
-            spec.session
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            sources_label(sources)
-        );
+    /// Put it in the line; `inside`: the entries of the archive picked for
+    /// it, none for the whole archive. False when the line is full.
+    fn begin_extract(&mut self, spec: ExtractSpec, inside: Option<&[PathBuf]>) -> bool {
+        let archive = file_name_of(&spec.session.path);
+        let from = match inside {
+            Some(sources) => format!("{archive} · {}", sources_label(sources)),
+            None => archive,
+        };
         let to = crate::platform::shown(&spec.dest_dir);
         let paths = vec![spec.session.path.clone()];
-        self.enqueue(
-            Plan::new(
-                tasks::Kind::Extract,
-                from,
-                to,
-                paths,
-                What::Extract(spec),
-                JobKind::Copy,
-            )
-            .taking(sources),
+        let plan = Plan::new(
+            tasks::Kind::Extract,
+            from,
+            to,
+            paths,
+            What::Extract(spec),
+            JobKind::Copy,
         );
+        let plan = match inside {
+            Some(sources) => plan.taking(sources),
+            None => plan,
+        };
+        self.enqueue(plan).is_some()
     }
+}
+
+/// The name of the folder for `archive`, none of those `taken`.
+fn folder_for(archive: &Path, taken: &std::collections::HashSet<String>) -> String {
+    let stem = crate::archive::unpack_stem(&file_name_of(archive), cfg!(windows));
+    crate::archive::free_name(&stem, |name| {
+        taken.contains(&crate::archive::name_key(name))
+    })
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }

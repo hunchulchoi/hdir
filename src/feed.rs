@@ -291,7 +291,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
         | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
         | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel | CopyPathMenu
-        | ContextMenu | ToggleExec | Chmod | Chown => None,
+        | ContextMenu | ToggleExec | Chmod | Chown | Unpack => None,
     }
 }
 
@@ -319,8 +319,9 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
         | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
         | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod
-        | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash | SelectOlder | EditConfig => None,
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | Unpack | ToggleExec
+        | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash | SelectOlder
+        | EditConfig => None,
     }
 }
 

@@ -754,6 +754,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "선택 파일 압축 (.zip, .tar.gz)",
             "Create archive (.zip, .tar.gz)",
         ),
+        Action::Unpack => (
+            "압축 파일을 폴더에 풀기 (열지 않고)",
+            "Unpack an archive into a folder (without opening it)",
+        ),
         Action::ToggleExec => ("실행 권한 빠른 토글 (+x)", "Toggle execute permission (+x)"),
         Action::Chmod => ("권한 변경 (chmod)", "Change permissions (chmod)"),
         Action::Chown => ("소유자 변경 (chown)", "Change owner (chown)"),
@@ -893,7 +897,7 @@ fn panel_group(a: Action) -> usize {
         // files (the Mdir F3-F8 keys stay together)
         View | Edit | Copy | Move | Mkdir | NewFile | Rename | MultiRename | Delete
         | DeletePermanent | TrashView | EmptyTrash | Undo | CopyPath | CopyPathMenu | Pack
-        | ToggleExec | Chmod | Chown | MakeSymlink | Properties | JobList | CancelJob => 0,
+        | Unpack | ToggleExec | Chmod | Chown | MakeSymlink | Properties | JobList | CancelJob => 0,
         // moving
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
         | FocusLeft | FocusRight => 1,

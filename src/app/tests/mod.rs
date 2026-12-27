@@ -318,6 +318,9 @@ mod trash_view_app;
 #[path = "update_tests.rs"]
 mod update_tests;
 
+#[path = "unpack_tests.rs"]
+mod unpack_app;
+
 #[path = "viewer_app_tests.rs"]
 mod viewer_app;
 

@@ -120,7 +120,16 @@ impl App {
                 Some(_) => What::File,
             },
         };
-        let acts = context_menu::lines(what, trash, |act| trash || fits(act, &panel.location));
+        let names = match &of {
+            Of::Row(name) => std::slice::from_ref(name),
+            Of::Selected(names) => names,
+            Of::Nothing => &[],
+        };
+        // listed only for what is all archive files
+        let unpackable = !names.is_empty() && self.archives_among(side, names).is_ok();
+        let acts = context_menu::lines(what, trash, |act| {
+            trash || (fits(act, &panel.location) && (act != Act::Run(Action::Unpack) || unpackable))
+        });
         let open = ContextMenu {
             side,
             dir: panel.cwd.clone(),
@@ -420,7 +429,7 @@ fn fits(act: Act, here: &Location) -> bool {
         Act::Run(Action::ShowFolder) => here.is_list(),
         // (refused there with a word of their own)
         Act::Run(Action::OpenTerminal) if here.is_list() || here.is_remote() => false,
-        Act::Run(Action::Pack | Action::MultiRename) if here.is_remote() => false,
+        Act::Run(Action::Pack | Action::Unpack | Action::MultiRename) if here.is_remote() => false,
         Act::Run(action) => {
             archive_block(action, here.is_archive(), false).is_none()
                 && crate::feed::list_block(action, here.is_list(), false).is_none()
@@ -456,6 +465,7 @@ fn name_of(act: Act, what: What, trash: bool, archive: bool) -> String {
         (A::Rename, _) => t("이름 변경", "Rename"),
         (A::Delete, _) => t("삭제", "Delete"),
         (A::Pack, _) => t("압축", "Pack"),
+        (A::Unpack, _) => t("압축 풀기", "Unpack"),
         (A::Properties, What::Folder) => t("속성과 크기", "Properties and size"),
         (A::ShowFolder, _) => t("들어 있는 폴더로", "To its folder"),
         (A::NewFile, _) => t("새 파일", "New file"),

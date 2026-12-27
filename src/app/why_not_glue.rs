@@ -128,6 +128,7 @@ impl App {
                 )
                 .or_else(|| self.why_nothing_taken()),
             },
+            Unpack => self.unpack_targets().err(),
             MultiRename => not_remote(
                 "원격 패널에서는 아직 지원하지 않음",
                 "Not supported on remote panels yet",
@@ -366,7 +367,7 @@ impl App {
     }
 
     /// Nothing is selected, and the cursor is on nothing that can be taken.
-    fn why_nothing_taken(&self) -> Option<String> {
+    pub(super) fn why_nothing_taken(&self) -> Option<String> {
         let selected = &self.active_panel().selected;
         (selected.is_empty() && self.why_no_entry().is_some()).then(|| {
             t(

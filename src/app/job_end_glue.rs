@@ -283,10 +283,10 @@ impl App {
             });
         }
         // (the selection of the sources left it when the job was confirmed)
-        let mut status = if job.kind == JobKind::Delete {
-            delete_summary(&report)
-        } else {
-            job_summary(job.kind, &report)
+        let mut status = match self.queue.get(job.id).map(|j| &j.meta) {
+            _ if job.kind == JobKind::Delete => delete_summary(&report),
+            Some(m) if m.kind == tasks::Kind::Extract => extract_summary(&m.to, &report),
+            _ => job_summary(job.kind, &report),
         };
         // A conflict dialog may still be open for a job that just ended.
         if matches!(

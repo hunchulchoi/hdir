@@ -49,7 +49,7 @@ pub fn offer(action: Action) -> Offer {
         | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt | MultiRename
         | CompareFiles | CompareDirs | QuickView | ThirdColumn | PanelCount | FollowLog
         | DiskUsage | Monitor | SystemMonitor | Docker | Services | Packages | Cron | Env
-        | CompanionTools | Git | FailureLog | Readme | CycleColumns | CopyPath | Pack
+        | CompanionTools | Git | FailureLog | Readme | CycleColumns | CopyPath | Pack | Unpack
         | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
         | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
         | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell | PanelShell | CopyPathMenu
@@ -90,6 +90,7 @@ pub const ORDER: &[Action] = &{
         OpenWith,
         CopyPath,
         Pack,
+        Unpack,
         ToggleExec,
         Chmod,
         Chown,
@@ -624,6 +625,7 @@ mod tests {
             CycleColumns,
             CopyPath,
             Pack,
+            Unpack,
             ToggleExec,
             Chmod,
             Chown,

@@ -38,7 +38,15 @@ impl Act {
         use Action as A;
         matches!(
             self,
-            Act::Run(A::Copy | A::Move | A::Delete | A::Pack | A::CopyPathMenu | A::MultiRename)
+            Act::Run(
+                A::Copy
+                    | A::Move
+                    | A::Delete
+                    | A::Pack
+                    | A::Unpack
+                    | A::CopyPathMenu
+                    | A::MultiRename
+            )
         )
     }
 }
@@ -67,7 +75,12 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
                 Run(A::ShowFolder),
             ],
             vec![Run(A::Copy), Run(A::Move), Run(A::Rename), Run(A::Delete)],
-            vec![Run(A::Pack), Run(A::CopyPathMenu), Run(A::Properties)],
+            vec![
+                Run(A::Pack),
+                Run(A::Unpack),
+                Run(A::CopyPathMenu),
+                Run(A::Properties),
+            ],
         ],
         (_, What::Folder) => vec![
             vec![Run(A::Enter), OtherPanel, TerminalThere, Run(A::ShowFolder)],
@@ -82,7 +95,7 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
                 Run(A::MultiRename),
                 Run(A::Delete),
             ],
-            vec![Run(A::Pack), Run(A::CopyPathMenu)],
+            vec![Run(A::Pack), Run(A::Unpack), Run(A::CopyPathMenu)],
         ],
         (_, What::Parent | What::Nothing) => vec![
             match what {

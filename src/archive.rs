@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::panel::{Entry, EntryKind, Sort, sort_entries};
 
 /// Most entries kept from one archive; the rest are left out with a message.
@@ -71,6 +73,95 @@ pub fn kind_of(name: &str) -> Option<Kind> {
     } else {
         None
     }
+}
+
+/// What the folder an archive is unpacked into is called (HDIR-435): its
+/// file name without the ending, never one that leads elsewhere.
+pub fn unpack_stem(name: &str, windows: bool) -> String {
+    let cut = |ext: &str| {
+        let at = name.len().checked_sub(ext.len())?;
+        let tail = name.get(at..)?;
+        tail.eq_ignore_ascii_case(ext).then(|| &name[..at])
+    };
+    let mut stem = [".tar.gz", ".tgz", ".tar", ".zip"]
+        .into_iter()
+        .find_map(cut)
+        .unwrap_or(name);
+    if windows {
+        stem = stem.trim_end_matches(['.', ' ']);
+    }
+    if matches!(stem, "" | "." | "..") {
+        "archive".into()
+    } else if windows && !crate::untar::windows_part_ok(stem) {
+        format!("_{stem}")
+    } else {
+        stem.into()
+    }
+}
+
+/// `name` as two names are told apart here: however it was composed, and in
+/// either case.
+pub fn name_key(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+/// `stem`, or `stem (2)`, `stem (3)` ...: the first that is not `taken`.
+pub fn free_name(stem: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = stem.to_string();
+    let mut n = 1u64;
+    while taken(&name) {
+        n += 1;
+        name = format!("{stem} ({n})");
+    }
+    name
+}
+
+/// Resource forks macOS puts in a zip; its unpacker makes no files of them.
+pub const MAC_EXTRA: &str = "__MACOSX";
+
+/// Whether `name` is the `._x` that macOS's `tar` writes beside an `x` for
+/// its attributes. Its unpacker makes no file of it. One without its `x` is
+/// a file like any other.
+pub fn is_mac_attributes(name: &str, beside: &BTreeMap<String, Node>) -> bool {
+    name.strip_prefix("._")
+        .is_some_and(|x| beside.contains_key(x))
+}
+
+/// The one folder at the top of the archive, when apart from the macOS
+/// extras that is all there is.
+pub fn sole_top_folder(index: &Index) -> Option<&str> {
+    let children = index.children(&[])?;
+    let mut top = children
+        .iter()
+        .filter(|(n, _)| *n != MAC_EXTRA && !is_mac_attributes(n, children));
+    match (top.next(), top.next()) {
+        (Some((name, node)), None) if node.kind == NodeKind::Dir => Some(name),
+        _ => None,
+    }
+}
+
+/// What of a whole archive is written into the folder called `dest`: the
+/// names of a folder of it. One top folder called as `dest` is not made
+/// twice: what is in it is taken, without the macOS extras beside it. So is
+/// one called as the archive (`stem`), but only into a folder that is `new`:
+/// its files are not strewn among others. Everything else is written as it
+/// is. An empty folder is only taken as `dest` itself, so that it is not lost.
+pub fn whole_top(index: &Index, dest: &str, stem: &str, new: bool) -> (Vec<String>, Vec<String>) {
+    let names = |inner: &[String]| -> Vec<String> {
+        index
+            .children(inner)
+            .map(|c| c.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    if let Some(folder) = sole_top_folder(index) {
+        let same = |other: &str| folder.nfc().eq(other.nfc());
+        let inner = vec![folder.to_string()];
+        let held = names(&inner);
+        if same(dest) || (new && same(stem) && !held.is_empty()) {
+            return (inner, held);
+        }
+    }
+    (Vec::new(), names(&[]))
 }
 
 /// What an archive entry is.
@@ -1042,5 +1133,98 @@ mod tests {
         assert_eq!(view_name("a:b.txt", false), "a:b.txt");
         assert_eq!(view_name("..", false), "entry");
         assert_eq!(view_name("", false), "entry");
+    }
+
+    #[test]
+    fn the_folder_is_called_as_the_archive_without_its_ending() {
+        for windows in [false, true] {
+            for (name, stem) in [
+                ("a.zip", "a"),
+                ("A.TAR.GZ", "A"),
+                ("a.Tgz", "a"),
+                ("a.tar", "a"),
+                ("a.b.zip", "a.b"),
+                ("한글 자료.zip", "한글 자료"),
+                ("\u{1112}\u{1161}\u{11AB}.zip", "\u{1112}\u{1161}\u{11AB}"),
+                // never a name that leads elsewhere
+                ("...zip", "archive"),
+                ("..zip", "archive"),
+                (".zip", "archive"),
+            ] {
+                assert_eq!(unpack_stem(name, windows), stem, "{name} {windows}");
+            }
+        }
+        assert_eq!(kind_of(".zip"), None);
+    }
+
+    #[test]
+    fn on_windows_the_folder_name_is_one_windows_can_make() {
+        for (name, unix, windows) in [
+            ("a .zip", "a ", "a"),
+            ("a..zip", "a.", "a"),
+            (" . .zip", " . ", "archive"),
+            ("con.zip", "con", "_con"),
+            ("LPT1.tar.gz", "LPT1", "_LPT1"),
+        ] {
+            assert_eq!(unpack_stem(name, false), unix, "{name}");
+            assert_eq!(unpack_stem(name, true), windows, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        assert_eq!(free_name("a", |_| false), "a");
+        assert_eq!(free_name("a", |n| n == "a"), "a (2)");
+        assert_eq!(free_name("a", |n| n == "a" || n == "a (2)"), "a (3)");
+        // composed or not, and in either case, it is the same name
+        assert_eq!(name_key("\u{1112}\u{1161}\u{11AB} A"), name_key("한 a"));
+    }
+
+    fn top(names: &[&str], dest: &str, stem: &str) -> (Vec<String>, Vec<String>) {
+        whole_top(&idx(names), dest, stem, true)
+    }
+
+    fn owned(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_top_folder_of_the_same_name_is_not_made_twice() {
+        let peeled = (owned(&["a"]), owned(&["x", "y"]));
+        let files = ["a/x", "a/y"];
+        assert_eq!(top(&files, "a", "a"), peeled);
+        assert_eq!(top(&files, "a (2)", "a"), peeled, "the archive's name");
+        assert_eq!(top(&files, "a", "b"), peeled, "the folder's name");
+        assert_eq!(top(&files, "b", "b"), (vec![], owned(&["a"])));
+        // a folder with other things in it gets the folder, not its files
+        let old = |dest| whole_top(&idx(&files), dest, "a", false);
+        assert_eq!(old("other"), (vec![], owned(&["a"])));
+        assert_eq!(old("a"), peeled, "it is that folder");
+        let nfd = ["\u{1112}\u{1161}\u{11AB}/x"];
+        assert_eq!(top(&nfd, "한", "한").1, owned(&["x"]));
+    }
+
+    #[test]
+    fn mac_extras_go_only_where_the_folder_is_peeled() {
+        let names = ["a/x", "__MACOSX/a/._x", "._a"];
+        assert_eq!(top(&names, "a", "a"), (owned(&["a"]), owned(&["x"])));
+        assert_eq!(
+            top(&names, "b", "b"),
+            (vec![], owned(&["._a", "__MACOSX", "a"])),
+            "nothing is left out silently"
+        );
+        // a `._x` without its `x` is a file like any other
+        assert_eq!(top(&["a/x", "._z"], "a", "a").0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_is_not_one_folder_is_written_as_it_is() {
+        assert_eq!(top(&["a/x", "b"], "a", "a"), (vec![], owned(&["a", "b"])));
+        assert_eq!(top(&["a"], "a", "a"), (vec![], owned(&["a"])), "a file");
+        assert_eq!(top(&[], "a", "a"), (vec![], vec![]));
+        // an empty folder of the archive is kept: it is the folder itself
+        // when that is its name, and is made inside when it is not
+        assert_eq!(top(&["a/"], "a", "a"), (owned(&["a"]), vec![]));
+        assert_eq!(top(&["a/"], "c", "a"), (vec![], owned(&["a"])));
     }
 }

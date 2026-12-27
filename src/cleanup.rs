@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::archive::{self, Index, Node, NodeKind};
+use crate::archive::{self, Index, MAC_EXTRA, NodeKind, is_mac_attributes, sole_top_folder};
 use crate::archive_io;
 use crate::checksum::Sha256;
 use crate::cloud::{ListedEntry, is_not_downloaded};
@@ -581,37 +581,18 @@ fn holds(index: &Index, folder: &Path, stop: &dyn Fn() -> bool) -> bool {
         return true;
     }
     // one top folder of the same name, unpacked as the folder itself
-    let Some(children) = index.children(&[]) else {
+    let (Some(name), Some(stem)) = (sole_top_folder(index), folder.file_name()) else {
         return false;
     };
-    let mut top = children
-        .iter()
-        .filter(|(n, _)| *n != MAC_EXTRA && !is_mac_attributes(n, children));
-    let (Some((name, node)), None, Some(stem)) = (top.next(), top.next(), folder.file_name())
-    else {
-        return false;
-    };
-    node.kind == NodeKind::Dir
-        && name.nfc().eq(stem.to_string_lossy().nfc())
+    name.nfc().eq(stem.to_string_lossy().nfc())
         && tree_in(
             index,
-            vec![name.clone()],
+            vec![name.to_string()],
             folder,
             stop,
             &away,
             &crate::cloud::listed_away,
         )
-}
-
-/// Resource forks macOS puts in a zip; its unpacker makes no files of them.
-const MAC_EXTRA: &str = "__MACOSX";
-
-/// Whether `name` is the `._x` that macOS's `tar` writes beside an `x` for
-/// its attributes. Its unpacker makes no file of it. One without its `x` is
-/// a file like any other.
-fn is_mac_attributes(name: &str, beside: &BTreeMap<String, Node>) -> bool {
-    name.strip_prefix("._")
-        .is_some_and(|x| beside.contains_key(x))
 }
 
 /// Whether the files under `from` in the archive are all in `folder`, at

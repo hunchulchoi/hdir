@@ -338,7 +338,10 @@ fn f5_extracts_files_and_folders_to_the_other_panel() {
     );
     assert!(dst.join("docs/empty").is_dir());
     assert!(
-        app.status.as_deref().unwrap().contains("복사 완료: 2개"),
+        app.status
+            .as_deref()
+            .unwrap()
+            .starts_with("압축 풀기 완료: 2개 → "),
         "{:?}",
         app.status
     );

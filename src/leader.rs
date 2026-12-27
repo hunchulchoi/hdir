@@ -731,6 +731,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Checksum => ("체크섬", "Checksum"),
         A::CompareChecksum => ("체크섬 비교", "Compare checksums"),
         A::Pack => ("압축", "Pack"),
+        A::Unpack => ("압축 풀기", "Unpack"),
         A::OpenIde => ("IDE 열기", "Open IDE"),
         A::OpenTerminal => ("터미널 열기", "Open terminal"),
         A::Subshell => ("셸 열기", "Shell here"),
@@ -920,6 +921,7 @@ fn panel_menu() -> Group {
                 act('s', A::Checksum),
                 act('v', A::CompareChecksum),
                 act('p', A::Pack),
+                act('P', A::Unpack),
                 act('i', A::OpenIde),
                 act('t', A::OpenTerminal),
                 act('x', A::ToggleExec),
@@ -2452,6 +2454,7 @@ mod tests {
             act("xs", A::Checksum),
             act("xv", A::CompareChecksum),
             act("xp", A::Pack),
+            act("xP", A::Unpack),
             act("xi", A::OpenIde),
             act("xt", A::OpenTerminal),
             act("xx", A::ToggleExec),
@@ -2559,6 +2562,7 @@ mod tests {
             "xs 체크섬|Checksum",
             "xv 체크섬 비교|Compare checksums",
             "xp 압축|Pack",
+            "xP 압축 풀기|Unpack",
             "xi IDE 열기|Open IDE",
             "xt 터미널 열기|Open terminal",
             "xx 실행 권한|Exec bit",
@@ -4027,9 +4031,9 @@ mod tests {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         with_lang(Lang::Ko, || {
-            // 25 tools in two columns: the table, without row lines
+            // 27 tools in two columns: the table, without row lines
             let text = screen(&l, Context::Panel, "x", 60, 18);
-            assert_eq!(box_lines(&text), 13 + 2, "{text}");
+            assert_eq!(box_lines(&text), 14 + 2, "{text}");
             assert!(text.contains('\u{252c}'), "{text}");
             // the main menu is too long even so: the compact list
             let text = screen(&l, Context::Panel, "", 60, 18);

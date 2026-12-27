@@ -600,6 +600,14 @@ impl App {
             (PendingAction::TrashAfterProblem { paths, asked }, DialogResult::Chosen(1)) => {
                 self.queue_trash(paths, &asked);
             }
+            (
+                PendingAction::Unpack {
+                    archives,
+                    base,
+                    suggested,
+                },
+                DialogResult::Submitted(raw),
+            ) => self.start_unpack(archives, &base, &suggested, &raw),
             (PendingAction::Pack { sources, dest_dir }, DialogResult::Submitted(raw)) => {
                 let raw = raw.trim();
                 let p = PathBuf::from(raw);

@@ -738,7 +738,7 @@ fn umask() -> u32 {
 }
 
 /// Make one folder, never writable by others whatever the umask says.
-fn make_dir_safely(path: &Path) -> io::Result<()> {
+pub(crate) fn make_dir_safely(path: &Path) -> io::Result<()> {
     crate::apple_double::spare_new(path)?;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
@@ -1351,12 +1351,36 @@ impl<'a> Extractor<'a> {
     }
 }
 
-/// Write what `plan` says under `dest`.
+/// Why `plan` is not started at all.
+pub fn check_room(plan: &Plan, limits: &Limits) -> Result<(), String> {
+    if plan.overflow {
+        return Err(crate::i18n::t(
+            "선언된 크기의 합이 너무 커서 풀지 않음",
+            "The declared sizes add up to too much, not extracting",
+        )
+        .into());
+    }
+    if let Some(free) = limits.free_bytes
+        && plan.bytes > free
+    {
+        return Err(crate::tr!(
+            "공간이 부족함 (필요 {}바이트, 남음 {}바이트)",
+            "Not enough space ({} bytes needed, {} free)",
+            plan.bytes,
+            free
+        ));
+    }
+    Ok(())
+}
+
+/// Write what `plan` says under `dest`. `made`: the folder `dest` is new,
+/// and is made permanent with what is in it.
 pub fn extract(
     path: &Path,
     kind: Kind,
     plan: &Plan,
     dest: &Path,
+    made: bool,
     ctl: &mut dyn OpControl,
     limits: &Limits,
 ) -> OpReport {
@@ -1367,23 +1391,13 @@ pub fn extract(
             dest.display()
         ));
     }
-    if plan.overflow {
-        return OpReport::failed(crate::i18n::t(
-            "선언된 크기의 합이 너무 커서 풀지 않음",
-            "The declared sizes add up to too much, not extracting",
-        ));
-    }
-    if let Some(free) = limits.free_bytes
-        && plan.bytes > free
-    {
-        return OpReport::failed(crate::tr!(
-            "공간이 부족함 (필요 {}바이트, 남음 {}바이트)",
-            "Not enough space ({} bytes needed, {} free)",
-            plan.bytes,
-            free
-        ));
+    if let Err(why) = check_room(plan, limits) {
+        return OpReport::failed(why);
     }
     let mut x = Extractor::new(dest, path, ctl, limits, plan);
+    if made {
+        x.unflushed.folder(dest);
+    }
     for (rel, why) in &plan.refused {
         x.ctl.on_line(Mark::Skipped, rel);
         x.skipped += 1;
@@ -2210,7 +2224,7 @@ mod tests {
         let inner: Vec<String> = inner.iter().map(|s| s.to_string()).collect();
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         let plan = plan_extract(&idx, &inner, &names, false);
-        extract(arc, kind, &plan, dest, ctl, limits)
+        extract(arc, kind, &plan, dest, false, ctl, limits)
     }
 
     fn sample() -> Vec<Item<'static>> {
@@ -2260,7 +2274,15 @@ mod tests {
             let mut plan = plan_extract(&idx, &[], &names, false);
             plan.refused.push(("not taken".into(), "not taken".into()));
             let mut ctl = Merging(Ctl::default());
-            extract(&arc, kind, &plan, &dest, &mut ctl, &Limits::default());
+            extract(
+                &arc,
+                kind,
+                &plan,
+                &dest,
+                false,
+                &mut ctl,
+                &Limits::default(),
+            );
             let lines = ctl.0.lines;
             assert_eq!(lines.len(), 3, "{kind:?} {lines:?}");
             assert!(
@@ -2288,7 +2310,7 @@ mod tests {
             let names = ["a:b 한글.txt".to_string()];
             let plan = plan_extract(&idx, &[], &names, true);
             let mut ctl = Merging(Ctl::default());
-            let report = extract(&p, kind, &plan, &dest, &mut ctl, &Limits::default());
+            let report = extract(&p, kind, &plan, &dest, false, &mut ctl, &Limits::default());
             assert_eq!(
                 ctl.0.lines,
                 [(Mark::Skipped, PathBuf::from("a:b 한글.txt"))],
@@ -3258,6 +3280,7 @@ mod tests {
             Kind::Zip,
             &plan,
             &dest,
+            false,
             &mut Ctl::default(),
             &Limits::default(),
         );
@@ -3613,6 +3636,7 @@ mod tests {
                 kind,
                 &plan,
                 &dest,
+                false,
                 &mut Ctl::default(),
                 &Limits::default(),
             );
