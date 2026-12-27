@@ -992,6 +992,7 @@ impl App {
             Ok((dir, argv)) => {
                 self.git_write.editing = Some(dir);
                 self.pending_edit = Some(EditJob {
+                    config: None,
                     argv,
                     panel: self.active,
                     name: TEXT_FILE.into(),

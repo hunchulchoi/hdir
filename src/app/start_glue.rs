@@ -51,7 +51,7 @@ fn no_servers() -> &'static str {
     )
 }
 
-fn not_answering() -> &'static str {
+pub(super) fn not_answering() -> &'static str {
     crate::i18n::t(
         "설정 폴더가 응답하지 않음",
         "The config folder does not answer",

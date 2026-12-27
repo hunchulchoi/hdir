@@ -16,6 +16,52 @@ impl App {
         }
     }
 
+    /// Edit hdir's config.toml, which is always this computer's, whatever
+    /// the panel shows. An existing one is opened as F4 opens a file.
+    pub(super) fn edit_config(&mut self) {
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        let path = config::config_file(&dir);
+        self.pending_edit = None;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            self.edit_or_sudoedit(path);
+        } else {
+            self.queue_edit(&path);
+        }
+        let local = !self.active_panel().location.is_remote();
+        if let Some(job) = self.pending_edit.as_mut() {
+            job.listed &= local;
+            job.config = Some(dir);
+        }
+    }
+
+    /// The config was edited and nothing is in the way: read it again.
+    pub(super) fn reread_edited_config(&mut self) {
+        if !self.config_reread || self.task.is_some() {
+            return;
+        }
+        self.config_reread = false;
+        self.reload_config();
+        // (refused: it says why, and the note is not for a later reload)
+        if self.task.is_none() {
+            self.tell_config_note();
+        }
+    }
+
+    /// The reload has answered: what the edit had to say goes with it, and
+    /// after a warning, which a long path must not push out of sight.
+    pub(super) fn tell_config_note(&mut self) {
+        if let Some(note) = self.config_note.take() {
+            let warned = !self.settings.warnings.is_empty();
+            self.status = Some(match self.status.take() {
+                Some(answer) if warned => format!("{answer} · {note}"),
+                Some(answer) => format!("{note} · {answer}"),
+                None => note,
+            });
+        }
+    }
+
     /// Download `remote` on a worker; what happens next depends on `purpose`
     /// (see [`App::tick_task`]).
     pub(super) fn start_remote_fetch(
@@ -76,6 +122,7 @@ impl App {
                         panel,
                         name,
                         listed: true,
+                        config: None,
                     },
                     ctx: RemoteEditCtx {
                         session,
@@ -124,6 +171,7 @@ impl App {
                     panel: self.active,
                     name,
                     listed,
+                    config: None,
                 });
             }
             Err(e) => self.status = Some(e),
@@ -198,10 +246,57 @@ impl App {
                 if remote.is_some() {
                     hands.discard();
                 }
-                (hands.editor)(&job.argv)
+                let made = match &job.config {
+                    Some(dir) => match config::create_starter(dir) {
+                        Ok(made) => made,
+                        // (the editor was not started)
+                        Err(why) => return (Err(why), None),
+                    },
+                    None => false,
+                };
+                let came = (hands.editor)(&job.argv);
+                // an editor that never ran leaves nothing behind
+                if made
+                    && let (Some(dir), Err(e)) = (&job.config, &came)
+                    && crate::editor::did_not_start(e)
+                {
+                    let _ = std::fs::remove_file(config::config_file(dir));
+                    return (came, None);
+                }
+                let ran = came
+                    .as_ref()
+                    .err()
+                    .is_none_or(|e| !crate::editor::did_not_start(e));
+                (came, ran.then_some(made))
             },
             move |app, (job, remote), came, left| {
-                app.edited(job, remote, &from, left.map(|()| or_not_run(came)));
+                // `ran`: the editor did, and whether the file was made for it
+                let (came, ran) = match came {
+                    Some((came, ran)) => (Some(came), ran),
+                    None => (None, None),
+                };
+                let outcome = left.map(|()| or_not_run(came));
+                // (read again only after an editor that ran)
+                let after = match (&job.config, ran, &outcome) {
+                    (Some(dir), Some(made), Ok(_)) => Some((config::config_file(dir), made)),
+                    _ => None,
+                };
+                let failed = outcome.as_ref().ok().and_then(|r| r.clone().err());
+                app.edited(job, remote, &from, outcome);
+                let Some((path, made)) = after else {
+                    return;
+                };
+                let made = made.then(|| {
+                    crate::tr!(
+                        "설정 파일을 새로 만들었습니다: {}",
+                        "Made a new config file: {}",
+                        path.display()
+                    )
+                });
+                let said: Vec<String> = made.into_iter().chain(failed).collect();
+                app.config_note = (!said.is_empty()).then(|| said.join(" · "));
+                app.config_reread = true;
+                app.reread_edited_config();
             },
         );
         Some(work.titled(title))

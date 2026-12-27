@@ -701,6 +701,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Clean up this folder (find what could go)",
         ),
         Action::Update => ("업데이트", "Update hdir"),
+        Action::EditConfig => ("설정 파일 편집", "Edit config file"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",

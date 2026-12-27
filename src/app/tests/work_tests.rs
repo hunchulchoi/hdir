@@ -95,6 +95,7 @@ fn the_cursor_stays_where_the_panel_has_gone_during_an_edit() {
             panel: 0,
             name: "b.txt".into(),
             listed: true,
+            config: None,
         });
         let work = app.edit_work();
         let now = if goes_on { &two } else { &one };

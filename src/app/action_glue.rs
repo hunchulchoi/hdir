@@ -215,6 +215,7 @@ impl App {
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),
             Action::Update => self.open_update(),
+            Action::EditConfig => self.edit_config(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),

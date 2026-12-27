@@ -1160,6 +1160,9 @@ pub struct EditJob {
     /// The file is one of the panel's: the cursor goes back to it. (Another
     /// one, from the Git pane, may only have the name of one.)
     pub listed: bool,
+    /// An edit of hdir's own config.toml, in this folder: a missing file is
+    /// made as the editor starts, and the settings are read again after it.
+    pub config: Option<PathBuf>,
 }
 
 /// The background job that runs now (the queue holds the ones that wait).
@@ -2002,6 +2005,10 @@ pub struct App {
     /// Runs the editor argv; tests may swap in a fake.
     pub editor_runner: EditorRunner,
     pending_edit: Option<EditJob>,
+    /// config.toml was edited: read it again once no task runs.
+    config_reread: bool,
+    /// What that edit has to say, put before the answer of the reload.
+    config_note: Option<String>,
     /// The rename an undo in flight takes back, `(old, new)` path.
     undone_rename: Option<(PathBuf, PathBuf)>,
     /// The entries below the one that is being undone: the worker has them, to
@@ -2706,6 +2713,8 @@ impl App {
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
             editor_runner: editor::system_runner(),
             pending_edit: None,
+            config_reread: false,
+            config_note: None,
             undone_rename: None,
             undo_older: None,
             waiting_edit: None,

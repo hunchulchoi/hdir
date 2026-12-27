@@ -14,6 +14,7 @@ fn f9_opens_the_menu_with_the_listed_items_and_esc_or_f9_closes() {
             "숨김 파일 보기 토글",
             "키 설정 보기",
             "설정 다시 읽기",
+            "설정 파일 편집",
             "설정 경고 보기",
             "연결 프로그램 선택",
             "즐겨찾기 (F11)",
@@ -66,7 +67,7 @@ fn menu_captures_navigation_keys() {
 fn menu_warning_item_shows_count() {
     let (_t, _c, mut app) = app_with_dir("[theme]\nclassic = \"nope\"\n");
     press(&mut app, KeyCode::F(9));
-    assert_eq!(menu_items(&app)[4], "설정 경고 보기 (1)");
+    assert_eq!(menu_items(&app)[5], "설정 경고 보기 (1)");
 }
 
 #[test]

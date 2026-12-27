@@ -11,55 +11,58 @@ const MENU_KEYS: usize = 2;
 
 const MENU_RELOAD: usize = 3;
 
-const MENU_WARNINGS: usize = 4;
+const MENU_EDIT_CONFIG: usize = 4;
 
-const MENU_OPEN_WITH: usize = 5;
+const MENU_WARNINGS: usize = 5;
 
-pub(super) const MENU_FAVORITES: usize = 6;
+const MENU_OPEN_WITH: usize = 6;
 
-pub(super) const MENU_HISTORY: usize = 7;
+pub(super) const MENU_FAVORITES: usize = 7;
 
-pub(super) const MENU_TREE: usize = 8;
+pub(super) const MENU_HISTORY: usize = 8;
 
-pub(super) const MENU_SORT: usize = 9;
+pub(super) const MENU_TREE: usize = 9;
 
-pub(super) const MENU_FIND: usize = 10;
+pub(super) const MENU_SORT: usize = 10;
 
-pub(super) const MENU_RENAME: usize = 11;
+pub(super) const MENU_FIND: usize = 11;
 
-pub(super) const MENU_COMPARE: usize = 12;
+pub(super) const MENU_RENAME: usize = 12;
 
-pub(super) const MENU_DIRCMP: usize = 13;
+pub(super) const MENU_COMPARE: usize = 13;
 
-pub(super) const MENU_QUICK: usize = 14;
+pub(super) const MENU_DIRCMP: usize = 14;
 
-pub(super) const MENU_FOLLOW: usize = 15;
+pub(super) const MENU_QUICK: usize = 15;
 
-pub(super) const MENU_COLUMNS: usize = 16;
+pub(super) const MENU_FOLLOW: usize = 16;
 
-pub(super) const MENU_JUMP: usize = 17;
+pub(super) const MENU_COLUMNS: usize = 17;
 
-pub(super) const MENU_DIRJUMP: usize = 18;
+pub(super) const MENU_JUMP: usize = 18;
 
-pub(super) const MENU_JOBS: usize = 19;
+pub(super) const MENU_DIRJUMP: usize = 19;
 
-pub(super) const MENU_FAILURES: usize = 20;
+pub(super) const MENU_JOBS: usize = 20;
 
-pub(super) const MENU_ALIASES: usize = 21;
+pub(super) const MENU_FAILURES: usize = 21;
 
-pub(super) const MENU_PALETTE: usize = 22;
+pub(super) const MENU_ALIASES: usize = 22;
 
-pub(super) const MENU_PURGE: usize = 23;
+pub(super) const MENU_PALETTE: usize = 23;
 
-pub(super) const MENU_PLACES: usize = 24;
+pub(super) const MENU_PURGE: usize = 24;
 
-pub(super) const MENU_SUBSHELL: usize = 25;
+pub(super) const MENU_PLACES: usize = 25;
+
+pub(super) const MENU_SUBSHELL: usize = 26;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
 fn main_menu_action(row: usize) -> Option<Action> {
     Some(match row {
         MENU_HIDDEN => Action::ToggleHidden,
+        MENU_EDIT_CONFIG => Action::EditConfig,
         MENU_OPEN_WITH => Action::OpenWith,
         MENU_FAVORITES => Action::Favorites,
         MENU_HISTORY => Action::History,
@@ -111,6 +114,7 @@ impl App {
             crate::i18n::t("숨김 파일 보기 토글", "Toggle hidden files"),
             crate::i18n::t("키 설정 보기", "View key settings"),
             crate::i18n::t("설정 다시 읽기", "Reload config"),
+            crate::i18n::t("설정 파일 편집", "Edit config file"),
         ]
         .map(String::from)
         .to_vec();

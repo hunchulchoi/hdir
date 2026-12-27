@@ -27,6 +27,8 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
+        // (a task may have been in the way of it)
+        self.reread_edited_config();
         let task = task | self.tick_cd() | self.open_waiting_ask() | self.note_waiting();
         let spawned = self.tick_spawn()
             | self.tick_place()
@@ -755,9 +757,11 @@ impl App {
                     }),
                 );
                 self.settle_offline();
+                self.tell_config_note();
             }
             (BgKind::ConfigReload, Some(BgResult::SettingsKept(why, offline))) => {
-                self.keep_settings(why, offline)
+                self.keep_settings(why, offline);
+                self.tell_config_note();
             }
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {

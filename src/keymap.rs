@@ -86,6 +86,9 @@ pub enum Action {
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
+    /// Edit config.toml in the editor and read it again. No default key:
+    /// the F9 menu, the leader menu `\ v e` or the palette.
+    EditConfig,
     /// Manage command aliases synced to shell profiles (Alt+A).
     Aliases,
     /// Jump the panel to a favorite or often-visited folder, found by a

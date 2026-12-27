@@ -1693,6 +1693,78 @@ fn write_atomic_bytes_as(
     })
 }
 
+/// The text of a config.toml that [`create_starter`] makes: comments only,
+/// so it changes nothing until a line is uncommented.
+pub fn starter_text() -> String {
+    let (what, readme, how) = (
+        crate::i18n::t(
+            "hdir 설정 파일. 편집기를 닫으면 hdir가 다시 읽습니다.",
+            "The hdir config file. hdir reads it again when the editor closes.",
+        ),
+        crate::i18n::t(
+            "모든 설정은 README의 \"설정\" 절을 보세요.",
+            "Every setting is in the \"설정\" (settings) section of the README.",
+        ),
+        crate::i18n::t(
+            "쓰려는 줄의 맨 앞 \"# \"을 지우세요.",
+            "Remove the leading \"# \" of a line to use it.",
+        ),
+    );
+    let (jless, fx) = (
+        crate::i18n::t("jless로 보기", "View with jless"),
+        crate::i18n::t("fx로 보기", "View with fx"),
+    );
+    format!(
+        r#"# {what}
+# {readme}
+# {how}
+
+# [theme]
+# classic = "dark"
+
+# [keys.bind]
+# copy = ["F5", "Ctrl+J"]
+
+# [[assoc]]
+# ext = ["json"]
+# cmd = "jless {{}}"
+# name = "{jless}"
+
+# [[assoc]]
+# ext = ["json"]
+# cmd = "fx {{}}"
+# name = "{fx}"
+"#
+    )
+}
+
+/// Make `<dir>/config.toml` (and the folder) with [`starter_text`], private as
+/// the other files hdir writes there. `false` when something is at that path
+/// already, a link included: it is neither followed nor written.
+pub fn create_starter(dir: &Path) -> Result<bool, String> {
+    use std::io::Write;
+    make_dir(dir)?;
+    let file = config_file(&real_dir(dir)?);
+    let failed = |e: std::io::Error| {
+        crate::tr!(
+            "{} 생성 실패: {e}",
+            "could not create {}: {e}",
+            file.display()
+        )
+    };
+    let mut made = match crate::platform::create_private_file(&file) {
+        Ok(f) => f,
+        // (Windows says something else for a folder in the way)
+        Err(_) if std::fs::symlink_metadata(&file).is_ok() => return Ok(false),
+        Err(e) => return Err(failed(e)),
+    };
+    if let Err(e) = made.write_all(starter_text().as_bytes()) {
+        let _ = std::fs::remove_file(&file);
+        return Err(failed(e));
+    }
+    Ok(true)
+}
+
 /// Persist `theme.<mode> = name` into `<dir>/config.toml` (created if missing;
 /// a symlinked file is edited in place at its target).
 pub fn save_theme(dir: &Path, mode: Mode, name: &str) -> Result<(), String> {
@@ -2580,6 +2652,54 @@ cmd = "x {}"
     fn set_theme_rejects_a_non_table_theme() {
         assert!(set_theme_in_text("theme = 3\n", "classic", "dark").is_err());
         assert!(set_theme_in_text("[theme\n", "classic", "dark").is_err());
+    }
+
+    #[test]
+    fn cfgedit_the_starter_is_all_comments_and_its_examples_load() {
+        let text = starter_text();
+        assert!(!text.is_empty());
+        for line in text.lines() {
+            assert!(line.is_empty() || line.starts_with('#'), "{line}");
+        }
+        for want in ["README", "theme", "jless {}", "fx {}"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(text.find("jless {}") < text.find("fx {}"));
+        // the examples are the commented lines that are TOML: a table head
+        // or `key = value`
+        let is_toml = |l: &&str| {
+            let key = l.split(" = ").next().unwrap_or_default();
+            l.starts_with('[')
+                || (l.contains(" = ") && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        };
+        let on: String = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .filter(is_toml)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        for body in [&text, &on] {
+            write_cfg(tmp.path(), body);
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.warnings.is_empty(), "{:?}\n{body}", s.warnings);
+        }
+        write_cfg(tmp.path(), &on);
+        let (c, _) = load_config(Some(tmp.path()));
+        assert_eq!(c.theme.classic, "dark");
+        assert_eq!(c.assoc.len(), 2);
+    }
+
+    #[test]
+    fn cfgedit_create_starter_makes_only_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("새 '폴더'").join("hdir");
+        assert_eq!(create_starter(&dir), Ok(true));
+        let file = config_file(&dir);
+        assert_eq!(fs::read_to_string(&file).unwrap(), starter_text());
+        fs::write(&file, "mine").unwrap();
+        assert_eq!(create_starter(&dir), Ok(false));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
     }
 
     #[test]

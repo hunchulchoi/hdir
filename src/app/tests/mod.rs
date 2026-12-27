@@ -110,6 +110,9 @@ mod docker_places;
 #[path = "docker_tests.rs"]
 mod docker_pane;
 
+#[path = "edit_config_tests.rs"]
+mod edit_config;
+
 #[path = "editor_app_tests.rs"]
 mod editor_app;
 
@@ -453,6 +456,7 @@ fn pick(app: &mut App, label: &str) {
 fn queue_every_pending_action(app: &mut App) {
     let cwd = app.panels[0].cwd.clone();
     app.pending_edit = Some(EditJob {
+        config: None,
         argv: vec!["vim".into(), "a b.txt".into()],
         panel: 0,
         name: "a b.txt".into(),

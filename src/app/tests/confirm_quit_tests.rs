@@ -1224,6 +1224,7 @@ fn queued_terminal_work_waits_until_the_question_is_answered() {
         panel: 0,
         name: "f.txt".into(),
         listed: true,
+        config: None,
     });
     app.pending_shell = Some(ShellJob {
         cmd: Some("ls".into()),
@@ -1473,6 +1474,7 @@ fn queue_terminal_work(app: &mut App) {
         panel: 0,
         name: "f.txt".into(),
         listed: true,
+        config: None,
     });
     app.pending_shell = Some(ShellJob {
         cmd: Some("ls".into()),

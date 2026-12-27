@@ -942,6 +942,7 @@ fn queue_terminal_work(app: &mut App) {
         panel: 0,
         name: "a b.txt".into(),
         listed: true,
+        config: None,
     });
     app.pending_shell = Some(ShellJob {
         cmd: Some("ls".into()),

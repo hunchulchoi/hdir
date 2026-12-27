@@ -53,7 +53,7 @@ pub fn offer(action: Action) -> Offer {
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
         | Subshell | PanelShell | CopyPathMenu | ContextMenu | DeletePermanent | CleanDownloads
-        | CleanFolder | Update => Offer::Yes,
+        | CleanFolder | Update | EditConfig => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -166,6 +166,7 @@ pub const ORDER: &[Action] = &{
         // the rest
         CommandLine,
         Menu,
+        EditConfig,
         Help,
         Update,
         JobList,
@@ -575,6 +576,7 @@ mod tests {
             FindFiles,
             FileJump,
             CommandPalette,
+            EditConfig,
             Aliases,
             DirJump,
             FeedPanel,
