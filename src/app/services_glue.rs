@@ -35,10 +35,6 @@ impl App {
         }
         let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
             Location::Remote(session) => {
-                if !session.is_alive() {
-                    self.status = Some(disconnected_msg().into());
-                    return;
-                }
                 let cwd = self.active_panel().cwd.clone();
                 Arc::new(RemoteTransport::new(
                     Arc::clone(session),

@@ -242,22 +242,25 @@ impl App {
     }
 
     /// The `Update` action.
-    pub(super) fn open_update(&mut self) {
-        let keys = self.keys_seen;
-        let Some(u) = self.update.as_mut() else {
-            self.status = Some(
+    /// Why an update cannot be asked for in this run.
+    pub(super) fn why_no_update(&self) -> Option<String> {
+        let Some(u) = &self.update else {
+            return Some(
                 crate::i18n::t(
                     "이 실행에서는 업데이트를 쓸 수 없음",
                     "Update is not available in this run",
                 )
                 .into(),
             );
+        };
+        u.upgraded.then(restart_msg)
+    }
+
+    pub(super) fn open_update(&mut self) {
+        let keys = self.keys_seen;
+        let Some(u) = self.update.as_mut() else {
             return;
         };
-        if u.upgraded {
-            self.status = Some(restart_msg());
-            return;
-        }
         // a job is no reason to refuse here: a check, or commands that are
         // only shown, replace nothing (`ask_update` looks)
         match u.known {

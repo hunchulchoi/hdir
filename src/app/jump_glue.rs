@@ -5,16 +5,6 @@ use super::*;
 impl App {
     /// Ctrl+P: the jump popup on the active panel's folder.
     pub(super) fn open_file_jump(&mut self) {
-        if self.active_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 파일 점프를 아직 지원하지 않음",
-                    "Jumping to a file is not available on remote panels yet",
-                )
-                .into(),
-            );
-            return;
-        }
         let (root, hidden) = (
             self.active_panel().cwd.clone(),
             self.active_panel().show_hidden,

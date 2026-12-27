@@ -65,12 +65,16 @@ impl App {
             }
             return;
         };
-        self.trash_action(action, matches!(key.code, KeyCode::F(_)));
+        self.trash_action(action);
     }
 
     /// An action of the trash view's keymap (a key, or the leader menu);
     /// `f_key` = it came from a function key.
-    pub(super) fn trash_action(&mut self, action: Action, f_key: bool) {
+    pub(super) fn trash_action(&mut self, action: Action) {
+        if let Some(why) = self.why_not(Context::Trash, action) {
+            self.status = Some(why);
+            return;
+        }
         let idx = self.active;
         let page = self.page_height.max(1);
         let moved = |app: &mut App, f: &dyn Fn(&mut TrashView)| {
@@ -90,22 +94,8 @@ impl App {
             Action::Quit | Action::QuitNoCd => {
                 self.quit_or_ask(action == Action::Quit, Context::Trash)
             }
-            // Already in the trash view.
-            Action::TrashView => {}
-            Action::Subshell => self.say_no_shell_in_trash(),
             Action::PanelShell => self.toggle_shell(),
             Action::JobList => self.open_job_list(),
-            // its commands are the panel's; here Copy restores and Delete
-            // purges, so the palette's labels would mislead
-            Action::CommandPalette => {
-                self.status = Some(
-                    crate::i18n::t(
-                        "휴지통에서는 명령 팔레트를 쓸 수 없음 (Esc로 나간 뒤 사용)",
-                        "The command palette is not available in the trash (leave with Esc first)",
-                    )
-                    .into(),
-                );
-            }
             Action::QuickView => self.toggle_quick_view(),
             // closes an open pane, or says there is nothing to follow here
             Action::FollowLog => self.toggle_follow(),
@@ -130,39 +120,13 @@ impl App {
             Action::Home => moved(self, &TrashView::home),
             Action::End => moved(self, &TrashView::end),
             Action::ToggleSelect => moved(self, &TrashView::toggle_current),
-            _ => {
-                if f_key {
-                    self.status = Some(
-                        crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash")
-                            .into(),
-                    );
-                }
-            }
+            // (refused above, with the reason)
+            _ => {}
         }
-    }
-
-    /// The trash view of the active panel once its listing has been read and
-    /// holds something; else says why not.
-    fn listed_trash(&mut self) -> Option<&TrashView> {
-        let view = self.trash_views[self.active].as_ref()?;
-        let why: String = if view.loading {
-            crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into()
-        } else if let Some(err) = &view.error {
-            err.clone()
-        } else if view.entries.is_empty() {
-            crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into()
-        } else {
-            return Some(view);
-        };
-        self.status = Some(why);
-        None
     }
 
     /// `+` in the trash view: ask for the age, 30 days filled in.
     fn open_trash_select_older(&mut self) {
-        if self.listed_trash().is_none() {
-            return;
-        }
         self.status = None;
         self.show_trash_select_older("30");
     }
@@ -244,10 +208,6 @@ impl App {
     }
 
     fn open_trash_restore(&mut self) {
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         let idx = self.active;
         let entries = self.trash_targets(idx);
         if entries.is_empty() {
@@ -334,24 +294,7 @@ impl App {
         let Some(view) = self.trash_views[idx].as_ref() else {
             return;
         };
-        // an unread or failed listing is not an empty trash
-        if view.loading {
-            self.status = Some(crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into());
-            return;
-        }
-        if let Some(err) = &view.error {
-            self.status = Some(err.clone());
-            return;
-        }
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         let entries: Vec<TrashEntry> = view.entries.clone();
-        if entries.is_empty() {
-            self.status = Some(crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into());
-            return;
-        }
         let mut msg: Vec<String> = entries.iter().take(5).map(TrashEntry::name).collect();
         if entries.len() > 5 {
             msg.push(crate::tr!("외 {}개", "and {} more", entries.len() - 5));

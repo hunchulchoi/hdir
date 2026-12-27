@@ -60,16 +60,6 @@ impl App {
             return;
         }
         let panel = &self.panels[self.active];
-        if !matches!(panel.location, Location::Local) {
-            self.status = Some(
-                t(
-                    "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
-                    "Only in a folder of this computer (no server, archive or list)",
-                )
-                .into(),
-            );
-            return;
-        }
         let dir = panel.cwd.clone();
         let reader = self
             .git_reader

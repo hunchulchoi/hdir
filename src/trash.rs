@@ -1220,6 +1220,21 @@ impl TrashView {
         }
     }
 
+    /// Why the listing cannot be worked on: it is not read, or could not be.
+    pub fn why_unread(&self) -> Option<String> {
+        if self.loading {
+            return Some(crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into());
+        }
+        self.error.clone()
+    }
+
+    /// It was read, and nothing is in it.
+    pub fn why_empty(&self) -> Option<String> {
+        self.entries
+            .is_empty()
+            .then(|| crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into())
+    }
+
     /// Reorder the listing; the cursor stays on its entry.
     pub fn set_sort(&mut self, sort: TrashSort) {
         let keep = self.current().map(|e| e.id().to_os_string());

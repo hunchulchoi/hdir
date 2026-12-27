@@ -512,8 +512,8 @@ pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String 
 
 /// [`hint_line`] for another popup: its own `full` and `short` key lists.
 pub fn hint_line_with(
-    full: &'static str,
-    short: &'static str,
+    full: &str,
+    short: &str,
     msg: Option<&str>,
     note: Option<&str>,
     width: usize,

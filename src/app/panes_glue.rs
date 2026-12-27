@@ -85,27 +85,7 @@ impl App {
     /// Ctrl+L: the active panel shows the next column set of `[columns]`
     /// (default, then each of `sets`, then the default again).
     pub(super) fn cycle_columns(&mut self) {
-        if self.mode == Mode::Dev {
-            self.status = Some(
-                crate::i18n::t(
-                    "열 구성은 Classic 화면에서만 바뀜",
-                    "Column sets only apply to the Classic screen",
-                )
-                .into(),
-            );
-            return;
-        }
         let sets = &self.settings.columns;
-        if sets.len() < 2 {
-            self.status = Some(
-                crate::i18n::t(
-                    "다른 열 구성이 없음 (설정 [columns] sets 참고)",
-                    "No other column set (see [columns] sets in the config)",
-                )
-                .into(),
-            );
-            return;
-        }
         let (total, next) = (sets.len(), sets.next(self.active_panel().col_set));
         self.active_panel_mut().col_set = next;
         self.status = Some(crate::tr!(
@@ -221,16 +201,6 @@ impl App {
     }
 
     pub(super) fn toggle_third_column(&mut self) {
-        if self.mode != Mode::Classic {
-            self.status = Some(
-                crate::i18n::t(
-                    "정보 열은 클래식 화면에만 있음",
-                    "The info column is only in the Classic screen",
-                )
-                .into(),
-            );
-            return;
-        }
         let (setting, min) = self.third_setting();
         let on = ui::third_width(self.term_width, setting, min) > 0;
         self.third_override = Some(!on);
@@ -250,16 +220,6 @@ impl App {
     }
 
     pub(super) fn toggle_quick_view(&mut self) {
-        if self.mode == Mode::Dev {
-            self.status = Some(
-                crate::i18n::t(
-                    "개발 모드는 이미 미리보기를 보여 줌",
-                    "Dev mode already shows a preview",
-                )
-                .into(),
-            );
-            return;
-        }
         self.quick_view = !self.quick_view;
         self.status = Some(if !self.quick_view {
             crate::i18n::t("빠른 보기 꺼짐", "Quick view off").into()

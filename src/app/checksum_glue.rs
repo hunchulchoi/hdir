@@ -64,7 +64,7 @@ fn checksum_end(msg: Option<&ChecksumResult>) -> (tasks::State, String) {
 }
 
 impl App {
-    fn cursor_local_file(&self, idx: usize) -> Result<(String, PathBuf), String> {
+    pub(super) fn cursor_local_file(&self, idx: usize) -> Result<(String, PathBuf), String> {
         let p = &self.panels[idx];
         if p.location.is_remote() {
             return Err(crate::i18n::t(

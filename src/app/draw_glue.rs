@@ -35,9 +35,16 @@ impl App {
         } else {
             Context::Panel
         };
-        let fkeys = self
-            .hint_fkeys()
-            .unwrap_or_else(|| ui::fkey_bar(&self.settings.keymap, bar_ctx));
+        let (fkeys, bar_actions) = self.hint_fkeys().unwrap_or_else(|| {
+            (
+                ui::fkey_bar(&self.settings.keymap, bar_ctx),
+                ui::bar_actions(bar_ctx),
+            )
+        });
+        let fkeys_off: Vec<bool> = bar_actions
+            .into_iter()
+            .map(|a| a.is_some_and(|a| self.why_not(bar_ctx, a).is_some()))
+            .collect();
         let quick = self.quick_live();
         let trash_note = Preview::Info(
             crate::i18n::t(
@@ -112,6 +119,7 @@ impl App {
             theme: &themes[self.active],
             panel_themes: [&themes[0], &themes[1]],
             fkeys: &fkeys,
+            fkeys_off: &fkeys_off,
             cmdline: self
                 .cmdline
                 .as_ref()
@@ -353,6 +361,7 @@ impl App {
         // (what is drawn over it later may have a field of its own)
         let typed = self.takes_text();
         ui::show_caret(frame, typed);
+        self.renew_main_menu();
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
         }
@@ -400,10 +409,19 @@ impl App {
         if let Some(p) = self.props.open.as_mut() {
             crate::props_view::render(frame, p, &self.theme);
         }
+        let off: Vec<(Action, String)> = (self.palette.iter())
+            .flat_map(|p| p.actions())
+            .filter_map(|a| Some((a, self.why_not(Context::Panel, a)?)))
+            .collect();
         if let Some(p) = self.palette.as_mut() {
+            p.off = off;
             let keys = crate::i18n::t("Enter 실행 · Esc 닫기", "Enter run · Esc close");
             // the popup is at most 76 wide
             let width = usize::from(frame.area().width.min(76));
+            // (what does nothing here says why in the keys' place)
+            let why = p.current().and_then(|e| p.why_off(e.action));
+            let why = why.map(|w| ui::fit_width(w, width.saturating_sub(4)));
+            let keys = why.as_deref().map_or(keys, str::trim_end);
             let hint = crate::jump_view::hint_line_with(
                 keys,
                 keys,

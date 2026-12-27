@@ -418,7 +418,7 @@ impl App {
 
     /// The server the active panel's shell runs on (`None`: this computer),
     /// or why there is none.
-    fn place_for_shell(&self) -> Result<Option<Arc<RemoteSession>>, &'static str> {
+    pub(super) fn place_for_shell(&self) -> Result<Option<Arc<RemoteSession>>, &'static str> {
         let t = crate::i18n::t;
         let panel = self.active_panel();
         if self.trash_views[self.active].is_some() {

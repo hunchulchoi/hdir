@@ -98,10 +98,14 @@ fn terminal_suspend_failure_is_reported() {
 #[test]
 fn f4_on_dir_or_parent_queues_nothing() {
     let (_t, mut app) = fixture();
-    press(&mut app, KeyCode::F(4));
-    cursor_to(&mut app, "adir");
-    press(&mut app, KeyCode::F(4));
-    assert!(!app.has_pending_edit() && app.status.is_none());
+    for name in ["..", "adir"] {
+        app.status = None;
+        cursor_to(&mut app, name);
+        press(&mut app, KeyCode::F(4));
+        assert!(!app.has_pending_edit(), "{name}");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.starts_with("파일에 커서를"), "{name}: {said}");
+    }
 }
 
 #[cfg(unix)]

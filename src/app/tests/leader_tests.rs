@@ -446,7 +446,7 @@ fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
         };
         for ctx in [Context::Panel, Context::Viewer] {
             let l = empty(ctx);
-            let section = help_section(&l, ctx).unwrap();
+            let section = help_section(&l, ctx, &|_| false).unwrap();
             assert!(
                 section
                     .rows

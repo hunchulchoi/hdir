@@ -29,16 +29,6 @@ const TREE_RECENT: usize = 10;
 impl App {
     /// Alt+F10: the folders around the active panel's folder.
     pub(super) fn open_tree(&mut self) {
-        if self.active_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
-                    "The directory tree is not available on remote panels yet",
-                )
-                .into(),
-            );
-            return;
-        }
         self.status = None;
         self.invalidate_probe();
         self.stop_walk();

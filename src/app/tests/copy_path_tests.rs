@@ -208,7 +208,8 @@ fn the_parent_entry_alone_copies_nothing() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(fake.calls.lock().unwrap().is_empty());
     assert!(app.take_osc52().is_none());
-    assert_eq!(app.status, None);
+    let said = app.status.unwrap_or_default();
+    assert!(said.starts_with("고른 항목이 없음"), "{said}");
 }
 
 #[test]

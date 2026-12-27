@@ -50,13 +50,7 @@ impl App {
             return;
         }
         let runner: Arc<dyn Runner> = match &self.panels[self.active].location {
-            Location::Remote(session) => {
-                if !session.is_alive() {
-                    self.status = Some(disconnected_msg().into());
-                    return;
-                }
-                Arc::new(RemoteRunner::new(Arc::clone(session)))
-            }
+            Location::Remote(session) => Arc::new(RemoteRunner::new(Arc::clone(session))),
             _ => self
                 .packages_local
                 .clone()

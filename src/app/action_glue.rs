@@ -5,6 +5,11 @@ use super::*;
 impl App {
     /// Run a panel-context action.
     pub(super) fn panel_action(&mut self, action: Action) {
+        // what the menus show dim, with the reason they give
+        if let Some(why) = self.why_not(Context::Panel, action) {
+            self.status = Some(why);
+            return;
+        }
         // another window takes its place
         use Action as A;
         if matches!(
@@ -21,41 +26,7 @@ impl App {
             self.faillog = None;
         }
         let page = self.page_height.max(1);
-        if let Some(block) = archive_block(
-            action,
-            self.active_panel().location.is_archive(),
-            self.other_panel().location.is_archive(),
-        ) {
-            self.status = Some(match block {
-                ArchiveBlock::ReadOnly => archive_read_only(),
-                ArchiveBlock::Unsupported => archive_unsupported(),
-            });
-            return;
-        }
-        if let Some(block) = crate::feed::list_block(
-            action,
-            self.active_panel().is_list(),
-            self.other_panel().is_list(),
-        ) {
-            self.status = Some(match block {
-                crate::feed::ListBlock::NotAFolder => crate::i18n::t(
-                    "찾기 목록은 폴더가 아님: 여기에 만들거나 복사해 넣을 수 없음",
-                    "A found-files list is not a folder: nothing can be made or put in it",
-                )
-                .into(),
-                crate::feed::ListBlock::Unsupported => crate::i18n::t(
-                    "찾기 목록에서는 지원하지 않음",
-                    "Not supported on a found-files list",
-                )
-                .into(),
-            });
-            return;
-        }
         let remote_here = self.active_panel().location.is_remote();
-        if action == Action::TrashView && remote_here {
-            self.status = Some(crate::i18n::t("원격: 휴지통 없음", "Remote: no trash").into());
-            return;
-        }
         match action {
             Action::CancelJob => {
                 // a cleanup's move is cancelled in its window or the list only
@@ -116,25 +87,6 @@ impl App {
             Action::NewFile => self.open_new_file(),
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
-            // the trash view has it (F7 there)
-            Action::EmptyTrash => {
-                self.status = Some(
-                    crate::i18n::t(
-                        "휴지통 보기(Alt+F8)에서 비울 수 있음",
-                        "Empty it from the trash view (Alt+F8)",
-                    )
-                    .into(),
-                );
-            }
-            Action::SelectOlder => {
-                self.status = Some(
-                    crate::i18n::t(
-                        "휴지통 보기(Alt+F8)에서 쓸 수 있음",
-                        "Available in the trash view (Alt+F8)",
-                    )
-                    .into(),
-                );
-            }
             Action::Delete => self.open_trash(),
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(),
@@ -285,7 +237,10 @@ impl App {
                 self.active_panel_mut().select_all();
                 self.selection_status();
             }
-            Action::Confirm
+            // (refused above, with the reason)
+            Action::EmptyTrash
+            | Action::SelectOlder
+            | Action::Confirm
             | Action::Cancel
             | Action::FollowPause
             | Action::FollowFilter
@@ -331,16 +286,6 @@ impl App {
     /// the cursor, the cursor on it.
     fn show_entry_folder(&mut self) {
         let panel = self.active_panel();
-        if !panel.is_list() {
-            self.status = Some(
-                crate::i18n::t(
-                    "찾기 목록에서만 쓸 수 있음",
-                    "Only for a list of found files",
-                )
-                .into(),
-            );
-            return;
-        }
         let Some(e) = panel.current() else {
             return;
         };
