@@ -823,6 +823,22 @@ mod moving {
         assert!(link.file_type().is_symlink());
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn one_file_under_two_names_is_not_written_into_itself() {
+        let (l, r, mut app) = pair(&[(".env", "A=new\n")], &[("other.env", "A=old\n")]);
+        std::os::unix::fs::symlink(l.path().join(".env"), r.path().join(".env")).unwrap();
+        app.reload_panel(1, None);
+        settle(&mut app);
+        point(&mut app, ".env", ".env");
+        ctrl_k(&mut app);
+        app.mono = fake_mono;
+        draw_text(&mut app, 80, 24);
+        refused(&mut app, '>', "같은 파일");
+        refused(&mut app, '<', "같은 파일");
+        assert_eq!(read(&l, ".env"), "A=new\n");
+    }
+
     /// A write that waits until it is told to go.
     struct Gated(Mutex<mpsc::Receiver<()>>);
 

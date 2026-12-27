@@ -226,8 +226,21 @@ fn active<'a>(doc: &'a EnvDoc, name: &str) -> Vec<(usize, &'a str)> {
         .collect()
 }
 
+/// The active lines of all other names, in order.
+fn others<'a>(doc: &'a EnvDoc, name: &str) -> Vec<(&'a str, &'a str)> {
+    doc.items
+        .iter()
+        .filter_map(|item| match item {
+            LineKind::Entry { key, value, .. } if key != name => {
+                Some((key.as_str(), value.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// `target` with the variable `name` of `source` in it: the last active line
-/// gets the value, else the line of `source` is added at the end. Into a
+/// gets the value as `source` writes it, else the line of `source` is added at the end. Into a
 /// `template` only a missing name goes, as `KEY=`. `Err`: why not (never with
 /// a value).
 pub fn put(source: &EnvDoc, target: &EnvDoc, name: &str, template: bool) -> Result<Put, String> {
@@ -259,7 +272,10 @@ pub fn put(source: &EnvDoc, target: &EnvDoc, name: &str, template: bool) -> Resu
     let mut next = target.clone();
     let how = match last {
         Some((at, _)) => {
-            next.update_entry(at, name, value)?;
+            if let Some(why) = next.edit_refusal(at) {
+                return Err(why);
+            }
+            next.take_value(at, source, from).ok_or_else(unwritable)?;
             How::Replace
         }
         None => {
@@ -274,9 +290,15 @@ pub fn put(source: &EnvDoc, target: &EnvDoc, name: &str, template: bool) -> Resu
         }
     };
     let text = next.serialize();
-    // what is read back has to be what was compared
+    if text.len() as u64 > crate::env_run::MAX_BYTES {
+        return Err(crate::env_run::too_large());
+    }
+    // what is read back has to be what was compared, and the rest as it was
     let want = if template { "" } else { value };
-    if active(&EnvDoc::parse(&text), name).last().map(|a| a.1) != Some(want) {
+    let read = EnvDoc::parse(&text);
+    if active(&read, name).last().map(|a| a.1) != Some(want)
+        || others(&read, name) != others(target, name)
+    {
         return Err(unwritable());
     }
     let commented = last.is_none()
@@ -535,6 +557,58 @@ mod tests {
             assert!(why.contains(want), "{source:?} {target:?}: {why}");
             assert!(!why.contains("hush"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_value_is_put_as_its_own_file_writes_it() {
+        for (source, target, want) in [
+            // plain text there: no variable here
+            ("A='ab$cdef'", "A=\"${OLD}\" # c\n", "A='ab$cdef' # c\n"),
+            ("A=\"p\\$HOME\"", "A=$OLD\n", "A=\"p\\$HOME\"\n"),
+            // a variable or a command there: here too
+            ("A=\"${HOST}:80\"", "A='x'\n", "A=\"${HOST}:80\"\n"),
+            ("A=$HOST", "export A=\"x\"\n", "export A=$HOST\n"),
+            ("A=\"`date`\" # why", "A=1\n", "A=\"`date`\"\n"),
+            ("A=~/x", "A='y'\r\n", "A=~/x\r\n"),
+            ("A = 'x y'", "A=1", "A='x y'"),
+            // what a shell would not take without quotes gets them
+            ("A = x y # c", "A=1", "A='x y'"),
+            ("A=it's", "A=1", "A=\"it's\""),
+            (
+                "A=http://x/?a=1&b=2",
+                "A=\"1\" # c",
+                "A='http://x/?a=1&b=2' # c",
+            ),
+            ("A=a\\b", "A=1", "A='a\\b'"),
+            ("A=a#b", "A=1", "A='a#b'"),
+            // (with a variable in it only as it stands does it mean the same)
+            ("A=$HOST x", "A=1", "A=$HOST x"),
+        ] {
+            let got = moved(source, target, false).unwrap();
+            assert_eq!(got.0, want, "{source:?} {target:?}");
+        }
+    }
+
+    #[test]
+    fn put_is_refused_when_another_name_would_change_by_it() {
+        // the added line would end the noted key: `abcD=` would be its last
+        // line and no variable any more
+        let target = "# -----BEGIN X-----\nB=1\nabcD=\nC=2\n";
+        let left = "A=\"-----END Q-----\"";
+        assert!(rows(target, "").iter().any(|r| r.name == "abcD"));
+        let why = moved(left, target, false).unwrap_err();
+        assert!(why.contains("그대로 옮길 수 없는"), "{why}");
+    }
+
+    #[test]
+    fn put_does_not_make_a_file_that_is_too_large_to_be_read_again() {
+        let max = crate::env_run::MAX_BYTES as usize;
+        let full = |n: usize| format!("B={}\n", "x".repeat(n - 3));
+        let add = "A=12345\n";
+        let fits = full(max - add.len());
+        assert_eq!(moved(add, &fits, false).unwrap().0.len(), max);
+        let why = moved(add, &full(max - add.len() + 1), false).unwrap_err();
+        assert!(why.contains("1 MiB"), "{why}");
     }
 
     #[test]

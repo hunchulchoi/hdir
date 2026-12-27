@@ -239,8 +239,8 @@ impl Dialog {
     /// Only `y` answers yes, and at once: Enter takes the highlighted button,
     /// which stays the last one (no arrows move it), `n` and Esc are no, and
     /// every other key is nothing. A click on a button presses it. A
-    /// [`guarded`](Self::guarded) one takes no `y` out of a burst of keys
-    /// (pasted text).
+    /// [`guarded`](Self::guarded) one takes neither right after it came up,
+    /// nor a `y` out of a burst of keys (pasted text).
     pub fn only_y(mut self) -> Self {
         if let Dialog::Choice { only_y, .. } = &mut self {
             *only_y = true;
@@ -456,7 +456,10 @@ impl Dialog {
                     return match key.code {
                         KeyCode::Char('y' | 'Y') if !combo && settled => DialogResult::Chosen(0),
                         KeyCode::Char('n' | 'N') if !combo => DialogResult::Cancelled,
-                        KeyCode::Enter => DialogResult::Chosen(*selected),
+                        // (a click on yes comes as its Enter)
+                        KeyCode::Enter if *selected != 0 || settled => {
+                            DialogResult::Chosen(*selected)
+                        }
                         _ => DialogResult::Pending,
                     };
                 }
@@ -1435,6 +1438,29 @@ mod tests {
         clicked.choose(0, id);
         assert_eq!(
             clicked.handle_key(KeyEvent::from(KeyCode::Enter)),
+            DialogResult::Chosen(0)
+        );
+        // right after the question came up neither is an answer
+        let mut early = new().guarded(SETTLE_MS);
+        early.note_key(1_000);
+        let id = early.id();
+        early.choose(0, id);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert_eq!(
+            early.handle_key_at(enter, Some(1_100)),
+            DialogResult::Pending
+        );
+        // (what the mouse does then: a later Enter is Cancel again)
+        early.refused(1, id);
+        let mut later = early.clone();
+        assert_eq!(
+            later.handle_key_at(enter, Some(9_000)),
+            DialogResult::Chosen(1)
+        );
+        let y = KeyEvent::from(KeyCode::Char('y'));
+        assert_eq!(early.handle_key_at(y, Some(1_200)), DialogResult::Pending);
+        assert_eq!(
+            early.handle_key_at(y, Some(1_200 + SETTLE_MS)),
             DialogResult::Chosen(0)
         );
     }

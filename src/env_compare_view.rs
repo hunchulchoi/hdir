@@ -68,6 +68,8 @@ struct Read {
     hash: ContentHash,
     /// No value ever goes into it.
     template: bool,
+    /// The local file itself, behind any links.
+    real: Option<PathBuf>,
 }
 
 /// Never the text.
@@ -145,6 +147,9 @@ fn load(source: &Source) -> Result<Read, String> {
             doc: EnvDoc::parse(&text),
             hash,
             template: is_template(source),
+            real: (source.session.is_none())
+                .then(|| std::fs::canonicalize(&source.path).ok())
+                .flatten(),
         })
         .ok_or_else(|| t("텍스트(UTF-8) 파일이 아님", "Not a text (UTF-8) file").into())
 }
@@ -261,6 +266,7 @@ impl EnvCompareView {
             doc: EnvDoc::parse(text),
             hash: ContentHash::of(text.as_bytes()),
             template: false,
+            real: None,
         };
         let report = Report::new(side(left), side(right));
         EnvCompareView::new(labels.map(clean), State::Ready(Box::new(report)), mask)
@@ -338,6 +344,10 @@ impl EnvCompareView {
                 "Cannot write to a file on a server yet",
             )
             .into());
+        }
+        let [left, right] = &report.sides;
+        if left.real.is_some() && left.real == right.real {
+            return Err(t("양쪽이 같은 파일임", "Both are the same file").into());
         }
         let side = &report.sides[to];
         let put = env_compare::put(&report.sides[from].doc, &side.doc, &row.name, side.template)?;
