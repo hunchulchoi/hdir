@@ -767,8 +767,8 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
     use std::io::{Read, Write};
     // one handle: the copy gets the access of the very file it is of
     let dir = crate::config::real_dir(dir)?;
-    let src = crate::config::real_config_path(&dir.join(file))?;
-    let mut src = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let from = crate::config::real_config_path(&dir.join(file))?;
+    let mut src = std::fs::File::open(&from).map_err(|e| e.to_string())?;
     let meta = src.metadata().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -781,8 +781,8 @@ pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
         let to = dir.join(name);
         match crate::platform::create_private_file(&to) {
             Ok(mut f) => {
-                let written = f
-                    .write_all(&bytes)
+                let written = crate::platform::keep_rules(&to, &from)
+                    .and_then(|()| f.write_all(&bytes))
                     .and_then(|()| crate::platform::same_access(&f, &meta))
                     .and_then(|()| f.sync_all());
                 drop(f);
