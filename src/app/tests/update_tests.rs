@@ -1029,6 +1029,36 @@ fn a_claim_without_a_window_is_no_secret() {
     NOW.set(start);
 }
 
+/// A check that is due at the same time reads the file first.
+#[test]
+fn a_claim_is_answered_also_when_the_check_was_faster() {
+    let start = NOW.get();
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    while !t.app.update_claiming() {
+        t.app.tick();
+    }
+    let answer = t.app.hang_the_claim();
+    kept_quiet(&t, &format!("{} 0.1.3", start + 120));
+    // the check brings what the claim itself has written
+    t.app.update.as_mut().unwrap().read_back(start + 120);
+    t.app.tick();
+    answer.send(None).unwrap();
+    t.app.tick();
+    assert!(!t.app.update_claiming());
+    assert!(told(&t.app).is_some(), "its own mark does not keep it away");
+    // the same with a "never" of another one
+    let mut t = by_itself(BREW, &formula("0.1.3"));
+    while !t.app.update_claiming() {
+        t.app.tick();
+    }
+    let answer = t.app.hang_the_claim();
+    t.app.update.as_mut().unwrap().read_back(u64::MAX);
+    t.app.tick();
+    answer.send(Some(u64::MAX)).unwrap();
+    t.app.tick();
+    assert!(!t.app.update_claiming() && told(&t.app).is_none());
+}
+
 /// The folder of the shared file does not answer.
 #[test]
 fn a_claim_that_hangs_holds_the_window_up_for_seconds_only() {

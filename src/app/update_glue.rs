@@ -122,6 +122,12 @@ fn check_failed_msg() -> String {
 
 #[cfg(test)]
 impl Updates {
+    /// What a check found in the shared file.
+    pub(super) fn read_back(&mut self, until: u64) {
+        let version = Version::parse("0.1.3").unwrap();
+        self.quiet = Some(Quiet { version, until });
+    }
+
     pub(super) fn not_quiet(&self) -> bool {
         self.quiet.is_none()
     }
@@ -359,6 +365,8 @@ impl App {
     /// whichever hdir that was.
     fn show_new_version(&mut self) -> bool {
         let now = self.unix_now();
+        // first of all: nothing below may leave the answer lying there
+        self.take_claim();
         let last = self.last_input.unwrap_or(self.mono_epoch);
         let idle = (self.mono)().saturating_duration_since(last);
         let wanted = self.settings.update.check;
@@ -373,11 +381,10 @@ impl App {
         // (what the file says since may be only that it is ours)
         let quiet =
             (u.quiet).is_some_and(|q| q.holds(version, now) && !(ours && q.until != u64::MAX));
-        if quiet
-            || idle < u.idle_wait
-            || !self.new_version_may_ask()
-            || !(ours || self.claim_new_version(version, now))
-        {
+        if quiet || idle < u.idle_wait || !self.new_version_may_ask() {
+            return false;
+        }
+        if !ours && !self.claim_new_version(version, now) {
             return false;
         }
         let Some(offer) = self.update_offer(version, how) else {
@@ -418,8 +425,9 @@ impl App {
         true
     }
 
-    /// Whether this hdir is the one to tell of `version`: a worker looks into
-    /// the file that all of this installation share.
+    /// Asks whether this hdir is the one to tell of `version`: a worker looks
+    /// into the file that all of this installation share. `true`: there is
+    /// none, nobody has to be asked.
     fn claim_new_version(&mut self, version: Version, now: u64) -> bool {
         let mono = (self.mono)();
         let Some(u) = self.update.as_mut() else {
@@ -428,43 +436,46 @@ impl App {
         let Some(file) = u.quiet_file.clone() else {
             return true;
         };
-        let good = now.saturating_add(CLAIM_SECS);
-        let (said, good) = match &u.claim {
-            // (one that nobody looked at for long is asked again)
-            Claim::Asked(v, since, good, rx) if *v == version && now < *good => {
-                let said = match rx.try_recv() {
-                    Ok(said) => said,
-                    // (a folder that does not answer: told without it)
-                    Err(TryRecvError::Empty) => {
-                        if mono.saturating_duration_since(*since) < CLAIM_WAIT {
-                            return false;
-                        }
-                        None
-                    }
-                    Err(TryRecvError::Disconnected) => None,
-                };
-                (said, *good)
-            }
-            _ => {
-                let (tx, rx) = mpsc::channel();
-                // without a thread the receiver says so on the next tick
-                drop(
-                    std::thread::Builder::new()
-                        .name("hdir-update-claim".into())
-                        .spawn(move || tx.send(crate::update::claim(&file, version, now))),
-                );
-                u.claim = Claim::Asked(version, mono, good, rx);
-                return false;
-            }
-        };
-        match said {
-            Some(until) => {
-                u.claim = Claim::No;
-                u.quiet = Some(Quiet { version, until });
-            }
-            None => u.claim = Claim::Ours(version, good),
+        if matches!(u.claim, Claim::Asked(v, ..) if v == version) {
+            return false;
         }
-        said.is_none()
+        let (tx, rx) = mpsc::channel();
+        // without a thread the receiver says so on the next tick
+        drop(
+            std::thread::Builder::new()
+                .name("hdir-update-claim".into())
+                .spawn(move || tx.send(crate::update::claim(&file, version, now))),
+        );
+        let good = now.saturating_add(CLAIM_SECS);
+        u.claim = Claim::Asked(version, mono, good, rx);
+        false
+    }
+
+    /// What the worker of [`App::claim_new_version`] found, once it is there.
+    fn take_claim(&mut self) {
+        let mono = (self.mono)();
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        let Claim::Asked(version, since, good, rx) = &u.claim else {
+            return;
+        };
+        let said = match rx.try_recv() {
+            Ok(said) => said,
+            // (a folder that does not answer: told without it)
+            Err(TryRecvError::Empty) if mono.saturating_duration_since(*since) < CLAIM_WAIT => {
+                return;
+            }
+            Err(_) => None,
+        };
+        let (version, good) = (*version, *good);
+        u.claim = match said {
+            Some(until) => {
+                u.quiet = Some(Quiet { version, until });
+                Claim::No
+            }
+            None => Claim::Ours(version, good),
+        };
     }
 
     /// Nothing else is open, runs or has a key or the mouse.
