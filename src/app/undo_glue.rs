@@ -16,13 +16,20 @@ impl App {
 
     /// Ctrl+Z: pop the latest op here, reverse it on a worker; the result is
     /// applied (status, retry, reload) from [`App::tick`].
-    pub(super) fn undo(&mut self) {
+    /// Why there is nothing to undo now.
+    pub(super) fn why_no_undo(&self) -> Option<String> {
         if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+        }
+        (self.undo.is_empty()).then(|| crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into())
+    }
+
+    pub(super) fn undo(&mut self) {
+        if let Some(why) = self.why_no_undo() {
+            self.status = Some(why);
             return;
         }
         let Some(op) = self.undo.pop() else {
-            self.status = Some(crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into());
             return;
         };
         // saying that nothing brings a permanent delete back is no failure

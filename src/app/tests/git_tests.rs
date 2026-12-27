@@ -1172,3 +1172,153 @@ fn the_mouse_goes_to_a_row_of_the_git_window() {
     let mut app = open(tmp.path());
     super::mouse::rows_take_the_cursor(&mut app, 4);
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+#[cfg(test)]
+mod why_not {
+    use super::*;
+    use crate::leader::Cmd::{self, Action as Act, Key, Letter};
+
+    const CMDS: [Cmd; 8] = [
+        Key(2),
+        Key(7),
+        Key(8),
+        Letter('c'),
+        Letter('m'),
+        Letter('u'),
+        Act(Action::ShowFolder),
+        Act(Action::Edit),
+    ];
+    const NOTHING: &str = "커서에 항목이 없음";
+    const READING: &str = "목록을 읽는 중: 잠시 뒤에 다시";
+    const SWITCH: &str = "브랜치 전환은 브랜치 목록(b), 꺼내기는 stash 목록(s)에서만 됨";
+
+    #[track_caller]
+    fn check(app: &App, state: &str, want: [Option<&str>; 8]) {
+        for (cmd, want) in CMDS.iter().zip(want) {
+            let got = app.why_not_cmd(Context::Git, *cmd);
+            assert_eq!(got.as_deref(), want, "{state}: {cmd:?}");
+        }
+        for cmd in [
+            Key(5),
+            Letter('g'),
+            Letter('h'),
+            Act(Action::Filter),
+            Act(Action::Quit),
+        ] {
+            assert_eq!(app.why_not_cmd(Context::Git, cmd), None, "{state}: {cmd:?}");
+        }
+    }
+
+    fn open(dir: &std::path::Path) -> App {
+        let mut app = app_at(dir);
+        app.panel_action(Action::Git);
+        app
+    }
+
+    #[test]
+    fn why_not_the_git_menu_table() {
+        let Some(repo) = repo() else {
+            return;
+        };
+        write(repo.path(), "a.txt", "one\n");
+        commit_all(repo.path(), "first");
+        let mut app = open(repo.path());
+        let r = Some(READING);
+        check(&app, "loading", [r, r, r, r, r, Some(SWITCH), r, r]);
+        loaded(&mut app);
+        let n = Some(NOTHING);
+        let stage = Some("stage할 바뀐 파일이 없음 (추적 안 하는 파일은 그 줄이나 제목에서 t)");
+        check(&app, "clean", [n, stage, n, None, None, Some(SWITCH), n, n]);
+        // the history: a commit is no file
+        press(&mut app, KeyCode::Char('h'));
+        loaded(&mut app);
+        let st = Some("stage와 커밋은 변경 목록(g)에서만 됨");
+        check(
+            &app,
+            "history",
+            [
+                st,
+                st,
+                Some("버리기는 변경(g)과 stash(s) 목록에서만 됨"),
+                st,
+                st,
+                Some(SWITCH),
+                Some("파일 목록에서만 됨: Enter로 들어가기"),
+                Some("편집은 변경 목록에서만 됨"),
+            ],
+        );
+
+        write(repo.path(), "a.txt", "two\n");
+        let mut app = open(repo.path());
+        loaded(&mut app);
+        check(
+            &app,
+            "changed",
+            [None, None, None, None, None, Some(SWITCH), None, None],
+        );
+        app.git.as_mut().unwrap().writing = Some(String::new());
+        let w = Some("앞의 일이 아직 끝나지 않음 (Esc 멈춤)");
+        check(&app, "writing", [w, w, w, w, w, Some(SWITCH), None, None]);
+    }
+
+    #[test]
+    fn why_not_the_git_menu_where_no_repository_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = open(tmp.path());
+        loaded(&mut app);
+        let r = Some("이 폴더는 git 저장소가 아닙니다");
+        check(&app, "no repository", [r, r, r, r, r, Some(SWITCH), r, r]);
+    }
+
+    /// The window was closed and opened again while its git ran.
+    #[test]
+    fn why_not_the_git_menu_while_the_git_before_runs() {
+        let Some(repo) = repo() else {
+            return;
+        };
+        write(repo.path(), "a.txt", "one\n");
+        commit_all(repo.path(), "first");
+        write(repo.path(), "a.txt", "two\n");
+        let mut app = crate::app::tests::git_pane_writes::open(repo.path());
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.git_write.running());
+        app.git.as_mut().unwrap().writing = None;
+        let got = app.why_not_cmd(Context::Git, Key(2));
+        assert_eq!(got.as_deref(), Some("앞의 git이 아직 끝나지 않음"));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.status, got);
+        crate::app::tests::git_pane_writes::done(&mut app);
+    }
+
+    #[test]
+    fn why_not_a_dim_git_entry_only_says_why_and_a_bright_one_works() {
+        let Some(repo) = repo() else {
+            return;
+        };
+        write(repo.path(), "a.txt", "one\n");
+        commit_all(repo.path(), "first");
+        let mut app = open(repo.path());
+        loaded(&mut app);
+        for (key, cmd) in [
+            ('t', Key(2)),
+            ('a', Key(7)),
+            ('d', Key(8)),
+            ('u', Letter('u')),
+            ('o', Act(Action::ShowFolder)),
+            ('e', Act(Action::Edit)),
+        ] {
+            let why = app.why_not_cmd(Context::Git, cmd);
+            assert!(why.is_some(), "{key}");
+            app.status = None;
+            press(&mut app, KeyCode::Char('\\'));
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(app.status, why, "{key}");
+            assert!(app.dialog.is_none() && app.git.is_some(), "{key}");
+        }
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.dialog.is_some(), "the remote is asked about");
+    }
+}

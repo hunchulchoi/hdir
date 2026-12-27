@@ -23,7 +23,7 @@ use crate::docker::{Container, Op, State};
 use crate::docker_run::{ListResult, Lister, Transport, run_op};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::leader::Leader;
+use crate::leader::{Cmd, Leader};
 use crate::ports_view::is_cursor_action;
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -405,6 +405,15 @@ impl DockerPane {
             }
             KeyCode::Esc => self.back(),
             KeyCode::Char('q') => Outcome::Close,
+            code => return self.asks(code),
+        };
+        Some(out)
+    }
+
+    /// What a key for one container asks for, or why it does nothing:
+    /// nothing is changed by finding out.
+    fn asks(&self, code: KeyCode) -> Option<Outcome> {
+        Some(match code {
             KeyCode::Char('t' | ' ') => self.toggle_request(),
             KeyCode::F(2) => self.start_request(),
             KeyCode::F(4) => self.stop_request(),
@@ -412,8 +421,32 @@ impl DockerPane {
             KeyCode::F(6) => self.exec_request(),
             KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.remove_request(),
             _ => return None,
+        })
+    }
+
+    /// Why a command of the leader menu does nothing now.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        let out = match cmd {
+            Cmd::Letter('o') => return self.why_no_places(),
+            Cmd::Letter('s') => return self.why_no_stacks(),
+            Cmd::Action(Action::Delete) => Some(self.remove_request()),
+            Cmd::Action(Action::Enter) => return self.why_no_enter(),
+            _ => cmd.key_code().and_then(|code| self.asks(code)),
         };
-        Some(out)
+        notice_of(out?)
+    }
+
+    /// What is said where there is no row.
+    fn no_rows(&self) -> String {
+        if let Some(e) = &self.error {
+            sanitize(e)
+        } else if self.loading {
+            t("읽는 중…", "Loading…").into()
+        } else if !self.filter.is_empty() {
+            t("일치하는 항목 없음", "Nothing matches").into()
+        } else {
+            t("컨테이너가 없음", "No containers").into()
+        }
     }
 
     /// Esc: the filter first, then the window.
@@ -496,7 +529,7 @@ impl DockerPane {
                 id: c.id.clone(),
                 name: c.name.clone(),
             },
-            None => Outcome::None,
+            None => Outcome::Notice(self.no_rows()),
         }
     }
 
@@ -598,6 +631,14 @@ impl Drop for Flight {
     fn drop(&mut self) {
         let mut all = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|k| *k != self.0);
+    }
+}
+
+/// The reason, when what a key would ask for is one.
+fn notice_of(out: Outcome) -> Option<String> {
+    match out {
+        Outcome::Notice(why) => Some(why),
+        _ => None,
     }
 }
 
@@ -866,15 +907,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     }
     if pane.order.is_empty() {
         let mut msgs: Vec<String> = Vec::new();
-        if let Some(e) = &pane.error {
-            msgs.push(e.clone());
-        } else if pane.loading {
-            msgs.push(t("읽는 중…", "Loading…").into());
-        } else if !pane.filter.is_empty() {
-            msgs.push(t("일치하는 항목 없음", "Nothing matches").into());
-        } else {
-            msgs.push(t("컨테이너가 없음", "No containers").into());
-        }
+        msgs.push(pane.no_rows());
         msgs.extend(pane.notes.iter().cloned());
         for m in msgs.iter().take(body) {
             lines.push(Text::styled(
@@ -1410,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_listed_the_action_keys_do_nothing() {
+    fn with_nothing_listed_the_action_keys_only_say_why() {
         let f = Fake::listing("");
         let mut p = pane_over(&f);
         for k in [
@@ -1421,7 +1454,8 @@ mod tests {
             KeyCode::F(6),
             KeyCode::F(8),
         ] {
-            assert_eq!(press(&mut p, key(k)), Outcome::None, "{k:?}");
+            let why = Outcome::Notice("컨테이너가 없음".into());
+            assert_eq!(press(&mut p, key(k)), why, "{k:?}");
         }
     }
 

@@ -336,13 +336,7 @@ impl App {
             return;
         };
         if self.git_write.running() {
-            self.status = Some(
-                t(
-                    "앞의 git이 아직 끝나지 않음",
-                    "The git before has not ended",
-                )
-                .into(),
-            );
+            self.status = Some(crate::git_view::before_runs().into());
             return;
         }
         self.status = None;

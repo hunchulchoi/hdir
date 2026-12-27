@@ -2589,3 +2589,129 @@ fn packages_question_about_sending_keeps_the_new_version_window_away() {
     press(&mut app, KeyCode::Char('n'));
     assert!(app.new_version_may_ask());
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+const WHY_LETTERS: [char; 11] = ['u', 'U', 'd', 'R', 'I', 'm', 'a', 'A', 'i', 'y', 's'];
+
+fn why(app: &App, c: char) -> Option<String> {
+    app.why_not_cmd(Context::Packages, crate::leader::Cmd::Letter(c))
+}
+
+fn why_details(app: &App) -> Option<String> {
+    let enter = crate::leader::Cmd::Action(Action::Enter);
+    app.why_not_cmd(Context::Packages, enter)
+}
+
+/// The reason of each letter of [`WHY_LETTERS`], then of the details.
+#[track_caller]
+fn why_check(app: &App, state: &str, want: [Option<&str>; 12]) {
+    for (c, want) in WHY_LETTERS.iter().zip(want) {
+        assert_eq!(why(app, *c).as_deref(), want, "{state}: {c}");
+    }
+    assert_eq!(why_details(app).as_deref(), want[11], "{state}: details");
+}
+
+#[test]
+fn why_not_the_packages_menu_table() {
+    with_lang(Lang::Ko, || {
+        const SEARCH_FIRST: Option<&str> = Some("설치는 i로 검색한 결과에서 I");
+        const ONE: Option<&str> = Some("다른 패키지 관리자가 없음");
+        let (_f, _t, mut app) = open();
+        let n = None;
+        why_check(
+            &app,
+            "a newer one",
+            [n, n, n, n, SEARCH_FIRST, ONE, n, n, n, n, n, n],
+        );
+        press(&mut app, KeyCode::Down);
+        let current = Some("새 버전이 없음: wget");
+        why_check(
+            &app,
+            "up to date",
+            [current, n, n, n, SEARCH_FIRST, ONE, n, n, n, n, n, n],
+        );
+        // a change being worked out (no tick: nothing comes of it)
+        press(&mut app, KeyCode::Char('d'));
+        let w = Some("앞의 확인이 아직 끝나지 않음");
+        why_check(&app, "checking", [w, w, w, w, w, ONE, n, n, n, n, n, n]);
+
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(FakeBrew::brew(&[], &[]));
+        app.panel_action(Action::Packages);
+        let l = Some("읽는 중…");
+        why_check(&app, "loading", [l, l, l, l, l, l, n, l, l, l, n, l]);
+        read(&mut app);
+        let e = Some("설치된 패키지가 없음");
+        why_check(
+            &app,
+            "empty",
+            [e, n, e, n, SEARCH_FIRST, ONE, n, n, n, e, n, e],
+        );
+    });
+}
+
+#[test]
+fn why_not_a_dim_packages_entry_only_says_why_and_a_bright_one_works() {
+    with_lang(Lang::Ko, || {
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(FakeBrew::brew(&[], &[]));
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        for key in ['u', 'd', 'm', 'I', 'y'] {
+            let why = why(&app, key).expect("dim");
+            press(&mut app, KeyCode::Char('\\'));
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.dialog.is_none(), "{key}");
+            let text = draw_text(&mut app, 120, 30);
+            // (the line above the list is where a key's answer goes)
+            assert!(text.contains(&format!("! {why}")), "{key}: {why}\n{text}");
+            assert!(!app.packages.as_ref().unwrap().checking(), "{key}");
+        }
+        let (_f, _t, mut app) = open();
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.packages.as_ref().unwrap().checking(), "worked out");
+    });
+}
+
+/// The text of a run that failed is not what a key on no row may take away.
+#[test]
+fn a_key_on_no_row_leaves_what_the_last_run_said() {
+    with_lang(Lang::Ko, || {
+        let (_f, _t, mut app) = env();
+        app.packages_local = Some(FakeBrew::brew(&[], &[]));
+        app.panel_action(Action::Packages);
+        read(&mut app);
+        let pane = app.packages.as_mut().unwrap();
+        pane.after_run(vec!["brew uninstall: 실패 '한 글'".into()], None);
+        read(&mut app);
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('y'),
+            KeyCode::Char('d'),
+            KeyCode::Char('i'),
+            KeyCode::Esc,
+        ] {
+            press(&mut app, code);
+            let text = draw_text(&mut app, 120, 30);
+            assert!(text.contains("실패 '한 글'"), "{code:?}\n{text}");
+        }
+    });
+}
+
+#[test]
+fn a_reload_while_the_list_is_read_keeps_what_was_said() {
+    with_lang(Lang::Ko, || {
+        let (_f, _t, mut app) = env();
+        app.panel_action(Action::Packages);
+        let pane = app.packages.as_mut().unwrap();
+        pane.tell(vec!["앞에서 한 말".into()]);
+        assert!(pane.loading());
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(why(&app, 'r'), None);
+        read(&mut app);
+        let text = draw_text(&mut app, 120, 30);
+        assert!(text.contains("앞에서 한 말"), "{text}");
+    });
+}

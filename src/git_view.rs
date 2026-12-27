@@ -28,6 +28,7 @@ use crate::git_switch::{self, To};
 use crate::git_trust::{self, Kind, Seal};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Cmd;
 use crate::theme::Theme;
 use crate::ui::{CARET, fit_width, tail_width};
 
@@ -58,6 +59,26 @@ pub enum Outcome {
     AskStop,
     /// Ask whether to fetch, pull or push.
     AskTalk,
+}
+
+/// A git that writes is asked for while another has not ended.
+pub fn before_runs() -> &'static str {
+    t(
+        "앞의 git이 아직 끝나지 않음",
+        "The git before has not ended",
+    )
+}
+
+/// What a key of the lists came to. The changes it would take are only
+/// named here: they are copied when the key is carried out.
+enum Taken {
+    Out(Outcome),
+    Stage {
+        verb: Verb,
+        chosen: Vec<usize>,
+        group: bool,
+    },
+    Discard(Vec<usize>),
 }
 
 fn notice(ko: &'static str, en: &'static str) -> Outcome {
@@ -519,13 +540,20 @@ impl GitPane {
         self.look.take().is_some() | self.late.take().is_some()
     }
 
-    /// Find out on a worker what comes of the key just pressed.
-    fn look(&mut self, find: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
-        if Arc::strong_count(&self.looking) > LOOKS {
-            return notice(
+    /// Too many workers still look at files.
+    fn why_no_look(&self) -> Option<Outcome> {
+        (Arc::strong_count(&self.looking) > LOOKS).then(|| {
+            notice(
                 "앞의 파일 확인이 아직 끝나지 않음 (디스크가 느리거나 답하지 않음)",
                 "Still looking at the files before (their disk is slow or does not answer)",
-            );
+            )
+        })
+    }
+
+    /// Find out on a worker what comes of the key just pressed.
+    fn look(&mut self, find: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
+        if let Some(why) = self.why_no_look() {
+            return why;
         }
         let (tx, rx) = mpsc::channel();
         let looking = Arc::clone(&self.looking);
@@ -927,22 +955,22 @@ impl GitPane {
     }
 
     /// `t`: stage what is under the cursor, or take it back.
-    fn toggle(&self) -> Outcome {
+    fn toggle(&self) -> Taken {
         if let Some(why) = self.not_now() {
-            return why;
+            return Taken::Out(why);
         }
         let page = self.here();
-        self.order(&page.chosen(), page.heading().is_some())
+        self.stage(page.chosen(), page.heading().is_some())
     }
 
     /// `a`: stage every tracked file that is shown. What is not tracked is
     /// staged from its line or heading: a secret gets in too easily.
-    fn stage_all(&self) -> Outcome {
+    fn stage_all(&self) -> Taken {
         if let Some(why) = self.not_now() {
-            return why;
+            return Taken::Out(why);
         }
         let Some(status) = self.status() else {
-            return Outcome::None;
+            return Taken::Out(self.nothing_here());
         };
         let changed: Vec<usize> = self
             .here()
@@ -954,12 +982,12 @@ impl GitPane {
             })
             .collect();
         if changed.is_empty() {
-            return notice(
+            return Taken::Out(notice(
                 "stage할 바뀐 파일이 없음 (추적 안 하는 파일은 그 줄이나 제목에서 t)",
                 "No changed file to stage (an untracked one: t on its line or heading)",
-            );
+            ));
         }
-        self.order(&changed, true)
+        self.stage(changed, true)
     }
 
     /// `m`: something with the remote.
@@ -995,44 +1023,53 @@ impl GitPane {
         let page = self.here();
         match (page.selected(), &page.data) {
             (Some(i), Some(Data::Stashes(list))) => Ok(&list.items[i]),
-            _ => Err(Outcome::None),
+            _ => Err(self.nothing_here()),
         }
+    }
+
+    /// What a key for a line says where there is none.
+    fn nothing_here(&self) -> Outcome {
+        if self.job.is_some() && self.here().data.is_none() {
+            return notice(
+                "목록을 읽는 중: 잠시 뒤에 다시",
+                "The list is being read: again in a moment",
+            );
+        }
+        notice("커서에 항목이 없음", "Nothing under the cursor")
     }
 
     /// The changes under the cursor, or below the heading: ask to discard them.
-    fn discard_changes(&self) -> Outcome {
+    fn discard_changes(&self) -> Taken {
         if let Some(why) = self.not_yet() {
-            return why;
+            return Taken::Out(why);
         }
         let page = self.here();
-        let Some(Data::Changes { status, stamps, .. }) = &page.data else {
-            return Outcome::None;
+        let Some(Data::Changes { status, .. }) = &page.data else {
+            return Taken::Out(Outcome::None);
         };
-        let (mut items, mut refusal) = (Vec::new(), None);
-        let chosen = page.chosen().len();
-        for i in page.chosen() {
+        let chosen = page.chosen();
+        let mut refusal = None;
+        for &i in &chosen {
             match git_discard::refusal(&status.items[i]) {
                 Some(why) => refusal = Some(why),
-                None => items.push((status.items[i].clone(), stamps.get(i).cloned().flatten())),
+                None => return Taken::Discard(chosen),
             }
         }
-        match (refusal, items.is_empty()) {
-            (Some(why), true) => Outcome::Notice(why),
-            (None, true) => Outcome::None,
-            // (below a heading: the others stay as they are)
-            _ => Outcome::Write(Box::new(Order {
-                skipped: chosen - items.len(),
-                partial: page.heading().is_some() && status.cut,
-                ..Order::discard(items)
-            })),
-        }
+        Taken::Out(match refusal {
+            Some(why) => Outcome::Notice(why),
+            None => self.nothing_here(),
+        })
     }
 
     /// `d`: drop the stash under the cursor, or discard changes.
-    fn discard(&self) -> Outcome {
+    fn discard(&self) -> Taken {
         if self.here().what == What::Changes {
             return self.discard_changes();
         }
+        Taken::Out(self.drop_stash())
+    }
+
+    fn drop_stash(&self) -> Outcome {
         if self.here().what != What::Stashes {
             return notice(
                 "버리기는 변경(g)과 stash(s) 목록에서만 됨",
@@ -1051,7 +1088,7 @@ impl GitPane {
             return why;
         }
         let Some(status) = self.status() else {
-            return Outcome::None;
+            return self.nothing_here();
         };
         let new = |i: &git::Item| i.section == Section::Untracked;
         if status.items.is_empty() && !status.cut {
@@ -1082,7 +1119,7 @@ impl GitPane {
         }
         let page = self.here();
         let (Some(i), Some(Data::Branches(list))) = (page.selected(), &page.data) else {
-            return Outcome::None;
+            return self.nothing_here();
         };
         let branch = &list.items[i];
         match git_switch::refusal(branch) {
@@ -1121,36 +1158,76 @@ impl GitPane {
         )
     }
 
-    /// `group`: chosen together, where submodules are left out.
-    fn order(&self, chosen: &[usize], group: bool) -> Outcome {
-        let Some(Data::Changes { status, stamps, .. }) = &self.here().data else {
-            return Outcome::None;
+    /// Whether these changes can be staged or taken back together, decided
+    /// without copying any. `group`: submodules are left out.
+    fn stage(&self, chosen: Vec<usize>, group: bool) -> Taken {
+        let Some(Data::Changes { status, .. }) = &self.here().data else {
+            return Taken::Out(Outcome::None);
         };
-        let mut items: Vec<_> = chosen
-            .iter()
-            .map(|&i| (status.items[i].clone(), stamps.get(i).cloned().flatten()))
-            .collect();
-        let Some((first, _)) = items.first() else {
-            return Outcome::None;
+        let Some(&first) = chosen.first() else {
+            return Taken::Out(self.nothing_here());
         };
-        let verb = match first.section {
+        let verb = match status.items[first].section {
             Section::Staged => Verb::Unstage,
             _ => Verb::Stage,
         };
-        let refusal = items.iter().find_map(|(item, _)| git_do::refusal(item));
-        let all = items.len();
-        if group {
-            items.retain(|(item, _)| git_do::refusal(item).is_none());
-        }
+        let mut refused = chosen
+            .iter()
+            .filter_map(|&i| git_do::refusal(&status.items[i]));
+        let refusal = refused.next();
+        let none_left = || {
+            chosen
+                .iter()
+                .all(|&i| git_do::refusal(&status.items[i]).is_some())
+        };
         match refusal {
-            Some(why) if !group || items.is_empty() => return Outcome::Notice(why),
-            _ => {}
+            Some(why) if !group || none_left() => Taken::Out(Outcome::Notice(why)),
+            _ => Taken::Stage {
+                verb,
+                chosen,
+                group,
+            },
         }
+    }
+
+    /// What a key does with what [`GitPane::line_key`] found: here the items
+    /// are copied.
+    fn carry(&self, taken: Taken) -> Outcome {
+        let data = &self.here().data;
+        let (chosen, verb, group) = match taken {
+            Taken::Out(out) => return out,
+            Taken::Stage {
+                verb,
+                chosen,
+                group,
+            } => (chosen, Some(verb), group),
+            Taken::Discard(chosen) => (chosen, None, self.here().heading().is_some()),
+        };
+        let Some(Data::Changes { status, stamps, .. }) = data else {
+            return Outcome::None;
+        };
+        let refused = |item: &git::Item| match verb {
+            Some(_) => group && git_do::refusal(item).is_some(),
+            None => git_discard::refusal(item).is_some(),
+        };
+        let items: Vec<_> = chosen
+            .iter()
+            .filter(|&&i| !refused(&status.items[i]))
+            .map(|&i| (status.items[i].clone(), stamps.get(i).cloned().flatten()))
+            .collect();
+        // (below a heading: the others stay as they are)
+        let skipped = chosen.len() - items.len();
+        let order = match verb {
+            Some(verb) => Order {
+                items,
+                ..Order::of(verb)
+            },
+            None => Order::discard(items),
+        };
         Outcome::Write(Box::new(Order {
-            skipped: all - items.len(),
+            skipped,
             partial: group && status.cut,
-            items,
-            ..Order::of(verb)
+            ..order
         }))
     }
 
@@ -1176,7 +1253,7 @@ impl GitPane {
         }
         let page = self.here();
         let (Some(i), Some(repo)) = (page.selected(), &self.repo) else {
-            return Err(Outcome::None);
+            return Err(self.nothing_here());
         };
         let Some(change) = page.data.as_ref().and_then(|d| d.change(i)) else {
             return Err(notice(
@@ -1200,28 +1277,78 @@ impl GitPane {
         }
     }
 
-    fn edit(&mut self) -> Outcome {
+    /// The file `e` would edit, or why none.
+    fn to_edit(&self) -> Result<(Repo, PathBuf), Outcome> {
         if self.here().what != What::Changes {
-            return notice("편집은 변경 목록에서만 됨", "Edit only in the changes");
+            return Err(notice(
+                "편집은 변경 목록에서만 됨",
+                "Edit only in the changes",
+            ));
         }
-        let (i, path) = match self.file() {
-            Ok(found) => found,
-            Err(out) => return out,
-        };
+        let (i, path) = self.file()?;
         let (Some(status), Some(repo)) = (self.status(), &self.repo) else {
-            return Outcome::None;
+            return Err(self.nothing_here());
         };
         let item = &status.items[i];
         if item.folder || item.change.is_submodule() {
-            notice("폴더는 편집할 수 없음", "A folder cannot be edited")
+            Err(notice("폴더는 편집할 수 없음", "A folder cannot be edited"))
         } else if item.change.new == Side::None || git_lists::gone_since(status, item) {
-            notice("지워진 파일", "The file is deleted")
+            Err(notice("지워진 파일", "The file is deleted"))
         } else {
-            let repo = repo.clone();
-            self.look(move || match leads_away(&repo, &path) {
+            match self.why_no_look() {
+                Some(why) => Err(why),
+                None => Ok((repo.clone(), path)),
+            }
+        }
+    }
+
+    fn edit(&mut self) -> Outcome {
+        match self.to_edit() {
+            Ok((repo, path)) => self.look(move || match leads_away(&repo, &path) {
                 Some(to) => Outcome::EditAway(path, to),
                 None => Outcome::Edit(path),
-            })
+            }),
+            Err(out) => out,
+        }
+    }
+
+    /// What a key of the lists asks for, or why it does nothing: nothing is
+    /// changed by finding out.
+    fn line_key(&self, code: KeyCode) -> Option<Taken> {
+        use Taken::Out;
+        Some(match code {
+            KeyCode::Char('o') => Out(self.go()),
+            KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
+            KeyCode::Char('a') | KeyCode::F(7) => match self.here().what {
+                What::Branches => Out(self.new_branch()),
+                What::Stashes => Out(self.new_stash()),
+                _ => self.stage_all(),
+            },
+            KeyCode::Char('u') => Out(self.switch()),
+            KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
+            KeyCode::Char('c') => Out(self.commit()),
+            KeyCode::Char('m') => Out(self.talk()),
+            _ => return None,
+        })
+    }
+
+    /// Why a command of the leader menu does nothing now. `git_runs`: a git
+    /// the app started has not ended.
+    pub fn why_not(&self, cmd: Cmd, git_runs: bool) -> Option<String> {
+        let taken = match cmd {
+            Cmd::Action(Action::ShowFolder) => Taken::Out(self.go()),
+            Cmd::Action(Action::Edit) | Cmd::Key(4) | Cmd::Letter('e') => {
+                Taken::Out(self.to_edit().err()?)
+            }
+            _ => self.line_key(cmd.key_code()?)?,
+        };
+        match taken {
+            // as the app shows it
+            Taken::Out(Outcome::Notice(why)) => Some(sanitize(&why)),
+            Taken::Out(Outcome::Write(_)) | Taken::Stage { .. } | Taken::Discard(_) if git_runs => {
+                Some(before_runs().into())
+            }
+            _ => None,
         }
     }
 
@@ -1279,28 +1406,21 @@ impl GitPane {
     fn command_key(&mut self, key: &KeyEvent) -> Option<Outcome> {
         let out = match key.code {
             KeyCode::Enter => self.enter(),
-            KeyCode::Char('o') => self.go(),
             KeyCode::Char('e') | KeyCode::F(4) => self.edit(),
             KeyCode::Char('/') => self.act(Action::Filter),
             KeyCode::Char('r') | KeyCode::F(5) => {
                 self.reload();
                 Outcome::None
             }
-            KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
-            KeyCode::Char('a') | KeyCode::F(7) => match self.here().what {
-                What::Branches => self.new_branch(),
-                What::Stashes => self.new_stash(),
-                _ => self.stage_all(),
-            },
-            KeyCode::Char('u') => self.switch(),
-            KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
-            KeyCode::Char('c') => self.commit(),
-            KeyCode::Char('m') => self.talk(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
             }
             KeyCode::Char('q') => Outcome::Close,
+            code @ (KeyCode::Char('o' | 't' | ' ' | 'a' | 'u' | 'd' | 'c' | 'm')
+            | KeyCode::F(2 | 7 | 8)) => {
+                return self.line_key(code).map(|k| self.carry(k));
+            }
             KeyCode::Char(c @ ('[' | ']')) => {
                 let (n, by) = (TABS.len(), if c == ']' { 1 } else { TABS.len() - 1 });
                 self.choose((self.tab + by) % n);
@@ -1788,6 +1908,72 @@ mod tests {
         pane.choose(2);
         read(&mut pane);
         assert!(pane.why().is_none() && pane.rows_for_test() == 1);
+    }
+
+    /// The menu decides over the changes as they are, the key copies them:
+    /// the two agree on a long list, on headings and on lines.
+    #[test]
+    fn why_not_agrees_with_the_key_on_a_long_list_of_changes() {
+        use git::{Change, Item, MODE_SUBMODULE, Section, Side};
+        let Some(tmp) = repo() else { return };
+        write(tmp.path(), "a", "1\n");
+        commit_all(tmp.path(), "one");
+        write(tmp.path(), "a", "2\n");
+        let mut pane = GitPane::open(Arc::new(reader()), tmp.path().into(), None);
+        read(&mut pane);
+        let km = Keymap::preset("mdir").unwrap();
+        let item = |i: usize, section, mode| Item {
+            section,
+            change: Change {
+                path: format!("{i} 한 글 '\"").into(),
+                letter: 'M',
+                old: Side::File { mode },
+                new: Side::File { mode },
+            },
+            folder: false,
+        };
+        let parts = [
+            Section::Conflict,
+            Section::Staged,
+            Section::Changed,
+            Section::Untracked,
+        ];
+        // all fine; some submodules among them; submodules only
+        for every in [0, 3, 1] {
+            let items = (0..10_000).map(|i| {
+                let sub = every != 0 && i % every == 0;
+                let mode = if sub { MODE_SUBMODULE } else { 0o100_644 };
+                item(i, parts[i / 2_500], mode)
+            });
+            let Some(Data::Changes { status, .. }) = &mut pane.tabs[0][0].data else {
+                panic!("the changes");
+            };
+            status.items = items.collect();
+            pane.tabs[0][0].build(None);
+            let rows = pane.tabs[0][0].rows.len();
+            let at: Vec<usize> = (0..rows)
+                .filter(|&i| matches!(pane.tabs[0][0].rows[i], Row::Head(..)))
+                .flat_map(|head| [head, head + 1, head + 3])
+                .collect();
+            assert_eq!(at.len(), 12);
+            for (cursor, git_runs) in at.iter().flat_map(|&c| [(c, false), (c, true)]) {
+                pane.tabs[0][0].cursor = cursor;
+                for (cmd, code) in [
+                    (Cmd::Key(7), KeyCode::F(7)),
+                    (Cmd::Letter('t'), KeyCode::Char('t')),
+                    (Cmd::Letter('d'), KeyCode::Char('d')),
+                ] {
+                    let why = pane.why_not(cmd, git_runs);
+                    let out = pane.key(KeyEvent::from(code), &km);
+                    let said = match out {
+                        Outcome::Notice(why) => Some(sanitize(&why)),
+                        Outcome::Write(_) if git_runs => Some(before_runs().into()),
+                        _ => None,
+                    };
+                    assert_eq!(why, said, "{every} {cursor} {code:?} {git_runs}");
+                }
+            }
+        }
     }
 
     /// A held key on a dead disk does not pile up workers that never end.

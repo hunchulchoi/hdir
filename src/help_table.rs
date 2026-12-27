@@ -533,7 +533,7 @@ mod tests {
     fn page_with(l: &Leader) -> Vec<Section> {
         let mut s = help_sections(&Keymap::preset("mdir").unwrap());
         s.extend(crate::leader::help_section(l, Context::Panel, &|_| false));
-        s.extend(crate::leader::help_other_sections(l));
+        s.extend(crate::leader::help_other_sections(l, &|_, _| false));
         s
     }
 
@@ -1021,7 +1021,7 @@ mod tests {
                             rows
                         })
                         .collect();
-                    let got: Vec<Vec<Row>> = crate::leader::help_other_sections(&l)
+                    let got: Vec<Vec<Row>> = crate::leader::help_other_sections(&l, &|_, _| false)
                         .into_iter()
                         .map(|s| s.rows)
                         .collect();
@@ -1046,7 +1046,7 @@ mod tests {
             ] {
                 assert!(panel.rows.contains(&pair(key, text)), "{key} {text}");
             }
-            let docker = crate::leader::help_other_sections(&l)
+            let docker = crate::leader::help_other_sections(&l, &|_, _| false)
                 .into_iter()
                 .find(|s| s.title.contains("Docker"))
                 .unwrap();

@@ -902,3 +902,69 @@ fn services_the_mouse_goes_to_a_row() {
     let (_fake, _t, mut app) = env();
     super::mouse::rows_take_the_cursor(&mut app, 2);
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+#[test]
+fn why_not_the_services_menu_table() {
+    use crate::leader::Cmd::{self, Action as Act, Key};
+    const UP: &str = "이미 실행 중임";
+    const DOWN: &str = "실행 중이 아님";
+    let cmds: [Cmd; 6] = [
+        Key(2),
+        Key(4),
+        Key(5),
+        Key(6),
+        Act(Action::Enter),
+        Act(Action::Quit),
+    ];
+    let check = |app: &App, state: &str, want: [Option<&str>; 6]| {
+        for (cmd, want) in cmds.iter().zip(want) {
+            let got = app.why_not_cmd(Context::Services, *cmd);
+            assert_eq!(got.as_deref(), want, "{state}: {cmd:?}");
+        }
+    };
+    // the failed one is first
+    let (_f, _t, mut app) = env();
+    check(&app, "stopped", [None, Some(DOWN), None, None, None, None]);
+    press(&mut app, KeyCode::Down);
+    check(&app, "running", [Some(UP), None, None, None, None, None]);
+    let pane = app.services.as_mut().unwrap();
+    assert!(pane.start_op(Op::Restart, Scope::User, "why.service"));
+    let b = Some(crate::services_view::busy());
+    check(&app, "busy", [Some(UP), b, b, None, None, None]);
+
+    let (_t, app) = open_with(&FakeSystemd::listing(""));
+    let e = Some("서비스가 없음");
+    check(&app, "empty", [e, e, e, None, e, None]);
+
+    let (_t, mut app, _f) = fixture_trash();
+    app.services_local = Some(FakeSystemd::listing(&sample()));
+    app.panel_action(Action::Services);
+    let l = Some("읽는 중…");
+    check(&app, "loading", [l, l, l, None, l, None]);
+}
+
+#[test]
+fn why_not_a_dim_services_entry_only_says_why_and_a_bright_one_works() {
+    use crate::leader::Cmd;
+    let (_t, mut app) = open_with(&FakeSystemd::listing(""));
+    for (key, cmd) in [
+        ('u', Cmd::Key(2)),
+        ('s', Cmd::Key(4)),
+        ('R', Cmd::Key(5)),
+        ('l', Cmd::Action(Action::Enter)),
+    ] {
+        let why = app.why_not_cmd(Context::Services, cmd);
+        assert!(why.is_some(), "{key}");
+        app.status = None;
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status, why, "{key}");
+        assert!(app.dialog.is_none() && app.services.is_some(), "{key}");
+    }
+    let (_f, _t, mut app) = env();
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.dialog.is_some(), "start asks");
+}

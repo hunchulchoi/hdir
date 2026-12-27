@@ -23,6 +23,7 @@ use crate::cron_schedule::{Dst, Schedule, fixed_local, offset_label};
 use crate::cron_sys::{Read, SystemJob, Timer, unwritable};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Cmd;
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
@@ -497,7 +498,17 @@ impl CronPane {
             Some(Row::Job(e)) => Ok((self.base()?, e.clone())),
             Some(Row::Unreadable(_)) => Err(Outcome::Notice(unreadable_note().into())),
             Some(Row::System(_) | Row::Timer(..)) => Err(read_only_row()),
-            _ => Err(Outcome::None),
+            // no job: why the list has none, if it says so itself
+            _ => Err(match self.base() {
+                Err(why) => why,
+                Ok(_) => Outcome::Notice(
+                    t(
+                        "고른 작업이 없음: a로 추가",
+                        "No job under the cursor: a adds one",
+                    )
+                    .into(),
+                ),
+            }),
         }
     }
 
@@ -603,23 +614,56 @@ impl CronPane {
     /// The keys of the pane itself.
     fn command_key(&mut self, key: &KeyEvent) -> Option<Outcome> {
         let out = match key.code {
-            KeyCode::Char('a') | KeyCode::F(7) => self.add(),
-            KeyCode::Char('e') | KeyCode::Enter | KeyCode::F(4) => self.edit(),
-            KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
-            KeyCode::Char('d') | KeyCode::F(8) => self.delete(),
-            KeyCode::Char('r') | KeyCode::F(5) => {
-                self.reload();
-                Outcome::None
-            }
+            KeyCode::Char('r') | KeyCode::F(5) => match self.why_no_reload() {
+                Some(why) => Outcome::Notice(why),
+                None => {
+                    self.reload();
+                    Outcome::None
+                }
+            },
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
             }
             KeyCode::Char('q') => Outcome::Close,
             KeyCode::Esc => Outcome::Close,
-            _ => return None,
+            code => return self.asks(code),
         };
         Some(out)
+    }
+
+    /// What a key for the list or a job of it asks for, or why it does
+    /// nothing: nothing is changed by finding out.
+    fn asks(&self, code: KeyCode) -> Option<Outcome> {
+        Some(match code {
+            KeyCode::Char('a') | KeyCode::F(7) => self.add(),
+            KeyCode::Char('e') | KeyCode::Enter | KeyCode::F(4) => self.edit(),
+            KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
+            KeyCode::Char('d') | KeyCode::F(8) => self.delete(),
+            _ => return None,
+        })
+    }
+
+    /// There is no `crontab` to read (Windows).
+    fn why_no_reload(&self) -> Option<String> {
+        self.runner.unsupported()
+    }
+
+    /// Why a command of the leader menu does nothing now.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        let code = match cmd {
+            Cmd::Action(Action::Enter) => KeyCode::Enter,
+            _ => cmd.key_code()?,
+        };
+        let why = match code {
+            KeyCode::Char('r') | KeyCode::F(5) => self.why_no_reload()?,
+            code => match self.asks(code)? {
+                Outcome::Notice(why) => why,
+                _ => return None,
+            },
+        };
+        // as the app shows it
+        Some(sanitize(&why))
     }
 
     /// A panel-context action (a key's, or a leader menu entry's).

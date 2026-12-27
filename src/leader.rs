@@ -10,6 +10,7 @@ use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig, Preset};
 use crate::leader_table::Band;
 use crate::panel::SortKey;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
@@ -28,6 +29,17 @@ pub enum Cmd {
     /// Press this letter, a command of the pane that no action stands for
     /// (Git): `"key_h"` in the config.
     Letter(char),
+}
+
+impl Cmd {
+    /// The key a pane is pressed with for an entry that stands for one.
+    pub fn key_code(self) -> Option<KeyCode> {
+        match self {
+            Cmd::Key(n) => Some(KeyCode::F(n)),
+            Cmd::Letter(c) => Some(KeyCode::Char(c)),
+            Cmd::Action(_) | Cmd::Sort(_) | Cmd::SortReverse => None,
+        }
+    }
 }
 
 /// How an entry is named on screen.
@@ -2163,7 +2175,8 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
 
 /// The help page's short list of the other screens' menus: a section each,
 /// with its top entries.
-pub fn help_other_sections(l: &Leader) -> Vec<Section> {
+/// `off`: the command does nothing now.
+pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Vec<Section> {
     let Some(lead) = l.keys.first() else {
         return Vec::new();
     };
@@ -2192,7 +2205,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
                 rows: menu
                     .items
                     .iter()
-                    .map(|it| help_row(it.key.to_string(), it, &|_| false))
+                    .map(|it| help_row(it.key.to_string(), it, &|cmd| off(ctx, cmd)))
                     .collect(),
             })
         })
@@ -3806,7 +3819,7 @@ mod tests {
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
         assert_eq!(help_section(&off, Context::Panel, &|_| false), None);
-        assert!(help_other_sections(&off).is_empty());
+        assert!(help_other_sections(&off, &|_, _| false).is_empty());
     }
 
     // ---- the popup ----
@@ -4527,7 +4540,7 @@ d = "none"
         use crate::i18n::{Lang, with_lang};
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let sections = help_other_sections(&Leader::default());
+                let sections = help_other_sections(&Leader::default(), &|_, _| false);
                 assert!(sections.len() > 6);
                 for s in &sections {
                     assert!(!s.rows.is_empty(), "{lang:?} {}", s.title);

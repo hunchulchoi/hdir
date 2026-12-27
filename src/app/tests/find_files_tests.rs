@@ -761,3 +761,114 @@ fn find_files_is_in_the_help() {
         "{help}"
     );
 }
+
+// ---- what does not work now is dim, and says why (HDIR-431)
+
+const WHY_ACTIONS: [Action; 8] = [
+    Action::View,
+    Action::Edit,
+    Action::ShowFolder,
+    Action::SearchRegex,
+    Action::SearchCase,
+    Action::QuickView,
+    Action::FeedPanel,
+    Action::Cancel,
+];
+
+#[test]
+fn why_not_the_search_menu_table() {
+    use crate::leader::Cmd;
+    let check = |app: &App, state: &str, want: [Option<&str>; 8]| {
+        for (a, want) in WHY_ACTIONS.iter().zip(want) {
+            let got = app.why_not_cmd(Context::Search, Cmd::Action(*a));
+            assert_eq!(got.as_deref(), want, "{state}: {a:?}");
+        }
+    };
+    const NAMES: &str = "이름만 찾은 결과: 정규식·대소문자는 글자 찾기에만 씀";
+    const NO_PREVIEW: &str = "이름만 찾은 결과: 미리보기 없음";
+    let (n, p) = (Some(NAMES), Some(NO_PREVIEW));
+
+    let (_t, mut app) = find_app();
+    find(&mut app, "*.txt", "");
+    check(&app, "names", [None, None, None, n, n, p, None, None]);
+
+    let (_t, mut app) = find_app();
+    find(&mut app, "adir", "");
+    let d = Some("폴더에는 못 씀: o로 그 자리에 가기");
+    check(&app, "a folder", [d, d, None, n, n, p, None, None]);
+
+    let (_t, mut app) = find_app();
+    find(&mut app, "no-such*", "");
+    let e = Some("찾은 결과가 없음");
+    let send = Some("보낼 결과가 없음");
+    check(&app, "empty", [e, e, e, n, n, p, send, None]);
+
+    let (_t, mut app) = find_app();
+    find(&mut app, "*.txt", "Needle");
+    check(&app, "text", [None; 8]);
+
+    // still searching: nothing is taken without a tick
+    let (_t, mut app) = find_app();
+    alt_f7(&mut app);
+    type_text(&mut app, "*.txt");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let w = Some("검색 중: 결과가 나온 뒤에");
+    let send = Some("검색이 끝난 뒤에 보낼 수 있음 (Esc로 멈춤)");
+    check(&app, "running", [w, w, w, n, n, p, send, None]);
+}
+
+#[test]
+fn why_not_the_search_menu_on_a_result_of_a_server() {
+    use crate::leader::Cmd;
+    let (_t, mut app, _cmd, child) = remote_find("needle");
+    child.stdout(b"hdir-grep:rg\n./a.txt\x003:a needle\n");
+    child.end(Some(0));
+    settle_search(&mut app);
+    let edit = crate::keymap::with_key_names("서버의 파일: Alt+O로 그 폴더에 가서 F4");
+    let send = "서버에서 찾은 결과는 패널 목록으로 보낼 수 없음";
+    let preview = "서버에서 찾은 결과: 미리보기 없음";
+    let want = [
+        None,
+        Some(&*edit),
+        None,
+        None,
+        None,
+        Some(preview),
+        Some(send),
+        None,
+    ];
+    for (a, want) in WHY_ACTIONS.iter().zip(want) {
+        let got = app.why_not_cmd(Context::Search, Cmd::Action(*a));
+        assert_eq!(got.as_deref(), want, "{a:?}");
+    }
+}
+
+#[test]
+fn why_not_a_dim_search_entry_only_says_why_and_a_bright_one_works() {
+    use crate::leader::Cmd;
+    let (_t, mut app) = find_app();
+    find(&mut app, "no-such*", "");
+    for (key, a) in [
+        ('v', Action::View),
+        ('e', Action::Edit),
+        ('o', Action::ShowFolder),
+        ('r', Action::SearchRegex),
+        ('c', Action::SearchCase),
+        ('q', Action::QuickView),
+        ('p', Action::FeedPanel),
+    ] {
+        let why = app.why_not_cmd(Context::Search, Cmd::Action(a));
+        assert!(why.is_some(), "{key}");
+        app.status = None;
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status, why, "{key}");
+        assert!(app.search.is_some() && app.viewer.is_none(), "{key}");
+    }
+    let (_t, mut app) = find_app();
+    find(&mut app, "*.txt", "");
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.search.is_none(), "went to the folder");
+}

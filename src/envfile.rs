@@ -502,6 +502,55 @@ impl EnvDoc {
         Ok(idx)
     }
 
+    /// Give the active variable `at` the value of the active `from` of
+    /// `source`, written as it is there (its quotes and all, or with quotes
+    /// where it lacks them): what a shell makes of it stays the same. `export`, the comment and the line end of
+    /// `at` stay. `None`: nothing changed, one of the two is no line that can
+    /// be taken apart.
+    pub fn take_value(&mut self, at: usize, source: &EnvDoc, from: usize) -> Option<()> {
+        let LineKind::Entry {
+            value: new,
+            quote: new_quote,
+            raw_lines: written,
+            ..
+        } = source.items.get(from)?
+        else {
+            return None;
+        };
+        let [line] = written.as_slice() else {
+            return None;
+        };
+        let (_, _, rhs) = split_assignment(line)?;
+        // one without quotes that a shell would not take gets them, but none
+        // round what a shell makes something of: that would end it
+        let live = new.contains(['$', '`']) || new.starts_with('~');
+        let (new_quote, written) = match new_quote {
+            Quote::None if !live => format_value(new, Quote::None),
+            as_is => (*as_is, written_value(rhs, *as_is)?.to_string()),
+        };
+        let LineKind::Entry {
+            key,
+            value,
+            exported,
+            quote,
+            inline_comment,
+            raw_lines,
+            ..
+        } = self.items.get_mut(at)?
+        else {
+            return None;
+        };
+        *raw_lines = vec![format_assignment(
+            *exported,
+            key,
+            &written,
+            inline_comment.as_deref(),
+        )];
+        *value = new.clone();
+        *quote = new_quote;
+        Some(())
+    }
+
     /// Update an existing active (`Entry`) or commented (`Disabled`) variable
     /// at `item_idx`, preserving `export`, quote preference, inline comments,
     /// and line ending. With neither key nor value new, nothing changes.
@@ -1093,6 +1142,18 @@ fn split_variable(s: &str) -> Option<(bool, &str, &str)> {
     let tail =
         rhs.trim_end() == "=" && looks_like_base64_tail(exported, key, rhs, space_before_eq, false);
     (!tail).then_some((exported, key, rhs))
+}
+
+/// The value of an assignment as its line has it, quotes and all.
+fn written_value(rhs: &str, quote: Quote) -> Option<&str> {
+    let rhs = rhs.trim_start_matches([' ', '\t']);
+    let mark = match quote {
+        Quote::None => return Some(split_inline_comment(rhs).0),
+        Quote::Single => '\'',
+        Quote::Double => '"',
+    };
+    let end = find_closing_quote(rhs.strip_prefix(mark)?, mark)?;
+    rhs.get(..end + 2)
 }
 
 fn trailing_backslash_odd(s: &str) -> bool {
