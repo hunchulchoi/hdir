@@ -30,6 +30,13 @@ pub(super) fn default_local() -> Option<Arc<dyn Runner>> {
     }
 }
 
+/// Where a yes to sending names to OSV.dev is kept (deleting the file takes
+/// it back): none in a test build.
+pub(super) fn default_consent() -> Option<PathBuf> {
+    let cache = (!cfg!(test)).then(dirs::cache_dir).flatten();
+    cache.map(|c| c.join(crate::APP_NAME).join("osv-send"))
+}
+
 /// A change that was asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackagesJob {
@@ -57,7 +64,8 @@ impl App {
         };
         self.status = None;
         self.close_tools();
-        let pane = PackagesPane::open_counted(runner, &self.list_readers);
+        let consent = self.packages_consent.clone();
+        let pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
         self.packages = Some(pane);
         self.tool_opened(Kind::Packages);
         // a key of the window before is no part of a paste into this one
@@ -128,7 +136,8 @@ impl App {
             if dropped {
                 pane.forget_ask();
             }
-            let asks = matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I'));
+            let asks = matches!(key.code, KeyCode::Char('u' | 'U' | 'd' | 'R' | 'I' | 'A'))
+                || (pane.asks_to_send() && key.code == KeyCode::Char('y'));
             if dropped || asks || leader {
                 self.status = Some(
                     t(
@@ -149,6 +158,8 @@ impl App {
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
             && !self.packages.as_ref().is_some_and(PackagesPane::typing)
+            // every key answers the question about sending: no menu over it
+            && !self.packages.as_ref().is_some_and(PackagesPane::asks_to_send)
             && self.open_leader(&key, Context::Packages)
         {
             return;
@@ -183,6 +194,8 @@ impl App {
         let Some(pane) = self.packages.as_mut() else {
             return;
         };
+        // a menu's entry is no answer to the question: it is a no
+        pane.refuse_send();
         pane.update_way = way;
         let was_checking = pane.checking();
         let out = match cmd {

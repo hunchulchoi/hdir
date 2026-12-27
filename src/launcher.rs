@@ -139,6 +139,32 @@ pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
     ide_argv_for(TargetOs::current(), program, dir)
 }
 
+/// Build argv to open an `http://` or `https://` URL in the default browser
+/// for `os`. Rejects other schemes and URLs containing whitespace or control
+/// characters.
+pub fn url_opener_argv_for(os: TargetOs, url: &str) -> Result<Vec<OsString>, String> {
+    let valid_scheme = url.starts_with("https://") || url.starts_with("http://");
+    if !valid_scheme || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(crate::i18n::t("잘못된 URL", "Invalid URL").to_string());
+    }
+    let arg = OsString::from(url);
+    Ok(match os {
+        TargetOs::Mac => vec![OsString::from("open"), arg],
+        TargetOs::Linux => vec![OsString::from("xdg-open"), arg],
+        TargetOs::Windows => vec![
+            OsString::from("rundll32.exe"),
+            OsString::from("url.dll,FileProtocolHandler"),
+            arg,
+        ],
+    })
+}
+
+/// Build argv to open an `http://` or `https://` URL in the default browser
+/// for the current OS.
+pub fn url_opener_argv(url: &str) -> Result<Vec<OsString>, String> {
+    url_opener_argv_for(TargetOs::current(), url)
+}
+
 /// Opens a PowerShell in a window of its own, in the current folder of the
 /// process. (Not `Start-Process`: it reads a `[` in the folder as a pattern,
 /// and so does the new one unless it is told, measured.)
@@ -1091,5 +1117,35 @@ mod argv_tests {
         assert!(IN_POWERSHELL.contains(shell));
         let named = run(&["powershell.exe", "-NoProfile", "-Command", shell]);
         assert!(Path::new(&named).is_file(), "{named}");
+    }
+
+    #[test]
+    fn url_opener_argv_for_each_os_and_rejects_bad_urls() {
+        let url = "https://github.com/hunchulchoi/hdir#readme";
+        assert_eq!(
+            url_opener_argv_for(TargetOs::Mac, url),
+            Ok(os_vec(&["open", url]))
+        );
+        assert_eq!(
+            url_opener_argv_for(TargetOs::Linux, url),
+            Ok(os_vec(&["xdg-open", url]))
+        );
+        assert_eq!(
+            url_opener_argv_for(TargetOs::Windows, url),
+            Ok(os_vec(&[
+                "rundll32.exe",
+                "url.dll,FileProtocolHandler",
+                url
+            ]))
+        );
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/\nfoo",
+        ] {
+            assert!(url_opener_argv_for(TargetOs::Mac, bad).is_err(), "{bad:?}");
+        }
     }
 }

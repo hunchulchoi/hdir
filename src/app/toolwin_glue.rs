@@ -601,7 +601,8 @@ impl App {
                 let inside = p.is_some_and(PackagesPane::details);
                 let several = p.is_some_and(PackagesPane::several);
                 let results = p.is_some_and(PackagesPane::in_results);
-                crate::packages_view::hint(width, menu, inside, several, results)
+                let audit = p.is_some_and(PackagesPane::in_audit);
+                crate::packages_view::hint(width, menu, inside, several, results, audit)
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
             Kind::Git => self

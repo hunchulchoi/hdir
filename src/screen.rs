@@ -23,7 +23,7 @@ use crate::theme::Theme;
 use crate::ui::fit_width;
 
 /// What a page was built from, so that a config reload can build it again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Page {
     /// Nothing that names a key, but for the footer.
     #[default]
@@ -279,36 +279,75 @@ impl TextScreen {
         self.refilter();
         true
     }
+}
+
+/// Outcome of a key inside the help modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpOutcome {
+    Stay,
+    Close,
+    OpenReadmeViewer,
+    OpenReadmeBrowser,
+}
+
+impl TextScreen {
+    /// Stable identifier for mouse-spot matching.
+    pub fn id(&self) -> u64 {
+        spots::name_of(("screen", self.page_kind))
+    }
+
+    /// A key inside the help box. Printable keys (also `q`, `j`, `?`) edit the
+    /// search; `action` is what the viewer keymap makes of the key.
+    pub fn help_event(&mut self, key: &KeyEvent, action: Option<Action>) -> HelpOutcome {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let has_readme = matches!(self.page_kind, Page::Help | Page::ViewerHelp);
+        match key.code {
+            KeyCode::F(2) if plain && has_readme => return HelpOutcome::OpenReadmeViewer,
+            KeyCode::Char('r') | KeyCode::Char('R') if ctrl_only && has_readme => {
+                return HelpOutcome::OpenReadmeViewer;
+            }
+            KeyCode::F(3) if plain && has_readme => return HelpOutcome::OpenReadmeBrowser,
+            KeyCode::Char('o') | KeyCode::Char('O') if ctrl_only && has_readme => {
+                return HelpOutcome::OpenReadmeBrowser;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.clear_query();
+                return HelpOutcome::Stay;
+            }
+            KeyCode::Char(c) if plain => {
+                self.type_char(c);
+                return HelpOutcome::Stay;
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                return HelpOutcome::Stay;
+            }
+            KeyCode::Esc => {
+                return if self.clear_query() {
+                    HelpOutcome::Stay
+                } else {
+                    HelpOutcome::Close
+                };
+            }
+            KeyCode::Enter | KeyCode::F(1) => return HelpOutcome::Close,
+            _ => {}
+        }
+        match action {
+            Some(Action::Help) => HelpOutcome::Close,
+            Some(a) if self.apply(a) => HelpOutcome::Close,
+            _ => HelpOutcome::Stay,
+        }
+    }
 
     /// A key inside the help box. Printable keys (also `q`, `j`, `?`) edit the
     /// search; `action` is what the viewer keymap makes of the key. Returns
     /// true when the box should close.
     pub fn help_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.clear_query();
-                return false;
-            }
-            KeyCode::Char(c) if plain => {
-                self.type_char(c);
-                return false;
-            }
-            KeyCode::Backspace => {
-                self.backspace();
-                return false;
-            }
-            KeyCode::Esc => return !self.clear_query(),
-            KeyCode::Enter | KeyCode::F(1) => return true,
-            _ => {}
-        }
-        match action {
-            Some(Action::Help) => true,
-            Some(a) => self.apply(a),
-            None => false,
-        }
+        matches!(self.help_event(key, action), HelpOutcome::Close)
     }
 
     fn max_scroll(&self) -> usize {
@@ -446,6 +485,34 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let inner = block.inner(rect);
     crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
+    if matches!(screen.page_kind, Page::Help | Page::ViewerHelp) && rect.width > 2 {
+        let of = screen.id();
+        let title_end = rect.x + 1 + format!(" {title} ").width() as u16;
+        let badges: [(&str, KeyCode); 2] = [
+            ("[F2 README]", KeyCode::F(2)),
+            (t("[F3 웹]", "[F3 Web]"), KeyCode::F(3)),
+        ];
+        // Draw from right to left on the top border with 1-cell padding when room remains.
+        let mut right = rect.right().saturating_sub(2);
+        let mut any = false;
+        for &(label, code) in badges.iter().rev() {
+            let w = label.width() as u16;
+            let lead = if any { 1 } else { 2 };
+            if right < title_end + w + lead {
+                break;
+            }
+            let x = right - w;
+            let buf = frame.buffer_mut();
+            if !any && x + w < rect.right() - 1 {
+                buf.set_string(x + w, rect.y, " ", accent);
+            }
+            buf.set_string(x, rect.y, label, accent);
+            buf.set_string(x - 1, rect.y, " ", accent);
+            spots::note(Rect::new(x, rect.y, w, 1), Spot::Key { code, of });
+            right = x.saturating_sub(1);
+            any = true;
+        }
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -654,6 +721,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
         ),
+        Action::Readme => ("설명서 (README) 읽기", "The manual (README)"),
         Action::FailureLog => (
             "실패 기록 (보기·복사·비우기)",
             "Failure log (read, copy, clear)",
@@ -837,6 +905,7 @@ pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section>
         dir_jump_section(label(Action::DirJump)),
         cleanup_section(leader),
         update_section(leader),
+        readme_section(),
         common_section(),
         pane_section(leader),
         log_filter_section(),
@@ -867,7 +936,33 @@ pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>, off: Off) -> Vec<
     let mut out = keymap_sections(km, &[Context::Viewer], off);
     out.extend(leader);
     out.push(log_filter_section());
+    out.push(readme_section());
     out
+}
+
+/// How to open the full README from the help modal (built-in viewer or browser).
+pub(crate) fn readme_section() -> Section {
+    let mut section = pairs(
+        t("설명서 (README)", "Manual (README)"),
+        &[
+            (
+                "F2, Ctrl+R",
+                t(
+                    "내장 마크다운 뷰어로 README 보기 (오프라인)",
+                    "Open README in the built-in viewer (offline)",
+                ),
+            ),
+            (
+                "F3, Ctrl+O",
+                t(
+                    "기본 브라우저로 GitHub README 열기",
+                    "Open GitHub README in the default browser",
+                ),
+            ),
+        ],
+    );
+    section.rows.push(Row::Note(crate::README_URL.to_string()));
+    section
 }
 
 /// The fixed keys of the `:` line (HDIR-350), for the help page.
@@ -1054,7 +1149,7 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 6] = [
+    let rows: [(&str, &str); 7] = [
         ("Enter", log.as_str()),
         (
             "Enter",
@@ -1068,6 +1163,13 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
             t(
                 "패키지: 업그레이드·전부·삭제·색인 (확인)",
                 "packages: upgrade, all, remove, index; asks",
+            ),
+        ),
+        (
+            "a A",
+            t(
+                "패키지: 의존성 보기, 취약점 검사",
+                "packages: dependencies, audit",
             ),
         ),
         (
@@ -2199,5 +2301,76 @@ mod en_tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn help_event_triggers_readme_viewer_and_browser() {
+        let km = crate::keymap::build(&Default::default()).0;
+        let mut s = TextScreen::table("도움말", help_sections(&km), String::new(), true);
+        s.page_kind = Page::Help;
+        assert_eq!(
+            s.help_event(&KeyEvent::from(KeyCode::F(2)), None),
+            HelpOutcome::OpenReadmeViewer
+        );
+        assert_eq!(
+            s.help_event(
+                &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                None
+            ),
+            HelpOutcome::OpenReadmeViewer
+        );
+        assert_eq!(
+            s.help_event(&KeyEvent::from(KeyCode::F(3)), None),
+            HelpOutcome::OpenReadmeBrowser
+        );
+        assert_eq!(
+            s.help_event(
+                &KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                None
+            ),
+            HelpOutcome::OpenReadmeBrowser
+        );
+        // plain 'r' and 'o' still go to the search box
+        assert_eq!(
+            s.help_event(&KeyEvent::from(KeyCode::Char('r')), None),
+            HelpOutcome::Stay
+        );
+        assert_eq!(
+            s.help_event(&KeyEvent::from(KeyCode::Char('o')), None),
+            HelpOutcome::Stay
+        );
+        assert_eq!(s.query, "ro");
+    }
+
+    #[test]
+    fn help_modal_renders_readme_links_on_top_border_and_in_sections() {
+        let km = crate::keymap::build(&Default::default()).0;
+        let theme = crate::theme::builtin("mdir").unwrap();
+        for (lang, web) in [(Lang::Ko, "[F3 웹]"), (Lang::En, "[F3 Web]")] {
+            with_lang(lang, || {
+                let mut s = TextScreen::table("Help", help_sections(&km), String::new(), true);
+                s.page_kind = Page::Help;
+                assert!(
+                    s.lines.iter().any(|l| l.contains(crate::README_URL)),
+                    "help sections should mention README_URL"
+                );
+                let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                t.draw(|f| render_modal(f, &mut s, &theme)).unwrap();
+                let buf = t.backend().buffer();
+                let rect = help_rect(Rect::new(0, 0, 100, 30));
+                let mut top = String::new();
+                let mut x = rect.x;
+                while x < rect.right() {
+                    let sym = buf[(x, rect.y)].symbol();
+                    top.push_str(sym);
+                    x += sym.width().max(1) as u16;
+                }
+                assert!(top.contains(" [F2 README] "), "{top:?}");
+                assert!(top.contains(&format!(" {web} ")), "{top:?}");
+                // narrow screen does not panic
+                let mut tiny = Terminal::new(TestBackend::new(24, 12)).unwrap();
+                tiny.draw(|f| render_modal(f, &mut s, &theme)).unwrap();
+            });
+        }
     }
 }

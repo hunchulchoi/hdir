@@ -1649,6 +1649,37 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     None
 }
 
+/// The viewer that was open when the README came over it.
+struct ViewerBack {
+    viewer: Viewer,
+    readonly: Option<ViewerReadOnly>,
+    session: Option<Arc<RemoteSession>>,
+    load: Option<ViewerLoad>,
+}
+
+/// Why the open viewer refuses F4 editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerReadOnly {
+    Archive,
+    BundledDoc,
+}
+
+fn bundled_doc_read_only() -> String {
+    crate::i18n::t(
+        "내장 문서는 편집할 수 없음",
+        "Built-in document is read-only",
+    )
+    .into()
+}
+
+/// The viewer shows a file inside an archive or a bundled document: no editing.
+fn viewer_read_only_msg(kind: ViewerReadOnly) -> String {
+    match kind {
+        ViewerReadOnly::Archive => archive_read_only(),
+        ViewerReadOnly::BundledDoc => bundled_doc_read_only(),
+    }
+}
+
 fn archive_read_only() -> String {
     crate::i18n::t(
         "압축 파일 안에서는 읽기만 가능",
@@ -1976,8 +2007,9 @@ pub struct App {
     viewer_load: Option<ViewerLoad>,
     /// The session the open viewer's file lives on (`None`: a local file).
     viewer_session: Option<Arc<RemoteSession>>,
-    /// The viewer shows a file inside an archive: no editing.
-    viewer_readonly: bool,
+    /// The viewer shows a file inside an archive or a bundled doc: no editing.
+    viewer_readonly: Option<ViewerReadOnly>,
+    viewer_back: Option<Box<ViewerBack>>,
     /// The log follow pane (`tail -f`): the other panel's half, or the whole
     /// screen. Read-only, so quitting never asks because of it.
     pub follow: Option<FollowPane>,
@@ -2018,6 +2050,9 @@ pub struct App {
     /// How this computer's package manager is reached; tests put a fake here
     /// (a test build starts with one that has none). `None`: the real ones.
     pub packages_local: Option<Arc<dyn crate::packages_run::Runner>>,
+    /// The file that says a yes was given to sending names to OSV.dev
+    /// (`None`: it is not kept).
+    pub packages_consent: Option<PathBuf>,
     /// Held once by each list reader (packages, Docker, services, a
     /// server's monitor) still alive, and once by an open services window or
     /// server's monitor, for the readers it starts later. The windows are
@@ -2647,7 +2682,8 @@ impl App {
             viewer_loader: Arc::new(|p| preview::preview_path_with(p, preview::Limits::VIEWER)),
             viewer_load: None,
             viewer_session: None,
-            viewer_readonly: false,
+            viewer_readonly: None,
+            viewer_back: None,
             follow: None,
             du: None,
             monitor: None,
@@ -2665,6 +2701,7 @@ impl App {
             services_local: services_glue::default_local(),
             packages: None,
             packages_local: packages_glue::default_local(),
+            packages_consent: packages_glue::default_consent(),
             list_readers: Arc::default(),
             reader_stop: toolwin_glue::READER_STOP,
             cron: None,
