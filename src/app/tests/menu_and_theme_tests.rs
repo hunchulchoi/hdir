@@ -34,6 +34,7 @@ fn f9_opens_the_menu_with_the_listed_items_and_esc_or_f9_closes() {
             "별칭 관리 (\\ a)",
             "명령 팔레트 (\\ p)",
             "영구 삭제 (\\ D)",
+            "동반 도구 (\\ x z)",
             "드라이브·서버 (\\ g d)",
             "셸 열기 (\\ !)",
         ]

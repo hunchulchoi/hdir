@@ -79,6 +79,7 @@ pub struct Leader {
     pub packages: Group,
     pub cron: Group,
     pub env: Group,
+    pub companion: Group,
     pub git: Group,
     pub shell: Group,
     pub favorites: Group,
@@ -87,7 +88,7 @@ pub struct Leader {
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 15] = [
+pub const MENUS: [(Context, &str); 16] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -98,6 +99,7 @@ pub const MENUS: [(Context, &str); 15] = [
     (Context::Packages, "keys.leader_packages"),
     (Context::Cron, "keys.leader_cron"),
     (Context::Env, "keys.leader_env"),
+    (Context::Companion, "keys.leader_companion"),
     (Context::Git, "keys.leader_git"),
     (Context::Shell, "keys.leader_shell"),
     (Context::Favorites, "keys.leader_favorites"),
@@ -364,6 +366,20 @@ impl Cmd {
                             | A::SwitchPanel
                     )
             }
+            (Context::Companion, Cmd::Key(n)) => *n == 5,
+            (Context::Companion, Cmd::Letter(c)) => *c == 'i',
+            (Context::Companion, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::CompanionTools
+                            | A::Enter
+                            | A::View
+                            | A::Quit
+                            | A::Cancel
+                            | A::SwitchPanel
+                    )
+            }
             (Context::Shell, Cmd::Letter(c)) => {
                 matches!(c, ';' | 'f' | '[' | 'q' | 'c' | 'g' | 'n')
             }
@@ -378,6 +394,7 @@ impl Cmd {
                     | A::Packages
                     | A::Cron
                     | A::Env
+                    | A::CompanionTools
                     | A::Git
                     | A::FailureLog
                     | A::JobList
@@ -662,6 +679,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Packages => ("패키지", "Packages"),
         A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Env => (".env 관리", ".env manager"),
+        A::CompanionTools => ("동반 도구", "Companion tools"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
         A::Readme => ("설명서 (README)", "Manual (README)"),
@@ -892,6 +910,7 @@ fn panel_menu() -> Group {
                 act('f', A::CleanFolder),
                 act('o', A::Chmod),
                 act('w', A::Chown),
+                act('z', A::CompanionTools),
             ],
         ),
         group(
@@ -1202,6 +1221,18 @@ fn cron_menu() -> Group {
     ])
 }
 
+fn companion_menu() -> Group {
+    use Action as A;
+    root(vec![
+        fk(5, "새로고침", "Reload"),
+        f('0', A::Quit, "닫기", "Close"),
+        named('e', A::Enter, "실행/설치", "Run/install"),
+        letter('i', "설치", "Install"),
+        kk('r', 5, "새로고침", "Reload"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
 fn env_menu() -> Group {
     use Action as A;
     root(vec![
@@ -1280,6 +1311,7 @@ impl Leader {
             Context::Packages => Some(packages_menu()),
             Context::Cron => Some(cron_menu()),
             Context::Env => Some(env_menu()),
+            Context::Companion => Some(companion_menu()),
             Context::Git => Some(git_menu()),
             Context::Shell => Some(shell_menu()),
             Context::Favorites => Some(favorites_menu()),
@@ -1312,6 +1344,7 @@ impl Leader {
             Context::Packages => Some(&self.packages),
             Context::Cron => Some(&self.cron),
             Context::Env => Some(&self.env),
+            Context::Companion => Some(&self.companion),
             Context::Git => Some(&self.git),
             Context::Shell => Some(&self.shell),
             Context::Favorites => Some(&self.favorites),
@@ -1332,6 +1365,7 @@ impl Leader {
             Context::Packages => &mut self.packages,
             Context::Cron => &mut self.cron,
             Context::Env => &mut self.env,
+            Context::Companion => &mut self.companion,
             Context::Git => &mut self.git,
             Context::Shell => &mut self.shell,
             Context::Favorites => &mut self.favorites,
@@ -1422,6 +1456,7 @@ impl Default for Leader {
             packages: packages_menu(),
             cron: cron_menu(),
             env: env_menu(),
+            companion: companion_menu(),
             git: git_menu(),
             shell: shell_menu(),
             favorites: favorites_menu(),
@@ -1930,6 +1965,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_packages.as_ref(),
         cfg.leader_cron.as_ref(),
         cfg.leader_env.as_ref(),
+        cfg.leader_companion.as_ref(),
         cfg.leader_git.as_ref(),
         cfg.leader_shell.as_ref(),
         cfg.leader_favorites.as_ref(),
@@ -2137,6 +2173,7 @@ pub fn help_other_sections(l: &Leader) -> Vec<Section> {
         (Context::Packages, t("패키지", "Packages")),
         (Context::Cron, t("예약 작업", "Scheduled jobs")),
         (Context::Env, ".env"),
+        (Context::Companion, t("동반 도구", "Companion tools")),
         (Context::Git, "Git"),
         (Context::Shell, t("패널 셸", "Panel shell")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
@@ -2400,6 +2437,7 @@ mod tests {
             act("xf", A::CleanFolder),
             act("xo", A::Chmod),
             act("xw", A::Chown),
+            act("xz", A::CompanionTools),
             sub("r"),
             act("rl", A::ConnectLeft),
             act("rr", A::ConnectRight),
@@ -2504,6 +2542,7 @@ mod tests {
             "xf 이 폴더 정리|Clean this folder",
             "xo 권한 (chmod)|chmod",
             "xw 소유자 (chown)|chown",
+            "xz 동반 도구|Companion tools",
             "r 원격|Remote > 원격|Remote",
             "rl 왼쪽 패널에 연결|Connect left panel",
             "rr 오른쪽 패널에 연결|Connect right panel",
@@ -4078,7 +4117,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 20] = [
+    const SCREENS: [(Context, Context); 21] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -4089,6 +4128,7 @@ mod tests {
         (Context::Packages, Context::Panel),
         (Context::Cron, Context::Panel),
         (Context::Env, Context::Panel),
+        (Context::Companion, Context::Panel),
         (Context::Git, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
@@ -4141,6 +4181,7 @@ mod tests {
             | Context::Packages
             | Context::Cron
             | Context::Env
+            | Context::Companion
             | Context::Git => &[(A::View, "a tool window's size key is `f` alone")],
             _ => &[],
         }
@@ -4219,6 +4260,7 @@ mod tests {
             screen!("packages_view.rs", Context::Packages, &[], &[]),
             screen!("cron_view.rs", Context::Cron, &[], &[]),
             screen!("env_view.rs", Context::Env, &[], &[]),
+            screen!("companion_view.rs", Context::Companion, &[], &[]),
             screen!("git_view.rs", Context::Git, &[], &[]),
             screen!(
                 "cleanup_view.rs",

@@ -25,6 +25,7 @@ pub enum Kind {
     Git,
     Cron,
     Env,
+    Companion,
     Docker,
     Services,
     Packages,
@@ -34,10 +35,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Git,
         Kind::Cron,
         Kind::Env,
+        Kind::Companion,
         Kind::Docker,
         Kind::Services,
         Kind::Packages,
@@ -52,6 +54,7 @@ impl Kind {
             Kind::Git => "Git",
             Kind::Cron => t("예약 작업", "Scheduled jobs"),
             Kind::Env => ".env",
+            Kind::Companion => t("동반 도구", "Companion tools"),
             Kind::Docker => "Docker",
             Kind::Services => t("서비스", "Services"),
             Kind::Packages => t("패키지", "Packages"),

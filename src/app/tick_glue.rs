@@ -64,6 +64,7 @@ impl App {
             | self.tick_packages()
             | self.tick_cron()
             | self.tick_env()
+            | self.tick_companion()
             | self.tick_faillog()
             | self.tick_git()
             | self.tick_git_write()

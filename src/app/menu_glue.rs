@@ -51,9 +51,11 @@ pub(super) const MENU_PALETTE: usize = 22;
 
 pub(super) const MENU_PURGE: usize = 23;
 
-pub(super) const MENU_PLACES: usize = 24;
+pub(super) const MENU_COMPANION: usize = 24;
 
-pub(super) const MENU_SUBSHELL: usize = 25;
+pub(super) const MENU_PLACES: usize = 25;
+
+pub(super) const MENU_SUBSHELL: usize = 26;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -80,6 +82,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_PURGE => Action::DeletePermanent,
         MENU_PLACES => Action::Locations,
         MENU_SUBSHELL => Action::Subshell,
+        MENU_COMPANION => Action::CompanionTools,
         _ => return None,
     })
 }
@@ -148,6 +151,10 @@ impl App {
                 (
                     t("영구 삭제", "Delete permanently"),
                     of(Action::DeletePermanent),
+                ),
+                (
+                    t("동반 도구", "Companion tools"),
+                    of(Action::CompanionTools),
                 ),
                 (
                     t("드라이브·서버", "Drives & servers"),

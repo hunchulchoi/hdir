@@ -98,6 +98,8 @@ mod env_compare;
 #[path = "env_mask_tests.rs"]
 mod env_mask;
 
+#[path = "companion_tests.rs"]
+mod companion;
 #[path = "env_window_tests.rs"]
 mod env_window;
 
