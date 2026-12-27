@@ -11,7 +11,7 @@ use crate::launcher::Launcher;
 use crate::testutil::{FakeCmd, FakeStreamCmd, fail, ok, session};
 use std::sync::Mutex;
 
-fn id(c: char) -> String {
+pub(super) fn id(c: char) -> String {
     c.to_string().repeat(64)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn later(app: &mut App) {
     MS.with(|m| m.set(m.get() + 1000));
 }
 
-fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
+pub(super) fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
     let start = Instant::now();
     while !ok(app) {
         assert!(start.elapsed() < Duration::from_secs(30), "{what}");
@@ -54,7 +54,7 @@ fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
     }
 }
 
-fn screen(app: &mut App, w: u16, h: u16) -> String {
+pub(super) fn screen(app: &mut App, w: u16, h: u16) -> String {
     use unicode_width::UnicodeWidthStr;
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| app.draw(f)).unwrap();
@@ -75,7 +75,7 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
 }
 
 /// An app whose docker is `fake`, with the pane open and its list in.
-fn open_with(fake: &Arc<FakeDocker>) -> (TempDir, App) {
+pub(super) fn open_with(fake: &Arc<FakeDocker>) -> (TempDir, App) {
     let (t, mut app, _f) = fixture_trash();
     app.docker_local = Some(fake.clone());
     app.panel_action(Action::Docker);

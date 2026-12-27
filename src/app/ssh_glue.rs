@@ -128,6 +128,13 @@ impl App {
         self.connect_cancel[idx].store(true, Ordering::Relaxed);
     }
 
+    /// A connect on its way will not take panel `idx`.
+    pub(super) fn stop_connecting(&mut self, idx: usize) {
+        self.give_up_connect(idx);
+        self.connecting[idx] = None;
+        self.pending_master.retain(|j| j.idx != idx);
+    }
+
     /// Run the non-interactive part of a connect on a worker. `authed`: the
     /// master was just started on the terminal, skip the liveness check.
     fn spawn_connect(&self, mut job: ConnectJob, authed: bool) {
@@ -384,16 +391,28 @@ impl App {
     }
 
     pub(super) fn attach_remote(&mut self, idx: usize, est: Established) {
+        self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
+        self.active = idx;
+        self.panel_to_server(idx, est.session, est.start, None);
+    }
+
+    /// Panel `idx` leaves for the folder `dir` of a server, the cursor on
+    /// `focus`.
+    pub(super) fn panel_to_server(
+        &mut self,
+        idx: usize,
+        session: Arc<RemoteSession>,
+        dir: PathBuf,
+        focus: Option<OsString>,
+    ) {
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
         self.trash_views[idx] = None;
         self.prev_dirs[idx] = None;
         self.invalidate_probe();
-        self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
-        self.panels[idx].set_location(Location::Remote(est.session), est.start);
-        self.active = idx;
-        self.reload_panel(idx, None);
+        self.panels[idx].set_location(Location::Remote(session), dir);
+        self.reload_panel(idx, focus);
     }
 
     /// Reload every panel showing a remote location (after a reconnect). A
@@ -460,9 +479,7 @@ impl App {
     /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     pub(super) fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.report_missing = None;
-        self.give_up_connect(idx);
-        self.connecting[idx] = None;
-        self.pending_master.retain(|j| j.idx != idx);
+        self.stop_connecting(idx);
         self.invalidate_probe();
         self.status = None;
         if self.panels[idx].location.is_remote() {
@@ -479,9 +496,7 @@ impl App {
     pub(super) fn switch_local(&mut self, idx: usize) {
         self.cancel_place();
         self.drop_cd(idx);
-        self.give_up_connect(idx);
-        self.connecting[idx] = None;
-        self.pending_master.retain(|j| j.idx != idx);
+        self.stop_connecting(idx);
         if self.panels[idx].location.is_archive() {
             // "Local" leaves an archive too: to the folder that holds it
             let p = &self.panels[idx];

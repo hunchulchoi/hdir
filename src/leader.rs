@@ -1050,6 +1050,7 @@ fn docker_menu() -> Group {
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
         named('l', A::Enter, "로그", "Logs"),
+        letter('o', "폴더·설정 파일로", "Go to its folder or files"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }

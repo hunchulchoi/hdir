@@ -99,12 +99,7 @@ impl App {
                 if let Some((kind, _)) = self.window_jump.take_if(|(_, l)| *l == id)
                     && !failed
                 {
-                    // the files it went to are in sight beside it
-                    if idx == self.active && self.tool_beside() == Some(kind) {
-                        self.leave_tool();
-                    } else {
-                        self.close_tool(kind);
-                    }
+                    self.tool_hands_over(kind, idx);
                 }
                 self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
