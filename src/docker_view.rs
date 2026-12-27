@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -39,8 +39,10 @@ pub enum SortKey {
     Created,
 }
 
+mod places;
 mod stacks;
-use stacks::{At, Line, stack_text};
+pub use places::Found;
+use stacks::{At, Head, Line, stack_text};
 
 /// What a key asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,12 @@ pub struct DockerPane {
     loading: bool,
     /// An action runs on a worker; one at a time.
     op_pending: bool,
+    /// `o` waits for its answer.
+    asked: Option<places::Asked>,
+    /// The workers of `o` that are still alive.
+    askers: Arc<()>,
+    /// What the workers of the list count with.
+    readers: Weak<()>,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
 }
@@ -157,6 +165,9 @@ impl DockerPane {
             error: None,
             loading: true,
             op_pending: false,
+            asked: None,
+            askers: Arc::default(),
+            readers: Arc::downgrade(readers),
             full: false,
         }
     }
@@ -387,6 +398,7 @@ impl DockerPane {
             KeyCode::Char('<') => self.step_sort(-1),
             KeyCode::Char('=') => self.reverse_sort(),
             KeyCode::Char('s') => self.toggle_stacks(),
+            KeyCode::Char('o') => self.ask_places(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
@@ -650,6 +662,7 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
         (9, "f".into(), t("전체", "full")),
         (2, "/".into(), t("거르기", "filter")),
         (3, "t".into(), t("시작/중지", "start/stop")),
+        (4, "o".into(), t("폴더", "folder")),
         (5, "R".into(), t("재시작", "restart")),
         (6, "s".into(), t("스택", "stacks")),
         (8, fkey(6), t("셸", "shell")),
@@ -1821,7 +1834,7 @@ mod tests {
     #[test]
     fn the_hint_fits_and_shortens_with_the_width() {
         let long = hint(200, None);
-        for key in ["Enter", "t ", "R ", "F6", "d ", "/ ", "r "] {
+        for key in ["Enter", "t ", "o ", "R ", "F6", "d ", "/ ", "r "] {
             assert!(long.contains(key), "{long}");
         }
         for w in [20, 40, 60, 80, 100] {

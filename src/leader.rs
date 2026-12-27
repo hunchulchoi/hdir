@@ -310,6 +310,7 @@ impl Cmd {
                     )
             }
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
+            (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
             (Context::Packages, Cmd::Letter(c)) => {
                 matches!(
@@ -1057,6 +1058,7 @@ fn docker_menu() -> Group {
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
         named('l', A::Enter, "로그", "Logs"),
+        letter('o', "폴더·설정 파일", "Go to its folder"),
         named('x', A::Quit, "닫기", "Close"),
     ])
 }

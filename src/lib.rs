@@ -40,6 +40,7 @@ pub mod dirjump;
 pub mod dirjump_view;
 pub mod docker;
 pub mod docker_logs;
+pub mod docker_places;
 pub mod docker_run;
 pub mod docker_view;
 pub mod drives;

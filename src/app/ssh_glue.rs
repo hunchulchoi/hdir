@@ -128,6 +128,13 @@ impl App {
         self.connect_cancel[idx].store(true, Ordering::Relaxed);
     }
 
+    /// A connect on its way will not take panel `idx`.
+    pub(super) fn stop_connecting(&mut self, idx: usize) {
+        self.give_up_connect(idx);
+        self.connecting[idx] = None;
+        self.pending_master.retain(|j| j.idx != idx);
+    }
+
     /// Run the non-interactive part of a connect on a worker. `authed`: the
     /// master was just started on the terminal, skip the liveness check.
     fn spawn_connect(&self, mut job: ConnectJob, authed: bool) {
@@ -396,6 +403,22 @@ impl App {
         self.reload_panel(idx, None);
     }
 
+    /// Panel `idx` goes to `dir` of another computer than it shows, the
+    /// cursor on `focus`. It stays where it is until that folder is read.
+    pub(super) fn change_computer(
+        &mut self,
+        idx: usize,
+        to: Location,
+        dir: PathBuf,
+        focus: Option<OsString>,
+    ) {
+        self.stop_connecting(idx);
+        self.invalidate_probe();
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir_in(id, dir, focus, LoadKind::Enter, Some(to));
+        self.dispatch(idx, req);
+    }
+
     /// Reload every panel showing a remote location (after a reconnect). A
     /// panel on its way somewhere is asked for that move again instead: a
     /// reload of the folder still shown would take its place.
@@ -460,9 +483,7 @@ impl App {
     /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     pub(super) fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.report_missing = None;
-        self.give_up_connect(idx);
-        self.connecting[idx] = None;
-        self.pending_master.retain(|j| j.idx != idx);
+        self.stop_connecting(idx);
         self.invalidate_probe();
         self.status = None;
         if self.panels[idx].location.is_remote() {
@@ -479,9 +500,7 @@ impl App {
     pub(super) fn switch_local(&mut self, idx: usize) {
         self.cancel_place();
         self.drop_cd(idx);
-        self.give_up_connect(idx);
-        self.connecting[idx] = None;
-        self.pending_master.retain(|j| j.idx != idx);
+        self.stop_connecting(idx);
         if self.panels[idx].location.is_archive() {
             // "Local" leaves an archive too: to the folder that holds it
             let p = &self.panels[idx];
@@ -495,6 +514,11 @@ impl App {
             return;
         }
         if !self.panels[idx].location.is_remote() {
+            // on its way to a server: it stays
+            let to = self.panels[idx].loading.as_ref();
+            if to.is_some_and(|r| matches!(r.location, Some(Location::Remote(_)))) {
+                self.panels[idx].loading = None;
+            }
             self.status = Some(crate::i18n::t("이미 로컬 패널", "Already a local panel").into());
             return;
         }
