@@ -1235,6 +1235,13 @@ impl TrashView {
             .then(|| crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into())
     }
 
+    /// Nothing is listed: the reason for that. (What was listed before a
+    /// listing that is read again, or could not be, can still be taken.)
+    pub fn why_nothing(&self) -> Option<String> {
+        let empty = self.why_empty()?;
+        Some(self.why_unread().unwrap_or(empty))
+    }
+
     /// Reorder the listing; the cursor stays on its entry.
     pub fn set_sort(&mut self, sort: TrashSort) {
         let keep = self.current().map(|e| e.id().to_os_string());

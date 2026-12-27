@@ -669,7 +669,6 @@ impl Viewer {
         self.ndjson.as_ref().map(|nj| nj.mode)
     }
 
-    /// Apply a viewer-context action; returns true when the viewer should close.
     /// Why `action` does nothing with what is shown.
     pub fn why_not(&self, action: Action) -> Option<&'static str> {
         use crate::i18n::t;
@@ -679,6 +678,15 @@ impl Viewer {
             "Only for a text file (not a Markdown one)",
         );
         match action {
+            Action::Search
+            | Action::SearchNext
+            | Action::FollowFilter
+            | Action::ToggleJson
+            | Action::ToggleMarkdown
+                if self.content == Content::Loading =>
+            {
+                Some(t("아직 읽는 중", "Still being read"))
+            }
             Action::Search if self.lines().is_empty() => {
                 Some(t("찾을 글자가 없음", "There is no text to search"))
             }
@@ -697,6 +705,7 @@ impl Viewer {
         }
     }
 
+    /// Apply a viewer-context action; returns true when the viewer should close.
     pub fn apply(&mut self, action: Action) -> bool {
         let max = self.max_scroll();
         let page = self.rows.max(1);

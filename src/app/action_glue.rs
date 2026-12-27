@@ -5,12 +5,7 @@ use super::*;
 impl App {
     /// Run a panel-context action.
     pub(super) fn panel_action(&mut self, action: Action) {
-        // what the menus show dim, with the reason they give
-        if let Some(why) = self.why_not(Context::Panel, action) {
-            self.status = Some(why);
-            return;
-        }
-        // another window takes its place
+        // another window takes its place (or the reason, below the panels)
         use Action as A;
         if matches!(
             action,
@@ -24,6 +19,11 @@ impl App {
                 | A::FollowLog
         ) {
             self.faillog = None;
+        }
+        // what the menus show dim, with the reason they give
+        if let Some(why) = self.why_not(Context::Panel, action) {
+            self.status = Some(why);
+            return;
         }
         let page = self.page_height.max(1);
         let remote_here = self.active_panel().location.is_remote();

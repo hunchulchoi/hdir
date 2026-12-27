@@ -137,7 +137,10 @@ impl App {
                 .or_else(|| self.why_disconnected())
                 .or_else(|| {
                     // (a server's file is fetched first)
-                    (here.location.is_remote() && self.busy()).then(busy_now)
+                    if here.location.is_remote() {
+                        return self.busy().then(busy_now);
+                    }
+                    crate::platform::plain_only(&self.current_file()?).err()
                 }),
             OpenWith => self.why_no_file().or_else(|| self.why_disconnected()),
             SelectSameExt | UnselectSameExt => self.why_no_file(),
@@ -191,7 +194,8 @@ impl App {
             OpenIde => not_remote(
                 "원격 패널에서는 IDE를 열 수 없음",
                 "Cannot open an IDE on a remote panel",
-            ),
+            )
+            .or_else(|| self.why_folder_misread()),
             OpenTerminal if here.is_list() => Some(
                 t(
                     "검색 결과 목록에서는 새 터미널을 열 수 없음",
@@ -202,7 +206,8 @@ impl App {
             OpenTerminal => not_remote(
                 "원격 패널에서는 새 터미널을 열 수 없음",
                 "Cannot open a terminal on a remote panel",
-            ),
+            )
+            .or_else(|| self.why_folder_misread()),
             Subshell if in_trash => Some(no_shell_in_trash()),
             Subshell => self.why_no_subshell(),
             PanelShell => self.why_no_panel_shell(),
@@ -452,6 +457,16 @@ impl App {
             );
         }
         self.why_disconnected()
+            .or_else(|| self.why_folder_misread())
+    }
+
+    /// A program would be started in another folder than this one (Windows).
+    fn why_folder_misread(&self) -> Option<String> {
+        let here = self.active_panel();
+        if here.location.is_remote() {
+            return None;
+        }
+        crate::platform::plain_only(&here.cwd).err()
     }
 
     /// With a shell open the key goes to it from anywhere.
@@ -463,6 +478,7 @@ impl App {
             .err()
             .map(String::from)
             .or_else(|| self.why_disconnected())
+            .or_else(|| self.why_folder_misread())
     }
 
     fn why_no_column_set(&self) -> Option<String> {
@@ -488,13 +504,15 @@ impl App {
         use Action::*;
         let view = self.trash_views[self.active].as_ref()?;
         match action {
-            // an unread or failed listing is not an empty trash
-            Copy | Enter | EmptyTrash => (view.why_unread())
+            // all that is in it: not from a listing that is being read again
+            // or could not be
+            EmptyTrash => (view.why_unread())
                 .or_else(|| self.busy().then(busy_now))
                 .or_else(|| view.why_empty()),
-            Delete | DeletePermanent | SelectOlder | SelectAll | ToggleSelect => {
-                view.why_unread().or_else(|| view.why_empty())
-            }
+            SelectOlder => view.why_unread().or_else(|| view.why_empty()),
+            // what is listed; without anything, an unread trash is no empty one
+            Copy | Enter => (self.busy().then(busy_now)).or_else(|| view.why_nothing()),
+            Delete | DeletePermanent | SelectAll | ToggleSelect => view.why_nothing(),
             Subshell => Some(no_shell_in_trash()),
             PanelShell => self.why_no_panel_shell(),
             // its commands are the panel's; here Copy restores and Delete

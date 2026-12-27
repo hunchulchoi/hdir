@@ -230,24 +230,72 @@ fn a_selection_that_can_be_copied_is_not_refused() {
 
 #[test]
 fn the_key_that_opened_a_window_closes_it_where_it_could_not_be_opened() {
-    let (t, mut app) = here();
+    let (_t, mut app) = here();
     app.panel_action(Action::DiskUsage);
     assert!(app.du.is_some(), "{:?}", app.status);
-    in_archive_behind(&mut app, &t);
+    let _archive = in_archive_behind(&mut app);
     assert_eq!(app.why_not(Context::Panel, Action::DiskUsage), None);
     app.panel_action(Action::DiskUsage);
     assert!(app.du.is_none());
     assert!(app.why_not(Context::Panel, Action::DiskUsage).is_some());
 }
 
-/// The left panel moves into an archive while a window is open over it.
-fn in_archive_behind(app: &mut App, t: &TempDir) {
-    let (t2, mut other) = here();
-    in_archive(&mut other, &t2);
+/// The left panel moves into an archive while a window is open over it. The
+/// archive's folder must outlive the panel.
+fn in_archive_behind(app: &mut App) -> (TempDir, App) {
+    let (t, mut other) = here();
+    in_archive(&mut other, &t);
     std::mem::swap(&mut app.panels[0], &mut other.panels[0]);
-    // (its folder must outlive the panel that shows it)
-    std::mem::forget(other);
-    let _ = (t, t2.keep());
+    (t, other)
+}
+
+#[test]
+fn a_refused_window_takes_the_place_of_the_failure_log_as_well() {
+    let (t, mut app) = here();
+    in_archive(&mut app, &t);
+    app.panel_action(Action::FailureLog);
+    assert!(app.faillog.is_some());
+    app.panel_action(Action::Git);
+    assert!(app.faillog.is_none(), "it would hide the reason");
+    assert_eq!(app.status, app.why_not(Context::Panel, Action::Git));
+    assert!(app.status.is_some() && app.git.is_none());
+}
+
+#[test]
+fn a_command_of_the_palette_that_was_refused_is_not_a_recent_one() {
+    let (_t, mut app) = here();
+    for (at, recent) in [("..", 0), ("f.txt", 1)] {
+        app.dialog = None;
+        cursor_to(&mut app, at);
+        app.panel_action(Action::CommandPalette);
+        app.palette = None;
+        app.run_from_palette(Action::Copy);
+        assert_eq!(app.palette_recent.len(), recent, "{at}");
+    }
+}
+
+/// Windows reads `foo.` as `foo`: a program would start somewhere else.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_windows_misreads_starts_no_program() {
+    let (_t, mut app) = here();
+    cursor_to(&mut app, "f.txt");
+    let starts = [
+        Action::Subshell,
+        Action::PanelShell,
+        Action::OpenIde,
+        Action::OpenTerminal,
+        Action::Edit,
+    ];
+    let why = |app: &App, a| app.why_not(Context::Panel, a);
+    for a in starts {
+        assert_eq!(why(&app, a), None, "{a:?}");
+    }
+    app.panels[0].cwd = PathBuf::from(r"\\?\C:\nowhere\foo.");
+    for a in starts {
+        let said = why(&app, a).unwrap_or_default();
+        assert!(said.contains("foo."), "{a:?}: {said}");
+    }
 }
 
 #[test]
@@ -303,8 +351,36 @@ fn the_trash_view_says_why_its_keys_do_nothing() {
         }
         app.trash_action(Action::Mkdir);
         assert_eq!(app.status.as_deref(), Some("휴지통에서는 사용할 수 없음"));
+        // read again, or that failed: not the same as empty
+        app.trash_views[0].as_mut().unwrap().loading = true;
+        for a in [Action::Copy, Action::Delete, Action::EmptyTrash] {
+            let why = app.why_not(Context::Trash, a);
+            assert_eq!(why.as_deref(), Some("휴지통 읽는 중…"), "{a:?}");
+        }
         assert_eq!(app.why_not(Context::Trash, Action::Cancel), None);
     });
+}
+
+#[test]
+fn what_the_trash_listed_can_be_taken_while_it_is_read_again() {
+    let (_t, mut app, fake) = fixture_trash();
+    let file = app.panels[0].cwd.join("f.txt");
+    trash_files(&fake, &[file]);
+    enter_trash(&mut app);
+    let view = app.trash_views[0].as_mut().unwrap();
+    assert_eq!(view.entries.len(), 1);
+    let off = |app: &App, a| app.why_not(Context::Trash, a).is_some();
+    let states: [(bool, Option<&str>); 2] = [(true, None), (false, Some("unreadable"))];
+    for (loading, error) in states {
+        let view = app.trash_views[0].as_mut().unwrap();
+        view.loading = loading;
+        view.error = error.map(String::from);
+        for a in [Action::Copy, Action::Delete, Action::ToggleSelect] {
+            assert!(!off(&app, a), "{a:?} {error:?}");
+        }
+        // these take all there is, or judge all
+        assert!(off(&app, Action::EmptyTrash) && off(&app, Action::SelectOlder));
+    }
 }
 
 #[test]
@@ -313,6 +389,16 @@ fn the_viewer_says_why_its_keys_do_nothing() {
     open_view(&mut app, "f.txt");
     settle_view(&mut app);
     let off = |app: &App, a| app.why_not(Context::Viewer, a).is_some();
+    let read = std::mem::replace(
+        &mut app.viewer.as_mut().unwrap().content,
+        crate::viewer::Content::Loading,
+    );
+    let loading = crate::i18n::t("아직 읽는 중", "Still being read");
+    for a in [Action::Search, Action::ToggleJson, Action::FollowFilter] {
+        let why = app.why_not(Context::Viewer, a);
+        assert_eq!(why.as_deref(), Some(loading), "{a:?}");
+    }
+    app.viewer.as_mut().unwrap().content = read;
     assert!(off(&app, Action::SearchNext) && off(&app, Action::ToggleMarkdown));
     assert!(!off(&app, Action::Search) && !off(&app, Action::Edit));
     assert!(!off(&app, Action::ToggleJson) && !off(&app, Action::FollowFilter));
