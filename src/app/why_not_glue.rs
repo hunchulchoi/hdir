@@ -54,6 +54,8 @@ impl App {
     pub(super) fn why_not_cmd(&self, ctx: Context, cmd: Cmd) -> Option<String> {
         match cmd {
             Cmd::Action(action) => self.why_not(ctx, action),
+            // (the `.env` window knows what its letters have to do)
+            Cmd::Letter(c) if ctx == Context::Env => self.env.as_ref()?.why_not(c),
             Cmd::Sort(_) | Cmd::SortReverse | Cmd::Key(_) | Cmd::Letter(_) => None,
         }
     }

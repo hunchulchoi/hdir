@@ -333,6 +333,24 @@ impl Repo {
     }
 }
 
+/// What git says about a secret `.env` file (via [`Reader::check_env_git`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EnvGitStatus {
+    #[default]
+    NotRepo,
+    Ignored,
+    NotIgnored {
+        repo_top: PathBuf,
+        rel: PathBuf,
+    },
+    Tracked {
+        repo_top: PathBuf,
+        rel: PathBuf,
+    },
+    Untrusted,
+    Unknown,
+}
+
 /// A list, and whether git had more than was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed<T> {
@@ -518,6 +536,66 @@ impl Reader {
     /// See [`git::ignored_args`].
     pub(crate) fn ignored_args(&self, repo: &Repo, path: &OsStr) -> Vec<OsString> {
         git::ignored_args(&repo.top, &repo.filters, path)
+    }
+
+    /// Check whether a secret `.env` file at `file_path` (inside `dir`) is
+    /// ignored by `.gitignore` or already tracked by git, going through
+    /// [`Reader::open`] and [`crate::git_trust`] so untrusted repo configs
+    /// (e.g. `fsmonitor`) can never execute programs.
+    pub fn check_env_git(
+        &self,
+        dir: &Path,
+        file_path: &Path,
+        config_dir: Option<&Path>,
+        stop: Stop,
+    ) -> EnvGitStatus {
+        let trusted = config_dir
+            .map(|c| crate::git_trust::load(c, crate::git_trust::Kind::Look))
+            .unwrap_or_default();
+        let repo = match self.open(dir, &|seal| trusted.contains(seal), stop) {
+            Ok(r) => r,
+            Err(Trouble::NotRepo | Trouble::NoGit | Trouble::NoWorkTree) => {
+                return EnvGitStatus::NotRepo;
+            }
+            Err(Trouble::Settings(_)) => return EnvGitStatus::Untrusted,
+            Err(_) => return EnvGitStatus::Unknown,
+        };
+        let top_real = crate::cloud::resolved(&repo.top);
+        let dir_real = crate::cloud::resolved(dir);
+        let name = match file_path.file_name() {
+            Some(n) => n,
+            None => return EnvGitStatus::Unknown,
+        };
+        let full = dir_real.join(name);
+        let Ok(rel) = full.strip_prefix(&top_real) else {
+            return EnvGitStatus::Unknown;
+        };
+        let rel_buf = rel.to_path_buf();
+        #[cfg(windows)]
+        let rel_arg_owned = OsString::from(rel_buf.to_string_lossy().replace('\\', "/"));
+        #[cfg(windows)]
+        let rel_arg = rel_arg_owned.as_os_str();
+        #[cfg(not(windows))]
+        let rel_arg = rel_buf.as_os_str();
+        let tracked_args = git::tracked_path_args(&repo.top, &repo.filters, rel_arg);
+        match self.ok(&tracked_args, PLAIN, stop) {
+            Ok(done) if !done.out.is_empty() => {
+                return EnvGitStatus::Tracked {
+                    repo_top: repo.top,
+                    rel: rel_buf,
+                };
+            }
+            Err(_) => return EnvGitStatus::Unknown,
+            Ok(_) => {}
+        }
+        match self.ok(&self.ignored_args(&repo, rel_arg), PLAIN, stop) {
+            Ok(done) if !done.out.is_empty() => EnvGitStatus::Ignored,
+            Ok(_) => EnvGitStatus::NotIgnored {
+                repo_top: repo.top,
+                rel: rel_buf,
+            },
+            Err(_) => EnvGitStatus::Unknown,
+        }
     }
 
     /// `count` commits from `tip` back, after the first `skip`.
