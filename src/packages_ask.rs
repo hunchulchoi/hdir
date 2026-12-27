@@ -31,7 +31,8 @@ pub struct Ask {
     pub manager: Manager,
     /// The server it runs on (`None`: this computer).
     pub host: Option<String>,
-    /// The hosts npm fetches from (`None`: one that is not known).
+    /// The hosts npm fetches from, also what comes along (`None`: one that
+    /// is not known).
     pub from: Vec<Option<String>>,
     /// The commands and what is to be told about them.
     pub steps: Steps,

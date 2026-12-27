@@ -156,7 +156,7 @@
 - npm 자신은 지우지 않는다. 업그레이드는 한다.
 - 확인 창에 받아 올 저장소의 호스트가 나온다.
 - 이름은 `name`이나 `@scope/name`만 된다. npm은 다른 글을 폴더, 파일, 주소로 읽는다.
-- 오프라인 모드에서는 알려진 공개 저장소(`npmjs.org`, `yarnpkg.com`, GitHub·GitLab Packages, `npmmirror.com` 같은 것. 목록은 `is_public`)와 알 수 없는 저장소로 가는 확인, 검색, 설치, 업그레이드를 막는다. 사내 저장소는 그대로 쓴다. Windows에서는 winget을 빼고 npm으로 연다.
+- 오프라인 모드에서는 알려진 공개 저장소(`npmjs.org`, `yarnpkg.com`, GitHub·GitLab Packages, `npmmirror.com` 같은 것. 목록은 `is_public`)와 알 수 없는 저장소로 가는 확인, 검색, 설치, 업그레이드를 막는다. 사내 저장소는 그대로 쓴다. `@scope`가 없는 딸려 오는 패키지는 기본 저장소에서 받으므로, 설치와 업그레이드는 고른 패키지가 사내 저장소에 있어도 기본 저장소가 공개된 곳이거나 알 수 없으면 막는다. 딸려 오는 것이 하나도 없어도 막는다(미리 알 수 없다). 확인 창의 "저장소"에도 기본 저장소가 함께 나오고, 공개된 곳이 앞에 온다. 딸려 오는 패키지가 또 다른 `@scope`의 저장소나 git·URL 주소를 쓰는 경우는 알 수 없다. Windows에서는 winget을 빼고 npm으로 연다.
 
 ### 명령 (`packages_change.rs`)
 
