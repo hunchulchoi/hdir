@@ -1196,7 +1196,7 @@ mod beside {
             app.panels[0].cursor = at;
             let pane = right(&mut app);
             assert!(
-                pane.contains("alpha") && pane.contains("Tab 모니터로"),
+                pane.contains("alpha") && pane.contains("Tab 모니터 창으로"),
                 "{pane}"
             );
             assert!(app.calm(), "a question may open");
@@ -1300,7 +1300,7 @@ mod beside {
         let (_t, mut app, _tx) = env();
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Esc);
-        assert!(app.monitor_beside() && app.monitor_takes_keys());
+        assert!(app.tool_beside().is_some() && app.monitor_takes_keys());
         // `q` and its key close it from anywhere
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('q'));
@@ -1409,7 +1409,7 @@ mod beside {
                 app.active = active;
                 let all = cols(&mut app, 80, 24, 0, 80);
                 assert!(
-                    app.monitor_beside() && all.contains("adir"),
+                    app.tool_beside().is_some() && all.contains("adir"),
                     "{tab:?}\n{all}"
                 );
                 assert!(all.contains(tab.label()), "{tab:?}\n{all}");
@@ -1429,14 +1429,14 @@ fn the_mouse_goes_to_a_row_of_the_monitor_and_brings_the_keys() {
     let (_t, mut app, _spy, _tx) = procs_env(procs());
     app.mono = super::job_window::fake_mono;
     draw_app(&mut app, 100, 24);
-    app.leave_monitor();
+    app.leave_tool();
     assert!(!app.monitor_takes_keys());
     let was = (app.active, app.panels[0].cursor);
     super::mouse::rows_take_the_cursor(&mut app, 5);
     assert!(app.monitor_takes_keys());
     assert_eq!((app.active, app.panels[0].cursor), was);
     // the wheel alone does not bring them
-    app.leave_monitor();
+    app.leave_tool();
     let line = *app.mouse.spots.lines().last().unwrap();
     super::mouse::wheel(&mut app, line.x + 1, line.y, false);
     assert!(!app.monitor_takes_keys());

@@ -1389,7 +1389,7 @@ fn packages_a_success_is_no_warning() {
             .expect("the success line");
         let line: String = (0..80).map(|x| buf[(x, row)].symbol()).collect();
         assert!(!line.contains('!'), "{line}");
-        let x = (0..80).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
+        let x = (40..80).find(|&x| buf[(x, row)].symbol() == "0").unwrap();
         assert_ne!(buf[(x, row)].fg, app.theme.error, "{line}");
     });
 }
@@ -1505,7 +1505,7 @@ fn packages_the_results_say_what_they_are() {
         // the version of the list
         assert!(line(&text, "wget").contains("1.0"), "{text}");
         assert!(!text.contains("zsh"), "{text}");
-        let foot = line(&text, "Enter").replace(':', " ");
+        let foot = line(&text, "Esc").replace(':', " ");
         assert!(
             foot.contains("I 설치") && foot.contains("i 다시 검색"),
             "{foot}"
@@ -1621,7 +1621,7 @@ fn packages_nothing_found_not_searched_and_an_error_differ() {
         *fake.found.lock().unwrap() = none;
         *fake.casks.lock().unwrap() = out(0, "", "");
         search_for(&mut app, "qq");
-        let text = draw_text(&mut app, 80, 24);
+        let text = draw_text(&mut app, 120, 24);
         line(&text, "0개 찾음");
         line(&text, "찾은 패키지가 없음");
         search_for(&mut app, "");
@@ -1633,7 +1633,7 @@ fn packages_nothing_found_not_searched_and_an_error_differ() {
         keys(&mut app, "한글");
         press(&mut app, KeyCode::Enter);
         answered(&mut app);
-        let text = draw_text(&mut app, 80, 24);
+        let text = draw_text(&mut app, 120, 24);
         line(&text, "검색하지 않음");
         assert!(
             !text.contains("0개") && !text.contains("찾은 패키지가 없음"),
@@ -1641,7 +1641,7 @@ fn packages_nothing_found_not_searched_and_an_error_differ() {
         );
         *fake.found.lock().unwrap() = out(1, "", "Error: offline");
         search_for(&mut app, "a");
-        let text = draw_text(&mut app, 80, 24);
+        let text = draw_text(&mut app, 120, 24);
         line(&text, "Error: offline");
         line(&text, "검색 실패");
         assert!(
@@ -1737,7 +1737,7 @@ fn packages_what_is_installed_is_left_out_of_an_install() {
         run(&mut app);
         assert_eq!(shell.log().len(), 2, "the first failure ends it");
         read(&mut app);
-        let text = draw_text(&mut app, 100, 30);
+        let text = draw_text(&mut app, 160, 30);
         line(&text, "실행하지 않음: $ brew install --cask -- rip-app");
         line(&text, "패키지 · brew");
     });
@@ -1788,21 +1788,22 @@ fn packages_the_hint_at_80_and_60_columns_has_search_and_ends_with_the_menu() {
     for (lang, wide, narrow) in [
         (
             Lang::Ko,
-            "f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 Esc:닫기 \\:메뉴",
+            "f:전체 /:거르기 u:업그레이드 d:삭제 i:검색 U:전부 r:다시 읽기 Esc:닫기 \\:메뉴",
             "/:거르기 u:업그레이드 d:삭제 i:검색 Esc:닫기 \\:메뉴",
         ),
         (
             Lang::En,
-            "f:full /:filter u:upgrade d:remove i:search U:all Esc:close \\:menu",
+            "f:full /:filter u:upgrade d:remove i:search U:all r:reload Esc:close \\:menu",
             "/:filter u:upgrade d:remove i:search Esc:close \\:menu",
         ),
     ] {
         with_lang(lang, || {
             let (_f, _s, _t, mut app) = searching();
+            // (its whole width)
+            press(&mut app, KeyCode::Char('f'));
             for (width, want) in [(80, wide), (60, narrow)] {
                 let text = draw_text(&mut app, width, 24);
                 let hint = text.lines().find(|l| l.contains("Esc:")).unwrap();
-                // (at 80 the panels show at both sides)
                 let hint = hint.split('│').find(|l| l.contains("Esc:")).unwrap();
                 assert_eq!(hint.trim(), want, "{width}\n{text}");
             }
@@ -2349,4 +2350,30 @@ fn packages_the_menu_s_y_is_no_yes_to_osv() {
     press(&mut app, KeyCode::Char('A'));
     app.packages_command(Cmd::Letter('y'));
     nothing_left(&mut app);
+}
+
+/// Half of the smallest screen that shows two panels: the names come first.
+#[test]
+fn packages_the_smallest_half_has_room_for_the_names() {
+    with_lang(Lang::Ko, || {
+        let (_f, _s, _t, mut app) = searching();
+        let text = draw_text(&mut app, 80, 24);
+        for want in ["이름", "설치됨", "새 버전"] {
+            line(&text, want);
+        }
+        assert!(
+            !text.contains("종류") && !text.contains("formula"),
+            "{text}"
+        );
+        search_for(&mut app, "rip");
+        let text = draw_text(&mut app, 80, 24);
+        assert!(line(&text, "rip-app").contains("cask"), "{text}");
+        assert!(!text.contains("설명"), "{text}");
+        // the whole screen has it all
+        press(&mut app, KeyCode::Char('f'));
+        let text = draw_text(&mut app, 80, 24);
+        for want in ["이름", "설치됨", "설명", "종류"] {
+            line(&text, want);
+        }
+    });
 }

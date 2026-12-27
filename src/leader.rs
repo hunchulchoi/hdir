@@ -435,6 +435,7 @@ impl Cmd {
                 a,
                 A::Cancel
                     | A::PanelCount
+                    | A::ContextMenu
                     | A::Parent
                     | A::SwitchPanel
                     | A::FocusLeft
@@ -631,6 +632,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Properties => ("속성", "Properties"),
         A::OpenWith => ("연결 프로그램", "Open with"),
         A::CopyPathMenu => ("경로 복사", "Copy path"),
+        A::ContextMenu => ("파일 메뉴", "File menu"),
         A::MultiRename => ("일괄 이름 변경", "Batch rename"),
         A::TrashView => ("휴지통", "Trash"),
         A::Monitor => ("모니터", "Monitor"),
@@ -824,6 +826,7 @@ fn panel_menu() -> Group {
                 act('q', A::QuickView),
                 act('t', A::ThirdColumn),
                 act('p', A::PanelCount),
+                act('b', A::ContextMenu),
                 act('c', A::CycleColumns),
                 act('h', A::ToggleHidden),
                 act('m', A::ToggleMode),
@@ -952,6 +955,7 @@ fn trash_menu() -> Group {
         named('+', A::SelectOlder, "오래된 항목 선택", "Select old items"),
         named('o', A::Sort, "최신순/크기순", "Newest / largest"),
         act('q', A::QuickView),
+        act('b', A::ContextMenu),
         act('p', A::PanelCount),
         act('j', A::JobList),
         named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
@@ -2289,6 +2293,7 @@ mod tests {
             act("vq", A::QuickView),
             act("vt", A::ThirdColumn),
             act("vp", A::PanelCount),
+            act("vb", A::ContextMenu),
             act("vc", A::CycleColumns),
             act("vh", A::ToggleHidden),
             act("vm", A::ToggleMode),
@@ -2390,6 +2395,7 @@ mod tests {
             "vq 빠른 보기|Quick view",
             "vt 정보 열|Info column",
             "vp 패널 수|One or two panels",
+            "vb 파일 메뉴|File menu",
             "vc 열 전환|Columns",
             "vh 숨김 파일|Hidden files",
             "vm 모드 전환|Mode",

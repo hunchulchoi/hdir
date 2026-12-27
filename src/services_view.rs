@@ -648,7 +648,16 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
 
 /// The columns: the unit, the active/sub state, the load state; the
 /// description takes the rest.
+/// Narrower than this only the name and the state are listed: names of units
+/// are long, and the line of the cursor says the rest in full.
+const LOAD_FROM: usize = 60;
+
 fn cols_for(width: usize) -> (usize, usize, usize) {
+    if width < LOAD_FROM {
+        // the marker and the gap; `active/running`
+        let state = (width * 30 / 100).clamp(8, 14);
+        return (width.saturating_sub(state + 2).max(8), state, 0);
+    }
     // the marker, the load column and the gaps are fixed
     let rest = width.saturating_sub(13);
     (
@@ -660,13 +669,18 @@ fn cols_for(width: usize) -> (usize, usize, usize) {
 
 fn line_of(name: &str, state: &str, load: &str, description: &str, width: usize) -> String {
     let (nw, sw, lw) = cols_for(width);
-    let text = format!(
-        " {} {} {} {}",
+    let mut text = format!(
+        " {} {}",
         fit_width(&sanitize(name), nw),
         fit_width(&sanitize(state), sw),
-        fit_width(&sanitize(load), lw),
-        sanitize(description),
     );
+    if lw > 0 {
+        text += &format!(
+            " {} {}",
+            fit_width(&sanitize(load), lw),
+            sanitize(description)
+        );
+    }
     fit_width(&text, width)
 }
 
@@ -936,6 +950,20 @@ mod tests {
     }
 
     // ---- the list
+
+    #[test]
+    fn a_narrow_row_gives_its_room_to_the_name() {
+        let name = "systemd-journald.service";
+        for (width, want) in [
+            (38, " systemd-journald.service  active/run…"),
+            (48, " systemd-journald.service         active/running"),
+        ] {
+            let row = line_of(name, "active/running", "loaded", "Journal", width);
+            assert_eq!(row, want, "{width}");
+        }
+        let row = line_of(name, "active/running", "loaded", "Journal", 80);
+        assert!(row.contains("loaded") && row.contains("Journal"), "{row}");
+    }
 
     #[test]
     fn the_list_comes_from_a_worker_with_the_failed_ones_first() {

@@ -34,6 +34,8 @@ pub struct Menu {
     /// it is drawn dim, and under the cursor the bottom border says why.
     /// Enter still chooses it, so what it runs can say the same.
     pub off: Vec<Option<String>>,
+    /// Cells the box has at least for the text of its bottom border.
+    pub room: usize,
 }
 
 /// What a menu key did.
@@ -62,7 +64,26 @@ impl Menu {
             rules: Vec::new(),
             hint: None,
             off: Vec::new(),
+            room: 0,
         }
+    }
+
+    /// The columns and rows of the box when there is space for all of it.
+    pub fn size(&self) -> (u16, u16) {
+        let content_w = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let note = self.notes.get(i).map_or(0, |n| n.width());
+                item.width() + if note > 0 { note + 2 } else { 0 }
+            })
+            .chain([self.title.width(), self.room])
+            .chain(self.hint.iter().map(|h| h.width()))
+            .max()
+            .unwrap_or(0);
+        let cells = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        (cells((content_w + 6).max(30)), cells(self.items.len() + 2))
     }
 
     /// Cut long items after their first `lead` characters (see `lead`).
@@ -130,22 +151,10 @@ impl Menu {
 pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let sel = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
-    let content_w = menu
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let note = menu.notes.get(i).map_or(0, |n| n.width());
-            item.width() + if note > 0 { note + 2 } else { 0 }
-        })
-        .chain([menu.title.width()])
-        .chain(menu.hint.iter().map(|h| h.width()))
-        .max()
-        .unwrap_or(0);
     // (a reason has the room there is: the box stays as the cursor moves)
     let said = menu.why_off(menu.cursor).or(menu.hint.as_deref());
-    let box_w = (content_w + 6).max(30).min(area.width as usize) as u16;
-    let box_h = (menu.items.len() as u16 + 2).min(area.height);
+    let (box_w, box_h) = menu.size();
+    let (box_w, box_h) = (box_w.min(area.width), box_h.min(area.height));
     let rect = centered(area, box_w, box_h);
     let block = Block::default()
         .borders(Borders::ALL)

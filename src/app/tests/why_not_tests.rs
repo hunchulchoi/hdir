@@ -31,7 +31,7 @@ fn here() -> (TempDir, App) {
     (t, app)
 }
 
-fn server(app: &mut App, side: usize, alive: bool) {
+pub(super) fn server(app: &mut App, side: usize, alive: bool) {
     let s = session(FakeCmd::new(|_| Default::default()));
     s.set_alive(alive);
     app.panels[side].location = Location::Remote(s);
@@ -250,15 +250,21 @@ fn in_archive_behind(app: &mut App) -> (TempDir, App) {
 }
 
 #[test]
-fn a_refused_window_takes_the_place_of_the_failure_log_as_well() {
-    let (t, mut app) = here();
-    in_archive(&mut app, &t);
-    app.panel_action(Action::FailureLog);
-    assert!(app.faillog.is_some());
-    app.panel_action(Action::Git);
-    assert!(app.faillog.is_none(), "it would hide the reason");
-    assert_eq!(app.status, app.why_not(Context::Panel, Action::Git));
-    assert!(app.status.is_some() && app.git.is_none());
+fn a_refusal_is_not_hidden_by_the_failure_log() {
+    for covers in [false, true] {
+        let (t, mut app) = here();
+        in_archive(&mut app, &t);
+        if covers {
+            app.toggle_panel_count();
+        }
+        app.panel_action(Action::FailureLog);
+        assert!(app.faillog.is_some());
+        app.panel_action(Action::Git);
+        // beside the files the status line is there to read
+        assert_eq!(app.faillog.is_none(), covers, "it would hide the reason");
+        assert_eq!(app.status, app.why_not(Context::Panel, Action::Git));
+        assert!(app.status.is_some() && app.git.is_none());
+    }
 }
 
 #[test]

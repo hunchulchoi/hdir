@@ -53,10 +53,10 @@ impl App {
         self.git_takes_keys() && self.git.as_ref().is_some_and(GitPane::typing)
     }
 
-    /// The window over the panels, on the repository of the active panel's
-    /// folder, or close it.
+    /// The Git window, on the repository of the active panel's folder; see
+    /// [`App::tool_toggles`] for when it is open already.
     pub(super) fn toggle_git(&mut self) {
-        if self.git.take().is_some() {
+        if self.tool_toggles(Kind::Git) {
             return;
         }
         let panel = &self.panels[self.active];
@@ -64,17 +64,11 @@ impl App {
         let reader = self
             .git_reader
             .get_or_insert_with(|| Arc::new(Reader::system()));
-        let mut pane = GitPane::open(Arc::clone(reader), dir, self.config_dir.clone());
+        let pane = GitPane::open(Arc::clone(reader), dir, self.config_dir.clone());
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.docker = None;
-        self.services = None;
-        self.packages = None;
-        self.close_cron();
-        pane.full = self.tool_sizes.full(Kind::Git);
+        self.close_tools();
         self.git = Some(pane);
+        self.tool_opened(Kind::Git);
     }
 
     /// Something may have changed the repository: a program that had the
@@ -133,15 +127,19 @@ impl App {
     fn git_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::None => {}
-            Outcome::Close => self.git = None,
+            Outcome::Close => self.tool_closes(Kind::Git),
             Outcome::Notice(msg) => self.status = Some(crate::compare_view::sanitize(&msg)),
             Outcome::Diff(view) => {
                 self.status = None;
                 self.compare = Some(*view);
             }
             Outcome::GoTo(path) => {
-                // it covers the panel it goes to
-                self.git = None;
+                if self.tool_beside() == Some(Kind::Git) {
+                    self.leave_tool();
+                } else {
+                    // it covers the panel it goes to
+                    self.git = None;
+                }
                 self.trash_views[self.active] = None;
                 self.go_to_found(&path);
             }

@@ -95,20 +95,15 @@ impl App {
             let still_there = res.still_there;
             if self.panels[idx].finish_load(res) {
                 changed = true;
-                // it covers the panel it went to: a move that failed leaves
-                // it open, with the reason in its footer
+                // (a move that failed leaves the window its keys, and says why)
                 if let Some((kind, _)) = self.window_jump.take_if(|(_, l)| *l == id)
                     && !failed
                 {
-                    match kind {
-                        // the files it went to are in sight beside it
-                        crate::toolwin::Kind::Monitor
-                            if idx == self.active && self.monitor_beside() =>
-                        {
-                            self.leave_monitor();
-                        }
-                        crate::toolwin::Kind::Monitor => self.monitor = None,
-                        _ => self.du = None,
+                    // the files it went to are in sight beside it
+                    if idx == self.active && self.tool_beside() == Some(kind) {
+                        self.leave_tool();
+                    } else {
+                        self.close_tool(kind);
                     }
                 }
                 self.cd_load_ended(idx, id);

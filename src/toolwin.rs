@@ -1,9 +1,14 @@
-//! The eight tool windows over both panels: which there are, the size each
-//! opens in and where the smaller one goes.
+//! The eight tool windows: which there are, whether each was left in full
+//! screen, and where one goes that has no place beside the files.
 
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
+
+use crate::i18n::t;
+use crate::theme::Theme;
 
 /// Narrower than this a tool window is always the whole screen.
 pub const MODAL_MIN_WIDTH: u16 = 80;
@@ -39,21 +44,25 @@ impl Kind {
         Kind::FailureLog,
     ];
 
-    /// The size a window opens in until `f` was pressed in it.
-    pub fn default_full(self) -> bool {
-        matches!(self, Kind::Git | Kind::Cron | Kind::Docker)
+    /// What it is called where it stands beside the files.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Git => "Git",
+            Kind::Cron => t("예약 작업", "Scheduled jobs"),
+            Kind::Docker => "Docker",
+            Kind::Services => t("서비스", "Services"),
+            Kind::Packages => t("패키지", "Packages"),
+            Kind::Monitor => t("모니터", "Monitor"),
+            Kind::DiskUsage => t("디스크 사용량", "Disk usage"),
+            Kind::FailureLog => t("실패 기록", "Failure log"),
+        }
     }
 }
 
-/// The size each window was left in: kept while the program runs, not saved.
-#[derive(Debug, Clone, Copy)]
+/// Which windows were left in full screen: kept while the program runs, not
+/// saved.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Sizes([bool; Kind::ALL.len()]);
-
-impl Default for Sizes {
-    fn default() -> Self {
-        Sizes(Kind::ALL.map(Kind::default_full))
-    }
-}
 
 impl Sizes {
     /// Is the window of `kind` to cover the screen?
@@ -66,7 +75,8 @@ impl Sizes {
     }
 }
 
-/// The smaller size: 90% of the screen, centred, within the caps.
+/// The smaller size where only one panel is shown: 90% of the screen, centred,
+/// within the caps. (With two panels it has the other one's place.)
 pub fn modal_rect(area: Rect) -> Rect {
     let ninety = |n: u16, cap: u16| ((u32::from(n) * 9 / 10) as u16).min(cap);
     crate::dialog::centered(
@@ -74,6 +84,22 @@ pub fn modal_rect(area: Rect) -> Rect {
         ninety(area.width, MODAL_MAX_WIDTH),
         ninety(area.height, MODAL_MAX_HEIGHT),
     )
+}
+
+/// The frame of a window beside the files while they have the keys: like that
+/// of the panel it stands for, not like the active one's.
+pub fn quiet_frame(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let area = area.intersection(buf.area);
+    let edge = |x: u16, y: u16| {
+        x == area.left() || x + 1 == area.right() || y == area.top() || y + 1 == area.bottom()
+    };
+    for (x, y) in area.positions().map(|p| (p.x, p.y)) {
+        if edge(x, y) {
+            let cell = &mut buf[(x, y)];
+            cell.fg = theme.border;
+            cell.modifier.remove(Modifier::BOLD);
+        }
+    }
 }
 
 /// One key of a window's bottom line: its rank (the lowest stays longest),
@@ -201,11 +227,11 @@ mod tests {
     }
 
     #[test]
-    fn toolwin_git_cron_and_docker_open_full_the_others_as_a_modal() {
-        for kind in Kind::ALL {
-            let full = matches!(kind, Kind::Git | Kind::Cron | Kind::Docker);
-            assert_eq!(kind.default_full(), full, "{kind:?}");
-        }
+    fn toolwin_no_window_opens_in_full_screen_until_it_was_left_so() {
+        let mut sizes = Sizes::default();
+        assert!(Kind::ALL.iter().all(|&k| !sizes.full(k)));
+        sizes.set(Kind::Git, true);
+        assert!(sizes.full(Kind::Git) && !sizes.full(Kind::Cron));
     }
 
     #[test]

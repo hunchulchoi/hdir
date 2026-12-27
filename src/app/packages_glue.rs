@@ -52,8 +52,7 @@ pub struct PackagesJob {
 impl App {
     /// The window over the panels (on the active panel's host), or close it.
     pub(super) fn toggle_packages(&mut self) {
-        // its reader stops as it is dropped
-        if self.packages.take().is_some() {
+        if self.tool_toggles(Kind::Packages) {
             return;
         }
         let runner: Arc<dyn Runner> = match &self.panels[self.active].location {
@@ -64,17 +63,11 @@ impl App {
                 .unwrap_or_else(|| Arc::new(LocalRunner::system())),
         };
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.docker = None;
-        self.services = None;
-        self.close_cron();
-        self.git = None;
+        self.close_tools();
         let consent = self.packages_consent.clone();
-        let mut pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
-        pane.full = self.tool_sizes.full(Kind::Packages);
+        let pane = PackagesPane::open_keeping(runner, &self.list_readers, consent);
         self.packages = Some(pane);
+        self.tool_opened(Kind::Packages);
         // a key of the window before is no part of a paste into this one
         self.packages_last_key = None;
     }
@@ -228,7 +221,7 @@ impl App {
 
     fn packages_outcome(&mut self, out: Outcome) {
         match out {
-            Outcome::Close => self.packages = None,
+            Outcome::Close => self.tool_closes(Kind::Packages),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Copy(name) => {
                 let done = crate::tr!("복사함: {name}", "Copied: {name}");

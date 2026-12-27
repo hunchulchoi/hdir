@@ -5,19 +5,21 @@ use super::*;
 impl App {
     /// Run a panel-context action.
     pub(super) fn panel_action(&mut self, action: Action) {
-        // another window takes its place (or the reason, below the panels)
+        // another window takes its place, or the reason, which it covers
         use Action as A;
-        if matches!(
-            action,
-            A::Git
-                | A::Cron
-                | A::Docker
-                | A::Services
-                | A::Packages
-                | A::Monitor
-                | A::DiskUsage
-                | A::FollowLog
-        ) {
+        if self.tool_beside().is_none()
+            && matches!(
+                action,
+                A::Git
+                    | A::Cron
+                    | A::Docker
+                    | A::Services
+                    | A::Packages
+                    | A::Monitor
+                    | A::DiskUsage
+                    | A::FollowLog
+            )
+        {
             self.faillog = None;
         }
         // what the menus show dim, with the reason they give
@@ -225,6 +227,7 @@ impl App {
             Action::Subshell => self.open_subshell(),
             Action::PanelShell => self.toggle_shell(),
             Action::CopyPathMenu => self.open_copy_path_menu(),
+            Action::ContextMenu => self.open_context_menu(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),

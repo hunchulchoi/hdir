@@ -39,7 +39,7 @@ impl App {
     /// The window over the panels (on the active panel's host), or close it
     /// (and the logs in it).
     pub(super) fn toggle_docker(&mut self) {
-        if self.docker.take().is_some() {
+        if self.tool_toggles(Kind::Docker) {
             return;
         }
         let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
@@ -57,18 +57,12 @@ impl App {
                 .unwrap_or_else(|| Arc::new(LocalTransport::system(self.settings.docker.clone()))),
         };
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.services = None;
-        self.packages = None;
-        self.close_cron();
-        self.git = None;
+        self.close_tools();
         let every = crate::docker_run::LIST_EVERY;
         let mut pane = DockerPane::open_counted(transport, every, &self.list_readers);
-        pane.full = self.tool_sizes.full(Kind::Docker);
         pane.by_stack = !self.docker_flat;
         self.docker = Some(pane);
+        self.tool_opened(Kind::Docker);
     }
 
     pub(super) fn handle_docker_key(&mut self, key: KeyEvent) {
@@ -110,7 +104,7 @@ impl App {
 
     fn docker_outcome(&mut self, out: Outcome) {
         match out {
-            Outcome::Close => self.docker = None,
+            Outcome::Close => self.tool_closes(Kind::Docker),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { id, name } => self.open_docker_logs(&id, &name),
             Outcome::Exec { id, name } => self.open_docker_shell(&id, &name),
