@@ -191,6 +191,7 @@ pub fn parse_installed(out: &[u8]) -> Result<(Vec<Package>, usize), PackagesErro
             pinned: false,
             usable: valid_id(id),
             versions_of_id: 1,
+            requested: true,
         });
     }
     let mut times: HashMap<String, usize> = HashMap::new();

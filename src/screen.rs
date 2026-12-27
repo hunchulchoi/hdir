@@ -1054,7 +1054,7 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 6] = [
+    let rows: [(&str, &str); 7] = [
         ("Enter", log.as_str()),
         (
             "Enter",
@@ -1068,6 +1068,13 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
             t(
                 "패키지: 업그레이드·전부·삭제·색인 (확인)",
                 "packages: upgrade, all, remove, index; asks",
+            ),
+        ),
+        (
+            "a A",
+            t(
+                "패키지: 의존성 보기, 취약점 검사",
+                "packages: dependencies, audit",
             ),
         ),
         (

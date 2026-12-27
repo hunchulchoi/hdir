@@ -320,6 +320,8 @@ impl Cmd {
                         | '='
                         | 'm'
                         | 'r'
+                        | 'a'
+                        | 'A'
                         | 'y'
                         | 'u'
                         | 'U'
@@ -1080,6 +1082,8 @@ fn packages_menu() -> Group {
         letter('s', "정렬", "Sort"),
         letter('m', "다음 관리자", "Next manager"),
         letter('r', "다시 읽기", "Read again"),
+        letter('a', "의존성", "Dependencies"),
+        letter('A', "취약점 검사", "Audit"),
         letter('y', "이름 복사", "Copy the name"),
         letter('u', "업그레이드", "Upgrade"),
         letter('U', "전부 업그레이드", "Upgrade all"),
