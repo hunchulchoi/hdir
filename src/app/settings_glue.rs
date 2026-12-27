@@ -1,0 +1,395 @@
+//! Settings: reading them again, themes, icons, and the pages that show them (help, keys, warnings).
+
+use super::*;
+
+/// Whether icons are on for `mode`: a front end's own answer for `auto`,
+/// otherwise the terminal check.
+fn resolve_icons_with(
+    resolve: fn(crate::icons::IconMode) -> bool,
+    auto: Option<bool>,
+    mode: crate::icons::IconMode,
+) -> bool {
+    match (mode, auto) {
+        (crate::icons::IconMode::Auto, Some(on)) => on,
+        _ => resolve(mode),
+    }
+}
+
+impl App {
+    /// Use the OS file watcher for `auto_refresh` (the real program; `new`
+    /// leaves it off so tests never start one).
+    pub fn enable_auto_refresh(&mut self) {
+        self.watch = crate::watch::WatchState::real();
+    }
+
+    /// Tell the loader whether any column set shows owners. Returns true when
+    /// it was just switched on (listings already shown have no owner names).
+    pub(super) fn apply_owner_lookup(&mut self) -> bool {
+        let want = self.settings.columns.uses(crate::classic::Column::Owner);
+        let was = self.loader.wants_owner();
+        self.loader.set_want_owner(want);
+        want && !was
+    }
+
+    /// Re-read config, themes, keymap and assoc on the background runner; the
+    /// result is applied from [`App::tick`].
+    pub fn reload_config(&mut self) {
+        if self.task.is_some() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        if self.settings_unread(crate::i18n::t("다시 읽을 수 없음", "cannot be read again"))
+        {
+            return;
+        }
+        let dir = self.config_dir.clone();
+        let (resolve_icons, auto) = (self.icons_resolve, self.icons_auto);
+        self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+            match config::reload_settings(dir.as_deref()) {
+                Ok(settings) => {
+                    // `auto` reads a file, so it is decided here, off the UI thread
+                    let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
+                    BgResult::Settings(Box::new(settings), icons_on)
+                }
+                Err(why) => BgResult::SettingsKept(why),
+            }
+        }));
+        self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
+    }
+
+    /// A reload found a config that can not be read or parsed: nothing
+    /// changes but the warnings, which say so once.
+    pub(super) fn keep_settings(&mut self, why: config::Unread) {
+        let note = match why {
+            config::Unread::Io(e) => crate::tr!(
+                "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",
+                "config: could not read config.toml, keeping the current settings: {e}"
+            ),
+            config::Unread::Parse(why) => crate::tr!(
+                "config: config.toml 해석 실패, 지금 설정을 그대로 씀: {why}",
+                "config: config.toml could not be parsed, keeping the current settings: {why}"
+            ),
+        };
+        let settings = &mut self.settings;
+        if let Some(old) = settings.kept_note.replace(note.clone()) {
+            settings.warnings.retain(|w| *w != old);
+        }
+        settings.warnings.insert(0, note);
+        self.status = config::warning_summary(&settings.warnings);
+    }
+
+    pub(super) fn close_hint(&self) -> String {
+        let keys: Vec<String> = self
+            .settings
+            .keymap
+            .keys_for(Context::Viewer, Action::Quit)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        crate::tr!("{}: 닫기", "{}: close", keys.join("/"))
+    }
+
+    fn open_screen(&mut self, title: &str, lines: Vec<String>) {
+        self.status = None;
+        self.invalidate_probe();
+        self.screen = Some(TextScreen::new(title, lines, self.close_hint()));
+    }
+
+    /// The help box: a searchable modal over the current screen.
+    pub(super) fn open_help_box(&mut self, kind: Page) {
+        let (title, sections) = self.page_tables(kind);
+        self.status = None;
+        self.invalidate_probe();
+        let mut page = TextScreen::table(title, sections, String::new(), true);
+        page.page_kind = kind;
+        self.screen = Some(page);
+    }
+
+    /// The title and tables of a page of kind `kind`, from the settings in
+    /// force.
+    fn page_tables(&self, kind: Page) -> (&'static str, Vec<help_table::Section>) {
+        match kind {
+            Page::Text => ("", Vec::new()),
+            Page::Help => {
+                let mut sections =
+                    screen::help_sections_with(&self.settings.keymap, &self.settings.leader);
+                self.add_leader_help(&mut sections, Context::Panel);
+                sections.extend(crate::leader::help_other_sections(&self.settings.leader));
+                (crate::i18n::t("도움말", "Help"), sections)
+            }
+            Page::ViewerHelp => {
+                let mut leader = Vec::new();
+                self.add_leader_help(&mut leader, Context::Viewer);
+                let sections = screen::viewer_help_sections(&self.settings.keymap, leader);
+                (crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections)
+            }
+            Page::KeySettings { file_exists } => {
+                let path = self.config_dir.as_deref().map(config::config_file);
+                let preset = self.settings.config.keys.preset.as_deref();
+                let sections = screen::key_settings_sections(
+                    path.as_deref(),
+                    file_exists,
+                    preset.unwrap_or("mdir"),
+                    &self.settings.keymap,
+                    &self.settings.leader,
+                );
+                (crate::i18n::t("키 설정", "Key settings"), sections)
+            }
+        }
+    }
+
+    /// F1: every binding of the current keymap.
+    pub fn open_help(&mut self) {
+        self.open_help_box(Page::Help);
+    }
+
+    /// Config file location plus the current bindings.
+    pub fn open_key_settings(&mut self) {
+        let path = self.config_dir.as_deref().map(config::config_file);
+        // (a folder that does not answer is not asked again on this thread)
+        let file_exists =
+            !self.config_hangs() && path.as_deref().is_some_and(std::path::Path::is_file);
+        let kind = Page::KeySettings { file_exists };
+        let (title, sections) = self.page_tables(kind);
+        self.status = None;
+        self.invalidate_probe();
+        let mut page = TextScreen::table(title, sections, self.close_hint(), false);
+        page.page_kind = kind;
+        self.screen = Some(page);
+    }
+
+    /// The keymap changed: what an open window copied from the old one is
+    /// made again, without moving the user. (Everything else reads the
+    /// settings as it is drawn.)
+    pub(super) fn renew_key_texts(&mut self) {
+        if let Some(kind) = self.screen.as_ref().map(|s| s.page_kind) {
+            let tables = (kind != Page::Text).then(|| self.page_tables(kind));
+            let hint = self.close_hint();
+            if let Some(page) = self.screen.as_mut() {
+                // (the help box has its own line under it)
+                if !page.is_modal() {
+                    page.footer = hint;
+                }
+                if let Some((title, sections)) = tables {
+                    page.renew(title, sections);
+                }
+            }
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            palette.rekey(&self.settings.keymap);
+        }
+        // an open leader menu: without a leader key or a menu for this screen
+        // it is not drawn, so it must not take the next key either
+        if let Some((ctx, mut nav)) = self.leader.take()
+            && !self.settings.leader.keys.is_empty()
+            && let Some(root) = self.leader_group(ctx)
+        {
+            // (its title names the keys that led into it)
+            if root.at(&nav.path).is_none() {
+                nav = Default::default();
+            }
+            self.leader = Some((ctx, nav));
+        }
+        let [favorites, history] = self.tree_place_keys();
+        if let Some(tree) = self.tree.as_mut() {
+            tree.set_place_keys(favorites, history);
+        }
+        let favorites = self.favorites_hint();
+        match self
+            .menu
+            .as_ref()
+            .map(|open| (&open.kind, open.menu.cursor))
+        {
+            // built again as a whole: its lines name keys, in one language
+            Some((MenuKind::Main, cursor)) => {
+                self.open_main_menu();
+                if let Some(open) = self.menu.as_mut() {
+                    open.menu.cursor = cursor;
+                }
+            }
+            // changed in place: its cursor and rows stay
+            Some((MenuKind::Favorites, _)) => {
+                if let Some(open) = self.menu.as_mut() {
+                    open.menu.title = favorites_title().to_string();
+                    if let Some(add) = open.menu.items.first_mut() {
+                        *add = favorites_add_row();
+                    }
+                    open.menu.hint = favorites;
+                }
+            }
+            // the rules listed stay as they were chosen; its own lines follow
+            Some((MenuKind::OpenWith { .. }, _)) => {
+                let viewer = self.viewer_choice();
+                if let Some(open) = self.menu.as_mut()
+                    && let [.., system, last] = open.menu.items.as_mut_slice()
+                {
+                    *system = system_choice();
+                    *last = viewer;
+                    open.menu.title = choose_program_title().to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How a label names the way to `action` (see `Leader::label_for`).
+    pub(super) fn label_for(&self, ctx: Context, action: Action) -> Option<String> {
+        self.settings
+            .leader
+            .label_for(&self.settings.keymap, ctx, action)
+    }
+
+    /// The keys the tree's lists of favorites and recent folders name.
+    pub(super) fn tree_place_keys(&self) -> [Option<String>; 2] {
+        [Action::Favorites, Action::History].map(|a| self.label_for(Context::Panel, a))
+    }
+
+    /// The last line of the program chooser.
+    pub(super) fn viewer_choice(&self) -> String {
+        let label = crate::i18n::t("뷰어", "Viewer");
+        match self.label_for(Context::Panel, Action::View) {
+            // (Korean puts no space before the bracket here)
+            Some(key) => format!("{label}{}({key})", crate::i18n::t("", " ")),
+            None => label.to_string(),
+        }
+    }
+
+    pub fn open_warnings(&mut self) {
+        let lines = if self.settings.warnings.is_empty() {
+            vec![crate::i18n::t("경고 없음", "No warnings").to_string()]
+        } else {
+            self.settings.warnings.clone()
+        };
+        self.open_screen(crate::i18n::t("설정 경고", "Config warnings"), lines);
+    }
+
+    pub(super) fn open_theme_menu(&mut self) {
+        let mut names: Vec<String> = theme::builtin_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        for t in &self.settings.user_themes {
+            if !names.contains(&t.name) {
+                names.push(t.name.clone());
+            }
+        }
+        let current = self.settings.config.theme.name_for(self.mode);
+        let cursor = names.iter().position(|n| n == current).unwrap_or(0);
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(
+                &crate::tr!("테마 선택 ({})", "Choose theme ({})", self.mode.key()),
+                names.clone(),
+                cursor,
+            ),
+            kind: MenuKind::Theme(names),
+        });
+    }
+
+    pub(super) fn preview_theme(&mut self, name: &str) {
+        let (t, _) = theme::resolve(name, &self.settings.user_themes);
+        self.theme = if self.truecolor { t } else { t.to_256() };
+    }
+
+    /// Adopt `name` for the current mode and write it to config.toml.
+    pub(super) fn commit_theme(&mut self, name: &str) {
+        if self.task.is_some() {
+            // Leave the picker's preview and keep the saved choice.
+            self.apply_theme();
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let (t, _) = theme::resolve(name, &self.settings.user_themes);
+        match self.mode {
+            Mode::Classic => {
+                self.settings.config.theme.classic = name.to_string();
+                self.settings.classic = t;
+            }
+            Mode::Dev => {
+                self.settings.config.theme.dev = name.to_string();
+                self.settings.dev = t;
+            }
+        }
+        self.apply_theme();
+        if self.settings_unread(crate::i18n::t(
+            "테마를 이번에만 쓰고 저장하지 않음",
+            "the theme is for this run, not saved",
+        )) {
+            return;
+        }
+        let Some(dir) = self.config_dir.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "테마 저장 실패: 설정 디렉터리를 알 수 없음",
+                    "Theme save failed: config directory unknown",
+                )
+                .into(),
+            );
+            return;
+        };
+        let (mode, owned) = (self.mode, name.to_string());
+        self.task = Some(BgTask::spawn(
+            BgKind::ThemeSave {
+                mode,
+                name: owned.clone(),
+            },
+            move || BgResult::ThemeSaved(config::save_theme(&dir, mode, &owned)),
+        ));
+        self.status = Some(crate::i18n::t("테마 저장 중…", "Saving theme…").into());
+    }
+
+    /// Switch layout mode; the theme follows the per-mode setting.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        // Dev always previews; coming back to Classic starts without it.
+        self.quick_view = false;
+        self.apply_theme();
+    }
+
+    /// A front end that knows its font (the GUI) says what `icons = auto`
+    /// means: `Some(true)` on, `Some(false)` off. `None` (the default) asks the
+    /// terminal. Call before [`App::configure`].
+    pub fn set_auto_icons(&mut self, auto: Option<bool>) {
+        self.icons_auto = auto;
+    }
+
+    /// For a front end that has no terminal (the window): ssh is to log in
+    /// without asking first, and only where it cannot the box opens for it.
+    pub fn log_in_without_a_terminal(&mut self) {
+        self.batch_login = true;
+    }
+
+    /// Drop what was to be copied by way of a terminal, for a front end that
+    /// has none. Returns whether there was any; the status line then says
+    /// `why`.
+    pub fn drop_osc52(&mut self, why: &str) -> bool {
+        let any = !self.osc_out.is_empty();
+        self.osc_out.clear();
+        if any {
+            self.status = Some(why.to_string());
+        }
+        any
+    }
+
+    /// Decide whether the lists show icons for the current `icons` setting.
+    /// `auto` reads Windows Terminal's settings file, so this is only for
+    /// startup (before the first draw); a reload resolves it on the
+    /// background runner and carries the result.
+    pub(super) fn apply_icons(&mut self) {
+        self.icons_on =
+            resolve_icons_with(self.icons_resolve, self.icons_auto, self.settings.icons);
+    }
+
+    /// The config's `lang`, or the startup language when it has none.
+    pub(super) fn apply_lang(&self) {
+        crate::i18n::set_lang(self.settings.lang.unwrap_or(self.base_lang));
+    }
+
+    pub(super) fn apply_theme(&mut self) {
+        let base = self.settings.theme_for(self.mode);
+        self.theme = if self.truecolor {
+            base.clone()
+        } else {
+            base.to_256()
+        };
+    }
+}

@@ -1,0 +1,294 @@
+//! Files edited here that go back to their server.
+
+use super::*;
+
+impl App {
+    /// On a worker: hash the edited copy and, if the content changed, upload
+    /// it. The temp dir goes away after a successful upload (or no change)
+    /// and is kept (and reported) after a failure or an abandoned wait.
+    pub(super) fn start_upload(
+        &mut self,
+        ctx: RemoteEditCtx,
+        name: String,
+        edited: bool,
+        editor_status: String,
+    ) {
+        let RemoteEditCtx {
+            session,
+            remote,
+            copy,
+        } = ctx;
+        let EditCopy {
+            dir,
+            local,
+            stamp,
+            remote: remote_st,
+        } = copy;
+        let (tx, rx) = mpsc::channel();
+        let abandon = Arc::new(AtomicBool::new(false));
+        let (s2, r2, l2) = (Arc::clone(&session), remote.clone(), local.clone());
+        let (up, ab) = (Arc::clone(&self.uploader), Arc::clone(&abandon));
+        std::thread::spawn(move || {
+            // no stamp (never for an edit): treat it as changed and upload
+            let changed = stamp.map_or(Ok(true), |s| s.differs(&l2));
+            let (result, unchanged) = match changed {
+                Ok(false) => (Ok(()), true),
+                Ok(true) => (up(&s2, &l2, &r2, &remote_st), false),
+                Err(e) => (
+                    Err(crate::tr!(
+                        "편집한 파일을 읽을 수 없음: {e}",
+                        "Cannot read edited file: {e}"
+                    )),
+                    false,
+                ),
+            };
+            let kept = (result.is_err() || ab.load(Ordering::SeqCst)).then(|| {
+                let _ = dir.keep();
+                l2.clone()
+            });
+            let _ = tx.send(UploadDone {
+                result,
+                unchanged,
+                kept,
+            });
+        });
+        self.uploads.push(Upload {
+            rx,
+            name,
+            session,
+            remote,
+            local,
+            abandon,
+            edited,
+            editor_status,
+        });
+    }
+
+    pub fn has_uploads(&self) -> bool {
+        !self.uploads.is_empty()
+    }
+
+    /// Apply finished uploads; returns true when the screen changed.
+    pub(super) fn tick_uploads(&mut self) -> bool {
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        for u in std::mem::take(&mut self.uploads) {
+            match u.rx.try_recv() {
+                Ok(d) => done.push((u, d)),
+                Err(TryRecvError::Empty) => pending.push(u),
+                Err(TryRecvError::Disconnected) => {
+                    let d = UploadDone {
+                        result: Err(crate::i18n::t("업로드 중단됨", "Upload aborted").into()),
+                        unchanged: false,
+                        kept: Some(u.local.clone()),
+                    };
+                    done.push((u, d));
+                }
+            }
+        }
+        self.uploads = pending;
+        let changed = !done.is_empty();
+        let mut failures = Vec::new();
+        for (u, d) in done {
+            let Upload {
+                name,
+                session,
+                remote,
+                edited,
+                editor_status,
+                ..
+            } = u;
+            self.status = Some(match &d.result {
+                Ok(()) if d.unchanged && edited => crate::tr!(
+                    "편집 완료: {name} (변경 없음)",
+                    "Edited: {name} (unchanged)"
+                ),
+                Ok(()) if d.unchanged => editor_status,
+                Ok(()) => crate::tr!("편집 완료: {name} (업로드됨)", "Edited: {name} (uploaded)"),
+                Err(e) => {
+                    let kept = d
+                        .kept
+                        .as_ref()
+                        .map(|k| crate::tr!(" · 임시 복사본: {}", " · temp copy: {}", k.display()))
+                        .unwrap_or_default();
+                    if let Some(k) = &d.kept {
+                        self.failed_copies.push(crate::tr!(
+                            "업로드 실패: {}: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
+                            "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
+                            crate::search_view::clean(&name),
+                            crate::search_view::clean(e),
+                            crate::search_view::clean(&k.display().to_string()),
+                            crate::search_view::clean(&session.target.host),
+                            crate::search_view::clean(&remote.display().to_string())
+                        ));
+                    }
+                    let mut details = vec![e.clone()];
+                    if let Some(k) = &d.kept {
+                        details.push(crate::tr!(
+                            "편집한 복사본: {}",
+                            "Edited copy: {}",
+                            k.display()
+                        ));
+                    }
+                    details.push(crate::tr!(
+                        "원격 대상: {}:{}",
+                        "Remote target: {}:{}",
+                        session.target.host,
+                        remote.display()
+                    ));
+                    let mut failure = Failure::new(
+                        crate::i18n::t("업로드 실패", "Upload failed"),
+                        name.clone(),
+                        details,
+                    );
+                    // the kept copy is named again at exit
+                    failure.items = vec![name.clone()];
+                    failure.said_at_exit = d.kept.is_some();
+                    failure.server = Some(session.name.clone());
+                    failures.push(failure);
+                    crate::tr!(
+                        "업로드 실패: {name}: {e}{kept}",
+                        "Upload failed: {name}: {e}{kept}"
+                    )
+                }
+            });
+            let dir = remote.parent().map(Path::to_path_buf).unwrap_or_default();
+            for i in 0..2 {
+                let same = self.panels[i]
+                    .location
+                    .session()
+                    .is_some_and(|s| Arc::ptr_eq(s, &session));
+                if same && self.panels[i].cwd == dir {
+                    self.reload_after_op(i, None);
+                }
+            }
+            let viewing = self.viewer.as_ref().is_some_and(|v| v.path == remote)
+                && self
+                    .viewer_session
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &session));
+            if viewing && d.result.is_ok() {
+                self.start_viewer_load(remote);
+            }
+        }
+        for failure in failures {
+            self.tell_failure(failure);
+        }
+        changed
+    }
+
+    /// Wait (bounded) for uploads still running when the app quits. Every
+    /// edit that did not reach the server (failed earlier, failed now, or
+    /// still running when the wait expires) keeps its local copy; the report
+    /// names the copy and the remote destination so the caller can print them
+    /// once the terminal is restored.
+    ///
+    /// `until` is asked all along: a time it gives that is sooner counts.
+    pub fn finish_uploads(
+        &mut self,
+        timeout: Duration,
+        until: &mut dyn FnMut() -> Option<Instant>,
+    ) -> UploadReport {
+        let mut deadline = Instant::now() + timeout;
+        while self.has_uploads() {
+            deadline = until().map_or(deadline, |by| deadline.min(by));
+            if Instant::now() >= deadline {
+                break;
+            }
+            self.tick_uploads();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // what has arrived since is not unfinished, and its copy is gone
+        self.tick_uploads();
+        let mut notes = std::mem::take(&mut self.failed_copies);
+        let mut left = Vec::new();
+        for u in &self.uploads {
+            if !u.abandon.swap(true, Ordering::SeqCst) {
+                left.push(fail_glue::unfinished_upload(
+                    &u.name, &u.session, &u.remote, &u.local,
+                ));
+            }
+            notes.push(crate::tr!(
+                "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
+                "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}",
+                crate::search_view::clean(&u.name),
+                crate::search_view::clean(&u.local.display().to_string()),
+                crate::search_view::clean(&u.session.target.host),
+                crate::search_view::clean(&u.remote.display().to_string())
+            ));
+        }
+        for failure in &left {
+            self.record_failure(failure);
+        }
+        UploadReport {
+            failed: !notes.is_empty(),
+            notes,
+        }
+    }
+
+    /// Tests: an upload that is done after `time`.
+    #[cfg(test)]
+    pub(crate) fn upload_that_ends_after(&mut self, time: Duration) {
+        let (tx, rx) = mpsc::channel::<UploadDone>();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            let _ = tx.send(UploadDone {
+                result: Ok(()),
+                unchanged: false,
+                kept: None,
+            });
+        });
+        self.uploads.push(Upload {
+            rx,
+            name: "a b.txt".into(),
+            session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::fail(1, "")
+            })),
+            remote: PathBuf::from("/srv/a b.txt"),
+            local: PathBuf::from("a b.txt"),
+            abandon: Arc::new(AtomicBool::new(false)),
+            edited: true,
+            editor_status: String::new(),
+        });
+    }
+
+    /// The quit path of `main`: wait for uploads, print the report to `err`
+    /// (call after the terminal is restored); `false` means an edit was not
+    /// uploaded and the process should exit non-zero.
+    pub fn quit_uploads(
+        &mut self,
+        timeout: Duration,
+        until: &mut dyn FnMut() -> Option<Instant>,
+        err: &mut dyn std::io::Write,
+    ) -> bool {
+        // ended by force: what hangs does not keep hdir alive
+        let timeout = if self.quit_block.forced() {
+            timeout.min(FORCED_UPLOAD_WAIT)
+        } else {
+            timeout
+        };
+        if self.has_uploads() {
+            let secs = timeout.as_millis().div_ceil(1000);
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::tr!(
+                    "수정한 원격 파일의 업로드를 기다리는 중 (최대 {secs}초)…",
+                    "waiting up to {secs} s for edited remote files to upload…"
+                )
+            );
+        }
+        let report = self.finish_uploads(timeout, until);
+        for note in &report.notes {
+            // a note is several lines of our own: each is made safe, so the
+            // layout stays and no name can bring a control character
+            let mut lines = note.split('\n');
+            let first = lines.next().unwrap_or_default();
+            let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(first));
+            for line in lines {
+                let _ = writeln!(err, "{}", crate::compare_view::sanitize(line));
+            }
+        }
+        !report.failed
+    }
+}

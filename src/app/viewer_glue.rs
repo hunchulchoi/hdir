@@ -1,0 +1,267 @@
+//! HDIR-13: the F3 viewer.
+
+use super::*;
+
+impl App {
+    /// F3: view the current file (directories and `..` do nothing).
+    pub(super) fn open_viewer(&mut self) {
+        if self.active_panel().location.is_archive() {
+            self.view_archive_entry();
+            return;
+        }
+        if let Some(path) = self.current_file() {
+            match self.active_panel().location.session().cloned() {
+                Some(session) => self.view_remote(session, path),
+                None => self.view_path(path),
+            }
+        }
+    }
+
+    /// The active panel's cursor entry when it is a file (not `..`/a dir).
+    pub(super) fn current_file(&self) -> Option<PathBuf> {
+        let panel = self.active_panel();
+        let e = panel.current()?;
+        let is_dir = match e.kind {
+            EntryKind::Parent | EntryKind::Dir => true,
+            EntryKind::Symlink { target_is_dir } => target_is_dir,
+            EntryKind::File => false,
+        };
+        (!is_dir).then(|| panel.entry_path(e))
+    }
+
+    /// F3 / Enter on a file inside an archive: a worker takes the start of
+    /// the entry out to a temp file, reads it like any file, and removes it.
+    pub(super) fn view_archive_entry(&mut self) {
+        let panel = self.active_panel();
+        let (Some(e), Some(sess)) = (panel.current(), panel.location.archive().cloned()) else {
+            return;
+        };
+        match e.kind {
+            EntryKind::Parent | EntryKind::Dir => return,
+            EntryKind::Symlink { .. } => {
+                self.status =
+                    Some(crate::i18n::t("링크는 열지 않음", "Links are not opened").into());
+                return;
+            }
+            EntryKind::File => {}
+        }
+        let Some(inner) = crate::archive::inner_of(&panel.cwd, &sess.path) else {
+            return;
+        };
+        let (name, shown) = (e.name.clone(), panel.cwd.join(&e.os_name));
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_readonly = true;
+        self.viewer = Some(Viewer::loading(shown));
+        let (tx, rx) = mpsc::channel();
+        let loader = Arc::clone(&self.viewer_loader);
+        std::thread::spawn(move || {
+            // one byte more than the viewer shows: it marks the cut
+            let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let _ = tx.send((
+                archive_entry_preview(&sess, &inner, &name, &loader, max, &never),
+                0,
+            ));
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
+    }
+
+    pub(super) fn view_path(&mut self, path: PathBuf) {
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_readonly = false;
+        self.viewer = Some(Viewer::loading(path.clone()));
+        self.start_viewer_load(path);
+    }
+
+    /// The viewer opened at `line` (a search hit), `query` what `n` finds.
+    /// `expect` is the text the line held when found (the file may have
+    /// changed since). A line past what the viewer reads at once is read
+    /// as a window around it.
+    pub(super) fn view_path_at(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        query: Option<String>,
+        expect: Option<String>,
+    ) {
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_readonly = false;
+        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let (tx, rx) = mpsc::channel();
+        let loader = Arc::clone(&self.viewer_loader);
+        std::thread::spawn(move || {
+            let whole = loader(&path);
+            let short =
+                matches!(&whole, Preview::Text { lines, truncated: true } if lines.len() < line);
+            let got = match short {
+                false => (whole, 0),
+                true => match crate::search_view::read_view_window(&path, line) {
+                    Ok(w) => (
+                        Preview::Text {
+                            lines: w.lines,
+                            truncated: true,
+                        },
+                        w.first - 1,
+                    ),
+                    Err(_) => (whole, 0),
+                },
+            };
+            let _ = tx.send(got);
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
+    }
+
+    /// F3 on a remote file: read its head over ssh.
+    pub(super) fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
+        self.status = None;
+        self.viewer_readonly = false;
+        self.viewer_session = Some(session);
+        self.viewer = Some(Viewer::loading(path.clone()));
+        self.start_viewer_load(path);
+    }
+
+    /// The viewer on a server's file at `line` (a line found there): its
+    /// head as F3 reads it, or past that, the lines around `line`
+    /// ([`crate::grep_remote::window_cmd`]).
+    pub(super) fn view_remote_at(
+        &mut self,
+        session: Arc<RemoteSession>,
+        path: PathBuf,
+        line: usize,
+        query: Option<String>,
+        expect: Option<String>,
+    ) {
+        self.status = None;
+        self.viewer_readonly = false;
+        self.viewer_session = Some(Arc::clone(&session));
+        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);
+            let short =
+                matches!(&head, Preview::Text { lines, truncated: true } if lines.len() < line);
+            let got = if short {
+                let bytes = crate::platform::remote_bytes(path.as_os_str());
+                let (cmd, first) = crate::grep_remote::window_cmd(&bytes, line);
+                match session.exec(&cmd) {
+                    Ok(out) if out.code == Some(0) && !out.stdout.is_empty() => (
+                        Preview::Text {
+                            lines: crate::grep_remote::window_lines(&out.stdout),
+                            truncated: true,
+                        },
+                        first - 1,
+                    ),
+                    _ => (head, 0),
+                }
+            } else {
+                (head, 0)
+            };
+            let _ = tx.send(got);
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
+    }
+
+    /// Read `path` for the open viewer on a worker; replaces (abandons) any
+    /// load still running.
+    pub(super) fn start_viewer_load(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let loader = Arc::clone(&self.viewer_loader);
+        let session = self.viewer_session.clone();
+        std::thread::spawn(move || {
+            let preview = match session {
+                Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),
+                None => loader(&path),
+            };
+            let _ = tx.send((preview, 0));
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
+    }
+
+    fn close_viewer(&mut self) {
+        self.viewer = None;
+        self.viewer_readonly = false;
+        self.viewer_session = None;
+        self.viewer_load = None; // abandon: the worker's send just fails
+        // the viewer may have downloaded what the preview left unread
+        self.reread_local_note();
+    }
+
+    /// Read again when the preview says its content is not downloaded: it may
+    /// be here now, with the size and time it had.
+    pub(super) fn reread_local_note(&mut self) {
+        if matches!(&self.preview.shown, Some((t, p)) if t.session.is_none() && is_away_note(p)) {
+            self.preview_refresh();
+        }
+    }
+
+    /// Apply a finished viewer load; returns true when the screen changed.
+    pub(super) fn tick_viewer_load(&mut self) -> bool {
+        let Some(load) = self.viewer_load.as_ref() else {
+            return false;
+        };
+        let (preview, skipped) = match load.rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => (
+                Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into()),
+                0,
+            ),
+        };
+        self.viewer_load = None;
+        match self.viewer.as_mut() {
+            Some(v) => {
+                v.set_preview_at(preview, skipped);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// F1 inside the viewer: help for the viewer keys only.
+    pub(super) fn open_viewer_help(&mut self) {
+        self.open_help_box(Page::ViewerHelp);
+    }
+
+    pub(super) fn handle_viewer_key(&mut self, key: KeyEvent) {
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        if v.input.is_some() {
+            v.input_key(key);
+            return;
+        }
+        let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+            if !self.open_leader(&key, Context::Viewer) {
+                self.hint_unbound(&key, Context::Viewer);
+            }
+            return;
+        };
+        self.viewer_action(action);
+    }
+
+    /// An action of the viewer's keymap (a key, or the leader menu).
+    pub(super) fn viewer_action(&mut self, action: Action) {
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        match action {
+            Action::Edit if self.viewer_readonly => self.status = Some(archive_read_only()),
+            Action::Edit if self.viewer_session.is_some() => {
+                let path = v.path.clone();
+                if let Some(session) = self.viewer_session.clone() {
+                    self.start_remote_fetch(session, path, FetchPurpose::ViewerEdit);
+                }
+            }
+            Action::Edit => {
+                let path = v.path.clone();
+                self.queue_edit(&path);
+            }
+            Action::Help => self.open_viewer_help(),
+            _ if v.apply(action) => self.close_viewer(),
+            _ => {}
+        }
+    }
+}
