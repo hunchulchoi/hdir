@@ -281,11 +281,6 @@ pub struct LocalPty {
 /// How long the last output is waited for after the end.
 const LAST_WORDS: Duration = Duration::from_millis(200);
 
-/// How long the programs on a closed console have: Windows itself gives them
-/// five seconds.
-#[cfg(windows)]
-const CLOSED: Duration = Duration::from_millis(5500);
-
 /// How long an answer about the shell's programs is good for: hdir asks many
 /// times a second, and all processes have to be gone through.
 #[cfg(windows)]
@@ -699,16 +694,10 @@ impl Pty for LocalPty {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            #[cfg(windows)]
-            let mut console = None;
             #[cfg(not(unix))]
             {
                 let mut shell = lock(&shell);
                 if shell.poll().is_none() {
-                    #[cfg(windows)]
-                    {
-                        console = pid.and_then(super::win::Console::of);
-                    }
                     let _ = shell.child.kill();
                 }
             }
@@ -716,20 +705,25 @@ impl Pty for LocalPty {
             while lock(&shell).poll().is_none() && Instant::now() < until + GRACE {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // (beside the closing: some versions of Windows wait there until
-            // the last program has left)
+            // beside the closing: some versions of Windows wait there until
+            // the last program has gone (`shell` keeps the number its own)
             #[cfg(windows)]
-            let clearing = console.map(|console| {
-                let clear = move || console.clear(CLOSED);
-                std::thread::Builder::new()
-                    .name("shell-clear".into())
-                    .spawn(clear)
-            });
+            let ends = pid
+                .filter(|_| lock(&shell).poll().is_some())
+                .map(super::win::Newcomers::of)
+                .filter(|new| !new.is_empty())
+                .and_then(|new| {
+                    let new = Arc::new(new);
+                    let beside = new.clone();
+                    let thread = std::thread::Builder::new().name("shell-new".into());
+                    let ends = thread.spawn(move || beside.end(GRACE));
+                    ends.map_err(|_| new.end(Duration::ZERO)).ok()
+                });
             // on Windows closing it can wait for the output to be read
             drop(master);
             #[cfg(windows)]
-            if let Some(Ok(clearing)) = clearing {
-                let _ = clearing.join();
+            if let Some(ends) = ends {
+                let _ = ends.join();
             }
         };
         // without a thread it is done here, late as that makes the caller
@@ -1066,8 +1060,11 @@ mod tests {
             assert!(pty.send(b"ping -n 60 127.0.0.1 >nul\r"));
             let shell = pty.pid().unwrap();
             until("ping", &pty, || pty.front() == Front::Program);
+            let held = |pid: u32| crate::shellpane::win::Held::of(pid);
             let ran = crate::shellpane::win::children(shell);
-            assert!(!ran.is_empty());
+            // (a number would soon be another program's)
+            let ran: Vec<_> = ran.into_iter().chain([shell]).filter_map(held).collect();
+            assert!(ran.len() > 1);
             let began = Instant::now();
             pty.end();
             pty.finish();
@@ -1077,29 +1074,41 @@ mod tests {
                 began.elapsed()
             );
             let end = Instant::now() + Duration::from_secs(10);
-            while (ran.iter().chain([&shell])).any(|&p| crate::shellpane::win::is_there(p)) {
-                assert!(Instant::now() < end, "something is left");
+            loop {
+                let left = ran.iter().filter(|p| p.is_there());
+                let left: Vec<_> = left.map(|p| p.name()).collect();
+                if left.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < end, "something is left: {left:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
 
-        /// As one that came to the console only when it was closed.
+        /// (Here nothing closes: what goes was ended by it.)
         #[test]
-        fn what_stays_on_the_console_of_a_shell_is_ended_and_nothing_else() {
+        fn a_newcomer_is_ended_and_what_has_its_own_place_stays() {
+            use crate::shellpane::win::{Held, Newcomers, children};
             let (_dir, at) = folder();
-            let (mut pty, other) = (cmd(&at), cmd(&at));
-            assert!(pty.send(b"ping -n 60 127.0.0.1\r"));
-            until("an answer", &pty, || text(&pty).contains("TTL="));
+            let mut pty = cmd(&at);
             let shell = pty.pid().unwrap();
-            let ran = crate::shellpane::win::children(shell);
-            assert!(!ran.is_empty());
-            let console = crate::shellpane::win::Console::of(shell).unwrap();
-            // (nothing closed it: it does not go by itself)
-            console.clear(Duration::ZERO);
+            // one on the shell's console, one on its own (not seen: it is
+            // small and ends by itself)
+            assert!(pty.send(b"start /min ping -n 30 127.0.0.1\r"));
+            until("the other", &pty, || children(shell).len() == 1);
+            let own = Held::of(children(shell)[0]).unwrap();
+            until("its console", &pty, || own.is_settled());
+            assert!(pty.send(b"ping -n 60 127.0.0.1\r"));
+            // (at once: it counts as new for three seconds only)
+            until("ping", &pty, || children(shell).len() == 2);
+            let new = Newcomers::of(shell);
+            let here: Vec<Held> = children(shell).into_iter().filter_map(Held::of).collect();
+            assert!(!new.is_empty());
+            new.end(Duration::ZERO);
             until("the end", &pty, || {
-                !(ran.iter().chain([&shell])).any(|&p| crate::shellpane::win::is_there(p))
+                here.iter().filter(|p| p.is_there()).count() == 1
             });
-            assert!(crate::shellpane::win::is_there(other.pid().unwrap()));
+            assert!(own.is_there(), "it has a console of its own");
         }
 
         #[test]

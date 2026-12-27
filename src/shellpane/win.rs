@@ -36,10 +36,10 @@ pub fn opens_windows(exe: &[u8]) -> Option<bool> {
     Some(subsystem == 2)
 }
 
-#[cfg(windows)]
-pub use system::{Console, folder, let_ctrl_c_work, runs_program, with_trusted_libraries};
 #[cfg(all(test, windows))]
-pub(in crate::shellpane) use system::{children, is_there, opens_windows as file_opens_windows};
+pub(in crate::shellpane) use system::{Held, children, opens_windows as file_opens_windows};
+#[cfg(windows)]
+pub use system::{Newcomers, folder, let_ctrl_c_work, runs_program, with_trusted_libraries};
 
 #[cfg(windows)]
 mod system {
@@ -49,7 +49,7 @@ mod system {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant, SystemTime};
 
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
@@ -101,67 +101,98 @@ mod system {
     /// Whether a program the process `shell` started still runs in its
     /// terminal.
     pub fn runs_program(shell: u32) -> bool {
-        let Some(began) = open(shell).and_then(|p| began(&p)) else {
-            return false;
-        };
-        children(shell).into_iter().any(|pid| {
-            // gone meanwhile, or somebody else's: nothing to wait for
-            let Some(child) = open(pid) else {
-                return false;
+        // (one that is gone meanwhile, or somebody else's: nothing to wait for)
+        let mut programs = children(shell).into_iter().filter_map(open);
+        programs.any(|child| !has_windows(&child))
+    }
+
+    /// How long ago a newcomer was started at most.
+    const NEW: Duration = Duration::from_secs(3);
+
+    /// Programs that a shell started just before its end. When a console
+    /// closes, Windows ends the programs on it, but one that was just coming
+    /// to it is missed at times: it would go on unseen, for ever if it does
+    /// not end by itself.
+    pub struct Newcomers {
+        /// The shell's, as [`host`] tells it.
+        console: usize,
+        programs: Vec<OwnedHandle>,
+    }
+
+    impl Newcomers {
+        /// Those of the process `shell`, which is gone itself. Not one that
+        /// opens windows or has a console of its own: those stay.
+        ///
+        /// Somebody has to hold `shell` open, so that its number stays its
+        /// own.
+        pub fn of(shell: u32) -> Newcomers {
+            let Some(console) = open(shell).and_then(|p| host(&p)) else {
+                return Newcomers {
+                    console: 0,
+                    programs: Vec::new(),
+                };
             };
-            // (the number of a parent that ended long ago may be the shell's)
-            self::began(&child).is_none_or(|at| at >= began) && !has_windows(&child)
-        })
-    }
-
-    /// The console a shell runs on. It tells its programs when it is closed,
-    /// but not one that comes to it only then: that one goes on, unseen, and
-    /// keeps the console's own process.
-    pub struct Console {
-        /// Held open, so that its number stays its own.
-        host: OwnedHandle,
-        pid: u32,
-    }
-
-    impl Console {
-        /// That of the process `shell`, unless it is the one of hdir.
-        pub fn of(shell: u32) -> Option<Console> {
-            let pid = host_of(&open(shell)?)?;
-            if open(std::process::id()).and_then(|own| host_of(&own)) == Some(pid) {
-                return None;
+            let access =
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+            let new = children(shell).into_iter().filter_map(|pid| {
+                let child = open_for(access, pid)?;
+                let new = age(&child)? < NEW;
+                // (without the mark it has not come to any console yet: a few
+                // ms after its start. One without a console has the mark)
+                let here = may_be_on(&child, console);
+                let in_it = image(&child).and_then(|file| read_kind(&file)) == Some(false);
+                (new && here && in_it).then_some(child)
+            });
+            Newcomers {
+                console,
+                programs: new.collect(),
             }
-            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-            let host = open_for(access, pid)?;
-            Some(Console { host, pid })
         }
 
-        /// Waits at most `most` for it to be gone, then ends what is left on
-        /// it.
-        pub fn clear(&self, most: Duration) {
-            let most = u32::try_from(most.as_millis()).unwrap_or(u32::MAX - 1);
-            // SAFETY: an open process
-            if unsafe { WaitForSingleObject(self.host.as_raw_handle(), most) } == WAIT_OBJECT_0 {
-                return;
-            }
-            let own = std::process::id();
-            for pid in processes(|_| true) {
-                if pid == own || pid == self.pid {
-                    continue;
-                }
-                let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
-                let Some(process) = open_for(access, pid) else {
-                    continue;
-                };
-                if host_of(&process) == Some(self.pid) {
-                    // SAFETY: an open process, just seen to be on this console
+        pub fn is_empty(&self) -> bool {
+            self.programs.is_empty()
+        }
+
+        /// Ends those that are still there after `grace`, but not one that
+        /// has come to a console of its own meanwhile.
+        pub fn end(&self, grace: Duration) {
+            let until = Instant::now() + grace;
+            for process in &self.programs {
+                let left = until.saturating_duration_since(Instant::now());
+                let left = u32::try_from(left.as_millis()).unwrap_or(0);
+                // SAFETY: an open process, with the right to wait for it
+                let ended =
+                    unsafe { WaitForSingleObject(process.as_raw_handle(), left) } == WAIT_OBJECT_0;
+                if !ended && may_be_on(process, self.console) {
+                    // SAFETY: an open process, with the right to end it
                     unsafe { TerminateProcess(process.as_raw_handle(), 1) };
                 }
             }
         }
     }
 
-    /// The process that is the console of `process`.
-    fn host_of(process: &OwnedHandle) -> Option<u32> {
+    /// The process is on `console`, or on none yet.
+    fn may_be_on(process: &OwnedHandle, console: usize) -> bool {
+        host(process).is_some_and(|h| h & SETTLED == 0 || h == console)
+    }
+
+    /// How long ago the process was started. Unknown when the clock was set
+    /// back since: it would look new.
+    fn age(process: &OwnedHandle) -> Option<Duration> {
+        /// From 1601, where Windows counts from, to 1970.
+        const BEFORE: Duration = Duration::from_secs(11_644_473_600);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let began = Duration::from_nanos(began(process)?.checked_mul(100)?);
+        (now.ok()? + BEFORE).checked_sub(began)
+    }
+
+    /// In the answer of [`host`]: it is settled which console the process is
+    /// on. (Seen on Windows 11, it is written nowhere.)
+    const SETTLED: usize = 1;
+
+    /// The number of the process that is the console of `process`, with
+    /// [`SETTLED`]; before that, of who started it.
+    fn host(process: &OwnedHandle) -> Option<usize> {
         /// `ProcessConsoleHostProcess`, which windows-sys does not name.
         const CONSOLE_HOST: i32 = 49;
         let mut host = 0usize;
@@ -175,9 +206,7 @@ mod system {
                 std::ptr::null_mut(),
             )
         };
-        // (the two lowest bits are marks)
-        let host = u32::try_from(host & !3).ok()?;
-        (status >= 0 && host != 0).then_some(host)
+        (status >= 0).then_some(host)
     }
 
     /// The folder the process itself is in.
@@ -193,17 +222,30 @@ mod system {
         folder.is_absolute().then_some(folder)
     }
 
+    /// A process that is watched: held open, its number stays its own.
     #[cfg(test)]
-    pub(in crate::shellpane) fn is_there(pid: u32) -> bool {
-        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-        const STILL_ACTIVE: u32 = 259;
-        let mut code = 0;
-        let Some(process) = open(pid) else {
-            return false;
-        };
-        // SAFETY: an open process and a place to write to
-        let known = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0;
-        known && code == STILL_ACTIVE
+    pub(in crate::shellpane) struct Held(OwnedHandle);
+
+    #[cfg(test)]
+    impl Held {
+        pub fn of(pid: u32) -> Option<Held> {
+            open_for(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, pid).map(Held)
+        }
+
+        /// It is on its console, or never will be on one.
+        pub fn is_settled(&self) -> bool {
+            host(&self.0).is_some_and(|h| h & SETTLED != 0)
+        }
+
+        /// Its file, for a message.
+        pub fn name(&self) -> Option<PathBuf> {
+            image(&self.0)
+        }
+
+        pub fn is_there(&self) -> bool {
+            // SAFETY: an open process, with the right to wait for it
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) != WAIT_OBJECT_0 }
+        }
     }
 
     fn owned(handle: HANDLE) -> Option<OwnedHandle> {
@@ -223,11 +265,12 @@ mod system {
         owned(unsafe { OpenProcess(access, 0, pid) })
     }
 
+    /// What the process `parent` started and is still there. Not one that is
+    /// older: its own parent ended long ago, and `parent` has that number now.
     pub(in crate::shellpane) fn children(parent: u32) -> Vec<u32> {
-        processes(|p| p.th32ParentProcessID == parent && p.th32ProcessID != parent)
-    }
-
-    fn processes(wanted: impl Fn(&PROCESSENTRY32W) -> bool) -> Vec<u32> {
+        let Some(since) = open(parent).and_then(|p| began(&p)) else {
+            return Vec::new();
+        };
         // SAFETY: a snapshot of all processes; the number is not used
         let Some(all) = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
             return Vec::new();
@@ -240,12 +283,15 @@ mod system {
         // SAFETY: an open snapshot and an entry with its size set
         let mut more = unsafe { Process32FirstW(all.as_raw_handle(), &mut entry) };
         while more != 0 {
-            if wanted(&entry) {
+            if entry.th32ParentProcessID == parent && entry.th32ProcessID != parent {
                 found.push(entry.th32ProcessID);
             }
             // SAFETY: as for `Process32FirstW`
             more = unsafe { Process32NextW(all.as_raw_handle(), &mut entry) };
         }
+        found.retain(|&pid| {
+            open(pid).is_some_and(|child| began(&child).is_none_or(|at| at >= since))
+        });
         found
     }
 
@@ -259,17 +305,27 @@ mod system {
     }
 
     fn has_windows(process: &OwnedHandle) -> bool {
+        image(process).is_some_and(|file| opens_windows(&file))
+    }
+
+    /// The file of the program.
+    fn image(process: &OwnedHandle) -> Option<PathBuf> {
         let mut path = vec![0u16; 32 * 1024];
         let mut len = path.len() as u32;
         // SAFETY: an open process, and `len` says how much room there is
         let ok = unsafe {
             QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
         };
-        if ok == 0 {
-            return false;
-        }
         let path = std::ffi::OsString::from_wide(&path[..(len as usize).min(path.len())]);
-        opens_windows(Path::new(&path))
+        (ok != 0).then(|| path.into())
+    }
+
+    /// [`super::opens_windows`] of the file, read here and now.
+    fn read_kind(file: &Path) -> Option<bool> {
+        let mut start = Vec::new();
+        let opened = std::fs::File::open(file).ok()?;
+        opened.take(4096).read_to_end(&mut start).ok()?;
+        super::opens_windows(&start)
     }
 
     /// Whether the program in this file opens windows. The file is read on
@@ -289,10 +345,7 @@ mod system {
         known.insert(file.clone(), false);
         drop(known);
         let read = move || {
-            let mut start = Vec::new();
-            let opened = std::fs::File::open(&file);
-            let read = opened.and_then(|f| f.take(4096).read_to_end(&mut start));
-            if read.is_ok() && super::opens_windows(&start) == Some(true) {
+            if read_kind(&file) == Some(true) {
                 lock(&KNOWN).insert(file, true);
             }
         };
