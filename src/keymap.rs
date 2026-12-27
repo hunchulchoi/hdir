@@ -693,6 +693,8 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::CursorDown, &["Down"]),
     (A::PageUp, &["PageUp"]),
     (A::PageDown, &["PageDown"]),
+    // the next of the lists: the tree, the favorites, the recent folders
+    (A::SwitchPanel, &["Tab"]),
     // the top folder; `\\` first, as the hint shows it (a Korean keyboard
     // may send the won sign for it)
     (A::Home, &["\\", "Home", "₩"]),
