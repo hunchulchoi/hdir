@@ -279,9 +279,10 @@ impl App {
             let menu = leader_key
                 .map(|c| crate::tr!("{c} 메뉴 · ", "{c} menu · "))
                 .unwrap_or_default();
+            let alt = crate::keymap::alt_name();
             let hint = crate::tr!(
-                "Enter 보기/이동 · {feed} 패널로 · {menu}F4 편집 · Esc 닫기 · Alt+O 폴더 · Alt+Q 미리보기 · Alt+R 정규식 · Alt+C 대소문자",
-                "Enter view/go · {feed} to panel · {menu}F4 edit · Esc close · Alt+O folder · Alt+Q preview · Alt+R regex · Alt+C case"
+                "Enter 보기/이동 · {feed} 패널로 · {menu}F4 편집 · Esc 닫기 · {alt}+O 폴더 · {alt}+Q 미리보기 · {alt}+R 정규식 · {alt}+C 대소문자",
+                "Enter view/go · {feed} to panel · {menu}F4 edit · Esc close · {alt}+O folder · {alt}+Q preview · {alt}+R regex · {alt}+C case"
             );
             // a message set here (an editor that cannot start) shows too
             let hint = match status_text.as_ref() {

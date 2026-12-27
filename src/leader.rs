@@ -2083,11 +2083,11 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
     };
     let mut rows = vec![
         Row::Note(
-            t(
+            crate::keymap::with_key_names(t(
                 "터미널 멀티플렉서가 Ctrl/Alt를 가로챌 때: 리더 키를 누른 뒤 키 하나",
                 "When a multiplexer takes Ctrl/Alt: press the leader key, then one key",
-            )
-            .to_string(),
+            ))
+            .into_owned(),
         ),
         Row::Note(
             t(

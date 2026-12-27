@@ -7,7 +7,8 @@
 //! `Ctrl+` / `Alt+` / `Shift+` modifiers followed by `F1`..`F24`, `Enter`,
 //! `Esc`, `Tab`, `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`,
 //! `PageDown`, `Up`/`Down`/`Left`/`Right`, `Space`, or a single character.
-//! Modifier and key names are case-insensitive.
+//! Modifier and key names are case-insensitive. `Opt+` and `Option+` are
+//! `Alt+`; on a Mac the key is shown as `Opt`.
 //!
 //! # Character normalization
 //! Single characters are case-sensitive: `"Q"` is the character `Q`, `"q"` is
@@ -20,6 +21,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
@@ -441,7 +443,9 @@ impl FromStr for KeySpec {
         {
             mods |= match head.to_lowercase().as_str() {
                 "ctrl" | "control" => KeyModifiers::CONTROL,
-                "alt" => KeyModifiers::ALT,
+                // (what a Mac's keyboard calls it, on every computer: the
+                // settings may come from another one)
+                "alt" | "opt" | "option" => KeyModifiers::ALT,
                 "shift" => KeyModifiers::SHIFT,
                 _ => return Err(format!("unknown modifier '{head}' in '{s}'")),
             };
@@ -456,13 +460,58 @@ impl FromStr for KeySpec {
     }
 }
 
+/// Whether the keys are called as on a Mac. The tests say so themselves: their
+/// texts are the same everywhere.
+#[cfg(not(test))]
+fn mac_names() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[cfg(test)]
+fn mac_names() -> bool {
+    MAC_NAMES.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAC_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the keys called as on a Mac.
+#[cfg(test)]
+pub(crate) fn with_mac_names<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MAC_NAMES.set(self.0);
+        }
+    }
+    let _back = Back(MAC_NAMES.replace(true));
+    f()
+}
+
+/// The name of the Alt key: a Mac's keyboard says `option` there. As long as
+/// `Alt`, so that no table and no line gets wider.
+pub fn alt_name() -> &'static str {
+    if mac_names() { "Opt" } else { "Alt" }
+}
+
+/// A text of hdir's own that names keys, with [`alt_name`]. Not for a text
+/// that holds a name of the user's.
+pub fn with_key_names(text: &'static str) -> Cow<'static, str> {
+    if mac_names() && text.contains("Alt") {
+        return text.replace("Alt", alt_name()).into();
+    }
+    text.into()
+}
+
 impl fmt::Display for KeySpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.mods.contains(KeyModifiers::CONTROL) {
             f.write_str("Ctrl+")?;
         }
         if self.mods.contains(KeyModifiers::ALT) {
-            f.write_str("Alt+")?;
+            write!(f, "{}+", alt_name())?;
         }
         if self.mods.contains(KeyModifiers::SHIFT) {
             f.write_str("Shift+")?;
@@ -2342,6 +2391,23 @@ mod tests {
         );
         assert_eq!(km.keys_for(Context::Panel, Action::Quit)[0], ks("F10"));
         assert!(km.keys_for(Context::Viewer, Action::Copy).is_empty());
+    }
+
+    #[test]
+    fn a_mac_calls_the_alt_key_opt() {
+        let key: KeySpec = "Ctrl+Alt+F7".parse().unwrap();
+        assert_eq!(key.to_string(), "Ctrl+Alt+F7");
+        with_mac_names(|| {
+            assert_eq!(key.to_string(), "Ctrl+Opt+F7");
+            assert_eq!(with_key_names("F5/Alt+X · Ctrl/Alt"), "F5/Opt+X · Ctrl/Opt");
+            assert_eq!(key.to_string().parse(), Ok(key), "read back");
+        });
+        assert_eq!(with_key_names("F5/Alt+X"), "F5/Alt+X");
+        assert_eq!(alt_name().len(), with_mac_names(alt_name).len());
+        // in the settings all three names are the same key, on every computer
+        for name in ["Opt+M", "option+m", "OPTION+M"] {
+            assert_eq!(name.parse::<KeySpec>(), "Alt+M".parse(), "{name}");
+        }
     }
 
     #[test]
