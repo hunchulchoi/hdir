@@ -27,6 +27,8 @@ fn app() -> (TempDir, App) {
     let (t, mut app) = fixture();
     app.mono = fake_mono;
     app.mono_epoch = BASE.with(|b| *b);
+    // (a new minute between a draw and a tick is a redraw of its own)
+    app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     (t, app)
 }
 
