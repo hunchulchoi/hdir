@@ -92,9 +92,9 @@ impl App {
             Action::ContextMenu => self.open_context_menu(),
             Action::FocusLeft => self.focus_panel(0),
             Action::FocusRight => self.focus_panel(1),
-            Action::Quit | Action::QuitNoCd => {
-                self.quit_or_ask(action == Action::Quit, Context::Trash)
-            }
+            Action::Quit => self.quit_or_ask(Leaving::Cd, Context::Trash),
+            Action::QuitNoCd => self.quit_or_ask(Leaving::NoCd, Context::Trash),
+            Action::Restart => self.quit_or_ask(Leaving::Restart, Context::Trash),
             Action::PanelShell => self.toggle_shell(),
             Action::JobList => self.open_job_list(),
             Action::QuickView => self.toggle_quick_view(),

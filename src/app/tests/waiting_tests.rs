@@ -163,7 +163,7 @@ fn quitting_while_an_editor_waits_removes_the_unedited_copy() {
         !app.has_pending_edit() && copy.exists(),
         "kept while it waits"
     );
-    app.quit(false);
+    app.quit(Leaving::NoCd);
     assert!(!app.has_pending_edit());
     let mut err = Vec::new();
     assert!(app.quit_jobs(Duration::from_secs(30), &mut err));

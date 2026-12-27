@@ -1390,7 +1390,7 @@ fn cancel_all_stops_a_cleanup_delete() {
     assert!(app.running);
     let shot = screen_at(&mut app, 100, 30);
     assert!(!shot.contains("취소할 수 없음"), "{shot}");
-    app.cancel_all_and_quit(true, Context::Panel);
+    app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
     let shot = screen_at(&mut app, 100, 30);
     assert!(shot.contains("취소 중"), "{shot}");
     release.send(()).unwrap();

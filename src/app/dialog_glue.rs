@@ -303,10 +303,10 @@ impl App {
         {
             return false;
         }
-        match self.settings.keymap.lookup(ctx, key) {
-            Some(a @ (Action::Quit | Action::QuitNoCd)) => {
+        match self.settings.keymap.lookup(ctx, key).and_then(Leaving::of) {
+            Some(how) => {
                 self.dialog = None;
-                self.quit_unless_refused(a == Action::Quit, ctx);
+                self.quit_unless_refused(how, ctx);
                 true
             }
             _ => false,

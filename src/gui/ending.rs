@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use super::picture::{Close, Redraws};
 use crate::app::App;
+use crate::restart::{self, Wanted};
 use crate::startup::{self, Leave};
 
 /// The app until it ends, then only the exit code.
@@ -17,6 +18,7 @@ pub struct Session {
     code: u8,
     error: Option<String>,
     stopped: fn() -> bool,
+    restart: Option<Wanted>,
 }
 
 impl Session {
@@ -27,6 +29,7 @@ impl Session {
             code: 0,
             error: None,
             stopped: || false,
+            restart: None,
         }
     }
 
@@ -40,6 +43,12 @@ impl Session {
     /// `None` once it has ended.
     pub fn app(&mut self) -> Option<&mut App> {
         self.app.as_mut()
+    }
+
+    /// What to start again with, once the run has ended to restart
+    /// (HDIR-428).
+    pub fn take_restart(&mut self) -> Option<Wanted> {
+        self.restart.take()
     }
 
     /// The first error the run ended with.
@@ -84,6 +93,9 @@ impl Session {
         if let Some(mut app) = self.app.take() {
             let cwd_file = self.cwd_file.as_deref();
             let code = startup::finish_as(leave, &self.stopped, &mut app, cwd_file, result);
+            if leave == Leave::Asked && !(self.stopped)() {
+                self.restart = restart::wanted(&app, cwd_file);
+            }
             let dropped = caught(move || drop(app));
             let failed = code != 0 || !hooks_ended || !dropped;
             self.code = self.code.max(u8::from(failed));
@@ -261,6 +273,33 @@ mod tests {
             assert_eq!(*seen.borrow(), [false]);
             assert!(take_written(&e));
         }
+    }
+
+    #[test]
+    fn a_restart_is_kept_for_after_the_steps() {
+        let (e, mut s) = env();
+        s.app().unwrap().quit_for_restart();
+        assert_eq!(s.end(Ok(()), || {}), 0);
+        assert!(!e.cwd_file.exists(), "the new one writes it");
+        let wanted = s.take_restart().expect("a restart");
+        assert_eq!(wanted.cwd_file.as_deref(), Some(e.cwd_file.as_path()));
+        assert!(wanted.place.is_some());
+        assert_eq!(s.take_restart(), None);
+    }
+
+    #[test]
+    fn no_restart_after_an_error_or_a_signal() {
+        let (e, mut s) = env();
+        s.app().unwrap().quit_for_restart();
+        s.end(Err(anyhow::anyhow!("no picture")), || {});
+        assert_eq!(s.take_restart(), None);
+        assert!(e.cwd_file.exists());
+        let (e, s) = env();
+        let mut s = s.hurried_by(|| true);
+        s.app().unwrap().quit_for_restart();
+        s.end(Ok(()), || {});
+        assert_eq!(s.take_restart(), None);
+        assert!(written(&e.cwd_file), "the shell follows");
     }
 
     #[test]

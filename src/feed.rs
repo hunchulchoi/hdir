@@ -276,7 +276,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename
-        | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Undo | CommandLine
+        | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Restart | Undo | CommandLine
         | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith | Favorites | History
         | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases | FeedPanel
         | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
@@ -303,19 +303,19 @@ fn when_other(action: Action) -> Option<ListBlock> {
         CleanDownloads | CleanFolder | Update | GoHome | CursorUp | CursorDown | PageUp
         | PageDown | Home | End | Enter | Parent | SwitchPanel | FocusLeft | FocusRight
         | ToggleSelect | ToggleHidden | View | Edit | Mkdir | NewFile | Rename | Delete
-        | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd | Undo | CommandLine
-        | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith | Favorites | History
-        | Tree | FindFiles | FileJump | DirJump | Aliases | CommandPalette | FeedPanel
-        | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | PanelCount
-        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | Packages | Cron
-        | Env | CompanionTools | Git | FailureLog | Readme | GoToPath | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | Subshell | PanelShell
-        | CopyPathMenu | ContextMenu | ToggleEqual | ToggleMarkdown | ToggleJson
+        | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd | Restart | Undo
+        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith
+        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
+        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn
+        | PanelCount | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services
+        | Packages | Cron | Env | CompanionTools | Git | FailureLog | Readme | GoToPath
+        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
+        | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | Subshell
+        | PanelShell | CopyPathMenu | ContextMenu | ToggleEqual | ToggleMarkdown | ToggleJson
         | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
         | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
         | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4

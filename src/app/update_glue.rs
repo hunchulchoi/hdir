@@ -104,14 +104,6 @@ pub(super) struct Updates {
     upgraded: bool,
 }
 
-fn restart_msg() -> String {
-    crate::i18n::t(
-        "업데이트를 설치함: hdir를 다시 시작하세요",
-        "Update installed: restart hdir",
-    )
-    .into()
-}
-
 fn check_failed_msg() -> String {
     crate::i18n::t(
         "새 버전을 확인하지 못함",
@@ -593,7 +585,26 @@ impl App {
                 .into(),
             );
         };
-        u.upgraded.then(restart_msg)
+        u.upgraded.then(|| self.restart_msg())
+    }
+
+    /// `message`, and the key that restarts where there is one.
+    fn with_restart_key(&self, message: String) -> String {
+        let keys =
+            self.settings
+                .leader
+                .label_for(&self.settings.keymap, Context::Panel, Action::Restart);
+        crate::leader::with_keys(&message, keys)
+    }
+
+    pub(super) fn restart_msg(&self) -> String {
+        self.with_restart_key(
+            crate::i18n::t(
+                "업데이트를 설치함: hdir를 다시 시작하세요",
+                "Update installed: restart hdir",
+            )
+            .into(),
+        )
     }
 
     pub(super) fn open_update(&mut self) {
@@ -792,10 +803,10 @@ impl App {
                     if let Some(u) = self.update.as_mut() {
                         u.upgraded = true;
                     }
-                    crate::tr!(
+                    self.with_restart_key(crate::tr!(
                         "{v} 설치함: hdir를 다시 시작하세요",
                         "{v} installed: restart hdir"
-                    )
+                    ))
                 }
                 Some(_) => crate::tr!(
                     "패키지 관리자에 아직 새 버전이 없음: 나중에 다시 시도하세요",

@@ -438,7 +438,7 @@ pub enum PendingAction {
     },
     /// "Cancel every job and quit?" of the job window (HDIR-337).
     CancelAllQuit {
-        cd: bool,
+        cd: Leaving,
         ctx: Context,
     },
     /// "Really quit?"; `cd` = the shell follows the active panel when it
@@ -447,7 +447,7 @@ pub enum PendingAction {
     /// (Panel or Trash): a second quit key is looked up there. It is the one
     /// quit question: jobs, tasks and uploads are named in its text.
     Quit {
-        cd: bool,
+        cd: Leaving,
         ctx: Context,
     },
     /// Answer to a worker's overwrite question.
@@ -2211,6 +2211,10 @@ pub struct App {
     prev_dirs: [Option<PathBuf>; 2],
     /// Whether leaving now should sync the shell's cwd (false: quit without cd).
     pub cd_on_exit: bool,
+    /// The run ends to start again (see [`App::restart_wanted`]).
+    restart: bool,
+    /// The quit steps said something: it is to be read before a new screen.
+    pub(crate) exit_said: bool,
     /// The single probe worker in flight, if any.
     probe: Option<ProbeLoad>,
     /// A newer request waiting for the running probe to finish.
@@ -2518,6 +2522,28 @@ struct CloseBlock {
     asking: Option<JobId>,
     cmdline: bool,
     filter: bool,
+}
+
+/// How hdir is to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaving {
+    /// The shell follows the active panel.
+    Cd,
+    NoCd,
+    /// Start again where the panels are (HDIR-428).
+    Restart,
+}
+
+impl Leaving {
+    /// What the key of `action` asks for.
+    fn of(action: Action) -> Option<Leaving> {
+        match action {
+            Action::Quit => Some(Leaving::Cd),
+            Action::QuitNoCd => Some(Leaving::NoCd),
+            Action::Restart => Some(Leaving::Restart),
+            _ => None,
+        }
+    }
 }
 
 /// The input the quit question covers (see [`App::request_quit`]).
@@ -2842,6 +2868,8 @@ impl App {
             system_dirs: crate::permdel::system_folders(),
             prev_dirs: [None, None],
             cd_on_exit: true,
+            restart: false,
+            exit_said: false,
             probe: None,
             probe_next: None,
             probe_gen: 0,

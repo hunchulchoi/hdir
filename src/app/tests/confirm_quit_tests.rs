@@ -21,13 +21,13 @@ fn asked(app: &App) -> Option<(bool, bool, String)> {
                 danger, message, ..
             },
             PendingAction::Quit { cd, .. },
-        )) => Some((*cd, *danger, message.join("\n"))),
+        )) => Some((*cd == Leaving::Cd, *danger, message.join("\n"))),
         Some((
             Dialog::Choice {
                 message, danger, ..
             },
             PendingAction::Quit { cd, .. },
-        )) => Some((*cd, *danger, message.join(" "))),
+        )) => Some((*cd == Leaving::Cd, *danger, message.join(" "))),
         _ => None,
     }
 }
@@ -280,7 +280,7 @@ fn quitting_says_how_a_permission_change_ended() {
 fn a_result_that_comes_in_the_last_tick_is_still_told() {
     let (_t, mut app) = quiet();
     let (tx, _cancel) = running_perm(&mut app);
-    app.quit(true);
+    app.quit(Leaving::Cd);
     tx.send(Err("denied".into())).unwrap();
     app.tick();
     let mut out = Vec::new();
@@ -1357,7 +1357,7 @@ fn a_tick_after_the_quit_leaves_the_jobs_report_for_quit_job() {
         std::thread::sleep(Duration::from_millis(2));
     }
     app.job = Some(job_of(handle));
-    app.quit(true);
+    app.quit(Leaving::Cd);
     app.tick();
     let mut out = Vec::new();
     assert!(!app.quit_job(Duration::from_secs(5), &mut out));

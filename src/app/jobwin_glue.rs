@@ -484,17 +484,17 @@ impl App {
         }
         // (`q` closes the window here, as it did)
         let quits = self.settings.keymap.lookup(Context::Panel, &key);
-        if let Some(a @ (Action::Quit | Action::QuitNoCd)) = quits
+        if let Some(how) = quits.and_then(Leaving::of)
             && key.code != KeyCode::Char('q')
         {
             if key.kind == KeyEventKind::Press {
-                self.quit_or_ask(a == Action::Quit, Context::Panel);
+                self.quit_or_ask(how, Context::Panel);
             }
             return;
         }
         match key.code {
             KeyCode::Char('X') if plain => {
-                self.ask_cancel_all(self.cd_on_exit, self.close_context());
+                self.ask_cancel_all(self.plain_leave(), self.close_context());
                 return;
             }
             KeyCode::Esc => {

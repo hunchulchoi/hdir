@@ -10,6 +10,11 @@ impl App {
         self.splash_wanted = true;
     }
 
+    /// No start screen after all.
+    pub fn skip_splash(&mut self) {
+        self.splash_wanted = false;
+    }
+
     /// Put the start screen up now, for `timeout` after its first draw.
     pub fn show_splash(&mut self, timeout: Duration) {
         self.splash = Some(crate::splash::State::new(timeout));

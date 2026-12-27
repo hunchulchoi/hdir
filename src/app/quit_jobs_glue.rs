@@ -7,11 +7,32 @@ impl App {
     /// Stop at once for a signal (SIGTERM, SIGHUP, SIGINT): like a quit key
     /// without the question, and the shell does not follow.
     pub fn terminate(&mut self) {
-        self.quit(false);
+        self.quit(Leaving::NoCd);
     }
 
-    /// Stop the app; `cd` = the shell should follow the active panel.
-    pub(super) fn quit(&mut self, cd: bool) {
+    #[cfg(test)]
+    pub(crate) fn quit_for_restart(&mut self) {
+        self.quit(Leaving::Restart);
+    }
+
+    /// Did the run end through Restart? Not after a signal, a closed window
+    /// or an error.
+    pub fn restart_wanted(&self) -> bool {
+        !self.running && self.restart
+    }
+
+    /// A quit, no restart, with the shell following as chosen so far.
+    pub(super) fn plain_leave(&self) -> Leaving {
+        if self.cd_on_exit {
+            Leaving::Cd
+        } else {
+            Leaving::NoCd
+        }
+    }
+
+    /// Stop the app; `cd`: whether the shell should follow the active panel,
+    /// or hdir start again.
+    pub(super) fn quit(&mut self, cd: Leaving) {
         // nothing may start from here on (`pump_queue`); the waiting jobs are
         // dropped and the running one is told to stop, so it cleans up a
         // partial file instead of being cut off (`quit_jobs` waits for it);
@@ -20,7 +41,8 @@ impl App {
         self.stop_update_check();
         self.queue.drop_waiting();
         self.quit_finder();
-        self.cd_on_exit = cd;
+        self.cd_on_exit = cd != Leaving::NoCd;
+        self.restart = cd == Leaving::Restart;
         self.running = false;
         self.quit_block.close();
         self.close_tool_log();
@@ -328,7 +350,7 @@ impl App {
 
     /// A quit key. While a job runs it is refused (HDIR-337); else stop at
     /// once when `confirm_quit` is off, or ask.
-    pub(super) fn quit_or_ask(&mut self, cd: bool, ctx: Context) {
+    pub(super) fn quit_or_ask(&mut self, cd: Leaving, ctx: Context) {
         self.quit_guard = None;
         if self.quit_refused() {
             return self.refuse_quit(cd, ctx);
@@ -361,20 +383,49 @@ impl App {
     /// uploads get up to 10 s and the edited copy of what did not arrive is
     /// kept; a task that changes something is not waited for. A listing or a
     /// reload loses nothing and is not mentioned.
-    pub(super) fn quit_dialog(&self, cd: bool, ctx: Context) -> (Dialog, PendingAction) {
+    pub(super) fn quit_dialog(&self, cd: Leaving, ctx: Context) -> (Dialog, PendingAction) {
         let t = crate::i18n::t;
         let cut = self.cut_short_lines();
-        let title = t("종료", "Quit");
-        let dialog = if cut.is_empty() {
-            Dialog::confirm(title, vec![t("hdir를 끝낼까요?", "Quit hdir?").to_string()]).wrapped()
+        let restart = cd == Leaving::Restart;
+        let title = if restart {
+            t("다시 시작", "Restart")
         } else {
-            let question = t(
-                "작업이 멈추지 않습니다. hdir를 강제로 끝낼까요?",
-                "A job has not stopped. End hdir by force?",
-            );
+            t("종료", "Quit")
+        };
+        // what the new process cannot open again
+        let away = restart
+            && (self.panels.iter().zip(&self.trash_views))
+                .any(|(p, trash)| !matches!(p.location, Location::Local) || trash.is_some());
+        let away = away.then(|| {
+            t(
+                "서버·압축 파일·휴지통·찾은 목록을 보는 패널은 이 컴퓨터의 폴더로 돌아옵니다",
+                "A panel on a server, an archive, the trash or a found list comes back in a folder of this computer",
+            )
+        });
+        let dialog = if cut.is_empty() {
+            let question = if restart {
+                t("hdir를 다시 시작할까요?", "Restart hdir?")
+            } else {
+                t("hdir를 끝낼까요?", "Quit hdir?")
+            };
+            let lines = std::iter::once(question).chain(away).map(String::from);
+            Dialog::confirm(title, lines.collect()).wrapped()
+        } else {
+            let question = if restart {
+                t(
+                    "작업이 멈추지 않습니다. hdir를 강제로 끝내고 다시 시작할까요?",
+                    "A job has not stopped. End hdir by force and restart it?",
+                )
+            } else {
+                t(
+                    "작업이 멈추지 않습니다. hdir를 강제로 끝낼까요?",
+                    "A job has not stopped. End hdir by force?",
+                )
+            };
             // wrapped here: a red question cuts a long line in the middle
             let room = self.question_width();
             let mut lines = vec![question.to_string()];
+            lines.extend(away.iter().flat_map(|l| crate::dialog::wrap_line(l, room)));
             // rounded up: it says "up to"
             let secs = self.longest_quit_wait().as_millis().div_ceil(1000);
             if secs > 0 {
@@ -575,12 +626,12 @@ impl App {
                 let _ = writeln!(err, "hdir: {line}");
             }
         }
-        self.quit(self.cd_on_exit);
+        self.quit(self.plain_leave());
     }
 
     /// Stop everything now (the app is going down on an error).
     pub fn abort_jobs(&mut self) {
-        self.quit(false);
+        self.quit(Leaving::NoCd);
     }
 
     /// What may be left behind when the wait after quitting ran out.
@@ -671,13 +722,30 @@ impl App {
         self.close_hangul_notice();
         match &self.dialog {
             Some((Dialog::Confirm { .. }, PendingAction::Quit { cd, .. })) => {
-                let (cd, ctx) = (*cd, self.close_context());
+                // closing the window is no restart
+                let cd = match *cd {
+                    Leaving::Restart => self.plain_leave(),
+                    cd => cd,
+                };
+                let ctx = self.close_context();
                 self.dialog = None;
                 self.quit_unless_refused(cd, ctx);
                 return;
             }
             // "end by force?" takes its button, not another close
             Some((_, PendingAction::Quit { .. })) => return,
+            // nor may "cancel all and restart?" be left to restart
+            Some((
+                _,
+                PendingAction::CancelAllQuit {
+                    cd: Leaving::Restart,
+                    ctx,
+                },
+            )) => {
+                let ctx = *ctx;
+                self.dialog = None;
+                self.ask_cancel_all(self.plain_leave(), ctx);
+            }
             _ => {}
         }
         if self.quit_refused() {
@@ -698,12 +766,12 @@ impl App {
             if !stays && typing && self.under_quit.is_none() {
                 self.cover_input();
             }
-            self.refuse_quit(self.cd_on_exit, self.close_context());
+            self.refuse_quit(self.plain_leave(), self.close_context());
             return;
         }
         let jobs = self.quit_cuts_short();
         if !self.settings.confirm_quit && !jobs {
-            self.quit(self.cd_on_exit);
+            self.quit(self.plain_leave());
             return;
         }
         let block = self.close_block(jobs);
@@ -712,13 +780,13 @@ impl App {
         let again = self.close_again_quits.take() == Some(block);
         let blocked = block.dialog.is_some() || block.cmdline || block.filter;
         if !blocked {
-            self.quit_or_ask(self.cd_on_exit, self.close_context());
+            self.quit_or_ask(self.plain_leave(), self.close_context());
         } else if again {
             if jobs {
                 self.cover_input();
-                self.quit_or_ask(self.cd_on_exit, self.close_context());
+                self.quit_or_ask(self.plain_leave(), self.close_context());
             } else {
-                self.quit(self.cd_on_exit);
+                self.quit(self.plain_leave());
             }
         } else {
             self.close_again_quits = Some(block);

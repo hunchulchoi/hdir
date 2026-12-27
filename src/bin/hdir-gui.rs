@@ -7,6 +7,7 @@ use hdir::config;
 use hdir::gui::bundle::{self, Started};
 use hdir::gui::ending::Session;
 use hdir::gui::window;
+use hdir::restart;
 use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Prepared};
 use hdir::term;
@@ -17,6 +18,9 @@ fn main() -> ExitCode {
     if let Some(code) = hdir::sudo_delete::from_args(std::env::args_os().skip(1)) {
         return ExitCode::from(code);
     }
+    // then, before any thread and before the folder changes: what a restart
+    // hands over and how hdir was started (HDIR-428)
+    let mut began = restart::begin();
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
     // macOS may start it with only 256 open files (HDIR-267)
@@ -37,7 +41,8 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let startup::Launch { app, cwd_file } = *launch;
+    let startup::Launch { mut app, cwd_file } = *launch;
+    began.hand_to(&mut app);
     let mut session = Session::new(app, cwd_file).hurried_by(term::kill_requested);
     // a panic in the window code is an error like any other, so the quit
     // steps (favourites, uploads, the cwd file) still run
@@ -47,8 +52,10 @@ fn main() -> ExitCode {
     let code = session.end(result, hdir::preview_hook::kill_live);
     // nothing is left to wait for: a signal ends what may still hang
     term::remove_signal_handlers();
+    let not_restarted = restart::end_in_window(&began, session.take_restart());
+    let code = if not_restarted.is_some() { 1 } else { code };
     // last: the saves do not wait for someone to read it
-    alert(started, session.error());
+    alert(started, session.error().or(not_restarted.as_deref()));
     ExitCode::from(code)
 }
 
