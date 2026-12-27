@@ -1,0 +1,471 @@
+//! HDIR-20: help, the key settings page, reading the settings again.
+
+use super::*;
+
+#[test]
+fn f1_opens_the_help_screen_and_esc_closes_it() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    assert!(app.screen.is_some());
+    let text = draw_text(&mut app, 80, 24);
+    assert!(text.contains("도움말"), "{text}");
+    assert!(text.contains("F5, Alt+5"), "{text}");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen.is_none());
+    assert!(app.running);
+}
+
+#[test]
+fn help_screen_takes_all_keys_and_scrolls() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    draw_text(&mut app, 80, 10);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
+    assert_eq!(app.panels[0].cursor, 0, "panel must not move");
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_none(), "no copy dialog from help");
+    press(&mut app, KeyCode::End);
+    assert!(app.screen.as_ref().unwrap().scroll > 1);
+    press(&mut app, KeyCode::F(1));
+    assert!(app.screen.is_none());
+    assert!(app.running, "F1 only closes the help");
+}
+
+#[test]
+fn f1_help_is_a_modal_box_over_the_panels() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    assert!(app.screen.as_ref().unwrap().is_modal());
+    let text = draw_text(&mut app, 100, 40);
+    let rows: Vec<&str> = text.lines().collect();
+    // the panels show above, below and beside the box
+    assert!(rows[0].contains("7새폴더"), "{}", rows[0]);
+    assert!(
+        rows[1].contains("경로") && !rows[1].contains("도움말"),
+        "{}",
+        rows[1]
+    );
+    assert!(rows[3].contains("도움말"), "{}", rows[3]);
+    assert!(rows[4].contains("─ 패널 ─"), "{}", rows[4]);
+}
+
+#[test]
+fn other_text_screens_stay_full_screen_and_unsearchable() {
+    let (_t, mut app) = fixture();
+    app.open_key_settings();
+    assert!(!app.screen.as_ref().unwrap().is_modal());
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.screen.as_ref().unwrap().query.is_empty());
+    assert!(app.screen.is_some());
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.screen.is_none(), "q still closes the key settings");
+}
+
+#[test]
+fn typing_in_the_help_searches_and_does_not_close_it() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.screen.is_some() && app.running);
+    assert_eq!(app.screen.as_ref().unwrap().query, "q");
+    assert_eq!(app.panels[0].cursor, 0, "the panel must not move");
+    press(&mut app, KeyCode::Backspace);
+    type_text(&mut app, "F7 j?");
+    let s = app.screen.as_ref().unwrap();
+    assert_eq!(s.query, "F7 j?");
+    press_mods(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert_eq!(app.screen.as_ref().unwrap().query, "");
+    type_text(&mut app, "ctrl+g");
+    let s = app.screen.as_ref().unwrap();
+    assert!(
+        s.shown().iter().any(|l| l.contains("Ctrl+G")),
+        "{:?}",
+        s.shown()
+    );
+    assert!(s.shown().len() < s.lines.len());
+}
+
+#[test]
+fn esc_in_the_help_clears_the_search_first_and_then_closes() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    type_text(&mut app, "복사");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen.as_ref().unwrap().query, "");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen.is_none());
+    // Enter closes too, even with a query
+    press(&mut app, KeyCode::F(1));
+    type_text(&mut app, "x");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.screen.is_none());
+}
+
+#[test]
+fn the_help_scrolls_the_filtered_list_with_the_arrow_keys() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    type_text(&mut app, "a");
+    draw_text(&mut app, 80, 12);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
+    press(&mut app, KeyCode::End);
+    // by drawn lines: the box's bottom border says "last/total"
+    let end = app.screen.as_ref().unwrap().scroll;
+    let at = format!(" {0}/{0} ", end + 9);
+    let text = draw_text(&mut app, 80, 12);
+    assert!(end > 0 && text.contains(&at), "{at}: {text}");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.screen.as_ref().unwrap().scroll, end);
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.screen.as_ref().unwrap().scroll, 0);
+}
+
+#[test]
+fn the_vim_help_takes_j_k_and_question_mark_as_search() {
+    let (_t, mut app) = configured("[keys]\npreset = \"vim\"\n", Some("truecolor"));
+    press(&mut app, KeyCode::F(1));
+    type_text(&mut app, "jk?");
+    assert!(app.screen.is_some());
+    assert_eq!(app.screen.as_ref().unwrap().query, "jk?");
+}
+
+#[test]
+fn viewer_f1_opens_the_same_searchable_modal() {
+    let (_t, mut app) = fixture();
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::F(3));
+    assert!(app.viewer.is_some());
+    press(&mut app, KeyCode::F(1));
+    assert!(app.screen.as_ref().unwrap().is_modal());
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.screen.is_some() && app.viewer.is_some());
+    assert_eq!(app.screen.as_ref().unwrap().query, "q");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen.as_ref().unwrap().query, "");
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        app.screen.is_none() && app.viewer.is_some(),
+        "back to the viewer"
+    );
+}
+
+#[test]
+fn help_is_generated_from_the_current_keymap() {
+    let (_t, mut app) = configured("[keys.bind]\ncopy = [\"c\"]\n", Some("truecolor"));
+    press(&mut app, KeyCode::F(1));
+    let text = page_text(&app);
+    let copy = text
+        .lines()
+        .find(|l| l.trim_end().ends_with("  복사"))
+        .unwrap();
+    assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
+}
+
+#[test]
+fn key_settings_view_shows_path_and_bindings() {
+    let cfg = config_with("[keys.bind]\ncopy = [\"c\"]\n");
+    let (_t, mut app) = fixture();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.open_key_settings();
+    let text = page_text(&app);
+    assert!(
+        text.contains(&cfg.path().join("config.toml").display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("키 프리셋: mdir"));
+    assert!(text.lines().any(|l| l.contains("복사") && l.contains('c')));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen.is_none());
+}
+
+#[test]
+fn reload_applies_theme_keys_and_assoc_immediately() {
+    let cfg = config_with("");
+    let (_t, mut app) = fixture();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    assert_eq!(app.theme.name, "mdir");
+    fs::write(
+        cfg.path().join("config.toml"),
+        "[theme]\nclassic = \"dark\"\n[keys.bind]\ncopy = [\"c\"]\n[[assoc]]\next = [\"md\"]\ncmd = \"cat {}\"\n",
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Down);
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "dark");
+    assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_none());
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.dialog.is_some());
+    assert!(
+        app.settings
+            .assoc
+            .find(std::ffi::OsStr::new("a.md"))
+            .is_some()
+    );
+}
+
+#[test]
+fn reload_keeps_mode_and_reports_warnings() {
+    let cfg = config_with("");
+    let (_t, mut app) = fixture();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.set_mode(Mode::Dev);
+    fs::write(
+        cfg.path().join("config.toml"),
+        "[theme]\ndev = \"light\"\nclassic = \"nope\"\n[keys.bind]\nfrob = \"F5\"\n",
+    )
+    .unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.mode, Mode::Dev);
+    assert_eq!(app.theme.name, "light");
+    let st = app.status.clone().unwrap();
+    assert!(
+        st.starts_with("설정 경고: ") && st.contains("(외 1개)"),
+        "{st}"
+    );
+}
+
+/// A config that changes the keys, the leader key, the language, the
+/// theme and the icons.
+const OWN: &str = "lang = \"en\"\nicons = \"nerd\"\n[theme]\nclassic = \"dark\"\n\
+                   [keys]\nleader_key = \",\"\n[keys.bind]\ncopy = [\"c\"]\n";
+
+fn reload_with(app: &mut App, cfg: &TempDir, text: impl AsRef<[u8]>) {
+    fs::write(cfg.path().join("config.toml"), text).unwrap();
+    app.reload_config();
+    settle_task(app);
+}
+
+fn assert_own_settings(app: &mut App) {
+    assert_eq!(app.settings.leader.keys, [',']);
+    assert_eq!(app.settings.lang, Some(crate::i18n::Lang::En));
+    assert_eq!(crate::i18n::lang(), crate::i18n::Lang::En);
+    assert_eq!(app.theme.name, "dark");
+    assert!(app.icons_on);
+    press(app, KeyCode::Down);
+    press(app, KeyCode::F(5));
+    assert!(app.dialog.is_none(), "F5 was rebound");
+    press(app, KeyCode::Char('c'));
+    assert!(app.dialog.is_some(), "the own copy key");
+    press(app, KeyCode::Esc);
+    press(app, KeyCode::Up);
+}
+
+#[test]
+fn reload_of_a_broken_config_keeps_the_settings_in_force() {
+    let (_t, cfg, mut app) = app_with_dir(OWN);
+    reload_with(&mut app, &cfg, "lang = \"ko\"\n[keys\n");
+    let st = app.status.clone().unwrap();
+    assert!(
+        st.starts_with(
+            "Config warning: config: config.toml could not be parsed, keeping the current \
+             settings: TOML parse error at line 2"
+        ),
+        "{st}"
+    );
+    assert_own_settings(&mut app);
+}
+
+#[test]
+fn repeated_broken_reloads_leave_one_note_and_a_fixed_file_applies() {
+    let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+    reload_with(&mut app, &cfg, "[keys\n");
+    reload_with(&mut app, &cfg, "x = 1\ny =\n");
+    let notes: Vec<_> = app.settings.warnings.iter().collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            "config: config.toml 해석 실패, 지금 설정을 그대로 씀: TOML parse error at line 2"
+        ),
+        "{notes:?}"
+    );
+    assert_eq!(app.theme.name, "dark");
+    reload_with(&mut app, &cfg, "[theme]\nclassic = \"light\"\n");
+    assert_eq!(app.theme.name, "light");
+    assert!(app.settings.warnings.is_empty());
+    assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+}
+
+#[test]
+fn reload_keeps_the_settings_for_a_wrong_type_or_text_that_is_not_utf8() {
+    for (broken, said) in [
+        (&b"lang = 5\n"[..], "could not be parsed"),
+        (&b"# \xc7\xd1\n"[..], "could not read"),
+    ] {
+        let (_t, cfg, mut app) = app_with_dir(OWN);
+        reload_with(&mut app, &cfg, broken);
+        let st = app.status.clone().unwrap();
+        assert!(
+            st.contains(said) && st.contains("keeping the current settings"),
+            "{st}"
+        );
+        assert_own_settings(&mut app);
+    }
+}
+
+/// Reload with the config as it is on disk now, which can not be read.
+fn assert_kept_unread(app: &mut App) {
+    app.reload_config();
+    settle_task(app);
+    let st = app.status.clone().unwrap();
+    assert!(
+        st.starts_with(
+            "Config warning: config: could not read config.toml, keeping the current settings: "
+        ),
+        "{st}"
+    );
+    assert_own_settings(app);
+}
+
+#[test]
+fn reload_keeps_the_settings_when_the_config_is_a_folder() {
+    let (_t, cfg, mut app) = app_with_dir(OWN);
+    fs::remove_file(cfg.path().join("config.toml")).unwrap();
+    fs::create_dir(cfg.path().join("config.toml")).unwrap();
+    assert_kept_unread(&mut app);
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_keeps_the_settings_for_a_file_without_read_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, cfg, mut app) = app_with_dir(OWN);
+    let file = cfg.path().join("config.toml");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // (root reads it all the same)
+    if fs::read(&file).is_ok() {
+        return;
+    }
+    assert_kept_unread(&mut app);
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_keeps_the_settings_for_a_link_to_a_file_that_is_gone() {
+    let (_t, cfg, mut app) = app_with_dir(OWN);
+    let file = cfg.path().join("config.toml");
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(cfg.path().join("gone.toml"), &file).unwrap();
+    assert_kept_unread(&mut app);
+}
+
+#[test]
+fn a_read_error_is_said_in_korean_and_a_first_start_uses_the_defaults() {
+    let cfg = tempfile::tempdir().unwrap();
+    fs::create_dir(cfg.path().join("config.toml")).unwrap();
+    let (_t, mut app) = fixture();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    assert_eq!(app.theme.name, "mdir");
+    let w = app.settings.warnings.join("\n");
+    assert!(w.contains("읽기 실패") && !w.contains("그대로"), "{w}");
+    app.reload_config();
+    settle_task(&mut app);
+    let note = &app.settings.warnings[0];
+    assert!(
+        note.starts_with("config: config.toml 읽기 실패, 지금 설정을 그대로 씀: "),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_kept_reload_leaves_the_earlier_warnings_and_one_note() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    let file = cfg.path().join("config.toml");
+    reload_with(
+        &mut app,
+        &cfg,
+        "lang = \"xx\"\n[theme]\nclassic = \"dark\"\n",
+    );
+    let earlier = app.settings.warnings.clone();
+    assert_eq!(earlier.len(), 1, "{earlier:?}");
+    // a read failure, then a parse failure: the newer reason is said
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert!(app.settings.warnings[0].contains("읽기 실패"));
+    assert_eq!(app.settings.warnings[1..], earlier[..]);
+    fs::remove_dir(&file).unwrap();
+    reload_with(&mut app, &cfg, "[keys\n");
+    let w = &app.settings.warnings;
+    assert!(
+        w[0].starts_with("config: config.toml 해석 실패, 지금 설정을 그대로 씀: "),
+        "{w:?}"
+    );
+    assert_eq!(w[1..], earlier[..]);
+    assert_eq!(app.theme.name, "dark");
+}
+
+/// The folder, or one above it, is a link to a drive that is not there.
+#[cfg(unix)]
+#[test]
+fn reload_keeps_the_settings_when_the_way_to_the_folder_is_gone() {
+    for (link, folder) in [("hdir", "hdir"), ("dotfiles", "dotfiles/hdir")] {
+        let t = tempfile::tempdir().unwrap();
+        let drive = t.path().join("drive");
+        let dir = t.path().join(folder);
+        fs::create_dir_all(drive.join(folder.strip_prefix(link).unwrap().trim_matches('/')))
+            .unwrap();
+        std::os::unix::fs::symlink(&drive, t.path().join(link)).unwrap();
+        fs::write(dir.join("config.toml"), OWN).unwrap();
+        let (_t, mut app) = fixture();
+        app.configure(Some(dir), Some("truecolor"));
+        fs::rename(&drive, t.path().join("unplugged")).unwrap();
+        assert_kept_unread(&mut app);
+    }
+}
+
+#[test]
+fn reload_without_a_config_folder_goes_back_to_the_defaults() {
+    let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+    fs::remove_dir_all(cfg.path()).unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+}
+
+#[test]
+fn a_first_start_with_a_broken_config_uses_the_defaults() {
+    let (_t, cfg, mut app) = app_with_dir("lang = \"en\"\n[keys\n");
+    assert_eq!(app.theme.name, "mdir");
+    assert_eq!(app.settings.lang, None);
+    let w = app.settings.warnings.join("\n");
+    assert!(w.contains("해석 실패, 기본값 사용"), "{w}");
+    // broken still: nothing to keep but the defaults
+    reload_with(&mut app, &cfg, "[keys\n");
+    assert_eq!(app.theme.name, "mdir");
+    reload_with(&mut app, &cfg, OWN);
+    assert_own_settings(&mut app);
+    assert!(app.settings.warnings.is_empty());
+}
+
+#[test]
+fn reload_without_a_config_file_goes_back_to_the_defaults() {
+    let (_t, cfg, mut app) = app_with_dir("[theme]\nclassic = \"dark\"\n");
+    fs::remove_file(cfg.path().join("config.toml")).unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "mdir");
+    assert_eq!(app.status.as_deref(), Some("설정을 다시 읽었음"));
+}
+
+#[test]
+fn warnings_view_lists_every_warning() {
+    let cfg = config_with("[theme]\nclassic = \"nope\"\n[keys.bind]\nfrob = \"F5\"\n");
+    let (_t, mut app) = fixture();
+    app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+    app.open_warnings();
+    let text = page_text(&app);
+    assert!(text.contains("nope") && text.contains("frob"), "{text}");
+    let (_t, mut app) = fixture();
+    app.open_warnings();
+    assert!(page_text(&app).contains("경고 없음"));
+}

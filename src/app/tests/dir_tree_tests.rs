@@ -1,0 +1,605 @@
+//! HDIR-97/165: the directory tree, expand all and collapse all.
+
+use super::*;
+
+#[test]
+fn tree_reads_run_at_most_four_at_once_and_all_finish() {
+    let (t, mut app) = fixture();
+    let mut deep = t.path().to_path_buf();
+    for i in 0..8 {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    app.panels[0] = Panel::new(&deep);
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let (now, max) = (
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+    let (g, n, m) = (Arc::clone(&gate), Arc::clone(&now), Arc::clone(&max));
+    app.tree_reader = Arc::new(move |_p: &Path, _h: bool| {
+        let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(k, Ordering::SeqCst);
+        drop(g.lock().unwrap());
+        n.fetch_sub(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    });
+    alt_f10(&mut app);
+    std::thread::sleep(Duration::from_millis(50));
+    app.tick();
+    assert!(max.load(Ordering::SeqCst) <= TREE_READERS);
+    assert!(!app.tree_queue.is_empty(), "the rest wait");
+    drop(held);
+    settle_tree(&mut app);
+    assert!(max.load(Ordering::SeqCst) <= TREE_READERS);
+    assert!(app.tree_queue.is_empty());
+    // reopening drops what an older tree still waited for
+    let held = gate.lock().unwrap();
+    let chain = crate::platform::canonicalize(&deep)
+        .unwrap()
+        .ancestors()
+        .count();
+    for _ in 0..3 {
+        alt_f10(&mut app); // closes
+        alt_f10(&mut app); // opens again
+    }
+    assert!(app.tree_queue.len() <= chain, "only the newest tree waits");
+    assert!(max.load(Ordering::SeqCst) <= TREE_READERS);
+    drop(held);
+    settle_tree(&mut app);
+}
+
+/// The tree's rows as drawn text, `prefix mark name` per line.
+fn tree_lines(app: &App) -> Vec<String> {
+    app.tree
+        .as_ref()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|r| crate::tree::row_text(r, false))
+        .collect()
+}
+
+const WALK_DISK: &[(&str, &[&str])] = &[
+    ("", &["a", "b", "c"]),
+    ("a", &["a1", "a2"]),
+    ("a/a1", &["deep"]),
+];
+
+fn open_walk_tree() -> (TempDir, App, PathBuf, Gate) {
+    let (t, mut app) = fixture_suffix("a1");
+    let root = app.panels[0].cwd.clone();
+    let permits = fake_disk(&mut app, &root, WALK_DISK, &[]);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    (t, app, root, permits)
+}
+
+#[test]
+fn star_opens_every_folder_below_the_cursor_folder_and_reports_it() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app, root, _p) = open_walk_tree();
+        press(&mut app, KeyCode::Char('*'));
+        assert!(app.tree_walk.is_some(), "a walk started");
+        settle_walk(&mut app);
+        for rel in ["a", "a/a1", "a/a1/deep", "a/a2", "b", "c"] {
+            assert!(
+                app.tree.as_ref().unwrap().is_expanded(&root.join(rel)),
+                "{rel} is open: {:?}",
+                tree_lines(&app)
+            );
+        }
+        let lines = tree_lines(&app);
+        assert!(!lines.iter().any(|l| l.contains("Loading")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with("    deep")),
+            "an empty open folder has a blank mark: {lines:?}"
+        );
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("Expanded 7 folders"), "{text}");
+    });
+}
+
+#[test]
+fn the_walk_shows_progress_and_esc_stops_it_before_closing() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app, root, permits) = open_walk_tree();
+        permits.set(0); // the worker waits
+        let n = permits.entered();
+        press(&mut app, KeyCode::Char('*'));
+        permits.wait_entered(n + 1);
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("Expanding"), "{text}");
+        assert!(text.contains("Esc stop"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.tree.is_some(), "the first Esc keeps the tree");
+        assert!(app.tree_walk.is_none());
+        // what the stopped worker finds later is not applied
+        permits.set(usize::MAX / 2);
+        wait_until("the worker is gone", || live(&app) == 0);
+        app.tick();
+        assert!(!app.tree.as_ref().unwrap().is_expanded(&root.join("a")));
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("Stopped"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.tree.is_none(), "the second Esc closes");
+    });
+}
+
+#[test]
+fn closing_the_tree_stops_the_walk_and_drops_what_waited() {
+    for close in 0..3 {
+        let (t, mut app) = fixture();
+        let mut deep = t.path().to_path_buf();
+        for i in 0..8 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        app.panels[0] = Panel::new(&deep);
+        let permits = fake_disk(&mut app, &deep, WALK_DISK, &[]);
+        permits.set(0);
+        alt_f10(&mut app);
+        press(&mut app, KeyCode::Char('*'));
+        assert!(app.tree_walk.is_some());
+        assert!(!app.tree_queue.is_empty(), "reads wait behind the readers");
+        let generation = app.tree_gen;
+        match close {
+            0 => press(&mut app, KeyCode::Enter),
+            1 => {
+                press(&mut app, KeyCode::Esc); // stops the walk
+                press(&mut app, KeyCode::Esc);
+            }
+            _ => {
+                alt_f10(&mut app);
+                alt_f10(&mut app);
+            }
+        }
+        assert!(app.tree.is_none(), "case {close}");
+        assert!(app.tree_walk.is_none(), "case {close}");
+        assert!(app.tree_queue.is_empty(), "case {close}: queued reads");
+        assert!(app.tree_gen > generation, "case {close}: late reads void");
+        permits.set(usize::MAX / 2);
+        wait_until("workers end", || live(&app) == 0);
+    }
+    // opening a tree again also drops the old one's walk and queue
+    let (_t, mut app, _root, permits) = open_walk_tree();
+    permits.set(0);
+    press(&mut app, KeyCode::Char('*'));
+    app.open_tree();
+    assert!(app.tree_walk.is_none());
+    permits.set(usize::MAX / 2);
+    wait_until("workers end", || live(&app) == 0);
+}
+
+#[test]
+fn a_walk_stuck_on_a_dead_mount_blocks_neither_esc_nor_the_ui_and_cannot_pile_up() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app, _root, permits) = open_walk_tree();
+        permits.set(0);
+        let n = permits.entered();
+        press(&mut app, KeyCode::Char('*'));
+        permits.wait_entered(n + 1); // inside the read
+        assert_eq!(live(&app), 1);
+        press(&mut app, KeyCode::Esc); // returns although the worker is stuck
+        assert_eq!(live(&app), 1, "still stuck, abandoned");
+        press(&mut app, KeyCode::Char('*'));
+        permits.wait_entered(n + 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(live(&app), 2);
+        press(&mut app, KeyCode::Char('*'));
+        assert!(app.tree_walk.is_none(), "a third one is refused");
+        assert_eq!(live(&app), 2, "no thread piled up");
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("still"), "{text}");
+        permits.set(usize::MAX / 2);
+        wait_until("stuck workers end", || live(&app) == 0);
+        press(&mut app, KeyCode::Char('*'));
+        assert!(app.tree_walk.is_some(), "allowed again");
+        settle_walk(&mut app);
+    });
+}
+
+#[test]
+fn the_walk_stops_at_the_cap_and_unread_folders_stay_closed() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app, root, _p) = open_walk_tree();
+        app.tree_walk_cap = 3;
+        press(&mut app, KeyCode::Char('*'));
+        settle_walk(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(tree.is_expanded(&root.join("a")) && tree.is_expanded(&root.join("b")));
+        assert!(!tree.is_expanded(&root.join("c")), "never read");
+        let lines = tree_lines(&app);
+        assert!(lines.iter().any(|l| l.ends_with("[+] c")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Loading")), "{lines:?}");
+        let text = draw_text(&mut app, 80, 24);
+        assert!(
+            text.contains("3 folders") && text.contains("limit"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn the_note_names_the_limit_that_stopped_the_walk() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app, _root, _p) = open_walk_tree();
+        app.tree_walk_listed_cap = 2;
+        press(&mut app, KeyCode::Char('*'));
+        settle_walk(&mut app);
+        let text = draw_text(&mut app, 100, 24);
+        assert!(text.contains("subfolders listed"), "{text}");
+        assert!(
+            !text.contains(&format!("limit {}", app.tree_walk_cap)),
+            "{text}"
+        );
+        assert!(text.contains("limit 2"), "{text}");
+    });
+}
+
+#[test]
+fn an_unreadable_folder_shows_its_error_and_the_walk_goes_on() {
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    fake_disk(&mut app, &root, WALK_DISK, &["a"]);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Char('*'));
+    settle_walk(&mut app);
+    let lines = tree_lines(&app);
+    assert!(lines.iter().any(|l| l.contains("denied")), "{lines:?}");
+    assert!(app.tree.as_ref().unwrap().is_expanded(&root.join("b")));
+    drop(t);
+}
+
+#[test]
+fn the_walk_reads_hidden_folders_only_when_the_panel_shows_them() {
+    for hidden in [false, true] {
+        let (_t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        app.panels[0].show_hidden = hidden;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        app.tree_reader = Arc::new(move |_p: &Path, h: bool| {
+            s.lock().unwrap().push(h);
+            Ok(Vec::new())
+        });
+        app.tree_device = Arc::new(|_| None);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        seen.lock().unwrap().clear();
+        press(&mut app, KeyCode::Char('*'));
+        settle_walk(&mut app);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "{root:?}");
+        assert!(seen.iter().all(|h| *h == hidden), "{hidden}: {seen:?}");
+    }
+}
+
+#[test]
+fn star_and_underscore_do_nothing_on_a_link_or_a_favorite_row_and_say_so() {
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let (_t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        fake_disk(&mut app, &root, &[("", &["a", "lnk>"])], &[]);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Char('*'));
+        settle_walk(&mut app);
+        // a link
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.tree.as_ref().unwrap().cursor(), root.join("lnk"));
+        let before = tree_lines(&app);
+        for c in ['*', '_'] {
+            press(&mut app, KeyCode::Char(c));
+            assert!(app.tree_walk.is_none());
+            assert_eq!(tree_lines(&app), before);
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("folder"), "{text}");
+        }
+        // a favorite
+        let tree = app.tree.as_mut().unwrap();
+        tree.set_places(&[(root.clone(), None)], &[]);
+        tree.move_by(-100);
+        let rows_before = tree_lines(&app);
+        for c in ['*', '_'] {
+            press(&mut app, KeyCode::Char(c));
+            assert!(app.tree_walk.is_none());
+        }
+        assert_eq!(tree_lines(&app), rows_before);
+    });
+}
+
+#[test]
+fn underscore_collapses_everything_below_and_a_new_open_shows_one_level() {
+    let (_t, mut app, root, _p) = open_walk_tree();
+    press(&mut app, KeyCode::Char('*'));
+    settle_walk(&mut app);
+    press(&mut app, KeyCode::Char('_'));
+    let tree = app.tree.as_ref().unwrap();
+    assert_eq!(tree.cursor(), root.as_path());
+    assert!(!tree.is_expanded(&root));
+    assert!(!tree.is_expanded(&root.join("a")));
+    assert!(!tree.is_expanded(&root.join("a/a1")));
+    press(&mut app, KeyCode::Right);
+    settle_tree(&mut app);
+    let lines = tree_lines(&app);
+    assert!(lines.iter().any(|l| l.ends_with("[+] a")), "{lines:?}");
+    let rows = app.tree.as_ref().unwrap().rows();
+    assert!(!rows.iter().any(|r| r.name == "a1"), "one level only");
+}
+
+#[test]
+fn underscore_stops_a_walk_under_it() {
+    let (_t, mut app, root, permits) = open_walk_tree();
+    permits.set(0);
+    press(&mut app, KeyCode::Char('*'));
+    assert!(app.tree_walk.is_some());
+    press(&mut app, KeyCode::Char('_'));
+    assert!(app.tree_walk.is_none(), "the walk root is under the folder");
+    permits.set(usize::MAX / 2);
+    wait_until("worker ends", || live(&app) == 0);
+    app.tick();
+    assert!(!app.tree.as_ref().unwrap().is_expanded(&root.join("a")));
+}
+
+#[test]
+fn a_folder_closed_by_hand_during_the_walk_stays_closed_and_can_be_opened_again() {
+    let (_t, mut app, root, permits) = open_walk_tree();
+    permits.set(4); // root, a, b, c
+    press(&mut app, KeyCode::Char('*'));
+    wait_until("first level shown", || {
+        app.tick();
+        app.tree_walk.as_ref().is_some_and(|w| w.folders >= 4)
+    });
+    press(&mut app, KeyCode::Down); // a
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), root.join("a"));
+    press(&mut app, KeyCode::Left); // closes a while the walk runs
+    permits.set(usize::MAX / 2);
+    settle_walk(&mut app);
+    let tree = app.tree.as_ref().unwrap();
+    assert!(!tree.is_expanded(&root.join("a")), "did not spring open");
+    assert!(!tree.is_expanded(&root.join("a/a1")));
+    assert!(tree.is_expanded(&root.join("b")));
+    // by hand it still works
+    press(&mut app, KeyCode::Right);
+    settle_tree(&mut app);
+    assert!(app.tree.as_ref().unwrap().is_expanded(&root.join("a")));
+    let lines = tree_lines(&app);
+    assert!(lines.iter().any(|l| l.ends_with("[+] a1")), "{lines:?}");
+}
+
+#[test]
+fn a_big_walk_is_applied_a_bounded_amount_per_tick_and_builds_rows_once() {
+    let (_t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let names: Vec<String> = (0..1200).map(|i| format!("d{i:04}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let gate = fake_disk(&mut app, &root, &[("", &refs)], &[]);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let n = gate.entered();
+    press(&mut app, KeyCode::Char('*'));
+    // the worker fills its bounded queue and waits for the UI
+    gate.wait_entered(n + 1000);
+    let _ = app.tree.as_ref().unwrap().rows();
+    let builds = app.tree.as_ref().unwrap().row_builds();
+    assert!(app.tick(), "folders were applied");
+    let w = app.tree_walk.as_ref().expect("more is waiting");
+    assert!(
+        w.folders <= TREE_WALK_FOLDERS + crate::tree::WALK_BATCH,
+        "{}",
+        w.folders
+    );
+    assert!(w.folders > 0);
+    assert_eq!(
+        app.tree.as_ref().unwrap().row_builds(),
+        builds,
+        "applying builds no rows"
+    );
+    let _ = draw_text(&mut app, 80, 24);
+    assert_eq!(app.tree.as_ref().unwrap().row_builds(), builds + 1);
+    settle_walk(&mut app);
+    assert!(app.tree.as_ref().unwrap().rows().len() > 1200);
+}
+
+#[test]
+fn a_tick_applies_folders_by_count_even_when_each_listing_goes_out_alone() {
+    let (_t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let names: Vec<String> = (0..1500).map(|i| format!("m{i:04}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    // every folder has a child, so the walker sends each listing alone
+    let mut spec: Vec<(&str, &[&str])> = vec![("", &refs)];
+    spec.extend(refs.iter().map(|n| (*n, &["s"][..])));
+    fake_disk(&mut app, &root, &spec, &[]);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Char('*'));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(app.tick());
+    let n = app.tree_walk.as_ref().expect("more is waiting").folders;
+    assert!(n > 32, "{n} folders in a tick: too few");
+    assert!(
+        n <= TREE_WALK_FOLDERS + crate::tree::WALK_BATCH,
+        "{n}: too many"
+    );
+    settle_walk(&mut app);
+    assert!(app.tree.as_ref().unwrap().rows().len() > 3000);
+}
+
+#[test]
+fn the_tree_marks_use_nerd_squares_when_icons_are_on() {
+    let (_t, mut app, _root, _p) = open_walk_tree();
+    let text = draw_text(&mut app, 80, 24);
+    assert!(text.contains("[-]") && !text.contains('\u{f146}'), "{text}");
+    app.icons_on = true;
+    let text = draw_text(&mut app, 80, 24);
+    assert!(text.contains('\u{f146}') && !text.contains("[-]"), "{text}");
+}
+
+#[test]
+fn backslash_in_the_tree_goes_to_the_top_folder() {
+    let (t, mut app) = fixture();
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    tree_inside(&mut app, t.path());
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let tree = app.tree.as_ref().expect("tree open");
+    let top = tree.root.clone();
+    assert_ne!(tree.cursor(), top.as_path(), "it starts deep inside");
+    press(&mut app, KeyCode::Char('\\'));
+    let tree = app.tree.as_ref().expect("still open");
+    assert_eq!(tree.cursor(), top.as_path());
+    assert!(tree.is_expanded(&top), "nothing was closed");
+}
+
+#[test]
+fn alt_f10_opens_the_tree_on_the_current_folder_and_enter_goes_there() {
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let adir = root.join("adir");
+    assert_eq!(app.panels[0].cwd, adir);
+    tree_inside(&mut app, t.path());
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let tree = app.tree.as_ref().expect("tree open");
+    assert_eq!(tree.cursor(), adir.as_path());
+    // the siblings of adir are listed, files are not
+    let names: Vec<String> = tree.rows().iter().map(|r| r.name.clone()).collect();
+    assert!(names.contains(&"bdir".to_string()) && !names.contains(&"f.txt".to_string()));
+    let text = draw_text(&mut app, 80, 24);
+    assert!(
+        text.contains("디렉터리 트리") || text.contains("디 렉 터 리"),
+        "{text}"
+    );
+    // Left closes adir, Left again goes up to root; Down to bdir; Enter
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), root.as_path());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.tree.as_ref().unwrap().cursor(),
+        root.join("bdir").as_path()
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tree.is_none());
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, root.join("bdir"));
+    drop(t);
+}
+
+#[test]
+fn the_tree_lists_favorites_and_recent_folders_to_go_to() {
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let bdir = root.join("bdir");
+    app.favorites = hot(vec![bdir.clone()]);
+    // visit adir and come back: it is recent
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    press(&mut app, KeyCode::Backspace);
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, root);
+    tree_inside(&mut app, t.path());
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let tree = app.tree.as_ref().unwrap();
+    assert_eq!(tree.cursor(), root.as_path(), "still on the panel's folder");
+    let text = draw_text(&mut app, 80, 24);
+    assert!(
+        text.contains("즐겨찾기 (F11)") || text.contains("Favorites (F11)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("최근 방문 (F12)") || text.contains("Recent (F12)"),
+        "{text}"
+    );
+    let places: Vec<PathBuf> = app
+        .tree
+        .as_ref()
+        .unwrap()
+        .rows()
+        .iter()
+        .filter(|r| r.kind == crate::tree::RowKind::Place)
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(places.first(), Some(&bdir), "{places:?}");
+    assert!(places.contains(&root.join("adir")), "{places:?}");
+    assert!(
+        !places.contains(&root),
+        "not the folder it opened on: {places:?}"
+    );
+    // Home, then up past the recent folders to the favorite; Enter
+    press(&mut app, KeyCode::Home);
+    for _ in 0..places.len() {
+        press(&mut app, KeyCode::Up);
+    }
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), bdir.as_path());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tree.is_none());
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, bdir);
+    drop(t);
+}
+
+#[test]
+fn esc_closes_the_tree_and_the_panel_stays() {
+    let (_t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let here = app.panels[0].cwd.clone();
+    tree_inside(&mut app, &here);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.tree.is_none());
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, root);
+}
+
+#[test]
+fn a_folder_gone_since_it_was_listed_keeps_the_panel_and_says_so() {
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let here = app.panels[0].cwd.clone();
+    tree_inside(&mut app, &here);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Right); // root is open; open it again is a no-op
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.tree.as_ref().unwrap().cursor(),
+        root.join("adir").as_path()
+    );
+    fs::remove_file(t.path().join("adir/inner.txt")).unwrap();
+    fs::remove_dir(t.path().join("adir")).unwrap();
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, root);
+    assert!(app.panels[0].error.is_some(), "the panel says why");
+}
+
+#[test]
+fn the_tree_is_in_the_menu_and_help() {
+    let (_t, mut app) = fixture();
+    app.open_main_menu();
+    assert!(menu_items(&app).iter().any(|i| i.contains("디렉터리 트리")));
+    app.menu = None;
+    app.open_help();
+    let help = page_text(&app);
+    assert!(
+        help.contains("Alt+F10") && help.contains("디렉터리 트리"),
+        "{help}"
+    );
+    assert!(help.contains("펼치기"), "{help}");
+}
