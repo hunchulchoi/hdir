@@ -21,6 +21,8 @@ pub enum Row {
     Pair {
         key: String,
         text: String,
+        /// It does nothing where the panels are now: drawn dim.
+        off: bool,
     },
     /// A line across the whole table.
     Note(String),
@@ -34,6 +36,8 @@ pub enum Part {
     Key,
     Text,
     Hit,
+    /// Key and text of a pair that does nothing now.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,16 +65,9 @@ pub fn pair_line(key: &str, text: &str) -> String {
     format!("  {key}{}{text}", " ".repeat(pad))
 }
 
-fn pair(key: &str, text: &str) -> Row {
-    Row::Pair {
-        key: key.to_string(),
-        text: text.to_string(),
-    }
-}
-
 fn row_line(row: &Row) -> String {
     match row {
-        Row::Pair { key, text } => pair_line(key, text),
+        Row::Pair { key, text, .. } => pair_line(key, text),
         Row::Note(n) => format!("  {n}"),
     }
 }
@@ -104,7 +101,7 @@ pub fn filter(sections: &[Section], query: &str) -> (Vec<Section>, usize) {
             .iter()
             .filter(|r| {
                 all || match r {
-                    Row::Pair { key, text } => hit(key) || hit(text),
+                    Row::Pair { key, text, .. } => hit(key) || hit(text),
                     Row::Note(n) => hit(n),
                 }
             })
@@ -200,7 +197,7 @@ impl Shape {
                 .iter()
                 .flat_map(|s| &s.rows)
                 .filter_map(|r| match r {
-                    Row::Pair { key, text } => Some((key.width(), text.width())),
+                    Row::Pair { key, text, .. } => Some((key.width(), text.width())),
                     Row::Note(_) => None,
                 })
         };
@@ -248,12 +245,20 @@ impl Shape {
     }
 }
 
+/// A pair to be drawn, with its row number.
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    row: usize,
+    key: &'a str,
+    text: &'a str,
+    off: bool,
+}
+
 /// What stands between two horizontal lines.
 enum Block<'a> {
     /// Across the table: a note, or a name too long for the border.
     Wide(String, Part, usize),
-    /// A run of pairs, with their row numbers.
-    Cells(Vec<(usize, &'a str, &'a str)>),
+    Cells(Vec<Cell<'a>>),
 }
 
 /// A horizontal line; `above` and `below` say whether there are cells whose
@@ -318,7 +323,7 @@ fn wide(shape: &Shape, text: &str, part: Part, row: usize, query: &str, out: &mu
 
 /// Pairs side by side, filled column by column; the columns differ by one
 /// row at most, so that none stays empty while there are pairs enough.
-fn cells(shape: &Shape, pairs: &[(usize, &str, &str)], query: &str, out: &mut Vec<Drawn>) {
+fn cells(shape: &Shape, pairs: &[Cell], query: &str, out: &mut Vec<Drawn>) {
     let across = shape.text_w.len();
     let (base, longer) = (pairs.len() / across, pairs.len() % across);
     for y in 0..pairs.len().div_ceil(across) {
@@ -333,8 +338,12 @@ fn cells(shape: &Shape, pairs: &[(usize, &str, &str)], query: &str, out: &mut Ve
             .iter()
             .zip(&shape.text_w)
             .flat_map(|(p, &text_w)| {
-                let (key, text) = p.map_or(("", ""), |(_, k, t)| (k, t));
-                [(key, shape.key_w, Part::Key), (text, text_w, Part::Text)]
+                let (key, text) = p.map_or(("", ""), |c| (c.key, c.text));
+                let (of_key, of_text) = match p.is_some_and(|c| c.off) {
+                    true => (Part::Off, Part::Off),
+                    false => (Part::Key, Part::Text),
+                };
+                [(key, shape.key_w, of_key), (text, text_w, of_text)]
             })
             .map(|(s, w, part)| (s, w, part, wrap(s, w), match_ranges(s, query)))
             .collect();
@@ -356,7 +365,7 @@ fn cells(shape: &Shape, pairs: &[(usize, &str, &str)], query: &str, out: &mut Ve
                 .iter()
                 .enumerate()
                 .filter(|(x, _)| contents[x * 2].3.len() > i || contents[x * 2 + 1].3.len() > i)
-                .filter_map(|(_, p)| p.map(|p| p.0))
+                .filter_map(|(_, p)| p.map(|c| c.row))
                 .collect();
             out.push(Drawn { spans, rows });
         }
@@ -382,7 +391,11 @@ fn plain(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
             push(&format!("[{}]", s.title), Part::Title, Vec::new());
         }
         for r in &s.rows {
-            push(&row_line(r), Part::Text, vec![row]);
+            let part = match r {
+                Row::Pair { off: true, .. } => Part::Off,
+                _ => Part::Text,
+            };
+            push(&row_line(r), part, vec![row]);
             row += 1;
         }
     }
@@ -411,7 +424,11 @@ pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
                 .rows
                 .iter()
                 .map(|r| match r {
-                    Row::Pair { key, text } => pair(&clean(key), &clean(text)),
+                    Row::Pair { key, text, off } => Row::Pair {
+                        key: clean(key),
+                        text: clean(text),
+                        off: *off,
+                    },
                     Row::Note(n) => Row::Note(clean(n)),
                 })
                 .collect(),
@@ -430,10 +447,18 @@ pub fn layout(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
         for r in &s.rows {
             match r {
                 Row::Note(text) => blocks.push(Block::Wide(text.clone(), Part::Text, row)),
-                Row::Pair { key, text } => match blocks.last_mut() {
-                    Some(Block::Cells(run)) => run.push((row, key, text)),
-                    _ => blocks.push(Block::Cells(vec![(row, key, text)])),
-                },
+                Row::Pair { key, text, off } => {
+                    let cell = Cell {
+                        row,
+                        key,
+                        text,
+                        off: *off,
+                    };
+                    match blocks.last_mut() {
+                        Some(Block::Cells(run)) => run.push(cell),
+                        _ => blocks.push(Block::Cells(vec![cell])),
+                    }
+                }
             }
             row += 1;
         }
@@ -485,6 +510,7 @@ mod tests {
 
     fn pair(key: &str, text: &str) -> Row {
         Row::Pair {
+            off: false,
             key: key.into(),
             text: text.into(),
         }
@@ -500,7 +526,7 @@ mod tests {
     /// The whole page of F1, as the app puts it together.
     fn page_with(l: &Leader) -> Vec<Section> {
         let mut s = help_sections(&Keymap::preset("mdir").unwrap());
-        s.extend(crate::leader::help_section(l, Context::Panel));
+        s.extend(crate::leader::help_section(l, Context::Panel, &|_| false));
         s.extend(crate::leader::help_other_sections(l));
         s
     }
@@ -636,7 +662,7 @@ mod tests {
                 for row in run {
                     match row {
                         Row::Note(n) => read_wide(lines, &mut at, n),
-                        Row::Pair { key, text } => pairs.push((key.as_str(), text.as_str())),
+                        Row::Pair { key, text, .. } => pairs.push((key.as_str(), text.as_str())),
                     }
                 }
                 if !pairs.is_empty() {
@@ -968,7 +994,7 @@ mod tests {
                         let menu = l.menu_for(ctx).unwrap();
                         let mut want = Vec::new();
                         entries(menu, &format!("{lead} "), true, &mut want);
-                        let got = crate::leader::help_section(&l, ctx).unwrap();
+                        let got = crate::leader::help_section(&l, ctx, &|_| false).unwrap();
                         assert!(got.title.ends_with(&format!("({lead})")), "{}", got.title);
                         let (notes, pairs): (Vec<_>, Vec<_>) = got
                             .rows
@@ -1001,7 +1027,7 @@ mod tests {
     fn a_users_names_stay_as_written() {
         with_lang(Lang::En, || {
             let l = users_menu();
-            let panel = crate::leader::help_section(&l, Context::Panel).unwrap();
+            let panel = crate::leader::help_section(&l, Context::Panel, &|_| false).unwrap();
             assert_eq!(panel.title, "Leader key menu ())");
             let undo = crate::screen::action_label(crate::keymap::Action::Undo);
             for (key, text) in [
@@ -1188,7 +1214,7 @@ mod tests {
                 let pages = [
                     whole_help(),
                     page_with(&users_menu()),
-                    crate::screen::viewer_help_sections(&km, Vec::new()),
+                    crate::screen::viewer_help_sections(&km, Vec::new(), &|_, _| false),
                     crate::screen::key_settings_sections(
                         None,
                         false,

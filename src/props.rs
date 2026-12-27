@@ -2857,14 +2857,14 @@ mod tests {
         }
 
         #[test]
-        fn opening_nothing_keeps_the_status_line_and_opening_clears_it() {
+        fn opening_nothing_says_why_and_opening_clears_it() {
             let (_t, mut app) = env();
             install(&mut app);
-            app.status = Some("keep me".into());
             cursor_to(&mut app, "..");
             alt_i(&mut app);
             assert!(app.props.open.is_none());
-            assert_eq!(app.status.as_deref(), Some("keep me"));
+            let said = app.status.clone().unwrap_or_default();
+            assert!(said.starts_with("파일이나 폴더에"), "{said}");
             cursor_to(&mut app, "a.txt");
             alt_i(&mut app);
             assert!(app.props.open.is_some());

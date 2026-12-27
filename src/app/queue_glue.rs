@@ -60,23 +60,6 @@ impl App {
         if names.is_empty() || self.refuse_unread(&names) {
             return;
         }
-        if self.active_panel().location.is_archive() && self.other_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "압축 파일에서 원격 패널로는 복사할 수 없음",
-                    "Cannot copy from an archive to a remote panel",
-                )
-                .into(),
-            );
-            return;
-        }
-        let dead = [self.active_panel(), self.other_panel()]
-            .iter()
-            .any(|p| p.location.session().is_some_and(|s| !s.is_alive()));
-        if dead {
-            self.status = Some(disconnected_msg().into());
-            return;
-        }
         let mut sources: Vec<PathBuf> = names
             .iter()
             .map(|n| self.active_panel().path_of(n))
@@ -86,16 +69,6 @@ impl App {
             // files of many folders land in one: only a plain local folder
             // takes them, a folder and what is in it go once, and two files
             // of one name would land on each other
-            if !matches!(self.other_panel().location, Location::Local) {
-                self.status = Some(
-                    crate::i18n::t(
-                        "찾기 목록은 로컬 폴더로만 복사·이동할 수 있음",
-                        "A found-files list can only be copied or moved to a local folder",
-                    )
-                    .into(),
-                );
-                return;
-            }
             sources = crate::feed::drop_nested(sources);
             if let Some(name) = crate::feed::same_name_clash(&sources) {
                 let name = crate::search_view::clean(&name.to_string_lossy());

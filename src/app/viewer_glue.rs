@@ -32,19 +32,15 @@ impl App {
     /// F3 / Enter on a file inside an archive: a worker takes the start of
     /// the entry out to a temp file, reads it like any file, and removes it.
     pub(super) fn view_archive_entry(&mut self) {
+        // (Enter comes here too, without having asked)
+        if let Some(why) = self.why_no_view() {
+            self.status = Some(why);
+            return;
+        }
         let panel = self.active_panel();
         let (Some(e), Some(sess)) = (panel.current(), panel.location.archive().cloned()) else {
             return;
         };
-        match e.kind {
-            EntryKind::Parent | EntryKind::Dir => return,
-            EntryKind::Symlink { .. } => {
-                self.status =
-                    Some(crate::i18n::t("링크는 열지 않음", "Links are not opened").into());
-                return;
-            }
-            EntryKind::File => {}
-        }
         let Some(inner) = crate::archive::inner_of(&panel.cwd, &sess.path) else {
             return;
         };
@@ -244,11 +240,14 @@ impl App {
 
     /// An action of the viewer's keymap (a key, or the leader menu).
     pub(super) fn viewer_action(&mut self, action: Action) {
+        if let Some(why) = self.why_not(Context::Viewer, action) {
+            self.status = Some(why);
+            return;
+        }
         let Some(v) = self.viewer.as_mut() else {
             return;
         };
         match action {
-            Action::Edit if self.viewer_readonly => self.status = Some(archive_read_only()),
             Action::Edit if self.viewer_session.is_some() => {
                 let path = v.path.clone();
                 if let Some(session) = self.viewer_session.clone() {

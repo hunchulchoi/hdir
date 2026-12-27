@@ -1279,7 +1279,7 @@ fn toolwin_the_help_names_f_for_the_size() {
         let keys: Vec<(String, String)> = rows
             .iter()
             .filter_map(|r| match r {
-                crate::help_table::Row::Pair { key, text } => Some((key.clone(), text.clone())),
+                crate::help_table::Row::Pair { key, text, .. } => Some((key.clone(), text.clone())),
                 _ => None,
             })
             .collect();
@@ -2128,9 +2128,10 @@ fn toollog_the_help_tells_of_it() {
         with_lang(lang, || {
             let rows = crate::screen::pane_section(&crate::leader::Leader::default()).rows;
             assert!(
-                rows.iter()
-                    .any(|r| matches!(r, crate::help_table::Row::Pair { key, text }
-                    if key == "Enter" && text.contains(log) && text.contains("&, \\ f"))),
+                rows.iter().any(
+                    |r| matches!(r, crate::help_table::Row::Pair { key, text, .. }
+                    if key == "Enter" && text.contains(log) && text.contains("&, \\ f"))
+                ),
                 "{lang:?}: {rows:?}"
             );
         });

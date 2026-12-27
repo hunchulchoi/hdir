@@ -2371,7 +2371,9 @@ fn remote_f4_is_refused_while_busy_and_on_directories() {
     app.status = None;
     press(&mut app, KeyCode::Up); // sub (dir)
     press(&mut app, KeyCode::F(4));
-    assert!(app.task.is_none() && app.status.is_none());
+    assert!(app.task.is_none());
+    let said = app.status.unwrap_or_default();
+    assert!(said.starts_with("파일에 커서를"), "{said}");
     assert!(f.calls.lock().unwrap().iter().all(|a| a[0] != "scp"));
 }
 

@@ -107,20 +107,31 @@ impl App {
 
     /// The title and tables of a page of kind `kind`, from the settings in
     /// force.
+    #[cfg(test)]
+    pub(super) fn page_tables_for_tests(&self) -> Vec<help_table::Section> {
+        self.page_tables(Page::Help).1
+    }
+
     fn page_tables(&self, kind: Page) -> (&'static str, Vec<help_table::Section>) {
         match kind {
             Page::Text => ("", Vec::new()),
             Page::Help => {
+                let off =
+                    |ctx, action| ctx == Context::Panel && self.why_not(ctx, action).is_some();
                 let mut sections =
-                    screen::help_sections_with(&self.settings.keymap, &self.settings.leader);
+                    screen::help_sections_off(&self.settings.keymap, &self.settings.leader, &off);
                 self.add_leader_help(&mut sections, Context::Panel);
+                screen::explain_dim(&mut sections);
                 sections.extend(crate::leader::help_other_sections(&self.settings.leader));
                 (crate::i18n::t("도움말", "Help"), sections)
             }
             Page::ViewerHelp => {
                 let mut leader = Vec::new();
                 self.add_leader_help(&mut leader, Context::Viewer);
-                let sections = screen::viewer_help_sections(&self.settings.keymap, leader);
+                let off = |ctx, action| self.why_not(ctx, action).is_some();
+                let mut sections =
+                    screen::viewer_help_sections(&self.settings.keymap, leader, &off);
+                screen::explain_dim(&mut sections);
                 (crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections)
             }
             Page::KeySettings { file_exists } => {

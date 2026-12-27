@@ -7,18 +7,9 @@ impl App {
     /// [`App::run_edit`] (it needs the terminal handle).
     pub(super) fn open_editor(&mut self) {
         let panel = self.active_panel();
-        let Some(e) = panel.current() else {
+        let Some(path) = self.current_file() else {
             return;
         };
-        let is_dir = match e.kind {
-            EntryKind::Parent | EntryKind::Dir => true,
-            EntryKind::Symlink { target_is_dir } => target_is_dir,
-            EntryKind::File => false,
-        };
-        if is_dir {
-            return;
-        }
-        let path = panel.entry_path(e);
         match panel.location.session().cloned() {
             Some(session) => self.start_remote_access(session, path),
             None => self.edit_or_sudoedit(path),

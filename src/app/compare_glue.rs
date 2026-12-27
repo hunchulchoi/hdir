@@ -8,26 +8,6 @@ impl App {
     /// Ctrl+Y: compare the folders of the two panels; the walk runs on a
     /// worker and the results page fills in when it is done.
     pub(super) fn open_dircmp(&mut self) {
-        if self.panels.iter().any(|p| p.location.is_remote()) {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 아직 지원하지 않음",
-                    "Not supported on remote panels yet",
-                )
-                .to_string(),
-            );
-            return;
-        }
-        if self.trash_views.iter().any(Option::is_some) {
-            self.status = Some(
-                crate::i18n::t(
-                    "휴지통 보기에서는 쓸 수 없음",
-                    "Not available in the trash view",
-                )
-                .to_string(),
-            );
-            return;
-        }
         let opts = crate::dircmp_fs::Options {
             hidden: self.active_panel().show_hidden,
             ..crate::dircmp_fs::Options::default()
@@ -263,7 +243,7 @@ impl App {
     /// Exactly two files selected in the active panel, else the cursor files
     /// of both panels. Returned in panel order (left panel's file first).
     /// Only entry kinds are looked at here; the worker checks the files.
-    fn compare_targets(&self) -> Result<(PathBuf, PathBuf), String> {
+    pub(super) fn compare_targets(&self) -> Result<(PathBuf, PathBuf), String> {
         let not_file = || {
             crate::i18n::t(
                 "비교는 일반 파일끼리만 가능함",

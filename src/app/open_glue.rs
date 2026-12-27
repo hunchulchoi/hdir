@@ -316,7 +316,6 @@ impl App {
         self.status = None;
         self.invalidate_probe();
         let Some(path) = self.current_file() else {
-            self.status = Some(crate::i18n::t("파일을 선택하세요", "Select a file").into());
             return;
         };
         let mut items = Vec::new();

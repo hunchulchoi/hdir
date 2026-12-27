@@ -228,6 +228,21 @@ pub enum ListBlock {
     Unsupported,
 }
 
+impl ListBlock {
+    pub fn text(self) -> &'static str {
+        match self {
+            ListBlock::NotAFolder => crate::i18n::t(
+                "찾기 목록은 폴더가 아님: 여기에 만들거나 복사해 넣을 수 없음",
+                "A found-files list is not a folder: nothing can be made or put in it",
+            ),
+            ListBlock::Unsupported => crate::i18n::t(
+                "찾기 목록에서는 지원하지 않음",
+                "Not supported on a found-files list",
+            ),
+        }
+    }
+}
+
 /// Whether `action` may run when the active panel (`here`) or the other one
 /// (`other`) shows a list. Every action is decided in [`when_here`] and
 /// [`when_other`] without a wildcard: a new one does not compile until it is

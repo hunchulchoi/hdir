@@ -596,7 +596,9 @@ fn cursor_rows(app: &mut App, x: u16) -> Vec<u16> {
     let buf = t.backend().buffer();
     let on = |y: &u16| buf[(x, *y)].bg == app.theme.cursor_bg;
     let lines = app.mouse.spots.lines();
-    lines.iter().map(|r| r.y).filter(on).collect()
+    // (lists may stand side by side)
+    let here = lines.iter().filter(|r| (r.x..r.right()).contains(&x));
+    here.map(|r| r.y).filter(on).collect()
 }
 
 /// Presses the rows of the list that is on the screen, from the last one up

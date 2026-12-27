@@ -225,6 +225,8 @@ pub struct Palette {
     pub scroll: usize,
     /// List rows of the last drawing (the size of a page).
     pub rows: usize,
+    /// The commands that do nothing now, and why (renewed at every drawing).
+    pub off: Vec<(Action, String)>,
     scorer: Scorer,
 }
 
@@ -274,6 +276,7 @@ impl Palette {
             cursor: 0,
             scroll: 0,
             rows: 10,
+            off: Vec::new(),
             scorer: Scorer::new(),
         };
         p.refilter();
@@ -292,6 +295,17 @@ impl Palette {
     /// The listed rows, best first.
     pub fn rows_shown(&self) -> Vec<&Entry> {
         self.shown.iter().map(|&i| &self.entries[i]).collect()
+    }
+
+    /// Every command it can list.
+    pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
+        self.entries.iter().map(|e| e.action)
+    }
+
+    /// Why the command does nothing now.
+    pub fn why_off(&self, action: Action) -> Option<&str> {
+        let (_, why) = self.off.iter().find(|(a, _)| *a == action)?;
+        Some(why)
     }
 
     /// The row under the cursor.
@@ -473,6 +487,9 @@ pub fn render(
             let cur = row == palette.cursor;
             let (text, dim, key_style) = if cur {
                 (sel, sel, sel)
+            } else if palette.why_off(e.action).is_some() {
+                let off = base.fg(theme.faded(theme.dialog_fg, theme.dialog_bg));
+                (off, off, off)
             } else {
                 (base, base.fg(theme.hidden), accent)
             };

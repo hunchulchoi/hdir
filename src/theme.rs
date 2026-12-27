@@ -117,6 +117,50 @@ impl Theme {
         })
     }
 
+    /// The colour of text that is written in `fg` on `bg` and stands for
+    /// something that does not work now: less than the text around it, still
+    /// readable.
+    pub fn faded(&self, fg: Color, bg: Color) -> Color {
+        use crate::compare_view::{contrast, rgb_of};
+        const READABLE: f64 = 2.2;
+        let named = |c| !matches!(c, Color::Rgb(..) | Color::Indexed(_));
+        let (Some(f), Some(b)) = (rgb_of(fg), rgb_of(bg)) else {
+            return Color::DarkGray;
+        };
+        if named(fg) || named(bg) {
+            // the terminal's own 16 colours: nothing between them to mix
+            let gray = |c: &Color| contrast(*c, bg).is_some_and(|c| c >= 1.5) && *c != fg;
+            let known = [Color::DarkGray, Color::Gray, self.hidden];
+            return known.into_iter().find(gray).unwrap_or(fg);
+        }
+        // where the text itself hardly stands out (white on the bar's cyan)
+        // there is no room below it: a shade of the background on its other
+        // side, as DOS drew what could not be chosen
+        let weak = contrast(fg, bg).is_some_and(|c| c < 4.0);
+        let lighter = contrast(fg, Color::Rgb(0, 0, 0)) > contrast(bg, Color::Rgb(0, 0, 0));
+        let to = match (weak, lighter) {
+            (false, _) => f,
+            (true, true) => (0, 0, 0),
+            (true, false) => (255, 255, 255),
+        };
+        let mix = |share: u32| {
+            let one = |f: u8, b: u8| {
+                let sum = u32::from(f) * share + u32::from(b) * (100 - share);
+                u8::try_from(sum / 100).unwrap_or(u8::MAX)
+            };
+            let c = Color::Rgb(one(to.0, b.0), one(to.1, b.1), one(to.2, b.2));
+            match (fg, bg) {
+                (Color::Rgb(..), Color::Rgb(..)) => c,
+                _ => to_256(c),
+            }
+        };
+        (30..95)
+            .step_by(5)
+            .map(mix)
+            .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE))
+            .unwrap_or(fg)
+    }
+
     /// Copy with every RGB color approximated by the nearest xterm-256 index
     /// (for terminals without truecolor).
     pub fn to_256(&self) -> Theme {

@@ -32,7 +32,7 @@ impl App {
     /// when the action leaves a window that takes keys (a question, a menu),
     /// an Enter within [`App::palette_settle`] is dropped, so a held Enter
     /// cannot answer it.
-    fn run_from_palette(&mut self, action: Action) {
+    pub(super) fn run_from_palette(&mut self, action: Action) {
         self.palette = None;
         // a window that came up under the palette (a finished load) could
         // not have been reached by the action's own key either
@@ -55,7 +55,10 @@ impl App {
             self.status = Some(panels_changed_msg().into());
             return;
         }
-        crate::palette::remember(&mut self.palette_recent, action);
+        // (one that only says why it cannot run is not one that was used)
+        if self.why_not(Context::Panel, action).is_none() {
+            crate::palette::remember(&mut self.palette_recent, action);
+        }
         self.panel_action(action);
         let now = Instant::now();
         self.palette_guard_until = Some(now + self.palette_settle);

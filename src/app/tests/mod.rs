@@ -86,6 +86,9 @@ mod dir_jump;
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
 
+#[path = "tree_boxes_tests.rs"]
+mod tree_boxes;
+
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 
@@ -294,6 +297,9 @@ mod viewport_fetch;
 
 #[path = "waiting_tests.rs"]
 mod waiting;
+
+#[path = "why_not_tests.rs"]
+mod why_not;
 
 #[path = "work_on_workers_tests.rs"]
 mod work_on_workers;

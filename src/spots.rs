@@ -30,6 +30,8 @@ pub(crate) enum Spot {
     /// A row of a list, `steps` presses of the arrow down from its cursor
     /// (up, when negative).
     Line { steps: i32 },
+    /// Row `0` of a list in several boxes, whichever has the cursor.
+    Pick(usize),
     /// What the arrows move in; the wheel turns it.
     Turns,
     /// What stands beside the files (the log, the monitor or the shell).
@@ -174,7 +176,7 @@ impl Spots {
     /// The rows of lists that can be pressed.
     #[cfg(test)]
     pub(crate) fn lines(&self) -> Vec<Rect> {
-        let line = |s: &Spot| matches!(s, Spot::Line { .. });
+        let line = |s: &Spot| matches!(s, Spot::Line { .. } | Spot::Pick(_));
         let shown = |r: &Rect| self.at(r.x, r.y).is_some_and(|(s, _)| line(s));
         let all = self.0.iter().filter(|(_, s, _)| line(s));
         all.map(|(r, ..)| *r).filter(shown).collect()
@@ -186,7 +188,8 @@ impl Spots {
         let at = Position::new(col, row);
         let mut here = self.0.iter().rev().filter(|(area, ..)| area.contains(at));
         // (a row of a list: the list)
-        let (area, spot, _) = here.find(|(_, s, _)| !matches!(s, Spot::Line { .. }))?;
+        let (area, spot, _) =
+            here.find(|(_, s, _)| !matches!(s, Spot::Line { .. } | Spot::Pick(_)))?;
         let pressed = matches!(
             spot,
             Spot::Bar(_) | Spot::Key { .. } | Spot::Button { .. } | Spot::Item { .. }

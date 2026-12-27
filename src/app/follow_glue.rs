@@ -24,11 +24,13 @@ impl App {
             && (self.follow_full() || self.follow.as_ref().is_some_and(|f| f.focused))
     }
 
-    /// Shift+F3 / Alt+V: follow the cursor file. Another file switches the
-    /// pane to it; the same file, or no file to follow here, closes it.
-    pub(super) fn toggle_follow(&mut self) {
+    /// The file under the cursor, with the server it is on, or why it cannot
+    /// be followed.
+    pub(super) fn follow_target(
+        &self,
+    ) -> Result<(Option<Arc<RemoteSession>>, PathBuf), &'static str> {
         let loc = &self.active_panel().location;
-        let here = if self.trash_views[self.active].is_some() {
+        if self.trash_views[self.active].is_some() {
             Err(crate::i18n::t(
                 "휴지통에서는 로그를 따라갈 수 없음",
                 "Cannot follow a log in the trash view",
@@ -46,7 +48,13 @@ impl App {
                     "따라갈 파일을 고르세요 (폴더는 안 됨)",
                     "Choose a file to follow (not a folder)",
                 ))
-        };
+        }
+    }
+
+    /// Shift+F3 / Alt+V: follow the cursor file. Another file switches the
+    /// pane to it; the same file, or no file to follow here, closes it.
+    pub(super) fn toggle_follow(&mut self) {
+        let here = self.follow_target();
         // by name alone: asking the disk could block the screen
         let open = self.follow.as_mut();
         match here {

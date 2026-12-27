@@ -139,6 +139,37 @@ pub struct Container {
     pub ports: String,
     pub created: String,
     pub running_for: String,
+    /// The compose project or the swarm stack it belongs to.
+    pub stack: Option<String>,
+}
+
+/// The labels that name a container's stack: compose, `docker stack deploy`,
+/// podman-compose.
+const STACK_LABELS: [&str; 3] = [
+    "com.docker.compose.project",
+    "com.docker.stack.namespace",
+    "io.podman.compose.project",
+];
+/// Characters kept of a stack's name.
+const MAX_STACK: usize = 128;
+
+/// The stack among a container's labels: docker prints them as one text
+/// (`a=b,c=d`), podman as an object. (A value with a comma in it can look like
+/// another label: the name is shown and grouped by, never put in a command.)
+fn stack_of(labels: Option<&Value>) -> Option<String> {
+    let value = |label: &str| match labels? {
+        Value::String(s) => s
+            .split(',')
+            .find_map(|l| l.trim_start().strip_prefix(label)?.strip_prefix('=')),
+        Value::Object(o) => o.get(label)?.as_str(),
+        _ => None,
+    };
+    STACK_LABELS
+        .iter()
+        .filter_map(|l| value(l))
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(|v| clip(v, MAX_STACK))
 }
 
 /// What one `ps` printed: the containers, and the lines that were not one.
@@ -322,6 +353,7 @@ fn container_of(o: &Map<String, Value>) -> Result<Container, String> {
         ports: text_of(field(o, &["Ports"])),
         created: text_of(field(o, &["CreatedAt", "Created"])),
         running_for: text_of(field(o, &["RunningFor"])),
+        stack: stack_of(field(o, &["Labels"])),
     })
 }
 
@@ -981,8 +1013,41 @@ mod tests {
                 ports: "0.0.0.0:8080->80/tcp, :::8080->80/tcp".into(),
                 created: "2024-05-01 10:00:00 +0900 KST".into(),
                 running_for: "2 hours ago".into(),
+                stack: None,
             }]
         );
+    }
+
+    #[test]
+    fn the_stack_comes_from_the_labels_of_compose_swarm_and_podman() {
+        let of = |labels: &str| {
+            let line = docker_line(ID, "web", "running").replace("\"a=b\"", labels);
+            let l = parse_ps(line.as_bytes());
+            assert!(l.notes.is_empty(), "{labels}: {:?}", l.notes);
+            l.containers[0].stack.clone()
+        };
+        for (labels, want) in [
+            ("\"com.docker.compose.project=shop\"", Some("shop")),
+            // a label whose name goes on is another one
+            (
+                "\"com.docker.compose.project.config_files=/a.yml,/b.yml,x=1,com.docker.compose.project=shop\"",
+                Some("shop"),
+            ),
+            ("\"a=b,com.docker.stack.namespace=prod\"", Some("prod")),
+            ("{\"io.podman.compose.project\":\"pod\"}", Some("pod")),
+            ("{\"com.docker.compose.project\":\"both\"}", Some("both")),
+            ("\"com.docker.compose.project=\"", None),
+            ("\"\"", None),
+            ("null", None),
+            ("[1]", None),
+        ] {
+            assert_eq!(of(labels).as_deref(), want, "{labels}");
+        }
+        // labels longer than a field that is shown are read to the end
+        let long = format!("\"x={},com.docker.compose.project=far\"", "y".repeat(5000));
+        assert_eq!(of(&long).as_deref(), Some("far"));
+        let name = format!("\"com.docker.compose.project={}\"", "n".repeat(500));
+        assert_eq!(of(&name).unwrap().len(), MAX_STACK);
     }
 
     #[test]

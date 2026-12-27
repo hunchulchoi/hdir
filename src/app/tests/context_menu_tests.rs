@@ -298,6 +298,70 @@ fn a_folder_opened_in_a_panel_that_is_not_shown_is_told() {
     assert!(app.panels[1].cwd.ends_with("bdir"));
 }
 
+/// Why a line does nothing now, as it was last drawn.
+fn why(app: &App, line: &str) -> Option<String> {
+    let m = &app.menu.as_ref().unwrap().menu;
+    let i = m.items.iter().position(|l| starts(l, line)).unwrap();
+    m.off.get(i).cloned().flatten()
+}
+
+/// A line that cannot run is dim, tells why under the cursor, and says the
+/// same when it is chosen.
+#[test]
+fn a_line_that_cannot_run_now_says_why() {
+    let (t, mut app) = two_folders();
+    cursor_to(&mut app, "f.txt");
+    open(&mut app);
+    draw_app(&mut app, W, H);
+    assert_eq!(why(&app, "복사"), None);
+    let narrow = app.menu.as_ref().unwrap().menu.size().0;
+    // it is looked up at every drawing
+    app.panels[1].location = Location::List(Arc::new(crate::feed::ListSession::new(
+        t.path().to_path_buf(),
+        "q".into(),
+        false,
+        None,
+    )));
+    press(&mut app, KeyCode::Home);
+    draw_app(&mut app, W, H);
+    let told = why(&app, "복사").expect("copying into a list");
+    assert_eq!(why(&app, "이동"), Some(told.clone()));
+    assert_eq!((why(&app, "삭제"), why(&app, "보기")), (None, None));
+    let wide = app.menu.as_ref().unwrap().menu.size().0;
+    assert!(wide > narrow && wide <= 50, "{narrow} {wide}");
+    let m = &app.menu.as_ref().unwrap().menu;
+    let at = m.items.iter().position(|l| starts(l, "복사")).unwrap();
+    app.menu.as_mut().unwrap().menu.cursor = at;
+    let screen = draw_app(&mut app, W, H).join("\n");
+    let start: String = told.chars().take(14).collect();
+    assert!(screen.contains(&start), "{screen}");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.menu.is_none() && app.dialog.is_none());
+    assert_eq!(app.status, Some(told));
+}
+
+/// The right button beside the selection: the line is for the pressed entry
+/// alone, and so is the reason. The selection would hide it.
+#[test]
+fn what_is_selected_elsewhere_does_not_decide_what_is_dim() {
+    let (_t, mut app) = two_folders();
+    select(&mut app, &["adir", "bdir"]);
+    let row = row_of(&app, 0, "f.txt");
+    right(&mut app, LEFT, row);
+    draw_app(&mut app, W, H);
+    assert_eq!(why(&app, "삭제"), None);
+    // the entry is gone, and the cursor is on `..`
+    app.panels[0].cursor = 0;
+    draw_app(&mut app, W, H);
+    assert!(why(&app, "삭제").is_some() && why(&app, "복사").is_some());
+    assert_eq!(selected(&app, 0), 2, "drawing costs no selection");
+    press(&mut app, KeyCode::Esc);
+    // the menu of all selected is not asked about the cursor
+    open(&mut app);
+    draw_app(&mut app, W, H);
+    assert_eq!(why(&app, "삭제"), None);
+}
+
 /// What was selected is let go only when the pressed one is acted on.
 #[test]
 fn a_refused_line_does_not_cost_the_selection() {

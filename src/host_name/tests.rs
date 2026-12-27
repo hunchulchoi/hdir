@@ -70,6 +70,7 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         theme,
         panel_themes: [theme, theme],
         fkeys: &bar,
+        fkeys_off: &[],
         cmdline: None,
         now: None,
         update: None,

@@ -5,6 +5,7 @@
 
 use crate::spots;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::Line as Text;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::compare_view::sanitize;
@@ -37,6 +38,9 @@ pub enum SortKey {
     /// The newest first.
     Created,
 }
+
+mod stacks;
+use stacks::{At, Line, stack_text};
 
 /// What a key asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +90,15 @@ pub struct DockerPane {
     rows: Vec<Container>,
     /// Indexes into `rows` that pass the filter, in the order shown.
     order: Vec<usize>,
+    /// The lines of the list: `order` with a line above each stack, without
+    /// what is folded.
+    lines: Vec<Line>,
+    /// `s`: under their stacks, where there are any.
+    pub by_stack: bool,
+    folded: HashSet<Option<String>>,
+    /// What the cursor stood on before the list was empty.
+    lost: Option<At>,
+    /// A place in `lines`.
     cursor: usize,
     top: usize,
     /// Rows the last drawing showed (what PageUp / PageDown move by).
@@ -129,6 +142,10 @@ impl DockerPane {
             reply_rx,
             rows: Vec::new(),
             order: Vec::new(),
+            lines: Vec::new(),
+            by_stack: true,
+            folded: HashSet::new(),
+            lost: None,
             cursor: 0,
             top: 0,
             page: 10,
@@ -176,7 +193,7 @@ impl DockerPane {
     }
 
     fn apply(&mut self, result: ListResult) {
-        let keep = self.selected().map(|c| c.id.clone());
+        let keep = self.at();
         self.loading = false;
         match result {
             Ok(listing) => {
@@ -266,11 +283,15 @@ impl DockerPane {
         self.error.as_deref()
     }
 
+    /// The container under the cursor; none on the line of a stack.
     pub fn selected(&self) -> Option<&Container> {
-        self.order.get(self.cursor).map(|&i| &self.rows[i])
+        match self.lines.get(self.cursor)? {
+            Line::One(i) => Some(&self.rows[*i]),
+            Line::Stack(_) => None,
+        }
     }
 
-    /// The containers that pass the filter, in order.
+    /// The containers that pass the filter, in order, the folded ones too.
     pub fn shown(&self) -> Vec<&Container> {
         self.order.iter().map(|&i| &self.rows[i]).collect()
     }
@@ -287,8 +308,8 @@ impl DockerPane {
         (self.sort, self.reverse)
     }
 
-    /// Order and filter the rows; the cursor stays on container `keep`.
-    fn rebuild(&mut self, keep: Option<String>) {
+    /// Order and filter the rows; the cursor stays on what it was on.
+    fn rebuild(&mut self, keep: Option<At>) {
         let needle = self.filter.to_lowercase();
         let mut order: Vec<usize> = (0..self.rows.len())
             .filter(|&i| matches(&self.rows[i], &needle))
@@ -298,10 +319,7 @@ impl DockerPane {
             order.reverse();
         }
         self.order = order;
-        let at = keep.and_then(|id| self.order.iter().position(|&i| self.rows[i].id == id));
-        self.cursor = at
-            .unwrap_or(self.cursor)
-            .min(self.order.len().saturating_sub(1));
+        self.lay_out(keep);
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
@@ -344,8 +362,8 @@ impl DockerPane {
             Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
             Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
             Some(Action::Home) => self.cursor = 0,
-            Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
-            Some(Action::Enter) => return self.logs_request(),
+            Some(Action::End) => self.cursor = self.lines.len().saturating_sub(1),
+            Some(Action::Enter) => return self.enter(),
             Some(Action::Delete) => return self.remove_request(),
             Some(Action::Quit | Action::Docker) => return Outcome::Close,
             Some(Action::Cancel) => return self.back(),
@@ -368,6 +386,7 @@ impl DockerPane {
             KeyCode::Char('>') => self.step_sort(1),
             KeyCode::Char('<') => self.step_sort(-1),
             KeyCode::Char('=') => self.reverse_sort(),
+            KeyCode::Char('s') => self.toggle_stacks(),
             KeyCode::Char('f') => {
                 self.full = !self.full;
                 Outcome::None
@@ -424,13 +443,13 @@ impl DockerPane {
     }
 
     fn set_filter(&mut self, f: String) {
-        let keep = self.selected().map(|c| c.id.clone());
+        let keep = self.at();
         self.filter = f;
         self.rebuild(keep);
     }
 
     fn move_by(&mut self, d: isize) {
-        let last = self.order.len().saturating_sub(1);
+        let last = self.lines.len().saturating_sub(1);
         self.cursor = self.cursor.saturating_add_signed(d).min(last);
     }
 
@@ -444,7 +463,7 @@ impl DockerPane {
             SortKey::Created,
         ];
         let at = KEYS.iter().position(|&k| k == self.sort).unwrap_or(0) as isize;
-        let keep = self.selected().map(|c| c.id.clone());
+        let keep = self.at();
         self.sort = KEYS[(at + by).rem_euclid(KEYS.len() as isize) as usize];
         self.reverse = false;
         self.rebuild(keep);
@@ -453,7 +472,7 @@ impl DockerPane {
 
     /// `=`: the other direction.
     fn reverse_sort(&mut self) -> Outcome {
-        let keep = self.selected().map(|c| c.id.clone());
+        let keep = self.at();
         self.reverse = !self.reverse;
         self.rebuild(keep);
         Outcome::None
@@ -473,7 +492,7 @@ impl DockerPane {
     /// action still runs.
     fn ask(&self, op: Op, live: impl Fn(&Container) -> bool) -> Outcome {
         let Some(c) = self.selected() else {
-            return Outcome::None;
+            return self.on_a_stack();
         };
         if self.op_pending {
             return Outcome::Notice(busy().into());
@@ -539,7 +558,7 @@ impl DockerPane {
                 )
                 .into(),
             ),
-            None => Outcome::None,
+            None => self.on_a_stack(),
         }
     }
 }
@@ -608,11 +627,12 @@ fn compare(a: &Container, b: &Container, key: SortKey) -> Ordering {
 }
 
 /// Whether the container shows for the filter (`needle` is lowercase): its
-/// name, image, id, ports or status contains it.
+/// name, image, id, ports, status or stack contains it.
 pub fn matches(c: &Container, needle: &str) -> bool {
     needle.is_empty()
         || [&c.name, &c.image, &c.id, &c.ports, &c.status]
-            .iter()
+            .into_iter()
+            .chain(&c.stack)
             .any(|f| f.to_lowercase().contains(needle))
 }
 
@@ -631,6 +651,7 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
         (2, "/".into(), t("거르기", "filter")),
         (3, "t".into(), t("시작/중지", "start/stop")),
         (5, "R".into(), t("재시작", "restart")),
+        (6, "s".into(), t("스택", "stacks")),
         (8, fkey(6), t("셸", "shell")),
         (10, "d".into(), t("삭제", "rm")),
         (11, "< > =".into(), t("정렬", "sort")),
@@ -643,37 +664,69 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
     crate::toolwin::hint_line(&items, width, true)
 }
 
-fn cols_for(width: usize) -> (usize, usize, usize) {
-    // the marker, the id (12) and the four gaps are fixed
-    let rest = width.saturating_sub(17);
-    (
-        (rest * 20 / 100).clamp(6, 28),
-        (rest * 20 / 100).clamp(6, 30),
-        (rest * 24 / 100).clamp(8, 24),
-    )
+/// The columns of a row that is `width` wide: what there is no room for is
+/// left out, so that the name can be read.
+struct Cols {
+    id: bool,
+    name: usize,
+    image: usize,
+    status: usize,
 }
 
-fn line_of(id: &str, name: &str, image: &str, status: &str, ports: &str, width: usize) -> String {
-    let (nw, iw, sw) = cols_for(width);
-    let text = format!(
-        " {} {} {} {} {}",
-        fit_width(&sanitize(id), 12),
-        fit_width(&sanitize(name), nw),
-        fit_width(&sanitize(image), iw),
-        fit_width(&sanitize(status), sw),
-        sanitize(ports),
-    );
+/// Narrower than this the id is left out (`/` finds it all the same).
+const ID_FROM: usize = 100;
+/// Narrower than this the image and the ports, too.
+const IMAGE_FROM: usize = 60;
+
+fn cols_for(width: usize) -> Cols {
+    let id = width >= ID_FROM;
+    // the marker and the gaps (and the id with its own) are fixed
+    let rest = width.saturating_sub(if id { 17 } else { 4 });
+    if width < IMAGE_FROM {
+        let status = (rest * 40 / 100).clamp(6, 22);
+        return Cols {
+            id,
+            name: rest.saturating_sub(status).max(6),
+            image: 0,
+            status,
+        };
+    }
+    Cols {
+        id,
+        name: (rest * 28 / 100).clamp(6, 36),
+        image: (rest * 22 / 100).clamp(6, 30),
+        status: (rest * 24 / 100).clamp(8, 24),
+    }
+}
+
+/// `under`: below the line of a stack, set in a little.
+fn line_of(cells: [&str; 5], width: usize, under: bool) -> String {
+    let lead = if under { "   " } else { " " };
+    let c = cols_for(width.saturating_sub(lead.len() - 1));
+    let [id, name, image, status, ports] = cells.map(sanitize);
+    let mut text = lead.to_string();
+    if c.id {
+        text += &format!("{} ", fit_width(&id, 12));
+    }
+    text += &format!("{} ", fit_width(&name, c.name));
+    if c.image > 0 {
+        text += &format!("{} ", fit_width(&image, c.image));
+    }
+    text += &fit_width(&status, c.status);
+    if c.image > 0 {
+        text += &format!(" {ports}");
+    }
     fit_width(&text, width)
 }
 
 /// One row as text, exactly `width` columns.
-pub fn row_text(c: &Container, width: usize) -> String {
+pub fn row_text(c: &Container, width: usize, under: bool) -> String {
     let id = c.id.get(..12).unwrap_or(&c.id);
-    line_of(id, &c.name, &c.image, &c.status, &c.ports, width)
+    line_of([id, &c.name, &c.image, &c.status, &c.ports], width, under)
 }
 
-fn header_text(width: usize) -> String {
-    line_of("ID", "NAME", "IMAGE", "STATUS", "PORTS", width)
+fn header_text(width: usize, under: bool) -> String {
+    line_of(["ID", "NAME", "IMAGE", "STATUS", "PORTS"], width, under)
 }
 
 fn sort_label(k: SortKey) -> &'static str {
@@ -764,28 +817,39 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     // the header above, the hint below
     let body = usize::from(inner.height).saturating_sub(2);
     pane.page = body.max(1);
+    // (fewer lines than there were: no empty room below them)
+    pane.top = pane.top.min(pane.lines.len().saturating_sub(body));
     if pane.cursor < pane.top {
         pane.top = pane.cursor;
     } else if body > 0 && pane.cursor >= pane.top + body {
         pane.top = pane.cursor + 1 - body;
     }
-    let mut lines: Vec<Line> = Vec::with_capacity(inner.height.into());
-    lines.push(Line::styled(
-        header_text(w),
+    let grouped = pane.grouped();
+    let mut lines: Vec<Text> = Vec::with_capacity(inner.height.into());
+    lines.push(Text::styled(
+        header_text(w, grouped),
         base.add_modifier(Modifier::BOLD),
     ));
     let list = spots::rows(inner, 1, body);
-    spots::note_lines(list, pane.top, pane.cursor, pane.order.len());
-    for pos in pane.top..(pane.top + body).min(pane.order.len()) {
-        let c = &pane.rows[pane.order[pos]];
+    spots::note_lines(list, pane.top, pane.cursor, pane.lines.len());
+    for pos in pane.top..(pane.top + body).min(pane.lines.len()) {
+        let (text, colour, weight) = match &pane.lines[pos] {
+            Line::One(i) => {
+                let c = &pane.rows[*i];
+                (
+                    row_text(c, w, grouped),
+                    row_color(c, theme),
+                    Modifier::empty(),
+                )
+            }
+            Line::Stack(head) => (stack_text(head, w), head.colour(theme), Modifier::BOLD),
+        };
         let style = if pos == pane.cursor {
             Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
         } else {
-            Style::default()
-                .fg(row_color(c, theme))
-                .bg(theme.preview_bg)
+            Style::default().fg(colour).bg(theme.preview_bg)
         };
-        lines.push(Line::styled(row_text(c, w), style));
+        lines.push(Text::styled(text, style.add_modifier(weight)));
     }
     if pane.order.is_empty() {
         let mut msgs: Vec<String> = Vec::new();
@@ -800,14 +864,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
         }
         msgs.extend(pane.notes.iter().cloned());
         for m in msgs.iter().take(body) {
-            lines.push(Line::styled(
+            lines.push(Text::styled(
                 fit_width(&format!(" {}", sanitize(m)), w),
                 base,
             ));
         }
     }
     while lines.len() < body + 1 {
-        lines.push(Line::styled(" ".repeat(w), base));
+        lines.push(Text::styled(" ".repeat(w), base));
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     let foot = if pane.typing {
@@ -825,7 +889,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     } else {
         format!(" {hint}")
     };
-    lines.push(Line::styled(fit_width(&foot, w), bar));
+    lines.push(Text::styled(fit_width(&foot, w), bar));
     lines.truncate(inner.height.into());
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -833,6 +897,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod stack;
+
     use crate::docker_run::fake::Fake;
     use crate::keymap::Keymap;
     use crate::testutil;
@@ -1735,7 +1802,7 @@ mod tests {
         let (_f, p) = pane();
         let c = p.shown().into_iter().find(|c| c.name == "한글앱").unwrap();
         for w in 20..90 {
-            assert_eq!(row_text(c, w).width(), w, "{w}");
+            assert_eq!(row_text(c, w, false).width(), w, "{w}");
         }
     }
 

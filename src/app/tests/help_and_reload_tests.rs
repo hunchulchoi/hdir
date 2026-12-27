@@ -7,7 +7,7 @@ fn f1_opens_the_help_screen_and_esc_closes_it() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(1));
     assert!(app.screen.is_some());
-    let text = draw_text(&mut app, 80, 24);
+    let text = draw_text(&mut app, 80, 30);
     assert!(text.contains("도움말"), "{text}");
     assert!(text.contains("F5, Alt+5"), "{text}");
     press(&mut app, KeyCode::Esc);
@@ -48,6 +48,8 @@ fn f1_help_is_a_modal_box_over_the_panels() {
     );
     assert!(rows[3].contains("도움말"), "{}", rows[3]);
     assert!(rows[4].contains("─ 패널 ─"), "{}", rows[4]);
+    // (the cursor is on `..`: copying and more do not work there)
+    assert!(rows[5].contains("흐린 항목"), "{}", rows[5]);
 }
 
 #[test]

@@ -271,7 +271,7 @@ impl App {
         self.status = None;
         match (ctx, cmd) {
             (Context::Panel, Cmd::Action(a)) => self.panel_action(a),
-            (Context::Trash, Cmd::Action(a)) => self.trash_action(a, false),
+            (Context::Trash, Cmd::Action(a)) => self.trash_action(a),
             (Context::Viewer, Cmd::Action(a)) => self.viewer_action(a),
             (Context::Search, Cmd::Action(a)) => self.search_action(a),
             (Context::Cleanup, Cmd::Action(a)) => self.cleanup_action(a),
@@ -333,7 +333,8 @@ impl App {
         else {
             return;
         };
-        crate::leader::render(frame, nav, root, lead, &self.theme);
+        let off = |cmd| self.why_not_cmd(*ctx, cmd);
+        crate::leader::render(frame, nav, root, lead, &self.theme, &off);
     }
 
     /// The status row when nothing else is said: the folder counts and the
@@ -355,7 +356,12 @@ impl App {
 
     /// The leader keys section of the help page.
     pub(super) fn add_leader_help(&self, sections: &mut Vec<Section>, ctx: Context) {
-        sections.extend(crate::leader::help_section(&self.settings.leader, ctx));
+        let off = |cmd| self.why_not_cmd(ctx, cmd).is_some();
+        sections.extend(crate::leader::help_section(
+            &self.settings.leader,
+            ctx,
+            &off,
+        ));
         if self.settings.hangul_notice {
             let note = Row::Note(
                 crate::i18n::t(

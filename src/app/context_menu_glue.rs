@@ -49,6 +49,9 @@ impl ContextMenu {
 
 /// The widest title: the name of a file can be any length.
 const TITLE: usize = 36;
+/// The cells of a reason that make the box wider. A longer one is cut there,
+/// and Enter says all of it in the status line.
+const REASON: usize = 44;
 
 impl App {
     /// `|`: for what F8 would take, the selected entries or else the one
@@ -191,6 +194,47 @@ impl App {
         }
     }
 
+    /// Which of its lines do nothing now, and why, looked up at every drawing
+    /// (as for the F9 menu). It is asked as the line would be run: for an
+    /// entry alone, without what else is selected.
+    pub(super) fn renew_context_menu(&mut self) {
+        let Some(MenuKind::Context(open)) = self.menu.as_ref().map(|m| &m.kind) else {
+            return;
+        };
+        let (side, acts) = (open.side, open.acts.clone());
+        let ctx = match open.trash {
+            true => Context::Trash,
+            false => Context::Panel,
+        };
+        let others = matches!(open.of, Of::Row(_)).then(|| {
+            let selected = self.context_selected(side);
+            std::mem::take(selected)
+        });
+        let off: Vec<Option<String>> = (acts.iter())
+            .map(|act| self.why_not_act(ctx, (*act)?))
+            .collect();
+        if let Some(others) = others {
+            *self.context_selected(side) = others;
+        }
+        if let Some(open) = self.menu.as_mut() {
+            // it does not get wider and narrower as the cursor moves
+            let widest = off.iter().flatten().map(|why| why.width()).max();
+            open.menu.room = widest.unwrap_or(0).min(REASON);
+            open.menu.off = off;
+        }
+    }
+
+    fn why_not_act(&self, ctx: Context, act: Act) -> Option<String> {
+        match act {
+            Act::Run(action) => self.why_not(ctx, action),
+            Act::TerminalThere => {
+                let panel = self.active_panel();
+                crate::platform::plain_only(&panel.entry_path(panel.current()?)).err()
+            }
+            Act::OtherPanel | Act::Reload => None,
+        }
+    }
+
     /// The place of the open menu: the whole screen, in whose middle it
     /// stands, or for this one its very box beside the entry.
     pub(super) fn menu_area(&mut self, area: Rect) -> Rect {
@@ -206,16 +250,7 @@ impl App {
             Anchor::Cell(x, y) => Some(Rect::new(x, y, 1, 1)),
             Anchor::Cursor => crate::spots::row_of(side, cursor),
         };
-        let widest = (open.menu.items.iter().map(|i| i.width()))
-            .chain([open.menu.title.width()])
-            .max()
-            .unwrap_or(0);
-        // (as `menu::render` measures it)
-        let cells = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-        let size = (
-            cells((widest + 6).max(30)),
-            cells(open.menu.items.len() + 2),
-        );
+        let size = open.menu.size();
         context.shown = match row {
             Some(row) => context_menu::place(area, row, size),
             None => crate::dialog::centered(area, size.0, size.1),

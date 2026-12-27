@@ -581,10 +581,7 @@ fn the_tree_shows_the_labels_of_favorites() {
     let text = draw_text(&mut app, 80, 24);
     assert!(text.contains("비 폴더"), "{text}");
     // Enter on the labeled one goes there
-    press(&mut app, KeyCode::Home);
-    for _ in 0..places.len() + 2 {
-        press(&mut app, KeyCode::Up);
-    }
+    press(&mut app, KeyCode::Tab);
     assert_eq!(app.tree.as_ref().unwrap().cursor(), root.join("bdir"));
     press(&mut app, KeyCode::Enter);
     settle(&mut app);

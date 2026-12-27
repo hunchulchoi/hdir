@@ -1,6 +1,7 @@
 //! HDIR-97/165: the directory tree, its walks and its search.
 
 use super::*;
+use crate::tree::Part;
 
 /// Tree folders read at once; the rest wait (a slow mount never piles up
 /// threads).
@@ -29,16 +30,6 @@ const TREE_RECENT: usize = 10;
 impl App {
     /// Alt+F10: the folders around the active panel's folder.
     pub(super) fn open_tree(&mut self) {
-        if self.active_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
-                    "The directory tree is not available on remote panels yet",
-                )
-                .into(),
-            );
-            return;
-        }
         self.status = None;
         self.invalidate_probe();
         self.stop_walk();
@@ -625,6 +616,20 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Tree, &key) else {
+            // the keys the headings of the two lists name
+            let (part, none) = match self.settings.keymap.lookup(Context::Panel, &key) {
+                Some(Action::Favorites) => (
+                    Part::Favorites,
+                    crate::i18n::t("즐겨찾기가 없음", "No favorites"),
+                ),
+                Some(Action::History) => (
+                    Part::Recent,
+                    crate::i18n::t("최근 방문한 폴더가 없음", "No recent folders"),
+                ),
+                _ => return,
+            };
+            let there = self.tree.as_mut().is_some_and(|t| t.enter_part(part));
+            self.tree_note = (!there).then(|| none.to_string());
             return;
         };
         self.tree_note = None;
@@ -639,6 +644,28 @@ impl App {
             Action::PageDown => tree.move_by(page),
             Action::Home => tree.home(),
             Action::End => tree.end(),
+            Action::SwitchPanel if tree.has_places() => tree.next_part(),
+            Action::SwitchPanel => {
+                self.tree_note = Some(
+                    crate::i18n::t(
+                        "즐겨찾기도 최근 방문한 폴더도 없음",
+                        "There are no favorites and no recent folders",
+                    )
+                    .to_string(),
+                );
+            }
+            Action::Expand if tree.part() != Part::Tree => match tree.show_place() {
+                Some(wanted) => self.read_tree(wanted),
+                None => {
+                    self.tree_note = Some(
+                        crate::i18n::t(
+                            "다른 드라이브의 폴더라 이 트리에는 없음 (Enter로 이동)",
+                            "On another drive, not in this tree (Enter goes there)",
+                        )
+                        .to_string(),
+                    );
+                }
+            },
             Action::Expand => {
                 let wanted = tree.expand();
                 self.read_tree(wanted);

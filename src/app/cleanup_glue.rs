@@ -235,16 +235,6 @@ impl App {
     /// The active panel's own folder; only a local one.
     pub(super) fn open_cleanup_folder(&mut self) {
         let panel = self.active_panel();
-        if !matches!(panel.location, Location::Local) {
-            self.status = Some(
-                t(
-                    "로컬 폴더에서만 정리할 수 있음",
-                    "Cleanup only works for local folders",
-                )
-                .into(),
-            );
-            return;
-        }
         let cwd = panel.cwd.clone();
         self.open_cleanup(Arc::new(move || Some(cwd.clone())));
     }

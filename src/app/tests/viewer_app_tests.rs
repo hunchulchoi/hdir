@@ -29,12 +29,15 @@ fn f3_opens_viewer_and_loads_text_on_the_worker() {
 }
 
 #[test]
-fn f3_on_dir_or_parent_does_nothing() {
+fn f3_on_dir_or_parent_says_that_it_wants_a_file() {
     let (_t, mut app) = fixture();
-    press(&mut app, KeyCode::F(3)); // ".."
-    assert!(app.viewer.is_none() && app.task.is_none() && app.status.is_none());
-    open_view(&mut app, "adir");
-    assert!(app.viewer.is_none() && app.task.is_none() && app.status.is_none());
+    for name in ["..", "adir"] {
+        app.status = None;
+        open_view(&mut app, name);
+        assert!(app.viewer.is_none() && app.task.is_none(), "{name}");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.starts_with("파일에 커서를"), "{name}: {said}");
+    }
 }
 
 #[test]

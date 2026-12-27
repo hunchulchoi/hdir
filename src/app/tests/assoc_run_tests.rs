@@ -605,7 +605,8 @@ fn open_with_esc_cancels_and_dirs_are_refused() {
     cursor_to(&mut e.app, "adir");
     press_mods(&mut e.app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(e.app.menu.is_none());
-    assert_eq!(e.app.status.as_deref(), Some("파일을 선택하세요"));
+    let said = e.app.status.unwrap_or_default();
+    assert!(said.starts_with("파일에 커서를"), "{said}");
 }
 
 #[test]

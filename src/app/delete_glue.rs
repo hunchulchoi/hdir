@@ -129,12 +129,6 @@ impl App {
     /// item) for good. The exact paths and what each one is are taken now,
     /// from what the panel shows, and the worker deletes those and no others.
     pub(super) fn open_delete_permanent(&mut self) {
-        // never next to another job, and never waiting in line: it is asked
-        // for when nothing else runs or waits
-        if self.busy() {
-            self.status = Some(self.perm_busy_msg());
-            return;
-        }
         let names = self.selected_or_current();
         let panel = self.active_panel();
         let cwd = panel.cwd.clone();

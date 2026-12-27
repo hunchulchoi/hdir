@@ -6,20 +6,6 @@ impl App {
     /// Ctrl+R: open the multi-rename form on the selected items (or the one
     /// under the cursor).
     pub(super) fn open_multi_rename(&mut self) {
-        if self.active_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 아직 지원하지 않음",
-                    "Not supported on remote panels yet",
-                )
-                .into(),
-            );
-            return;
-        }
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         if self.active_panel().is_list() {
             self.open_list_rename();
             return;

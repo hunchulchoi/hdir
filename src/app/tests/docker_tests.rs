@@ -968,3 +968,46 @@ fn docker_rows_are_not_pressed_beside_a_failure() {
     }
     assert_eq!(draw_app(&mut app, 100, 24), shot);
 }
+
+#[test]
+fn the_list_stays_as_it_was_left_and_a_double_press_on_a_stack_folds_it() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let line = format!(
+        "{{\"ID\":\"{}\",\"Names\":\"shop-web-1\",\"State\":\"running\",\"Status\":\"Up\",\"Labels\":\"com.docker.compose.project=shop\"}}\n",
+        "a".repeat(64)
+    );
+    let fake = FakeDocker::listing(&line);
+    let (_t, mut app) = open_with(&fake);
+    app.mono = super::job_window::fake_mono;
+    draw_text(&mut app, 120, 40);
+    super::job_window::advance(1000);
+    let screen = draw_text(&mut app, 120, 40);
+    let row = screen.lines().position(|l| l.contains("[-] shop")).unwrap();
+    let press_at = |app: &mut App| {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 20,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    press_at(&mut app);
+    draw_text(&mut app, 120, 40);
+    press_at(&mut app);
+    let screen = draw_text(&mut app, 120, 40);
+    assert!(screen.contains("[+] shop"), "{screen}");
+    assert!(app.dialog.is_none() && app.tool_log().is_none());
+    // one list: kept for the next time the window opens
+    press(&mut app, KeyCode::Char('s'));
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_none());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    let screen = draw_text(&mut app, 120, 40);
+    assert!(
+        screen.contains("shop-web-1") && !screen.contains("] shop"),
+        "{screen}"
+    );
+}
