@@ -617,9 +617,14 @@ fn the_hint_has_commit_and_remote_at_every_width() {
         with_lang(lang, || {
             let Some(tmp) = three() else { return };
             let mut app = open(tmp.path());
-            // the window, and the whole screen
-            for _ in 0..2 {
-                for width in [60, 80, 100, 160] {
+            // the whole screen, then its place beside the files, where the
+            // way to them has the room of the menu
+            for (widths, keys) in [
+                (&[60, 80, 100, 160][..], &keys[..]),
+                (&[100, 160][..], &keys[..2]),
+            ] {
+                press(&mut app, KeyCode::Char('f'));
+                for &width in widths {
                     for key in [KeyCode::Home, KeyCode::Down] {
                         press(&mut app, key);
                         for want in keys {
@@ -627,7 +632,6 @@ fn the_hint_has_commit_and_remote_at_every_width() {
                         }
                     }
                 }
-                press(&mut app, KeyCode::Char('f'));
             }
             // on what is staged `t` takes more room
             press(&mut app, KeyCode::Char('a'));

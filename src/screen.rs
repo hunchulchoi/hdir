@@ -766,6 +766,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "패널에서 셸 열기·숨기기",
             "Open or hide a shell in the panel",
         ),
+        Action::ContextMenu => ("커서에 있는 파일의 메뉴", "Menu of the file at the cursor"),
         Action::CopyPathMenu => (
             "경로 복사 메뉴 (절대·상대·이름·원격)",
             "Copy path menu (absolute, relative, name, remote)",

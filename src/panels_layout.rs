@@ -58,7 +58,8 @@ pub enum OtherView {
     QuickView,
     Follow,
     Shell,
-    Monitor,
+    /// A tool window: Git, Docker, the monitor and so on.
+    Tool,
 }
 
 /// Where the [`OtherView`] is drawn.

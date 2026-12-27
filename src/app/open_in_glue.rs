@@ -50,7 +50,7 @@ impl App {
         self.open_terminal_at(cwd);
     }
 
-    fn open_terminal_at(&mut self, cwd: PathBuf) {
+    pub(super) fn open_terminal_at(&mut self, cwd: PathBuf) {
         if let Err(msg) = crate::platform::plain_only(&cwd) {
             self.status = Some(msg);
             return;

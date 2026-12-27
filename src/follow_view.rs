@@ -557,6 +557,13 @@ fn title_text(p: &FollowPane) -> String {
     t
 }
 
+impl FollowPane {
+    /// What the bottom line says for one key press.
+    pub fn notice(&self) -> Option<&str> {
+        self.core.notice.as_deref()
+    }
+}
+
 /// The footer text: the input line, a notice, the file's state or the hint.
 /// Inside a tool window the hint follows all of them: it carries what the
 /// window has to say, and the way out.

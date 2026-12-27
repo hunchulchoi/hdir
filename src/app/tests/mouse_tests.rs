@@ -110,20 +110,19 @@ fn a_second_click_on_another_entry_opens_nothing() {
 }
 
 #[test]
-fn the_right_button_or_ctrl_selects_and_stays_on_the_row() {
+fn ctrl_selects_and_stays_on_the_row() {
     let (_t, mut app) = two_folders();
     let row = row_of(&app, 0, "bdir");
-    let right = MouseEventKind::Down(MouseButton::Right);
     let left = MouseEventKind::Down(MouseButton::Left);
     app.active = 1;
-    send(&mut app, right, LEFT, row, KeyModifiers::NONE);
+    send(&mut app, left, LEFT, row, KeyModifiers::CONTROL);
     assert_eq!((app.active, name_at_cursor(&app, 0)), (0, "bdir"));
     assert!(app.panels[0].selected.contains(OsStr::new("bdir")));
     send(&mut app, left, LEFT, row, KeyModifiers::CONTROL);
     assert!(app.panels[0].selected.is_empty());
     assert_eq!(name_at_cursor(&app, 0), "bdir");
     // `..` is nothing to select
-    send(&mut app, right, LEFT, TOP, KeyModifiers::NONE);
+    send(&mut app, left, LEFT, TOP, KeyModifiers::CONTROL);
     assert!(app.panels[0].selected.is_empty());
 }
 
@@ -561,8 +560,8 @@ fn the_panel_under_a_log_the_monitor_or_the_shell_is_not_pressed() {
     };
     let monitor = |app: &mut App| {
         app.monitor = Some(super::monitor_pane::idle());
-        app.leave_monitor();
-        assert!(app.monitor_beside());
+        app.leave_tool();
+        assert!(app.tool_beside().is_some());
     };
     let opens: [&dyn Fn(&mut App); 3] = [&shell, &log, &monitor];
     for (n, open) in opens.iter().enumerate() {

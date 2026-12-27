@@ -134,8 +134,7 @@ fn the_window_keeps_the_keys_and_the_leader_menu_has_them() {
     press(&mut app, KeyCode::Char('a'));
     assert!(app.cron_form.is_some(), "the menu adds");
     press(&mut app, KeyCode::Esc);
-    // the window keeps the keys
-    press(&mut app, KeyCode::Tab);
+    // the form had the keys, then the window again
     assert!(app.cron_takes_keys());
     // a narrow window shows it alone
     app.term_width = 40;
@@ -503,9 +502,7 @@ fn opening_another_pane_closes_it() {
 #[test]
 fn seventy_nine_columns_give_the_window_the_whole_screen() {
     let (_f, _t, _b, mut app) = open("1 * * * * a\n");
-    // the smaller size is asked for
     screen(&mut app, 120, 20);
-    press(&mut app, KeyCode::Char('f'));
     let text = screen(&mut app, 79, 20);
     assert!(app.tool_full(), "{text}");
     assert!(
@@ -514,12 +511,19 @@ fn seventy_nine_columns_give_the_window_the_whole_screen() {
     );
     let text = screen(&mut app, 80, 20);
     assert!(!app.tool_full(), "{text}");
-    assert!(text.contains("예약 작업"), "{text}");
+    assert!(
+        text.contains("예약 작업") && text.contains("UpDir"),
+        "{text}"
+    );
 }
 
 #[test]
-fn a_window_over_the_panels_leaves_the_other_one_where_it_is() {
+fn beside_the_files_it_hides_the_other_panel_in_full_screen_none() {
     let (_f, _t, _b, mut app) = open("");
+    screen(&mut app, 120, 20);
+    assert!(app.other_panel_hidden());
+    // full screen it lies over both, and moves neither
+    press(&mut app, KeyCode::Char('f'));
     screen(&mut app, 120, 20);
     assert!(!app.other_panel_hidden());
 }

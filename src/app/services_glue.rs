@@ -30,7 +30,7 @@ impl App {
     /// The window over the panels (on the active panel's host), or close it
     /// (and the journal in it).
     pub(super) fn toggle_services(&mut self) {
-        if self.services.take().is_some() {
+        if self.tool_toggles(Kind::Services) {
             return;
         }
         let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
@@ -47,18 +47,12 @@ impl App {
                 .unwrap_or_else(|| Arc::new(LocalTransport::system())),
         };
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.docker = None;
-        self.packages = None;
-        self.close_cron();
-        self.git = None;
+        self.close_tools();
         let every = crate::services_run::LIST_EVERY;
         let scope = self.settings.services.scope;
-        let mut pane = ServicesPane::open_counted(transport, scope, every, &self.list_readers);
-        pane.full = self.tool_sizes.full(Kind::Services);
+        let pane = ServicesPane::open_counted(transport, scope, every, &self.list_readers);
         self.services = Some(pane);
+        self.tool_opened(Kind::Services);
     }
 
     pub(super) fn handle_services_key(&mut self, key: KeyEvent) {
@@ -99,7 +93,7 @@ impl App {
 
     fn services_outcome(&mut self, out: Outcome) {
         match out {
-            Outcome::Close => self.services = None,
+            Outcome::Close => self.tool_closes(Kind::Services),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { unit, scope } => self.open_services_logs(scope, &unit),
             Outcome::Ask {

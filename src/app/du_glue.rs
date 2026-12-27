@@ -1,38 +1,34 @@
 //! Disk usage.
 
 use super::*;
+use crate::toolwin::Kind;
 
 impl App {
-    /// Alt+B: measure the active panel's folder in a window over the panels,
-    /// or close it.
+    /// Alt+B: measure the active panel's folder. ([`App::tool_toggles`]: when
+    /// the window is open already.)
     pub(super) fn toggle_du(&mut self) {
-        self.window_jump = None;
-        if self.du.take().is_some() {
+        if self.tool_toggles(Kind::DiskUsage) {
             return;
         }
         self.status = None;
-        self.follow = None;
-        self.monitor = None;
-        self.docker = None;
-        self.services = None;
-        self.packages = None;
-        self.close_cron();
-        self.git = None;
+        self.close_tools();
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
-        let mut pane = match self.active_panel().location.session().cloned() {
+        let pane = match self.active_panel().location.session().cloned() {
             Some(session) => DuPane::open_remote(session, cwd),
             None => DuPane::open(cwd, self.props.count_threads.clone()),
         };
-        pane.full = self.tool_sizes.full(crate::toolwin::Kind::DiskUsage);
         self.du = Some(pane);
+        self.tool_opened(Kind::DiskUsage);
     }
 
-    /// A job or an undo changed the disk: the open pane counts again.
-    pub(super) fn du_changed(&mut self) {
+    /// A job or an undo changed the disk: disk usage counts again, and Git
+    /// looks again (the files are worked with beside it).
+    pub(super) fn disk_changed(&mut self) {
         if let Some(du) = self.du.as_mut() {
             du.refresh();
         }
+        self.reload_git();
     }
 
     /// The active panel goes to `path` on the server of `session`: its
@@ -74,8 +70,7 @@ impl App {
         let asks = matches!(out, du_view::Outcome::Delete(_));
         match out {
             du_view::Outcome::Close => {
-                self.du = None;
-                self.window_jump = None;
+                self.tool_closes(Kind::DiskUsage);
             }
             du_view::Outcome::Jump(path) => {
                 let session = pane.session().cloned();
@@ -90,7 +85,7 @@ impl App {
                 // nothing started: refused, and the status says why
                 self.window_jump = loading(self)
                     .filter(|id| Some(*id) != before)
-                    .map(|id| (crate::toolwin::Kind::DiskUsage, id));
+                    .map(|id| (Kind::DiskUsage, id));
             }
             du_view::Outcome::Delete(path) => match pane.session().cloned() {
                 // a server has no trash: the same question as F8 in its panel

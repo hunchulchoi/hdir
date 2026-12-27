@@ -29,8 +29,8 @@ impl App {
     fn other_view(&self) -> Option<OtherView> {
         if self.follow.is_some() {
             Some(OtherView::Follow)
-        } else if self.monitor_beside() {
-            Some(OtherView::Monitor)
+        } else if self.tool_beside().is_some() {
+            Some(OtherView::Tool)
         } else if self.shell_shown() && (self.shell_full() || !self.no_side()) {
             Some(OtherView::Shell)
         } else {
@@ -77,7 +77,7 @@ impl App {
             && self.mode == Mode::Classic
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
-            && !self.monitor_beside()
+            && self.tool_beside().is_none()
             && !self.shell_shown()
     }
 
@@ -106,10 +106,10 @@ impl App {
     }
 
     /// Width the info column would have, whatever covers the screen: none in
-    /// Dev mode or while a log follow, the shell or the monitor takes a
-    /// panel's half.
+    /// Dev mode or while a log follow, the shell or a tool window takes
+    /// a panel's half.
     fn third_wanted_width(&self) -> u16 {
-        let beside = self.monitor_beside() || (self.shell_shown() && !self.no_side());
+        let beside = self.tool_beside().is_some() || (self.shell_shown() && !self.no_side());
         if self.mode != Mode::Classic || self.follow.is_some() || beside {
             return 0;
         }

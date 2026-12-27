@@ -1159,7 +1159,10 @@ fn a_reload_by_a_reconnect_keeps_the_disk_usage_jump() {
     wait_remote(&mut app);
     assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
     assert_eq!(name_at(&app, 1), "deep.txt");
-    assert!(app.du.is_none(), "the window closes as the move arrives");
+    assert!(
+        !app.du_takes_keys(),
+        "the files get the keys as the move arrives"
+    );
     assert!(app.window_jump.is_none());
 }
 

@@ -251,7 +251,7 @@ impl App {
             return;
         };
         // what a delete or a move changed shows in the sizes
-        self.du_changed();
+        self.disk_changed();
         self.pending_conflict = None;
         self.pending_large = None;
         self.ask_job = None;

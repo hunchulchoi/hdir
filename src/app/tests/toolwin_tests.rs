@@ -1,5 +1,5 @@
-//! HDIR-335: the eight tool windows are windows over both panels. One table of
-//! them, and what each must do.
+//! HDIR-335, HDIR-430: the eight tool windows. One table of them, and what each
+//! must do that has the keys; `beside`: next to files that can have them.
 
 use super::job_window::{Gate, advance, fake_mono, tick_until, wait_reached};
 use super::*;
@@ -16,6 +16,9 @@ use crate::toolwin::Kind;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const AFTER: u64 = 500;
+
+#[path = "tool_beside_tests.rs"]
+mod beside;
 
 /// Both panels in temporary folders (the left one a repository with history
 /// and a folder to descend into), and fakes for everything else.
@@ -118,10 +121,6 @@ fn open_at(kind: Kind, w: u16, h: u16) -> Env {
     e
 }
 
-fn full_by_default(kind: Kind) -> bool {
-    matches!(kind, Kind::Git | Kind::Cron | Kind::Docker)
-}
-
 /// The windows with a filter. Cron and disk usage have none.
 fn has_filter(kind: Kind) -> bool {
     !matches!(kind, Kind::Cron | Kind::DiskUsage)
@@ -191,7 +190,7 @@ fn toolwin_table_default_size_at_120x40_and_79x30() {
     with_lang(Lang::Ko, || {
         for kind in Kind::ALL {
             let e = open_at(kind, 120, 40);
-            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} at 120");
+            assert!(!e.app.tool_full(), "{kind:?} at 120");
             let e = open_at(kind, 79, 30);
             assert!(e.app.tool_full(), "{kind:?} at 79");
         }
@@ -226,20 +225,18 @@ fn toolwin_table_f_under_80_columns_changes_nothing() {
             press(&mut e.app, KeyCode::Char('f'));
             assert!(e.app.tool_full(), "{kind:?}");
             draw_text(&mut e.app, 120, 40);
-            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} widened");
+            assert!(!e.app.tool_full(), "{kind:?} widened");
         }
     });
 }
 
 #[test]
-fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
+fn toolwin_table_esc_goes_filter_inner_view_its_place_close() {
     with_lang(Lang::Ko, || {
         for kind in Kind::ALL {
             for toggled in [false, true] {
                 let mut e = open_at(kind, 120, 40);
-                // full screen it goes back beside the files first
-                // (`monitor_tests::beside`)
-                if toggled && kind != Kind::Monitor {
+                if toggled {
                     press(&mut e.app, KeyCode::Char('f'));
                 }
                 let full = e.app.tool_full();
@@ -267,6 +264,12 @@ fn toolwin_table_esc_goes_filter_inner_view_close_and_never_resizes() {
                     same(&e.app, "inner view left");
                 }
                 press(&mut e.app, KeyCode::Esc);
+                if toggled {
+                    // out of full screen first, to its place beside the files
+                    assert_eq!(e.app.tool_window(), Some(kind), "{kind:?}: open");
+                    assert_eq!(e.app.tool_beside(), Some(kind), "{kind:?}");
+                    press(&mut e.app, KeyCode::Esc);
+                }
                 assert_eq!(e.app.tool_window(), None, "{kind:?}: closed");
                 assert!(e.app.follow.is_none(), "{kind:?}");
             }
@@ -329,14 +332,11 @@ fn a_question_mark_the_config_gave_to_something_else_is_no_help_key() {
 }
 
 #[test]
-fn toolwin_table_has_no_panel_focus_keys() {
+fn toolwin_table_no_key_goes_to_the_panels_from_full_screen() {
     with_lang(Lang::Ko, || {
         for kind in Kind::ALL {
-            // it stands beside the files (`monitor_tests::beside`)
-            if kind == Kind::Monitor {
-                continue;
-            }
             let mut e = open_at(kind, 120, 40);
+            press(&mut e.app, KeyCode::Char('f'));
             let before = (e.app.active, e.app.panels[0].cursor, e.app.panels[1].cursor);
             for key in [
                 KeyCode::Tab,
@@ -347,7 +347,7 @@ fn toolwin_table_has_no_panel_focus_keys() {
                 press(&mut e.app, key);
                 assert_eq!(e.app.tool_window(), Some(kind), "{kind:?} {key:?}");
                 assert!(e.app.dialog.is_none(), "{kind:?} {key:?}");
-                assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?} {key:?}");
+                assert!(e.app.tool_full(), "{kind:?} {key:?}");
                 // the next key is still the window's
                 press(&mut e.app, KeyCode::Down);
                 let now = (e.app.active, e.app.panels[0].cursor, e.app.panels[1].cursor);
@@ -527,7 +527,12 @@ fn rows(text: &str) -> Vec<Vec<char>> {
 #[test]
 fn toolwin_snapshot_modal_at_120x40() {
     with_lang(Lang::Ko, || {
-        let mut e = open_at(Kind::Services, 120, 40);
+        // one panel: no place beside it
+        let mut e = env();
+        draw_text(&mut e.app, 120, 40);
+        e.app.toggle_panel_count();
+        e.app.panel_action(action(Kind::Services));
+        settle(&mut e.app);
         let text = draw_text(&mut e.app, 120, 40);
         let r = rows(&text);
         // 108 x 36 in the middle
@@ -552,6 +557,7 @@ fn toolwin_snapshot_modal_at_120x40() {
 fn toolwin_snapshot_full_screen_at_120x40() {
     with_lang(Lang::Ko, || {
         let mut e = open_at(Kind::Docker, 120, 40);
+        press(&mut e.app, KeyCode::Char('f'));
         let text = draw_text(&mut e.app, 120, 40);
         let r = rows(&text);
         assert_eq!(
@@ -571,7 +577,7 @@ fn toolwin_table_the_f_key_in_korean_is_no_filter() {
             press(&mut e.app, KeyCode::Char('ㄹ'));
             assert!(e.app.hangul_notice.is_some(), "{kind:?}");
             assert_eq!(filter_of(&e.app, kind), "", "{kind:?}");
-            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?}");
+            assert!(!e.app.tool_full(), "{kind:?}");
         }
     });
 }
@@ -597,7 +603,7 @@ fn toolwin_table_the_job_list_opens_over_it_and_esc_returns() {
                 let mut e = open_at(kind, 120, 40);
                 press(&mut e.app, KeyCode::Char('f'));
                 let full = e.app.tool_full();
-                assert_eq!(full, !full_by_default(kind), "{kind:?}");
+                assert!(full, "{kind:?}");
                 way(&mut e.app);
                 assert!(e.app.job_list.is_some(), "{kind:?} {name}");
                 let text = draw_text(&mut e.app, 120, 40);
@@ -843,6 +849,8 @@ fn toolwin_the_hint_names_the_menu_s_way_for_the_f_keys() {
             for kind in [Kind::Docker, Kind::Services] {
                 for w in [60, 80, 160] {
                     let mut e = open_at(kind, w, 24);
+                    // (its whole width)
+                    press(&mut e.app, KeyCode::Char('f'));
                     let text = draw_text(&mut e.app, w, 24);
                     assert!(says(&text, "t", turn), "{kind:?} {w}\n{text}");
                     if w > 60 {
@@ -1682,7 +1690,17 @@ fn toollog_snapshot_modal_and_full_screen_at_120x40() {
             (Kind::Services, "journalctl ssh.service"),
             (Kind::Docker, "docker logs web"),
         ] {
-            let (mut e, _child) = log_at(kind, 120, 40, 50);
+            let mut e = env();
+            draw_text(&mut e.app, 120, 40);
+            if kind == Kind::Services {
+                e.app.toggle_panel_count();
+            }
+            e.app.panel_action(action(kind));
+            settle(&mut e.app);
+            if kind == Kind::Docker {
+                press(&mut e.app, KeyCode::Char('f'));
+            }
+            let _child = open_log(&mut e, kind, 50);
             let text = draw_text(&mut e.app, 120, 40);
             let r = rows(&text);
             let (left, top, right, bottom) = match kind {
@@ -1738,7 +1756,7 @@ fn toollog_f_toggles_the_size_and_it_is_kept() {
             press(&mut e.app, KeyCode::Char('f'));
             assert!(e.app.tool_full(), "{kind:?}");
             draw_text(&mut e.app, 120, 40);
-            assert_eq!(e.app.tool_full(), full_by_default(kind), "{kind:?}");
+            assert!(!e.app.tool_full(), "{kind:?}");
         }
     });
 }
@@ -1911,6 +1929,8 @@ fn toollog_no_key_reaches_the_panel_or_the_list() {
                 e.app.panel_action(action(kind));
                 settle(&mut e.app);
                 press(&mut e.app, KeyCode::Down);
+                // (beside the files Tab goes to them: `beside`)
+                press(&mut e.app, KeyCode::Char('f'));
                 let child = open_log(&mut e, kind, 1);
                 if ending != "live" {
                     gone.store(ending == "gone", Ordering::SeqCst);
@@ -2279,12 +2299,15 @@ fn toollog_an_ended_log_says_how_to_go_on_and_enter_follows_it_again() {
 #[test]
 fn toollog_the_footer_keeps_the_keys_beside_what_it_says() {
     with_lang(Lang::Ko, || {
-        for kind in LOG_KINDS {
+        for (kind, full) in LOG_KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
             let (mut e, child) = log_at(kind, 120, 40, 1);
+            if full {
+                press(&mut e.app, KeyCode::Char('f'));
+            }
             let check = |app: &mut App, said: &str| {
                 let text = draw_text(app, 120, 40);
                 assert!(text.contains(said), "{kind:?} {said}\n{text}");
-                assert!(text.contains("Esc 위로"), "{kind:?} {said}\n{text}");
+                assert!(says(&text, "Esc", "위로"), "{kind:?} {said}\n{text}");
             };
             press(&mut e.app, KeyCode::Char('/'));
             press(&mut e.app, KeyCode::Char('x'));
@@ -2334,6 +2357,7 @@ fn toollog_a_filter_bound_to_f_alone_still_has_ampersand() {
             draw_text(&mut e.app, 120, 40);
             e.app.panel_action(action(kind));
             settle(&mut e.app);
+            press(&mut e.app, KeyCode::Char('f'));
             let _child = open_log(&mut e, kind, 1);
             let text = draw_text(&mut e.app, 120, 40);
             assert!(text.contains("f 전체"), "{kind:?}\n{text}");
