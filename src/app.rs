@@ -1987,6 +1987,12 @@ pub struct App {
     tool_sizes: crate::toolwin::Sizes,
     /// The Docker pane was left as one list, not under stacks (`s`).
     docker_flat: bool,
+    /// The files have the keys, though a tool window stands beside them.
+    tool_away: bool,
+    /// The computer and the folder the tool window was opened for.
+    tool_at: (Option<String>, PathBuf),
+    /// The key a tool window is handling is Esc.
+    tool_esc: bool,
     /// How many keys of the leader menu's way to the jobs a tool window has
     /// had (`None`: none under way).
     tool_lead: Option<usize>,
@@ -2641,6 +2647,9 @@ impl App {
             monitor_tab: monitor_view::Tab::default(),
             tool_sizes: Default::default(),
             docker_flat: false,
+            tool_away: false,
+            tool_at: Default::default(),
+            tool_esc: false,
             tool_lead: None,
             window_jump: None,
             docker: None,

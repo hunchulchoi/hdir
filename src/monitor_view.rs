@@ -86,8 +86,6 @@ pub struct MonitorPane {
     page: usize,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
-    /// It has the keys; else the files beside it have them.
-    pub focused: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
     /// The last sample was an error and the data on screen is the one
@@ -193,7 +191,6 @@ impl MonitorPane {
             top: 0,
             page: 10,
             full: false,
-            focused: true,
             host: None,
             stale_error: None,
             _guard: None,
@@ -976,11 +973,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
         return;
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let border_style = if pane.focused {
-        base.fg(theme.border_active).add_modifier(Modifier::BOLD)
-    } else {
-        base.fg(theme.border)
-    };
+    let border_style = base.fg(theme.border_active).add_modifier(Modifier::BOLD);
     let title = title_text(pane, usize::from(area.width).saturating_sub(2));
     let block = Block::default()
         .borders(Borders::ALL)

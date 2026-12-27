@@ -353,10 +353,10 @@ impl App {
             self.handle_follow_key(key);
             return;
         }
-        if self.follow_focus_key(&key) || self.monitor_focus_key(&key) {
+        if self.follow_focus_key(&key) || self.tool_focus_key(&key) {
             return;
         }
-        // a tool window takes all keys until it is closed
+        // a tool window takes all keys until it is left or closed
         if let Some(kind) = self.tool_window() {
             self.handle_tool_key(kind, key);
             return;

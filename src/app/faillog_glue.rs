@@ -14,21 +14,14 @@ const UNWRITTEN_WAIT: Duration = Duration::from_secs(2);
 impl App {
     /// The window over the panels, or close it.
     pub(super) fn toggle_faillog(&mut self) {
-        if self.faillog.take().is_some() {
+        if self.tool_toggles(Kind::FailureLog) {
             return;
         }
         self.status = None;
-        self.follow = None;
-        self.du = None;
-        self.monitor = None;
-        self.docker = None;
-        self.services = None;
-        self.packages = None;
-        self.close_cron();
-        self.git = None;
-        let mut pane = FailPane::new(self.config_dir.clone(), Arc::clone(&self.faillog_threads));
-        pane.full = self.tool_sizes.full(Kind::FailureLog);
+        self.close_tools();
+        let pane = FailPane::new(self.config_dir.clone(), Arc::clone(&self.faillog_threads));
         self.faillog = Some(pane);
+        self.tool_opened(Kind::FailureLog);
         self.load_faillog(Change::None);
     }
 
@@ -56,7 +49,7 @@ impl App {
         };
         match pane.key(key, &self.settings.keymap) {
             Outcome::None => {}
-            Outcome::Close => self.faillog = None,
+            Outcome::Close => self.tool_closes(Kind::FailureLog),
             Outcome::Reload => {
                 self.status = None;
                 self.load_faillog(Change::None);

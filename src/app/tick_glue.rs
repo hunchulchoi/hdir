@@ -216,7 +216,7 @@ impl App {
         let changes = task.kind.changes_something();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
-                self.du_changed();
+                self.disk_changed();
                 let TrackedDelete {
                     results,
                     undo,
@@ -556,7 +556,7 @@ impl App {
                 }
             },
             (BgKind::RemoteDelete { panel, cwd, paths }, Some(BgResult::RemoteDelete(res))) => {
-                self.du_changed();
+                self.disk_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
                 let session = self.panels[panel].location.session();
@@ -652,11 +652,11 @@ impl App {
                 BgKind::TrashRestore { panel },
                 Some(BgResult::TrashRestore(result, unknown, list)),
             ) => {
-                self.du_changed();
+                self.disk_changed();
                 self.finish_trash_restore(panel, result, unknown, list);
             }
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
-                self.du_changed();
+                self.disk_changed();
                 let _ = self.apply_trash_listing_all(panel, &list);
                 let skipped = report.skipped;
                 if report.error.is_some() || skipped > 0 {
@@ -735,7 +735,7 @@ impl App {
                 });
             }
             (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
-                self.du_changed();
+                self.disk_changed();
                 self.older_undo_back();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);

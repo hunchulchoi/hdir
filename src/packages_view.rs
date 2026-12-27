@@ -1313,11 +1313,16 @@ pub fn hint(
     crate::toolwin::hint_line(&items, width, true)
 }
 
+/// Narrower than this a column goes for the names: the kind from the list, the
+/// description from the results (Enter tells both).
+const ALL_FROM: usize = 48;
+
 /// The widths of the name, the installed and the newer version; the kind's
 /// column is [`KIND_WIDTH`].
 fn cols_for(width: usize) -> (usize, usize, usize) {
     // the marker, the kind and the gaps are fixed
-    let rest = width.saturating_sub(6 + KIND_WIDTH);
+    let kind = if width < ALL_FROM { 0 } else { KIND_WIDTH + 1 };
+    let rest = width.saturating_sub(5 + kind);
     let name = rest * 46 / 100;
     let installed = (rest - name) / 2;
     (name, installed, rest - name - installed)
@@ -1356,6 +1361,10 @@ fn row_text(p: &Package, selected: bool, known: bool, width: usize) -> String {
 /// The widths of the name, "installed" and the description of the results.
 fn found_cols(width: usize) -> (usize, usize, usize) {
     let rest = width.saturating_sub(6 + KIND_WIDTH);
+    if width < ALL_FROM {
+        let installed = rest.min(8);
+        return (rest - installed, installed, 0);
+    }
     let name = rest * 34 / 100;
     let installed = (rest / 5).min(12);
     (name, installed, rest - name - installed)
@@ -2196,7 +2205,7 @@ mod tests {
         let f = fake();
         *f.outdated.lock().unwrap() = out(1, "", "Error: offline");
         let mut p = open(&f);
-        let text = draw(&mut p, 15, 30);
+        let text = draw(&mut p, 7, 90);
         let marked = text.lines().filter(|l| l.starts_with("│ ? ")).count();
         assert_eq!(marked, 4, "{text}");
         // where the column shows, the mark column is the selection's

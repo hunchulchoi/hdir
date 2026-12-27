@@ -354,11 +354,8 @@ impl App {
                 let name = self.shell_name();
                 ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
             }
-            if window.is_none() && self.monitor_beside() {
-                self.draw_monitor_beside(frame);
-            }
-            // over both panels (the monitor: beside the active one)
-            if let Some(kind) = window.filter(|_| !window_full) {
+            // beside the active panel, or over the one that is shown
+            if let Some(kind) = window.filter(|_| !window_full).or(self.tool_beside()) {
                 self.draw_tool_window(frame, kind, &notice);
             }
         }

@@ -561,8 +561,8 @@ fn the_panel_under_a_log_the_monitor_or_the_shell_is_not_pressed() {
     };
     let monitor = |app: &mut App| {
         app.monitor = Some(super::monitor_pane::idle());
-        app.leave_monitor();
-        assert!(app.monitor_beside());
+        app.leave_tool();
+        assert!(app.tool_beside().is_some());
     };
     let opens: [&dyn Fn(&mut App); 3] = [&shell, &log, &monitor];
     for (n, open) in opens.iter().enumerate() {

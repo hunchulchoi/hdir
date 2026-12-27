@@ -331,7 +331,7 @@ impl App {
         Some(KeyEvent::new(key.code, key.mods))
     }
 
-    /// On the log, the monitor or the shell beside the files. A press brings
+    /// On the log, the tool window or the shell beside the files. A press brings
     /// the keys there; the wheel turns it wherever they are.
     fn mouse_beside(&mut self, event: &MouseEvent, before: Option<Pressed>) -> bool {
         if !self.files_take_presses() {
@@ -342,25 +342,25 @@ impl App {
         if turns.is_none() && !left {
             return false;
         }
-        if self.monitor_beside() {
+        if let Some(kind) = self.tool_beside() {
             let spot = self.mouse.spots.at(event.column, event.row);
             let line = match spot {
                 Some((&Spot::Line { steps }, _)) => Some(steps),
                 _ => None,
             };
+            let log = self.open_tool_log().is_some();
             if let Some(down) = turns {
-                let typing = self.monitor.as_ref().is_some_and(|p| p.typing_now());
-                let key = self.key_of(Context::Panel, down);
-                let Some(key) = key.filter(|_| line.is_some() && !typing) else {
+                let ctx = if log { Context::Follow } else { Context::Panel };
+                let key = self.key_of(ctx, down);
+                let list = line.is_some() || log;
+                let Some(key) = key.filter(|_| list && !self.tool_typing(kind)) else {
                     return false;
                 };
-                self.handle_monitor_key(key);
+                self.handle_tool_key(kind, key);
                 self.mouse.moved = true;
                 return true;
             }
-            if let Some(p) = self.monitor.as_mut() {
-                p.focused = true;
-            }
+            self.tool_away = false;
             if let Some(steps) = line {
                 self.press_line(steps, event, before);
             }
@@ -387,8 +387,8 @@ impl App {
         if let Some(log) = self.follow.as_mut() {
             log.focused = false;
         }
-        if self.monitor_takes_keys() {
-            self.leave_monitor();
+        if self.tool_beside().is_some() {
+            self.leave_tool();
         }
         if self.shell_takes_keys() {
             self.leave_shell();
@@ -488,7 +488,7 @@ impl App {
 
     /// Is nothing over the files and what is beside them?
     fn files_take_presses(&self) -> bool {
-        let side = |kind| kind == crate::toolwin::Kind::Monitor && self.monitor_beside();
+        let side = |kind| self.tool_beside() == Some(kind);
         !self.over_the_files()
             && self.viewer.is_none()
             && self.tool_window().is_none_or(side)
