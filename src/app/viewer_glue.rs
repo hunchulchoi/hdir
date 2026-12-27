@@ -10,8 +10,12 @@ impl App {
             return;
         }
         if let Some(path) = self.current_file() {
+            let is_symlink = self
+                .active_panel()
+                .current()
+                .is_some_and(|e| matches!(e.kind, EntryKind::Symlink { .. }));
             match self.active_panel().location.session().cloned() {
-                Some(session) => self.view_remote(session, path),
+                Some(session) => self.view_remote_with_kind(session, path, is_symlink),
                 None => self.view_path(path),
             }
         }
@@ -123,7 +127,11 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
-            let env_secret = crate::env_guard::is_secret_env_resolved(&path);
+            let env_secret = if mask_env {
+                crate::env_guard::is_secret_env_resolved(&path)
+            } else {
+                crate::env_guard::is_secret_env_path(&path)
+            };
             let whole = loader(&path);
             let short =
                 matches!(&whole, Preview::Text { lines, truncated: true } if lines.len() < line);
@@ -150,13 +158,22 @@ impl App {
 
     /// F3 on a remote file: read its head over ssh.
     pub(super) fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
+        self.view_remote_with_kind(session, path, false);
+    }
+
+    fn view_remote_with_kind(
+        &mut self,
+        session: Arc<RemoteSession>,
+        path: PathBuf,
+        is_symlink: bool,
+    ) {
         self.status = None;
         self.viewer_readonly = None;
         self.viewer_session = Some(session);
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
         self.viewer = Some(v);
-        self.start_viewer_load(path);
+        self.start_viewer_load_with_kind(path, is_symlink);
     }
 
     /// The viewer on a server's file at `line` (a line found there): its
@@ -179,7 +196,11 @@ impl App {
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let env_secret = crate::env_guard::is_secret_env_path(&path);
+            let env_secret = if mask_env {
+                remote_ops::is_secret_env_remote_probe(&session, &path)
+            } else {
+                crate::env_guard::is_secret_env_path(&path)
+            };
             let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);
             let short =
                 matches!(&head, Preview::Text { lines, truncated: true } if lines.len() < line);
@@ -210,15 +231,20 @@ impl App {
     /// Read `path` for the open viewer on a worker; replaces (abandons) any
     /// load still running.
     pub(super) fn start_viewer_load(&mut self, path: PathBuf) {
+        self.start_viewer_load_with_kind(path, false);
+    }
+
+    fn start_viewer_load_with_kind(&mut self, path: PathBuf, is_symlink: bool) {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         let session = self.viewer_session.clone();
         let mask_env = self.settings.mask_env;
         std::thread::spawn(move || {
-            let env_secret = if session.is_some() {
-                crate::env_guard::is_secret_env_path(&path)
-            } else {
-                crate::env_guard::is_secret_env_resolved(&path)
+            let env_secret = match (&session, mask_env) {
+                (Some(s), true) => remote_ops::is_secret_env_remote(s, &path, is_symlink),
+                (Some(_), false) => crate::env_guard::is_secret_env_path(&path),
+                (None, true) => crate::env_guard::is_secret_env_resolved(&path),
+                (None, false) => crate::env_guard::is_secret_env_path(&path),
             };
             let preview = match session {
                 Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),

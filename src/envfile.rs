@@ -84,7 +84,7 @@ pub struct EnvDoc {
 }
 
 /// Split `text` into `(line_without_eol, eol)` pairs, preserving mixed `\r\n`,
-/// `\n`, and a missing trailing newline at EOF.
+/// `\n`, bare `\r`, and a missing trailing newline at EOF.
 fn split_lines_with_eol(text: &str) -> Vec<(&str, &'static str)> {
     if text.is_empty() {
         return Vec::new();
@@ -92,14 +92,23 @@ fn split_lines_with_eol(text: &str) -> Vec<(&str, &'static str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
-    for i in 0..bytes.len() {
-        if bytes[i] == b'\n' {
-            if i > start && bytes[i - 1] == b'\r' {
-                out.push((&text[start..i - 1], "\r\n"));
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                out.push((&text[start..i], "\r\n"));
+                i += 2;
             } else {
-                out.push((&text[start..i], "\n"));
+                out.push((&text[start..i], "\r"));
+                i += 1;
             }
-            start = i + 1;
+            start = i;
+        } else if bytes[i] == b'\n' {
+            out.push((&text[start..i], "\n"));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
         }
     }
     if start < text.len() {
@@ -485,15 +494,10 @@ fn is_empty_rhs(rhs: &str) -> bool {
     false
 }
 
-/// Detect base64 / PEM padding tails (`MIIEowIBAAKCAQEAabc123==`, long
-/// mixed-case `...=`) that would otherwise look like a `KEY=` assignment.
-fn looks_like_base64_tail(
-    exported: bool,
-    key: &str,
-    rhs: &str,
-    space_before_eq: bool,
-    from_middle: bool,
-) -> bool {
+/// Detect base64 / PEM padding tails (`MIIEowIBAAKCAQEAabc123==`,
+/// `QUJDREVGRzA=`, `ABCDEFGH12345678=`, etc.) that would otherwise look like a
+/// `KEY=` assignment.
+fn looks_like_base64_tail(exported: bool, key: &str, rhs: &str, space_before_eq: bool) -> bool {
     if exported || space_before_eq {
         return false;
     }
@@ -502,6 +506,7 @@ fn looks_like_base64_tail(
     let has_upper = key.bytes().any(|b| b.is_ascii_uppercase());
     let has_digit = key.bytes().any(|b| b.is_ascii_digit());
     let has_underscore = key.contains('_');
+    let all_upper = key.bytes().all(|b| b.is_ascii_uppercase());
 
     // `...==` base64 double-padding
     if rhs_trimmed == "=" {
@@ -516,15 +521,13 @@ fn looks_like_base64_tail(
             || (has_lower && has_digit)
             || (has_upper && has_lower && key.len() >= 12);
     }
-    // `...=` base64 single-padding (empty rhs)
+    // `...=` base64 single-padding (empty rhs): fail closed when no `_`,
+    // at least 8 chars, and not purely uppercase ASCII (so `HOSTNAME=` stays).
     if rhs_trimmed.is_empty() {
+        if !has_underscore && key.len() >= 8 && !all_upper {
+            return true;
+        }
         if key.len() >= 40 && ((has_lower && has_digit) || (has_upper && has_lower)) {
-            return true;
-        }
-        if !has_underscore && has_upper && has_lower && has_digit && key.len() >= 16 {
-            return true;
-        }
-        if from_middle && !has_underscore && has_upper && has_lower && key.len() >= 8 {
             return true;
         }
     }
@@ -635,7 +638,7 @@ pub fn mask_lines_from(lines: &[String], from_middle: bool) -> Vec<String> {
                         out.push("#".to_string());
                     } else if let Some((exported, key, rhs, space_before_eq)) =
                         split_assignment_raw(after_hash)
-                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq, false)
+                        && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
                     {
                         let prefix = if exported {
                             format!("# export {key}=")
@@ -655,7 +658,7 @@ pub fn mask_lines_from(lines: &[String], from_middle: bool) -> Vec<String> {
                     continue;
                 }
                 if let Some((exported, key, rhs, space_before_eq)) = split_assignment_raw(effective)
-                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq, from_middle)
+                    && !looks_like_base64_tail(exported, key, rhs, space_before_eq)
                 {
                     let (masked, next) = mask_assignment(exported, key, rhs);
                     out.push(masked);
@@ -697,6 +700,8 @@ mod tests {
             "\u{FEFF}FIRST=1\r\nSECOND=2",
             "A=1\r\nB=2\nC=3\n",
             "A=1\nB=2\r\nC=3",
+            "A=1\rB=2\r",
+            "A=1\rB=2",
             "# Header comment\n\nAPI_KEY=secret123\nexport DB_PASS=\"p@ss#word\" # inline\n# OLD_KEY=old_secret\nEMPTY=\nSINGLE='hello world'\n",
             "A=1\r\nB=\"line1\r\nline2\"\r\n# comment",
             "PRIVATE_KEY=\"-----BEGIN KEY-----\nMIIEowIBAAK\n-----END KEY-----\"\nNEXT=ok\n",
@@ -738,6 +743,19 @@ mod tests {
             .collect();
         assert_eq!(bom_keys, ["FIRST_KEY", "SECOND_KEY"]);
         assert_eq!(bom.serialize(), "\u{FEFF}FIRST_KEY=val1\nSECOND_KEY=val2\n");
+
+        // Bare CR (`\r`) line endings parse every key and round-trip losslessly
+        let cr = EnvDoc::parse("A=1\rB=2\r");
+        let cr_keys: Vec<&str> = cr
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                LineKind::Entry { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cr_keys, ["A", "B"]);
+        assert_eq!(cr.serialize(), "A=1\rB=2\r");
     }
 
     #[test]
@@ -842,12 +860,18 @@ BAD LINE
 
     #[test]
     fn masks_base64_padding_tails_and_unquoted_pem_blocks_in_full() {
-        // H3: base64 padding tails (`==` or long `=`) and unquoted PEM blocks
-        // must never be misread as KEY= assignments.
+        // H3: base64 padding tails (`==`, short/long single `=`) and unquoted
+        // PEM blocks must never be misread as KEY= assignments, while normal
+        // uppercase empty keys like `HOSTNAME=` stay visible.
         let input = ss(&[
             "MIIEowIBAAKCAQEAabc123==",
             "MIIEowIBAAKCAQEAabc1234567890abcdefGHIJKL=",
             "abcd1234efgh5678ijkl9012mnop3456qrst7890=",
+            "QUJDREVGRzA=",
+            "QUJDREVGRzAbcdefgh=",
+            "abcdefgh1234=",
+            "ABCDEFGH12345678=",
+            "HOSTNAME=",
             "-----BEGIN RSA PRIVATE KEY-----",
             "MIIEowIBAAKCAQEA1234567890==",
             "EVEN_LOOKS_LIKE_KEY=inside_pem",
@@ -869,12 +893,29 @@ BAD LINE
                 MASK,
                 MASK,
                 MASK,
+                "HOSTNAME=",
+                MASK,
+                MASK,
+                MASK,
+                MASK,
                 &format!("AFTER_PEM={MASK}"),
                 &format!("RAW_PEM={MASK}"),
                 MASK,
                 MASK,
                 &format!("AFTER_RAW_PEM={MASK}"),
             ])
+        );
+        // Same short base64 lines in mid-file windows are also masked in full.
+        let mid = ss(&[
+            "QUJDREVGRzA=",
+            "QUJDREVGRzAbcdefgh=",
+            "abcdefgh1234=",
+            "ABCDEFGH12345678=",
+            "HOSTNAME=",
+        ]);
+        assert_eq!(
+            mask_lines_from(&mid, true),
+            ss(&[MASK, MASK, MASK, MASK, "HOSTNAME="])
         );
     }
 
@@ -937,14 +978,35 @@ BAD LINE
 
     #[test]
     fn masks_unknown_and_unparseable_lines_in_full() {
-        let input = ss(&[
-            "raw-bearer-token-without-equals",
-            "=orphan_secret_value",
-            "123INVALID=secret",
-            "   indented garbage",
-        ]);
+        let long_truncated = format!("LONG_KEY={}", "s".repeat(20_000));
+        let input = vec![
+            "raw-bearer-token-without-equals".to_string(),
+            "=orphan_secret_value".to_string(),
+            "123INVALID=secret".to_string(),
+            "   indented garbage".to_string(),
+            "KEY secret_without_equals".to_string(),
+            "KEY: yaml_style_secret".to_string(),
+            "export  BARE_EXPORT".to_string(),
+            "export  DOUBLE_SPACE_KEY=secret_ds".to_string(),
+            "\tTAB_KEY=secret_tab".to_string(),
+            long_truncated,
+        ];
         let got = mask_lines(&input);
-        assert_eq!(got, ss(&[MASK, MASK, MASK, MASK]));
+        assert_eq!(
+            got,
+            ss(&[
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                MASK,
+                &format!("export DOUBLE_SPACE_KEY={MASK}"),
+                &format!("TAB_KEY={MASK}"),
+                &format!("LONG_KEY={MASK}"),
+            ])
+        );
     }
 
     #[test]

@@ -1012,11 +1012,13 @@ pub struct PreviewTarget {
     pub path: PathBuf,
     pub session: Option<Arc<RemoteSession>>,
     archive: Option<ArchiveItem>,
+    pub is_symlink: bool,
 }
 
 impl PartialEq for PreviewTarget {
     fn eq(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.is_symlink == other.is_symlink
             && match (&self.session, &other.session) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),

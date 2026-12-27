@@ -241,6 +241,7 @@ fn hooks_apply_to_plain_local_files_only() {
         path: PathBuf::from("/p/a.json"),
         session: None,
         archive: None,
+        is_symlink: false,
     };
     assert!(hook_for(&hooks, &local, true).is_some());
     let remote = PreviewTarget {

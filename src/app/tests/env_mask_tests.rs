@@ -498,7 +498,9 @@ fn config_reload_clears_visible_preview_and_remasks_open_viewer_immediately() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.settings.mask_env);
-    // M7: previously shown raw preview is cleared immediately (not left on screen)
+    // M7: previously shown raw preview is cleared immediately at reload time
+    // (before any new preview read completes)
+    assert!(app.preview.shown.is_none());
     assert!(app.preview_shown().is_none());
     // M8: already-open F3 viewer is masked immediately without reopening
     assert!(app.viewer.as_ref().unwrap().env_masked());
@@ -589,6 +591,25 @@ fn late_unmasked_preview_read_does_not_poison_cache_after_mask_env_enabled() {
         cv.notify_all();
     }
     settle_preview_here(&mut app);
+    // M6: directly inspect the cache to prove the late unmasked read was NOT cached
+    let env_path = app.panels[0].cwd.join(".env");
+    let meta = fs::metadata(&env_path).unwrap();
+    let unmasked_key =
+        crate::preview_sched::CacheKey::new(env_path.clone(), meta.len(), meta.modified().ok())
+            .unwrap()
+            .with_mask_env(false);
+    let masked_key =
+        crate::preview_sched::CacheKey::new(env_path, meta.len(), meta.modified().ok())
+            .unwrap()
+            .with_mask_env(true);
+    assert!(
+        !app.preview.cache.contains(&unmasked_key),
+        "stale unmasked read must not be stored in cache after mask_env turned on"
+    );
+    assert!(
+        app.preview.cache.contains(&masked_key),
+        "fresh masked read must be cached under mask_env = true"
+    );
     let pv = draw_text(&mut app, 100, 30);
     assert!(!pv.contains("fake_super_secret_token_123"), "{pv}");
     assert!(pv.contains(&format!("API_KEY={MASK}")), "{pv}");
@@ -601,4 +622,110 @@ fn late_unmasked_preview_read_does_not_poison_cache_after_mask_env_enabled() {
     let pv2 = draw_text(&mut app, 100, 30);
     assert!(!pv2.contains("fake_super_secret_token_123"), "{pv2}");
     assert!(pv2.contains(&format!("API_KEY={MASK}")), "{pv2}");
+}
+
+#[test]
+fn remote_symlink_to_secret_env_and_unresolved_link_are_masked() {
+    struct FakeLinkSsh {
+        resolve_code: i32,
+        resolve_stdout: &'static str,
+    }
+    impl crate::session::Cmd for FakeLinkSsh {
+        fn run(&self, argv: &[OsString]) -> crate::session::CmdOutput {
+            let raw = argv.last().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let cmd = crate::testutil::unwrap_login(&raw);
+            if cmd.starts_with("if [ -L ") {
+                return crate::session::CmdOutput {
+                    code: Some(self.resolve_code),
+                    stdout: self.resolve_stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                };
+            }
+            let body = b"LINK_SECRET=remote_symlink_secret_42\n";
+            let mut stdout = format!("{}\n", body.len()).into_bytes();
+            stdout.extend_from_slice(body);
+            crate::session::CmdOutput {
+                code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            }
+        }
+        fn run_interactive(&self, argv: &[OsString]) -> crate::session::CmdOutput {
+            self.run(argv)
+        }
+    }
+
+    for (code, target, label) in [
+        (0, "/srv/app/.env\n", "resolved to .env"),
+        (
+            crate::remote::LINK_UNRESOLVED,
+            "",
+            "unresolved symlink fails closed",
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.preview_debounce = Duration::ZERO;
+        let sess = Arc::new(crate::session::RemoteSession::new(
+            "srv".into(),
+            crate::remote::SshTarget {
+                host: "example".into(),
+                port: None,
+                control_path: PathBuf::new(),
+            },
+            crate::remote::RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            Arc::new(FakeLinkSsh {
+                resolve_code: code,
+                resolve_stdout: target,
+            }),
+        ));
+        app.panels[0].location = crate::vfs::Location::Remote(Arc::clone(&sess));
+        app.panels[0].cwd = PathBuf::from("/srv/app");
+        app.panels[0].entries = vec![crate::panel::Entry {
+            name: "app.conf".into(),
+            os_name: OsString::from("app.conf"),
+            kind: crate::panel::EntryKind::Symlink {
+                target_is_dir: false,
+            },
+            size: 37,
+            modified: None,
+            mode: 0o600,
+            hidden: false,
+            extra: Default::default(),
+        }];
+        app.panels[0].cursor = 0;
+
+        app.panel_action(Action::QuickView);
+        settle_preview_here(&mut app);
+        let qv = draw_text(&mut app, 100, 30);
+        assert!(qv.contains(&format!("LINK_SECRET={MASK}")), "{label}: {qv}");
+        assert!(!qv.contains("remote_symlink_secret_42"), "{label}: {qv}");
+
+        press(&mut app, KeyCode::F(3));
+        settle_viewer_here(&mut app);
+        let vw = draw_text(&mut app, 100, 30);
+        assert!(vw.contains(&format!("LINK_SECRET={MASK}")), "{label}: {vw}");
+        assert!(!vw.contains("remote_symlink_secret_42"), "{label}: {vw}");
+    }
+}
+
+#[test]
+fn opening_and_closing_readme_over_masked_env_viewer_restores_masked_view() {
+    let (_t, mut app) = setup_env_dir();
+    cursor_to_name(&mut app, ".env");
+    press(&mut app, KeyCode::F(3));
+    settle_viewer_here(&mut app);
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+
+    // Open bundled README over the masked `.env` viewer, then close README
+    app.open_bundled_readme();
+    assert!(!app.viewer.as_ref().unwrap().env_masked());
+    press(&mut app, KeyCode::Esc);
+
+    // Original `.env` viewer returns still masked
+    assert!(app.viewer.as_ref().unwrap().env_masked());
+    let text = draw_text(&mut app, 100, 30);
+    assert!(!text.contains("fake_super_secret_token_123"), "{text}");
+    assert!(text.contains(&format!("API_KEY={MASK}")), "{text}");
 }

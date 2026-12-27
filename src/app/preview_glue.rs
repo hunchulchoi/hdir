@@ -117,6 +117,7 @@ impl App {
                 path: jump.path_of(hit),
                 session: None,
                 archive: None,
+                is_symlink: false,
             });
         }
         let panel = self.active_panel();
@@ -141,6 +142,7 @@ impl App {
             path: panel.entry_path(e),
             session: panel.location.session().cloned(),
             archive,
+            is_symlink: matches!(e.kind, EntryKind::Symlink { .. }),
         })
     }
 
@@ -256,16 +258,21 @@ impl App {
                 let cancel = Arc::clone(&st.cancel);
                 std::thread::spawn(move || {
                     let uncached = std::cell::Cell::new(false);
-                    let is_local = target.archive.is_none() && target.session.is_none();
-                    let is_secret = mask_env
-                        && if is_local {
-                            crate::env_guard::is_secret_env_resolved(&target.path)
-                        } else {
-                            crate::env_guard::is_secret_env_path(&target.path)
-                        };
-                    let effective_hook = (!is_secret).then_some(hook.as_ref()).flatten();
-                    let result =
-                        preview_sched::guarded(|| match (&target.archive, &target.session) {
+                    let result = preview_sched::guarded(|| {
+                        let is_secret = mask_env
+                            && match (&target.archive, &target.session) {
+                                (Some(_), _) => crate::env_guard::is_secret_env_path(&target.path),
+                                (None, Some(sess)) => remote_ops::is_secret_env_remote(
+                                    sess,
+                                    &target.path,
+                                    target.is_symlink,
+                                ),
+                                (None, None) => {
+                                    crate::env_guard::is_secret_env_resolved(&target.path)
+                                }
+                            };
+                        let effective_hook = (!is_secret).then_some(hook.as_ref()).flatten();
+                        let raw = match (&target.archive, &target.session) {
                             (Some(a), _) if !a.file => Preview::Info(
                                 crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive")
                                     .into(),
@@ -292,8 +299,9 @@ impl App {
                                 uncached.set(keep_out);
                                 p
                             }
-                        });
-                    let result = preview::mask_env_preview_if(is_secret, result);
+                        };
+                        preview::mask_env_preview_if(is_secret, raw)
+                    });
                     // a failed hook is not cached: it may work next time
                     let key = key.filter(|_| !uncached.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
@@ -396,6 +404,7 @@ impl App {
                 path: c.path,
                 session: None,
                 archive: None,
+                is_symlink: false,
             };
             let _ = tx.send((id, target, result, key, PreviewRead::Ahead(r)));
         });
