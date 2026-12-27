@@ -1270,9 +1270,9 @@ git_status = true
 show_host = true
 # 그 옆의 CPU·메모리 사용량: "cat"(기본, CPU가 바쁠수록 빨리 달리고 한가하면 자는 고양이), "numbers"(숫자만), false(끔)
 show_load = "cat"
-# 이름과 사용량 칸의 글자색과 바탕색(없으면 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
-host_fg = "white"
-host_bg = "#AA0000"
+# 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
+# host_fg = "white"
+# host_bg = "#AA0000"
 # 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
 single_panel_width = 80
 
@@ -1411,10 +1411,10 @@ color = "#FFAF5F"
 
 클래식 화면 맨 윗줄의 컴퓨터 이름 옆에 작은 고양이와 사용량이 나옵니다.
 
-- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 다른 창이 떠 있는 동안에는 멈춥니다.
+- 고양이는 CPU가 바쁠수록 빨리 달립니다(10%부터 1초에 두 걸음, 100%에서 열 걸음). CPU가 한가하면 자고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
 - hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
-- 자리가 모자라면 OS 이름, 숫자, 고양이 순서로 빠지고, 기능키 줄의 글자는 줄지 않습니다.
+- 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
 - 고양이는 점자 문자로 그립니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요.
 
@@ -1422,10 +1422,10 @@ color = "#FFAF5F"
 
 A small cat and the use of processor and memory stand beside the computer's name in the Classic screen's top row.
 
-- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while a question or another window is open.
+- The cat runs the faster the busier the processor is (from two steps a second at 10% to ten at 100%). It sleeps while there is little to do, and then nothing is drawn for it. It stands still while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
 - The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
-- Where there is no room, first the name of the OS goes, then the numbers, then the cat. The key bar keeps its labels.
+- The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
 - `[ui] show_load`: `"cat"` (default), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 

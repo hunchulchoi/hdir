@@ -4,7 +4,7 @@
 //! memory in numbers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,16 @@ const SLEEPS: f32 = 6.0;
 const CPU_HOT: (f32, f32) = (85.0, 75.0);
 const MEM_HOT: (f32, f32) = (90.0, 85.0);
 
-/// How often the use is measured, and how long after the first look the
-/// second one comes (the use of a processor is what lies between two).
+/// How often the use is measured.
 const EVERY: Duration = Duration::from_secs(2);
-const FIRST: Duration = Duration::from_millis(500);
+
+fn percent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
 
 /// `was`, turned on from `limits.0` and off below `limits.1`: a use around
 /// one limit does not flicker.
@@ -108,15 +114,13 @@ impl TopLoad {
                 let Ok(mut sys) = sysinfo::System::new() else {
                     return;
                 };
-                sys.refresh_cpu_usage();
-                std::thread::sleep(FIRST);
                 let measure = move || {
                     sys.refresh_cpu_usage();
                     sys.refresh_memory();
                     let total = sys.total_memory().max(1) as f64;
                     Load {
-                        cpu: sys.global_cpu_usage(),
-                        mem: (sys.used_memory() as f64 * 100.0 / total) as f32,
+                        cpu: percent(sys.global_cpu_usage()),
+                        mem: percent((sys.used_memory() as f64 * 100.0 / total) as f32),
                     }
                 };
                 keep_measuring(measure, &seen, EVERY, |load| tx.send(load).is_ok());
@@ -153,11 +157,25 @@ impl TopLoad {
     /// count as an answer to it).
     pub(crate) fn tick(&mut self, now: Instant, style: LoadStyle, still: bool) -> bool {
         let before = self.numbers();
-        while let Some(Ok(load)) = self.news.as_ref().map(Receiver::try_recv) {
+        let mut gone = false;
+        while let Some(news) = &self.news {
+            let load = match news.try_recv() {
+                Ok(load) => load,
+                Err(TryRecvError::Empty) => break,
+                // it could not be measured: the cell goes
+                Err(TryRecvError::Disconnected) => {
+                    self.news = None;
+                    gone = true;
+                    break;
+                }
+            };
             self.cpu_hot = latch(self.cpu_hot, load.cpu, CPU_HOT);
             self.mem_hot = latch(self.mem_hot, load.mem, MEM_HOT);
             self.awake = latch(self.awake, load.cpu, (WAKES, SLEEPS));
             self.load = Some(load);
+        }
+        if gone {
+            return true;
         }
         if still || style == LoadStyle::Off || !self.seen.load(Ordering::Relaxed) {
             return false;
@@ -206,6 +224,17 @@ impl TopLoad {
     }
 }
 
+/// Whether what is measured now is told, and the time to the next look. The
+/// use of a processor is what lies between two looks, so the first after a
+/// time out of sight (as behind the start screen) only begins it.
+fn plan(seen: bool, begun: bool, every: Duration) -> (bool, Duration) {
+    match (seen, begun) {
+        (false, _) => (false, every / 10),
+        (true, false) => (false, every / 4),
+        (true, true) => (true, every),
+    }
+}
+
 /// Measure while the cell is seen, until nobody has it or wants the answers.
 fn keep_measuring(
     mut measure: impl FnMut() -> Load,
@@ -213,12 +242,19 @@ fn keep_measuring(
     every: Duration,
     mut tell: impl FnMut(Load) -> bool,
 ) {
+    let mut begun = false;
     while let Some(seen) = seen.upgrade() {
-        if seen.load(Ordering::Relaxed) && !tell(measure()) {
-            return;
+        let look = seen.load(Ordering::Relaxed);
+        let (tells, wait) = plan(look, begun, every);
+        if look {
+            let load = measure();
+            if tells && !tell(load) {
+                return;
+            }
         }
+        begun = look;
         drop(seen);
-        std::thread::sleep(every);
+        std::thread::sleep(wait);
     }
 }
 

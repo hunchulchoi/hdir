@@ -355,9 +355,9 @@ fn the_load_stands_beside_the_name_and_a_high_one_is_an_alarm() {
     assert_eq!([bg(26), bg(33)], [title, title], "memory has room");
 }
 
-/// The name comes first, then the load; the keys keep all they show.
+/// The keys keep all they show, and the room that is left is made use of.
 #[test]
-fn a_narrow_screen_drops_the_os_then_the_numbers_then_the_load() {
+fn a_narrow_screen_shows_what_has_room_beside_the_keys() {
     let h = mac();
     let load = |f| match f {
         Form::Full => 26,
@@ -409,7 +409,15 @@ fn the_config_colors_the_name_and_the_load() {
 #[test]
 fn the_cat_stands_still_under_a_question_and_a_viewer() {
     use crossterm::event::{KeyCode, KeyEvent};
+    thread_local! {
+        static NOW: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    fn now() -> std::time::Instant {
+        NOW.get().unwrap()
+    }
+    NOW.set(Some(std::time::Instant::now()));
     let (_dirs, tx, mut app) = app_with_load("");
+    app.mono = now;
     tx.send(Load {
         cpu: 100.0,
         mem: 41.0,
@@ -417,11 +425,10 @@ fn the_cat_stands_still_under_a_question_and_a_viewer() {
     .unwrap();
     let runs = |app: &mut crate::app::App| {
         picture(app, 120);
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
         let mut moved = 0;
-        while std::time::Instant::now() < end {
+        for _ in 0..20 {
+            NOW.set(NOW.get().map(|t| t + std::time::Duration::from_millis(50)));
             moved += usize::from(app.tick_top_load());
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         moved
     };
@@ -437,6 +444,36 @@ fn the_cat_stands_still_under_a_question_and_a_viewer() {
     assert_eq!(runs(&mut app), 0, "the viewer");
 }
 
+/// The main loop takes a key that waited for a picture as no answer to it: a
+/// step of the cat is no such picture.
+#[test]
+fn a_tick_tells_whether_the_load_alone_has_changed() {
+    let (_dirs, tx, mut app) = app_with_load("[ui]\nshow_load = \"numbers\"\n");
+    let start = std::time::Instant::now();
+    loop {
+        picture(&mut app, 120);
+        if !app.tick() {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 30, "never quiet");
+    }
+    assert!(!app.only_the_load_changed());
+    let mut cpu = 20.0;
+    let mut load_alone = || {
+        cpu += 1.0;
+        tx.send(Load { cpu, mem: 41.0 }).unwrap();
+    };
+    // (a minute that passes just now is news of its own)
+    let alone = (0..3).any(|_| {
+        load_alone();
+        app.tick() && app.only_the_load_changed()
+    });
+    assert!(alone);
+    load_alone();
+    app.spawn_tx.send("Run: x".into()).unwrap();
+    assert!(app.tick() && !app.only_the_load_changed());
+}
+
 #[test]
 fn a_press_on_the_load_opens_the_monitor() {
     use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -450,6 +487,24 @@ fn a_press_on_the_load_opens_the_monitor() {
     };
     app.handle_event(Event::Mouse(press));
     assert!(app.monitor.is_some());
+    // under a question it is none of what can be pressed
+    let (_dirs, _tx, mut app) = app_with_load("");
+    app.handle_key(crossterm::event::KeyCode::F(7).into());
+    picture(&mut app, 120);
+    app.handle_event(Event::Mouse(press));
+    assert!(app.monitor.is_none() && app.dialog.is_some());
+}
+
+/// A computer that cannot be measured shows no dashes for ever.
+#[test]
+fn a_load_that_never_comes_is_not_shown() {
+    let (_dirs, tx, mut app) = app_with_load("");
+    assert!(row(&picture(&mut app, 120), 0).contains("--%"));
+    drop(tx);
+    assert!(app.tick_top_load());
+    let top = row(&picture(&mut app, 120), 0);
+    assert!(top.starts_with(" macOS macbook │2"), "{top}");
+    assert!(!app.tick_top_load());
 }
 
 #[test]

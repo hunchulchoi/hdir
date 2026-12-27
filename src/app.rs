@@ -1954,6 +1954,8 @@ pub struct App {
     pub(crate) host: Option<crate::host_name::Host>,
     /// How busy it is, beside the name.
     pub(crate) top_load: crate::top_load::TopLoad,
+    /// See [`App::only_the_load_changed`].
+    pub(crate) cat_only: bool,
     /// Owner names for the bottom bar, none asked for until then either.
     pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
@@ -2133,7 +2135,7 @@ pub struct App {
     probe_next: Option<ProbeReq>,
     probe_gen: u64,
     /// Results of background spawns, shown by `tick`.
-    spawn_tx: Sender<String>,
+    pub(crate) spawn_tx: Sender<String>,
     /// What the clipboard can use here (SSH, tmux, OS command).
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
@@ -2648,6 +2650,7 @@ impl App {
             icons_on: false,
             host: None,
             top_load: Default::default(),
+            cat_only: false,
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {

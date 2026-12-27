@@ -165,6 +165,48 @@ fn nothing_is_measured_while_nobody_looks_and_the_thread_ends() {
     }
 }
 
+/// What is measured first after a time out of sight is an average over all of
+/// that time: not told, and the next look comes soon.
+#[test]
+fn the_first_look_after_a_time_out_of_sight_is_not_told() {
+    let ms = Duration::from_millis;
+    let mut begun = false;
+    let looks = [false, true, true, true, false, true, true];
+    let plans = looks.map(|seen| {
+        let plan = plan(seen, begun, EVERY);
+        begun = seen;
+        plan
+    });
+    let (hidden, first, told) = ((false, ms(200)), (false, ms(500)), (true, EVERY));
+    assert_eq!(plans, [hidden, first, told, told, hidden, first, told]);
+}
+
+/// Nobody takes the answers any more.
+#[test]
+fn measuring_ends_with_who_asked_for_it() {
+    let seen = Arc::new(AtomicBool::new(true));
+    let mut told = 0;
+    let load = Load { cpu: 1.0, mem: 1.0 };
+    keep_measuring(
+        || load,
+        &Arc::downgrade(&seen),
+        Duration::ZERO,
+        |_| {
+            told += 1;
+            told < 3
+        },
+    );
+    assert_eq!(told, 3);
+}
+
+#[test]
+fn a_use_that_is_no_number_is_none() {
+    assert_eq!(
+        [f32::NAN, -1.0, 40.0, 180.0].map(percent),
+        [0.0, 0.0, 40.0, 100.0]
+    );
+}
+
 #[test]
 fn this_computer_can_be_measured() {
     let top = TopLoad::this_computer();

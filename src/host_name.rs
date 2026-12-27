@@ -122,9 +122,9 @@ pub struct Top<'a> {
 }
 
 /// The cells in front of the F-key bar `keys` on a screen `width` wide: the
-/// text of the name's, and the form of the load's. Where not all have room
-/// the OS goes first, then the numbers of the load, then the load; the keys
-/// always keep theirs.
+/// text of the name's, and the form of the load's. The first of the list that
+/// leaves the keys all they show: the load rather than the OS, and the OS
+/// again where there is room for it but not for a load.
 pub fn cells(
     host: Option<&Host>,
     load: impl Fn(Form) -> usize,
@@ -222,6 +222,12 @@ impl crate::app::App {
         self.set_host(Host::this());
         self.owners.follow = true;
         self.top_load = TopLoad::this_computer();
+    }
+
+    /// All that the last tick changed is the computer's load in the top row:
+    /// a picture that says nothing a key could be the answer to.
+    pub fn only_the_load_changed(&self) -> bool {
+        self.cat_only
     }
 
     /// The cell with the computer's load: what was measured, the cat's step.
