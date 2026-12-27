@@ -288,6 +288,30 @@ fn too_much() -> String {
     crate::i18n::t("클립보드의 글이 너무 큼", "Too much text on the clipboard").into()
 }
 
+/// Read plain text from the OS clipboard (macOS `pbpaste`, Linux
+/// `wl-paste`/`xclip`/`xsel`, Windows native clipboard).
+pub fn read_text(timeout: Duration) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        read_system(timeout)
+    }
+    #[cfg(not(windows))]
+    {
+        let env = ClipEnv::detect();
+        let copy = env.os.as_ref().ok_or_else(|| {
+            crate::i18n::t("클립보드 도구를 찾을 수 없음", "No clipboard tool found").to_string()
+        })?;
+        let cmd = read_command(copy).ok_or_else(|| {
+            crate::i18n::t(
+                "클립보드 읽기를 지원하지 않는 환경임",
+                "Clipboard read is not supported here",
+            )
+            .to_string()
+        })?;
+        read(&cmd, timeout)
+    }
+}
+
 /// The most text taken from the clipboard at once.
 pub const MAX_READ: usize = 1 << 20;
 

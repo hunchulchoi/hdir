@@ -311,10 +311,18 @@ impl App {
         }
         let current = self.settings.config.theme.name_for(self.mode);
         let cursor = names.iter().position(|n| n == current).unwrap_or(0);
+        let mut items = names.clone();
+        items.push(
+            crate::i18n::t(
+                "+ 클립보드에서 테마 가져오기",
+                "+ Import theme from clipboard",
+            )
+            .to_string(),
+        );
         self.menu = Some(OpenMenu {
             menu: Menu::new(
                 &crate::tr!("테마 선택 ({})", "Choose theme ({})", self.mode.key()),
-                names.clone(),
+                items,
                 cursor,
             ),
             kind: MenuKind::Theme(names),
@@ -371,6 +379,73 @@ impl App {
             move || BgResult::ThemeSaved(config::save_theme(&dir, mode, &owned)),
         ));
         self.status = Some(crate::i18n::t("테마 저장 중…", "Saving theme…").into());
+    }
+
+    /// Read a Windows Terminal JSON theme from the clipboard, save it under
+    /// `<config_dir>/themes/<slug>.json`, and apply it to the current mode.
+    pub(super) fn import_theme_from_clipboard(&mut self) {
+        if self.task.is_some() {
+            self.apply_theme();
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let Some(dir) = self.config_dir.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "테마 가져오기 실패: 설정 디렉터리를 알 수 없음",
+                    "Theme import failed: config directory unknown",
+                )
+                .into(),
+            );
+            return;
+        };
+        let mode = self.mode;
+        let read_clip = self.clipboard_read;
+        self.task = Some(BgTask::spawn(BgKind::ThemeImport { mode }, move || {
+            let res = (|| -> Result<(Vec<crate::theme::Theme>, String), String> {
+                let text = read_clip(Duration::from_secs(3))?;
+                if text.trim().is_empty() {
+                    return Err(crate::i18n::t("클립보드가 비어 있음", "Clipboard is empty").into());
+                }
+                if text.len() as u64 > crate::theme_wt::MAX_JSON_BYTES {
+                    return Err(crate::i18n::t(
+                        "JSON 크기가 2 MiB를 넘음",
+                        "JSON exceeds 2 MiB limit",
+                    )
+                    .into());
+                }
+                let (themes, warnings) = crate::theme_wt::load_json_themes(&text, "imported");
+                if themes.is_empty() {
+                    let why = if warnings.is_empty() {
+                        crate::i18n::t(
+                            "Windows Terminal 테마 JSON이 아님",
+                            "Not a Windows Terminal theme JSON",
+                        )
+                        .to_string()
+                    } else {
+                        warnings.join("; ")
+                    };
+                    return Err(why);
+                }
+                let first_name = themes[0].name.clone();
+                let slug = crate::theme_wt::slug_for_filename(&first_name);
+                let themes_dir = dir.join("themes");
+                std::fs::create_dir_all(&themes_dir).map_err(|e| e.to_string())?;
+                let target = themes_dir.join(format!("{slug}.json"));
+                let real = crate::config::real_config_path(&target)?;
+                crate::config::write_atomic_bytes(&real, text.as_bytes())?;
+                crate::config::save_theme(&dir, mode, &first_name)?;
+                Ok((themes, first_name))
+            })();
+            BgResult::ThemeImported(res)
+        }));
+        self.status = Some(
+            crate::i18n::t(
+                "클립보드에서 테마 가져오는 중…",
+                "Importing theme from clipboard…",
+            )
+            .into(),
+        );
     }
 
     /// Switch layout mode; the theme follows the per-mode setting.

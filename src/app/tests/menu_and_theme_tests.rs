@@ -129,10 +129,75 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
     let items = menu_items(&app);
     assert_eq!(
         items,
-        ["mdir", "mdir-red", "mdir-green", "dark", "light", "mine"],
+        [
+            "mdir",
+            "mdir-red",
+            "mdir-green",
+            "dark",
+            "light",
+            "dracula",
+            "night-owl",
+            "nord",
+            "tokyo-night",
+            "gruvbox-dark",
+            "mine",
+            "+ 클립보드에서 테마 가져오기",
+        ],
         "built-ins first, user themes after; same name is listed once"
     );
     assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 3, "current theme");
+}
+
+#[test]
+fn user_windows_terminal_json_themes_load_and_clipboard_import_applies_and_persists() {
+    let (_t, cfg, mut app) = app_with_dir("");
+    fs::create_dir_all(cfg.path().join("themes")).unwrap();
+    fs::write(
+        cfg.path().join("themes/custom-wt.json"),
+        r##"{
+            "name": "One Half Dark",
+            "background": "#282C34",
+            "foreground": "#DCDFE4",
+            "blue": "#61AFEF",
+            "green": "#98C379",
+            "red": "#E06C75",
+            "yellow": "#E5C07B"
+        }"##,
+    )
+    .unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+
+    open_theme_menu(&mut app);
+    let items = menu_items(&app);
+    assert!(items.contains(&"One Half Dark".to_string()), "{items:?}");
+    press(&mut app, KeyCode::Esc);
+
+    // Import a Windows Terminal JSON scheme from the clipboard via the theme menu
+    app.clipboard_read = |_| {
+        Ok(r##"{
+            "name": "SynthWave 84",
+            "background": "#262335",
+            "foreground": "#FFFFFF",
+            "selectionBackground": "#463465",
+            "blue": "#36F9F6",
+            "red": "#FE4450",
+            "green": "#72F1B8",
+            "yellow": "#FEDE5D"
+        }"##
+        .into())
+    };
+    open_theme_menu(&mut app);
+    pick(&mut app, "+ 클립보드에서 테마 가져오기");
+    settle_task(&mut app);
+
+    assert_eq!(app.theme.name, "SynthWave 84");
+    assert_eq!(app.settings.config.theme.classic, "SynthWave 84");
+    assert!(cfg.path().join("themes/synthwave-84.json").exists());
+    // Survives reload from disk
+    app.reload_config();
+    settle_task(&mut app);
+    assert_eq!(app.theme.name, "SynthWave 84");
 }
 
 #[test]

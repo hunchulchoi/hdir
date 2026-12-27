@@ -154,11 +154,22 @@ impl Theme {
                 _ => to_256(c),
             }
         };
-        (30..95)
-            .step_by(5)
+        let picked = (20..95)
             .map(mix)
-            .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE))
-            .unwrap_or(fg)
+            .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE));
+        // On a 256-color palette, a saturated tint can jump straight over the
+        // readable-but-faded band onto a bright cube cell; the 24-step gray
+        // ramp has finer steps around the target contrast.
+        if let Some(c @ Color::Indexed(_)) = picked
+            && contrast(c, bg).is_some_and(|r| r > 3.1)
+            && let Some(gray) = (232u8..=255).map(Color::Indexed).find(|&g| {
+                contrast(g, bg).is_some_and(|r| (READABLE..=3.1).contains(&r))
+                    && contrast(g, fg).is_some_and(|r| r >= 1.8)
+            })
+        {
+            return gray;
+        }
+        picked.unwrap_or(fg)
     }
 
     /// Copy with every RGB color approximated by the nearest xterm-256 index
@@ -398,33 +409,65 @@ const BUILTINS: [(&str, &str); 6] = [
     ("light", include_str!("../themes/light.toml")),
 ];
 
+const BUILTINS_WT: [(&str, &str); 5] = [
+    ("dracula", include_str!("../themes/dracula.json")),
+    ("night-owl", include_str!("../themes/night-owl.json")),
+    ("nord", include_str!("../themes/nord.json")),
+    ("tokyo-night", include_str!("../themes/tokyo-night.json")),
+    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.json")),
+];
+
 pub fn builtin_names() -> &'static [&'static str] {
-    &["mdir", "mdir-red", "mdir-green", "dark", "light"]
+    &[
+        "mdir",
+        "mdir-red",
+        "mdir-green",
+        "dark",
+        "light",
+        "dracula",
+        "night-owl",
+        "nord",
+        "tokyo-night",
+        "gruvbox-dark",
+    ]
 }
 
 pub fn builtin(name: &str) -> Option<Theme> {
-    let (_, src) = BUILTINS.iter().find(|(n, _)| *n == name)?;
-    // Built-in bases only point at other built-ins and form no cycles.
-    Some(from_toml_named(src, name, builtin).0)
+    if let Some((_, src)) = BUILTINS.iter().find(|(n, _)| *n == name) {
+        // Built-in bases only point at other built-ins and form no cycles.
+        return Some(from_toml_named(src, name, builtin).0);
+    }
+    let (_, src) = BUILTINS_WT.iter().find(|(n, _)| *n == name)?;
+    crate::theme_wt::load_json_themes(src, name)
+        .0
+        .into_iter()
+        .next()
 }
 
-/// Load `*.toml` themes from `dir`. A missing directory is not an error.
-/// A theme's `base` may be another user theme or a built-in (a user theme may
-/// extend the built-in of the same name).
+/// Load `*.toml` and Windows Terminal `*.json` themes from `dir`. A missing
+/// directory is not an error. A TOML theme's `base` may be another user theme
+/// or a built-in (a user theme may extend the built-in of the same name).
 pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     let mut warnings = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return (Vec::new(), warnings);
     };
-    let mut paths: Vec<_> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
-    paths.sort();
+    let mut toml_paths: Vec<_> = Vec::new();
+    let mut json_paths: Vec<_> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        match p.extension().and_then(|x| x.to_str()) {
+            Some("toml") => toml_paths.push(p),
+            Some("json") => json_paths.push(p),
+            _ => {}
+        }
+    }
+    toml_paths.sort();
+    json_paths.sort();
 
     // name -> (source, base)
     let mut sources: Vec<(String, String)> = Vec::new();
-    for p in paths {
+    for p in toml_paths {
         let stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -510,6 +553,34 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     // Base resolution for names that are not user themes falls through to
     // built-ins.
     warnings.extend(sink.into_inner());
+
+    for p in json_paths {
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Ok(meta) = std::fs::metadata(&p)
+            && meta.len() > crate::theme_wt::MAX_JSON_BYTES
+        {
+            warnings.push(format!("{}: JSON theme file exceeds 2 MiB", p.display()));
+            continue;
+        }
+        match std::fs::read_to_string(&p) {
+            Ok(src) => {
+                let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
+                warnings.extend(ws);
+                for t in loaded {
+                    if let Some(existing) = themes.iter_mut().find(|x| x.name == t.name) {
+                        *existing = t;
+                    } else {
+                        themes.push(t);
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("{}: {e}", p.display())),
+        }
+    }
+
     (themes, warnings)
 }
 

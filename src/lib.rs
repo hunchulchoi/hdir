@@ -182,6 +182,7 @@ pub mod term;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;
+pub mod theme_wt;
 pub mod third;
 pub mod toolwin;
 pub mod top_load;

@@ -741,6 +741,57 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
+            (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
+                Ok((imported, first_name)) => {
+                    let count = imported.len();
+                    for t in imported {
+                        if let Some(existing) = self
+                            .settings
+                            .user_themes
+                            .iter_mut()
+                            .find(|x| x.name == t.name)
+                        {
+                            *existing = t;
+                        } else {
+                            self.settings.user_themes.push(t);
+                        }
+                    }
+                    let (t, _) = theme::resolve(&first_name, &self.settings.user_themes);
+                    match mode {
+                        Mode::Classic => {
+                            self.settings.config.theme.classic = first_name.clone();
+                            self.settings.classic = t;
+                        }
+                        Mode::Dev => {
+                            self.settings.config.theme.dev = first_name.clone();
+                            self.settings.dev = t;
+                        }
+                    }
+                    self.apply_theme();
+                    let safe = crate::compare_view::sanitize(&first_name);
+                    self.status = Some(if count > 1 {
+                        let extra = count - 1;
+                        crate::tr!(
+                            "테마 가져옴: {safe} 외 {extra}개 ({})",
+                            "Imported theme: {safe} (+{extra} more) ({})",
+                            mode.key()
+                        )
+                    } else {
+                        crate::tr!(
+                            "테마 가져옴: {safe} ({})",
+                            "Imported theme: {safe} ({})",
+                            mode.key()
+                        )
+                    });
+                }
+                Err(e) => {
+                    let safe = crate::compare_view::sanitize(&e);
+                    self.status = Some(crate::tr!(
+                        "테마 가져오기 실패: {safe}",
+                        "Theme import failed: {safe}"
+                    ));
+                }
+            },
             (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.disk_changed();
                 self.older_undo_back();
