@@ -926,9 +926,13 @@ fn load_winit_icon(preferred_size: u32) -> Option<Icon> {
     Icon::from_rgba(decoded.rgba, decoded.width, decoded.height).ok()
 }
 
+fn window_title() -> String {
+    format!("{} v{}", crate::APP_NAME, crate::VERSION)
+}
+
 fn window_attributes() -> WindowAttributes {
     let attrs = WindowAttributes::default()
-        .with_title("hdir")
+        .with_title(window_title())
         .with_inner_size(PhysicalSize::new(1000u32, 600u32))
         .with_window_icon(load_winit_icon(32));
     #[cfg(windows)]
@@ -1350,5 +1354,10 @@ mod tests {
         let late = start + Duration::from_secs(5);
         assert!(ticker.due(late));
         assert!(!ticker.due(late));
+    }
+
+    #[test]
+    fn window_title_includes_app_name_and_version() {
+        assert_eq!(window_title(), format!("hdir v{}", crate::VERSION));
     }
 }

@@ -1709,6 +1709,26 @@ fn with_mark(status: &str, mark: &str, width: usize) -> String {
     format!("{}{mark} ", fit_width(&text, width - end))
 }
 
+/// The Classic status row with the current version (`vX.Y.Z`) and, when a
+/// newer release is known, its update mark (`↑X.Y.Z`) at the right end.
+/// Status text is never cut; if `vX.Y.Z ↑X.Y.Z` does not fit, falls back to
+/// `↑X.Y.Z` alone, then to `status` alone.
+fn status_with_version(status: &str, version: &str, update: Option<&str>, width: usize) -> String {
+    let ver = format!("v{version}");
+    let full = match update {
+        Some(mark) => format!("{ver} {mark}"),
+        None => ver,
+    };
+    let text_w = format!(" {status}").width();
+    if text_w + 1 + full.width() < width {
+        return with_mark(status, &full, width);
+    }
+    if let Some(mark) = update {
+        return with_mark(status, mark, width);
+    }
+    fit_width(&format!(" {status}"), width)
+}
+
 /// [`draw`] with the computer named in front of the Classic F-key bar, and
 /// owners in the bottom bar.
 pub fn draw_hosted(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Owners) {
@@ -1871,9 +1891,10 @@ fn draw_classic(frame: &mut Frame, view: &View, host: Option<&Host>, owners: &Ow
         (None, Some(tv)) => trash_status(tv),
         (None, None) => classic_status(view.panels[active]),
     };
-    let row = match view.update {
-        Some(mark) if view.cmdline.is_none() => with_mark(&status, mark, w),
-        _ => fit_width(&format!(" {status}"), w),
+    let row = if view.cmdline.is_none() {
+        status_with_version(&status, crate::VERSION, view.update, w)
+    } else {
+        fit_width(&format!(" {status}"), w)
     };
     frame.render_widget(
         Paragraph::new(row).style(Style::default().fg(theme.status_fg).bg(theme.status_bg)),
@@ -2512,6 +2533,7 @@ mod tests {
             render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12)
         });
         let got: Vec<String> = (0..12).map(|y| row(&buf, y)).collect();
+        let status_row = status_with_version("1 Selected  1.5K", crate::VERSION, None, 60);
         let expected = [
             "2Rena…│3View │4Edit │5Copy │6Move │7Mkdir│8Del  │9Menu",
             " Path /tmp/a                   Path /tmp/b",
@@ -2523,7 +2545,7 @@ mod tests {
             "",
             "                             ▼                             ▼",
             &"─".repeat(60),
-            " 1 Selected  1.5K",
+            status_row.as_str(),
             " Parent │                                  │F1=Help│F10=Quit",
         ]
         .map(|l| fit_width(l, 60));
@@ -4091,6 +4113,80 @@ mod tests {
             minute: 0,
             weekday: 2,
         }
+    }
+
+    #[test]
+    fn classic_status_row_shows_version_and_update_mark_when_room() {
+        let ver = format!("v{}", crate::VERSION);
+        // normal status: version sits at the right end
+        let row = status_with_version("2 File  1 Dir  1.2K", crate::VERSION, None, 60);
+        assert!(row.starts_with(" 2 File  1 Dir  1.2K"), "{row:?}");
+        assert!(row.ends_with(&format!(" {ver} ")), "{row:?}");
+        assert_eq!(row.width(), 60);
+
+        // with a newer version: version and update mark together
+        let row = status_with_version("2 File  1 Dir  1.2K", crate::VERSION, Some("↑0.2.0"), 60);
+        assert!(row.ends_with(&format!(" {ver} ↑0.2.0 ")), "{row:?}");
+        assert_eq!(row.width(), 60);
+
+        // when version + update does not fit, keep the update mark if it fits
+        let status = "a".repeat(38);
+        let row = status_with_version(&status, crate::VERSION, Some("↑0.2.0"), 48);
+        assert!(row.starts_with(&format!(" {status}")), "{row:?}");
+        assert!(row.ends_with(" ↑0.2.0 "), "{row:?}");
+        assert!(!row.contains(&ver), "{row:?}");
+
+        // when even the version does not fit, status is never cut
+        let status = "b".repeat(30);
+        let row = status_with_version(&status, crate::VERSION, None, 32);
+        assert_eq!(row, format!(" {status} "));
+        assert!(!row.contains(&ver), "{row:?}");
+    }
+
+    #[test]
+    fn draw_classic_shows_version_on_status_row_unless_cmdline_open() {
+        let ver = format!("v{}", crate::VERSION);
+        let p = fixed_panel("/tmp/a", &[("a.txt", EntryKind::File, 10)]);
+        let t = th();
+        let fk = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
+        let assoc = AssocTable::default();
+        let cols = crate::classic::Columns::default();
+        let render_status = |cmdline: Option<(&str, usize, Option<&str>)>, update: Option<&str>| {
+            let v = View {
+                panels: [&p, &p],
+                active: 0,
+                status: None,
+                shell: "zsh",
+                assoc: &assoc,
+                os: "macos",
+                mode: Mode::Classic,
+                preview: None,
+                quick: false,
+                rule: Rule::TWO,
+                trash: [None, None],
+                theme: &t,
+                panel_themes: [&t, &t],
+                fkeys: &fk,
+                cmdline,
+                now: None,
+                update,
+                icons: false,
+                columns: [&cols, &cols],
+                favorites: None,
+                third: None,
+            };
+            let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            term.draw(|f| draw(f, &v)).unwrap();
+            let buf = term.backend().buffer();
+            let y = classic_areas(Rect::new(0, 0, 80, 20)).status.y;
+            (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>()
+        };
+        let plain = render_status(None, None);
+        assert!(plain.ends_with(&format!(" {ver} ")), "{plain:?}");
+        let with_up = render_status(None, Some("↑0.2.0"));
+        assert!(with_up.ends_with(&format!(" {ver} ↑0.2.0 ")), "{with_up:?}");
+        let editing = render_status(Some(("ls", 2, None)), None);
+        assert!(!editing.contains(&ver), "{editing:?}");
     }
 
     #[test]

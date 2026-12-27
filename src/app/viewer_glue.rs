@@ -51,7 +51,7 @@ impl App {
         let (name, shown) = (e.name.clone(), panel.cwd.join(&e.os_name));
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = true;
+        self.viewer_readonly = Some(ViewerReadOnly::Archive);
         self.viewer = Some(Viewer::loading(shown));
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
@@ -70,9 +70,21 @@ impl App {
     pub(super) fn view_path(&mut self, path: PathBuf) {
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer = Some(Viewer::loading(path.clone()));
         self.start_viewer_load(path);
+    }
+
+    /// Open the bundled `README.md` in the built-in Markdown viewer (read-only).
+    pub(super) fn open_bundled_readme(&mut self) {
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_load = None;
+        self.viewer_readonly = Some(ViewerReadOnly::BundledDoc);
+        self.viewer = Some(Viewer::from_markdown(
+            PathBuf::from("README.md"),
+            crate::BUNDLED_README,
+        ));
     }
 
     /// The viewer opened at `line` (a search hit), `query` what `n` finds.
@@ -88,7 +100,7 @@ impl App {
     ) {
         self.status = None;
         self.viewer_session = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
@@ -117,7 +129,7 @@ impl App {
     /// F3 on a remote file: read its head over ssh.
     pub(super) fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
         self.status = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = Some(session);
         self.viewer = Some(Viewer::loading(path.clone()));
         self.start_viewer_load(path);
@@ -135,7 +147,7 @@ impl App {
         expect: Option<String>,
     ) {
         self.status = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = Some(Arc::clone(&session));
         self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
         let (tx, rx) = mpsc::channel();
@@ -182,7 +194,7 @@ impl App {
 
     fn close_viewer(&mut self) {
         self.viewer = None;
-        self.viewer_readonly = false;
+        self.viewer_readonly = None;
         self.viewer_session = None;
         self.viewer_load = None; // abandon: the worker's send just fails
         // the viewer may have downloaded what the preview left unread
@@ -248,7 +260,11 @@ impl App {
             return;
         };
         match action {
-            Action::Edit if self.viewer_readonly => self.status = Some(archive_read_only()),
+            Action::Edit if self.viewer_readonly.is_some() => {
+                let msg = viewer_read_only_msg(self.viewer_readonly.expect("checked"));
+                v.notice = Some(msg.clone());
+                self.status = Some(msg);
+            }
             Action::Edit if self.viewer_session.is_some() => {
                 let path = v.path.clone();
                 if let Some(session) = self.viewer_session.clone() {

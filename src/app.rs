@@ -1644,6 +1644,29 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     None
 }
 
+/// Why the open viewer refuses F4 editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerReadOnly {
+    Archive,
+    BundledDoc,
+}
+
+fn bundled_doc_read_only() -> String {
+    crate::i18n::t(
+        "내장 문서는 편집할 수 없음",
+        "Built-in document is read-only",
+    )
+    .into()
+}
+
+/// The viewer shows a file inside an archive or a bundled document: no editing.
+fn viewer_read_only_msg(kind: ViewerReadOnly) -> String {
+    match kind {
+        ViewerReadOnly::Archive => archive_read_only(),
+        ViewerReadOnly::BundledDoc => bundled_doc_read_only(),
+    }
+}
+
 fn archive_read_only() -> String {
     crate::i18n::t(
         "압축 파일 안에서는 읽기만 가능",
@@ -1971,8 +1994,8 @@ pub struct App {
     viewer_load: Option<ViewerLoad>,
     /// The session the open viewer's file lives on (`None`: a local file).
     viewer_session: Option<Arc<RemoteSession>>,
-    /// The viewer shows a file inside an archive: no editing.
-    viewer_readonly: bool,
+    /// The viewer shows a file inside an archive or a bundled doc: no editing.
+    viewer_readonly: Option<ViewerReadOnly>,
     /// The log follow pane (`tail -f`): the other panel's half, or the whole
     /// screen. Read-only, so quitting never asks because of it.
     pub follow: Option<FollowPane>,
@@ -2632,7 +2655,7 @@ impl App {
             viewer_loader: Arc::new(|p| preview::preview_path_with(p, preview::Limits::VIEWER)),
             viewer_load: None,
             viewer_session: None,
-            viewer_readonly: false,
+            viewer_readonly: None,
             follow: None,
             du: None,
             monitor: None,
