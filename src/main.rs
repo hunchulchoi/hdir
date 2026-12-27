@@ -76,6 +76,8 @@ fn run(
     app: &mut App,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
+    // all there is to draw is the computer's load (see below)
+    let mut load_only = false;
     // (asked once: a font changed later is not followed)
     let wide = console_symbols::wide_here();
     // key releases and modifiers alone are set aside (see `burst::Filter`)
@@ -114,8 +116,9 @@ fn run(
         // into
         let _ = term::set_paste(app.wants_paste());
         // keys that were already waiting before this frame was drawn were
-        // not answers to it (a paste, a key held down)
-        let queued_before_draw = dirty && poll()?;
+        // not answers to it (a paste, a key held down); a cat that runs in the
+        // top row asks nothing, and must not make a key look like that
+        let queued_before_draw = dirty && !load_only && poll()?;
         if dirty {
             if let Err(e) = terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
                 // a terminal that is gone is no error: end as for a signal
@@ -234,7 +237,9 @@ fn run(
         if suspended {
             app.terminal_returned();
         }
+        let drawn = !dirty;
         dirty |= app.tick();
+        load_only = drawn && app.only_the_load_changed();
     }
     Ok(())
 }

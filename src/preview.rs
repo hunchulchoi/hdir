@@ -53,6 +53,40 @@ impl Preview {
     }
 }
 
+/// Hide secret `.env` values in a preview when `mask` is `true`.
+pub fn mask_env_preview_if(mask: bool, preview: Preview) -> Preview {
+    if !mask {
+        return preview;
+    }
+    match preview.into_plain() {
+        Preview::Text { lines, truncated } => {
+            let mut out = Vec::with_capacity(lines.len() + 1);
+            out.push(
+                t(
+                    "[.env 값 가려짐 · F3에서 v로 보기]",
+                    "[.env values hidden · F3, then v to show]",
+                )
+                .to_string(),
+            );
+            out.extend(crate::envfile::mask_lines(&lines));
+            Preview::Text {
+                lines: out,
+                truncated,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Hide secret `.env` values in a preview when `mask_env` is enabled and `path`
+/// names a secret `.env` file (remote or archive path; no local symlink I/O).
+pub fn mask_env_preview(path: &Path, preview: Preview, mask_env: bool) -> Preview {
+    mask_env_preview_if(
+        mask_env && crate::env_guard::is_secret_env_path(path),
+        preview,
+    )
+}
+
 /// Read caps for a preview (`PREVIEW` for the panel, `VIEWER` for F3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

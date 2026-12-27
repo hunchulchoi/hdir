@@ -62,6 +62,7 @@ impl App {
             | self.tick_services()
             | self.tick_packages()
             | self.tick_cron()
+            | self.tick_env()
             | self.tick_faillog()
             | self.tick_git()
             | self.tick_git_write()
@@ -100,7 +101,9 @@ impl App {
         let window = self.tick_job_window() | finder;
         let asking = self.tick_quit_block() | self.refresh_quit_question();
         let told = self.fail_box.rev() != boxes;
-        job || window
+        let cat = self.tick_top_load();
+        let news = job
+            || window
             || asking
             || loaded
             || task
@@ -110,7 +113,9 @@ impl App {
             || asked
             || pumped
             || splash
-            || told
+            || told;
+        self.cat_only = cat && !news;
+        news || cat
     }
 
     /// Drop the start screen when something else is open: that wins, and the
@@ -699,7 +704,34 @@ impl App {
                 });
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
+                let mask_changed = self.settings.mask_env != settings.mask_env;
                 self.settings = *settings;
+                if mask_changed {
+                    self.preview.cache.clear();
+                    self.preview.shown = None;
+                    self.preview_refresh();
+                    let mut reload_viewer: Option<PathBuf> = None;
+                    if let Some(v) = self.viewer.as_mut() {
+                        if self.settings.mask_env && !v.env_secret && self.viewer_readonly.is_none()
+                        {
+                            // A symlink opened while `mask_env = false` was not
+                            // resolved yet: clear its visible text immediately
+                            // and re-read on a worker so symlinks to `.env` get masked.
+                            v.mask_env = true;
+                            v.content = crate::viewer::Content::Loading;
+                            reload_viewer = Some(v.path.clone());
+                        } else {
+                            v.set_mask_env(self.settings.mask_env);
+                        }
+                    }
+                    if let Some(path) = reload_viewer {
+                        self.start_viewer_load(path);
+                    }
+                    if let Some(back) = self.viewer_back.as_mut() {
+                        back.viewer.set_mask_env(self.settings.mask_env);
+                    }
+                    self.search_again();
+                }
                 self.settings_reloaded();
                 self.start_history();
                 // a set the new config no longer has falls back to the default
@@ -722,8 +754,11 @@ impl App {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
                     }),
                 );
+                self.settle_offline();
             }
-            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why))) => self.keep_settings(why),
+            (BgKind::ConfigReload, Some(BgResult::SettingsKept(why, offline))) => {
+                self.keep_settings(why, offline)
+            }
             (BgKind::ThemeSave { mode, name }, Some(BgResult::ThemeSaved(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(

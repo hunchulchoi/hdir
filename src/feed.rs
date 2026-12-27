@@ -268,7 +268,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
-        Monitor | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog
+        Monitor | SystemMonitor | Docker | Services | Packages | Cron | Env | Git | FailureLog
         | Readme | GoToPath | CleanDownloads | Update => None,
         // only the trash view has it
         EmptyTrash | SelectOlder => None,
@@ -286,13 +286,12 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | CompareChecksum | OpenIde | OpenTerminal | Subshell | PanelShell | DirToRight
         | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
         | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
-        | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
-        | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
-        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | GoHome | Confirm | Cancel | CopyPathMenu | ContextMenu | ToggleExec | Chmod | Chown => {
-            None
-        }
+        | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel | CopyPathMenu
+        | ContextMenu | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -311,17 +310,17 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
         | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | PanelCount
         | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | Packages | Cron
-        | Git | FailureLog | Readme | GoToPath | FollowPause | FollowFilter | FollowFull
+        | Env | Git | FailureLog | Readme | GoToPath | FollowPause | FollowFilter | FollowFull
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk
         | OpenIde | OpenTerminal | Subshell | PanelShell | CopyPathMenu | ContextMenu
-        | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
-        | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
-        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash
-        | SelectOlder => None,
+        | ToggleEqual | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse
+        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
+        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel
+        | EmptyTrash | SelectOlder => None,
     }
 }
 

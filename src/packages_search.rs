@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::packages::{
     Kind, Manager, field, lines, valid_apt_name, valid_brew_name, valid_dnf_name, words,
 };
+use crate::packages_npm;
 use crate::packages_winget;
 
 /// The most that is listed.
@@ -131,6 +132,10 @@ pub fn search_args(manager: Manager, text: &str) -> Vec<(Kind, Vec<String>)> {
             let head = ["dnf", "-q", "search", "--"];
             vec![(Kind::System, command(&head, plain))]
         }
+        Manager::Npm => packages_npm::search_args(&text)
+            .map(|c| (Kind::Npm, c))
+            .into_iter()
+            .collect(),
         Manager::Winget => Vec::new(),
     }
 }
@@ -160,8 +165,22 @@ pub fn parse_winget_found(out: &[u8]) -> Option<(Vec<Found>, usize)> {
     Some((found.collect(), unread))
 }
 
+/// What `npm search` found, nothing marked installed.
+pub fn npm_found(names: Vec<(String, String)>) -> Vec<Found> {
+    let one = |(id, description): (String, String)| Found {
+        usable: packages_npm::valid_name(&id),
+        name: id.clone(),
+        id,
+        kind: Kind::Npm,
+        description,
+        installed: false,
+        other_arch: None,
+    };
+    names.into_iter().map(one).collect()
+}
+
 /// What a search command printed, nothing marked installed (winget's:
-/// [`parse_winget_found`]).
+/// [`parse_winget_found`], npm's: [`npm_found`]).
 pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
     lines(out)
         .iter()
@@ -176,7 +195,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                     .split_once('\t')
                     .or_else(|| line.split_once(" : "))
                     .or_else(|| line.split_once(": "))?,
-                Manager::Winget => return None,
+                Manager::Winget | Manager::Npm => return None,
             };
             let id = id.trim();
             if id.is_empty() || id.contains(char::is_whitespace) {
@@ -186,7 +205,7 @@ pub fn parse_found(manager: Manager, kind: Kind, out: &[u8]) -> Vec<Found> {
                 Manager::Brew => valid_brew_name(id),
                 Manager::Apt => valid_apt_name(id),
                 Manager::Dnf => valid_dnf_name(id),
-                Manager::Winget => false,
+                Manager::Winget | Manager::Npm => false,
             };
             let name = match manager {
                 Manager::Brew => id.rsplit('/').next().unwrap_or(id),

@@ -1,8 +1,8 @@
 # 패키지 창 (HDIR-340)
 
-설치된 패키지를 보고 업그레이드, 삭제, 검색, 설치하는 도구 창이다. brew, apt, dnf는 이 컴퓨터와 ssh 패널의 서버에서, winget은 이 컴퓨터(Windows)에서만 쓴다.
+설치된 패키지를 보고 업그레이드, 삭제, 검색, 설치하는 도구 창이다. brew, apt, dnf, npm(전역 패키지)은 이 컴퓨터와 ssh 패널의 서버에서, winget은 이 컴퓨터(Windows)에서만 쓴다.
 
-하지 않는 것: 버전 고정(pin, hold), 저장소(tap, PPA) 관리, `purge`와 `autoremove`, snap, flatpak, pacman, npm, cargo, 원격 Windows.
+하지 않는 것: 버전 고정(pin, hold), 저장소(tap, PPA) 관리, `purge`와 `autoremove`, snap, flatpak, pacman, cargo, 프로젝트의 `node_modules`, 원격 Windows.
 
 ## 1. 화면과 키
 
@@ -34,7 +34,7 @@
 | `d` | 삭제 |
 | `i` | 검색어를 입력, Enter를 눌렀을 때만 검색 (§3-2) |
 | `I` | 검색 결과에서 설치 (§3-2) |
-| `R` | 색인 새로 받기 |
+| `R` | 색인 새로 받기 (npm: 새 버전 확인) |
 
 - 업데이트할 수 있는 것이 위에 온다.
 - 처음에는 직접 설치한 것만 보인다(brew `installed_on_request`, apt `apt-mark showmanual`, dnf `repoquery --userinstalled`). 알 수 없으면 모두 보이고 안내한다. winget과 검색 결과는 거르지 않는다. dnf 명령은 실제 컴퓨터에서 아직 확인하지 않았다.
@@ -54,6 +54,7 @@
 | apt | `dpkg-query -W -f=...` | `apt list --upgradable` | `apt-cache search` |
 | dnf | `rpm -qa --qf ...` | `dnf -q --setopt=*.skip_if_unavailable=False check-update` | `dnf -q search` |
 | winget | `winget list` | 같은 표의 Available 열 | `winget search` |
+| npm | `npm ls -g --depth=0 --json` | `npm outdated -g --json <이름…>` (동의한 저장소에만) | `npm search --json` |
 
 - 새 버전을 읽지 못해도 목록은 보이고, 그 이유를 창에 적는다. "업데이트 없음"으로 보이지 않게 한다.
 - brew: 읽을 때 `HOMEBREW_NO_AUTO_UPDATE=1`. `PATH`의 절대 경로 폴더, 그다음 `update::BREW_PREFIXES`의 `bin`에서 찾는다. 상대 경로 폴더는 찾지 않는다. 연 폴더의 `brew`를 실행하지 않기 위해서다.
@@ -100,6 +101,21 @@
 - 검색은 `winget search --query=<글> --source winget --disable-interactivity`다. `=`로 붙여 `-`로 시작하는 글도 옵션이 되지 않는다. 한 글자는 1만 6천 줄, 5초였다.
 - 프로그램은 `PATH`, 그다음 `%LOCALAPPDATA%\Microsoft\WindowsApps`에서 찾는다.
 
+### npm (`packages_npm.rs`, HDIR-433, 2026-12-27에 11.13으로 잼)
+
+- `npm install -g`로 설치한 것만 본다. 다른 관리자 뒤에 놓이고, npm만 있으면 처음에 나온다.
+- **새 버전을 물으면 설치한 것의 이름이 저장소로 나간다.** 그래서 창을 열 때는 `ls`, `root`, `config get`만 실행한다. 로컬 가짜 저장소로 재니 이 셋은 아무 요청도 보내지 않았다.
+- `R`이 새 버전을 확인한다. 처음에는 저장소의 호스트 이름을 보이며 묻고 `y`만 동의다. 목록을 읽은 뒤에 저절로 묻지 않는다: 이 창에서 `y`는 이름 복사라 동의로 잘못 받을 수 있다.
+- 동의는 컴퓨터(서버 이름)와 호스트마다 캐시 폴더의 `npm-send-<해시>` 파일 하나다. 파일 이름에는 컴퓨터도 호스트도 나오지 않는다. 동의한 뒤에는 창을 열 때마다 확인한다.
+- `outdated`에 이름을 하나씩 적는다. 이름이 없으면 npm이 전부를 묻는다. 묻기 직전에 저장소를 다시 읽어, 그사이 바뀌었으면 동의한 곳이 아닌 곳에는 묻지 않는다. 호스트마다 따로 실행해, 하나가 답하지 않아도 나머지는 확인한다.
+- `@scope`는 자기 저장소를 가질 수 있다(`@scope:registry`). 주소에 사용자와 비밀번호가 있으면 npm은 알려 주지 않는다("protected"). 그러면 모르는 것으로 보고 묻지 않는다. 한 번에 여러 scope를 묻기 때문에 하나가 그러면 scope가 있는 패키지는 모두 묻지 않는다.
+- 주소는 호스트와 포트만 보이고 기록한다.
+- 명령마다 `-g`를 붙인다. 없으면 실행한 폴더의 `.npmrc`가 저장소를 정한다. `--no-update-notifier --no-audit --no-fund`로 npm이 스스로 묻는 것을 끈다.
+- 폴더를 링크해 설치한 것은 `resolved`가 `file:`이라 구별되고, 묻지도 업그레이드하지도 않는다. **tarball로 설치한 것은 저장소에서 온 것과 똑같이 나와 구별할 수 없다**: 이름이 나갈 수 있고, 업그레이드하면 저장소의 같은 이름으로 바뀐다. 동의 질문에 적었다.
+- 저장소가 모르거나(404) 거절한(403) 이름을 npm은 말없이 빼고 0으로 끝난다. 그래서 `--loglevel=http`의 요청 기록에서 이름마다 200이나 304를 확인하고, 없으면 "새 버전을 모름"으로 알린다.
+- Windows의 npm은 배치 파일이다. 시작한 폴더의 설정과 프로그램을 쓰지 않게 `%SystemRoot%`에서 실행하고, 멈추면 그것이 시작한 node까지 끝낸다(Job Object).
+- 서버의 nvm, fnm, volta는 로그인 셸에서만 `PATH`에 들어가는 일이 많아 찾지 못할 수 있다. 찾은 npm의 전역 폴더가 제목에 나온다.
+
 ## 3. 바꾸기
 
 모든 변경은 확인 창에 실제 명령과 서버 이름을 보인 뒤, hdir를 잠시 멈추고 터미널에서 실행한다. `App::run_update`와 같은 방식이다: `$ 명령`을 찍고, 홈 폴더에서 실행하고, 키를 기다린 뒤 목록을 다시 읽는다.
@@ -131,6 +147,16 @@
 - 삭제하는 이름과 명령 하나의 ID는 확인 창에 전부 보여야 한다. 들어가지 않으면 창을 키우라고 하고 답을 받지 않는다. 삭제는 winget이 다시 묻지 않고, 함께 지워지는 것을 알려 주지 않는다. 한 ID가 여러 번 설치된 것의 삭제는 거절한다.
 - 실제 winget으로 한 시험(2026-12-25, GitHub 러너, v1.11): hdir가 만든 명령으로 `sharkdp.fd`의 옛 버전 설치, 고정, 업그레이드, 삭제, 원본 새로 받기, 설치를 하고 단계마다 읽은 목록을 비교했다. 사람이 `winget` 워크플로(`.github/workflows/winget.yml`, `workflow_dispatch`)로 다시 돌릴 수 있다. 테스트는 쓰고 버리는 러너가 아니면 아무것도 하지 않는다.
 - 재지 못한 것: Ctrl-C와 UAC 거절의 실제 코드, 화면 앞에서 실행한 것.
+
+### npm
+
+- `npm install -g … -- <이름>@latest`, `npm uninstall -g … -- <이름>`. 전부 업그레이드도 이름을 적는다: `npm update -g`는 `latest`까지 올리지 않을 수 있다.
+- npm은 다시 묻지 않고, 패키지의 설치 스크립트를 실행할 수 있다. 확인 창에 적는다. 고른 이름은 확인 창에 전부 보여야 한다(전부 업그레이드는 예외).
+- `sudo`는 전역 폴더에 쓸 수 없을 때만 붙인다. 이때 root의 npm 설정은 다를 수 있어 사용자의 `--userconfig`와 `--prefix`를 붙인다. 환경 변수로 정한 저장소는 넘어가지 않으므로, 환경을 비우고 저장소를 한 번 더 읽어 호스트가 다르면 실행하지 않는다. `sudo`의 `PATH`에 npm이 없으면 실패한다. Windows에서는 붙이지 않는다.
+- npm 자신은 지우지 않는다. 업그레이드는 한다.
+- 확인 창에 받아 올 저장소의 호스트가 나온다.
+- 이름은 `name`이나 `@scope/name`만 된다. npm은 다른 글을 폴더, 파일, 주소로 읽는다.
+- 오프라인 모드에서는 알려진 공개 저장소(`npmjs.org`, `yarnpkg.com`, GitHub·GitLab Packages, `npmmirror.com` 같은 것. 목록은 `is_public`)와 알 수 없는 저장소로 가는 확인, 검색, 설치, 업그레이드를 막는다. 사내 저장소는 그대로 쓴다. `@scope`가 없는 딸려 오는 패키지는 기본 저장소에서 받으므로, 설치와 업그레이드는 고른 패키지가 사내 저장소에 있어도 기본 저장소가 공개된 곳이거나 알 수 없으면 막는다. 딸려 오는 것이 하나도 없어도 막는다(미리 알 수 없다). 확인 창의 "저장소"에도 기본 저장소가 함께 나오고, 공개된 곳이 앞에 온다. 딸려 오는 패키지가 또 다른 `@scope`의 저장소나 git·URL 주소를 쓰는 경우는 알 수 없다. Windows에서는 winget을 빼고 npm으로 연다.
 
 ### 명령 (`packages_change.rs`)
 
@@ -207,6 +233,7 @@
 | apt | `dpkg-query`, `apt list --upgradable` | `*-security` 저장소의 새 버전. 더 새로운 일반 업데이트가 가리면 빠질 수 있다 |
 | dnf | `rpm -qa`, `dnf -q --setopt=*.skip_if_unavailable=False updateinfo list --security` (빈 답은 "다 검사하지 못함") | 저장소의 보안 공지 |
 | winget | 없음 | 지원하지 않음 |
+| npm | 없음 | 지원하지 않음 (`npm audit`는 전역 패키지를 보지 않는다) |
 
 - brew의 `fixed_versions`는 대부분 커밋 해시다(2026-12-26, ffmpeg 등으로 확인). 점이 있는 것만 설명에 "수정 X"로 적고 새 버전 칸에는 쓰지 않는다. 설명은 8000자까지이고, 자세히 칸에 다 들어가지 않으면 잘린다(건수는 앞에 적는다).
 - 실패, 알아보지 못한 줄, 검사하지 못한 패키지, 색인 없음은 "찾지 못함"으로 보이지 않는다.
@@ -230,6 +257,7 @@
 | `packages_change.rs` | 바꾸는 명령, 거절, 보일 글 (순수 함수) |
 | `packages_search.rs` | 검색 명령, 파서, 순서 (순수 함수) |
 | `packages_winget.rs` | winget의 표 |
+| `packages_npm.rs` | npm의 명령과 답, 저장소의 호스트 |
 | `packages_run.rs` | `Runner`(이 컴퓨터, 서버, 시험용 `Unavailable`), 목록 읽기, 검색, 서버의 `ssh -t` |
 | `packages_view.rs` | 창 |
 | `packages_ask.rs` | 확인에 필요한 것 알아내기(작업 스레드), 확인 창의 줄 |

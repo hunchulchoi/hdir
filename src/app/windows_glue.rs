@@ -40,7 +40,7 @@ impl App {
             self.alias_view.is_some(),
             self.props.open.is_some(),
             self.server_ui.form.is_some(),
-            self.cron_form.is_some() || self.git_write.form.is_some(),
+            self.cron_form.is_some() || self.env_form.is_some() || self.git_write.form.is_some(),
         ]
         .iter()
         .rev()
@@ -76,6 +76,7 @@ impl App {
             Kind::Docker => self.docker.as_ref().is_some_and(DockerPane::typing),
             Kind::Services => self.services.as_ref().is_some_and(ServicesPane::typing),
             Kind::Packages => self.packages.as_ref().is_some_and(PackagesPane::typing),
+            Kind::Env => self.env.as_ref().is_some_and(EnvPane::typing),
             Kind::Monitor => self.monitor.as_ref().is_some_and(|p| p.typing_now()),
             Kind::Cron | Kind::DiskUsage => false,
         }) || self.open_tool_log().is_some_and(FollowPane::typing)

@@ -487,7 +487,7 @@ fn another_load_does_not_undo_the_hidden_files_of_a_goto_it_replaced() {
 
 /// Every `cd` look-up hangs until something is sent to the returned sender;
 /// the counter is how many were started.
-fn hang_cd(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+pub(super) fn hang_cd(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let rx = std::sync::Mutex::new(rx);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -502,14 +502,14 @@ fn hang_cd(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
     (tx, calls)
 }
 
-fn cd_no_wait(app: &mut App, cmd: &str) {
+pub(super) fn cd_no_wait(app: &mut App, cmd: &str) {
     press(app, KeyCode::Char(':'));
     type_str(app, cmd);
     press(app, KeyCode::Enter);
 }
 
 /// The held look-up answers; wait until it was taken and the loads are done.
-fn answer_cd(app: &mut App, release: &std::sync::mpsc::Sender<()>) {
+pub(super) fn answer_cd(app: &mut App, release: &std::sync::mpsc::Sender<()>) {
     release.send(()).unwrap();
     let start = Instant::now();
     while app.cd_waiting() {

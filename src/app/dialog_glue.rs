@@ -325,6 +325,18 @@ impl App {
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
+        if let PendingAction::NewVersion(new) = act
+            && !new.takes(&key, now_ms, burst)
+        {
+            // (what is only typed on needs no word)
+            if !burst && update_glue::NewVersion::answers(&key) {
+                self.status = Some(crate::tr!(
+                    "창이 막 떠서 키를 넘김 · 잠시 뒤 다시 누르세요",
+                    "Key ignored: the window has just come · press it again in a moment"
+                ));
+            }
+            return;
+        }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
         let is_update = matches!(act, PendingAction::Update(_));
         // a key read together with others is part of a paste, not a decision
@@ -368,7 +380,11 @@ impl App {
             result == DialogResult::Chosen(0) && matches!(dlg, Dialog::Choice { danger: true, .. });
         // nor is a command of which only a part shows
         let cut_command = result == DialogResult::Chosen(0)
-            && matches!(act, PendingAction::RunAlias { .. })
+            && match act {
+                PendingAction::RunAlias { .. } => true,
+                PendingAction::NewVersion(new) => new.runs(),
+                _ => false,
+            }
             && !dialog::shows_whole(dlg, seen);
         if (red_yes || (is_update && result == DialogResult::Confirmed))
             && !dialog::can_answer_in(dlg, seen)
@@ -780,6 +796,10 @@ impl App {
                 self.run_cron_write(*change)
             }
             (PendingAction::CronDelete(_), _) => {}
+            (PendingAction::EnvDelete(change), DialogResult::Chosen(0)) => {
+                self.run_env_write(*change)
+            }
+            (PendingAction::EnvDelete(_), _) => {}
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
                 self.clear_failures(seen)
             }
@@ -974,6 +994,7 @@ impl App {
                     self.pending_update = Some(job);
                 }
             }
+            (PendingAction::NewVersion(new), result) => self.answer_new_version(new, &result),
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
             (PendingAction::ExtractLarge, result) => {

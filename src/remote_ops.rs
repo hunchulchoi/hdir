@@ -427,6 +427,55 @@ fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Whether a remote path (or its symlink target on the server) names a secret
+/// `.env` file. Call only on worker threads when `mask_env` is enabled.
+///
+/// When `known_symlink` is `true` (the panel listing already reported
+/// `EntryKind::Symlink`), an unresolved or failed symlink lookup fails closed
+/// (`true`).
+pub fn is_secret_env_remote(s: &RemoteSession, path: &Path, known_symlink: bool) -> bool {
+    if crate::env_guard::is_secret_env_path(path) {
+        return true;
+    }
+    if !known_symlink {
+        return false;
+    }
+    let bytes = remote_bytes(path.as_os_str());
+    match s.exec(&crate::remote::resolve_link_cmd(&bytes)) {
+        Ok(out) if out.code == Some(0) => {
+            let target = String::from_utf8_lossy(&out.stdout);
+            let target = target.trim_end_matches(['\r', '\n']);
+            if target.is_empty() {
+                // Known symlink but target could not be determined -> fail closed.
+                true
+            } else {
+                crate::env_guard::is_secret_env_path(Path::new(target))
+            }
+        }
+        // Unresolved symlink (`LINK_UNRESOLVED`) or failed lookup on a known symlink -> fail closed.
+        _ => true,
+    }
+}
+
+/// Like [`is_secret_env_remote`] when the caller does not know whether `path`
+/// is a symlink (for example, any remote F3/Enter/Open-with/search-hit viewer).
+/// Any non-zero exit or SSH error fails closed (`true`).
+pub fn is_secret_env_remote_probe(s: &RemoteSession, path: &Path) -> bool {
+    if crate::env_guard::is_secret_env_path(path) {
+        return true;
+    }
+    let bytes = remote_bytes(path.as_os_str());
+    match s.exec(&crate::remote::resolve_link_cmd(&bytes)) {
+        Ok(out) if out.code == Some(0) => {
+            let target = String::from_utf8_lossy(&out.stdout);
+            let target = target.trim_end_matches(['\r', '\n']);
+            !target.is_empty() && crate::env_guard::is_secret_env_path(Path::new(target))
+        }
+        // Any non-zero exit (including `LINK_UNRESOLVED` or command/SSH failure) fails closed.
+        _ => true,
+    }
+}
+
 /// Read the head of a remote file (or summarize a directory) like the local
 /// preview does: at most `limits.max_bytes` (+3 so a split character can be
 /// completed) cross the wire, then [`preview::classify_with`] decides.

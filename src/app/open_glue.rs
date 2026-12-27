@@ -209,6 +209,17 @@ impl App {
     /// goes wrong is said with the address, which can be opened by hand.
     pub(super) fn open_readme_in_browser(&mut self) {
         let url = crate::README_URL;
+        if self.settings.offline {
+            let said = config::offline_msg(crate::i18n::t(
+                "GitHub를 열지 않음. 내장 README는 도움말의 F2나 \\ v ?",
+                "GitHub is not opened. The built-in README: F2 in the help, or \\ v ?",
+            ));
+            if let Some(v) = self.viewer.as_mut() {
+                v.notice = Some(said.clone());
+            }
+            self.status = Some(said);
+            return;
+        }
         let failed = move |e: &str| {
             crate::tr!(
                 "브라우저를 열지 못함 ({e}): {url}",

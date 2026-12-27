@@ -686,6 +686,26 @@ pub(crate) fn preview_cmd_capped(os: &RemoteOs, path: &[u8], max: usize, cap: us
     ])
 }
 
+/// Exit code of [`resolve_link_cmd`] when `path` is a symlink whose target
+/// could not be resolved (fail-closed for `.env` masking).
+pub const LINK_UNRESOLVED: i32 = 2;
+
+/// Resolve a remote symlink target (full chain via `readlink -f`) on POSIX
+/// servers. Exits 0 with empty stdout when `path` is not a symlink; prints the
+/// canonical target path (one line) and exits 0 when resolved; exits
+/// [`LINK_UNRESOLVED`] when `path` is a symlink whose full chain cannot be
+/// resolved (including servers without `readlink -f`), so callers fail closed.
+pub fn resolve_link_cmd(path: &[u8]) -> Vec<u8> {
+    let q = sh_quote(path);
+    cat(&[
+        b"if [ -L ",
+        &q,
+        b" ]; then readlink -f -- ",
+        &q,
+        format!(" 2>/dev/null || exit {LINK_UNRESOLVED}; fi").as_bytes(),
+    ])
+}
+
 pub fn mkdir_cmd(path: &[u8]) -> Vec<u8> {
     cat(&[b"mkdir -- ", &sh_quote(path)])
 }

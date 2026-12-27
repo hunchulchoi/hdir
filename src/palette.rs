@@ -48,7 +48,7 @@ pub fn offer(action: Action) -> Offer {
         | Aliases | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | PanelCount | FollowLog | DiskUsage | Monitor
-        | SystemMonitor | Docker | Services | Packages | Cron | Git | FailureLog | Readme
+        | SystemMonitor | Docker | Services | Packages | Cron | Env | Git | FailureLog | Readme
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
@@ -59,11 +59,11 @@ pub fn offer(action: Action) -> Offer {
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
         | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
-        | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext
-        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel
-        | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull | EmptyTrash
-        | SelectOlder => Offer::No,
+        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson
+        | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
+        | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
+        | AddPair | AddPairLabeled | FeedPanel | SearchRegex | SearchCase | FollowPause
+        | FollowFilter | FollowFull | EmptyTrash | SelectOlder => Offer::No,
     }
 }
 
@@ -155,6 +155,7 @@ pub const ORDER: &[Action] = &{
         Services,
         Packages,
         Cron,
+        Env,
         Git,
         FailureLog,
         Readme,
@@ -605,6 +606,7 @@ mod tests {
             Services,
             Packages,
             Cron,
+            Env,
             Git,
             FailureLog,
             Readme,
@@ -643,6 +645,7 @@ mod tests {
             ToggleEqual,
             ToggleMarkdown,
             ToggleJson,
+            ToggleEnvMask,
             Expand,
             Collapse,
             ExpandAll,

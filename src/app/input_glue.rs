@@ -106,11 +106,16 @@ impl App {
                 self.drop_esc_hint();
             }
         }
+        let docker = self.docker_place_waits();
         // (a modifier alone does nothing yet)
         let cancelled = key.kind != KeyEventKind::Release
             && !matches!(key.code, KeyCode::Modifier(_))
             && !self.fail_box_takes(&key)
             && self.cancel_cd_on_input();
+        // (Esc for the question of `o` is not for its window too)
+        if cancelled && docker && key.code == KeyCode::Esc {
+            return;
+        }
         self.handle_user_key(key);
         self.git_question_waits();
         self.keep_tool_size();
@@ -189,6 +194,7 @@ impl App {
             || self.follow_full()
             || self.tool_window().is_some()
             || self.cron_form.is_some()
+            || self.env_form.is_some()
             || self.git_write.form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
@@ -292,6 +298,10 @@ impl App {
         }
         if self.cron_form.is_some() {
             self.handle_cron_form_key(key);
+            return;
+        }
+        if self.env_form.is_some() {
+            self.handle_env_form_key(key);
             return;
         }
         // drawn over everything but a dialog, so it takes keys before the rest

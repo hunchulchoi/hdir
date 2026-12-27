@@ -717,6 +717,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "예약 작업 (crontab 보기·추가·편집·켜기·끄기)",
             "Scheduled jobs (view, add, edit, switch crontab entries)",
         ),
+        Action::Env => (
+            ".env 관리 (환경 변수 보기·추가·편집·주석)",
+            ".env manager (view, add, edit, toggle env vars)",
+        ),
         Action::Git => (
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
@@ -792,6 +796,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Formatted / source (Markdown)",
         ),
         Action::ToggleJson => ("JSON 로그 보기 전환", "Toggle JSON log view"),
+        Action::ToggleEnvMask => ("값 가리기 / 보기 (.env)", "Hide / show values (.env)"),
         Action::Expand => ("펼치기", "Expand"),
         Action::Collapse => ("접기 / 상위", "Collapse / up"),
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),
@@ -854,6 +859,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Services => t("서비스", "Services"),
         Context::Packages => t("패키지", "Packages"),
         Context::Cron => t("예약 작업", "Scheduled jobs"),
+        Context::Env => ".env",
         Context::Git => "Git",
         Context::Shell => t("패널 셸", "Panel shell"),
         Context::Favorites => t("즐겨찾기", "Favorites"),
@@ -1273,8 +1279,8 @@ pub(crate) fn update_section(leader: &Leader) -> Section {
             "At start and every 6 hours the newest version number is read (https).",
         ),
         t(
-            "새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
-            "A newer one is told once on the status line and marked as ↑version.",
+            "새 버전이 있으면 창으로 알리고 화면에 ↑버전을 남깁니다.",
+            "A newer one is told in a window and marked as ↑version.",
         ),
         update.as_str(),
         t(

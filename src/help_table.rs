@@ -970,13 +970,14 @@ mod tests {
         }
     }
 
-    const VIEWS: [Context; 11] = [
+    const VIEWS: [Context; 12] = [
         Context::Search,
         Context::Cleanup,
         Context::Docker,
         Context::Services,
         Context::Packages,
         Context::Cron,
+        Context::Env,
         Context::Git,
         Context::Shell,
         Context::Favorites,

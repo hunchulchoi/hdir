@@ -99,6 +99,12 @@ impl App {
                 self.press_key(key);
                 return true;
             }
+            Some((Spot::Load, _)) if left && self.files_take_presses() => {
+                self.back_to_files();
+                // (the load is this computer's, also beside a server's panel)
+                self.toggle_monitor_of(None);
+                return true;
+            }
             // (another window may have come since the picture was drawn)
             Some((&Spot::Key { code, of }, _)) if left && settled() => {
                 let there = if self.fail_box_visible() {
@@ -124,8 +130,13 @@ impl App {
                     return false;
                 };
                 self.press_key(KeyEvent::from(KeyCode::Enter));
-                if let Some((dialog, _)) = &mut self.dialog {
-                    dialog.refused(before, of);
+                match &mut self.dialog {
+                    // passed over: none of its buttons stays chosen for Enter
+                    Some((dialog, PendingAction::NewVersion(_))) => {
+                        dialog.choose(before, of);
+                    }
+                    Some((dialog, _)) => dialog.refused(before, of),
+                    None => {}
                 }
                 return true;
             }
@@ -455,12 +466,12 @@ impl App {
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.last_input = Some((self.mono)());
                 let Some(held) = &mut self.mouse.held else {
                     return Some(false);
                 };
                 // (the next picture shows how far it goes)
                 held.to = Some(at);
-                self.last_input = Some((self.mono)());
                 Some(true)
             }
             MouseEventKind::Up(_) => Some(false),
@@ -500,7 +511,7 @@ impl App {
     }
 
     /// Is nothing over the files and what is beside them?
-    fn files_take_presses(&self) -> bool {
+    pub(crate) fn files_take_presses(&self) -> bool {
         let side = |kind| self.tool_beside() == Some(kind);
         !self.over_the_files()
             && self.viewer.is_none()

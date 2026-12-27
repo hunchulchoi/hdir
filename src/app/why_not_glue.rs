@@ -187,6 +187,21 @@ impl App {
                 )
                 .into()
             }),
+            Env if self.tool_only_toggles(Kind::Env) => None,
+            Env if in_trash => Some(
+                t(
+                    "휴지통에서는 .env 창을 열 수 없음",
+                    "Cannot open the .env window in the trash",
+                )
+                .into(),
+            ),
+            Env => (!matches!(here.location, Location::Local)).then(|| {
+                t(
+                    "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
+                    "Only in a folder of this computer (no server, archive or list)",
+                )
+                .into()
+            }),
             OpenIde if here.is_list() => Some(
                 t(
                     "검색 결과 목록에서는 IDE를 열 수 없음",
@@ -243,7 +258,7 @@ impl App {
             Services if self.tool_only_toggles(Kind::Services) => None,
             Packages if self.tool_only_toggles(Kind::Packages) => None,
             Cron if self.tool_only_toggles(Kind::Cron) => None,
-            Docker | Services | Packages | Cron => self.why_disconnected(),
+            Packages | Docker | Services | Cron => self.why_disconnected(),
 
             // the screen
             QuickView => (self.mode == Mode::Dev).then(|| {
@@ -308,9 +323,9 @@ impl App {
             | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
             | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
             | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson
-            | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search
-            | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
-            | AddPairLabeled => Some(not_here()),
+            | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
+            | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
+            | AddPair | AddPairLabeled => Some(not_here()),
         }
     }
 

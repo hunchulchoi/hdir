@@ -35,6 +35,7 @@ use work::{Hands, Work, or_not_run};
 use crate::cron_view::{CronForm, CronPane};
 use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
+use crate::env_view::{EnvForm, EnvPane};
 use crate::follow_view::{self, FollowPane};
 use crate::git_view::GitPane;
 use crate::help_table;
@@ -238,6 +239,9 @@ pub enum PendingAction {
     },
     /// Run the commands that install a newer hdir.
     Update(update_glue::UpdateJob),
+    /// The window that tells of a new version by itself: the commands (none
+    /// where they cannot run from here), later, or never.
+    NewVersion(update_glue::NewVersion),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// Alt+F5: archive destination path input.
@@ -347,6 +351,7 @@ pub enum PendingAction {
     },
     /// The delete of a crontab job, to be answered.
     CronDelete(Box<crate::cron_view::Change>),
+    EnvDelete(Box<crate::env_view::Change>),
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -545,6 +550,9 @@ enum MenuKind {
         /// Set when `path` is on a remote host.
         session: Option<Arc<RemoteSession>>,
     },
+    /// Where a container comes from (`o` in the Docker window), parallel to
+    /// the menu items.
+    DockerPlaces(Vec<crate::docker_places::Place>),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -1012,11 +1020,13 @@ pub struct PreviewTarget {
     pub path: PathBuf,
     pub session: Option<Arc<RemoteSession>>,
     archive: Option<ArchiveItem>,
+    pub is_symlink: bool,
 }
 
 impl PartialEq for PreviewTarget {
     fn eq(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.is_symlink == other.is_symlink
             && match (&self.session, &other.session) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1546,8 +1556,9 @@ enum BgResult {
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
     Settings(Box<Settings>, bool),
-    /// A reload of a config that can not be read or parsed.
-    SettingsKept(config::Unread),
+    /// A reload of a config that can not be read or parsed, and whether it
+    /// may turn the offline mode on.
+    SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -1571,12 +1582,16 @@ enum BgResult {
     LocalGoto(Result<crate::goto::Landing, String>),
 }
 
+/// Result produced by a viewer-loading worker thread (content, skipped lines,
+/// whether the target or its resolved local symlink is a secret `.env` file,
+/// and any precomputed masked lines built off the UI thread).
+pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::MaskedEnv>);
+
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
 /// Closing the viewer or starting another load drops the receiver, so a late
 /// result of an abandoned load has nowhere to go.
 struct ViewerLoad {
-    /// What was read, and how many lines of the file come before it.
-    rx: Receiver<(Preview, usize)>,
+    rx: Receiver<ViewerLoaded>,
 }
 
 /// A short blocking filesystem operation (trash, undo) running on a worker
@@ -1952,6 +1967,10 @@ pub struct App {
     /// Named in front of the Classic F-key bar; none until
     /// [`App::enable_host_info`], so tests look the same on every computer.
     pub(crate) host: Option<crate::host_name::Host>,
+    /// How busy it is, beside the name.
+    pub(crate) top_load: crate::top_load::TopLoad,
+    /// See [`App::only_the_load_changed`].
+    pub(crate) cat_only: bool,
     /// Owner names for the bottom bar, none asked for until then either.
     pub(crate) owners: crate::host_name::Owners,
     /// Resolves the setting; the real terminal check, a stub in tests.
@@ -1960,7 +1979,7 @@ pub struct App {
     /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
     icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
-    truecolor: bool,
+    pub(crate) truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
     pub screen: Option<TextScreen>,
     /// `($VISUAL, $EDITOR)` as read at startup; tests inject values.
@@ -2069,6 +2088,14 @@ pub struct App {
     /// This computer's cron (`None`: the real `crontab`), and where replaced
     /// crontabs are kept.
     pub cron_local: Option<Arc<dyn crate::cron_run::Runner>>,
+    /// The `.env` manager window (`HDIR-439`).
+    pub env: Option<EnvPane>,
+    /// The add / edit modal form over the `.env` window.
+    pub env_form: Option<EnvForm>,
+    /// `.env` writes still running after the `.env` window was closed.
+    env_orphans: Vec<crate::env_view::PendingWrite>,
+    /// Runner for `.env` reads/writes; tests may inject a fake (`None`: local disk).
+    pub env_local: Option<Arc<dyn crate::env_run::EnvRunner>>,
     pub cron_backups: Option<PathBuf>,
     /// The Git pane, in the inactive panel's half.
     pub git: Option<GitPane>,
@@ -2131,7 +2158,7 @@ pub struct App {
     probe_next: Option<ProbeReq>,
     probe_gen: u64,
     /// Results of background spawns, shown by `tick`.
-    spawn_tx: Sender<String>,
+    pub(crate) spawn_tx: Sender<String>,
     /// What the clipboard can use here (SSH, tmux, OS command).
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
@@ -2367,6 +2394,8 @@ pub struct App {
     /// that is acted on.
     place_asked: Vec<(PathBuf, Instant)>,
     place_wanted: Option<PlaceChoice>,
+    /// The goto on its way is one of the Docker window's (`o`).
+    docker_goes: bool,
     pub place_check: PlaceCheck,
     pub cd_lookup: CdLookup,
     pub cd_wait: Duration,
@@ -2645,6 +2674,8 @@ impl App {
             settings: config::load_settings(None),
             icons_on: false,
             host: None,
+            top_load: Default::default(),
+            cat_only: false,
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.
             icons_resolve: if cfg!(test) {
@@ -2703,6 +2734,10 @@ impl App {
             cron_form: None,
             cron_orphans: Vec::new(),
             cron_local: cron_glue::default_local(),
+            env: None,
+            env_form: None,
+            env_orphans: Vec::new(),
+            env_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
             git_reader: git_glue::default_reader(),
@@ -2883,6 +2918,7 @@ impl App {
             place_rx,
             place_asked: Vec::new(),
             place_wanted: None,
+            docker_goes: false,
             pair_tx,
             pair_rx,
             pair_wanted: None,
@@ -3258,9 +3294,11 @@ mod cron_glue;
 mod delete_glue;
 mod dialog_glue;
 mod docker_glue;
+mod docker_places_glue;
 mod draw_glue;
 mod du_glue;
 mod edit_glue;
+mod env_glue;
 mod fail_glue;
 mod faillog_glue;
 mod fav_glue;

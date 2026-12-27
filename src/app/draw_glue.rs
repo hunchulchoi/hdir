@@ -1,12 +1,15 @@
 //! Drawing the whole screen.
 
 use super::*;
+use crate::host_name::Top;
+use ratatui::style::Color;
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         // (what another picture on this thread noted is not of this one)
         crate::spots::take();
         self.draw_all(frame);
+        self.top_load.end_picture();
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.draw_chosen(frame);
@@ -338,8 +341,17 @@ impl App {
                 self.draw_tool_window(frame, kind, &notice);
             }
         } else {
-            let host = self.host.as_ref().filter(|_| self.settings.ui.show_host);
-            ui::draw_hosted(frame, &view, host, &self.owners);
+            let set = &self.settings.ui;
+            let own = |c: Option<Color>| match self.truecolor {
+                true => c,
+                false => c.map(crate::theme::to_256),
+            };
+            let top = Top {
+                host: self.host.as_ref().filter(|_| set.show_host),
+                load: (self.top_load.runs()).then_some((&self.top_load, set.show_load)),
+                colors: (own(set.host_fg), own(set.host_bg)),
+            };
+            ui::draw_hosted(frame, &view, &top, &self.owners);
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
                 pane.colours = self.settings.log_colors;
                 ui::cover_side(self.mode, frame.area(), self.active);
@@ -400,6 +412,9 @@ impl App {
         }
         if let (Some(form), Some(pane)) = (&self.cron_form, &self.cron) {
             crate::cron_view::render_form(frame, form, pane, &self.theme);
+        }
+        if let Some(form) = &self.env_form {
+            crate::env_view::render_form(frame, form, &self.theme);
         }
         if let Some(open) = self.git_write.form.as_mut() {
             crate::git_forms::render(frame, &mut open.form, &self.theme);

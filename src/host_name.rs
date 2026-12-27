@@ -4,7 +4,9 @@
 
 use crate::owner::{OwnerName, OwnerNames};
 use crate::panel::Entry;
+use crate::top_load::{Form, LoadStyle, TopLoad};
 use crate::ui::{fit_width, fkey_bodies};
+use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
 /// Widest the computer name and an owner name are drawn.
@@ -110,16 +112,45 @@ fn keys_fit(width: usize, taken: usize, keys: &[(String, String)]) -> bool {
         .all(|((k, l), (today, left))| (k.width() + l.width()).min(today) <= left)
 }
 
-/// The text of the cell in front of the F-key bar `keys` on a screen `width`
-/// wide: OS and name, the name alone, or `None` when there is no room.
-pub fn cell(host: &Host, width: usize, keys: &[(String, String)]) -> Option<String> {
+/// What stands in front of the F-key bar.
+#[derive(Default)]
+pub struct Top<'a> {
+    pub host: Option<&'a Host>,
+    pub load: Option<(&'a TopLoad, LoadStyle)>,
+    /// Text and background; `None`: the theme's.
+    pub colors: (Option<Color>, Option<Color>),
+}
+
+/// The cells in front of the F-key bar `keys` on a screen `width` wide: the
+/// text of the name's, and the form of the load's. The first of the list that
+/// leaves the keys all they show: the load rather than the OS, and the OS
+/// again where there is room for it but not for a load.
+pub fn cells(
+    host: Option<&Host>,
+    load: impl Fn(Form) -> usize,
+    width: usize,
+    keys: &[(String, String)],
+) -> (Option<String>, Option<Form>) {
+    let long = host.map(|h| format!(" {} {} ", h.os, h.name));
+    let short = host.map(|h| format!(" {} ", h.name));
+    let (full, small) = (Some(Form::Full), Some(Form::Small));
+    let loads = |form| load(form) > 0;
     [
-        format!(" {} {} ", host.os, host.name),
-        format!(" {} ", host.name),
+        (&long, full),
+        (&short, full),
+        (&long, small),
+        (&short, small),
+        (&long, None),
+        (&short, None),
     ]
     .into_iter()
-    // one more column for the divider
-    .find(|text| keys_fit(width, text.width() + 1, keys))
+    .filter(|(_, form)| form.is_none_or(loads))
+    .find(|(name, form)| {
+        // one more column for each divider
+        let name = name.as_ref().map_or(0, |t| t.width() + 1);
+        keys_fit(width, name + form.map_or(0, |f| load(f) + 1), keys)
+    })
+    .map_or((None, None), |(name, form)| (name.clone(), form))
 }
 
 /// An owner name as the bottom bar shows it.
@@ -190,6 +221,20 @@ impl crate::app::App {
     pub fn enable_host_info(&mut self) {
         self.set_host(Host::this());
         self.owners.follow = true;
+        self.top_load = TopLoad::this_computer();
+    }
+
+    /// All that the last tick changed is the computer's load in the top row:
+    /// a picture that says nothing a key could be the answer to.
+    pub fn only_the_load_changed(&self) -> bool {
+        self.cat_only
+    }
+
+    /// The cell with the computer's load: what was measured, the cat's step.
+    pub(crate) fn tick_top_load(&mut self) -> bool {
+        let still = !self.files_take_presses();
+        let now = (self.mono)();
+        self.top_load.tick(now, self.settings.ui.show_load, still)
     }
 
     /// Replace the computer named in front of the F-key bar.
