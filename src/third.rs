@@ -153,6 +153,93 @@ pub fn context_commands(
     rows
 }
 
+/// Maximum number of completion candidates shown at once in the info column.
+const INFO_CAND_ROWS: usize = 10;
+
+/// Rows for the info column while typing in the quick filter (`Ctrl+F` / `\ f`)
+/// or the pattern selection dialog (`+` / `-`). Usual file commands and leader
+/// rows are omitted because those keys are text while typing.
+pub fn filter_help_rows(
+    select_dialog: bool,
+    candidates: Option<(&[crate::filter_complete::FilterCand], Option<usize>, usize)>,
+) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    if let Some((items, selected, total)) = candidates
+        && !items.is_empty()
+    {
+        let start = selected
+            .map(|s| s.saturating_sub(INFO_CAND_ROWS / 2))
+            .unwrap_or(0)
+            .min(items.len().saturating_sub(INFO_CAND_ROWS));
+        let end = (start + INFO_CAND_ROWS).min(items.len());
+        for (idx, cand) in items.iter().enumerate().take(end).skip(start) {
+            let mark = if selected == Some(idx) { "▸" } else { " " };
+            rows.push((mark.to_string(), cand.display.clone()));
+        }
+        let left_out = total.saturating_sub(end - start);
+        if left_out > 0 {
+            rows.push((
+                format!("+{left_out}"),
+                t("더 있음 (Tab 순환)", "more (Tab to cycle)").into(),
+            ));
+        }
+    }
+
+    rows.push((
+        "Tab".into(),
+        t("자동완성 / 다음 후보", "Complete / next").into(),
+    ));
+    rows.push(("Shift+Tab".into(), t("이전 후보", "Previous").into()));
+    rows.push((
+        "Enter".into(),
+        t("적용 (후보 열림: 확정)", "Apply (or accept)").into(),
+    ));
+    rows.push((
+        "Esc".into(),
+        if select_dialog {
+            t("닫기 (후보 열림: 후보 닫기)", "Close (or close list)").into()
+        } else {
+            t("필터 해제 (후보 열림: 후보 닫기)", "Clear (or close list)").into()
+        },
+    ));
+    if !select_dialog {
+        rows.push(("↑↓".into(), t("목록 이동", "Move cursor").into()));
+    }
+    rows.push((
+        "ext:".into(),
+        t("확장자 (ext:rs,toml)", "Extensions (ext:rs,toml)").into(),
+    ));
+    rows.push((
+        "kind:".into(),
+        t("종류 (kind:dir, kind:file)", "Kind (kind:dir, kind:file)").into(),
+    ));
+    rows.push((
+        ">10M".into(),
+        t("크기 (> >= < <= = K/M/G/T)", "Size (> >= < <= = K/M/G/T)").into(),
+    ));
+    rows.push((
+        "newer:".into(),
+        t(
+            "수정 시각 (newer:7d, older:30d)",
+            "Modified (newer:7d, older:30d)",
+        )
+        .into(),
+    ));
+    rows.push((
+        "* ? /".into(),
+        t("와일드카드, 끝 / 폴더만", "Wildcards, trailing / dirs").into(),
+    ));
+    rows.push((
+        ";".into(),
+        t(
+            "여러 조건 (OR) · 공백 (AND)",
+            "Multiple terms (OR) · space (AND)",
+        )
+        .into(),
+    ));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

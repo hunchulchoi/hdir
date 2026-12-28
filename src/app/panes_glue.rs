@@ -187,6 +187,12 @@ impl App {
 
     /// The `(key, label)` rows of the info column.
     pub(super) fn third_commands(&self) -> Vec<(String, String)> {
+        if self.filter_input.is_some() {
+            return crate::third::filter_help_rows(false, self.filter_completion_view(false));
+        }
+        if matches!(self.dialog, Some((_, PendingAction::SelectPattern { .. }))) {
+            return crate::third::filter_help_rows(true, self.filter_completion_view(true));
+        }
         crate::third::context_commands(
             &self.settings.keymap,
             &self.settings.leader,

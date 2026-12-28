@@ -243,7 +243,7 @@ fn parse_size(s: &str) -> Option<(u64, u64)> {
 }
 
 /// The multiplier of a size unit (`k`, `MB`, `GiB`, none = bytes).
-fn size_unit(unit: &str) -> Option<u64> {
+pub(crate) fn size_unit(unit: &str) -> Option<u64> {
     Some(match unit.to_ascii_lowercase().as_str() {
         "" | "b" => 1,
         "k" | "kb" | "kib" => 1 << 10,
@@ -337,8 +337,12 @@ fn condition(word: &str) -> Option<Result<Word, String>> {
     }
 }
 
-fn is_condition_word(word: &str) -> bool {
+pub(crate) fn is_condition_word(word: &str) -> bool {
     condition(word).is_some()
+}
+
+pub(crate) fn is_bare_size_word(word: &str) -> bool {
+    parse_size_cond(word).is_ok() && word.ends_with(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 impl Rule {
@@ -419,9 +423,7 @@ impl Rule {
                             }
                             Word::Cond(c) => {
                                 // only a bare number lacks its unit
-                                if matches!(c, Cond::Size(..))
-                                    && word.ends_with(|c: char| c.is_ascii_digit() || c == '.')
-                                {
+                                if matches!(c, Cond::Size(..)) && is_bare_size_word(word) {
                                     after_size = Some(word);
                                 }
                                 conds.push(c);
