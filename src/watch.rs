@@ -339,7 +339,10 @@ impl NetPace {
         self.pace.set_limits(start, cap);
         if ok {
             self.failures = 0;
-            return self.pace.next(scan);
+            let wait = self.pace.next(scan);
+            // the cap is for looks of seconds: a folder that always takes
+            // minutes is left alone for three times as long
+            return wait.max(self.pace.usual().saturating_mul(3));
         }
         // a failed look says nothing about how long a look takes
         self.failures = self.failures.saturating_add(1);
@@ -356,7 +359,8 @@ struct NetLook {
     wait: Duration,
     /// The last listing that could be read.
     last: Option<u64>,
-    /// A look failed before any could read: what the panel shows is unknown.
+    /// What the panel shows is unknown: a look failed, so a reload may have
+    /// failed too and left its error, or none could be made yet.
     missed: bool,
 }
 
@@ -372,7 +376,8 @@ impl NetLook {
     }
 
     /// Look once; `true` when the panel should read the folder again. A look
-    /// that fails says nothing: the next one is only later.
+    /// that fails says nothing: the next one is only later, and the first that
+    /// can read again has the panel read too, changed or not.
     fn step(&mut self, job: &WatchJob) -> bool {
         let Some(claim) = job.net.looking.claim(&job.path) else {
             // another look at it is still out: no look, so no failure either,
@@ -386,15 +391,12 @@ impl NetLook {
         drop(claim);
         self.wait = self.pace.next(started.elapsed(), seen.is_some());
         let Some(seen) = seen else {
-            self.missed |= self.last.is_none();
+            self.missed = true;
             return false;
         };
-        let changed = match self.last {
-            Some(last) => last != seen,
-            None => self.missed,
-        };
-        self.last = Some(seen);
-        changed
+        let missed = std::mem::take(&mut self.missed);
+        let last = self.last.replace(seen);
+        missed || last.is_some_and(|last| last != seen)
     }
 }
 
@@ -1291,18 +1293,21 @@ mod poll_backend {
         pub fn next(&mut self, scan: Duration) -> Duration {
             self.looks.rotate_left(1);
             self.looks[2] = Some(scan);
+            self.usual()
+                .saturating_mul(30)
+                .clamp(self.min, self.max)
+                .max(scan.saturating_mul(3).min(self.max))
+        }
+
+        /// The quickest of the last three looks; zero before the third.
+        pub fn usual(&self) -> Duration {
             // (None, a look that has not been made, is less than any time)
-            let usual = self
-                .looks
+            self.looks
                 .iter()
                 .min()
                 .copied()
                 .flatten()
-                .unwrap_or_default();
-            usual
-                .saturating_mul(30)
-                .clamp(self.min, self.max)
-                .max(scan.saturating_mul(3).min(self.max))
+                .unwrap_or_default()
         }
     }
 
@@ -1836,6 +1841,20 @@ mod tests {
         assert_eq!(pace.next(secs(10), true), NET_MAX);
     }
 
+    /// A folder that always takes minutes to read (a hundred thousand files)
+    /// is not read a third of the time or more.
+    #[test]
+    fn watch_net_pace_waits_three_looks_when_every_look_is_long() {
+        let mut pace = NetPace::new(NetInterval::new(secs(5)));
+        pace.next(secs(200), true);
+        pace.next(secs(200), true);
+        assert_eq!(pace.next(secs(200), true), secs(600));
+        assert_eq!(pace.next(ms(10), true), secs(5), "quick again");
+        // one long look among quick ones is no reason to wait that long
+        assert_eq!(pace.next(secs(200), true), NET_MAX);
+        assert_eq!(pace.next(secs(200), false), NET_MAX, "nor a failed one");
+    }
+
     #[test]
     fn watch_net_pace_backs_off_after_failures_to_a_cap_and_recovers() {
         let mut pace = NetPace::new(NetInterval::new(secs(5)));
@@ -1923,7 +1942,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_net_a_failed_look_reports_nothing_and_keeps_the_last_listing() {
+    fn watch_net_a_failed_look_reports_nothing_and_the_next_good_one_does() {
         let (look, seen) = fake_look(Some(1));
         let (job, _rx) = net_job(p("/net/share"), look);
         let mut net = NetLook::new(&job);
@@ -1933,8 +1952,10 @@ mod tests {
         assert!(!net.step(&job), "the share is gone: nothing is said");
         assert_eq!(net.wait, job.net.refresh.start * 2);
         *seen.lock().unwrap() = Some(1);
-        assert!(!net.step(&job), "back as it was");
+        // a reload that failed meanwhile left its error in the panel
+        assert!(net.step(&job), "back as it was: read again");
         assert_eq!(net.wait, job.net.refresh.start);
+        assert!(!net.step(&job), "but only once");
         *seen.lock().unwrap() = None;
         assert!(!net.step(&job));
         *seen.lock().unwrap() = Some(2);
