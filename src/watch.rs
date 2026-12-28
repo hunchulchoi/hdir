@@ -106,7 +106,16 @@ impl Default for NetworkRefresh {
 pub struct NetInterval(Arc<AtomicU64>);
 
 impl NetInterval {
+    /// Never under a second, like [`NetInterval::set`].
     pub fn new(base: Duration) -> Self {
+        let interval = Self(Arc::default());
+        interval.set(base);
+        interval
+    }
+
+    /// Under the one second floor: tests poll in milliseconds.
+    #[cfg(test)]
+    fn unclamped(base: Duration) -> Self {
         let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
         Self(Arc::new(AtomicU64::new(ms)))
     }
@@ -366,7 +375,9 @@ impl NetLook {
     /// that fails says nothing: the next one is only later.
     fn step(&mut self, job: &WatchJob) -> bool {
         let Some(claim) = job.net.looking.claim(&job.path) else {
-            // another look at it is still out: no look, so no failure either
+            // another look at it is still out: no look, so no failure either,
+            // but what changes meanwhile goes unseen
+            self.missed |= self.last.is_none();
             self.wait = job.net.base.base();
             return false;
         };
@@ -1949,7 +1960,7 @@ mod tests {
         let mut w = NotifyWatcher::with_backend(backend);
         w.net.is_network = Arc::new(|_| true);
         w.net.look = look;
-        w.net.base = NetInterval::new(start);
+        w.net.base = NetInterval::unclamped(start);
         w
     }
 
@@ -2114,9 +2125,10 @@ mod tests {
             std::thread::sleep(CATCH_UP + ms(200));
             Some(1)
         });
-        let (job, rx) = net_job(p("/net/share"), look);
+        let (mut job, rx) = net_job(p("/net/share"), look);
         let (stop, stopped) = mpsc::channel::<()>();
         drop(stop); // one look, then the end
+        job.asked = Instant::now(); // as late as this test may not be
         poll_network(&job, &stopped);
         assert!(rx.try_recv().is_err(), "no extra reload");
     }
@@ -2143,7 +2155,9 @@ mod tests {
         assert!(!net.step(&job));
         assert_eq!(net.wait, secs(5), "not backed off");
         drop(other);
-        assert!(!net.step(&job), "the first look is only the baseline");
+        // what changed meanwhile went unseen: read the folder again, once
+        assert!(net.step(&job), "read again");
+        assert!(!net.step(&job));
     }
 
     #[test]
@@ -2177,6 +2191,9 @@ mod tests {
 
     #[test]
     fn watch_net_the_interval_cannot_be_set_to_a_spin() {
+        assert_eq!(NetInterval::new(Duration::ZERO).base(), secs(1));
+        assert_eq!(NetInterval::new(ms(10)).base(), secs(1));
+        assert_eq!(NetInterval::new(secs(9)).base(), secs(9));
         let interval = NetInterval::default();
         interval.set(Duration::ZERO);
         assert_eq!(interval.base(), secs(1));
