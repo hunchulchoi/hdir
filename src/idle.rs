@@ -1,5 +1,6 @@
 //! When hdir may rest: nobody has touched it for a while, so what only
-//! decorates the screen need not cost anything.
+//! decorates the screen need not cost anything, and what other computers
+//! change on the network can wait until somebody looks.
 
 use std::time::{Duration, Instant};
 

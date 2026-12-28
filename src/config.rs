@@ -529,8 +529,8 @@ pub struct UiConfig {
     pub host_bg: Option<Color>,
     /// Narrower than this shows only the active panel; 0: always two.
     pub single_panel_width: u16,
-    /// Without input for so many minutes the load beside the name rests; 0:
-    /// never.
+    /// Without input for so many minutes the load beside the name rests and
+    /// network folders are looked at seldom; 0: never.
     pub idle_rest_minutes: u16,
 }
 

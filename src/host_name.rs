@@ -235,8 +235,8 @@ impl crate::app::App {
         self.last_touch = Some((self.mono)());
     }
 
-    /// Nobody has touched hdir for `[ui] idle_rest_minutes`: what only
-    /// decorates the screen stands still.
+    /// Nobody has touched hdir for `[ui] idle_rest_minutes`: see
+    /// [`crate::idle`].
     pub fn rests(&self) -> bool {
         let last = self.last_touch.unwrap_or(self.mono_epoch);
         crate::idle::rests(last, (self.mono)(), self.settings.ui.idle_rest_minutes)
