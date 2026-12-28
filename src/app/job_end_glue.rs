@@ -460,6 +460,8 @@ impl App {
         // reported
         self.release_modifiers();
         self.note_return();
+        // (what was typed there was not seen here)
+        self.note_input();
     }
 
     /// The running job gets the answer to the question on screen, and only

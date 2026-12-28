@@ -99,6 +99,7 @@ pub mod help_table;
 pub mod host_name;
 pub mod i18n;
 pub mod icons;
+pub mod idle;
 pub mod job;
 pub mod job_window;
 pub mod jump;

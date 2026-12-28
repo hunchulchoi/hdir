@@ -974,6 +974,37 @@ fn watch_app_the_network_settings_reach_the_watcher() {
 }
 
 #[test]
+fn watch_app_network_folders_rest_until_the_first_input() {
+    use crossterm::event::Event;
+    let cfg = config_with("auto_refresh_network_seconds = 30\n");
+    let mut e = env();
+    e.app.tick();
+    let shared = e.fake.interval().expect("handed to the watcher");
+    let looks = |e: &Env| e.fake.calls().iter().filter(|c| *c == "look now").count();
+    assert_eq!(shared.base(), Duration::from_secs(5));
+    // five minutes later
+    e.app.mono = || Instant::now() + Duration::from_secs(301);
+    e.app.tick();
+    assert_eq!(shared.base(), crate::watch::NET_REST);
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    e.app.handle_event(Event::FocusGained);
+    e.app.tick();
+    assert_eq!(shared.base(), crate::watch::NET_REST);
+    assert_eq!(looks(&e), 0);
+    e.app.handle_event(Event::Key(KeyCode::Down.into()));
+    e.app.tick();
+    e.app.tick();
+    assert_eq!(shared.base(), Duration::from_secs(30));
+    assert_eq!(looks(&e), 1);
+    let calls = e.fake.calls();
+    let again = |c: &String| c.starts_with("unwatch");
+    assert!(
+        !calls.iter().any(again),
+        "no watch is made again: {calls:?}"
+    );
+}
+
+#[test]
 fn reload_is_refused_in_the_trash_view() {
     let mut e = env();
     e.app.trash_views[0] = Some(TrashView::new(e.left.clone()));
