@@ -26,14 +26,15 @@ fn powershell(host: &str) -> Command {
     c
 }
 
-/// Whether pwsh runs here. On Windows it must: the Windows gate is where
+/// Whether pwsh runs here. On Windows and on GitHub it must: that is where
 /// this integration is checked, so a missing pwsh fails instead of skipping.
 fn pwsh() -> bool {
     let ok = powershell("pwsh")
         .args(["-NoProfile", "-Command", "exit 0"])
         .output()
         .is_ok_and(|o| o.status.success());
-    assert!(ok || !cfg!(windows), "pwsh must run on Windows");
+    let must = cfg!(windows) || std::env::var_os("GITHUB_ACTIONS").is_some();
+    assert!(ok || !must, "pwsh must run here");
     ok
 }
 
@@ -45,25 +46,31 @@ fn the_powershell_of_a_test_leaves_the_shared_start_up_cache_alone() {
         eprintln!("skipped: no pwsh");
         return;
     }
-    let cache = tempfile::tempdir().unwrap();
-    let out = powershell("pwsh")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "pwsh -NoProfile -Command \"'in'\"",
-        ])
-        .env("XDG_CACHE_HOME", cache.path())
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "in");
-    let written: Vec<_> = fs::read_dir(cache.path().join("powershell"))
-        .map(|d| d.flatten().map(|f| f.file_name()).collect())
-        .unwrap_or_default();
-    let profiles = written
-        .iter()
-        .filter(|n| n.to_string_lossy().starts_with("StartupProfileData"))
-        .count();
-    assert_eq!(profiles, 0, "{written:?}");
+    let caches_written = |switch: bool| {
+        let cache = tempfile::tempdir().unwrap();
+        let mut c = powershell("pwsh");
+        if !switch {
+            c.env_remove("DOTNET_MultiCoreJitMinNumCpus");
+        }
+        // (the inner one gets what the outer one was given)
+        let inner = "pwsh -NoProfile -Command \"'in'\"";
+        let out = c
+            .args(["-NoProfile", "-Command", inner])
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "in");
+        fs::read_dir(cache.path().join("powershell"))
+            .expect("PowerShell keeps something there in any case")
+            .flatten()
+            .filter(|f| {
+                let name = f.file_name();
+                name.to_string_lossy().starts_with("StartupProfileData")
+            })
+            .count()
+    };
+    assert_ne!(caches_written(false), 0, "this is where it would be");
+    assert_eq!(caches_written(true), 0);
 }
 
 struct Env {
