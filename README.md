@@ -22,6 +22,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - [셸 통합](#셸-통합) ([명령줄 완성](#명령줄-완성-tab) · [패널에서 셸 쓰기](#패널에서-셸-쓰기))
 - [기본 키 (`mdir` 프리셋)](#기본-키-mdir-프리셋) ([키 목록 보기](#키-목록-보기-alt--ctrl-누르고-있기) · [리더 키 (`\`)](#리더-키-))
 - [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
+- [플러그인 (시험판)](#플러그인-시험판)
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
 - [GUI 창 (`hdir-gui`)](#gui-창-hdir-gui) ([macOS 앱](#macos-앱-hdirapp) · [마우스 쓰기](#창에서-마우스-쓰기) · [창에서 프로그램 쓰기](#창에서-프로그램-쓰기))
@@ -1304,6 +1305,40 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - **A `.env` against another file (`Ctrl+K`)**: the line compare shows the lines of a secret `.env` side (a link to one too) with the values hidden; a changed line is marked, not where it differs; for files compared by bytes (binary, big) it says only that they differ, without the place.
 - **Not masked**: Git pane diffs, log follow (`Shift+F3`), and the external editor (`F4`) do not mask `.env` values.
 - **Turn off**: set `mask_env = false` in `config.toml` (default `true`); reloading config clears the preview cache and updates the visible preview and any open F3 viewer immediately; an open content search starts again.
+
+## 플러그인 (시험판)
+
+도구 창을 hdir를 고치지 않고 더합니다. 아직 시험판이라 `api = 1`의 형식이 바뀔 수 있습니다.
+
+- **여는 키**: `\` `x` `+`(플러그인 목록). 명령 팔레트의 `플러그인: <제목>`은 그 표를 바로 엽니다.
+- **폴더**: `<설정 폴더>/plugins/<이름>/`에 `plugin.toml`과 프로그램을 둡니다. 설정 폴더 밖, 특히 지금 보고 있는 폴더나 저장소 안의 플러그인은 읽지 않습니다.
+- **가장 작은 예** (`plugins/hello/plugin.toml`, 다른 파일 없이 됩니다. Windows에는 `printf`가 없으니 [PowerShell 예제](examples/plugins/windows-services)를 보세요):
+
+  ```toml
+  api = 1
+  title = "인사"
+  list = ["printf", "안녕\\n세계\\n"]
+  ```
+
+- **처음 한 번 묻습니다**: 폴더와 실행할 명령을 모두 보여 줍니다. 취소가 골라져 있고, `y` 다음 Enter로 허락합니다. `plugin.toml`이나 명령이 가리키는 파일이 바뀌면 다시 묻습니다.
+- **주의: 플러그인은 내 권한으로 도는 프로그램이고 hdir는 가두지 않습니다.** 읽어 보고 믿을 수 있는 것만 넣으세요.
+- **검사**: `hdir plugin check <폴더>`는 오류와 경고, 권한, 지문에 들어가는 파일, 명령을 보여 줍니다. 아무것도 실행하지 않고 허락하지도 않습니다.
+- **예제**: [Kubernetes 파드](examples/plugins/k8s-pods)(`sh`, `kubectl`), [Windows 서비스](examples/plugins/windows-services)(PowerShell, 보기만).
+- 오프라인 모드는 플러그인에 `HDIR_OFFLINE=1`로 알려 줄 뿐입니다. 지키는지는 플러그인에 달렸습니다.
+- 서버(ssh) 패널에서 실행하기와 실시간 갱신은 안 됩니다. 자세한 것은 [docs/plugins.md](docs/plugins.md).
+
+### Plugins (experimental)
+
+A plugin adds a tool window without changing hdir. It is a trial: the format of `api = 1` may still change.
+
+- **Keys**: `\` `x` `+` lists the plugins; `Plugin: <title>` in the command palette opens its table.
+- **Folder**: `plugin.toml` and its programs in `<config folder>/plugins/<name>/`. Nothing outside the config folder is read, never a plugin in the folder or repository you are looking at. The smallest one is the example above.
+- **Asked once**: the folder and every command are shown, Cancel is selected, `y` then Enter allows. It asks again when `plugin.toml` or a file its commands name changes.
+- **A plugin is a program that runs with your rights. hdir does not confine it.** Add only what you have read and trust.
+- **Check**: `hdir plugin check <folder>` shows errors, warnings, permissions, the files of the fingerprint and the commands. It runs and allows nothing.
+- **Examples**: [Kubernetes pods](examples/plugins/k8s-pods), [Windows services](examples/plugins/windows-services) (view only).
+- Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
+- Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
 
 ## 설정
 

@@ -421,7 +421,8 @@ impl App {
     pub fn has_pending_run(&self) -> bool {
         let queued = self.pending_run.is_some()
             || self.pending_update.is_some()
-            || self.pending_packages.is_some();
+            || self.pending_packages.is_some()
+            || self.plugin_acts.screen.is_some();
         (queued && self.terminal_free()) || self.run_is_late()
     }
 
@@ -454,6 +455,8 @@ impl App {
             (job, true)
         } else if self.pending_packages.is_some() {
             return self.packages_work();
+        } else if self.plugin_acts.screen.is_some() {
+            return self.plugin_screen_work();
         } else {
             return self.update_work();
         };

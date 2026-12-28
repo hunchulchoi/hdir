@@ -442,7 +442,10 @@ impl App {
         // nor is a command of which only a part shows
         let cut_command = result == DialogResult::Chosen(0)
             && match act {
-                PendingAction::RunAlias { .. } => true,
+                // what is allowed to run must have been read whole
+                PendingAction::RunAlias { .. }
+                | PendingAction::PluginRun { .. }
+                | PendingAction::PluginAct(_) => true,
                 PendingAction::NewVersion(new) => new.runs(),
                 _ => false,
             }
@@ -913,6 +916,15 @@ impl App {
                 self.remove_failure(entry)
             }
             (PendingAction::FailLogRemove(_), _) => {}
+            (PendingAction::PluginStop(id), answer) => {
+                self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
+            }
+            (PendingAction::PluginAct(pending), answer) => {
+                self.answer_plugin_action(*pending, answer == DialogResult::Chosen(0))
+            }
+            (PendingAction::PluginRun { serial, dir, print }, answer) => {
+                self.answer_plugin(serial, dir, print, answer == DialogResult::Chosen(0))
+            }
             (PendingAction::GitTrust(yes), DialogResult::Chosen(0)) => {
                 if let Some(pane) = self.git.as_mut() {
                     pane.trust(yes.0, yes.1);

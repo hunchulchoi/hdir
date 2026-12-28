@@ -137,6 +137,11 @@ mod english_ui;
 #[path = "fail_tests.rs"]
 mod failed_work;
 
+#[path = "plugin_action_tests.rs"]
+mod plugin_action_tests;
+#[path = "plugin_tests.rs"]
+mod plugin_tests;
+
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
 

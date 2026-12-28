@@ -228,6 +228,7 @@ fn what_opens_from_the_files_takes_its_place() {
                 e.app.env.is_some(),
                 e.app.companion.is_some(),
                 e.app.git.is_some(),
+                e.app.plugin.is_some(),
             ];
             assert_eq!(open.iter().filter(|o| **o).count(), 1, "{kind:?} {other:?}");
             press(&mut e.app, KeyCode::Tab);
@@ -413,6 +414,7 @@ fn the_smallest_half_shows_what_each_window_is_about() {
             (Kind::Packages, "wget"),
             (Kind::DiskUsage, "sub"),
             (Kind::FailureLog, "copy a"),
+            (Kind::Plugin, "plug-title"),
         ] {
             let mut e = open_at(kind, 80, 24);
             assert_eq!(e.app.tool_beside(), Some(kind));

@@ -236,6 +236,8 @@ impl App {
                 )
                 .into()
             }),
+            Plugins if self.tool_only_toggles(Kind::Plugin) => None,
+            Plugins => self.why_no_plugins(),
             CompanionTools if self.tool_only_toggles(Kind::Companion) => None,
             CompanionTools => not_remote(
                 "동반 도구는 이 컴퓨터에서만 쓸 수 있음",

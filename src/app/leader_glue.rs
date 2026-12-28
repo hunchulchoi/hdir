@@ -95,6 +95,7 @@ impl App {
             || self.du_takes_keys()
             || self.monitor_takes_keys()
             || self.faillog_takes_keys()
+            || self.plugin_takes_keys()
         {
             return None;
         }
