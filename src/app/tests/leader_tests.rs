@@ -1059,6 +1059,14 @@ impl crate::launcher::Launcher for NoStart {
     fn wait_key(&self) {}
 }
 
+/// The file under the cursor: Hangul, blanks and the quotes the system has
+/// in names (Windows has no `"`).
+const QUOTED: &str = if cfg!(windows) {
+    "한글 'q' d.txt"
+} else {
+    "한글 'q' \"d\".txt"
+};
+
 struct TwoFolders {
     tmp: TempDir,
     app: App,
@@ -1073,7 +1081,7 @@ fn two_folders(preset: &str) -> TwoFolders {
     fs::create_dir_all(left.join("sub")).unwrap();
     fs::create_dir(&right).unwrap();
     fs::write(left.join("sub/inner.txt"), "in").unwrap();
-    fs::write(left.join("한글 'q' \"d\".txt"), "f").unwrap();
+    fs::write(left.join(QUOTED), "f").unwrap();
     fs::write(right.join("other.txt"), "o").unwrap();
     let mut app = App::new(left, right);
     let cfg = config_with(&format!("[keys]\npreset = \"{preset}\"\n"));
@@ -1081,7 +1089,7 @@ fn two_folders(preset: &str) -> TwoFolders {
     app.trash = Arc::new(FakeTrash::new());
     let started = Arc::new(NoStart::default());
     app.launcher = started.clone();
-    cursor_to(&mut app, "한글 'q' \"d\".txt");
+    cursor_to(&mut app, QUOTED);
     TwoFolders { tmp, app, started }
 }
 
@@ -1209,9 +1217,8 @@ fn enter_after_backslash_y_copies_and_after_backslash_m_moves() {
             press(&mut t.app, KeyCode::Enter);
             wait_job(&mut t.app);
             settle_all(&mut t.app);
-            let name = "한글 'q' \"d\".txt";
-            assert!(t.tmp.path().join("right").join(name).exists(), "{letter}");
-            assert_eq!(t.tmp.path().join("left").join(name).exists(), stays);
+            assert!(t.tmp.path().join("right").join(QUOTED).exists(), "{letter}");
+            assert_eq!(t.tmp.path().join("left").join(QUOTED).exists(), stays);
         }
     }
 }
