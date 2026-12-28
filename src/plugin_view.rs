@@ -86,6 +86,10 @@ pub struct PluginPane {
     running: Option<(String, bool)>,
 }
 
+fn no_row() -> String {
+    t("고른 행이 없음", "No row is chosen").into()
+}
+
 impl PluginPane {
     pub fn open(
         serial: u64,
@@ -298,6 +302,7 @@ impl PluginPane {
             KeyCode::Char(c) if plain && !used && !c.is_control() => {
                 match self.open.as_ref().and_then(|t| t.keyed(c)) {
                     Some(order) => self.ordered(Some(order)),
+                    None if self.wants_row(Some(c)) => Outcome::Notice(no_row()),
                     None => Outcome::Notice(crate::toolwin::no_such_key(c)),
                 }
             }
@@ -333,6 +338,10 @@ impl PluginPane {
             }
         }
         Outcome::None
+    }
+
+    fn wants_row(&self, key: Option<char>) -> bool {
+        self.open.as_ref().is_some_and(|t| t.wants_row(key))
     }
 
     fn ordered(&self, order: Option<Order>) -> Outcome {
@@ -410,8 +419,12 @@ impl PluginPane {
                 }
                 let none = table.actions.is_empty() && table.selected().is_some();
                 let order = table.enter();
+                let opened = table.menu.is_some();
                 return match none {
                     true => Outcome::Notice(t("동작이 없음", "No actions").into()),
+                    false if order.is_none() && !opened && self.wants_row(None) => {
+                        Outcome::Notice(no_row())
+                    }
                     false => self.ordered(order),
                 };
             }

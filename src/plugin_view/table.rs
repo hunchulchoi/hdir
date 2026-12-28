@@ -296,6 +296,12 @@ impl Table {
         (row.is_some() || !action.needs_row()).then(|| self.order(action, &self.at, row))
     }
 
+    /// Whether there is an action (of the key `c`, if given) but no row for it.
+    pub fn wants_row(&self, c: Option<char>) -> bool {
+        let mut actions = self.actions.iter();
+        self.row().is_none() && !self.reading() && actions.any(|a| c.is_none() || a.key == c)
+    }
+
     /// Enter on a row: the only action at once, else the list of them. With
     /// no row, those that need none.
     pub fn enter(&mut self) -> Option<Chosen> {

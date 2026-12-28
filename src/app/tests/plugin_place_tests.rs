@@ -119,6 +119,9 @@ struct Setup {
     app: App,
 }
 
+/// Windows has no name with a quote.
+const ODD: &str = if cfg!(windows) { "c&.txt" } else { "c\".txt" };
+
 fn settle(app: &mut App) {
     tick_until(app, "the plugin window", |a| !a.plugin_busy());
     app.tick();
@@ -126,7 +129,7 @@ fn settle(app: &mut App) {
 
 fn setup_with(toml: &str) -> Setup {
     let files = tempfile::tempdir().unwrap();
-    for name in ["a b.txt", "한글 '.txt", "c\".txt", "d.txt", "e.txt"] {
+    for name in ["a b.txt", "한글 '.txt", ODD, "d.txt", "e.txt"] {
         fs::write(files.path().join(name), "x").unwrap();
     }
     let cfg = tempfile::tempdir().unwrap();
@@ -477,7 +480,7 @@ impl ClipRunner for Clip {
 #[test]
 fn y_copies_copy_or_else_the_place_and_the_id() {
     let mut s = store();
-    let text = r#"{"rows":[{"id":"plain"},{"id":"own","copy":"s3://b/own"}]}"#;
+    let text = r#"{"rows":[{"id":"plain"},{"id":"own","copy":"s3://b/o\u200bwn"}]}"#;
     let mut all = s.tree.places.lock().unwrap();
     all.insert("bkt/".into(), Ok(text.into()));
     drop(all);
@@ -492,7 +495,11 @@ fn y_copies_copy_or_else_the_place_and_the_id() {
         });
         press(&mut s.app, KeyCode::Down);
     }
-    assert_eq!(*clip.0.lock().unwrap(), ["bkt/plain", "s3://b/own"]);
+    let copied = clip.0.lock().unwrap().clone();
+    assert_eq!(copied, ["bkt/plain", "s3://b/o\u{200b}wn"]);
+    // what cannot be seen is said
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("s3://b/o\\u{200b}wn"), "{said}");
 }
 
 #[test]
@@ -524,13 +531,13 @@ fn an_upload_works_in_an_empty_place_and_takes_the_marked_files() {
 #[test]
 fn with_nothing_marked_the_entry_under_the_cursor_goes() {
     let mut s = store();
-    on(&mut s.app, "c\".txt");
+    on(&mut s.app, ODD);
     hit(&mut s.app, KeyCode::Char('u'));
     yes(&mut s.app);
     let all = s.tree.actions();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].len(), 4, "{all:?}");
-    assert!(all[0][3].ends_with("c\".txt"), "{all:?}");
+    assert!(all[0][3].ends_with(ODD), "{all:?}");
 }
 
 #[test]
@@ -565,14 +572,17 @@ fn no_files_are_taken_from_a_panel_plugins_cannot_be_opened_on() {
 #[test]
 fn many_files_are_drawn_as_their_number_with_the_first_names() {
     let mut s = store();
-    mark(&mut s.app, &["a b.txt", "c\".txt", "d.txt", "e.txt"]);
+    mark(&mut s.app, &["a b.txt", ODD, "d.txt", "e.txt"]);
     hit(&mut s.app, KeyCode::Char('u'));
     let text = asked(&s.app);
     assert!(text.contains("put -- \\\"\\\" <파일 4개>"), "{text}");
-    assert!(
-        text.contains("파일: a b.txt, c\\\".txt, d.txt, e.txt"),
-        "{text}"
-    );
+    let odd = format!("{ODD:?}");
+    let names = format!("파일: a b.txt, {}, d.txt, e.txt", odd.trim_matches('"'));
+    assert!(text.contains(&names), "{names} {text}");
+    // where they are, too: `folder` is the plugin's
+    let dir = s.app.panels[0].cwd.to_string_lossy().into_owned();
+    let dir = format!("{:?}", format!("파일의 폴더: {dir}"));
+    assert!(text.contains(&dir), "{dir} {text}");
     yes(&mut s.app);
     // what runs is the whole command
     assert_eq!(s.tree.actions()[0].len(), 7);
@@ -590,8 +600,10 @@ fn an_action_with_no_row_needs_none() {
     hit(&mut s.app, KeyCode::Enter);
     assert!(asked(&s.app).contains("put"));
     hit(&mut s.app, KeyCode::Esc);
-    // one that needs a row does nothing
+    // one that needs a row says so
     hit(&mut s.app, KeyCode::Char('w'));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("고른 행이 없음"), "{said}");
     assert!(s.tree.actions().is_empty());
 }
 
@@ -609,6 +621,8 @@ fn a_single_action_runs_on_an_empty_list_only_if_it_needs_no_row() {
     s.tree.set("", &[]);
     hit(&mut s.app, KeyCode::Char('r'));
     hit(&mut s.app, KeyCode::Enter);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("고른 행이 없음"), "{said}");
     assert!(s.app.dialog.is_none() && s.tree.actions().is_empty());
 }
 

@@ -134,7 +134,8 @@ impl App {
                 self.start_plugin_action(dir, *order)
             }
             Outcome::Copy(text) => {
-                let done = crate::tr!("복사함: {text}", "Copied: {text}");
+                let shown = crate::search_view::escaped(&text);
+                let done = crate::tr!("복사함: {shown}", "Copied: {shown}");
                 self.copy_raw_text(&text, done);
             }
             Outcome::WentIn => {

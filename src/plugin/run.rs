@@ -340,8 +340,9 @@ pub fn drawn_command(argv: &[OsString], action: &Action, files: &[PathBuf]) -> S
     }
 }
 
-/// The first names of the files that [`drawn_command`] only counts.
-pub fn file_names(files: &[PathBuf]) -> Option<String> {
+/// The first names of the files that [`drawn_command`] only counts, and the
+/// folder they are in.
+pub fn file_names(files: &[PathBuf]) -> Option<[String; 2]> {
     if files.len() <= DRAWN_FILES {
         return None;
     }
@@ -353,7 +354,13 @@ pub fn file_names(files: &[PathBuf]) -> Option<String> {
     if files.len() > NAMED_FILES {
         names.push_str(", …");
     }
-    Some(crate::tr!("파일: {names}", "Files: {names}"))
+    // (all are of one panel)
+    let dir = files[0].parent().unwrap_or(&files[0]);
+    let dir = crate::search_view::escaped(&dir.to_string_lossy());
+    Some([
+        crate::tr!("파일: {names}", "Files: {names}"),
+        crate::tr!("파일의 폴더: {dir}", "Folder of the files: {dir}"),
+    ])
 }
 
 /// The program a bare name stands for, found here so that what is started is

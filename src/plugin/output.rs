@@ -35,7 +35,7 @@ pub struct Row {
     pub state: Option<State>,
     /// Absolute.
     pub path: Option<PathBuf>,
-    /// What `y` copies instead of the place and the id; cleaned.
+    /// What `y` copies instead of the place and the id, as it was given.
     pub copy: Option<String>,
 }
 
@@ -210,8 +210,8 @@ fn row(item: &Value) -> Option<Row> {
     let copy = item
         .get("copy")
         .and_then(Value::as_str)
-        .map(drawable)
-        .filter(|c| !c.is_empty());
+        .filter(|c| usable(c))
+        .map(str::to_string);
     Some(Row {
         copy,
         id: id.to_string(),
@@ -345,13 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn copy_is_read_cleaned_and_nothing_when_empty() {
+    fn copy_is_taken_as_it_is_or_not_at_all() {
         let l = json(
-            r#"{"rows":[{"id":"a","copy":"s3://b/a\u001b[31m c"},{"id":"b","copy":""},
-                        {"id":"c","copy":"\u0007"},{"id":"d","copy":7},{"id":"e"}]}"#,
+            r#"{"rows":[{"id":"a","copy":"s3://b/a\u200bb c"},{"id":"b","copy":""},
+                        {"id":"c","copy":"a\u001b[31mb"},{"id":"d","copy":7},{"id":"e"}]}"#,
         );
         let copies: Vec<_> = l.rows.iter().map(|r| r.copy.as_deref()).collect();
-        assert_eq!(copies, [Some("s3://b/a c"), None, None, None, None]);
+        assert_eq!(
+            copies,
+            [Some("s3://b/a\u{200b}b c"), None, None, None, None]
+        );
         assert_eq!(tsv("a\tb").rows[0].copy, None);
     }
 }

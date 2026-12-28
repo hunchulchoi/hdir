@@ -438,7 +438,7 @@ impl App {
         // (the lines that a narrow screen may cut)
         let cut = match names {
             Some(names) => {
-                message.push(names);
+                message.extend(names);
                 vec![0, 2]
             }
             None => vec![0],
