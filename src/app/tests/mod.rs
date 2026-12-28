@@ -321,6 +321,8 @@ mod trash_view_app;
 #[path = "update_tests.rs"]
 mod update_tests;
 
+#[path = "sevenz_egg_tests.rs"]
+mod sevenz_egg_tests;
 #[path = "unpack_tests.rs"]
 mod unpack_app;
 

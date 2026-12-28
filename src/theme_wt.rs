@@ -465,6 +465,7 @@ pub fn scheme_to_theme(s: &WtScheme) -> Theme {
                 "bz2".into(),
                 "xz".into(),
                 "7z".into(),
+                "egg".into(),
                 "rar".into(),
             ],
             color: archive,

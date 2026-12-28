@@ -111,7 +111,7 @@ fn file_by_name(lower: &str) -> Option<&'static str> {
 /// Icon for an extension (lowercase, no dot).
 fn by_ext(ext: &str) -> Option<&'static str> {
     Some(match ext {
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" => ARCHIVE,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "egg" | "rar" | "zst" => ARCHIVE,
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" => IMAGE,
         "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => AUDIO,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" => VIDEO,
@@ -229,7 +229,9 @@ mod tests {
 
     #[test]
     fn extensions_are_case_insensitive_and_grouped() {
-        for e in ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst"] {
+        for e in [
+            "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "egg", "rar", "zst",
+        ] {
             assert_eq!(file(&format!("a.{e}")), "\u{f410} ", "{e}");
         }
         assert_eq!(file("A.ZIP"), "\u{f410} ");

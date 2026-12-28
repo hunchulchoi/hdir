@@ -46,6 +46,10 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "d
 tailspin = { version = "7", default-features = false }
 # pictures in the preview (picture.rs): these formats only, and no threads
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# .7z and .egg archives (archive_io/sevenz.rs, egg.rs): pure Rust; no method
+# that needs C code, and no decryption of 7z
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "bzip2", "ppmd", "deflate"] }
+unegg = "0.3"
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]

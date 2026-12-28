@@ -40,6 +40,11 @@ pub trait OpControl {
     /// Sources on a server are being deleted, the `n`th of `of`; `None`: done.
     fn on_deleting(&mut self, _progress: Option<(usize, usize)>) {}
     fn is_cancelled(&self) -> bool;
+    /// The flag behind `is_cancelled`, for a read that cannot ask while it
+    /// runs.
+    fn stop_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
     fn on_conflict(&mut self, dest: &Path) -> ConflictAction;
 }
 

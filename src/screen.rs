@@ -751,8 +751,8 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
         Action::Pack => (
-            "선택 파일 압축 (.zip, .tar.gz)",
-            "Create archive (.zip, .tar.gz)",
+            "선택 파일 압축 (.zip, .tar.gz, .7z)",
+            "Create archive (.zip, .tar.gz, .7z)",
         ),
         Action::Unpack => (
             "압축 파일을 폴더에 풀기 (열지 않고)",

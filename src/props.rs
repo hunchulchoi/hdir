@@ -39,7 +39,8 @@ const ARCHIVE_SCAN_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Whether to read an archive file's list for the popup.
 fn scan_archive(kind: crate::archive::Kind, size: u64) -> bool {
-    kind == crate::archive::Kind::Zip || size <= ARCHIVE_SCAN_LIMIT
+    use crate::archive::Kind;
+    matches!(kind, Kind::Zip | Kind::SevenZ | Kind::Egg) || size <= ARCHIVE_SCAN_LIMIT
 }
 
 /// Largest file hashed automatically in the properties popup (4 MiB).
@@ -1917,7 +1918,10 @@ mod tests {
     #[test]
     fn a_big_tar_is_not_scanned_but_a_big_zip_is() {
         use crate::archive::Kind as K;
-        assert!(scan_archive(K::Zip, ARCHIVE_SCAN_LIMIT * 100));
+        // listed from their headers, whatever their size
+        for kind in [K::Zip, K::SevenZ, K::Egg] {
+            assert!(scan_archive(kind, ARCHIVE_SCAN_LIMIT * 100));
+        }
         assert!(scan_archive(K::TarGz, ARCHIVE_SCAN_LIMIT));
         assert!(scan_archive(K::Tar, 0));
         assert!(!scan_archive(K::TarGz, ARCHIVE_SCAN_LIMIT + 1));

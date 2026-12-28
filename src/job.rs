@@ -241,6 +241,10 @@ impl Worker {
 }
 
 impl OpControl for Worker {
+    fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.cancel))
+    }
+
     fn on_progress(&mut self, delta: u64, current: &Path) {
         if let Some(hook) = &self.on_chunk {
             hook(current);
