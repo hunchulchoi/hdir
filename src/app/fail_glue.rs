@@ -478,9 +478,13 @@ pub(super) fn restore_failure(result: &RestoreResult, unknown: usize) -> Option<
     ))
 }
 
-/// The title of a box about making an archive.
-pub(super) fn pack_failed_title() -> &'static str {
-    crate::i18n::t("압축 실패", "Archive failed")
+/// The title of a box about making an archive that ended so.
+pub(super) fn pack_failed_title(state: tasks::State) -> &'static str {
+    match state {
+        // it is there: something is not in it, or it may not be on the disk
+        tasks::State::Partial => crate::i18n::t("압축 결과 확인", "Check the archive"),
+        _ => crate::i18n::t("압축 실패", "Archive failed"),
+    }
 }
 
 /// Notes each failed item of `report` for the box.

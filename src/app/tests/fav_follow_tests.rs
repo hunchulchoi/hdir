@@ -282,7 +282,7 @@ fn a_save_that_cannot_lock_is_said_and_done_by_the_next_one() {
 }
 
 /// A change whose save gave up at the lock, which the caller still holds.
-fn save_behind_a_lock(app: &mut App, cfg: &TempDir, path: &Path) -> fs::File {
+fn save_behind_a_lock(app: &mut App, cfg: &TempDir, path: &Path) -> crate::file_lock::FileLock {
     let held = crate::favsync::lock(cfg.path(), Duration::ZERO, &mut || {}).unwrap();
     assert!(app.favorites.add(path, None));
     app.save_favorites();

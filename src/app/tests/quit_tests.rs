@@ -1058,12 +1058,23 @@ fn quitting_says_how_an_archive_ended() {
         bytes: 1,
         entries: 1,
         skipped,
+        changed: Default::default(),
         unsure: None,
     };
     let (clean, said) = quit_with_pack(Some(Ok(Some(report(0)))));
     assert!(clean && said.is_empty(), "{said}");
     let (clean, said) = quit_with_pack(Some(Ok(Some(report(2)))));
     assert!(!clean && said.contains("건너뜀 2개"), "{said}");
+    let mut part = report(0);
+    part.changed = crate::archive_io::ChangedFiles {
+        count: 1,
+        first: "a.log".into(),
+    };
+    let (clean, said) = quit_with_pack(Some(Ok(Some(part))));
+    assert!(
+        !clean && said.contains("읽는 동안 바뀐 파일 1개 (a.log)"),
+        "{said}"
+    );
     let (clean, said) = quit_with_pack(Some(Ok(None)));
     assert!(clean && said.contains("압축 생성 취소됨"), "{said}");
     let (clean, said) = quit_with_pack(Some(Err("디스크 가득".into())));

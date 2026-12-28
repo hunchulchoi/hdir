@@ -103,6 +103,7 @@ impl App {
             PendingAction::Quit { .. } if self.quit_guard.is_some() => {
                 self.quit_guard = Some(now + self.ask_guard);
             }
+            PendingAction::Dropped { ready, .. } => *ready = now + self.ask_guard,
             _ => {}
         }
     }

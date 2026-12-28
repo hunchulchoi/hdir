@@ -18,6 +18,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
+#[cfg(windows)]
+use super::dragout_win;
+use super::dropped::{self, Dropped};
 use super::ending::{QuitFrom, Session, quit_asked};
 use super::font::{self, FONT_ENV};
 use super::fontset::{self, FontSet, MainFonts};
@@ -33,6 +36,7 @@ use super::raster::{Damage, Raster, copy_rects, draw_screen};
 use super::syllable::Loose;
 use super::winit_keys;
 use crate::app::App;
+use crate::dragout::Left;
 use crate::restore::Window as Kept;
 use crate::term;
 
@@ -107,6 +111,8 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         ime: winit_keys::ImeGate::default(),
         loose: Loose::default(),
         mouse: Mouse::default(),
+        dropped: Dropped::default(),
+        own_drag: Vec::new(),
         dumped: false,
         #[cfg(target_os = "macos")]
         menu_quit: None,
@@ -324,6 +330,11 @@ struct Gui<'a> {
     /// The letter the input method left out (macOS).
     loose: Loose,
     mouse: Mouse,
+    /// Files that are being dropped onto the window.
+    dropped: Dropped,
+    /// What hdir itself just dragged out: dropped back onto the window it is
+    /// left alone.
+    own_drag: Vec<PathBuf>,
     dumped: bool,
     /// Cmd+Q and the application menu's Quit.
     #[cfg(target_os = "macos")]
@@ -711,6 +722,12 @@ impl Gui<'_> {
                 self.mouse.moved(position.x, position.y);
                 let dragged = self.mouse.dragged(self.inner_px(), self.cell);
                 self.feed_mouse(dragged.into_iter().collect());
+                self.left_window();
+            }
+            WindowEvent::DroppedFile(path) => {
+                if !dropped::is_own(&path, &self.own_drag) {
+                    self.dropped.push(path, Instant::now());
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -751,6 +768,59 @@ impl Gui<'_> {
         let mut held = self.held();
         held.ctrl |= cfg!(target_os = "macos") && self.mods.state().super_key();
         held
+    }
+
+    /// The pointer went off the window with the left button down: the files
+    /// it was on may be dragged on to another program.
+    fn left_window(&mut self) {
+        let inner = self.inner_px();
+        if !self.redraws.accepts_input()
+            || !(self.mouse.dragged_to()).is_some_and(|at| dropped::outside(at, inner))
+        {
+            return;
+        }
+        let Some(app) = self.session.app() else {
+            return;
+        };
+        match app.drag_left_window(cfg!(windows)) {
+            Left::Nothing => {}
+            Left::Said => self.redraws.changed(),
+            Left::Drag(paths) => self.drag_out(paths),
+        }
+    }
+
+    #[cfg(windows)]
+    fn drag_out(&mut self, paths: Vec<PathBuf>) {
+        // the system's drag takes the button's release with it
+        let released = self.mouse.released();
+        self.feed_mouse(released.into_iter().collect());
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let result = dragout_win::drag(&window, &paths);
+        self.own_drag = paths;
+        self.redraws.changed();
+        if let (Err(why), Some(app)) = (result, self.session.app()) {
+            app.status = Some(why);
+        }
+    }
+
+    /// (the app gives nothing to drag here)
+    #[cfg(not(windows))]
+    fn drag_out(&mut self, _paths: Vec<PathBuf>) {}
+
+    /// The files of a drop that is over go to the app.
+    fn take_dropped(&mut self, now: Instant) {
+        if !self.redraws.accepts_input() {
+            return;
+        }
+        let Some(files) = self.dropped.take(now) else {
+            return;
+        };
+        if let Some(app) = self.session.app() {
+            app.dropped_files(files);
+            self.redraws.changed();
+        }
     }
 
     fn inner_px(&self) -> (u32, u32) {
@@ -1123,6 +1193,9 @@ impl ApplicationHandler for Gui<'_> {
             return;
         }
         let now = Instant::now();
+        // (what a drag of our own brought back has been seen by now)
+        self.own_drag.clear();
+        self.take_dropped(now);
         self.tick(now);
         // after every key and tick: what takes the next key may have changed
         self.gate_ime();
@@ -1136,6 +1209,9 @@ impl ApplicationHandler for Gui<'_> {
         }
         if let Some(app) = self.session.app() {
             self.ticker.no_later(now + app.next_look());
+        }
+        if let Some(due) = self.dropped.due().filter(|&due| due > now) {
+            self.ticker.no_later(due);
         }
         let wake = self.redraws.wake(now, self.ticker.next);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));

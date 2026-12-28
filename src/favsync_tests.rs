@@ -362,3 +362,15 @@ fn a_move_on_windows_stops_at_whole_names_and_knows_the_long_prefix() {
         assert_eq!(l, want, "{stored}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_just_starting_does_not_keep_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = lock(dir.path(), Duration::ZERO, &mut || {}).unwrap();
+    let start = crate::testutil::HeldStart::new();
+    drop(held);
+    let again = lock(dir.path(), Duration::ZERO, &mut || {});
+    drop(start);
+    assert!(again.is_ok(), "{again:?}");
+}

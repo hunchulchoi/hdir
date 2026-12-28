@@ -745,12 +745,7 @@ fn a_source_that_changes_size_while_it_is_read_is_an_error() {
             }
         });
         let e = r.expect_err(case);
-        let said = crate::tr!(
-            "압축 중 파일 크기가 바뀜: {}",
-            "File changed size while it was read: {}",
-            changed
-        );
-        assert_eq!(e, said, "{case}");
+        assert_eq!(e, size_changed(changed), "{case}");
         assert_eq!(tree(t.path()), ["a", "b"], "{case}");
     }
 }

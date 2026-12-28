@@ -354,6 +354,7 @@ fn a_finished_archive_counts_the_folder_again() {
         bytes: 10_000,
         entries: 1,
         skipped: 0,
+        changed: Default::default(),
         unsure: None,
     })))
     .unwrap();

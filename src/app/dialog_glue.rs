@@ -61,6 +61,15 @@ fn purge_verified(store: &dyn TrashBackend, wanted: &[TrashEntry]) -> PurgeRepor
     }
 }
 
+/// Said when a question that opened by itself passes a key over.
+fn just_came() -> String {
+    crate::i18n::t(
+        "창이 막 떠서 키를 넘김 · 잠시 뒤 다시 누르세요",
+        "Key ignored: the window has just come · press it again in a moment",
+    )
+    .into()
+}
+
 impl App {
     pub(super) fn handle_dialog_key(&mut self, key: KeyEvent) {
         if matches!(
@@ -345,12 +354,30 @@ impl App {
         {
             // (what is only typed on needs no word)
             if !burst && update_glue::NewVersion::answers(&key) {
-                self.status = Some(crate::tr!(
-                    "창이 막 떠서 키를 넘김 · 잠시 뒤 다시 누르세요",
-                    "Key ignored: the window has just come · press it again in a moment"
-                ));
+                self.status = Some(just_came());
             }
             return;
+        }
+        // a key read together with others (the rest of a paste), one that is
+        // held, and one pressed before the question was seen are no answer to
+        // a drop: that starts a job
+        if let PendingAction::Dropped { ready, .. } = act
+            && key.code != KeyCode::Esc
+            && key.kind != KeyEventKind::Release
+        {
+            let now = (self.mono)();
+            let early = now < *ready;
+            if early {
+                // (who types on goes on typing)
+                *ready = now + self.ask_guard;
+            }
+            if early || burst || key.kind == KeyEventKind::Repeat {
+                // (what is only typed on needs no word)
+                if early && !burst {
+                    self.status = Some(just_came());
+                }
+                return;
+            }
         }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
         let is_update = matches!(act, PendingAction::Update(_));
@@ -466,6 +493,11 @@ impl App {
                 }
             }
             (PendingAction::RunAlias { .. }, _) => {}
+            (PendingAction::Dropped { files, at, .. }, DialogResult::Chosen(n @ (0 | 1))) => {
+                let kind = if n == 0 { JobKind::Copy } else { JobKind::Move };
+                self.put_dropped(kind, files, &at);
+            }
+            (PendingAction::Dropped { .. }, _) => {}
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
             | (PendingAction::NewFile { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))
