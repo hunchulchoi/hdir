@@ -1,6 +1,7 @@
 //! HDIR-15: the preview.
 
 use super::*;
+use crate::config::ImagePreview;
 
 /// The preview hook for a target: plain local files only (a remote or
 /// archive entry gets the built-in preview, and nothing runs for it).
@@ -79,6 +80,49 @@ impl App {
     /// The finished preview for the entry under the cursor, if any.
     pub fn preview_shown(&self) -> Option<&Preview> {
         self.preview.shown_for_wanted()
+    }
+
+    /// The terminal shows pixels this way.
+    pub fn show_pixels(&mut self, protocol: Option<crate::picture_term::Protocol>) {
+        self.pixels = protocol;
+    }
+
+    /// Keep what places a picture below `budget` bytes.
+    pub fn limit_pictures(&mut self, budget: usize) {
+        self.picture_budget = budget;
+    }
+
+    /// The screen is hdir's own window (`hdir-gui`): pictures are kept at
+    /// its size, and more of them.
+    pub fn show_in_window(&mut self) {
+        self.in_window = true;
+        self.preview
+            .cache
+            .set_max_bytes(preview_sched::WINDOW_CACHE_BYTES);
+    }
+
+    /// What a worker is to make of a picture for this screen.
+    pub(super) fn picture_wish(&self) -> crate::picture::Wish {
+        let real = self.settings.image_preview == ImagePreview::On;
+        crate::picture::Wish {
+            protocol: self.pixels.filter(|_| real),
+            side: if self.in_window {
+                crate::picture::WINDOW_THUMB
+            } else {
+                crate::picture::THUMB
+            },
+            budget: self.picture_budget,
+        }
+    }
+
+    /// The size of a cell of the screen, width and height.
+    pub fn set_cell_size(&mut self, cell: (u32, u32)) {
+        self.cell = cell;
+    }
+
+    /// The picture that is whole on the last frame.
+    pub fn picture_shown(&self) -> Option<&crate::picture_layer::Shown> {
+        self.picture_shown.as_ref()
     }
 
     /// The flag the running preview worker watches (tests).
@@ -262,6 +306,7 @@ impl App {
             let key = self.preview_key(&target);
             let mask_env = self.settings.mask_env;
             let pictures = self.settings.image_preview;
+            let wish = self.picture_wish();
             let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
@@ -322,20 +367,20 @@ impl App {
                             }
                             (None, None) => {
                                 // a secret file is not even decoded
-                                let (p, keep_out) = crate::picture::asked_if(
-                                    pictures && !is_secret,
-                                    &cancel,
-                                    || {
-                                        read_local(
-                                            &away,
-                                            &crate::cloud::is_not_downloaded,
-                                            &runner,
-                                            effective_hook,
-                                            &target.path,
-                                            &cancel,
-                                        )
-                                    },
-                                );
+                                let read = || {
+                                    read_local(
+                                        &away,
+                                        &crate::cloud::is_not_downloaded,
+                                        &runner,
+                                        effective_hook,
+                                        &target.path,
+                                        &cancel,
+                                    )
+                                };
+                                let asked = pictures != ImagePreview::Off && !is_secret;
+                                let (p, keep_out) = crate::picture::sending(wish, || {
+                                    crate::picture::asked_if(asked, &cancel, read)
+                                });
                                 uncached.set(keep_out);
                                 p
                             }
@@ -416,6 +461,7 @@ impl App {
         let at = panel.cursor;
         let mask_env = self.settings.mask_env;
         let pictures = self.settings.image_preview;
+        let wish = self.picture_wish();
         let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
             .into_iter()
             .flatten()
@@ -446,7 +492,10 @@ impl App {
             let result = preview_sched::guarded(|| {
                 let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
                 let p = away_note(&away, &c.path).unwrap_or_else(|| {
-                    crate::picture::asked_if(pictures && !is_secret, &cancel, || runner(&c.path))
+                    let asked = pictures != ImagePreview::Off && !is_secret;
+                    crate::picture::sending(wish, || {
+                        crate::picture::asked_if(asked, &cancel, || runner(&c.path))
+                    })
                 });
                 if is_away_note(&p) {
                     key = None;

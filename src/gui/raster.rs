@@ -19,6 +19,10 @@ use super::color::{DEFAULT_BG, blend, dim, resolve};
 use super::glyphs::{GlyphSource, Glyphs};
 use super::grid::{CellSize, grid_size};
 use super::mask::Mask;
+use crate::picture_layer::Shown;
+
+#[path = "raster_picture.rs"]
+mod overlay;
 
 /// Budget for cached glyph masks (about 4000 two-cell glyphs at 12x24).
 pub const CACHE_BYTES: usize = 8 << 20;
@@ -61,8 +65,22 @@ enum Part {
 /// The cursor and the text the input method is making are drawn over the
 /// finished picture, and taken off it before the next.
 pub fn draw_frame(terminal: &mut Terminal<Raster>, render: impl FnOnce(&mut Frame)) {
+    draw_screen(terminal, |f| {
+        render(f);
+        None
+    });
+}
+
+/// [`draw_frame`] of a screen with a real picture over its half blocks, the
+/// one `render` gives: under the cursor and the composed text.
+pub fn draw_screen(
+    terminal: &mut Terminal<Raster>,
+    render: impl FnOnce(&mut Frame) -> Option<Shown>,
+) {
     terminal.backend_mut().lift_cursor();
-    draw_cells(terminal, render);
+    let mut picture = None;
+    draw_cells(terminal, |f| picture = render(f));
+    terminal.backend_mut().lay_picture(picture.as_ref());
     terminal.backend_mut().lay_cursor();
 }
 
@@ -118,6 +136,13 @@ pub struct Raster {
     preedit: String,
     /// The row and the columns `[from, to)` these two are drawn over.
     laid: Option<(u16, u16, u16)>,
+    /// The picture that lies over its cells.
+    picture: Option<Shown>,
+    /// Some of those cells were painted since: the picture goes on again.
+    picture_stale: bool,
+    fitted: Option<overlay::Fitted>,
+    /// Test seam: how many times a picture was scaled.
+    pub fits: usize,
 }
 
 impl Raster {
@@ -142,6 +167,10 @@ impl Raster {
             cursor: None,
             preedit: String::new(),
             laid: None,
+            picture: None,
+            picture_stale: false,
+            fitted: None,
+            fits: 0,
         }
     }
 
@@ -176,6 +205,7 @@ impl Raster {
         self.dirty = vec![None; usize::from(rows)];
         self.all_dirty = true;
         self.laid = None;
+        self.picture = None;
     }
 
     /// The font is now `px` pixels high (the display scale changed). Gives
@@ -242,6 +272,7 @@ impl Raster {
     /// The screen lost the picture: send everything again.
     pub fn invalidate(&mut self) {
         self.all_dirty = true;
+        self.picture_stale = true;
     }
 
     /// The characters on screen, one line per row (for `HDIR_GUI_DEBUG`).
@@ -420,8 +451,15 @@ impl Raster {
             px_w,
             pixels,
             dirty,
+            picture,
+            picture_stale,
             ..
         } = self;
+        if let Some(over) = picture {
+            let area = over.area;
+            let across = x < area.right() && u32::from(x) + cells > u32::from(area.x);
+            *picture_stale |= across && (area.y..area.bottom()).contains(&y);
+        }
         let (ox, oy) = (u32::from(x) * size.w, u32::from(y) * size.h);
         let (box_w, stride) = (cells * size.w, *px_w as usize);
         let mut fg = resolve(cell.fg, true);
@@ -556,6 +594,7 @@ impl Backend for Raster {
             self.pixels.fill(DEFAULT_BG);
             self.all_dirty = true;
             self.laid = None;
+            self.picture = None;
         }
         Ok(())
     }
@@ -1691,3 +1730,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "raster_picture_tests.rs"]
+mod picture_tests;

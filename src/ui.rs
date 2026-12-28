@@ -1417,10 +1417,10 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
 
 /// The text line of a picture and, where there is room for one, the picture
 /// below it.
-fn draw_picture(
+pub(crate) fn draw_picture(
     frame: &mut Frame,
     inner: Rect,
-    picture: &crate::picture::Picture,
+    picture: &std::sync::Arc<crate::picture::Picture>,
     truecolor: bool,
     base: Style,
 ) {
@@ -1435,8 +1435,32 @@ fn draw_picture(
         ..inner
     };
     let background = base.bg.unwrap_or(ratatui::style::Color::Reset);
-    let lines = crate::picture::cells(picture, below.width, below.height, truecolor, background);
+    let place = crate::picture::fit_in(
+        picture.width,
+        picture.height,
+        below.width,
+        below.height,
+        crate::picture_layer::cell(),
+    );
+    let lines = crate::picture::cells_cached(picture, place, truecolor, background);
+    if lines.is_empty() {
+        return;
+    }
     frame.render_widget(Paragraph::new(lines), below);
+    // where a real picture can be laid over it
+    let area = Rect {
+        x: below.x + place.left,
+        y: below.y + place.top,
+        width: place.width as u16,
+        height: place.height.div_ceil(2) as u16,
+    };
+    let background = if truecolor {
+        background
+    } else {
+        crate::theme::to_256(background)
+    };
+    let area = area.intersection(below);
+    crate::picture_layer::note(area, picture, background, frame.buffer_mut());
 }
 
 // ---- Classic (Mdir) screen ----

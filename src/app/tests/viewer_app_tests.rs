@@ -114,16 +114,14 @@ fn closing_the_viewer_while_loading_drops_the_result() {
 #[test]
 fn binary_file_shows_kind_and_size_summary() {
     let (t, mut app) = fixture();
-    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    // (a PNG is shown as a picture: see picture_tests)
+    let mut bytes = b"\x7fELF".to_vec();
     bytes.extend_from_slice(&[0u8; 2000]);
     fs::write(t.path().join("f.txt"), &bytes).unwrap();
     open_view(&mut app, "f.txt");
     settle_view(&mut app);
     let rows = draw_app(&mut app, 60, 8);
-    assert!(
-        rows.join("").contains("바이너리 파일 (PNG 이미지, 2.0K)"),
-        "{rows:?}"
-    );
+    assert!(rows.join("").contains("바이너리 파일 (ELF"), "{rows:?}");
 }
 
 #[test]

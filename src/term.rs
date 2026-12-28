@@ -8,7 +8,7 @@ use std::io::{self, Stdout, Write as _};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use crate::config::KeyboardMode;
 
@@ -32,28 +32,43 @@ pub struct TermEnv {
     pub term_program: String,
     /// `GHOSTTY_RESOURCES_DIR` is set.
     pub ghostty_dir: bool,
+    /// Set by iTerm2, and carried over ssh.
+    pub lc_terminal: String,
     /// `TMUX` is set.
     pub tmux: bool,
     /// `STY` (GNU screen) is set.
     pub sty: bool,
     /// `ZELLIJ` is set.
     pub zellij: bool,
+    /// `SSH_TTY` or `SSH_CONNECTION` is set.
+    pub ssh: bool,
     pub windows: bool,
 }
 
 impl TermEnv {
     pub fn from_env() -> TermEnv {
-        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-        let text = |k: &str| std::env::var(k).unwrap_or_default();
+        TermEnv::from_vars(|k| std::env::var_os(k), cfg!(windows))
+    }
+
+    /// [`TermEnv::from_env`] with the variables given by `var`.
+    pub fn from_vars(var: impl Fn(&str) -> Option<std::ffi::OsString>, windows: bool) -> TermEnv {
+        let set = |k: &str| var(k).is_some_and(|v| !v.is_empty());
+        let text = |k: &str| {
+            var(k)
+                .and_then(|v| v.into_string().ok())
+                .unwrap_or_default()
+        };
         TermEnv {
             kitty_window_id: set("KITTY_WINDOW_ID"),
             term: text("TERM"),
             term_program: text("TERM_PROGRAM"),
             ghostty_dir: set("GHOSTTY_RESOURCES_DIR"),
+            lc_terminal: text("LC_TERMINAL"),
             tmux: set("TMUX"),
             sty: set("STY"),
             zellij: set("ZELLIJ"),
-            windows: cfg!(windows),
+            ssh: set("SSH_TTY") || set("SSH_CONNECTION"),
+            windows,
         }
     }
 
@@ -157,7 +172,35 @@ pub(crate) fn hand_back() -> Option<Vec<u8>> {
     if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
         return None;
     }
-    hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+    let id = PICTURE.swap(0, Ordering::SeqCst);
+    orphan_bytes(id, KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+}
+
+/// What [`hand_back`] writes: the Kitty picture `id` (0: none) goes, then the
+/// screen is restored.
+#[cfg(unix)]
+fn orphan_bytes(id: u32, pushed: bool) -> io::Result<Vec<u8>> {
+    // what was being written may be cut inside a picture's command, the
+    // screen held for it: both are ended first
+    let mut out = b"\x1b\\\x1b[?2026l".to_vec();
+    out.extend(picture_goodbye(id).unwrap_or_default());
+    out.extend(hand_back_bytes(pushed)?);
+    Ok(out)
+}
+
+/// What is written so that a Kitty picture of id `id` does not stay behind
+/// (0: none was placed).
+pub fn picture_goodbye(id: u32) -> Option<Vec<u8>> {
+    (id != 0).then(|| crate::picture_term::kitty_delete(id))
+}
+
+/// The Kitty picture that may be on the screen (0: none).
+static PICTURE: AtomicU32 = AtomicU32::new(0);
+
+/// A Kitty picture of id `id` is about to be written: it is deleted when the
+/// screen is left, however that comes about.
+pub fn keep_picture(id: u32) {
+    PICTURE.store(id, Ordering::SeqCst);
 }
 
 /// A push is on the terminal's stack: the pop is ours to do.
@@ -467,6 +510,10 @@ impl TermOps for CrosstermOps {
     }
     fn leave_screen(&mut self) -> io::Result<()> {
         SCREEN_HELD.store(false, Ordering::SeqCst);
+        // before the screen it is on is left
+        if let Some(bytes) = picture_goodbye(PICTURE.swap(0, Ordering::SeqCst)) {
+            let _ = io::stdout().write_all(&bytes);
+        }
         // what runs next, or the shell hdir came from, asks for itself
         let _ = set_paste(false);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
@@ -2087,5 +2134,38 @@ mod tests {
                 assert_eq!(st.code(), Some(20), "{mode}: {st:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::picture_goodbye;
+
+    /// An orphan may have been cut inside a picture's command, the screen
+    /// held for it: both are ended first.
+    #[cfg(unix)]
+    #[test]
+    fn the_hand_back_ends_an_unfinished_command_first() {
+        for id in [0, 7] {
+            let out = super::orphan_bytes(id, false).unwrap();
+            let start = b"\x1b\\\x1b[?2026l";
+            assert!(
+                out.starts_with(start),
+                "{:?}",
+                String::from_utf8_lossy(&out)
+            );
+            let rest = &out[start.len()..];
+            assert!(rest.starts_with(&picture_goodbye(id).unwrap_or_default()));
+            assert!(rest.ends_with(b"\x1b[?25h"));
+        }
+    }
+
+    #[test]
+    fn a_kitty_picture_is_deleted_at_the_end_only_when_one_was_placed() {
+        assert_eq!(picture_goodbye(0), None);
+        assert_eq!(
+            picture_goodbye(7).as_deref(),
+            Some(&b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\"[..])
+        );
     }
 }
