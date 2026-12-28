@@ -67,9 +67,11 @@ impl Mouse {
         Some(event(MouseEventKind::Down(button), at, mods))
     }
 
-    /// Where the pointer is while the left button is down.
-    pub fn held_at(&self) -> Option<(f64, f64)> {
-        self.at.filter(|_| self.held.is_some())
+    /// Where the pointer is while it drags: the left button is down, and it
+    /// has gone far enough.
+    pub fn dragged_to(&self) -> Option<(f64, f64)> {
+        let far = self.held.as_ref().is_some_and(|h| h.told.is_some());
+        self.at.filter(|_| far)
     }
 
     /// The pointer went on with the left button down: to another cell than
@@ -232,18 +234,25 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_is_known_while_the_left_button_is_down() {
+    fn the_pointer_is_known_while_something_is_dragged() {
         let mut mouse = Mouse::default();
-        mouse.moved(15.0, 25.0);
-        assert_eq!(mouse.held_at(), None);
+        let go = |mouse: &mut Mouse, x, y| {
+            mouse.moved(x, y);
+            mouse.dragged(WINDOW, CELL);
+            mouse.dragged_to()
+        };
+        assert_eq!(go(&mut mouse, 15.0, 25.0), None);
         mouse.pressed(MouseButton::Left, GuiMods::default(), WINDOW, CELL);
-        mouse.moved(-4.0, 9000.0);
-        assert_eq!(mouse.held_at(), Some((-4.0, 9000.0)));
+        assert_eq!(go(&mut mouse, -4.0, 9000.0), Some((-4.0, 9000.0)));
         mouse.released();
-        assert_eq!(mouse.held_at(), None);
-        mouse.moved(15.0, 25.0);
+        assert_eq!(mouse.dragged_to(), None);
+        go(&mut mouse, 15.0, 25.0);
         mouse.pressed(MouseButton::Right, GuiMods::default(), WINDOW, CELL);
-        assert_eq!(mouse.held_at(), None);
+        assert_eq!(go(&mut mouse, -4.0, 9000.0), None);
+        // a click at the edge by a hand that shakes: off the window, no drag
+        go(&mut mouse, 1.0, 25.0);
+        mouse.pressed(MouseButton::Left, GuiMods::default(), WINDOW, CELL);
+        assert_eq!(go(&mut mouse, -1.0, 25.0), None);
     }
 
     #[test]

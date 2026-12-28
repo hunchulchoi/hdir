@@ -447,6 +447,8 @@ pub enum PendingAction {
         files: Vec<(PathBuf, SrcKind)>,
         /// The panels when it opened.
         at: PanelsAt,
+        /// It opens by itself: until then a key was meant for something else.
+        ready: Instant,
     },
     /// "Cancel every job and quit?" of the job window (HDIR-337).
     CancelAllQuit {

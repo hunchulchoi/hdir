@@ -480,7 +480,8 @@ impl App {
         .cut_lines(lines);
         self.status = None;
         let at = self.panels_at();
-        self.dialog = Some((dialog, PendingAction::Dropped { files, at }));
+        let ready = (self.mono)() + self.ask_guard;
+        self.dialog = Some((dialog, PendingAction::Dropped { files, at, ready }));
     }
 
     pub(super) fn put_dropped(

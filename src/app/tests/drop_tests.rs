@@ -101,6 +101,56 @@ fn cancel_does_nothing() {
     }
 }
 
+/// The question opens by itself: a key that was on its way is no answer.
+#[test]
+fn a_key_right_after_the_question_opened_starts_nothing() {
+    for key in [KeyCode::Enter, KeyCode::Char('c'), KeyCode::Char('m')] {
+        let (_t, mut app, files) = env();
+        app.ask_guard = Duration::from_millis(400);
+        paste_files(&mut app, &files);
+        press(&mut app, key);
+        assert!(asks(&app) && app.job.is_none(), "{key:?} at once");
+        assert!(app.status.is_some(), "{key:?}: it says so");
+        // who types on goes on typing
+        super::job_window::advance(399);
+        press(&mut app, key);
+        super::job_window::advance(399);
+        press(&mut app, key);
+        assert!(asks(&app) && app.job.is_none(), "{key:?} typed on");
+        super::job_window::advance(400);
+        press(&mut app, key);
+        assert!(!asks(&app), "{key:?} after a rest");
+        wait_job(&mut app);
+        let first = files[0].file_name().unwrap();
+        assert!(app.panels[0].cwd.join(first).exists(), "{key:?}");
+    }
+}
+
+#[test]
+fn esc_closes_the_question_at_once() {
+    let (_t, mut app, files) = env();
+    app.ask_guard = Duration::from_millis(400);
+    paste_files(&mut app, &files);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none() && app.job.is_none());
+}
+
+/// Who closes the box about a Hangul letter has not seen the question yet.
+#[test]
+fn closing_the_hangul_box_does_not_answer_the_question_below_it() {
+    let (_t, mut app, files) = env();
+    app.ask_guard = Duration::from_millis(400);
+    paste_files(&mut app, &files);
+    super::job_window::advance(1_000);
+    press(&mut app, KeyCode::Char('ㅊ'));
+    assert!(app.hangul_notice.is_some());
+    super::job_window::advance(1_000);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.hangul_notice.is_none());
+    press(&mut app, KeyCode::Char('c'));
+    assert!(asks(&app) && app.job.is_none());
+}
+
 #[test]
 fn a_paste_that_is_not_all_paths_is_the_keys_it_was() {
     let (t, mut app, files) = env();

@@ -770,7 +770,7 @@ impl Gui<'_> {
     fn left_window(&mut self) {
         let inner = self.inner_px();
         if !self.redraws.accepts_input()
-            || !(self.mouse.held_at()).is_some_and(|at| dropped::outside(at, inner))
+            || !(self.mouse.dragged_to()).is_some_and(|at| dropped::outside(at, inner))
         {
             return;
         }
