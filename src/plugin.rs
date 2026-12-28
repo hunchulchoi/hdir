@@ -4,6 +4,7 @@
 
 pub mod approval;
 pub mod args;
+pub mod bundled;
 pub mod check;
 #[cfg(test)]
 mod examples_tests;

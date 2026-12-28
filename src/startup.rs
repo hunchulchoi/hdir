@@ -69,6 +69,36 @@ fn ssh_sockets() -> Option<PathBuf> {
     None
 }
 
+/// `hdir plugin add`: the exit code.
+fn plugin_add(name: Option<OsString>, config: Option<PathBuf>) -> u8 {
+    use crate::plugin::bundled;
+    let windows = cfg!(windows);
+    let Some(name) = name else {
+        // (a closed pipe is no panic)
+        let _ = std::io::stdout().write_all(bundled::list(windows).as_bytes());
+        return 0;
+    };
+    let added = match config {
+        Some(dir) => bundled::add(&dir, &name.to_string_lossy(), windows),
+        None => Err(i18n::t("설정 폴더를 알 수 없음", "There is no config folder").into()),
+    };
+    match added {
+        Ok(dir) => {
+            let dir = crate::search_view::escaped(&dir.to_string_lossy());
+            let said = crate::tr!(
+                "넣음: {dir}\nhdir에서 \\ x + 로 열면 실행할 명령을 보이고 먼저 묻습니다.\n",
+                "added: {dir}\nOpen it in hdir with \\ x + ; it shows the commands and asks first.\n"
+            );
+            let _ = std::io::stdout().write_all(said.as_bytes());
+            0
+        }
+        Err(why) => {
+            eprintln!("hdir: {}", why.trim_end());
+            1
+        }
+    }
+}
+
 /// Parse `args` (after the program name), set the language and build the app
 /// on the start directory. `need_terminal`: refuse to start without a tty
 /// (the TUI does; the GUI has its own window).
@@ -103,6 +133,7 @@ pub fn prepare_with(
             let _ = std::io::stdout().write_all(report.text.as_bytes());
             return Prepared::Exit(u8::from(!report.ok), None);
         }
+        Ok(Cli::PluginAdd(name)) => return Prepared::Exit(plugin_add(name, user.config), None),
         Err(e) => {
             eprintln!("hdir: {e}\n\n{}", cli::usage());
             return Prepared::Exit(2, Some(e));
@@ -648,6 +679,30 @@ mod tests {
             prepare(args(&["--cwd-file"]), false),
             Prepared::Exit(2, _)
         ));
+    }
+
+    #[test]
+    fn plugin_add_writes_into_the_config_folder_it_was_given() {
+        let config = tempfile::tempdir().unwrap();
+        let add = |words: &[&str], config: Option<&Path>| {
+            let user = UserDirs {
+                config: config.map(Path::to_path_buf),
+                ..UserDirs::default()
+            };
+            match prepare_with(args(words), true, None, user) {
+                Prepared::Exit(code, _) => code,
+                Prepared::Run(_) => panic!("no window"),
+            }
+        };
+        let here = Some(config.path());
+        assert_eq!(add(&["plugin", "add"], here), 0);
+        assert_eq!(std::fs::read_dir(config.path()).unwrap().count(), 0);
+        assert_eq!(add(&["plugin", "add", "nope"], here), 1);
+        assert_eq!(add(&["plugin", "add", "s3"], None), 1);
+        assert_eq!(add(&["plugin", "add", "s3"], here), 0);
+        let made = config.path().join("plugins").join("s3");
+        assert!(made.join("plugin.toml").is_file());
+        assert_eq!(add(&["plugin", "add", "s3"], here), 1, "it is there");
     }
 
     #[test]
