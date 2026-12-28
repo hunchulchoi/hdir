@@ -365,11 +365,7 @@ struct Progress<'a> {
 
 impl Progress<'_> {
     fn changed(&mut self, name: &str) -> io::Error {
-        let why = crate::tr!(
-            "압축 중 파일 크기가 바뀜: {}",
-            "File changed size while it was read: {}",
-            name
-        );
+        let why = super::size_changed(name);
         self.changed = Some(why.clone());
         io::Error::other(why)
     }

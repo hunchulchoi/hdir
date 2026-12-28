@@ -3247,6 +3247,7 @@ fn packed(skipped: usize) -> Option<crate::archive_io::PackReport> {
         bytes: 1,
         entries: 1,
         skipped,
+        changed: Default::default(),
         unsure: None,
     })
 }
@@ -3274,6 +3275,74 @@ fn how_an_archive_ended_stays_in_the_list() {
             "{line}"
         );
         assert!(!line.contains('→'), "{line}");
+    }
+}
+
+#[test]
+fn an_archive_names_the_files_that_changed_while_they_were_read() {
+    use crate::i18n::{Lang, with_lang};
+    let ended_as = |lang, skipped, count, unsure: Option<&str>| {
+        with_lang(lang, || {
+            let (_tmp, mut app) = fixture_job();
+            let mut report = packed(skipped).unwrap();
+            report.changed = crate::archive_io::ChangedFiles {
+                count,
+                first: "logs/a\u{1b}[31m.log".into(),
+            };
+            report.unsure = unsure.map(String::from);
+            end_pack(&mut app, Some(Ok(Some(report))));
+            let got = ended(&app);
+            assert_eq!(got[0].0, tasks::State::Partial);
+            assert_eq!(app.status.as_deref(), Some(got[0].1.as_str()));
+            // the box says it too, and not that it failed
+            let said = app.fail_box.waiting().next().unwrap();
+            assert_eq!(
+                said.title,
+                crate::i18n::t("압축 결과 확인", "Check the archive")
+            );
+            assert_eq!(said.summary, got[0].1);
+            got[0].1.clone()
+        })
+    };
+    for (lang, skipped, count, unsure, says) in [
+        (
+            Lang::Ko,
+            0,
+            1,
+            None,
+            "1개), 읽는 동안 바뀐 파일 1개 (logs/a?[31m.log)",
+        ),
+        (
+            Lang::Ko,
+            2,
+            3,
+            None,
+            "건너뜀 2개), 읽는 동안 바뀐 파일 3개 (logs/a?[31m.log 외)",
+        ),
+        (
+            Lang::En,
+            0,
+            1,
+            None,
+            "1 file changed while it was read (logs/a?[31m.log)",
+        ),
+        (
+            Lang::En,
+            2,
+            3,
+            None,
+            "skipped 2), 3 files changed while they were read (logs/a?[31m.log and others)",
+        ),
+        (
+            Lang::Ko,
+            2,
+            1,
+            Some("disk gone"),
+            "(disk gone, 건너뜀 2개), 읽는 동안 바뀐 파일 1개 (logs/a?[31m.log)",
+        ),
+    ] {
+        let said = ended_as(lang, skipped, count, unsure);
+        assert!(said.ends_with(says), "{said}");
     }
 }
 
