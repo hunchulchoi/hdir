@@ -53,11 +53,12 @@ pub struct LoadedFonts {
 
 /// Read the fonts (once, before the window). A file the user named is read,
 /// not memory-mapped: a mapping needs `unsafe` and breaks when the file changes
-/// underneath, and the fonts are a few MB.
+/// underneath.
 pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let env = |k: &str| std::env::var(k).ok();
     let mut warn = note;
-    let custom = env(FONT_ENV).map(PathBuf::from);
+    // (set to nothing is not set)
+    let custom = env(FONT_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
     let main = fontset::load_main(custom.as_deref(), &fontset::read_file, &mut warn)
         .map_err(|why| anyhow!(why))?;
     let os = font::Os::current();

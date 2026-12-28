@@ -59,27 +59,32 @@ pub fn match_name<'a>(name: &str, listing: &'a [OsString]) -> Option<&'a OsStrin
         .or_else(|| listing.iter().find(|e| e.eq_ignore_ascii_case(name)))
 }
 
-/// The fallbacks, best first: a font of the OS with Hangul also has what the
-/// main font lacks (Hanja, kana, symbols).
-fn hangul_fonts(os: Os) -> &'static [&'static str] {
+/// Fonts of the OS with what the main font lacks, best first. That one has
+/// Hangul, kana and the Hanja of Korean and Japanese text: what is missing in
+/// file names is mostly simplified Chinese (which the Korean fonts of the OS,
+/// Malgun Gothic and Apple SD Gothic Neo, do not have either).
+fn fallback_fonts(os: Os) -> &'static [&'static str] {
     match os {
-        Os::Windows => &["malgun.ttf"],
-        Os::Mac => &["AppleSDGothicNeo.ttc", "AppleGothic.ttf"],
+        Os::Windows => &["msyh.ttc", "simsun.ttc"],
+        Os::Mac => &[
+            "Hiragino Sans GB.ttc",
+            "STHeiti Light.ttc",
+            "Arial Unicode.ttf",
+        ],
         // Regular files and collections, then variable ones (drawn at
-        // weight 400), then the per-language files
+        // weight 400), then other families
         Os::Linux => &[
             "NotoSansCJK-Regular.ttc",
             "NotoSansCJK.ttc",
             "NotoSansCJK-VF.ttc",
             "NotoSansCJK-VF.otf.ttc",
             "NotoSansCJKkr-VF.otf",
-            "NotoSansKR-VF.otf",
             "NotoSansCJKkr-Regular.otf",
-            "NotoSansKR-Regular.otf",
             "NotoSansMonoCJK-Regular.ttc",
             "NotoSansMonoCJKkr-Regular.otf",
-            "NanumGothicCoding.ttf",
-            "NanumGothic.ttf",
+            "DroidSansFallbackFull.ttf",
+            "wqy-microhei.ttc",
+            "wqy-zenhei.ttc",
         ],
     }
 }
@@ -94,7 +99,7 @@ pub type Find<'a> = &'a dyn Fn(&Path, &str) -> Option<PathBuf>;
 pub fn fallback_files(os: Os, dirs: &[PathBuf], find: Find) -> Vec<PathBuf> {
     // a folder may be listed twice
     let mut seen = HashSet::new();
-    hangul_fonts(os)
+    fallback_fonts(os)
         .iter()
         .flat_map(|name| dirs.iter().filter_map(move |dir| find(dir, name)))
         .filter(|file| seen.insert(file.clone()))
@@ -227,8 +232,9 @@ mod tests {
     #[test]
     fn the_name_comes_before_the_folder_and_no_file_is_named_twice() {
         for (os, first, second) in [
-            (Os::Mac, "AppleSDGothicNeo.ttc", "AppleGothic.ttf"),
-            (Os::Linux, "NotoSansCJK-Regular.ttc", "NanumGothic.ttf"),
+            (Os::Mac, "Hiragino Sans GB.ttc", "STHeiti Light.ttc"),
+            (Os::Linux, "NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"),
+            (Os::Windows, "msyh.ttc", "simsun.ttc"),
         ] {
             let (first, second) = (format!("b/{first}"), format!("a/{second}"));
             assert_eq!(
@@ -242,14 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn windows_falls_back_to_malgun_gothic() {
-        assert_eq!(
-            fallbacks(Os::Windows, &["b/malgun.ttf", "a/malgun.ttf"]),
-            [in_dir("a/malgun.ttf"), in_dir("b/malgun.ttf")]
-        );
-        // each OS has its own list
-        assert!(fallbacks(Os::Windows, &["a/AppleGothic.ttf"]).is_empty());
-        assert!(fallbacks(Os::Mac, &["a/malgun.ttf"]).is_empty());
+    fn each_system_has_its_own_fallbacks() {
+        for (os, file) in [
+            (Os::Windows, "a/msyh.ttc"),
+            (Os::Mac, "a/Hiragino Sans GB.ttc"),
+            (Os::Linux, "a/NotoSansCJK-Regular.ttc"),
+        ] {
+            for other in [Os::Windows, Os::Mac, Os::Linux] {
+                let found = fallbacks(other, &[file]);
+                assert_eq!(found.len(), usize::from(other == os), "{other:?} {file}");
+            }
+        }
     }
 
     fn face(family: &str, weight: u16, italic: bool) -> Face {
@@ -311,20 +320,19 @@ mod tests {
     }
 
     #[test]
-    fn the_linux_hangul_fallbacks_are_preferred_in_this_order() {
+    fn the_linux_fallbacks_are_preferred_in_this_order() {
         let names = [
             "NotoSansCJK-Regular.ttc",
             "NotoSansCJK.ttc",
             "NotoSansCJK-VF.ttc",
             "NotoSansCJK-VF.otf.ttc",
             "NotoSansCJKkr-VF.otf",
-            "NotoSansKR-VF.otf",
             "NotoSansCJKkr-Regular.otf",
-            "NotoSansKR-Regular.otf",
             "NotoSansMonoCJK-Regular.ttc",
             "NotoSansMonoCJKkr-Regular.otf",
-            "NanumGothicCoding.ttf",
-            "NanumGothic.ttf",
+            "DroidSansFallbackFull.ttf",
+            "wqy-microhei.ttc",
+            "wqy-zenhei.ttc",
         ];
         for i in 0..names.len() {
             let have: Vec<String> = names[i..].iter().map(|n| format!("a/{n}")).collect();

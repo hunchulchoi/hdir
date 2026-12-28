@@ -136,7 +136,7 @@ mod tests {
     fn fonts_in_subfolders_are_found() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("내 글꼴 'x'");
-        fake(&root, "truetype/nanum/NanumGothic.ttf");
+        fake(&root, "truetype/wqy/wqy-zenhei.ttc");
         fake(&root, "opentype/noto/NotoSansCJK-Regular.ttc");
         let dirs = font_folders(
             &[tmp.path().join("missing"), root.clone()],
@@ -149,7 +149,7 @@ mod tests {
             fallback_files(Os::Linux, &dirs, &finder(Os::Linux)),
             [
                 root.join("opentype/noto").join("NotoSansCJK-Regular.ttc"),
-                root.join("truetype/nanum").join("NanumGothic.ttf"),
+                root.join("truetype/wqy").join("wqy-zenhei.ttc"),
             ]
         );
     }
@@ -163,21 +163,21 @@ mod tests {
     #[test]
     fn a_font_is_found_whatever_the_case_of_its_file_name() {
         let tmp = tempfile::tempdir().unwrap();
-        fake(tmp.path(), "nanum/nanumgothic.TTF");
+        fake(tmp.path(), "wqy/WQY-ZenHei.TTC");
         // as the file is spelled: Linux cannot open it by another spelling
         assert_eq!(
             found(tmp.path(), Os::Linux),
-            [tmp.path().join("nanum").join("nanumgothic.TTF")]
+            [tmp.path().join("wqy").join("WQY-ZenHei.TTC")]
         );
     }
 
     #[test]
     fn windows_asks_for_the_name_as_before() {
         let tmp = tempfile::tempdir().unwrap();
-        fake(tmp.path(), "malgun.ttf");
+        fake(tmp.path(), "msyh.ttc");
         assert_eq!(
             found(tmp.path(), Os::Windows),
-            [tmp.path().join("malgun.ttf")]
+            [tmp.path().join("msyh.ttc")]
         );
     }
 
@@ -204,10 +204,10 @@ mod tests {
         for i in 0..6000 {
             fs::write(tmp.path().join(format!("f{i:04}.ttf")), b"x").unwrap();
         }
-        fake(tmp.path(), "zzz/NanumGothic.ttf");
+        fake(tmp.path(), "zzz/wqy-zenhei.ttc");
         assert_eq!(
             found(tmp.path(), Os::Linux),
-            [tmp.path().join("zzz").join("NanumGothic.ttf")]
+            [tmp.path().join("zzz").join("wqy-zenhei.ttc")]
         );
     }
 
@@ -217,10 +217,10 @@ mod tests {
         for i in 0..MAX_ENTRIES {
             fs::write(tmp.path().join(format!("A{i:04}.ttf")), b"x").unwrap();
         }
-        fake(tmp.path(), "NanumGothic.ttf");
+        fake(tmp.path(), "wqy-zenhei.ttc");
         assert_eq!(
             found(tmp.path(), Os::Linux),
-            [tmp.path().join("NanumGothic.ttf")]
+            [tmp.path().join("wqy-zenhei.ttc")]
         );
     }
 
