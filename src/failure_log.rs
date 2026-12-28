@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{LocalTime, civil_to_unix};
 use crate::fail_box::Failure;
+use crate::file_lock::FileLock;
 
 /// Entries kept, about.
 pub const MAX_ENTRIES: usize = 500;
@@ -795,12 +796,12 @@ fn open_own(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
-/// Held while the file is changed; let go when it is closed.
-fn lock(dir: &Path, wait: Duration) -> io::Result<File> {
-    let file = open_own(
+/// Held while the file is changed; let go when it is dropped.
+fn lock(dir: &Path, wait: Duration) -> io::Result<FileLock> {
+    let file = FileLock::new(open_own(
         &dir.join("failures.lock"),
         OpenOptions::new().read(true).write(true),
-    )?;
+    )?);
     let begun = Instant::now();
     loop {
         match file.try_lock() {
@@ -1862,6 +1863,18 @@ mod tests {
         fs::write(file(t.path()), bytes).unwrap();
         assert!(clear_seen(t.path(), &looked).unwrap());
         assert_eq!(fs::read(file(t.path())).unwrap(), JUNK);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_just_starting_does_not_keep_the_lock() {
+        let t = tempdir().unwrap();
+        let held = lock(t.path(), Duration::ZERO).unwrap();
+        let start = crate::testutil::HeldStart::new();
+        drop(held);
+        let again = lock(t.path(), Duration::ZERO);
+        drop(start);
+        assert!(again.is_ok(), "{again:?}");
     }
 
     #[test]

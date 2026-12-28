@@ -736,7 +736,8 @@ fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
     let folder = path.parent().map(crate::config::make_cache_dir);
     let file = (folder.is_some_and(|made| made.is_ok()))
         .then(|| options.open(name).ok())
-        .flatten();
+        .flatten()
+        .map(crate::file_lock::FileLock::new);
     if let Some(file) = &file {
         for _ in 0..50 {
             match file.try_lock() {

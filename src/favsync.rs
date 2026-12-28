@@ -2,10 +2,11 @@
 //! put on top of what the file holds now, so what the others did stays.
 //! Everything here blocks: run off the UI thread.
 
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::file_lock::FileLock;
 use crate::places::{self, HotEntry, Hotlist};
 
 /// `(from, to)` folders of one rename or move.
@@ -200,10 +201,14 @@ fn lock_path(dir: &Path) -> PathBuf {
 }
 
 /// Held from the read of the file to its write, so that two hdir take turns.
-/// Let go when the file is closed. An editor knows nothing of it: that is
+/// Let go when dropped. An editor knows nothing of it: that is
 /// what the read is for. (As `cron_run::lock`, with its own errors.)
 /// `waiting` is called each time another has it. Blocking.
-pub(crate) fn lock(dir: &Path, wait: Duration, waiting: &mut dyn FnMut()) -> Result<File, String> {
+pub(crate) fn lock(
+    dir: &Path,
+    wait: Duration,
+    waiting: &mut dyn FnMut(),
+) -> Result<FileLock, String> {
     let failed = |e: String| {
         crate::tr!(
             "파일을 잠글 수 없음 ({e})",
@@ -220,6 +225,7 @@ pub(crate) fn lock(dir: &Path, wait: Duration, waiting: &mut dyn FnMut()) -> Res
     }
     let file = options
         .open(lock_path(&crate::config::real_dir(dir)?))
+        .map(FileLock::new)
         .map_err(|e| failed(e.to_string()))?;
     let start = Instant::now();
     loop {
@@ -297,7 +303,7 @@ impl FavSync {
         self.locked_out
     }
 
-    fn take_lock(&self, dir: &Path) -> Result<File, String> {
+    fn take_lock(&self, dir: &Path) -> Result<FileLock, String> {
         let wait = self.wait.unwrap_or(LOCK_WAIT);
         lock(dir, wait, &mut || {
             #[cfg(test)]
