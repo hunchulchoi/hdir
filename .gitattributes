@@ -5,3 +5,5 @@
 # small real archives the tests read
 *.7z binary
 *.egg binary
+# the font in hdir-gui
+*.ttf binary

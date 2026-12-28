@@ -113,8 +113,8 @@ fn run(session: &mut Session) -> anyhow::Result<()> {
     let Some(app) = session.app() else {
         return Ok(());
     };
-    // `icons = auto` is on when the GUI's own font is a Nerd Font
-    app.set_auto_icons(Some(fonts.nerd));
+    // `icons = auto` is on: the font in the program has them
+    app.set_auto_icons(Some(true));
     // the computer's name and the owners of the listed files
     app.enable_host_info();
     // the window draws 24-bit color

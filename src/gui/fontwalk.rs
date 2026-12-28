@@ -83,7 +83,7 @@ pub fn search_folders(os: Os, roots: &[PathBuf], warn: &mut dyn FnMut(String)) -
     }
 }
 
-/// The lookup [`super::font::choose_fonts`] uses on the real file system.
+/// The lookup [`super::font::fallback_files`] uses on the real file system.
 /// Windows asks for the name (its file system ignores case); elsewhere the
 /// folder is listed, once, so that the file is found however it is spelled.
 pub fn finder(os: Os) -> impl Fn(&Path, &str) -> Option<PathBuf> {
@@ -118,7 +118,7 @@ fn file_names(dir: &Path, max: usize) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::font::{FontChoice, choose_fonts};
+    use super::super::font::fallback_files;
     use super::*;
     use std::fs;
 
@@ -136,7 +136,7 @@ mod tests {
     fn fonts_in_subfolders_are_found() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("내 글꼴 'x'");
-        fake(&root, "truetype/dejavu/DejaVuSansMono.ttf");
+        fake(&root, "truetype/nanum/NanumGothic.ttf");
         fake(&root, "opentype/noto/NotoSansCJK-Regular.ttc");
         let dirs = font_folders(
             &[tmp.path().join("missing"), root.clone()],
@@ -145,63 +145,40 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(dirs[0], root);
-        let c = choose(&dirs, Os::Linux).unwrap();
         assert_eq!(
-            c.regular,
-            vec![root.join("truetype/dejavu").join("DejaVuSansMono.ttf")]
-        );
-        assert_eq!(
-            c.lazy,
-            vec![root.join("opentype/noto").join("NotoSansCJK-Regular.ttc")]
+            fallback_files(Os::Linux, &dirs, &finder(Os::Linux)),
+            [
+                root.join("opentype/noto").join("NotoSansCJK-Regular.ttc"),
+                root.join("truetype/nanum").join("NanumGothic.ttf"),
+            ]
         );
     }
 
-    fn choose_in(root: &Path, os: Os) -> Option<FontChoice<PathBuf>> {
-        choose(&search_folders(os, &[root.to_path_buf()], &mut |_| {}), os)
-    }
-
-    /// Every file found counts as a good font.
-    fn choose(dirs: &[PathBuf], os: Os) -> Option<FontChoice<PathBuf>> {
-        choose_fonts(
-            os,
-            dirs,
-            None,
-            &finder(os),
-            &mut |p, _| Ok(p.to_path_buf()),
-            &mut |_| {},
-        )
+    /// The fallbacks found under `root`.
+    fn found(root: &Path, os: Os) -> Vec<PathBuf> {
+        let dirs = search_folders(os, &[root.to_path_buf()], &mut |_| {});
+        fallback_files(os, &dirs, &finder(os))
     }
 
     #[test]
     fn a_font_is_found_whatever_the_case_of_its_file_name() {
         let tmp = tempfile::tempdir().unwrap();
-        fake(tmp.path(), "dejavu/dejavusansmono.ttf");
-        fake(tmp.path(), "dejavu/DEJAVUSANSMONO-BOLD.TTF");
-        let c = choose_in(tmp.path(), Os::Linux).expect("found");
+        fake(tmp.path(), "nanum/nanumgothic.TTF");
         // as the file is spelled: Linux cannot open it by another spelling
-        let dir = tmp.path().join("dejavu");
-        assert_eq!(c.regular, vec![dir.join("dejavusansmono.ttf")]);
-        assert_eq!(c.bold, vec![dir.join("DEJAVUSANSMONO-BOLD.TTF")]);
-    }
-
-    #[test]
-    fn a_separate_korean_noto_file_is_the_hangul_fallback() {
-        let tmp = tempfile::tempdir().unwrap();
-        fake(tmp.path(), "dejavu/DejaVuSansMono.ttf");
-        fake(tmp.path(), "noto/NotoSansCJKkr-Regular.otf");
-        let c = choose_in(tmp.path(), Os::Linux).unwrap();
         assert_eq!(
-            c.lazy,
-            vec![tmp.path().join("noto").join("NotoSansCJKkr-Regular.otf")]
+            found(tmp.path(), Os::Linux),
+            [tmp.path().join("nanum").join("nanumgothic.TTF")]
         );
     }
 
     #[test]
     fn windows_asks_for_the_name_as_before() {
         let tmp = tempfile::tempdir().unwrap();
-        fake(tmp.path(), "consola.ttf");
-        let c = choose_in(tmp.path(), Os::Windows).unwrap();
-        assert_eq!(c.regular, vec![tmp.path().join("consola.ttf")]);
+        fake(tmp.path(), "malgun.ttf");
+        assert_eq!(
+            found(tmp.path(), Os::Windows),
+            [tmp.path().join("malgun.ttf")]
+        );
     }
 
     #[test]
@@ -227,11 +204,10 @@ mod tests {
         for i in 0..6000 {
             fs::write(tmp.path().join(format!("f{i:04}.ttf")), b"x").unwrap();
         }
-        fake(tmp.path(), "zzz/DejaVuSansMono.ttf");
-        let c = choose_in(tmp.path(), Os::Linux).expect("found");
+        fake(tmp.path(), "zzz/NanumGothic.ttf");
         assert_eq!(
-            c.regular,
-            vec![tmp.path().join("zzz").join("DejaVuSansMono.ttf")]
+            found(tmp.path(), Os::Linux),
+            [tmp.path().join("zzz").join("NanumGothic.ttf")]
         );
     }
 
@@ -241,9 +217,11 @@ mod tests {
         for i in 0..MAX_ENTRIES {
             fs::write(tmp.path().join(format!("A{i:04}.ttf")), b"x").unwrap();
         }
-        fake(tmp.path(), "DejaVuSansMono.ttf");
-        let c = choose_in(tmp.path(), Os::Linux).expect("found");
-        assert_eq!(c.regular, vec![tmp.path().join("DejaVuSansMono.ttf")]);
+        fake(tmp.path(), "NanumGothic.ttf");
+        assert_eq!(
+            found(tmp.path(), Os::Linux),
+            [tmp.path().join("NanumGothic.ttf")]
+        );
     }
 
     #[test]
