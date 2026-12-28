@@ -339,8 +339,8 @@ impl FontSet {
     /// Name the fonts to read, the first fit one of them, when a character is
     /// missing from all the others (Hiragino Sans GB is 23 MB, and hardly any
     /// text needs it). `read` is called at most once for each, on the window
-    /// thread, in the middle of a paint: a one-time stall (under 100 ms for a
-    /// file of 55 MB on a Mac mini) rather than
+    /// thread, in the middle of a paint: a one-time stall (Apple SD Gothic
+    /// Neo, 55 MB, took under 100 ms on a Mac mini) rather than
     /// holding it for text that never asks. A failure is remembered. The font
     /// is not dropped again afterwards: that would mean re-reading it whenever
     /// text needs it.
@@ -921,6 +921,8 @@ mod tests {
         {
             assert!(set.has(ch), "U+{:04X}", ch as u32);
         }
+        // the fallback is chosen by what this one lacks
+        assert!(!set.has(LACKED));
         for ch in ['m', '한'] {
             let bold = set.glyph(ch, true, 1.0).expect("bold");
             assert!(bold.native_bold, "{ch}");
@@ -1290,7 +1292,6 @@ mod tests {
         let warned = warnings.clone();
         let (fonts, _) = main_with(None);
         let own = FontSet::from_fonts(fonts.regular, fonts.bold, 20).unwrap();
-        assert!(!own.has(LACKED), "the font in the program needs no help");
         let s = own.with_fallback(
             paths,
             Box::new(read_file),
