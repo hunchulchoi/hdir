@@ -126,6 +126,9 @@ impl State {
 
 impl App {
     pub(super) fn start_plugin_action(&mut self, dir: PathBuf, order: Order) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if self.plugin_acts.acting() {
             self.status = Some(
                 t(

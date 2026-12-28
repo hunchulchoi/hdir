@@ -244,6 +244,44 @@ fn ask_false_runs_at_once() {
     assert_eq!(ran(&s.fake)[1], ["now", "--", "web-1"]);
 }
 
+/// HDIR-484: the letters of a pasted text.
+#[test]
+fn a_pasted_key_starts_no_action_and_answers_no_question() {
+    let mut s = table();
+    for c in ['v', 'l', 'e', 'd'] {
+        s.app.burst = true;
+        press(&mut s.app, KeyCode::Char(c));
+        s.app.burst = false;
+        settle(&mut s.app);
+        let said = s.app.status.clone().unwrap_or_default();
+        assert!(said.contains("한꺼번에"), "{c}: {said}");
+        assert!(s.app.dialog.is_none() && s.app.viewer.is_none(), "{c}");
+        assert_eq!(s.fake.count(), 1, "{c}");
+    }
+    // from the list of the actions too
+    press(&mut s.app, KeyCode::Enter);
+    s.app.burst = true;
+    press(&mut s.app, KeyCode::Enter);
+    s.app.burst = false;
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+
+    // the question of one that was asked for is left as it is
+    key_(&mut s.app, 'd');
+    wait_guard(&mut s.app);
+    s.app.burst = true;
+    press(&mut s.app, KeyCode::Char('y'));
+    press(&mut s.app, KeyCode::Enter);
+    s.app.burst = false;
+    settle(&mut s.app);
+    assert!(red(&s.app));
+    assert_eq!(s.fake.count(), 1);
+    // and the user's own keys answer it
+    yes(&mut s.app);
+    settle(&mut s.app);
+    assert_eq!(ran(&s.fake)[1], ["delete", "--", "web-1"]);
+}
+
 #[test]
 fn the_key_d_and_danger_ask_in_red() {
     let mut s = table();
