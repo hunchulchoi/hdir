@@ -857,3 +857,18 @@ fn quick_view_previews_archive_entries() {
     let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
     assert!(rows.contains("quote"), "{rows}");
 }
+
+#[test]
+fn an_archive_panel_takes_no_drop() {
+    let (tmp, mut app) = env();
+    app.mono = super::job_window::fake_mono;
+    open_zip(&mut app);
+    app.dropped_files(vec![tmp.path().join("src").join("plain.txt")]);
+    let start = Instant::now();
+    while app.drop_is_checked() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+    }
+    assert!(app.dialog.is_none() && app.job.is_none());
+    assert!(app.status.as_deref().unwrap().contains("압축"));
+}

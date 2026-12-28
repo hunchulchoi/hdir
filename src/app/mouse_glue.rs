@@ -2,6 +2,7 @@
 //! version sends them: a terminal keeps its mouse to itself.
 
 use super::*;
+use crate::dragout::{self, Decision, Grabbed, Left, Source};
 use crate::select::Selection;
 use crate::spots::{Spot, Spots};
 use ratatui::crossterm::event::MouseButton;
@@ -21,6 +22,10 @@ pub(super) struct Mouse {
     /// Where the left button went down: moving on chooses text.
     held: Option<Held>,
     chosen: Option<Selection>,
+    /// The entry the left button went down on, for a drag out of the window.
+    grab: Option<(usize, OsString)>,
+    /// That dragging out is not supported here was said once.
+    told_not_here: bool,
 }
 
 struct Held {
@@ -59,6 +64,7 @@ impl App {
     pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
         let before = self.mouse.pressed.take();
         if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.mouse.grab = None;
             if self.splash.take().is_some() {
                 return true;
             }
@@ -184,12 +190,13 @@ impl App {
             if selects {
                 self.select_pressed(side, entry);
             } else {
-                let on = On::Entry(side, entry);
+                let on = On::Entry(side, entry.clone());
                 if before.is_some_and(|b| b.twice(&on, now)) {
                     self.handle_key(KeyEvent::from(KeyCode::Enter));
                     return true;
                 }
                 self.mouse.pressed = Some(Pressed { at: now, on });
+                self.mouse.grab = Some((side, entry));
             }
         }
         // as after a key
@@ -419,6 +426,87 @@ impl App {
         }
     }
 
+    /// The pointer left the window with the left button down. `supported`:
+    /// this system can drag files out.
+    pub fn drag_left_window(&mut self, supported: bool) -> Left {
+        let Some((side, entry)) = self.mouse.grab.take() else {
+            return Left::Nothing;
+        };
+        if !self.files_take_presses() {
+            return Left::Nothing;
+        }
+        let (source, grabbed, selection) = self.grabbed(side, entry);
+        match dragout::decide(true, supported, source, grabbed.as_ref(), &selection) {
+            Decision::Nothing => Left::Nothing,
+            Decision::NotHere if self.mouse.told_not_here => Left::Nothing,
+            Decision::NotHere => {
+                self.mouse.told_not_here = true;
+                self.status = Some(
+                    crate::i18n::t(
+                        "창 밖으로 끌어내기는 이 운영체제에서 아직 지원하지 않습니다",
+                        "Dragging files out of the window is not supported on this system yet",
+                    )
+                    .into(),
+                );
+                Left::Said
+            }
+            Decision::Refused(_) => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "여기 있는 항목은 창 밖으로 끌어낼 수 없습니다 (로컬 폴더만)",
+                        "These cannot be dragged out (local folders only)",
+                    )
+                    .into(),
+                );
+                Left::Said
+            }
+            Decision::Files(names) => {
+                let panel = &self.panels[side];
+                let paths: Vec<PathBuf> = names.iter().map(|n| panel.path_of(n)).collect();
+                // the system reads each name here, on this thread, and the
+                // other program must get exactly these
+                let plain = |p: &Path| {
+                    crate::platform::misread(p).and_then(|()| crate::platform::plain_only(p))
+                };
+                let far = crate::platform::on_another_computer;
+                if let Some(why) = dragout::refusal(&paths, far, plain) {
+                    self.status = Some(why);
+                    return Left::Said;
+                }
+                // the drag is no choice of text any more
+                self.mouse.held = None;
+                self.mouse.chosen = None;
+                Left::Drag(paths)
+            }
+        }
+    }
+
+    /// The panel, the row and the selection a drag from `side` is about.
+    fn grabbed(&self, side: usize, entry: OsString) -> (Source, Option<Grabbed>, Vec<OsString>) {
+        if let Some(view) = &self.trash_views[side] {
+            let grabbed = Grabbed {
+                selected: view.selected.contains(&entry),
+                name: entry,
+                parent: false,
+            };
+            return (Source::Trash, Some(grabbed), Vec::new());
+        }
+        let panel = &self.panels[side];
+        let source = self.source_of(side);
+        let grabbed = (panel.entries.iter())
+            .find(|e| e.os_name == entry)
+            .map(|e| Grabbed {
+                parent: e.kind == EntryKind::Parent,
+                selected: panel.selected.contains(&entry),
+                name: entry.clone(),
+            });
+        let selection = (panel.entries.iter())
+            .filter(|e| panel.selected.contains(&e.os_name))
+            .map(|e| e.os_name.clone())
+            .collect();
+        (source, grabbed, selection)
+    }
+
     /// The text chosen by dragging, as it is on the screen.
     pub fn chosen_text(&self) -> Option<&str> {
         self.mouse.chosen.as_ref()?.text()
@@ -474,7 +562,10 @@ impl App {
                 held.to = Some(at);
                 Some(true)
             }
-            MouseEventKind::Up(_) => Some(false),
+            MouseEventKind::Up(_) => {
+                self.mouse.grab = None;
+                Some(false)
+            }
             _ => None,
         }
     }

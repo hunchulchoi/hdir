@@ -442,6 +442,14 @@ pub enum PendingAction {
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
     },
+    /// Copy or move what was dropped into the active panel's folder.
+    Dropped {
+        files: Vec<(PathBuf, SrcKind)>,
+        /// The panels when it opened.
+        at: PanelsAt,
+        /// It opens by itself: until then a key was meant for something else.
+        ready: Instant,
+    },
     /// "Cancel every job and quit?" of the job window (HDIR-337).
     CancelAllQuit {
         cd: Leaving,
@@ -2007,6 +2015,8 @@ pub struct App {
     pub loader: Loader,
     next_load_id: u64,
     mouse: mouse_glue::Mouse,
+    /// Paths dropped or pasted onto a panel (`app/drop_glue.rs`).
+    incoming: drop_glue::Incoming,
     page_height: usize,
     /// Computes the git badges of the folders shown, off the UI thread
     /// (`None` = nothing is computed; tests start without one).
@@ -2808,6 +2818,7 @@ impl App {
             loader: Loader::default(),
             next_load_id: 0,
             mouse: Default::default(),
+            incoming: Default::default(),
             page_height: 1,
             fetcher: if cfg!(test) {
                 None
@@ -3513,6 +3524,7 @@ mod dialog_glue;
 mod docker_glue;
 mod docker_places_glue;
 mod draw_glue;
+mod drop_glue;
 mod du_glue;
 mod edit_glue;
 mod env_compare_glue;
