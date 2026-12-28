@@ -288,7 +288,8 @@ impl App {
             }
             Err(e) => {
                 let msg = crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}");
-                let failure = Failure::new(pack_failed_title(), msg.clone(), Vec::new());
+                let title = pack_failed_title(tasks::State::Failed);
+                let failure = Failure::new(title, msg.clone(), Vec::new());
                 self.tell_failure(fail_glue::about(failure, &[dest], ""));
                 self.status = Some(msg);
             }
@@ -326,7 +327,7 @@ impl App {
             left,
         );
         if matches!(state, tasks::State::Failed | tasks::State::Partial) {
-            let failure = Failure::new(pack_failed_title(), msg.clone(), Vec::new());
+            let failure = Failure::new(pack_failed_title(state), msg.clone(), Vec::new());
             self.tell_failure(fail_glue::about(failure, &[dest], ""));
         }
         self.status = Some(msg);
