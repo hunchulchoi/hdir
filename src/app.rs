@@ -1959,6 +1959,9 @@ pub struct App {
     pub ask_idle: Option<Duration>,
     /// When the last key, paste or click came (by `mono`).
     last_input: Option<Instant>,
+    /// When a person last did anything, also with a modifier or the mouse
+    /// alone; not a focus that came back (see [`crate::idle`]).
+    pub(crate) last_touch: Option<Instant>,
     /// The user sent the waiting question away with a key that is not for
     /// it, after its guard: it does not open by itself again.
     ask_put_aside: bool,
@@ -2782,6 +2785,7 @@ impl App {
             ask_enter_after: None,
             ask_idle: None,
             last_input: None,
+            last_touch: None,
             ask_put_aside: false,
             ask_unasked: None,
             ask_open: None,

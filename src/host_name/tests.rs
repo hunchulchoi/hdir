@@ -568,3 +568,145 @@ fn a_lookup_that_hangs_holds_up_neither_the_listing_nor_the_screen() {
     let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(asked, 1, "once for each user");
 }
+
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn clock() -> std::time::Instant {
+    CLOCK.get().unwrap()
+}
+
+/// Lets time pass on [`clock`].
+fn pass(secs: u64) {
+    CLOCK.set(Some(clock() + std::time::Duration::from_secs(secs)));
+}
+
+/// An app nobody has touched yet, on [`clock`], with a busy processor.
+fn untouched_app(config: &str) -> (AppDirs, std::sync::mpsc::Sender<Load>, crate::app::App) {
+    let (dirs, tx, mut app) = app_with_load(config);
+    CLOCK.set(Some(app.mono_epoch));
+    app.mono = clock;
+    let load = Load {
+        cpu: 100.0,
+        mem: 41.0,
+    };
+    tx.send(load).unwrap();
+    picture(&mut app, 120);
+    (dirs, tx, app)
+}
+
+/// It moves and is measured, or neither.
+fn load_goes_on(app: &mut crate::app::App) -> bool {
+    pass(1);
+    let moves = app.tick_top_load();
+    assert_eq!(moves, app.top_load.measures());
+    moves
+}
+
+#[test]
+fn the_load_rests_after_five_minutes_without_input() {
+    let (_dirs, tx, mut app) = untouched_app("");
+    assert!(load_goes_on(&mut app));
+    pass(297);
+    assert!(load_goes_on(&mut app), "299 seconds");
+    assert!(!load_goes_on(&mut app), "300 seconds");
+    // the clock below draws the screen every minute
+    picture(&mut app, 120);
+    assert!(!app.top_load.measures());
+    tx.send(Load {
+        cpu: 50.0,
+        mem: 41.0,
+    })
+    .unwrap();
+    assert!(!load_goes_on(&mut app));
+    // all else goes on
+    app.spawn_tx.send("Run: x".into()).unwrap();
+    assert!(app.tick() && !app.only_the_load_changed());
+    assert_eq!(app.status.as_deref(), Some("Run: x"));
+}
+
+#[test]
+fn the_key_that_ends_the_rest_does_its_work() {
+    use crossterm::event::{Event, KeyCode, KeyEvent};
+    let (_dirs, _tx, mut app) = untouched_app("");
+    pass(1000);
+    assert!(!load_goes_on(&mut app));
+    let before = app.panels[app.active].cursor;
+    assert!(app.handle_event(Event::Key(KeyEvent::from(KeyCode::Down))));
+    assert_eq!(app.panels[app.active].cursor, before + 1);
+    // (no picture was drawn yet)
+    assert!(app.tick_top_load() && app.top_load.measures());
+    // and the time starts over
+    pass(297);
+    assert!(load_goes_on(&mut app));
+    pass(2);
+    assert!(!load_goes_on(&mut app));
+}
+
+#[test]
+fn input_that_changes_nothing_ends_the_rest_and_a_resize_does_not() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind};
+    let (_dirs, _tx, mut app) = untouched_app("");
+    let key = |code, kind| Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 60,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let shift = KeyCode::Modifier(ModifierKeyCode::LeftShift);
+    for event in [
+        mouse(MouseEventKind::Moved),
+        Event::Paste("x".into()),
+        key(shift, KeyEventKind::Press),
+    ] {
+        pass(300);
+        assert!(!load_goes_on(&mut app), "{event:?}");
+        app.handle_event(event.clone());
+        assert!(load_goes_on(&mut app), "{event:?}");
+    }
+    app.handle_event(key(shift, KeyEventKind::Release));
+    // these neither put the rest off nor end it
+    for event in [
+        Event::Resize(120, 20),
+        Event::FocusGained,
+        Event::FocusLost,
+        key(KeyCode::Down, KeyEventKind::Release),
+        mouse(MouseEventKind::Up(MouseButton::Left)),
+    ] {
+        app.note_input();
+        pass(298);
+        app.handle_event(event.clone());
+        assert!(load_goes_on(&mut app), "{event:?}");
+        assert!(!load_goes_on(&mut app), "{event:?}");
+        app.handle_event(event.clone());
+        assert!(!load_goes_on(&mut app), "{event:?}");
+    }
+}
+
+#[test]
+fn the_config_says_when_the_load_rests() {
+    let (_dirs, _tx, mut app) = untouched_app("[ui]\nidle_rest_minutes = 1\n");
+    pass(58);
+    assert!(load_goes_on(&mut app));
+    assert!(!load_goes_on(&mut app));
+    // a config that is read again counts at once
+    app.settings.ui.idle_rest_minutes = 0;
+    assert!(load_goes_on(&mut app));
+    pass(1_000_000);
+    assert!(load_goes_on(&mut app));
+}
+
+/// Hours in an editor are no rest: who leaves it is there.
+#[test]
+fn a_program_that_gives_the_terminal_back_ends_the_rest() {
+    let (_dirs, _tx, mut app) = untouched_app("");
+    pass(9000);
+    assert!(!load_goes_on(&mut app));
+    app.terminal_returned();
+    assert!(load_goes_on(&mut app));
+}
