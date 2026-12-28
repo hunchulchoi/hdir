@@ -25,6 +25,9 @@ impl App {
     }
 
     pub(super) fn undo(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if let Some(why) = self.why_no_undo() {
             self.status = Some(why);
             return;

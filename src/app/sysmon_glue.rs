@@ -23,6 +23,9 @@ impl App {
     /// panel. A server panel gets the server's own, over `ssh -t` on the
     /// master; on Windows without btop the built-in pane opens instead.
     pub(super) fn open_system_monitor(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let cfg = &self.settings.monitor;
         if let Some(session) = self.active_panel().location.session().cloned() {
             let cwd = self.active_panel().cwd.clone();

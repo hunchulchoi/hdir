@@ -131,6 +131,15 @@ fn add_edit_toggle_comment_and_delete_round_trip_with_cancel_default() {
     assert!(st.contains("API_KEY"), "{st}");
     assert!(!st.contains("updated_secret"), "{st}");
 
+    // one of a paste changes nothing
+    app.burst = true;
+    type_text(&mut app, "t ");
+    app.burst = false;
+    settle_env(&mut app);
+    assert_eq!(
+        fs::read_to_string(t.path().join(".env")).unwrap(),
+        "# Keep comment\nAPI_KEY=updated_secret\nOTHER=stay_here\n"
+    );
     // Toggle comment (`t`) on API_KEY -> commented, then back active
     press(&mut app, KeyCode::Char('t'));
     settle_env(&mut app);

@@ -91,6 +91,7 @@ impl App {
         {
             return;
         }
+        let pasted = self.key_is_pasted();
         let Some(pane) = self.git.as_mut() else {
             return;
         };
@@ -98,6 +99,7 @@ impl App {
         self.status = None;
         let out = pane.key(key, &self.settings.keymap);
         pane.asked_by = Some(key.code);
+        pane.asked_by_paste = pasted;
         self.git_outcome(out);
         self.guard_new_question(key.code);
     }
@@ -105,10 +107,12 @@ impl App {
     /// An entry of the pane's leader menu: its action, or its F key.
     pub(super) fn git_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
+        let pasted = self.key_is_pasted();
         let Some(pane) = self.git.as_mut() else {
             return;
         };
         pane.asked_by = None;
+        pane.asked_by_paste = pasted;
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
             Cmd::Letter(c) => pane.key(
@@ -167,6 +171,7 @@ impl App {
                 self.dialog = Some((dialog, PendingAction::GitEdit(path)));
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
+            Outcome::Write(_) if self.pasted_key_refused() => {}
             Outcome::Write(order) => self.start_git_write(*order),
             Outcome::AskBranch(from) => self.ask_git_branch(&from),
             Outcome::AskStash(new) => self.ask_git_stash(new),
@@ -237,13 +242,17 @@ impl App {
             return false;
         };
         let changed = pane.tick();
-        let asked_by = pane.asked_by;
+        let (asked_by, pasted) = (pane.asked_by, pane.asked_by_paste);
         // it was for the pane as it was: not over a window opened since, nor
         // with the keys elsewhere
         if self.windows_in_the_way() != 0 || self.leader.is_some() || !self.git_takes_keys() {
             return changed | self.git.as_mut().is_some_and(GitPane::drop_late);
         }
         if let Some(out) = self.git.as_mut().and_then(GitPane::take_late) {
+            if pasted && matches!(out, Outcome::Edit(_)) {
+                self.status = Some(pasted_glue::came_together());
+                return true;
+            }
             self.git_outcome(out);
             self.guard_new_question(asked_by.unwrap_or(KeyCode::Null));
         }

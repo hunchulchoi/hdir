@@ -128,7 +128,8 @@ impl App {
         LaunchContext {
             cwd: Some(panel.cwd.clone()),
             cursor_path,
-            refusal: None,
+            // (the program may start later, when a worker has looked)
+            refusal: self.key_is_pasted().then(pasted_glue::came_together),
         }
     }
 

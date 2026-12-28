@@ -448,6 +448,8 @@ pub struct GitPane {
     late: Option<Outcome>,
     /// The key that asked last, for what comes late.
     pub asked_by: Option<KeyCode>,
+    /// It was part of a paste: what comes late starts no editor.
+    pub asked_by_paste: bool,
     /// Held by each worker that looks at a file.
     looking: Arc<()>,
     /// The status is to be read again, and what else is on screen: that was
@@ -497,6 +499,7 @@ impl GitPane {
             look: None,
             late: None,
             asked_by: None,
+            asked_by_paste: false,
             looking: Arc::new(()),
             owed: false,
             repo: None,

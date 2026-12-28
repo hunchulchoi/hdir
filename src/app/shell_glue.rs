@@ -328,6 +328,9 @@ impl App {
             }
             return self.leave_shell();
         }
+        if self.pasted_key_refused() {
+            return;
+        }
         match self.place_for_shell() {
             Ok(server) => {
                 if self.bring_shell(|p| p.is_on(server.as_ref())) {
@@ -378,6 +381,9 @@ impl App {
 
     /// Show the shell, with the keys.
     pub(super) fn focus_shell(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if let Some(p) = self.shell_pane.as_mut() {
             p.shown = true;
             p.focused = true;
@@ -767,7 +773,7 @@ impl App {
         // one that came along with others is pasted text, not a command
         if let KeyCode::Char(c) = key.code
             && is_plain(&key)
-            && !self.burst
+            && !self.key_is_pasted()
             && self.shell_prefix(c)
         {
             self.leader = Some((Context::Shell, crate::leader::Nav::default()));

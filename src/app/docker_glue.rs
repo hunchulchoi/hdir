@@ -244,6 +244,9 @@ impl App {
     /// A shell in the container on the terminal, like the monitor launch:
     /// the main loop suspends the screen and runs the argv.
     fn open_docker_shell(&mut self, id: &str, name: &str) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let Some(pane) = self.docker.as_ref() else {
             return;
         };

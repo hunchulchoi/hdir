@@ -973,6 +973,9 @@ impl App {
 
     /// Have the text of the form opened in `$EDITOR`.
     fn edit_commit_text(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let Some(open) = self.git_write.form.as_mut() else {
             return;
         };
@@ -1073,7 +1076,7 @@ impl App {
 
     pub(super) fn handle_commit_form_key(&mut self, key: KeyEvent) {
         let now = self.mono_ms();
-        let burst = self.burst;
+        let burst = self.key_is_pasted();
         let Some(open) = self.git_write.form.as_mut() else {
             return;
         };

@@ -582,6 +582,7 @@ impl App {
     fn box_key(&mut self, key: &KeyEvent) {
         let now = (self.mono)();
         let guard = self.ask_guard;
+        let pasted = self.key_is_pasted();
         let Some(b) = self.work_box.as_mut() else {
             return;
         };
@@ -591,8 +592,14 @@ impl App {
             if now.saturating_duration_since(*since) < guard {
                 return;
             }
-            match dialog.handle_key(*key) {
+            let button = pasted_glue::button(dialog);
+            let result = dialog.handle_key(*key);
+            if pasted {
+                pasted_glue::keep_button(dialog, button, key);
+            }
+            match result {
                 DialogResult::Pending => {}
+                DialogResult::Chosen(_) if pasted => {}
                 DialogResult::Chosen(0) => b.stop(now),
                 _ => b.ask = None,
             }

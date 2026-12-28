@@ -1060,6 +1060,8 @@ struct ProbeReq {
     session: Option<Arc<RemoteSession>>,
     /// Said again once the probe's own outcome has set the status.
     note: Option<String>,
+    /// The Enter was part of a paste: it starts no program.
+    pasted: bool,
 }
 
 /// Computes one preview off the UI thread; tests may swap in a gated fake.
@@ -2071,6 +2073,8 @@ pub struct App {
     pub mono_epoch: Instant,
     /// The key being handled was read together with others (a paste).
     pub burst: bool,
+    /// What else makes it part of one.
+    pasted: pasted_glue::Pasted,
     /// Called by that worker before it starts (tests hold it back).
     pub perm_record_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called by the permanent delete's worker before each item (tests hold
@@ -2871,6 +2875,7 @@ impl App {
             perm_records: None,
             mono_epoch: Instant::now(),
             burst: false,
+            pasted: pasted_glue::Pasted::default(),
             perm_record_hook: None,
             perm_delete_hook: None,
             theme: theme::builtin("mdir").expect("mdir is built in"),
@@ -3604,6 +3609,7 @@ mod packages_glue;
 mod pair_glue;
 mod palette_glue;
 mod panes_glue;
+mod pasted_glue;
 mod perm_glue;
 mod place_glue;
 mod preview_full_glue;

@@ -35,10 +35,12 @@ impl App {
             self.note_input();
         }
         let ended = self.ends_choice(&event);
+        self.note_pasted(&event);
         let changed = match self.drags(&event) {
             Some(changed) => changed,
             None => self.take_event(event),
         };
+        self.event_is_over();
         ended | changed
     }
 

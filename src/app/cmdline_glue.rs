@@ -13,6 +13,7 @@ impl App {
         match line.key(key, &self.cmd_history) {
             CmdEvent::Pending => {}
             CmdEvent::Cancel => self.cmdline = None,
+            CmdEvent::Run(_) if self.enter_is_not_for_field() => {}
             CmdEvent::Run(cmd) => {
                 self.cmdline = None;
                 self.run_command_line(cmd.trim());

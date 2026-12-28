@@ -204,6 +204,9 @@ impl App {
             self.open_pending_conflict();
             return;
         }
+        if self.pasted_key_refused() {
+            return;
+        }
         let panel = self.active_panel();
         let remote = panel.location.session().cloned();
         if self.batch_login && remote.is_none() {

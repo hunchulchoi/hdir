@@ -6,6 +6,9 @@ impl App {
     /// F4: queue an edit of the current file; the main loop runs it through
     /// [`App::run_edit`] (it needs the terminal handle).
     pub(super) fn open_editor(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let panel = self.active_panel();
         let Some(path) = self.current_file() else {
             return;
@@ -19,6 +22,9 @@ impl App {
     /// Edit hdir's config.toml, which is always this computer's, whatever
     /// the panel shows. An existing one is opened as F4 opens a file.
     pub(super) fn edit_config(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let Some(dir) = self.config_dir.clone() else {
             return;
         };
@@ -84,6 +90,9 @@ impl App {
         remote: PathBuf,
         purpose: FetchPurpose,
     ) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if self.busy() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
@@ -157,6 +166,9 @@ impl App {
     /// [`queue_edit`](Self::queue_edit) with the editor told the line, when
     /// it is one that takes it.
     pub(super) fn queue_edit_at(&mut self, path: &std::path::Path, line: Option<usize>) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if let Err(why) = crate::platform::plain_only(path) {
             self.status = Some(why);
             return;

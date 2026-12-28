@@ -153,6 +153,9 @@ impl App {
 
     /// Quick execute permission toggle (+x / -x) on selected or cursor entries.
     pub(super) fn run_toggle_exec(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let (paths, remote) = self.selected_perm_targets();
         let n = paths.len();
         let what = perm_what("+x/-x", &paths);

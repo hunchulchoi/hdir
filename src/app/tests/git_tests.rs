@@ -1010,6 +1010,14 @@ fn what_is_typed_while_a_file_is_looked_at_drops_the_editor() {
     app.dialog = None;
     app.tick();
     assert!(!app.has_pending_edit());
+    // the last key of a paste: the answer comes when that is over
+    app.burst = true;
+    press(&mut app, KeyCode::Char('e'));
+    app.burst = false;
+    loaded(&mut app);
+    app.tick();
+    assert!(!app.has_pending_edit());
+    assert!(app.status.as_ref().unwrap().contains("한꺼번에"));
     press_e(&mut app);
     assert!(app.has_pending_edit());
 }

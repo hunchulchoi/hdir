@@ -50,6 +50,7 @@ impl App {
             cwd: self.active_panel().cwd.clone(),
             session,
             note,
+            pasted: self.key_is_pasted(),
         };
         if self.probe.is_some() {
             // One probe at a time: the newest request replaces any waiting one.
@@ -139,6 +140,10 @@ impl App {
                 Ok(is_text) => match (assoc::default_action(is_text), session) {
                     (DefaultAction::View, None) => self.view_path(path),
                     (DefaultAction::View, Some(s)) => self.view_remote(s, path),
+                    // (the answer of a worker: the key is over)
+                    (DefaultAction::OpenWithSystem, _) if load.req.pasted => {
+                        self.status = Some(pasted_glue::came_together());
+                    }
                     (DefaultAction::OpenWithSystem, None) => {
                         self.run_system(path);
                     }
@@ -290,6 +295,9 @@ impl App {
         path: &Path,
         cwd: PathBuf,
     ) -> bool {
+        if self.pasted_key_refused() {
+            return false;
+        }
         let name = path.file_name().map(OsString::from).unwrap_or_default();
         if mode == RunMode::Background {
             // spawn() and a script in a slow temp folder can take long (PATH

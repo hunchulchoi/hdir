@@ -196,6 +196,9 @@ impl App {
 
     /// Cancel the job on list row `row` (waiting or running) and no other.
     fn cancel_listed(&mut self, row: usize) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let Some(id) = self.list_ids().get(row).map(|r| r.0) else {
             return;
         };

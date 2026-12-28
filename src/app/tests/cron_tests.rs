@@ -261,6 +261,12 @@ fn a_refused_empty_install_and_a_warning_are_on_the_screen() {
 
     fake.state.lock().unwrap().warn = "Warning: Step size 90".into();
     loaded(&mut app);
+    let before = fake.tab();
+    app.burst = true;
+    press(&mut app, KeyCode::Char('t'));
+    app.burst = false;
+    assert!(app.status.as_ref().unwrap().contains("한꺼번에"));
+    assert_eq!(fake.tab(), before, "a paste writes nothing");
     app.status = None;
     press(&mut app, KeyCode::Char('t'));
     wait_for(&mut app, "written", |a| a.status.is_some());
