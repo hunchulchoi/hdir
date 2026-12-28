@@ -391,7 +391,7 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 
 What does not work where you are now is drawn dim: in the leader menu, the F9 menu, the [file menu](#파일-메뉴), the command palette, the Alt/Ctrl key list, the function-key bar and the F1 help. Examples: copying with the cursor on `..`, viewing a folder, the directory tree on a server panel, moving out of an archive, a favorite number that is not set. With the cursor on a dim entry the bottom line of the menu says why; choosing it, or pressing its key, runs nothing and gives the same reason in the status line. The trash view and the viewer do the same. The help page shows the moment it was opened. The leader menus of the tool windows (Docker, services, packages, scheduled jobs, Git, `.env`), of the find results and of the download cleanup are dimmed the same way, and the key of a dim entry gives the reason in that window's notice line.
 
-F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 붙여 넣었거나 한꺼번에 들어온 키는 확인 창에 답하지 못하고(Esc와 `n`은 됩니다), 되돌리기·종료·편집기·셸·프로그램 실행도 하지 않으며, 그 키로 열린 입력 칸이나 명령 줄에는 Enter가 듣지 않습니다. 상태 줄이 알려 주면 다시 누르세요.
+F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 붙여 넣었거나 한꺼번에 들어온 키는 확인 창에 답하지 못하고(Esc와 `n`은 됩니다), 되돌리기·종료·편집기·셸·프로그램 실행처럼 묻지 않고 하는 일도 하지 않으며, 그 키로 열린 입력 칸이나 명령 줄에는 Enter가 듣지 않습니다. 상태 줄이 알려 주면 다시 누르세요.
 
 패널: `1` 도움말, `2` 이름 변경, `3` 보기, `4` 편집, `5` 복사, `6` 이동, `7` 새 폴더, `8` 삭제, `9` 메뉴, `0` 종료.
 

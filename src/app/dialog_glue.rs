@@ -216,7 +216,10 @@ impl App {
         if mapped.code == KeyCode::Esc {
             return QuestionKey::Later;
         }
+        // (a letter of a paste chooses nothing either: the question refuses it)
+        let pasted = self.key_is_pasted();
         if let Some(i) = picks
+            && !pasted
             && self.ask_unasked.is_some()
             && self.ask_unasked == self.ask_job
             && let Some((Dialog::Choice { selected, .. }, _)) = &mut self.dialog

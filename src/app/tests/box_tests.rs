@@ -276,6 +276,15 @@ fn a_paste_does_not_end_the_program() {
     app.burst = false;
     assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
     super::job_window::advance(100);
+    // nor does its `y` leave the other button for the user's Enter
+    hit(&mut app, KeyCode::Right);
+    app.burst = true;
+    hit(&mut app, KeyCode::Char('y'));
+    app.burst = false;
+    hit(&mut app, KeyCode::Enter);
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
+    app.request_quit();
+    hit(&mut app, KeyCode::Left);
     hit(&mut app, KeyCode::Enter);
     assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
 }

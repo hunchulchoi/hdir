@@ -167,6 +167,7 @@ impl App {
                 self.dialog = Some((dialog, PendingAction::GitEdit(path)));
             }
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
+            Outcome::Write(_) if self.pasted_key_refused() => {}
             Outcome::Write(order) => self.start_git_write(*order),
             Outcome::AskBranch(from) => self.ask_git_branch(&from),
             Outcome::AskStash(new) => self.ask_git_stash(new),

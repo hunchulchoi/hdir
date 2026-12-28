@@ -21,6 +21,8 @@ pub(super) struct Pasted {
     sent: bool,
     /// The paste itself opened the field that is open.
     opened: bool,
+    /// One of its keys was refused.
+    refused: bool,
 }
 
 impl Pasted {
@@ -41,18 +43,12 @@ pub(super) fn came_together() -> String {
     .into()
 }
 
-/// Would `result` be a yes that nothing but the key stands for? A red or
-/// guarded question has its own wait, and its Cancel may be taken.
+/// Would `result` answer the question with what nothing but the key stands
+/// for? (Also with its Cancel button: the question stays for the user.)
 pub(super) fn answers_at_once(dialog: &Dialog, result: &DialogResult) -> bool {
     match dialog {
         Dialog::Confirm { .. } => *result == DialogResult::Confirmed,
-        Dialog::Choice {
-            danger: false,
-            y_only: false,
-            only_y: false,
-            guarded: None,
-            ..
-        } => matches!(result, DialogResult::Chosen(_)),
+        Dialog::Choice { .. } => matches!(result, DialogResult::Chosen(_)),
         _ => false,
     }
 }
@@ -91,6 +87,7 @@ impl App {
                     self.pasted.sent = false;
                 } else {
                     self.pasted.opened = false;
+                    self.pasted.refused = false;
                 }
             }
             // (a hand on the mouse: the paste is over)
@@ -113,6 +110,12 @@ impl App {
             self.pasted.opened = true;
         }
         if std::mem::take(&mut self.pasted.now) {
+            // a later key of the paste does not take the word away
+            let told = self.status.as_deref() == Some(came_together().as_str());
+            if self.pasted.refused && self.status.is_none() {
+                self.status = Some(came_together());
+            }
+            self.pasted.refused |= told;
             self.pasted.until = Some((self.mono)() + TAIL);
         }
     }

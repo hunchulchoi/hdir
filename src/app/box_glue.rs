@@ -599,7 +599,7 @@ impl App {
             }
             match result {
                 DialogResult::Pending => {}
-                DialogResult::Chosen(0) if pasted => {}
+                DialogResult::Chosen(_) if pasted => {}
                 DialogResult::Chosen(0) => b.stop(now),
                 _ => b.ask = None,
             }

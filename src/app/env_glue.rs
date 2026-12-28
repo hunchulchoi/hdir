@@ -69,6 +69,10 @@ impl App {
         {
             return;
         }
+        // turns the line on or off in the file, and asks nothing
+        if !typing && matches!(key.code, KeyCode::Char('t' | ' ')) && self.pasted_key_refused() {
+            return;
+        }
         let Some(pane) = self.env.as_mut() else {
             return;
         };
@@ -80,6 +84,9 @@ impl App {
     /// letter.
     pub(super) fn env_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
+        if matches!(cmd, Cmd::Key(2) | Cmd::Letter('t')) && self.pasted_key_refused() {
+            return;
+        }
         let Some(pane) = self.env.as_mut() else {
             return;
         };

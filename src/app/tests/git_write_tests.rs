@@ -87,6 +87,13 @@ fn three() -> Option<TempDir> {
 fn t_stages_a_file_after_the_other_and_takes_it_back() {
     let Some(tmp) = three() else { return };
     let mut app = open(tmp.path());
+    app.burst = true;
+    for c in "ta ".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    app.burst = false;
+    assert!(!app.git_write.running(), "a paste stages nothing");
+    assert_eq!(short(tmp.path()), [" M a", " M b", " M c"]);
     // the cursor starts at a file, not at the heading
     hit(&mut app, 't');
     assert_eq!(

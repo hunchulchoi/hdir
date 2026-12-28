@@ -174,6 +174,24 @@ fn the_time_a_drawing_takes_does_not_end_a_paste() {
     answered_later(&mut app, &fake);
 }
 
+/// Not even with Cancel, which would close it without a word.
+#[test]
+fn a_red_question_stays_open_under_a_paste() {
+    for text in ["y\r", "\t\r", "\r", "x\r"] {
+        let (t, mut app, _fake) = on_a_file("mdir");
+        app.panel_action(Action::DeletePermanent);
+        assert!(app.dialog.is_some());
+        advance(1000);
+        arrive(&mut app, dropin::keys(text));
+        assert!(app.dialog.is_some() && said(&app), "{text:?}");
+        advance(1000);
+        typed(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none(), "{text:?}: Cancel was highlighted");
+        wait_idle(&mut app);
+        assert!(t.path().join("f.txt").exists(), "{text:?}");
+    }
+}
+
 #[test]
 fn a_paste_told_as_one_is_no_answer() {
     let paste = |app: &mut App, text: &str| arrive(app, vec![Event::Paste(text.into())]);
@@ -521,12 +539,14 @@ fn a_paste_starts_no_program() {
             Action::OpenIde,
             Action::OpenTerminal,
             Action::EditConfig,
+            Action::ToggleExec,
         ] {
             let mut t = two(preset);
             t.app.config_dir = Some(t.tmp.path().join("right"));
             t.app.burst = true;
             t.app.panel_action(action);
-            assert!(nothing_started(&t) && said(&t.app), "{preset} {action:?}");
+            let quiet = nothing_started(&t) && t.app.perm.is_none();
+            assert!(quiet && said(&t.app), "{preset} {action:?}");
         }
     }
     let mut t = two("vim");

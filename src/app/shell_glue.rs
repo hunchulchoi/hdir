@@ -773,7 +773,7 @@ impl App {
         // one that came along with others is pasted text, not a command
         if let KeyCode::Char(c) = key.code
             && is_plain(&key)
-            && !self.burst
+            && !self.key_is_pasted()
             && self.shell_prefix(c)
         {
             self.leader = Some((Context::Shell, crate::leader::Nav::default()));

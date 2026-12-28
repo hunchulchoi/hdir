@@ -142,6 +142,12 @@ fn lazygit_checks_repo_not_repo_and_settings_with_fake_git_reader() {
     }));
     app.panel_action(Action::CompanionTools);
     settle_companion(&mut app);
+    // an Enter of a paste does not even ask: the program would start later
+    app.burst = true;
+    press(&mut app, KeyCode::Enter);
+    app.burst = false;
+    settle_companion(&mut app);
+    assert!(app.status.as_ref().unwrap().contains("한꺼번에"));
     press(&mut app, KeyCode::Enter);
     settle_companion(&mut app);
     assert!(app.pending_run.is_none());

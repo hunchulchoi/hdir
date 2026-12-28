@@ -469,6 +469,9 @@ impl App {
             return;
         }
         self.jobwin.guard = None;
+        if cancels && self.pasted_key_refused() {
+            return;
+        }
         if cancels {
             if !self.cannot_cancel(id) {
                 self.cancel_job_by_id(id);

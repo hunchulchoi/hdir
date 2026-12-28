@@ -113,6 +113,7 @@ impl App {
                 self.cron_form = Some(*form);
             }
             Outcome::AskDelete(ask) => self.ask_cron_delete(*ask),
+            Outcome::Write(_) if self.pasted_key_refused() => {}
             Outcome::Write(change) => self.run_cron_write(*change),
         }
     }

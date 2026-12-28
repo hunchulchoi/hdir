@@ -57,6 +57,10 @@ fn enter_restores_current_entry_through_the_backend() {
     let root = app.panels[0].cwd.clone();
     trash_files(&fake, &[root.join("f.txt")]);
     enter_trash(&mut app);
+    app.burst = true;
+    press(&mut app, KeyCode::Enter);
+    app.burst = false;
+    assert!(app.task.is_none(), "an Enter of a paste restores nothing");
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.status.as_deref(), Some("복원 중…"));
     wait_idle(&mut app);
