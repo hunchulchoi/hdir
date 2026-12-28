@@ -398,6 +398,31 @@ fn a_yes_or_no_question_is_answered_on_its_last_line() {
     assert!(app.dialog.is_none());
 }
 
+/// A press and its release are often read together; that is no paste. Nor is
+/// a click soon after one.
+#[test]
+fn a_click_read_with_its_release_is_an_answer() {
+    let (_t, mut app) = two_folders();
+    app.dialog = Some((
+        Dialog::confirm("t", vec!["m".into()]),
+        PendingAction::Notice,
+    ));
+    let (col, row) = find(&mut app, "Enter: ");
+    advance(500);
+    app.burst = true;
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Char('y'))));
+    assert!(app.dialog.is_some());
+    let down = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col + 1,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let filter = std::cell::RefCell::new(crate::burst::Filter::default());
+    app.handle_burst_event(down, true, &filter);
+    assert!(app.dialog.is_none());
+}
+
 #[test]
 fn the_failure_box_is_closed_on_its_last_line() {
     let (_t, mut app) = two_folders();

@@ -139,7 +139,7 @@ fn delete_asks_as_f8_does_and_repeated_enters_cannot_answer() {
 }
 
 #[test]
-fn keys_read_in_a_burst_after_the_run_count_as_pasted_for_the_settle_time_only() {
+fn keys_read_in_a_burst_after_the_run_count_as_pasted() {
     // events carry no time: a `y` read together with the Enter that
     // ran the command is a paste (or typing that queued up behind a
     // slow draw: the safe side, it is pressed again)
@@ -162,7 +162,7 @@ fn keys_read_in_a_burst_after_the_run_count_as_pasted_for_the_settle_time_only()
     assert!(app.dialog.is_none());
     wait_idle(&mut app);
     assert_eq!(fake.trashed.lock().unwrap().len(), 1);
-    // once the settle time is over a burst key is no longer held back
+    // once the settle time is over the question itself passes it over
     let (_t, mut app, fake) = fixture_trash();
     app.palette_paste_gap = Duration::ZERO;
     app.palette_settle = Duration::ZERO;
@@ -171,6 +171,8 @@ fn keys_read_in_a_burst_after_the_run_count_as_pasted_for_the_settle_time_only()
     app.burst = true;
     press(&mut app, KeyCode::Char('y'));
     app.burst = false;
+    assert!(app.dialog.is_some());
+    press(&mut app, KeyCode::Char('y'));
     assert!(app.dialog.is_none());
     wait_idle(&mut app);
     assert_eq!(fake.trashed.lock().unwrap().len(), 1);

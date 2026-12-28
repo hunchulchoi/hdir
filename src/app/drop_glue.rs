@@ -159,7 +159,8 @@ impl App {
             false => Vec::new(),
         };
         if readings.is_empty() {
-            self.incoming.replay.extend(dropin::keys(text));
+            let keys = self.keys_of_paste(text);
+            self.incoming.replay.extend(keys);
             return false;
         }
         self.check_paths(readings, Some(text.to_string()))
@@ -294,7 +295,8 @@ impl App {
         burst: bool,
         filter: &RefCell<Filter<Event>>,
     ) -> Step {
-        self.burst = burst;
+        // (a click comes with its release)
+        self.burst = burst && !matches!(event, Event::Mouse(_));
         let dirty = self.handle_event(event);
         filter.borrow_mut().replay(self.take_replay());
         Step {
@@ -369,7 +371,8 @@ impl App {
         let same = self.takes_drop() && at == self.panels_at();
         match (found, text) {
             (None, Some(text)) if same => {
-                self.incoming.replay.extend(dropin::keys(&text));
+                let keys = self.keys_of_paste(&text);
+                self.incoming.replay.extend(keys);
                 self.incoming.replay.extend(held);
                 false
             }

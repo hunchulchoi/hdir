@@ -211,16 +211,18 @@ fn f8_trashes_selection_after_confirm() {
 }
 
 #[test]
-fn an_ordinary_dialog_answers_keys_read_in_a_burst_as_before() {
+fn an_enter_read_together_with_the_f8_is_no_answer() {
     let (_t, mut app, fake) = fixture_trash();
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::F(8));
     assert!(app.dialog.is_some());
-    // the Enter was read together with the F8 (type-ahead): only the red
-    // question waits for a calm moment, this one answers at once
+    // (type-ahead, or a paste: nobody can tell, so it is pressed again)
     app.burst = true;
     press(&mut app, KeyCode::Enter);
     app.burst = false;
+    assert!(app.dialog.is_some());
+    assert!(app.status.is_some(), "it says so");
+    press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     wait_idle(&mut app);
     assert_eq!(fake.trashed.lock().unwrap().len(), 1);

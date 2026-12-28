@@ -582,6 +582,7 @@ impl App {
     fn box_key(&mut self, key: &KeyEvent) {
         let now = (self.mono)();
         let guard = self.ask_guard;
+        let pasted = self.key_is_pasted();
         let Some(b) = self.work_box.as_mut() else {
             return;
         };
@@ -593,6 +594,7 @@ impl App {
             }
             match dialog.handle_key(*key) {
                 DialogResult::Pending => {}
+                DialogResult::Chosen(0) if pasted => {}
                 DialogResult::Chosen(0) => b.stop(now),
                 _ => b.ask = None,
             }

@@ -2063,6 +2063,8 @@ pub struct App {
     pub mono_epoch: Instant,
     /// The key being handled was read together with others (a paste).
     pub burst: bool,
+    /// What else makes it part of one.
+    pasted: pasted_glue::Pasted,
     /// Called by that worker before it starts (tests hold it back).
     pub perm_record_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called by the permanent delete's worker before each item (tests hold
@@ -2855,6 +2857,7 @@ impl App {
             perm_records: None,
             mono_epoch: Instant::now(),
             burst: false,
+            pasted: pasted_glue::Pasted::default(),
             perm_record_hook: None,
             perm_delete_hook: None,
             theme: theme::builtin("mdir").expect("mdir is built in"),
@@ -3583,6 +3586,7 @@ mod packages_glue;
 mod pair_glue;
 mod palette_glue;
 mod panes_glue;
+mod pasted_glue;
 mod perm_glue;
 mod place_glue;
 mod preview_full_glue;

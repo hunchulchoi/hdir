@@ -318,6 +318,10 @@ impl App {
             return false;
         }
         match self.settings.keymap.lookup(ctx, key).and_then(Leaving::of) {
+            Some(_) if self.key_is_pasted() => {
+                self.status = Some(pasted_glue::came_together());
+                true
+            }
             Some(how) => {
                 self.dialog = None;
                 self.quit_unless_refused(how, ctx);
@@ -335,7 +339,7 @@ impl App {
         let perm_ready = self.perm_ready();
         // monotonic: a wall clock set back or forward changes nothing here
         let now_ms = self.mono_ms();
-        let burst = self.burst;
+        let burst = self.key_is_pasted();
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
@@ -386,6 +390,10 @@ impl App {
             dlg.note_key(now_ms);
         }
         let mut result = dlg.handle_key_at(key, Some(now_ms));
+        if burst && pasted_glue::answers_at_once(dlg, &result) {
+            self.status = Some(pasted_glue::came_together());
+            return;
+        }
         // an Enter on Delete that was passed over: say so
         if result == DialogResult::Pending
             && key.code == KeyCode::Enter

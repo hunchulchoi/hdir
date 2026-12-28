@@ -266,6 +266,21 @@ fn closing_the_window_asks_and_ends_the_program_alone() {
 }
 
 #[test]
+fn a_paste_does_not_end_the_program() {
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    let seen = command(&mut app, &starts, "vi x");
+    app.request_quit();
+    app.burst = true;
+    hit(&mut app, KeyCode::Left);
+    hit(&mut app, KeyCode::Enter);
+    app.burst = false;
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
+    super::job_window::advance(100);
+    hit(&mut app, KeyCode::Enter);
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn the_question_is_answered_with_the_mouse_as_well() {
     for (button, ended) in [("[ 프로그램 끝내기 ]", 1), ("[ 취소 ]", 0)] {
         let (_tmp, mut app, starts) = app_of(80, 24);
