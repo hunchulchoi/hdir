@@ -525,6 +525,11 @@ impl Gui<'_> {
     }
 
     fn handle(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if by_a_person(&event)
+            && let Some(app) = self.session.app()
+        {
+            app.note_input();
+        }
         match event {
             WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
             WindowEvent::Occluded(false) => self.redraws.uncovered(),
@@ -1137,6 +1142,24 @@ impl ApplicationHandler for Gui<'_> {
     }
 }
 
+/// Whether a person did this in the window. Not all of it reaches
+/// `App::handle_event`: the mouse that only moves, a syllable being made, the
+/// keys for the size of the letters.
+fn by_a_person(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } => !is_synthetic && event.state == ElementState::Pressed,
+        WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
+        WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } => true,
+        // (an empty one also comes when the input method is turned on or off)
+        WindowEvent::Ime(Ime::Preedit(text, _) | Ime::Commit(text)) => !text.is_empty(),
+        _ => false,
+    }
+}
+
 /// The window has the focus again.
 fn window_returned(event: &WindowEvent, app: &mut crate::app::App) {
     if matches!(event, WindowEvent::Focused(true)) {
@@ -1166,6 +1189,47 @@ mod tests {
         let mut out = Vec::new();
         super::note_to(&mut out, "글꼴 'x'");
         assert_eq!(out, "hdir-gui: 글꼴 'x'\n".as_bytes());
+    }
+
+    #[test]
+    fn only_what_a_person_does_in_the_window_ends_the_rest() {
+        let device_id = winit::event::DeviceId::dummy();
+        let position = PhysicalPosition::new(10.0, 20.0);
+        let button = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: winit::event::MouseButton::Left,
+        };
+        let made = |text: &str| WindowEvent::Ime(Ime::Preedit(text.into(), None));
+        for event in [
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            },
+            WindowEvent::MouseWheel {
+                device_id,
+                delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: winit::event::TouchPhase::Moved,
+            },
+            button(ElementState::Pressed),
+            made("ㅎ"),
+            WindowEvent::Ime(Ime::Commit("한".into())),
+        ] {
+            assert!(by_a_person(&event), "{event:?}");
+        }
+        for event in [
+            button(ElementState::Released),
+            made(""),
+            WindowEvent::Ime(Ime::Enabled),
+            WindowEvent::Focused(true),
+            WindowEvent::Focused(false),
+            WindowEvent::Occluded(false),
+            WindowEvent::Resized(PhysicalSize::new(800, 600)),
+            WindowEvent::Moved(PhysicalPosition::new(1, 2)),
+            WindowEvent::RedrawRequested,
+        ] {
+            assert!(!by_a_person(&event), "{event:?}");
+        }
     }
 
     #[test]

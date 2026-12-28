@@ -1427,6 +1427,8 @@ git_status = true
 show_host = true
 # 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔)
 show_load = "spinner"
+# 이만큼(분) 키나 마우스 입력이 없으면 그 점과 재는 일이 쉼: 5(기본), 0(쉬지 않음)
+idle_rest_minutes = 5
 # 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
 # host_fg = "white"
 # host_bg = "#AA0000"
@@ -1599,6 +1601,7 @@ Where there is no internet, or nothing may go out, write `offline_mode = true` a
 - hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
+- 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않습니다. 숫자는 마지막 값이 남습니다. 다음 입력에 바로 다시 돌고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에 나옵니다. 작업, 로그 따라가기, 모니터, 셸 같은 다른 일은 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
 - 점은 점자 문자입니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요. 0.1.32의 고양이 대신 나오며, 설정에 적어 둔 `"cat"`은 `"spinner"`와 같습니다.
 
 ### Processor and memory in the top row
@@ -1610,6 +1613,7 @@ Dots that turn and the use of processor and memory stand beside the computer's n
 - The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
+- After 5 minutes without a key or the mouse the dots stop and nothing is measured; the last numbers stay. The next input starts both again at once and does its usual work; new numbers follow after about a second. Nothing else rests: jobs, a followed log, the monitor and the shell go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).
 - `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
 
 ## SSH 원격 패널

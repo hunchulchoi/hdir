@@ -174,6 +174,37 @@ fn a_cell_that_is_not_seen_or_stands_still_draws_nothing() {
     assert!(top.tick(t0, LoadStyle::Spinner, false));
 }
 
+/// The clock and a job draw the cell again and again while it rests.
+#[test]
+fn a_rest_ends_the_measuring_also_when_a_picture_is_drawn() {
+    let (tx, mut top) = fed();
+    let t0 = Instant::now();
+    let drawn = |top: &mut TopLoad| {
+        top.note_seen();
+        top.end_picture();
+    };
+    let load = |cpu| Load { cpu, mem: 50.0 };
+    drawn(&mut top);
+    tx.send(load(90.0)).unwrap();
+    assert!(top.tick(t0, LoadStyle::Numbers, false));
+    top.rest(true);
+    assert!(!top.measures());
+    drawn(&mut top);
+    assert!(!top.measures(), "a picture does not end it");
+    tx.send(load(7.0)).unwrap();
+    assert!(!top.tick(t0, LoadStyle::Numbers, false));
+    top.rest(false);
+    assert!(top.measures(), "without another picture");
+    // (what came meanwhile is not lost: the screen still shows the old one)
+    assert!(top.tick(t0, LoadStyle::Numbers, false));
+    assert!(text(&top, LoadStyle::Numbers, Form::Small).contains("  7%"));
+    // out of sight it is not measured after a rest either
+    top.end_picture();
+    top.rest(true);
+    top.rest(false);
+    assert!(!top.measures());
+}
+
 #[test]
 fn nothing_is_measured_while_nobody_looks_and_the_thread_ends() {
     let seen = Arc::new(AtomicBool::new(false));
