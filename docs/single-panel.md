@@ -91,9 +91,9 @@
 ## 8. 메뉴 전환
 
 - `Action`: `PanelCount` (이름 `panel_count`), 라벨 "패널 수" / "One or two panels"(명령 팔레트가 `/` 검색에 걸리지 않게 `/`를 쓰지 않는다).
-- 리더 메뉴: `\` `v` `p`. `v`(보기) 묶음은 `q t c h m`을 쓰고 있어 `p`가 비어 있다. `g`는 "이동" 묶음이라 넣지 않는다.
+- 리더 메뉴: `\` `z` `p`(0.1.41까지는 `\` `v` `p`). 보기 묶음은 `q t c h m`을 쓰고 있어 `p`가 비어 있다. `g`는 "이동" 묶음이라 넣지 않는다.
 - 기본 단축키는 없다(`third_column`과 같음). `[keys.bind]`로 지정할 수 있다.
-- 빈 글자: `v` 묶음은 `a b d e f g i j k l n o p r s u v w x y z`, `g` 묶음은 `a b c e i j k l m n p q s u v w x y`와 대문자.
+- 빈 글자: 보기 묶음은 `a b d e f g i j k l n o p r s u v w x y z`, `g` 묶음은 `a b c e i j k l m n p q s u v w x y`와 대문자.
 - 휴지통 보기도 패널 자리에 그려지므로 한 패널 모드가 적용된다. `trash_menu`에도 `p`를 `q`처럼 최상위에 넣었다.
 - 저장하지 않는다(실행 중에만 유지).
 - 동작: `Override::toggled(term_width, threshold)`. 지금 보이는 개수의 반대로 바꾸고, 그 결과가 폭이 주는 것과 같으면 Auto로 돌아간다. 좁은 화면에서도 두 패널을 강제할 수 있다.
