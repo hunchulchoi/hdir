@@ -151,8 +151,17 @@ impl App {
     pub(super) fn preview_refresh(&mut self) {
         self.preview.latest_id += 1;
         self.preview.cancel_in_flight();
+        self.drop_read_ahead(self.preview.wanted.clone().as_ref());
+        // what was dropped is read ahead again
+        self.preview.preloader.reset();
         self.preview.requested = false;
         self.preview.wanted_at = Instant::now();
+    }
+
+    /// The read-ahead goes on only when it reads the file of `target`.
+    fn drop_read_ahead(&mut self, target: Option<&PreviewTarget>) {
+        let key = target.and_then(|t| self.preview_key(t));
+        self.preview.drop_read_ahead(key.as_ref());
     }
 
     /// Track the cursor, dispatch a debounced worker for the latest position
@@ -160,6 +169,9 @@ impl App {
     pub(super) fn tick_preview(&mut self) -> bool {
         let target = self.preview_target();
         let visible = target.is_some();
+        if target != self.preview.wanted {
+            self.drop_read_ahead(target.as_ref());
+        }
         let st = &mut self.preview;
         if target != st.wanted {
             st.wanted = target;
@@ -265,6 +277,9 @@ impl App {
                 st.shown = Some((target, hit));
                 st.requested = true;
                 changed = true;
+            } else if key.as_ref().is_some_and(|k| st.preloader.reading(k, now)) {
+                // the read-ahead has this file in hand: its answer is waited
+                // for, rather than reading (and decoding) it twice
             } else if st.wanted_at.elapsed() >= self.preview_debounce
                 && let Some(w) = st.workers.try_start(now, limit)
             {
@@ -419,7 +434,11 @@ impl App {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
-        let cancel = Arc::clone(&st.cancel);
+        // (one given up on may still be in the line)
+        st.ahead_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        st.ahead_cancel = Arc::default();
+        let cancel = Arc::clone(&st.ahead_cancel);
         let runner = Arc::clone(&self.preview_runner);
         let away = Arc::clone(&self.away);
         std::thread::spawn(move || {

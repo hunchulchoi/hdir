@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbaImage};
@@ -203,12 +204,67 @@ pub fn note(format: Format, size: u64, why: Refused) -> String {
     format!("{why} · {} · {}", format.name(), human_size(size))
 }
 
+static ONE: Mutex<()> = Mutex::new(());
+/// How often one in the line looks whether it is still wanted.
+const LOOK: Duration = Duration::from_millis(5);
+/// The most read of a file between two such looks.
+const PIECE: usize = 1024 * 1024;
+
+/// Wait for the decoders' place, leaving the line once `dropped`.
+fn in_line(dropped: &AtomicBool) -> Result<MutexGuard<'static, ()>, Refused> {
+    in_line_with(dropped, || std::thread::sleep(LOOK))
+}
+
+/// [`in_line`], with `wait` run each time the place is found taken.
+fn in_line_with(
+    dropped: &AtomicBool,
+    mut wait: impl FnMut(),
+) -> Result<MutexGuard<'static, ()>, Refused> {
+    loop {
+        if dropped.load(Ordering::SeqCst) {
+            return Err(Refused::Dropped);
+        }
+        match ONE.try_lock() {
+            Ok(one) => return Ok(one),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => wait(),
+        }
+    }
+}
+
+/// A reader that stops once nobody waits for what it reads.
+struct WhileWanted<'a, R> {
+    inner: R,
+    dropped: &'a AtomicBool,
+}
+
+impl<R: Read> Read for WhileWanted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.dropped.load(Ordering::SeqCst) {
+            // (not `Interrupted`: that one is asked again)
+            return Err(std::io::Error::other("dropped"));
+        }
+        let n = buf.len().min(PIECE);
+        self.inner.read(&mut buf[..n])
+    }
+}
+
+/// Take the decoders' place: no picture is decoded while it is held.
+#[cfg(test)]
+pub(crate) fn hold() -> std::sync::MutexGuard<'static, ()> {
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Run one decoding: one at a time in the whole program, so that pictures do
 /// not take their memory together. A panic of a decoder is its own: nothing is
-/// printed or recorded, and the next one goes on.
-fn one_at_a_time<T>(decoding: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+/// printed or recorded, and the next one goes on. One that is `dropped` while
+/// it waits for its turn does not run.
+fn one_at_a_time<T>(
+    dropped: &AtomicBool,
+    decoding: impl FnOnce() -> Result<T, Refused>,
+) -> Result<T, Refused> {
+    let _one = in_line(dropped)?;
     catch_unwind(AssertUnwindSafe(|| crate::term::quiet_panic(decoding)))
         .unwrap_or(Err(Refused::Unreadable))
 }
@@ -222,12 +278,7 @@ pub fn decode(
     caps: &Caps,
     dropped: &AtomicBool,
 ) -> Result<Picture, Refused> {
-    one_at_a_time(|| {
-        if dropped.load(Ordering::SeqCst) {
-            return Err(Refused::Dropped);
-        }
-        decode_now(bytes, format, size, caps)
-    })
+    one_at_a_time(dropped, || decode_now(bytes, format, size, caps))
 }
 
 fn refused(e: image::ImageError) -> Refused {
@@ -356,8 +407,16 @@ pub fn load(
     // byte more lets the reader see the end)
     let more = (size + 1).saturating_sub(bytes.len() as u64).min(room);
     bytes.reserve_exact(more as usize);
+    let rest = WhileWanted {
+        inner: rest,
+        dropped,
+    };
     if let Err(e) = rest.take(room).read_to_end(&mut bytes) {
-        return Preview::Error(e.to_string());
+        return Preview::Error(if dropped.load(Ordering::SeqCst) {
+            note(format, size, Refused::Dropped)
+        } else {
+            e.to_string()
+        });
     }
     if bytes.len() as u64 > caps.max_file {
         return too_big();
