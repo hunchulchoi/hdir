@@ -87,6 +87,11 @@ impl App {
         self.pixels = protocol;
     }
 
+    /// Keep what places a picture below `budget` bytes.
+    pub fn limit_pictures(&mut self, budget: usize) {
+        self.picture_budget = budget;
+    }
+
     /// The screen is hdir's own window (`hdir-gui`): pictures are kept at
     /// its size, and more of them.
     pub fn show_in_window(&mut self) {
@@ -106,6 +111,7 @@ impl App {
             } else {
                 crate::picture::THUMB
             },
+            budget: self.picture_budget,
         }
     }
 

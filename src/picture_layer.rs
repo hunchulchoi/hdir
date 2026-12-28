@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
@@ -77,39 +78,77 @@ pub enum Step {
     Nothing,
     Remove(Rect),
     Place(Shown),
-    Replace(Rect, Shown),
 }
 
-/// What is placed now.
+/// A picture is placed once it has been wanted this long.
+pub const SETTLE: Duration = Duration::from_millis(150);
+
+/// How long the input may be waited for: `look`, or up to `due`.
+pub fn wait_for(look: Duration, due: Option<Instant>, now: Instant) -> Duration {
+    due.map_or(look, |at| look.min(at.saturating_duration_since(now)))
+}
+
+/// What is placed now, and what waits to be.
 #[derive(Debug, Default)]
 pub struct Layer {
     placed: Option<(Shown, Rect)>,
+    /// Wanted on a screen of that size since then.
+    waiting: Option<(Shown, Rect, Instant)>,
 }
 
 impl Layer {
-    /// From what is placed to what is wanted on a screen of `screen`. A
-    /// screen of another size was cleared: ratatui does that by itself.
-    pub fn step(&mut self, wanted: Option<&Shown>, screen: Rect) -> Step {
+    /// From what is placed to what is wanted at `now` on a screen of
+    /// `screen`. What is no longer wanted goes at once; what is wanted is
+    /// placed once it has been for [`SETTLE`], so that pictures passed by
+    /// are never written. A screen of another size was cleared: ratatui does
+    /// that by itself.
+    pub fn step(&mut self, wanted: Option<&Shown>, screen: Rect, now: Instant) -> Step {
         if self.placed.as_ref().is_some_and(|(_, on)| *on != screen) {
             self.placed = None;
         }
-        let old = self.placed.as_ref().map(|(shown, _)| shown);
-        if old == wanted {
+        if self.placed.as_ref().map(|(shown, _)| shown) == wanted {
+            self.waiting = None;
             return Step::Nothing;
         }
-        let area = old.map(|o| o.area);
-        self.placed = wanted.map(|w| (w.clone(), screen));
-        match (area, wanted) {
-            (Some(old), Some(new)) => Step::Replace(old, new.clone()),
-            (Some(old), None) => Step::Remove(old),
-            (None, Some(new)) => Step::Place(new.clone()),
-            (None, None) => Step::Nothing,
+        let gone = self.placed.take().map(|(shown, _)| shown.area);
+        match wanted {
+            None => self.waiting = None,
+            Some(w) => {
+                let same = self.waiting.as_ref();
+                if !same.is_some_and(|(shown, on, _)| shown == w && *on == screen) {
+                    self.waiting = Some((w.clone(), screen, now));
+                }
+            }
         }
+        match gone {
+            Some(area) => Step::Remove(area),
+            None => self.ripen(now),
+        }
+    }
+
+    /// What has been wanted long enough by `now`.
+    pub fn ripen(&mut self, now: Instant) -> Step {
+        if self.due().is_none_or(|at| now < at) {
+            return Step::Nothing;
+        }
+        match self.waiting.take() {
+            Some((shown, screen, _)) => {
+                self.placed = Some((shown.clone(), screen));
+                Step::Place(shown)
+            }
+            None => Step::Nothing,
+        }
+    }
+
+    /// When the picture that waits is to be placed.
+    pub fn due(&self) -> Option<Instant> {
+        self.waiting.as_ref().map(|(_, _, since)| *since + SETTLE)
     }
 
     /// The screen was cleared.
     pub fn forget(&mut self) {
         self.placed = None;
+        self.waiting = None;
     }
 }
 

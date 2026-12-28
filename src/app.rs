@@ -2106,6 +2106,8 @@ pub struct App {
     pub preview_runner: PreviewRunner,
     /// How the terminal shows pixels; `None`: half blocks only.
     pixels: Option<crate::picture_term::Protocol>,
+    /// What places a picture stays below this: see [`App::limit_pictures`].
+    picture_budget: usize,
     /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
     in_window: bool,
     cell: (u32, u32),
@@ -2842,6 +2844,7 @@ impl App {
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
             in_window: false,
+            picture_budget: crate::picture::SEQUENCE_MAX,
             cell: (1, 2),
             picture_shown: None,
             away: Arc::new(crate::cloud::path_not_downloaded),

@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -166,6 +166,8 @@ pub struct Wish {
     pub protocol: Option<Protocol>,
     /// The longer side of the raster that is kept.
     pub side: u32,
+    /// The sequence that places the picture stays below this many bytes.
+    pub budget: usize,
 }
 
 impl From<Option<Protocol>> for Wish {
@@ -173,6 +175,7 @@ impl From<Option<Protocol>> for Wish {
         Wish {
             protocol,
             side: THUMB,
+            budget: SEQUENCE_MAX,
         }
     }
 }
@@ -182,6 +185,7 @@ thread_local! {
         Cell::new(Wish {
             protocol: None,
             side: THUMB,
+            budget: SEQUENCE_MAX,
         })
     };
 }
@@ -212,55 +216,96 @@ pub fn cell_size(columns: u16, rows: u16, width: u16, height: u16) -> (u32, u32)
 
 /// The sizes tried, longest side first.
 const SIDES: [u32; 4] = [PIXELS_SIDE, 960, 640, 480];
+/// One more where the budget is smaller than usual (ssh): as PNG a photo
+/// rarely fits it at 480.
+const SMALL_SIDE: u32 = 320;
 
-/// The picture of `from` pixels, given by `get`, as a file for `protocol`. A
-/// PNG up to [`PNG_MAX`]; heavier, iTerm2 gets a JPEG and Kitty, which takes
-/// PNG only, a smaller one, as large as fits [`SEQUENCE_MAX`]. `None` when
-/// none does.
+/// The bytes that place a file of `len` bytes, at most.
+fn sequence_len(protocol: Protocol, len: usize) -> usize {
+    let base64 = len.div_ceil(3) * 4;
+    // (the commands around it: less than 200 bytes, and for Kitty 16 more
+    // around each 4096)
+    let chunks = match protocol {
+        Protocol::Kitty => base64.div_ceil(4096) * 16,
+        Protocol::Iterm => 0,
+    };
+    base64 + chunks + 200
+}
+
+/// The picture of `from` pixels, given by `get`, as a file for `protocol`
+/// that is placed in fewer than `budget` bytes. A PNG up to [`PNG_MAX`];
+/// heavier, iTerm2 gets a JPEG and Kitty, which takes PNG only, a smaller
+/// one, as large as fits. `None` when none does, or once `gone` says that
+/// nobody waits for it.
+///
+/// `get` is read through once, down to [`PIXELS_SIDE`]; every smaller size is
+/// made from that.
 fn pixels_of(
     protocol: Protocol,
     from: (u32, u32),
     orientation: Orientation,
+    budget: usize,
+    gone: impl Fn() -> bool,
     get: impl Fn(u32, u32) -> [u8; 4],
 ) -> Option<Pixels> {
-    let longer = from.0.max(from.1);
-    let at = |side: u32| {
+    if gone() {
+        return None;
+    }
+    let sized = |from: (u32, u32), side: u32, get: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let longer = from.0.max(from.1);
         let side = side.min(longer);
         let to = (scaled(from.0, side, longer), scaled(from.1, side, longer));
-        let mut img = RgbaImage::from_raw(to.0, to.1, shrink(from, to, &get))
-            .map(DynamicImage::ImageRgba8)?;
-        img.apply_orientation(orientation);
-        Some(img)
+        RgbaImage::from_raw(to.0, to.1, shrink(from, to, get)).map(DynamicImage::ImageRgba8)
     };
+    let mut base = sized(from, PIXELS_SIDE, &get)?;
+    base.apply_orientation(orientation);
+    let base = base.into_rgba8();
+    let longer = base.width().max(base.height());
+    let fits = |len: usize| sequence_len(protocol, len) < budget;
     let ready = |bytes: Vec<u8>| Pixels {
         protocol,
         bytes: bytes.len(),
         base64: base64(&bytes),
     };
-    let first = png(&at(SIDES[0])?)?;
-    if first.len() <= PNG_MAX {
-        return Some(ready(first));
+    let smallest = (budget < SEQUENCE_MAX).then_some(SMALL_SIDE);
+    for (i, side) in SIDES.into_iter().chain(smallest).enumerate() {
+        if gone() {
+            return None;
+        }
+        let smaller;
+        let img = if side >= longer {
+            &base
+        } else {
+            let read = |x, y| base.get_pixel(x, y).0;
+            smaller = sized(base.dimensions(), side, &read)?.into_rgba8();
+            &smaller
+        };
+        // as it is, when that is light; for Kitty there is no other way
+        if i == 0 || protocol == Protocol::Kitty {
+            let bytes = png(img)?;
+            if (i > 0 || bytes.len() <= PNG_MAX) && fits(bytes.len()) {
+                return Some(ready(bytes));
+            }
+        }
+        if protocol == Protocol::Iterm {
+            let bytes = jpeg(img)?;
+            if fits(bytes.len()) {
+                return Some(ready(bytes));
+            }
+        }
     }
-    match protocol {
-        Protocol::Kitty => SIDES[1..].iter().find_map(|&side| {
-            let png = png(&at(side)?)?;
-            // the base64, and 16 bytes of command around each 4096 of it
-            let base64 = png.len().div_ceil(3) * 4;
-            (base64 + base64.div_ceil(4096) * 16 + 200 < SEQUENCE_MAX).then(|| ready(png))
-        }),
-        Protocol::Iterm => SIDES.iter().find_map(|&side| {
-            let jpeg = jpeg(&at(side)?)?;
-            // the sequence: the base64 and less than 200 bytes around it
-            (jpeg.len().div_ceil(3) * 4 + 200 < SEQUENCE_MAX).then(|| ready(jpeg))
-        }),
-    }
+    None
 }
 
-fn png(img: &DynamicImage) -> Option<Vec<u8>> {
-    let opaque = img.pixels().all(|(_, _, p)| p.0[3] == u8::MAX);
+fn png(img: &RgbaImage) -> Option<Vec<u8>> {
+    let opaque = img.pixels().all(|p| p.0[3] == u8::MAX);
     let mut out = Cursor::new(Vec::new());
     let written = if opaque {
-        DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut out, image::ImageFormat::Png)
+        let rgb = image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+            let [r, g, b, _] = img.get_pixel(x, y).0;
+            image::Rgb([r, g, b])
+        });
+        rgb.write_to(&mut out, image::ImageFormat::Png)
     } else {
         img.write_to(&mut out, image::ImageFormat::Png)
     };
@@ -268,8 +313,7 @@ fn png(img: &DynamicImage) -> Option<Vec<u8>> {
 }
 
 /// JPEG has no transparency: what is clear lies on white.
-fn jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
-    let rgba = img.to_rgba8();
+fn jpeg(rgba: &RgbaImage) -> Option<Vec<u8>> {
     let flat = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
         let [r, g, b, a] = rgba.get_pixel(x, y).0;
         let on_white = |c: u8| {
@@ -428,7 +472,7 @@ pub fn decode(
     caps: &Caps,
     dropped: &AtomicBool,
 ) -> Result<Picture, Refused> {
-    one_at_a_time(dropped, || decode_now(bytes, format, size, caps))
+    one_at_a_time(dropped, || decode_now(bytes, format, size, caps, dropped))
 }
 
 fn refused(e: image::ImageError) -> Refused {
@@ -438,7 +482,13 @@ fn refused(e: image::ImageError) -> Refused {
     }
 }
 
-fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Picture, Refused> {
+fn decode_now(
+    bytes: &[u8],
+    format: Format,
+    size: u64,
+    caps: &Caps,
+    dropped: &AtomicBool,
+) -> Result<Picture, Refused> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(caps.max_side);
     limits.max_image_height = Some(caps.max_side);
@@ -454,7 +504,11 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     // coefficients of a progressive JPEG, six bytes a pixel, and there is the
     // file itself; half of what is free is left alone
     let mut need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6 + bytes.len() as u64;
-    let Wish { protocol, side } = SENDING.get();
+    let Wish {
+        protocol,
+        side,
+        budget,
+    } = SENDING.get();
     if side > THUMB {
         // the bigger raster that is kept, and its turned copy
         need += u64::from(side) * u64::from(side) * 8;
@@ -478,9 +532,17 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     };
     // read pixel by pixel: no second copy of the whole picture
     let rgba = shrink((w, h), (tw, th), |x, y| full.get_pixel(x, y).0);
-    let pixels =
-        protocol.and_then(|p| pixels_of(p, (w, h), orientation, |x, y| full.get_pixel(x, y).0));
+    let pixels = protocol.and_then(|p| {
+        let gone = || dropped.load(Ordering::SeqCst);
+        pixels_of(p, (w, h), orientation, budget, gone, |x, y| {
+            full.get_pixel(x, y).0
+        })
+    });
     drop(full);
+    // not a picture without its pixels: that one would be kept
+    if protocol.is_some() && dropped.load(Ordering::SeqCst) {
+        return Err(Refused::Dropped);
+    }
     let mut thumb = RgbaImage::from_raw(tw, th, rgba)
         .map(DynamicImage::ImageRgba8)
         .ok_or(Refused::Unreadable)?;
@@ -671,6 +733,64 @@ pub fn cells(
     cells_at(picture, place, truecolor, background)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: how many times half blocks were worked out on this thread.
+    static WORKED_OUT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Half blocks already worked out, and what they were made of. (The `Weak`
+/// keeps the address from being given to another picture.)
+struct Worked {
+    picture: Weak<Picture>,
+    place: Fit,
+    truecolor: bool,
+    background: Color,
+    lines: Vec<Line<'static>>,
+}
+
+thread_local! {
+    static WORKED: RefCell<Vec<Worked>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many of them are kept.
+const KEPT: usize = 2;
+
+/// [`cells_at`], worked out once while nothing about it changes: a frame is
+/// drawn far more often than its picture changes.
+pub fn cells_cached(
+    picture: &Arc<Picture>,
+    place: Fit,
+    truecolor: bool,
+    background: Color,
+) -> Vec<Line<'static>> {
+    let now = Arc::as_ptr(picture);
+    WORKED.with_borrow_mut(|kept| {
+        let had = kept.iter().find(|w| {
+            std::ptr::eq(w.picture.as_ptr(), now)
+                && w.place == place
+                && w.truecolor == truecolor
+                && w.background == background
+        });
+        if let Some(had) = had {
+            return had.lines.clone();
+        }
+        let lines = cells_at(picture, place, truecolor, background);
+        kept.truncate(KEPT - 1);
+        kept.insert(
+            0,
+            Worked {
+                picture: Arc::downgrade(picture),
+                place,
+                truecolor,
+                background,
+                lines: lines.clone(),
+            },
+        );
+        lines
+    })
+}
+
 /// [`cells`] at a place already worked out ([`fit_in`]).
 pub fn cells_at(
     picture: &Picture,
@@ -678,6 +798,8 @@ pub fn cells_at(
     truecolor: bool,
     background: Color,
 ) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    WORKED_OUT.set(WORKED_OUT.get() + 1);
     let from = (picture.thumb_width, picture.thumb_height);
     let whole = from.0 as usize * from.1 as usize * 4;
     if place.width == 0 || whole == 0 || picture.rgba.len() < whole {

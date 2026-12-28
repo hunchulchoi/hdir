@@ -7,6 +7,7 @@ use hdir::config;
 use hdir::console_symbols;
 use hdir::key_hints;
 use hdir::picture::cell_size;
+use hdir::picture_layer::wait_for;
 use hdir::picture_term::{self, Painter};
 use hdir::restart;
 use hdir::start_files::START_WAIT;
@@ -89,6 +90,19 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     result
 }
 
+/// Write what places or removes a picture.
+fn send_picture(painter: &Painter, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(id) = painter.image_id() {
+        term::keep_picture(id);
+    }
+    // a terminal that is gone is found by the poll
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes).and_then(|()| out.flush());
+}
+
 fn run(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
@@ -99,9 +113,10 @@ fn run(
     // (asked once: a font changed later is not followed)
     let wide = console_symbols::wide_here();
     // real pictures, on a terminal that can (the environment says)
-    let mut painter = picture_term::detect(&term::TermEnv::from_env())
-        .map(|p| Painter::new(p, std::process::id()));
+    let env = term::TermEnv::from_env();
+    let mut painter = picture_term::detect(&env).map(|p| Painter::new(p, std::process::id()));
     app.show_pixels(painter.as_ref().map(Painter::protocol));
+    app.limit_pictures(picture_term::budget(&env));
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
@@ -149,15 +164,8 @@ fn run(
             match terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
                 Ok(drawn) => {
                     if let Some(p) = painter.as_mut() {
-                        let bytes = p.frame(app.picture_shown(), drawn.buffer);
-                        if !bytes.is_empty() {
-                            if let Some(id) = p.image_id() {
-                                term::keep_picture(id);
-                            }
-                            // a terminal that is gone is found by the poll
-                            let mut out = std::io::stdout();
-                            let _ = out.write_all(&bytes).and_then(|()| out.flush());
-                        }
+                        let bytes = p.frame(app.picture_shown(), drawn.buffer, Instant::now());
+                        send_picture(p, &bytes);
                     }
                 }
                 Err(e) => {
@@ -169,9 +177,17 @@ fn run(
                 }
             }
             dirty = false;
+        } else if let Some(p) = painter.as_mut() {
+            // a picture that has been wanted long enough: no frame is needed
+            let bytes = p.tick(Instant::now());
+            send_picture(p, &bytes);
         }
         // a key found by the poll above waits in the filter: no wait for it
-        let waiting = poll()? || (ttyguard::poll(|| event::poll(app.next_look()))? && poll()?);
+        let waiting = poll()?
+            || (ttyguard::poll(|| {
+                let due = painter.as_ref().and_then(Painter::due);
+                event::poll(wait_for(app.next_look(), due, Instant::now()))
+            })? && poll()?);
         // what was set aside goes to the app first: it keeps the order
         for ev in filter.borrow_mut().take_noise() {
             dirty |= app.handle_event(ev);

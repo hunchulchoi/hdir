@@ -400,6 +400,11 @@ impl Viewer {
     }
 
     /// Apply a live `mask_env` config change to an already-open viewer.
+    /// Opened at a line, which is still to be shown.
+    pub(crate) fn waits_for_line(&self) -> bool {
+        self.goto.is_some()
+    }
+
     pub fn set_mask_env(&mut self, mask_env: bool) {
         self.mask_env = mask_env;
         if !self.env_secret {

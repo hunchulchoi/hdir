@@ -1,6 +1,7 @@
 use super::*;
 use crate::picture::{Format, Picture};
 use ratatui::style::Style;
+use std::time::{Duration, Instant};
 
 fn picture() -> Arc<Picture> {
     Arc::new(Picture {
@@ -27,59 +28,113 @@ fn at(picture: &Arc<Picture>, area: Rect) -> Shown {
     }
 }
 
+fn ms(t0: Instant, n: u64) -> Instant {
+    t0 + Duration::from_millis(n)
+}
+
+/// `picture` wanted long enough to be placed.
+fn placed(layer: &mut Layer, wanted: &Shown, screen: Rect, t0: Instant) {
+    layer.step(Some(wanted), screen, t0);
+    assert_eq!(layer.ripen(t0 + SETTLE), Step::Place(wanted.clone()));
+}
+
 #[test]
-fn every_pair_of_the_state_machine() {
+fn a_picture_is_placed_once_it_has_been_wanted_for_a_while() {
+    let a = picture();
+    let first = at(&a, AREA);
+    let t = Instant::now();
+    let mut layer = Layer::default();
+    assert_eq!(layer.step(None, SCREEN, t), Step::Nothing);
+    assert_eq!(layer.due(), None);
+    assert_eq!(layer.step(Some(&first), SCREEN, t), Step::Nothing);
+    assert_eq!(layer.due(), Some(t + SETTLE));
+    // drawn again: the wait does not begin again
+    assert_eq!(layer.step(Some(&first), SCREEN, ms(t, 100)), Step::Nothing);
+    assert_eq!(layer.due(), Some(t + SETTLE));
+    assert_eq!(layer.ripen(ms(t, 149)), Step::Nothing);
+    assert_eq!(layer.ripen(ms(t, 150)), Step::Place(first.clone()));
+    assert_eq!(layer.due(), None);
+    assert_eq!(layer.ripen(ms(t, 400)), Step::Nothing);
+    assert_eq!(layer.step(Some(&first), SCREEN, ms(t, 500)), Step::Nothing);
+    // a frame that comes late places it too
+    let mut layer = Layer::default();
+    layer.step(Some(&first), SCREEN, t);
+    assert_eq!(
+        layer.step(Some(&first), SCREEN, ms(t, 200)),
+        Step::Place(first.clone())
+    );
+}
+
+#[test]
+fn pictures_passed_by_are_never_placed() {
+    let t = Instant::now();
+    let mut layer = Layer::default();
+    let pictures: Vec<Shown> = (0..6).map(|_| at(&picture(), AREA)).collect();
+    // a held arrow key: another picture every 100 ms
+    for (i, p) in pictures.iter().enumerate() {
+        let now = ms(t, 100 * i as u64);
+        assert_eq!(layer.step(Some(p), SCREEN, now), Step::Nothing);
+        assert_eq!(layer.due(), Some(now + SETTLE));
+        assert_eq!(layer.ripen(ms(t, 100 * i as u64 + 99)), Step::Nothing);
+    }
+    assert_eq!(layer.ripen(ms(t, 650)), Step::Place(pictures[5].clone()));
+}
+
+#[test]
+fn a_picture_no_longer_wanted_goes_at_once() {
     let (a, b) = (picture(), picture());
     let first = at(&a, AREA);
-    let other = at(&b, AREA);
-    let moved = at(&a, Rect::new(3, 1, 4, 2));
+    let t = Instant::now();
+    let later = ms(t, 1000);
     let mut recoloured = first.clone();
     recoloured.cells[0].set_char('x');
-
+    for other in [at(&b, AREA), at(&a, Rect::new(3, 1, 4, 2)), recoloured] {
+        let mut layer = Layer::default();
+        placed(&mut layer, &first, SCREEN, t);
+        assert_eq!(layer.step(Some(&other), SCREEN, later), Step::Remove(AREA));
+        assert_eq!(layer.due(), Some(later + SETTLE));
+        assert_eq!(layer.ripen(later + SETTLE), Step::Place(other.clone()));
+    }
     let mut layer = Layer::default();
-    // nothing, nothing
-    assert_eq!(layer.step(None, SCREEN), Step::Nothing);
-    // nothing, a picture
-    assert_eq!(layer.step(Some(&first), SCREEN), Step::Place(first.clone()));
-    // the same one
-    assert_eq!(layer.step(Some(&first), SCREEN), Step::Nothing);
-    assert_eq!(layer.step(Some(&first.clone()), SCREEN), Step::Nothing);
-    // another picture at the same area
-    assert_eq!(
-        layer.step(Some(&other), SCREEN),
-        Step::Replace(AREA, other.clone())
-    );
-    // the same picture at another area
-    layer.step(Some(&first), SCREEN);
-    assert_eq!(
-        layer.step(Some(&moved), SCREEN),
-        Step::Replace(AREA, moved.clone())
-    );
-    // the same place, other cells under it
-    layer.step(Some(&first), SCREEN);
-    assert_eq!(
-        layer.step(Some(&recoloured), SCREEN),
-        Step::Replace(AREA, recoloured.clone())
-    );
-    // a picture, nothing
-    assert_eq!(layer.step(None, SCREEN), Step::Remove(AREA));
-    assert_eq!(layer.step(None, SCREEN), Step::Nothing);
+    placed(&mut layer, &first, SCREEN, t);
+    assert_eq!(layer.step(None, SCREEN, later), Step::Remove(AREA));
+    assert_eq!(layer.step(None, SCREEN, later), Step::Nothing);
+    // and one that was waiting is waited for no more
+    layer.step(Some(&first), SCREEN, later);
+    layer.step(None, SCREEN, later);
+    assert_eq!(layer.due(), None);
+    assert_eq!(layer.ripen(later + SETTLE), Step::Nothing);
 }
 
 #[test]
 fn a_forgotten_or_resized_screen_has_no_picture() {
     let a = picture();
     let first = at(&a, AREA);
+    let t = Instant::now();
     let mut layer = Layer::default();
-    layer.step(Some(&first), SCREEN);
+    placed(&mut layer, &first, SCREEN, t);
     layer.forget();
-    assert_eq!(layer.step(Some(&first), SCREEN), Step::Place(first.clone()));
+    assert_eq!(layer.due(), None);
+    placed(&mut layer, &first, SCREEN, t);
     layer.forget();
-    assert_eq!(layer.step(None, SCREEN), Step::Nothing);
-    layer.step(Some(&first), SCREEN);
+    assert_eq!(layer.step(None, SCREEN, t), Step::Nothing);
+    placed(&mut layer, &first, SCREEN, t);
     let wider = Rect::new(0, 0, 30, 10);
-    assert_eq!(layer.step(Some(&first), wider), Step::Place(first.clone()));
-    assert_eq!(layer.step(None, SCREEN), Step::Nothing);
+    placed(&mut layer, &first, wider, ms(t, 1000));
+    assert_eq!(layer.step(None, SCREEN, ms(t, 2000)), Step::Nothing);
+}
+
+#[test]
+fn the_wait_for_input_ends_when_a_picture_is_due() {
+    let t = Instant::now();
+    let look = Duration::from_millis(50);
+    assert_eq!(wait_for(look, None, t), look);
+    assert_eq!(wait_for(look, Some(ms(t, 200)), t), look);
+    assert_eq!(
+        wait_for(look, Some(ms(t, 20)), t),
+        Duration::from_millis(20)
+    );
+    assert_eq!(wait_for(look, Some(t), ms(t, 5)), Duration::ZERO);
 }
 
 #[test]

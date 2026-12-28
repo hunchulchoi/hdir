@@ -40,13 +40,24 @@ pub struct TermEnv {
     pub sty: bool,
     /// `ZELLIJ` is set.
     pub zellij: bool,
+    /// `SSH_TTY` or `SSH_CONNECTION` is set.
+    pub ssh: bool,
     pub windows: bool,
 }
 
 impl TermEnv {
     pub fn from_env() -> TermEnv {
-        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-        let text = |k: &str| std::env::var(k).unwrap_or_default();
+        TermEnv::from_vars(|k| std::env::var_os(k), cfg!(windows))
+    }
+
+    /// [`TermEnv::from_env`] with the variables given by `var`.
+    pub fn from_vars(var: impl Fn(&str) -> Option<std::ffi::OsString>, windows: bool) -> TermEnv {
+        let set = |k: &str| var(k).is_some_and(|v| !v.is_empty());
+        let text = |k: &str| {
+            var(k)
+                .and_then(|v| v.into_string().ok())
+                .unwrap_or_default()
+        };
         TermEnv {
             kitty_window_id: set("KITTY_WINDOW_ID"),
             term: text("TERM"),
@@ -56,7 +67,8 @@ impl TermEnv {
             tmux: set("TMUX"),
             sty: set("STY"),
             zellij: set("ZELLIJ"),
-            windows: cfg!(windows),
+            ssh: set("SSH_TTY") || set("SSH_CONNECTION"),
+            windows,
         }
     }
 
@@ -160,9 +172,20 @@ pub(crate) fn hand_back() -> Option<Vec<u8>> {
     if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
         return None;
     }
-    let mut out = picture_goodbye(PICTURE.swap(0, Ordering::SeqCst)).unwrap_or_default();
-    out.extend(hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()?);
-    Some(out)
+    let id = PICTURE.swap(0, Ordering::SeqCst);
+    orphan_bytes(id, KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+}
+
+/// What [`hand_back`] writes: the Kitty picture `id` (0: none) goes, then the
+/// screen is restored.
+#[cfg(unix)]
+fn orphan_bytes(id: u32, pushed: bool) -> io::Result<Vec<u8>> {
+    // what was being written may be cut inside a picture's command, the
+    // screen held for it: both are ended first
+    let mut out = b"\x1b\\\x1b[?2026l".to_vec();
+    out.extend(picture_goodbye(id).unwrap_or_default());
+    out.extend(hand_back_bytes(pushed)?);
+    Ok(out)
 }
 
 /// What is written so that a Kitty picture of id `id` does not stay behind
@@ -2117,6 +2140,25 @@ mod tests {
 #[cfg(test)]
 mod picture_tests {
     use super::picture_goodbye;
+
+    /// An orphan may have been cut inside a picture's command, the screen
+    /// held for it: both are ended first.
+    #[cfg(unix)]
+    #[test]
+    fn the_hand_back_ends_an_unfinished_command_first() {
+        for id in [0, 7] {
+            let out = super::orphan_bytes(id, false).unwrap();
+            let start = b"\x1b\\\x1b[?2026l";
+            assert!(
+                out.starts_with(start),
+                "{:?}",
+                String::from_utf8_lossy(&out)
+            );
+            let rest = &out[start.len()..];
+            assert!(rest.starts_with(&picture_goodbye(id).unwrap_or_default()));
+            assert!(rest.ends_with(b"\x1b[?25h"));
+        }
+    }
 
     #[test]
     fn a_kitty_picture_is_deleted_at_the_end_only_when_one_was_placed() {

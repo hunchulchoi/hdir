@@ -737,6 +737,22 @@ impl App {
                         } else {
                             v.set_mask_env(self.settings.mask_env);
                         }
+                        // a picture, or the line said in its place, is read
+                        // as the setting says now
+                        let stale = match v.content {
+                            crate::viewer::Content::Picture(_)
+                            | crate::viewer::Content::Message(_) => true,
+                            crate::viewer::Content::Loading => !v.waits_for_line(),
+                            crate::viewer::Content::Text { .. } => false,
+                        };
+                        if pictures_changed
+                            && stale
+                            && self.viewer_session.is_none()
+                            && self.viewer_readonly.is_none()
+                        {
+                            v.content = crate::viewer::Content::Loading;
+                            reload_viewer = Some(v.path.clone());
+                        }
                     }
                     if let Some(path) = reload_viewer {
                         self.start_viewer_load(path);

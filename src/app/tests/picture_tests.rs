@@ -428,7 +428,11 @@ fn without_a_pixel_terminal_no_payload_is_made() {
     t.draw(|f| app.draw(f)).unwrap();
     let buffer = t.backend().buffer().clone();
     let mut painter = Painter::new(Protocol::Kitty, 7);
-    assert!(painter.frame(app.picture_shown(), &buffer).is_empty());
+    assert!(
+        painter
+            .frame(app.picture_shown(), &buffer, Instant::now())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -662,4 +666,53 @@ fn in_a_window_the_picture_is_kept_bigger() {
         assert!(app.preview.cache.len() > n);
     }
     assert!(app.preview.cache.bytes() > preview_sched::CACHE_BYTES);
+}
+
+/// The viewer on `big.png` under `config`, on a terminal that shows pixels.
+/// (With `mask_env` on, any reload reads the viewer's file again.)
+fn viewing(config: &str) -> (TempDir, TempDir, App) {
+    let (t, cfg, mut app) = pixel_app();
+    reload(&mut app, &cfg, &format!("mask_env = false\n{config}"));
+    f3(&mut app, "big.png");
+    (t, cfg, app)
+}
+
+fn reload_viewing(app: &mut App, cfg: &TempDir, config: &str) {
+    reload(app, cfg, &format!("mask_env = false\n{config}"));
+    tick_until(app, "viewer load", &|a| {
+        a.viewer
+            .as_ref()
+            .is_some_and(|v| v.content != Content::Loading)
+    });
+}
+
+fn viewed_pixels(app: &App) -> Option<bool> {
+    match viewed(app) {
+        Content::Picture(p) => Some(p.pixels.is_some()),
+        _ => None,
+    }
+}
+
+#[test]
+fn turning_pictures_off_takes_the_open_viewers_picture() {
+    let (_t, cfg, mut app) = viewing("");
+    assert_eq!(viewed_pixels(&app), Some(true));
+    reload_viewing(&mut app, &cfg, "image_preview = false\n");
+    assert!(message(&app).contains("PNG"));
+}
+
+#[test]
+fn turning_pictures_on_shows_them_in_the_open_viewer() {
+    let (_t, cfg, mut app) = viewing("image_preview = false\n");
+    assert_eq!(viewed_pixels(&app), None);
+    reload_viewing(&mut app, &cfg, "image_preview = true\n");
+    assert_eq!(viewed_pixels(&app), Some(true));
+}
+
+#[test]
+fn leaving_blocks_gives_the_open_viewer_its_pixels() {
+    let (_t, cfg, mut app) = viewing("image_preview = \"blocks\"\n");
+    assert_eq!(viewed_pixels(&app), Some(false));
+    reload_viewing(&mut app, &cfg, "image_preview = true\n");
+    assert_eq!(viewed_pixels(&app), Some(true));
 }

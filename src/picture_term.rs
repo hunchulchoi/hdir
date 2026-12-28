@@ -1,7 +1,9 @@
 //! Real pictures on terminals that can show them (HDIR-183): which one the
 //! terminal speaks, and the bytes that place and remove a picture.
 
-use crate::picture::Pixels;
+use std::time::Instant;
+
+use crate::picture::{Pixels, SEQUENCE_MAX};
 use crate::picture_layer::{Layer, Shown, Step};
 use crate::term::TermEnv;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -34,6 +36,11 @@ pub fn detect(env: &TermEnv) -> Option<Protocol> {
     {
         return None;
     }
+    // a terminal that names itself, and is not one of these: what else is set
+    // was inherited from the one it was started in
+    if !matches!(program, "" | "iTerm.app" | "WezTerm" | "ghostty") {
+        return None;
+    }
     if env.kitty_window_id
         || env.ghostty_dir
         || matches!(term, "xterm-kitty" | "xterm-ghostty")
@@ -44,6 +51,18 @@ pub fn detect(env: &TermEnv) -> Option<Protocol> {
         Some(Protocol::Iterm)
     } else {
         None
+    }
+}
+
+/// Over ssh every byte of a picture crosses the network.
+pub const SSH_SEQUENCE_MAX: usize = 256 * 1024;
+
+/// The most bytes that place one picture on the terminal of `env`.
+pub fn budget(env: &TermEnv) -> usize {
+    if env.ssh {
+        SSH_SEQUENCE_MAX
+    } else {
+        SEQUENCE_MAX
     }
 }
 
@@ -152,43 +171,77 @@ impl Painter {
 
     /// The bytes for a frame: `buffer` is what was just drawn, `wanted` the
     /// picture that is whole on it. Nothing when nothing changes.
-    pub fn frame(&mut self, wanted: Option<&Shown>, buffer: &Buffer) -> Vec<u8> {
+    pub fn due(&self) -> Option<Instant> {
+        self.layer.due()
+    }
+
+    /// The bytes that are due at `now` without a new frame.
+    pub fn tick(&mut self, now: Instant) -> Vec<u8> {
+        match self.layer.ripen(now) {
+            Step::Place(new) => {
+                let mut out = begin();
+                self.place(&mut out, &new);
+                end(out)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The bytes for a frame drawn at `now`: `buffer` is what was just drawn,
+    /// `wanted` the picture that is whole on it. Nothing when nothing changes.
+    pub fn frame(&mut self, wanted: Option<&Shown>, buffer: &Buffer, now: Instant) -> Vec<u8> {
         let wanted = wanted.filter(|w| {
             let pixels = w.picture.pixels.as_ref();
             pixels.is_some_and(|p| p.protocol == self.protocol)
         });
-        let (remove, place) = match self.layer.step(wanted, buffer.area) {
-            Step::Nothing => return Vec::new(),
-            Step::Remove(old) => (Some(old), None),
-            Step::Place(new) => (None, Some(new)),
-            Step::Replace(old, new) => (Some(old), Some(new)),
-        };
-        // drawn at once, the cursor where it was
-        let mut out = b"\x1b[?2026h\x1b7".to_vec();
-        if let Some(old) = remove {
-            match self.protocol {
-                Protocol::Kitty => out.extend(kitty_delete(self.id)),
-                Protocol::Iterm => rewrite(&mut out, buffer, old),
+        match self.layer.step(wanted, buffer.area, now) {
+            Step::Nothing => Vec::new(),
+            Step::Remove(old) => {
+                let mut out = begin();
+                match self.protocol {
+                    Protocol::Kitty => out.extend(kitty_delete(self.id)),
+                    Protocol::Iterm => rewrite(&mut out, buffer, old),
+                }
+                end(out)
+            }
+            Step::Place(new) => {
+                let mut out = begin();
+                self.place(&mut out, &new);
+                end(out)
             }
         }
-        if let Some(new) = place
-            && let Some(pixels) = &new.picture.pixels
-        {
-            let Rect {
-                x,
-                y,
-                width,
-                height,
-            } = new.area;
-            out.extend(format!("\x1b[{};{}H", y + 1, x + 1).into_bytes());
-            out.extend(match self.protocol {
-                Protocol::Kitty => kitty_place(&pixels.base64, width, height, self.id),
-                Protocol::Iterm => iterm_place(pixels, width, height),
-            });
-        }
-        out.extend_from_slice(b"\x1b8\x1b[?2026l");
-        out
     }
+
+    fn place(&self, out: &mut Vec<u8>, new: &Shown) {
+        let Some(pixels) = &new.picture.pixels else {
+            return;
+        };
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = new.area;
+        // one from before a resize may still be there
+        if self.protocol == Protocol::Kitty {
+            out.extend(kitty_delete(self.id));
+        }
+        out.extend(format!("\x1b[{};{}H", y + 1, x + 1).into_bytes());
+        out.extend(match self.protocol {
+            Protocol::Kitty => kitty_place(&pixels.base64, width, height, self.id),
+            Protocol::Iterm => iterm_place(pixels, width, height),
+        });
+    }
+}
+
+/// Drawn at once, the cursor where it was.
+fn begin() -> Vec<u8> {
+    b"\x1b[?2026h\x1b7".to_vec()
+}
+
+fn end(mut out: Vec<u8>) -> Vec<u8> {
+    out.extend_from_slice(b"\x1b8\x1b[?2026l");
+    out
 }
 
 #[cfg(test)]

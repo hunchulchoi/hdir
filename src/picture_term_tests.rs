@@ -1,8 +1,11 @@
 use super::*;
+use crate::picture::SEQUENCE_MAX;
 use crate::picture::{Format, Picture};
+use crate::picture_layer::SETTLE;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use std::sync::Arc;
+use std::time::Instant;
 
 fn env(set: impl FnOnce(&mut TermEnv)) -> TermEnv {
     let mut e = TermEnv {
@@ -17,7 +20,7 @@ fn env(set: impl FnOnce(&mut TermEnv)) -> TermEnv {
 fn the_protocol_comes_from_the_environment() {
     use Protocol::{Iterm, Kitty};
     type Set = fn(&mut TermEnv);
-    let table: [(&str, Set, Option<Protocol>); 24] = [
+    let table: [(&str, Set, Option<Protocol>); 27] = [
         ("plain", |_| {}, None),
         ("kitty window", |e| e.kitty_window_id = true, Some(Kitty)),
         ("kitty term", |e| e.term = "xterm-kitty".into(), Some(Kitty)),
@@ -148,6 +151,31 @@ fn the_protocol_comes_from_the_environment() {
         ),
         ("foot", |e| e.term = "foot".into(), None),
         ("vscode", |e| e.term_program = "vscode".into(), None),
+        (
+            "vscode started from iTerm2",
+            |e| {
+                e.term_program = "vscode".into();
+                e.lc_terminal = "iTerm2".into();
+            },
+            None,
+        ),
+        (
+            "vscode started from kitty",
+            |e| {
+                e.term_program = "vscode".into();
+                e.kitty_window_id = true;
+                e.ghostty_dir = true;
+            },
+            None,
+        ),
+        (
+            "Apple started from iTerm2",
+            |e| {
+                e.term_program = "Apple_Terminal".into();
+                e.lc_terminal = "iTerm2".into();
+            },
+            None,
+        ),
     ];
     for (name, set, want) in table {
         assert_eq!(detect(&env(set)), want, "{name}");
@@ -288,6 +316,17 @@ fn unmoved(text: &str) -> String {
 const BEGIN: &str = "\x1b[?2026h\x1b7";
 const END: &str = "\x1b8\x1b[?2026l";
 
+/// The frame that first wants `wanted`, and the one that places it.
+fn settle(p: &mut Painter, wanted: &Shown, buffer: &Buffer) -> String {
+    let t = Instant::now();
+    assert!(p.frame(Some(wanted), buffer, t).is_empty(), "not at once");
+    text(p.frame(Some(wanted), buffer, t + SETTLE))
+}
+
+fn now() -> Instant {
+    Instant::now()
+}
+
 #[test]
 fn a_picture_is_placed_once() {
     let buffer = screen();
@@ -295,15 +334,58 @@ fn a_picture_is_placed_once() {
     let want = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
     let mut p = Painter::new(Protocol::Kitty, 7);
     let want_bytes = format!(
-        "{BEGIN}\x1b[2;11H{}{END}",
+        "{BEGIN}{}\x1b[2;11H{}{END}",
+        text(kitty_delete(7)),
         text(kitty_place("QUJD", 4, 2, 7))
     );
-    assert_eq!(text(p.frame(Some(&want), &buffer)), want_bytes);
-    assert!(p.frame(Some(&want), &buffer).is_empty());
+    assert_eq!(settle(&mut p, &want, &buffer), want_bytes);
+    assert!(p.frame(Some(&want), &buffer, now()).is_empty());
     // gone: deleted once
     let gone = format!("{BEGIN}{}{END}", text(kitty_delete(7)));
-    assert_eq!(text(p.frame(None, &buffer)), gone);
-    assert!(p.frame(None, &buffer).is_empty());
+    assert_eq!(text(p.frame(None, &buffer, now())), gone);
+    assert!(p.frame(None, &buffer, now()).is_empty());
+}
+
+#[test]
+fn a_picture_that_is_due_is_placed_without_a_new_frame() {
+    let buffer = screen();
+    let picture = pictured(Protocol::Kitty);
+    let want = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
+    let mut p = Painter::new(Protocol::Kitty, 7);
+    let t = Instant::now();
+    assert_eq!(p.due(), None);
+    p.frame(Some(&want), &buffer, t);
+    assert_eq!(p.due(), Some(t + SETTLE));
+    assert!(p.tick(t).is_empty());
+    let placed = text(p.tick(t + SETTLE));
+    assert!(
+        placed.contains("a=T") && placed.ends_with(END),
+        "{placed:?}"
+    );
+    assert_eq!(p.due(), None);
+    assert!(p.tick(t + SETTLE).is_empty());
+    assert!(p.frame(Some(&want), &buffer, t + SETTLE).is_empty());
+}
+
+/// The old one is deleted at once; the new one comes as delete, move, show.
+#[test]
+fn a_kitty_picture_replaced_byte_by_byte() {
+    let buffer = screen();
+    let (a, b) = (pictured(Protocol::Kitty), pictured(Protocol::Kitty));
+    let first = shown(&a, Rect::new(10, 1, 4, 2), &buffer);
+    let second = shown(&b, Rect::new(11, 1, 3, 2), &buffer);
+    let mut p = Painter::new(Protocol::Kitty, 7);
+    settle(&mut p, &first, &buffer);
+    let t = Instant::now();
+    assert_eq!(
+        text(p.frame(Some(&second), &buffer, t)),
+        "\x1b[?2026h\x1b7\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b8\x1b[?2026l"
+    );
+    assert_eq!(
+        text(p.tick(t + SETTLE)),
+        "\x1b[?2026h\x1b7\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b[2;12H\
+         \x1b_Ga=T,f=100,t=d,i=7,p=1,c=3,r=2,C=1,q=2;QUJD\x1b\\\x1b8\x1b[?2026l"
+    );
 }
 
 #[test]
@@ -312,11 +394,34 @@ fn a_cleared_screen_gets_the_picture_again() {
     let picture = pictured(Protocol::Kitty);
     let want = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
     let mut p = Painter::new(Protocol::Kitty, 7);
-    let placed = p.frame(Some(&want), &buffer);
+    let placed = settle(&mut p, &want, &buffer);
     p.forget();
-    assert_eq!(p.frame(Some(&want), &buffer), placed);
+    assert_eq!(settle(&mut p, &want, &buffer), placed);
     p.forget();
-    assert!(p.frame(None, &buffer).is_empty());
+    assert!(p.frame(None, &buffer, now()).is_empty());
+}
+
+#[test]
+fn over_ssh_the_budget_is_smaller() {
+    let vars = |set: &'static [(&str, &str)]| {
+        TermEnv::from_vars(
+            move |k| set.iter().find(|v| v.0 == k).map(|v| v.1.into()),
+            false,
+        )
+    };
+    let table: [(&[(&str, &str)], usize); 4] = [
+        (&[("TERM", "xterm-256color")], SEQUENCE_MAX),
+        (&[("SSH_TTY", "/dev/pts/0")], SSH_SEQUENCE_MAX),
+        (
+            &[("SSH_CONNECTION", "10.0.0.1 1 10.0.0.2 22")],
+            SSH_SEQUENCE_MAX,
+        ),
+        (&[("SSH_TTY", "")], SEQUENCE_MAX),
+    ];
+    for (set, want) in table {
+        assert_eq!(budget(&vars(set)), want, "{set:?}");
+    }
+    assert_eq!(SSH_SEQUENCE_MAX, 256 * 1024);
 }
 
 #[test]
@@ -325,7 +430,8 @@ fn a_picture_made_for_another_protocol_is_not_sent() {
     let picture = pictured(Protocol::Iterm);
     let want = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
     let mut p = Painter::new(Protocol::Kitty, 7);
-    assert!(p.frame(Some(&want), &buffer).is_empty());
+    assert!(p.frame(Some(&want), &buffer, now()).is_empty());
+    assert_eq!(p.due(), None);
 }
 
 /// iTerm2 keeps what of a picture is not written over: the whole rows are
@@ -340,13 +446,13 @@ fn iterm_removes_a_picture_by_writing_its_rows_again() {
     let picture = pictured(Protocol::Iterm);
     let want = shown(&picture, Rect::new(11, 1, 2, 2), &buffer);
     let mut p = Painter::new(Protocol::Iterm, 7);
-    let placed = text(p.frame(Some(&want), &buffer));
+    let placed = settle(&mut p, &want, &buffer);
     let pixels = picture.pixels.as_ref().unwrap();
     assert_eq!(
         placed,
         format!("{BEGIN}\x1b[2;12H{}{END}", text(iterm_place(pixels, 2, 2)))
     );
-    let removed = text(p.frame(None, &buffer));
+    let removed = text(p.frame(None, &buffer, now()));
     assert!(
         removed.starts_with(BEGIN) && removed.ends_with(END),
         "{removed:?}"
@@ -360,7 +466,7 @@ fn iterm_removes_a_picture_by_writing_its_rows_again() {
     assert!(said.contains("한글 파일"), "{removed:?}");
     assert_eq!(removed.matches("▀▀▀▀").count(), 1, "{removed:?}");
     assert_eq!(removed.matches('글').count(), 2);
-    assert!(p.frame(None, &buffer).is_empty());
+    assert!(p.frame(None, &buffer, now()).is_empty());
 }
 
 #[cfg(unix)]
@@ -370,9 +476,14 @@ fn iterm_removes_the_old_picture_before_it_places_the_new_one() {
     let (a, b) = (pictured(Protocol::Iterm), pictured(Protocol::Iterm));
     let area = Rect::new(10, 1, 4, 2);
     let mut p = Painter::new(Protocol::Iterm, 7);
-    p.frame(Some(&shown(&a, area, &buffer)), &buffer);
-    let out = text(p.frame(Some(&shown(&b, area, &buffer)), &buffer));
-    let old = out.find("▀▀▀▀").expect("cells");
-    assert!(old < out.find("\x1b]1337;").unwrap(), "{out:?}");
+    settle(&mut p, &shown(&a, area, &buffer), &buffer);
+    let t = Instant::now();
+    let out = text(p.frame(Some(&shown(&b, area, &buffer)), &buffer, t));
+    assert!(
+        out.contains("▀▀▀▀") && !out.contains("\x1b]1337;"),
+        "{out:?}"
+    );
     assert_eq!(out.matches(BEGIN).count(), 1);
+    let placed = text(p.tick(t + SETTLE));
+    assert!(placed.contains("\x1b]1337;"), "{placed:?}");
 }

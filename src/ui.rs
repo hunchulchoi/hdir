@@ -1442,7 +1442,7 @@ pub(crate) fn draw_picture(
         below.height,
         crate::picture_layer::cell(),
     );
-    let lines = crate::picture::cells_at(picture, place, truecolor, background);
+    let lines = crate::picture::cells_cached(picture, place, truecolor, background);
     if lines.is_empty() {
         return;
     }
