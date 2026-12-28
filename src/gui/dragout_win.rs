@@ -85,11 +85,13 @@ pub fn drag(window: &Window, paths: &[PathBuf]) -> Result<(), String> {
         |e: windows_core::Error| crate::tr!("끌어내기 실패: {e}", "Cannot drag the files: {e}");
     // SAFETY: balanced below (winit has initialized OLE here already)
     unsafe { OleInitialize(None) }.map_err(failed)?;
-    let result = data_of(paths).map(|data| {
+    let result = data_of(paths).and_then(|data| {
         let source: IDropSource = Source.into();
         let mut effect = DROPEFFECT_NONE;
         // SAFETY: both objects outlive the call, `effect` is a place for it
-        let _ = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+        let ended = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+        // (dropped and cancelled are successes too)
+        ended.ok()
     });
     // SAFETY: the pair of the call above
     unsafe { OleUninitialize() };

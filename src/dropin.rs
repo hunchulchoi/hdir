@@ -90,13 +90,15 @@ fn path_of(word: &str, windows: bool) -> Option<PathBuf> {
             if !rest.starts_with('/') {
                 return None;
             }
-            (decoded(rest)?, true)
+            (decoded(rest, windows)?, true)
         }
         None => (word.as_bytes().to_vec(), false),
     };
+    // a name after the root, and no `.` or `..` anywhere: what is copied
+    // is what the path says
     let named = |rest: &[u8]| {
-        rest.split(|&b| b == b'/' || (windows && b == b'\\'))
-            .any(|part| !matches!(part, b"" | b"." | b".."))
+        let parts = || rest.split(|&b| b == b'/' || (windows && b == b'\\'));
+        parts().any(|part| !part.is_empty()) && !parts().any(|part| matches!(part, b"." | b".."))
     };
     let start = if windows {
         // (`file:///C:/x`: the slash before the drive is the address's)
@@ -120,7 +122,7 @@ fn path_of(word: &str, windows: bool) -> Option<PathBuf> {
     os_path(bytes[start..].to_vec())
 }
 
-fn decoded(text: &str) -> Option<Vec<u8>> {
+fn decoded(text: &str, windows: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len());
     let mut bytes = text.bytes();
     while let Some(b) = bytes.next() {
@@ -130,7 +132,8 @@ fn decoded(text: &str) -> Option<Vec<u8>> {
         }
         let mut digit = || char::from(bytes.next()?).to_digit(16);
         let byte = u8::try_from(digit()? * 16 + digit()?).ok()?;
-        if byte == 0 {
+        // (a separator that is written so is part of no name)
+        if byte == 0 || byte == b'/' || (windows && byte == b'\\') {
             return None;
         }
         out.push(byte);
@@ -290,6 +293,42 @@ mod tests {
             assert!(unix(text).is_empty(), "{text:?}");
         }
         assert!(unix(&format!("/{}", "a".repeat(MAX_TEXT))).is_empty());
+    }
+
+    #[test]
+    fn a_dot_or_two_anywhere_is_no_dropped_path() {
+        for text in [
+            "/a/./b",
+            "/a/../b",
+            "/a/b/..",
+            "/./a",
+            "file:///a/%2E%2E/b",
+            "'/a/..'",
+        ] {
+            assert!(unix(text).is_empty(), "{text:?}");
+        }
+        assert!(readings(r"C:\a\..\b", true).is_empty());
+        assert!(readings(r"C:\a\.", true).is_empty());
+        first("/a/..b/.c/d..", &["/a/..b/.c/d.."]);
+    }
+
+    #[test]
+    fn a_separator_written_as_a_number_is_refused() {
+        assert!(unix("file:///a%2Fb").is_empty());
+        assert!(unix("file:///a%2fb").is_empty());
+        assert!(readings("file:///C:/a%5Cb", true).is_empty());
+        assert!(readings("file:///C:/a%2Fb", true).is_empty());
+        // (elsewhere `\` is a letter of a name)
+        first("file:///a%5Cb", &["/a\\b"]);
+    }
+
+    #[test]
+    fn the_control_bytes_are_control_keys() {
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert_eq!(
+            keys("\0\x1c\x1d\x1e\x1f"),
+            [ctrl(' '), ctrl('4'), ctrl('5'), ctrl('6'), ctrl('7')]
+        );
     }
 
     #[test]

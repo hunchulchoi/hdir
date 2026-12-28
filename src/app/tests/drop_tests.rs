@@ -1,8 +1,11 @@
 //! HDIR-473: files from another program, pasted as paths or dropped.
 
 use super::*;
+use crate::burst::Filter;
 use crate::dropin;
 use ratatui::crossterm::event::Event;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 
 /// `p` as a terminal pastes a dropped file.
 fn quoted(p: &Path) -> String {
@@ -336,4 +339,158 @@ fn the_trash_view_takes_no_drop() {
     paste_files(&mut app, std::slice::from_ref(&file));
     assert!(app.dialog.is_none());
     assert!(app.status.as_deref().unwrap().contains("휴지통"));
+}
+
+#[test]
+fn enter_alone_copies() {
+    let (_t, mut app, files) = env();
+    paste_files(&mut app, &files[..1]);
+    assert!(asks(&app));
+    press(&mut app, KeyCode::Enter);
+    wait_job(&mut app);
+    assert!(app.panels[0].cwd.join("one two.txt").exists());
+    assert!(files[0].exists(), "a copy, not a move");
+}
+
+#[test]
+fn a_held_key_does_not_answer_the_question() {
+    let (_t, mut app, files) = env();
+    paste_files(&mut app, &files[..1]);
+    for code in [KeyCode::Enter, KeyCode::Char('c'), KeyCode::Char('m')] {
+        app.handle_key(key(code, KeyEventKind::Repeat));
+        assert!(asks(&app), "{code:?}");
+        assert!(app.job.is_none());
+    }
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+}
+
+/// Checks that wait until told, counted.
+fn stuck(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    app.incoming.kind_of = Arc::new(move |p| {
+        count.fetch_add(1, Ordering::SeqCst);
+        // (one message lets one check go; a dropped sender lets all)
+        let _ = wait.lock().unwrap().recv();
+        SrcKind::now(p)
+    });
+    (release, asked)
+}
+
+#[test]
+fn a_check_that_takes_too_long_says_so_and_is_given_up() {
+    let (_t, mut app, files) = env();
+    app.mono = super::job_window::fake_mono;
+    let idle = app.next_look();
+    let (release, asked) = stuck(&mut app);
+    app.handle_event(Event::Paste(quoted(&files[0])));
+    assert!(app.next_look() < idle);
+    app.status = None;
+    super::job_window::advance(900);
+    app.tick();
+    assert!(app.status.is_none(), "not yet worth a word");
+    super::job_window::advance(200);
+    app.tick();
+    assert!(app.status.as_deref().unwrap().contains("확인 중"));
+    super::job_window::advance(4000);
+    app.tick();
+    assert!(app.status.as_deref().unwrap().contains("무시"));
+    assert!(!app.drop_is_checked());
+    assert_eq!(app.next_look(), idle, "no more quick looks");
+    assert_eq!(app.take_replay(), [], "it is not typed");
+    // the worker is still out: no second one is sent after it
+    app.status = None;
+    app.handle_event(Event::Paste(quoted(&files[1])));
+    assert!(!app.drop_is_checked());
+    assert!(app.status.as_deref().unwrap().contains("아직"));
+    app.status = None;
+    app.dropped_files(files.clone());
+    assert!(app.status.as_deref().unwrap().contains("아직"));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    drop(release);
+    let start = Instant::now();
+    while !app.takes_new_check() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    paste_files(&mut app, &files[..1]);
+    assert!(asks(&app), "and works again once it is back");
+}
+
+#[test]
+fn a_second_drop_while_one_is_checked_loses_nothing_of_the_first() {
+    for second in ["files", "text", "drop"] {
+        let (_t, mut app, files) = env();
+        let (release, _) = stuck(&mut app);
+        app.handle_event(Event::Paste(quoted(&files[0])));
+        app.status = None;
+        match second {
+            "files" => drop(app.handle_event(Event::Paste(quoted(&files[1])))),
+            "text" => drop(app.handle_event(Event::Paste("q".into()))),
+            _ => app.dropped_files(vec![files[1].clone()]),
+        }
+        assert!(app.status.as_deref().unwrap().contains("아직"), "{second}");
+        assert_eq!(app.take_replay(), [], "{second}");
+        drop(release);
+        checked(&mut app);
+        let Some((_, PendingAction::Dropped { files: asked, .. })) = &app.dialog else {
+            panic!("{second}: the first one is not asked about");
+        };
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, files[0]);
+    }
+}
+
+#[test]
+fn the_loop_reads_the_keys_of_a_paste_next() {
+    let (_t, mut app) = fixture();
+    let filter = RefCell::new(Filter::<Event>::default());
+    let source = RefCell::new(VecDeque::from([Event::Paste("\t:ab".into())]));
+    let mut poll = || {
+        filter.borrow_mut().poll(
+            &mut || Ok(!source.borrow().is_empty()),
+            &mut || Ok(source.borrow_mut().pop_front().unwrap()),
+            &|_| false,
+        )
+    };
+    crate::burst::drain(
+        false,
+        &mut Instant::now,
+        &mut poll,
+        &mut || {
+            filter
+                .borrow_mut()
+                .read(&mut || Ok(source.borrow_mut().pop_front().unwrap()))
+        },
+        &mut |event, burst| app.handle_burst_event(event, burst, &filter),
+    )
+    .unwrap();
+    assert_eq!(app.active, 1);
+    let line = app.cmdline.as_ref().map(|c| c.value.as_str());
+    assert_eq!(line, Some("ab"));
+}
+
+#[test]
+fn the_loop_gets_the_keys_of_a_late_answer_from_its_tick() {
+    let (t, mut app, _files) = env();
+    let text = quoted(&t.path().join("no such"));
+    app.handle_event(Event::Paste(text.clone()));
+    let filter = RefCell::new(Filter::<Event>::default());
+    let start = Instant::now();
+    while app.drop_is_checked() {
+        app.tick_for(&filter);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut got = Vec::new();
+    let mut none = || Ok(false);
+    let mut never = || -> std::io::Result<Event> { panic!("nothing is there") };
+    let mut filter = filter.borrow_mut();
+    while filter.poll(&mut none, &mut never, &|_| false).unwrap() {
+        got.push(filter.read(&mut never).unwrap());
+    }
+    assert_eq!(got, dropin::keys(&text));
 }

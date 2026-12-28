@@ -3,9 +3,11 @@
 //! move them into the active panel's folder.
 
 use super::*;
+use crate::burst::{Filter, Step};
 use crate::dragout::Source;
 use crate::dropin::{self, Blocked};
 use ratatui::crossterm::event::Event;
+use std::cell::RefCell;
 
 /// What the worker found, when all the paths are there.
 type Found = Option<There>;
@@ -24,6 +26,8 @@ pub(super) struct Incoming {
     /// How the worker asks the disk (a test stands in a slow one).
     pub(super) kind_of: KindOf,
     check: Option<Check>,
+    /// A worker has not come back: there is one at a time.
+    out: Arc<AtomicBool>,
     /// Keys a paste turned out to be, for the loop to feed back.
     replay: Vec<Event>,
 }
@@ -47,6 +51,24 @@ struct Check {
     /// Keys that came along with the paste: no answers to the question, and
     /// typed after it when it is none.
     held: Vec<Event>,
+    since: Instant,
+    /// "Checking" has been said.
+    said: bool,
+}
+
+/// A check this long says so.
+const SAY_AFTER: Duration = Duration::from_secs(1);
+/// And this long is given up: the paste is not typed either, which would
+/// press keys on a panel long after it.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(5);
+
+/// The worker is back when this goes.
+struct Out(Arc<AtomicBool>);
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Default for Incoming {
@@ -54,6 +76,7 @@ impl Default for Incoming {
         Incoming {
             kind_of: Arc::new(SrcKind::now),
             check: None,
+            out: Arc::default(),
             replay: Vec::new(),
         }
     }
@@ -118,6 +141,11 @@ impl App {
         if self.wants_paste() {
             return self.shell_paste(text);
         }
+        // nothing may go before the one that is waited for
+        if self.drop_is_checked() && self.takes_drop() {
+            self.say_still_checking();
+            return true;
+        }
         let readings = match self.takes_drop() {
             true => dropin::readings(text, cfg!(windows)),
             false => Vec::new(),
@@ -126,8 +154,7 @@ impl App {
             self.incoming.replay.extend(dropin::keys(text));
             return false;
         }
-        self.check_paths(readings, Some(text.to_string()));
-        false
+        self.check_paths(readings, Some(text.to_string()))
     }
 
     /// Files dropped onto the window.
@@ -139,7 +166,14 @@ impl App {
         self.check_paths(vec![paths], None);
     }
 
-    fn check_paths(&mut self, readings: Vec<Vec<PathBuf>>, text: Option<String>) {
+    /// `true`: there is something to draw.
+    fn check_paths(&mut self, readings: Vec<Vec<PathBuf>>, text: Option<String>) -> bool {
+        if self.drop_is_checked() || !self.takes_new_check() {
+            self.say_still_checking();
+            return true;
+        }
+        self.incoming.out.store(true, Ordering::SeqCst);
+        let out = Out(Arc::clone(&self.incoming.out));
         let (tx, rx) = mpsc::channel();
         // (a panel that takes nothing has no folder to ask the disk about)
         let dest = (no_drop(self.source_of(self.active)).is_none())
@@ -164,6 +198,8 @@ impl App {
                     });
                     There { files, blocked }
                 });
+                // (before the answer: the next one may come with it)
+                drop(out);
                 drop(tx.send(found));
             });
         match started {
@@ -174,10 +210,32 @@ impl App {
                     at,
                     text,
                     held: Vec::new(),
+                    since: (self.mono)(),
+                    said: false,
                 });
+                false
             }
-            Err(e) => self.status = Some(e.to_string()),
+            Err(e) => {
+                self.status = Some(e.to_string());
+                true
+            }
         }
+    }
+
+    /// No worker is out looking for paths (one that was given up on may
+    /// still be).
+    pub(super) fn takes_new_check(&self) -> bool {
+        !self.incoming.out.load(Ordering::SeqCst)
+    }
+
+    fn say_still_checking(&mut self) {
+        self.status = Some(
+            crate::i18n::t(
+                "앞의 경로를 아직 확인하는 중이라 받지 않았습니다",
+                "Not taken: earlier paths are still being checked",
+            )
+            .into(),
+        );
     }
 
     pub(super) fn drop_is_checked(&self) -> bool {
@@ -210,9 +268,61 @@ impl App {
         });
     }
 
+    /// One event of a burst, as the terminal's loop handles it; what a
+    /// paste turned out to be is read next.
+    pub fn handle_burst_event(
+        &mut self,
+        event: Event,
+        burst: bool,
+        filter: &RefCell<Filter<Event>>,
+    ) -> Step {
+        self.burst = burst;
+        let dirty = self.handle_event(event);
+        filter.borrow_mut().replay(self.take_replay());
+        Step {
+            dirty,
+            stop: !self.running
+                || self.has_pending_edit()
+                || self.has_pending_shell()
+                || self.has_pending_monitor()
+                || self.has_pending_master()
+                || self.has_pending_run(),
+        }
+    }
+
+    /// [`App::tick`] as the terminal's loop does it.
+    pub fn tick_for(&mut self, filter: &RefCell<Filter<Event>>) -> bool {
+        let dirty = self.tick();
+        filter.borrow_mut().replay(self.take_replay());
+        dirty
+    }
+
     /// Keys to be handled as typed now.
     pub fn take_replay(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.incoming.replay)
+    }
+
+    /// No answer yet: say so after a while, and give up after a longer one.
+    fn wait_on(&mut self) -> bool {
+        let now = (self.mono)();
+        let Some(check) = &mut self.incoming.check else {
+            return false;
+        };
+        let waited = now.saturating_duration_since(check.since);
+        let why = if waited >= GIVE_UP_AFTER {
+            self.incoming.check = None;
+            crate::i18n::t(
+                "경로를 확인하지 못해 붙여넣기(끌어다 놓기)를 무시합니다",
+                "The paste or drop is ignored: its paths could not be checked",
+            )
+        } else if waited >= SAY_AFTER && !check.said {
+            check.said = true;
+            crate::i18n::t("경로 확인 중…", "Checking the paths…")
+        } else {
+            return false;
+        };
+        self.status = Some(why.into());
+        true
     }
 
     pub(super) fn tick_drop(&mut self) -> bool {
@@ -220,13 +330,24 @@ impl App {
             return false;
         };
         let found = match check.rx.try_recv() {
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return self.wait_on(),
             Err(TryRecvError::Disconnected) => None,
             Ok(found) => found,
         };
-        let Some(Check { at, text, held, .. }) = self.incoming.check.take() else {
+        let Some(Check {
+            at,
+            text,
+            held,
+            said,
+            ..
+        }) = self.incoming.check.take()
+        else {
             return false;
         };
+        // (the word about waiting is out of date)
+        if said {
+            self.status = None;
+        }
         let same = self.takes_drop() && at == self.panels_at();
         match (found, text) {
             (None, Some(text)) if same => {

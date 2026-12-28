@@ -56,11 +56,25 @@ pub fn decide(
     })
 }
 
-/// Is one of `paths` on another computer, as `far` says (a network drive)?
-/// The system's drag reads each name on the window's thread, which a server
-/// that is gone would hang.
-pub fn any_far(paths: &[PathBuf], far: impl Fn(&Path) -> bool) -> bool {
-    paths.iter().any(|p| far(p))
+/// Why the system's drag must not be given `paths`, if it must not. `far`:
+/// on a network drive (the drag reads each name on the window's thread,
+/// which a server that is gone would hang). `plain`: whether the path can be
+/// handed to something that reads it as it is spelled.
+pub fn refusal(
+    paths: &[PathBuf],
+    far: impl Fn(&Path) -> bool,
+    plain: impl Fn(&Path) -> Result<(), String>,
+) -> Option<String> {
+    if paths.iter().any(|p| far(p)) {
+        return Some(
+            crate::i18n::t(
+                "네트워크 드라이브의 파일은 창 밖으로 끌어낼 수 없습니다",
+                "Files on a network drive cannot be dragged out",
+            )
+            .into(),
+        );
+    }
+    paths.iter().find_map(|p| plain(p).err())
 }
 
 /// What leaving the window with the button down led to.
@@ -107,13 +121,40 @@ mod tests {
         assert_eq!(at(true, Some(&up)), Decision::Nothing);
     }
 
+    fn listed(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    fn spelled(p: &Path) -> Result<(), String> {
+        match crate::platform::has_alias_part(p) {
+            true => Err("alias".into()),
+            false => Ok(()),
+        }
+    }
+
     #[test]
     fn one_file_on_a_network_drive_stops_the_whole_drag() {
         let far = |p: &Path| p.starts_with("/net");
-        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
-        assert!(!any_far(&paths(&["/a b", "/c/한글's"]), far));
-        assert!(any_far(&paths(&["/a b", "/net/x"]), far));
-        assert!(!any_far(&[], far));
+        let why = |list: &[&str]| refusal(&listed(list), far, spelled);
+        assert_eq!(why(&["/a b", "/c/한글's"]), None);
+        assert!(why(&["/a b", "/net/x"]).is_some());
+        assert_eq!(why(&[]), None);
+    }
+
+    #[test]
+    fn a_name_the_shell_would_read_as_another_is_not_dragged() {
+        for name in ["/a/x.", "/a/x ", "/a./x"] {
+            let why = refusal(&listed(&["/ok", name]), |_| false, spelled);
+            assert_eq!(why.as_deref(), Some("alias"), "{name:?}");
+        }
+    }
+
+    /// The very check the window uses, where it says something.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_a_name_ending_in_a_dot() {
+        let paths = listed(&[r"C:\a\x."]);
+        assert!(refusal(&paths, |_| false, crate::platform::plain_only).is_some());
     }
 
     #[test]

@@ -720,7 +720,7 @@ impl Gui<'_> {
                 self.left_window();
             }
             WindowEvent::DroppedFile(path) => {
-                if !self.own_drag.contains(&path) {
+                if !dropped::is_own(&path, &self.own_drag) {
                     self.dropped.push(path, Instant::now());
                 }
             }

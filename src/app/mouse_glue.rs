@@ -463,19 +463,13 @@ impl App {
             Decision::Files(names) => {
                 let panel = &self.panels[side];
                 let paths: Vec<PathBuf> = names.iter().map(|n| panel.path_of(n)).collect();
-                // the system reads each name here, on this thread
-                if dragout::any_far(&paths, crate::platform::on_another_computer) {
-                    self.status = Some(
-                        crate::i18n::t(
-                            "네트워크 드라이브의 파일은 창 밖으로 끌어낼 수 없습니다",
-                            "Files on a network drive cannot be dragged out",
-                        )
-                        .into(),
-                    );
-                    return Left::Said;
-                }
-                // (the other program must get exactly these)
-                if let Some(why) = paths.iter().find_map(|p| crate::platform::misread(p).err()) {
+                // the system reads each name here, on this thread, and the
+                // other program must get exactly these
+                let plain = |p: &Path| {
+                    crate::platform::misread(p).and_then(|()| crate::platform::plain_only(p))
+                };
+                let far = crate::platform::on_another_computer;
+                if let Some(why) = dragout::refusal(&paths, far, plain) {
                     self.status = Some(why);
                     return Left::Said;
                 }

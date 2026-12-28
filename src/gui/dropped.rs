@@ -1,6 +1,6 @@
 //! What the window needs for dragging files in and out, without a window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The window reports dropped files one at a time: a drop is over once none
@@ -34,6 +34,24 @@ impl Dropped {
     }
 }
 
+/// Is `path` one of those hdir itself has just dragged out?
+pub fn is_own(path: &Path, own: &[PathBuf]) -> bool {
+    own.iter().any(|o| unprefixed(o) == unprefixed(path))
+}
+
+/// Without the `\\?\` of Windows: a path comes back in the plain spelling.
+/// For comparing only.
+fn unprefixed(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}").into();
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string().into(),
+        None => text,
+    }
+}
+
 /// Is the pointer (in pixels of the window) off it?
 pub fn outside((x, y): (f64, f64), (w, h): (u32, u32)) -> bool {
     x < 0.0 || y < 0.0 || x >= f64::from(w) || y >= f64::from(h)
@@ -60,6 +78,14 @@ mod tests {
         );
         assert_eq!(dropped.take(ms(900)), None, "once");
         assert_eq!(dropped.due(), None);
+    }
+
+    #[test]
+    fn what_hdir_dragged_is_known_in_either_spelling() {
+        let own: Vec<PathBuf> = vec![r"\\?\C:\a\x y".into(), r"\\host\share\z".into()];
+        assert!(is_own(Path::new(r"C:\a\x y"), &own));
+        assert!(is_own(Path::new(r"\\?\UNC\host\share\z"), &own));
+        assert!(!is_own(Path::new(r"C:\a\x"), &own));
     }
 
     #[test]

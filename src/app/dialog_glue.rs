@@ -349,7 +349,9 @@ impl App {
         }
         // a key read together with others (the rest of a paste, typed before
         // the question was seen) is no answer to a drop: that starts a job
-        if burst && key.code != KeyCode::Esc && matches!(act, PendingAction::Dropped { .. }) {
+        // Nor is a key that is being held.
+        let typed_on = burst || key.kind == KeyEventKind::Repeat;
+        if typed_on && key.code != KeyCode::Esc && matches!(act, PendingAction::Dropped { .. }) {
             return;
         }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
