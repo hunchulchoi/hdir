@@ -203,7 +203,9 @@ fn run_with(argv: &[OsString], limit: Duration, cancel: Option<&AtomicBool>) -> 
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() >= deadline || cancel.is_some_and(is_set) => {
                 cancelled = Instant::now() < deadline;
-                kill_tree(&mut child, true);
+                kill_group(&mut child, KILL_FOR, || {
+                    out.is_finished() && err.is_finished()
+                });
                 let _ = child.wait();
                 break None;
             }
@@ -307,7 +309,9 @@ pub fn run_pipe_cancellable(
         }
         if Instant::now() >= deadline || is_set(cancel) {
             // `a` leads the group `b` joined: one kill stops both.
-            kill_tree(&mut a, true);
+            kill_group(&mut a, KILL_FOR, || {
+                ea.is_finished() && ob.is_finished() && eb.is_finished()
+            });
             let _ = b.kill();
             let _ = a.wait();
             let _ = b.wait();
@@ -561,6 +565,32 @@ fn kill_tree(child: &mut std::process::Child, group: bool) {
     #[cfg(not(unix))]
     let _ = group;
     let _ = child.kill();
+}
+
+/// How long [`kill_group`] goes on for a command whose output is read.
+pub(crate) const KILL_FOR: Duration = Duration::from_secs(2);
+
+/// Kill the group `leader` leads, again and again until `closed` (nobody holds
+/// the pipes its members were given), for `limit` at most. Once is not enough
+/// on macOS: a process that is being started at that moment does not get the
+/// signal of its group (measured on a busy Mac: 49 of 1093 shells left one),
+/// runs on, and keeps the pipes open.
+///
+/// The leader must not be reaped yet: until then its number, which is the
+/// group's, is not given to anybody else.
+pub(crate) fn kill_group(
+    leader: &mut std::process::Child,
+    limit: Duration,
+    closed: impl Fn() -> bool,
+) {
+    let end = Instant::now() + limit;
+    loop {
+        kill_tree(leader, true);
+        if closed() || Instant::now() >= end {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A child until it is reaped, then only its exit code: its pid may belong to
@@ -2365,6 +2395,65 @@ mod tests {
         );
         assert_eq!(o.code, None);
         assert_eq!(first_line(&o.stderr, ""), cancelled_msg());
+    }
+
+    /// The signal must also reach a process that is just being started: the
+    /// script starts one after the other while it is killed. (They end by
+    /// themselves, also when the tested code is broken.)
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_is_being_started_does_not_outlive_a_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        for round in 0..12 {
+            let mark = tmp.path().join(format!("mark{round}"));
+            let script = "i=0; while [ $i -lt 40 ]; do sleep 20 & i=$((i+1)); \
+                          [ $i = 3 ] && echo > \"$1\"; done; wait";
+            let argv: Vec<OsString> = vec![
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                mark.clone().into(),
+            ];
+            let cancel = AtomicBool::new(false);
+            let start = Instant::now();
+            let o = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !mark.exists() && start.elapsed() < Duration::from_secs(15) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    cancel.store(true, Ordering::SeqCst);
+                });
+                run_cancellable(&argv, Duration::from_secs(60), &cancel)
+            });
+            assert_eq!(first_line(&o.stderr, ""), cancelled_msg());
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(17), "round {round}: {took:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_is_killed_until_its_pipes_are_closed_and_not_for_ever() {
+        use std::os::unix::process::CommandExt;
+        let sleeper = |group: i32| {
+            let mut c = Command::new("sleep");
+            c.arg("20").process_group(group);
+            c.spawn().unwrap()
+        };
+        let asked = std::cell::Cell::new(0);
+        let mut leader = sleeper(0);
+        kill_group(&mut leader, Duration::from_secs(60), || {
+            asked.set(asked.get() + 1);
+            asked.get() == 3
+        });
+        assert_eq!(asked.get(), 3);
+        assert_eq!(leader.wait().unwrap().code(), None);
+        let mut leader = sleeper(0);
+        let start = Instant::now();
+        kill_group(&mut leader, Duration::from_millis(30), || false);
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert_eq!(leader.wait().unwrap().code(), None);
     }
 
     #[test]
