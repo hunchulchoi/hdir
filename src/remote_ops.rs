@@ -605,7 +605,7 @@ pub fn probe_text(s: &RemoteSession, path: &Path) -> Result<bool, String> {
         Preview::Binary { kind, .. } if kind == crate::preview::special_file_kind() => {
             Err(special_file().into())
         }
-        Preview::Binary { .. } => Ok(false),
+        Preview::Binary { .. } | Preview::Picture(_) => Ok(false),
         Preview::Info(_) => Err(crate::i18n::t("디렉터리", "Directory").into()),
         Preview::Dir { .. } => Err(crate::i18n::t("디렉터리", "Directory").into()),
         Preview::Error(e) => Err(e),

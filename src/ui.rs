@@ -38,6 +38,8 @@ pub struct PreviewView<'a> {
     /// Name of the previewed entry.
     pub title: String,
     pub body: PreviewBody<'a>,
+    /// The terminal shows 24-bit colour: what a picture is drawn with.
+    pub truecolor: bool,
 }
 
 pub struct View<'a> {
@@ -1314,6 +1316,7 @@ fn preview_lines(p: &Preview) -> Vec<String> {
         Preview::Empty => vec![crate::i18n::t("빈 파일", "Empty file").to_string()],
         Preview::Error(e) => vec![crate::tr!("오류: {e}", "Error: {e}")],
         Preview::Info(m) => vec![m.clone()],
+        Preview::Picture(p) => vec![p.line()],
         Preview::Dir {
             files,
             dirs,
@@ -1378,6 +1381,10 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
         return;
     };
     let w = inner.width as usize;
+    if let PreviewBody::Ready(Preview::Picture(p)) = pv.body {
+        draw_picture(frame, inner, p, pv.truecolor, base);
+        return;
+    }
     if let PreviewBody::Ready(Preview::Styled { lines, .. }) = pv.body {
         let lines: Vec<Line> = lines
             .iter()
@@ -1406,6 +1413,30 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
         .map(|l| Line::styled(fit_width(l, w), style))
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The text line of a picture and, where there is room for one, the picture
+/// below it.
+fn draw_picture(
+    frame: &mut Frame,
+    inner: Rect,
+    picture: &crate::picture::Picture,
+    truecolor: bool,
+    base: Style,
+) {
+    let line = Line::styled(fit_width(&picture.line(), inner.width as usize), base);
+    frame.render_widget(Paragraph::new(line), inner);
+    if inner.width < 8 || inner.height < 3 {
+        return;
+    }
+    let below = Rect {
+        y: inner.y + 1,
+        height: inner.height - 1,
+        ..inner
+    };
+    let background = base.bg.unwrap_or(ratatui::style::Color::Reset);
+    let lines = crate::picture::cells(picture, below.width, below.height, truecolor, background);
+    frame.render_widget(Paragraph::new(lines), below);
 }
 
 // ---- Classic (Mdir) screen ----
@@ -4036,6 +4067,7 @@ mod tests {
             preview: Some(PreviewView {
                 title: "my file.txt".into(),
                 body: PreviewBody::Ready(p),
+                truecolor: true,
             }),
             trash: [None, None],
             theme: &th(),
@@ -4750,6 +4782,7 @@ mod tests {
             PreviewView {
                 title: "a.txt".into(),
                 body: PreviewBody::Ready(&p),
+                truecolor: true,
             },
             &th(),
             100,
@@ -4784,6 +4817,7 @@ mod tests {
             PreviewView {
                 title: "x".into(),
                 body: PreviewBody::Loading,
+                truecolor: true,
             },
             &th(),
             100,
@@ -4794,6 +4828,7 @@ mod tests {
             PreviewView {
                 title: String::new(),
                 body: PreviewBody::Idle,
+                truecolor: true,
             },
             &th(),
             100,
@@ -4808,6 +4843,7 @@ mod tests {
             PreviewView {
                 title: "bin".into(),
                 body: PreviewBody::Ready(&bin),
+                truecolor: true,
             },
             &th(),
             100,
@@ -4829,6 +4865,7 @@ mod tests {
             PreviewView {
                 title: "e".into(),
                 body: PreviewBody::Ready(&p),
+                truecolor: true,
             },
             &theme,
             100,
@@ -4849,6 +4886,7 @@ mod tests {
             PreviewView {
                 title: "w".into(),
                 body: PreviewBody::Ready(&p),
+                truecolor: true,
             },
             &th(),
             40,
@@ -4931,6 +4969,7 @@ mod en_tests {
             let pv = PreviewView {
                 title: "a.out".into(),
                 body: PreviewBody::Ready(&p),
+                truecolor: true,
             };
             let mut t = Terminal::new(TestBackend::new(50, 6)).unwrap();
             t.draw(|f| draw_preview(f, f.area(), Some(&pv), &th))
@@ -4959,6 +4998,7 @@ mod en_tests {
         let pv = PreviewView {
             title: "a.json".into(),
             body: PreviewBody::Ready(&p),
+            truecolor: true,
         };
         let mut t = Terminal::new(TestBackend::new(20, 6)).unwrap();
         t.draw(|f| draw_preview(f, f.area(), Some(&pv), &th))
@@ -5103,6 +5143,7 @@ mod third_tests {
             preview: Some(PreviewView {
                 title: "note.txt".into(),
                 body: PreviewBody::Ready(p),
+                truecolor: true,
             }),
             trash: [None, None],
             theme: &th(),

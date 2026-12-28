@@ -145,6 +145,7 @@ pub mod panels_layout;
 pub mod pattern;
 pub mod permdel;
 pub mod perms;
+pub mod picture;
 pub mod places;
 pub mod platform;
 pub mod ports;

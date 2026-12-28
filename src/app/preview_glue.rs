@@ -151,8 +151,17 @@ impl App {
     pub(super) fn preview_refresh(&mut self) {
         self.preview.latest_id += 1;
         self.preview.cancel_in_flight();
+        self.drop_read_ahead(self.preview.wanted.clone().as_ref());
+        // what was dropped is read ahead again
+        self.preview.preloader.reset();
         self.preview.requested = false;
         self.preview.wanted_at = Instant::now();
+    }
+
+    /// The read-ahead goes on only when it reads the file of `target`.
+    fn drop_read_ahead(&mut self, target: Option<&PreviewTarget>) {
+        let key = target.and_then(|t| self.preview_key(t));
+        self.preview.drop_read_ahead(key.as_ref());
     }
 
     /// Track the cursor, dispatch a debounced worker for the latest position
@@ -160,6 +169,9 @@ impl App {
     pub(super) fn tick_preview(&mut self) -> bool {
         let target = self.preview_target();
         let visible = target.is_some();
+        if target != self.preview.wanted {
+            self.drop_read_ahead(target.as_ref());
+        }
         let st = &mut self.preview;
         if target != st.wanted {
             st.wanted = target;
@@ -174,10 +186,12 @@ impl App {
             }
         }
         let mut changed = false;
+        let mut ahead_came = false;
         while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
             let reader = match read {
                 PreviewRead::Ahead(r) => {
                     st.preloader.finish(r);
+                    ahead_came = true;
                     None
                 }
                 PreviewRead::Shown(w) => {
@@ -217,6 +231,21 @@ impl App {
                 changed = true;
             }
         }
+        if ahead_came
+            && self.preview.wanted_worker.is_some()
+            && self.preview.shown_for_wanted().is_none()
+            && let Some(target) = &self.preview.wanted
+            && let Some(key) = self.preview_key(target)
+            && self.preview.cache.contains(&key)
+        {
+            // the cursor went to the file that was being read ahead: that
+            // answer is shown (from the cache, below), and the read that began
+            // for the same file meanwhile is not looked at any more
+            let st = &mut self.preview;
+            st.answered = st.wanted_worker.take().unwrap_or(st.answered);
+            st.cancel_in_flight();
+            st.requested = false;
+        }
         let now = self.preview.now();
         let gave_up = self.preview.workers.expire(now);
         if let Some(w) = self.preview.wanted_worker
@@ -232,6 +261,7 @@ impl App {
         {
             let key = self.preview_key(&target);
             let mask_env = self.settings.mask_env;
+            let pictures = self.settings.image_preview;
             let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
@@ -247,6 +277,9 @@ impl App {
                 st.shown = Some((target, hit));
                 st.requested = true;
                 changed = true;
+            } else if key.as_ref().is_some_and(|k| st.preloader.reading(k, now)) {
+                // the read-ahead has this file in hand: its answer is waited
+                // for, rather than reading (and decoding) it twice
             } else if st.wanted_at.elapsed() >= self.preview_debounce
                 && let Some(w) = st.workers.try_start(now, limit)
             {
@@ -288,13 +321,20 @@ impl App {
                                 remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                             }
                             (None, None) => {
-                                let (p, keep_out) = read_local(
-                                    &away,
-                                    &crate::cloud::is_not_downloaded,
-                                    &runner,
-                                    effective_hook,
-                                    &target.path,
+                                // a secret file is not even decoded
+                                let (p, keep_out) = crate::picture::asked_if(
+                                    pictures && !is_secret,
                                     &cancel,
+                                    || {
+                                        read_local(
+                                            &away,
+                                            &crate::cloud::is_not_downloaded,
+                                            &runner,
+                                            effective_hook,
+                                            &target.path,
+                                            &cancel,
+                                        )
+                                    },
                                 );
                                 uncached.set(keep_out);
                                 p
@@ -339,7 +379,12 @@ impl App {
         }
         let c = Self::local_file_candidate(panel, panel.current()?)?;
         let rule = hook_for(&self.settings.preview, target, self.settings.mask_env).map(|h| h.id());
-        (c.path == target.path).then(|| c.key.with_rule(rule).with_mask_env(self.settings.mask_env))
+        (c.path == target.path).then(|| {
+            c.key
+                .with_rule(rule)
+                .with_mask_env(self.settings.mask_env)
+                .with_pictures(self.settings.image_preview)
+        })
     }
 
     /// A local, plain-file entry as something to read and cache.
@@ -370,13 +415,14 @@ impl App {
         }
         let at = panel.cursor;
         let mask_env = self.settings.mask_env;
+        let pictures = self.settings.image_preview;
         let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
             .into_iter()
             .flatten()
             .filter_map(|i| panel.entries.get(i))
             .filter_map(|e| Self::local_file_candidate(panel, e))
             .map(|mut c| {
-                c.key = c.key.with_mask_env(mask_env);
+                c.key = c.key.with_mask_env(mask_env).with_pictures(pictures);
                 c
             })
             // a hook runs only for the shown file, never ahead of the cursor
@@ -388,16 +434,23 @@ impl App {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
+        // (one given up on may still be in the line)
+        st.ahead_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        st.ahead_cancel = Arc::default();
+        let cancel = Arc::clone(&st.ahead_cancel);
         let runner = Arc::clone(&self.preview_runner);
         let away = Arc::clone(&self.away);
         std::thread::spawn(move || {
             let mut key = Some(c.key);
             let result = preview_sched::guarded(|| {
-                let p = away_note(&away, &c.path).unwrap_or_else(|| runner(&c.path));
+                let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
+                let p = away_note(&away, &c.path).unwrap_or_else(|| {
+                    crate::picture::asked_if(pictures && !is_secret, &cancel, || runner(&c.path))
+                });
                 if is_away_note(&p) {
                     key = None;
                 }
-                let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
                 preview::mask_env_preview_if(is_secret, p)
             });
             let target = PreviewTarget {

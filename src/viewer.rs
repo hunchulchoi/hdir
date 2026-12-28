@@ -646,7 +646,7 @@ impl Viewer {
             }
             Preview::Error(e) => Content::Message(crate::tr!("오류: {e}", "Error: {e}")),
             Preview::Info(m) => Content::Message(m),
-            Preview::Styled { .. } => unreachable!("into_plain removes it"),
+            Preview::Styled { .. } | Preview::Picture(_) => unreachable!("into_plain removes it"),
         };
     }
 

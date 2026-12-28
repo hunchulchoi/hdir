@@ -114,6 +114,9 @@ pub struct Config {
     /// `true` (default) or `false`: hide `.env` values in preview and the F3
     /// viewer; see [`crate::envfile`]. Read like `confirm_quit`.
     pub mask_env: Option<toml::Value>,
+    /// `true` (default) or `false`: show picture files as pictures in the
+    /// preview; see [`crate::picture`]. Read like `confirm_quit`.
+    pub image_preview: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
@@ -863,6 +866,9 @@ pub struct Settings {
     /// The `mask_env` setting: hide secret `.env` values in preview and F3
     /// viewer by default (default on).
     pub mask_env: bool,
+    /// The `image_preview` setting: picture files as pictures in the preview
+    /// (default on).
+    pub image_preview: bool,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -1103,6 +1109,18 @@ fn resolve_mask_env(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `image_preview` value, read the same way.
+fn resolve_image_preview(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: image_preview는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: image_preview must be true or false, using the default (true)"
+        )),
+    }
+}
+
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     settings_from(dir, read_config(dir))
 }
@@ -1240,6 +1258,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let image_preview = match resolve_image_preview(config.image_preview.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
         Ok(m) => m,
         Err(w) => {
@@ -1316,6 +1341,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         hangul_notice,
         log_colors,
         mask_env,
+        image_preview,
         restore,
         columns,
         dir_jump,
