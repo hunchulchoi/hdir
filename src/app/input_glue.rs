@@ -372,6 +372,9 @@ impl App {
             self.handle_menu_key(key);
             return;
         }
+        if self.preview_full_key(&key) {
+            return;
+        }
         if self.pane_help_key(&key) {
             return;
         }
@@ -405,5 +408,9 @@ impl App {
             return;
         };
         self.panel_action(action);
+        // held on, it would go to and fro
+        if action == Action::PreviewFull {
+            self.held_no = Some(key.code);
+        }
     }
 }

@@ -72,7 +72,11 @@ impl App {
             return used;
         }
         match typed {
-            Some(ch) if self.settings.hangul_notice && self.expects_command(key) => {
+            Some(ch)
+                if self.settings.hangul_notice
+                    && self.expects_command(key)
+                    && !self.idle_preview_key(key) =>
+            {
                 self.hangul_notice = Some(HangulNotice { ch, at: now });
                 true
             }

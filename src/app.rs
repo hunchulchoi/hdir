@@ -2013,6 +2013,8 @@ pub struct App {
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
+    /// `f`: the preview has the whole screen. For this run only.
+    preview_full: bool,
     /// One panel or two, as the menu last said; this run only.
     panel_count: crate::panels_layout::Override,
     /// The info column toggle of this run (`ThirdColumn`): `None` follows
@@ -2793,6 +2795,7 @@ impl App {
                 Some(crate::fetcher::Fetcher::new(crate::gitstat::provider()))
             },
             quick_view: false,
+            preview_full: false,
             panel_count: Default::default(),
             third_override: None,
             term_width: 80,
@@ -3502,6 +3505,7 @@ mod palette_glue;
 mod panes_glue;
 mod perm_glue;
 mod place_glue;
+mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;
 mod quit_glue;

@@ -123,6 +123,9 @@ pub enum Action {
     /// Preview the cursor entry in the other panel's place (Total Commander's
     /// Quick View).
     QuickView,
+    /// Give the preview (Quick View, Dev, info column) the whole screen, or
+    /// take it back.
+    PreviewFull,
     /// Show / hide the info column (preview and commands) right of the
     /// panels for this run. No default key: the leader menu `\ v t`.
     ThirdColumn,
@@ -626,6 +629,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    (A::PreviewFull, &["f"]),
     (A::FollowLog, &["Shift+F3", "Alt+V"]),
     (A::DiskUsage, &["Alt+B"]),
     (A::Monitor, &["Alt+M"]),
@@ -1182,6 +1186,7 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
     // unless it has its own.
     for (name, action) in [
         ("quick_view", Action::QuickView),
+        ("preview_full", Action::PreviewFull),
         ("follow_log", Action::FollowLog),
     ] {
         if cfg.bind.contains_key(name) && !cfg.trash.contains_key(name) {

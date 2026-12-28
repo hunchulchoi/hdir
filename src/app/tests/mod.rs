@@ -252,6 +252,9 @@ mod perm_delete;
 #[path = "preview_app_tests.rs"]
 mod preview_app;
 
+#[path = "preview_full_tests.rs"]
+mod preview_full;
+
 #[path = "queue_tests.rs"]
 mod queue;
 

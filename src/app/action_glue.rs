@@ -22,6 +22,7 @@ impl App {
         {
             self.faillog = None;
         }
+        self.before_command(Some(action));
         // what the menus show dim, with the reason they give
         if let Some(why) = self.why_not(Context::Panel, action) {
             self.status = Some(why);
@@ -198,6 +199,7 @@ impl App {
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
+            Action::PreviewFull => self.toggle_preview_full(),
             Action::ThirdColumn => self.toggle_third_column(),
             Action::PanelCount => self.toggle_panel_count(),
             Action::FollowLog => self.toggle_follow(),

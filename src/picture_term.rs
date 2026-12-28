@@ -165,8 +165,7 @@ impl Painter {
         self.layer.forget();
     }
 
-    /// The bytes for a frame: `buffer` is what was just drawn, `wanted` the
-    /// picture that is whole on it. Nothing when nothing changes.
+    /// When a picture that waits is to be placed.
     pub fn due(&self) -> Option<Instant> {
         self.layer.due()
     }
