@@ -2456,6 +2456,13 @@ pub struct App {
     tree_gen: u64,
     tree_tx: Sender<TreeListing>,
     tree_rx: Receiver<TreeListing>,
+    /// Dedicated single-slot channel for passive Favorites/Recent hover-sync
+    /// reads so a slow share never starves `TREE_READERS`.
+    tree_sync_tx: Sender<TreeListing>,
+    tree_sync_rx: Receiver<TreeListing>,
+    tree_sync_queue: VecDeque<PathBuf>,
+    tree_sync_running: bool,
+    tree_sync_due: Option<(Instant, Instant)>,
     /// Reads a tree folder (blocking, on a worker); replaceable in tests.
     pub tree_reader: TreeReader,
     /// Tree folders waiting for a reader, and readers running (any tree).
@@ -2723,6 +2730,7 @@ impl App {
         let (place_tx, place_rx) = mpsc::channel();
         let (pair_tx, pair_rx) = mpsc::channel();
         let (tree_tx, tree_rx) = mpsc::channel();
+        let (tree_sync_tx, tree_sync_rx) = mpsc::channel();
         let (connect_tx, connect_rx) = mpsc::channel();
         let shell = std::env::var("SHELL")
             .ok()
@@ -3066,6 +3074,11 @@ impl App {
             tree_gen: 0,
             tree_tx,
             tree_rx,
+            tree_sync_tx,
+            tree_sync_rx,
+            tree_sync_queue: VecDeque::new(),
+            tree_sync_running: false,
+            tree_sync_due: None,
             tree_reader: Arc::new(crate::tree::read_subdirs),
             tree_queue: VecDeque::new(),
             tree_running: 0,

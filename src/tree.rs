@@ -151,6 +151,11 @@ pub struct TreeView {
     /// Places shown in the tree: like the start, on the way to them a link
     /// opens and a hidden folder is listed.
     ways: Vec<PathBuf>,
+    /// Folders opened only by passive hover-sync from Favorites/Recent: closed
+    /// again when the cursor moves on, promoted on Tab/→/Enter.
+    preview_opened: HashSet<PathBuf>,
+    /// Paths added to `ways` only by passive hover-sync.
+    preview_ways: Vec<PathBuf>,
     pub scroll: usize,
     /// The favorite folders, to mark them (set before drawing).
     pub favorites: std::sync::Arc<crate::favmark::FavMarks>,
@@ -231,6 +236,8 @@ impl TreeView {
             boxed: false,
             drawn_rev: None,
             ways: Vec::new(),
+            preview_opened: HashSet::new(),
+            preview_ways: Vec::new(),
             scroll: 0,
             favorites: Default::default(),
             walk_skip: None,
@@ -2862,7 +2869,7 @@ fn render_inside(
     }
     let w = inner.width as usize;
     let cursor_style = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
-    let mut folder_cursor: Option<(usize, usize, usize)> = None;
+    let mut folder_cursor: Option<(usize, usize, usize, Style)> = None;
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
@@ -2913,11 +2920,30 @@ fn render_inside(
                         prefix(r).width() + folder_mark(expanded, link, empty, icons).width();
                     let star_w = if favorite { MARK.width() } else { 0 };
                     let label_w = star_w + r.name.width();
-                    folder_cursor = Some((vis_y, lead_w, label_w));
+                    folder_cursor = Some((vis_y, lead_w, label_w, cursor_style));
                     Line::styled(fitted, row_style)
                 } else {
                     Line::styled(fitted, cursor_style)
                 }
+            } else if i == cur && !here && tree.boxed {
+                if let RowKind::Folder {
+                    expanded,
+                    link,
+                    empty,
+                } = r.kind
+                {
+                    use ratatui::style::Modifier;
+                    use unicode_width::UnicodeWidthStr;
+                    let lead_w =
+                        prefix(r).width() + folder_mark(expanded, link, empty, icons).width();
+                    let star_w = if favorite { MARK.width() } else { 0 };
+                    let label_w = star_w + r.name.width();
+                    let inactive = row_style
+                        .fg(theme.title)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                    folder_cursor = Some((vis_y, lead_w, label_w, inactive));
+                }
+                Line::styled(fitted, row_style)
             } else {
                 Line::styled(fitted, row_style)
             }
@@ -2926,7 +2952,7 @@ fn render_inside(
     frame.render_widget(Paragraph::new(lines).style(base), inner);
     if w > 0
         && h > 0
-        && let Some((vis_y, lead_w, label_w)) = folder_cursor
+        && let Some((vis_y, lead_w, label_w, style)) = folder_cursor
     {
         let start = lead_w.min(w - 1);
         let end = (lead_w + label_w).clamp(start + 1, w);
@@ -2937,7 +2963,7 @@ fn render_inside(
                 (end - start) as u16,
                 1,
             ),
-            cursor_style,
+            style,
         );
     }
 }

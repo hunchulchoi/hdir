@@ -600,3 +600,101 @@ fn the_tree_is_in_the_menu_and_help() {
     );
     assert!(help.contains("펼치기"), "{help}");
 }
+
+#[test]
+fn place_focus_syncs_after_debounce_uses_at_most_one_reader_and_keeps_esc_and_tab() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let dir_a = root.join("adir");
+    let dir_b = root.join("bdir");
+    let sub_a = dir_a.join("sub_a");
+    let sub_b = dir_b.join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    // Fake monotonic clock so the test needs no real sleeping
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static NOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN.get_or_init(Instant::now);
+    NOW_MS.with(|c| c.set(0));
+    app.mono = || *ORIGIN.get().unwrap() + Duration::from_millis(NOW_MS.with(|c| c.get()));
+    let _ = t;
+
+    app.favorites = crate::places::Hotlist::from_entries(vec![
+        crate::places::HotEntry::dir(&sub_a, None),
+        crate::places::HotEntry::dir(&sub_b, None),
+    ]);
+
+    let sync_reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&sync_reads);
+    let here = root.clone();
+    app.tree_reader = Arc::new(move |p: &Path, h: bool| {
+        if p.starts_with(&here.join("adir")) || p.starts_with(&here.join("bdir")) {
+            reads_clone.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::tree::read_subdirs(p, h)
+    });
+
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    assert_eq!(sync_reads.load(Ordering::SeqCst), 0);
+
+    // Tab to Favorites: schedules 200ms debounce, zero reads while moving!
+    press(&mut app, KeyCode::Tab);
+    assert!(app.tree_sync_due.is_some());
+    app.tick_tree();
+    assert_eq!(sync_reads.load(Ordering::SeqCst), 0, "no read before 200ms");
+
+    // Move Down at 100ms: still zero reads, timer pushed forward
+    NOW_MS.with(|c| c.set(100));
+    press(&mut app, KeyCode::Down);
+    app.tick_tree();
+    assert_eq!(
+        sync_reads.load(Ordering::SeqCst),
+        0,
+        "no read while cursor is moving"
+    );
+
+    // Rest until 350ms (> 100 + 200ms): sync fires for sub_b, at most 1 sync reader
+    NOW_MS.with(|c| c.set(350));
+    app.tick_tree();
+    assert!(app.tree_sync_due.is_none());
+    assert_eq!(
+        app.tree.as_ref().unwrap().cursor(),
+        sub_b.as_path(),
+        "tree cursor synced to rested favorite"
+    );
+    assert_eq!(
+        app.tree.as_ref().unwrap().part(),
+        crate::tree::Part::Favorites,
+        "focus remains in Favorites"
+    );
+
+    // Drain single sync reader
+    for _ in 0..50 {
+        if !app.tree_sync_running && app.tree_sync_queue.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        app.tick_tree();
+    }
+    assert!(sync_reads.load(Ordering::SeqCst) > 0);
+    assert!(
+        !app.tree.as_ref().unwrap().is_expanded(&dir_a),
+        "skipped favorite sub_a was never expanded"
+    );
+
+    // Tab back to Tree lands on the synced folder (`sub_b`) and keeps it open
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tree.as_ref().unwrap().part(), crate::tree::Part::Tree);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), sub_b.as_path());
+    assert!(app.tree.as_ref().unwrap().is_expanded(&dir_b));
+
+    // Esc still closes the tree cleanly
+    press(&mut app, KeyCode::Esc);
+    assert!(app.tree.is_none());
+}
