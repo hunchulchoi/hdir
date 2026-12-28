@@ -7,12 +7,14 @@ impl App {
     pub(super) fn open_command_palette(&mut self) {
         self.status = None;
         self.palette_at = Some(self.panels_at());
-        self.palette = Some(crate::palette::Palette::open_for(
+        let mut palette = crate::palette::Palette::open_for(
             &self.settings.keymap,
             self.job.is_some(),
             crate::perms::panel_caps(&self.active_panel().location).chmod,
             &self.palette_recent,
-        ));
+        );
+        palette.add_plugins(&self.plugin_acts.titles);
+        self.palette = Some(palette);
     }
 
     pub(super) fn handle_palette_key(&mut self, key: KeyEvent) {
@@ -24,6 +26,12 @@ impl App {
             E::None => {}
             E::Close => self.palette = None,
             E::Run(action) => self.run_from_palette(action),
+            E::Plugin(dir) => {
+                self.plugin_acts.show = Some(dir);
+                self.run_from_palette(Action::Plugins);
+                // (not opened: not to be found by the key later)
+                self.plugin_acts.show = None;
+            }
         }
     }
 

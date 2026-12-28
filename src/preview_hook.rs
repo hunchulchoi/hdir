@@ -668,8 +668,14 @@ fn kill(child: &mut std::process::Child, closed: impl Fn() -> bool) {
 /// Runs the hook on `file` into coloured lines. Blocks.
 pub fn run(hook: &Hook, file: &Path, cancel: &AtomicBool) -> Result<Preview, RunError> {
     let c = run_argv(&hook.argv(file), hook.timeout, Caps::DEFAULT, cancel)?;
-    let mut text = String::from_utf8_lossy(&c.bytes).into_owned();
-    if c.truncated {
+    styled(&c.bytes, c.truncated, MAX_OUTPUT_LINES)
+}
+
+/// What a command printed, as coloured lines of which `most` are kept.
+/// `cut`: the output was cut before.
+pub(crate) fn styled(bytes: &[u8], cut: bool, most: usize) -> Result<Preview, RunError> {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if cut {
         // a cut inside a character leaves a replacement mark at the end
         while text.ends_with('\u{FFFD}') {
             text.pop();
@@ -683,9 +689,9 @@ pub fn run(hook: &Hook, file: &Path, cancel: &AtomicBool) -> Result<Preview, Run
     {
         return Err(RunError::Empty);
     }
-    let mut truncated = c.truncated;
-    if lines.len() > MAX_OUTPUT_LINES {
-        lines.truncate(MAX_OUTPUT_LINES);
+    let mut truncated = cut;
+    if lines.len() > most {
+        lines.truncate(most);
         truncated = true;
     }
     Ok(Preview::Styled { lines, truncated })

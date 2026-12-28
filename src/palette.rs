@@ -5,6 +5,8 @@
 //! Everything here is pure state; `app.rs` opens it, feeds it keys and runs
 //! the [`Event::Run`] action through the very path of the action's own key.
 
+use std::path::PathBuf;
+
 use crate::spots;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -194,10 +196,12 @@ pub fn remember(recent: &mut Vec<Action>, action: Action) {
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub action: Action,
-    /// The label in the screen language.
+    /// The label of a command in the screen language; see [`Entry::label`].
     pub label: &'static str,
     ko: &'static str,
     en: &'static str,
+    /// A row that opens a plugin, not a command of hdir.
+    plugin: Option<PluginRow>,
     /// The `config.toml` name (`toggle_hidden`).
     pub name: String,
     /// The keys now bound in the panel, as the help screen spells them
@@ -205,13 +209,46 @@ pub struct Entry {
     pub keys: String,
 }
 
+#[derive(Debug, Clone)]
+struct PluginRow {
+    dir: PathBuf,
+    ko: String,
+    en: String,
+}
+
+impl Entry {
+    /// What the row says, in the screen language.
+    pub fn label(&self) -> &str {
+        match &self.plugin {
+            None => self.label,
+            Some(p) => {
+                if crate::i18n::lang() == crate::i18n::Lang::Ko {
+                    &p.ko
+                } else {
+                    &p.en
+                }
+            }
+        }
+    }
+
+    /// Both spellings, to be searched whatever the screen shows.
+    fn texts(&self) -> (&str, &str) {
+        match &self.plugin {
+            None => (self.ko, self.en),
+            Some(p) => (&p.ko, &p.en),
+        }
+    }
+}
+
 /// What a key did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     None,
     Close,
     /// Close, then run this action as its key would.
     Run(Action),
+    /// Close, then open the table of the plugin in this folder.
+    Plugin(PathBuf),
 }
 
 /// The keys of `action` in the panels, as the palette lists them.
@@ -272,6 +309,7 @@ impl Palette {
                     label: crate::i18n::t(ko, en),
                     ko,
                     en,
+                    plugin: None,
                     name: action.name(),
                     keys: keys_text(keymap, action),
                 }
@@ -293,12 +331,43 @@ impl Palette {
         p
     }
 
+    /// A row for each plugin, below the one of the list of them. The palette
+    /// is given these when it opens and never again.
+    pub fn add_plugins(&mut self, plugins: &[(PathBuf, String)]) {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.action == Action::Plugins);
+        let at = at.map_or(self.entries.len(), |i| i + 1);
+        let rows = plugins.iter().map(|(dir, title)| {
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            Entry {
+                action: Action::Plugins,
+                label: "",
+                ko: "",
+                en: "",
+                name: crate::search_view::escaped(&name),
+                keys: String::new(),
+                plugin: Some(PluginRow {
+                    dir: dir.clone(),
+                    ko: format!("플러그인: {title}"),
+                    en: format!("Plugin: {title}"),
+                }),
+            }
+        });
+        let rows: Vec<Entry> = rows.collect();
+        self.entries.splice(at..at, rows);
+        self.refilter();
+    }
+
     /// The settings were read again: show their keys and language. The query
     /// and the cursor stay.
     pub fn rekey(&mut self, keymap: &Keymap) {
         for e in &mut self.entries {
             e.label = crate::i18n::t(e.ko, e.en);
-            e.keys = keys_text(keymap, e.action);
+            if e.plugin.is_none() {
+                e.keys = keys_text(keymap, e.action);
+            }
         }
     }
 
@@ -309,7 +378,8 @@ impl Palette {
 
     /// Every command it can list.
     pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
-        self.entries.iter().map(|e| e.action)
+        let commands = self.entries.iter().filter(|e| e.plugin.is_none());
+        commands.map(|e| e.action)
     }
 
     /// Why the command does nothing now.
@@ -340,7 +410,8 @@ impl Palette {
             }
             // the best of the three spellings; plain scores, not the path
             // rules (a label is not a path)
-            let best = [e.ko, e.en, e.name.as_str()]
+            let (ko, en) = e.texts();
+            let best = [ko, en, e.name.as_str()]
                 .into_iter()
                 .filter_map(|text| self.scorer.score(&query, text))
                 .max();
@@ -349,10 +420,12 @@ impl Palette {
             }
         }
         scored.sort_by(|a, b| {
-            let (ra, rb) = (
-                rank(self.entries[a.1].action),
-                rank(self.entries[b.1].action),
-            );
+            // (a plugin's row is not the command that was run)
+            let of = |i: usize| match self.entries[i].plugin {
+                None => rank(self.entries[i].action),
+                Some(_) => usize::MAX,
+            };
+            let (ra, rb) = (of(a.1), of(b.1));
             b.0.cmp(&a.0).then(ra.cmp(&rb)).then(a.1.cmp(&b.1))
         });
         self.shown = scored.into_iter().map(|(_, i)| i).collect();
@@ -374,7 +447,10 @@ impl Palette {
         match key.code {
             KeyCode::Esc => return Event::Close,
             KeyCode::Enter => {
-                return self.current().map_or(Event::None, |e| Event::Run(e.action));
+                return self.current().map_or(Event::None, |e| match &e.plugin {
+                    Some(p) => Event::Plugin(p.dir.clone()),
+                    None => Event::Run(e.action),
+                });
             }
             KeyCode::Up => self.move_by(-1),
             KeyCode::Down => self.move_by(1),
@@ -510,7 +586,7 @@ pub fn render(
             let keys = clip(&e.keys, avail * 2 / 3);
             let keys_w = keys.width();
             let label_room = avail.saturating_sub(keys_w + if keys_w > 0 { 2 } else { 0 });
-            let label = clip(e.label, label_room);
+            let label = clip(e.label(), label_room);
             let name = if label.width() + 2 + e.name.width() + 2 + keys_w <= avail {
                 format!("  {}", e.name)
             } else {

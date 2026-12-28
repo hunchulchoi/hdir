@@ -47,8 +47,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Them
     let w = usize::from(inner.width);
     // the hint is below
     let height = usize::from(inner.height) - 1;
+    let running = pane.running.clone();
     let mut lines = match pane.open.as_mut() {
-        Some(table) => table_lines(table, inner, height, theme),
+        Some(table) if table.menu.is_some() => menu_lines(table, inner, height, theme),
+        Some(table) => table_lines(table, inner, height, running, theme),
         None => list_lines(pane, inner, height, theme),
     };
     lines.truncate(height);
@@ -169,8 +171,17 @@ fn list_lines(
 }
 
 /// What stands above the rows.
-fn notes(table: &Table, width: usize, theme: &Theme) -> Vec<(String, Color)> {
+fn notes(
+    table: &Table,
+    running: Option<String>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<(String, Color)> {
     let mut notes: Vec<(String, Color)> = Vec::new();
+    if let Some(title) = running {
+        let said = crate::tr!("실행 중: {title}", "Running: {title}");
+        notes.push((said, theme.fg));
+    }
     if table.stale {
         let old = t("오래된 목록", "old list");
         notes.push((format!("! {old}"), theme.error));
@@ -228,10 +239,43 @@ fn joined<'a>(mark: char, cells: impl Iterator<Item = &'a str>, widths: &[usize]
     format!("{mark} {}", cells.join("  "))
 }
 
-fn table_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// The actions of the row, with their keys.
+fn menu_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> Vec<Line<'static>> {
     let w = usize::from(inner.width);
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
-    let mut notes = notes(table, w, theme);
+    let Some(menu) = table.menu.as_mut() else {
+        return Vec::new();
+    };
+    let head = crate::tr!("동작: {}", "Actions: {}", menu.id);
+    let bold = base.add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::styled(fit_width(&format!(" {head}"), w), bold)];
+    let rows = height.saturating_sub(1).max(1);
+    menu.top = crate::ui::visible_offset(menu.cursor, menu.top, rows);
+    let list = spots::rows(inner, 1, height.saturating_sub(1));
+    spots::note_lines(list, menu.top, menu.cursor, table.actions.len());
+    let shown = table.actions.iter().enumerate().skip(menu.top).take(rows);
+    lines.extend(shown.map(|(i, a)| {
+        let style = if i == menu.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else {
+            base
+        };
+        let key = fit_width(&a.key.map(String::from).unwrap_or_default(), 2);
+        Line::styled(fit_width(&format!(" {key} {}", a.title), w), style)
+    }));
+    lines
+}
+
+fn table_lines(
+    table: &mut Table,
+    inner: Rect,
+    height: usize,
+    running: Option<String>,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let w = usize::from(inner.width);
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let mut notes = notes(table, running, w, theme);
     if !table.order.is_empty() {
         notes.truncate(NOTE_LINES.min(height / 2));
     }

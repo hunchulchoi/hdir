@@ -14,13 +14,22 @@ use unicode_width::UnicodeWidthStr;
 use super::{Question, Tick};
 use crate::i18n::t;
 use crate::plugin::find::Plugin;
+use crate::plugin::manifest::Action;
 use crate::plugin::output::{Listing, Row};
-use crate::plugin::run::{self, Answer, Env, Job, Reply, Runner};
+use crate::plugin::run::{self, Answer, Env, Job, Order as Chosen, Reply, Runner};
 
 struct Reading {
     rx: Receiver<Reply>,
     cancel: Arc<AtomicBool>,
     approve: Option<String>,
+}
+
+/// The actions of one row, listed: the row as it was when Enter was pressed.
+pub(super) struct Menu {
+    pub cursor: usize,
+    pub top: usize,
+    pub id: String,
+    path: Option<PathBuf>,
 }
 
 pub(super) struct Table {
@@ -29,6 +38,8 @@ pub(super) struct Table {
     pub columns: Vec<String>,
     /// What the manifest was warned about.
     pub warnings: Vec<String>,
+    pub actions: Vec<Action>,
+    pub menu: Option<Menu>,
     refresh: Option<Duration>,
     pub listing: Option<Listing>,
     /// Indexes into the rows that pass the filter, in the order shown.
@@ -54,7 +65,7 @@ pub(super) struct Table {
     asked: bool,
     pub declined: bool,
     /// The fingerprint said yes to in this window.
-    session: Option<String>,
+    pub session: Option<String>,
     /// The failure that is in the log already.
     logged: Option<String>,
 }
@@ -75,6 +86,8 @@ impl Table {
             title: plugin.name.clone(),
             columns: Vec::new(),
             warnings: Vec::new(),
+            actions: Vec::new(),
+            menu: None,
             refresh: None,
             listing: None,
             order: Vec::new(),
@@ -106,6 +119,7 @@ impl Table {
         if let Ok(m) = &plugin.manifest {
             self.title.clone_from(&m.title);
             self.columns.clone_from(&m.columns);
+            self.actions.clone_from(&m.actions);
             self.refresh = (m.refresh_secs > 0).then(|| Duration::from_secs(m.refresh_secs));
         }
     }
@@ -175,13 +189,7 @@ impl Table {
         match reply.answer {
             Answer::Ask { print, commands } => {
                 self.error = None;
-                self.stale = self.listing.is_some();
-                self.question = Some(Question {
-                    title: self.title.clone(),
-                    dir: self.dir.clone(),
-                    print,
-                    commands,
-                });
+                self.ask(print, commands);
             }
             Answer::Listed(listing) => {
                 self.error = None;
@@ -204,12 +212,78 @@ impl Table {
 
     /// Time to read again by itself.
     pub fn due(&self, now: Instant) -> bool {
-        let waits = self.question.is_some() || self.asked || self.declined;
+        let waits = self.question.is_some() || self.asked || self.declined || self.menu.is_some();
         match (self.refresh, self.finished) {
             (Some(every), Some(at)) if self.reading.is_none() && !waits => {
                 now.saturating_duration_since(at) >= every
             }
             _ => false,
+        }
+    }
+
+    /// Something asks to be allowed (also found before an action).
+    pub fn ask(&mut self, print: String, commands: Vec<String>) {
+        self.stale = self.listing.is_some();
+        self.menu = None;
+        self.question = Some(Question {
+            title: self.title.clone(),
+            dir: self.dir.clone(),
+            print,
+            commands,
+        });
+    }
+
+    /// The action `action` on the row `id`.
+    pub fn order(&self, action: &Action, id: &str, path: Option<&Path>) -> Chosen {
+        Chosen {
+            action: action.clone(),
+            id: id.to_string(),
+            path: path.map(Path::to_path_buf),
+            confirmed: None,
+        }
+    }
+
+    /// The action of the key `c` on the row under the cursor.
+    pub fn keyed(&self, c: char) -> Option<Chosen> {
+        let action = self.actions.iter().find(|a| a.key == Some(c))?;
+        let row = self.selected()?;
+        Some(self.order(action, &row.id, row.path.as_deref()))
+    }
+
+    /// Enter on a row: the only action at once, else the list of them.
+    pub fn enter(&mut self) -> Option<Chosen> {
+        let row = self.selected()?;
+        let (id, path) = (row.id.clone(), row.path.clone());
+        if let [only] = self.actions.as_slice() {
+            return Some(self.order(only, &id, path.as_deref()));
+        }
+        if !self.actions.is_empty() {
+            self.menu = Some(Menu {
+                cursor: 0,
+                top: 0,
+                id,
+                path,
+            });
+        }
+        None
+    }
+
+    /// The action picked in the list, by its place or its key; closes it.
+    pub fn pick(&mut self, key: Option<char>) -> Option<Chosen> {
+        let menu = self.menu.as_ref()?;
+        let at = match key {
+            None => menu.cursor,
+            Some(c) => self.actions.iter().position(|a| a.key == Some(c))?,
+        };
+        let menu = self.menu.take()?;
+        let action = self.actions.get(at)?;
+        Some(self.order(action, &menu.id, menu.path.as_deref()))
+    }
+
+    pub fn move_menu(&mut self, delta: isize) {
+        let last = self.actions.len().saturating_sub(1);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.cursor = menu.cursor.saturating_add_signed(delta).min(last);
         }
     }
 

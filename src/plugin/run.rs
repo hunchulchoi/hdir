@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::args::{self, Part, Template, Values};
 use super::find::{self, Plugin};
-use super::manifest::Manifest;
+use super::manifest::{Action, Manifest, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
 use super::{API, approval, drawable};
@@ -68,7 +68,7 @@ pub struct Env {
     pub lang: &'static str,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Job {
     pub config_dir: PathBuf,
     pub plugin_dir: PathBuf,
@@ -121,10 +121,37 @@ fn answer(
     cancel: &AtomicBool,
     unsaved: &mut Option<String>,
 ) -> Result<Answer, String> {
+    let manifest = match allowed(job, plugin, unsaved)? {
+        Gate::Ask { print, commands } => return Ok(Answer::Ask { print, commands }),
+        Gate::Allowed(manifest) => manifest,
+    };
+    let values = Values {
+        dir: Some(&job.env.dir),
+        ..Values::default()
+    };
+    let command = command(job, manifest, &manifest.list, values)?;
+    let out = start(&command, runner, cancel)?
+        .map_err(|f| failure(&f, manifest.timeout, list_words()))?;
+    output::parse(&out.bytes, out.truncated, manifest.format).map(Answer::Listed)
+}
+
+enum Gate<'a> {
+    Ask {
+        print: String,
+        commands: Vec<String>,
+    },
+    Allowed(&'a Manifest),
+}
+
+/// Owner and mode, the fingerprint and the approval: before every run.
+fn allowed<'a>(
+    job: &Job,
+    plugin: &'a Plugin,
+    unsaved: &mut Option<String>,
+) -> Result<Gate<'a>, String> {
     let manifest = plugin.manifest.as_ref().map_err(Clone::clone)?;
     let dir = &job.plugin_dir;
-    let windows = cfg!(windows);
-    let files = trust::folder_files(dir, manifest, windows)?;
+    let files = trust::folder_files(dir, manifest, cfg!(windows))?;
     trust::check_safety(dir, &files)?;
     let print = trust::fingerprint(dir, &plugin.source, &files)?;
     if job.approve.as_ref() == Some(&print) {
@@ -133,33 +160,133 @@ fn answer(
         && !approval::approved(&job.config_dir, dir, &print)
     {
         let commands = commands(manifest);
-        return Ok(Answer::Ask { print, commands });
+        return Ok(Gate::Ask { print, commands });
     }
+    Ok(Gate::Allowed(manifest))
+}
 
-    let values = Values {
-        dir: Some(&job.env.dir),
-        ..Values::default()
-    };
-    let mut argv = args::expand(&manifest.list, values)?;
-    let word = manifest.list.first().and_then(Template::literal);
-    let program = trust::resolve_program(dir, word.unwrap_or(""), windows)?;
+/// What is to be started for `words`: the program that was looked at, with the
+/// values put in.
+fn command(
+    job: &Job,
+    manifest: &Manifest,
+    words: &[Template],
+    values: Values<'_>,
+) -> Result<Command, String> {
+    let windows = cfg!(windows);
+    let mut argv = args::expand(words, values)?;
+    let word = words.first().and_then(Template::literal);
+    let program = trust::resolve_program(&job.plugin_dir, word.unwrap_or(""), windows)?;
     argv[0] = match program {
         Program::Named(name) => on_path(&name, job.search.as_deref())?.into(),
         other => other.path().into(),
     };
+    Ok(Command {
+        argv,
+        cwd: job.plugin_dir.clone(),
+        env: environment(&job.env),
+        timeout: manifest.timeout,
+    })
+}
+
+/// Run it, unless the window has gone since.
+fn start(
+    command: &Command,
+    runner: &dyn Runner,
+    cancel: &AtomicBool,
+) -> Result<Result<Captured, Failed>, String> {
     if cancel.load(Ordering::SeqCst) {
         return Err(t("취소됨", "Cancelled").into());
     }
-    let command = Command {
-        argv,
-        cwd: dir.clone(),
-        env: environment(&job.env),
-        timeout: manifest.timeout,
+    Ok(runner.run(command, cancel))
+}
+
+fn list_words() -> &'static str {
+    t("목록 명령", "The list command")
+}
+
+/// An action the user chose, with the row they saw when they did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Order {
+    pub action: Action,
+    pub id: String,
+    pub path: Option<PathBuf>,
+    /// The command the user has just said yes to.
+    pub confirmed: Option<Vec<OsString>>,
+}
+
+/// What became of an [`Order`].
+#[derive(Debug, Clone)]
+pub enum Acted {
+    /// Nothing was started: the plugin has to be allowed first, as for its list.
+    Ask {
+        print: String,
+        commands: Vec<String>,
+    },
+    /// Nothing was started: the plugin or the command is no longer what the
+    /// user saw.
+    Changed,
+    /// Nothing was started: the command is to be shown and said yes to.
+    Confirm(Vec<OsString>),
+    /// To be run on the terminal.
+    Screen(Command),
+    /// It ran and ended well.
+    Ran(Captured),
+    Failed(String),
+}
+
+/// What [`read`] does before a list, then the action. `job.approve` is not
+/// used here: an action allows nothing.
+pub fn act(job: &Job, order: &Order, runner: &dyn Runner, cancel: &AtomicBool) -> Acted {
+    let name = job.plugin_dir.file_name().unwrap_or_default();
+    let plugin = find::load(&job.plugin_dir, name);
+    perform(job, &plugin, order, runner, cancel).unwrap_or_else(Acted::Failed)
+}
+
+fn perform(
+    job: &Job,
+    plugin: &Plugin,
+    order: &Order,
+    runner: &dyn Runner,
+    cancel: &AtomicBool,
+) -> Result<Acted, String> {
+    let job = Job {
+        approve: None,
+        ..job.clone()
     };
-    let out = runner
-        .run(&command, cancel)
-        .map_err(|f| failure(&f, manifest.timeout))?;
-    output::parse(&out.bytes, out.truncated, manifest.format).map(Answer::Listed)
+    let manifest = match allowed(&job, plugin, &mut None)? {
+        Gate::Ask { print, commands } => return Ok(Acted::Ask { print, commands }),
+        Gate::Allowed(manifest) => manifest,
+    };
+    let action = &order.action;
+    if !manifest.actions.contains(action) {
+        return Ok(Acted::Changed);
+    }
+    let values = Values {
+        id: Some(&order.id),
+        path: order.path.as_deref(),
+        dir: Some(&job.env.dir),
+    };
+    let command = command(&job, manifest, &action.run, values)?;
+    match &order.confirmed {
+        Some(shown) if *shown != command.argv => return Ok(Acted::Changed),
+        None if action.asks() => return Ok(Acted::Confirm(command.argv)),
+        _ => {}
+    }
+    if action.show == Show::Screen {
+        return Ok(Acted::Screen(command));
+    }
+    let step = t("동작 명령", "The action's command");
+    start(&command, runner, cancel)?
+        .map(Acted::Ran)
+        .map_err(|f| failure(&f, manifest.timeout, step))
+}
+
+/// A command as it will run, to be read before it is allowed: every word, with
+/// quotes where its ends would not be seen.
+pub fn command_line(argv: &[OsString]) -> String {
+    let words = argv.iter().map(|w| quoted(&w.to_string_lossy()));
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// The program a bare name stands for, found here so that what is started is
@@ -198,31 +325,25 @@ fn environment(env: &Env) -> Vec<(OsString, Option<OsString>)> {
     .into()
 }
 
-fn failure(failed: &Failed, timeout: Duration) -> String {
+fn failure(failed: &Failed, timeout: Duration, step: &str) -> String {
     let what = match &failed.error {
         RunError::Exit(Some(c)) => {
-            crate::tr!(
-                "목록 명령 실패 (exit {c})",
-                "The list command failed (exit {c})"
-            )
+            crate::tr!("{step} 실패 (exit {c})", "{step} failed (exit {c})")
         }
         RunError::Timeout => {
             let ms = timeout.as_millis();
-            crate::tr!(
-                "목록 명령 시간 초과 ({ms}ms)",
-                "The list command timed out ({ms}ms)"
-            )
+            crate::tr!("{step} 시간 초과 ({ms}ms)", "{step} timed out ({ms}ms)")
         }
         RunError::Spawn(e) => {
             let e = drawable(e);
             crate::tr!(
-                "목록 명령을 실행할 수 없음: {e}",
-                "The list command could not start: {e}"
+                "{step}을 실행할 수 없음: {e}",
+                "{step} could not start: {e}"
             )
         }
         RunError::Cancelled => t("취소됨", "Cancelled").into(),
         RunError::Exit(None) | RunError::Empty => {
-            t("목록 명령 실패", "The list command failed").into()
+            crate::tr!("{step} 실패", "{step} failed")
         }
     };
     match failed.stderr.as_deref().map(drawable) {
@@ -256,15 +377,21 @@ fn shown_word(word: &Template) -> String {
             Part::Dir => "{dir}".into(),
         })
         .collect();
+    quoted(&text)
+}
+
+fn quoted(text: &str) -> String {
     let odd = |c: char| c.is_whitespace() || c == '"' || c == '\'';
     let text = if text.is_empty() || text.contains(odd) {
         format!("\"{}\"", text.replace('"', "\\\""))
     } else {
-        text
+        text.to_string()
     };
     crate::search_view::escaped(&text)
 }
 
+#[cfg(test)]
+mod act_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]

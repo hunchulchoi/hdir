@@ -1,0 +1,802 @@
+//! HDIR-482: the actions of a plugin. The runner is a fake, but for one test
+//! whose script only prints; no other program is ever started.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::job_window::{advance, fake_mono, tick_until};
+use super::plugin_tests::allowed;
+use super::*;
+use crate::clipboard::{ClipRunner, OsCommand, Platform};
+use crate::launcher::Launcher;
+use crate::plugin::run::fake::Fake;
+use crate::plugin::run::{Command, Runner};
+use crate::preview_hook::{Captured, Failed, RunError};
+
+const PODS: &str = r#"api = 1
+title = "파드 목록"
+list = ["./list.sh"]
+columns = ["이름", "상태"]
+refresh_secs = 5
+[[actions]]
+key = "l"
+title = "로그보기"
+run = ["./list.sh", "logs", "--", "{id}"]
+show = "view"
+[[actions]]
+key = "s"
+title = "재시작함"
+run = ["./list.sh", "restart", "--", "{id}", "{dir}"]
+show = "quiet"
+[[actions]]
+key = "d"
+title = "삭제함"
+run = ["./list.sh", "delete", "--", "{id}"]
+show = "quiet"
+[[actions]]
+key = "e"
+title = "셸열기"
+run = ["./list.sh", "exec", "--", "{id}"]
+show = "screen"
+[[actions]]
+key = "v"
+title = "바로함"
+run = ["./list.sh", "now", "--", "{id}"]
+show = "quiet"
+ask = false
+[[actions]]
+key = "r"
+title = "예약키"
+run = ["./list.sh", "kept", "--", "{id}"]
+show = "view"
+"#;
+
+const ROWS: &str = "web-1\tRunning\nweb-2\tPending\n한글 'db\tRunning\n";
+
+struct Setup {
+    files: TempDir,
+    cfg: TempDir,
+    fake: Arc<Fake>,
+    app: App,
+}
+
+fn setup_with(toml: &str, rows: &str) -> Setup {
+    let files = tempfile::tempdir().unwrap();
+    fs::write(files.path().join("a.txt"), "A").unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    allowed(cfg.path(), "pods", toml);
+    let fake = Fake::answering(rows);
+    let mut app = App::new(files.path().to_path_buf(), files.path().to_path_buf());
+    app.config_dir = Some(cfg.path().to_path_buf());
+    app.plugin_runner = Some(fake.clone());
+    app.mono = fake_mono;
+    app.palette_settle = Duration::ZERO;
+    app.palette_paste_gap = Duration::ZERO;
+    app.note_input();
+    Setup {
+        files,
+        cfg,
+        fake,
+        app,
+    }
+}
+
+fn settle(app: &mut App) {
+    tick_until(app, "the plugin window", |a| !a.plugin_busy());
+    app.tick();
+}
+
+/// The table of the one plugin, read once.
+fn table_of(toml: &str, rows: &str) -> Setup {
+    let mut s = setup_with(toml, rows);
+    let _ = draw_text(&mut s.app, 80, 24);
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+    s
+}
+
+fn table() -> Setup {
+    table_of(PODS, ROWS)
+}
+
+fn key_(app: &mut App, c: char) {
+    press(app, KeyCode::Char(c));
+    settle(app);
+}
+
+fn wait_guard(app: &mut App) {
+    advance(2000);
+    app.tick();
+}
+
+fn yes(app: &mut App) {
+    wait_guard(app);
+    press(app, KeyCode::Char('y'));
+    wait_guard(app);
+    press(app, KeyCode::Enter);
+    settle(app);
+}
+
+fn screen(app: &mut App) -> String {
+    draw_text(app, 80, 24)
+}
+
+/// The argv after the program of everything that ran.
+fn ran(fake: &Fake) -> Vec<Vec<String>> {
+    let all = fake.ran.lock().unwrap();
+    all.iter()
+        .map(|c| {
+            let words = c.argv.iter().skip(1);
+            words.map(|w| w.to_string_lossy().into_owned()).collect()
+        })
+        .collect()
+}
+
+fn red(app: &App) -> bool {
+    match &app.dialog {
+        Some((Dialog::Choice { danger, .. }, _)) => *danger,
+        other => panic!("no question: {}", other.is_some()),
+    }
+}
+
+#[test]
+fn enter_on_a_row_lists_every_action_and_starts_nothing() {
+    let mut s = table();
+    press(&mut s.app, KeyCode::Enter);
+    let text = screen(&mut s.app);
+    for title in [
+        "로그보기",
+        "재시작함",
+        "삭제함",
+        "셸열기",
+        "바로함",
+        "예약키",
+    ] {
+        assert!(text.contains(title), "{title}:\n{text}");
+    }
+    assert!(text.contains("web-1"), "{text}");
+    assert!(s.app.dialog.is_none());
+    assert_eq!(s.fake.count(), 1);
+    // Esc goes back to the rows, not out of the plugin
+    press(&mut s.app, KeyCode::Esc);
+    let text = screen(&mut s.app);
+    assert!(text.contains("web-2") && !text.contains("예약키"), "{text}");
+}
+
+#[test]
+fn an_action_is_picked_from_the_list_with_enter() {
+    let mut s = table();
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Enter);
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    let (dialog, _) = s.app.dialog.as_ref().expect("asked");
+    let text = format!("{dialog:?}");
+    assert!(text.contains("restart -- web-2"), "{text}");
+}
+
+#[test]
+fn one_action_only_asks_at_once() {
+    let one = PODS.split("[[actions]]\nkey = \"s\"").next().unwrap();
+    let one = one.replace("show = \"view\"", "show = \"quiet\"");
+    let mut s = table_of(&one, ROWS);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_some());
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[test]
+fn a_quiet_action_shows_the_command_and_a_bare_enter_runs_nothing() {
+    let mut s = table();
+    key_(&mut s.app, 's');
+    let text = screen(&mut s.app);
+    assert!(text.contains("restart -- web-1"), "{text}");
+    assert!(!red(&s.app));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_none());
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[test]
+fn an_enter_that_follows_y_at_once_is_not_a_yes() {
+    let mut s = table();
+    key_(&mut s.app, 's');
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Char('y'));
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_some());
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[test]
+fn after_the_yes_the_command_runs_once_and_the_list_is_read_again() {
+    let mut s = table();
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Down);
+    key_(&mut s.app, 's');
+    yes(&mut s.app);
+    settle(&mut s.app);
+    let all = ran(&s.fake);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let dir = s.app.panels[0].cwd.to_string_lossy().into_owned();
+    assert_eq!(all[1], ["restart", "--", "한글 'db", &dir]);
+    assert!(all[2].is_empty());
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("재시작함"), "{said}");
+}
+
+#[test]
+fn ask_false_runs_at_once() {
+    let mut s = table();
+    key_(&mut s.app, 'v');
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_none());
+    assert_eq!(ran(&s.fake)[1], ["now", "--", "web-1"]);
+}
+
+#[test]
+fn the_key_d_and_danger_ask_in_red() {
+    let mut s = table();
+    key_(&mut s.app, 'd');
+    assert!(red(&s.app));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+
+    let danger = PODS.replace(
+        "title = \"재시작함\"",
+        "title = \"재시작함\"\ndanger = true",
+    );
+    let mut s = table_of(&danger, ROWS);
+    key_(&mut s.app, 's');
+    assert!(red(&s.app));
+    yes(&mut s.app);
+    assert_eq!(ran(&s.fake)[1][0], "restart");
+}
+
+#[test]
+fn a_command_that_does_not_show_whole_cannot_be_answered_yes() {
+    let long = format!("{}끝\tRunning\n", "a".repeat(3000));
+    for key in ['s', 'd'] {
+        let mut s = table_of(PODS, &long);
+        key_(&mut s.app, key);
+        let _ = screen(&mut s.app);
+        yes(&mut s.app);
+        assert!(s.app.dialog.is_some(), "{key}");
+        assert_eq!(s.fake.count(), 1, "{key}");
+        let said = s.app.status.clone().unwrap_or_default();
+        assert!(said.contains("터미널이 너무 작아"), "{key}: {said}");
+    }
+}
+
+#[test]
+fn a_long_id_that_fits_is_shown_whole_and_can_be_answered() {
+    let id = format!("{}끝", "b".repeat(200));
+    for key in ['s', 'd'] {
+        let mut s = table_of(PODS, &format!("{id}\tRunning\n"));
+        key_(&mut s.app, key);
+        let text = screen(&mut s.app);
+        // the box of the question only: the panel cuts its own path
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("  │")).collect();
+        let shown = rows.concat();
+        assert!(
+            shown.contains('끝') && !shown.contains('…'),
+            "{key}:\n{text}"
+        );
+        yes(&mut s.app);
+        assert_eq!(ran(&s.fake)[1][2], id, "{key}");
+    }
+}
+
+#[test]
+fn a_changed_file_asks_the_first_question_and_the_action_does_not_go_on() {
+    let mut s = table();
+    fs::write(s.cfg.path().join("plugins/pods/list.sh"), "other").unwrap();
+    key_(&mut s.app, 'v');
+    settle(&mut s.app);
+    let (dialog, _) = s.app.dialog.as_ref().expect("asked");
+    assert!(format!("{dialog:?}").contains("list: "));
+    assert_eq!(s.fake.count(), 1);
+    yes(&mut s.app);
+    settle(&mut s.app);
+    let all = ran(&s.fake);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[1].is_empty(), "only the list: {all:?}");
+}
+
+#[test]
+fn a_file_changed_while_the_command_was_being_read_stops_it() {
+    let mut s = table();
+    key_(&mut s.app, 's');
+    fs::write(s.cfg.path().join("plugins/pods/list.sh"), "other").unwrap();
+    yes(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[test]
+fn the_row_stays_the_one_that_was_seen_and_nothing_refreshes_meanwhile() {
+    let mut s = table();
+    key_(&mut s.app, 's');
+    s.fake.say(Ok("other\tRunning\n"));
+    advance(20_000);
+    s.app.note_input();
+    s.app.tick();
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1, "read under a question");
+    yes(&mut s.app);
+    settle(&mut s.app);
+    assert_eq!(ran(&s.fake)[1][2], "web-1");
+}
+
+#[test]
+fn nothing_refreshes_while_the_actions_are_listed() {
+    let mut s = table();
+    press(&mut s.app, KeyCode::Enter);
+    advance(20_000);
+    s.app.note_input();
+    s.app.tick();
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[test]
+fn a_view_action_opens_the_viewer_with_the_controls_taken_out() {
+    let mut s = table();
+    s.fake.say(Ok("one\u{1b}]0;evil\u{7}\ntwo 한글\u{202e}\n"));
+    key_(&mut s.app, 'l');
+    settle(&mut s.app);
+    assert!(s.app.viewer.is_some(), "{:?}", s.app.status);
+    let text = screen(&mut s.app);
+    assert!(text.contains("two 한글"), "{text}");
+    assert!(
+        !text.contains("evil") && !text.contains('\u{202e}'),
+        "{text}"
+    );
+    press(&mut s.app, KeyCode::F(4));
+    assert!(s.app.pending_edit.is_none());
+    press(&mut s.app, KeyCode::Esc);
+    assert!(s.app.viewer.is_none() && s.app.plugin.is_some());
+}
+
+#[test]
+fn a_view_that_is_cut_or_empty_says_so() {
+    let mut s = table();
+    s.fake.say(Ok(&"line\n".repeat(6000)));
+    key_(&mut s.app, 'l');
+    settle(&mut s.app);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("잘"), "{said}");
+    press(&mut s.app, KeyCode::Esc);
+    s.fake.say(Ok(""));
+    key_(&mut s.app, 'l');
+    settle(&mut s.app);
+    assert!(s.app.viewer.is_none());
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("출력이 없음"), "{said}");
+}
+
+#[test]
+fn a_failed_action_says_the_first_line_and_is_recorded() {
+    let mut s = table();
+    s.fake.say(Err("no such pod"));
+    key_(&mut s.app, 'v');
+    settle(&mut s.app);
+    settle(&mut s.app);
+    assert!(!s.app.fail_box.is_empty());
+    let text = screen(&mut s.app);
+    assert!(text.contains("no such pod"), "{text}");
+    assert!(s.app.flush_failure_log(Duration::from_secs(10)));
+    let log = crate::failure_log::read(s.cfg.path());
+    // (the list, read again, fails with the same fake and is logged as such)
+    let of_actions: Vec<_> = log
+        .iter()
+        .filter(|e| e.title == "플러그인 동작 실패")
+        .collect();
+    assert_eq!(of_actions.len(), 1, "{log:?}");
+    assert!(of_actions[0].summary.contains("바로함"), "{log:?}");
+}
+
+/// Lists at once; an action stays until it is let go or cancelled.
+#[derive(Default)]
+struct Held {
+    started: Mutex<Vec<Vec<std::ffi::OsString>>>,
+    release: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl Runner for Held {
+    fn run(&self, command: &Command, cancel: &AtomicBool) -> Result<Captured, Failed> {
+        self.started.lock().unwrap().push(command.argv.clone());
+        while command.argv.len() > 1 && !self.release.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(Failed {
+                    error: RunError::Cancelled,
+                    stderr: None,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(Captured {
+            bytes: b"web-1\tRunning\n".to_vec(),
+            truncated: false,
+        })
+    }
+}
+
+fn held() -> (Setup, Arc<Held>) {
+    let mut s = table();
+    let held = Arc::new(Held::default());
+    s.app.plugin_runner = Some(held.clone());
+    // a window that has the new runner
+    press(&mut s.app, KeyCode::Char('q'));
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    (s, held)
+}
+
+fn until(app: &mut App, what: &str, done: impl Fn() -> bool) {
+    tick_until(app, what, |_| done());
+}
+
+#[test]
+fn closing_the_window_stops_a_view() {
+    let (mut s, held) = held();
+    press(&mut s.app, KeyCode::Char('l'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    press(&mut s.app, KeyCode::Char('q'));
+    until(&mut s.app, "stopped", || {
+        held.cancelled.load(Ordering::SeqCst)
+    });
+    assert!(s.app.viewer.is_none() && !s.app.quit_refused());
+}
+
+#[test]
+fn closing_the_window_leaves_a_quiet_action_to_finish_and_says_so() {
+    let (mut s, held) = held();
+    press(&mut s.app, KeyCode::Char('v'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    press(&mut s.app, KeyCode::Char('q'));
+    s.app.tick();
+    assert!(!held.cancelled.load(Ordering::SeqCst));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("바로함"), "{said}");
+    held.release.store(true, Ordering::SeqCst);
+    tick_until(&mut s.app, "done", |a| !a.quit_refused());
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("끝남") && said.contains("바로함"), "{said}");
+}
+
+#[test]
+fn one_quiet_action_at_a_time_and_the_window_says_that_it_runs() {
+    let (mut s, held) = held();
+    press(&mut s.app, KeyCode::Char('v'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    let text = screen(&mut s.app);
+    assert!(
+        text.contains("실행 중") && text.contains("바로함"),
+        "{text}"
+    );
+    press(&mut s.app, KeyCode::Char('v'));
+    s.app.tick();
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("실행 중"), "{said}");
+    assert_eq!(held.started.lock().unwrap().len(), 2);
+    held.release.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn quitting_while_a_quiet_action_runs_is_refused_and_names_it() {
+    let (mut s, held) = held();
+    press(&mut s.app, KeyCode::Char('v'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    assert!(s.app.quit_refused());
+    let lines = s.app.cut_short_lines().join("\n");
+    assert!(lines.contains("바로함"), "{lines}");
+    s.app.abort_jobs();
+    until(&mut s.app, "stopped", || {
+        held.cancelled.load(Ordering::SeqCst)
+    });
+}
+
+/// The argv, folder and environment of a program.
+type Given = (Vec<String>, PathBuf, Vec<(String, String)>);
+
+/// Keeps what the terminal was given.
+#[derive(Default)]
+struct Term(Mutex<Vec<Given>>);
+
+impl Launcher for Term {
+    fn run(&self, _: &[std::ffi::OsString], _: &Path) -> Result<(), String> {
+        panic!("not this way")
+    }
+    fn spawn_detached(&self, _: &[std::ffi::OsString], _: &Path) -> Result<(), String> {
+        panic!("not this way")
+    }
+    fn wait_key(&self) {}
+    fn run_shell_env(
+        &self,
+        argv: &[std::ffi::OsString],
+        cwd: &Path,
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<i32, String> {
+        let text = |w: &std::ffi::OsString| w.to_string_lossy().into_owned();
+        self.0.lock().unwrap().push((
+            argv.iter().map(text).collect(),
+            cwd.to_path_buf(),
+            env.iter().map(|(n, v)| (text(n), text(v))).collect(),
+        ));
+        Ok(0)
+    }
+}
+
+#[test]
+fn a_screen_action_takes_the_terminal_after_the_yes_and_the_list_is_read_again() {
+    let mut s = table();
+    let term = Arc::new(Term::default());
+    s.app.launcher = term.clone();
+    press(&mut s.app, KeyCode::Down);
+    key_(&mut s.app, 'e');
+    assert!(!s.app.has_pending_run(), "before the yes");
+    yes(&mut s.app);
+    settle(&mut s.app);
+    assert!(s.app.has_pending_run());
+    s.app.run_pending(|f| Ok(f()));
+    settle(&mut s.app);
+    let got = term.0.lock().unwrap().clone();
+    let (argv, cwd, env) = &got[0];
+    assert_eq!(&argv[1..], ["exec", "--", "web-2"]);
+    let plugin = s.cfg.path().join("plugins/pods");
+    assert_eq!(cwd, &plugin);
+    let dir = s.app.panels[0].cwd.to_string_lossy().into_owned();
+    assert!(env.contains(&("HDIR_DIR".into(), dir)), "{env:?}");
+    assert!(
+        env.contains(&("HDIR_PLUGIN_API".into(), "1".into())),
+        "{env:?}"
+    );
+    // the list, then the list again: the worker ran no action
+    assert_eq!(ran(&s.fake), [Vec::<String>::new(), Vec::new()]);
+}
+
+#[derive(Default)]
+struct Clip(Mutex<Vec<String>>);
+
+impl ClipRunner for Clip {
+    fn run(&self, _: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+        let text = String::from_utf8_lossy(&stdin).into_owned();
+        self.0.lock().unwrap().push(text);
+        Ok(())
+    }
+}
+
+#[test]
+fn y_copies_the_id_of_the_row() {
+    let mut s = table();
+    let clip = Arc::new(Clip::default());
+    s.app.clip_runner = clip.clone();
+    s.app.clip_env.os = crate::clipboard::os_command(Platform::Mac, false, false, |_| true);
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Char('y'));
+    tick_until(&mut s.app, "the clipboard", |_| {
+        !clip.0.lock().unwrap().is_empty()
+    });
+    assert_eq!(*clip.0.lock().unwrap(), ["한글 'db"]);
+}
+
+#[test]
+fn o_opens_the_path_of_the_row_in_the_panel() {
+    let outside = tempfile::tempdir().unwrap();
+    let sub = outside.path().join("한 글");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a 'q'.txt"), "x").unwrap();
+    let rows = serde_json::json!({"rows": [
+        {"id": "dir", "cells": ["dir"], "path": sub},
+        {"id": "file", "cells": ["file"], "path": sub.join("a 'q'.txt")},
+        {"id": "gone", "cells": ["gone"], "path": outside.path().join("no")},
+        {"id": "none", "cells": ["none"], "path": "relative"},
+    ]});
+    let json = PODS.replace("columns", "format = \"json\"\ncolumns");
+    let mut s = table_of(&json, &rows.to_string());
+    let started = s.app.panels[0].cwd.clone();
+    let went = |s: &mut Setup, downs: usize| {
+        press(&mut s.app, KeyCode::Home);
+        for _ in 0..downs {
+            press(&mut s.app, KeyCode::Down);
+        }
+        s.app.status = None;
+        key_(&mut s.app, 'o');
+        settle(&mut s.app);
+        s.app.status.clone().unwrap_or_default()
+    };
+    let said = went(&mut s, 2);
+    assert!(said.contains("없는 경로"), "{said}");
+    let said = went(&mut s, 3);
+    assert!(said.contains("경로가 없음"), "{said}");
+    assert_eq!(s.app.panels[0].cwd, started);
+    went(&mut s, 0);
+    tick_until(&mut s.app, "the folder", |a| a.panels[0].cwd == sub);
+    went(&mut s, 1);
+    tick_until(&mut s.app, "the file", |a| {
+        a.panels[0]
+            .current()
+            .is_some_and(|e| e.os_name == "a 'q'.txt")
+    });
+    drop(s.files);
+}
+
+#[test]
+fn the_hint_names_the_keys_of_the_actions_after_hdirs_own() {
+    let mut s = table();
+    let text = draw_text(&mut s.app, 200, 24);
+    let hint = text.lines().find(|l| l.contains("로그보기")).expect(&text);
+    assert!(
+        hint.find("Esc").unwrap() < hint.find("로그보기").unwrap(),
+        "{hint}"
+    );
+}
+
+fn labels(app: &mut App) -> Vec<String> {
+    app.open_command_palette();
+    let palette = app.palette.as_ref().unwrap();
+    let all = palette.rows_shown();
+    let labels = all.iter().map(|e| e.label().to_string()).collect();
+    app.palette = None;
+    labels
+}
+
+fn titles_read(app: &mut App) {
+    app.tick();
+    tick_until(app, "the titles", |a| !a.plugin_titles_busy());
+    app.tick();
+}
+
+#[test]
+fn the_palette_lists_every_plugin_and_opens_its_table() {
+    let mut s = setup_with(PODS, ROWS);
+    allowed(s.cfg.path(), "svc", &PODS.replace("파드 목록", "서비스들"));
+    fs::create_dir_all(s.cfg.path().join("plugins/broken")).unwrap();
+    titles_read(&mut s.app);
+    let all = labels(&mut s.app);
+    let plugins: Vec<&String> = all.iter().filter(|l| l.starts_with("플러그인: ")).collect();
+    assert_eq!(plugins, ["플러그인: 파드 목록", "플러그인: 서비스들"]);
+    assert_eq!(s.fake.count(), 0);
+    s.app.open_command_palette();
+    typed(&mut s.app, "서비스들");
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+    assert_eq!(s.fake.last().cwd, s.cfg.path().join("plugins/svc"));
+    assert!(screen(&mut s.app).contains("서비스들"));
+    // and from the window of one to another
+    press(&mut s.app, KeyCode::Tab);
+    s.app.open_command_palette();
+    typed(&mut s.app, "파드 목록");
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    settle(&mut s.app);
+    let text = screen(&mut s.app);
+    assert!(text.contains("파드 목록"), "{:?}\n{text}", s.app.status);
+    assert!(!text.contains("서비스들"), "{text}");
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+#[test]
+fn the_palette_opens_no_table_where_there_is_no_folder_to_name() {
+    let mut s = setup_with(PODS, ROWS);
+    titles_read(&mut s.app);
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Tab);
+    let arch = Arc::new(crate::archive_io::ArchiveSession::new(
+        s.files.path().join("a.zip"),
+        crate::archive::Kind::Zip,
+    ));
+    s.app.panels[0].location = Location::Archive(arch);
+    s.app.open_command_palette();
+    typed(&mut s.app, "파드 목록");
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    settle(&mut s.app);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("압축"), "{said}");
+    assert!(s.app.dialog.is_none());
+    assert_eq!(s.fake.count(), 0);
+}
+
+#[test]
+fn an_open_palette_does_not_change_and_r_reads_the_titles_again() {
+    let mut s = setup_with(PODS, ROWS);
+    s.app.open_command_palette();
+    let rows = |a: &App| a.palette.as_ref().unwrap().rows_shown().len();
+    let before = rows(&s.app);
+    titles_read(&mut s.app);
+    assert_eq!(rows(&s.app), before);
+    s.app.palette = None;
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    allowed(s.cfg.path(), "svc", &PODS.replace("파드 목록", "새 것"));
+    press(&mut s.app, KeyCode::Char('r'));
+    settle(&mut s.app);
+    assert!(labels(&mut s.app).contains(&"플러그인: 새 것".to_string()));
+}
+
+#[test]
+fn with_no_plugins_folder_the_palette_has_no_entry_of_one() {
+    let mut s = setup_with(PODS, ROWS);
+    fs::remove_dir_all(s.cfg.path().join("plugins")).unwrap();
+    titles_read(&mut s.app);
+    assert!(
+        !labels(&mut s.app)
+            .iter()
+            .any(|l| l.starts_with("플러그인: "))
+    );
+}
+
+/// The one test that starts processes: a script of its own, which only prints.
+#[cfg(unix)]
+#[test]
+fn a_real_script_is_run_for_each_kind_of_action() {
+    let script = "#!/bin/sh\nif [ $# = 0 ]; then echo row-1; else echo \"did $1 $3\"; fi\n";
+    let mut s = setup_with(PODS, ROWS);
+    let dir = s.cfg.path().join("plugins/pods");
+    crate::testutil::write_script(&dir.join("list.sh"), script);
+    s.app.plugin_runner = None;
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    // the script is not the one that was allowed
+    yes(&mut s.app);
+    settle(&mut s.app);
+    key_(&mut s.app, 'l');
+    settle(&mut s.app);
+    assert!(screen(&mut s.app).contains("did logs row-1"));
+    press(&mut s.app, KeyCode::Esc);
+    key_(&mut s.app, 'v');
+    settle(&mut s.app);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("끝남"), "{said}");
+    key_(&mut s.app, 'e');
+    yes(&mut s.app);
+    settle(&mut s.app);
+    assert!(s.app.has_pending_run());
+    s.app.run_pending(|f| Ok(f()));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("끝남"), "{said}");
+}

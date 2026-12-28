@@ -443,7 +443,9 @@ impl App {
         let cut_command = result == DialogResult::Chosen(0)
             && match act {
                 // what is allowed to run must have been read whole
-                PendingAction::RunAlias { .. } | PendingAction::PluginRun { .. } => true,
+                PendingAction::RunAlias { .. }
+                | PendingAction::PluginRun { .. }
+                | PendingAction::PluginAct(_) => true,
                 PendingAction::NewVersion(new) => new.runs(),
                 _ => false,
             }
@@ -914,6 +916,9 @@ impl App {
                 self.remove_failure(entry)
             }
             (PendingAction::FailLogRemove(_), _) => {}
+            (PendingAction::PluginAct(pending), answer) => {
+                self.answer_plugin_action(*pending, answer == DialogResult::Chosen(0))
+            }
             (PendingAction::PluginRun { serial, dir, print }, answer) => {
                 self.answer_plugin(serial, dir, print, answer == DialogResult::Chosen(0))
             }

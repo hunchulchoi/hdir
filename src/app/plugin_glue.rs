@@ -12,6 +12,25 @@ use crate::toolwin::Kind;
 impl App {
     /// The window beside the files, the keys to it, or close it.
     pub(super) fn toggle_plugins(&mut self) {
+        let show = self.plugin_acts.show.take();
+        if let Some(dir) = show.clone()
+            && self.plugin.is_some()
+        {
+            // (`why_not` lets the key of an open window through: it only
+            // closes it)
+            if let Some(why) = self.why_no_plugins() {
+                self.status = Some(why);
+                return;
+            }
+            // to the one asked for, the window that is there
+            if !self.tool_has_the_keys() {
+                self.tool_toggles(Kind::Plugin);
+            }
+            if let Some(pane) = self.plugin.as_mut() {
+                pane.show(dir);
+            }
+            return;
+        }
         if self.tool_toggles(Kind::Plugin) {
             return;
         }
@@ -35,6 +54,9 @@ impl App {
         self.plugin = Some(pane);
         self.tool_opened(Kind::Plugin);
         self.tell_plugin_where();
+        if let (Some(dir), Some(pane)) = (show, self.plugin.as_mut()) {
+            pane.show(dir);
+        }
     }
 
     /// A plugin is told the folder on screen, so there has to be one.
@@ -99,7 +121,19 @@ impl App {
             Outcome::None => {}
             Outcome::Close => self.tool_closes(Kind::Plugin),
             Outcome::Notice(said) => self.status = Some(said),
+            Outcome::Act(dir, order) => self.start_plugin_action(dir, *order),
+            Outcome::Copy(id) => {
+                let done = crate::tr!("복사함: {id}", "Copied: {id}");
+                self.copy_raw_text(&id, done);
+            }
+            Outcome::GoTo(path) => self.go_to_plugin_path(path),
         }
+    }
+
+    /// A worker of the plugins is awaited.
+    #[cfg(test)]
+    pub(super) fn plugin_busy(&self) -> bool {
+        self.plugin.as_ref().is_some_and(PluginPane::busy) || self.plugin_acts.busy()
     }
 
     pub(super) fn plugin_takes_keys(&self) -> bool {
@@ -108,7 +142,7 @@ impl App {
 
     /// A question that opens by itself waits until the window has the keys
     /// and nothing is over it.
-    fn plugin_may_ask(&self) -> bool {
+    pub(super) fn plugin_may_ask(&self) -> bool {
         self.plugin_takes_keys()
             && self.tool_has_the_keys()
             && self.calm()
@@ -168,16 +202,22 @@ impl App {
     }
 
     pub(super) fn tick_plugins(&mut self) -> bool {
+        let acted = self.tick_plugin_actions();
         if self.plugin.is_none() {
-            return false;
+            return acted;
         }
         self.tell_plugin_where();
-        let may_refresh = self.dialog.is_none() && !self.rests();
+        let may_refresh = self.dialog.is_none() && !self.rests() && !self.plugin_acts.acting();
         let now = (self.mono)();
+        let running = self.plugin_acts.running_title();
         let Some(pane) = self.plugin.as_mut() else {
             return false;
         };
+        pane.set_running(running);
         let tick = pane.tick(now, may_refresh);
+        if let Some(titles) = tick.titles {
+            self.plugin_acts.learn(titles);
+        }
         if let Some(said) = tick.notice {
             self.status = Some(said);
         }
@@ -188,7 +228,7 @@ impl App {
                 vec![why],
             ));
         }
-        let mut changed = tick.changed;
+        let mut changed = acted | tick.changed;
         if self.plugin.as_ref().is_some_and(PluginPane::has_question)
             && self.plugin_may_ask()
             && let Some(pane) = self.plugin.as_mut()

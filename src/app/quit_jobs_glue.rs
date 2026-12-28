@@ -46,6 +46,7 @@ impl App {
         self.running = false;
         self.quit_block.close();
         self.close_tool_log();
+        self.stop_plugin_action();
         self.drop_shells();
         if let Some(job) = self.job.as_mut() {
             job.handle.cancel();
@@ -475,6 +476,12 @@ impl App {
             lines.push(crate::tr!(
                 "실행 중인 프로그램을 끝냄: {title}",
                 "ending the program that runs: {title}"
+            ));
+        }
+        if let Some((what, _)) = self.plugin_blocker() {
+            lines.push(crate::tr!(
+                "플러그인 동작이 실행 중입니다. 끝내면 중간에 멈춥니다: {what}",
+                "A plugin's action is running; quitting ends it part-way: {what}"
             ));
         }
         if self.git_write.writes() {

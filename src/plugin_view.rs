@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::plugin::find::{self, Found, Plugin};
-use crate::plugin::run::{Env, Runner};
+use crate::plugin::run::{Env, Order, Runner};
 use crate::ports_view::is_cursor_action;
 
 pub use draw::render;
@@ -29,6 +29,12 @@ pub enum Outcome {
     Close,
     /// A message for the status line.
     Notice(String),
+    /// An action of the plugin in this folder, with the row it is for.
+    Act(PathBuf, Box<Order>),
+    /// The id of a row, for the clipboard.
+    Copy(String),
+    /// Where a row's `path` is, for the panel.
+    GoTo(PathBuf),
 }
 
 /// What the user has to allow before a plugin runs.
@@ -49,6 +55,8 @@ pub struct Tick {
     /// once for a failure that stays.
     pub failure: Option<(String, String)>,
     pub notice: Option<String>,
+    /// The plugins were looked for: the titles of those that can be read.
+    pub titles: Option<Vec<(PathBuf, String)>>,
 }
 
 pub struct PluginPane {
@@ -68,6 +76,10 @@ pub struct PluginPane {
     top: usize,
     page: usize,
     open: Option<Table>,
+    /// The plugin to open when the looking is done.
+    wanted: Option<PathBuf>,
+    /// The title of the action that runs.
+    running: Option<String>,
 }
 
 impl PluginPane {
@@ -90,6 +102,8 @@ impl PluginPane {
             top: 0,
             page: 10,
             open: None,
+            wanted: None,
+            running: None,
         };
         pane.scan();
         pane
@@ -106,6 +120,50 @@ impl PluginPane {
             let _ = tx.send(find::find(&dir));
         });
         self.finding = Some(rx);
+    }
+
+    /// Open the table of the plugin in `dir`, looked for anew.
+    pub fn show(&mut self, dir: PathBuf) {
+        if self.open.as_ref().is_some_and(|t| t.dir == dir) {
+            return;
+        }
+        self.open = None;
+        self.wanted = Some(dir);
+        self.scan();
+    }
+
+    /// The actions of a row are listed.
+    pub fn choosing(&self) -> bool {
+        self.open.as_ref().is_some_and(|t| t.menu.is_some())
+    }
+
+    /// What a plugin is told now.
+    pub fn env(&self) -> Env {
+        self.env.clone()
+    }
+
+    /// The fingerprint said yes to in this window, of the open plugin.
+    pub fn session(&self) -> Option<String> {
+        self.open.as_ref()?.session.clone()
+    }
+
+    /// What the window says while an action runs.
+    pub fn set_running(&mut self, title: Option<String>) {
+        self.running = title;
+    }
+
+    /// An action found that the plugin has to be allowed first.
+    pub fn ask(&mut self, dir: &Path, print: String, commands: Vec<String>) {
+        if let Some(table) = self.open.as_mut().filter(|t| t.dir == dir) {
+            table.ask(print, commands);
+        }
+    }
+
+    /// Read the list of the plugin in `dir` again, if it is the open one.
+    pub fn reread(&mut self, dir: &Path) {
+        if self.open.as_ref().is_some_and(|t| t.dir == dir) {
+            self.start(None);
+        }
     }
 
     /// What the next run is told: where the files are now.
@@ -128,6 +186,16 @@ impl PluginPane {
                     self.found = found;
                     self.finding = None;
                     tick.changed = true;
+                    tick.titles = Some(titles(&self.found));
+                    if let Some(dir) = self.wanted.take() {
+                        let at = self.found.plugins.iter().position(|p| p.dir == dir);
+                        self.cursor = at.unwrap_or(self.cursor);
+                        if at.is_some()
+                            && let Outcome::Notice(why) = self.enter()
+                        {
+                            tick.notice = Some(why);
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
@@ -203,6 +271,9 @@ impl PluginPane {
         {
             return Outcome::None;
         }
+        if self.choosing() {
+            return self.menu_key(&key, plain, km);
+        }
         if plain && let Some(out) = self.command_key(key.code) {
             return out;
         }
@@ -214,9 +285,49 @@ impl PluginPane {
             );
         match key.code {
             KeyCode::Char(c) if plain && !used && !c.is_control() => {
-                Outcome::Notice(crate::toolwin::no_such_key(c))
+                match self.open.as_ref().and_then(|t| t.keyed(c)) {
+                    Some(order) => self.ordered(Some(order)),
+                    None => Outcome::Notice(crate::toolwin::no_such_key(c)),
+                }
             }
             _ => action.map_or(Outcome::None, |a| self.act(a)),
+        }
+    }
+
+    fn menu_key(&mut self, key: &KeyEvent, plain: bool, km: &Keymap) -> Outcome {
+        let action = km.lookup(Context::Panel, key);
+        let Some(table) = self.open.as_mut() else {
+            return Outcome::None;
+        };
+        match action {
+            _ if key.code == KeyCode::Esc => table.menu = None,
+            _ if plain && key.code == KeyCode::Char('q') => table.menu = None,
+            Some(Action::Cancel | Action::Quit) => table.menu = None,
+            Some(Action::Enter) => {
+                let order = table.pick(None);
+                return self.ordered(order);
+            }
+            Some(Action::CursorUp) => table.move_menu(-1),
+            Some(Action::CursorDown) => table.move_menu(1),
+            Some(Action::Home | Action::PageUp) => table.move_menu(isize::MIN),
+            Some(Action::End | Action::PageDown) => table.move_menu(isize::MAX),
+            Some(Action::Plugins) => return Outcome::Close,
+            _ => {
+                if let KeyCode::Char(c) = key.code
+                    && plain
+                {
+                    let order = table.pick(Some(c));
+                    return self.ordered(order);
+                }
+            }
+        }
+        Outcome::None
+    }
+
+    fn ordered(&self, order: Option<Order>) -> Outcome {
+        match (order, &self.open) {
+            (Some(order), Some(table)) => Outcome::Act(table.dir.clone(), Box::new(order)),
+            _ => Outcome::None,
         }
     }
 
@@ -229,6 +340,23 @@ impl PluginPane {
             KeyCode::Char(c @ ('/' | '<' | '>' | '=')) => {
                 // the list of plugins has nothing to filter or sort
                 self.open.as_mut()?.command(c);
+            }
+            KeyCode::Char('y') => {
+                let row = self.open.as_ref()?.selected();
+                return Some(row.map_or(Outcome::None, |r| Outcome::Copy(r.id.clone())));
+            }
+            KeyCode::Char('o') => {
+                let row = self.open.as_ref()?.selected()?;
+                return Some(match &row.path {
+                    Some(path) => Outcome::GoTo(path.clone()),
+                    None => Outcome::Notice(
+                        t(
+                            "이 행에는 경로가 없음 (절대 경로만)",
+                            "This row has no path (absolute only)",
+                        )
+                        .into(),
+                    ),
+                });
             }
             _ => return None,
         }
@@ -259,6 +387,17 @@ impl PluginPane {
             Action::Home => isize::MIN,
             Action::End => isize::MAX,
             Action::Enter if self.open.is_none() => return self.enter(),
+            Action::Enter => {
+                let Some(table) = self.open.as_mut() else {
+                    return Outcome::None;
+                };
+                let none = table.actions.is_empty() && table.selected().is_some();
+                let order = table.enter();
+                return match none {
+                    true => Outcome::Notice(t("동작이 없음", "No actions").into()),
+                    false => self.ordered(order),
+                };
+            }
             Action::Quit | Action::Plugins => return Outcome::Close,
             Action::Cancel => return self.back(),
             _ => return Outcome::None,
@@ -299,14 +438,28 @@ impl PluginPane {
     }
 
     pub fn hint(&self, width: usize) -> String {
+        if self.choosing() {
+            let items = [
+                (1, "Enter".into(), t("실행", "run")),
+                (0, "Esc".into(), t("뒤로", "back")),
+            ];
+            return crate::toolwin::hint_line(&items, width, true);
+        }
         let mut items = vec![
             (2, "r".into(), t("새로고침", "refresh")),
             (4, "f".into(), t("전체", "full")),
         ];
-        if self.open.is_some() {
+        if let Some(table) = &self.open {
             items.insert(0, (1, "/".into(), t("거르기", "filter")));
             items.insert(1, (3, "< > =".into(), t("정렬", "sort")));
             items.push((0, "Esc".into(), t("위로", "up")));
+            // the plugin's own after hdir's, as many as fit
+            items.extend(
+                table
+                    .actions
+                    .iter()
+                    .filter_map(|a| Some((5, a.key?.to_string(), a.title.as_str()))),
+            );
         } else {
             items.insert(0, (1, "Enter".into(), t("열기", "open")));
             items.push((0, "Esc".into(), t("닫기", "close")));
@@ -332,4 +485,12 @@ impl PluginPane {
     fn plugins(&self) -> &[Plugin] {
         &self.found.plugins
     }
+}
+
+/// The title of every plugin that can be read, with its folder.
+pub fn titles(found: &Found) -> Vec<(PathBuf, String)> {
+    let plugins = found.plugins.iter();
+    plugins
+        .filter_map(|p| Some((p.dir.clone(), p.manifest.as_ref().ok()?.title.clone())))
+        .collect()
 }

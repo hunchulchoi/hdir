@@ -1,0 +1,547 @@
+//! The actions of the plugins in the app (docs/plugins.md 4): the worker that
+//! checks and runs one, the question before it, its output, the terminal it is
+//! handed, and what else the window asks for: a folder to go to and the titles
+//! for the command palette.
+//!
+//! An action starts in [`App::start_plugin_action`] and a yes to one is taken
+//! in [`App::answer_plugin_action`], nowhere else.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use super::work::Work;
+use super::*;
+use crate::fail_box::Failure;
+use crate::i18n::t;
+use crate::plugin::manifest::Show;
+use crate::plugin::output::MAX_ROWS;
+use crate::plugin::run::{self, Acted, Command, Job, Order, System};
+use crate::preview_hook::{Captured, RunError};
+
+/// An action, from its key to its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The window it was chosen in.
+    serial: u64,
+    /// The plugin's title.
+    plugin: String,
+    job: Job,
+    order: Order,
+}
+
+impl Pending {
+    fn name(&self) -> String {
+        format!("{}: {}", self.plugin, self.order.action.title)
+    }
+
+    /// Whether the command runs on the worker and changes something: closing
+    /// the window does not end it.
+    fn changes(&self) -> bool {
+        let action = &self.order.action;
+        action.show == Show::Quiet && (!action.asks() || self.order.confirmed.is_some())
+    }
+}
+
+struct Running {
+    pending: Pending,
+    rx: Receiver<Acted>,
+    cancel: Arc<AtomicBool>,
+    /// It was said that the window's closing does not end it.
+    told: bool,
+}
+
+/// Something a worker made that waits until nothing is in its way.
+enum Held {
+    Confirm(Pending, Vec<OsString>),
+    Screen(Pending, Command),
+    View(Pending, Captured),
+}
+
+impl Held {
+    fn pending(&self) -> &Pending {
+        match self {
+            Held::Confirm(p, _) | Held::Screen(p, _) | Held::View(p, _) => p,
+        }
+    }
+}
+
+/// A command waiting for the terminal.
+pub(super) struct ScreenRun {
+    name: String,
+    dir: PathBuf,
+    command: Command,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    running: Option<Running>,
+    held: Option<Held>,
+    pub(super) screen: Option<ScreenRun>,
+    /// Where `o` goes, when it was looked at: `None`: nothing is there.
+    place: Option<Receiver<(PathBuf, Option<bool>)>>,
+    /// The plugin to open, asked for in the palette.
+    pub(super) show: Option<PathBuf>,
+    /// Folder and title of every plugin that can be read, for the palette.
+    pub(super) titles: Vec<(PathBuf, String)>,
+    looking: Option<Receiver<Vec<(PathBuf, String)>>>,
+    looked: bool,
+}
+
+impl State {
+    /// One action at a time.
+    pub(super) fn acting(&self) -> bool {
+        self.running.is_some() || self.held.is_some() || self.screen.is_some()
+    }
+
+    /// A worker is awaited.
+    #[cfg(test)]
+    pub(super) fn busy(&self) -> bool {
+        // (a quiet one in the test's hands does not end by itself)
+        self.running.is_some() || self.place.is_some() || self.looking.is_some()
+    }
+
+    /// The title of the action whose command is running: not while it is
+    /// only checked.
+    pub(super) fn running_title(&self) -> Option<String> {
+        let pending = &self.running.as_ref()?.pending;
+        let action = &pending.order.action;
+        let allowed = !action.asks() || pending.order.confirmed.is_some();
+        (action.show != Show::Screen && allowed).then(|| action.title.clone())
+    }
+
+    /// The titles came from the window: an older look is not needed.
+    pub(super) fn learn(&mut self, titles: Vec<(PathBuf, String)>) {
+        self.titles = titles;
+        self.looking = None;
+    }
+}
+
+impl App {
+    pub(super) fn start_plugin_action(&mut self, dir: PathBuf, order: Order) {
+        if self.plugin_acts.acting() {
+            self.status = Some(
+                t(
+                    "다른 동작이 아직 실행 중",
+                    "Another action is still running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (Some(pane), Some(config)) = (self.plugin.as_ref(), self.config_dir.clone()) else {
+            return;
+        };
+        let job = Job {
+            config_dir: config,
+            plugin_dir: dir,
+            env: pane.env(),
+            approve: None,
+            session: pane.session(),
+            search: std::env::var_os("PATH"),
+        };
+        let pending = Pending {
+            serial: pane.serial,
+            plugin: pane.title().unwrap_or_default().to_string(),
+            job,
+            order,
+        };
+        self.status = None;
+        self.run_plugin_worker(pending);
+    }
+
+    fn run_plugin_worker(&mut self, pending: Pending) {
+        let runner: Arc<dyn run::Runner> = self
+            .plugin_runner
+            .clone()
+            .unwrap_or_else(|| Arc::new(System));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop, alive) = (cancel.clone(), Arc::clone(&self.list_readers));
+        let (job, order) = (pending.job.clone(), pending.order.clone());
+        std::thread::spawn(move || {
+            let _alive = alive;
+            let _ = tx.send(run::act(&job, &order, &*runner, &stop));
+        });
+        self.plugin_acts.running = Some(Running {
+            pending,
+            rx,
+            cancel,
+            told: false,
+        });
+    }
+
+    pub(super) fn answer_plugin_action(&mut self, pending: Pending, yes: bool) {
+        if yes {
+            self.run_plugin_worker(pending);
+        }
+    }
+
+    fn plugin_window_is(&self, serial: u64) -> bool {
+        self.plugin.as_ref().is_some_and(|p| p.serial == serial)
+    }
+
+    /// The workers of the actions, and what waits for its turn.
+    pub(super) fn tick_plugin_actions(&mut self) -> bool {
+        let mut changed = self.tick_plugin_running();
+        changed |= self.tick_plugin_held();
+        changed |= self.tick_plugin_place();
+        changed |= self.tick_plugin_titles();
+        changed
+    }
+
+    fn tick_plugin_running(&mut self) -> bool {
+        let Some(running) = self.plugin_acts.running.as_ref() else {
+            return false;
+        };
+        let there = self.plugin_window_is(running.pending.serial);
+        let changes = running.pending.changes();
+        if !there && !changes {
+            running.cancel.store(true, Ordering::SeqCst);
+            self.plugin_acts.running = None;
+            return true;
+        }
+        let acted = match running.rx.try_recv() {
+            Ok(acted) => acted,
+            Err(TryRecvError::Disconnected) => {
+                Acted::Failed(t("실행 중 내부 오류", "internal error while running it").into())
+            }
+            Err(TryRecvError::Empty) => {
+                if there || running.told {
+                    return false;
+                }
+                let name = running.pending.name();
+                self.status = Some(crate::tr!(
+                    "{name}: 창을 닫아도 끝까지 실행함",
+                    "{name}: goes on although the window is closed"
+                ));
+                if let Some(r) = self.plugin_acts.running.as_mut() {
+                    r.told = true;
+                }
+                return true;
+            }
+        };
+        let Some(running) = self.plugin_acts.running.take() else {
+            return false;
+        };
+        self.plugin_acted(running.pending, acted);
+        true
+    }
+
+    fn plugin_acted(&mut self, pending: Pending, acted: Acted) {
+        let name = pending.name();
+        let dir = pending.job.plugin_dir.clone();
+        match acted {
+            Acted::Ran(out) if pending.order.action.show == Show::View => {
+                self.plugin_acts.held = Some(Held::View(pending, out));
+            }
+            Acted::Ran(_) => {
+                self.reload_both();
+                if let Some(pane) = self.plugin.as_mut() {
+                    pane.reread(&dir);
+                }
+                self.status = Some(crate::tr!("{name} 끝남", "{name}: done"));
+            }
+            Acted::Confirm(argv) => {
+                self.plugin_acts.held = Some(Held::Confirm(pending, argv));
+            }
+            Acted::Screen(command) => {
+                self.plugin_acts.held = Some(Held::Screen(pending, command));
+            }
+            Acted::Ask { print, commands } => {
+                match self.plugin.as_mut().filter(|p| p.serial == pending.serial) {
+                    Some(pane) => pane.ask(&dir, print, commands),
+                    None => self.status = Some(plugin_changed(&name)),
+                }
+            }
+            Acted::Changed => {
+                if let Some(pane) = self.plugin.as_mut() {
+                    pane.reread(&dir);
+                }
+                self.status = Some(plugin_changed(&name));
+            }
+            Acted::Failed(why) => {
+                self.status = Some(why.clone());
+                self.tell_failure(Failure::new(
+                    t("플러그인 동작 실패", "A plugin's action failed"),
+                    name,
+                    vec![why],
+                ));
+                if pending.changes()
+                    && let Some(pane) = self.plugin.as_mut()
+                {
+                    pane.reread(&dir);
+                }
+            }
+        }
+    }
+
+    fn tick_plugin_held(&mut self) -> bool {
+        let Some(held) = &self.plugin_acts.held else {
+            return false;
+        };
+        if !self.plugin_window_is(held.pending().serial) {
+            self.plugin_acts.held = None;
+            return true;
+        }
+        if !self.plugin_may_ask() {
+            return false;
+        }
+        match self.plugin_acts.held.take() {
+            Some(Held::Confirm(pending, argv)) => self.ask_plugin_action(pending, argv),
+            Some(Held::Screen(pending, command)) => {
+                self.plugin_acts.screen = Some(ScreenRun {
+                    name: pending.name(),
+                    dir: pending.job.plugin_dir,
+                    command,
+                });
+            }
+            Some(Held::View(pending, out)) => self.show_plugin_output(&pending, &out),
+            None => return false,
+        }
+        true
+    }
+
+    /// The command as it will run. Cancel is where a bare Enter goes; a yes
+    /// is `y`, then Enter, to a command that is all on screen.
+    fn ask_plugin_action(&mut self, mut pending: Pending, argv: Vec<OsString>) {
+        let name = pending.name();
+        let line = run::command_line(&argv);
+        let folder = crate::search_view::escaped(&pending.job.plugin_dir.to_string_lossy());
+        let message = vec![
+            crate::tr!("실행: {name}", "Run: {name}"),
+            line,
+            crate::tr!("폴더: {folder}", "Folder: {folder}"),
+        ];
+        let action = &pending.order.action;
+        let red = action.danger || action.deletes || action.key == Some('d');
+        let title = t("플러그인 동작", "A plugin's action");
+        let (yes, no) = (t("실행", "Run"), t("취소", "Cancel"));
+        let mut dialog = if red {
+            Dialog::danger_choice(title, message, yes, no)
+                .exact_lines(vec![1])
+                .must_show_whole()
+        } else {
+            let buttons = vec![yes.to_string(), no.to_string()];
+            Dialog::choice_with_default(title, message, buttons, 1)
+                .cut_lines(vec![0])
+                .exact_lines(vec![1])
+                .yes_by_y()
+                .guarded(dialog::ALIAS_SETTLE_MS)
+        };
+        dialog.note_key(self.mono_ms());
+        pending.order.confirmed = Some(argv);
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::PluginAct(Box::new(pending))));
+        self.guard_new_question(KeyCode::Enter);
+        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+    }
+
+    fn show_plugin_output(&mut self, pending: &Pending, out: &Captured) {
+        let name = pending.name();
+        let lines = MAX_ROWS;
+        let preview = match crate::preview_hook::styled(&out.bytes, out.truncated, lines) {
+            Ok(preview) => preview,
+            Err(RunError::Empty) => {
+                self.status = Some(crate::tr!("{name}: 출력이 없음", "{name}: no output"));
+                return;
+            }
+            Err(_) => return,
+        };
+        if matches!(
+            &preview,
+            crate::preview::Preview::Styled {
+                truncated: true,
+                ..
+            }
+        ) {
+            self.status = Some(crate::tr!(
+                "{name}: 출력이 길어 잘림",
+                "{name}: the output was cut"
+            ));
+        }
+        // (no file: nothing may read or edit one of this name)
+        let shown = name.replace(['/', '\\'], "_");
+        let mut viewer = Viewer::loading(PathBuf::from(format!("(hdir)/{shown}.txt")));
+        viewer.set_preview(preview);
+        self.viewer_session = None;
+        self.viewer_load = None;
+        self.viewer_back = None;
+        self.viewer_readonly = Some(ViewerReadOnly::PluginOutput);
+        self.viewer = Some(viewer);
+    }
+
+    /// The command of a `screen` action, for whoever hands the terminal over.
+    pub(super) fn plugin_screen_work(&mut self) -> Option<Work> {
+        let job = self.plugin_acts.screen.take()?;
+        if self.jobs_run() {
+            self.status = Some(
+                t(
+                    "작업 진행 중에는 실행할 수 없음",
+                    "Cannot run while a job is running",
+                )
+                .into(),
+            );
+            return None;
+        }
+        let title = job.name.clone();
+        let work = Work::new(
+            job,
+            |job, hands| {
+                let c = &job.command;
+                // one that is not to be there is emptied if hdir has it
+                let env: Vec<(OsString, OsString)> = c
+                    .env
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let none = || std::env::var_os(name).map(|_| OsString::new());
+                        Some((name.clone(), value.clone().or_else(none)?))
+                    })
+                    .collect();
+                let ran = hands.launcher.run_shell_env(&c.argv, &c.cwd, &env);
+                // the reason is read before the screen comes back
+                if let Ok(code) = ran
+                    && code != 0
+                {
+                    hands.launcher.wait_key_after(code);
+                }
+                ran
+            },
+            |app, job, came, left| app.plugin_screen_ran(&job.name, &job.dir, came, left),
+        );
+        Some(work.titled(title))
+    }
+
+    fn plugin_screen_ran(
+        &mut self,
+        name: &str,
+        dir: &Path,
+        came: Option<Result<i32, String>>,
+        left: std::io::Result<()>,
+    ) {
+        self.reload_both();
+        if let Some(pane) = self.plugin.as_mut() {
+            pane.reread(dir);
+        }
+        let ran = work::or_not_run(came);
+        if let Err(why) = &ran {
+            self.tell_not_started(name, why);
+        }
+        self.status = Some(match (left, ran) {
+            (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
+            (Ok(()), Ok(0)) => crate::tr!("{name} 끝남", "{name}: done"),
+            (Ok(()), Ok(code)) => crate::tr!("{name}: exit {code}", "{name}: exit {code}"),
+            (Ok(()), Err(why)) => crate::tr!("{name}: {why}", "{name}: {why}"),
+        });
+    }
+
+    /// `o`: what is there is looked at on a worker.
+    pub(super) fn go_to_plugin_path(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let kind = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+            let _ = tx.send((path, kind));
+        });
+        self.plugin_acts.place = Some(rx);
+    }
+
+    fn tick_plugin_place(&mut self) -> bool {
+        let Some(rx) = &self.plugin_acts.place else {
+            return false;
+        };
+        let got = match rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.plugin_acts.place = None;
+                return true;
+            }
+        };
+        self.plugin_acts.place = None;
+        // gone with the window that asked
+        if self.plugin.is_none() {
+            return true;
+        }
+        let (path, is_dir) = got;
+        let Some(is_dir) = is_dir else {
+            let shown = crate::search_view::escaped(&path.to_string_lossy());
+            self.status = Some(crate::tr!("없는 경로: {shown}", "No such path: {shown}"));
+            return true;
+        };
+        if self.why_no_plugins().is_some() {
+            self.status =
+                Some(t("지금 패널에서는 이동하지 않음", "This panel is not moved").into());
+            return true;
+        }
+        // the panel has to be seen
+        if let Some(pane) = self.plugin.as_mut() {
+            pane.full = false;
+        }
+        if is_dir {
+            let idx = self.active;
+            self.go_local_dir_focus(idx, path, None);
+        } else {
+            self.go_to_found(&path);
+        }
+        true
+    }
+
+    /// A look at the titles that has not come yet.
+    #[cfg(test)]
+    pub(super) fn plugin_titles_busy(&self) -> bool {
+        self.plugin_acts.looking.is_some()
+    }
+
+    /// Once after the start; later the window itself brings them.
+    fn tick_plugin_titles(&mut self) -> bool {
+        if !self.plugin_acts.looked
+            && let Some(config) = self.config_dir.clone()
+        {
+            self.plugin_acts.looked = true;
+            let (tx, rx) = mpsc::channel();
+            let alive = Arc::clone(&self.list_readers);
+            std::thread::spawn(move || {
+                let _alive = alive;
+                let found = crate::plugin::find::find(&config);
+                let _ = tx.send(crate::plugin_view::titles(&found));
+            });
+            self.plugin_acts.looking = Some(rx);
+        }
+        let Some(rx) = &self.plugin_acts.looking else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(titles) => self.plugin_acts.titles = titles,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        self.plugin_acts.looking = None;
+        false
+    }
+
+    /// The action that quitting would cut short, and whether it was told to
+    /// stop.
+    pub(super) fn plugin_blocker(&self) -> Option<(String, bool)> {
+        let running = self.plugin_acts.running.as_ref();
+        let running = running.filter(|r| r.pending.changes())?;
+        Some((
+            running.pending.name(),
+            running.cancel.load(Ordering::SeqCst),
+        ))
+    }
+
+    pub(super) fn stop_plugin_action(&mut self) {
+        if let Some(running) = &self.plugin_acts.running {
+            running.cancel.store(true, Ordering::SeqCst);
+        }
+        self.plugin_acts.screen = None;
+    }
+}
+
+fn plugin_changed(name: &str) -> String {
+    crate::tr!(
+        "{name}: 플러그인이 바뀌어 실행하지 않음",
+        "{name}: the plugin has changed, not run"
+    )
+}
