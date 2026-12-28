@@ -122,6 +122,9 @@ mod docker_places;
 #[path = "docker_tests.rs"]
 mod docker_pane;
 
+#[path = "drop_tests.rs"]
+mod drop_in;
+
 #[path = "edit_config_tests.rs"]
 mod edit_config;
 

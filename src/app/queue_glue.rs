@@ -148,7 +148,13 @@ impl App {
         }
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
-        let (what, to) = if src_loc.is_remote() || dst_loc.is_remote() {
+        if !src_loc.is_remote() && !dst_loc.is_remote() {
+            let dest = resolve_dest(input, &self.active_panel().cwd);
+            let expect = self.expected_kinds(&sources);
+            self.put_local(kind, sources, dest, expect);
+            return;
+        }
+        let (what, to) = {
             // the local side goes through tar and ssh, which read plain paths
             let mut local: Vec<&Path> = Vec::new();
             if matches!(src_loc, Location::Local) {
@@ -200,25 +206,37 @@ impl App {
                 Vec::new()
             };
             (What::Transfer { spec, expect }, to)
-        } else {
-            let dest = resolve_dest(input, &self.active_panel().cwd);
-            // a path that cannot be spelled exactly never reaches a writer
-            if let Some(why) = std::iter::once(&dest)
-                .chain(sources.iter())
-                .find_map(|p| crate::platform::misread(p).err())
-            {
-                self.status = Some(why);
-                return;
-            }
-            let spec = JobSpec {
-                kind,
-                sources: sources.clone(),
-                dest_dir: crate::platform::dest_for(&sources, dest),
-            };
-            let to = crate::platform::shown(&spec.dest_dir);
-            let expect = self.expected_kinds(&sources);
-            (What::Local { spec, expect }, to)
         };
+        self.put_in_line(kind, sources, what, to);
+    }
+
+    /// A copy or move on this computer, `expect` being what each of `sources`
+    /// was when the user saw it.
+    pub(super) fn put_local(
+        &mut self,
+        kind: JobKind,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        expect: Vec<(PathBuf, SrcKind)>,
+    ) {
+        // a path that cannot be spelled exactly never reaches a writer
+        if let Some(why) = std::iter::once(&dest)
+            .chain(sources.iter())
+            .find_map(|p| crate::platform::misread(p).err())
+        {
+            self.status = Some(why);
+            return;
+        }
+        let spec = JobSpec {
+            kind,
+            sources: sources.clone(),
+            dest_dir: crate::platform::dest_for(&sources, dest),
+        };
+        let to = crate::platform::shown(&spec.dest_dir);
+        self.put_in_line(kind, sources, What::Local { spec, expect }, to);
+    }
+
+    fn put_in_line(&mut self, kind: JobKind, sources: Vec<PathBuf>, what: What, to: String) {
         let tkind = match kind {
             JobKind::Copy => tasks::Kind::Copy,
             JobKind::Move => tasks::Kind::Move,

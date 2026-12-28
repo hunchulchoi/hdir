@@ -2,7 +2,7 @@
 //! killed is removed before the next master is started.
 
 use std::ffi::OsString;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::file_lock::FileLock;
 use crate::platform::os_from_bytes;
 use crate::remote::{SshTarget, check_argv, config_argv};
 use crate::session::{Cmd, CmdOutput, QUICK_CHECK, cancelled_msg, log_tail, master_alive};
@@ -79,7 +80,7 @@ pub enum NoLock {
 /// The lock of one socket, let go when dropped.
 #[derive(Debug)]
 pub struct SocketLock {
-    pub file: File,
+    pub file: FileLock,
     /// Another had it when asked first.
     pub waited: bool,
 }
@@ -274,6 +275,7 @@ pub fn lock_socket(path: &Path, wait: Duration, cancel: &AtomicBool) -> Result<S
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(name)
+        .map(FileLock::new)
         .map_err(|_| NoLock::Unavailable)?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(NoLock::Unavailable);
@@ -721,19 +723,10 @@ mod tests {
         assert!(p.exists());
     }
 
-    /// The lock of `p`, which nobody holds any more. A program that another
-    /// test is starting has it until its exec, so it is asked for again.
+    /// The lock of `p`, which nobody holds any more.
     fn take(p: &Path) -> SocketLock {
-        let go = AtomicBool::new(false);
-        let begun = Instant::now();
-        loop {
-            // (no wait: `until_waited_for` is not to see this one)
-            if let Ok(lock) = lock_socket(p, Duration::ZERO, &go) {
-                return lock;
-            }
-            assert!(begun.elapsed() < Duration::from_secs(10), "still held");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // (no wait: `until_waited_for` is not to see this one)
+        lock_socket(p, Duration::ZERO, &AtomicBool::new(false)).unwrap()
     }
 
     #[test]
@@ -800,16 +793,19 @@ mod tests {
         let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 5"])
+            .args(["-c", "exec sleep 600"])
             .spawn()
             .unwrap();
+        // one that runs, and one that has not come to its exec
+        let start = crate::testutil::HeldStart::new();
         drop(held);
-        // (a fork of another test may hold it until its exec)
-        let again = lock_socket(&p, Duration::from_millis(500), &go);
-        assert!(child.try_wait().unwrap().is_none());
-        assert!(again.is_ok(), "{again:?}");
+        let again = lock_socket(&p, Duration::ZERO, &go);
+        drop(start);
+        let ended = child.try_wait();
         child.kill().unwrap();
         child.wait().unwrap();
+        assert!(ended.unwrap().is_none());
+        assert!(again.is_ok(), "{again:?}");
     }
 
     #[test]

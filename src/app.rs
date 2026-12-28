@@ -96,6 +96,23 @@ struct PackJob {
     dest: PathBuf,
 }
 
+/// The files that are not whole in an archive, for the end of its message;
+/// nothing when there are none.
+fn changed_note(changed: &crate::archive_io::ChangedFiles) -> String {
+    let first = crate::compare_view::sanitize(&changed.first);
+    match changed.count {
+        0 => String::new(),
+        1 => crate::tr!(
+            ", 읽는 동안 바뀐 파일 1개 ({first})",
+            ", 1 file changed while it was read ({first})"
+        ),
+        n => crate::tr!(
+            ", 읽는 동안 바뀐 파일 {n}개 ({first} 외)",
+            ", {n} files changed while they were read ({first} and others)"
+        ),
+    }
+}
+
 /// How making the archive at `dest` ended, in words; `None`: the worker left
 /// without saying.
 fn pack_ending(
@@ -110,25 +127,29 @@ fn pack_ending(
                 .unwrap_or("archive");
             let size = crate::ui::human_size(report.bytes);
             let entries = report.entries;
-            let skipped = report.skipped;
+            let skipped = match report.skipped {
+                0 => String::new(),
+                n => crate::tr!(", 건너뜀 {n}개", ", skipped {n}"),
+            };
+            let changed = changed_note(&report.changed);
+            let whole = skipped.is_empty() && changed.is_empty();
             if let Some(why) = report.unsure {
                 let m = crate::tr!(
-                    "압축 파일은 만들었지만 아직 디스크에 없을 수 있음: {name} ({why})",
-                    "The archive is there but may not be on the disk yet: {name} ({why})"
-                );
-                (tasks::State::Partial, m)
-            } else if skipped > 0 {
-                let m = crate::tr!(
-                    "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
-                    "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
+                    "압축 파일은 만들었지만 아직 디스크에 없을 수 있음: {name} ({why}{skipped}){changed}",
+                    "The archive is there but may not be on the disk yet: {name} ({why}{skipped}){changed}"
                 );
                 (tasks::State::Partial, m)
             } else {
                 let m = crate::tr!(
-                    "압축 완료: {name} ({size}, {entries}개)",
-                    "Created archive: {name} ({size}, {entries} items)"
+                    "압축 완료: {name} ({size}, {entries}개{skipped}){changed}",
+                    "Created archive: {name} ({size}, {entries} items{skipped}){changed}"
                 );
-                (tasks::State::Done, m)
+                let state = if whole {
+                    tasks::State::Done
+                } else {
+                    tasks::State::Partial
+                };
+                (state, m)
             }
         }
         Some(Ok(None)) => {
@@ -441,6 +462,14 @@ pub enum PendingAction {
         /// The panels when it opened: a connect or a load may change them
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
+    },
+    /// Copy or move what was dropped into the active panel's folder.
+    Dropped {
+        files: Vec<(PathBuf, SrcKind)>,
+        /// The panels when it opened.
+        at: PanelsAt,
+        /// It opens by itself: until then a key was meant for something else.
+        ready: Instant,
     },
     /// "Cancel every job and quit?" of the job window (HDIR-337).
     CancelAllQuit {
@@ -2007,6 +2036,8 @@ pub struct App {
     pub loader: Loader,
     next_load_id: u64,
     mouse: mouse_glue::Mouse,
+    /// Paths dropped or pasted onto a panel (`app/drop_glue.rs`).
+    incoming: drop_glue::Incoming,
     page_height: usize,
     /// Computes the git badges of the folders shown, off the UI thread
     /// (`None` = nothing is computed; tests start without one).
@@ -2816,6 +2847,7 @@ impl App {
             loader: Loader::default(),
             next_load_id: 0,
             mouse: Default::default(),
+            incoming: Default::default(),
             page_height: 1,
             fetcher: if cfg!(test) {
                 None
@@ -3526,6 +3558,7 @@ mod dialog_glue;
 mod docker_glue;
 mod docker_places_glue;
 mod draw_glue;
+mod drop_glue;
 mod du_glue;
 mod edit_glue;
 mod env_compare_glue;

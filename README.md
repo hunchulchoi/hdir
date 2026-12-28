@@ -1181,7 +1181,7 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 
 압축 풀기(열지 않고): 압축 파일(`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.7z`, `.egg`)에 커서를 두거나 여러 개를 고른 뒤 파일 메뉴(`|`)의 `압축 풀기`, 리더 키 `\ x P` 또는 명령 팔레트(`unpack`; 정해진 단축키는 없고 `[keys.bind]`의 `unpack`으로 묶습니다)를 쓰면 풀 폴더를 묻습니다. 하나면 `<폴더>/<압축 파일 이름에서 확장자를 뺀 것>`, 여러 개면 `<폴더>` 아래에 압축 파일마다 폴더를 하나씩 만듭니다. `<폴더>`는 반대쪽 패널이 보통의 로컬 폴더면 그 폴더이고, 아니면 압축 파일이 있는 폴더입니다. 패널에 보이는 이름과 겹치면 `이름 (2)`처럼 제안합니다. 폴더는 마지막 한 단계만 만들며(상위 폴더가 없으면 알리고 아무것도 하지 않음), 있는 폴더는 그대로 쓰고 같은 이름의 파일은 덮어쓸지 묻습니다. 압축 파일의 맨 위가 (macOS의 `__MACOSX`·`._x`를 빼면) 폴더 하나뿐이고 그 이름이 풀 폴더의 이름과 같으면(새로 만드는 폴더일 때는 압축 파일의 이름과 같아도) `a/a/…`가 되지 않도록 그 안의 것을 풉니다. 작업 대기열·진행률·취소·큰 압축 질문·암호·링크·안전하지 않은 경로의 처리는 F5로 푸는 것과 같고, 풀지 못해 새로 만든 폴더가 비면 지웁니다. 이 컴퓨터의 파일만 됩니다(서버의 압축 파일은 아직 안 됨). (In English: `Unpack` in the file menu, `\ x P` or the palette unpacks the archive under the cursor, or all selected ones, without opening them. You are asked for the folder: one named after the archive, in the other panel's folder when that is a plain folder of this computer, else beside the archive; a name the panel shows already gets a number. With several archives you give the folder below which each gets one of its own. Only the last part of the path is made, and a folder that is there is used as it is. An archive that holds just one folder of the same name does not become `a/a`. The rest is as with F5 inside an archive. Archives on a server cannot be unpacked yet.)
 
-압축 만들기: Alt+F5(또는 `\ x p`)를 누르고 대상 파일 이름을 적습니다. 끝이 `.zip`(처음 제안), `.tar.gz`/`.tgz`, `.7z` 중 무엇인지에 따라 형식이 정해집니다. 7z는 LZMA2 기본 단계이며, 한 묶음(solid block)은 약 64 MiB까지라서 나중에 파일 하나만 열어도 빠릅니다. 빈 파일·빈 폴더·Unix 권한·수정 시간을 담고, 링크와 특수 파일은 빼고 개수를 알립니다. (In English: the ending of the name picks the format: `.zip`, `.tar.gz`/`.tgz` or `.7z` (LZMA2, solid blocks of about 64 MiB). Empty files and folders, Unix modes and modification times are kept; links and special files are left out and counted.)
+압축 만들기: Alt+F5(또는 `\ x p`)를 누르고 대상 파일 이름을 적습니다. 끝이 `.zip`(처음 제안), `.tar.gz`/`.tgz`, `.7z` 중 무엇인지에 따라 형식이 정해집니다. 7z는 LZMA2 기본 단계이며, 한 묶음(solid block)은 약 64 MiB까지라서 나중에 파일 하나만 열어도 빠릅니다. 빈 파일·빈 폴더·Unix 권한·수정 시간을 담고, 링크와 특수 파일은 빼고 개수를 알립니다. 읽는 동안 크기가 바뀌어 일부만 담긴 파일(커진 `.tar.gz` 원본, 줄어든 `.zip` 원본)이 있어도 끝까지 만들고 끝났을 때 개수와 이름을 알리며, 줄어든 `.tar.gz` 원본과 크기가 바뀐 `.7z` 원본은 오류로 멈춥니다. (In English: the ending of the name picks the format: `.zip`, `.tar.gz`/`.tgz` or `.7z` (LZMA2, solid blocks of about 64 MiB). Empty files and folders, Unix modes and modification times are kept; links and special files are left out and counted. A file of which only a part is stored, because its size changed while it was read (a `.tar.gz` source that grew, a `.zip` source that shrank), does not stop the job: the end of it says how many and names the first. A `.tar.gz` source that shrank, or a `.7z` source that changed size, is an error.)
 
 F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `vim` 프리셋은 여기에 `j k h l g G v e y m a d r T u ? :` 같은 한 글자 키를 더합니다. 이 중 `y m d r a e v T u ? :`는 리더 키 메뉴에서도 같은 글자입니다(`\ y` = `y`, "리더 키" 참고).
 
@@ -1765,7 +1765,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - **옆 패널의 로그·도구 창·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
 - **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
 - **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
-- 아직 안 되는 것: 파일 끌어 옮기기.
+- 아직 안 되는 것: 패널에서 패널로 파일 끌어 옮기기. 다른 프로그램과 주고받는 것은 [파일 끌어다 놓기](#파일-끌어다-놓기)에 있습니다.
 
 The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
 
@@ -1780,7 +1780,27 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - **A log, a tool window or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
-- Not yet: dragging files.
+- Not yet: dragging files from panel to panel. For other programs see [Drag and drop](#drag-and-drop).
+
+### 파일 끌어다 놓기
+
+**넣기 (터미널 `hdir`).** 탐색기·Finder 등에서 터미널에 파일을 끌어다 놓으면 터미널이 경로를 붙여넣습니다. 파일 패널에 있을 때 붙여넣은 글이 **모두 있는 파일·폴더의 절대 경로**이면, 활성 패널의 폴더로 **복사(c) / 이동(m) / 취소(n, Esc)** 를 묻습니다(미리 골라져 있는 것은 복사, 붙여넣기와 함께 들어온 키나 창이 뜨자마자 누른 키는 답으로 치지 않습니다). 이미 그 폴더에 있는 항목이나 폴더를 자신 안으로 넣는 것은 거절합니다. 복사·이동은 F5·F6과 같은 작업 줄과 겹침 규칙을 따릅니다. 그 밖의 붙여넣기는 전처럼 키로 읽습니다. 따옴표, 역슬래시로 뗀 공백, `file://` 주소를 읽습니다. **Windows의 터미널용 `hdir`에서는 되지 않습니다**(콘솔은 붙여넣기를 키로만 알려 줍니다). `hdir-gui`를 쓰세요.
+
+**넣기 (`hdir-gui`).** 창에 파일을 끌어다 놓으면 같은 것을 묻습니다. 놓은 자리와 상관없이 활성 패널의 폴더가 대상입니다. Linux Wayland에서는 창이 끌어다 놓기를 받지 못합니다(X11은 됨).
+
+**끌어내기 (`hdir-gui`, Windows만).** 로컬 패널의 파일 줄에서 왼쪽 단추를 누른 채 창 밖으로 끌면 다른 프로그램에 놓을 수 있습니다. **복사만 됩니다**(다른 프로그램이 원본을 옮기거나 지울 수 없습니다). 네트워크 드라이브·공유 폴더의 파일은 끌어낼 수 없습니다. Space로 선택한 줄을 잡으면 선택한 것 전부, 아니면 잡은 줄 하나입니다. `..`은 끌 수 없습니다. 끄는 중에 Esc나 오른쪽 단추를 누르면 그만둡니다. macOS와 Linux에서는 아직 안 됩니다.
+
+원격(SSH) 패널, 압축 파일 안, 휴지통 보기, 찾기 결과 목록에는 끌어다 놓을 수 없고, 거기서 끌어낼 수도 없습니다.
+
+### Drag and drop
+
+**In, terminal `hdir`.** Dropping files from Explorer, Finder or a file manager onto the terminal pastes their paths. On a file panel, a paste that is **nothing but absolute paths of existing files and folders** asks whether to **copy (c), move (m) or cancel (n, Esc)** them into the active panel's folder (Copy is preselected, and keys that come with the paste or right after the question opens answer nothing). Items already in that folder, or a folder dropped into itself, are refused. It uses the job queue and conflict rules of F5 and F6. Any other paste is read as keys, as before. Quotes, backslash-escaped spaces and `file://` addresses are understood. **It does not work in the terminal `hdir` on Windows** (the console only reports a paste as keys); use `hdir-gui`.
+
+**In, `hdir-gui`.** Dropping files onto the window asks the same. The target is the active panel's folder wherever they are dropped. Under Linux Wayland the window gets no drops (X11 does).
+
+**Out, `hdir-gui` on Windows only.** Drag a file row of a local panel out of the window with the left button to drop it on another program. **It is always a copy**: the other program cannot move the originals away. Files on a network drive or share cannot be dragged out. A row selected with Space takes the whole selection, another row only itself; `..` is never taken. Esc or the right button gives up. Not yet on macOS and Linux.
+
+Remote (SSH) panels, archives, the trash view and find-results lists take no drops and give no drags.
 
 ### 창에서 프로그램 쓰기
 
