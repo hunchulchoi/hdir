@@ -601,3 +601,349 @@ fn pattern_select_only_reaches_what_the_filter_shows() {
     press(&mut app, KeyCode::Esc); // nothing open: harmless
     assert_eq!(app.panels[0].filter(), Some("md"));
 }
+
+#[test]
+fn filter_tab_cycles_all_unfiltered_entries_restores_on_esc_and_guards_enter() {
+    let t = tempfile::tempdir().unwrap();
+    for name in ["alpha_1.txt", "alpha_2.txt", "alpha_3.txt", ".alpha_hidden"] {
+        fs::write(t.path().join(name), b"x").unwrap();
+    }
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    app.term_width = 180;
+    app.term_height = 40;
+    app.panels[0].show_hidden = false;
+    app.panels[0].reload();
+
+    // Open Ctrl+F and type "al"
+    ctrl_f(&mut app);
+    type_text(&mut app, "al");
+    assert_eq!(app.panels[0].filter(), Some("al"));
+
+    // Shift+Tab without an open list does nothing and does not change panel/input
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "al");
+    assert!(app.filter_complete.is_none());
+
+    // Tab 1: expands common beginning "alpha_" and opens candidate list
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_");
+    assert!(app.filter_complete.is_some());
+    // Hidden file must NOT be offered when show_hidden == false
+    let items = &app.filter_completion_view(false).unwrap().0;
+    assert_eq!(items.len(), 3, "only 3 visible alpha files: {items:?}");
+
+    // Tab 2, 3, 4, 5: cycles alpha_1 -> alpha_2 -> alpha_3 -> alpha_1 (proving
+    // completion reads the whole unfiltered listing, not what preview narrowed!)
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_1.txt");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_2.txt");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_3.txt");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_1.txt");
+
+    // Shift+Tab goes backward -> alpha_3.txt
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_3.txt");
+
+    // First Esc closes the candidate list AND restores both input AND panel listing
+    press(&mut app, KeyCode::Esc);
+    assert!(app.filter_complete.is_none());
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "al");
+    assert_eq!(app.panels[0].filter(), Some("al"));
+    assert_eq!(
+        app.panels[0]
+            .entries
+            .iter()
+            .filter(|e| e.kind != EntryKind::Parent)
+            .count(),
+        3
+    );
+
+    // Tab again -> Enter accepts choice & closes list WITHOUT committing filter!
+    press(&mut app, KeyCode::Tab); // alpha_
+    press(&mut app, KeyCode::Tab); // alpha_1.txt
+    assert!(app.filter_complete.is_some());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.filter_complete.is_none());
+    assert!(
+        app.filter_input.is_some(),
+        "Enter with open list must not commit filter yet"
+    );
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "alpha_1.txt");
+
+    // Immediate repeat Enter within TOOK_GUARD is swallowed with a note
+    press(&mut app, KeyCode::Enter);
+    assert!(app.filter_input.is_some(), "held Enter must be swallowed");
+    assert!(app.status.is_some());
+
+    // After TOOK_GUARD elapses, Enter commits the filter
+    app.mono = || Instant::now() + Duration::from_secs(1);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.filter_input.is_none());
+    assert_eq!(app.panels[0].filter(), Some("alpha_1.txt"));
+}
+
+#[test]
+fn filter_info_column_shows_help_and_candidates_and_returns_to_normal_commands() {
+    let (_t, mut app) = files_app();
+    app.term_width = 180;
+    app.term_height = 40;
+
+    // Normal state: info column has usual file commands & leader entries
+    let normal = app.third_commands();
+    assert!(
+        normal.iter().any(|(k, _)| k.starts_with('\\')),
+        "normal info column has leader rows: {normal:?}"
+    );
+
+    // During Ctrl+F: usual commands and leader rows are gone; filter help shown
+    ctrl_f(&mut app);
+    let during = app.third_commands();
+    assert!(
+        !during.iter().any(|(k, _)| k.starts_with('\\')),
+        "no leader rows while typing filter: {during:?}"
+    );
+    assert!(during.iter().any(|(k, _)| k == "ext:"), "{during:?}");
+    assert!(during.iter().any(|(k, _)| k == "Tab"), "{during:?}");
+
+    // With candidates open, candidate rows appear at the top of the info column
+    type_text(&mut app, "ext:");
+    press(&mut app, KeyCode::Tab);
+    let with_cands = app.third_commands();
+    assert!(
+        with_cands.iter().any(|(k, _)| k == "▸"),
+        "selected candidate marker must appear in info column: {with_cands:?}"
+    );
+
+    // Narrow screen (< 180 cols, info column hidden): inline hint on status line
+    app.term_width = 80;
+    press(&mut app, KeyCode::Tab);
+    assert!(
+        app.status.as_deref().is_some_and(|s| s.contains('[')),
+        "narrow screen must show inline candidate hint: {:?}",
+        app.status
+    );
+
+    // Closing filter restores normal info column commands
+    press(&mut app, KeyCode::Esc); // close candidates
+    press(&mut app, KeyCode::Esc); // clear filter
+    assert!(app.filter_input.is_none());
+    let after = app.third_commands();
+    assert!(
+        after.iter().any(|(k, _)| k.starts_with('\\')),
+        "normal commands restored: {after:?}"
+    );
+}
+
+#[test]
+fn select_pattern_dialog_tab_replaces_initial_star_and_other_dialogs_are_untouched() {
+    let (_t, mut app) = files_app();
+    app.term_width = 180;
+    app.term_height = 40;
+
+    // `+` opens with `*`, info column switches to filter help
+    press(&mut app, KeyCode::Char('+'));
+    let rows = app.third_commands();
+    assert!(rows.iter().any(|(k, _)| k == "ext:"), "{rows:?}");
+    assert!(!rows.iter().any(|(k, _)| k == "↑↓"));
+
+    // Tab right after opening replaces `*` with first candidate (`ext:`)
+    press(&mut app, KeyCode::Tab);
+    assert!(app.filter_complete.is_some());
+    assert!(matches!(
+        app.dialog,
+        Some((Dialog::Input { ref value, .. }, PendingAction::SelectPattern { select: true }))
+            if value == "ext:"
+    ));
+
+    // Enter accepts choice without submitting `+` dialog
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_some());
+    assert!(app.filter_complete.is_none());
+
+    // Esc closes `+` dialog
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+
+    // Other input dialogs (e.g. F7 Mkdir) are NOT intercepted by filter completion
+    press(&mut app, KeyCode::F(7));
+    press(&mut app, KeyCode::Tab);
+    assert!(app.filter_complete.is_none());
+}
+
+#[test]
+fn refresh_removing_file_closes_open_completion_and_works_on_remote_archive_list_and_two_panels() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("foo_a.txt"), b"1").unwrap();
+    fs::write(t.path().join("foo_b.txt"), b"2").unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    fs::write(other_dir.path().join("bar.txt"), b"3").unwrap();
+    let mut app = App::new(t.path().to_path_buf(), other_dir.path().to_path_buf());
+
+    // 1. Refresh removing chosen file while list is open closes completion via sync_filter
+    ctrl_f(&mut app);
+    type_text(&mut app, "foo_");
+    press(&mut app, KeyCode::Tab);
+    assert!(app.filter_complete.is_some());
+    fs::remove_file(t.path().join("foo_a.txt")).unwrap();
+    app.panels[0].reload();
+    app.sync_filter();
+    assert!(
+        app.filter_complete.is_none(),
+        "listing change must close open completion list"
+    );
+
+    // 2. Switching focus to the other panel closes filter input & completion (filter belongs to panel 0)
+    press(&mut app, KeyCode::Esc);
+    ctrl_f(&mut app);
+    type_text(&mut app, "foo");
+    app.active = 1;
+    app.sync_filter();
+    assert!(app.filter_input.is_none());
+    assert!(app.filter_complete.is_none());
+    app.active = 0;
+
+    // 3. Archive, search list, and remote panels complete from their in-memory entries
+    app.panels[0].clear_filter();
+    app.panels[0].feed_list(
+        std::sync::Arc::new(crate::feed::ListSession {
+            id: 1,
+            root: t.path().to_path_buf(),
+            query: "foo".into(),
+            capped: false,
+            back_focus: None,
+        }),
+        vec![crate::panel::Entry {
+            name: "sub/list_hit.rs".into(),
+            os_name: "sub/list_hit.rs".into(),
+            kind: crate::panel::EntryKind::File,
+            size: 10,
+            modified: None,
+            mode: 0o644,
+            hidden: false,
+            extra: Default::default(),
+        }],
+    );
+    ctrl_f(&mut app);
+    type_text(&mut app, "ext:");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "ext:rs");
+    press(&mut app, KeyCode::Esc);
+
+    // Archive panel (in-memory entries)
+    let zip_path = t.path().join("arc.zip");
+    fs::write(&zip_path, b"").unwrap();
+    let arch = std::sync::Arc::new(crate::archive_io::ArchiveSession::new(
+        zip_path,
+        crate::archive::Kind::Zip,
+    ));
+    app.panels[0].location = Location::Archive(arch);
+    app.panels[0].entries = vec![crate::panel::Entry {
+        name: "inside.toml".into(),
+        os_name: "inside.toml".into(),
+        kind: crate::panel::EntryKind::File,
+        size: 5,
+        modified: None,
+        mode: 0o644,
+        hidden: false,
+        extra: Default::default(),
+    }];
+    ctrl_f(&mut app);
+    type_text(&mut app, "ins");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "inside.toml");
+    press(&mut app, KeyCode::Esc);
+
+    // Remote panel (in-memory entries, zero SSH calls)
+    struct DummySsh;
+    impl crate::session::Cmd for DummySsh {
+        fn run(&self, _: &[std::ffi::OsString]) -> crate::session::CmdOutput {
+            panic!("completion must not call ssh");
+        }
+        fn run_interactive(&self, _: &[std::ffi::OsString]) -> crate::session::CmdOutput {
+            panic!("completion must not call ssh");
+        }
+    }
+    let sess = std::sync::Arc::new(crate::session::RemoteSession::new(
+        "srv".into(),
+        crate::remote::SshTarget {
+            host: "example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+        crate::remote::RemoteOs::Linux,
+        crate::remote::ScpMode::Sftp,
+        std::sync::Arc::new(DummySsh),
+    ));
+    app.panels[0].location = Location::Remote(sess);
+    app.panels[0].entries = vec![crate::panel::Entry {
+        name: "remote_cfg.yaml".into(),
+        os_name: "remote_cfg.yaml".into(),
+        kind: crate::panel::EntryKind::File,
+        size: 5,
+        modified: None,
+        mode: 0o644,
+        hidden: false,
+        extra: Default::default(),
+    }];
+    ctrl_f(&mut app);
+    type_text(&mut app, "rem");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "remote_cfg.yaml");
+}
+
+#[test]
+fn middle_file_replacement_closes_completion_and_hangul_mid_cursor_keeps_tail() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), b"1").unwrap();
+    fs::write(t.path().join("b.txt"), b"2").unwrap();
+    fs::write(t.path().join("c.txt"), b"3").unwrap();
+    fs::write(t.path().join("한글파일.txt"), b"4").unwrap();
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+
+    // Middle file replaced (same count, same first & last) -> listing_gen changes -> closes list
+    ctrl_f(&mut app);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.filter_complete.is_some());
+    fs::remove_file(t.path().join("b.txt")).unwrap();
+    fs::write(t.path().join("b2.txt"), b"2").unwrap();
+    app.panels[0].reload();
+    app.sync_filter();
+    assert!(
+        app.filter_complete.is_none(),
+        "replacing a middle file with same count must close completion"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Hangul before cursor keeps the tail after cursor
+    ctrl_f(&mut app);
+    type_text(&mut app, "한글꼬리");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "한글파일.txt꼬리");
+    press(&mut app, KeyCode::Esc);
+
+    // Tail deduplication holds through Tab cycling and Esc restores original
+    fs::write(t.path().join("fo_1.txt"), b"1").unwrap();
+    fs::write(t.path().join("fo_2.txt"), b"2").unwrap();
+    app.panels[0].reload();
+    ctrl_f(&mut app);
+    type_text(&mut app, "fo_1.txt");
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Left); // fo‸_1.txt
+    }
+    press(&mut app, KeyCode::Tab); // common "fo_" does not duplicate "_"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 3);
+    press(&mut app, KeyCode::Tab); // "fo_1.txt" does not duplicate "_1.txt"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 8);
+    press(&mut app, KeyCode::Tab); // "fo_2.txt" keeps non-matching "_1.txt"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_2.txt_1.txt");
+    press(&mut app, KeyCode::Esc); // Esc restores original text and cursor
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 2);
+}

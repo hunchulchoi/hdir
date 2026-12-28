@@ -66,6 +66,7 @@ pub mod favmark;
 pub mod favsync;
 pub mod feed;
 pub mod fetcher;
+pub mod filter_complete;
 pub mod follow;
 pub mod follow_remote;
 pub mod follow_src;

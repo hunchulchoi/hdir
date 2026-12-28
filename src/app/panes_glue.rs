@@ -185,8 +185,37 @@ impl App {
         }
     }
 
+    /// Available inner row height of the commands box in the info column.
+    fn third_cmd_inner_height(&self) -> Option<usize> {
+        if self.term_height == 0 {
+            return None;
+        }
+        let col_h = usize::from(self.term_height).saturating_sub(4);
+        let commands_only = self.quick_view || self.third_remote();
+        let cmd_box_h = if commands_only {
+            col_h
+        } else {
+            col_h.saturating_sub(col_h / 3)
+        };
+        Some(cmd_box_h.saturating_sub(2))
+    }
+
     /// The `(key, label)` rows of the info column.
     pub(super) fn third_commands(&self) -> Vec<(String, String)> {
+        if self.filter_input.is_some() {
+            return crate::third::filter_help_rows(
+                false,
+                self.filter_completion_view(false),
+                self.third_cmd_inner_height(),
+            );
+        }
+        if matches!(self.dialog, Some((_, PendingAction::SelectPattern { .. }))) {
+            return crate::third::filter_help_rows(
+                true,
+                self.filter_completion_view(true),
+                self.third_cmd_inner_height(),
+            );
+        }
         crate::third::context_commands(
             &self.settings.keymap,
             &self.settings.leader,
