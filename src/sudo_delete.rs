@@ -221,7 +221,7 @@ mod unix {
     /// was not recorded as it was listed, or whose disk keeps no creation
     /// times: an inode number alone can come back on a newer file.
     pub fn encode(t: &Target) -> Option<String> {
-        let r = t.record.as_ref().filter(|_| !t.listing_stale)?;
+        let r = t.record.as_ref().ok().filter(|_| !t.listing_stale)?;
         let kind = match t.kind {
             Kind::File => 'f',
             Kind::Dir => 'd',
@@ -265,7 +265,7 @@ mod unix {
         let t = Target {
             path,
             kind,
-            record: Some(Record {
+            record: Ok(Record {
                 id: FileId(dev.parse().ok()?, ino.parse().ok()?),
                 parent,
                 created,
@@ -476,7 +476,7 @@ mod unix {
         let held: Vec<(PathBuf, String)> = targets
             .iter()
             .filter_map(|t| {
-                let rec = t.record.as_ref()?;
+                let rec = t.record.as_ref().ok()?;
                 let at = rec.parent.join(t.path.file_name()?);
                 if t.kind == Kind::Dir
                     && (is_a_home(&t.path, mac)
@@ -508,6 +508,7 @@ mod unix {
                     line(out, &crate::tr!("지움: {path}", "Deleted: {path}"));
                 }
             },
+            &mut |_| None,
         );
         for (path, why) in &report.failed {
             let kept = if report.denied.contains(path) {
@@ -553,7 +554,7 @@ mod tests {
         Target {
             path,
             kind: Kind::File,
-            record: Some(Record {
+            record: Ok(Record {
                 id: crate::permdel::FileId(16_777_234, 12_345),
                 parent: parent.into(),
                 created: Some(UNIX_EPOCH + Duration::new(1_727_000_000, 123_456_789)),
@@ -602,7 +603,7 @@ mod tests {
     #[test]
     fn an_item_without_a_record_has_no_word() {
         let mut t = item("/w/a".into(), "/w");
-        t.record = None;
+        t.record = Err(None);
         assert_eq!(encode(&t), None);
         let mut t = item("/w/a".into(), "/w");
         t.listing_stale = true;
@@ -757,7 +758,7 @@ mod tests {
             let path = self.root.join(name);
             let meta = fs::symlink_metadata(&path).unwrap();
             Target {
-                record: Some(record_of(&path, &Probe::real()).unwrap()),
+                record: Ok(record_of(&path, &Probe::real()).unwrap()),
                 kind: Kind::of_meta(&meta),
                 path,
                 listing_stale: false,

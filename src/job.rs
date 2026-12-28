@@ -35,6 +35,9 @@ pub struct DeleteSpec {
     /// What earlier jobs that did not finish worked on (see
     /// [`crate::tasks::Queue::blockers`]): a target there is left alone.
     pub blockers: crate::tasks::Blockers,
+    /// Those of the targets that a cleanup scan offered: each is checked
+    /// against it right before it goes, as before a move to the trash.
+    pub recheck: Vec<crate::cleanup::Candidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +401,8 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     let paths: Vec<PathBuf> = spec.targets.iter().map(|t| t.path.clone()).collect();
     let held = spec.blockers.stops(&paths);
     let lines = w.lines.clone();
+    let mut checker = crate::cleanup::Rechecker::default();
+    let cancelled = Arc::clone(&w.cancel);
     let done = crate::permdel::delete_all_held(
         &spec.targets,
         spec.home.as_deref(),
@@ -415,6 +420,11 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
         &mut |path, deleted| {
             let mark = if deleted { Mark::Done } else { Mark::Failed };
             lines.push(mark, path);
+        },
+        &mut |path| {
+            let offered = spec.recheck.iter().find(|c| c.path == path)?;
+            let stale = checker.recheck(offered, &cancelled).err()?;
+            Some(stale.text().to_string())
         },
     );
     w.files_done = (done.deleted.len() + done.failed.len()) as u64;
@@ -447,7 +457,8 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
         })
         .collect();
     // the records are those of the question the person answered
-    if !done.denied.is_empty() && !done.cancelled {
+    // (not for a cleanup: that delete would not check the items again)
+    if !done.denied.is_empty() && !done.cancelled && spec.recheck.is_empty() {
         let (sudo, exe, shared) = crate::sudo_delete::tools();
         report.denied = Some(Box::new(crate::sudo_delete::Denied {
             targets: spec
@@ -2295,6 +2306,7 @@ mod tests {
 
     fn delete_spec(targets: Vec<crate::permdel::Target>, home: &Path) -> DeleteSpec {
         DeleteSpec {
+            recheck: Vec::new(),
             targets,
             home: Some(home.to_path_buf()),
             system: Vec::new(),
@@ -2306,7 +2318,8 @@ mod tests {
         crate::permdel::Target {
             path: p.to_path_buf(),
             kind: crate::permdel::Kind::File,
-            record: crate::permdel::record_of(p, &crate::permdel::Probe::real()).ok(),
+            record: crate::permdel::record_of(p, &crate::permdel::Probe::real())
+                .map_err(|e| Some(e.to_string())),
             listing_stale: false,
         }
     }
@@ -2325,7 +2338,8 @@ mod tests {
             crate::permdel::Target {
                 path: sub.clone(),
                 kind: crate::permdel::Kind::Dir,
-                record: crate::permdel::record_of(&sub, &crate::permdel::Probe::real()).ok(),
+                record: crate::permdel::record_of(&sub, &crate::permdel::Probe::real())
+                    .map_err(|e| Some(e.to_string())),
                 listing_stale: false,
             },
         ];

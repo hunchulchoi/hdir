@@ -209,8 +209,9 @@ fn a_permanent_delete_through_a_link_after_a_problem_job_is_stopped_by_the_worke
     std::os::unix::fs::symlink(t.path(), &link).unwrap();
     let target = |name: &str| {
         let path = link.join(name);
-        let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
-        assert!(record.is_some());
+        let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real())
+            .map_err(|e| Some(e.to_string()));
+        assert!(record.is_ok());
         crate::permdel::Target {
             path,
             kind: crate::permdel::Kind::File,
@@ -250,8 +251,9 @@ fn a_blocked_item_that_is_also_protected_still_refuses_the_whole_batch() {
     let targets = [("adir", PermKind::Dir), ("f.txt", PermKind::File)]
         .map(|(name, kind)| {
             let path = link.join(name);
-            let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
-            assert!(record.is_some());
+            let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real())
+                .map_err(|e| Some(e.to_string()));
+            assert!(record.is_ok());
             crate::permdel::Target {
                 path,
                 kind,
@@ -278,8 +280,9 @@ fn purge_with(app: &mut App, cursor: &str, more: &[(PathBuf, PermKind)]) {
         panic!("no permanent-delete dialog");
     };
     for (path, kind) in more {
-        let record = crate::permdel::record_of(path, &crate::permdel::Probe::real()).ok();
-        assert!(record.is_some());
+        let record = crate::permdel::record_of(path, &crate::permdel::Probe::real())
+            .map_err(|e| Some(e.to_string()));
+        assert!(record.is_ok());
         targets.push(crate::permdel::Target {
             path: path.clone(),
             kind: *kind,
@@ -378,7 +381,8 @@ fn ask_purge(app: &mut App, cursor: &str, instead: &[PathBuf]) -> Vec<String> {
             .map(|path| crate::permdel::Target {
                 path: path.clone(),
                 kind: PermKind::File,
-                record: crate::permdel::record_of(path, &crate::permdel::Probe::real()).ok(),
+                record: crate::permdel::record_of(path, &crate::permdel::Probe::real())
+                    .map_err(|e| Some(e.to_string())),
                 listing_stale: false,
             })
             .collect();
@@ -673,7 +677,7 @@ fn the_paths_are_the_ones_when_the_dialog_opened() {
         vec![crate::permdel::Target {
             path: root.join("f.txt"),
             kind: crate::permdel::Kind::File,
-            record: None,
+            record: Err(None),
             listing_stale: false,
         }]
     );
@@ -849,7 +853,8 @@ fn hooked_job(
         .map(|n| crate::permdel::Target {
             path: root.join(n),
             kind: crate::permdel::Kind::File,
-            record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real()).ok(),
+            record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real())
+                .map_err(|e| Some(e.to_string())),
             listing_stale: false,
         })
         .collect();
@@ -1359,8 +1364,9 @@ fn a_late_record_never_attaches_to_a_later_dialog() {
     let tg = targets(&app);
     assert_eq!(tg.len(), 1);
     assert_eq!(tg[0].path.file_name().unwrap(), "g.txt");
-    let want = crate::permdel::record_of(&tg[0].path, &crate::permdel::Probe::real()).ok();
-    assert!(want.is_some() && tg[0].record == want, "{:?}", tg[0].record);
+    let want = crate::permdel::record_of(&tg[0].path, &crate::permdel::Probe::real())
+        .map_err(|e| Some(e.to_string()));
+    assert!(want.is_ok() && tg[0].record == want, "{:?}", tg[0].record);
     assert!(t.path().join("f.txt").exists());
 }
 
@@ -1372,7 +1378,7 @@ fn many_selected_items_each_get_a_record() {
     calm(&mut app);
     let tg = targets(&app);
     assert_eq!(tg.len(), 5);
-    assert!(tg.iter().all(|t| t.record.is_some()), "{tg:?}");
+    assert!(tg.iter().all(|t| t.record.is_ok()), "{tg:?}");
 }
 
 #[test]
@@ -1384,12 +1390,21 @@ fn an_item_whose_record_failed_is_refused_and_the_others_still_go() {
     fs::remove_file(t.path().join("f.txt")).unwrap(); // gone before it is looked at
     release.store(true, Ordering::SeqCst);
     calm(&mut app);
-    assert!(targets(&app).iter().any(|t| t.record.is_none()));
+    assert!(targets(&app).iter().any(|t| t.record.is_err()));
     press(&mut app, KeyCode::Char('y'));
     calm(&mut app);
     press(&mut app, KeyCode::Enter);
     wait_job(&mut app);
     assert!(!t.path().join("g.txt").exists());
+    // why it could not be looked at is told, not thrown away
+    assert!(
+        app.status
+            .as_deref()
+            .unwrap()
+            .contains("항목을 확인하지 못함"),
+        "{:?}",
+        app.status
+    );
     assert!(
         app.status.as_deref().unwrap().contains("실패 1개"),
         "{:?}",
@@ -2390,4 +2405,358 @@ fn a_reload_under_the_open_question_does_not_change_what_is_deleted() {
     assert!(!root.join("f.txt").exists());
     assert!(root.join("new.txt").exists(), "never confirmed");
     assert!(root.join("g.txt").exists());
+}
+
+// ---- HDIR-459: no trash there, so ask ----
+
+/// F8 on `names`, where the trash answers `why` for those of `refused`.
+fn f8_refused(app: &mut App, fake: &Fake, names: &[&str], refused: &[(&str, String)]) {
+    let cwd = app.panels[0].cwd.clone();
+    for (name, why) in refused {
+        fake.fail_paths
+            .lock()
+            .unwrap()
+            .insert(cwd.join(name), why.clone());
+    }
+    select_names(app, names);
+    use_fake_time(app);
+    press(app, KeyCode::F(8));
+    press(app, KeyCode::Enter);
+    wait_idle(app);
+    app.tick();
+}
+
+fn no_bin() -> String {
+    crate::recycle::no_trash_on_network()
+}
+
+const THREE: [&str; 3] = ["f.txt", "g.txt", "한글 파일.txt"];
+
+fn refused_two() -> [(&'static str, String); 3] {
+    [
+        ("f.txt", no_bin()),
+        ("g.txt", "in use".to_string()),
+        ("한글 파일.txt", no_bin()),
+    ]
+}
+
+fn target_names(app: &App) -> Vec<String> {
+    let mut names: Vec<String> = targets(app)
+        .iter()
+        .map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn what_has_no_trash_is_asked_about_and_nothing_else() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    let (_, message, danger) = confirm_parts(&app);
+    assert!(danger);
+    assert!(matches!(
+        app.dialog,
+        Some((Dialog::Choice { selected: 1, .. }, _))
+    ));
+    assert!(
+        message[0].contains("2개") && message[0].contains("영구 삭제할까요"),
+        "{message:?}"
+    );
+    assert_eq!(target_names(&app), ["f.txt", "한글 파일.txt"]);
+    assert!(!app.fail_box.is_empty(), "the report stays behind it");
+}
+
+#[test]
+fn a_bare_enter_on_that_question_leaves_the_items() {
+    let (t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    calm(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert!(app.dialog.is_none() && app.job.is_none());
+    for name in THREE {
+        assert!(t.path().join(name).exists(), "{name}");
+    }
+    assert!(!app.fail_box.is_empty());
+}
+
+#[test]
+fn saying_yes_deletes_exactly_those_with_no_second_question() {
+    let (t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    calm(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+    later(1000);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none(), "{:?}", app.dialog);
+    wait_idle(&mut app);
+    assert!(!t.path().join("f.txt").exists());
+    assert!(!t.path().join("한글 파일.txt").exists());
+    assert!(t.path().join("g.txt").exists());
+}
+
+#[test]
+fn keys_typed_as_the_question_comes_do_not_answer_it() {
+    let (t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    let start = Instant::now();
+    while !app.perm_ready() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no records");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    assert!(t.path().join("f.txt").exists());
+    assert!(matches!(
+        app.dialog,
+        Some((Dialog::Choice { selected: 1, .. }, _))
+    ));
+}
+
+#[test]
+fn other_failures_are_only_reported() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(
+        &mut app,
+        &fake,
+        &["f.txt"],
+        &[("f.txt", "in use".to_string())],
+    );
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn the_question_waits_for_one_that_is_already_up() {
+    let (_t, _h, mut app, fake) = env();
+    let release = Arc::new(AtomicBool::new(false));
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&release));
+    let cwd = app.panels[0].cwd.clone();
+    fake.fail_paths
+        .lock()
+        .unwrap()
+        .insert(cwd.join("f.txt"), no_bin());
+    select_names(&mut app, &["f.txt"]);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::F(7));
+    release.store(true, Ordering::SeqCst);
+    wait_idle(&mut app);
+    app.tick();
+    assert!(
+        matches!(app.dialog, Some((Dialog::Input { .. }, _))),
+        "{:?}",
+        app.dialog
+    );
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert_eq!(target_names(&app), ["f.txt"]);
+}
+
+fn boxed(app: &App) -> String {
+    app.fail_box
+        .waiting()
+        .flat_map(|f| std::iter::once(f.summary.clone()).chain(f.details.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn what_is_asked_about_is_not_in_the_failure_box_too() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    let said = boxed(&app);
+    assert!(
+        said.contains("g.txt") && said.contains("실패 1개"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("f.txt") && !said.contains("한글 파일.txt"),
+        "{said}"
+    );
+}
+
+#[test]
+fn nothing_but_questions_makes_no_failure_box() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &["f.txt"], &[("f.txt", no_bin())]);
+    assert!(app.fail_box.is_empty(), "{}", boxed(&app));
+    assert_eq!(target_names(&app), ["f.txt"]);
+}
+
+#[test]
+fn saying_no_tells_that_the_items_stay() {
+    for code in [KeyCode::Enter, KeyCode::Esc] {
+        let (t, _h, mut app, fake) = env();
+        f8_refused(&mut app, &fake, &THREE, &refused_two());
+        calm(&mut app);
+        press(&mut app, code);
+        assert!(app.dialog.is_none());
+        let status = app.status.clone().unwrap();
+        assert!(
+            status.contains("2개") && status.contains("그대로 두었"),
+            "{status}"
+        );
+        assert!(t.path().join("f.txt").exists());
+    }
+}
+
+#[test]
+fn the_question_speaks_of_windows_only_on_windows() {
+    use crate::app::delete_glue::{purge_left, purge_question};
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        for said in [purge_question(2, true), purge_left(2, true)] {
+            assert!(said.contains("Windows가 휴지통에 넣지 않는 항목"), "{said}");
+        }
+        let said = purge_question(2, false);
+        assert!(said.contains("휴지통에 넣지 못한 항목 2개"), "{said}");
+        assert!(said.contains("영구 삭제할까요"), "{said}");
+    });
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        for said in [purge_question(2, true), purge_left(2, true)] {
+            let want = "Windows would not put in the Recycle Bin";
+            assert!(said.contains(want), "{said}");
+        }
+        for windows in [true, false] {
+            for said in [purge_question(2, windows), purge_left(2, windows)] {
+                assert!(!said.contains("no trash"), "{said}");
+                assert!(!said.contains(" here"), "{said}");
+                assert_eq!(said.contains("Windows"), windows, "{said}");
+            }
+        }
+    });
+}
+
+/// F8 on `name` while its trash job is held: the question for it comes later.
+fn f8_held(app: &mut App, fake: &Fake, name: &str) -> Arc<AtomicBool> {
+    let release = Arc::new(AtomicBool::new(false));
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&release));
+    let cwd = app.panels[0].cwd.clone();
+    let mut fail = fake.fail_paths.lock().unwrap();
+    fail.insert(cwd.join(name), no_bin());
+    drop(fail);
+    use_fake_time(app);
+    cursor_to(app, name);
+    press(app, KeyCode::F(8));
+    press(app, KeyCode::Enter);
+    release
+}
+
+fn finish_held(app: &mut App, release: &AtomicBool) {
+    release.store(true, Ordering::SeqCst);
+    wait_idle(app);
+    app.tick();
+}
+
+#[test]
+fn the_question_says_where_items_of_another_folder_are() {
+    let (t, _h, mut app, fake) = env();
+    let release = f8_held(&mut app, &fake, "한글 파일.txt");
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert!(app.panels[0].cwd.ends_with("adir"));
+    finish_held(&mut app, &release);
+    let (_, message, _) = confirm_parts(&app);
+    let folder = t.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        message[1].starts_with("위치: ") && message[1].ends_with(&folder),
+        "{message:?}"
+    );
+    assert_eq!(message[2], "한글 파일.txt");
+}
+
+#[test]
+fn items_of_two_jobs_are_one_question_that_says_where_each_is() {
+    let (_t, _h, mut app, fake) = env();
+    let release = f8_held(&mut app, &fake, "f.txt");
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let inner = app.panels[0].cwd.join("inner.txt");
+    fake.fail_paths.lock().unwrap().insert(inner, no_bin());
+    cursor_to(&mut app, "inner.txt");
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    finish_held(&mut app, &release);
+    assert_eq!(target_names(&app), ["f.txt", "inner.txt"]);
+    let (_, message, _) = confirm_parts(&app);
+    let inside = std::path::Path::new("adir").join("inner.txt");
+    let inside = inside.display().to_string();
+    assert!(message.iter().any(|l| l.ends_with(&inside)), "{message:?}");
+    let root = std::path::Path::new("f.txt").display().to_string();
+    assert!(
+        message.iter().any(|l| l.ends_with(&root) && l != "f.txt"),
+        "{message:?}"
+    );
+}
+
+#[test]
+fn another_file_under_the_name_of_an_offered_one_is_not_deleted() {
+    let (t, _h, mut app, fake) = env();
+    let release = f8_held(&mut app, &fake, "f.txt");
+    press(&mut app, KeyCode::F(7));
+    finish_held(&mut app, &release);
+    let new = t.path().join("new");
+    fs::write(&new, "another, and longer").unwrap();
+    fs::rename(&new, t.path().join("f.txt")).unwrap();
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    assert_eq!(target_names(&app), ["f.txt"]);
+    calm(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+    later(1000);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none(), "{:?}", app.dialog);
+    wait_idle(&mut app);
+    app.tick();
+    let kept = fs::read_to_string(t.path().join("f.txt")).unwrap();
+    assert_eq!(kept, "another, and longer");
+    assert!(boxed(&app).contains("목록이 오래됨"), "{}", boxed(&app));
+}
+
+/// The yes to the question covers the job that refused, and no other.
+#[test]
+fn another_job_that_did_not_finish_still_asks_again() {
+    let (t, _h, mut app, fake) = env();
+    failed_copy_of(&mut app, "f.txt");
+    let path = app.panels[0].cwd.join("f.txt");
+    fake.fail_paths.lock().unwrap().insert(path, no_bin());
+    use_fake_time(&mut app);
+    cursor_to(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    // the move to the trash asks about the failed copy itself
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    app.tick();
+    assert_eq!(target_names(&app), ["f.txt"]);
+    calm(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+    later(1000);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(
+            app.dialog,
+            Some((_, PendingAction::DeletePermanentAfterProblem { .. }))
+        ),
+        "{:?}",
+        app.dialog
+    );
+    assert!(t.path().join("f.txt").exists());
+}
+
+/// What stayed is not in the failure box, so the question says why.
+#[test]
+fn the_question_says_what_stopped_a_network_item() {
+    let (_t, _h, mut app, fake) = env();
+    let cause = "final path: Access is denied. (os error 5)";
+    let why = format!("{} (원인: {cause})", no_bin());
+    f8_refused(&mut app, &fake, &["f.txt"], &[("f.txt", why)]);
+    let (_, message, _) = confirm_parts(&app);
+    assert_eq!(message[1], "f.txt");
+    assert_eq!(message.last().unwrap(), &format!("원인: {cause}"));
 }

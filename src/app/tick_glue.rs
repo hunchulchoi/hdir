@@ -80,6 +80,7 @@ impl App {
             | self.tick_git()
             | self.tick_git_write()
             | self.tick_cleanup()
+            | self.tick_purge_offer()
             | self.tick_update()
             | self.tick_hints()
             | self.tick_shell()
@@ -250,6 +251,7 @@ impl App {
                     .collect();
                 let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
                 self.follow_removed(None, &asked);
+                let to_ask = self.note_no_trash(&results, queued);
                 let ok = done.len();
                 let first = failed
                     .first()
@@ -308,10 +310,11 @@ impl App {
                                 .push(crate::tr!("외 {more}개", "and {more} more"));
                         }
                     }
-                } else if !failed.is_empty() {
-                    let n = failed.len();
-                    let details = failed
-                        .iter()
+                } else if failed.iter().any(|(p, _)| !to_ask.contains(p)) {
+                    // those the question is about are not told twice
+                    let others = || failed.iter().filter(|(p, _)| !to_ask.contains(p));
+                    let n = others().count();
+                    let details = others()
                         .filter_map(|(p, r)| {
                             let why = r.as_ref().err()?;
                             Some(format!("{}: {why}", p.display()))
