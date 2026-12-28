@@ -849,3 +849,126 @@ fn watch_app_waits_while_a_full_screen_page_is_open() {
         },
     );
 }
+
+// ---- HDIR-471: the reload command and the network setting
+
+const RELOAD_KEY: &str = "[keys.bind]\nreload = [\"Ctrl+B\"]\n";
+
+/// `env` set up from `cfg`, without watching, the cursor on b.txt,
+/// a.txt selected and a file made behind hdir's back.
+fn stale_env(cfg: &TempDir) -> Env {
+    let mut e = env();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    cursor_to(&mut e.app, "b.txt");
+    e.app.panels[0].selected.insert("a.txt".into());
+    fs::write(e.left.join("new 한글 '.txt"), "n").unwrap();
+    e
+}
+
+fn assert_reloaded(e: &Env) {
+    let p = &e.app.panels[0];
+    assert!(p.entries.iter().any(|x| x.name == "new 한글 '.txt"));
+    assert_eq!(p.current().unwrap().name, "b.txt");
+    assert!(p.selected.contains(std::ffi::OsStr::new("a.txt")));
+}
+
+#[test]
+fn reload_key_reads_the_active_panel_again_and_keeps_cursor_and_selection() {
+    let cfg = config_with(RELOAD_KEY);
+    let mut e = stale_env(&cfg);
+    let before = e.loads();
+    press_mods(&mut e.app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    e.settle();
+    assert_eq!(e.loads(), before + 1, "the active panel only");
+    assert_reloaded(&e);
+}
+
+#[test]
+fn reload_is_on_ctrl_f5_without_any_setting() {
+    let cfg = config_with("");
+    let mut e = stale_env(&cfg);
+    press_mods(&mut e.app, KeyCode::F(5), KeyModifiers::CONTROL);
+    assert!(e.app.dialog.is_none(), "not the copy of F5");
+    e.settle();
+    assert_reloaded(&e);
+}
+
+#[test]
+fn reload_keeps_the_quick_filter() {
+    let cfg = config_with(RELOAD_KEY);
+    let mut e = env();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    e.app.panels[0].set_filter("txt");
+    fs::write(e.left.join("new.txt"), "n").unwrap();
+    fs::write(e.left.join("other.md"), "n").unwrap();
+    press_mods(&mut e.app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    e.settle();
+    let names: Vec<_> = e.app.panels[0].entries.iter().map(|x| &x.name).collect();
+    assert!(names.iter().any(|n| *n == "new.txt"), "{names:?}");
+    assert!(!names.iter().any(|n| *n == "other.md"), "{names:?}");
+}
+
+#[test]
+fn reload_is_in_the_palette() {
+    let cfg = config_with("");
+    let mut e = stale_env(&cfg);
+    press_mods(&mut e.app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    for c in "reload".chars() {
+        press(&mut e.app, KeyCode::Char(c));
+    }
+    let shown = e.app.palette.as_ref().expect("open").rows_shown();
+    assert_eq!(shown[0].action, Action::Reload);
+    press(&mut e.app, KeyCode::Enter);
+    e.settle();
+    assert_reloaded(&e);
+}
+
+#[test]
+fn reload_is_in_the_f9_menu() {
+    let cfg = config_with("");
+    let mut e = stale_env(&cfg);
+    press(&mut e.app, KeyCode::F(9));
+    for _ in 0..MENU_REFRESH {
+        press(&mut e.app, KeyCode::Down);
+    }
+    press(&mut e.app, KeyCode::Enter);
+    e.settle();
+    assert_reloaded(&e);
+}
+
+#[test]
+fn reload_does_not_replace_a_folder_change_in_flight() {
+    let cfg = config_with(RELOAD_KEY);
+    let mut e = env();
+    let sub = e.left.join("sub");
+    fs::create_dir(&sub).unwrap();
+    e.app.reload_panel(0, None);
+    e.settle();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    cursor_to(&mut e.app, "sub");
+    let gate = gate_loader(&mut e.app);
+    let held = gate.lock().unwrap();
+    press(&mut e.app, KeyCode::Enter);
+    press_mods(&mut e.app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    drop(held);
+    e.settle();
+    assert_eq!(e.app.panels[0].cwd, sub);
+}
+
+#[test]
+fn watch_app_the_network_settings_reach_the_watcher() {
+    let cfg = config_with("auto_refresh_network_seconds = 30\n");
+    let mut e = env();
+    e.app.tick();
+    let shared = e.fake.interval().expect("handed to the watcher");
+    assert_eq!(shared.base(), Duration::from_secs(5));
+    e.fake.clear_calls();
+    e.app.configure(Some(cfg.path().to_path_buf()), None);
+    e.app.tick();
+    assert_eq!(shared.base(), Duration::from_secs(30));
+    let calls = e.fake.calls();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("unwatch")),
+        "no watch is made again: {calls:?}"
+    );
+}

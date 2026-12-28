@@ -324,6 +324,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `~` | 홈 폴더로 (서버 패널은 그 서버의 홈, 압축 파일 안에서는 나가서 로컬 홈) | | |
 | Ctrl+G | 경로를 입력해 바로 이동. 파일 경로면 그 폴더로 가서 커서를 파일에 둠 (`~`·상대 경로·따옴표·`file://` 가능, 서버 패널은 서버의 경로, 없는 이름은 폴더만 열고 `없음: 이름`, 숨김 파일이면 이 패널의 숨김 표시를 켬). 명령줄 `cd 파일경로`도 같음. Windows에서 `D:폴더`는 패널이 그 드라이브에 있으면 지금 폴더에서, 아니면 그 드라이브의 최상위에서 찾고, `\폴더`는 패널의 드라이브에서 찾음 | | |
 | Ctrl+Z | 되돌리기 | Ctrl+T | 클래식/개발자 모드 |
+| Ctrl+F5 | [패널 새로 고침](#설정) (활성 패널의 폴더를 다시 읽기) | | |
 | Alt+I / Alt+Enter | 속성 보기 (커서 항목) | | |
 | Shift+Enter / Ctrl+O | 연결 프로그램 선택 | `:` | 명령줄 |
 | Alt+F1 / Alt+F2 | 왼쪽/오른쪽 패널 위치 (로컬·드라이브·서버) | Esc | 진행 중인 작업 취소 |
@@ -410,7 +411,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `U` | 업데이트 | `Q` | 이동 없이 종료 |
 | `W` | [다시 시작](#hdir-다시-시작) | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
@@ -1178,7 +1179,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 ### Git 상태 표시
 
-패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all --no-renames -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 새로 고침 키)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
+패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all --no-renames -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 패널 새로 고침)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
 
 | 표시 | 뜻 |
 |---|---|
@@ -1322,7 +1323,13 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 
 `failure_log`는 실패 기록을 남길지 정합니다. `true`(기본) 또는 `false`이며, 다른 값은 경고하고 `true`를 씁니다. 자세한 것은 위 "실패 기록"을 보세요.
 
-`auto_refresh`는 패널이 보여 주는 로컬 폴더를 감시해, hdir 밖에서 파일이 생기거나 바뀌거나 지워지면 잠시(약 0.2초) 조용해진 뒤 그 패널을 다시 읽습니다. 커서·선택·빠른 필터는 그대로 유지됩니다. 기본은 `true`이고 `false`면 감시하지 않습니다(설정 다시 읽기로 켜고 끌 수 있음). 원격(SSH) 패널, 압축 파일 안, 휴지통 보기는 감시하지 않습니다. 대화상자·이름 바꾸기·메뉴·뷰어 같은 창이 열려 있는 동안은 닫힐 때까지 미루고, 복사·이동 같은 작업 중에는 재로딩을 1.5초에 한 번 이하로 제한합니다. Windows에서는 감시가 폴더를 붙잡아 두면 그 폴더나 상위 폴더의 이름을 바꿀 수 없으므로, 이벤트 대신 약 1초 간격(훑는 데 매번 오래 걸리는 큰 폴더는 그 시간의 30배, 최대 60초)으로 목록의 이름·종류·크기·수정 시각·속성을 비교해 바뀐 것을 찾습니다. 그래서 다른 프로그램이 쓰는 중인 파일의 크기는 닫힐 때까지 늦게 보일 수 있고, 크기와 시각이 그대로인 덮어쓰기는 알아채지 못합니다. 네트워크 드라이브(UNC 경로, 매핑된 네트워크 드라이브)는 감시하지 않습니다(안내 없이 건너뜀). NFS·SMB 같은 네트워크 마운트는 다른 컴퓨터의 변경을 알려 주지 않을 수 있습니다(F5로 새로 고침). Linux에서 감시 개수가 `fs.inotify.max_user_watches`를 넘으면 상태줄에 한 번 알리고 그 폴더는 감시하지 않습니다.
+`auto_refresh`는 패널이 보여 주는 로컬 폴더를 감시해, hdir 밖에서 파일이 생기거나 바뀌거나 지워지면 잠시(약 0.2초) 조용해진 뒤 그 패널을 다시 읽습니다. 커서·선택·빠른 필터는 그대로 유지됩니다. 기본은 `true`이고 `false`면 감시하지 않습니다(설정 다시 읽기로 켜고 끌 수 있음). 원격(SSH) 패널, 압축 파일 안, 휴지통 보기는 감시하지 않습니다(아래의 패널 새로 고침으로 다시 읽습니다). 대화상자·이름 바꾸기·메뉴·뷰어 같은 창이 열려 있는 동안은 닫힐 때까지 미루고, 복사·이동 같은 작업 중에는 재로딩을 1.5초에 한 번 이하로 제한합니다. Windows에서는 감시가 폴더를 붙잡아 두면 그 폴더나 상위 폴더의 이름을 바꿀 수 없으므로, 이벤트 대신 약 1초 간격(훑는 데 매번 오래 걸리는 큰 폴더는 그 시간의 30배, 최대 60초)으로 목록의 이름·종류·크기·수정 시각·속성을 비교해 바뀐 것을 찾습니다. 그래서 다른 프로그램이 쓰는 중인 파일의 크기는 닫힐 때까지 늦게 보일 수 있고, 크기와 시각이 그대로인 덮어쓰기는 알아채지 못합니다. 네트워크 폴더(Windows의 UNC 경로와 매핑된 네트워크 드라이브, Linux의 NFS·SMB/CIFS 마운트, macOS의 NFS·SMB·AFP·WebDAV 마운트)는 다른 컴퓨터의 변경을 알려 주는 이벤트가 없으므로 긴 간격으로 목록을 비교합니다. 기본은 5초이고, 훑는 데 매번 오래 걸리면 그 시간의 30배까지, 읽지 못하면(연결 끊김) 간격을 두 배씩 늘려 최대 120초까지 벌어집니다. 읽지 못하는 동안에는 메시지를 내지도 다시 읽지도 않고, 다시 읽히게 된 뒤 내용이 달라졌으면 그때 새로 고칩니다. 그래서 다른 컴퓨터에서 폴더 자체를 지운 것은 알아채지 못할 수 있습니다. 시작 간격은 `auto_refresh_network_seconds`(2~120), 끄는 것은 `auto_refresh_network = false`입니다(`auto_refresh = false`면 함께 꺼집니다). Linux·macOS의 네트워크 마운트는 끄더라도 이 컴퓨터에서 바꾼 것은 계속 감시합니다. sshfs 같은 FUSE 마운트는 네트워크 폴더로 알아보지 못합니다. Linux에서 감시 개수가 `fs.inotify.max_user_watches`를 넘으면 상태줄에 한 번 알리고 그 폴더는 감시하지 않습니다.
+
+패널 새로 고침: 활성 패널의 폴더를 다시 읽습니다. 커서·선택·빠른 필터는 유지됩니다. `Ctrl+F5`(F5는 복사), 리더 키 `\` `z` `r`, F9 메뉴의 `패널 새로 고침`, 명령 팔레트(`Ctrl+E`)에서 실행합니다. macOS는 `Ctrl+F5`를 먼저 가져갈 수 있으므로, 그럴 때는 `[keys.bind]`에 `reload = ["Alt+U"]`처럼 다른 키를 묶으세요. 로컬·네트워크·원격(SSH) 패널과 찾기 목록에서 동작합니다. 압축 파일 안에서는 들어올 때 읽은 목록을 다시 보여 줄 뿐이라, 밖에서 바뀐 압축 파일은 나갔다가 다시 들어가야 보입니다. 휴지통 보기에서는 쓸 수 없습니다.
+
+Reload the panel: reads the active panel's folder again, keeping the cursor, the selection and the quick filter. Press `Ctrl+F5` (F5 is Copy), or `\` `z` `r` in the leader menu, the F9 menu or the command palette (`Ctrl+E`). macOS may take `Ctrl+F5` first; there, bind another key, such as `reload = ["Alt+U"]`, under `[keys.bind]`. It works on local, network and remote (SSH) panels and on lists of found files. Inside an archive it only shows the listing read on the way in, so leave and enter again to see an archive changed outside. It is not available in the trash view.
+
+Folders on the network (UNC paths and mapped network drives on Windows, NFS and SMB/CIFS mounts on Linux, NFS, SMB, AFP and WebDAV mounts on macOS) send no events for other computers' changes, so `auto_refresh` polls them: every 5 seconds to start with, less often when a listing is slow (30 times as long as it takes) or fails (twice as long each time), up to 120 seconds. A failed read says nothing and reloads nothing. `auto_refresh_network_seconds` (2 to 120) sets the start, `auto_refresh_network = false` switches it off (so does `auto_refresh = false`).
 
 `splash`는 시작할 때 보이는 시작 화면을 정합니다. `true`(기본)이면 파란 상자에 로고, 버전, 헌사, 저장소 주소, 주요 키를 담아 패널 위에 띄우고, `false`이면 띄우지 않습니다. 아무 키나 누르면 닫히고 그 키는 평소대로 동작합니다(아래 화살표는 커서를 옮기고, F8은 삭제 확인을 열고, F10은 종료를 묻습니다). Esc, Enter, Space는 닫기만 합니다. Enter가 커서 위치의 항목을 열어 버리지 않게 하려는 것입니다. 키를 떼는 입력과 Shift 같은 보조키만 누른 것은 닫지 않습니다. 키를 누르지 않으면 처음 그려진 때부터 4초 뒤에 저절로 닫힙니다. 창 닫기 버튼(GUI)은 시작 화면을 닫고 평소처럼 종료를 묻습니다. 패널은 시작 화면 뒤에서 그대로 읽히고 그려지며, 시작 화면은 목록 읽기를 기다리게 하지 않습니다. 시작할 때 설정 경고가 있으면 경고를 읽을 수 있도록 시작 화면을 건너뛰고, 시작 화면이 떠 있는 동안 대화상자나 다른 화면이 열리면 그쪽이 우선합니다. 터미널이 너무 작으면 내용을 줄여서(빈 줄, 주소와 키, 안내 문구, 헌사, 로고 순) 보이고, 그래도 들어가지 않으면 건너뜁니다. 색은 테마와 상관없이 DOS 팔레트(파란 바탕, 흰 이중 테두리, 노란 로고)이며, truecolor가 아닌 터미널에서는 256색으로 가장 가까운 색을 씁니다. `true`·`false`가 아닌 값은 경고하고 기본값(`true`)을 씁니다.
 
@@ -1393,6 +1400,9 @@ image_preview = true
 
 # 외부 변경 자동 새로고침: true(기본) 또는 false
 auto_refresh = true
+# 네트워크 폴더도 긴 간격으로 확인: true(기본) 또는 false, 시작 간격(초) 2~120
+auto_refresh_network = true
+auto_refresh_network_seconds = 5
 
 # 시작 화면: true(기본), false면 띄우지 않음
 splash = true

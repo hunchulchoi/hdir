@@ -425,7 +425,7 @@ fn hreload_the_rebound_row_on_top_does_not_drag_the_view_along() {
 }
 
 /// HDIR-365: the F9 lines that name a key, each with its action.
-const MENU_KEYED: [(usize, &str); 20] = [
+const MENU_KEYED: [(usize, &str); 21] = [
     (MENU_FAVORITES, "favorites"),
     (MENU_HISTORY, "history"),
     (MENU_TREE, "tree"),
@@ -446,6 +446,7 @@ const MENU_KEYED: [(usize, &str); 20] = [
     (MENU_PURGE, "delete_permanent"),
     (MENU_PLACES, "locations"),
     (MENU_SUBSHELL, "subshell"),
+    (MENU_REFRESH, "reload"),
 ];
 
 /// Every action of [`MENU_KEYED`] bound to what `keys` says, and no leader

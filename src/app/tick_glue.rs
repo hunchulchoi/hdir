@@ -178,6 +178,7 @@ impl App {
     fn tick_watch(&mut self) -> bool {
         let on = self.settings.config.auto_refresh.unwrap_or(true);
         let wanted = [self.watch_target(0), self.watch_target(1)];
+        self.watch.set_network(self.settings.network_refresh);
         self.watch.sync(on, &wanted);
         let mut changed = false;
         if let Some(msg) = self.watch.pump().pop() {

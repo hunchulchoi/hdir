@@ -970,7 +970,7 @@ fn the_f9_menu_lists_it_and_runs_it() {
     let (t, _h, mut app, _f) = env();
     app.open_main_menu();
     let items = menu_items(&app);
-    assert_eq!(items.len(), MENU_SUBSHELL + 1);
+    assert_eq!(items.len(), MENU_REFRESH + 1);
     assert!(items[MENU_PURGE].contains("\\ D"), "{items:?}");
     assert!(items[MENU_PURGE].contains("영구 삭제"), "{items:?}");
     press(&mut app, KeyCode::Esc);

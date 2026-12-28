@@ -145,6 +145,8 @@ impl App {
                 .config_hangs()
                 .then(|| super::start_glue::not_answering().into()),
 
+            Reload => self.why_disconnected(),
+
             // the entry under the cursor
             Rename => self.why_no_entry().or_else(|| self.why_disconnected()),
             Properties => self.why_no_entry(),
