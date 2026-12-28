@@ -125,6 +125,9 @@ mod docker_pane;
 #[path = "drop_tests.rs"]
 mod drop_in;
 
+#[path = "gather_tests.rs"]
+mod gather;
+
 #[path = "edit_config_tests.rs"]
 mod edit_config;
 

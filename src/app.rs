@@ -3610,6 +3610,7 @@ mod filter_glue;
 mod find_glue;
 mod finder_glue;
 mod follow_glue;
+mod gather_glue;
 mod git_glue;
 mod git_write_glue;
 mod goto_glue;

@@ -80,8 +80,7 @@ impl App {
                 if key.kind != KeyEventKind::Release
                     && !matches!(key.code, KeyCode::Modifier(_)) =>
             {
-                let now = (self.mono)();
-                self.pasted.now = self.burst || self.pasted.until.is_some_and(|until| now < until);
+                self.pasted.now = self.burst || self.paste_goes_on();
                 if self.pasted.now {
                     self.pasted.field = self.field_is_open();
                     self.pasted.sent = false;
@@ -98,10 +97,20 @@ impl App {
         }
     }
 
-    /// `text` came as a paste: its keys, for the loop to feed back.
-    pub(super) fn keys_of_paste(&mut self, text: &str) -> Vec<Event> {
+    /// `keys` came as a paste and are no drop: the loop feeds them back.
+    pub(super) fn type_paste(&mut self, keys: Vec<Event>) {
+        self.a_paste_came();
+        self.incoming.replay.extend(keys);
+    }
+
+    /// What comes right after is still of it.
+    pub(super) fn a_paste_came(&mut self) {
         self.pasted.until = Some((self.mono)() + TAIL);
-        crate::dropin::keys(text)
+    }
+
+    /// A key now belongs to a paste that has begun.
+    pub(super) fn paste_goes_on(&self) -> bool {
+        (self.pasted.until).is_some_and(|until| (self.mono)() < until)
     }
 
     pub(super) fn event_is_over(&mut self) {

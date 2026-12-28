@@ -225,6 +225,10 @@ impl App {
     }
 
     fn server_act(&mut self, act: Act, row: Option<Row>) {
+        // (the editor starts later, when that key is over)
+        if act == Act::Open && self.pasted_key_refused() {
+            return;
+        }
         match (act, row) {
             (Act::Add, _) => self.open_server_form(Target::Add, Fields::default()),
             (Act::Open, Some(Row::Server { server, .. })) => self.look_for_entry(server.name),

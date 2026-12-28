@@ -280,6 +280,34 @@ fn edited(app: &mut App, key: KeyCode, after: impl Fn() + Send + Sync + 'static)
     ran.lock().unwrap().clone()
 }
 
+/// The place of the entry is looked up first: the editor starts from a tick,
+/// when the paste is over.
+#[test]
+fn the_keys_of_a_paste_open_no_server_in_the_editor() {
+    let mut h = home("Host web\n");
+    h.app.editor_vars = (None, Some("vi".into()));
+    let pasted = |app: &mut App, code: KeyCode| {
+        app.status = None;
+        app.burst = true;
+        press(app, code);
+        app.burst = false;
+        assert!(!app.has_pending_edit(), "{code:?}");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("한꺼번에"), "{code:?}: {said}");
+    };
+    on(&mut h.app, "web");
+    pasted(&mut h.app, KeyCode::F(4));
+    // Enter in the menu of the row
+    let at = actions(&mut h.app)
+        .iter()
+        .position(|i| i.contains("에디터로 열기"))
+        .unwrap();
+    for _ in 0..at {
+        press(&mut h.app, KeyCode::Down);
+    }
+    pasted(&mut h.app, KeyCode::Enter);
+}
+
 #[test]
 fn f4_opens_the_file_at_the_line_as_it_is_now_and_the_list_is_read_again() {
     let mut h = home("Include more\n");
