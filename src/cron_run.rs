@@ -2085,7 +2085,8 @@ esac
         let head = s.dir.path().join("bin/head");
         crate::testutil::write_script(&head, "#!/bin/sh\nexit 1\n");
         let got = read(&over_sh(&s), &NO);
-        assert!(matches!(got, Read::Failed(_)), "{got:?}");
+        let lost = crate::cron_sys::ReadError::Other(crate::docker::lost_msg());
+        assert_eq!(got, Read::Failed(lost));
         // and one user without a crontab is not taken for having none
         s.set(None);
         let got = read(&over_sh(&s), &NO);

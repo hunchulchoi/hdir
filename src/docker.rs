@@ -508,7 +508,16 @@ exit ${{r:-1}}"
 }
 
 /// The exit code of [`capped_run`] when the output did not come through.
-const LOST_CODE: i32 = 74;
+pub(crate) const LOST_CODE: i32 = 74;
+
+/// What is said then, whatever else the server wrote.
+pub(crate) fn lost_msg() -> String {
+    t(
+        "서버에서 출력을 받지 못함 (head가 실패함)",
+        "The output of the server was lost (head failed)",
+    )
+    .into()
+}
 
 /// [`remote_script`] with the folders added after the user's `PATH` named
 /// (none: `PATH` is left alone).
@@ -592,6 +601,9 @@ pub fn classify(code: Option<i32>, stderr: &str) -> DockerError {
     let low = stderr.to_lowercase();
     if code == Some(MISSING_CODE) {
         return DockerError::Missing;
+    }
+    if code == Some(LOST_CODE) {
+        return DockerError::Other(lost_msg());
     }
     if low.contains("permission denied") {
         return DockerError::Permission;
@@ -972,6 +984,9 @@ mod tests {
             system using `podman system connection list`";
         assert_eq!(classify(Some(125), podman), DockerError::Daemon);
         assert_eq!(classify(Some(MISSING_CODE), ""), DockerError::Missing);
+        // whatever the program had said before
+        let lost = classify(Some(LOST_CODE), "a warning\nhdir: the output was lost");
+        assert_eq!(lost, DockerError::Other(lost_msg()));
         assert_eq!(
             classify(None, "docker: No such file or directory (os error 2)"),
             DockerError::Missing
