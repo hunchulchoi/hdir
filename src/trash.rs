@@ -1844,10 +1844,21 @@ mod tests {
             let (image, at) = (tmp.path().join("d.dmg"), tmp.path().join("disk"));
             std::fs::create_dir(&at).unwrap();
             let tool = || std::process::Command::new("/usr/bin/hdiutil");
-            run(tool()
-                .args(["create", "-size", "10m", "-fs", "HFS+"])
-                .args(["-volname", "hdir-test"])
-                .arg(&image));
+            // macOS may be looking at the new disk when hdiutil wants to let
+            // go of it: "Resource busy", and the file stays
+            for tries in 1.. {
+                let mut create = tool();
+                create.args(["create", "-size", "10m", "-fs", "HFS+"]);
+                create.args(["-volname", "hdir-test"]).arg(&image);
+                let out = create.output().unwrap();
+                if out.status.success() {
+                    break;
+                }
+                let busy = String::from_utf8_lossy(&out.stderr).contains("Resource busy");
+                assert!(busy && tries < 5, "{out:?}");
+                let _ = std::fs::remove_file(&image);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             run(tool()
                 .args(["attach", "-nobrowse", "-mountpoint"])
                 .args([&at, &image]));
