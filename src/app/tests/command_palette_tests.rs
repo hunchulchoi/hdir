@@ -594,7 +594,7 @@ fn the_f9_menu_lists_it_with_its_key_and_opens_it() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(9));
     let items = menu_items(&app);
-    assert_eq!(items.len(), MENU_SUBSHELL + 1);
+    assert_eq!(items.len(), MENU_REFRESH + 1);
     assert!(items[MENU_PALETTE].contains("\\ p"), "{items:?}");
     for _ in 0..MENU_PALETTE {
         press(&mut app, KeyCode::Down);

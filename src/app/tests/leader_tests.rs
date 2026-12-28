@@ -999,6 +999,7 @@ fn the_labels_name_the_menus_paths_in_both_presets() {
         let (_t, app) = configured(&format!("[keys]\npreset = \"{preset}\"\n"), None);
         let path = |a| app.settings.leader.path_text(Context::Panel, a);
         assert_eq!(path(Action::QuickView).as_deref(), Some("\\ z q"));
+        assert_eq!(path(Action::Reload).as_deref(), Some("\\ z r"));
         assert_eq!(path(Action::Aliases).as_deref(), Some("\\ A"));
         assert_eq!(path(Action::Monitor).as_deref(), Some("\\ x m"));
     }

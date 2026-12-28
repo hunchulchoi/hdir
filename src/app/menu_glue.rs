@@ -59,6 +59,8 @@ pub(super) const MENU_PLACES: usize = 26;
 
 pub(super) const MENU_SUBSHELL: usize = 27;
 
+pub(super) const MENU_REFRESH: usize = 28;
+
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
 fn main_menu_action(row: usize) -> Option<Action> {
@@ -85,6 +87,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_PURGE => Action::DeletePermanent,
         MENU_PLACES => Action::Locations,
         MENU_SUBSHELL => Action::Subshell,
+        MENU_REFRESH => Action::Reload,
         MENU_COMPANION => Action::CompanionTools,
         _ => return None,
     })
@@ -165,6 +168,7 @@ impl App {
                     of(Action::Locations),
                 ),
                 (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
+                (t("패널 새로 고침", "Reload the panel"), of(Action::Reload)),
             ]
             .map(|(label, keys)| crate::leader::with_keys(label, keys)),
         );

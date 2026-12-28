@@ -219,6 +219,11 @@ impl App {
             Action::CleanFolder => self.open_cleanup_folder(),
             Action::Update => self.open_update(),
             Action::EditConfig => self.edit_config(),
+            // (a folder change in flight is read first, not replaced)
+            Action::Reload => {
+                self.status = None;
+                self.reload_after_op(self.active, None);
+            }
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
