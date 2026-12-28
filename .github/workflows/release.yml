@@ -360,6 +360,10 @@ jobs:
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
+      # the list of artifacts can be a second behind the upload, and deploy-pages
+      # looks once: "No artifacts named github-pages" (0.1.45). When the job runs
+      # again, the artifact of the first run has to be deleted before.
+      - run: sleep 20
       - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
