@@ -61,7 +61,7 @@ impl App {
             self.settings.terminal.as_deref(),
             &cwd,
             |p| crate::clipboard::on_path(p, path_env.as_deref()),
-            &launcher::system_dir(),
+            launcher::system_dir,
         ) {
             Ok(l) => l,
             Err(e) => {

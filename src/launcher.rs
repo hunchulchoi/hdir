@@ -179,6 +179,15 @@ fn is_network(dir: &Path) -> bool {
     }
 }
 
+/// A folder named by its volume (`\\?\Volume{…}\`), which cmd takes for a
+/// network folder too.
+fn is_volume(dir: &Path) -> bool {
+    let dir = dir.to_string_lossy().replace('/', r"\");
+    let rest = dir.strip_prefix(r"\\?\").or(dir.strip_prefix(r"\\.\"));
+    let start = rest.and_then(|rest| rest.get(..7));
+    start.is_some_and(|start| start.eq_ignore_ascii_case("Volume{"))
+}
+
 /// `\\?\X:\rest` and `\\.\X:\rest` as `X:\rest`; any other path as it is.
 /// cmd takes the long forms for a network folder and goes to `C:\Windows`.
 /// A path with a name ending in a dot or space stays: its plain form would be
@@ -301,18 +310,19 @@ pub enum TerminalLaunch {
 /// looked up in the current folder first), in a new console. Not through
 /// `cmd /c start`: the cmd it opened on Windows 10 1809 said it was out of
 /// memory (HDIR-460; the NUL standard handles of the one in between are the
-/// suspected cause).
+/// suspected cause). `system_dir` is asked only for that.
 pub fn terminal_launch(
     os: TargetOs,
     custom: Option<&str>,
     dir: &Path,
     have: impl Fn(&str) -> bool,
-    system_dir: &Path,
+    system_dir: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<TerminalLaunch, String> {
     let custom = custom.map(str::trim).filter(|s| !s.is_empty());
     // cmd refuses to be in a network folder
-    if os == TargetOs::Windows && custom.is_none() && !have("wt.exe") && !is_network(dir) {
-        let program = system_dir.join("cmd.exe");
+    let cmd_can = || !is_network(dir) && !is_volume(dir);
+    if os == TargetOs::Windows && custom.is_none() && !have("wt.exe") && cmd_can() {
+        let program = system_dir()?.join("cmd.exe");
         let dir = plain_disk(dir).to_path_buf();
         return Ok(TerminalLaunch::NewConsole { program, dir });
     }
@@ -343,7 +353,7 @@ fn terminal_argv(
                 // (else it opens in the folder of its profile, measured)
                 Ok(["wt.exe", "-d", "."].map(OsString::from).into())
             } else {
-                // what is left is a network folder ([`terminal_launch`])
+                // what is left is a folder cmd cannot be in ([`terminal_launch`])
                 let argv = ["powershell.exe", "-NoProfile", "-Command", IN_POWERSHELL];
                 Ok(argv.map(OsString::from).into())
             }
@@ -610,7 +620,7 @@ fn command(argv: &[OsString], cwd: &Path) -> Result<Command, String> {
 
 /// The folder of the programs of Windows (`C:\Windows\System32`); empty on
 /// other systems, which start none from it.
-pub fn system_dir() -> PathBuf {
+pub fn system_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
@@ -618,19 +628,47 @@ pub fn system_dir() -> PathBuf {
         let mut buf = [0u16; 260];
         // SAFETY: a buffer of the length that is given
         let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        // 0: it failed; more than there is room for: nothing was written
         match buf.get(..len as usize) {
-            Some(dir) if !dir.is_empty() => OsString::from_wide(dir).into(),
-            _ => PathBuf::from(r"C:\Windows\System32"),
+            Some(dir) if !dir.is_empty() => Ok(OsString::from_wide(dir).into()),
+            _ => Err(crate::i18n::t(
+                "Windows 시스템 폴더를 알 수 없음",
+                "Cannot tell the Windows system folder",
+            )
+            .to_string()),
         }
     }
     #[cfg(not(windows))]
-    PathBuf::new()
+    Ok(PathBuf::new())
+}
+
+/// The command line of [`create_console_with`]: the program, then `args`, each
+/// between quotes. None of them may hold a quote or end in a backslash.
+#[cfg(any(windows, test))]
+fn console_line(program: &Path, args: &[OsString]) -> OsString {
+    let mut line = OsString::new();
+    for word in std::iter::once(program.as_os_str()).chain(args.iter().map(OsString::as_os_str)) {
+        if !line.is_empty() {
+            line.push(" ");
+        }
+        line.push("\"");
+        line.push(word);
+        line.push("\"");
+    }
+    line
 }
 
 /// [`Launcher::open_console`]. Not through [`Command`]: std always hands its
 /// program standard handles, and these are to be those of the new console.
 #[cfg(windows)]
 fn create_console(program: &Path, cwd: &Path) -> Result<(), String> {
+    create_console_with(program, &[], cwd)
+}
+
+/// [`create_console`] with arguments, which only its test gives
+/// ([`console_line`] says which it can).
+#[cfg(windows)]
+fn create_console_with(program: &Path, args: &[OsString], cwd: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -640,17 +678,17 @@ fn create_console(program: &Path, cwd: &Path) -> Result<(), String> {
     let wide = |s: &std::ffi::OsStr| -> Result<Vec<u16>, String> {
         let mut w: Vec<u16> = s.encode_wide().collect();
         if w.contains(&0) {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string());
+            return Err(
+                crate::i18n::t("경로에 NUL 문자가 있음", "The path has a NUL character")
+                    .to_string(),
+            );
         }
         w.push(0);
         Ok(w)
     };
     let application = wide(program.as_os_str())?;
     // the first word of the line is the program itself
-    let mut quoted = OsString::from("\"");
-    quoted.push(program);
-    quoted.push("\"");
-    let mut line = wide(&quoted)?;
+    let mut line = wide(&console_line(program, args))?;
     let folder = wide(cwd.as_os_str())?;
     // no `STARTF_USESTDHANDLES`: no handles are named
     let startup = STARTUPINFOW {
@@ -1084,7 +1122,7 @@ mod argv_tests {
         dir: &Path,
         have: impl Fn(&str) -> bool,
     ) -> Result<TerminalLaunch, String> {
-        terminal_launch(os, custom, dir, have, Path::new(SYSTEM_DIR))
+        terminal_launch(os, custom, dir, have, || Ok(SYSTEM_DIR.into()))
     }
 
     const SYSTEM_DIR: &str = r"C:\Windows\System32";
@@ -1129,7 +1167,6 @@ mod argv_tests {
             (r"\\.\C:\x", r"C:\x"),
             // already plain, or no disk path
             (r"C:\x", r"C:\x"),
-            (r"\\?\Volume{12}\x", r"\\?\Volume{12}\x"),
             (r"\\?\C:", r"\\?\C:"),
             ("//?/C:/x", "C:/x"),
             // the plain form would be read as another folder
@@ -1288,6 +1325,10 @@ mod argv_tests {
         for dir in [r"\\nas\share\x", r"\\?\UNC\nas\share\x", "//nas/share/x"] {
             assert_eq!(of(dir), "powershell.exe", "{dir}");
         }
+        // cmd takes a volume by its name for a network folder too
+        for dir in [r"\\?\Volume{12}\x", r"\\.\volume{12}\", "//?/Volume{12}/x"] {
+            assert_eq!(of(dir), "powershell.exe", "{dir}");
+        }
         for dir in [r"C:\x", r"\\?\C:\x"] {
             let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
             assert_eq!(got, a_cmd_window(r"C:\x"), "{dir}");
@@ -1296,20 +1337,94 @@ mod argv_tests {
         assert_eq!(wt, Ok(os_vec(&["wt.exe", "-d", "."])));
     }
 
-    /// (A program that ends at once: its window closes with it.)
+    #[test]
+    fn a_system_folder_that_is_not_told_fails_only_what_needs_it() {
+        let launch = |dir: &str, wt: bool| {
+            let told = || Err("no system folder".to_string());
+            terminal_launch(TargetOs::Windows, None, Path::new(dir), |_| wt, told)
+        };
+        assert_eq!(launch(r"C:\x", false), Err("no system folder".to_string()));
+        assert!(launch(r"C:\x", true).is_ok());
+        assert!(launch(r"\\nas\share", false).is_ok());
+    }
+
+    #[test]
+    fn a_console_line_quotes_the_program_and_each_argument() {
+        let program = Path::new(r"C:\a b & 한글\it's.exe");
+        assert_eq!(console_line(program, &[]), r#""C:\a b & 한글\it's.exe""#);
+        let args = os_vec(&["--exact", "새 폴더 & x"]);
+        assert_eq!(
+            console_line(program, &args),
+            r#""C:\a b & 한글\it's.exe" "--exact" "새 폴더 & x""#
+        );
+    }
+
+    /// In the name of the folder of the copy of this test binary that
+    /// [`a_console_starts_its_program_in_the_folder`] runs.
+    #[cfg(windows)]
+    const HELPER_MARK: &str = "hdir-460-helper";
+
+    /// Run by [`a_console_starts_its_program_in_the_folder`], from a copy in a
+    /// marked folder: says beside itself where it was started and with what.
+    /// From anywhere else it writes nothing.
     #[cfg(windows)]
     #[test]
-    fn a_console_is_opened_for_a_program_that_is_there() {
+    #[ignore = "a helper of a_console_starts_its_program_in_the_folder"]
+    fn say_where_a_console_started() {
+        let exe = std::env::current_exe().unwrap();
+        let home = exe.parent().unwrap();
+        if !home.to_string_lossy().contains(HELPER_MARK) {
+            return;
+        }
+        let mut said = vec![std::env::current_dir().unwrap().into_os_string()];
+        said.extend(std::env::args_os());
+        let said: Vec<_> = said.iter().map(|s| s.to_string_lossy()).collect();
+        // (whole at once for the one who waits for it)
+        std::fs::write(home.join("said.part"), said.join("\n")).unwrap();
+        std::fs::rename(home.join("said.part"), home.join("said")).unwrap();
+    }
+
+    /// The window closes when the program ends; nothing in it waits for a key.
+    #[cfg(windows)]
+    #[test]
+    fn a_console_starts_its_program_in_the_folder() {
         let t = tempfile::tempdir().unwrap();
+        let home = t.path().join(format!("{HELPER_MARK} 프로그램 a & b"));
         let folder = t.path().join("새 폴더 it's & more");
+        std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&folder).unwrap();
-        let there = system_dir().join("hostname.exe");
-        assert_eq!(SystemLauncher.open_console(&there, &folder), Ok(()));
+        let program = home.join("console-helper.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let helper = format!("{module}::say_where_a_console_started");
+        let args = os_vec(&["--exact", &helper, "--ignored", "--nocapture"]);
+
+        assert_eq!(create_console_with(&program, &args, &folder), Ok(()));
+
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let said = loop {
+            if let Ok(said) = std::fs::read_to_string(home.join("said")) {
+                break said;
+            }
+            assert!(std::time::Instant::now() < until, "nothing was said");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut said = said.lines();
+        let cwd = said.next().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd).unwrap(),
+            std::fs::canonicalize(&folder).unwrap()
+        );
+        let mut line = vec![program.to_string_lossy().into_owned()];
+        line.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
+        assert_eq!(said.collect::<Vec<_>>(), line);
+
         let gone = folder.join("no such.exe");
         assert!(SystemLauncher.open_console(&gone, &folder).is_err());
-        // the folder is in use until the program is gone, and `t` could not
-        // be removed
-        std::thread::sleep(Duration::from_secs(1));
+        // the program cannot be removed while it runs
+        while std::fs::remove_dir_all(t.path()).is_err() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[cfg(windows)]
@@ -1319,7 +1434,7 @@ mod argv_tests {
             let out = Command::new(argv[0]).args(&argv[1..]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        let system = system_dir();
+        let system = system_dir().unwrap();
         assert!(system.join("cmd.exe").is_file(), "{}", system.display());
         let shell = r"$PSHOME+'\powershell.exe'";
         assert!(IN_POWERSHELL.contains(shell));
