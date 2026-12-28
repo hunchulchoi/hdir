@@ -210,10 +210,19 @@ impl App {
     pub(super) fn open_readme_in_browser(&mut self) {
         let url = crate::README_URL;
         if self.settings.offline {
-            let said = config::offline_msg(crate::i18n::t(
-                "GitHub를 열지 않음. 내장 README는 도움말의 F2나 \\ v ?",
-                "GitHub is not opened. The built-in README: F2 in the help, or \\ v ?",
-            ));
+            let leader = &self.settings.leader;
+            let said =
+                config::offline_msg(&match leader.path_text(Context::Panel, Action::Readme) {
+                    Some(path) => crate::tr!(
+                        "GitHub를 열지 않음. 내장 README는 도움말의 F2나 {path}",
+                        "GitHub is not opened. The built-in README: F2 in the help, or {path}"
+                    ),
+                    None => crate::i18n::t(
+                        "GitHub를 열지 않음. 내장 README는 도움말의 F2",
+                        "GitHub is not opened. The built-in README: F2 in the help",
+                    )
+                    .to_string(),
+                });
             if let Some(v) = self.viewer.as_mut() {
                 v.notice = Some(said.clone());
             }

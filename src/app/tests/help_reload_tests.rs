@@ -659,15 +659,17 @@ fn leaderlabels_the_tree_headings_follow_a_rebound_key() {
 }
 
 #[test]
-fn hreload_a_preset_switch_rebuilds_the_leader_menu() {
+fn hreload_the_leader_menu_is_rebuilt_and_the_same_in_either_preset() {
     let (_t, cfg, mut app) = app_with_dir("");
-    let d = |app: &App| app.settings.leader.panel.get('d').is_some();
-    assert!(!d(&app));
     let tx = start_reload(&mut app);
-    land(&mut app, &cfg, tx, "[keys]\npreset = \"vim\"\n");
-    assert!(d(&app), "vim: \\ d deletes");
+    land(
+        &mut app,
+        &cfg,
+        tx,
+        "[keys]\npreset = \"vim\"\n[keys.leader]\nk = \"undo\"\n",
+    );
+    assert!(app.settings.leader.panel.get('k').is_some());
     let tx = start_reload(&mut app);
     land(&mut app, &cfg, tx, "[keys]\npreset = \"mdir\"\n");
-    assert!(!d(&app));
     assert_eq!(app.settings.leader, crate::leader::Leader::default());
 }

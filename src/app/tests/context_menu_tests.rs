@@ -113,7 +113,7 @@ fn the_bar_key_opens_it_in_every_preset_for_panel_and_trash() {
     }
     // a keyboard without that sign has the menu of all keys
     let (_t, mut app) = two_folders();
-    for c in ['\\', 'v', 'b'] {
+    for c in ['\\', 'z', 'b'] {
         press(&mut app, KeyCode::Char(c));
     }
     assert!(matches!(

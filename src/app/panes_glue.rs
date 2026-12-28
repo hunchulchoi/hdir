@@ -59,7 +59,7 @@ impl App {
         shown.panels[1 - self.active.min(1)].is_none()
     }
 
-    /// `\ v p`: the other number of panels than is on screen.
+    /// `\ z p`: the other number of panels than is on screen.
     pub(super) fn toggle_panel_count(&mut self) {
         self.panel_count = self
             .panel_count

@@ -313,8 +313,7 @@ fn the_file_menu_lists_it_for_archives_only() {
 fn the_leader_menu_has_it_beside_pack() {
     for preset in ["mdir", "vim"] {
         let (_t, mut app, _src, dst) = env();
-        app.settings.leader =
-            crate::leader::Leader::for_preset(crate::keymap::Preset::of(Some(preset)));
+        app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
         cursor_to(&mut app, "a.zip");
         type_str(&mut app, "\\xP");
         assert_eq!(value(&app), dst.join("a"), "{preset}");

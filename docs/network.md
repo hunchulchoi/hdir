@@ -1,6 +1,6 @@
 # 네트워크 탭, 연결 탭, 서버 접속 점검 (HDIR-394, 395, 396)
 
-시스템 모니터(`\ m`, Alt+M)에 탭 둘을 더하고, SSH 접속이 실패했을 때 막힌 곳을 찾는 점검을 더한다. 창을 새로 만들지 않는다. 명령 결과를 읽는 방법은 [lazyifconfig](https://github.com/choihunchul/lazyifconfig)(MIT)를 참고했다.
+시스템 모니터(`\ x m`, Alt+M)에 탭 둘을 더하고, SSH 접속이 실패했을 때 막힌 곳을 찾는 점검을 더한다. 창을 새로 만들지 않는다. 명령 결과를 읽는 방법은 [lazyifconfig](https://github.com/choihunchul/lazyifconfig)(MIT)를 참고했다.
 
 하지 않는 것: 공인 IP, Whois, IP 정보(외부 서비스에 물어야 함), TLS 검사, traceroute, 경로 진단, 변화 기록, 네트워크 설정 바꾸기. 필요하면 `:lazyifconfig`로 띄운다.
 

@@ -136,15 +136,17 @@ impl App {
     /// keys pasted or typed ahead behind that key must not answer it (the
     /// palette's guard), and the repeat of the held key is not typed into it,
     /// where the terminal reports repeats. Where a bare Enter would do the
-    /// thing, one that comes at once is dropped.
+    /// thing, one that comes at once is dropped: also in an input that is
+    /// filled in already (the target of a copy or a move).
     pub(super) fn guard_new_question(&mut self, code: KeyCode) {
         let Some((dialog, _)) = &self.dialog else {
             return;
         };
-        let enter_does_it = matches!(
-            dialog,
-            Dialog::Confirm { .. } | Dialog::Choice { selected: 0, .. }
-        );
+        let enter_does_it = match dialog {
+            Dialog::Confirm { .. } | Dialog::Choice { selected: 0, .. } => true,
+            Dialog::Input { value, .. } => !value.is_empty(),
+            _ => false,
+        };
         let now = Instant::now();
         self.palette_ran_at = Some(now);
         self.held_no = Some(code);
@@ -256,7 +258,15 @@ impl App {
             }
             Step::Close => {}
             Step::Unknown => {
-                self.status = Some(crate::i18n::t("없는 키", "No such key").into());
+                // a letter of before 0.1.42 at the top of the panel menu
+                let moved = match nk {
+                    NavKey::Char(c) if ctx == Context::Panel && depth == 0 => {
+                        self.settings.leader.moved_hint(c)
+                    }
+                    _ => None,
+                };
+                self.status =
+                    Some(moved.unwrap_or_else(|| crate::i18n::t("없는 키", "No such key").into()));
             }
         }
         true

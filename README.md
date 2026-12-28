@@ -7,7 +7,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
 - 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`, 색은 `host_fg`·`host_bg`)과 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
-- 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ v ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
+- 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ z ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
 - 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
 - 탐색·보기·비교: 파일·폴더 퍼지 점프(Ctrl+P / Alt+Z), 명령 팔레트(Ctrl+E), 리더 키(`\`), 디렉터리 트리, 파일 찾기(원격 rg/grep), 파일·폴더 비교와 동기화 복사, 일괄 이름 변경, 마크다운·NDJSON 뷰어, 로그 따라가기(색상·필터)
 - 개발·운영 도구 창: Git(변경·diff·스테이징·커밋·브랜치·push), Docker 컨테이너, systemd 서비스, 패키지(brew·apt·dnf·winget·npm·pipx·uv), 예약 작업(crontab), 시스템 모니터(개요·프로세스·열린 포트·연결·네트워크), 디스크 사용량, 실패 기록
@@ -364,7 +364,7 @@ Hold Alt or Ctrl alone for about half a second and a list of the keys that use i
 
 ### 파일 메뉴
 
-`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ v b`(`vim` 프리셋은 `\ z b`, 휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
+`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ z b`(휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
 
 - 파일, 폴더, 압축 파일, 빈 자리, 휴지통 항목에 따라 줄이 다릅니다. 그 패널에서 할 수 없는 일(예: 서버의 파일 압축)은 나오지 않습니다. 지금만 안 되는 줄은 흐리게 보이고, 커서를 두면 이유가 아래에 나옵니다.
 - 압축 파일(`.zip` `.tar` `.tar.gz` `.tgz` `.7z` `.egg`)에는 `압축` 다음에 `압축 풀기` 줄이 있습니다. 여러 개를 골랐으면 모두 압축 파일일 때만 나옵니다(아래 `압축 풀기(열지 않고)` 문단 참고).
@@ -372,7 +372,7 @@ Hold Alt or Ctrl alone for about half a second and a list of the keys that use i
 - 고르면 그 일의 키를 누른 것과 같습니다. 삭제, 복사 등의 확인 창도 그대로 뜹니다.
 - 메뉴가 떠 있는 동안 그 파일이 없어지거나 선택이 달라졌으면 아무것도 하지 않고 알립니다.
 
-**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ v b` (`\ z b` in the `vim` preset, `\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. A line that cannot run just now is dim, and the reason is below when the cursor is on it. An archive file has an `Unpack` line after `Pack` (with entries selected, only when all of them are archive files), which unpacks it without opening it. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
+**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ z b` (`\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. A line that cannot run just now is dim, and the reason is below when the cursor is on it. An archive file has an `Unpack` line after `Pack` (with entries selected, only when all of them are archive files), which unpacks it without opening it. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
 
 ### 리더 키 (`\`)
 
@@ -395,33 +395,34 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 
 | 키 | 동작 | 키 | 동작 |
 |---|---|---|---|
-| `/` | 찾기 | `m` | 모니터 |
-| `f` | 필터 | `t` | 휴지통 |
-| `j` | 파일 점프 | `u` | 되돌리기 |
-| `p` | 명령 팔레트 | `i` | 속성 |
-| `c` | 명령줄 | `o` | 연결 프로그램 |
-| `y` | 경로 복사 메뉴 | `n` | 일괄 이름 변경 |
-| `?` | 도움말 | `a` | 별칭 관리 |
-| `w` | 작업 목록 | `D` | 영구 삭제 |
-| `Q` | 이동 없이 종료 | `U` | 업데이트 |
-| `W` | [다시 시작](#hdir-다시-시작) | | |
+| `y` | 복사 | `m` | 이동 |
+| `d` | 삭제 | `r` | 이름 변경 |
+| `a` | 새 폴더 | `e` | 편집 |
+| `v` | 보기 | `/` | 찾기 |
+| `f` | 필터 | `j` | 파일 점프 |
+| `p` | 명령 팔레트 | `:` | 명령줄 |
 | `!` | 셸 열기 | `;` | 패널 셸 |
-| `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `v` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
+| `u` | 되돌리기 | `i` | 속성 |
+| `o` | 연결 프로그램 | `Y` | 경로 복사 메뉴 |
+| `n` | 일괄 이름 변경 | `T` | 휴지통 |
+| `A` | 별칭 관리 | `?` | 도움말 |
+| `w` | 작업 목록 | `D` | 영구 삭제 |
+| `U` | 업데이트 | `Q` | 이동 없이 종료 |
+| `W` | [다시 시작](#hdir-다시-시작) | | |
+| `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
+| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `m` 모드, `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
-**`vim` 프리셋**(`[keys] preset = "vim"`)에서는 패널 메뉴의 글자가 패널의 한 글자 키를 따릅니다. 다른 화면의 메뉴와 숫자는 그대로입니다.
+**0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
 
-| 동작 | `mdir` | `vim` |
+| 동작 | 0.1.41까지 (`mdir`) | 지금 |
 |---|---|---|
-| 복사 · 이동 · 삭제 | `5` · `6` · `8` | `y` · `m` · `d` (숫자도 됨) |
-| 이름 변경 · 새 폴더 · 편집 · 보기 | `2` · `7` · `4` · `3` | `r` · `a` · `e` · `v` (숫자도 됨) |
-| 휴지통 · 명령줄 | `t` · `c` | `T` · `:` |
-| 경로 복사 메뉴 · 별칭 관리 | `y` · `a` | `Y` · `A` |
-| 선택 ▸ · 보기 ▸ · 원격 ▸ | `e` · `v` · `r` | `V` · `z` · `R` |
-| 모니터 | `m` 또는 `x m` | `x m` |
+| 명령줄 · 휴지통 | `\ c` · `\ t` | `\ :` · `\ T` |
+| 경로 복사 메뉴 · 별칭 관리 | `\ y` · `\ a` | `\ Y` · `\ A` |
+| 선택 ▸ · 보기 ▸ · 원격 ▸ | `\ e` · `\ v` · `\ r` | `\ V` · `\ z` · `\ R` |
+| 모니터 | `\ m` | `\ x m` |
 
-`y m d r a e v T u ? :`는 이 프리셋에서 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 이 프리셋이 새로 쓰는 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
+`\ c`·`\ t`처럼 지금 비어 있는 예전 글자를 누르면 상태 줄에 새 자리를 알려 줍니다. 나머지 예전 글자는 이제 다른 동작입니다(`\ y` 복사, `\ m` 이동, `\ a` 새 폴더, `\ e` 편집, `\ v` 보기, `\ r` 이름 변경). 복사·이동은 대상 경로를 묻고, 그 창에는 반대편 패널의 폴더가 미리 적혀 있어 Enter를 누르면 바로 시작합니다(글자에 이어 곧바로 들어온 Enter는 무시). `\ e`는 묻지 않고 편집기를 엽니다. `[keys.leader]`에 적은 것은 항상 그대로 적용됩니다. 예전 글자에 적은 표나 항목(`[keys.leader.e]`, `v = "none"`)과 새 글자에 적은 항목(`z = "undo"`)은 적은 대로 되고, "설정 경고"가 무엇이 남고 바뀌고 빠지는지 알려 줍니다.
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `p` 패널 수, `j` 작업 목록, `b` 파일 메뉴, `x` 휴지통 닫기, `Q` 이동 없이 종료, `W` 다시 시작. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `v` `.env` 값 가리기/보기, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
@@ -474,9 +475,9 @@ macOS의 iTerm2 등에서는 기본 설정으로 F키가 밝기·음량 같은 �
 leader_key = "\\"        # 메뉴를 여는 키. "," 처럼 바꾸거나 [] / "none"으로 끔 ("\\"이면 "₩"도 함께)
 
 [keys.leader]             # 패널 메뉴: 항목 바꾸기·추가·지우기
-m = "disk_usage"          # 동작 이름은 [keys.bind]와 같음
-z = "checksum"            # 새 항목
-t = "none"                # 항목 지우기 ("" 도 같음)
+f = "disk_usage"          # 동작 이름은 [keys.bind]와 같음
+k = "checksum"            # 새 항목
+n = "none"                # 항목 지우기 ("" 도 같음)
 s.n = "sort_size"         # 그룹 안의 항목 (표 [keys.leader.s] 와 같음)
 s.title = "정렬 방식"      # 그룹 이름
 [keys.leader.q]           # 새 그룹
@@ -496,22 +497,20 @@ z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적�
 
 Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker, services, scheduled jobs and Git panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `!` open a shell here, `Q` quit without changing the shell's folder, `W` [restart hdir](#restart-hdir) (the trash view too); `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. Arrows and Enter work too: nothing is highlighted at first (Enter then does nothing), the first arrow takes the top left entry, Left/Right move along a row, Up/Down go to the closest entry of the row above or below and stop at the ends, Home/End jump to the first and last one. Enter runs the highlighted command or opens a `▸` group (so does Right where nothing is further right), a group opened that way starts on its first entry, and going back returns to the group you left; a group opened by its letter has nothing highlighted, and there Left goes back. A held Enter does not reach what it ran or opened, so Enter within 0.7 seconds of opening a group is ignored (any other key ends that). A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Esc, Backspace and Left (where there is nothing to the left of the highlight) go back a level; at the top level Esc and Backspace close it, Left never does, and `\` closes it from any level; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker, services and monitor windows only while the filter is being typed: press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `4` stop, `5` restart, `6` shell, `8` remove (`u s R e d`, `l` logs, `o` its folder); services `2 4 5`, `6` system/user; Git `2` stage/unstage, `4` edit, `5` reload, `7` stage all, `0` close (`t`, `a` the same, `c` commit, `m` push, `g h b s` the lists, `o` show in panel, `/` filter); favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) in the disk usage and monitor windows, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_cron`, `leader_git`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
-With `preset = "vim"` the letters of the panel menu follow the plain keys of that preset; the other screens' menus and the digits are the same.
+**Since 0.1.42 the `mdir` and `vim` presets have the same panel menu.** The panel menu is: `y` copy, `m` move, `d` delete, `r` rename, `a` new folder, `e` edit, `v` view (the digits do the same), `/` find, `f` filter, `j` jump to file, `p` command palette, `:` command line, `!` shell here, `;` panel shell, `u` undo, `i` properties, `o` open with, `Y` copy path, `n` batch rename, `T` trash, `A` aliases, `?` help, `w` jobs, `D` delete for good, `U` update, `Q` quit and stay, `W` restart, and the groups `s` sort, `V` select, `z` view, `g` go, `x` tools (`x m` monitor) and `R` remote. The other screens' menus are unchanged, and so are each preset's keys outside the menu; with `preset = "vim"`, `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). If you know the old `mdir` menu:
 
-| Action | `mdir` | `vim` |
+| Action | up to 0.1.41 (`mdir`) | Now |
 |---|---|---|
-| Copy, move, delete | `5` `6` `8` | `y` `m` `d` (the digits too) |
-| Rename, new folder, edit, view | `2` `7` `4` `3` | `r` `a` `e` `v` (the digits too) |
-| Trash view, command line | `t` `c` | `T` `:` |
-| Copy-path menu, aliases | `y` `a` | `Y` `A` |
-| Select, view and remote groups | `e` `v` `r` | `V` `z` `R` |
-| Monitor | `m` or `x m` | `x m` |
+| Command line, trash view | `\ c` `\ t` | `\ :` `\ T` |
+| Copy-path menu, aliases | `\ y` `\ a` | `\ Y` `\ A` |
+| Select, view and remote groups | `\ e` `\ v` `\ r` | `\ V` `\ z` `\ R` |
+| Monitor | `\ m` | `\ x m` |
 
-In this preset `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). Your `[keys.leader]` entries always win: a table or an entry at an old letter (`[keys.leader.e]`, `v = "none"`) and an entry at a letter this preset newly uses (`z = "undo"`) are obeyed, and the config warnings say what they keep, replace or remove.
+An old letter that is free now, such as `\ c` or `\ t`, says in the status line where the thing is. The other old letters now do something else (`\ y` copy, `\ m` move, `\ a` new folder, `\ e` edit, `\ v` view, `\ r` rename). Copy and move ask for the target path, filled in with the other panel's folder, so Enter starts them at once; `\ e` opens the editor without asking. Your `[keys.leader]` entries always win: a table or an entry at an old letter (`[keys.leader.e]`, `v = "none"`) and an entry at a new letter (`z = "undo"`) are obeyed, and the config warnings say what they keep, replace or remove.
 
-도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ v ?`를 누르면 내장 README가 열립니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
+도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ z ?`를 누르면 내장 README가 열립니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
 
-The help box (F1, in the viewer too) draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in the title, and a section whose name matches is shown whole. Backspace removes a character, Ctrl+U the whole search; the arrows, PageUp/PageDown and Home/End scroll. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). `F2` or `Ctrl+R` in the box opens this README, which is built in, in the viewer (read-only, works offline; opened over a file you were viewing, that file comes back after it), and `F3` or `Ctrl+O` opens its page on GitHub in the browser; `\ v ?` on a panel opens the built-in one without an F key. Esc clears the search, or closes the box when there is none; F1 and Enter close it. The key settings page shows the same tables full screen, without the search.
+The help box (F1, in the viewer too) draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in the title, and a section whose name matches is shown whole. Backspace removes a character, Ctrl+U the whole search; the arrows, PageUp/PageDown and Home/End scroll. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). `F2` or `Ctrl+R` in the box opens this README, which is built in, in the viewer (read-only, works offline; opened over a file you were viewing, that file comes back after it), and `F3` or `Ctrl+O` opens its page on GitHub in the browser; `\ z ?` on a panel opens the built-in one without an F key. Esc clears the search, or closes the box when there is none; F1 and Enter close it. The key settings page shows the same tables full screen, without the search.
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
@@ -831,7 +830,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - **여는 키를 다시 누르면**: 창에서는 닫고, 파일 패널에서는 그 창으로 갑니다. 파일 패널이 그동안 다른 서버로, 또는 (Git·디스크 사용량은) 창이 보여 주는 폴더 밖으로 옮겨 갔으면 지금 있는 곳의 것으로 새로 엽니다.
 - **`o`로 간 파일**(Git, 디스크 사용량)은 옆의 파일 패널에 보이고 키도 그리로 갑니다. 창은 그대로 있습니다(패널을 덮는 전체 화면·가운데 창이었으면 닫힙니다). 옆에서 한 복사·이동·삭제가 끝나면 Git과 디스크 사용량이 다시 읽습니다.
 
-- **크기**: `f` 키 하나로 반쪽과 전체 화면을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다. 한 패널만 쓸 때(`\ v p`)는 그 위의 가운데 창(화면의 90%, 최대 160×48칸)입니다. 전체 화면과 가운데 창은 닫을 때까지 모든 키를 받습니다.
+- **크기**: `f` 키 하나로 반쪽과 전체 화면을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다. 한 패널만 쓸 때(`\ z p`)는 그 위의 가운데 창(화면의 90%, 최대 160×48칸)입니다. 전체 화면과 가운데 창은 닫을 때까지 모든 키를 받습니다.
 - **공통 키**: 모든 도구 창, 시스템 모니터, 로그 따라가기에서 같은 글자는 같은 일을 합니다. `f` 전체 화면, `q` 닫기, `Esc` 한 단계 뒤로, `?`·F1 도움말, `r` 새로고침, `/` 거르기(로그에서는 찾기, 줄 거르기는 `&`), `d`(F8·Delete) 삭제·종료(늘 묻습니다), `t`·Space 켜고 끄기(시작/중지), `R` 재시작, `o` 패널에서 보기, `y` 복사, `< > =` 정렬, `[` `]` 탭. 전체 표는 [docs/keys.md](docs/keys.md)에 있습니다.
 - **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트·연결·네트워크, Git 목록, 실패 기록은 `/`로만 거르기를 시작합니다. 모니터, Docker, 서비스에서는 쓰지 않는 글자를 누르면 상태줄에 알립니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
@@ -852,7 +851,7 @@ Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failu
 - **Filtering** starts with `/`, and only with it, in Docker, services, packages, the monitor's processes, ports, connections and network, the Git lists and the failure log. In the monitor, Docker and services a letter without a use says so on the status line.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
-- **Size**: `f`, and no other key, switches between half and full screen (F3, `+` and the `\` menu have no part in it), and each window remembers it while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing. With one panel shown (`\ v p`) it is a centred window over that (90% of the screen, at most 160×48). Full screen and the centred window take every key until closed.
+- **Size**: `f`, and no other key, switches between half and full screen (F3, `+` and the `\` menu have no part in it), and each window remembers it while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing. With one panel shown (`\ z p`) it is a centred window over that (90% of the screen, at most 160×48). Full screen and the centred window take every key until closed.
 - **Esc**: clears the filter; else leaves the inner view (Docker or services logs, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else goes from full screen back beside the files; else closes the window (`q` closes it at once). In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
@@ -1107,13 +1106,13 @@ For a folder the properties window (Alt+I) also shows the total size of the file
 터미널 너비가 80칸보다 좁으면 활성 패널만 전체 너비로 보여 줍니다(80칸부터는 두 패널). 클래식 화면은 경로 줄 맨 앞에, 개발 모드는 패널 테두리 제목에 `1/2`(왼쪽) 또는 `2/2`(오른쪽)를 붙입니다. Tab으로 다른 쪽을 봅니다. 복사·이동의 대상은 그대로 안 보이는 쪽 패널이고 확인창에 대상 경로가 나옵니다. 창을 넓히면 두 패널이 폴더·커서·선택 그대로 돌아옵니다.
 
 - `[ui] single_panel_width`: 이 너비보다 좁으면 한 패널(기본 80). `0`이면 너비로는 바꾸지 않고 늘 두 패널입니다.
-- 이번 실행에서만 바꾸기: 리더 메뉴 `\ v p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
+- 이번 실행에서만 바꾸기: 리더 메뉴 `\ z p`(휴지통 보기는 `\ p`), 명령 팔레트, 동작 `panel_count`(기본 키 없음, `[keys.bind]`로 지정). 지금 보이는 개수의 반대로 바꾸며 저장하지 않습니다. `0`이어도 한 패널을 고를 수 있습니다.
 - 빠른 보기는 60칸 이상이면 한 패널 옆 절반에 그대로 보입니다. 로그 따라가기는 한 패널일 때 전체 화면이 됩니다. 도구 창은 한 패널일 때 그 위의 가운데 창이고, 창 너비 80칸 미만이거나 높이 20줄 미만이면 항상 전체 화면입니다.
 - 안 보이는 패널이 관련된 일: 반대 패널이 화면에 보이지 않을 때(한 패널, 또는 빠른 보기나 로그·디스크·모니터·Docker·서비스·예약 작업·Git 화면이 그 자리를 덮었을 때) 별칭에 `{other}`가 있으면 펼친 명령을 먼저 보여 주고 물어봅니다(기본 버튼은 실행). 체크섬 비교와 좌우 폴더 쌍 적용은 상태 줄에 두 쪽 이름을 보여 줍니다. 왼쪽/오른쪽 패널에 연결하면 그 쪽으로 먼저 옮깁니다.
 
 ### One panel (narrow terminals)
 
-Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ v p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow takes the whole screen; a tool window is always full screen only under 80 columns. When the other panel is not visible (one panel, or quick view or log follow in its place), an alias with `{other}` shows the expanded command and asks first.
+Under 80 columns only the active panel is shown, full width; from 80 both show. The path line (the box title in Dev mode) starts with `1/2` or `2/2`, and Tab shows the other one. Copy and move still go to the panel you do not see, and the question names the folder. Widening brings both back with folder, cursor and selection unchanged. `[ui] single_panel_width` sets the width (default 80; `0` never switches). `\ z p` (`\ p` in the trash view), the command palette or the `panel_count` action (no default key) picks one or two for this run. Quick view keeps its half beside the one panel from 60 columns; log follow takes the whole screen; a tool window is always full screen only under 80 columns. When the other panel is not visible (one panel, or quick view or log follow in its place), an alias with `{other}` shows the expanded command and asks first.
 
 ### 내려받지 않은 클라우드 파일
 
@@ -1125,10 +1124,10 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 
 ### 정보 열 (넓은 화면)
 
-클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
+클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ T` 휴지통, `\ V` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
 
 - `[ui] third_column`: `"auto"`(기본)는 창 너비가 `third_column_min_width`(기본 180) 이상일 때만, `true`는 120칸 이상이면 늘, `false`는 쓰지 않습니다. 120칸보다 좁으면 `true`여도 두 칸으로 두고, `third_column_min_width`를 120 아래로 줘도 120으로 칩니다. 기준보다 좁은 창에서는 화면이 예전과 똑같습니다.
-- 이번 실행에서만 켜고 끄기: 동작 `third_column`(리더 메뉴 `\ v t`, 명령 팔레트, 기본 키 없음; `[keys.bind]`의 `third_column`으로 키를 줄 수 있음). 끄면 `false`, 켜면 `true`처럼 동작합니다(좁은 창에서 켜면 넓힐 때까지 보이지 않는다고 알림).
+- 이번 실행에서만 켜고 끄기: 동작 `third_column`(리더 메뉴 `\ z t`, 명령 팔레트, 기본 키 없음; `[keys.bind]`의 `third_column`으로 키를 줄 수 있음). 끄면 `false`, 켜면 `true`처럼 동작합니다(좁은 창에서 켜면 넓힐 때까지 보이지 않는다고 알림).
 - 정보 열은 두 패널 화면(클래식)에서만 나옵니다. 뷰어·트리·도움말 화면·검색 결과·파일 점프·파일/폴더 비교·이름 일괄 변경 같은 전체 화면이 덮는 동안, 로그 따라가기나 도구 창이 패널 자리를 쓰는 동안, 개발 모드에서는 보이지 않고 미리보기도 읽지 않습니다(뷰어는 닫으면 같은 파일을 다시 읽지 않도록 읽은 결과만 들고 있습니다). 휴지통 보기(패널 안)에서는 보이며 복원·영구 삭제 명령을 보여 줍니다.
 - 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
@@ -1289,9 +1288,9 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 
 잘못된 값이 있어도 hdir는 멈추지 않습니다. 해당 부분만 기본값으로 돌아가고, 상태줄에 경고가 뜹니다(F9 메뉴에서 전체 경고 보기). 메뉴에서 설정을 다시 읽거나 테마를 바꿀 수 있습니다.
 
-**설정 파일 편집**: F9 메뉴의 `설정 파일 편집`, 리더 키 `\` `v` `e`(`vim` 프리셋은 `\` `z` `e`), 명령 팔레트(`edit_config`)로 `config.toml`을 F4와 같은 편집기(`$VISUAL`, `$EDITOR`)에서 엽니다. 원격 패널이나 압축 파일 안에서도 항상 이 컴퓨터의 파일입니다. 파일이 없으면 편집기를 실행하기 직전에 주석으로 된 예시를 담아 새로 만들고(폴더도 만들며, Linux·macOS에서는 0600) 상태줄에 `설정 파일을 새로 만들었습니다: <경로>`를 보입니다. 편집기가 실행되지 않으면 만들지 않습니다. 이미 있는 파일은 심볼릭 링크이거나 읽을 수 없어도 덮어쓰거나 다시 만들지 않습니다. 편집기를 닫으면 설정을 다시 읽습니다. 파일에 오류가 있으면 지금 설정을 그대로 쓰고 오류가 난 줄을 알려 줍니다(설정 경고 보기). 기본 직접 키는 없고 `[keys.bind]`의 `edit_config`로 묶을 수 있습니다.
+**설정 파일 편집**: F9 메뉴의 `설정 파일 편집`, 리더 키 `\` `z` `e`, 명령 팔레트(`edit_config`)로 `config.toml`을 F4와 같은 편집기(`$VISUAL`, `$EDITOR`)에서 엽니다. 원격 패널이나 압축 파일 안에서도 항상 이 컴퓨터의 파일입니다. 파일이 없으면 편집기를 실행하기 직전에 주석으로 된 예시를 담아 새로 만들고(폴더도 만들며, Linux·macOS에서는 0600) 상태줄에 `설정 파일을 새로 만들었습니다: <경로>`를 보입니다. 편집기가 실행되지 않으면 만들지 않습니다. 이미 있는 파일은 심볼릭 링크이거나 읽을 수 없어도 덮어쓰거나 다시 만들지 않습니다. 편집기를 닫으면 설정을 다시 읽습니다. 파일에 오류가 있으면 지금 설정을 그대로 쓰고 오류가 난 줄을 알려 줍니다(설정 경고 보기). 기본 직접 키는 없고 `[keys.bind]`의 `edit_config`로 묶을 수 있습니다.
 
-**Edit config file**: the F9 menu entry `Edit config file`, `\` `v` `e` in the leader menu (`\` `z` `e` in the `vim` preset), or the command palette (`edit_config`) opens `config.toml` in the editor F4 uses (`$VISUAL`, `$EDITOR`). It is always the file of this computer, from a remote panel or inside an archive too. A missing file is made just before the editor starts, with commented examples (the folder too; 0600 on Linux and macOS), and the status line says `Made a new config file: <path>`; if the editor does not start, no file is left. An existing file, a symlink or one that cannot be read included, is never replaced or made again. When the editor closes the config is read again; a file with an error leaves the current settings in force and the warnings name the line. There is no direct key by default; bind `edit_config` under `[keys.bind]`.
+**Edit config file**: the F9 menu entry `Edit config file`, `\` `z` `e` in the leader menu, or the command palette (`edit_config`) opens `config.toml` in the editor F4 uses (`$VISUAL`, `$EDITOR`). It is always the file of this computer, from a remote panel or inside an archive too. A missing file is made just before the editor starts, with commented examples (the folder too; 0600 on Linux and macOS), and the status line says `Made a new config file: <path>`; if the editor does not start, no file is left. An existing file, a symlink or one that cannot be read included, is never replaced or made again. When the editor closes the config is read again; a file with an error leaves the current settings in force and the warnings name the line. There is no direct key by default; bind `edit_config` under `[keys.bind]`.
 
 `image_preview`는 빠른 보기·개발 모드 미리보기·정보 열·F3 뷰어에서 그림 파일을 그림으로 보여 줄지 정합니다. `true`(기본)는 반칸 문자 그림을 그리고 iTerm2·WezTerm·kitty·Ghostty와 `hdir-gui` 창에서는 그 위에 실제 화소 그림을 겹칩니다. F3으로 그림 파일을 열면 그림 정보 한 줄 아래에 화면 크기에 맞춘 큰 그림이 나옵니다(원격 패널과 압축 파일 안의 그림은 전과 같이 글자 줄). `"blocks"`는 반칸 문자만, `false`는 `바이너리 파일 (PNG 이미지, …)` 같은 글자 줄만 나옵니다. Sixel(Windows Terminal은 반칸 문자)과 tmux 안의 실제 그림은 지원하지 않습니다. kitty·Ghostty에서 480 px로 줄여도 1 MiB를 넘는 그림은 반칸 문자만 나옵니다. 설정을 다시 읽으면 바로 반영됩니다.
 
