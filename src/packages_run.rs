@@ -2034,7 +2034,29 @@ mod tests {
             let d = tempfile::tempdir().unwrap();
             let tool = d.path().join("mytool-468");
             crate::testutil::write_script(&tool, "#!/bin/sh\nexit 0\n");
-            let r = LocalRunner::with_dirs(vec![".".into(), "".into(), d.path().into()]);
+
+            // Build a relative path from current_dir() to `d.path()` without changing cwd.
+            let cwd = std::env::current_dir().unwrap();
+            let depth = cwd.components().count().saturating_sub(1);
+            let mut rel_dir = PathBuf::new();
+            for _ in 0..depth {
+                rel_dir.push("..");
+            }
+            if let Ok(stripped) = d.path().strip_prefix("/") {
+                rel_dir.push(stripped);
+            }
+            assert!(!rel_dir.is_absolute());
+            assert!(
+                rel_dir.join("mytool-468").is_file(),
+                "relative path must reach the script: {rel_dir:?}"
+            );
+
+            // Relative dir alone (even though it contains the executable) MUST be ignored!
+            let rel_only = LocalRunner::with_dirs(vec![rel_dir.clone(), PathBuf::new()]);
+            assert_eq!(rel_only.find_program_path(Path::new("mytool-468")), None);
+
+            // With an absolute dir alongside relative/empty ones, the absolute path is returned.
+            let r = LocalRunner::with_dirs(vec![rel_dir, PathBuf::new(), d.path().into()]);
             let found = r.find_program_path(Path::new("mytool-468"));
             assert_eq!(found.as_deref(), Some(tool.as_path()));
             assert!(found.unwrap().is_absolute());
@@ -2058,9 +2080,21 @@ mod tests {
                 r.find_program_path(Path::new("mytool.cmd")).as_deref(),
                 Some(cmd_file.as_path())
             );
-            // Bare name follows PATHEXT order (.EXE comes before .CMD in default PATHEXT)
-            let by_bare = r.find_program_path(Path::new("mytool")).unwrap();
-            assert!(by_bare == exe_file || by_bare == cmd_file, "{by_bare:?}");
+            // Bare name strictly follows the order in PATHEXT
+            let exts = pathext_list();
+            let pos_exe = exts.iter().position(|e| e == ".exe");
+            let pos_cmd = exts.iter().position(|e| e == ".cmd");
+            let expected = match (pos_exe, pos_cmd) {
+                (Some(a), Some(b)) if a <= b => exe_file.as_path(),
+                (Some(_), Some(_)) => cmd_file.as_path(),
+                (Some(_), None) => exe_file.as_path(),
+                (None, Some(_)) => cmd_file.as_path(),
+                (None, None) => panic!("neither .exe nor .cmd in PATHEXT: {exts:?}"),
+            };
+            assert_eq!(
+                r.find_program_path(Path::new("mytool")).as_deref(),
+                Some(expected)
+            );
             // Dotted name whose suffix is not in PATHEXT still appends PATHEXT
             assert_eq!(
                 r.find_program_path(Path::new("python3.11")).as_deref(),
