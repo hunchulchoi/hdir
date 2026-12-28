@@ -112,7 +112,13 @@ fn each_format_is_known_by_its_bytes_under_a_wrong_name() {
     ] {
         let bytes = encoded(&image(4, 2, |_, _| RED), format);
         assert_eq!(sniff(&bytes), Some(want));
-        let p = picture(shown("그림 it's \"q\".txt", &bytes));
+        // (Windows has no `"` in a name)
+        let name = if cfg!(windows) {
+            "그림 it's q.txt"
+        } else {
+            "그림 it's \"q\".txt"
+        };
+        let p = picture(shown(name, &bytes));
         assert_eq!((p.format, p.width, p.height), (want, 4, 2), "{format:?}");
         assert_eq!(p.size, bytes.len() as u64);
         let [r, g, b, a] = pixel(&p, 0, 0);
@@ -485,12 +491,13 @@ fn a_thin_line_does_not_vanish_when_shrunk() {
 
 #[test]
 fn a_panicking_decoder_gives_the_note_and_the_next_one_goes_on() {
-    let said: Result<(), Refused> = one_at_a_time(|| {
+    let wanted = AtomicBool::new(false);
+    let said: Result<(), Refused> = one_at_a_time(&wanted, || {
         assert!(crate::term::panic_is_expected(), "kept out of the report");
         panic!("decoder")
     });
     assert_eq!(said, Err(Refused::Unreadable));
-    assert_eq!(one_at_a_time(|| Ok(1)), Ok(1));
+    assert_eq!(one_at_a_time(&wanted, || Ok(1)), Ok(1));
     assert!(!crate::term::panic_is_expected());
 }
 
@@ -649,25 +656,65 @@ fn a_container_leaves_its_limit_less_what_its_programs_hold() {
 #[test]
 fn a_picture_nobody_waits_for_leaves_the_line() {
     let bytes = png(4, 4);
-    let decode = |dropped: &AtomicBool| decode(&bytes, Format::Png, 1, &Caps::DEFAULT, dropped);
     let gone = AtomicBool::new(false);
+    let decode = |dropped: &AtomicBool| decode(&bytes, Format::Png, 1, &Caps::DEFAULT, dropped);
     std::thread::scope(|s| {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (tell, begun) = std::sync::mpsc::channel();
-        s.spawn(move || {
-            one_at_a_time(|| {
-                tell.send(()).unwrap();
-                let _ = wait.recv();
-                Ok(())
-            })
-        });
-        begun.recv().unwrap();
-        let waiting = s.spawn(|| decode(&gone));
+        let held = hold();
+        let (tell, told) = std::sync::mpsc::channel();
+        let (decode, gone) = (&decode, &gone);
+        s.spawn(move || tell.send(decode(gone)));
         gone.store(true, std::sync::atomic::Ordering::SeqCst);
-        go.send(()).unwrap();
-        assert_eq!(waiting.join().unwrap(), Err(Refused::Dropped));
+        // the answer comes while the place is still taken
+        let got = told.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        assert_eq!(got, Ok(Err(Refused::Dropped)));
     });
     assert!(decode(&AtomicBool::new(false)).is_ok());
+}
+
+#[test]
+fn one_already_in_the_line_leaves_it() {
+    let held = hold();
+    let gone = AtomicBool::new(false);
+    let mut waited = 0;
+    let got = in_line_with(&gone, || {
+        waited += 1;
+        assert_eq!(waited, 1, "still in the line");
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(matches!(got, Err(Refused::Dropped)));
+    assert_eq!(waited, 1);
+    drop(held);
+}
+
+/// Nobody waits any more once the first piece of the rest has been read.
+struct Gone<'a>(&'a AtomicBool);
+impl std::io::Read for Gone<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert!(
+            !self.0.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "read on"
+        );
+        buf[0] = 0;
+        Ok(1)
+    }
+}
+
+#[test]
+fn a_file_dropped_while_it_is_read_is_not_read_on() {
+    let gone = AtomicBool::new(false);
+    let p = load(
+        png(2, 2),
+        Gone(&gone),
+        Format::Png,
+        1_000,
+        &Caps::DEFAULT,
+        &gone,
+    );
+    assert_eq!(
+        p,
+        Preview::Error(note(Format::Png, 1_000, Refused::Dropped))
+    );
 }
 
 #[test]

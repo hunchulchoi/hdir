@@ -306,6 +306,13 @@ impl Preloader {
         })
     }
 
+    /// The file of `key` is being read, and its answer is still waited for.
+    pub fn reading(&self, key: &CacheKey, now: Instant) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(_, deadline, k)| k == key && now < *deadline)
+    }
+
     /// The first candidate to read now with its read id, marking it
     /// started; `None` while a read runs or when everything is cached,
     /// tried or hung.
@@ -701,6 +708,21 @@ mod tests {
         assert!(p.next(&[cand("e")], &c, now, STUCK).is_none());
         p.finish(a);
         assert!(p.busy(now - STUCK * 2) && !p.busy(now));
+    }
+
+    #[test]
+    fn a_file_is_being_read_only_until_the_deadline_or_the_answer() {
+        let now = t0();
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let a = cand("a").key;
+        assert!(!p.reading(&a, now));
+        let (id, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
+        assert!(p.reading(&a, now));
+        assert!(!p.reading(&a, now + STUCK), "not waited for any more");
+        assert!(!p.reading(&cand("b").key, now));
+        p.finish(id);
+        assert!(!p.reading(&a, now));
     }
 
     #[test]

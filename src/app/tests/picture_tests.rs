@@ -4,6 +4,7 @@ use super::*;
 use crate::config::ImagePreview;
 use crate::picture_term::{Painter, Protocol};
 use crate::viewer::Content;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn png_bytes() -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
@@ -183,10 +184,109 @@ fn a_picture_that_is_not_downloaded_is_not_opened() {
     );
 }
 
-/// The cursor goes to the file that is being read ahead: its answer is shown
-/// when it comes, and the second read of the same file is not waited for.
+fn tick_until(app: &mut App, what: &str, done: &dyn Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn ticks(app: &mut App, n: usize) {
+    for _ in 0..n {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Real pictures `a.png` and `b.png`, the cursor's preview of `a.png` shown
+/// and nothing read ahead yet; counts the reads of `b.png`.
+fn before_read_ahead() -> (TempDir, TempDir, App, Arc<AtomicUsize>) {
+    let (t, cfg, mut app) = pictures_app("");
+    fs::write(t.path().join("a.png"), png_bytes()).unwrap();
+    fs::write(t.path().join("b.png"), png_bytes()).unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.preview.ahead_delay = Duration::MAX;
+    // no deadline passes while a test looks on
+    app.preview.stuck_after = Duration::from_secs(600);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let read = Arc::clone(&app.preview_runner);
+    app.preview_runner = Arc::new(move |p: &std::path::Path| {
+        if p.ends_with("b.png") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        read(p)
+    });
+    quick_view(&mut app, "a.png");
+    assert!(is_picture(&app));
+    (t, cfg, app, reads)
+}
+
+/// The read-ahead of `b.png` begins (and waits, while the decoders are held).
+fn read_ahead_b(app: &mut App, reads: &Arc<AtomicUsize>) {
+    app.preview.ahead_delay = Duration::ZERO;
+    let reads = Arc::clone(reads);
+    tick_until(app, "read-ahead", &move |_| {
+        reads.load(Ordering::SeqCst) == 1
+    });
+}
+
+/// The cursor goes to the picture that is being read ahead: it is waited for,
+/// not decoded again.
 #[test]
-fn a_neighbour_being_read_ahead_is_not_waited_for_twice() {
+fn a_picture_being_read_ahead_is_decoded_once() {
+    let (_t, _cfg, mut app, reads) = before_read_ahead();
+    let held = crate::picture::hold();
+    read_ahead_b(&mut app, &reads);
+    cursor_to(&mut app, "b.png");
+    ticks(&mut app, 5);
+    assert_eq!(app.preview.workers.running(), 0, "no second read");
+    assert!(app.preview_pending());
+    drop(held);
+    settle_preview(&mut app);
+    assert!(is_picture(&app), "{:?}", app.preview_shown());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_read_ahead_the_cursor_went_away_from_ends_in_the_line() {
+    let (_t, _cfg, mut app, reads) = before_read_ahead();
+    let held = crate::picture::hold();
+    read_ahead_b(&mut app, &reads);
+    assert!(app.preview.preloader.busy(Instant::now()));
+    cursor_to(&mut app, "그림 it's.png");
+    // while the decoders are still taken
+    tick_until(&mut app, "end of the read-ahead", &|a| {
+        !a.preview.preloader.busy(Instant::now())
+    });
+    drop(held);
+    settle_preview(&mut app);
+}
+
+/// A reload of the folder drops the read-ahead: the file is read ahead again.
+#[test]
+fn a_dropped_read_ahead_is_tried_again_after_a_refresh() {
+    let (_t, _cfg, mut app, reads) = before_read_ahead();
+    let held = crate::picture::hold();
+    read_ahead_b(&mut app, &reads);
+    app.preview_refresh();
+    let again = Arc::clone(&reads);
+    tick_until(&mut app, "second read-ahead", &move |_| {
+        again.load(Ordering::SeqCst) == 2
+    });
+    drop(held);
+    tick_until(&mut app, "cached neighbour", &|a| {
+        a.preview.cache.len() >= 2
+    });
+}
+
+/// A read-ahead past its deadline is not waited for; and when it answers
+/// first after all, that is shown and the second read is not waited for.
+#[test]
+fn a_hung_read_ahead_is_not_waited_for_past_its_deadline() {
     use std::sync::Mutex;
     use std::sync::mpsc::channel;
     let (t, _cfg, mut app) = pictures_app("");
@@ -195,47 +295,40 @@ fn a_neighbour_being_read_ahead_is_not_waited_for_twice() {
     app.reload_panel(0, None);
     settle(&mut app);
     app.preview.ahead_delay = Duration::ZERO;
+    app.preview.stuck_after = Duration::from_secs(600);
     let (ahead_go, ahead_wait) = channel::<()>();
     let (shown_go, shown_wait) = channel::<()>();
     let gates = Mutex::new(vec![(shown_wait, "second"), (ahead_wait, "first")]);
-    let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let begun = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&begun);
     app.preview_runner = Arc::new(move |p: &std::path::Path| {
         if !p.ends_with("b.txt") {
             return Preview::Empty;
         }
         let gate = gates.lock().unwrap().pop();
-        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        count.fetch_add(1, Ordering::SeqCst);
         let (wait, text) = gate.expect("two reads of b.txt at most");
         let _ = wait.recv_timeout(Duration::from_secs(20));
         Preview::Info(text.into())
     });
-    let until = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
-        let start = Instant::now();
-        while !done(app) {
-            assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
-            app.tick();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    };
     let reads = |n: usize| {
         let begun = Arc::clone(&begun);
-        move |_: &App| begun.load(std::sync::atomic::Ordering::SeqCst) == n
+        move |_: &App| begun.load(Ordering::SeqCst) == n
     };
     quick_view(&mut app, "a.txt");
-    until(&mut app, "read-ahead", &reads(1));
+    tick_until(&mut app, "read-ahead", &reads(1));
     cursor_to(&mut app, "b.txt");
-    until(&mut app, "read of the shown file", &reads(2));
+    ticks(&mut app, 5);
+    assert_eq!(app.preview.workers.running(), 0, "waited for");
+    app.preview.clock_ahead += app.preview.stuck_after;
+    tick_until(&mut app, "read of the shown file", &reads(2));
     ahead_go.send(()).unwrap();
     let first = Preview::Info("first".into());
-    until(&mut app, "answer", &|a| a.preview_shown() == Some(&first));
+    tick_until(&mut app, "answer", &|a| a.preview_shown() == Some(&first));
     assert!(!app.preview_pending());
     // the second answer is not looked at any more
     shown_go.send(()).unwrap();
-    for _ in 0..50 {
-        app.tick();
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    ticks(&mut app, 50);
     assert_eq!(app.preview_shown(), Some(&first));
 }
 

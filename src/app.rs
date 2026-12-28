@@ -1125,6 +1125,9 @@ pub struct PreviewState {
     /// Set when the worker's result is no longer wanted (an archive
     /// extraction gives up on it); each request gets a fresh one.
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The same for the read-ahead, which goes on when the cursor moves onto
+    /// its file.
+    ahead_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PreviewState {
@@ -1155,6 +1158,7 @@ impl PreviewState {
             tx,
             rx,
             cancel: Arc::default(),
+            ahead_cancel: Arc::default(),
         }
     }
 
@@ -1170,6 +1174,15 @@ impl PreviewState {
     fn cancel_in_flight(&mut self) {
         self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         self.cancel = Arc::default();
+    }
+
+    /// Drop the read-ahead, unless it is reading the file of `wanted`.
+    fn drop_read_ahead(&mut self, wanted: Option<&CacheKey>) {
+        let now = self.now();
+        if !wanted.is_some_and(|k| self.preloader.reading(k, now)) {
+            self.ahead_cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
