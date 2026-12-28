@@ -114,7 +114,8 @@ pub struct Target {
     pub kind: Kind,
     /// What the item was when the dialog opened (see [`record_of`]). Without
     /// it nothing is deleted: there is no way to know it is the same item.
-    pub record: Option<Record>,
+    /// `Err`: why [`record_of`] failed, `None` when it was never asked.
+    pub record: Result<Record, Option<String>>,
     /// The panel's listing no longer matched the item when the records were
     /// taken (see the app): refused with a request to refresh.
     pub listing_stale: bool,
@@ -379,11 +380,98 @@ fn misread(path: &Path) -> bool {
     }
 }
 
+/// The answer of a Windows call that fills a buffer of wide characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wide_answer(mut call: impl FnMut(&mut [u16]) -> io::Result<usize>) -> io::Result<Vec<u16>> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // the length without the NUL when it fits, else the room it wants
+        let n = call(&mut buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(n.max(buf.len() + 1), 0);
+    }
+}
+
+/// `e` with the step that failed before it; its kind stays.
+fn at_step(step: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{step}: {e}"))
+}
+
+/// Ask for the normalized name of a path (`false`), and where that fails for
+/// the name it was opened by (`true`). Both failing, the first says why.
+///
+/// A normalized name over SMB has every folder above opened, and the user may
+/// have no rights above the share. The opened name is still the final path,
+/// with every link followed: only the case and short names stay as they were
+/// written. The item is told apart by its file id all the same. Should the
+/// record and the later check be answered in different ways, the paths can
+/// only differ, and a difference refuses: nothing wrong is deleted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalized_or_opened<T>(mut ask: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+    ask(false).or_else(|first| ask(true).map_err(|_| first))
+}
+
+/// Where the folder `dir` really is: links followed, spelled as
+/// `canonicalize` spells it.
+#[cfg(not(windows))]
+pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(dir).map_err(|e| at_step(crate::i18n::t("경로 확인", "final path"), e))
+}
+
+/// Where the folder `dir` really is: links followed, spelled as
+/// `canonicalize` spells it (`\\?\C:\…`, `\\?\UNC\server\share\…`). Not by
+/// that: its open asks for no access at all, which some file servers refuse.
+#[cfg(windows)]
+pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+        GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|e| at_step(crate::i18n::t("열기", "open"), e))?;
+    let wide = normalized_or_opened(|opened| {
+        let name = if opened {
+            FILE_NAME_OPENED
+        } else {
+            FILE_NAME_NORMALIZED
+        };
+        // (two of these names are zero)
+        #[allow(clippy::identity_op)]
+        let form = name | VOLUME_NAME_DOS;
+        wide_answer(|buf| {
+            let room = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: a live handle, and `buf` holds `room` wide characters.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), room, form)
+            };
+            match n {
+                0 => Err(io::Error::last_os_error()),
+                n => Ok(n as usize),
+            }
+        })
+    })
+    .map_err(|e| at_step(crate::i18n::t("경로 확인", "final path"), e))?;
+    Ok(std::ffi::OsString::from_wide(&wide).into())
+}
+
 /// The folder part of `path` resolved through links, plus its own name: where
 /// the item physically is, without following the item itself if it is a link.
 fn physical(path: &Path) -> io::Result<PathBuf> {
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(fs::canonicalize(exact(parent)?)?.join(name)),
+        (Some(parent), Some(name)) => Ok(final_path(&exact(parent)?)?.join(name)),
         _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
     }
 }
@@ -445,7 +533,10 @@ pub fn delete_all(
 }
 
 /// [`delete_all`] that also leaves the `held` paths alone, each failing with
-/// its reason. They still count when the batch is judged as a whole.
+/// its reason. They still count when the batch is judged as a whole. `veto`
+/// is asked right before each of the others goes: `Some` leaves it, and says
+/// why.
+#[allow(clippy::too_many_arguments)]
 pub fn delete_all_held(
     targets: &[Target],
     home: Option<&Path>,
@@ -454,6 +545,7 @@ pub fn delete_all_held(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
     after: &mut dyn FnMut(&Path, bool),
+    veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     run_all(
         targets,
@@ -464,6 +556,7 @@ pub fn delete_all_held(
         cancel,
         progress,
         after,
+        veto,
     )
 }
 
@@ -526,15 +619,17 @@ pub fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
+        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
     };
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if !follow {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
-    // no access wanted, so another program's exclusive lock does not matter
+    // only the attributes are asked for: another program's exclusive lock does
+    // not matter (share modes are about data and delete), and some file
+    // servers refuse an open that asks for nothing at all
     let f = fs::OpenOptions::new()
-        .access_mode(0)
+        .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(7)
         .custom_flags(flags)
         .open(path)?;
@@ -570,6 +665,7 @@ pub fn delete_all_with(
         cancel,
         progress,
         &mut |_, _| {},
+        &mut |_| None,
     )
 }
 
@@ -585,6 +681,7 @@ pub(crate) fn run_all(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
     after: &mut dyn FnMut(&Path, bool),
+    veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     let held: std::collections::HashMap<&Path, &str> = held
         .iter()
@@ -674,8 +771,9 @@ pub(crate) fn run_all(
             break;
         }
         progress(i, &t.path);
-        if let Some(why) = held.get(t.path.as_path()) {
-            report.failed.push((t.path.clone(), why.to_string()));
+        let held = held.get(t.path.as_path()).map(|why| why.to_string());
+        if let Some(why) = held.or_else(|| veto(&t.path)) {
+            report.failed.push((t.path.clone(), why));
             after(&t.path, false);
             continue;
         }
@@ -916,11 +1014,20 @@ fn delete_one(
         ));
     }
     // what the dialog recorded; without it there is no telling it is the same
-    let Some(rec) = &t.record else {
-        return failed(crate::tr!(
-            "삭제 거부: 항목을 확인한 기록이 없음",
-            "Refused: the item was not recorded when it was confirmed"
-        ));
+    let rec = match &t.record {
+        Ok(rec) => rec,
+        Err(Some(why)) => {
+            return failed(crate::tr!(
+                "삭제 거부: 항목을 확인하지 못함: {why}",
+                "Refused: the item could not be checked: {why}"
+            ));
+        }
+        Err(None) => {
+            return failed(crate::tr!(
+                "삭제 거부: 항목을 확인한 기록이 없음",
+                "Refused: the item was not recorded when it was confirmed"
+            ));
+        }
     };
     // where it really is: the folder that was listed (a folder reached
     // through a link may be home), spelled exactly
@@ -1635,10 +1742,26 @@ pub fn created_of(path: &Path) -> Option<std::time::SystemTime> {
     fs::symlink_metadata(path).and_then(|m| m.created()).ok()
 }
 
+/// `id`, if it tells one file from another: some file servers give 0 as the
+/// number of every file.
+fn usable_id(id: FileId, remote: bool) -> io::Result<FileId> {
+    if remote && id.1 == 0 {
+        let why = crate::i18n::t(
+            "서버가 0을 주어 다른 항목과 구별할 수 없음",
+            "the server gives 0, which tells no item from another",
+        );
+        let why = io::Error::new(io::ErrorKind::Unsupported, why);
+        return Err(at_step(crate::i18n::t("파일 번호", "file id"), why));
+    }
+    Ok(id)
+}
+
 /// Take the identity of `path` and of its resolved parent now.
 pub fn record_of(path: &Path, probe: &Probe<'_>) -> io::Result<Record> {
     let at = physical(path)?;
-    let id = (probe.id_of)(&at, false)?;
+    let id = (probe.id_of)(&at, false)
+        .map_err(|e| at_step(crate::i18n::t("파일 번호", "file id"), e))?;
+    let id = usable_id(id, crate::platform::on_another_computer(&at))?;
     let parent = at
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
@@ -1805,7 +1928,7 @@ mod tests {
         let t = |p: &Path, kind| Target {
             path: p.to_path_buf(),
             kind,
-            record: Some(record_of(p, &Probe::real()).unwrap()),
+            record: Ok(record_of(p, &Probe::real()).unwrap()),
             listing_stale: false,
         };
         let targets = [
@@ -1859,7 +1982,7 @@ mod tests {
         let target = |name: &str, kind| Target {
             path: root.join(name),
             kind,
-            record: Some(record_of(&root.join(name), &Probe::real()).unwrap()),
+            record: Ok(record_of(&root.join(name), &Probe::real()).unwrap()),
             listing_stale: false,
         };
         let targets = [target("f", Kind::File), target("d", Kind::Dir)];
@@ -1879,6 +2002,179 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_answer_is_asked_again_until_it_fits() {
+        for len in [0usize, 5, 259, 260, 261, 4000] {
+            let want: Vec<u16> = (0..len).map(|i| b'a' as u16 + (i % 26) as u16).collect();
+            let mut calls = 0;
+            let got = wide_answer(|buf| {
+                calls += 1;
+                // as Windows does: the length without the NUL when it fits,
+                // else the room it wants, NUL included
+                if want.len() < buf.len() {
+                    buf[..want.len()].copy_from_slice(&want);
+                    Ok(want.len())
+                } else {
+                    Ok(want.len() + 1)
+                }
+            });
+            if len == 0 {
+                // nothing at all is no path
+                assert!(got.is_err());
+            } else {
+                assert_eq!(got.unwrap(), want, "{len}");
+                assert_eq!(calls, if len < 260 { 1 } else { 2 }, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_answer_that_grows_between_the_calls_is_asked_once_more() {
+        let mut wants = [300usize, 700, 700].into_iter();
+        let got = wide_answer(|buf| {
+            let len = wants.next().unwrap();
+            if len < buf.len() {
+                buf[..len].fill(7);
+                Ok(len)
+            } else {
+                Ok(len + 1)
+            }
+        });
+        assert_eq!(got.unwrap(), vec![7u16; 700]);
+    }
+
+    #[test]
+    fn a_wide_call_that_fails_says_why() {
+        let got = wide_answer(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_name_that_normalizes_is_asked_for_once() {
+        let mut asked = Vec::new();
+        let got = normalized_or_opened(|opened| {
+            asked.push(opened);
+            Ok("normalized")
+        });
+        assert_eq!((got.unwrap(), asked), ("normalized", vec![false]));
+    }
+
+    #[test]
+    fn the_opened_name_is_the_answer_when_the_normalized_one_fails() {
+        let mut asked = Vec::new();
+        let got = normalized_or_opened(|opened| {
+            asked.push(opened);
+            match opened {
+                false => Err(io::ErrorKind::PermissionDenied.into()),
+                true => Ok("opened"),
+            }
+        });
+        assert_eq!((got.unwrap(), asked), ("opened", vec![false, true]));
+    }
+
+    #[test]
+    fn when_both_names_fail_the_first_error_is_told() {
+        let got: io::Result<()> = normalized_or_opened(|opened| {
+            Err(match opened {
+                false => io::ErrorKind::PermissionDenied,
+                true => io::ErrorKind::Unsupported,
+            }
+            .into())
+        });
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_followed_says_at_which_step() {
+        let t = tempfile::tempdir().unwrap();
+        let gone = t.path().join("없는 '폴더'");
+        for (lang, open, query) in [
+            (crate::i18n::Lang::Ko, "열기: ", "경로 확인: "),
+            (crate::i18n::Lang::En, "open: ", "final path: "),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                // (Windows opens first; elsewhere it is one call)
+                let step = if cfg!(windows) { open } else { query };
+                let e = final_path(&gone).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                assert!(e.to_string().starts_with(step), "{e}");
+                let e = record_of(&gone.join("a"), &Probe::real()).unwrap_err();
+                assert!(e.to_string().starts_with(step), "{e}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_file_id_that_cannot_be_read_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("set up.dmg");
+        fs::write(&file, "x").unwrap();
+        let probe = Probe {
+            id_of: &|_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            ..Probe::real()
+        };
+        for (lang, step) in [
+            (crate::i18n::Lang::Ko, "파일 번호: "),
+            (crate::i18n::Lang::En, "file id: "),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let e = record_of(&file, &probe).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                assert!(e.to_string().starts_with(step), "{e}");
+            });
+        }
+    }
+
+    /// The records keep the form that `canonicalize` gives (on Windows it is
+    /// our own open and `GetFinalPathNameByHandleW`).
+    #[test]
+    fn the_final_path_is_what_canonicalize_gives() {
+        let t = tempfile::tempdir().unwrap();
+        let sub = t.path().join("한글 폴더");
+        fs::create_dir(&sub).unwrap();
+        for dir in [t.path(), &sub] {
+            assert_eq!(final_path(dir).unwrap(), fs::canonicalize(dir).unwrap());
+        }
+        assert!(final_path(&t.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn why_an_item_could_not_be_checked_is_told_and_it_stays() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["set up.dmg", "한글 '문서'.txt"] {
+            let path = t.path().join(name);
+            fs::write(&path, "x").unwrap();
+            let target = Target {
+                path: path.clone(),
+                kind: Kind::File,
+                record: Err(Some("액세스가 거부되었습니다. (os error 5)".into())),
+                listing_stale: false,
+            };
+            for (lang, said) in [
+                (crate::i18n::Lang::Ko, "삭제 거부: 항목을 확인하지 못함: "),
+                (
+                    crate::i18n::Lang::En,
+                    "Refused: the item could not be checked: ",
+                ),
+            ] {
+                crate::i18n::with_lang(lang, || {
+                    let done = delete_all(
+                        std::slice::from_ref(&target),
+                        None,
+                        &[],
+                        &|| false,
+                        &mut |_, _| {},
+                    );
+                    assert!(done.deleted.is_empty() && path.exists());
+                    assert_eq!(
+                        done.failed[0].1,
+                        format!("{said}액세스가 거부되었습니다. (os error 5)")
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
     fn a_refusal_of_hdirs_own_is_not_denied() {
         let home = tempdir().unwrap();
         let t = tempdir().unwrap();
@@ -1886,7 +2182,7 @@ mod tests {
         let mut target = Target {
             path: t.path().join("f"),
             kind: Kind::File,
-            record: None,
+            record: Err(None),
             listing_stale: false,
         };
         let r = delete_all(
@@ -1897,7 +2193,7 @@ mod tests {
             &mut |_, _| {},
         );
         assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
-        target.record = Some(record_of(&target.path, &Probe::real()).unwrap());
+        target.record = Ok(record_of(&target.path, &Probe::real()).unwrap());
         target.listing_stale = true;
         let r = delete_all(&[target], Some(home.path()), &[], &|| false, &mut |_, _| {});
         assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
@@ -1923,7 +2219,7 @@ mod tests {
         Target {
             path: path.to_path_buf(),
             kind,
-            record: record_of(path, &Probe::real()).ok(),
+            record: record_of(path, &Probe::real()).map_err(|e| Some(e.to_string())),
             listing_stale: false,
         }
     }
@@ -3350,7 +3646,7 @@ mod tests {
         };
         // recorded through the same lens, as the dialog would see it
         let target = Target {
-            record: record_of(&bind, &probe).ok(),
+            record: record_of(&bind, &probe).map_err(|e| Some(e.to_string())),
             ..dir(&bind)
         };
         let r = delete_all_with(
@@ -3390,10 +3686,10 @@ mod tests {
             };
             // recorded through the same lens, as the dialog would see it
             let target = Target {
-                record: record_of(&d, &probe).ok(),
+                record: record_of(&d, &probe).map_err(|e| Some(e.to_string())),
                 ..dir(&d)
             };
-            assert!(target.record.is_some());
+            assert!(target.record.is_ok());
             let r = delete_all_with(
                 &[target],
                 Some(&home),
@@ -3478,7 +3774,7 @@ mod tests {
         };
         // the record exists (made before the identities went unreadable)
         let tg = file(&f);
-        assert!(tg.record.is_some());
+        assert!(tg.record.is_ok());
         let r = delete_all_with(
             &[tg],
             Some(home.path()),
@@ -3630,7 +3926,7 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         let (r, _h) = run(&[Target {
-            record: None,
+            record: Err(None),
             ..file(&f)
         }]);
         assert!(r.deleted.is_empty() && f.exists());
@@ -3643,8 +3939,8 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         let mut tg = file(&f);
-        let rec = tg.record.take().unwrap();
-        tg.record = Some(Record {
+        let rec = tg.record.clone().unwrap();
+        tg.record = Ok(Record {
             id: FileId(rec.id.0, rec.id.1 ^ 0xff),
             ..rec
         });
@@ -3654,8 +3950,8 @@ mod tests {
         let d = t.path().join("d");
         tree(&d);
         let mut tg = dir(&d);
-        let rec = tg.record.take().unwrap();
-        tg.record = Some(Record {
+        let rec = tg.record.clone().unwrap();
+        tg.record = Ok(Record {
             id: FileId(rec.id.0 ^ 1, rec.id.1),
             ..rec
         });
@@ -3679,7 +3975,7 @@ mod tests {
         make_dir_link(&current, &r41);
         // the dialog opens on current/data
         let target = file(&current.join("data"));
-        assert!(target.record.is_some());
+        assert!(target.record.is_ok());
         // then `current` is switched to r42
         crate::platform::remove_link(&current).unwrap();
         make_dir_link(&current, &r42);
@@ -4423,5 +4719,22 @@ mod tests {
         let (r, _h) = run(&[dir(&d)]);
         assert_eq!(r.inside, vec![(d.clone(), PathBuf::from("sub/b.txt"))]);
         assert_eq!(r.partial, 1);
+    }
+
+    /// Some file servers give 0 for every file: it would match any other.
+    #[test]
+    fn a_file_number_of_zero_on_another_computer_is_not_taken() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let why = usable_id(FileId(7, 0), true).unwrap_err().to_string();
+                assert!(
+                    why.contains(crate::i18n::t("파일 번호", "file id")),
+                    "{why}"
+                );
+                assert!(why.contains('0'), "{why}");
+            });
+        }
+        assert_eq!(usable_id(FileId(7, 9), true).unwrap(), FileId(7, 9));
+        assert_eq!(usable_id(FileId(7, 0), false).unwrap(), FileId(7, 0));
     }
 }

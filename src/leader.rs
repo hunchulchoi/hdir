@@ -4163,7 +4163,10 @@ mod tests {
                 (A::CommandPalette, "the trash view refuses the palette"),
             ],
             Context::Cleanup => &[
-                (A::DeletePermanent, "only says this view uses the trash"),
+                (
+                    A::DeletePermanent,
+                    "Shift+F8 only: F8 asks where there is no trash",
+                ),
                 (A::QuitNoCd, "closes the view, as `q` does"),
             ],
             Context::Follow => &[(A::FollowLog, "closes the pane, as Esc and `q` do")],
@@ -4266,7 +4269,10 @@ mod tests {
                 Context::Cleanup,
                 &[],
                 &[
-                    (A::DeletePermanent, "only says this view uses the trash"),
+                    (
+                        A::DeletePermanent,
+                        "Shift+F8 only: F8 asks where there is no trash"
+                    ),
                     (A::QuitNoCd, "closes the view, as `q` does"),
                 ]
             ),

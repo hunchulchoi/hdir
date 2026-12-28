@@ -325,6 +325,16 @@ impl App {
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
+        // a question nobody asked for: what is typed as it comes is no answer
+        if let Some(ready) = self.purge_ready
+            && matches!(act, PendingAction::DeletePermanent { .. })
+            && key.code != KeyCode::Esc
+            && key.kind != KeyEventKind::Release
+            && (burst || now_ms < ready)
+        {
+            self.purge_ready = Some(ready.max(now_ms.saturating_add(dialog::SETTLE_MS)));
+            return;
+        }
         if let PendingAction::NewVersion(new) = act
             && !new.takes(&key, now_ms, burst)
         {
@@ -419,6 +429,14 @@ impl App {
         let Some((_, action)) = self.dialog.take() else {
             return;
         };
+        // no to the question nobody asked for: the failure box left these out
+        if let PendingAction::DeletePermanent { targets, .. } = &action
+            && self.purge_ready.take().is_some()
+            && matches!(result, DialogResult::Cancelled | DialogResult::Chosen(1))
+        {
+            let n = targets.len();
+            self.status = Some(super::delete_glue::purge_left(n, cfg!(windows)));
+        }
         if is_perm {
             self.perm_records = None;
             if self.status.as_deref() == Some(perm_checking_msg().as_str()) {
@@ -951,13 +969,19 @@ impl App {
             }
             (PendingAction::DeletePermanent { targets, .. }, DialogResult::Chosen(0)) => {
                 let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
-                if let Some((asked, msg)) = self.earlier_problem(&paths, None) {
-                    self.dialog = Some((
-                        Self::ask_again_dialog(msg),
-                        PendingAction::DeletePermanentAfterProblem { targets, asked },
-                    ));
-                } else {
-                    self.run_permanent_delete(targets, &[]);
+                let problem = self.earlier_problem(&paths, None);
+                match problem {
+                    // (the trash job that refused them needs no second word)
+                    Some((asked, msg)) if !asked.iter().all(|j| self.purge_despite.contains(j)) => {
+                        self.dialog = Some((
+                            Self::ask_again_dialog(msg),
+                            PendingAction::DeletePermanentAfterProblem { targets, asked },
+                        ));
+                    }
+                    over => {
+                        let asked = over.map(|(asked, _)| asked).unwrap_or_default();
+                        self.run_permanent_delete(targets, &asked);
+                    }
                 }
             }
             (
