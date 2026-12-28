@@ -55,11 +55,20 @@ echo 'deb [signed-by=/usr/share/keyrings/hdir.gpg] https://hunchulchoi.github.io
 sudo apt update && sudo apt install hdir
 ```
 
-dnf (Fedora, RHEL·Rocky·Alma 9 이상, x86_64·aarch64):
+dnf (Fedora, RHEL·Rocky·Alma 8 이상, x86_64·aarch64. 0.1.40까지는 9 이상):
 
 ```sh
 sudo curl -fsSL -o /etc/yum.repos.d/hdir.repo https://hunchulchoi.github.io/hdir/rpm/hdir.repo
 sudo dnf install hdir
+```
+
+관리자 권한이 없거나 인터넷이 막힌 서버에서는 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `.rpm`이나 `.deb` 파일을 서버로 옮겨 홈 폴더에 풀어도 됩니다. `~/.local/bin`이 `PATH`에 있으면 `hdir`로 실행됩니다. 인터넷이 막힌 곳에서는 설정에 `offline_mode = true`를 넣으면 업데이트 확인을 하지 않습니다.
+
+```sh
+mkdir -p ~/.local
+rpm2archive hdir-<버전>-1.x86_64.rpm                                         # RHEL·Rocky·Alma·Fedora
+tar xzf hdir-<버전>-1.x86_64.rpm.tgz -C ~/.local --strip-components=2
+dpkg-deb --fsys-tarfile hdir_<버전>_amd64.deb | tar x -C ~/.local --strip-components=2   # Debian·Ubuntu
 ```
 
 apt와 dnf 저장소의 서명 키 지문은 `1202 91F1 C352 5712 5CE4  DA69 1499 E3B2 1683 F2F1`입니다. dnf는 처음 설치할 때 이 키를 받을지 묻습니다.
