@@ -62,6 +62,14 @@ pub trait Runner: Send + Sync {
     fn find_program(&self, _program: &str) -> Option<PathBuf> {
         None
     }
+    /// Locate a user-configured program by bare name or absolute path (on
+    /// Windows, follows `PATHEXT`; on Unix, checks execute bits).
+    fn find_program_path(&self, program: &Path) -> Option<PathBuf> {
+        if program.is_absolute() {
+            return None;
+        }
+        program.to_str().and_then(|s| self.find_program(s))
+    }
     /// The connection this goes over is gone.
     fn lost(&self) -> bool {
         false
@@ -158,6 +166,70 @@ impl LocalRunner {
             .flat_map(|d| files.iter().map(|f| d.join(f)))
             .find(|p| runs(p))
     }
+
+    fn find_user_path(&self, program: &Path) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let exts = pathext_list();
+            let has_pathext = |p: &Path| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    exts.iter()
+                        .any(|x| x.eq_ignore_ascii_case(&format!(".{e}")))
+                })
+            };
+            let resolve = |base: &Path| -> Option<PathBuf> {
+                if has_pathext(base) {
+                    return base.is_file().then(|| base.to_path_buf());
+                }
+                exts.iter().find_map(|ext| {
+                    let mut s = base.as_os_str().to_os_string();
+                    s.push(ext);
+                    let cand = PathBuf::from(s);
+                    cand.is_file().then_some(cand)
+                })
+            };
+            if program.is_absolute() {
+                return resolve(program);
+            }
+            self.dirs
+                .iter()
+                .filter(|d| d.is_absolute())
+                .find_map(|d| resolve(&d.join(program)))
+        }
+        #[cfg(not(windows))]
+        {
+            if program.is_absolute() {
+                return runs(program).then(|| program.to_path_buf());
+            }
+            self.dirs
+                .iter()
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(program))
+                .find(|p| runs(p))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn pathext_list() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let list: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_ascii_lowercase()
+            } else {
+                format!(".{}", s.to_ascii_lowercase())
+            }
+        })
+        .collect();
+    if list.is_empty() {
+        vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]
+    } else {
+        list
+    }
 }
 
 /// `PATH` with the folder of `npm` after the rest, where it has not got it:
@@ -200,6 +272,10 @@ impl Runner for LocalRunner {
 
     fn find_program(&self, program: &str) -> Option<PathBuf> {
         self.find(program)
+    }
+
+    fn find_program_path(&self, program: &Path) -> Option<PathBuf> {
+        self.find_user_path(program)
     }
 
     fn managers(&self, _cancel: &AtomicBool) -> Result<Vec<Manager>, PackagesError> {
@@ -1718,6 +1794,11 @@ pub(crate) mod fake {
             self.programs.lock().unwrap().get(program).cloned()
         }
 
+        fn find_program_path(&self, program: &Path) -> Option<PathBuf> {
+            let key = program.to_string_lossy();
+            self.programs.lock().unwrap().get(key.as_ref()).cloned()
+        }
+
         fn host(&self) -> Option<String> {
             self.host.clone()
         }
@@ -1945,6 +2026,80 @@ mod tests {
             let r = LocalRunner::with_dirs(vec![d.path().into(), ".".into(), "".into()]);
             let o = r.run(&words(&["brew"]), READ_TIMEOUT, &AtomicBool::new(false));
             assert_eq!(o.code, Some(MISSING_CODE));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn find_program_path_ignores_relative_and_empty_dirs_and_returns_abs_path() {
+            let d = tempfile::tempdir().unwrap();
+            let tool = d.path().join("mytool-468");
+            crate::testutil::write_script(&tool, "#!/bin/sh\nexit 0\n");
+
+            // Build a relative path from current_dir() to `d.path()` without changing cwd.
+            let cwd = std::env::current_dir().unwrap();
+            let depth = cwd.components().count().saturating_sub(1);
+            let mut rel_dir = PathBuf::new();
+            for _ in 0..depth {
+                rel_dir.push("..");
+            }
+            if let Ok(stripped) = d.path().strip_prefix("/") {
+                rel_dir.push(stripped);
+            }
+            assert!(!rel_dir.is_absolute());
+            assert!(
+                rel_dir.join("mytool-468").is_file(),
+                "relative path must reach the script: {rel_dir:?}"
+            );
+
+            // Relative dir alone (even though it contains the executable) MUST be ignored!
+            let rel_only = LocalRunner::with_dirs(vec![rel_dir.clone(), PathBuf::new()]);
+            assert_eq!(rel_only.find_program_path(Path::new("mytool-468")), None);
+
+            // With an absolute dir alongside relative/empty ones, the absolute path is returned.
+            let r = LocalRunner::with_dirs(vec![rel_dir, PathBuf::new(), d.path().into()]);
+            let found = r.find_program_path(Path::new("mytool-468"));
+            assert_eq!(found.as_deref(), Some(tool.as_path()));
+            assert!(found.unwrap().is_absolute());
+            assert_eq!(r.find_program_path(&tool).as_deref(), Some(tool.as_path()));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn find_program_path_follows_pathext_and_dotted_names() {
+            let d = tempfile::tempdir().unwrap();
+            let cmd_file = d.path().join("mytool.cmd");
+            let exe_file = d.path().join("mytool.exe");
+            let py_file = d.path().join("python3.11.exe");
+            std::fs::write(&cmd_file, b"@echo off\r\n").unwrap();
+            std::fs::write(&exe_file, b"").unwrap();
+            std::fs::write(&py_file, b"").unwrap();
+
+            let r = LocalRunner::with_dirs(vec![".".into(), "".into(), d.path().into()]);
+            // Explicit extension finds the exact file
+            assert_eq!(
+                r.find_program_path(Path::new("mytool.cmd")).as_deref(),
+                Some(cmd_file.as_path())
+            );
+            // Bare name strictly follows the order in PATHEXT
+            let exts = pathext_list();
+            let pos_exe = exts.iter().position(|e| e == ".exe");
+            let pos_cmd = exts.iter().position(|e| e == ".cmd");
+            let expected = match (pos_exe, pos_cmd) {
+                (Some(a), Some(b)) if a <= b => exe_file.as_path(),
+                (Some(_), Some(_)) => cmd_file.as_path(),
+                (Some(_), None) => exe_file.as_path(),
+                (None, Some(_)) => cmd_file.as_path(),
+                (None, None) => panic!("neither .exe nor .cmd in PATHEXT: {exts:?}"),
+            };
+            assert_eq!(
+                r.find_program_path(Path::new("mytool")).as_deref(),
+                Some(expected)
+            );
+            // Dotted name whose suffix is not in PATHEXT still appends PATHEXT
+            assert_eq!(
+                r.find_program_path(Path::new("python3.11")).as_deref(),
+                Some(py_file.as_path())
+            );
         }
     }
 

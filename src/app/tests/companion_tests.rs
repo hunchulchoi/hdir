@@ -366,7 +366,12 @@ fn pending_install_does_not_clobber_other_dialog_and_r_does_not_cancel_check_and
     let new_serial = app.companion_serial;
     assert_ne!(old_serial, new_serial);
     app.companion = Some(crate::companion_view::CompanionPane::open(
-        new_serial, new_runner, git_reader, None, false,
+        new_serial,
+        new_runner,
+        git_reader,
+        None,
+        false,
+        Vec::new(),
     ));
     app.tick();
     assert!(
@@ -538,6 +543,430 @@ fn pending_lazygit_launch_waits_while_user_left_companion_pane() {
     assert!(
         status.contains("폴더가 바뀌어 열지 않음") || status.contains("Folder changed"),
         "{status}"
+    );
+}
+
+#[test]
+fn user_programs_launch_with_placeholders_modes_reload_cursor_and_recheck() {
+    let (dir, mut app) = fixture();
+    let sample = dir.path().join("report.txt");
+    fs::write(&sample, b"hello").unwrap();
+    let other = dir.path().join("other.txt");
+    fs::write(&other, b"world").unwrap();
+    app.panels[0].reload();
+
+    // Parse [[programs]] via resolve_programs
+    let raw: toml::Value = toml::from_str(
+        r#"
+        [[programs]]
+        name = "Edit\u0007Me"
+        program = "myedit"
+        args = ["--dir", "{dir}", "{file}", "{name}"]
+        desc = "Fast\tEditor"
+
+        [[programs]]
+        name = "WaitApp"
+        program = "mywait"
+        wait = true
+        "#,
+    )
+    .unwrap();
+    let (progs, warnings) = crate::companion::resolve_programs(raw.get("programs"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    app.settings.programs = progs;
+
+    let fake = Fake::brew(&[], &[]);
+    fake.set_program("myedit", "/opt/tools/myedit");
+    fake.set_program("mywait", "/opt/tools/mywait");
+    app.companion_local = Some(fake.clone());
+
+    // Position file panel cursor on `report.txt`
+    let idx = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "report.txt")
+        .unwrap();
+    app.panels[0].cursor = idx;
+
+    app.panel_action(Action::CompanionTools);
+    settle_companion(&mut app);
+
+    // User programs appear above built-ins and strip control chars even at 38 inner cols
+    let narrow = draw_text(&mut app, 80, 24);
+    assert!(narrow.contains("EditMe"), "{narrow}");
+    assert!(!narrow.contains('\x07'), "control chars must be stripped");
+
+    // `i` on user program does NOT query package manager
+    let before = fake.asked();
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(fake.asked(), before);
+    assert!(app.dialog.is_none());
+    assert!(app.status.is_some());
+
+    // `Enter` on EditMe queues Foreground RunJob with resolved full path and expanded args
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.has_pending_run(),
+        "must be runnable by TUI and hdir-gui"
+    );
+    let job = app.pending_run.take().expect("user program RunJob");
+    assert_eq!(job.mode, crate::assoc::RunMode::Foreground);
+    assert_eq!(
+        job.plan,
+        crate::assoc::Plan::from(vec![
+            std::ffi::OsString::from("/opt/tools/myedit"),
+            std::ffi::OsString::from("--dir"),
+            app.panels[0].cwd.as_os_str().to_os_string(),
+            app.panels[0].cwd.join("report.txt").into_os_string(),
+            std::ffi::OsString::from("report"),
+        ])
+    );
+
+    // Move to WaitApp -> Enter queues RunMode::Wait
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let wait_job = app.pending_run.take().expect("wait RunJob");
+    assert_eq!(wait_job.mode, crate::assoc::RunMode::Wait);
+
+    // Cursor on `..` refuses `{file}` / `{name}` with exact message
+    app.panels[0].cursor = 0;
+    assert_eq!(
+        app.panels[0].entries[0].kind,
+        crate::panel::EntryKind::Parent
+    );
+    press(&mut app, KeyCode::Up); // back to EditMe
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pending_run.is_none());
+    let dotdot_status = app.status.clone().unwrap_or_default();
+    assert!(
+        dotdot_status.contains("커서에 파일이나 폴더가 없어")
+            || dotdot_status.contains("No file or folder at the cursor"),
+        "{dotdot_status}"
+    );
+
+    // Duplicate names preserve cursor on the 2nd occurrence across `r` and config reload
+    let dup_raw: toml::Value = toml::from_str(
+        r#"
+        [[programs]]
+        name = "Same"
+        program = "myedit"
+
+        [[programs]]
+        name = "Same"
+        program = "mywait"
+        wait = true
+        "#,
+    )
+    .unwrap();
+    let (dup_progs, _) = crate::companion::resolve_programs(dup_raw.get("programs"));
+    app.settings.programs = dup_progs;
+    app.sync_companion_settings();
+    settle_companion(&mut app);
+    app.companion.as_mut().unwrap().cursor = 1; // 2nd "Same" (mywait)
+    press(&mut app, KeyCode::Char('r'));
+    settle_companion(&mut app);
+    assert_eq!(
+        app.companion.as_ref().unwrap().cursor,
+        1,
+        "reload must keep cursor on 2nd duplicate-named item"
+    );
+    press(&mut app, KeyCode::Enter);
+    let second_job = app.pending_run.take().expect("2nd Same RunJob");
+    assert_eq!(
+        second_job.plan,
+        crate::assoc::Plan::from(vec![std::ffi::OsString::from("/opt/tools/mywait")])
+    );
+
+    // Config reload preserves cursor on 2nd "Same" even when a new item is inserted above
+    let raw2: toml::Value = toml::from_str(
+        r#"
+        [[programs]]
+        name = "NewFirst"
+        program = "myedit"
+
+        [[programs]]
+        name = "Same"
+        program = "myedit"
+
+        [[programs]]
+        name = "Same"
+        program = "mywait"
+        wait = true
+        "#,
+    )
+    .unwrap();
+    let (progs2, _) = crate::companion::resolve_programs(raw2.get("programs"));
+    app.settings.programs = progs2;
+    app.sync_companion_settings();
+    settle_companion(&mut app);
+    assert_eq!(
+        app.companion.as_ref().unwrap().cursor,
+        2,
+        "cursor must follow 2nd Same after NewFirst is inserted above"
+    );
+
+    // Re-check right before execution: cursor changed, folder changed, and busy job all refuse
+    let expected = app.panels[0].cwd.join("report.txt");
+    let other_idx = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "other.txt")
+        .unwrap();
+    app.panels[0].cursor = other_idx;
+    app.companion_outcome(crate::companion_view::Outcome::Launch(
+        crate::companion_view::PendingLaunch {
+            label: "EditMe".into(),
+            argv: vec![std::ffi::OsString::from("/opt/tools/myedit")],
+            cwd: app.panels[0].cwd.clone(),
+            mode: crate::assoc::RunMode::Foreground,
+            expected_cursor: Some(expected),
+        },
+    ));
+    assert!(app.pending_run.is_none(), "stale cursor must refuse launch");
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("선택한 항목이 바뀌어") || status.contains("Selected item changed"),
+        "{status}"
+    );
+
+    // Folder changed right before launch -> refused
+    let other_dir = dir.path().join("sub_468");
+    fs::create_dir_all(&other_dir).unwrap();
+    app.companion_outcome(crate::companion_view::Outcome::Launch(
+        crate::companion_view::PendingLaunch {
+            label: "EditMe".into(),
+            argv: vec![std::ffi::OsString::from("/opt/tools/myedit")],
+            cwd: other_dir,
+            mode: crate::assoc::RunMode::Foreground,
+            expected_cursor: None,
+        },
+    ));
+    assert!(app.pending_run.is_none(), "stale cwd must refuse launch");
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("폴더가 바뀌어 열지 않음") || status.contains("Folder changed"),
+        "{status}"
+    );
+
+    // Existing pending_run (busy) -> refused without overwriting
+    app.pending_run = Some(second_job);
+    app.companion_outcome(crate::companion_view::Outcome::Launch(
+        crate::companion_view::PendingLaunch {
+            label: "EditMe".into(),
+            argv: vec![std::ffi::OsString::from("/opt/tools/myedit")],
+            cwd: app.panels[0].cwd.clone(),
+            mode: crate::assoc::RunMode::Foreground,
+            expected_cursor: None,
+        },
+    ));
+    assert_eq!(app.pending_run.as_ref().unwrap().label, "Same");
+    app.pending_run = None;
+}
+
+#[test]
+fn user_program_is_refused_in_archive_trash_search_list_and_remote_panel() {
+    struct DummySsh;
+    impl crate::session::Cmd for DummySsh {
+        fn run(&self, _: &[std::ffi::OsString]) -> crate::session::CmdOutput {
+            crate::session::CmdOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        }
+        fn run_interactive(&self, _: &[std::ffi::OsString]) -> crate::session::CmdOutput {
+            crate::session::CmdOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        }
+    }
+
+    let (t, mut app) = fixture();
+    let raw: toml::Value = toml::from_str(
+        r#"
+        [[programs]]
+        name = "MyTool"
+        program = "mytool"
+        "#,
+    )
+    .unwrap();
+    app.settings.programs = crate::companion::resolve_programs(raw.get("programs")).0;
+    let fake = Fake::brew(&[], &[]);
+    fake.set_program("mytool", "/opt/tools/mytool");
+    app.companion_local = Some(fake);
+
+    // 1. Archive panel
+    let zip_path = t.path().join("a.zip");
+    fs::write(&zip_path, b"").unwrap();
+    let arch = std::sync::Arc::new(crate::archive_io::ArchiveSession::new(
+        zip_path,
+        crate::archive::Kind::Zip,
+    ));
+    app.panels[0].location = Location::Archive(arch);
+    app.panel_action(Action::CompanionTools);
+    settle_companion(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pending_run.is_none());
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("압축") || s.contains("archive")),
+        "{:?}",
+        app.status
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // 2. Trash view
+    app.panels[0].location = Location::Local;
+    app.trash_views[0] = Some(crate::trash::TrashView::new(t.path().to_path_buf()));
+    app.panel_action(Action::CompanionTools);
+    settle_companion(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pending_run.is_none());
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("휴지통") || s.contains("trash")),
+        "{:?}",
+        app.status
+    );
+    press(&mut app, KeyCode::Esc);
+    app.trash_views[0] = None;
+
+    // 3. Search list panel
+    app.panels[0].feed_list(
+        std::sync::Arc::new(crate::feed::ListSession {
+            id: 1,
+            root: t.path().to_path_buf(),
+            query: "f".into(),
+            capped: false,
+            back_focus: None,
+        }),
+        Vec::new(),
+    );
+    app.panel_action(Action::CompanionTools);
+    settle_companion(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pending_run.is_none());
+    assert!(
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("찾은 목록") || s.contains("search results")),
+        "{:?}",
+        app.status
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // 4. Remote panel
+    let sess = std::sync::Arc::new(crate::session::RemoteSession::new(
+        "srv".into(),
+        crate::remote::SshTarget {
+            host: "example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+        crate::remote::RemoteOs::Linux,
+        crate::remote::ScpMode::Sftp,
+        std::sync::Arc::new(DummySsh),
+    ));
+    app.panels[0].location = Location::Remote(sess);
+    assert!(
+        app.why_not(Context::Panel, Action::CompanionTools)
+            .is_some()
+    );
+    app.panel_action(Action::CompanionTools);
+    assert!(app.companion.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn background_user_program_runs_temp_script_and_logs_failures() {
+    let (dir, mut app) = fixture();
+    let tmp_file = dir.path().join("ran.tmp");
+    let out_file = dir.path().join("ran.txt");
+    let script = dir.path().join("bg-script.sh");
+    crate::testutil::write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\" && mv \"{}\" \"{}\"\n",
+            tmp_file.display(),
+            tmp_file.display(),
+            out_file.display()
+        ),
+    );
+    let sample = dir.path().join("doc.md");
+    fs::write(&sample, b"hi").unwrap();
+    app.panels[0].reload();
+    let idx = app.panels[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "doc.md")
+        .unwrap();
+    app.panels[0].cursor = idx;
+
+    // Name containing `/` checks that background notice shows registered name ("a/b"), not "b" or "doc.md"
+    let raw: toml::Value = toml::from_str(&format!(
+        r#"
+        [[programs]]
+        name = "a/b"
+        program = "{}"
+        args = ["{{name}}"]
+        background = true
+        "#,
+        script.display()
+    ))
+    .unwrap();
+    let (progs, warnings) = crate::companion::resolve_programs(raw.get("programs"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    app.settings.programs = progs;
+
+    let fake = Fake::brew(&[], &[]);
+    fake.set_program(&script.to_string_lossy(), &script);
+    app.companion_local = Some(fake);
+
+    app.panel_action(Action::CompanionTools);
+    settle_companion(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.pending_run.is_none(),
+        "background must not queue pending_run"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (fs::read_to_string(&out_file).ok().as_deref() != Some("doc") || app.status.is_none())
+        && Instant::now() < deadline
+    {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), "doc");
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("a/b"),
+        "background notice must show registered program name, not file name: {status}"
+    );
+
+    // Failing background launch (non-existent binary) reports status AND records in failure log
+    let missing_bin = dir.path().join("does-not-exist-bin");
+    app.companion_outcome(crate::companion_view::Outcome::Launch(
+        crate::companion_view::PendingLaunch {
+            label: "MissingBg".into(),
+            argv: vec![missing_bin.into_os_string()],
+            cwd: app.panels[0].cwd.clone(),
+            mode: crate::assoc::RunMode::Background,
+            expected_cursor: None,
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.launch_failures.lock().unwrap().is_empty() && Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !app.launch_failures.lock().unwrap().is_empty(),
+        "failed background launch must be recorded in failure log"
     );
 }
 

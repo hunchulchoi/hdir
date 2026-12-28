@@ -77,6 +77,8 @@ pub struct Config {
     pub assoc: Vec<AssocRule>,
     /// `[[preview]]` rules, read leniently by [`crate::preview_hook::resolve`].
     pub preview: Option<toml::Value>,
+    /// `[[programs]]` user-registered programs for the companion tools window (`HDIR-468`).
+    pub programs: Option<toml::Value>,
     pub servers: Vec<ServerConfig>,
     /// `ko`, `en` or `auto`; see [`crate::i18n`].
     pub lang: Option<String>,
@@ -831,6 +833,8 @@ pub struct Settings {
     pub assoc: AssocTable,
     /// The `[[preview]]` hooks (shared with the preview workers).
     pub preview: std::sync::Arc<crate::preview_hook::PreviewHooks>,
+    /// User-registered `[[programs]]` shown in the companion tools window (`HDIR-468`).
+    pub programs: Vec<crate::companion::UserProgram>,
     /// Screen language from the config; `None` keeps the startup language.
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
@@ -1309,6 +1313,8 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     let (preview, w) = crate::preview_hook::resolve(config.preview.as_ref());
     warnings.extend(w);
     let preview = std::sync::Arc::new(preview);
+    let (programs, w) = crate::companion::resolve_programs(config.programs.as_ref());
+    warnings.extend(w);
     let (columns, w) = resolve_columns(config.columns.as_ref());
     warnings.extend(w);
     let (dir_jump, w) = resolve_dir_jump(config.dir_jump.as_ref());
@@ -1340,6 +1346,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         dev,
         assoc,
         preview,
+        programs,
         lang,
         icons,
         clipboard,

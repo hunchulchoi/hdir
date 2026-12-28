@@ -4,6 +4,7 @@
 //! and installs missing tools via the packages window's exact confirmation and
 //! terminal pipeline.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::companion::{self, RepoCheck, ToolSpec, ToolStatus};
+use crate::assoc::RunMode;
+use crate::companion::{self, CompanionItem, ItemKind, RepoCheck, ToolSpec, UserProgram};
 use crate::compare_view::sanitize;
 use crate::git_run;
 use crate::i18n::t;
@@ -31,7 +33,7 @@ use crate::toolwin::{self, HintKey};
 use crate::ui::fit_width;
 
 struct Loaded {
-    statuses: Vec<ToolStatus>,
+    items: Vec<CompanionItem>,
     manager: Option<Manager>,
 }
 
@@ -47,12 +49,24 @@ struct GitCheckDone {
     result: Result<(), String>,
 }
 
-/// A validated TUI launch waiting until the companion pane has the keys.
+/// Active panel context passed when launching a companion tool or user program.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchContext {
+    pub cwd: Option<PathBuf>,
+    pub cursor_path: Option<PathBuf>,
+    pub refusal: Option<String>,
+}
+
+/// A validated program launch waiting until the companion pane has the keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingLaunch {
-    pub spec: &'static ToolSpec,
-    pub program: PathBuf,
+    pub label: String,
+    pub argv: Vec<OsString>,
     pub cwd: PathBuf,
+    pub mode: RunMode,
+    /// When `{file}` or `{name}` was expanded, re-verify the cursor still points
+    /// to this exact path right before launching.
+    pub expected_cursor: Option<PathBuf>,
 }
 
 /// What the app must do after a key press or worker completion in [`CompanionPane`].
@@ -71,7 +85,9 @@ pub struct CompanionPane {
     pub cursor: usize,
     pub scroll: usize,
     rows: usize,
-    statuses: Vec<ToolStatus>,
+    items: Vec<CompanionItem>,
+    user_programs: Vec<UserProgram>,
+    preserve_key: Option<(String, usize)>,
     manager: Option<Manager>,
     offline: bool,
     load_cancel: Arc<AtomicBool>,
@@ -94,6 +110,7 @@ impl CompanionPane {
         git_reader: Arc<git_run::Reader>,
         config_dir: Option<PathBuf>,
         offline: bool,
+        user_programs: Vec<UserProgram>,
     ) -> Self {
         let mut pane = Self {
             full: false,
@@ -101,7 +118,9 @@ impl CompanionPane {
             cursor: 0,
             scroll: 0,
             rows: 10,
-            statuses: Vec::new(),
+            items: Vec::new(),
+            user_programs,
+            preserve_key: None,
             manager: None,
             offline,
             load_cancel: Arc::new(AtomicBool::new(false)),
@@ -122,6 +141,16 @@ impl CompanionPane {
 
     pub fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
+    }
+
+    /// Update user-registered `[[programs]]` after a config reload, preserving
+    /// the cursor on the item with the same name when possible.
+    pub fn set_user_programs(&mut self, programs: Vec<UserProgram>) {
+        if let Some(cur) = self.items.get(self.cursor) {
+            self.preserve_key = Some(cur.key());
+        }
+        self.user_programs = programs;
+        self.reload();
     }
 
     pub fn runner(&self) -> Arc<dyn Runner> {
@@ -148,8 +177,8 @@ impl CompanionPane {
         self.pending_launch.take()
     }
 
-    pub fn statuses(&self) -> &[ToolStatus] {
-        &self.statuses
+    pub fn items(&self) -> &[CompanionItem] {
+        &self.items
     }
 
     pub fn manager(&self) -> Option<Manager> {
@@ -160,18 +189,25 @@ impl CompanionPane {
     /// Does not cancel an in-flight repository check, but discards any already
     /// finished pending install prompt or launch.
     pub fn reload(&mut self) {
+        if self.preserve_key.is_none()
+            && let Some(cur) = self.items.get(self.cursor)
+        {
+            self.preserve_key = Some(cur.key());
+        }
         self.pending_ask = None;
         self.pending_launch = None;
         self.load_cancel.store(true, Ordering::SeqCst);
         self.load_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.load_cancel);
         let runner = Arc::clone(&self.runner);
+        let user_programs = self.user_programs.clone();
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("hdir-companion-probe".into())
             .spawn(move || {
-                let (statuses, manager) = companion::probe_all(&*runner, &cancel);
-                let _ = tx.send(Loaded { statuses, manager });
+                let (items, manager) =
+                    companion::probe_all_with_user(&*runner, &user_programs, &cancel);
+                let _ = tx.send(Loaded { items, manager });
             });
         self.load_rx = Some(rx);
     }
@@ -185,10 +221,20 @@ impl CompanionPane {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.load_rx = None;
-                    self.statuses = loaded.statuses;
+                    let keep = self
+                        .preserve_key
+                        .take()
+                        .or_else(|| self.items.get(self.cursor).map(CompanionItem::key));
+                    self.items = loaded.items;
                     self.manager = loaded.manager;
-                    if !self.statuses.is_empty() {
-                        self.cursor = self.cursor.min(self.statuses.len() - 1);
+                    if let Some(key) = keep
+                        && let Some(pos) = self.items.iter().position(|i| i.key() == key)
+                    {
+                        self.cursor = pos;
+                    } else if !self.items.is_empty() {
+                        self.cursor = self.cursor.min(self.items.len() - 1);
+                    } else {
+                        self.cursor = 0;
                     }
                     changed = true;
                 }
@@ -246,9 +292,11 @@ impl CompanionPane {
                     out = match done.result {
                         Ok(()) => {
                             self.pending_launch = Some(PendingLaunch {
-                                spec: done.spec,
-                                program: done.program,
+                                label: done.spec.display_name.to_string(),
+                                argv: vec![done.program.into_os_string()],
                                 cwd: done.dir,
+                                mode: RunMode::Foreground,
+                                expected_cursor: None,
                             });
                             Outcome::None
                         }
@@ -268,13 +316,7 @@ impl CompanionPane {
         (changed, out)
     }
 
-    pub fn key(
-        &mut self,
-        key: KeyEvent,
-        km: &Keymap,
-        local_cwd: Option<PathBuf>,
-        launch_refusal: Option<String>,
-    ) -> Outcome {
+    pub fn key(&mut self, key: KeyEvent, km: &Keymap, ctx: LaunchContext) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let plain = !ctrl && !alt;
@@ -291,13 +333,13 @@ impl CompanionPane {
                     return Outcome::None;
                 }
                 KeyCode::Char('i') => return self.start_install_current(),
-                KeyCode::Enter => return self.activate_current(local_cwd, launch_refusal),
+                KeyCode::Enter => return self.activate_current(ctx),
                 _ => {}
             }
         }
 
         if let Some(action) = km.lookup(Context::Panel, &key)
-            && let Some(out) = self.act_if_handled(action, local_cwd, launch_refusal)
+            && let Some(out) = self.act_if_handled(action, ctx)
         {
             return out;
         }
@@ -311,23 +353,12 @@ impl CompanionPane {
         Outcome::None
     }
 
-    pub fn act(
-        &mut self,
-        action: Action,
-        local_cwd: Option<PathBuf>,
-        launch_refusal: Option<String>,
-    ) -> Outcome {
-        self.act_if_handled(action, local_cwd, launch_refusal)
-            .unwrap_or(Outcome::None)
+    pub fn act(&mut self, action: Action, ctx: LaunchContext) -> Outcome {
+        self.act_if_handled(action, ctx).unwrap_or(Outcome::None)
     }
 
-    fn act_if_handled(
-        &mut self,
-        action: Action,
-        local_cwd: Option<PathBuf>,
-        launch_refusal: Option<String>,
-    ) -> Option<Outcome> {
-        let len = self.statuses.len();
+    fn act_if_handled(&mut self, action: Action, ctx: LaunchContext) -> Option<Outcome> {
+        let len = self.items.len();
         let last = len.saturating_sub(1);
         let page = self.rows.max(1);
         match action {
@@ -337,22 +368,18 @@ impl CompanionPane {
             Action::PageDown => self.cursor = (self.cursor + page).min(last),
             Action::Home => self.cursor = 0,
             Action::End => self.cursor = last,
-            Action::Enter => return Some(self.activate_current(local_cwd, launch_refusal)),
+            Action::Enter => return Some(self.activate_current(ctx)),
             Action::Quit | Action::Cancel | Action::CompanionTools => return Some(Outcome::Close),
             _ => return None,
         }
         Some(Outcome::None)
     }
 
-    fn current(&self) -> Option<&ToolStatus> {
-        self.statuses.get(self.cursor)
+    fn current(&self) -> Option<&CompanionItem> {
+        self.items.get(self.cursor)
     }
 
-    fn activate_current(
-        &mut self,
-        local_cwd: Option<PathBuf>,
-        launch_refusal: Option<String>,
-    ) -> Outcome {
+    fn activate_current(&mut self, ctx: LaunchContext) -> Outcome {
         if self.loading() {
             return Outcome::Notice(t("도구 확인 중…", "Checking tools…").into());
         }
@@ -362,55 +389,108 @@ impl CompanionPane {
         let Some(item) = self.current().cloned() else {
             return Outcome::None;
         };
-        let Some(program) = item.found else {
-            return self.start_install(item.spec);
-        };
-        if !item.spec.launchable {
-            let path = sanitize(&program.display().to_string());
-            let name = item.found_name.unwrap_or(item.spec.display_name);
-            return Outcome::Notice(crate::tr!(
-                "{name}: 설치됨 ({path})",
-                "{name}: installed ({path})"
-            ));
+        match item.kind {
+            ItemKind::User(prog) => {
+                let Some(program) = item.found else {
+                    let name = sanitize(&prog.name);
+                    let raw = sanitize(&prog.program.display().to_string());
+                    return Outcome::Notice(crate::tr!(
+                        "{name}: 찾을 수 없음 ({raw})",
+                        "{name}: not found ({raw})"
+                    ));
+                };
+                if let Some(why) = ctx.refusal {
+                    return Outcome::Notice(why);
+                }
+                let Some(cwd) = ctx.cwd else {
+                    return Outcome::Notice(
+                        t(
+                            "로컬 폴더에서만 실행할 수 있음",
+                            "Can only run in a local folder",
+                        )
+                        .into(),
+                    );
+                };
+                if let Err(why) = companion::check_windows_path(&program) {
+                    return Outcome::Notice(why);
+                }
+                if let Err(why) = companion::check_windows_path(&cwd) {
+                    return Outcome::Notice(why);
+                }
+                let expanded =
+                    match companion::expand_args(&prog.args, &cwd, ctx.cursor_path.as_deref()) {
+                        Ok(a) => a,
+                        Err(why) => return Outcome::Notice(why),
+                    };
+                let mut argv = Vec::with_capacity(1 + expanded.len());
+                argv.push(program.into_os_string());
+                argv.extend(expanded);
+                let expected_cursor = if prog.needs_cursor {
+                    ctx.cursor_path
+                } else {
+                    None
+                };
+                Outcome::Launch(PendingLaunch {
+                    label: prog.name,
+                    argv,
+                    cwd,
+                    mode: prog.mode,
+                    expected_cursor,
+                })
+            }
+            ItemKind::Builtin(spec) => {
+                let Some(program) = item.found else {
+                    return self.start_install(spec);
+                };
+                if !spec.launchable {
+                    let path = sanitize(&program.display().to_string());
+                    let name = item.found_name.as_deref().unwrap_or(spec.display_name);
+                    return Outcome::Notice(crate::tr!(
+                        "{name}: 설치됨 ({path})",
+                        "{name}: installed ({path})"
+                    ));
+                }
+                if let Some(why) = ctx.refusal {
+                    return Outcome::Notice(why);
+                }
+                let Some(cwd) = ctx.cwd else {
+                    return Outcome::Notice(
+                        t(
+                            "로컬 폴더에서만 실행할 수 있음",
+                            "Can only run in a local folder",
+                        )
+                        .into(),
+                    );
+                };
+                if spec.requires_git_repo {
+                    let git_reader = Arc::clone(&self.git_reader);
+                    let config_dir = self.config_dir.clone();
+                    let (tx, rx) = mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("hdir-companion-git".into())
+                        .spawn(move || {
+                            let result =
+                                companion::check_git_repo(&git_reader, &cwd, config_dir.as_deref());
+                            let _ = tx.send(GitCheckDone {
+                                spec,
+                                program,
+                                dir: cwd,
+                                result,
+                            });
+                        });
+                    self.git_rx = Some(rx);
+                    self.checking_name = Some(spec.display_name);
+                    return Outcome::None;
+                }
+                Outcome::Launch(PendingLaunch {
+                    label: spec.display_name.to_string(),
+                    argv: vec![program.into_os_string()],
+                    cwd,
+                    mode: RunMode::Foreground,
+                    expected_cursor: None,
+                })
+            }
         }
-        if let Some(why) = launch_refusal {
-            return Outcome::Notice(why);
-        }
-        let Some(cwd) = local_cwd else {
-            return Outcome::Notice(
-                t(
-                    "로컬 폴더에서만 실행할 수 있음",
-                    "Can only run in a local folder",
-                )
-                .into(),
-            );
-        };
-        if item.spec.requires_git_repo {
-            let git_reader = Arc::clone(&self.git_reader);
-            let config_dir = self.config_dir.clone();
-            let spec = item.spec;
-            let (tx, rx) = mpsc::channel();
-            let _ = std::thread::Builder::new()
-                .name("hdir-companion-git".into())
-                .spawn(move || {
-                    let result =
-                        companion::check_git_repo(&git_reader, &cwd, config_dir.as_deref());
-                    let _ = tx.send(GitCheckDone {
-                        spec,
-                        program,
-                        dir: cwd,
-                        result,
-                    });
-                });
-            self.git_rx = Some(rx);
-            self.checking_name = Some(item.spec.display_name);
-            return Outcome::None;
-        }
-        Outcome::Launch(PendingLaunch {
-            spec: item.spec,
-            program,
-            cwd,
-        })
     }
 
     fn start_install_current(&mut self) -> Outcome {
@@ -423,15 +503,26 @@ impl CompanionPane {
         let Some(item) = self.current().cloned() else {
             return Outcome::None;
         };
-        if let Some(program) = item.found {
-            let path = sanitize(&program.display().to_string());
-            let name = item.found_name.unwrap_or(item.spec.display_name);
-            return Outcome::Notice(crate::tr!(
-                "{name}: 이미 설치됨 ({path})",
-                "{name}: already installed ({path})"
-            ));
+        match item.kind {
+            ItemKind::User(prog) => {
+                let name = sanitize(&prog.name);
+                Outcome::Notice(crate::tr!(
+                    "{name}: 사용자 등록 프로그램은 직접 설치하세요",
+                    "{name}: install user-registered programs manually"
+                ))
+            }
+            ItemKind::Builtin(spec) => {
+                if let Some(program) = item.found {
+                    let path = sanitize(&program.display().to_string());
+                    let name = item.found_name.as_deref().unwrap_or(spec.display_name);
+                    return Outcome::Notice(crate::tr!(
+                        "{name}: 이미 설치됨 ({path})",
+                        "{name}: already installed ({path})"
+                    ));
+                }
+                self.start_install(spec)
+            }
         }
-        self.start_install(item.spec)
     }
 
     fn start_install(&mut self, spec: &'static ToolSpec) -> Outcome {
@@ -522,7 +613,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CompanionPane, theme: &T
     let w = inner.width as usize;
     pane.rows = usize::from(inner.height).max(1);
 
-    if pane.statuses.is_empty() {
+    if pane.items.is_empty() {
         let msg = if pane.loading() {
             t("도구 설치 여부를 확인하는 중…", "Checking installed tools…")
         } else {
@@ -535,14 +626,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CompanionPane, theme: &T
         return;
     }
 
-    pane.cursor = pane.cursor.min(pane.statuses.len() - 1);
+    pane.cursor = pane.cursor.min(pane.items.len() - 1);
     pane.scroll = crate::ui::visible_offset(pane.cursor, pane.scroll, pane.rows);
-    spots::note_lines(inner, pane.scroll, pane.cursor, pane.statuses.len());
+    spots::note_lines(inner, pane.scroll, pane.cursor, pane.items.len());
 
     let name_w = 13usize.min(w.saturating_sub(4));
     let mut lines = Vec::with_capacity(pane.rows);
     for (idx, item) in pane
-        .statuses
+        .items
         .iter()
         .enumerate()
         .skip(pane.scroll)
@@ -551,22 +642,37 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CompanionPane, theme: &T
         let is_cur = idx == pane.cursor;
         let installed = item.found.is_some();
         let mark = if installed { "✓ " } else { "· " };
-        let status_label = if let Some(alias) = item.found_name {
-            if alias != item.spec.id && alias != item.spec.display_name {
-                crate::tr!("설치됨 ({alias})", "installed ({alias})")
-            } else if item.spec.launchable {
-                t("설치됨 · Enter 실행", "installed · Enter").to_string()
-            } else {
-                t("설치됨", "installed").to_string()
+        let status_label = match &item.kind {
+            ItemKind::User(prog) => {
+                if installed {
+                    match prog.mode {
+                        RunMode::Background => t("실행 (배경) · Enter", "run (bg) · Enter").into(),
+                        RunMode::Wait => t("실행 (대기) · Enter", "run (wait) · Enter").into(),
+                        RunMode::Foreground => t("실행 · Enter", "run · Enter").into(),
+                    }
+                } else {
+                    t("찾을 수 없음", "not found").into()
+                }
             }
-        } else if let Some(m) = pane.manager {
-            if item.spec.package_for(m).is_some() {
-                crate::tr!("미설치 ({})", "missing ({})", m.name())
-            } else {
-                t("미설치 (공식 안내)", "missing (guide)").to_string()
+            ItemKind::Builtin(spec) => {
+                if let Some(alias) = item.found_name.as_deref() {
+                    if alias != spec.id && alias != spec.display_name {
+                        crate::tr!("설치됨 ({alias})", "installed ({alias})")
+                    } else if spec.launchable {
+                        t("설치됨 · Enter 실행", "installed · Enter").to_string()
+                    } else {
+                        t("설치됨", "installed").to_string()
+                    }
+                } else if let Some(m) = pane.manager {
+                    if spec.package_for(m).is_some() {
+                        crate::tr!("미설치 ({})", "missing ({})", m.name())
+                    } else {
+                        t("미설치 (공식 안내)", "missing (guide)").to_string()
+                    }
+                } else {
+                    t("미설치", "missing").to_string()
+                }
             }
-        } else {
-            t("미설치", "missing").to_string()
         };
 
         let mark_st = if is_cur {
@@ -589,16 +695,18 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut CompanionPane, theme: &T
             dim
         };
 
+        let safe_name = companion::strip_controls(item.display_name());
+        let safe_desc = companion::strip_controls(item.description());
         let mut spans = vec![
             Span::styled(mark, mark_st),
-            Span::styled(fit_width(item.spec.display_name, name_w), name_st),
+            Span::styled(fit_width(&safe_name, name_w), name_st),
         ];
         let used = mark.width() + name_w;
         let rem = w.saturating_sub(used + 1);
         if rem > 0 {
             spans.push(Span::styled(" ", if is_cur { sel } else { base }));
-            let tail = if rem >= 36 {
-                format!("{status_label} — {}", item.spec.description())
+            let tail = if rem >= 36 && !safe_desc.is_empty() {
+                format!("{status_label} — {safe_desc}")
             } else {
                 status_label
             };
@@ -657,7 +765,7 @@ mod tests {
         fake.set_program("fdfind", "/usr/bin/fdfind");
         fake.set_program("lazydocker", "/usr/local/bin/lazydocker");
 
-        let mut p = CompanionPane::open(1, fake, missing_git(), None, false);
+        let mut p = CompanionPane::open(1, fake, missing_git(), None, false, Vec::new());
         wait_ready(&mut p);
 
         // 40 outer cols = 38 inner cols (half of 80-col screen)
@@ -672,12 +780,16 @@ mod tests {
         let fake = Fake::brew(&[], &[]);
         *fake.found.lock().unwrap() = out(0, "lazygit\n", "");
         let km = Keymap::preset("mdir").unwrap();
-        let mut p = CompanionPane::open(1, fake, missing_git(), None, false);
+        let mut p = CompanionPane::open(1, fake, missing_git(), None, false, Vec::new());
         wait_ready(&mut p);
 
         // Cursor 0 is lazygit (not installed) -> Enter queries brew -> pending_ask
         assert_eq!(
-            p.key(KeyEvent::from(KeyCode::Enter), &km, None, None),
+            p.key(
+                KeyEvent::from(KeyCode::Enter),
+                &km,
+                LaunchContext::default()
+            ),
             Outcome::None
         );
         let out = wait_ready(&mut p);

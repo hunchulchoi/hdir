@@ -941,6 +941,21 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
 - `lazygit`·`lazydocker`: 설치되어 있으면 `Enter`로 현재 로컬 폴더를 작업 폴더로 삼아 바로 실행하고, 닫으면 두 패널을 다시 읽습니다. `lazygit`은 현재 폴더가 Git 저장소가 아니거나 신뢰되지 않은 위험 git 설정이 있으면 실행하지 않고 이유를 알립니다. 압축 파일 안·휴지통·찾은 목록 패널에서는 실행하지 않습니다.
 - `ripgrep`(`rg`)·`fd`: 명령줄에서 쓰는 빠른 검색·찾기 도구입니다. `zoxide`는 폴더 점프(`Alt+Z`)에 함께 쓰입니다.
 - 설치(`Enter` 또는 `i`): 확인창을 열기 전에 먼저 현재 패키지 관리자의 저장소에 그 패키지가 있는지 확인합니다. 저장소에 없으면 설치 명령 대신 공식 안내 주소를 보여 주며(Rocky/RHEL `dnf`에서 EPEL 패키지인 경우 "EPEL에 있음"만 알리고 저장소를 대신 켜지 않음), 오프라인이나 오류로 묻지 못했을 때는 물어보지 못했다고 알립니다.
+- **사용자 프로그램 등록 (`[[programs]]`)**: `config.toml`에 자주 쓰는 프로그램을 최대 50개까지 등록하면 동반 도구 창 위쪽에 먼저 표시됩니다. `program`에는 실행 파일 이름 하나, 절대 경로 또는 `~/` 경로만 쓸 수 있고(상대 경로는 무시), 셸을 거치지 않고 직접 실행합니다. `args`에서는 `{dir}`(현재 로컬 폴더), `{file}`(커서 항목 전체 경로), `{name}`(확장자를 뺀 이름, `-`로 시작하면 거절), `{{`/`}}`(리터럴 중괄호)를 한 번만 치환합니다. `background = true`는 배경으로 실행하고, `wait = true`는 종료 후 키 입력을 기다리며, 둘 다 없으면 화면을 넘겨 실행(Foreground)합니다.
+  ```toml
+  [[programs]]
+  name = "Neovim"
+  program = "nvim"
+  args = ["{file}"]
+  desc = "현재 파일 편집"
+
+  [[programs]]
+  name = "VS Code"
+  program = "code"
+  args = ["{dir}"]
+  background = true
+  desc = "현재 폴더 열기"
+  ```
 
 ### Companion tools window
 
@@ -950,6 +965,7 @@ Companion tools (`\ x z`, command palette `Companion tools`, F9 menu, `[keys.bin
 - `lazygit` and `lazydocker`: press `Enter` when installed to launch the full executable path with the active local folder as working directory, reloading both panels on return (`lazygit` checks that the folder is a Git repository and refuses untrusted git configs that may execute commands; launching is disabled inside archives, trash, and search results).
 - `ripgrep` (`rg`) and `fd` are standalone CLI tools for command-line use; `zoxide` integrates with `Alt+Z` folder jump.
 - Installing (`Enter` or `i`) queries the active system package manager (`brew`, `apt`, `dnf`, `winget`) before prompting through the packages confirmation dialog (Cancel default, `sudo`, `offline_mode` respected). If the package is not in active repos, the official install guide URL is shown instead (and on Rocky/RHEL without EPEL, it notes EPEL availability without enabling repos).
+- **User programs (`[[programs]]`)**: register up to 50 frequently used programs in `config.toml` to show them at the top of the companion tools window. `program` accepts a bare executable name, an absolute path, or a `~/` path (other relative paths are skipped with a warning) and runs directly without a shell. `args` supports single-pass `{dir}` (active local folder), `{file}` (full path of the cursor item), `{name}` (stem without extension; refused if it starts with `-`), and `{{`/`}}` literals. Set `background = true` to launch detached, `wait = true` to wait for a key after exit, or omit both for foreground execution.
 
 ### 패키지 창
 

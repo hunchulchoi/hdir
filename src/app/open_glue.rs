@@ -269,13 +269,25 @@ impl App {
         path: &Path,
         cwd: PathBuf,
     ) -> bool {
+        self.launch_with_shown(plan, mode, label, None, path, cwd)
+    }
+
+    pub(super) fn launch_with_shown(
+        &mut self,
+        plan: assoc::Plan,
+        mode: RunMode,
+        label: String,
+        shown_override: Option<String>,
+        path: &Path,
+        cwd: PathBuf,
+    ) -> bool {
         let name = path.file_name().map(OsString::from).unwrap_or_default();
         if mode == RunMode::Background {
             // spawn() and a script in a slow temp folder can take long (PATH
             // search, a hung mount): keep them off the UI thread and report through `tick`.
             let launcher = Arc::clone(&self.launcher);
             let tx = self.spawn_tx.clone();
-            let shown = name.to_string_lossy().into_owned();
+            let shown = shown_override.unwrap_or_else(|| name.to_string_lossy().into_owned());
             let err_label = label.clone();
             let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()
