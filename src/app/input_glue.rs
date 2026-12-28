@@ -31,6 +31,9 @@ impl App {
 
     /// Handle a terminal event; returns true when the screen needs a redraw.
     pub fn handle_event(&mut self, event: Event) -> bool {
+        if crate::idle::is_input(&event) {
+            self.note_input();
+        }
         let ended = self.ends_choice(&event);
         let changed = match self.drags(&event) {
             Some(changed) => changed,

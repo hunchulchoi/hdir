@@ -131,6 +131,11 @@ impl App {
             }
             _ => key,
         };
+        if matches!(self.dialog, Some((_, PendingAction::SelectPattern { .. })))
+            && self.filter_dialog_complete_key(key)
+        {
+            return;
+        }
         let before = self.ask_answered;
         self.dispatch_dialog_key(key);
         if self.ask_answered != before {

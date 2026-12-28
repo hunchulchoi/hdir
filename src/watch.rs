@@ -69,6 +69,8 @@ pub trait PanelWatcher: Send {
     fn set_network(&mut self, _refresh: NetworkRefresh) {}
     /// The interval the network poll loops ask on every round.
     fn share_interval(&mut self, _interval: NetInterval) {}
+    /// Look at the polled folders now, however long they were to wait yet.
+    fn look_now(&mut self) {}
 }
 
 /// Creates the watcher on first use.
@@ -80,6 +82,9 @@ pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// The longest wait between two looks at a network folder, unless each look
 /// takes minutes (see [`NetPace`]).
 pub const NET_MAX: Duration = Duration::from_secs(120);
+/// The wait between two looks at a network folder while nobody is there (see
+/// [`crate::idle`]).
+pub const NET_REST: Duration = Duration::from_secs(600);
 
 /// How folders on the network are watched (`auto_refresh_network`,
 /// `auto_refresh_network_seconds`): other computers' changes send no event,
@@ -401,6 +406,20 @@ impl NetLook {
     }
 }
 
+/// Wait until the next look is due (`Some(false)`) or asked for before that
+/// (`Some(true)`); `None`: the sender is dropped, the watch has ended.
+fn wait_for_look(stop: &Receiver<()>, wait: Duration) -> Option<bool> {
+    match stop.recv_timeout(wait) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        Ok(()) => {
+            // asked for several times while a look hung: one look will do
+            while stop.try_recv().is_ok() {}
+            Some(true)
+        }
+    }
+}
+
 /// Poll a network folder until told to stop.
 fn poll_network(job: &WatchJob, stop: &Receiver<()>) {
     let mut net = NetLook::new(job);
@@ -410,8 +429,7 @@ fn poll_network(job: &WatchJob, stop: &Receiver<()>) {
     if late && net.last.is_some() {
         job.changed();
     }
-    // until the sender is dropped (or sends)
-    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(net.wait) {
+    while wait_for_look(stop, net.wait).is_some() {
         if net.step(job) {
             job.changed();
         }
@@ -547,6 +565,8 @@ pub struct WatchState {
     was_off: bool,
     network: NetworkRefresh,
     interval: NetInterval,
+    /// Nobody is there: `interval` is [`NET_REST`].
+    rests: bool,
     now: Clock,
 }
 
@@ -586,14 +606,15 @@ impl WatchState {
             warned: Vec::new(),
             was_off: false,
             network: NetworkRefresh::default(),
+            rests: false,
             now,
         }
     }
 
     /// The poll interval of network folders, shared with every poll loop:
     /// each asks it after a look, for the wait that follows, so a change
-    /// needs no new watches. HDIR-475 lengthens this while idle. A loop
-    /// already waiting finishes that wait first.
+    /// needs no new watches. A loop already waiting finishes that wait first,
+    /// unless [`PanelWatcher::look_now`] ends it.
     pub fn net_interval(&self) -> NetInterval {
         self.interval.clone()
     }
@@ -606,10 +627,8 @@ impl WatchState {
             return;
         }
         let switched = refresh.enabled != self.network.enabled;
-        if refresh.start != self.network.start {
-            self.interval.set(refresh.start);
-        }
         self.network = refresh;
+        self.set_interval();
         if !switched {
             return;
         }
@@ -619,6 +638,31 @@ impl WatchState {
         if !self.regs.is_empty() {
             self.sync(false, &[None, None]);
         }
+    }
+
+    /// While nobody is there (`rests`) network folders are looked at only
+    /// every [`NET_REST`]; whoever comes back finds them looked at without
+    /// another wait. Local folders are watched as ever.
+    pub fn rest(&mut self, rests: bool) {
+        if rests == self.rests {
+            return;
+        }
+        self.rests = rests;
+        self.set_interval();
+        // (after the interval: the look asks it for the wait that follows)
+        if !rests && let Some(w) = self.watcher.as_mut() {
+            w.look_now();
+        }
+    }
+
+    fn set_interval(&self) {
+        let start = self.network.start;
+        let base = if self.rests {
+            NET_REST.max(start)
+        } else {
+            start
+        };
+        self.interval.set(base);
     }
 
     /// Bring the OS watches in line with `wanted` (per panel: the local
@@ -761,7 +805,8 @@ impl WatchState {
 
 /// The OS watcher: each watched folder gets its own thread holding a notify
 /// watcher, so a `watch` call stuck on a dead network mount blocks nothing
-/// else. Threads are detached; dropping the stop sender ends one.
+/// else. Threads are detached; dropping the stop sender ends one, sending asks
+/// it to look now.
 ///
 /// Slots: [`MAX_THREADS`] watches run at once, later ones wait in `waiting`
 /// and start from [`PanelWatcher::try_recv`] when a slot frees up. A thread
@@ -886,6 +931,13 @@ impl PanelWatcher for NotifyWatcher {
         self.net.base = interval;
     }
 
+    fn look_now(&mut self) {
+        for loops in self.stops.values() {
+            // (one that has ended needs no look)
+            let _ = loops.send(());
+        }
+    }
+
     fn watch(&mut self, id: WatchId, path: &Path) {
         if self.stops.contains_key(&id) || self.waiting.iter().any(|(i, ..)| *i == id) {
             return;
@@ -987,9 +1039,8 @@ fn ask_network(job: &WatchJob, stop: &Receiver<()>) -> Option<bool> {
         if let Some(_claim) = job.net.looking.claim(&job.path) {
             return Some((job.net.is_network)(&job.path));
         }
-        let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(CLAIM_RETRY) else {
-            return None;
-        };
+        // (asked to look now: the first look comes right after this)
+        wait_for_look(stop, CLAIM_RETRY)?;
     }
 }
 
@@ -1189,7 +1240,7 @@ mod notify_backend {
         if job.asked.elapsed() > CATCH_UP {
             job.changed();
         }
-        // until the sender is dropped (or sends); the watcher lives meanwhile
+        // until the sender is dropped; the watcher lives meanwhile
         let mut flips = 0;
         // the looks at a network folder, and when the next one is due
         let mut net = network.then(|| {
@@ -1202,12 +1253,11 @@ mod notify_backend {
         loop {
             let next = net.as_ref().map_or(check, |&(_, due)| due.min(check));
             let wait = next.saturating_duration_since(Instant::now());
-            // until the sender is dropped (or sends)
-            let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(wait) else {
+            let Some(asked) = wait_for_look(stop, wait) else {
                 break;
             };
             if let Some((net, due)) = net.as_mut()
-                && Instant::now() >= *due
+                && (asked || Instant::now() >= *due)
             {
                 if net.step(job) {
                     job.changed();
@@ -1434,8 +1484,7 @@ mod poll_backend {
         if job.asked.elapsed() > CATCH_UP {
             job.changed();
         }
-        // until the sender is dropped (or sends)
-        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
+        while wait_for_look(stop, interval).is_some() {
             let started = Instant::now();
             let now = look(&job.path);
             interval = pace.next(started.elapsed());
@@ -1524,6 +1573,9 @@ pub mod fake {
         fn set_network(&mut self, r: NetworkRefresh) {
             let call = format!("network {} {}", r.enabled, r.start.as_secs());
             self.0.lock().unwrap().calls.push(call);
+        }
+        fn look_now(&mut self) {
+            self.0.lock().unwrap().calls.push("look now".into());
         }
         fn unwatch(&mut self, id: WatchId) {
             let mut g = self.0.lock().unwrap();
@@ -2138,6 +2190,84 @@ mod tests {
         job.net.base.set(secs(2));
         net.step(&job);
         assert_eq!(net.wait, secs(2), "and shortened again");
+    }
+
+    #[test]
+    fn watch_net_a_rest_lengthens_the_wait_and_its_end_looks_at_once() {
+        let fake = fake::FakeWatcher::default();
+        let mut state = WatchState::with_watcher(Box::new(fake.clone()), Arc::new(Instant::now));
+        let interval = fake.interval().unwrap();
+        state.rest(false);
+        assert_eq!((interval.base(), fake.calls().len()), (secs(5), 0));
+        state.rest(true);
+        assert_eq!((interval.base(), fake.calls().len()), (NET_REST, 0));
+        // the config is read again meanwhile
+        state.set_network(NetworkRefresh {
+            start: secs(30),
+            ..NetworkRefresh::default()
+        });
+        state.rest(true);
+        assert_eq!((interval.base(), fake.calls().len()), (NET_REST, 0));
+        state.rest(false);
+        assert_eq!(interval.base(), secs(30));
+        state.rest(false);
+        assert_eq!(fake.calls(), ["look now"], "only once");
+    }
+
+    const BACKENDS: &[Backend] = &[
+        #[cfg(not(windows))]
+        Backend::Notify,
+        Backend::Poll,
+    ];
+
+    /// The loop waits ten minutes: nothing but the asking makes it look.
+    #[test]
+    fn watch_net_a_waiting_loop_looks_when_it_is_asked_to() {
+        for &backend in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let (look, seen, looks) = counted_look(1);
+            let mut w = net_watcher(backend, look, NET_REST);
+            w.watch(1, dir.path());
+            until("no first look", || looks.load(Ordering::SeqCst) >= 1);
+            *seen.lock().unwrap() = Some(2);
+            w.look_now();
+            until("not looked", || looks.load(Ordering::SeqCst) >= 2);
+            assert_eq!(next_msg(&mut w, secs(20)), Some(WatchMsg::Changed(1)));
+            // and it goes on
+            w.look_now();
+            until("ended", || looks.load(Ordering::SeqCst) >= 3);
+        }
+    }
+
+    #[test]
+    fn watch_a_local_folder_stays_watched_when_asked_to_look() {
+        for &backend in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = NotifyWatcher::with_backend(backend);
+            w.net.is_network = Arc::new(|_| false);
+            w.watch(1, dir.path());
+            w.look_now();
+            // (what is made before the first look is no change)
+            let mut made = 0;
+            until("the watch has ended", || {
+                made += 1;
+                std::fs::write(dir.path().join(format!("{made}.txt")), "x").unwrap();
+                next_msg(&mut w, ms(300)) == Some(WatchMsg::Changed(1))
+            });
+        }
+    }
+
+    #[test]
+    fn watch_a_wait_ends_by_time_by_asking_or_for_good() {
+        let (ask, stop) = mpsc::channel();
+        assert_eq!(wait_for_look(&stop, ms(1)), Some(false));
+        for _ in 0..3 {
+            ask.send(()).unwrap();
+        }
+        assert_eq!(wait_for_look(&stop, secs(60)), Some(true));
+        assert_eq!(wait_for_look(&stop, ms(1)), Some(false), "asked once");
+        drop(ask);
+        assert_eq!(wait_for_look(&stop, secs(60)), None);
     }
 
     /// A share that is slow to answer is no late start.

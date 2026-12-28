@@ -230,8 +230,21 @@ impl crate::app::App {
         self.load_only
     }
 
+    /// A person has done something just now.
+    pub fn note_input(&mut self) {
+        self.last_touch = Some((self.mono)());
+    }
+
+    /// Nobody has touched hdir for `[ui] idle_rest_minutes`: see
+    /// [`crate::idle`].
+    pub fn rests(&self) -> bool {
+        let last = self.last_touch.unwrap_or(self.mono_epoch);
+        crate::idle::rests(last, (self.mono)(), self.settings.ui.idle_rest_minutes)
+    }
+
     /// The cell with the computer's load: what was measured, a step of the dots.
     pub(crate) fn tick_top_load(&mut self) -> bool {
+        self.top_load.rest(self.rests());
         let still = !self.files_take_presses();
         let now = (self.mono)();
         self.top_load.tick(now, self.settings.ui.show_load, still)

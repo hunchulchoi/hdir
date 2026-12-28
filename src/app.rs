@@ -1967,6 +1967,9 @@ pub struct App {
     pub ask_idle: Option<Duration>,
     /// When the last key, paste or click came (by `mono`).
     last_input: Option<Instant>,
+    /// When a person last did anything, also with a modifier or the mouse
+    /// alone; not a focus that came back (see [`crate::idle`]).
+    pub(crate) last_touch: Option<Instant>,
     /// The user sent the waiting question away with a key that is not for
     /// it, after its guard: it does not open by itself again.
     ask_put_aside: bool,
@@ -2251,6 +2254,10 @@ pub struct App {
     pub cmdline: Option<CmdLine>,
     /// The open quick-filter input (it edits the active panel's filter).
     pub filter_input: Option<FilterInput>,
+    /// Active Tab-completion list for quick filter or `+`/`-` pattern dialog (`HDIR-472`).
+    filter_complete: Option<filter_glue::FilterCompletion>,
+    /// Held-Enter guard after confirming a filter completion candidate.
+    filter_took_enter: Option<Instant>,
     pub cmd_history: History,
     /// Tab in the command line.
     pub complete: complete_glue::Completion,
@@ -2788,6 +2795,7 @@ impl App {
             ask_enter_after: None,
             ask_idle: None,
             last_input: None,
+            last_touch: None,
             ask_put_aside: false,
             ask_unasked: None,
             ask_open: None,
@@ -2932,6 +2940,8 @@ impl App {
             keys_seen: 0,
             cmdline: None,
             filter_input: None,
+            filter_complete: None,
+            filter_took_enter: None,
             rename: None,
             cmd_history: History::default(),
             complete: complete_glue::Completion::new(std::env::var_os("PATH")),

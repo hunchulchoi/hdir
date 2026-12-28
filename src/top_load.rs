@@ -81,8 +81,13 @@ pub struct TopLoad {
     turns: bool,
     frame: usize,
     stepped: Option<Instant>,
-    /// The cell is in the last picture. Nothing is measured without.
+    /// The cell is in the last picture and does not rest. Nothing is measured
+    /// without.
     seen: Arc<AtomicBool>,
+    /// The cell is in the last picture.
+    pictured: bool,
+    /// Nobody has touched hdir for a while: see [`crate::idle`].
+    rests: bool,
     /// It is in the picture that is being drawn.
     drawn: Cell<bool>,
 }
@@ -99,6 +104,8 @@ impl Default for TopLoad {
             frame: 0,
             stepped: None,
             seen: Arc::new(AtomicBool::new(true)),
+            pictured: true,
+            rests: false,
             drawn: Cell::new(false),
         }
     }
@@ -151,8 +158,22 @@ impl TopLoad {
 
     /// A picture is finished. (Only now, so that the measuring never takes a
     /// half finished one for one without the cell.)
-    pub(crate) fn end_picture(&self) {
-        self.seen.store(self.drawn.take(), Ordering::Relaxed);
+    pub(crate) fn end_picture(&mut self) {
+        self.pictured = self.drawn.take();
+        self.rest(self.rests);
+    }
+
+    /// While it rests nothing is measured and nothing moves, also when the
+    /// picture is drawn for something else. After it, both go on without
+    /// waiting for a picture: the input may have changed nothing on the screen.
+    pub(crate) fn rest(&mut self, rests: bool) {
+        self.rests = rests;
+        self.seen.store(self.pictured && !rests, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measures(&self) -> bool {
+        self.seen.load(Ordering::Relaxed)
     }
 
     /// Take what was measured and turn the dots; true when the picture has to
@@ -160,6 +181,10 @@ impl TopLoad {
     /// be drawn again without need (a key that comes meanwhile would not
     /// count as an answer to it).
     pub(crate) fn tick(&mut self, now: Instant, style: LoadStyle, still: bool) -> bool {
+        // (what was measured last is told after the rest)
+        if self.rests {
+            return false;
+        }
         let before = self.numbers();
         let mut gone = false;
         while let Some(news) = &self.news {

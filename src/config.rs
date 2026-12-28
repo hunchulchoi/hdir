@@ -529,6 +529,9 @@ pub struct UiConfig {
     pub host_bg: Option<Color>,
     /// Narrower than this shows only the active panel; 0: always two.
     pub single_panel_width: u16,
+    /// Without input for so many minutes the load beside the name rests and
+    /// network folders are looked at seldom; 0: never.
+    pub idle_rest_minutes: u16,
 }
 
 impl Default for UiConfig {
@@ -543,6 +546,7 @@ impl Default for UiConfig {
             host_fg: None,
             host_bg: None,
             single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
+            idle_rest_minutes: crate::idle::REST_MINUTES,
         }
     }
 }
@@ -596,6 +600,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] single_panel_width는 0~65535 정수여야 함, 무시",
                     "config: [ui] single_panel_width must be an integer from 0 to 65535, ignored"
+                )),
+            },
+            "idle_rest_minutes" => match val.as_integer().map(u16::try_from) {
+                Some(Ok(n)) => out.idle_rest_minutes = n,
+                _ => warnings.push(crate::tr!(
+                    "config: [ui] idle_rest_minutes는 0~65535 정수여야 함, 무시",
+                    "config: [ui] idle_rest_minutes must be an integer from 0 to 65535, ignored"
                 )),
             },
             "show_host" => match val.as_bool() {
@@ -3479,6 +3490,21 @@ cmd = "x {}"
             let (ui, w) = ui_of(&format!("[ui]\nhost_bg = {text}\n"));
             assert_eq!(ui.host_bg, None, "{text}");
             assert!(w.iter().any(|w| w.contains("host_bg")), "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn ui_idle_rest_minutes_defaults_to_5_and_takes_0() {
+        let (ui, w) = ui_of("");
+        assert_eq!((ui.idle_rest_minutes, w.len()), (5, 0));
+        for (text, want) in [("0", 0), ("1", 1), ("65535", 65535)] {
+            let (ui, w) = ui_of(&format!("[ui]\nidle_rest_minutes = {text}\n"));
+            assert_eq!((ui.idle_rest_minutes, w.len()), (want, 0), "{text}");
+        }
+        for bad in ["-1", "65536", "\"5\"", "true", "2.5"] {
+            let (ui, w) = ui_of(&format!("[ui]\nidle_rest_minutes = {bad}\n"));
+            assert_eq!((ui.idle_rest_minutes, w.len()), (5, 1), "{bad}");
+            assert!(w[0].contains("idle_rest_minutes"), "{w:?}");
         }
     }
 

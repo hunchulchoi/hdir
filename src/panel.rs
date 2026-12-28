@@ -704,6 +704,16 @@ impl Panel {
         self.all.clear();
     }
 
+    /// The full in-memory listing before the active quick filter narrows it
+    /// (respects the panel's hidden-files setting).
+    pub fn unfiltered_entries(&self) -> &[Entry] {
+        if self.filter.is_some() {
+            &self.all
+        } else {
+            &self.entries
+        }
+    }
+
     /// The filter text is not a valid rule (so the list is not narrowed).
     pub fn filter_invalid(&self) -> bool {
         self.filter_error().is_some()
