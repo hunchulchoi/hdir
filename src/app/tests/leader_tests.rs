@@ -21,12 +21,12 @@ fn open(app: &App) -> bool {
 }
 
 #[test]
-fn backslash_opens_the_menu_and_m_runs_the_monitor() {
+fn backslash_opens_the_menu_and_x_m_runs_the_monitor() {
     let (_t, mut app) = fixture();
     leader(&mut app);
     assert!(open(&app));
     assert!(app.monitor.is_none());
-    press(&mut app, KeyCode::Char('m'));
+    keys(&mut app, "xm");
     assert!(app.monitor.is_some(), "the action ran");
     assert!(!open(&app), "and the menu closed");
 }
@@ -36,7 +36,7 @@ fn the_won_sign_opens_it_too() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::Char('₩'));
     assert!(open(&app));
-    keys(&mut app, "m");
+    keys(&mut app, "xm");
     assert!(app.monitor.is_some());
 }
 
@@ -373,13 +373,13 @@ fn the_popup_is_drawn_for_the_top_level_and_for_a_group() {
         leader(&mut app);
         let text = squeeze(&draw_text(&mut app, 100, 30));
         assert!(text.contains("\\ 메뉴"), "{text}");
-        assert!(text.contains("m 모니터"), "{text}");
+        assert!(text.contains("m 이동"), "{text}");
         assert!(text.contains("s 정렬"), "{text}");
         keys(&mut app, "s");
         let text = squeeze(&draw_text(&mut app, 100, 30));
         assert!(text.contains("\\ s 정렬"), "{text}");
         assert!(text.contains("n 이름"), "{text}");
-        assert!(!text.contains("m 모니터"), "{text}");
+        assert!(!text.contains("m 이동"), "{text}");
         press(&mut app, KeyCode::Esc);
         assert!(!draw_text(&mut app, 100, 30).contains("\\ s 정렬"));
     });
@@ -486,10 +486,10 @@ fn alt_a(app: &mut App) {
 }
 
 #[test]
-fn backslash_a_opens_the_alias_manager() {
+fn backslash_capital_a_opens_the_alias_manager() {
     let (_t, mut app) = configured("", None);
     leader(&mut app);
-    keys(&mut app, "a");
+    keys(&mut app, "A");
     assert!(app.alias_view.is_some());
     assert!(!open(&app));
 }
@@ -960,7 +960,7 @@ fn a_held_enter_does_not_press_enter_in_what_the_command_opened() {
         cursor_to(&mut app, "adir");
         let before = app.panels[0].location.clone();
         leader(&mut app);
-        keys(&mut app, "v");
+        keys(&mut app, "z");
         highlight(&mut app, 'h');
         enter(&mut app, KeyEventKind::Press);
         assert!(!open(&app));
@@ -971,8 +971,14 @@ fn a_held_enter_does_not_press_enter_in_what_the_command_opened() {
 }
 
 #[test]
-fn vim_backslash_d_asks_what_f8_asks_and_cancel_deletes_nothing() {
-    let (tmp, mut app) = configured("[keys]\npreset = \"vim\"\n", None);
+fn backslash_d_asks_what_f8_asks_and_cancel_deletes_nothing() {
+    for preset in PRESETS {
+        backslash_d_is_f8(preset);
+    }
+}
+
+fn backslash_d_is_f8(preset: &str) {
+    let (tmp, mut app) = configured(&format!("[keys]\npreset = \"{preset}\"\n"), None);
     cursor_to(&mut app, "f.txt");
     press(&mut app, KeyCode::F(8));
     let by_f8 = app.dialog.as_ref().map(|(d, _)| d.clone());
@@ -988,14 +994,14 @@ fn vim_backslash_d_asks_what_f8_asks_and_cancel_deletes_nothing() {
 }
 
 #[test]
-fn the_labels_name_the_vim_menus_paths() {
-    with_lang(Lang::Ko, || {
-        let (_t, app) = configured("[keys]\npreset = \"vim\"\n", None);
+fn the_labels_name_the_menus_paths_in_both_presets() {
+    for preset in PRESETS {
+        let (_t, app) = configured(&format!("[keys]\npreset = \"{preset}\"\n"), None);
         let path = |a| app.settings.leader.path_text(Context::Panel, a);
         assert_eq!(path(Action::QuickView).as_deref(), Some("\\ z q"));
         assert_eq!(path(Action::Aliases).as_deref(), Some("\\ A"));
         assert_eq!(path(Action::Monitor).as_deref(), Some("\\ x m"));
-    });
+    }
 }
 
 #[test]
@@ -1025,4 +1031,295 @@ fn the_help_names_the_menus_paths_as_they_are_now() {
         assert!(help.contains("&, , f"), "{help}");
         assert!(!help.contains('\\'), "{help}");
     });
+}
+
+// ---- HDIR-469: one panel menu for both presets ----
+
+const PRESETS: [&str; 2] = ["mdir", "vim"];
+
+/// Starts nothing: what it was asked for is written down.
+#[derive(Default)]
+struct NoStart(std::sync::Mutex<Vec<String>>);
+
+impl NoStart {
+    fn note(&self, argv: &[OsString]) {
+        self.0.lock().unwrap().push(format!("{argv:?}"));
+    }
+}
+
+impl crate::launcher::Launcher for NoStart {
+    fn run(&self, argv: &[OsString], _: &std::path::Path) -> Result<(), String> {
+        self.note(argv);
+        Ok(())
+    }
+    fn spawn_detached(&self, argv: &[OsString], _: &std::path::Path) -> Result<(), String> {
+        self.note(argv);
+        Ok(())
+    }
+    fn wait_key(&self) {}
+}
+
+/// The file under the cursor: Hangul, blanks and the quotes the system has
+/// in names (Windows has no `"`).
+const QUOTED: &str = if cfg!(windows) {
+    "한글 'q' d.txt"
+} else {
+    "한글 'q' \"d\".txt"
+};
+
+struct TwoFolders {
+    tmp: TempDir,
+    app: App,
+    started: Arc<NoStart>,
+}
+
+/// `left` (the cursor on a file, a folder beside it) and `right`, another
+/// folder, in the other panel. No file of the two is a real trash or program.
+fn two_folders(preset: &str) -> TwoFolders {
+    let tmp = tempfile::tempdir().unwrap();
+    let (left, right) = (tmp.path().join("left"), tmp.path().join("right"));
+    fs::create_dir_all(left.join("sub")).unwrap();
+    fs::create_dir(&right).unwrap();
+    fs::write(left.join("sub/inner.txt"), "in").unwrap();
+    fs::write(left.join(QUOTED), "f").unwrap();
+    fs::write(right.join("other.txt"), "o").unwrap();
+    let mut app = App::new(left, right);
+    let cfg = config_with(&format!("[keys]\npreset = \"{preset}\"\n"));
+    app.configure(Some(cfg.path().to_path_buf()), None);
+    app.trash = Arc::new(FakeTrash::new());
+    let started = Arc::new(NoStart::default());
+    app.launcher = started.clone();
+    cursor_to(&mut app, QUOTED);
+    TwoFolders { tmp, app, started }
+}
+
+/// Every file and folder below `dir` with what is in it.
+fn tree_of(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(d) = left.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.push((p.clone(), None));
+                left.push(p);
+            } else {
+                out.push((p.clone(), Some(fs::read(&p).unwrap())));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn settle_all(app: &mut App) {
+    for _ in 0..3 {
+        settle(app);
+        settle_task(app);
+        app.tick();
+    }
+}
+
+fn press_path(app: &mut App, path: &[KeyCode]) {
+    leader(app);
+    for &code in path {
+        press(app, code);
+    }
+}
+
+fn chars(s: &str) -> Vec<KeyCode> {
+    s.split(' ')
+        .flat_map(|k| k.chars().map(KeyCode::Char))
+        .collect()
+}
+
+/// What `mdir` users have in their fingers, written out by hand: none of it
+/// may start a job or change a file under the new letters.
+fn old_paths() -> Vec<(String, Vec<KeyCode>)> {
+    let mut paths: Vec<(String, Vec<KeyCode>)> = [
+        "c", "t", "m", "y", "a", "e", "v", "r", "e a", "e +", "e -", "e *", "e x", "e u", "v q",
+        "v f", "v t", "v p", "v b", "v c", "v h", "v m", "v e", "v ?", "r l", "r r", "m j", "m k",
+        "m /", "m q",
+    ]
+    .map(|p| (p.to_string(), chars(p)))
+    .into();
+    // the keys of the copy-path menu `y` had; Enter is a test of its own
+    for key in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::Delete,
+        KeyCode::F(8),
+        KeyCode::Char('j'),
+        KeyCode::Char('k'),
+        KeyCode::Char('g'),
+        KeyCode::Char('G'),
+        KeyCode::Esc,
+    ] {
+        paths.push((format!("y {key:?}"), vec![KeyCode::Char('y'), key]));
+    }
+    paths
+}
+
+#[test]
+fn an_old_mdir_path_typed_from_habit_starts_no_job_and_changes_nothing() {
+    for preset in PRESETS {
+        let mut edits = Vec::new();
+        for (name, path) in old_paths() {
+            let mut t = two_folders(preset);
+            let before = tree_of(t.tmp.path());
+            press_path(&mut t.app, &path);
+            assert!(!t.app.jobs_run(), "{preset} {name}");
+            settle_all(&mut t.app);
+            assert!(!t.app.jobs_run() && t.app.job.is_none(), "{preset} {name}");
+            assert_eq!(tree_of(t.tmp.path()), before, "{preset} {name}");
+            assert_eq!(*t.started.0.lock().unwrap(), [""; 0], "{preset} {name}");
+            assert!(!t.app.has_pending_run(), "{preset} {name}");
+            if t.app.has_pending_edit() {
+                edits.push(name);
+            }
+        }
+        // `\ e` is the editor now: these ask for it (the main loop, not run
+        // here, starts it), and the key after goes to it
+        assert_eq!(
+            edits,
+            ["e", "e a", "e +", "e -", "e *", "e x", "e u"],
+            "{preset}"
+        );
+    }
+}
+
+/// Later, for the guards of a question that has just opened.
+fn time_goes_by(app: &mut App) {
+    app.burst = false;
+    app.palette_guard_until = None;
+    app.palette_ran_at = None;
+    app.filled_input_at = None;
+}
+
+/// `\ y` and `\ m` ask for the target with the other panel's folder filled in:
+/// Enter takes it, but not the Enter that came along with the letter.
+#[test]
+fn enter_after_backslash_y_copies_and_after_backslash_m_moves() {
+    for preset in PRESETS {
+        for (letter, stays) in [('y', true), ('m', false)] {
+            let mut t = two_folders(preset);
+            press_path(&mut t.app, &[KeyCode::Char(letter)]);
+            assert!(t.app.dialog.is_some() && !t.app.jobs_run(), "it asks first");
+            // held, pressed at once or pasted: it answers nothing
+            for _ in 0..3 {
+                press(&mut t.app, KeyCode::Enter);
+                assert!(t.app.dialog.is_some(), "{letter}: answered at once");
+            }
+            assert!(!t.app.jobs_run(), "{letter}");
+            time_goes_by(&mut t.app);
+            press(&mut t.app, KeyCode::Enter);
+            wait_job(&mut t.app);
+            settle_all(&mut t.app);
+            assert!(t.tmp.path().join("right").join(QUOTED).exists(), "{letter}");
+            assert_eq!(t.tmp.path().join("left").join(QUOTED).exists(), stays);
+        }
+    }
+}
+
+/// Pasted, or queued up behind a slow draw: a key before the Enter does not
+/// make it an answer.
+#[test]
+fn a_pasted_letter_key_and_enter_start_nothing() {
+    for letter in ['y', 'm'] {
+        for between in ["x", "", "xyz"] {
+            let mut t = two_folders("mdir");
+            t.app.palette_settle = Duration::from_secs(3600);
+            t.app.burst = true;
+            press_path(&mut t.app, &chars(&format!("{letter}{between}")));
+            press(&mut t.app, KeyCode::Enter);
+            assert!(t.app.dialog.is_some(), "{letter}{between}: answered");
+            assert!(!t.app.jobs_run(), "{letter}{between}");
+            // what was typed is there, and an Enter of its own is taken
+            let Some((Dialog::Input { value, .. }, _)) = &t.app.dialog else {
+                panic!("{:?}", t.app.dialog.as_ref().map(|d| &d.0));
+            };
+            assert!(value.ends_with(between), "{value}");
+            time_goes_by(&mut t.app);
+            press(&mut t.app, KeyCode::Enter);
+            assert!(t.app.dialog.is_none(), "{letter}{between}");
+            wait_job(&mut t.app);
+        }
+    }
+}
+
+#[test]
+fn a_moved_letter_that_is_free_says_where_it_went() {
+    for preset in PRESETS {
+        for (letter, lang, want) in [
+            ('t', Lang::Ko, "`\\ t`: 휴지통은 `\\ T`"),
+            ('t', Lang::En, "`\\ t`: trash is at `\\ T`"),
+            ('c', Lang::Ko, "`\\ c`: 명령줄은 `\\ :`"),
+            ('c', Lang::En, "`\\ c`: command line is at `\\ :`"),
+        ] {
+            // (configuring sets the language: build first)
+            let mut t = two_folders(preset);
+            with_lang(lang, || {
+                press_path(&mut t.app, &[KeyCode::Char(letter)]);
+                assert_eq!(t.app.status.as_deref(), Some(want), "{preset}");
+                assert!(!open(&t.app));
+            });
+        }
+    }
+}
+
+/// The hint is read from the menu in force, under the user's leader key.
+#[test]
+fn the_hint_of_a_moved_letter_follows_the_config() {
+    for (config, keys_typed, want) in [
+        // moved by the config
+        (
+            "[keys.leader]\nT = \"none\"\nK = \"trash_view\"\n",
+            "t",
+            "`\\ t`: trash is at `\\ K`",
+        ),
+        // removed: a letter of the menu that is gone
+        (
+            "[keys.leader]\nV = \"none\"\ne = \"none\"\n",
+            "e",
+            "No such key",
+        ),
+        (
+            "[keys.leader]\ne = \"none\"\n",
+            "e",
+            "`\\ e`: select group is at `\\ V`",
+        ),
+        (
+            "[keys.leader]\nm = \"none\"\n",
+            "m",
+            "`\\ m`: monitor is at `\\ x m`",
+        ),
+        // nowhere
+        ("[keys.leader]\nT = \"none\"\n", "t", "No such key"),
+        (
+            "[keys]\nleader_key = \",\"\n",
+            "t",
+            "`, t`: trash is at `, T`",
+        ),
+        // not a moved letter, and not at the top
+        ("", "k", "No such key"),
+        ("", "st", "No such key"),
+    ] {
+        let (_t, mut app) = configured(config, None);
+        with_lang(Lang::En, || {
+            let lead = app.settings.leader.keys[0];
+            press(&mut app, KeyCode::Char(lead));
+            keys(&mut app, keys_typed);
+            assert_eq!(app.status.as_deref(), Some(want), "{config} {keys_typed}");
+        });
+    }
+}
+
+#[test]
+fn a_moved_letter_the_config_uses_runs_what_it_says() {
+    let (_t, mut app) = configured("[keys.leader]\nt = \"monitor\"\n", None);
+    leader(&mut app);
+    keys(&mut app, "t");
+    assert!(app.monitor.is_some() && app.status.is_none());
 }

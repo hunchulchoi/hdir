@@ -89,7 +89,7 @@ pub enum Action {
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
     /// Edit config.toml in the editor and read it again. No default key:
-    /// the F9 menu, the leader menu `\ v e` or the palette.
+    /// the F9 menu, the leader menu `\ z e` or the palette.
     EditConfig,
     /// Manage command aliases synced to shell profiles (Alt+A).
     Aliases,
@@ -127,9 +127,9 @@ pub enum Action {
     /// take it back.
     PreviewFull,
     /// Show / hide the info column (preview and commands) right of the
-    /// panels for this run. No default key: the leader menu `\ v t`.
+    /// panels for this run. No default key: the leader menu `\ z t`.
     ThirdColumn,
-    /// One panel or two, for this run. No default key: the leader menu `\ v p`.
+    /// One panel or two, for this run. No default key: the leader menu `\ z p`.
     PanelCount,
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
@@ -179,7 +179,7 @@ pub enum Action {
     /// leader menu `\ x h` or the palette.
     FailureLog,
     /// The README that is built in, in the viewer. No default key: the leader
-    /// menu `\ v ?`, the palette, or F2 in the help.
+    /// menu `\ z ?`, the palette, or F2 in the help.
     Readme,
     /// The Git pane (the changed files of the folder's repository) in a tool
     /// window (again: close it). No default key: the leader menu

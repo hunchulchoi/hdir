@@ -426,7 +426,7 @@ fn a_command_of_the_leader_menu_or_the_palette_goes_back_first() {
 #[test]
 fn the_leader_menu_and_the_palette_turn_the_full_view_on() {
     let (_t, mut app) = quick();
-    for c in ['\\', 'v', 'f'] {
+    for c in ['\\', 'z', 'f'] {
         press(&mut app, KeyCode::Char(c));
     }
     assert!(is_full(&mut app), "{:?}", app.status);

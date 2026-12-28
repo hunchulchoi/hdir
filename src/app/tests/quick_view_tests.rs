@@ -330,7 +330,7 @@ fn help_and_the_menu_list_quick_view() {
     app.screen = None;
     app.open_main_menu();
     let items = menu_items(&app);
-    assert!(items[MENU_QUICK].contains("\\ v q"), "{items:?}");
+    assert!(items[MENU_QUICK].contains("\\ z q"), "{items:?}");
     for _ in 0..MENU_QUICK {
         press(&mut app, KeyCode::Down);
     }

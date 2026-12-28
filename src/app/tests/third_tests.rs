@@ -95,10 +95,10 @@ fn the_toggle_says_what_it_did_and_when_the_window_is_too_narrow() {
 }
 
 #[test]
-fn the_leader_menu_v_t_toggles_it() {
+fn the_leader_menu_z_t_toggles_it() {
     let (_t, mut app) = app_with_files();
     draw_text(&mut app, 200, 30);
-    for c in ['\\', 'v', 't'] {
+    for c in ['\\', 'z', 't'] {
         press(&mut app, KeyCode::Char(c));
     }
     assert_eq!(app.third_override, Some(false));

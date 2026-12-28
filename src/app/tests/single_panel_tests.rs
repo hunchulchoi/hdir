@@ -151,10 +151,10 @@ fn the_trash_view_is_numbered_too() {
 fn the_leader_menu_shows_one_panel_on_a_wide_screen_and_two_again() {
     let (_t, mut app) = two_folders();
     screen(&mut app, 120, 20);
-    type_text(&mut app, "\\vp");
+    type_text(&mut app, "\\zp");
     assert_eq!(app.panel_count, Override::One);
     assert_eq!(lists(&screen(&mut app, 120, 20)), (true, false));
-    type_text(&mut app, "\\vp");
+    type_text(&mut app, "\\zp");
     assert_eq!(app.panel_count, Override::Auto);
     assert_eq!(lists(&screen(&mut app, 120, 20)), (true, true));
 }
@@ -163,7 +163,7 @@ fn the_leader_menu_shows_one_panel_on_a_wide_screen_and_two_again() {
 fn the_leader_menu_shows_two_panels_on_a_narrow_screen() {
     let (_t, mut app) = two_folders();
     screen(&mut app, 60, 20);
-    type_text(&mut app, "\\vp");
+    type_text(&mut app, "\\zp");
     assert_eq!(app.panel_count, Override::Two);
     assert_eq!(lists(&screen(&mut app, 60, 20)), (true, true));
 }

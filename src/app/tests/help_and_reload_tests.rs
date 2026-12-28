@@ -533,7 +533,7 @@ fn help_f2_and_ctrl_r_open_bundled_readme_in_readonly_viewer() {
 #[test]
 fn the_leader_menu_opens_the_bundled_readme() {
     let (_t, mut app) = fixture();
-    for c in ['\\', 'v', '?'] {
+    for c in ['\\', 'z', '?'] {
         press(&mut app, KeyCode::Char(c));
     }
     let v = app.viewer.as_ref().expect("README viewer should open");
