@@ -7,6 +7,7 @@
 use hdir::shellpane::pty::{self, LocalPty, Pty};
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 fn shown(p: &LocalPty) -> String {
@@ -61,12 +62,48 @@ fn hdir_at(folder: &Path) -> LocalPty {
     p
 }
 
-#[test]
-fn files_dropped_onto_the_console_are_copied_and_another_path_is_typed() {
+/// One hdir at a time: they share the config folder. `None`: not here.
+fn alone() -> Option<MutexGuard<'static, ()>> {
+    static ONE: Mutex<()> = Mutex::new(());
     if std::env::var_os("HDIR_HOSTED_WINDOWS_RUNNER").is_none() {
         eprintln!("skipped: it would use your own config folder");
-        return;
+        return None;
     }
+    Some(ONE.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// HDIR-484: Shift comes before the `Y`, and hid from hdir that more came
+/// behind it. (Were it an answer, the file would be in the runner's bin.)
+#[test]
+fn a_paste_that_begins_with_a_capital_y_is_no_answer() {
+    let Some(_alone) = alone() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("lies-here.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut p = hdir_at(t.path());
+    let question = "휴지통으로 이동";
+    // Down from `..`, and F8
+    dropped(&mut p, "\x1b[B\x1b[19~", question);
+    // (long after that key)
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(p.send(b"Yes, all of it"));
+    let start = Instant::now();
+    while !shown(&p).contains("한꺼번에") {
+        let left = shown(&p).contains(question) && file.exists();
+        assert!(left, "it was an answer:\n{}", shown(&p));
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", shown(&p));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(shown(&p).contains(question), "{}", shown(&p));
+    assert!(file.exists());
+    p.end();
+    p.finish();
+}
+
+#[test]
+fn files_dropped_onto_the_console_are_copied_and_another_path_is_typed() {
+    let Some(_alone) = alone() else { return };
     let t = tempfile::tempdir().unwrap();
     let (work, from) = (t.path().join("work"), t.path().join("from"));
     std::fs::create_dir(&work).unwrap();

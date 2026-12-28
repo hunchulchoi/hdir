@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use hdir::alt_code::AltCodes;
 use hdir::app::App;

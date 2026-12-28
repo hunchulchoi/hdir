@@ -368,6 +368,29 @@ fn a_click_ends_the_wait_for_the_rest() {
     assert_eq!(c.line(), Some(r"\n"), "typed, as before the click");
 }
 
+/// Nor does its question get an answer from a text that is no path after all:
+/// that is typed, as a paste.
+#[test]
+fn a_question_that_opens_meanwhile_is_not_answered() {
+    for text in [r"C:\..\yes", r"C:\Users\..\day Y"] {
+        let mut c = console("vim");
+        c.arrives(text);
+        c.round();
+        assert!(c.app.drop_is_awaited());
+        press(&mut c.app, KeyCode::F(8));
+        c.settles();
+        assert_eq!(c.asked.lock().unwrap().len(), 0, "no path: {text}");
+        assert!(
+            matches!(c.app.dialog, Some((_, PendingAction::Trash { .. }))),
+            "{text}"
+        );
+        let status = c.app.status.as_deref().unwrap_or_default();
+        assert!(status.contains("한꺼번에"), "{text}: {status}");
+        wait_idle(&mut c.app);
+        assert!(c.fake.trashed.lock().unwrap().is_empty());
+    }
+}
+
 /// What was read before a program had the terminal is not typed after it.
 #[test]
 fn a_program_in_between_drops_what_was_held_back() {
