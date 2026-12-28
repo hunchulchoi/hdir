@@ -8,6 +8,7 @@
 //! left unread is seen by the next round as "queued before the draw".
 
 use crossterm::event::Event;
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,8 @@ pub fn is_typed(ev: &Event) -> bool {
 pub struct Filter<E> {
     stash: Option<E>,
     noise: Vec<E>,
+    /// Events made here: they come before all that is waiting.
+    front: VecDeque<E>,
 }
 
 impl<E> Default for Filter<E> {
@@ -82,6 +85,7 @@ impl<E> Default for Filter<E> {
         Filter {
             stash: None,
             noise: Vec::new(),
+            front: VecDeque::new(),
         }
     }
 }
@@ -95,7 +99,7 @@ impl<E> Filter<E> {
         raw_read: &mut dyn FnMut() -> io::Result<E>,
         is_noise: &dyn Fn(&E) -> bool,
     ) -> io::Result<bool> {
-        while self.stash.is_none() {
+        while self.front.is_empty() && self.stash.is_none() {
             if !raw_poll()? {
                 return Ok(false);
             }
@@ -111,10 +115,16 @@ impl<E> Filter<E> {
 
     /// The real event `poll` found (else the next one the source gives).
     pub fn read(&mut self, raw_read: &mut dyn FnMut() -> io::Result<E>) -> io::Result<E> {
-        match self.stash.take() {
+        match self.front.pop_front().or_else(|| self.stash.take()) {
             Some(ev) => Ok(ev),
             None => raw_read(),
         }
+    }
+
+    /// Take `events` as typed now: they are read next, before what the
+    /// source has.
+    pub fn replay(&mut self, events: Vec<E>) {
+        self.front.extend(events);
     }
 
     /// Drop what was typed and not handled yet, both what is kept here and
@@ -128,6 +138,8 @@ impl<E> Filter<E> {
         is_typed: &dyn Fn(&E) -> bool,
     ) -> io::Result<()> {
         self.noise.retain(|e| !is_typed(e));
+        self.noise
+            .extend(self.front.drain(..).filter(|e| !is_typed(e)));
         if let Some(ev) = self.stash.take()
             && !is_typed(&ev)
         {
@@ -156,6 +168,27 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    #[test]
+    fn what_was_replayed_is_read_before_what_is_waiting() {
+        let source = RefCell::new(VecDeque::from([1u32, 2]));
+        let mut poll = || Ok(!source.borrow().is_empty());
+        let mut read = || Ok(source.borrow_mut().pop_front().unwrap());
+        let mut filter = Filter::<u32>::default();
+        let none = |_: &u32| false;
+        // 1 is read ahead already
+        assert!(filter.poll(&mut poll, &mut read, &none).unwrap());
+        filter.replay(vec![7, 8]);
+        let mut got = Vec::new();
+        while filter.poll(&mut poll, &mut read, &none).unwrap() {
+            got.push(filter.read(&mut read).unwrap());
+        }
+        assert_eq!(got, [7, 8, 1, 2]);
+        // (typed ahead of a program that starts: gone with the rest)
+        filter.replay(vec![9]);
+        filter.discard(&mut poll, &mut read, &|_| true).unwrap();
+        assert!(!filter.poll(&mut poll, &mut read, &none).unwrap());
+    }
 
     struct Fake {
         queue: RefCell<VecDeque<u32>>,
