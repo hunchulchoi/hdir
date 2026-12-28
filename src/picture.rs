@@ -268,7 +268,12 @@ fn pixels_of(
         base64: base64(&bytes),
     };
     let smallest = (budget < SEQUENCE_MAX).then_some(SMALL_SIDE);
-    for (i, side) in SIDES.into_iter().chain(smallest).enumerate() {
+    // a size that is no smaller than the picture gives the same file again
+    let smaller_sides = SIDES[1..].iter().copied().chain(smallest);
+    let sides: Vec<u32> = std::iter::once(SIDES[0])
+        .chain(smaller_sides.filter(|&side| side < longer))
+        .collect();
+    for (i, &side) in sides.iter().enumerate() {
         if gone() {
             return None;
         }
@@ -283,7 +288,10 @@ fn pixels_of(
         // as it is, when that is light; for Kitty there is no other way
         if i == 0 || protocol == Protocol::Kitty {
             let bytes = png(img)?;
-            if (i > 0 || bytes.len() <= PNG_MAX) && fits(bytes.len()) {
+            // a heavy first one gives way to a smaller one, where there is
+            // one to make, and to the JPEG
+            let last_png = protocol == Protocol::Kitty && sides.len() == 1;
+            if (i > 0 || last_png || bytes.len() <= PNG_MAX) && fits(bytes.len()) {
                 return Some(ready(bytes));
             }
         }
@@ -297,7 +305,15 @@ fn pixels_of(
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: how many files were encoded on this thread.
+    static ENCODED: Cell<usize> = const { Cell::new(0) };
+}
+
 fn png(img: &RgbaImage) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    ENCODED.set(ENCODED.get() + 1);
     let opaque = img.pixels().all(|p| p.0[3] == u8::MAX);
     let mut out = Cursor::new(Vec::new());
     let written = if opaque {
@@ -314,6 +330,8 @@ fn png(img: &RgbaImage) -> Option<Vec<u8>> {
 
 /// JPEG has no transparency: what is clear lies on white.
 fn jpeg(rgba: &RgbaImage) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    ENCODED.set(ENCODED.get() + 1);
     let flat = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
         let [r, g, b, a] = rgba.get_pixel(x, y).0;
         let on_white = |c: u8| {

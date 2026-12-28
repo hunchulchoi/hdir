@@ -36,21 +36,17 @@ pub fn detect(env: &TermEnv) -> Option<Protocol> {
     {
         return None;
     }
-    // a terminal that names itself, and is not one of these: what else is set
-    // was inherited from the one it was started in
-    if !matches!(program, "" | "iTerm.app" | "WezTerm" | "ghostty") {
-        return None;
+    // TERM is this terminal's own, and so is a TERM_PROGRAM; the other
+    // variables may come from the terminal this one was started in
+    if matches!(term, "xterm-kitty" | "xterm-ghostty") {
+        return Some(Protocol::Kitty);
     }
-    if env.kitty_window_id
-        || env.ghostty_dir
-        || matches!(term, "xterm-kitty" | "xterm-ghostty")
-        || program == "ghostty"
-    {
-        Some(Protocol::Kitty)
-    } else if matches!(program, "iTerm.app" | "WezTerm") || env.lc_terminal == "iTerm2" {
-        Some(Protocol::Iterm)
-    } else {
-        None
+    match program {
+        "iTerm.app" | "WezTerm" => Some(Protocol::Iterm),
+        "ghostty" => Some(Protocol::Kitty),
+        "" if env.kitty_window_id || env.ghostty_dir => Some(Protocol::Kitty),
+        "" if env.lc_terminal == "iTerm2" => Some(Protocol::Iterm),
+        _ => None,
     }
 }
 
@@ -176,8 +172,8 @@ impl Painter {
     }
 
     /// The bytes that are due at `now` without a new frame.
-    pub fn tick(&mut self, now: Instant) -> Vec<u8> {
-        match self.layer.ripen(now) {
+    pub fn tick(&mut self, now: Instant, screen: Rect) -> Vec<u8> {
+        match self.layer.ripen(now, screen) {
             Step::Place(new) => {
                 let mut out = begin();
                 self.place(&mut out, &new);
@@ -196,6 +192,13 @@ impl Painter {
         });
         match self.layer.step(wanted, buffer.area, now) {
             Step::Nothing => Vec::new(),
+            // ratatui's clearing takes iTerm2's picture, not surely Kitty's
+            Step::Cleared if self.protocol == Protocol::Iterm => Vec::new(),
+            Step::Cleared => {
+                let mut out = begin();
+                out.extend(kitty_delete(self.id));
+                end(out)
+            }
             Step::Remove(old) => {
                 let mut out = begin();
                 match self.protocol {

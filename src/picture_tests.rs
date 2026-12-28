@@ -1072,3 +1072,24 @@ fn over_ssh_there_is_a_smaller_size_still() {
     let p = made(Protocol::Kitty, &img, budget, || false, &reads).expect("pixels");
     assert_eq!(opened(&p).1.width(), 320);
 }
+
+/// Sizes that are no smaller than the picture give the same file again.
+#[test]
+fn a_small_picture_is_encoded_once_for_each_size_it_has() {
+    let encodes = |protocol, side, budget| {
+        let img = noise(side, side, 255);
+        let reads = std::cell::Cell::new(0);
+        let before = ENCODED.get();
+        let p = made(protocol, &img, budget, || false, &reads);
+        (ENCODED.get() - before, p)
+    };
+    // over PNG_MAX with nothing smaller to make: the budget alone decides
+    let (n, p) = encodes(Protocol::Kitty, 480, SEQUENCE_MAX);
+    let p = p.expect("pixels");
+    assert!(p.bytes > PNG_MAX && placing(&p) < SEQUENCE_MAX);
+    assert_eq!(n, 1);
+    // nothing fits 1000 bytes: 600, 480, 320
+    assert_eq!(encodes(Protocol::Kitty, 600, 1000), (3, None));
+    // the same, a PNG first and then a JPEG of each
+    assert_eq!(encodes(Protocol::Iterm, 600, 1000), (4, None));
+}

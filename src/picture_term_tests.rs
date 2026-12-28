@@ -20,7 +20,7 @@ fn env(set: impl FnOnce(&mut TermEnv)) -> TermEnv {
 fn the_protocol_comes_from_the_environment() {
     use Protocol::{Iterm, Kitty};
     type Set = fn(&mut TermEnv);
-    let table: [(&str, Set, Option<Protocol>); 27] = [
+    let table: [(&str, Set, Option<Protocol>); 30] = [
         ("plain", |_| {}, None),
         ("kitty window", |e| e.kitty_window_id = true, Some(Kitty)),
         ("kitty term", |e| e.term = "xterm-kitty".into(), Some(Kitty)),
@@ -150,6 +150,30 @@ fn the_protocol_comes_from_the_environment() {
             None,
         ),
         ("foot", |e| e.term = "foot".into(), None),
+        (
+            "kitty from Terminal.app",
+            |e| {
+                e.term = "xterm-kitty".into();
+                e.term_program = "Apple_Terminal".into();
+            },
+            Some(Kitty),
+        ),
+        (
+            "ghostty from vscode",
+            |e| {
+                e.term = "xterm-ghostty".into();
+                e.term_program = "vscode".into();
+            },
+            Some(Kitty),
+        ),
+        (
+            "WezTerm from kitty",
+            |e| {
+                e.term_program = "WezTerm".into();
+                e.kitty_window_id = true;
+            },
+            Some(Iterm),
+        ),
         ("vscode", |e| e.term_program = "vscode".into(), None),
         (
             "vscode started from iTerm2",
@@ -296,6 +320,7 @@ fn text(bytes: Vec<u8>) -> String {
 }
 
 /// `text` without its cursor moves.
+#[cfg(unix)]
 fn unmoved(text: &str) -> String {
     let mut parts = text.split("\x1b[");
     let mut out = parts.next().unwrap_or_default().to_string();
@@ -356,14 +381,14 @@ fn a_picture_that_is_due_is_placed_without_a_new_frame() {
     assert_eq!(p.due(), None);
     p.frame(Some(&want), &buffer, t);
     assert_eq!(p.due(), Some(t + SETTLE));
-    assert!(p.tick(t).is_empty());
-    let placed = text(p.tick(t + SETTLE));
+    assert!(p.tick(t, buffer.area).is_empty());
+    let placed = text(p.tick(t + SETTLE, buffer.area));
     assert!(
         placed.contains("a=T") && placed.ends_with(END),
         "{placed:?}"
     );
     assert_eq!(p.due(), None);
-    assert!(p.tick(t + SETTLE).is_empty());
+    assert!(p.tick(t + SETTLE, buffer.area).is_empty());
     assert!(p.frame(Some(&want), &buffer, t + SETTLE).is_empty());
 }
 
@@ -382,7 +407,7 @@ fn a_kitty_picture_replaced_byte_by_byte() {
         "\x1b[?2026h\x1b7\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b8\x1b[?2026l"
     );
     assert_eq!(
-        text(p.tick(t + SETTLE)),
+        text(p.tick(t + SETTLE, buffer.area)),
         "\x1b[?2026h\x1b7\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b[2;12H\
          \x1b_Ga=T,f=100,t=d,i=7,p=1,c=3,r=2,C=1,q=2;QUJD\x1b\\\x1b8\x1b[?2026l"
     );
@@ -484,6 +509,39 @@ fn iterm_removes_the_old_picture_before_it_places_the_new_one() {
         "{out:?}"
     );
     assert_eq!(out.matches(BEGIN).count(), 1);
-    let placed = text(p.tick(t + SETTLE));
+    let placed = text(p.tick(t + SETTLE, buffer.area));
     assert!(placed.contains("\x1b]1337;"), "{placed:?}");
+}
+
+#[test]
+fn a_resize_deletes_the_kitty_picture() {
+    let buffer = screen();
+    let wider = Buffer::empty(Rect::new(0, 0, 30, 4));
+    let delete = format!("{BEGIN}{}{END}", text(kitty_delete(7)));
+    for wanted_again in [false, true] {
+        for (protocol, want) in [(Protocol::Kitty, delete.as_str()), (Protocol::Iterm, "")] {
+            let picture = pictured(protocol);
+            let want_shown = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
+            let mut p = Painter::new(protocol, 7);
+            settle(&mut p, &want_shown, &buffer);
+            let after = wanted_again.then_some(&want_shown);
+            assert_eq!(text(p.frame(after, &wider, now())), want, "{protocol:?}");
+            assert!(p.frame(after, &wider, now()).is_empty());
+        }
+    }
+}
+
+/// The screen changed, and no frame of it has been drawn yet.
+#[test]
+fn nothing_is_placed_at_the_places_of_another_screen() {
+    let buffer = screen();
+    let picture = pictured(Protocol::Kitty);
+    let want = shown(&picture, Rect::new(10, 1, 4, 2), &buffer);
+    let mut p = Painter::new(Protocol::Kitty, 7);
+    let t = Instant::now();
+    p.frame(Some(&want), &buffer, t);
+    assert!(p.tick(t + SETTLE, Rect::new(0, 0, 12, 3)).is_empty());
+    // (not asked for again and again)
+    assert_eq!(p.due(), None);
+    assert!(p.tick(t + SETTLE, buffer.area).is_empty());
 }

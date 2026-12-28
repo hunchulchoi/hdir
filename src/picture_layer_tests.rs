@@ -35,7 +35,10 @@ fn ms(t0: Instant, n: u64) -> Instant {
 /// `picture` wanted long enough to be placed.
 fn placed(layer: &mut Layer, wanted: &Shown, screen: Rect, t0: Instant) {
     layer.step(Some(wanted), screen, t0);
-    assert_eq!(layer.ripen(t0 + SETTLE), Step::Place(wanted.clone()));
+    assert_eq!(
+        layer.ripen(t0 + SETTLE, screen),
+        Step::Place(wanted.clone())
+    );
 }
 
 #[test]
@@ -51,10 +54,10 @@ fn a_picture_is_placed_once_it_has_been_wanted_for_a_while() {
     // drawn again: the wait does not begin again
     assert_eq!(layer.step(Some(&first), SCREEN, ms(t, 100)), Step::Nothing);
     assert_eq!(layer.due(), Some(t + SETTLE));
-    assert_eq!(layer.ripen(ms(t, 149)), Step::Nothing);
-    assert_eq!(layer.ripen(ms(t, 150)), Step::Place(first.clone()));
+    assert_eq!(layer.ripen(ms(t, 149), SCREEN), Step::Nothing);
+    assert_eq!(layer.ripen(ms(t, 150), SCREEN), Step::Place(first.clone()));
     assert_eq!(layer.due(), None);
-    assert_eq!(layer.ripen(ms(t, 400)), Step::Nothing);
+    assert_eq!(layer.ripen(ms(t, 400), SCREEN), Step::Nothing);
     assert_eq!(layer.step(Some(&first), SCREEN, ms(t, 500)), Step::Nothing);
     // a frame that comes late places it too
     let mut layer = Layer::default();
@@ -75,9 +78,15 @@ fn pictures_passed_by_are_never_placed() {
         let now = ms(t, 100 * i as u64);
         assert_eq!(layer.step(Some(p), SCREEN, now), Step::Nothing);
         assert_eq!(layer.due(), Some(now + SETTLE));
-        assert_eq!(layer.ripen(ms(t, 100 * i as u64 + 99)), Step::Nothing);
+        assert_eq!(
+            layer.ripen(ms(t, 100 * i as u64 + 99), SCREEN),
+            Step::Nothing
+        );
     }
-    assert_eq!(layer.ripen(ms(t, 650)), Step::Place(pictures[5].clone()));
+    assert_eq!(
+        layer.ripen(ms(t, 650), SCREEN),
+        Step::Place(pictures[5].clone())
+    );
 }
 
 #[test]
@@ -93,7 +102,10 @@ fn a_picture_no_longer_wanted_goes_at_once() {
         placed(&mut layer, &first, SCREEN, t);
         assert_eq!(layer.step(Some(&other), SCREEN, later), Step::Remove(AREA));
         assert_eq!(layer.due(), Some(later + SETTLE));
-        assert_eq!(layer.ripen(later + SETTLE), Step::Place(other.clone()));
+        assert_eq!(
+            layer.ripen(later + SETTLE, SCREEN),
+            Step::Place(other.clone())
+        );
     }
     let mut layer = Layer::default();
     placed(&mut layer, &first, SCREEN, t);
@@ -103,7 +115,7 @@ fn a_picture_no_longer_wanted_goes_at_once() {
     layer.step(Some(&first), SCREEN, later);
     layer.step(None, SCREEN, later);
     assert_eq!(layer.due(), None);
-    assert_eq!(layer.ripen(later + SETTLE), Step::Nothing);
+    assert_eq!(layer.ripen(later + SETTLE, SCREEN), Step::Nothing);
 }
 
 #[test]
@@ -120,7 +132,12 @@ fn a_forgotten_or_resized_screen_has_no_picture() {
     assert_eq!(layer.step(None, SCREEN, t), Step::Nothing);
     placed(&mut layer, &first, SCREEN, t);
     let wider = Rect::new(0, 0, 30, 10);
-    placed(&mut layer, &first, wider, ms(t, 1000));
+    assert_eq!(layer.step(Some(&first), wider, ms(t, 1000)), Step::Cleared);
+    assert_eq!(
+        layer.ripen(ms(t, 1000) + SETTLE, wider),
+        Step::Place(first.clone())
+    );
+    assert_eq!(layer.step(None, SCREEN, ms(t, 2000)), Step::Cleared);
     assert_eq!(layer.step(None, SCREEN, ms(t, 2000)), Step::Nothing);
 }
 

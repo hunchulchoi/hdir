@@ -78,6 +78,8 @@ pub enum Step {
     Nothing,
     Remove(Rect),
     Place(Shown),
+    /// The screen the picture was placed on is gone (another size).
+    Cleared,
 }
 
 /// A picture is placed once it has been wanted this long.
@@ -100,13 +102,14 @@ impl Layer {
     /// From what is placed to what is wanted at `now` on a screen of
     /// `screen`. What is no longer wanted goes at once; what is wanted is
     /// placed once it has been for [`SETTLE`], so that pictures passed by
-    /// are never written. A screen of another size was cleared: ratatui does
-    /// that by itself.
+    /// are never written. A screen of another size was cleared by ratatui,
+    /// and what was placed on it is told as [`Step::Cleared`].
     pub fn step(&mut self, wanted: Option<&Shown>, screen: Rect, now: Instant) -> Step {
-        if self.placed.as_ref().is_some_and(|(_, on)| *on != screen) {
+        let cleared = self.placed.as_ref().is_some_and(|(_, on)| *on != screen);
+        if cleared {
             self.placed = None;
         }
-        if self.placed.as_ref().map(|(shown, _)| shown) == wanted {
+        if !cleared && self.placed.as_ref().map(|(shown, _)| shown) == wanted {
             self.waiting = None;
             return Step::Nothing;
         }
@@ -122,21 +125,24 @@ impl Layer {
         }
         match gone {
             Some(area) => Step::Remove(area),
-            None => self.ripen(now),
+            None if cleared => Step::Cleared,
+            None => self.ripen(now, screen),
         }
     }
 
-    /// What has been wanted long enough by `now`.
-    pub fn ripen(&mut self, now: Instant) -> Step {
+    /// What has been wanted long enough by `now`, on a screen that is still
+    /// of size `screen`. One that waited for another size is given up: the
+    /// frame of this size says where it goes.
+    pub fn ripen(&mut self, now: Instant, screen: Rect) -> Step {
         if self.due().is_none_or(|at| now < at) {
             return Step::Nothing;
         }
         match self.waiting.take() {
-            Some((shown, screen, _)) => {
+            Some((shown, on, _)) if on == screen => {
                 self.placed = Some((shown.clone(), screen));
                 Step::Place(shown)
             }
-            None => Step::Nothing,
+            _ => Step::Nothing,
         }
     }
 

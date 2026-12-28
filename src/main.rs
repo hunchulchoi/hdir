@@ -177,9 +177,16 @@ fn run(
                 }
             }
             dirty = false;
-        } else if let Some(p) = painter.as_mut() {
-            // a picture that has been wanted long enough: no frame is needed
-            let bytes = p.tick(Instant::now());
+        } else if let Some(p) = painter.as_mut()
+            && p.due().is_some_and(|at| at <= Instant::now())
+        {
+            // a picture that has been wanted long enough: no frame is needed.
+            // (a screen that cannot be measured is not the one drawn on)
+            let size = terminal.size().unwrap_or_default();
+            let bytes = p.tick(
+                Instant::now(),
+                (ratatui::layout::Position::ORIGIN, size).into(),
+            );
             send_picture(p, &bytes);
         }
         // a key found by the poll above waits in the filter: no wait for it
