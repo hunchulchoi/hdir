@@ -156,6 +156,7 @@ pub mod picture_term;
 pub mod places;
 pub mod platform;
 pub mod plugin;
+pub mod plugin_view;
 pub mod ports;
 pub mod ports_remote;
 pub mod ports_view;

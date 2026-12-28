@@ -84,7 +84,7 @@ pub fn find(config_dir: &Path) -> Found {
     found
 }
 
-fn load(dir: &Path, name: &OsStr) -> Plugin {
+pub(crate) fn load(dir: &Path, name: &OsStr) -> Plugin {
     let mut plugin = Plugin {
         name: drawable(&name.to_string_lossy()),
         dir: dir.to_path_buf(),

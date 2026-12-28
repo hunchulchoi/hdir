@@ -409,6 +409,7 @@ impl Cmd {
                     | A::CompanionTools
                     | A::Git
                     | A::FailureLog
+                    | A::Plugins
                     | A::JobList
                     | A::Help
             ),
@@ -695,6 +696,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::CompanionTools => ("동반 도구", "Companion tools"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
+        A::Plugins => ("플러그인", "Plugins"),
         A::EditConfig => ("설정 파일 편집", "Edit config file"),
         A::Readme => ("설명서 (README)", "Manual (README)"),
         A::Aliases => ("별칭", "Aliases"),
@@ -942,6 +944,7 @@ fn panel_menu() -> Group {
                 act('o', A::Chmod),
                 act('w', A::Chown),
                 act('z', A::CompanionTools),
+                act('+', A::Plugins),
             ],
         ),
         group(
@@ -1178,6 +1181,7 @@ fn shell_menu() -> Group {
                 act('E', A::Env),
                 act('g', A::Git),
                 act('h', A::FailureLog),
+                act('+', A::Plugins),
             ],
         ),
         act('w', A::JobList),
@@ -2488,6 +2492,7 @@ mod tests {
             act("xo", A::Chmod),
             act("xw", A::Chown),
             act("xz", A::CompanionTools),
+            act("x+", A::Plugins),
             sub("R"),
             act("Rl", A::ConnectLeft),
             act("Rr", A::ConnectRight),
@@ -2604,6 +2609,7 @@ mod tests {
             "xo 권한 (chmod)|chmod",
             "xw 소유자 (chown)|chown",
             "xz 동반 도구|Companion tools",
+            "x+ 플러그인|Plugins",
             "R 원격|Remote > 원격|Remote",
             "Rl 왼쪽 패널에 연결|Connect left panel",
             "Rr 오른쪽 패널에 연결|Connect right panel",
@@ -4328,6 +4334,12 @@ mod tests {
                 Context::Panel,
                 &[(8, "`d`")],
                 &[(A::FailureLog, "closes the window, as Esc does")]
+            ),
+            screen!(
+                "plugin_view.rs",
+                Context::Panel,
+                &[],
+                &[(A::Plugins, "closes the window, as Esc and `q` do")]
             ),
             screen!("jump_view.rs", Context::Tree, &[(3, "Shift+Tab")], &[]),
             screen!("dirjump_view.rs", Context::Tree, &[(8, "Tab, then 8")], &[]),

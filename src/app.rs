@@ -402,6 +402,12 @@ pub enum PendingAction {
     },
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
+    /// Allow the plugin with these files to run.
+    PluginRun {
+        serial: u64,
+        dir: PathBuf,
+        print: String,
+    },
     /// To open a repository with unknown settings: git's folder of it, and
     /// which settings were shown.
     GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),
@@ -2245,6 +2251,11 @@ pub struct App {
     /// The companion tools window (`HDIR-456`).
     pub companion: Option<crate::companion_view::CompanionPane>,
     companion_serial: u64,
+    /// The window of the plugins (`app/plugin_glue.rs`).
+    pub(crate) plugin: Option<crate::plugin_view::PluginPane>,
+    /// What runs a plugin's command; tests give one that starts nothing.
+    pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
+    plugin_serial: u64,
     /// Runner for companion tool probing/installs; tests may inject a fake.
     pub companion_local: Option<Arc<dyn crate::packages_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
@@ -2961,6 +2972,9 @@ impl App {
             env_local: None,
             companion: None,
             companion_serial: 0,
+            plugin: None,
+            plugin_runner: None,
+            plugin_serial: 0,
             companion_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
@@ -3612,6 +3626,7 @@ mod panes_glue;
 mod pasted_glue;
 mod perm_glue;
 mod place_glue;
+mod plugin_glue;
 mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;

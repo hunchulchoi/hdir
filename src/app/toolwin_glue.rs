@@ -23,6 +23,7 @@ impl App {
         self.docker = None;
         self.services = None;
         self.monitor = None;
+        self.plugin = None;
         let end = by.min(Instant::now() + self.reader_stop);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
@@ -51,6 +52,8 @@ impl App {
             Some(Kind::Companion)
         } else if self.git.is_some() {
             Some(Kind::Git)
+        } else if self.plugin.is_some() {
+            Some(Kind::Plugin)
         } else {
             None
         }
@@ -146,6 +149,7 @@ impl App {
             Kind::Companion => self.close_companion(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
+            Kind::Plugin => self.plugin = None,
         }
         self.window_jump = None;
     }
@@ -328,6 +332,7 @@ impl App {
             Kind::Companion => self.companion.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
+            Kind::Plugin => self.plugin.as_mut().map(|p| &mut p.full),
         }
     }
 
@@ -344,6 +349,7 @@ impl App {
             Kind::Companion => self.companion.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
+            Kind::Plugin => self.plugin.as_ref().is_some_and(|p| p.full),
         }
     }
 
@@ -450,7 +456,7 @@ impl App {
                 if self.compare.is_some()
                     || matches!(
                         self.tool_window(),
-                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog)
+                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog | Kind::Plugin)
                     )
                 {
                     let jobs = self.jobs_keys();
@@ -595,6 +601,7 @@ impl App {
             Kind::Companion => self.handle_companion_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
+            Kind::Plugin => self.handle_plugin_key(key),
         }
     }
 
@@ -638,6 +645,10 @@ impl App {
             Kind::FailureLog => {
                 crate::fail_view::hint(width, self.faillog.as_ref().is_some_and(|p| p.inside()))
             }
+            Kind::Plugin => self
+                .plugin
+                .as_ref()
+                .map_or_else(String::new, |p| p.hint(width)),
         }
     }
 
@@ -665,7 +676,7 @@ impl App {
     /// the files, or the way to it. (What hdir says is on the status line.)
     fn tool_hint_beside(&self, kind: Kind, width: usize) -> String {
         if self.tool_window().is_none() {
-            let to = crate::tr!("{} 창으로", "to {}", kind.name());
+            let to = crate::tr!("{} 창으로", "to {}", self.tool_name(kind));
             return self.side_hint(Context::Panel, &to, width);
         }
         let km = &self.settings.keymap;
@@ -693,7 +704,8 @@ impl App {
         if !has_keys {
             toolwin::quiet_frame(frame.buffer_mut(), area, &self.theme);
         }
-        ui::draw_side_path(frame, self.mode, self.active, kind.name(), "", &self.theme);
+        let name = self.tool_name(kind);
+        ui::draw_side_path(frame, self.mode, self.active, &name, "", &self.theme);
     }
 
     pub(super) fn draw_tool_window(
@@ -786,7 +798,22 @@ impl App {
                     crate::git_view::render(frame, area, p, theme, hint);
                 }
             }
+            Kind::Plugin => {
+                if let Some(p) = self.plugin.as_mut() {
+                    crate::plugin_view::render(frame, area, p, theme, hint);
+                }
+            }
             Kind::FailureLog => {}
         }
+    }
+
+    /// What the window is called where it stands beside the files: that of a
+    /// plugin goes by the plugin's title.
+    fn tool_name(&self, kind: Kind) -> String {
+        let title = match kind {
+            Kind::Plugin => self.plugin.as_ref().and_then(|p| p.title()),
+            _ => None,
+        };
+        title.map_or_else(|| kind.name().to_string(), str::to_string)
     }
 }

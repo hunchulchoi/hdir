@@ -2,10 +2,12 @@
 //! `plugin.toml`, where plugins are, what may be run, and what a list command
 //! printed. Nothing here starts a program or draws.
 
+pub mod approval;
 pub mod args;
 pub mod find;
 pub mod manifest;
 pub mod output;
+pub mod run;
 pub mod trust;
 
 /// The only `api` of a `plugin.toml` this hdir reads.

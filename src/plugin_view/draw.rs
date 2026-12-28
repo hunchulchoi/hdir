@@ -1,0 +1,297 @@
+//! Drawing the window of the plugins.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use super::PluginPane;
+use super::table::Table;
+use crate::compare_view::sanitize;
+use crate::dialog::{wrap_exact, wrap_line};
+use crate::i18n::t;
+use crate::plugin::output::State;
+use crate::spots;
+use crate::theme::Theme;
+use crate::ui::fit_width;
+
+/// A column is not made narrower than this to fit the others.
+const NARROWEST: usize = 4;
+/// Lines of warnings and errors above or below the rows.
+const NOTE_LINES: usize = 6;
+
+pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Theme, hint: &str) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let border = Style::default()
+        .fg(theme.border_active)
+        .bg(theme.preview_bg)
+        .add_modifier(Modifier::BOLD);
+    let room = usize::from(area.width).saturating_sub(2);
+    let title = fit_width(&format!(" {} ", title_text(pane)), room);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(title.trim_end().to_string())
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    // the hint is below
+    let height = usize::from(inner.height) - 1;
+    let mut lines = match pane.open.as_mut() {
+        Some(table) => table_lines(table, inner, height, theme),
+        None => list_lines(pane, inner, height, theme),
+    };
+    lines.truncate(height);
+    while lines.len() < height {
+        lines.push(Line::styled(" ".repeat(w), base));
+    }
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    let foot = match pane.open.as_ref().filter(|t| t.typing) {
+        Some(table) => crate::ui::typing_foot(
+            " /",
+            &sanitize(&table.filter),
+            t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
+            w,
+        ),
+        None => format!(" {hint}"),
+    };
+    lines.push(Line::styled(fit_width(&foot, w), bar));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn title_text(pane: &PluginPane) -> String {
+    let Some(table) = &pane.open else {
+        let name = t("플러그인", "Plugins");
+        return match pane.plugins().len() {
+            0 => name.into(),
+            n => format!("{name} · {n}"),
+        };
+    };
+    let mut title = table.title.clone();
+    if table.listing.is_some() {
+        let (shown, all) = (table.order.len(), table.rows().len());
+        if table.filter.is_empty() {
+            title += &format!(" · {all}");
+        } else {
+            title += &format!(" · {shown}/{all} · /{}", sanitize(&table.filter));
+        }
+    }
+    if table.reading() {
+        title += &format!(" · {}", t("읽는 중", "loading"));
+    }
+    title
+}
+
+fn list_lines(
+    pane: &mut PluginPane,
+    inner: Rect,
+    height: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let w = usize::from(inner.width);
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let warn = Style::default().fg(theme.error).bg(theme.preview_bg);
+    let line = |text: &str, style| Line::styled(fit_width(&format!(" {text}"), w), style);
+    let wrapped = |text: &str| wrap_line(text, w.saturating_sub(1));
+    let mut lines: Vec<Line> = pane
+        .found
+        .warnings
+        .iter()
+        .flat_map(|m| wrapped(m))
+        .map(|m| line(&m, warn))
+        .collect();
+    if pane.plugins().is_empty() {
+        let (why, folder) = pane.nothing();
+        lines.push(line(&why, base));
+        if let Some(folder) = folder {
+            let shown = crate::search_view::escaped(&folder.to_string_lossy());
+            lines.extend(
+                wrap_exact(&shown, w.saturating_sub(1))
+                    .iter()
+                    .map(|m| line(m, base)),
+            );
+            let readme = t(
+                "만드는 법은 README의 플러그인 설명에 있음",
+                "README describes how to make one",
+            );
+            lines.extend(wrapped(readme).iter().map(|m| line(m, base)));
+        }
+        return lines;
+    }
+    // what is said about the plugin under the cursor, below the list
+    let detail: Vec<Line> = pane.plugins().get(pane.cursor).map_or_else(Vec::new, |p| {
+        p.manifest
+            .as_ref()
+            .err()
+            .into_iter()
+            .chain(&p.warnings)
+            .flat_map(|m| wrapped(m))
+            .take(NOTE_LINES.min(height / 2))
+            .map(|m| line(&m, warn))
+            .collect()
+    });
+    let rows = height.saturating_sub(lines.len() + detail.len()).max(1);
+    pane.page = rows;
+    pane.top = crate::ui::visible_offset(pane.cursor, pane.top, rows);
+    let count = pane.plugins().len();
+    let list = spots::rows(inner, lines.len(), rows.min(height));
+    spots::note_lines(list, pane.top, pane.cursor, count);
+    let names = pane.plugins().iter().map(|p| p.name.width()).max();
+    let name_width = names.unwrap_or(0).min(w / 3).max(NARROWEST);
+    for (i, p) in pane.plugins().iter().enumerate().skip(pane.top).take(rows) {
+        let what = match &p.manifest {
+            Err(why) => format!("x {why}"),
+            Ok(m) if p.warnings.is_empty() => format!("  {}", m.title),
+            Ok(m) => format!("! {}", m.title),
+        };
+        let style = if i == pane.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else if p.manifest.is_err() {
+            warn
+        } else {
+            base
+        };
+        let name = fit_width(&p.name, name_width);
+        lines.push(line(&format!("{name} {what}"), style));
+    }
+    lines.extend(detail);
+    lines
+}
+
+/// What stands above the rows.
+fn notes(table: &Table, width: usize, theme: &Theme) -> Vec<(String, Color)> {
+    let mut notes: Vec<(String, Color)> = Vec::new();
+    if table.stale {
+        let old = t("오래된 목록", "old list");
+        notes.push((format!("! {old}"), theme.error));
+    }
+    if let Some(why) = &table.error {
+        notes.push((why.clone(), theme.error));
+    } else if table.declined {
+        let no = t(
+            "허락하지 않아 실행하지 않음 (r: 다시 묻기)",
+            "Not allowed, not run (r: ask again)",
+        );
+        notes.push((no.into(), theme.error));
+    }
+    if let Some(listing) = &table.listing {
+        notes.extend(listing.note.iter().map(|n| (n.clone(), theme.fg)));
+        notes.extend(listing.notices().into_iter().map(|n| (n, theme.error)));
+    }
+    notes.extend(table.warnings.iter().map(|n| (n.clone(), theme.error)));
+    notes
+        .into_iter()
+        .flat_map(|(text, color)| {
+            wrap_line(&text, width.saturating_sub(1))
+                .into_iter()
+                .map(move |line| (line, color))
+        })
+        .collect()
+}
+
+/// `widths` cut down, the widest first, until the columns and their gaps fit
+/// in `room`.
+fn fitted(widths: &[usize], room: usize) -> Vec<usize> {
+    let room = room.saturating_sub(2 * widths.len().saturating_sub(1));
+    let total = |most: usize| widths.iter().map(|&w| w.min(most)).sum::<usize>();
+    let (mut low, mut high) = (NARROWEST, widths.iter().copied().max().unwrap_or(0));
+    if total(high) <= room {
+        return widths.to_vec();
+    }
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if total(middle) <= room {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    widths.iter().map(|&w| w.min(low)).collect()
+}
+
+fn joined<'a>(mark: char, cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> String {
+    let cells: Vec<String> = cells
+        .chain(std::iter::repeat(""))
+        .zip(widths)
+        .map(|(cell, &w)| fit_width(cell, w))
+        .collect();
+    format!("{mark} {}", cells.join("  "))
+}
+
+fn table_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let w = usize::from(inner.width);
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let mut notes = notes(table, w, theme);
+    if !table.order.is_empty() {
+        notes.truncate(NOTE_LINES.min(height / 2));
+    }
+    let mut lines: Vec<Line> = notes
+        .into_iter()
+        .map(|(text, color)| Line::styled(fit_width(&format!(" {text}"), w), base.fg(color)))
+        .collect();
+    let widths = fitted(&table.widths, w.saturating_sub(2));
+    if !table.columns.is_empty() {
+        let header = joined(' ', table.columns.iter().map(String::as_str), &widths);
+        let bold = base.add_modifier(Modifier::BOLD);
+        lines.push(Line::styled(fit_width(&header, w), bold));
+    }
+    if table.order.is_empty() {
+        let why = if table.reading() {
+            t("읽는 중…", "Loading…")
+        } else if table.listing.is_none() {
+            ""
+        } else if !table.filter.is_empty() {
+            t("일치하는 항목 없음", "Nothing matches")
+        } else {
+            t("항목이 없음", "No rows")
+        };
+        lines.push(Line::styled(fit_width(&format!(" {why}"), w), base));
+        return lines;
+    }
+    let rows = height.saturating_sub(lines.len()).max(1);
+    table.page = rows;
+    table.top = crate::ui::visible_offset(table.cursor, table.top, rows);
+    let list = spots::rows(inner, lines.len(), height.saturating_sub(lines.len()));
+    spots::note_lines(list, table.top, table.cursor, table.order.len());
+    for pos in table.top..(table.top + rows).min(table.order.len()) {
+        let row = &table.rows()[table.order[pos]];
+        let (mark, color) = match row.state {
+            Some(State::Ok) => ('+', theme.exec),
+            Some(State::Warn) => ('!', theme.symlink),
+            Some(State::Error) => ('x', theme.error),
+            Some(State::Off) => ('-', theme.hidden),
+            None => (' ', theme.fg),
+        };
+        let style = if pos == table.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else {
+            base.fg(color)
+        };
+        let text = joined(mark, row.cells.iter().map(String::as_str), &widths);
+        lines.push(Line::styled(fit_width(&text, w), style));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_widest_columns_give_way_first() {
+        assert_eq!(fitted(&[3, 5], 40), [3, 5]);
+        assert_eq!(fitted(&[30, 5, 40], 29), [10, 5, 10]);
+        assert_eq!(fitted(&[30, 30], 3), [4, 4]);
+        assert!(fitted(&[], 10).is_empty());
+    }
+}

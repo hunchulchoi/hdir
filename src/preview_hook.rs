@@ -402,6 +402,56 @@ pub struct Captured {
     pub truncated: bool,
 }
 
+/// Where and with what [`run_in`] starts a command.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub cwd: Option<std::path::PathBuf>,
+    /// `None`: taken out of what hdir has.
+    pub env: Vec<(OsString, Option<OsString>)>,
+}
+
+/// A command of [`run_in`] that did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub error: RunError,
+    /// The first line it wrote to stderr.
+    pub stderr: Option<String>,
+}
+
+/// [`run_argv`] in a folder, with an environment, keeping why it failed.
+pub fn run_in(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+    options: &Options,
+) -> Result<Captured, Failed> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let side = Some((options, tx));
+    let try_wait = std::process::Child::try_wait;
+    let now = std::time::Instant::now;
+    run_core(argv, timeout, caps, cancel, side, try_wait, now).map_err(|error| {
+        // the reader may still be on the pipe; a grandchild may hold it
+        let line = rx.recv_timeout(Duration::from_millis(150)).ok();
+        Failed {
+            error,
+            stderr: line.filter(|l: &String| !l.is_empty()),
+        }
+    })
+}
+
+/// Sends the first line of `from`, then drains it, so that a command that
+/// says much is not held up.
+fn first_line(from: impl std::io::Read, to: std::sync::mpsc::SyncSender<String>) {
+    use std::io::{BufRead, BufReader, Read};
+    const MOST: u64 = 4096;
+    let mut reader = BufReader::new(from);
+    let mut line = Vec::new();
+    let _ = (&mut reader).take(MOST).read_until(b'\n', &mut line);
+    let _ = to.send(String::from_utf8_lossy(&line).trim().to_string());
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+}
+
 /// Runs `argv` (program first) with no stdin, collecting stdout up to the
 /// caps. Past the caps, past `timeout` or once `cancel` is set, the child
 /// and what it started (its process group, or its job on Windows) is killed.
@@ -426,6 +476,19 @@ fn run_argv_with(
     timeout: Duration,
     caps: Caps,
     cancel: &AtomicBool,
+    try_wait: impl FnMut(&mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+    clock: impl FnMut() -> std::time::Instant,
+) -> Result<Captured, RunError> {
+    run_core(argv, timeout, caps, cancel, None, try_wait, clock)
+}
+
+/// What [`run_argv`] and [`run_in`] do; `side`: the latter's additions.
+fn run_core(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+    side: Option<(&Options, std::sync::mpsc::SyncSender<String>)>,
     mut try_wait: impl FnMut(
         &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>>,
@@ -449,6 +512,18 @@ fn run_argv_with(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    if let Some((options, _)) = &side {
+        cmd.stderr(std::process::Stdio::piped());
+        if let Some(dir) = &options.cwd {
+            cmd.current_dir(dir);
+        }
+        for (name, value) in &options.env {
+            match value {
+                Some(v) => cmd.env(name, v),
+                None => cmd.env_remove(name),
+            };
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -467,6 +542,9 @@ fn run_argv_with(
     let (mut child, job) = job::spawn(&mut cmd).map_err(spawn_error)?;
     register_live(child.id());
     let _live = Live(child.id());
+    if let (Some((_, to)), Some(stderr)) = (side, child.stderr.take()) {
+        std::thread::spawn(move || first_line(stderr, to));
+    }
     let deadline = clock() + timeout;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = sync_channel::<Vec<u8>>(8);
@@ -1339,5 +1417,46 @@ cmd = "cat"
         let c = run_argv(&argv, wait, Caps::DEFAULT, &AtomicBool::new(false)).unwrap();
         let out = String::from_utf8_lossy(&c.bytes).into_owned();
         assert!(out.contains("policy=1"), "{out}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_in_tests {
+    use super::*;
+
+    fn sh(script: &str, options: &Options) -> Result<Captured, Failed> {
+        let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
+        let timeout = Duration::from_secs(20);
+        run_in(
+            &argv,
+            timeout,
+            Caps::DEFAULT,
+            &AtomicBool::new(false),
+            options,
+        )
+    }
+
+    #[test]
+    fn folder_environment_and_the_first_line_of_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let options = Options {
+            cwd: Some(dir.clone()),
+            env: vec![
+                ("HDIR_TEST_A".into(), Some("a b".into())),
+                ("HOME".into(), None),
+            ],
+        };
+        let out = sh("pwd -P; echo \"$HDIR_TEST_A/${HOME-none}\"", &options).unwrap();
+        let want = format!("{}\na b/none\n", dir.display());
+        assert_eq!(out.bytes, want.as_bytes());
+        // more on stderr than a pipe holds does not stop the command
+        let noisy = "echo first >&2; head -c 300000 /dev/zero >&2; echo ok";
+        assert_eq!(sh(noisy, &options).unwrap().bytes, b"ok\n");
+        let failed = sh("printf 'why not\\nmore\\n' >&2; exit 3", &options).unwrap_err();
+        assert_eq!(failed.error, RunError::Exit(Some(3)));
+        assert_eq!(failed.stderr.as_deref(), Some("why not"));
+        let failed = sh("exit 4", &options).unwrap_err();
+        assert_eq!(failed.stderr, None);
     }
 }

@@ -213,6 +213,7 @@ impl App {
             Action::Env => self.toggle_env(),
             Action::CompanionTools => self.toggle_companion(),
             Action::FailureLog => self.toggle_faillog(),
+            Action::Plugins => self.toggle_plugins(),
             Action::Readme => self.open_bundled_readme(),
             Action::Git => self.toggle_git(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
