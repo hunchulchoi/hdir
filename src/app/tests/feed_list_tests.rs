@@ -1499,3 +1499,17 @@ fn nothing_is_left_of_the_list_in_a_second_search() {
     assert_eq!(f.app.panels[0].cwd, f.root);
     let _ = &f.tmp;
 }
+
+#[test]
+fn a_list_of_found_files_takes_no_drop() {
+    let mut f = fx();
+    feed(&mut f, "*.txt");
+    f.app.dropped_files(vec![f.root.join("d")]);
+    let start = Instant::now();
+    while f.app.drop_is_checked() {
+        f.app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+    }
+    assert!(f.app.dialog.is_none() && f.app.job.is_none());
+    assert!(f.app.status.as_deref().unwrap().contains("목록"));
+}

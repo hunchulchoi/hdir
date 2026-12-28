@@ -1,0 +1,339 @@
+//! HDIR-473: files from another program, pasted as paths or dropped.
+
+use super::*;
+use crate::dropin;
+use ratatui::crossterm::event::Event;
+
+/// `p` as a terminal pastes a dropped file.
+fn quoted(p: &Path) -> String {
+    let p = p.to_str().unwrap();
+    match cfg!(windows) {
+        true => format!("\"{p}\""),
+        false => format!("'{}'", p.replace('\'', r"'\''")),
+    }
+}
+
+/// The job fixture, and a folder elsewhere with files to drop.
+fn env() -> (TempDir, App, Vec<PathBuf>) {
+    let (t, app) = fixture_job();
+    let from = t.path().join("from");
+    fs::create_dir(&from).unwrap();
+    let files: Vec<PathBuf> = ["one two.txt", "한글 it's.txt"]
+        .iter()
+        .map(|n| from.join(n))
+        .collect();
+    for f in &files {
+        fs::write(f, "dropped").unwrap();
+    }
+    (t, app, files)
+}
+
+fn checked(app: &mut App) {
+    let start = Instant::now();
+    while app.drop_is_checked() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn paste(app: &mut App, text: &str) {
+    app.handle_event(Event::Paste(text.to_string()));
+    checked(app);
+}
+
+fn paste_files(app: &mut App, files: &[PathBuf]) {
+    let text: Vec<String> = files.iter().map(|f| quoted(f)).collect();
+    paste(app, &format!("{} ", text.join(" ")));
+}
+
+fn asks(app: &App) -> bool {
+    matches!(app.dialog, Some((_, PendingAction::Dropped { .. })))
+}
+
+#[test]
+fn pasted_paths_ask_and_copy_into_the_active_panel() {
+    let (_t, mut app, files) = env();
+    paste_files(&mut app, &files);
+    assert!(asks(&app));
+    assert_eq!(app.take_replay(), [], "it is no typing");
+    press(&mut app, KeyCode::Char('c'));
+    wait_job(&mut app);
+    for f in &files {
+        let to = app.panels[0].cwd.join(f.file_name().unwrap());
+        assert_eq!(fs::read_to_string(to).unwrap(), "dropped");
+        assert!(f.exists(), "a copy");
+    }
+    assert!(!app.panels[1].cwd.join("one two.txt").exists());
+}
+
+#[test]
+fn a_drop_onto_the_window_can_move_into_the_right_panel() {
+    let (_t, mut app, files) = env();
+    app.active = 1;
+    app.dropped_files(files.clone());
+    checked(&mut app);
+    assert!(asks(&app));
+    press(&mut app, KeyCode::Char('m'));
+    wait_job(&mut app);
+    for f in &files {
+        assert!(app.panels[1].cwd.join(f.file_name().unwrap()).exists());
+        assert!(!f.exists(), "moved");
+    }
+}
+
+#[test]
+fn cancel_does_nothing() {
+    for key in [KeyCode::Esc, KeyCode::Char('n')] {
+        let (_t, mut app, files) = env();
+        paste_files(&mut app, &files);
+        press(&mut app, key);
+        assert!(app.dialog.is_none());
+        assert!(app.job.is_none());
+        assert!(!app.panels[0].cwd.join("one two.txt").exists());
+        assert!(files.iter().all(|f| f.exists()));
+    }
+}
+
+#[test]
+fn a_paste_that_is_not_all_paths_is_the_keys_it_was() {
+    let (t, mut app, files) = env();
+    for text in [
+        "q".to_string(),
+        format!("{} and more", quoted(&files[0])),
+        quoted(&t.path().join("no such")),
+        format!("{} {}", quoted(&files[0]), quoted(&t.path().join("no"))),
+    ] {
+        paste(&mut app, &text);
+        assert_eq!(app.take_replay(), dropin::keys(&text), "{text}");
+        assert!(app.dialog.is_none(), "nothing is done with it here");
+        assert!(app.running);
+    }
+}
+
+#[test]
+fn where_something_is_typed_a_paste_is_not_looked_at() {
+    let (_t, mut app, files) = env();
+    press(&mut app, KeyCode::F(7));
+    assert!(!app.takes_drop());
+    let text = quoted(&files[0]);
+    paste(&mut app, &text);
+    assert_eq!(app.take_replay(), dropin::keys(&text));
+    app.dropped_files(files.clone());
+    assert!(!app.drop_is_checked());
+    assert!(app.status.is_some(), "it says why not");
+    assert!(matches!(app.dialog, Some((_, PendingAction::Mkdir { .. }))));
+}
+
+#[test]
+fn a_key_before_the_answer_ends_the_question() {
+    let (_t, mut app, files) = env();
+    app.handle_event(Event::Paste(quoted(&files[0])));
+    press(&mut app, KeyCode::Down);
+    assert!(!app.drop_is_checked());
+    app.tick();
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn panels_that_moved_on_take_nothing() {
+    let (t, mut app, files) = env();
+    paste_files(&mut app, &files);
+    app.go_local_dir(0, t.path().to_path_buf());
+    let start = Instant::now();
+    while app.panels[0].loading.is_some() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.job.is_none());
+    assert!(!t.path().join("one two.txt").exists());
+}
+
+#[test]
+fn two_files_of_one_name_are_not_dropped_together() {
+    let (t, mut app, files) = env();
+    let other = t.path().join("one two.txt");
+    fs::write(&other, "x").unwrap();
+    app.dropped_files(vec![files[0].clone(), other]);
+    checked(&mut app);
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_deref().unwrap().contains("one two.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_panel_takes_no_drop() {
+    let (_t, mut app, _ssh) = super::ssh_panels::env();
+    super::ssh_panels::connect_prod(&mut app);
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("a b");
+    fs::write(&file, "x").unwrap();
+    paste_files(&mut app, std::slice::from_ref(&file));
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_deref().unwrap().contains("원격"));
+    assert_eq!(app.take_replay(), [], "not typed either");
+}
+
+#[test]
+fn keys_that_come_with_the_paste_answer_nothing() {
+    let answers = [
+        KeyCode::Enter,
+        KeyCode::Char('c'),
+        KeyCode::Char('m'),
+        KeyCode::Char('y'),
+    ];
+    for code in answers {
+        let (_t, mut app, files) = env();
+        app.handle_event(Event::Paste(format!("{}\r", quoted(&files[0]))));
+        // in the same burst, before the question is there
+        app.burst = true;
+        press(&mut app, code);
+        app.burst = false;
+        checked(&mut app);
+        assert!(asks(&app), "{code:?} before it");
+        // and waiting in the terminal when it is drawn
+        app.burst = true;
+        press(&mut app, code);
+        app.burst = false;
+        assert!(asks(&app), "{code:?} after it");
+        assert!(app.job.is_none());
+        assert!(!app.panels[0].cwd.join("one two.txt").exists());
+        // the user's own key answers
+        press(&mut app, KeyCode::Char('c'));
+        wait_job(&mut app);
+        assert!(app.panels[0].cwd.join("one two.txt").exists());
+        assert!(files[0].exists(), "Enter and c copy");
+    }
+}
+
+#[test]
+fn keys_that_came_with_a_paste_that_is_no_drop_follow_it() {
+    let (t, mut app, _files) = env();
+    let text = quoted(&t.path().join("no such"));
+    app.handle_event(Event::Paste(text.clone()));
+    app.burst = true;
+    press(&mut app, KeyCode::Char('x'));
+    app.burst = false;
+    checked(&mut app);
+    let mut want = dropin::keys(&text);
+    want.push(Event::Key(key(KeyCode::Char('x'), KeyEventKind::Press)));
+    assert_eq!(app.take_replay(), want);
+}
+
+#[test]
+fn a_share_that_does_not_answer_holds_nothing_up() {
+    let (_t, mut app, files) = env();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    app.incoming.kind_of = Arc::new(move |p| {
+        let _ = wait.lock().unwrap().recv();
+        SrcKind::now(p)
+    });
+    app.handle_event(Event::Paste(quoted(&files[0])));
+    assert!(!app.tick() || app.dialog.is_none());
+    assert!(app.drop_is_checked());
+    // the panel goes on working
+    let before = app.panels[0].cursor;
+    press(&mut app, KeyCode::Down);
+    assert_ne!(app.panels[0].cursor, before);
+    assert!(!app.drop_is_checked());
+    assert!(app.status.is_some(), "it says the paste is let go");
+    drop(release);
+}
+
+/// The keys a paste turned out to be go back in, as the loop does it.
+fn feed_replay(app: &mut App) {
+    for event in app.take_replay() {
+        app.handle_event(event);
+    }
+}
+
+#[test]
+fn a_replayed_paste_does_what_the_keys_did() {
+    // Tab goes to the other panel, `:` opens the command line, which the
+    // rest is typed into
+    let text = "\t:cd 한글 'A'";
+    let (_a, mut typed) = fixture();
+    for event in dropin::keys(text) {
+        typed.handle_event(event);
+    }
+    let (_b, mut pasted) = fixture();
+    pasted.handle_event(Event::Paste(text.to_string()));
+    feed_replay(&mut pasted);
+    for app in [&typed, &pasted] {
+        assert_eq!(app.active, 1);
+        let line = app.cmdline.as_ref().map(|c| c.value.as_str());
+        assert_eq!(line, Some("cd 한글 'A'"));
+    }
+    assert_eq!(pasted.status, typed.status);
+}
+
+/// The terminal hands a paste over in one piece only on a panel: where text
+/// is typed it comes as keys, as before.
+#[test]
+fn only_a_panel_asks_the_terminal_for_whole_pastes() {
+    let (_t, mut app) = fixture();
+    assert!(app.takes_drop());
+    assert!(
+        !app.wants_paste(),
+        "the window's paste key is not for panels"
+    );
+    let opens: [(KeyCode, &str); 3] = [
+        (KeyCode::F(7), "a dialog"),
+        (KeyCode::Char(':'), "the command line"),
+        (KeyCode::F(1), "the help"),
+    ];
+    for (code, what) in opens {
+        press(&mut app, code);
+        assert!(!app.takes_drop(), "{what}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.takes_drop(), "{what} closed");
+    }
+    press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(app.filter_input.is_some(), "the quick filter");
+    assert!(!app.takes_drop(), "the quick filter");
+}
+
+#[test]
+fn what_already_lies_in_the_folder_is_not_dropped_onto_itself() {
+    let (_t, mut app, _files) = env();
+    let own = app.panels[0].cwd.join("a.txt");
+    paste_files(&mut app, std::slice::from_ref(&own));
+    assert!(app.dialog.is_none() && app.job.is_none());
+    assert!(app.status.as_deref().unwrap().contains("이미"));
+    assert_eq!(app.take_replay(), [], "it was a drop all the same");
+    assert_eq!(fs::read_to_string(own).unwrap(), "A");
+}
+
+#[test]
+fn a_folder_is_not_dropped_into_itself() {
+    let (t, mut app, _files) = env();
+    let outer = t.path().join("outer");
+    fs::create_dir_all(outer.join("inner")).unwrap();
+    for into in [outer.clone(), outer.join("inner")] {
+        app.go_local_dir(0, into);
+        let start = Instant::now();
+        while app.panels[0].loading.is_some() {
+            app.tick();
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        app.status = None;
+        app.dropped_files(vec![outer.clone()]);
+        checked(&mut app);
+        assert!(app.dialog.is_none() && app.job.is_none());
+        assert!(app.status.as_deref().unwrap().contains("자신"));
+    }
+}
+
+#[test]
+fn the_trash_view_takes_no_drop() {
+    let (_t, mut app, _fake) = fixture_trash();
+    enter_trash(&mut app);
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("a b");
+    fs::write(&file, "x").unwrap();
+    paste_files(&mut app, std::slice::from_ref(&file));
+    assert!(app.dialog.is_none());
+    assert!(app.status.as_deref().unwrap().contains("휴지통"));
+}

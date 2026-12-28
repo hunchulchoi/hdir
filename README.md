@@ -1760,6 +1760,26 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
 - Not yet: dragging files.
 
+### 파일 끌어다 놓기
+
+**넣기 (터미널 `hdir`).** 탐색기·Finder 등에서 터미널에 파일을 끌어다 놓으면 터미널이 경로를 붙여넣습니다. 파일 패널에 있을 때 붙여넣은 글이 **모두 있는 파일·폴더의 절대 경로**이면, 활성 패널의 폴더로 **복사(c) / 이동(m) / 취소(n, Esc)** 를 묻습니다(미리 골라져 있는 것은 복사, 붙여넣기와 함께 들어온 키는 답으로 치지 않습니다). 이미 그 폴더에 있는 항목이나 폴더를 자신 안으로 넣는 것은 거절합니다. 복사·이동은 F5·F6과 같은 작업 줄과 겹침 규칙을 따릅니다. 그 밖의 붙여넣기는 전처럼 키로 읽습니다. 따옴표, 역슬래시로 뗀 공백, `file://` 주소를 읽습니다. **Windows의 터미널용 `hdir`에서는 되지 않습니다**(콘솔은 붙여넣기를 키로만 알려 줍니다). `hdir-gui`를 쓰세요.
+
+**넣기 (`hdir-gui`).** 창에 파일을 끌어다 놓으면 같은 것을 묻습니다. 놓은 자리와 상관없이 활성 패널의 폴더가 대상입니다. Linux Wayland에서는 창이 끌어다 놓기를 받지 못합니다(X11은 됨).
+
+**끌어내기 (`hdir-gui`, Windows만).** 로컬 패널의 파일 줄에서 왼쪽 단추를 누른 채 창 밖으로 끌면 다른 프로그램에 놓을 수 있습니다. **복사만 됩니다**(다른 프로그램이 원본을 옮기거나 지울 수 없습니다). 네트워크 드라이브·공유 폴더의 파일은 끌어낼 수 없습니다. Space로 선택한 줄을 잡으면 선택한 것 전부, 아니면 잡은 줄 하나입니다. `..`은 끌 수 없습니다. 끄는 중에 Esc나 오른쪽 단추를 누르면 그만둡니다. macOS와 Linux에서는 아직 안 됩니다.
+
+원격(SSH) 패널, 압축 파일 안, 휴지통 보기, 찾기 결과 목록에는 끌어다 놓을 수 없고, 거기서 끌어낼 수도 없습니다.
+
+### Drag and drop
+
+**In, terminal `hdir`.** Dropping files from Explorer, Finder or a file manager onto the terminal pastes their paths. On a file panel, a paste that is **nothing but absolute paths of existing files and folders** asks whether to **copy (c), move (m) or cancel (n, Esc)** them into the active panel's folder (Copy is preselected, and keys that come with the paste answer nothing). Items already in that folder, or a folder dropped into itself, are refused. It uses the job queue and conflict rules of F5 and F6. Any other paste is read as keys, as before. Quotes, backslash-escaped spaces and `file://` addresses are understood. **It does not work in the terminal `hdir` on Windows** (the console only reports a paste as keys); use `hdir-gui`.
+
+**In, `hdir-gui`.** Dropping files onto the window asks the same. The target is the active panel's folder wherever they are dropped. Under Linux Wayland the window gets no drops (X11 does).
+
+**Out, `hdir-gui` on Windows only.** Drag a file row of a local panel out of the window with the left button to drop it on another program. **It is always a copy**: the other program cannot move the originals away. Files on a network drive or share cannot be dragged out. A row selected with Space takes the whole selection, another row only itself; `..` is never taken. Esc or the right button gives up. Not yet on macOS and Linux.
+
+Remote (SSH) panels, archives, the trash view and find-results lists take no drops and give no drags.
+
 ### 창에서 프로그램 쓰기
 
 `hdir-gui`에는 터미널이 없으므로, 터미널이 필요한 프로그램은 창 전체를 쓰는 작업 상자에서 돕니다. 터미널의 `hdir`는 전처럼 화면을 프로그램에 내주었다가 되찾습니다.

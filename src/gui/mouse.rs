@@ -67,6 +67,11 @@ impl Mouse {
         Some(event(MouseEventKind::Down(button), at, mods))
     }
 
+    /// Where the pointer is while the left button is down.
+    pub fn held_at(&self) -> Option<(f64, f64)> {
+        self.at.filter(|_| self.held.is_some())
+    }
+
     /// The pointer went on with the left button down: to another cell than
     /// was told last. Outside the grid it is the nearest one.
     pub fn dragged(&mut self, window: (u32, u32), cell: CellSize) -> Option<Event> {
@@ -224,6 +229,21 @@ mod tests {
         mouse.moved(15.0, 25.0);
         press(&mut mouse, MouseButton::Right);
         assert_eq!(to(&mut mouse, 95.0, 25.0), None);
+    }
+
+    #[test]
+    fn the_pointer_is_known_while_the_left_button_is_down() {
+        let mut mouse = Mouse::default();
+        mouse.moved(15.0, 25.0);
+        assert_eq!(mouse.held_at(), None);
+        mouse.pressed(MouseButton::Left, GuiMods::default(), WINDOW, CELL);
+        mouse.moved(-4.0, 9000.0);
+        assert_eq!(mouse.held_at(), Some((-4.0, 9000.0)));
+        mouse.released();
+        assert_eq!(mouse.held_at(), None);
+        mouse.moved(15.0, 25.0);
+        mouse.pressed(MouseButton::Right, GuiMods::default(), WINDOW, CELL);
+        assert_eq!(mouse.held_at(), None);
     }
 
     #[test]

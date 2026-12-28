@@ -83,6 +83,7 @@ impl App {
             | self.tick_update()
             | self.tick_hints()
             | self.tick_shell()
+            | self.tick_drop()
             | self.tick_box()
             | self.tick_complete()
             | self.sync_leader();

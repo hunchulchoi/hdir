@@ -8,6 +8,9 @@
 pub mod boxdraw;
 pub mod bundle;
 pub mod color;
+#[cfg(all(feature = "gui", windows))]
+mod dragout_win;
+pub mod dropped;
 pub mod ending;
 #[cfg(test)]
 mod fakefont;

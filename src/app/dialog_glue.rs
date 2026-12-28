@@ -337,6 +337,11 @@ impl App {
             }
             return;
         }
+        // a key read together with others (the rest of a paste, typed before
+        // the question was seen) is no answer to a drop: that starts a job
+        if burst && key.code != KeyCode::Esc && matches!(act, PendingAction::Dropped { .. }) {
+            return;
+        }
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
         let is_update = matches!(act, PendingAction::Update(_));
         // a key read together with others is part of a paste, not a decision
@@ -443,6 +448,11 @@ impl App {
                 }
             }
             (PendingAction::RunAlias { .. }, _) => {}
+            (PendingAction::Dropped { files, at }, DialogResult::Chosen(n @ (0 | 1))) => {
+                let kind = if n == 0 { JobKind::Copy } else { JobKind::Move };
+                self.put_dropped(kind, files, &at);
+            }
+            (PendingAction::Dropped { .. }, _) => {}
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
             | (PendingAction::NewFile { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))

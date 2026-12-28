@@ -151,7 +151,10 @@ fn run(
         }
         // likewise: a paste is one piece only while the panel shell is typed
         // into
-        let _ = term::set_paste(app.wants_paste());
+        // (and on a file panel: a drop onto the terminal pastes paths)
+        let _ = term::set_paste(app.wants_paste() || app.takes_drop());
+        // a paste that was no drop after all is read as keys
+        filter.borrow_mut().replay(app.take_replay());
         // keys that were already waiting before this frame was drawn were
         // not answers to it (a paste, a key held down); a cat that runs in the
         // top row asks nothing, and must not make a key look like that
@@ -222,6 +225,7 @@ fn run(
                     }
                     app.burst = burst;
                     let dirty = app.handle_event(ev);
+                    filter.borrow_mut().replay(app.take_replay());
                     Step {
                         dirty,
                         stop: !app.running

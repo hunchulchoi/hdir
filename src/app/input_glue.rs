@@ -63,8 +63,9 @@ impl App {
             // (nothing else is done with these, but they are the user's)
             Event::Paste(text) => {
                 self.last_input = Some((self.mono)());
-                // (asked for only while the shell is typed into)
-                self.cancel_cd_on_click() | self.shell_paste(&text)
+                // (asked for while the shell is typed into, and on a panel
+                // for the paths a drop onto the terminal pastes)
+                self.cancel_cd_on_click() | self.take_paste(&text)
             }
             Event::Mouse(m)
                 if matches!(
@@ -100,10 +101,16 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let mut let_go = false;
         if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
             self.last_input = Some((self.mono)());
             if key.code != KeyCode::Esc {
                 self.drop_esc_hint();
+            }
+            match self.key_while_checked(key) {
+                drop_glue::Waited::Kept => return,
+                drop_glue::Waited::LetGo => let_go = true,
+                drop_glue::Waited::No => {}
             }
         }
         let docker = self.docker_place_waits();
@@ -121,6 +128,9 @@ impl App {
         self.keep_tool_size();
         if cancelled {
             self.say_cd_cancelled();
+        }
+        if let_go {
+            self.say_paste_let_go();
         }
     }
 

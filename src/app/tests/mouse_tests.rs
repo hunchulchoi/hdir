@@ -2,6 +2,7 @@
 
 use super::job_window::{advance, fake_mono};
 use super::*;
+use crate::dragout::Left;
 use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
@@ -944,4 +945,67 @@ fn a_press_on_a_log_beside_the_files_brings_the_keys_and_the_wheel_does_not() {
     assert!(app.follow_takes_keys());
     click(&mut app, LEFT, TOP);
     assert!(!app.follow_takes_keys() && app.follow.is_some());
+}
+
+// ---- HDIR-473: dragging files out of the window ----
+
+fn ctrl_click(app: &mut App, col: u16, row: u16) {
+    let left = MouseEventKind::Down(MouseButton::Left);
+    send(app, left, col, row, KeyModifiers::CONTROL);
+}
+
+#[test]
+fn a_drag_off_the_window_takes_the_row_it_began_on() {
+    let (t, mut app) = two_folders();
+    assert_eq!(app.drag_left_window(true), Left::Nothing, "no press");
+    let row = row_of(&app, 0, "f.txt");
+    click(&mut app, LEFT, row);
+    let want = app.panels[0].cwd.join("f.txt");
+    assert_eq!(app.drag_left_window(true), Left::Drag(vec![want]));
+    assert_eq!(app.drag_left_window(true), Left::Nothing, "once");
+    // the row `..` is never taken
+    click(&mut app, LEFT, TOP);
+    assert_eq!(app.drag_left_window(true), Left::Nothing);
+    // the button came up in the window: that drag is over
+    let row = row_of(&app, 1, "inner.txt");
+    click(&mut app, RIGHT, row);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    send(&mut app, up, RIGHT, row, KeyModifiers::NONE);
+    assert_eq!(app.drag_left_window(true), Left::Nothing);
+    drop(t);
+}
+
+#[test]
+fn a_drag_from_a_selected_row_takes_the_selection_and_keeps_it() {
+    let (_t, mut app) = two_folders();
+    let (adir, file) = (row_of(&app, 0, "adir"), row_of(&app, 0, "f.txt"));
+    ctrl_click(&mut app, LEFT, adir);
+    ctrl_click(&mut app, LEFT, file);
+    assert_eq!(app.drag_left_window(true), Left::Nothing, "that chose");
+    advance(1000);
+    click(&mut app, LEFT, file);
+    let cwd = app.panels[0].cwd.clone();
+    let want = vec![cwd.join("adir"), cwd.join("f.txt")];
+    assert_eq!(app.drag_left_window(true), Left::Drag(want));
+    assert_eq!(app.panels[0].selected.len(), 2);
+    // a row that is not selected goes alone
+    let other = row_of(&app, 0, "bdir");
+    click(&mut app, LEFT, other);
+    assert_eq!(
+        app.drag_left_window(true),
+        Left::Drag(vec![cwd.join("bdir")])
+    );
+}
+
+#[test]
+fn a_system_that_cannot_drag_out_says_so_once() {
+    let (_t, mut app) = two_folders();
+    let row = row_of(&app, 0, "f.txt");
+    click(&mut app, LEFT, row);
+    assert_eq!(app.drag_left_window(false), Left::Said);
+    assert!(app.status.is_some());
+    advance(1000);
+    click(&mut app, LEFT, row);
+    assert_eq!(app.drag_left_window(false), Left::Nothing);
+    assert!(app.status.is_none());
 }
