@@ -793,7 +793,7 @@ mod tests {
         let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 5"])
+            .args(["-c", "exec sleep 600"])
             .spawn()
             .unwrap();
         // one that runs, and one that has not come to its exec
@@ -801,10 +801,11 @@ mod tests {
         drop(held);
         let again = lock_socket(&p, Duration::ZERO, &go);
         drop(start);
-        assert!(child.try_wait().unwrap().is_none());
-        assert!(again.is_ok(), "{again:?}");
+        let ended = child.try_wait();
         child.kill().unwrap();
         child.wait().unwrap();
+        assert!(ended.unwrap().is_none());
+        assert!(again.is_ok(), "{again:?}");
     }
 
     #[test]

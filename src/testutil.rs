@@ -332,12 +332,16 @@ impl HeldStart {
         // (`spawn` returns after the `exec` only)
         let starter = std::thread::spawn(move || {
             let mut cmd = std::process::Command::new("true");
-            // SAFETY: only `close`, `write` and `read` are called between
-            // fork and exec, on descriptors that are open there.
+            // SAFETY: only `alarm`, `close`, `write` and `read` are called
+            // between fork and exec, on descriptors that are open there, and
+            // `errno` is read; nothing allocates or takes a lock.
             unsafe {
                 cmd.pre_exec(move || {
                     let mut byte = [0u8];
-                    // its own copy: when the test process dies, `read` ends
+                    // when the test process dies, `read` ends: its own copy
+                    // is closed. (another held start may have one: then the
+                    // alarm ends this)
+                    libc::alarm(600);
                     libc::close(go_fd);
                     libc::write(tell.as_raw_fd(), byte.as_ptr().cast(), 1);
                     while libc::read(wait.as_raw_fd(), byte.as_mut_ptr().cast(), 1) < 0
