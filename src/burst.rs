@@ -49,7 +49,10 @@ pub fn drain<E>(
     loop {
         let event = read()?;
         // looked at after the read: before it, the event itself is waiting
-        let burst = !first || first_queued || poll()?;
+        // (before the later ones nothing is read ahead: a program that the
+        // event starts may want it)
+        let more = first && poll()?;
+        let burst = !first || first_queued || more;
         let step = handle(event, burst);
         dirty |= step.dirty;
         first = false;
@@ -78,6 +81,8 @@ pub struct Filter<E> {
     noise: Vec<E>,
     /// Events made here: they come before all that is waiting.
     front: VecDeque<E>,
+    /// The last one read was of these.
+    again: bool,
 }
 
 impl<E> Default for Filter<E> {
@@ -86,6 +91,7 @@ impl<E> Default for Filter<E> {
             stash: None,
             noise: Vec::new(),
             front: VecDeque::new(),
+            again: false,
         }
     }
 }
@@ -115,7 +121,9 @@ impl<E> Filter<E> {
 
     /// The real event `poll` found (else the next one the source gives).
     pub fn read(&mut self, raw_read: &mut dyn FnMut() -> io::Result<E>) -> io::Result<E> {
-        match self.front.pop_front().or_else(|| self.stash.take()) {
+        let made = self.front.pop_front();
+        self.again = made.is_some();
+        match made.or_else(|| self.stash.take()) {
             Some(ev) => Ok(ev),
             None => raw_read(),
         }
@@ -125,6 +133,16 @@ impl<E> Filter<E> {
     /// source has.
     pub fn replay(&mut self, events: Vec<E>) {
         self.front.extend(events);
+    }
+
+    /// Did the event read last come from [`replay`](Self::replay)?
+    pub fn was_replayed(&self) -> bool {
+        self.again
+    }
+
+    /// The last [`poll`](Self::poll) found one more.
+    pub fn has_more(&self) -> bool {
+        !self.front.is_empty() || self.stash.is_some()
     }
 
     /// Drop what was typed and not handled yet, both what is kept here and
@@ -181,7 +199,9 @@ mod tests {
         filter.replay(vec![7, 8]);
         let mut got = Vec::new();
         while filter.poll(&mut poll, &mut read, &none).unwrap() {
-            got.push(filter.read(&mut read).unwrap());
+            let event = filter.read(&mut read).unwrap();
+            assert_eq!(filter.was_replayed(), event > 2);
+            got.push(event);
         }
         assert_eq!(got, [7, 8, 1, 2]);
         // (typed ahead of a program that starts: gone with the rest)

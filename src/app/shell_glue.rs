@@ -669,7 +669,7 @@ impl App {
                 && (p.fresh
                     || (p.lively).is_some_and(|at| now.saturating_duration_since(at) < LIVELY))
         });
-        if lively || self.box_is_lively(now) || self.drop_is_checked() {
+        if lively || self.box_is_lively(now) || self.drop_is_awaited() {
             SOON
         } else {
             LOOK

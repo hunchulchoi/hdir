@@ -2,11 +2,11 @@
 //! there as text. Pure: what the text may mean, and the keys it is when it
 //! means nothing of the kind.
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
 
 /// A longer paste is not a drop.
-const MAX_TEXT: usize = 64 * 1024;
+pub const MAX_TEXT: usize = 64 * 1024;
 const MAX_PATHS: usize = 1000;
 
 /// The ways `text` can be read as a list of absolute paths, the likeliest
@@ -196,6 +196,49 @@ pub fn keys(text: &str) -> Vec<Event> {
         .collect()
 }
 
+/// How a text begins that comes letter by letter (on the console of Windows,
+/// which has no word for a paste).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// As a path of Windows: a drive or a share, with or without a quote.
+    Path,
+    /// It may yet be one.
+    Unclear,
+    Other,
+}
+
+pub fn start_of(text: &str) -> Start {
+    let slash = |c: char| matches!(c, '\\' | '/');
+    let mut chars = text.strip_prefix(['"', '\'']).unwrap_or(text).chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (None, ..) => Start::Unclear,
+        (Some('\\'), None, _) | (Some('\\'), Some('\\'), None) => Start::Unclear,
+        (Some('\\'), Some('\\'), Some(c)) if !slash(c) => Start::Path,
+        (Some(drive), None, _) | (Some(drive), Some(':'), None) if drive.is_ascii_alphabetic() => {
+            Start::Unclear
+        }
+        (Some(drive), Some(':'), Some(c)) if drive.is_ascii_alphabetic() && slash(c) => Start::Path,
+        _ => Start::Other,
+    }
+}
+
+/// The character of a text that `key` is, if it is one: the way back from
+/// [`keys`].
+pub fn letter(key: &KeyEvent) -> Option<char> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let plain = key.modifiers.is_empty();
+    // (what a layout has on AltGr comes with both)
+    let alt_gr = key.modifiers - KeyModifiers::SHIFT == KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Char(c) if plain || alt_gr || key.modifiers == KeyModifiers::SHIFT => Some(c),
+        KeyCode::Enter if plain => Some('\r'),
+        KeyCode::Tab if plain => Some('\t'),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +393,58 @@ mod tests {
                 key(KeyCode::Esc, none),
             ]
         );
+    }
+
+    #[test]
+    fn a_path_of_windows_is_known_by_its_first_letters() {
+        for text in [
+            "", "\"", "'", "'C:", "C", "\"C", "C:", "\"C:", "\\", "\\\\", "\"\\\\",
+        ] {
+            assert_eq!(start_of(text), Start::Unclear, "{text:?}");
+        }
+        for text in [
+            "C:\\",
+            "'C:\\",
+            "c:/",
+            "\"D:\\a b\"",
+            "\\\\nas\\x",
+            "\"\\\\n",
+        ] {
+            assert_eq!(start_of(text), Start::Path, "{text:?}");
+        }
+        for text in [
+            "jj", "C:x", "\\u", "\\\\\\", "1:", ":", " C", "\"\"", "/a", "한:",
+        ] {
+            assert_eq!(start_of(text), Start::Other, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_letters_of_keys_are_the_text_again() {
+        let text = "\"C:\\Users\\한글 A's.txt\" \\\\nas\\b\t\r";
+        let back: Option<String> = keys(text)
+            .iter()
+            .map(|e| match e {
+                Event::Key(key) => letter(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(back.as_deref(), Some(text));
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(letter(&key(KeyCode::Char('@'), both)), Some('@'));
+        for no in [
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            key(KeyCode::Char('c'), KeyModifiers::ALT),
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            key(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+        ] {
+            assert_eq!(letter(&no), None, "{no:?}");
+        }
     }
 }
