@@ -2,6 +2,7 @@
 //! terminal) and files dropped onto the window. Both ask whether to copy or
 //! move them into the active panel's folder.
 
+use super::gather_glue::Gathered;
 use super::*;
 use crate::burst::{Filter, Step};
 use crate::dragout::Source;
@@ -26,12 +27,17 @@ pub(super) struct Incoming {
     /// How the worker asks the disk (a test stands in a slow one).
     pub(super) kind_of: KindOf,
     check: Option<Check>,
+    /// The terminal gives a paste as single keys and does not say so.
+    pub(super) bare: bool,
+    pub(super) gathered: Option<Gathered>,
+    /// An event was handled since the last tick.
+    mid_burst: bool,
     /// A worker has not come back: there is one at a time.
     out: Arc<AtomicBool>,
     /// When the last one was sent.
     sent: Option<Instant>,
     /// Keys a paste turned out to be, for the loop to feed back.
-    replay: Vec<Event>,
+    pub(super) replay: Vec<Event>,
 }
 
 /// What a key met: no check of dropped paths, or one.
@@ -48,8 +54,8 @@ struct Check {
     rx: Receiver<Found>,
     /// The panels when it was asked.
     at: PanelsAt,
-    /// The paste, to be keys after all if they do not; `None` for a drop.
-    text: Option<String>,
+    /// The keys the paste is after all if they do not; `None` for a drop.
+    typed: Option<Vec<Event>>,
     /// Keys that came along with the paste: no answers to the question, and
     /// typed after it when it is none.
     held: Vec<Event>,
@@ -83,6 +89,9 @@ impl Default for Incoming {
         Incoming {
             kind_of: Arc::new(SrcKind::now),
             check: None,
+            bare: cfg!(windows),
+            gathered: None,
+            mid_burst: false,
             out: Arc::default(),
             sent: None,
             replay: Vec::new(),
@@ -124,7 +133,7 @@ fn real(path: &Path) -> PathBuf {
     }
 }
 
-fn not_now() -> String {
+pub(super) fn not_now() -> String {
     crate::i18n::t(
         "끌어다 놓기: 먼저 열린 창이나 입력을 닫으세요",
         "Drop: close what is open first",
@@ -159,11 +168,10 @@ impl App {
             false => Vec::new(),
         };
         if readings.is_empty() {
-            let keys = self.keys_of_paste(text);
-            self.incoming.replay.extend(keys);
+            self.type_paste(dropin::keys(text));
             return false;
         }
-        self.check_paths(readings, Some(text.to_string()))
+        self.check_paths(readings, Some(dropin::keys(text)))
     }
 
     /// Files dropped onto the window.
@@ -176,7 +184,11 @@ impl App {
     }
 
     /// `true`: there is something to draw.
-    fn check_paths(&mut self, readings: Vec<Vec<PathBuf>>, text: Option<String>) -> bool {
+    pub(super) fn check_paths(
+        &mut self,
+        readings: Vec<Vec<PathBuf>>,
+        typed: Option<Vec<Event>>,
+    ) -> bool {
         if self.drop_is_checked() || !self.takes_new_check() {
             self.say_still_checking();
             return true;
@@ -218,7 +230,7 @@ impl App {
                 self.incoming.check = Some(Check {
                     rx,
                     at,
-                    text,
+                    typed,
                     held: Vec::new(),
                     since: (self.mono)(),
                     said: false,
@@ -265,10 +277,11 @@ impl App {
     /// the paste is kept: it is not handled now. The user's own means that
     /// the wait has been too long: the question is let go.
     pub(super) fn key_while_checked(&mut self, key: KeyEvent) -> Waited {
+        let pasted = self.key_is_pasted();
         let Some(check) = &mut self.incoming.check else {
             return Waited::No;
         };
-        if self.burst {
+        if pasted {
             check.held.push(Event::Key(key));
             return Waited::Kept;
         }
@@ -296,8 +309,17 @@ impl App {
         filter: &RefCell<Filter<Event>>,
     ) -> Step {
         // (a click comes with its release)
-        self.burst = burst && !matches!(event, Event::Mouse(_));
-        let dirty = self.handle_event(event);
+        let (again, more) = {
+            let filter = filter.borrow();
+            (filter.was_replayed(), filter.has_more())
+        };
+        // one that was there before the last draw may still be alone
+        let more = std::mem::replace(&mut self.incoming.mid_burst, true) || more;
+        self.burst = (burst || again) && !matches!(event, Event::Mouse(_));
+        let dirty = match !again && self.gathers(&event, more) {
+            true => false,
+            false => self.handle_event(event),
+        };
         filter.borrow_mut().replay(self.take_replay());
         Step {
             dirty,
@@ -312,6 +334,7 @@ impl App {
 
     /// [`App::tick`] as the terminal's loop does it.
     pub fn tick_for(&mut self, filter: &RefCell<Filter<Event>>) -> bool {
+        self.incoming.mid_burst = false;
         let dirty = self.tick();
         filter.borrow_mut().replay(self.take_replay());
         dirty
@@ -347,7 +370,7 @@ impl App {
 
     pub(super) fn tick_drop(&mut self) -> bool {
         let Some(check) = &self.incoming.check else {
-            return false;
+            return self.tick_gathered();
         };
         let found = match check.rx.try_recv() {
             Err(TryRecvError::Empty) => return self.wait_on(),
@@ -356,7 +379,7 @@ impl App {
         };
         let Some(Check {
             at,
-            text,
+            typed,
             held,
             said,
             ..
@@ -369,11 +392,10 @@ impl App {
             self.status = None;
         }
         let same = self.takes_drop() && at == self.panels_at();
-        match (found, text) {
-            (None, Some(text)) if same => {
-                let keys = self.keys_of_paste(&text);
-                self.incoming.replay.extend(keys);
-                self.incoming.replay.extend(held);
+        match (found, typed) {
+            (None, Some(mut keys)) if same => {
+                keys.extend(held);
+                self.type_paste(keys);
                 false
             }
             (None, Some(_)) => {

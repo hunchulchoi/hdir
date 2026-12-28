@@ -1819,7 +1819,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 
 ### 파일 끌어다 놓기
 
-**넣기 (터미널 `hdir`).** 탐색기·Finder 등에서 터미널에 파일을 끌어다 놓으면 터미널이 경로를 붙여넣습니다. 파일 패널에 있을 때 붙여넣은 글이 **모두 있는 파일·폴더의 절대 경로**이면, 활성 패널의 폴더로 **복사(c) / 이동(m) / 취소(n, Esc)** 를 묻습니다(미리 골라져 있는 것은 복사, 붙여넣기와 함께 들어온 키나 창이 뜨자마자 누른 키는 답으로 치지 않습니다). 이미 그 폴더에 있는 항목이나 폴더를 자신 안으로 넣는 것은 거절합니다. 복사·이동은 F5·F6과 같은 작업 줄과 겹침 규칙을 따릅니다. 그 밖의 붙여넣기는 전처럼 키로 읽습니다. 따옴표, 역슬래시로 뗀 공백, `file://` 주소를 읽습니다. **Windows의 터미널용 `hdir`에서는 되지 않습니다**(콘솔은 붙여넣기를 키로만 알려 줍니다). `hdir-gui`를 쓰세요.
+**넣기 (터미널 `hdir`).** 탐색기·Finder 등에서 터미널에 파일을 끌어다 놓으면 터미널이 경로를 붙여넣습니다. 파일 패널에 있을 때 붙여넣은 글이 **모두 있는 파일·폴더의 절대 경로**이면, 활성 패널의 폴더로 **복사(c) / 이동(m) / 취소(n, Esc)** 를 묻습니다(미리 골라져 있는 것은 복사, 붙여넣기와 함께 들어온 키나 창이 뜨자마자 누른 키는 답으로 치지 않습니다). 이미 그 폴더에 있는 항목이나 폴더를 자신 안으로 넣는 것은 거절합니다. 복사·이동은 F5·F6과 같은 작업 줄과 겹침 규칙을 따릅니다. 그 밖의 붙여넣기는 전처럼 키로 읽습니다. 따옴표, 역슬래시로 뗀 공백, `file://` 주소를 읽습니다. **Windows의 터미널용 `hdir`** 에서도 됩니다. 콘솔은 붙여넣기를 키로만 알려 주므로, 한꺼번에 들어온 키가 `C:\`나 `\\서버`로 시작하면(따옴표가 있어도) 다 올 때까지 0.2초쯤 기다렸다가 경로인지 봅니다. 옛 콘솔 창은 여러 파일을 놓아도 첫 파일의 경로만 넣어 줍니다.
 
 **넣기 (`hdir-gui`).** 창에 파일을 끌어다 놓으면 같은 것을 묻습니다. 놓은 자리와 상관없이 활성 패널의 폴더가 대상입니다. Linux Wayland에서는 창이 끌어다 놓기를 받지 못합니다(X11은 됨).
 
@@ -1829,7 +1829,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 
 ### Drag and drop
 
-**In, terminal `hdir`.** Dropping files from Explorer, Finder or a file manager onto the terminal pastes their paths. On a file panel, a paste that is **nothing but absolute paths of existing files and folders** asks whether to **copy (c), move (m) or cancel (n, Esc)** them into the active panel's folder (Copy is preselected, and keys that come with the paste or right after the question opens answer nothing). Items already in that folder, or a folder dropped into itself, are refused. It uses the job queue and conflict rules of F5 and F6. Any other paste is read as keys, as before. Quotes, backslash-escaped spaces and `file://` addresses are understood. **It does not work in the terminal `hdir` on Windows** (the console only reports a paste as keys); use `hdir-gui`.
+**In, terminal `hdir`.** Dropping files from Explorer, Finder or a file manager onto the terminal pastes their paths. On a file panel, a paste that is **nothing but absolute paths of existing files and folders** asks whether to **copy (c), move (m) or cancel (n, Esc)** them into the active panel's folder (Copy is preselected, and keys that come with the paste or right after the question opens answer nothing). Items already in that folder, or a folder dropped into itself, are refused. It uses the job queue and conflict rules of F5 and F6. Any other paste is read as keys, as before. Quotes, backslash-escaped spaces and `file://` addresses are understood. It works in the **terminal `hdir` on Windows** too. The console only reports a paste as keys, so keys that arrive all at once and begin with `C:\` or `\\server` (quoted or not) are held back for about 0.2 seconds, until no more come, to see whether they are paths. The old console window passes on only the first of several files.
 
 **In, `hdir-gui`.** Dropping files onto the window asks the same. The target is the active panel's folder wherever they are dropped. Under Linux Wayland the window gets no drops (X11 does).
 

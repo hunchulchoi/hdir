@@ -462,6 +462,8 @@ impl App {
         self.note_return();
         // (what was typed there was not seen here)
         self.note_input();
+        // (nor is what was read before it: dropped with the rest)
+        self.incoming.gathered = None;
     }
 
     /// The running job gets the answer to the question on screen, and only
