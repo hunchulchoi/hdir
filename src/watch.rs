@@ -77,7 +77,8 @@ pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 // ---------------------------------------------------------------- network
 
-/// The longest wait between two looks at a network folder.
+/// The longest wait between two looks at a network folder, unless each look
+/// takes minutes (see [`NetPace`]).
 pub const NET_MAX: Duration = Duration::from_secs(120);
 
 /// How folders on the network are watched (`auto_refresh_network`,
@@ -314,9 +315,9 @@ impl Default for NetJob {
 }
 
 /// Time to the next look at a network folder: the rule of the local poll
-/// (thirty times a usual look) with a longer start and cap, and twice as long
-/// after each look in a row that could not read. The start is asked anew at
-/// every look.
+/// (thirty times a usual look) with a longer start and cap, never less than
+/// three usual looks, and twice as long after each look in a row that could
+/// not read. The start is asked anew at every look.
 pub struct NetPace {
     base: NetInterval,
     pace: poll_backend::Pace,
