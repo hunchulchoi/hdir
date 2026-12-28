@@ -398,11 +398,30 @@ fn wide_answer(mut call: impl FnMut(&mut [u16]) -> io::Result<usize>) -> io::Res
     }
 }
 
+/// `e` with the step that failed before it; its kind stays.
+fn at_step(step: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{step}: {e}"))
+}
+
+/// Ask for the normalized name of a path (`false`), and where that fails for
+/// the name it was opened by (`true`). Both failing, the first says why.
+///
+/// A normalized name over SMB has every folder above opened, and the user may
+/// have no rights above the share. The opened name is still the final path,
+/// with every link followed: only the case and short names stay as they were
+/// written. The item is told apart by its file id all the same. Should the
+/// record and the later check be answered in different ways, the paths can
+/// only differ, and a difference refuses: nothing wrong is deleted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalized_or_opened<T>(mut ask: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+    ask(false).or_else(|first| ask(true).map_err(|_| first))
+}
+
 /// Where the folder `dir` really is: links followed, spelled as
 /// `canonicalize` spells it.
 #[cfg(not(windows))]
 pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(dir)
+    fs::canonicalize(dir).map_err(|e| at_step(crate::i18n::t("경로 확인", "final path"), e))
 }
 
 /// Where the folder `dir` really is: links followed, spelled as
@@ -414,25 +433,37 @@ pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFinalPathNameByHandleW,
-        VOLUME_NAME_DOS,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+        GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
     };
     let f = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(7)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)?;
-    let wide = wide_answer(|buf| {
-        let room = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: a live handle, and `buf` holds `room` wide characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), room, VOLUME_NAME_DOS)
+        .open(dir)
+        .map_err(|e| at_step(crate::i18n::t("열기", "open"), e))?;
+    let wide = normalized_or_opened(|opened| {
+        let name = if opened {
+            FILE_NAME_OPENED
+        } else {
+            FILE_NAME_NORMALIZED
         };
-        match n {
-            0 => Err(io::Error::last_os_error()),
-            n => Ok(n as usize),
-        }
-    })?;
+        // (two of these names are zero)
+        #[allow(clippy::identity_op)]
+        let form = name | VOLUME_NAME_DOS;
+        wide_answer(|buf| {
+            let room = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: a live handle, and `buf` holds `room` wide characters.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), room, form)
+            };
+            match n {
+                0 => Err(io::Error::last_os_error()),
+                n => Ok(n as usize),
+            }
+        })
+    })
+    .map_err(|e| at_step(crate::i18n::t("경로 확인", "final path"), e))?;
     Ok(std::ffi::OsString::from_wide(&wide).into())
 }
 
@@ -1714,7 +1745,8 @@ pub fn created_of(path: &Path) -> Option<std::time::SystemTime> {
 /// Take the identity of `path` and of its resolved parent now.
 pub fn record_of(path: &Path, probe: &Probe<'_>) -> io::Result<Record> {
     let at = physical(path)?;
-    let id = (probe.id_of)(&at, false)?;
+    let id = (probe.id_of)(&at, false)
+        .map_err(|e| at_step(crate::i18n::t("파일 번호", "file id"), e))?;
     let parent = at
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
@@ -1999,6 +2031,82 @@ mod tests {
     fn a_wide_call_that_fails_says_why() {
         let got = wide_answer(|_| Err(io::ErrorKind::PermissionDenied.into()));
         assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_name_that_normalizes_is_asked_for_once() {
+        let mut asked = Vec::new();
+        let got = normalized_or_opened(|opened| {
+            asked.push(opened);
+            Ok("normalized")
+        });
+        assert_eq!((got.unwrap(), asked), ("normalized", vec![false]));
+    }
+
+    #[test]
+    fn the_opened_name_is_the_answer_when_the_normalized_one_fails() {
+        let mut asked = Vec::new();
+        let got = normalized_or_opened(|opened| {
+            asked.push(opened);
+            match opened {
+                false => Err(io::ErrorKind::PermissionDenied.into()),
+                true => Ok("opened"),
+            }
+        });
+        assert_eq!((got.unwrap(), asked), ("opened", vec![false, true]));
+    }
+
+    #[test]
+    fn when_both_names_fail_the_first_error_is_told() {
+        let got: io::Result<()> = normalized_or_opened(|opened| {
+            Err(match opened {
+                false => io::ErrorKind::PermissionDenied,
+                true => io::ErrorKind::Unsupported,
+            }
+            .into())
+        });
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_followed_says_at_which_step() {
+        let t = tempfile::tempdir().unwrap();
+        let gone = t.path().join("없는 '폴더'");
+        for (lang, open, query) in [
+            (crate::i18n::Lang::Ko, "열기: ", "경로 확인: "),
+            (crate::i18n::Lang::En, "open: ", "final path: "),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                // (Windows opens first; elsewhere it is one call)
+                let step = if cfg!(windows) { open } else { query };
+                let e = final_path(&gone).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                assert!(e.to_string().starts_with(step), "{e}");
+                let e = record_of(&gone.join("a"), &Probe::real()).unwrap_err();
+                assert!(e.to_string().starts_with(step), "{e}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_file_id_that_cannot_be_read_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("set up.dmg");
+        fs::write(&file, "x").unwrap();
+        let probe = Probe {
+            id_of: &|_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            ..Probe::real()
+        };
+        for (lang, step) in [
+            (crate::i18n::Lang::Ko, "파일 번호: "),
+            (crate::i18n::Lang::En, "file id: "),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let e = record_of(&file, &probe).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                assert!(e.to_string().starts_with(step), "{e}");
+            });
+        }
     }
 
     /// The records keep the form that `canonicalize` gives (on Windows it is
