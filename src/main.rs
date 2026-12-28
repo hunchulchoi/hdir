@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use hdir::alt_code::AltCodes;
 use hdir::app::App;
 use hdir::burst::{Filter, Step};
 use hdir::config;
@@ -121,11 +122,18 @@ fn run(
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
     let raw_poll = || ttyguard::poll(|| event::poll(Duration::ZERO));
+    let codes = RefCell::new(AltCodes::default());
+    let raw_read = || {
+        event::read().map(|event| match cfg!(windows) {
+            true => codes.borrow_mut().read(event),
+            false => event,
+        })
+    };
     let is_noise = |e: &Event| key_hints::is_noise(e);
     let mut poll = || {
         filter
             .borrow_mut()
-            .poll(&mut || raw_poll(), &mut event::read, &is_noise)
+            .poll(&mut || raw_poll(), &mut || raw_read(), &is_noise)
     };
     // input read ahead of the handling, dropped when a prompt, editor or
     // program starts long after its key (the terminal's own is flushed by
@@ -135,7 +143,7 @@ fn run(
             // a terminal that cannot be read gives the program nothing either
             let _ = filter.borrow_mut().discard(
                 &mut || raw_poll(),
-                &mut event::read,
+                &mut || raw_read(),
                 &hdir::burst::is_typed,
             );
         }
@@ -210,7 +218,7 @@ fn run(
                 queued_before_draw,
                 &mut Instant::now,
                 &mut poll,
-                &mut || filter.borrow_mut().read(&mut event::read),
+                &mut || filter.borrow_mut().read(&mut || raw_read()),
                 &mut |ev, burst| {
                     // once hdir is ending nothing is handled: no key of a
                     // burst cut short may answer a question
@@ -292,6 +300,7 @@ fn run(
             dirty = true;
         }
         if suspended {
+            codes.borrow_mut().forget();
             app.terminal_returned();
             // the screen was cleared
             if let Some(p) = painter.as_mut() {

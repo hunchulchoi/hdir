@@ -3,6 +3,7 @@
 pub mod alias_commands;
 pub mod alias_view;
 pub mod aliases;
+pub mod alt_code;
 pub mod ansi;
 pub mod app;
 pub mod apple_double;
