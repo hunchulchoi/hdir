@@ -166,3 +166,15 @@ fn a_full_path_outside_the_folder_is_warned_about() {
     let want = "경고: 폴더 밖의 파일이라 바뀌어도 알지 못함";
     assert!(text.contains(want) && text.contains("x'.sh"), "{text}");
 }
+
+#[test]
+fn it_says_whether_the_plugin_has_places() {
+    let (_tmp, dir) = plugin(TOML);
+    assert!(said(&dir).0.contains("곳(places): 없음"));
+    let toml = TOML.replace("list =", "places = true\nlist =");
+    let toml = toml.replace("\"{dir}\"]", "\"{at}\", \"{dir}\"]");
+    let (_tmp, dir) = plugin(&toml);
+    let text = said(&dir).0;
+    assert!(text.contains("곳(places): 있음"), "{text}");
+    assert!(text.contains("-n {at} {dir}"), "{text}");
+}

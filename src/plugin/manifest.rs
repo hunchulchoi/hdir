@@ -56,6 +56,20 @@ impl Action {
             || self.key == Some('d')
             || self.ask.unwrap_or(self.show != Show::View)
     }
+
+    /// Whether there has to be a row under the cursor.
+    pub fn needs_row(&self) -> bool {
+        self.has(|p| matches!(p, Part::Id | Part::Path))
+    }
+
+    /// Whether the files of the panel go into the command.
+    pub fn uses_files(&self) -> bool {
+        self.has(|p| matches!(p, Part::Files))
+    }
+
+    fn has(&self, part: fn(&Part) -> bool) -> bool {
+        self.run.iter().flat_map(|w| &w.0).any(part)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +82,8 @@ pub struct Manifest {
     /// 0: only on request.
     pub refresh_secs: u64,
     pub timeout: Duration,
+    /// A row whose id ends with `/` can be gone into.
+    pub places: bool,
     pub actions: Vec<Action>,
 }
 
@@ -102,9 +118,30 @@ pub fn parse(text: &str) -> Result<(Manifest, Vec<String>), String> {
         )
         .into());
     }
+    if list.iter().flat_map(|w| &w.0).any(|p| *p == Part::Files) {
+        return Err(t(
+            "list: {files}는 동작의 run에서만 쓸 수 있음",
+            "list: {files} is for the run of an action only",
+        )
+        .into());
+    }
 
     let mut warnings = Vec::new();
     unknown_keys(&table, &KEYS, "", &mut warnings);
+    let places = match table.get("places") {
+        None => false,
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(_) => {
+            warnings.push(crate::tr!(
+                "places는 true/false여야 함, false 사용",
+                "places must be true or false, using false"
+            ));
+            false
+        }
+    };
+    if !places && has_at(&list) {
+        return Err(format!("list: {}", needs_places()));
+    }
 
     let columns = match table.get("columns") {
         None => Vec::new(),
@@ -156,7 +193,7 @@ pub fn parse(text: &str) -> Result<(Manifest, Vec<String>), String> {
         |n| (1..=MAX_TIMEOUT_MS).contains(&n),
         &mut warnings,
     );
-    let actions = actions(table.get("actions"), &mut warnings);
+    let actions = actions(table.get("actions"), places, &mut warnings);
 
     let manifest = Manifest {
         title,
@@ -165,12 +202,24 @@ pub fn parse(text: &str) -> Result<(Manifest, Vec<String>), String> {
         format,
         refresh_secs,
         timeout: Duration::from_millis(timeout_ms),
+        places,
         actions,
     };
     Ok((manifest, warnings))
 }
 
-const KEYS: [&str; 8] = [
+fn has_at(words: &[Template]) -> bool {
+    words.iter().flat_map(|w| &w.0).any(|p| *p == Part::At)
+}
+
+fn needs_places() -> &'static str {
+    t(
+        "{at}은 places = true일 때만 쓸 수 있음",
+        "{at} needs places = true",
+    )
+}
+
+const KEYS: [&str; 9] = [
     "api",
     "title",
     "list",
@@ -178,6 +227,7 @@ const KEYS: [&str; 8] = [
     "format",
     "refresh_secs",
     "timeout_ms",
+    "places",
     "actions",
 ];
 const ACTION_KEYS: [&str; 7] = ["key", "title", "run", "show", "danger", "ask", "timeout_ms"];
@@ -245,11 +295,24 @@ fn words(v: Option<&toml::Value>) -> Result<Vec<Template>, String> {
         )
         .into());
     }
+    if words
+        .iter()
+        .flat_map(|w| &w.0)
+        .filter(|p| **p == Part::Files)
+        .count()
+        > 1
+    {
+        return Err(t(
+            "{files}는 한 번만 쓸 수 있음",
+            "{files} can be used only once",
+        )
+        .into());
+    }
     super::words::check(&words)?;
     Ok(words)
 }
 
-fn actions(v: Option<&toml::Value>, warnings: &mut Vec<String>) -> Vec<Action> {
+fn actions(v: Option<&toml::Value>, places: bool, warnings: &mut Vec<String>) -> Vec<Action> {
     let Some(v) = v else {
         return Vec::new();
     };
@@ -263,7 +326,11 @@ fn actions(v: Option<&toml::Value>, warnings: &mut Vec<String>) -> Vec<Action> {
     let mut out: Vec<Action> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let at = crate::tr!("동작 {}번: ", "action {}: ", i + 1);
-        match action(item, &at, warnings) {
+        let read = action(item, &at, warnings).and_then(|a| match !places && has_at(&a.run) {
+            true => Err(format!("run: {}", needs_places())),
+            false => Ok(a),
+        });
+        match read {
             Ok(mut a) => {
                 if let Some(c) = a.key
                     && out.iter().any(|o| o.key == Some(c))
@@ -615,5 +682,63 @@ danger = true
         let toml = "api = 1\ntitle = \"p\"\nlist = [\"sh\", \"{dir}/build.sh\"]\n";
         let why = parse(toml).unwrap_err();
         assert!(why.starts_with("list: "), "{why}");
+    }
+
+    #[test]
+    fn places_is_off_unless_it_says_true() {
+        assert!(!clean("").places);
+        assert!(clean("places = true").places);
+        assert!(!clean("places = false").places);
+        let (m, w) = ok("places = \"yes\"");
+        assert!(!m.places && w.len() == 1, "{w:?}");
+    }
+
+    #[test]
+    fn at_without_places_drops_the_action_or_the_plugin() {
+        let with = |places: &str, rest: &str| {
+            parse(&format!(
+                "api = 1\ntitle = \"p\"\n{places}\nlist = [\"x\"]\n{rest}"
+            ))
+        };
+        let act = "[[actions]]\ntitle = \"a\"\nrun = [\"x\", \"s3://{at}\"]\n";
+        let (m, w) = with("", act).unwrap();
+        assert!(m.actions.is_empty());
+        assert!(w.len() == 1 && w[0].contains("places"), "{w:?}");
+        let (m, w) = with("places = true", act).unwrap();
+        assert!(m.actions.len() == 1 && w.is_empty(), "{w:?}");
+        let list = "api = 1\ntitle = \"p\"\nlist = [\"x\", \"{at}\"]\n";
+        assert!(parse(list).unwrap_err().contains("places"));
+        assert!(parse(&format!("{list}places = true")).is_ok());
+    }
+
+    #[test]
+    fn files_stand_once_in_a_run_and_never_in_the_list() {
+        for bad in ["\"x\", \"{files}\"", "\"x\", \"a{files}\""] {
+            let toml = format!("api = 1\ntitle = \"p\"\nlist = [{bad}]\n");
+            assert!(parse(&toml).is_err(), "{bad}");
+        }
+        for bad in [
+            "\"x\", \"x{files}\"",
+            "\"x\", \"{files}{dir}\"",
+            "\"x\", \"{files}\", \"{files}\"",
+            "\"{files}\"",
+            "\"sh\", \"{files}\"",
+        ] {
+            let (m, w) = ok(&format!("[[actions]]\ntitle = \"a\"\nrun = [{bad}]\n"));
+            assert!(m.actions.is_empty() && w.len() == 1, "{bad}: {w:?}");
+        }
+        let m = clean("[[actions]]\ntitle = \"a\"\nrun = [\"x\", \"--\", \"{files}\"]\n");
+        assert!(m.actions[0].uses_files());
+        assert!(!m.actions[0].needs_row());
+    }
+
+    #[test]
+    fn only_id_and_path_need_a_row() {
+        let needs = |w: &str| {
+            let toml = format!("places = true\n[[actions]]\ntitle = \"a\"\nrun = [\"x\", {w}]\n");
+            clean(&toml).actions[0].needs_row()
+        };
+        assert!(needs("\"{id}\"") && needs("\"--p={path}\""));
+        assert!(!needs("\"{at}\"") && !needs("\"{dir}\"") && !needs("\"plain\""));
     }
 }

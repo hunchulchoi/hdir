@@ -70,7 +70,9 @@ fn order(s: &Setup, n: usize, id: &str) -> Order {
     let plugin = find::load(&s.job.plugin_dir, "p".as_ref());
     Order {
         action: plugin.manifest.unwrap().actions[n].clone(),
-        id: id.into(),
+        id: Some(id.into()),
+        at: String::new(),
+        files: Vec::new(),
         path: Some(s.job.config_dir.join("a 'b'")),
         confirmed: None,
     }
@@ -141,7 +143,7 @@ fn a_confirmed_command_that_is_no_longer_the_same_does_not_run() {
     let fake = Fake::default();
     let mut order = order(&s, 0, "a");
     order.confirmed = Some(confirm(&s, &order, &fake));
-    order.id = "b".into();
+    order.id = Some("b".into());
     let got = go(&s, &order, &fake);
     assert!(matches!(got, Acted::Changed), "{got:?}");
     assert_eq!(fake.count(), 0);
@@ -355,5 +357,73 @@ fn with_an_approval_file_others_can_write_nothing_runs() {
     };
     let got = read(&job, &fake, &cancel).answer;
     assert!(matches!(got, Answer::Failed(_)), "{got:?}");
+    assert_eq!(fake.count(), 0);
+}
+
+const PLACES: &str = r#"api = 1
+title = "p"
+places = true
+list = ["./list.sh", "ls", "{at}"]
+[[actions]]
+title = "up"
+run = ["./list.sh", "put", "--", "{at}", "{files}"]
+show = "quiet"
+[[actions]]
+title = "rm"
+run = ["./list.sh", "rm", "--", "{at}{id}"]
+show = "quiet"
+"#;
+
+fn places() -> Setup {
+    let s = setup();
+    fs::write(s.job.plugin_dir.join("plugin.toml"), PLACES).unwrap();
+    allow(&s);
+    s
+}
+
+#[test]
+fn the_list_is_told_the_place() {
+    let s = places();
+    let job = Job {
+        at: "b/한 글/".into(),
+        ..s.job.clone()
+    };
+    let fake = Fake::default();
+    read(&job, &fake, &AtomicBool::new(false));
+    assert_eq!(fake.last().argv[1..], ["ls", "b/한 글/"]);
+}
+
+#[test]
+fn an_action_gets_the_place_and_the_files_of_its_order() {
+    let s = places();
+    let files = vec![s.job.config_dir.join("a b"), s.job.config_dir.join("'한'")];
+    let mut order = order(&s, 0, "x");
+    order.id = None;
+    order.at = "b/".into();
+    order.files = files.clone();
+    let argv = confirm(&s, &order, &Fake::default());
+    assert_eq!(argv[1..4], ["put", "--", "b/"]);
+    let paths: Vec<OsString> = files.into_iter().map(Into::into).collect();
+    assert_eq!(argv[4..], paths);
+}
+
+#[test]
+fn a_place_means_nothing_to_a_plugin_that_has_none_any_more() {
+    let s = places();
+    let order = Order {
+        at: "b/".into(),
+        ..order(&s, 1, "x")
+    };
+    let off = PLACES.replace("places = true", "places = false");
+    let off = off.replace(", \"{at}\"]", "]").replace("{at}", "");
+    fs::write(s.job.plugin_dir.join("plugin.toml"), off).unwrap();
+    allow(&s);
+    let plugin = find::load(&s.job.plugin_dir, "p".as_ref());
+    let order = Order {
+        action: plugin.manifest.unwrap().actions[1].clone(),
+        ..order
+    };
+    let fake = Fake::default();
+    assert!(matches!(go(&s, &order, &fake), Acted::Changed));
     assert_eq!(fake.count(), 0);
 }

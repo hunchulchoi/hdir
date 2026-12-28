@@ -33,8 +33,10 @@ pub enum Outcome {
     Notice(String),
     /// An action of the plugin in this folder, with the row it is for.
     Act(PathBuf, Box<Order>),
-    /// The id of a row, for the clipboard.
+    /// What a row gives, for the clipboard.
     Copy(String),
+    /// A place was gone into: the key has to be pressed anew for the next.
+    WentIn,
     /// Where a row's `path` is, for the panel.
     GoTo(PathBuf),
 }
@@ -284,7 +286,10 @@ impl PluginPane {
             return out;
         }
         let action = km.lookup(Context::Panel, &key);
-        let used = is_cursor_action(action)
+        let parent =
+            action == Some(Action::Parent) && self.open.as_ref().is_some_and(Table::has_places);
+        let used = parent
+            || is_cursor_action(action)
             || matches!(
                 action,
                 Some(Action::Enter | Action::Cancel | Action::Quit | Action::Plugins)
@@ -348,8 +353,11 @@ impl PluginPane {
                 self.open.as_mut()?.command(c);
             }
             KeyCode::Char('y') => {
-                let row = self.open.as_ref()?.selected();
-                return Some(row.map_or(Outcome::None, |r| Outcome::Copy(r.id.clone())));
+                let table = self.open.as_ref()?;
+                return Some(table.selected().map_or(Outcome::None, |r| {
+                    let joined = || format!("{}{}", table.at, r.id);
+                    Outcome::Copy(r.copy.clone().unwrap_or_else(joined))
+                }));
             }
             KeyCode::Char('o') => {
                 let row = self.open.as_ref()?.selected()?;
@@ -397,6 +405,9 @@ impl PluginPane {
                 let Some(table) = self.open.as_mut() else {
                     return Outcome::None;
                 };
+                if table.place().is_some() {
+                    return self.go_in();
+                }
                 let none = table.actions.is_empty() && table.selected().is_some();
                 let order = table.enter();
                 return match none {
@@ -406,6 +417,10 @@ impl PluginPane {
             }
             Action::Quit | Action::Plugins => return Outcome::Close,
             Action::Cancel => return self.back(),
+            Action::Parent => {
+                self.go_up();
+                return Outcome::None;
+            }
             _ => return Outcome::None,
         };
         match self.open.as_mut() {
@@ -432,13 +447,38 @@ impl PluginPane {
         }
     }
 
-    /// Esc: the filter, then the list, then the window.
+    fn go_in(&mut self) -> Outcome {
+        match self.open.as_mut().map(Table::go_in) {
+            Some(Ok(approve)) => self.moved(approve),
+            Some(Err(why)) => return Outcome::Notice(why),
+            None => return Outcome::None,
+        }
+        Outcome::WentIn
+    }
+
+    /// False: there is no place above.
+    fn go_up(&mut self) -> bool {
+        let up = self.open.as_mut().and_then(Table::go_up);
+        up.map(|approve| self.moved(approve)).is_some()
+    }
+
+    /// Read the place one has come to; a no stands until `r`.
+    fn moved(&mut self, approve: Option<String>) {
+        if approve.is_some() || self.open.as_ref().is_some_and(|t| !t.declined) {
+            self.start(approve);
+        }
+    }
+
+    /// Esc: the filter, the places, then the list, then the window.
     fn back(&mut self) -> Outcome {
         if self.stoppable() {
             return Outcome::Stop;
         }
         match self.open.as_mut() {
             Some(table) if !table.filter.is_empty() => table.set_filter(String::new()),
+            Some(table) if table.inside() => {
+                self.go_up();
+            }
             // (dropping the table cancels its run)
             Some(_) => self.open = None,
             None => return Outcome::Close,
@@ -467,7 +507,9 @@ impl PluginPane {
                 t("위로", "up")
             };
             items.push((0, "Esc".into(), up));
-            if !table.actions.is_empty() {
+            if table.place().is_some() {
+                items.insert(0, (1, "Enter".into(), t("들어가기", "enter")));
+            } else if !table.actions.is_empty() {
                 items.insert(0, (1, "Enter".into(), t("동작", "actions")));
             }
             // the plugin's own after hdir's, as many as fit

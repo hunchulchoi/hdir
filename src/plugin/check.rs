@@ -49,6 +49,11 @@ pub fn check(dir: &Path) -> Report {
                     }),
             );
             lines.push(crate::tr!("제목: {}", "Title: {}", manifest.title));
+            let places = match manifest.places {
+                true => t("있음", "yes"),
+                false => t("없음", "no"),
+            };
+            lines.push(crate::tr!("곳(places): {places}", "Places: {places}"));
             lines.push(t("지문에 들어가는 파일:", "Files of the fingerprint:").into());
             lines.push("  plugin.toml".into());
             let shown = files.iter().map(|f| escaped(&f.to_string_lossy()));

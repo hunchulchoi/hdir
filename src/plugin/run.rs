@@ -76,6 +76,8 @@ pub struct Job {
     pub config_dir: PathBuf,
     pub plugin_dir: PathBuf,
     pub env: Env,
+    /// The place the list is read for (`{at}`).
+    pub at: String,
     /// The fingerprint the user has just said yes to.
     pub approve: Option<String>,
     /// One said yes to earlier in this window (kept when it cannot be written).
@@ -130,6 +132,7 @@ fn answer(
     };
     let values = Values {
         dir: Some(&job.env.dir),
+        at: Some(&job.at),
         ..Values::default()
     };
     let command = command(job, manifest, &manifest.list, values)?;
@@ -214,8 +217,13 @@ fn list_words() -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     pub action: Action,
-    pub id: String,
+    /// The row's, if there was one.
+    pub id: Option<String>,
+    /// The place one was in.
+    pub at: String,
     pub path: Option<PathBuf>,
+    /// The files of the panel, for `{files}`.
+    pub files: Vec<PathBuf>,
     /// The command the user has just said yes to.
     pub confirmed: Option<Vec<OsString>>,
 }
@@ -264,13 +272,16 @@ fn perform(
         Gate::Allowed(manifest) => manifest,
     };
     let action = &order.action;
-    if !manifest.actions.contains(action) {
+    // a place means nothing to one that has no places (any more)
+    if !manifest.actions.contains(action) || !(manifest.places || order.at.is_empty()) {
         return Ok(Acted::Changed);
     }
     let values = Values {
-        id: Some(&order.id),
+        id: order.id.as_deref(),
         path: order.path.as_deref(),
         dir: Some(&job.env.dir),
+        at: Some(&order.at),
+        files: &order.files,
     };
     let mut command = command(&job, manifest, &action.run, values)?;
     if action.show == Show::Quiet {
@@ -303,6 +314,46 @@ fn perform(
 pub fn command_line(argv: &[OsString]) -> String {
     let words = argv.iter().map(|w| quoted(&w.to_string_lossy()));
     words.collect::<Vec<_>>().join(" ")
+}
+
+/// More files than this are drawn as their number.
+const DRAWN_FILES: usize = 3;
+/// How many of their names are said then.
+const NAMED_FILES: usize = 5;
+
+/// [`command_line`] as the question draws it: many files are one word that
+/// says how many.
+pub fn drawn_command(argv: &[OsString], action: &Action, files: &[PathBuf]) -> String {
+    let at = action.run.iter().position(|w| w.0 == [Part::Files]);
+    let n = files.len();
+    match at.filter(|at| n > DRAWN_FILES && at + n <= argv.len()) {
+        None => command_line(argv),
+        Some(at) => {
+            let many = crate::tr!("<파일 {n}개>", "<{n} files>");
+            let words = [
+                command_line(&argv[..at]),
+                many,
+                command_line(&argv[at + n..]),
+            ];
+            words.join(" ").trim_end().to_string()
+        }
+    }
+}
+
+/// The first names of the files that [`drawn_command`] only counts.
+pub fn file_names(files: &[PathBuf]) -> Option<String> {
+    if files.len() <= DRAWN_FILES {
+        return None;
+    }
+    let names = files.iter().take(NAMED_FILES).map(|f| {
+        let name = f.file_name().unwrap_or(f.as_os_str());
+        crate::search_view::escaped(&name.to_string_lossy())
+    });
+    let mut names = names.collect::<Vec<_>>().join(", ");
+    if files.len() > NAMED_FILES {
+        names.push_str(", …");
+    }
+    Some(crate::tr!("파일: {names}", "Files: {names}"))
 }
 
 /// The program a bare name stands for, found here so that what is started is
@@ -391,6 +442,8 @@ fn shown_word(word: &Template) -> String {
             Part::Id => "{id}".into(),
             Part::Path => "{path}".into(),
             Part::Dir => "{dir}".into(),
+            Part::At => "{at}".into(),
+            Part::Files => "{files}".into(),
         })
         .collect();
     quoted(&text)
