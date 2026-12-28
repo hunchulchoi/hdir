@@ -116,11 +116,14 @@ impl App {
     /// The box is on screen: there is one and nothing else is in front. A
     /// dialog, a form, a menu or a full screen view is not covered.
     pub(super) fn fail_box_visible(&self) -> bool {
-        !self.fail_box.is_empty()
-            && self.running
-            // over a screen that only lists, where the action may have been
-            // asked for; typing, a question or a file view comes first
-            && self.windows_in_the_way() & !LISTS == 0
+        !self.fail_box.is_empty() && self.running && self.nothing_in_front()
+    }
+
+    /// No question, form, menu or file view has the screen or the keys.
+    pub(super) fn nothing_in_front(&self) -> bool {
+        // over a screen that only lists, where the action may have been
+        // asked for; typing, a question or a file view comes first
+        self.windows_in_the_way() & !LISTS == 0
             && !self.tree.as_ref().is_some_and(|t| t.search_active())
             && !self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
             // a login in flight may still ask for a password: the box does
@@ -1111,7 +1114,8 @@ mod tests {
         let path = root.join("한글 it's.txt");
         let target = crate::permdel::Target {
             kind: crate::permdel::Kind::File,
-            record: crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok(),
+            record: crate::permdel::record_of(&path, &crate::permdel::Probe::real())
+                .map_err(|e| Some(e.to_string())),
             listing_stale: false,
             path,
         };

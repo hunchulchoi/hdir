@@ -2,8 +2,11 @@
 //! permissions are in `perm_glue.rs`.
 
 use super::*;
+use std::collections::HashSet;
 
-fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
+/// `here`: the folder the user is looking at, for a question that comes by
+/// itself; where the items are is said if they are not all in it.
+fn permanent_delete_lines(targets: &[PermTarget], here: Option<&Path>) -> Vec<String> {
     // the warning first with the total (a short terminal drops lines from
     // the end, and the user must always see how many), then the names, then
     // what is special about the selection
@@ -12,12 +15,25 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
         "{} item(s) will be permanently deleted · skips the trash, cannot be undone",
         targets.len()
     )];
+    let all_in = |dir: &Path| targets.iter().all(|t| crate::platform::is_in(&t.path, dir));
+    let elsewhere = here.is_some_and(|here| !all_in(here));
+    let folder = targets.first().and_then(|t| t.path.parent());
+    let folder = folder.filter(|dir| elsewhere && all_in(dir));
+    // (the end of a long path tells the most, and the question has to fit)
+    let short = |path: &Path| crate::ui::tail_width(&crate::platform::shown(path), 60);
+    if let Some(dir) = folder {
+        let dir = short(dir);
+        lines.push(crate::tr!("위치: {dir}", "In: {dir}"));
+    }
     lines.extend(targets.iter().take(5).map(|t| {
-        let name = t
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = match elsewhere && folder.is_none() {
+            true => short(&t.path),
+            false => t
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
         match t.kind {
             PermKind::Dir => format!("{name}/"),
             PermKind::Link => crate::tr!("{name} (링크)", "{name} (link)"),
@@ -43,6 +59,44 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// The first line of the question nobody asked for. `windows`: whether it is
+/// Windows that keeps the items out of the bin.
+pub(super) fn purge_question(n: usize, windows: bool) -> String {
+    match windows {
+        true => crate::tr!(
+            "Windows가 휴지통에 넣지 않는 항목 {n}개를 영구 삭제할까요? (되돌릴 수 없음)",
+            "{n} item(s) Windows would not put in the Recycle Bin. Delete for good? (cannot be undone)"
+        ),
+        false => crate::tr!(
+            "휴지통에 넣지 못한 항목 {n}개를 영구 삭제할까요? (되돌릴 수 없음)",
+            "{n} item(s) did not go to the trash. Delete them for good? (cannot be undone)"
+        ),
+    }
+}
+
+/// What the status line says after "no" to it.
+pub(super) fn purge_left(n: usize, windows: bool) -> String {
+    match windows {
+        true => crate::tr!(
+            "Windows가 휴지통에 넣지 않는 항목 {n}개는 그대로 두었습니다",
+            "Left as they were: {n} item(s) Windows would not put in the Recycle Bin"
+        ),
+        false => crate::tr!(
+            "휴지통에 넣지 못한 항목 {n}개는 그대로 두었습니다",
+            "Left as they were: {n} item(s) that did not go to the trash"
+        ),
+    }
+}
+
+/// What a question that comes by itself says besides the usual.
+pub(super) struct Unasked {
+    /// Instead of the usual first line.
+    first: String,
+    /// The folder the user is looking at.
+    here: PathBuf,
+    cause: Option<String>,
 }
 
 impl App {
@@ -151,7 +205,7 @@ impl App {
                     PermTarget {
                         path: cwd.join(n),
                         kind,
-                        record: None,
+                        record: Err(None),
                         listing_stale: false,
                     },
                     Listed {
@@ -165,7 +219,29 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        let message = permanent_delete_lines(&targets);
+        self.ask_permanent(targets, listed, Vec::new(), None);
+    }
+
+    /// The red question of Shift+F8. `listed`: what the user saw of each
+    /// target; `rechecks`: what a cleanup scan saw, if it offered them;
+    /// `unasked`: for a question that comes by itself.
+    pub(super) fn ask_permanent(
+        &mut self,
+        targets: Vec<PermTarget>,
+        listed: Vec<Listed>,
+        rechecks: Vec<crate::cleanup::Candidate>,
+        unasked: Option<Unasked>,
+    ) {
+        self.purge_rechecks = rechecks;
+        self.purge_ready = None;
+        self.purge_despite.clear();
+        let here = unasked.as_ref().map(|u| u.here.as_path());
+        let mut message = permanent_delete_lines(&targets, here);
+        if let Some(unasked) = unasked {
+            message[0] = unasked.first;
+            // (last: the first to go where the screen is low)
+            message.extend(unasked.cause);
+        }
         self.start_perm_records(&targets, listed);
         self.status = Some(perm_checking_msg());
         self.dialog = Some((
@@ -180,12 +256,119 @@ impl App {
                 crate::i18n::t("취소", "Cancel"),
             )
             .reflow(),
-            PendingAction::DeletePermanent {
-                panel: self.active,
-                cwd,
-                targets,
-            },
+            PendingAction::DeletePermanent { targets },
         ));
+    }
+
+    /// Keep what the listing shows of `paths`, on their way to the trash.
+    pub(super) fn see_listed(&mut self, paths: &[PathBuf], expect: &[(PathBuf, tasks::Stamp)]) {
+        // (of one that is not listed now, nothing older is taken)
+        for path in paths {
+            self.trash_seen.remove(path);
+        }
+        for (path, stamp) in expect {
+            let kind = match stamp.kind {
+                tasks::SrcKind::File => PermKind::File,
+                tasks::SrcKind::Dir => PermKind::Dir,
+                tasks::SrcKind::Link => PermKind::Link,
+            };
+            let listed = Listed {
+                kind,
+                size: stamp.size,
+                modified: stamp.mtime,
+            };
+            let seen = Seen {
+                listed,
+                offered: None,
+            };
+            self.trash_seen.insert(path.clone(), seen);
+        }
+    }
+
+    /// A move to the trash is over: what stayed because there is no trash
+    /// is asked about once nothing is in the way. Returns those, which the
+    /// failure report leaves to the question.
+    pub(super) fn note_no_trash(
+        &mut self,
+        results: &[(PathBuf, Result<(), String>)],
+        job: Option<JobId>,
+    ) -> HashSet<PathBuf> {
+        let refused = crate::recycle::no_trash_items(results);
+        let mut items = Vec::new();
+        for (path, _) in results {
+            if let Some(seen) = self.trash_seen.remove(path)
+                && refused.contains(path)
+            {
+                items.push((path.clone(), seen));
+            }
+        }
+        // (on the way out no question comes: they are reported)
+        if !self.running || self.quitting {
+            return HashSet::new();
+        }
+        let asked: HashSet<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
+        if !items.is_empty() {
+            let offer = self.purge_offer.get_or_insert_default();
+            let mut causes = results.iter().filter(|(path, _)| asked.contains(path));
+            let cause = causes
+                .find_map(|(_, result)| crate::recycle::network_cause(result.as_ref().err()?));
+            offer.cause = offer.cause.take().or(cause.map(str::to_string));
+            offer.items.extend(items);
+            offer.jobs.extend(job);
+        }
+        asked
+    }
+
+    /// Ask, as Shift+F8 does, about the items that have no trash. It waits
+    /// for jobs and for whatever is on the screen.
+    pub(super) fn tick_purge_offer(&mut self) -> bool {
+        let wait = !self.running
+            || self.quitting
+            || self.dialog.is_some()
+            || self.busy()
+            || self.cleanup_delete.is_some()
+            || !self.nothing_in_front();
+        if wait {
+            return false;
+        }
+        let Some(offer) = self.purge_offer.take() else {
+            return false;
+        };
+        let mut rechecks = Vec::new();
+        let (targets, listed): (Vec<PermTarget>, Vec<Listed>) = offer
+            .items
+            .into_iter()
+            .map(|(path, seen)| {
+                rechecks.extend(seen.offered);
+                let target = PermTarget {
+                    path,
+                    kind: seen.listed.kind,
+                    record: Err(None),
+                    listing_stale: false,
+                };
+                (target, seen.listed)
+            })
+            .unzip();
+        let n = targets.len();
+        let first = purge_question(n, cfg!(windows));
+        // (no folder of this computer is on the screen of a server's panel)
+        let panel = self.active_panel();
+        let here = match panel.location.is_remote() {
+            true => PathBuf::new(),
+            false => panel.cwd.clone(),
+        };
+        // what the trash job said stays on the status line
+        let status = self.status.clone();
+        // (these are left out of the failure box: said here or nowhere)
+        let cause = offer
+            .cause
+            .map(|cause| crate::tr!("원인: {cause}", "Cause: {cause}"));
+        let unasked = Unasked { first, here, cause };
+        self.ask_permanent(targets, listed, rechecks, Some(unasked));
+        self.status = status;
+        self.purge_ready = Some(self.mono_ms().saturating_add(crate::dialog::SETTLE_MS));
+        self.purge_despite = offer.jobs;
+        true
     }
 
     /// The `삭제` answer of the red question. The delete goes through the job
@@ -202,6 +385,7 @@ impl App {
         let from = sources_label(&paths);
         let to = crate::i18n::t("영구 삭제", "Delete for good").to_string();
         let what = What::Purge(DeleteSpec {
+            recheck: std::mem::take(&mut self.purge_rechecks),
             targets,
             home: self.home_dir.clone(),
             system: self.system_dirs.clone(),
@@ -247,7 +431,7 @@ impl App {
                 .iter()
                 .map(|p| {
                     (
-                        crate::permdel::record_of(p, &probe).ok(),
+                        crate::permdel::record_of(p, &probe).map_err(|e| Some(e.to_string())),
                         Listed::of_disk(p),
                     )
                 })

@@ -34,17 +34,10 @@ enum Left {
 
 impl Left {
     fn text(&self) -> String {
-        let text = match self {
-            Left::Refused(why) => return why.clone(),
-            Left::Stale(Stale::Gone) => t("이미 없음", "already gone"),
-            Left::Stale(Stale::Changed) => t("그 뒤에 바뀜", "changed since"),
-            Left::Stale(Stale::KeptGone) => t("남길 파일이 없음", "the kept file is gone"),
-            Left::Stale(Stale::KeptChanged) => t("남길 파일이 바뀜", "the kept file changed"),
-            Left::Stale(Stale::FolderGone) => t("푼 폴더가 달라짐", "the unpacked folder differs"),
-            Left::Stale(Stale::CloudOnly) => t("클라우드에만 있음", "only in the cloud"),
-            Left::Stale(Stale::Cancelled) => t("취소함", "cancelled"),
-        };
-        text.to_string()
+        match self {
+            Left::Refused(why) => why.clone(),
+            Left::Stale(stale) => stale.text().to_string(),
+        }
     }
 }
 
@@ -53,6 +46,8 @@ struct Moved {
     moved: Vec<PathBuf>,
     left: Vec<Left>,
     failed: Vec<String>,
+    /// Those refused because there is no trash.
+    no_bin: Vec<PathBuf>,
     /// What to add when the Finder was cut off.
     box_note: String,
     /// Of the moved ones, those without an undo record.
@@ -110,6 +105,7 @@ impl CleanupJob {
             }
             results
         });
+        let no_bin = crate::recycle::no_trash_items(&done.results);
         let mut moved = Vec::new();
         let mut failed = Vec::new();
         for (path, result) in &done.results {
@@ -122,6 +118,7 @@ impl CleanupJob {
             moved,
             left,
             failed,
+            no_bin,
             box_note: self.watch.box_note(),
             lost: done.lost,
         });
@@ -218,6 +215,21 @@ fn summary(m: &Moved, undo: bool) -> String {
     parts.join(" · ")
 }
 
+/// What the scan showed of an item, as a panel's listing would.
+fn cleanup_listed(c: &Candidate) -> Listed {
+    let (kind, modified) = if c.is_dir() {
+        // (a folder's time here is that of the newest thing in it)
+        (PermKind::Dir, None)
+    } else {
+        (PermKind::File, c.modified)
+    };
+    Listed {
+        kind,
+        size: c.size.unwrap_or(0),
+        modified,
+    }
+}
+
 impl App {
     /// A cleanup delete waits or runs.
     pub fn cleanup_deleting(&self) -> bool {
@@ -300,6 +312,7 @@ impl App {
                 self.go_to_found(&path);
             }
             Outcome::Delete(items) => self.ask_cleanup_delete(items),
+            Outcome::DeletePermanent(items) => self.ask_cleanup_purge(items),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Undo => {
                 self.undo();
@@ -318,7 +331,7 @@ impl App {
         let view = self.cleanup.as_ref()?;
         match cmd {
             crate::leader::Cmd::Action(Action::Undo) => self.why_no_undo(),
-            crate::leader::Cmd::Action(a @ Action::Delete) => {
+            crate::leader::Cmd::Action(a @ (Action::Delete | Action::DeletePermanent)) => {
                 view.why_not(a).or_else(|| self.why_no_cleanup_delete())
             }
             crate::leader::Cmd::Action(a) => view.why_not(a),
@@ -338,6 +351,38 @@ impl App {
             Dialog::confirm(t("휴지통으로 이동", "Move to trash"), lines).wrapped(),
             PendingAction::CleanupTrash { items },
         ));
+    }
+
+    /// Shift+F8: the red question and the job of the panel's Shift+F8, with
+    /// each item checked again as before a move to the trash.
+    fn ask_cleanup_purge(&mut self, items: Vec<Candidate>) {
+        if let Some(why) = self.why_no_cleanup_delete() {
+            self.status = Some(why);
+            return;
+        }
+        let (targets, listed) = items
+            .iter()
+            .map(|c| {
+                let listed = cleanup_listed(c);
+                let target = PermTarget {
+                    path: c.path.clone(),
+                    kind: listed.kind,
+                    record: Err(None),
+                    listing_stale: false,
+                };
+                (target, listed)
+            })
+            .unzip();
+        self.ask_permanent(targets, listed, items, None);
+    }
+
+    /// A delete for good is over: nothing stays selected, and the folder is
+    /// read again.
+    pub(super) fn cleanup_after_purge(&mut self) {
+        if let Some(view) = self.cleanup.as_mut() {
+            view.remove(&[]);
+            self.cleanup_rescan = true;
+        }
     }
 
     /// The question was answered yes: like F8, asked once more when an
@@ -367,6 +412,13 @@ impl App {
     /// The job itself, once nothing else is in the way.
     pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: &[JobId]) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
+        for c in &items {
+            let seen = Seen {
+                listed: cleanup_listed(c),
+                offered: Some(c.clone()),
+            };
+            self.trash_seen.insert(c.path.clone(), seen);
+        }
         let (tx, rx) = mpsc::channel();
         let watch = Arc::new(trash::Watch::default());
         let done = Arc::new(AtomicUsize::new(0));
@@ -443,6 +495,8 @@ impl App {
                 self.status = Some(summary(&m, self.trash.supports_view()));
                 if let Some(view) = self.cleanup.as_mut() {
                     view.remove(&m.moved);
+                    // Shift+F8 finds them selected, if the question is put off
+                    view.select(&m.no_bin);
                 }
             }
             None => {

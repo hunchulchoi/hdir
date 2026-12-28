@@ -644,3 +644,26 @@ fn the_key_is_in_the_help_and_the_command_palette_and_can_be_remapped() {
     );
     assert!(crate::palette::ORDER.contains(&Action::DiskUsage));
 }
+
+/// HDIR-459: the question about deleting for good comes here too.
+#[test]
+fn a_row_of_the_panels_folder_with_no_trash_is_asked_about() {
+    let (t, mut app, fake) = env();
+    let cwd = app.panels[0].cwd.clone();
+    fake.fail_paths.lock().unwrap().insert(
+        cwd.join("it's 한글.bin"),
+        crate::recycle::no_trash_on_network(),
+    );
+    open(&mut app);
+    settle_du(&mut app);
+    select(&mut app, "it's 한글.bin");
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    app.tick();
+    let Some((_, PendingAction::DeletePermanent { targets, .. })) = &app.dialog else {
+        panic!("no question: {:?}", app.dialog);
+    };
+    assert_eq!(targets.len(), 1);
+    assert!(t.path().join("it's 한글.bin").exists());
+}

@@ -664,10 +664,7 @@ pub fn both_ways(
 /// home trash.
 pub fn system_error(e: &str, away: bool) -> String {
     if away {
-        crate::tr!(
-            "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음: {e}",
-            "Not moved to the trash, and left as it was. This disk may have no trash: {e}"
-        )
+        format!("{}: {e}", crate::recycle::may_have_no_trash())
     } else {
         crate::tr!(
             "휴지통으로 보내지 못해 그대로 둠: {e}",
