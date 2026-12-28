@@ -9,6 +9,8 @@
 #   region = us-east-1
 #   endpoint_url = https://minio.example.com:9000
 #
+# (aws 2.13 or 1.29 and later: older ones pass over that line and go to Amazon.)
+#
 # If your key may not list the buckets, write the places you use into a file
 # `places` beside this one, one a line: <profile>/<bucket>/ or a folder in it.
 api = 1

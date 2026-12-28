@@ -66,6 +66,15 @@ function Invoke-Aws([string[]]$words) {
     if ($run.ExitCode -ne 0) { exit $run.ExitCode }
 }
 
+# (`EndsWith` alone and `-ceq` go by the rules of a language, which pass over
+# some characters.)
+function Test-Ending([string]$text, [string]$end) {
+    $text.EndsWith($end, [StringComparison]::Ordinal)
+}
+function Test-Same([string]$one, [string]$other) {
+    [string]::Equals($one, $other, [StringComparison]::Ordinal)
+}
+
 # --- the list ---------------------------------------------------------------
 
 function Row([string]$id, [string]$copy, [string]$size, [string]$time, [string]$bytes, [string]$shown) {
@@ -180,7 +189,7 @@ function Show-Folder {
         }
         foreach ($folder in $found.CommonPrefixes) {
             $key = & $name $folder.Prefix
-            if (-not (Test-Below $key) -or -not $key.EndsWith('/')) { continue }
+            if (-not (Test-Below $key) -or -not (Test-Ending $key '/')) { continue }
             $rows.Add((Row $key.Substring($Prefix.Length) "s3://$Bucket/$key"))
         }
         foreach ($object in $found.Contents) {
@@ -218,7 +227,7 @@ function Assert-NoAddress([string]$text) {
 # The key of an object.
 function Get-Key([string]$id) {
     Assert-Bucket
-    if ($id -eq '' -or $id.EndsWith('/')) {
+    if ($id -eq '' -or (Test-Ending $id '/')) {
         Fail '\ud3f4\ub354\uc5d0\ub294 \uc4f8 \uc218 \uc5c6\uc74c' 'not for a folder'
     }
     Assert-NoAddress "$Prefix$id"
@@ -233,42 +242,93 @@ function Write-Out([byte[]]$bytes, [int]$from, [int]$count) {
 
 $Most = 262144 # of the end
 
-# (A .gz that is cut short is shown as far as it goes: .NET does not tell.)
-
 function Show-Object([string]$key, [bool]$end) {
     $words = @('s3', 'cp', '--only-show-errors', "s3://$Bucket/$key", '-')
-    if (-not $key.EndsWith('.gz')) { return Invoke-Aws $words }
+    if (Test-Ending $key '.gz') { Show-Packed $words $end } else { Invoke-Aws $words }
+}
+
+# Unpacks what aws gives: for the start its first 4 MiB, for the end all of it.
+function Show-Packed([string[]]$words, [bool]$end) {
+    $limit = if ($end) { 64MB } else { 4MB }
     $run = Start-Aws $words $true
+    $from = $run.StandardOutput.BaseStream
+    $packed = New-Object IO.MemoryStream
+    $part = New-Object byte[] 65536
+    while ($packed.Length -le $limit -and ($n = $from.Read($part, 0, $part.Length)) -gt 0) {
+        $packed.Write($part, 0, $n)
+    }
+    $cut = $packed.Length -gt $limit
+    if ($cut) { try { $run.Kill() } catch { } }
+    $run.WaitForExit()
+    if (-not $cut -and $run.ExitCode -ne 0) { exit $run.ExitCode }
+    if ($cut -and $end) {
+        Fail '64 MiB\ubcf4\ub2e4 \ud070 .gz\ub294 \ub05d\uc744 \ubcfc \uc218 \uc5c6\uc74c' 'the end of a .gz over 64 MiB cannot be shown'
+    }
+    $bytes = $packed.ToArray()
     $mode = [IO.Compression.CompressionMode]::Decompress
-    $text = New-Object IO.Compression.GzipStream $run.StandardOutput.BaseStream, $mode
     $buffer = New-Object byte[] (4 * $Most)
     $have = 0
     $why = ''
-    try {
-        while (($n = $text.Read($buffer, $have, $buffer.Length - $have)) -gt 0) {
-            if (-not $end) {
-                Write-Out $buffer 0 $n
-                continue
+    $at = 0
+    while ($at -lt $bytes.Length) {
+        $in = New-Object IO.MemoryStream $bytes, $at, ($bytes.Length - $at)
+        $text = New-Object IO.Compression.GzipStream $in, $mode
+        $length = [long]0
+        try {
+            while (($n = $text.Read($buffer, $have, $buffer.Length - $have)) -gt 0) {
+                $length += $n
+                if (-not $end) {
+                    Write-Out $buffer 0 $n
+                    continue
+                }
+                $have += $n
+                if ($have -ge 3 * $Most) {
+                    [Buffer]::BlockCopy($buffer, $have - $Most, $buffer, 0, $Most)
+                    $have = $Most
+                }
             }
-            $have += $n
-            if ($have -ge 3 * $Most) {
-                [Buffer]::BlockCopy($buffer, $have - $Most, $buffer, 0, $Most)
-                $have = $Most
-            }
+        } catch {
+            $why = $_.Exception.GetBaseException().Message
+            break
         }
-    } catch { $why = $_.Exception.GetBaseException().Message }
-    if ($why -ne '' -and -not $run.WaitForExit(2000)) { $run.Kill() }
-    $run.WaitForExit()
-    $last = [Math]::Min($have, $Most)
-    Write-Out $buffer ($have - $last) $last
-    if ($why -ne '') { Fail '.gz\ub97c \ud480 \uc218 \uc5c6\uc74c: ' 'cannot unpack the .gz: ' $why }
-    if ($run.ExitCode -ne 0) { exit $run.ExitCode }
+        $next = Find-Part $bytes $at ($at + $in.Position) $length
+        if ($next -lt 0) { break }
+        $at = $next
+    }
+    if ($end) {
+        $last = [Math]::Min($have, $Most)
+        Write-Out $buffer ($have - $last) $last
+    }
+    # .NET does not say that a file is cut short. (Newer ones than that of Windows
+    # PowerShell read all parts as one: there the length tells nothing.)
+    if ($why -eq '' -and $PSVersionTable.PSEdition -ne 'Core' -and $bytes.Length -gt 0 -and
+        ($bytes.Length -lt 18 -or [BitConverter]::ToUInt32($bytes, $bytes.Length - 4) -ne $length % 4294967296)) {
+        $why = Word '\uc911\uac04\uc5d0 \ub04a\uae40' 'it is cut short'
+    }
+    if ($why -ne '' -and -not $cut) {
+        Fail '.gz\ub97c \ud480 \uc218 \uc5c6\uc74c: ' 'cannot unpack the .gz: ' $why
+    }
+}
+
+# A .gz may be several, one after the other, as many programs write logs.
+# Windows PowerShell stops after the first and does not say where the next
+# begins: up to 8 KiB before the place it has read to. A part ends with its
+# length.
+function Find-Part([byte[]]$bytes, [long]$from, [long]$read, [long]$length) {
+    $p = [Math]::Max($from + 18, $read - 16384)
+    if ($p -ge $bytes.Length) { return -1 }
+    while (($p = [Array]::IndexOf($bytes, [byte]0x1f, [int]$p)) -ge 0 -and $p -le $read -and $p + 18 -le $bytes.Length) {
+        if ($bytes[$p + 1] -eq 0x8b -and $bytes[$p + 2] -eq 8 -and
+            [BitConverter]::ToUInt32($bytes, $p - 4) -eq $length % 4294967296) { return $p }
+        $p++
+    }
+    -1
 }
 
 # The last 256 KiB. (No range fits an empty object, and of a .gz only the whole
 # can be read.)
 function Show-End([string]$key) {
-    if ($key.EndsWith('.gz')) { return Show-Object $key $true }
+    if (Test-Ending $key '.gz') { return Show-Object $key $true }
     $size = [long](Read-Json @('s3api', 'head-object', "--bucket=$Bucket", "--key=$key")).ContentLength
     if ($size -eq 0) { return }
     $file = [IO.Path]::GetTempFileName()
@@ -291,14 +351,16 @@ function Test-There([string]$path) {
     }
 }
 
+# What Windows takes for something else than a name, in one or in several with
+# slashes between: a folder above, another stream or drive, a device, a dot or a
+# space it drops.
+$Odd = '[\\:*?"<>|\x00-\x1f]|[. ](/|\z)|(^|/)(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|/|\z)'
+
 function Save-Row([string]$id, [string]$dir) {
     Assert-Bucket
     $name = $id
-    if ($name.EndsWith('/')) { $name = $name.Substring(0, $name.Length - 1) }
-    # What Windows takes for something else than a name: a folder above, another
-    # stream or drive, a device, a dot or a space it drops.
-    $odd = '[/\\:*?"<>|\x00-\x1f]|[. ]\z|^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|\z)'
-    if ($name -eq '' -or $name -match $odd) {
+    if (Test-Ending $name '/') { $name = $name.Substring(0, $name.Length - 1) }
+    if ($name -eq '' -or $name -match '/' -or $name -match $Odd) {
         Fail '\uc774 \uc774\ub984\uc73c\ub85c\ub294 \uc800\uc7a5\ud560 \uc218 \uc5c6\uc74c' 'cannot be saved under that name'
     }
     $to = [IO.Path]::Combine($dir, $name)
@@ -306,14 +368,22 @@ function Save-Row([string]$id, [string]$dir) {
         Fail '\ud328\ub110\uc758 \ud3f4\ub354\uc5d0 \uc774\ubbf8 \uc788\uc74c: ' "already in the panel's folder: " $name
     }
     $words = @('s3', 'cp', '--only-show-errors', "s3://$Bucket/$Prefix$id", $to)
-    if ($id.EndsWith('/')) {
-        # A name in it that leads out of the folder (older ones of aws follow it)
-        # or that Windows takes for another stream.
-        $odd = Read-Json @('s3api', 'list-objects-v2', "--bucket=$Bucket", "--prefix=$Prefix$id",
-            '--query', "Contents[?contains(Key, '..') || contains(Key, ':')].Key")
-        $odd = @($odd | Where-Object { $_ -and $_.Substring($Prefix.Length + $id.Length) -match '(^|[/\\])\.\.([/\\]|\z)|:' })
-        if ($odd.Count -gt 0) {
-            Fail '\uc774 \uc774\ub984\uc744 \uc800\uc7a5\ud560 \uc218 \uc5c6\uc5b4 \ub0b4\ub824\ubc1b\uc9c0 \uc54a\uc74c: ' 'not downloaded, this name cannot be saved: ' $odd[0]
+    if (Test-Ending $id '/') {
+        # aws takes the names in it as they are, older ones even one that leads
+        # out of the folder. (One name a line.)
+        $run = Start-Aws @('s3api', 'list-objects-v2', "--bucket=$Bucket", "--prefix=$Prefix$id",
+            '--output', 'text', '--query', 'Contents[].[Key]') $true
+        $bad = ''
+        while ($null -ne ($line = $run.StandardOutput.ReadLine())) {
+            if ($bad -eq '' -and (Test-Below $line)) {
+                $line = $line.Substring($Prefix.Length)
+                if ($line -match $Odd) { $bad = $line }
+            }
+        }
+        $run.WaitForExit()
+        if ($run.ExitCode -ne 0) { exit $run.ExitCode }
+        if ($bad -ne '') {
+            Fail '\uc774 \uc774\ub984\uc744 \uc800\uc7a5\ud560 \uc218 \uc5c6\uc5b4 \ub0b4\ub824\ubc1b\uc9c0 \uc54a\uc74c: ' 'not downloaded, this name cannot be saved: ' $bad
         }
         $words += '--recursive'
     }
@@ -327,10 +397,10 @@ function Test-Taken([string]$prefix, [string]$key) {
         '--encoding-type=url', '--max-keys=1', '--no-paginate')
     $first = @($found.Contents | Where-Object { $_ })
     if ($first.Count -eq 0) { return $false }
-    if ($prefix.EndsWith('/')) { return $true }
+    if (Test-Ending $prefix '/') { return $true }
     $name = [string]$first[0].Key
     if ($found.EncodingType -eq 'url') { $name = [uri]::UnescapeDataString($name.Replace('+', ' ')) }
-    $name -ceq $key
+    Test-Same $name $key
 }
 
 function Send-Files([string[]]$files) {
@@ -341,7 +411,7 @@ function Send-Files([string[]]$files) {
         Assert-NoAddress $key
         if ([IO.Directory]::Exists($file)) {
             # (aws would upload nothing, and say nothing)
-            if ((Get-Item -Force -LiteralPath $file).LinkType -eq 'SymbolicLink') {
+            if (@('SymbolicLink', 'Junction') -ccontains (Get-Item -Force -LiteralPath $file).LinkType) {
                 Fail '\ud3f4\ub354\ub85c \uac00\ub294 \ub9c1\ud06c\ub294 \uc62c\ub9ac\uc9c0 \uc54a\uc74c: ' 'a link to a folder is not uploaded: ' $name
             }
             $taken = Test-Taken "$key/" $key

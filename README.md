@@ -1339,7 +1339,7 @@ hdir에서 `\` `x` `+` → `S3`. 프로필 → 버킷 → 폴더 순서로 `Ente
 
 | 키 | 하는 일 |
 |---|---|
-| `v` / `t` | 앞부분 보기 / 끝부분 256 KiB 보기(로그). `.gz`는 풀어서 보입니다 |
+| `v` / `t` | 앞부분 보기 / 끝부분 256 KiB 보기(로그). `.gz`는 풀어서 보입니다(Windows에서 끝부분은 64 MiB까지) |
 | `i` | 크기, 형식, 바뀐 때 등 |
 | `c` | 패널의 폴더로 내려받기(폴더는 통째로). 이미 있는 이름은 덮어쓰지 않습니다 |
 | `u` | 패널에서 고른 파일과 폴더를 지금 있는 곳에 올리기. 버킷에 이미 있으면 올리지 않습니다 |
@@ -1354,11 +1354,13 @@ hdir에서 `\` `x` `+` → `S3`. 프로필 → 버킷 → 폴더 순서로 `Ente
   endpoint_url = https://minio.example.com:9000
   ```
 
+  `endpoint_url`은 `aws` 2.13(1판은 1.29)부터 압니다. **더 오래된 `aws`는 이 줄을 말없이 지나치고 아마존으로 접속합니다.** `aws --version`으로 확인하세요(Ubuntu 22.04의 `apt`가 주는 1.22는 더 오래됐습니다).
+
 - **버킷 목록을 볼 권한이 없으면** 플러그인 폴더의 `places` 파일에 갈 곳을 한 줄에 하나씩 적습니다: `minio/my-bucket/`이나 `minio/my-bucket/logs/`.
 - 한 폴더에서 앞의 5,000개까지 보입니다. 시각은 UTC입니다. 이름에 탭이나 줄바꿈이 든 것은 빼고 몇 개인지 알립니다.
 - 올리기 전에 같은 이름이 있는지 확인하지만, 확인과 올리기 사이에 다른 사람이 올린 것은 덮어쓸 수 있습니다. 여러 개를 올리다 실패하면 앞의 것은 버킷에 남습니다.
-- 고른 파일이 심볼릭 링크면 가리키는 파일의 내용을 올립니다. 폴더로 가는 링크와 폴더 안의 링크는 올리지 않습니다.
-- 폴더를 내려받을 때 안에 `..`로 폴더 밖을 가리키는 이름이 있으면 내려받지 않습니다. Windows에서는 `:`이 든 이름도 그렇습니다.
+- 고른 파일이 심볼릭 링크면 가리키는 파일의 내용을 올립니다. 폴더로 가는 링크와 폴더 안의 링크는 올리지 않습니다(Windows에서 폴더 안의 정션은 `aws`가 폴더로 보고 올립니다).
+- 폴더를 내려받을 때 안에 `..`로 폴더 밖을 가리키는 이름이 있으면 내려받지 않습니다. Windows에서는 `:`이나 `NUL`처럼 저장할 수 없는 이름이 있어도 그렇습니다.
 - 오래된 서버가 올리기를 `trailing checksum is not supported` 같은 오류로 거절하면 프로필에 `request_checksum_calculation = when_required`를 적으세요.
 
 ### Plugins (experimental)
@@ -1371,7 +1373,7 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - **A plugin is a program that runs with your rights. hdir does not confine it.** Add only what you have read and trust.
 - **Check**: `hdir plugin check <folder>` shows errors, warnings, permissions, the files of the fingerprint and the commands. It runs and allows nothing.
 - **Examples**: S3 buckets (below), [Kubernetes pods](examples/plugins/k8s-pods), [Windows services](examples/plugins/windows-services) (view only). `hdir plugin add` lists them and `hdir plugin add k8s-pods` puts one into the config folder; a folder that is there is left alone.
-- **S3 buckets** (AWS, MinIO, R2; needs the [`aws` program](https://aws.amazon.com/cli/)): `hdir plugin add s3`, then `\` `x` `+`. Enter goes from the profiles into buckets and folders, Esc goes up. `v` view, `t` the last 256 KiB, `i` details, `c` download into the panel's folder, `u` upload what is selected in the panel, `d` delete one object, `y` copy `s3://bucket/key`. Nothing that exists is written over (an object another person uploads between the check and the upload is the exception). `aws` reads your keys from `~/.aws` and the `AWS_` variables; the plugin reads only the names of the profiles. For a server that is not Amazon's set `endpoint_url` in the profile. If your key may not list the buckets, write `profile/bucket/` lines into the file `places` in the plugin's folder.
+- **S3 buckets** (AWS, MinIO, R2; needs the [`aws` program](https://aws.amazon.com/cli/)): `hdir plugin add s3`, then `\` `x` `+`. Enter goes from the profiles into buckets and folders, Esc goes up. `v` view, `t` the last 256 KiB, `i` details, `c` download into the panel's folder, `u` upload what is selected in the panel, `d` delete one object, `y` copy `s3://bucket/key`. Nothing that exists is written over (an object another person uploads between the check and the upload is the exception). `aws` reads your keys from `~/.aws` and the `AWS_` variables; the plugin reads only the names of the profiles. For a server that is not Amazon's set `endpoint_url` in the profile (`aws` 2.13 or 1.29 and later: older ones pass over the line and go to Amazon). If your key may not list the buckets, write `profile/bucket/` lines into the file `places` in the plugin's folder.
 - Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
 - Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
 
