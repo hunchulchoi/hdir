@@ -1941,7 +1941,7 @@ fn old_letter_warning(
 /// `word` with the Korean topic particle (은 after a final consonant).
 fn topic(word: &str) -> String {
     let last = word.chars().last().map_or(0, u32::from);
-    let closed = (0xAC00..=0xD7A3).contains(&last) && (last - 0xAC00) % 28 != 0;
+    let closed = (0xAC00..=0xD7A3).contains(&last) && !(last - 0xAC00).is_multiple_of(28);
     format!("{word}{}", if closed { "은" } else { "는" })
 }
 
