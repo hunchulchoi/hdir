@@ -5,8 +5,8 @@
 //! confirmation and terminal pipeline.
 
 use super::*;
-use crate::assoc::{Plan, RunMode};
-use crate::companion_view::{CompanionPane, Outcome, PendingLaunch};
+use crate::assoc::Plan;
+use crate::companion_view::{CompanionPane, LaunchContext, Outcome, PendingLaunch};
 use crate::git_run::Reader;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner};
@@ -21,6 +21,17 @@ impl App {
         if let Some(pane) = self.companion.as_mut() {
             pane.set_offline(self.settings.offline);
             pane.reload();
+        }
+    }
+
+    /// Apply updated `[[programs]]` and `offline_mode` after a config reload,
+    /// preserving the cursor on the same item name.
+    pub(super) fn sync_companion_settings(&mut self) {
+        let programs = self.settings.programs.clone();
+        let offline = self.settings.offline;
+        if let Some(pane) = self.companion.as_mut() {
+            pane.set_offline(offline);
+            pane.set_user_programs(programs);
         }
     }
 
@@ -44,67 +55,81 @@ impl App {
         );
         let config_dir = self.config_dir.clone();
         let offline = self.settings.offline;
+        let user_programs = self.settings.programs.clone();
         self.companion_serial = self.companion_serial.wrapping_add(1).max(1);
         let serial = self.companion_serial;
         self.status = None;
         self.close_tools();
         self.companion = Some(CompanionPane::open(
-            serial, runner, git_reader, config_dir, offline,
+            serial,
+            runner,
+            git_reader,
+            config_dir,
+            offline,
+            user_programs,
         ));
         self.tool_opened(Kind::Companion);
     }
 
-    fn companion_launch_context(&self) -> (Option<PathBuf>, Option<String>) {
+    fn companion_launch_context(&self) -> LaunchContext {
         let panel = self.active_panel();
         if panel.location.is_remote() {
-            return (
-                None,
-                Some(
+            return LaunchContext {
+                refusal: Some(
                     t(
                         "원격 패널에서는 실행할 수 없음",
                         "Cannot run on a remote panel",
                     )
                     .into(),
                 ),
-            );
+                ..LaunchContext::default()
+            };
         }
         if matches!(panel.location, Location::Archive { .. }) {
-            return (
-                None,
-                Some(
+            return LaunchContext {
+                refusal: Some(
                     t(
                         "압축 파일 안에서는 실행할 수 없음 (폴더로 나온 뒤 실행하세요)",
                         "Cannot run inside an archive (leave the archive first)",
                     )
                     .into(),
                 ),
-            );
+                ..LaunchContext::default()
+            };
         }
         if self.trash_views[self.active].is_some() {
-            return (
-                None,
-                Some(
+            return LaunchContext {
+                refusal: Some(
                     t(
                         "휴지통 보기에서는 실행할 수 없음",
                         "Cannot run in the trash view",
                     )
                     .into(),
                 ),
-            );
+                ..LaunchContext::default()
+            };
         }
         if panel.is_list() {
-            return (
-                None,
-                Some(
+            return LaunchContext {
+                refusal: Some(
                     t(
                         "찾은 목록에서는 실행할 수 없음 (실제 폴더에서 실행하세요)",
                         "Cannot run in search results (open a real folder first)",
                     )
                     .into(),
                 ),
-            );
+                ..LaunchContext::default()
+            };
         }
-        (Some(panel.cwd.clone()), None)
+        let cursor_path = panel
+            .current()
+            .filter(|e| e.kind != crate::panel::EntryKind::Parent)
+            .map(|e| panel.cwd.join(&e.os_name));
+        LaunchContext {
+            cwd: Some(panel.cwd.clone()),
+            cursor_path,
+            refusal: None,
+        }
     }
 
     pub(super) fn handle_companion_key(&mut self, key: KeyEvent) {
@@ -113,33 +138,31 @@ impl App {
         {
             return;
         }
-        let (cwd, refusal) = self.companion_launch_context();
+        let ctx = self.companion_launch_context();
         let Some(pane) = self.companion.as_mut() else {
             return;
         };
-        let out = pane.key(key, &self.settings.keymap, cwd, refusal);
+        let out = pane.key(key, &self.settings.keymap, ctx);
         self.companion_outcome(out);
     }
 
     pub(super) fn companion_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
-        let (cwd, refusal) = self.companion_launch_context();
+        let ctx = self.companion_launch_context();
         let Some(pane) = self.companion.as_mut() else {
             return;
         };
         let out = match cmd {
-            Cmd::Action(a) => pane.act(a, cwd, refusal),
+            Cmd::Action(a) => pane.act(a, ctx),
             Cmd::Key(n) => pane.key(
                 KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
                 &self.settings.keymap,
-                cwd,
-                refusal,
+                ctx,
             ),
             Cmd::Letter(c) => pane.key(
                 KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
                 &self.settings.keymap,
-                cwd,
-                refusal,
+                ctx,
             ),
             _ => return,
         };
@@ -169,12 +192,12 @@ impl App {
             );
             return;
         }
-        let (now_cwd, refusal) = self.companion_launch_context();
-        if let Some(why) = refusal {
+        let ctx = self.companion_launch_context();
+        if let Some(why) = ctx.refusal {
             self.status = Some(why);
             return;
         }
-        if now_cwd.as_deref() != Some(launch.cwd.as_path()) {
+        if ctx.cwd.as_deref() != Some(launch.cwd.as_path()) {
             self.status = Some(
                 t(
                     "폴더가 바뀌어 열지 않음: 다시 Enter",
@@ -184,21 +207,30 @@ impl App {
             );
             return;
         }
-        let name = std::ffi::OsString::from(launch.spec.display_name);
-        self.status = None;
-        self.pending_run = Some(RunJob {
-            plan: Plan::from(vec![launch.program.into_os_string()]),
-            cwd: launch.cwd,
-            mode: RunMode::Foreground,
-            panel: self.active,
-            key: name.clone(),
-            name,
-            label: launch.spec.display_name.to_string(),
-            temp: None,
-        });
+        if launch.expected_cursor.is_some() && ctx.cursor_path != launch.expected_cursor {
+            self.status = Some(
+                t(
+                    "선택한 항목이 바뀌어 열지 않음: 다시 Enter",
+                    "Selected item changed, not started: press Enter again",
+                )
+                .into(),
+            );
+            return;
+        }
+        let target = launch
+            .expected_cursor
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&launch.label));
+        self.launch(
+            Plan::from(launch.argv),
+            launch.mode,
+            launch.label,
+            &target,
+            launch.cwd,
+        );
     }
 
-    fn companion_outcome(&mut self, out: Outcome) {
+    pub(super) fn companion_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::None => {}
             Outcome::Close => self.tool_closes(Kind::Companion),

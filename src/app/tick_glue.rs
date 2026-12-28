@@ -763,6 +763,7 @@ impl App {
                     self.search_again();
                 }
                 self.settings_reloaded();
+                self.sync_companion_settings();
                 self.start_history();
                 // a set the new config no longer has falls back to the default
                 let sets = self.settings.columns.len();
