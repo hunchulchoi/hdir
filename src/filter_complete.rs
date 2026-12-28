@@ -83,6 +83,9 @@ pub struct FilterMatches {
     pub items: Vec<FilterCand>,
     /// Total matches before capping at [`MAX_CANDIDATES`].
     pub total: usize,
+    /// `false` when duplicates past [`MAX_CANDIDATES`] were not exhaustively
+    /// counted (UI shows `500+` rather than an approximate exact number).
+    pub exact_total: bool,
     /// Longest common prefix of `insert` across all matched items.
     pub common: String,
 }
@@ -130,6 +133,9 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
     let term_start = input[..cursor_byte]
         .rfind(';')
         .map_or(0, |i| i + ';'.len_utf8());
+    let term_end = input[cursor_byte..]
+        .find(';')
+        .map_or(input.len(), |i| cursor_byte + i);
 
     let before = &input[term_start..cursor_byte];
 
@@ -153,13 +159,53 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
         &words[..]
     };
 
+    // Scan the whole `;`-term (`term_start..term_end`) to detect any `kind:`
+    // constraint outside the word under the cursor, and whether the final name
+    // word of the whole term ends with `/`.
+    let mut explicit_term_kind: Option<TermKind> = None;
+    let mut last_name_word_ends_slash = false;
+    {
+        let term = &input[term_start..term_end];
+        let mut tpos = 0;
+        let mut bare = false;
+        while let Some(rel_s) = term[tpos..].find(|c: char| !c.is_whitespace()) {
+            let ws = term_start + tpos + rel_s;
+            let rel_e = term[tpos + rel_s..]
+                .find(char::is_whitespace)
+                .unwrap_or(term.len() - (tpos + rel_s));
+            let we = ws + rel_e;
+            tpos = we - term_start;
+
+            let w = &input[ws..we];
+            let prev_bare = bare;
+            bare = false;
+            let escaped = w.strip_prefix('\\').is_some_and(|esc| {
+                esc.starts_with('\\')
+                    || pattern::is_condition_word(esc)
+                    || (prev_bare && pattern::size_unit(esc).is_some())
+            });
+            let under_cursor = ws <= cursor_byte && cursor_byte <= we;
+            if !escaped && pattern::is_condition_word(w) {
+                if !under_cursor {
+                    if w.eq_ignore_ascii_case("kind:dir") {
+                        explicit_term_kind = Some(TermKind::Dir);
+                    } else if w.eq_ignore_ascii_case("kind:file") {
+                        explicit_term_kind = Some(TermKind::File);
+                    }
+                }
+                bare = pattern::is_bare_size_word(w);
+            } else {
+                last_name_word_ends_slash = !under_cursor && w.ends_with('/');
+            }
+        }
+    }
+
     // Replay Rule::parse_term's condition/name classification on completed words
-    // to find where the current contiguous name run (if any) started, whether
-    // the previous word was a bare size condition, and any kind constraint.
+    // to find where the current contiguous name run (if any) started and
+    // whether the previous word was a bare size condition.
     let mut after_bare_size = false;
     let mut name_run_start: Option<usize> = None;
     let mut name_run_after_bare_size = false;
-    let mut term_kind: Option<TermKind> = None;
 
     for &(ws, we) in completed {
         let w = &input[ws..we];
@@ -172,23 +218,15 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
                 || (prev_bare && pattern::size_unit(esc).is_some())
         });
         if !escaped && pattern::is_condition_word(w) {
-            if w.eq_ignore_ascii_case("kind:dir") {
-                term_kind = Some(TermKind::Dir);
-            } else if w.eq_ignore_ascii_case("kind:file") {
-                term_kind = Some(TermKind::File);
-            }
             after_bare_size = pattern::is_bare_size_word(w);
             name_run_start = None;
-        } else {
-            if w.ends_with('/') {
-                term_kind = Some(TermKind::Dir);
-            }
-            if name_run_start.is_none() {
-                name_run_start = Some(ws);
-                name_run_after_bare_size = prev_bare;
-            }
+        } else if name_run_start.is_none() {
+            name_run_start = Some(ws);
+            name_run_after_bare_size = prev_bare;
         }
     }
+
+    let term_kind = explicit_term_kind;
 
     // Cursor is after whitespace (or at start of term): no word is touching cursor.
     let Some((w_start, _)) = touching_word else {
@@ -241,13 +279,14 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
             };
         }
         if lower.starts_with("kind:") {
+            let kind_constraint = term_kind.or(last_name_word_ends_slash.then_some(TermKind::Dir));
             return Target {
                 start: byte_to_char(input, w_start),
                 end: cursor,
                 kind: TargetKind::Kind {
                     typed: word_typed[5..].to_string(),
                 },
-                term_kind,
+                term_kind: kind_constraint,
             };
         }
         if lower.starts_with("newer:") {
@@ -475,6 +514,7 @@ fn finish_matches(items: Vec<FilterCand>, total: usize, common: Option<String>) 
     FilterMatches {
         items,
         total,
+        exact_total: true,
         common: common.unwrap_or_default(),
     }
 }
@@ -826,27 +866,38 @@ fn complete_keywords_and_names(
                 }
             }
         } else {
-            total += keyed.len();
+            // More than 2,000 non-ASCII/special entries: keep up to
+            // `MAX_CANDIDATES` unique inserts without claiming an exact total
+            // for duplicates beyond the cap.
+            let mut has_more = false;
             for (_, idx) in keyed {
-                if items.len() >= MAX_CANDIDATES {
-                    break;
-                }
                 let entry = entries[idx];
                 let Some(insert) = escape_name_for_rule(entry.name, entry.is_dir, after_bare_size)
                 else {
                     continue;
                 };
                 if !seen_inserts.insert(insert.clone()) {
-                    total = total.saturating_sub(1);
                     continue;
                 }
-                let display = display_for_entry(entry, &insert);
-                items.push(FilterCand {
-                    display,
-                    insert,
-                    is_dir: entry.is_dir,
-                });
+                if items.len() < MAX_CANDIDATES {
+                    total += 1;
+                    let display = display_for_entry(entry, &insert);
+                    items.push(FilterCand {
+                        display,
+                        insert,
+                        is_dir: entry.is_dir,
+                    });
+                } else {
+                    has_more = true;
+                    break;
+                }
             }
+            return FilterMatches {
+                items,
+                total,
+                exact_total: !has_more,
+                common: common.unwrap_or_default(),
+            };
         }
     }
 
@@ -855,6 +906,11 @@ fn complete_keywords_and_names(
 
 /// Replace char range `[start..end]` in `input` with `insert` (plus optional
 /// trailing space), returning `(new_value, new_cursor)`.
+///
+/// When the text immediately after `end` already begins with the suffix added
+/// after the typed part (compared case-insensitively), that suffix is not
+/// duplicated and the cursor moves past it (e.g. `ext‸:rs` -> `ext:‸rs`,
+/// `kind:f‸ile` -> `kind:file‸`).
 pub fn splice(
     input: &str,
     start: usize,
@@ -862,7 +918,44 @@ pub fn splice(
     insert: &str,
     trailing_space: bool,
 ) -> (String, usize) {
-    crate::complete::splice(input, start, end, insert, trailing_space)
+    let start_b = char_to_byte(input, start);
+    let end_b = char_to_byte(input, end).max(start_b);
+    let typed = &input[start_b..end_b];
+    let after = &input[end_b..];
+
+    let mut dup_chars = 0usize;
+    let rest_start = if typed.is_empty() {
+        Some(0)
+    } else if typed.is_ascii() && insert.is_ascii() {
+        (insert.len() >= typed.len()
+            && insert.as_bytes()[..typed.len()].eq_ignore_ascii_case(typed.as_bytes()))
+        .then_some(typed.len())
+    } else {
+        let folded_typed = fold_text(typed);
+        insert
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .find(|&b| fold_text(&insert[..b]) == folded_typed)
+    };
+    if let Some(rs) = rest_start {
+        let rest = &insert[rs..];
+        if !rest.is_empty() {
+            if rest.is_ascii() && after.len() >= rest.len() {
+                if after.as_bytes()[..rest.len()].eq_ignore_ascii_case(rest.as_bytes()) {
+                    dup_chars = rest.len();
+                }
+            } else {
+                let rc = rest.chars().count();
+                let cand_b = char_to_byte(after, rc);
+                if after[..cand_b].chars().count() == rc
+                    && fold_text(&after[..cand_b]) == fold_text(rest)
+                {
+                    dup_chars = rc;
+                }
+            }
+        }
+    }
+    crate::complete::splice(input, start, end + dup_chars, insert, trailing_space)
 }
 
 /// Format a compact 1-line candidate bar for narrow terminals (where the info
@@ -871,6 +964,7 @@ pub fn inline_hint(
     candidates: &[FilterCand],
     selected: Option<usize>,
     total: usize,
+    exact_total: bool,
     width: usize,
 ) -> String {
     if candidates.is_empty() || width == 0 {
@@ -891,7 +985,11 @@ pub fn inline_hint(
         let sep = if out.is_empty() { "" } else { " " };
         let candidate_w = out.width() + sep.width() + piece.width();
         let remaining_after = total.saturating_sub(shown + 1);
-        let suffix_reserve = if remaining_after > 0 { 8 } else { 0 };
+        let suffix_reserve = if !exact_total || remaining_after > 0 {
+            8
+        } else {
+            0
+        };
         if shown > 0 && candidate_w + suffix_reserve > width {
             break;
         }
@@ -899,12 +997,16 @@ pub fn inline_hint(
         out.push_str(&piece);
         shown += 1;
     }
-    let left_out = total.saturating_sub(shown);
-    if left_out > 0 {
-        let more = format!(" (+{left_out})");
-        if out.width() + more.width() <= width {
-            out.push_str(&more);
-        }
+    let more = if !exact_total {
+        Some(format!(" ({MAX_CANDIDATES}+)"))
+    } else {
+        let left_out = total.saturating_sub(shown);
+        (left_out > 0).then(|| format!(" (+{left_out})"))
+    };
+    if let Some(more) = more
+        && out.width() + more.width() <= width
+    {
+        out.push_str(&more);
     }
     out
 }
@@ -1091,7 +1193,7 @@ mod tests {
         assert_eq!(m.common, "file_0");
 
         // Inline hint fits narrow width and shows overflow count
-        let hint = inline_hint(&m.items, Some(0), m.total, 40);
+        let hint = inline_hint(&m.items, Some(0), m.total, m.exact_total, 40);
         assert!(hint.contains("[file_0000.txt]"), "{hint}");
         assert!(hint.contains("(+"), "{hint}");
     }
@@ -1161,11 +1263,31 @@ mod tests {
 
     #[test]
     fn target_at_keeps_text_after_cursor_for_ascii_and_hangul() {
+        // Point 1: existing tail matching the rest of the completion is not duplicated
         let t = target_at("ext:rs", 3, false);
         assert_eq!((t.start, t.end), (0, 3));
         let (spliced, cur) = splice("ext:rs", t.start, t.end, "ext:", false);
-        assert_eq!(spliced, "ext::rs");
+        assert_eq!(spliced, "ext:rs");
         assert_eq!(cur, 4);
+
+        let tk = target_at("kind:file", 6, false);
+        assert_eq!((tk.start, tk.end), (0, 6));
+        let (sk, ck) = splice("kind:file", tk.start, tk.end, "kind:file", false);
+        assert_eq!(sk, "kind:file");
+        assert_eq!(ck, 9);
+
+        let (sk_ci, ck_ci) = splice("kind:fILE", 0, 6, "kind:file", false);
+        assert_eq!(sk_ci, "kind:file");
+        assert_eq!(ck_ci, 9);
+
+        let (sf, cf) = splice("foo.txt", 0, 2, "foo.txt", false);
+        assert_eq!(sf, "foo.txt");
+        assert_eq!(cf, 7);
+
+        // Non-matching tail is kept intact
+        let (sn, cn) = splice("fobar", 0, 2, "foo.txt", false);
+        assert_eq!(sn, "foo.txtbar");
+        assert_eq!(cn, 7);
 
         let entries = [e("한글파일.txt", false)];
         let (th, mh) = complete("한글꼬리", 2, &entries, false);
@@ -1211,6 +1333,99 @@ mod tests {
             m2.items.is_empty(),
             "kind:dir kind:f must not offer kind:file: {:?}",
             m2.items
+        );
+
+        // Point 2: kind:file AFTER the cursor still counts for the term
+        let (_, m_after) = complete(" kind:file", 0, &entries, false);
+        assert!(
+            !m_after.items.iter().any(|c| c.insert == "docs/"),
+            "kind:file after cursor must omit dirs: {:?}",
+            m_after.items
+        );
+        assert!(
+            !m_after.items.iter().any(|c| c.insert == "kind:dir"),
+            "kind:file after cursor must omit kind:dir: {:?}",
+            m_after.items
+        );
+        assert!(m_after.items.iter().any(|c| c.insert == "readme.md"));
+
+        // Point 3: '/' in the middle of a name run does NOT exclude files
+        let run_entries = [e("sub/ foo.txt", false), e("sub/ bar", true)];
+        let (_, m_slash) = complete("sub/ fo", 7, &run_entries, false);
+        assert!(
+            m_slash.items.iter().any(|c| c.insert == "sub/ foo.txt"),
+            "'/' in middle of name run must not omit files: {:?}",
+            m_slash.items
+        );
+    }
+
+    #[test]
+    fn fast_and_slow_paths_agree_on_ascii_items_order_and_common_and_large_dups_are_honest() {
+        // Point 4: fast path (ASCII-only) vs slow path (same ASCII + 1 Hangul)
+        let ascii = [
+            e("alpha_2.txt", false),
+            e("Alpha_1.txt", false),
+            e("alpha_dir", true),
+            e("beta_1.rs", false),
+            e("beta_2.rs", false),
+        ];
+        let mut mixed = ascii.to_vec();
+        mixed.push(e("한글.txt", false));
+
+        for (input, cur) in [("", 0), ("alpha", 5), ("beta", 4)] {
+            let (ta, ma) = complete(input, cur, &ascii, false);
+            let (tm, mm) = complete(input, cur, &mixed, false);
+            assert_eq!((ta.start, ta.end), (tm.start, tm.end));
+            let mm_ascii: Vec<FilterCand> = mm
+                .items
+                .iter()
+                .filter(|c| c.insert != "한글.txt")
+                .cloned()
+                .collect();
+            assert_eq!(ma.items, mm_ascii, "fast vs slow mismatch for {input:?}");
+            assert_eq!(ma.common, mm.common, "common mismatch for {input:?}");
+            if input == "beta" {
+                assert_eq!(ma.common, "beta_");
+                assert!(Rule::parse(&ma.common).is_ok());
+            }
+            for c in &ma.items {
+                if !KEYWORDS.contains(&c.insert.as_str()) {
+                    let entry = ascii
+                        .iter()
+                        .find(|e| {
+                            let expected = if e.is_dir {
+                                format!("{}/", e.name)
+                            } else {
+                                e.name.to_string()
+                            };
+                            expected == c.insert
+                        })
+                        .expect("offered item must come from entries");
+                    let (f_ok, s_ok) = matches_entry(&c.insert, entry.name, entry.is_dir);
+                    assert!(f_ok && s_ok, "{c:?} must match {entry:?}");
+                }
+            }
+        }
+
+        // Point 5: duplicates after the 500th in >2000 non-ASCII/special list
+        // must not claim an inflated exact total.
+        let mut big_names = Vec::new();
+        for i in 0..2200 {
+            big_names.push(format!("a;{i:04}.txt"));
+            if i >= 600 {
+                // Escapes to the exact same `a?{i:04}.txt` as `a;{i:04}.txt`!
+                big_names.push(format!("a?{i:04}.txt"));
+            }
+        }
+        let big: Vec<EntryRef<'_>> = big_names.iter().map(|s| e(s, false)).collect();
+        let (_, mb) = complete("a?", 2, &big, false);
+        assert_eq!(mb.items.len(), MAX_CANDIDATES);
+        // Either exact unique count (2200) OR marked as capped (not claiming 3800)
+        assert!(
+            mb.total == 2200 || !mb.exact_total,
+            "inflated total {} for 2200 unique items (exact={})",
+            mb.total,
+            mb.exact_total
         );
     }
 }

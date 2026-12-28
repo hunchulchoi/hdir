@@ -169,7 +169,12 @@ const ESSENTIAL_KEY_ROWS: usize = 4;
 /// never fall off the bottom of a short info column.
 pub fn filter_help_rows(
     select_dialog: bool,
-    candidates: Option<(&[crate::filter_complete::FilterCand], Option<usize>, usize)>,
+    candidates: Option<(
+        &[crate::filter_complete::FilterCand],
+        Option<usize>,
+        usize,
+        bool,
+    )>,
     max_rows: Option<usize>,
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
@@ -177,11 +182,11 @@ pub fn filter_help_rows(
         Some(h) => h.saturating_sub(ESSENTIAL_KEY_ROWS).min(INFO_CAND_ROWS),
         None => INFO_CAND_ROWS,
     };
-    if let Some((items, selected, total)) = candidates
+    if let Some((items, selected, total, exact_total)) = candidates
         && !items.is_empty()
         && cand_budget > 0
     {
-        let need_overflow = total > cand_budget;
+        let need_overflow = !exact_total || total > cand_budget;
         let show_limit = if need_overflow && cand_budget >= 2 {
             cand_budget - 1
         } else {
@@ -197,9 +202,14 @@ pub fn filter_help_rows(
             rows.push((mark.to_string(), cand.display.clone()));
         }
         let left_out = total.saturating_sub(end - start);
-        if left_out > 0 && (!need_overflow || cand_budget >= 2) {
+        if (!exact_total || left_out > 0) && (!need_overflow || cand_budget >= 2) {
+            let count_label = if exact_total {
+                format!("+{left_out}")
+            } else {
+                format!("{}+", crate::filter_complete::MAX_CANDIDATES)
+            };
             rows.push((
-                format!("+{left_out}"),
+                count_label,
                 t(
                     "더 있음 (더 입력해 좁히기)",
                     "more (type more to narrow it)",
@@ -488,7 +498,7 @@ mod tests {
             })
             .collect();
         let r_en = with_lang(Lang::En, || {
-            filter_help_rows(false, Some((&cands, Some(0), 600)), Some(8))
+            filter_help_rows(false, Some((&cands, Some(0), 600, true)), Some(8))
         });
         assert!(
             r_en.iter()

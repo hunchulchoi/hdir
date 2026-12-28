@@ -924,4 +924,26 @@ fn middle_file_replacement_closes_completion_and_hangul_mid_cursor_keeps_tail() 
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.filter_input.as_ref().unwrap().value, "한글파일.txt꼬리");
+    press(&mut app, KeyCode::Esc);
+
+    // Tail deduplication holds through Tab cycling and Esc restores original
+    fs::write(t.path().join("fo_1.txt"), b"1").unwrap();
+    fs::write(t.path().join("fo_2.txt"), b"2").unwrap();
+    app.panels[0].reload();
+    ctrl_f(&mut app);
+    type_text(&mut app, "fo_1.txt");
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Left); // fo‸_1.txt
+    }
+    press(&mut app, KeyCode::Tab); // common "fo_" does not duplicate "_"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 3);
+    press(&mut app, KeyCode::Tab); // "fo_1.txt" does not duplicate "_1.txt"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 8);
+    press(&mut app, KeyCode::Tab); // "fo_2.txt" keeps non-matching "_1.txt"
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_2.txt_1.txt");
+    press(&mut app, KeyCode::Esc); // Esc restores original text and cursor
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
+    assert_eq!(app.filter_input.as_ref().unwrap().cursor, 2);
 }

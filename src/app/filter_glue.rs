@@ -42,9 +42,14 @@ impl App {
     pub(super) fn filter_completion_view(
         &self,
         select_mode: bool,
-    ) -> Option<(&[FilterCand], Option<usize>, usize)> {
+    ) -> Option<(&[FilterCand], Option<usize>, usize, bool)> {
         let c = self.filter_complete.as_ref()?;
-        (c.select_mode == select_mode).then_some((&c.matches.items, c.selected, c.matches.total))
+        (c.select_mode == select_mode).then_some((
+            &c.matches.items,
+            c.selected,
+            c.matches.total,
+            c.matches.exact_total,
+        ))
     }
 
     /// Shared Tab-completion state machine for both Ctrl+F (`select_mode = false`)
@@ -299,6 +304,7 @@ impl App {
                 &open.matches.items,
                 open.selected,
                 open.matches.total,
+                open.matches.exact_total,
                 width,
             );
             self.status = (!hint.is_empty()).then_some(hint);
