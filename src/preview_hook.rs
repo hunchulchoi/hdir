@@ -360,7 +360,7 @@ impl Drop for Live {
     }
 }
 
-fn is_batch(program: &str) -> bool {
+pub(crate) fn is_batch(program: &str) -> bool {
     let p = program.to_lowercase();
     p.ends_with(".cmd") || p.ends_with(".bat")
 }
