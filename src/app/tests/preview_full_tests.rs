@@ -237,6 +237,7 @@ fn movement_keys_move_the_cursor_and_the_preview_follows() {
         (KeyCode::End, NAMED),
         (KeyCode::PageUp, ".."),
         (KeyCode::PageDown, NAMED),
+        (KeyCode::Home, "f.txt"),
         (KeyCode::Home, ".."),
     ] {
         press(&mut app, key);

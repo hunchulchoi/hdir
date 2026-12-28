@@ -138,8 +138,7 @@ fn f7_invalid_name_sets_error() {
 #[test]
 fn f2_renames_file() {
     let (tmp, mut app, _f) = fixture_trash();
-    press(&mut app, KeyCode::End); // g.txt
-    press(&mut app, KeyCode::Up); // f.txt
+    press(&mut app, KeyCode::End); // f.txt (first file)
     press(&mut app, KeyCode::F(2));
     match &app.dialog.as_ref().unwrap().0 {
         crate::dialog::Dialog::Input { value, .. } => assert_eq!(value, "f.txt"),
@@ -179,6 +178,7 @@ fn f2_on_parent_does_nothing() {
 #[test]
 fn f2_rename_to_existing_errors() {
     let (tmp, mut app, _f) = fixture_trash();
+    press(&mut app, KeyCode::End); // f.txt
     press(&mut app, KeyCode::End); // g.txt
     press(&mut app, KeyCode::F(2));
     for _ in 0..5 {
@@ -336,16 +336,14 @@ fn ctrl_z_after_f2_or_f6_leaves_a_file_that_took_the_name_alone() {
     for key in [KeyCode::F(2), KeyCode::F(6)] {
         let (tmp, mut app, _f) = fixture_trash();
         let new = if key == KeyCode::F(2) {
-            press(&mut app, KeyCode::End);
-            press(&mut app, KeyCode::Up); // f.txt
+            press(&mut app, KeyCode::End); // f.txt
             press(&mut app, key);
             type_str(&mut app, "2");
             tmp.path().join("f.txt2")
         } else {
             let dest = tmp.path().join("adir");
             app.panels[1] = Panel::new(dest.clone());
-            press(&mut app, KeyCode::End);
-            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::End); // f.txt
             press(&mut app, key);
             dest.join("f.txt")
         };

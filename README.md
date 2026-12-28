@@ -320,6 +320,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | F10 / `q` | 종료 (cd) | Shift+F10 / Ctrl+X | 종료 (cd 없음) |
 | Tab | 패널 전환 | Space / Insert | 선택 |
 | ← | 왼쪽 패널로 | → | 오른쪽 패널로 |
+| Home / End | 파일 패널 3단계 이동: 맨 위(폴더 시작) ↔ 첫 파일 ↔ 파일 끝 (`vim` 프리셋의 `g` / `G`도 같음; 폴더만 있거나 파일만 있으면 한 번에 끝으로. In English: 3-step panel stops — top ↔ first file ↔ last entry, same for `g`/`G` in the `vim` preset; one press when only folders or only files are shown) | | |
 | Enter / Backspace | 들어가기 / 상위 | `.` | 숨김 파일 표시 |
 | `~` | 홈 폴더로 (서버 패널은 그 서버의 홈, 압축 파일 안에서는 나가서 로컬 홈) | | |
 | Ctrl+G | 경로를 입력해 바로 이동. 파일 경로면 그 폴더로 가서 커서를 파일에 둠 (`~`·상대 경로·따옴표·`file://` 가능, 서버 패널은 서버의 경로, 없는 이름은 폴더만 열고 `없음: 이름`, 숨김 파일이면 이 패널의 숨김 표시를 켬). 명령줄 `cd 파일경로`도 같음. Windows에서 `D:폴더`는 패널이 그 드라이브에 있으면 지금 폴더에서, 아니면 그 드라이브의 최상위에서 찾고, `\폴더`는 패널의 드라이브에서 찾음 | | |
