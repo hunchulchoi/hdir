@@ -6,10 +6,11 @@
 //! just that). But it tells a progress sink before each item whether that can
 //! go to the bin, and stops when the sink says no.
 //!
-//! What is on a share or a mapped drive is not given to the Shell at all, nor
-//! looked at first: some file servers refuse that already, with a bare
-//! "access denied". The app asks whether to delete such items for good
-//! ([`no_trash_items`]).
+//! What is on a share or a mapped drive goes to the Shell like the rest: a
+//! folder redirected to a share has a bin. What the Shell would not recycle
+//! there stays, as do those that the file server does not even let be looked
+//! at (some answer a bare "access denied"). The app asks whether to delete
+//! such items for good ([`no_trash_items`]).
 //!
 //! Not known this way: an item larger than the bin takes. The Shell says of
 //! one, too, that it can go there. Then it asks in a window of its own whether
@@ -156,14 +157,28 @@ impl Load {
     }
 }
 
-/// Why an item on a share or a mapped drive is left where it is: Windows has
-/// no bin there.
+/// Why an item on a share or a mapped drive is left where it is, when it
+/// cannot be had into a bin.
 pub fn no_trash_on_network() -> String {
     t(
-        "네트워크 드라이브라 휴지통이 없어 그대로 둠. 지우려면 Shift+F8(영구 삭제)",
-        "Left as it was: a network drive has no trash. Shift+F8 deletes for good",
+        "네트워크 위치라 Windows가 휴지통에 넣지 않음. 지우려면 Shift+F8(영구 삭제)",
+        "Windows would not put this network item in the Recycle Bin. Shift+F8 deletes it for good",
     )
     .into()
+}
+
+/// [`no_trash_on_network`] with what stopped the item, so that a report
+/// shows which step it was.
+fn left_on_network(cause: &str) -> String {
+    let label = t("원인", "cause");
+    format!("{} ({label}: {cause})", no_trash_on_network())
+}
+
+/// The cause that [`left_on_network`] put into `why`.
+pub fn network_cause(why: &str) -> Option<&str> {
+    let rest = why.strip_prefix(&no_trash_on_network())?;
+    let rest = rest.strip_prefix(" (")?.strip_suffix(')')?;
+    rest.split_once(": ").map(|(_, cause)| cause)
 }
 
 /// The refusal of an item that could not go to a bin that may not be there;
@@ -176,9 +191,10 @@ pub fn may_have_no_trash() -> &'static str {
 }
 
 /// Was an item refused because there is no bin where it is? Nothing else
-/// (in use, too large, cancelled, part of a folder) counts.
+/// (in use, too large, cancelled, part of a folder) counts. (On another
+/// computer [`what_fits`] counts a refusal of access so too.)
 pub fn is_no_trash(why: &str) -> bool {
-    why == no_trash_on_network() || why.starts_with(may_have_no_trash())
+    why.starts_with(&no_trash_on_network()) || why.starts_with(may_have_no_trash())
 }
 
 /// Those of `results` that stayed only for want of a bin: the ones to ask
@@ -190,38 +206,66 @@ pub fn no_trash_items(results: &[(PathBuf, Result<(), String>)]) -> Vec<PathBuf>
     refused.map(|(path, _)| path.clone()).collect()
 }
 
+/// Why an item could not be given its `exact` name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unfit {
+    /// The way to it could not be followed.
+    Lost(String),
+    /// Its name is not one for the Shell.
+    Name(String),
+}
+
 /// Give `shell` those of `paths` that are fit for it, by their `exact` names
-/// and with the `limit` of the bin there. What is on a `remote` drive, as
-/// named or as found, is left. An answer for each.
+/// and with the `limit` of the bin there. An answer for each.
+///
+/// Of what is on a `remote` drive, as named or as found, the answers that
+/// come to "Windows would not recycle it" are [`no_trash_on_network`] with
+/// their cause: the way that could not be followed, the sink's no, access
+/// denied. A limit that cannot be had there stops nothing: the sink decides.
 fn what_fits(
     paths: &[PathBuf],
     load: &mut Load,
     remote: impl Fn(&Path) -> bool,
-    exact: impl Fn(&Path) -> Result<PathBuf, String>,
+    exact: impl Fn(&Path) -> Result<PathBuf, Unfit>,
     limit: impl Fn(&Path) -> Result<Option<Limit>, String>,
     shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
     let checked = paths.iter().map(|path| {
-        if remote(path) {
-            return Err(no_trash_on_network());
-        }
-        let path = exact(path)?;
+        let far = remote(path);
+        let path = match exact(path) {
+            Ok(path) => path,
+            Err(Unfit::Lost(why)) if far => return (far, Err(left_on_network(&why))),
+            Err(Unfit::Lost(why) | Unfit::Name(why)) => return (far, Err(why)),
+        };
         // (a link on the way may lead to a share)
-        if remote(&path) {
-            return Err(no_trash_on_network());
-        }
-        if let Some(limit) = limit(&path)? {
-            load.add(&path, limit)?;
-        }
-        Ok(path)
+        let far = far || remote(&path);
+        let fits = match limit(&path) {
+            Ok(Some(limit)) => load.add(&path, limit),
+            Ok(None) => Ok(()),
+            Err(_) if far => Ok(()),
+            Err(why) => Err(why),
+        };
+        (far, fits.map(|()| path))
     });
-    let checked: Vec<Result<PathBuf, String>> = checked.collect();
-    let good: Vec<PathBuf> = checked.iter().flatten().cloned().collect();
+    let checked: Vec<(bool, Result<PathBuf, String>)> = checked.collect();
+    let good = checked.iter().filter_map(|(_, path)| path.as_ref().ok());
+    let good: Vec<PathBuf> = good.cloned().collect();
     let mut done = shell(&good).into_iter();
-    let answers = checked
-        .into_iter()
-        .map(|path| path.and_then(|_| done.next().expect("one for each")));
+    let answers = checked.into_iter().map(|(far, path)| {
+        let answer = path.and_then(|_| done.next().expect("one for each"));
+        answer.map_err(|why| match far && would_not_recycle(&why) {
+            true => left_on_network(&why),
+            false => why,
+        })
+    });
     paths.iter().cloned().zip(answers).collect()
+}
+
+/// Is this answer of the Shell that the item does not go to a bin: the sink
+/// stopped it, or access was denied (`E_ACCESSDENIED`, as the text of a
+/// Windows error ends, or all of it for one without words)?
+fn would_not_recycle(why: &str) -> bool {
+    why == may_have_no_trash() || why.contains("0x80070005")
 }
 
 /// Is the Shell going to move the item to the bin? (`dwFlags` of
@@ -371,7 +415,7 @@ mod win {
     };
     use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-    use super::{Fate, Limit, Load, Watch, all, for_the_shell, no_device, what_fits};
+    use super::{Fate, Limit, Load, Unfit, Watch, all, for_the_shell, no_device, what_fits};
     use crate::i18n::t;
 
     /// COM on this thread, as the `trash` crate starts it too.
@@ -541,8 +585,8 @@ mod win {
 
     /// How many bytes the bin for `path` takes. Windows notes it for the user
     /// when it makes the bin: before that it is guessed. None for a volume
-    /// without a name (the Shell refuses there by itself). Shares and mapped
-    /// drives do not come this far.
+    /// without a name: shares and mapped drives are such, so nothing is
+    /// measured there.
     pub fn limit(path: &Path) -> std::result::Result<Option<Limit>, String> {
         let unknown = || {
             t(
@@ -639,24 +683,26 @@ mod win {
 
     /// Where `path` is. The folder is followed, the item itself is not: it
     /// may be a link.
-    fn exact(path: &Path) -> std::result::Result<PathBuf, String> {
+    fn exact(path: &Path) -> std::result::Result<PathBuf, Unfit> {
         // (first: `absolute` may make another path of such a name)
-        no_device(path)?;
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        no_device(path).map_err(Unfit::Name)?;
+        let path = std::path::absolute(path).map_err(|e| Unfit::Name(e.to_string()))?;
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(t("드라이브 전체임", "a whole drive").into());
+            return Err(Unfit::Name(t("드라이브 전체임", "a whole drive").into()));
         };
-        let folder = crate::permdel::final_path(folder).map_err(|e| e.to_string())?;
+        let folder = crate::permdel::final_path(folder).map_err(|e| Unfit::Lost(e.to_string()))?;
         let path = folder.join(name);
         // (the Shell would take the look-alike)
-        crate::platform::plain_only(&path)?;
+        crate::platform::plain_only(&path).map_err(Unfit::Name)?;
         if path.to_str().is_none() {
             // (and with one in the bin that cannot be listed any more)
-            return Err(t(
-                "이름이 올바른 유니코드가 아니어서 휴지통에 넣지 않음",
-                "Not moved to the trash: the name is no valid Unicode",
-            )
-            .into());
+            return Err(Unfit::Name(
+                t(
+                    "이름이 올바른 유니코드가 아니어서 휴지통에 넣지 않음",
+                    "Not moved to the trash: the name is no valid Unicode",
+                )
+                .into(),
+            ));
         }
         Ok(path)
     }
@@ -781,41 +827,121 @@ mod tests {
         assert_eq!(takes(3 << 29).text(), "한도 1.5 GB");
     }
 
-    /// The bin holds the last ones, and lets the first ones go for them.
+    /// The Shell's answer on a share that refuses the user.
+    const DENIED: &str = "Access is denied. (0x80070005)";
+
+    /// Everything under `/far` lies on another computer.
+    fn far(path: &Path) -> bool {
+        path.starts_with("/far")
+    }
+
+    /// A folder redirected to a share has a bin: the Shell is asked.
     #[test]
-    fn what_is_on_a_network_drive_is_left_and_said_so() {
+    fn what_is_far_away_and_has_a_bin_is_recycled_not_offered() {
         let paths = [
-            "/net/set up.dmg",
-            "/here/a b.txt",
-            "/net/한글 '문서'.txt",
-            "/here/\"c\".txt",
-            "/link/into the share",
+            "/far/Documents/a b.txt",
+            "/far/Desktop/한글 '문서' \"1\".txt",
+        ];
+        let paths = paths.map(PathBuf::from);
+        let shell = |got: &[PathBuf]| {
+            assert_eq!(got, paths);
+            vec![Ok(()); 2]
+        };
+        let exact = |path: &Path| Ok(path.to_path_buf());
+        let limit = |_: &Path| Ok(None);
+        let done = what_fits(&paths, &mut Load::default(), far, exact, limit, shell);
+        assert!(done.iter().all(|(_, result)| result.is_ok()), "{done:?}");
+        assert!(no_trash_items(&done).is_empty());
+    }
+
+    #[test]
+    fn what_windows_would_not_recycle_far_away_is_offered() {
+        let paths = [
+            "/far/lost 한글",
+            "/far/sink 'a'",
+            "/far/denied",
+            "/here/link/into the share",
+            "/far/busy",
+            "/far/nul",
         ]
         .map(PathBuf::from);
-        let remote = |path: &Path| path.starts_with("/net");
-        // what the share of the report answered, before the Shell was asked
         let exact = |path: &Path| match path {
-            _ if path.starts_with("/net") => Err("os error 5".to_string()),
-            _ if path.starts_with("/link") => Ok(PathBuf::from("/net/target")),
+            _ if path.ends_with("lost 한글") => Err(Unfit::Lost("os error 5".into())),
+            _ if path.ends_with("nul") => Err(Unfit::Name("a device".into())),
+            _ if path.starts_with("/here/link") => Ok(PathBuf::from("/far/target")),
             _ => Ok(path.to_path_buf()),
         };
-        let limit = |path: &Path| {
-            assert!(!path.starts_with("/net"), "{path:?} is measured");
-            Ok(None)
-        };
+        let limit = |_: &Path| Ok(None);
         let shell = |got: &[PathBuf]| {
-            assert_eq!(got, [paths[1].clone(), paths[3].clone()]);
-            vec![Ok(()), Err("in use".into())]
+            assert_eq!(got.len(), 4, "{got:?}");
+            vec![
+                Fate::Refused.result(),
+                Err(DENIED.into()),
+                Err(DENIED.into()),
+                Err("in use (0x80070020)".into()),
+            ]
         };
-        let done = what_fits(&paths, &mut Load::default(), remote, exact, limit, shell);
-        let got: Vec<&PathBuf> = done.iter().map(|(path, _)| path).collect();
-        assert_eq!(got, paths.iter().collect::<Vec<_>>());
-        let no_bin = Err(no_trash_on_network());
-        assert_eq!(done[0].1, no_bin);
-        assert_eq!(done[1].1, Ok(()));
-        assert_eq!(done[2].1, no_bin);
-        assert_eq!(done[3].1, Err("in use".into()));
-        assert_eq!(done[4].1, no_bin);
+        let done = what_fits(&paths, &mut Load::default(), far, exact, limit, shell);
+        assert!(done.iter().map(|(path, _)| path).eq(&paths));
+        // each says what stopped it
+        let sink = may_have_no_trash();
+        for ((path, result), cause) in done.iter().zip(["os error 5", sink, DENIED, DENIED]) {
+            let said = result.as_ref().unwrap_err();
+            let label = t("원인", "cause");
+            let want = format!("{} ({label}: {cause})", no_trash_on_network());
+            assert_eq!(*said, want, "{path:?}");
+            assert_eq!(network_cause(said), Some(cause));
+        }
+        assert_eq!(done[4].1, Err("in use (0x80070020)".into()));
+        assert_eq!(done[5].1, Err("a device".into()));
+        assert_eq!(no_trash_items(&done), paths[..4]);
+        for why in [no_trash_on_network(), "in use".into()] {
+            assert_eq!(network_cause(&why), None);
+        }
+    }
+
+    /// As for a redirected share: the sink decides.
+    #[test]
+    fn a_share_whose_limit_is_not_to_be_had_still_goes_to_the_shell() {
+        let paths = ["/far/a b", "/far/한글 '문서'"].map(PathBuf::from);
+        let exact = |path: &Path| Ok(path.to_path_buf());
+        let limit = |_: &Path| Err("not known".to_string());
+        let shell = |got: &[PathBuf]| {
+            assert_eq!(got, paths);
+            vec![Ok(()); 2]
+        };
+        let done = what_fits(&paths, &mut Load::default(), far, exact, limit, shell);
+        assert!(done.iter().all(|(_, result)| result.is_ok()), "{done:?}");
+        assert!(no_trash_items(&done).is_empty());
+    }
+
+    /// Without a text of its own a Windows error is the bare code.
+    #[test]
+    fn access_denied_is_known_with_and_without_words() {
+        assert!(would_not_recycle(DENIED));
+        assert!(would_not_recycle("0x80070005"));
+        assert!(!would_not_recycle("in use (0x80070020)"));
+    }
+
+    #[test]
+    fn a_local_refusal_of_access_is_not_offered() {
+        let paths = ["/here/lost", "/here/limit", "/here/denied 한글"].map(PathBuf::from);
+        let exact = |path: &Path| match path.ends_with("lost") {
+            true => Err(Unfit::Lost(DENIED.into())),
+            false => Ok(path.to_path_buf()),
+        };
+        let limit = |path: &Path| match path.ends_with("limit") {
+            true => Err("not known".to_string()),
+            false => Ok(None),
+        };
+        let shell = |_: &[PathBuf]| vec![Err(DENIED.into())];
+        let done = what_fits(&paths, &mut Load::default(), far, exact, limit, shell);
+        let got: Vec<&str> = done
+            .iter()
+            .map(|(_, result)| result.as_ref().unwrap_err().as_str())
+            .collect();
+        assert_eq!(got, [DENIED, "not known", DENIED]);
+        assert!(no_trash_items(&done).is_empty());
     }
 
     #[test]
@@ -848,16 +974,18 @@ mod tests {
     #[test]
     fn the_network_message_names_the_way_out() {
         for (lang, has) in [
-            (crate::i18n::Lang::Ko, "휴지통이 없"),
-            (crate::i18n::Lang::En, "no trash"),
+            (crate::i18n::Lang::Ko, "Windows가 휴지통에 넣지 않음"),
+            (crate::i18n::Lang::En, "would not put"),
         ] {
             crate::i18n::with_lang(lang, || {
                 let said = no_trash_on_network();
                 assert!(said.contains(has) && said.contains("Shift+F8"), "{said}");
+                assert!(!said.contains("없") && !said.contains("no trash"), "{said}");
             });
         }
     }
 
+    /// The bin holds the last ones, and lets the first ones go for them.
     #[test]
     fn all_that_goes_at_once_has_to_fit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -943,7 +1071,7 @@ mod tests {
         }
         let paths = ["a", "large", "odd", "b", "used"].map(on);
         let exact = |path: &Path| match path.ends_with("odd") {
-            true => Err("odd".to_string()),
+            true => Err(Unfit::Name("odd".into())),
             false => Ok(path.to_path_buf()),
         };
         let shell = |got: &[PathBuf]| {

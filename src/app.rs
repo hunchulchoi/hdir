@@ -432,8 +432,6 @@ pub enum PendingAction {
     /// Delete for good, skipping the trash (Shift+F8): the exact items the
     /// user was asked about, as they were when the dialog opened.
     DeletePermanent {
-        panel: usize,
-        cwd: PathBuf,
         targets: Vec<crate::permdel::Target>,
     },
     /// Destination prompt for F5 (copy) / F6 (move).
@@ -3414,6 +3412,8 @@ struct Seen {
 struct Offer {
     items: Vec<(PathBuf, Seen)>,
     jobs: Vec<JobId>,
+    /// What stopped the first of them that says so.
+    cause: Option<String>,
 }
 
 struct PermRecords {

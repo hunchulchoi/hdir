@@ -435,10 +435,7 @@ impl App {
             && matches!(result, DialogResult::Cancelled | DialogResult::Chosen(1))
         {
             let n = targets.len();
-            self.status = Some(crate::tr!(
-                "휴지통이 없는 곳의 {n}개는 그대로 두었습니다",
-                "{n} item(s) with no trash were left where they are"
-            ));
+            self.status = Some(super::delete_glue::purge_left(n, cfg!(windows)));
         }
         if is_perm {
             self.perm_records = None;

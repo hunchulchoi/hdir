@@ -373,8 +373,7 @@ impl App {
                 (target, listed)
             })
             .unzip();
-        let cwd = self.active_panel().cwd.clone();
-        self.ask_permanent(targets, listed, cwd, items, None);
+        self.ask_permanent(targets, listed, items, None);
     }
 
     /// A delete for good is over: nothing stays selected, and the folder is

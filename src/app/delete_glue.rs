@@ -4,7 +4,9 @@
 use super::*;
 use std::collections::HashSet;
 
-fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
+/// `here`: the folder the user is looking at, for a question that comes by
+/// itself; where the items are is said if they are not all in it.
+fn permanent_delete_lines(targets: &[PermTarget], here: Option<&Path>) -> Vec<String> {
     // the warning first with the total (a short terminal drops lines from
     // the end, and the user must always see how many), then the names, then
     // what is special about the selection
@@ -13,12 +15,25 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
         "{} item(s) will be permanently deleted · skips the trash, cannot be undone",
         targets.len()
     )];
+    let all_in = |dir: &Path| targets.iter().all(|t| crate::platform::is_in(&t.path, dir));
+    let elsewhere = here.is_some_and(|here| !all_in(here));
+    let folder = targets.first().and_then(|t| t.path.parent());
+    let folder = folder.filter(|dir| elsewhere && all_in(dir));
+    // (the end of a long path tells the most, and the question has to fit)
+    let short = |path: &Path| crate::ui::tail_width(&crate::platform::shown(path), 60);
+    if let Some(dir) = folder {
+        let dir = short(dir);
+        lines.push(crate::tr!("위치: {dir}", "In: {dir}"));
+    }
     lines.extend(targets.iter().take(5).map(|t| {
-        let name = t
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = match elsewhere && folder.is_none() {
+            true => short(&t.path),
+            false => t
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
         match t.kind {
             PermKind::Dir => format!("{name}/"),
             PermKind::Link => crate::tr!("{name} (링크)", "{name} (link)"),
@@ -44,6 +59,44 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// The first line of the question nobody asked for. `windows`: whether it is
+/// Windows that keeps the items out of the bin.
+pub(super) fn purge_question(n: usize, windows: bool) -> String {
+    match windows {
+        true => crate::tr!(
+            "Windows가 휴지통에 넣지 않는 항목 {n}개를 영구 삭제할까요? (되돌릴 수 없음)",
+            "{n} item(s) Windows would not put in the Recycle Bin. Delete for good? (cannot be undone)"
+        ),
+        false => crate::tr!(
+            "휴지통에 넣지 못한 항목 {n}개를 영구 삭제할까요? (되돌릴 수 없음)",
+            "{n} item(s) did not go to the trash. Delete them for good? (cannot be undone)"
+        ),
+    }
+}
+
+/// What the status line says after "no" to it.
+pub(super) fn purge_left(n: usize, windows: bool) -> String {
+    match windows {
+        true => crate::tr!(
+            "Windows가 휴지통에 넣지 않는 항목 {n}개는 그대로 두었습니다",
+            "Left as they were: {n} item(s) Windows would not put in the Recycle Bin"
+        ),
+        false => crate::tr!(
+            "휴지통에 넣지 못한 항목 {n}개는 그대로 두었습니다",
+            "Left as they were: {n} item(s) that did not go to the trash"
+        ),
+    }
+}
+
+/// What a question that comes by itself says besides the usual.
+pub(super) struct Unasked {
+    /// Instead of the usual first line.
+    first: String,
+    /// The folder the user is looking at.
+    here: PathBuf,
+    cause: Option<String>,
 }
 
 impl App {
@@ -166,26 +219,28 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        self.ask_permanent(targets, listed, cwd, Vec::new(), None);
+        self.ask_permanent(targets, listed, Vec::new(), None);
     }
 
     /// The red question of Shift+F8. `listed`: what the user saw of each
     /// target; `rechecks`: what a cleanup scan saw, if it offered them;
-    /// `first`: said instead of the usual first line.
+    /// `unasked`: for a question that comes by itself.
     pub(super) fn ask_permanent(
         &mut self,
         targets: Vec<PermTarget>,
         listed: Vec<Listed>,
-        cwd: PathBuf,
         rechecks: Vec<crate::cleanup::Candidate>,
-        first: Option<String>,
+        unasked: Option<Unasked>,
     ) {
         self.purge_rechecks = rechecks;
         self.purge_ready = None;
         self.purge_despite.clear();
-        let mut message = permanent_delete_lines(&targets);
-        if let Some(first) = first {
-            message[0] = first;
+        let here = unasked.as_ref().map(|u| u.here.as_path());
+        let mut message = permanent_delete_lines(&targets, here);
+        if let Some(unasked) = unasked {
+            message[0] = unasked.first;
+            // (last: the first to go where the screen is low)
+            message.extend(unasked.cause);
         }
         self.start_perm_records(&targets, listed);
         self.status = Some(perm_checking_msg());
@@ -201,11 +256,7 @@ impl App {
                 crate::i18n::t("취소", "Cancel"),
             )
             .reflow(),
-            PendingAction::DeletePermanent {
-                panel: self.active,
-                cwd,
-                targets,
-            },
+            PendingAction::DeletePermanent { targets },
         ));
     }
 
@@ -255,9 +306,13 @@ impl App {
         if !self.running || self.quitting {
             return HashSet::new();
         }
-        let asked = items.iter().map(|(path, _)| path.clone()).collect();
+        let asked: HashSet<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
         if !items.is_empty() {
             let offer = self.purge_offer.get_or_insert_default();
+            let mut causes = results.iter().filter(|(path, _)| asked.contains(path));
+            let cause = causes
+                .find_map(|(_, result)| crate::recycle::network_cause(result.as_ref().err()?));
+            offer.cause = offer.cause.take().or(cause.map(str::to_string));
             offer.items.extend(items);
             offer.jobs.extend(job);
         }
@@ -295,14 +350,21 @@ impl App {
             })
             .unzip();
         let n = targets.len();
-        let first = crate::tr!(
-            "휴지통이 없는 곳이라 {n}개를 휴지통으로 보내지 못했습니다. 영구 삭제할까요? (되돌릴 수 없음)",
-            "{n} item(s) cannot go to the trash here (no trash). Delete them for good? (cannot be undone)"
-        );
-        let cwd = self.active_panel().cwd.clone();
+        let first = purge_question(n, cfg!(windows));
+        // (no folder of this computer is on the screen of a server's panel)
+        let panel = self.active_panel();
+        let here = match panel.location.is_remote() {
+            true => PathBuf::new(),
+            false => panel.cwd.clone(),
+        };
         // what the trash job said stays on the status line
         let status = self.status.clone();
-        self.ask_permanent(targets, listed, cwd, rechecks, Some(first));
+        // (these are left out of the failure box: said here or nowhere)
+        let cause = offer
+            .cause
+            .map(|cause| crate::tr!("원인: {cause}", "Cause: {cause}"));
+        let unasked = Unasked { first, here, cause };
+        self.ask_permanent(targets, listed, rechecks, Some(unasked));
         self.status = status;
         self.purge_ready = Some(self.mono_ms().saturating_add(crate::dialog::SETTLE_MS));
         self.purge_despite = offer.jobs;

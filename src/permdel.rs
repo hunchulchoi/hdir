@@ -1742,11 +1742,26 @@ pub fn created_of(path: &Path) -> Option<std::time::SystemTime> {
     fs::symlink_metadata(path).and_then(|m| m.created()).ok()
 }
 
+/// `id`, if it tells one file from another: some file servers give 0 as the
+/// number of every file.
+fn usable_id(id: FileId, remote: bool) -> io::Result<FileId> {
+    if remote && id.1 == 0 {
+        let why = crate::i18n::t(
+            "서버가 0을 주어 다른 항목과 구별할 수 없음",
+            "the server gives 0, which tells no item from another",
+        );
+        let why = io::Error::new(io::ErrorKind::Unsupported, why);
+        return Err(at_step(crate::i18n::t("파일 번호", "file id"), why));
+    }
+    Ok(id)
+}
+
 /// Take the identity of `path` and of its resolved parent now.
 pub fn record_of(path: &Path, probe: &Probe<'_>) -> io::Result<Record> {
     let at = physical(path)?;
     let id = (probe.id_of)(&at, false)
         .map_err(|e| at_step(crate::i18n::t("파일 번호", "file id"), e))?;
+    let id = usable_id(id, crate::platform::on_another_computer(&at))?;
     let parent = at
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
@@ -4704,5 +4719,22 @@ mod tests {
         let (r, _h) = run(&[dir(&d)]);
         assert_eq!(r.inside, vec![(d.clone(), PathBuf::from("sub/b.txt"))]);
         assert_eq!(r.partial, 1);
+    }
+
+    /// Some file servers give 0 for every file: it would match any other.
+    #[test]
+    fn a_file_number_of_zero_on_another_computer_is_not_taken() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let why = usable_id(FileId(7, 0), true).unwrap_err().to_string();
+                assert!(
+                    why.contains(crate::i18n::t("파일 번호", "file id")),
+                    "{why}"
+                );
+                assert!(why.contains('0'), "{why}");
+            });
+        }
+        assert_eq!(usable_id(FileId(7, 9), true).unwrap(), FileId(7, 9));
+        assert_eq!(usable_id(FileId(7, 0), false).unwrap(), FileId(7, 0));
     }
 }
