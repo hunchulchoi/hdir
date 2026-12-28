@@ -844,12 +844,40 @@ impl Panel {
         self.cursor = self.cursor.saturating_add(page).min(self.last_index());
     }
 
+    /// Index of the first non-folder entry when the shown listing has both at
+    /// least one folder (besides `..`) and at least one file (`group_of == 2`).
+    /// Returns `None` when no middle stop applies (empty, only `..`, only
+    /// folders, only files, or an ungrouped listing).
+    fn first_file_stop(&self) -> Option<usize> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let idx = self.entries.partition_point(|e| group_of(e) < 2);
+        if idx == 0 || idx >= self.entries.len() {
+            return None;
+        }
+        if group_of(&self.entries[idx - 1]) != 1
+            || group_of(&self.entries[idx]) != 2
+            || group_of(self.entries.last()?) != 2
+        {
+            return None;
+        }
+        Some(idx)
+    }
+
     pub fn home(&mut self) {
-        self.cursor = 0;
+        self.cursor = match self.first_file_stop() {
+            Some(first_file) if self.cursor > first_file => first_file,
+            _ => 0,
+        };
     }
 
     pub fn end(&mut self) {
-        self.cursor = self.last_index();
+        let last = self.last_index();
+        self.cursor = match self.first_file_stop() {
+            Some(first_file) if self.cursor < first_file => first_file,
+            _ => last,
+        };
     }
 
     /// Adjust `scroll` so the cursor lies within the visible window.
@@ -3562,5 +3590,228 @@ mod tests {
                 "{start:?}"
             );
         }
+    }
+
+    #[test]
+    fn home_and_end_three_step_stops_and_edge_cases() {
+        let mk = |name: &str, kind: EntryKind, size: u64| Entry {
+            name: name.into(),
+            os_name: name.into(),
+            kind,
+            size,
+            modified: None,
+            mode: 0o644,
+            hidden: false,
+            extra: Default::default(),
+        };
+        let panel_with = |entries: Vec<Entry>| {
+            let t = tempfile::tempdir().unwrap();
+            let mut p = Panel::new(t.path().to_path_buf());
+            p.entries = entries;
+            p.cursor = 0;
+            (t, p)
+        };
+
+        // 1. Empty listing
+        let (_t, mut p) = panel_with(vec![]);
+        p.end();
+        assert_eq!(p.cursor, 0);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 2. Only `..`
+        let (_t, mut p) = panel_with(vec![mk("..", EntryKind::Parent, 0)]);
+        p.end();
+        assert_eq!(p.cursor, 0);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 3. Only folders -> 1 press to last / 0
+        let (_t, mut p) = panel_with(vec![
+            mk("..", EntryKind::Parent, 0),
+            mk("a_dir", EntryKind::Dir, 0),
+            mk("b_dir", EntryKind::Dir, 0),
+        ]);
+        p.end();
+        assert_eq!(p.cursor, 2);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 4. Only files (with `..`: `..` alone is NO folder group) -> 1 press
+        let (_t, mut p) = panel_with(vec![
+            mk("..", EntryKind::Parent, 0),
+            mk("a.txt", EntryKind::File, 10),
+            mk("b.txt", EntryKind::File, 20),
+        ]);
+        p.end();
+        assert_eq!(p.cursor, 2);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 5. Folders + 1 file (first_file == last) -> 1 press both ways
+        let (_t, mut p) = panel_with(vec![
+            mk("..", EntryKind::Parent, 0),
+            mk("a_dir", EntryKind::Dir, 0),
+            mk("b_dir", EntryKind::Dir, 0),
+            mk("only.txt", EntryKind::File, 10),
+        ]);
+        p.end();
+        assert_eq!(p.cursor, 3);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 6. Folders + multiple files: 3 stops & held key (x4) stays at ends
+        let (_t, mut p) = panel_with(vec![
+            mk("..", EntryKind::Parent, 0),
+            mk("a_dir", EntryKind::Dir, 0),
+            mk("b_dir", EntryKind::Dir, 0),
+            mk("a.txt", EntryKind::File, 10),
+            mk("b.txt", EntryKind::File, 20),
+            mk("c.txt", EntryKind::File, 30),
+        ]);
+        // From top (0): End -> first file (3) -> last (5) -> stays 5
+        p.end();
+        assert_eq!(p.cursor, 3);
+        p.end();
+        assert_eq!(p.cursor, 5);
+        p.end();
+        assert_eq!(p.cursor, 5);
+        // From last (5): Home -> first file (3) -> top (0) -> stays 0
+        p.home();
+        assert_eq!(p.cursor, 3);
+        p.home();
+        assert_eq!(p.cursor, 0);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // End x4 from middle of folders (1)
+        p.cursor = 1;
+        let mut seq = Vec::new();
+        for _ in 0..4 {
+            p.end();
+            seq.push(p.cursor);
+        }
+        assert_eq!(seq, vec![3, 5, 5, 5]);
+
+        // End x4 from middle of files (4)
+        p.cursor = 4;
+        seq.clear();
+        for _ in 0..4 {
+            p.end();
+            seq.push(p.cursor);
+        }
+        assert_eq!(seq, vec![5, 5, 5, 5]);
+
+        // Home x4 from middle of files (4)
+        p.cursor = 4;
+        seq.clear();
+        for _ in 0..4 {
+            p.home();
+            seq.push(p.cursor);
+        }
+        assert_eq!(seq, vec![3, 0, 0, 0]);
+
+        // Home x4 from middle of folders (1)
+        p.cursor = 1;
+        seq.clear();
+        for _ in 0..4 {
+            p.home();
+            seq.push(p.cursor);
+        }
+        assert_eq!(seq, vec![0, 0, 0, 0]);
+
+        // 7. Symlink to folder (group 1) and broken symlink (group 2)
+        let mut syms = vec![
+            mk("..", EntryKind::Parent, 0),
+            mk(
+                "dir_link",
+                EntryKind::Symlink {
+                    target_is_dir: true,
+                },
+                0,
+            ),
+            mk(
+                "broken_link",
+                EntryKind::Symlink {
+                    target_is_dir: false,
+                },
+                0,
+            ),
+            mk("z.txt", EntryKind::File, 5),
+        ];
+        sort_entries(&mut syms, Sort::default());
+        let (_t, mut p) = panel_with(syms);
+        assert_eq!(p.entries[1].name, "dir_link");
+        assert_eq!(p.entries[2].name, "broken_link");
+        p.end();
+        assert_eq!(p.entries[p.cursor].name, "broken_link");
+        p.end();
+        assert_eq!(p.entries[p.cursor].name, "z.txt");
+        p.home();
+        assert_eq!(p.entries[p.cursor].name, "broken_link");
+        p.home();
+        assert_eq!(p.entries[p.cursor].name, "..");
+
+        // 8. Sorted by size and in reverse: groups stay separated
+        let mut by_size = vec![
+            mk("..", EntryKind::Parent, 0),
+            mk("d1", EntryKind::Dir, 0),
+            mk("d2", EntryKind::Dir, 0),
+            mk("small.txt", EntryKind::File, 1),
+            mk("mid.txt", EntryKind::File, 50),
+            mk("big.txt", EntryKind::File, 1000),
+        ];
+        sort_entries(
+            &mut by_size,
+            Sort {
+                key: SortKey::Size,
+                reverse: true,
+            },
+        );
+        let (_t, mut p) = panel_with(by_size);
+        p.end();
+        assert_eq!(p.cursor, 3);
+        assert_eq!(p.entries[p.cursor].name, "small.txt");
+        p.end();
+        assert_eq!(p.cursor, 5);
+        assert_eq!(p.entries[p.cursor].name, "big.txt");
+        p.home();
+        assert_eq!(p.cursor, 3);
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 9. Filtered listing uses the shown rows
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("alpha_dir")).unwrap();
+        fs::write(t.path().join("alpha_1.txt"), b"1").unwrap();
+        fs::write(t.path().join("alpha_2.txt"), b"2").unwrap();
+        fs::write(t.path().join("beta.txt"), b"3").unwrap();
+        let mut p = Panel::new(t.path().to_path_buf());
+        p.preview_filter("alpha");
+        p.commit_filter();
+        // Shown: .., alpha_dir, alpha_1.txt, alpha_2.txt
+        p.cursor = 0;
+        p.end();
+        assert_eq!(p.current().unwrap().name, "alpha_1.txt");
+        p.end();
+        assert_eq!(p.current().unwrap().name, "alpha_2.txt");
+        // Filter leaving only files -> 1 press
+        p.preview_filter(".txt");
+        p.commit_filter();
+        p.cursor = 0;
+        p.end();
+        assert_eq!(p.current().unwrap().name, "beta.txt");
+        p.home();
+        assert_eq!(p.cursor, 0);
+
+        // 10. Ungrouped listing falls back to 1-press Home/End
+        let (_t, mut p) = panel_with(vec![
+            mk("a.txt", EntryKind::File, 10),
+            mk("b_dir", EntryKind::Dir, 0),
+        ]);
+        p.end();
+        assert_eq!(p.cursor, 1);
+        p.home();
+        assert_eq!(p.cursor, 0);
     }
 }

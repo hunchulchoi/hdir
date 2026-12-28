@@ -154,6 +154,77 @@ fn selected_or_current_variants() {
 }
 
 #[test]
+fn vim_gg_and_shift_g_and_remote_panel_use_three_step_home_end() {
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("d1")).unwrap();
+    fs::create_dir(t.path().join("d2")).unwrap();
+    fs::write(t.path().join("f1.txt"), b"1").unwrap();
+    fs::write(t.path().join("f2.txt"), b"2").unwrap();
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+
+    // G (End): .. -> f1.txt -> f2.txt
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(name_at(&app, 0), "f1.txt");
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(name_at(&app, 0), "f2.txt");
+    // g (Home): f2.txt -> f1.txt -> ..
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(name_at(&app, 0), "f1.txt");
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(name_at(&app, 0), "..");
+
+    // Remote panel with folders and files uses the same 3-step stops
+    struct NoSsh;
+    impl crate::session::Cmd for NoSsh {
+        fn run(&self, _: &[OsString]) -> crate::session::CmdOutput {
+            panic!("home/end must not call ssh");
+        }
+        fn run_interactive(&self, _: &[OsString]) -> crate::session::CmdOutput {
+            panic!("home/end must not call ssh");
+        }
+    }
+    let sess = std::sync::Arc::new(crate::session::RemoteSession::new(
+        "srv".into(),
+        crate::remote::SshTarget {
+            host: "example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+        crate::remote::RemoteOs::Linux,
+        crate::remote::ScpMode::Sftp,
+        std::sync::Arc::new(NoSsh),
+    ));
+    let mk = |name: &str, kind: EntryKind| crate::panel::Entry {
+        name: name.into(),
+        os_name: name.into(),
+        kind,
+        size: 1,
+        modified: None,
+        mode: 0o644,
+        hidden: false,
+        extra: Default::default(),
+    };
+    app.panels[0].location = Location::Remote(sess);
+    app.panels[0].entries = vec![
+        mk("..", EntryKind::Parent),
+        mk("rdir", EntryKind::Dir),
+        mk("r1.txt", EntryKind::File),
+        mk("r2.txt", EntryKind::File),
+    ];
+    app.panels[0].cursor = 0;
+
+    press(&mut app, KeyCode::End);
+    assert_eq!(name_at(&app, 0), "r1.txt");
+    press(&mut app, KeyCode::End);
+    assert_eq!(name_at(&app, 0), "r2.txt");
+    press(&mut app, KeyCode::Home);
+    assert_eq!(name_at(&app, 0), "r1.txt");
+    press(&mut app, KeyCode::Home);
+    assert_eq!(name_at(&app, 0), "..");
+}
+
+#[test]
 fn hidden_toggle_drops_hidden_selection_from_selected_or_current() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::Char('.')); // show hidden: .., adir, bdir, .h, f.txt
