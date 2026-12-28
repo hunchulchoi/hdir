@@ -318,25 +318,47 @@ impl App {
     }
 
     /// Schedule passive tree sync after the cursor rests on a Favorite/Recent
-    /// place for [`TREE_SYNC_DELAY`]. Replaces any pending queued sync reads.
+    /// place for [`TREE_SYNC_DELAY`] (boxed mode only). Replaces any pending
+    /// queued sync reads and clears their `Loading` marks.
     pub(super) fn schedule_tree_sync(&mut self) {
         let on_place = self
             .tree
             .as_ref()
-            .is_some_and(|t| !t.search_active() && t.part() != Part::Tree);
+            .is_some_and(|t| t.is_boxed() && !t.search_active() && t.part() != Part::Tree);
         if !on_place {
             self.cancel_tree_sync();
             return;
         }
+        let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+        if !dropped.is_empty()
+            && let Some(t) = self.tree.as_mut()
+        {
+            t.cancel_loading(&dropped);
+        }
         let now = (self.mono)();
-        self.tree_sync_queue.clear();
         self.tree_sync_due = Some((now + TREE_SYNC_DELAY, now));
     }
 
-    /// Cancel any pending hover-sync timer and queued reads.
+    /// Cancel any pending hover-sync timer and queued reads, clearing their
+    /// `Children::Loading` marks so no folder stays stuck on "Loading…".
     pub(super) fn cancel_tree_sync(&mut self) {
         self.tree_sync_due = None;
-        self.tree_sync_queue.clear();
+        let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+        if !dropped.is_empty()
+            && let Some(t) = self.tree.as_mut()
+        {
+            t.cancel_loading(&dropped);
+        }
+    }
+
+    /// Take over any open folders without a listing into the normal tree
+    /// readers when focus moves from Favorites/Recent into the tree.
+    pub(super) fn finish_tree_sync_into_tree(&mut self) {
+        self.cancel_tree_sync();
+        if let Some(t) = self.tree.as_mut() {
+            let wanted = t.wanted();
+            self.read_tree(wanted);
+        }
     }
 
     /// Start at most one background reader for passive place hover-sync.
@@ -566,14 +588,19 @@ impl App {
             let now = (self.mono)();
             if now >= due || now < since {
                 self.tree_sync_due = None;
-                if let Some(t) = self
-                    .tree
-                    .as_mut()
-                    .filter(|t| !t.search_active() && t.part() != Part::Tree)
-                    && let Some(reads) = t.sync_place()
-                {
-                    self.tree_sync_queue = reads.into();
-                    changed = true;
+                let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+                if let Some(t) = self.tree.as_mut() {
+                    if !dropped.is_empty() {
+                        t.cancel_loading(&dropped);
+                    }
+                    if t.is_boxed()
+                        && !t.search_active()
+                        && t.part() != Part::Tree
+                        && let Some(reads) = t.sync_place()
+                    {
+                        self.tree_sync_queue = reads.into();
+                        changed = true;
+                    }
                 }
             }
         }
@@ -742,7 +769,7 @@ impl App {
             Action::SwitchPanel if tree.has_places() => {
                 tree.next_part();
                 if tree.part() == Part::Tree {
-                    self.cancel_tree_sync();
+                    self.finish_tree_sync_into_tree();
                 }
             }
             Action::SwitchPanel => {
@@ -827,7 +854,7 @@ impl App {
             if after_place.is_some() {
                 self.schedule_tree_sync();
             } else {
-                self.cancel_tree_sync();
+                self.finish_tree_sync_into_tree();
             }
         }
     }

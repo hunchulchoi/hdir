@@ -295,7 +295,7 @@ impl TreeView {
         self.place_counts = [favorites.len(), recent.len()];
         self.kept = [0; 2];
         self.place_scroll = [0; 2];
-        self.on_place = None;
+        self.leave_place();
         self.changed();
     }
 
@@ -513,13 +513,13 @@ impl TreeView {
             self.on_place = Some(i);
             self.keep_place(i);
         } else {
-            self.on_place = None;
+            self.leave_place();
             self.cursor = rows[i].path.clone();
         }
     }
 
     pub fn home(&mut self) {
-        self.on_place = None;
+        self.leave_place();
         self.cursor = self.root.clone();
     }
 
@@ -986,7 +986,7 @@ impl TreeView {
         match s.origin {
             Origin::Place(i) => self.on_place = Some(i),
             Origin::Folder(p) => {
-                self.on_place = None;
+                self.leave_place();
                 self.cursor = p;
             }
         }
@@ -1243,7 +1243,7 @@ impl TreeView {
         if let Some(s) = self.search.as_mut() {
             s.opened.extend(opened);
         }
-        self.on_place = None;
+        self.leave_place();
         self.cursor = path;
         // moving the cursor alone changes no row
         if rows_changed {

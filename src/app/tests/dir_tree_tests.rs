@@ -633,7 +633,7 @@ fn place_focus_syncs_after_debounce_uses_at_most_one_reader_and_keeps_esc_and_ta
     let reads_clone = Arc::clone(&sync_reads);
     let here = root.clone();
     app.tree_reader = Arc::new(move |p: &Path, h: bool| {
-        if p.starts_with(&here.join("adir")) || p.starts_with(&here.join("bdir")) {
+        if p.starts_with(here.join("adir")) || p.starts_with(here.join("bdir")) {
             reads_clone.fetch_add(1, Ordering::SeqCst);
         }
         crate::tree::read_subdirs(p, h)
@@ -641,6 +641,8 @@ fn place_focus_syncs_after_debounce_uses_at_most_one_reader_and_keeps_esc_and_ta
 
     alt_f10(&mut app);
     settle_tree(&mut app);
+    // Draw at wide width so boxed mode is active
+    draw_app(&mut app, 100, 24);
     assert_eq!(sync_reads.load(Ordering::SeqCst), 0);
 
     // Tab to Favorites: schedules 200ms debounce, zero reads while moving!
@@ -697,4 +699,146 @@ fn place_focus_syncs_after_debounce_uses_at_most_one_reader_and_keeps_esc_and_ta
     // Esc still closes the tree cleanly
     press(&mut app, KeyCode::Esc);
     assert!(app.tree.is_none());
+}
+
+#[test]
+fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
+    let (t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    let d1 = root.join("deep");
+    let d2 = d1.join("lvl1");
+    let d3 = d2.join("lvl2");
+    let other = root.join("other").join("sub");
+    fs::create_dir_all(&d3).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let _ = t;
+
+    static ORIGIN2: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static NOW2_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN2.get_or_init(Instant::now);
+    NOW2_MS.with(|c| c.set(0));
+    app.mono = || *ORIGIN2.get().unwrap() + Duration::from_millis(NOW2_MS.with(|c| c.get()));
+
+    app.favorites = crate::places::Hotlist::from_entries(vec![
+        crate::places::HotEntry::dir(&d3, None),
+        crate::places::HotEntry::dir(&other, None),
+    ]);
+
+    let gate = Arc::new(Mutex::new(()));
+    let gate_clone = Arc::clone(&gate);
+    let d1_clone = d1.clone();
+    app.tree_reader = Arc::new(move |p: &Path, h: bool| {
+        if p == d1_clone {
+            drop(gate_clone.lock().unwrap());
+        }
+        crate::tree::read_subdirs(p, h)
+    });
+
+    let drain_all = |app: &mut App| {
+        for _ in 0..100 {
+            app.tick_tree();
+            if app.tree_running == 0
+                && app.tree_queue.is_empty()
+                && !app.tree_sync_running
+                && app.tree_sync_queue.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Case 1 & 2: Rest until sync starts while `deep` is held, then press `→`
+    // (and in the second iteration `Tab`): releasing the lock must load ALL
+    // three levels (`deep`, `lvl1`, `lvl2`) with nothing stuck on "Loading…".
+    for commit_key in [KeyCode::Right, KeyCode::Tab] {
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        draw_app(&mut app, 100, 24);
+        let held = gate.lock().unwrap();
+        press(&mut app, KeyCode::Tab); // Favorites -> d3
+        NOW2_MS.with(|c| c.set(c.get() + 300));
+        app.tick_tree(); // sync starts reading `deep`, queues `lvl1` and `lvl2`
+        assert!(app.tree_sync_running);
+        assert!(!app.tree_sync_queue.is_empty());
+
+        press(&mut app, commit_key);
+        drop(held);
+        drain_all(&mut app);
+
+        let lines = tree_lines(&app);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("읽는 중") || l.contains("Loading")),
+            "nothing stuck on Loading after {commit_key:?}: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("lvl2")),
+            "all levels loaded after {commit_key:?}: {lines:?}"
+        );
+        press(&mut app, KeyCode::Esc);
+    }
+
+    // Case 3: Move on to `other` while `deep` is held -> `deep` closes, and
+    // opening `deep` by hand later reads it afresh (never stuck on Loading).
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    draw_app(&mut app, 100, 24);
+    let held = gate.lock().unwrap();
+    press(&mut app, KeyCode::Tab); // Favorites -> d3
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree(); // sync starts reading `deep`
+    press(&mut app, KeyCode::Down); // move on to `other`
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree(); // sync switches to `other`, closes `deep`
+    drop(held);
+    drain_all(&mut app);
+    assert!(!app.tree.as_ref().unwrap().is_expanded(&d1));
+
+    // Open `deep` by hand via Tab + navigation -> must load cleanly
+    press(&mut app, KeyCode::Tab); // into Tree
+    let want = app.tree.as_mut().unwrap().expand();
+    assert!(want.is_empty() || !want.contains(&d1));
+    // Navigate to `deep` by moving cursor and expanding
+    press(&mut app, KeyCode::Home);
+    // Find `deep` in tree rows and expand it
+    let deep_pos = app
+        .tree
+        .as_ref()
+        .unwrap()
+        .rows()
+        .iter()
+        .position(|r| r.path == d1)
+        .expect("deep row visible");
+    assert!(
+        app.tree.as_mut().unwrap().pick(deep_pos) || {
+            draw_app(&mut app, 100, 24);
+            app.tree.as_mut().unwrap().pick(deep_pos)
+        }
+    );
+    press(&mut app, KeyCode::Right);
+    drain_all(&mut app);
+    let lines = tree_lines(&app);
+    assert!(
+        lines.iter().any(|l| l.contains("lvl1")),
+        "manually expanding `deep` after passing over it must load lvl1: {lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("읽는 중") || l.contains("Loading")),
+        "no Loading stuck: {lines:?}"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Case 4: Narrow screen (no boxes) does not schedule sync
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    draw_app(&mut app, 40, 10);
+    assert!(!app.tree.as_ref().unwrap().is_boxed());
+    press(&mut app, KeyCode::Tab);
+    assert!(app.tree_sync_due.is_none(), "narrow mode must not sync");
 }

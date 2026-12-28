@@ -88,6 +88,35 @@ impl TreeView {
         !self.places.is_empty()
     }
 
+    /// Whether the tree is currently drawn in boxed mode (wide enough for
+    /// separate Favorites/Recent boxes beside the tree).
+    pub fn is_boxed(&self) -> bool {
+        self.boxed
+    }
+
+    /// Leave Favorites/Recent focus for the tree, keeping any folders that
+    /// hover-sync opened so a later hover never closes what the user moved to.
+    pub(super) fn leave_place(&mut self) {
+        self.preview_opened.clear();
+        self.preview_ways.clear();
+        self.on_place = None;
+    }
+
+    /// Clear `Children::Loading` marks for queued folders whose reads were
+    /// dropped before starting, so they are never stuck on "Loading…".
+    pub fn cancel_loading(&mut self, dirs: &[PathBuf]) {
+        let mut changed = false;
+        for dir in dirs {
+            if matches!(self.children.get(dir), Some(Children::Loading)) {
+                self.children.remove(dir);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
     /// Into this list, to the row the cursor left it on. Whether there is one.
     pub fn enter_part(&mut self, part: Part) -> bool {
         if part == self.part() {
@@ -95,10 +124,7 @@ impl TreeView {
         }
         let kept = match part {
             Part::Tree => {
-                // Committing focus to the tree keeps whatever hover-sync opened.
-                self.preview_opened.clear();
-                self.preview_ways.clear();
-                self.on_place = None;
+                self.leave_place();
                 return true;
             }
             Part::Favorites => self.kept[0],
@@ -119,10 +145,15 @@ impl TreeView {
             .map(|r| r.path.as_path())
     }
 
-    /// Close folders that were opened only by passive hover-sync.
+    /// Close folders that were opened only by passive hover-sync and drop
+    /// their non-failed `children` entries (as `collapse` does) so opening
+    /// them later by hand reads them afresh instead of sticking on `Loading`.
     fn revert_place_preview(&mut self) {
         for dir in self.preview_opened.drain() {
             self.expanded.remove(&dir);
+            if !matches!(self.children.get(&dir), Some(Children::Failed(_))) {
+                self.children.remove(&dir);
+            }
         }
         for way in self.preview_ways.drain(..) {
             if let Some(pos) = self.ways.iter().rposition(|w| *w == way) {
@@ -142,13 +173,14 @@ impl TreeView {
     /// Synchronize the tree to the currently focused Favorite or Recent folder
     /// while keeping focus on that place (`on_place` unchanged).
     ///
+    /// Only active in boxed mode (`self.boxed`) and outside search.
     /// Folders opened only by this preview are closed again when the cursor
     /// moves to another place; user-opened folders stay untouched. Places
     /// already known to be missing/failed or still unanswered are not re-read.
-    /// Returns `None` while searching, when not on a place, or when the place
-    /// is outside `self.root` (another drive).
+    /// Returns `None` while searching, when not boxed, when not on a place, or
+    /// when the place is outside `self.root` (another drive).
     pub fn sync_place(&mut self) -> Option<Vec<PathBuf>> {
-        if self.search_active() {
+        if !self.boxed || self.search_active() {
             return None;
         }
         let path = self.places.get(self.on_place?)?.path.clone();
@@ -255,7 +287,7 @@ impl TreeView {
                 }
             }
         }
-        self.on_place = None;
+        self.leave_place();
         self.cursor = path;
         self.changed();
         Some(reads)
@@ -778,6 +810,16 @@ mod tests {
     fn sync_place_expands_transiently_keeps_user_opened_and_marks_inactive_folder() {
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = tree();
+        // Narrow mode (not boxed): sync_place does nothing
+        let _ = draw(&mut t, 40, 10);
+        assert!(!t.is_boxed());
+        assert!(t.enter_part(Part::Favorites));
+        assert!(t.sync_place().is_none(), "no sync when not boxed");
+        assert!(t.enter_part(Part::Tree));
+
+        // Wide mode (boxed): sync_place is active
+        let _ = draw(&mut t, 90, 14);
+        assert!(t.is_boxed());
         // User has `/`, `/home`, `/home/me` expanded originally.
         let orig_expanded = t.expanded.clone();
         assert!(!t.is_expanded(Path::new("/srv")));

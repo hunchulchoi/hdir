@@ -303,7 +303,7 @@ impl App {
             if on_place {
                 self.schedule_tree_sync();
             } else {
-                self.cancel_tree_sync();
+                self.finish_tree_sync_into_tree();
             }
         }
         true
