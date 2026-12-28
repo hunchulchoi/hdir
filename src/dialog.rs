@@ -94,6 +94,8 @@ pub enum Dialog {
         /// A red question's lines after the first wrap when every row still
         /// fits (see [`Dialog::reflow`]).
         reflow: bool,
+        /// See [`Dialog::must_show_whole`].
+        whole: bool,
     },
 }
 
@@ -202,6 +204,7 @@ impl Dialog {
             cut: Vec::new(),
             spare: Vec::new(),
             reflow: false,
+            whole: false,
         }
     }
 
@@ -223,6 +226,7 @@ impl Dialog {
             cut: Vec::new(),
             spare: Vec::new(),
             reflow: false,
+            whole: false,
         }
     }
 
@@ -293,6 +297,15 @@ impl Dialog {
     pub fn exact_lines(mut self, lines: Vec<usize>) -> Self {
         if let Dialog::Choice { exact, .. } = &mut self {
             *exact = lines;
+        }
+        self
+    }
+
+    /// A red question whose [`exact_lines`](Self::exact_lines) must all be
+    /// on screen: on one too small for them it cannot be answered yes.
+    pub fn must_show_whole(mut self) -> Self {
+        if let Dialog::Choice { whole, .. } = &mut self {
+            *whole = true;
         }
         self
     }
@@ -942,6 +955,16 @@ pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// What a red question does with lines too long for it.
+#[derive(Clone, Copy)]
+struct Long<'a> {
+    /// See [`Dialog::reflow`].
+    reflow: bool,
+    /// The lines that wrap at any character, when every line has to be whole
+    /// ([`Dialog::must_show_whole`]).
+    whole_of: Option<&'a [usize]>,
+}
+
 /// Box width and body of a red two-button question in `area`: the first
 /// message line is the warning and stays (at least one line after it too,
 /// else the answer is not offered); the lines after go from the end
@@ -955,8 +978,9 @@ fn danger_plan(
     area: Rect,
     base: Style,
     colors: &Colors,
-    reflow: bool,
+    long: Long<'_>,
 ) -> Option<(u16, Vec<Line<'static>>)> {
+    let Long { reflow, whole_of } = long;
     let buttons_w =
         options.iter().map(|o| o.width() + 4).sum::<usize>() + options.len().saturating_sub(1);
     let max_w = (area.width as usize).saturating_sub(4);
@@ -989,6 +1013,24 @@ fn danger_plan(
     if room < rest.len().min(1) {
         return None;
     }
+    let all: Option<Vec<String>> = match whole_of {
+        Some(exact) => {
+            let rows: Vec<String> = rest
+                .iter()
+                .enumerate()
+                .flat_map(|(i, m)| match exact.contains(&(i + 1)) {
+                    true => wrap_exact(&clean(m), inner_w),
+                    false => rewrap(&clean(m), inner_w, true),
+                })
+                .collect();
+            // none may go
+            if rows.len() > room {
+                return None;
+            }
+            Some(rows)
+        }
+        None => None,
+    };
     let whole = reflow
         .then(|| {
             rest.iter()
@@ -996,8 +1038,9 @@ fn danger_plan(
                 .collect::<Vec<_>>()
         })
         .filter(|rows| rows.len() <= room);
-    let rest =
-        whole.unwrap_or_else(|| rest.iter().take(room).map(|m| middle(m, inner_w)).collect());
+    let rest = all
+        .or(whole)
+        .unwrap_or_else(|| rest.iter().take(room).map(|m| middle(m, inner_w)).collect());
     let mut lines: Vec<Line<'static>> = first
         .into_iter()
         .chain(rest)
@@ -1015,6 +1058,17 @@ fn danger_plan(
 /// Whether every row of a choice with cut lines is on a screen of `area`:
 /// a text the user is asked to approve must not lose any of it.
 pub fn shows_whole(dialog: &Dialog, area: Rect) -> bool {
+    // a red one is laid out by its own plan
+    if matches!(
+        dialog,
+        Dialog::Choice {
+            whole: true,
+            danger: true,
+            ..
+        }
+    ) {
+        return can_answer_in(dialog, area);
+    }
     let Dialog::Choice {
         message,
         options,
@@ -1046,12 +1100,18 @@ pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
             selected,
             danger: true,
             reflow,
+            exact,
+            whole,
             ..
         } => {
             let theme = theme::builtin("mdir").expect("mdir is built in");
             let colors = Colors::from_theme(&theme);
             let style = Style::default();
-            danger_plan(message, options, *selected, area, style, &colors, *reflow).is_some()
+            let long = Long {
+                reflow: *reflow,
+                whole_of: whole.then_some(exact.as_slice()),
+            };
+            danger_plan(message, options, *selected, area, style, &colors, long).is_some()
         }
         // as `render` lays it out: nothing given up for want of height
         Dialog::Confirm {
@@ -1314,8 +1374,21 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             selected,
             danger: true,
             reflow,
+            exact,
+            whole,
             ..
-        } => match danger_plan(message, options, *selected, area, base, &colors, *reflow) {
+        } => match danger_plan(
+            message,
+            options,
+            *selected,
+            area,
+            base,
+            &colors,
+            Long {
+                reflow: *reflow,
+                whole_of: whole.then_some(exact.as_slice()),
+            },
+        ) {
             Some(p) => p,
             None => (
                 area.width.min(40),
@@ -2708,6 +2781,41 @@ mod wrap_tests {
         assert!(rows[1].ends_with("/end"), "{rows:?}");
         assert!(!rows[0].starts_with("Target"), "{rows:?}");
         assert!(rows[2].contains("value"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_red_question_that_must_show_whole_loses_no_part_of_a_line() {
+        let command = format!("rm -- '{}  two  spaces'", "a".repeat(150));
+        let d = Dialog::danger_choice("t", vec!["head".into(), command.clone()], "yes", "no")
+            .exact_lines(vec![1])
+            .must_show_whole();
+        let wide = Rect::new(0, 0, 60, 30);
+        assert!(can_answer_in(&d, wide) && shows_whole(&d, wide));
+        let colors = Colors::from_theme(&theme::builtin("mdir").unwrap());
+        let options = ["yes".to_string(), "no".to_string()];
+        let message = ["head".to_string(), command.clone()];
+        let plan = danger_plan(
+            &message,
+            &options,
+            1,
+            wide,
+            Style::default(),
+            &colors,
+            Long {
+                reflow: false,
+                whole_of: Some(&[1]),
+            },
+        );
+        let rows: Vec<String> = plan
+            .expect("a plan")
+            .1
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(rows.concat().contains(&command), "{rows:?}");
+        // too low for every row: not to be answered
+        let low = Rect::new(0, 0, 60, 10);
+        assert!(!can_answer_in(&d, low) && !shows_whole(&d, low));
     }
 
     #[test]

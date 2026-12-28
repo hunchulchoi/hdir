@@ -360,7 +360,7 @@ impl Drop for Live {
     }
 }
 
-fn is_batch(program: &str) -> bool {
+pub(crate) fn is_batch(program: &str) -> bool {
     let p = program.to_lowercase();
     p.ends_with(".cmd") || p.ends_with(".bat")
 }
@@ -402,6 +402,59 @@ pub struct Captured {
     pub truncated: bool,
 }
 
+/// Where and with what [`run_in`] starts a command.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub cwd: Option<std::path::PathBuf>,
+    /// `None`: taken out of what hdir has.
+    pub env: Vec<(OsString, Option<OsString>)>,
+    /// A command that changes something: past the caps its output is read
+    /// and dropped, not ended, and its exit code says how it went.
+    pub to_the_end: bool,
+}
+
+/// A command of [`run_in`] that did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub error: RunError,
+    /// The first line it wrote to stderr.
+    pub stderr: Option<String>,
+}
+
+/// [`run_argv`] in a folder, with an environment, keeping why it failed.
+pub fn run_in(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+    options: &Options,
+) -> Result<Captured, Failed> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let side = Some((options, tx));
+    let try_wait = std::process::Child::try_wait;
+    let now = std::time::Instant::now;
+    run_core(argv, timeout, caps, cancel, side, try_wait, now).map_err(|error| {
+        // the reader may still be on the pipe; a grandchild may hold it
+        let line = rx.recv_timeout(Duration::from_millis(150)).ok();
+        Failed {
+            error,
+            stderr: line.filter(|l: &String| !l.is_empty()),
+        }
+    })
+}
+
+/// Sends the first line of `from`, then drains it, so that a command that
+/// says much is not held up.
+fn first_line(from: impl std::io::Read, to: std::sync::mpsc::SyncSender<String>) {
+    use std::io::{BufRead, BufReader, Read};
+    const MOST: u64 = 4096;
+    let mut reader = BufReader::new(from);
+    let mut line = Vec::new();
+    let _ = (&mut reader).take(MOST).read_until(b'\n', &mut line);
+    let _ = to.send(String::from_utf8_lossy(&line).trim().to_string());
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+}
+
 /// Runs `argv` (program first) with no stdin, collecting stdout up to the
 /// caps. Past the caps, past `timeout` or once `cancel` is set, the child
 /// and what it started (its process group, or its job on Windows) is killed.
@@ -426,6 +479,19 @@ fn run_argv_with(
     timeout: Duration,
     caps: Caps,
     cancel: &AtomicBool,
+    try_wait: impl FnMut(&mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+    clock: impl FnMut() -> std::time::Instant,
+) -> Result<Captured, RunError> {
+    run_core(argv, timeout, caps, cancel, None, try_wait, clock)
+}
+
+/// What [`run_argv`] and [`run_in`] do; `side`: the latter's additions.
+fn run_core(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+    side: Option<(&Options, std::sync::mpsc::SyncSender<String>)>,
     mut try_wait: impl FnMut(
         &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>>,
@@ -449,11 +515,35 @@ fn run_argv_with(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    if let Some((options, _)) = &side {
+        cmd.stderr(std::process::Stdio::piped());
+        if let Some(dir) = &options.cwd {
+            cmd.current_dir(dir);
+        }
+        for (name, value) in &options.env {
+            match value {
+                Some(v) => cmd.env(name, v),
+                None => cmd.env_remove(name),
+            };
+        }
+    }
+    // its own group, so the kill reaches what the command started
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // its own group, so the kill reaches what the command started
-        cmd.process_group(0);
+    if side.is_some() {
+        // a plugin's: a session of its own too, so that one that asks on
+        // `/dev/tty` (ssh, sudo) fails, instead of stopping (SIGTTIN) with its
+        // question over the screen. The group's number is the pid as well.
+        // (`process_group` before this would make `setsid` fail)
+        // SAFETY: `setsid` may be called between fork and exec, and nothing
+        // else is done there.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    } else {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
     // it runs because the cursor moved: the file may have gone to the cloud
     // since it was asked about
@@ -467,6 +557,10 @@ fn run_argv_with(
     let (mut child, job) = job::spawn(&mut cmd).map_err(spawn_error)?;
     register_live(child.id());
     let _live = Live(child.id());
+    let to_the_end = side.as_ref().is_some_and(|(o, _)| o.to_the_end);
+    if let (Some((_, to)), Some(stderr)) = (side, child.stderr.take()) {
+        std::thread::spawn(move || first_line(stderr, to));
+    }
     let deadline = clock() + timeout;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = sync_channel::<Vec<u8>>(8);
@@ -521,7 +615,7 @@ fn run_argv_with(
         if status.is_some() && (eof || grace_ends.is_some_and(|g| now >= g)) {
             break;
         }
-        if truncated {
+        if truncated && !to_the_end {
             break;
         }
         let slice = deadline.saturating_duration_since(now).min(SLICE);
@@ -531,6 +625,8 @@ fn run_argv_with(
             continue;
         }
         match rx.recv_timeout(slice) {
+            // only read, so that it does not wait on a full pipe
+            Ok(_) if truncated => {}
             Ok(chunk) => {
                 // where the last wanted line ends; past it, the rest is cut
                 let mut cut_at = chunk.len();
@@ -557,7 +653,7 @@ fn run_argv_with(
             Err(RecvTimeoutError::Disconnected) => eof = true,
         }
     }
-    if truncated {
+    if truncated && !to_the_end {
         kill(&mut child, || status.is_some() || closed());
         return Ok(Captured { bytes, truncated });
     }
@@ -590,8 +686,14 @@ fn kill(child: &mut std::process::Child, closed: impl Fn() -> bool) {
 /// Runs the hook on `file` into coloured lines. Blocks.
 pub fn run(hook: &Hook, file: &Path, cancel: &AtomicBool) -> Result<Preview, RunError> {
     let c = run_argv(&hook.argv(file), hook.timeout, Caps::DEFAULT, cancel)?;
-    let mut text = String::from_utf8_lossy(&c.bytes).into_owned();
-    if c.truncated {
+    styled(&c.bytes, c.truncated, MAX_OUTPUT_LINES)
+}
+
+/// What a command printed, as coloured lines of which `most` are kept.
+/// `cut`: the output was cut before.
+pub(crate) fn styled(bytes: &[u8], cut: bool, most: usize) -> Result<Preview, RunError> {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if cut {
         // a cut inside a character leaves a replacement mark at the end
         while text.ends_with('\u{FFFD}') {
             text.pop();
@@ -605,9 +707,9 @@ pub fn run(hook: &Hook, file: &Path, cancel: &AtomicBool) -> Result<Preview, Run
     {
         return Err(RunError::Empty);
     }
-    let mut truncated = c.truncated;
-    if lines.len() > MAX_OUTPUT_LINES {
-        lines.truncate(MAX_OUTPUT_LINES);
+    let mut truncated = cut;
+    if lines.len() > most {
+        lines.truncate(most);
         truncated = true;
     }
     Ok(Preview::Styled { lines, truncated })
@@ -1339,5 +1441,91 @@ cmd = "cat"
         let c = run_argv(&argv, wait, Caps::DEFAULT, &AtomicBool::new(false)).unwrap();
         let out = String::from_utf8_lossy(&c.bytes).into_owned();
         assert!(out.contains("policy=1"), "{out}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_in_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn sh(script: &str, options: &Options) -> Result<Captured, Failed> {
+        let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
+        let timeout = Duration::from_secs(20);
+        run_in(
+            &argv,
+            timeout,
+            Caps::DEFAULT,
+            &AtomicBool::new(false),
+            options,
+        )
+    }
+
+    #[test]
+    fn folder_environment_and_the_first_line_of_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let options = Options {
+            cwd: Some(dir.clone()),
+            env: vec![
+                ("HDIR_TEST_A".into(), Some("a b".into())),
+                ("HOME".into(), None),
+            ],
+            ..Options::default()
+        };
+        let out = sh("pwd -P; echo \"$HDIR_TEST_A/${HOME-none}\"", &options).unwrap();
+        let want = format!("{}\na b/none\n", dir.display());
+        assert_eq!(out.bytes, want.as_bytes());
+        // more on stderr than a pipe holds does not stop the command
+        let noisy = "echo first >&2; head -c 300000 /dev/zero >&2; echo ok";
+        assert_eq!(sh(noisy, &options).unwrap().bytes, b"ok\n");
+        let failed = sh("printf 'why not\\nmore\\n' >&2; exit 3", &options).unwrap_err();
+        assert_eq!(failed.error, RunError::Exit(Some(3)));
+        assert_eq!(failed.stderr.as_deref(), Some("why not"));
+        let failed = sh("exit 4", &options).unwrap_err();
+        assert_eq!(failed.stderr, None);
+    }
+
+    #[test]
+    fn it_runs_in_a_session_of_its_own_and_a_cancel_ends_what_it_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let options = Options {
+            cwd: Some(dir.clone()),
+            ..Options::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let running = std::thread::spawn(move || {
+            let script = "sleep 30 & echo $! > child; echo $$ > pid; wait";
+            let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
+            let timeout = Duration::from_secs(20);
+            run_in(&argv, timeout, Caps::DEFAULT, &stop, &options)
+        });
+        let number = |name: &str| {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            text.trim().parse::<i32>().ok()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&|| number("pid").is_some() && number("child").is_some());
+        let (pid, child) = (number("pid").unwrap(), number("child").unwrap());
+        // SAFETY: plain syscall
+        assert_eq!(unsafe { libc::getsid(pid) }, pid, "no session of its own");
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = running.join().unwrap().unwrap_err();
+        assert_eq!(failed.error, RunError::Cancelled);
+        // (a container without an init keeps the dead one as a zombie)
+        let zombie = || {
+            std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .is_ok_and(|s| s.rsplit(')').next().is_some_and(|s| s.starts_with(" Z")))
+        };
+        // SAFETY: signal 0 sends nothing
+        until(&|| zombie() || unsafe { libc::kill(child, 0) } != 0);
     }
 }

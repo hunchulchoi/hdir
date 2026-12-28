@@ -1,4 +1,4 @@
-//! HDIR-335, HDIR-430: the eight tool windows. One table of them, and what each
+//! HDIR-335, HDIR-430: the tool windows. One table of them, and what each
 //! must do that has the keys; `beside`: next to files that can have them.
 
 use super::job_window::{Gate, advance, fake_mono, tick_until, wait_reached};
@@ -70,6 +70,12 @@ fn env() -> Env {
         let entry = crate::failure_log::entry(&failure, "hdir", "2026-12-24T10:20:30+09:00".into());
         crate::failure_log::append(cfg.path(), &entry).unwrap();
     }
+    super::plugin_tests::allowed(
+        cfg.path(),
+        "p",
+        "api = 1\ntitle = \"plug-title\"\nlist = [\"./list.sh\"]\n",
+    );
+    app.plugin_runner = Some(crate::plugin::run::fake::Fake::answering("plug-row\n"));
     app.config_dir = Some(cfg.path().to_path_buf());
     app.monitor_tab = MonitorTab::Processes;
     app.mono = fake_mono;
@@ -101,6 +107,7 @@ fn action(kind: Kind) -> Action {
         Kind::Monitor => Action::Monitor,
         Kind::DiskUsage => Action::DiskUsage,
         Kind::FailureLog => Action::FailureLog,
+        Kind::Plugin => Action::Plugins,
     }
 }
 
@@ -114,6 +121,7 @@ fn loading(app: &App) -> bool {
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
         || app.faillog.as_ref().is_some_and(|p| p.loading())
+        || app.plugin.as_ref().is_some_and(|p| p.busy())
 }
 
 fn settle(app: &mut App) {
@@ -132,7 +140,10 @@ fn open_at(kind: Kind, w: u16, h: u16) -> Env {
 
 /// The windows with a filter. Cron and disk usage have none.
 fn has_filter(kind: Kind) -> bool {
-    !matches!(kind, Kind::Cron | Kind::DiskUsage | Kind::Companion)
+    !matches!(
+        kind,
+        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin
+    )
 }
 
 /// Goes into the window's inner view; false: it has none. Docker and
@@ -162,6 +173,11 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
         Kind::Env => press(&mut e.app, KeyCode::Char('a')),
         Kind::FailureLog | Kind::Packages => press(&mut e.app, KeyCode::Enter),
+        // the table of a plugin
+        Kind::Plugin => {
+            press(&mut e.app, KeyCode::Enter);
+            settle(&mut e.app);
+        }
         Kind::Monitor | Kind::Companion => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
@@ -180,6 +196,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::Env => e.app.env_form.is_some(),
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
+        Kind::Plugin => e.app.plugin.as_ref().is_some_and(|p| p.title().is_some()),
         Kind::Monitor | Kind::Companion => false,
     }
 }
@@ -193,7 +210,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
         Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
-        Kind::Cron | Kind::DiskUsage | Kind::Companion => String::new(),
+        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin => String::new(),
     }
 }
 

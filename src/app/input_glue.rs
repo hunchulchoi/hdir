@@ -88,6 +88,7 @@ impl App {
             // a key let go is activity too: a red question counts it
             Event::Key(key) => {
                 self.window_key_released(key.code);
+                self.plugin_key_released(key.code);
                 self.note_release();
                 false
             }

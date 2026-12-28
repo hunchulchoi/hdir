@@ -1,0 +1,8 @@
+# The services of Windows, to look at only. Copy this folder to
+# <config folder>\plugins\windows-services.
+api = 1
+title = "Windows 서비스"
+list = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./list.ps1"]
+format = "json"
+columns = ["이름", "상태", "표시 이름"]
+timeout_ms = 30000

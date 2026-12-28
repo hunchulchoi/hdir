@@ -8,10 +8,14 @@ use crate::{fs_ops, platform};
 
 pub fn usage() -> &'static str {
     crate::i18n::t(
-        "사용법: hdir [--cwd-file PATH] [START_DIR]\n\n\
-옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n",
-        "Usage: hdir [--cwd-file PATH] [START_DIR]\n\n\
-Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n",
+        "사용법: hdir [--cwd-file PATH] [START_DIR]\n\
+       hdir plugin check <폴더>\n\n\
+옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n\n\
+plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n",
+        "Usage: hdir [--cwd-file PATH] [START_DIR]\n\
+       hdir plugin check <folder>\n\n\
+Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n\n\
+plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n",
     )
 }
 
@@ -26,6 +30,8 @@ pub enum Cli {
     Run(Options),
     Help,
     Version,
+    /// `plugin check <folder>`.
+    PluginCheck(PathBuf),
 }
 
 /// What `--version` of `hdir` and `hdir-gui` prints; an update reads it back
@@ -47,6 +53,14 @@ pub fn no_terminal(stdin_tty: bool, stdout_tty: bool) -> Option<String> {
 
 /// Parse the arguments after the program name.
 pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    // (two start folders are refused, so these two words are free)
+    if let [first, second, rest @ ..] = args.as_slice()
+        && first == "plugin"
+        && second == "check"
+    {
+        return plugin_check(rest);
+    }
     let mut opts = Options::default();
     let mut only_positional = false;
     let mut args = args.into_iter();
@@ -73,6 +87,17 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, Stri
         }
     }
     Ok(Cli::Run(opts))
+}
+
+fn plugin_check(rest: &[OsString]) -> Result<Cli, String> {
+    match rest {
+        [help] if help == "-h" || help == "--help" => Ok(Cli::Help),
+        [folder] => Ok(Cli::PluginCheck(folder.into())),
+        _ => Err(crate::tr!(
+            "plugin check: 플러그인 폴더 하나가 필요함",
+            "plugin check: one plugin folder is required"
+        )),
+    }
 }
 
 /// `arg` without its first `skip` bytes, keeping non-UTF-8 bytes on unix
@@ -231,6 +256,21 @@ mod tests {
             run(&["/d", "--cwd-file", "/t/x"]),
             opts(Some("/t/x"), Some("/d"))
         );
+    }
+
+    #[test]
+    fn plugin_check_is_a_command_and_plugin_alone_a_folder() {
+        let folder = "a b/한글 'q'";
+        assert_eq!(
+            run(&["plugin", "check", folder]),
+            Ok(Cli::PluginCheck(folder.into()))
+        );
+        assert_eq!(run(&["plugin"]), opts(None, Some("plugin")));
+        assert_eq!(run(&["./plugin"]), opts(None, Some("./plugin")));
+        assert_eq!(run(&["plugin", "check", "--help"]), Ok(Cli::Help));
+        assert!(run(&["plugin", "check"]).is_err());
+        assert!(run(&["plugin", "check", "a", "b"]).is_err());
+        assert!(usage().contains("plugin check"));
     }
 
     #[test]

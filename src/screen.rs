@@ -734,6 +734,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Git (changed files and their diffs)",
         ),
         Action::Readme => ("설명서 (README) 읽기", "The manual (README)"),
+        Action::Plugins => (
+            "플러그인 (설정 폴더의 도구 창)",
+            "Plugins (tool windows from the config folder)",
+        ),
         Action::FailureLog => (
             "실패 기록 (보기·복사·비우기)",
             "Failure log (read, copy, clear)",
@@ -912,8 +916,8 @@ fn panel_group(a: Action) -> usize {
         | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Git | Env | CompanionTools | OpenIde | OpenTerminal
-        | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
+        | Packages | Cron | FailureLog | Plugins | Git | Env | CompanionTools | OpenIde
+        | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
         | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7

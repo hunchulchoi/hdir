@@ -29,6 +29,8 @@ pub(super) enum BlockId {
     Shell,
     /// Work in the window's box (see `box_glue`).
     Box,
+    /// An action of a plugin that changes something.
+    Plugin,
 }
 
 /// One piece of work that quitting would cut short.
@@ -242,6 +244,13 @@ impl App {
             let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
             out.push(row(BlockId::Upload(u.local.clone()), name));
         }
+        if let Some((what, stopping)) = self.plugin_blocker() {
+            let name = t("플러그인 동작", "A plugin's action");
+            let mut b = row(BlockId::Plugin, format!("{name} ({what})"));
+            b.cancellable = true;
+            b.cancelling = stopping;
+            out.push(b);
+        }
         if let Some(title) = self.boxed_program() {
             let name = t("실행 중인 프로그램", "A running program");
             out.push(row(BlockId::Box, format!("{name} ({title})")));
@@ -446,6 +455,7 @@ impl App {
         }
         self.stop_finder();
         self.stop_git_write();
+        self.stop_plugin_action();
         self.end_busy_shells();
         let left = self.blockers();
         if left.is_empty() {
