@@ -23,6 +23,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -210,7 +211,7 @@ pub fn no_trash_items(results: &[(PathBuf, Result<(), String>)]) -> Vec<PathBuf>
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Unfit {
     /// The way to it could not be followed.
-    Lost(String),
+    Lost(ErrorKind, String),
     /// Its name is not one for the Shell.
     Name(String),
 }
@@ -234,8 +235,11 @@ fn what_fits(
         let far = remote(path);
         let path = match exact(path) {
             Ok(path) => path,
-            Err(Unfit::Lost(why)) if far => return (far, Err(left_on_network(&why))),
-            Err(Unfit::Lost(why) | Unfit::Name(why)) => return (far, Err(why)),
+            // (what is gone is not something Windows would not recycle)
+            Err(Unfit::Lost(kind, why)) if far && kind != ErrorKind::NotFound => {
+                return (far, Err(left_on_network(&why)));
+            }
+            Err(Unfit::Lost(_, why) | Unfit::Name(why)) => return (far, Err(why)),
         };
         // (a link on the way may lead to a share)
         let far = far || remote(&path);
@@ -690,7 +694,8 @@ mod win {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(Unfit::Name(t("드라이브 전체임", "a whole drive").into()));
         };
-        let folder = crate::permdel::final_path(folder).map_err(|e| Unfit::Lost(e.to_string()))?;
+        let folder =
+            crate::permdel::final_path(folder).map_err(|e| Unfit::Lost(e.kind(), e.to_string()))?;
         let path = folder.join(name);
         // (the Shell would take the look-alike)
         crate::platform::plain_only(&path).map_err(Unfit::Name)?;
@@ -866,7 +871,10 @@ mod tests {
         ]
         .map(PathBuf::from);
         let exact = |path: &Path| match path {
-            _ if path.ends_with("lost 한글") => Err(Unfit::Lost("os error 5".into())),
+            _ if path.ends_with("lost 한글") => Err(Unfit::Lost(
+                ErrorKind::PermissionDenied,
+                "os error 5".into(),
+            )),
             _ if path.ends_with("nul") => Err(Unfit::Name("a device".into())),
             _ if path.starts_with("/here/link") => Ok(PathBuf::from("/far/target")),
             _ => Ok(path.to_path_buf()),
@@ -923,11 +931,32 @@ mod tests {
         assert!(!would_not_recycle("in use (0x80070020)"));
     }
 
+    /// A folder that is gone is not one that Windows would not recycle.
+    #[test]
+    fn what_is_gone_far_away_is_not_offered() {
+        let paths = ["/far/gone 한글/a 'b'", "/far/shut/c"].map(PathBuf::from);
+        let exact = |path: &Path| {
+            Err(match path.ends_with("c") {
+                true => Unfit::Lost(ErrorKind::PermissionDenied, "shut".into()),
+                false => Unfit::Lost(ErrorKind::NotFound, "final path: gone".into()),
+            })
+        };
+        let limit = |_: &Path| Ok(None);
+        let shell = |got: &[PathBuf]| {
+            assert!(got.is_empty(), "{got:?}");
+            vec![]
+        };
+        let done = what_fits(&paths, &mut Load::default(), far, exact, limit, shell);
+        assert_eq!(done[0].1, Err("final path: gone".into()));
+        assert_eq!(done[1].1, Err(left_on_network("shut")));
+        assert_eq!(no_trash_items(&done), paths[1..]);
+    }
+
     #[test]
     fn a_local_refusal_of_access_is_not_offered() {
         let paths = ["/here/lost", "/here/limit", "/here/denied 한글"].map(PathBuf::from);
         let exact = |path: &Path| match path.ends_with("lost") {
-            true => Err(Unfit::Lost(DENIED.into())),
+            true => Err(Unfit::Lost(ErrorKind::PermissionDenied, DENIED.into())),
             false => Ok(path.to_path_buf()),
         };
         let limit = |path: &Path| match path.ends_with("limit") {
