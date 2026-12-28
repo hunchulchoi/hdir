@@ -743,6 +743,14 @@ fn the_hint_names_the_keys_of_the_actions_after_hdirs_own() {
         hint.find("Esc").unwrap() < hint.find("로그보기").unwrap(),
         "{hint}"
     );
+    // where there is little room, that there are actions at all
+    let text = draw_text(&mut s.app, 110, 30);
+    assert!(text.contains("Enter:동작"), "{text}");
+    // none to be had, none named
+    let bare = PODS.split("[[actions]]").next().unwrap();
+    let mut s = table_of(bare, ROWS);
+    let text = draw_text(&mut s.app, 200, 24);
+    assert!(!text.contains("동작"), "{text}");
 }
 
 fn labels(app: &mut App) -> Vec<String> {

@@ -467,6 +467,9 @@ impl PluginPane {
                 t("위로", "up")
             };
             items.push((0, "Esc".into(), up));
+            if !table.actions.is_empty() {
+                items.insert(0, (1, "Enter".into(), t("동작", "actions")));
+            }
             // the plugin's own after hdir's, as many as fit
             items.extend(
                 table
