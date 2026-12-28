@@ -181,12 +181,21 @@ fn is_network(dir: &Path) -> bool {
 
 /// `\\?\X:\rest` and `\\.\X:\rest` as `X:\rest`; any other path as it is.
 /// cmd takes the long forms for a network folder and goes to `C:\Windows`.
+/// A path with a name ending in a dot or space stays: its plain form would be
+/// read as another folder.
 fn plain_disk(dir: &Path) -> &Path {
     let bytes = dir.as_os_str().as_encoded_bytes();
     match bytes {
-        [b'\\', b'\\', b'?' | b'.', b'\\', drive, b':', b'\\', ..]
-            if drive.is_ascii_alphabetic() =>
-        {
+        [
+            b'\\' | b'/',
+            b'\\' | b'/',
+            b'?' | b'.',
+            b'\\' | b'/',
+            drive,
+            b':',
+            b'\\' | b'/',
+            ..,
+        ] if drive.is_ascii_alphabetic() && !crate::platform::has_alias_part(dir) => {
             // SAFETY: cut right after four ASCII bytes of an `OsStr`
             Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[4..]) })
         }
@@ -1122,6 +1131,11 @@ mod argv_tests {
             (r"C:\x", r"C:\x"),
             (r"\\?\Volume{12}\x", r"\\?\Volume{12}\x"),
             (r"\\?\C:", r"\\?\C:"),
+            ("//?/C:/x", "C:/x"),
+            // the plain form would be read as another folder
+            (r"\\?\C:\x\foo.", r"\\?\C:\x\foo."),
+            (r"\\?\C:\x\foo ", r"\\?\C:\x\foo "),
+            (r"\\.\C:\foo.\x", r"\\.\C:\foo.\x"),
         ] {
             let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
             assert_eq!(got, a_cmd_window(plain), "{dir}");
