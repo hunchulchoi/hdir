@@ -171,3 +171,59 @@ fn a_picture_that_is_not_downloaded_is_not_opened() {
         Some(&Preview::Info(crate::cloud::not_downloaded_note(false)))
     );
 }
+
+/// The cursor goes to the file that is being read ahead: its answer is shown
+/// when it comes, and the second read of the same file is not waited for.
+#[test]
+fn a_neighbour_being_read_ahead_is_not_waited_for_twice() {
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+    let (t, _cfg, mut app) = pictures_app("");
+    fs::write(t.path().join("a.txt"), "a").unwrap();
+    fs::write(t.path().join("b.txt"), "b").unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.preview.ahead_delay = Duration::ZERO;
+    let (ahead_go, ahead_wait) = channel::<()>();
+    let (shown_go, shown_wait) = channel::<()>();
+    let gates = Mutex::new(vec![(shown_wait, "second"), (ahead_wait, "first")]);
+    let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&begun);
+    app.preview_runner = Arc::new(move |p: &std::path::Path| {
+        if !p.ends_with("b.txt") {
+            return Preview::Empty;
+        }
+        let gate = gates.lock().unwrap().pop();
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (wait, text) = gate.expect("two reads of b.txt at most");
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Preview::Info(text.into())
+    });
+    let until = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        while !done(app) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let reads = |n: usize| {
+        let begun = Arc::clone(&begun);
+        move |_: &App| begun.load(std::sync::atomic::Ordering::SeqCst) == n
+    };
+    quick_view(&mut app, "a.txt");
+    until(&mut app, "read-ahead", &reads(1));
+    cursor_to(&mut app, "b.txt");
+    until(&mut app, "read of the shown file", &reads(2));
+    ahead_go.send(()).unwrap();
+    let first = Preview::Info("first".into());
+    until(&mut app, "answer", &|a| a.preview_shown() == Some(&first));
+    assert!(!app.preview_pending());
+    // the second answer is not looked at any more
+    shown_go.send(()).unwrap();
+    for _ in 0..50 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.preview_shown(), Some(&first));
+}

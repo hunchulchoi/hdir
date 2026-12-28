@@ -32,6 +32,19 @@ fn encoded(img: &RgbaImage, format: image::ImageFormat) -> Vec<u8> {
     out.into_inner()
 }
 
+/// A file that must not be read.
+struct Never;
+impl std::io::Read for Never {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("read")
+    }
+}
+
+/// `read` with pictures wanted, and waited for to the end.
+fn asked<R>(read: impl FnOnce() -> R) -> R {
+    asked_if(true, &Arc::default(), read)
+}
+
 fn png(w: u32, h: u32) -> Vec<u8> {
     encoded(&image(w, h, |_, _| RED), image::ImageFormat::Png)
 }
@@ -163,9 +176,18 @@ fn a_header_over_the_caps_is_refused_before_decoding() {
         ..Caps::DEFAULT
     };
     let bytes = claiming(20, 20);
-    assert_eq!(decode(&bytes, Format::Png, 1, &small), Err(Refused::TooBig));
     assert_eq!(
-        decode(&bytes, Format::Png, 1, &Caps::DEFAULT),
+        decode(&bytes, Format::Png, 1, &small, &AtomicBool::new(false)),
+        Err(Refused::TooBig)
+    );
+    assert_eq!(
+        decode(
+            &bytes,
+            Format::Png,
+            1,
+            &Caps::DEFAULT,
+            &AtomicBool::new(false)
+        ),
         Err(Refused::Unreadable)
     );
     for caps in [
@@ -178,7 +200,10 @@ fn a_header_over_the_caps_is_refused_before_decoding() {
             ..Caps::DEFAULT
         },
     ] {
-        assert_eq!(decode(&bytes, Format::Png, 1, &caps), Err(Refused::TooBig));
+        assert_eq!(
+            decode(&bytes, Format::Png, 1, &caps, &AtomicBool::new(false)),
+            Err(Refused::TooBig)
+        );
     }
 }
 
@@ -204,7 +229,10 @@ fn a_gif_frame_far_bigger_than_its_canvas_is_refused() {
         max_alloc: 100_000,
         ..Caps::DEFAULT
     };
-    assert_eq!(decode(&gif, Format::Gif, 1, &caps), Err(Refused::TooBig));
+    assert_eq!(
+        decode(&gif, Format::Gif, 1, &caps, &AtomicBool::new(false)),
+        Err(Refused::TooBig)
+    );
 }
 
 #[test]
@@ -224,13 +252,14 @@ fn a_file_over_the_limit_is_refused() {
 
 #[test]
 fn the_rest_of_a_file_over_the_limit_is_not_read() {
-    struct Never;
-    impl std::io::Read for Never {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            panic!("read")
-        }
-    }
-    let p = load(png(2, 2), Never, Format::Png, MAX_FILE + 1, &Caps::DEFAULT);
+    let p = load(
+        png(2, 2),
+        Never,
+        Format::Png,
+        MAX_FILE + 1,
+        &Caps::DEFAULT,
+        &AtomicBool::new(false),
+    );
     assert!(said(p).contains("너무 커서"));
 }
 
@@ -241,7 +270,14 @@ fn a_file_that_grew_past_the_limit_is_refused() {
         max_file: 20,
         ..Caps::DEFAULT
     };
-    let p = load(bytes[..8].to_vec(), &bytes[8..], Format::Png, 8, &caps);
+    let p = load(
+        bytes[..8].to_vec(),
+        &bytes[8..],
+        Format::Png,
+        8,
+        &caps,
+        &AtomicBool::new(false),
+    );
     assert!(said(p).contains("너무 커서"));
 }
 
@@ -568,21 +604,29 @@ fn draw_time() {
 
 #[test]
 fn a_picture_is_not_decoded_into_the_last_of_the_free_memory() {
-    // 100×100: 40 000 bytes of pixels and up to 60 000 next to them
-    let bytes = png(100, 100);
+    // 100×100: 40 000 bytes of pixels, up to 60 000 next to them, the file
+    let mut bytes = png(100, 100);
+    bytes.resize(1_000, 0);
     let with = |free: fn() -> Option<u64>| {
         let caps = Caps {
             free,
             ..Caps::DEFAULT
         };
-        load(bytes.clone(), std::io::empty(), Format::Png, 1, &caps)
+        load(
+            bytes.clone(),
+            std::io::empty(),
+            Format::Png,
+            1,
+            &caps,
+            &AtomicBool::new(false),
+        )
     };
-    let short = with(|| Some(199_999));
+    let short = with(|| Some(201_999));
     let Preview::Error(e) = &short else {
         panic!("{short:?}");
     };
     assert!(e.contains("메모리") && e.contains("PNG"), "{e}");
-    assert!(matches!(with(|| Some(200_000)), Preview::Picture(_)));
+    assert!(matches!(with(|| Some(202_000)), Preview::Picture(_)));
     assert!(matches!(with(|| None), Preview::Picture(_)));
 }
 
@@ -598,4 +642,44 @@ fn a_container_leaves_its_limit_less_what_its_programs_hold() {
     assert_eq!(left(900, Some((500, 100))), 400);
     assert_eq!(left(300, Some((500, 100))), 300);
     assert_eq!(left(900, Some((500, 600))), 0);
+}
+
+#[test]
+fn a_picture_nobody_waits_for_leaves_the_line() {
+    let bytes = png(4, 4);
+    let decode = |dropped: &AtomicBool| decode(&bytes, Format::Png, 1, &Caps::DEFAULT, dropped);
+    let gone = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, begun) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            one_at_a_time(|| {
+                tell.send(()).unwrap();
+                let _ = wait.recv();
+                Ok(())
+            })
+        });
+        begun.recv().unwrap();
+        let waiting = s.spawn(|| decode(&gone));
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        go.send(()).unwrap();
+        assert_eq!(waiting.join().unwrap(), Err(Refused::Dropped));
+    });
+    assert!(decode(&AtomicBool::new(false)).is_ok());
+}
+
+#[test]
+fn a_file_nobody_waits_for_is_not_read_on() {
+    let gone = AtomicBool::new(true);
+    let p = load(png(2, 2), Never, Format::Png, 100, &Caps::DEFAULT, &gone);
+    assert!(matches!(p, Preview::Error(_)), "{p:?}");
+}
+
+#[test]
+fn a_file_that_went_to_the_cloud_is_not_read_as_a_picture() {
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("a.png");
+    fs::write(&f, png(4, 4)).unwrap();
+    let p = asked(|| crate::preview::preview_unbidden(&f, &|_| true));
+    assert_eq!(p, Preview::Info(crate::cloud::not_downloaded_note(false)));
 }

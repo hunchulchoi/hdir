@@ -174,10 +174,12 @@ impl App {
             }
         }
         let mut changed = false;
+        let mut ahead_came = false;
         while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
             let reader = match read {
                 PreviewRead::Ahead(r) => {
                     st.preloader.finish(r);
+                    ahead_came = true;
                     None
                 }
                 PreviewRead::Shown(w) => {
@@ -216,6 +218,21 @@ impl App {
                 st.shown = Some((path, result));
                 changed = true;
             }
+        }
+        if ahead_came
+            && self.preview.wanted_worker.is_some()
+            && self.preview.shown_for_wanted().is_none()
+            && let Some(target) = &self.preview.wanted
+            && let Some(key) = self.preview_key(target)
+            && self.preview.cache.contains(&key)
+        {
+            // the cursor went to the file that was being read ahead: that
+            // answer is shown (from the cache, below), and the read that began
+            // for the same file meanwhile is not looked at any more
+            let st = &mut self.preview;
+            st.answered = st.wanted_worker.take().unwrap_or(st.answered);
+            st.cancel_in_flight();
+            st.requested = false;
         }
         let now = self.preview.now();
         let gave_up = self.preview.workers.expire(now);
@@ -290,8 +307,10 @@ impl App {
                             }
                             (None, None) => {
                                 // a secret file is not even decoded
-                                let (p, keep_out) =
-                                    crate::picture::asked_if(pictures && !is_secret, || {
+                                let (p, keep_out) = crate::picture::asked_if(
+                                    pictures && !is_secret,
+                                    &cancel,
+                                    || {
                                         read_local(
                                             &away,
                                             &crate::cloud::is_not_downloaded,
@@ -300,7 +319,8 @@ impl App {
                                             &target.path,
                                             &cancel,
                                         )
-                                    });
+                                    },
+                                );
                                 uncached.set(keep_out);
                                 p
                             }
@@ -399,6 +419,7 @@ impl App {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
+        let cancel = Arc::clone(&st.cancel);
         let runner = Arc::clone(&self.preview_runner);
         let away = Arc::clone(&self.away);
         std::thread::spawn(move || {
@@ -406,7 +427,7 @@ impl App {
             let result = preview_sched::guarded(|| {
                 let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
                 let p = away_note(&away, &c.path).unwrap_or_else(|| {
-                    crate::picture::asked_if(pictures && !is_secret, || runner(&c.path))
+                    crate::picture::asked_if(pictures && !is_secret, &cancel, || runner(&c.path))
                 });
                 if is_away_note(&p) {
                     key = None;

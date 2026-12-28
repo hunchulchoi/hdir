@@ -165,10 +165,10 @@ fn read(path: &Path, limits: Limits, away: &dyn Fn(&fs::Metadata) -> bool) -> Pr
         .read_to_end(&mut buf)
     {
         // a picture, when the preview asks: read on from the same handle
-        Ok(_) => match crate::picture::sniff(&buf).filter(|_| crate::picture::wanted()) {
-            Some(format) => {
+        Ok(_) => match crate::picture::sniff(&buf).zip(crate::picture::wanted()) {
+            Some((format, dropped)) => {
                 let caps = &crate::picture::Caps::DEFAULT;
-                crate::picture::load(buf, &file, format, meta.len(), caps)
+                crate::picture::load(buf, &file, format, meta.len(), caps, &dropped)
             }
             None => classify_with(&buf, meta.len(), limits),
         },

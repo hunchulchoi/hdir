@@ -1,8 +1,9 @@
 //! Picture files in the preview, drawn with half blocks (HDIR-183).
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use image::metadata::Orientation;
@@ -179,6 +180,8 @@ pub enum Refused {
     Unreadable,
     /// Not now: too little memory is free.
     NoRoom,
+    /// Nobody waits for it any more: the cursor went on.
+    Dropped,
 }
 
 /// What the preview says of a picture that is not shown. The reason goes
@@ -194,6 +197,8 @@ pub fn note(format: Format, size: u64, why: Refused) -> String {
             "남은 메모리가 적어 그림을 보여 주지 않음",
             "too little free memory to show the picture",
         ),
+        // (its answer is not looked at)
+        Refused::Dropped => t("그만둠", "stopped"),
     };
     format!("{why} · {} · {}", format.name(), human_size(size))
 }
@@ -208,9 +213,21 @@ fn one_at_a_time<T>(decoding: impl FnOnce() -> Result<T, Refused>) -> Result<T, 
         .unwrap_or(Err(Refused::Unreadable))
 }
 
-/// Decode the file in `bytes` (blocking: run it on a worker).
-pub fn decode(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Picture, Refused> {
-    one_at_a_time(|| decode_now(bytes, format, size, caps))
+/// Decode the file in `bytes` (blocking: run it on a worker). One that is
+/// `dropped` while others are decoded leaves the line.
+pub fn decode(
+    bytes: &[u8],
+    format: Format,
+    size: u64,
+    caps: &Caps,
+    dropped: &AtomicBool,
+) -> Result<Picture, Refused> {
+    one_at_a_time(|| {
+        if dropped.load(Ordering::SeqCst) {
+            return Err(Refused::Dropped);
+        }
+        decode_now(bytes, format, size, caps)
+    })
 }
 
 fn refused(e: image::ImageError) -> Refused {
@@ -233,9 +250,9 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
         return Err(Refused::TooBig);
     }
     // next to its pixels a decoder may keep a second canvas (GIF, WebP) or the
-    // coefficients of a progressive JPEG, six bytes a pixel; half of what is
-    // free is left alone
-    let need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6;
+    // coefficients of a progressive JPEG, six bytes a pixel, and there is the
+    // file itself; half of what is free is left alone
+    let need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6 + bytes.len() as u64;
     if (caps.free)().is_some_and(|free| need > free / 2) {
         return Err(Refused::NoRoom);
     }
@@ -317,52 +334,63 @@ fn shrink(from: (u32, u32), to: (u32, u32), get: impl Fn(u32, u32) -> [u8; 4]) -
 
 /// The preview of a picture file: `head` is what was read of it, `rest` the
 /// same handle, which goes on from there.
-pub fn load(head: Vec<u8>, rest: impl Read, format: Format, size: u64, caps: &Caps) -> Preview {
+pub fn load(
+    head: Vec<u8>,
+    rest: impl Read,
+    format: Format,
+    size: u64,
+    caps: &Caps,
+    dropped: &AtomicBool,
+) -> Preview {
     let too_big = || Preview::Info(note(format, size, Refused::TooBig));
     if size > caps.max_file {
         return too_big();
     }
+    if dropped.load(Ordering::SeqCst) {
+        return Preview::Error(note(format, size, Refused::Dropped));
+    }
     let mut bytes = head;
     // one more than allowed tells a file that grew
     let room = (caps.max_file + 1).saturating_sub(bytes.len() as u64);
+    // (as long as the file, not the double that growing would end with; one
+    // byte more lets the reader see the end)
+    let more = (size + 1).saturating_sub(bytes.len() as u64).min(room);
+    bytes.reserve_exact(more as usize);
     if let Err(e) = rest.take(room).read_to_end(&mut bytes) {
         return Preview::Error(e.to_string());
     }
     if bytes.len() as u64 > caps.max_file {
         return too_big();
     }
-    match decode(&bytes, format, size, caps) {
+    match decode(&bytes, format, size, caps, dropped) {
         Ok(p) => Preview::Picture(Arc::new(p)),
-        // an error is not kept: the next look may find more memory
-        Err(why @ Refused::NoRoom) => Preview::Error(note(format, size, why)),
+        // an error is not kept: the next look may do better
+        Err(why @ (Refused::NoRoom | Refused::Dropped)) => Preview::Error(note(format, size, why)),
         Err(why) => Preview::Info(note(format, size, why)),
     }
 }
 
 thread_local! {
-    static ASKED: Cell<bool> = const { Cell::new(false) };
+    static ASKED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-/// Whether the read on this thread wants pictures (see [`asked`]).
-pub fn wanted() -> bool {
-    ASKED.with(Cell::get)
+/// Whether the read on this thread wants pictures (see [`asked_if`]), and the
+/// flag that is set once nobody waits for the answer.
+pub fn wanted() -> Option<Arc<AtomicBool>> {
+    ASKED.with(|a| a.borrow().clone())
 }
 
-/// Run `read` with picture files shown as pictures. Only the preview workers
-/// ask: every other read of a file stays as it is.
-pub fn asked<R>(read: impl FnOnce() -> R) -> R {
-    asked_if(true, read)
-}
-
-/// [`asked`] when `on`, as `read` alone when not.
-pub fn asked_if<R>(on: bool, read: impl FnOnce() -> R) -> R {
-    struct Back(bool);
+/// Run `read` with picture files shown as pictures when `on`, as `read` alone
+/// when not. Only the preview workers ask: every other read of a file stays as
+/// it is.
+pub fn asked_if<R>(on: bool, dropped: &Arc<AtomicBool>, read: impl FnOnce() -> R) -> R {
+    struct Back(Option<Arc<AtomicBool>>);
     impl Drop for Back {
         fn drop(&mut self) {
-            ASKED.with(|a| a.set(self.0));
+            ASKED.with(|a| a.replace(self.0.take()));
         }
     }
-    let _back = Back(ASKED.with(|a| a.replace(on)));
+    let _back = Back(ASKED.with(|a| a.replace(on.then(|| Arc::clone(dropped)))));
     read()
 }
 
