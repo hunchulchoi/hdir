@@ -1,17 +1,23 @@
 //! HDIR-487: the leader menu of the window of the plugins. The runner is the
 //! fake of `plugin_place_tests`; nothing is started.
 
-use super::plugin_place_tests::{STORE, Setup, hit, screen, selected, settle, setup_with, store};
+use super::plugin_place_tests::{
+    Clip, STORE, Setup, hit, screen, selected, settle, setup_with, store,
+};
 use super::*;
 use crate::leader::Cmd;
 use crate::toolwin::Kind;
 
 /// `\` and the letters after it.
-fn menu(s: &mut Setup, keys: &str) {
+fn menu_now(s: &mut Setup, keys: &str) {
     press(&mut s.app, KeyCode::Char('\\'));
     for c in keys.chars() {
         press(&mut s.app, KeyCode::Char(c));
     }
+}
+
+fn menu(s: &mut Setup, keys: &str) {
+    menu_now(s, keys);
     settle(&mut s.app);
 }
 
@@ -102,6 +108,7 @@ fn the_list_of_actions_opens_on_a_place_as_well() {
 #[test]
 fn the_list_of_actions_never_runs_the_only_one() {
     let one = STORE.replacen("[[actions]]\nkey = \"u\"", "[[other]]\nkey = \"u\"", 1);
+    assert_eq!(one.matches("[[actions]]").count(), 1);
     let mut s = setup_with(&one);
     menu(&mut s, "a");
     assert!(choosing(&s), "{}", said(&s));
@@ -121,6 +128,9 @@ fn where_text_is_typed_or_an_action_chosen_the_key_opens_nothing() {
     assert!(choosing(&s));
     press(&mut s.app, KeyCode::Char('\\'));
     assert!(s.app.leader.is_none() && choosing(&s));
+    // and the next one is the list's
+    press(&mut s.app, KeyCode::Esc);
+    assert!(!choosing(&s), "{}", said(&s));
 }
 
 #[test]
@@ -171,9 +181,12 @@ fn a_key_that_needs_a_row_says_why_there_is_none() {
     press(&mut s.app, KeyCode::Enter);
     press(&mut s.app, KeyCode::Char('w'));
     let now = said(&s);
+    menu_now(&mut s, "a");
+    let listed = choosing(&s);
     s.tree.held.lock().unwrap().clear();
     settle(&mut s.app);
     assert!(now.contains("읽는 중"), "{now}");
+    assert!(!listed, "nothing is known of the place yet");
     assert!(s.tree.actions().is_empty());
 }
 
@@ -192,4 +205,38 @@ fn the_held_letter_of_an_entry_is_no_key_of_the_plugin() {
     super::job_window::advance(1000);
     hit(&mut s.app, KeyCode::Char('a'));
     assert_eq!(s.tree.actions(), [["get", "--", "a.txt"]]);
+}
+
+#[test]
+fn y_of_the_menu_copies_the_row() {
+    let mut s = store();
+    let clip = std::sync::Arc::new(Clip::default());
+    s.app.clip_runner = clip.clone();
+    s.app.clip_env.os =
+        crate::clipboard::os_command(crate::clipboard::Platform::Mac, false, false, |_| true);
+    menu_now(&mut s, "y");
+    super::job_window::tick_until(&mut s.app, "the clipboard", |a| {
+        !a.clip_busy.load(std::sync::atomic::Ordering::SeqCst) && !clip.0.lock().unwrap().is_empty()
+    });
+    assert_eq!(*clip.0.lock().unwrap(), ["a.txt"]);
+}
+
+#[test]
+fn the_menu_can_be_changed_in_the_config() {
+    let mut s = store();
+    let keys = "[keys.leader_plugin]\nz = \"failure_log\"\na = \"none\"\n";
+    let cfg = tempfile::tempdir().unwrap();
+    fs::write(cfg.path().join("config.toml"), keys).unwrap();
+    let mut other = App::new(cfg.path().to_path_buf(), cfg.path().to_path_buf());
+    other.configure(Some(cfg.path().to_path_buf()), None);
+    assert_eq!(other.settings.warnings, Vec::<String>::new());
+    s.app.settings.leader = other.settings.leader.clone();
+    menu(&mut s, "a");
+    assert!(
+        !choosing(&s) && said(&s).contains("없는 키"),
+        "{}",
+        said(&s)
+    );
+    menu(&mut s, "z");
+    assert_eq!(s.app.tool_window(), Some(Kind::FailureLog));
 }

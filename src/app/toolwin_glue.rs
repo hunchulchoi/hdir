@@ -450,13 +450,13 @@ impl App {
                 && !way.is_empty()
                 && self.settings.leader.is_leader(c)
                 && !self.pane_typing()
+                // (the list of a plugin's actions is over the window)
+                && !self.plugin.as_ref().is_some_and(PluginPane::choosing)
             {
                 self.tool_lead = Some(0);
                 // a window with a menu opens it, as before; the Git diff
                 // has none either
-                let choosing = self.plugin.as_ref().is_some_and(PluginPane::choosing);
                 if self.compare.is_some()
-                    || choosing
                     || matches!(
                         self.tool_window(),
                         Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog)

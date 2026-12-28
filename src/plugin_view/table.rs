@@ -305,14 +305,9 @@ impl Table {
     /// Enter on a row: the only action at once, else the list of them. With
     /// no row, those that need none.
     pub fn enter(&mut self) -> Option<Chosen> {
-        let row = self.row();
-        // (nothing is known of a list that is still being read)
-        if row.is_none() && self.listing.is_none() && self.reading() {
-            return None;
-        }
         if let [only] = self.actions.as_slice() {
-            let fits = row.is_some() || !only.needs_row();
-            return fits.then(|| self.order(only, &self.at, row));
+            let fits = !self.fitting().is_empty();
+            return fits.then(|| self.order(only, &self.at, self.row()));
         }
         self.list_actions();
         None
@@ -321,6 +316,10 @@ impl Table {
     /// The actions that can be done here: without a row, those that need none.
     pub fn fitting(&self) -> Vec<Action> {
         let row = self.row().is_some();
+        // (nothing is known of a list that is still being read)
+        if !row && self.listing.is_none() && self.reading() {
+            return Vec::new();
+        }
         let fits = |a: &&Action| row || !a.needs_row();
         self.actions.iter().filter(fits).cloned().collect()
     }

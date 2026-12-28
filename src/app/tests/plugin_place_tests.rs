@@ -467,7 +467,7 @@ fn the_hint_says_that_enter_goes_into_a_place() {
 }
 
 #[derive(Default)]
-struct Clip(Mutex<Vec<String>>);
+pub(super) struct Clip(pub(super) Mutex<Vec<String>>);
 
 impl ClipRunner for Clip {
     fn run(&self, _: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
