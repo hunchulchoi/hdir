@@ -7,6 +7,10 @@ use crate::tree::Part;
 /// threads).
 pub(super) const TREE_READERS: usize = 4;
 
+/// How long the cursor must rest on a Favorite/Recent place before passive
+/// tree sync reads folders (avoids disk/network reads while scrolling).
+pub(super) const TREE_SYNC_DELAY: Duration = Duration::from_millis(200);
+
 /// Folders of an expand-all applied per tick (the UI never gets a flood).
 /// Counted in folders: a walker may send one folder per batch.
 pub(super) const TREE_WALK_FOLDERS: usize = 512;
@@ -37,6 +41,7 @@ impl App {
         self.tree_gen += 1;
         // what an earlier tree still waits for is no longer wanted
         self.tree_queue.clear();
+        self.cancel_tree_sync();
         self.tree_note = None;
         let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
         self.track_history();
@@ -312,6 +317,84 @@ impl App {
         }
     }
 
+    /// Schedule passive tree sync after the cursor rests on a Favorite/Recent
+    /// place for [`TREE_SYNC_DELAY`] (boxed mode only). Replaces any pending
+    /// queued sync reads and clears their `Loading` marks.
+    pub(super) fn schedule_tree_sync(&mut self) {
+        let on_place = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.is_boxed() && !t.search_active() && t.part() != Part::Tree);
+        if !on_place {
+            self.cancel_tree_sync();
+            return;
+        }
+        let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+        if !dropped.is_empty()
+            && let Some(t) = self.tree.as_mut()
+        {
+            t.cancel_loading(&dropped);
+        }
+        let now = (self.mono)();
+        self.tree_sync_due = Some((now + TREE_SYNC_DELAY, now));
+    }
+
+    /// Cancel any pending hover-sync timer and queued reads, clearing their
+    /// `Children::Loading` marks so no folder stays stuck on "Loading…".
+    pub(super) fn cancel_tree_sync(&mut self) {
+        self.tree_sync_due = None;
+        let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+        if !dropped.is_empty()
+            && let Some(t) = self.tree.as_mut()
+        {
+            t.cancel_loading(&dropped);
+        }
+    }
+
+    /// Take over any open folders without a listing into the normal tree
+    /// readers when focus moves from Favorites/Recent into the tree.
+    pub(super) fn finish_tree_sync_into_tree(&mut self) {
+        self.cancel_tree_sync();
+        if let Some(t) = self.tree.as_mut() {
+            let wanted = t.wanted();
+            self.read_tree(wanted);
+        }
+    }
+
+    /// Start at most one background reader for passive place hover-sync.
+    /// Undownloaded cloud folders are skipped without reading so the OS never
+    /// triggers a download.
+    fn pump_tree_sync(&mut self) {
+        if self.tree_sync_running {
+            return;
+        }
+        let Some(dir) = self.tree_sync_queue.pop_front() else {
+            return;
+        };
+        let hidden = self.active_panel().show_hidden;
+        let (tx, generation) = (self.tree_sync_tx.clone(), self.tree_gen);
+        let read = Arc::clone(&self.tree_reader);
+        let at = dir.clone();
+        let started = std::thread::Builder::new()
+            .name("hdir-tree-sync".into())
+            .spawn(move || {
+                let r = if crate::cloud::path_not_downloaded(&at) {
+                    Err(crate::cloud::not_downloaded_note(true))
+                } else {
+                    read(&at, hidden)
+                };
+                let _ = tx.send((generation, at, r));
+            });
+        match started {
+            Ok(_) => self.tree_sync_running = true,
+            Err(e) => {
+                if let Some(t) = self.tree.as_mut() {
+                    t.loaded(&dir, Err(e.to_string()));
+                }
+            }
+        }
+    }
+
     /// Close the tree: what it still reads or waits for is dropped, and
     /// listings still on their way are void.
     fn close_tree(&mut self) {
@@ -320,6 +403,7 @@ impl App {
         self.tree = None;
         self.tree_gen += 1;
         self.tree_queue.clear();
+        self.cancel_tree_sync();
         self.tree_note = None;
     }
 
@@ -490,7 +574,38 @@ impl App {
                 changed = true;
             }
         }
+        while let Ok((generation, dir, result)) = self.tree_sync_rx.try_recv() {
+            self.tree_sync_running = false;
+            if generation != self.tree_gen {
+                continue;
+            }
+            if let Some(t) = self.tree.as_mut().filter(|t| t.is_expanded(&dir)) {
+                t.loaded(&dir, result);
+                changed = true;
+            }
+        }
+        if let Some((due, since)) = self.tree_sync_due {
+            let now = (self.mono)();
+            if now >= due || now < since {
+                self.tree_sync_due = None;
+                let dropped: Vec<PathBuf> = self.tree_sync_queue.drain(..).collect();
+                if let Some(t) = self.tree.as_mut() {
+                    if !dropped.is_empty() {
+                        t.cancel_loading(&dropped);
+                    }
+                    if t.is_boxed()
+                        && !t.search_active()
+                        && t.part() != Part::Tree
+                        && let Some(reads) = t.sync_place()
+                    {
+                        self.tree_sync_queue = reads.into();
+                        changed = true;
+                    }
+                }
+            }
+        }
         self.pump_tree();
+        self.pump_tree_sync();
         // rows came or went: the search sees them, once per tick
         if changed && let Some(t) = self.tree.as_mut().filter(|t| t.search_active()) {
             t.search_refresh();
@@ -615,6 +730,10 @@ impl App {
             self.handle_tree_search_key(key);
             return;
         }
+        let before_place = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.selected_place_path().map(Path::to_path_buf));
         let Some(action) = self.settings.keymap.lookup(Context::Tree, &key) else {
             // the keys the headings of the two lists name
             let (part, none) = match self.settings.keymap.lookup(Context::Panel, &key) {
@@ -630,6 +749,9 @@ impl App {
             };
             let there = self.tree.as_mut().is_some_and(|t| t.enter_part(part));
             self.tree_note = (!there).then(|| none.to_string());
+            if there {
+                self.schedule_tree_sync();
+            }
             return;
         };
         self.tree_note = None;
@@ -644,7 +766,12 @@ impl App {
             Action::PageDown => tree.move_by(page),
             Action::Home => tree.home(),
             Action::End => tree.end(),
-            Action::SwitchPanel if tree.has_places() => tree.next_part(),
+            Action::SwitchPanel if tree.has_places() => {
+                tree.next_part();
+                if tree.part() == Part::Tree {
+                    self.finish_tree_sync_into_tree();
+                }
+            }
             Action::SwitchPanel => {
                 self.tree_note = Some(
                     crate::i18n::t(
@@ -654,25 +781,34 @@ impl App {
                     .to_string(),
                 );
             }
-            Action::Expand if tree.part() != Part::Tree => match tree.show_place() {
-                Some(wanted) => self.read_tree(wanted),
-                None => {
-                    self.tree_note = Some(
-                        crate::i18n::t(
-                            "다른 드라이브의 폴더라 이 트리에는 없음 (Enter로 이동)",
-                            "On another drive, not in this tree (Enter goes there)",
-                        )
-                        .to_string(),
-                    );
+            Action::Expand if tree.part() != Part::Tree => {
+                self.cancel_tree_sync();
+                let Some(tree) = self.tree.as_mut() else {
+                    return;
+                };
+                match tree.show_place() {
+                    Some(wanted) => self.read_tree(wanted),
+                    None => {
+                        self.tree_note = Some(
+                            crate::i18n::t(
+                                "다른 드라이브의 폴더라 이 트리에는 없음 (Enter로 이동)",
+                                "On another drive, not in this tree (Enter goes there)",
+                            )
+                            .to_string(),
+                        );
+                    }
                 }
-            },
+            }
             Action::Expand => {
                 let wanted = tree.expand();
                 self.read_tree(wanted);
             }
             Action::Collapse => tree.collapse(),
             Action::Parent => tree.go_parent(),
-            Action::Search => tree.search_open(),
+            Action::Search => {
+                tree.search_open();
+                self.cancel_tree_sync();
+            }
             Action::ExpandAll => match tree.all_target() {
                 Some(dir) => self.start_walk(dir),
                 None => self.tree_note = Some(Self::all_needs_a_folder()),
@@ -709,6 +845,17 @@ impl App {
                 None => self.close_tree(),
             },
             _ => {}
+        }
+        let after_place = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.selected_place_path().map(Path::to_path_buf));
+        if after_place != before_place {
+            if after_place.is_some() {
+                self.schedule_tree_sync();
+            } else {
+                self.finish_tree_sync_into_tree();
+            }
         }
     }
 
