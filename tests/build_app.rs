@@ -62,6 +62,12 @@ fn the_script_builds_a_signed_bundle() {
     }
     fs::remove_file(app.join("Contents/stale")).unwrap();
 
+    // the font in the program goes with its license
+    assert_eq!(
+        fs::read(app.join("Contents/Resources/D2Coding-OFL.txt")).unwrap(),
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/OFL.txt")).unwrap()
+    );
+
     for (key, value) in [
         ("CFBundleExecutable", "hdir-gui"),
         ("CFBundleIdentifier", "io.github.hunchulchoi.hdir"),

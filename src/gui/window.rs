@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ab_glyph::FontVec;
 use anyhow::{Context, anyhow};
 use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
@@ -20,8 +19,8 @@ use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::ending::{QuitFrom, Session, quit_asked};
-use super::font::{self, FONT_ENV, FontChoice};
-use super::fontset::{self, FontSet};
+use super::font::{self, FONT_ENV};
+use super::fontset::{self, FontSet, MainFonts};
 use super::fontwalk;
 use super::grid::{self, CellSize};
 use super::icon;
@@ -46,28 +45,28 @@ const TICK: Duration = Duration::from_millis(50);
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 
 /// The fonts read and parsed (the renderer owns them from then on).
-pub type LoadedFonts = FontChoice<FontVec>;
+pub struct LoadedFonts {
+    main: MainFonts,
+    /// The installed fonts to read when a character is missing from `main`.
+    lazy: Vec<PathBuf>,
+}
 
-/// Find and read the fonts (blocking file reads, once, before the window).
-/// The files are read, not memory-mapped: a mapping needs `unsafe` and breaks
-/// when the file changes underneath, and the fonts are a few MB.
+/// Read the fonts (once, before the window). A file the user named is read,
+/// not memory-mapped: a mapping needs `unsafe` and breaks when the file changes
+/// underneath.
 pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let env = |k: &str| std::env::var(k).ok();
+    let mut warn = note;
+    // (set to nothing is not set)
+    let custom = env(FONT_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let main = fontset::load_main(custom.as_deref(), &fontset::read_file, &mut warn)
+        .map_err(|why| anyhow!(why))?;
     let os = font::Os::current();
     let home = env("HOME").map(PathBuf::from);
     let roots = font::font_dirs(os, &env, home.as_deref());
-    let mut warn = note;
     let dirs = fontwalk::search_folders(os, &roots, &mut warn);
-    let custom = env(FONT_ENV).map(PathBuf::from);
-    fontset::load_choice(
-        os,
-        &dirs,
-        custom.as_deref(),
-        &fontwalk::finder(os),
-        &fontset::read_file,
-        &mut warn,
-    )
-    .ok_or_else(|| anyhow!(font::not_found_message(os, &roots)))
+    let lazy = font::fallback_files(os, &dirs, &fontwalk::finder(os));
+    Ok(LoadedFonts { main, lazy })
 }
 
 /// A line for stderr: unlike `eprintln!`, no panic when nobody can read it
@@ -350,8 +349,8 @@ impl Gui<'_> {
         }
         let fonts = self.fonts.take().context("the fonts were already used")?;
         let mut set = FontSet::from_fonts(
-            fonts.regular,
-            fonts.bold,
+            fonts.main.regular,
+            fonts.main.bold,
             grid::font_px(self.font, window.scale_factor()),
         )?;
         if !fonts.lazy.is_empty() {
