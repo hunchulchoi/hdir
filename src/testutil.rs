@@ -332,6 +332,15 @@ pub fn write_script(path: &std::path::Path, text: &str) {
     written.unwrap();
 }
 
+/// Makes a file this process wrote a script that a test can run: the same
+/// text in a new file, written the way of [`write_script`].
+#[cfg(unix)]
+pub fn make_script(path: &std::path::Path) {
+    let text = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    write_script(path, &text);
+}
+
 /// Runs `ssh ... -- host CMD` as `sh -c CMD` on this machine (with `HOME`
 /// set) and `scp` as a file copy (uploads and downloads; source names must
 /// not need SFTP glob escaping), so remote scripts can be exercised for real.

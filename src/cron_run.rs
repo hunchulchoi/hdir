@@ -1862,13 +1862,12 @@ esac
     #[cfg(unix)]
     impl ShServer {
         fn new(tab: Option<&[u8]>) -> Arc<Self> {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
             std::fs::create_dir(dir.path().join("t 'mp 한")).unwrap();
             let fake = bin.join("crontab");
-            std::fs::write(
+            crate::testutil::write_script(
                 &fake,
                 "#!/bin/sh
 case $1 in
@@ -1881,9 +1880,7 @@ case $1 in
      cat \"$1\" > \"$FAKE_TAB\" ;;
 esac
 ",
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let s = Self {
                 dir,
                 cut: Default::default(),
@@ -2092,7 +2089,6 @@ esac
     #[cfg(unix)]
     #[test]
     fn a_split_that_came_out_short_installs_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // a `head` (the old part) or `tail` (the new one) that gives too little
         for tool in ["head", "tail"] {
@@ -2102,8 +2098,7 @@ esac
             let script = format!(
                 "#!/bin/sh\nfor a; do case $a in */hdir-cron.*/in) exit 0;; esac; done\nexec /usr/bin/{tool} \"$@\"\n"
             );
-            std::fs::write(&fake, script).unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&fake, &script);
             let e = remote_put(&s, dir.path(), b"b\n", false).unwrap_err();
             assert!(matches!(e, WriteError::Install(_)), "{tool}: {e:?}");
             assert_eq!((s.tab().unwrap(), s.left()), (b"a\n".to_vec(), 0), "{tool}");
@@ -2114,7 +2109,6 @@ esac
     /// fake use, and `sha256sum` as `hash` says (`None`: there is none).
     #[cfg(unix)]
     fn without_cmp(s: &ShServer, hash: Option<&str>) {
-        use std::os::unix::fs::PermissionsExt;
         let find = |name: &str| {
             std::env::var_os("PATH")
                 .iter()
@@ -2144,8 +2138,7 @@ esac
         };
         if let Some(script) = script {
             let path = tools.join("sha256sum");
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&path, &script);
         }
         *s.tools.lock().unwrap() = Some(tools);
     }

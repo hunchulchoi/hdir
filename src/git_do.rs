@@ -1269,11 +1269,7 @@ mod tests {
             "#!/bin/sh\necho x > hooked\n",
         );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let hook = d.join(".git/hooks/post-index-change");
-            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::testutil::make_script(&d.join(".git/hooks/post-index-change"));
         write(d, "a", "word\n");
         let index = std::fs::read(d.join(".git/index")).unwrap();
         let first = order(d, Verb::Stage, Section::Changed, &["a"]);

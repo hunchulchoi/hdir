@@ -1104,11 +1104,7 @@ mod tests {
     fn hook(at: &Path, name: &str, text: &str) {
         write(at, name, text);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let run = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(at.join(name), run).unwrap();
-        }
+        crate::testutil::make_script(&at.join(name));
     }
 
     #[test]

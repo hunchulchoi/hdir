@@ -3682,7 +3682,6 @@ config get registry";
     #[cfg(unix)]
     #[test]
     fn npm_finds_the_node_beside_it() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // a name that no computer has in its `PATH`
         let files = [
@@ -3691,8 +3690,7 @@ config get registry";
         ];
         for (name, text) in files {
             let file = dir.path().join(name);
-            std::fs::write(&file, text).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&file, text);
         }
         let r = LocalRunner::with_dirs(vec![dir.path().to_path_buf()]);
         let argv = words(&["npm", "root", "-g"]);
