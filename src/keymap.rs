@@ -195,7 +195,8 @@ pub enum Action {
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
     CopyPath,
-    /// Pack the selection (or cursor entry) into a .zip or .tar.gz archive (Alt+F5).
+    /// Pack the selection (or cursor entry) into a .zip, .tar.gz or .7z archive
+    /// (Alt+F5).
     Pack,
     /// Unpack the archive files chosen into folders, without opening them.
     Unpack,

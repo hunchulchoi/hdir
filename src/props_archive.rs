@@ -111,7 +111,7 @@ pub fn stats_limited(
     cap: usize,
     stream_cap: u64,
 ) -> Result<Stats, String> {
-    let packed = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let packed = crate::archive_io::packed_len(path, kind)?;
     if kind == Kind::Zip {
         // the whole central directory is parsed: look at its size first
         let mut f = crate::archive_io::open_regular(path)?;
@@ -436,5 +436,26 @@ mod tests {
         idx.add(1, &raw("f", NodeKind::File, 7));
         let s = stats_of(&idx, 100);
         assert_eq!((s.files, s.links, s.total), (1, 1, 7));
+    }
+
+    #[test]
+    fn the_numbers_of_a_7z_and_an_egg() {
+        for (name, kind, files, folders, links) in [
+            ("solid.7z", Kind::SevenZ, 4, 1, 1),
+            ("plain.egg", Kind::Egg, 4, 1, 0),
+        ] {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/archives")
+                .join(name);
+            assert_eq!(kind_of(&p), Some(kind));
+            let s = stats(&p, kind).unwrap();
+            assert_eq!(
+                (s.files, s.folders, s.links),
+                (files, folders, links),
+                "{name}"
+            );
+            assert!(s.compressed);
+            assert_eq!(s.packed, std::fs::metadata(&p).unwrap().len());
+        }
     }
 }

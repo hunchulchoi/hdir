@@ -17,6 +17,8 @@ pub const MAX_ENTRIES: usize = 200_000;
 /// An entry (or a tar stream) that grows past this many bytes per packed
 /// byte is refused as a zip bomb ...
 pub const MAX_RATIO: u64 = 1000;
+/// The same for 7z and EGG: LZMA packs zeros about 7000 to 1.
+pub const MAX_RATIO_LZMA: u64 = 10_000;
 /// ... once it is over this size (small files may pack as well as they like).
 pub const RATIO_FLOOR: u64 = 1 << 20;
 
@@ -29,16 +31,52 @@ pub enum Kind {
     Zip,
     Tar,
     TarGz,
+    SevenZ,
+    /// ALZip's format, also split in `.vol1.egg`, `.vol2.egg`, ... Opened and
+    /// unpacked only.
+    Egg,
 }
 
 /// The archive format to create for `name`, or `None` when unsupported.
-/// Supports `.zip`, `.tar.gz`, and `.tgz`.
+/// Supports `.zip`, `.tar.gz`, `.tgz` and `.7z`.
 pub fn pack_kind_of(name: &str) -> Option<Kind> {
     match kind_of(name) {
-        Some(Kind::Zip) => Some(Kind::Zip),
-        Some(Kind::TarGz) => Some(Kind::TarGz),
-        Some(Kind::Tar) | None => None,
+        kind @ Some(Kind::Zip | Kind::TarGz | Kind::SevenZ) => kind,
+        Some(Kind::Tar | Kind::Egg) | None => None,
     }
+}
+
+/// `name` of a volume of a split EGG (`x.vol2.egg`) taken apart: what is
+/// before the number, the number's digits, and the ending.
+fn volume_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let dot = name.len().checked_sub(4)?;
+    let ext = name.get(dot..)?;
+    if !ext.eq_ignore_ascii_case(".egg") {
+        return None;
+    }
+    let base = &name[..dot];
+    let digits = base.len() - base.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (head, number) = base.split_at(base.len() - digits);
+    let mark = head.get(head.len().checked_sub(4)?..)?;
+    let named = head.len() > 4 && mark.eq_ignore_ascii_case(".vol");
+    (named && number.bytes().any(|b| b != b'0')).then_some((head, number, ext))
+}
+
+/// Which volume of a split EGG `name` is, counted from 1.
+pub fn volume_of(name: &str) -> Option<u32> {
+    volume_parts(name)?.1.parse().ok()
+}
+
+/// The name of volume `n` of the set the volume `name` is in, spelled (and
+/// padded with zeros) as `name` is.
+pub fn volume_name(name: &str, n: u32) -> Option<String> {
+    let (head, number, ext) = volume_parts(name)?;
+    let width = if number.starts_with('0') {
+        number.len()
+    } else {
+        1
+    };
+    Some(format!("{head}{n:0width$}{ext}"))
 }
 
 /// Suggest an archive filename (always ending in `.zip`) for `sources` in `cwd`.
@@ -70,9 +108,33 @@ pub fn kind_of(name: &str) -> Option<Kind> {
         Some(Kind::TarGz)
     } else if plain(".tar") {
         Some(Kind::Tar)
+    } else if plain(".7z") {
+        Some(Kind::SevenZ)
+    } else if plain(".egg") {
+        Some(Kind::Egg)
     } else {
         None
     }
+}
+
+/// `paths` with each split set named once, by the first of its volumes
+/// among them: it is unpacked whole from any of them.
+pub fn one_of_each_set(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let set_of = |p: &Path| {
+        let name = p.file_name()?.to_string_lossy();
+        Some((volume_name(&name, 1)?, volume_of(&name)?))
+    };
+    let mut firsts: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    for p in &paths {
+        if let Some((first, n)) = set_of(p) {
+            let least = firsts.entry(p.with_file_name(first)).or_insert(n);
+            *least = n.min(*least);
+        }
+    }
+    paths.retain(|p| {
+        set_of(p).is_none_or(|(first, n)| firsts.get(&p.with_file_name(first)) == Some(&n))
+    });
+    paths
 }
 
 /// What the folder an archive is unpacked into is called (HDIR-435): its
@@ -83,9 +145,14 @@ pub fn unpack_stem(name: &str, windows: bool) -> String {
         let tail = name.get(at..)?;
         tail.eq_ignore_ascii_case(ext).then(|| &name[..at])
     };
-    let mut stem = [".tar.gz", ".tgz", ".tar", ".zip"]
-        .into_iter()
-        .find_map(cut)
+    // a volume of a split EGG: the set's name
+    let volume = volume_parts(name).map(|(head, _, _)| &head[..head.len() - 4]);
+    let mut stem = volume
+        .or_else(|| {
+            [".tar.gz", ".tgz", ".tar", ".zip", ".7z", ".egg"]
+                .into_iter()
+                .find_map(cut)
+        })
         .unwrap_or(name);
     if windows {
         stem = stem.trim_end_matches(['.', ' ']);
@@ -1235,5 +1302,67 @@ mod tests {
         // when that is its name, and is made inside when it is not
         assert_eq!(top(&["a/"], "a", "a"), (owned(&["a"]), vec![]));
         assert_eq!(top(&["a/"], "c", "a"), (vec![], owned(&["a"])));
+    }
+
+    #[test]
+    fn seven_zip_and_egg_names_are_archives() {
+        assert_eq!(kind_of("a.7z"), Some(Kind::SevenZ));
+        assert_eq!(kind_of("한 글.7Z"), Some(Kind::SevenZ));
+        assert_eq!(kind_of("A.EGG"), Some(Kind::Egg));
+        assert_eq!(kind_of("a.vol2.egg"), Some(Kind::Egg));
+        for name in [".7z", ".egg", "a.7z.txt", "egg"] {
+            assert_eq!(kind_of(name), None, "{name}");
+        }
+        assert_eq!(pack_kind_of("a.7z"), Some(Kind::SevenZ));
+        assert_eq!(pack_kind_of("a.egg"), None, "only opened");
+    }
+
+    #[test]
+    fn the_folder_of_a_7z_or_egg_drops_the_ending_and_the_volume() {
+        for (name, stem) in [
+            ("a.7z", "a"),
+            ("it's 한 글.7Z", "it's 한 글"),
+            ("a.egg", "a"),
+            ("a.vol1.egg", "a"),
+            ("a.b.VOL12.EGG", "a.b"),
+            ("vol1.egg", "vol1"),
+            (".vol1.egg", ".vol1"),
+        ] {
+            assert_eq!(unpack_stem(name, false), stem, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_volume_has_a_number_and_siblings() {
+        assert_eq!(volume_of("x.vol2.egg"), Some(2));
+        assert_eq!(volume_of("한 글.VOL02.EGG"), Some(2));
+        for name in ["x.egg", "x.vol.egg", "x.vol0.egg", "x.vol2.zip", "vol2.egg"] {
+            assert_eq!(volume_of(name), None, "{name}");
+        }
+        assert_eq!(volume_name("x.vol2.egg", 1).as_deref(), Some("x.vol1.egg"));
+        assert_eq!(
+            volume_name("한 글.Vol09.Egg", 10).as_deref(),
+            Some("한 글.Vol10.Egg")
+        );
+        assert_eq!(
+            volume_name("x.vol02.egg", 1).as_deref(),
+            Some("x.vol01.egg")
+        );
+        assert_eq!(volume_name("x.egg", 1), None);
+    }
+
+    #[test]
+    fn a_set_chosen_by_several_volumes_is_taken_once() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let chosen = paths(&[
+            "/a/s.vol3.egg",
+            "/a/s.vol2.egg",
+            "/b/s.vol2.egg",
+            "/a/t.egg",
+        ]);
+        assert_eq!(
+            one_of_each_set(chosen),
+            paths(&["/a/s.vol2.egg", "/b/s.vol2.egg", "/a/t.egg"])
+        );
     }
 }

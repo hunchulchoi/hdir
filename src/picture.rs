@@ -60,7 +60,7 @@ impl Caps {
 /// Free memory on Linux, the container's own limit counted in: there a program
 /// that asks for more than there is gets killed. Elsewhere the system pages.
 #[cfg(target_os = "linux")]
-fn free_memory() -> Option<u64> {
+pub(crate) fn free_memory() -> Option<u64> {
     let mut sys = sysinfo::System::new().ok()?;
     sys.refresh_memory();
     let group = sys.cgroup_limits().map(|c| (c.total_memory, c.rss));
@@ -78,7 +78,7 @@ fn left(available: u64, group: Option<(u64, u64)>) -> u64 {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn free_memory() -> Option<u64> {
+pub(crate) fn free_memory() -> Option<u64> {
     None
 }
 

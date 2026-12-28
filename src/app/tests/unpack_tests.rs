@@ -234,7 +234,7 @@ fn a_failed_unpack_keeps_the_selection() {
 fn what_is_not_an_archive_of_this_computer_is_refused_with_its_reason() {
     with_lang(Lang::Ko, || {
         let (_t, mut app, ..) = env();
-        let not = |n: &str| format!("압축 파일이 아님: {n} (.zip .tar .tar.gz .tgz만)");
+        let not = |n: &str| format!("압축 파일이 아님: {n} (.zip .tar .tar.gz .tgz .7z .egg만)");
         cursor_to(&mut app, "note.txt");
         assert_eq!(refused(&mut app), not("note.txt"));
         cursor_to(&mut app, "x.zip");
