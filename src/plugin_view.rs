@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::leader::Cmd;
 use crate::plugin::find::{self, Found, Plugin};
 use crate::plugin::run::{Env, Order, Runner};
 use crate::ports_view::is_cursor_action;
@@ -86,8 +87,12 @@ pub struct PluginPane {
     running: Option<(String, bool)>,
 }
 
-fn no_row() -> String {
-    t("고른 행이 없음", "No row is chosen").into()
+fn no_path() -> String {
+    t(
+        "이 행에는 경로가 없음 (절대 경로만)",
+        "This row has no path (absolute only)",
+    )
+    .into()
 }
 
 impl PluginPane {
@@ -302,7 +307,7 @@ impl PluginPane {
             KeyCode::Char(c) if plain && !used && !c.is_control() => {
                 match self.open.as_ref().and_then(|t| t.keyed(c)) {
                     Some(order) => self.ordered(Some(order)),
-                    None if self.wants_row(Some(c)) => Outcome::Notice(no_row()),
+                    None if self.wants_row(Some(c)) => Outcome::Notice(self.no_row()),
                     None => Outcome::Notice(crate::toolwin::no_such_key(c)),
                 }
             }
@@ -340,6 +345,55 @@ impl PluginPane {
         Outcome::None
     }
 
+    /// An entry of the leader menu.
+    pub fn command(&mut self, cmd: Cmd) -> Outcome {
+        if let Some(why) = self.why_not(cmd) {
+            return Outcome::Notice(why);
+        }
+        match cmd {
+            Cmd::Letter('a') => {
+                if let Some(table) = self.open.as_mut() {
+                    table.list_actions();
+                }
+                Outcome::None
+            }
+            Cmd::Letter(c) => self.command_key(KeyCode::Char(c)).unwrap_or(Outcome::None),
+            Cmd::Action(a) => self.act(a),
+            _ => Outcome::None,
+        }
+    }
+
+    /// Why an entry of the leader menu does nothing now.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o')) = cmd else {
+            return None;
+        };
+        let Some(table) = &self.open else {
+            return Some(t("플러그인을 먼저 열어야 함", "Open a plugin first").into());
+        };
+        let row = table.selected();
+        match c {
+            'a' if table.actions.is_empty() => Some(t("동작이 없음", "No actions").into()),
+            'a' => table.fitting().is_empty().then(|| self.no_row()),
+            'y' | 'o' if row.is_none() => Some(self.no_row()),
+            'o' => row.is_some_and(|r| r.path.is_none()).then(no_path),
+            _ => None,
+        }
+    }
+
+    /// Why there is no row under the cursor.
+    fn no_row(&self) -> String {
+        let table = self.open.as_ref();
+        let nothing_read = table.is_none_or(|t| t.rows().is_empty());
+        if nothing_read && table.is_some_and(Table::reading) {
+            t("아직 읽는 중", "Still reading").into()
+        } else if !nothing_read && table.is_some_and(|t| !t.filter.is_empty()) {
+            t("거르기에 맞는 행이 없음", "No row matches the filter").into()
+        } else {
+            t("고른 행이 없음", "No row is chosen").into()
+        }
+    }
+
     fn wants_row(&self, key: Option<char>) -> bool {
         self.open.as_ref().is_some_and(|t| t.wants_row(key))
     }
@@ -363,22 +417,18 @@ impl PluginPane {
             }
             KeyCode::Char('y') => {
                 let table = self.open.as_ref()?;
-                return Some(table.selected().map_or(Outcome::None, |r| {
-                    let joined = || format!("{}{}", table.at, r.id);
-                    Outcome::Copy(r.copy.clone().unwrap_or_else(joined))
-                }));
+                let Some(r) = table.selected() else {
+                    return Some(Outcome::Notice(self.no_row()));
+                };
+                let joined = || format!("{}{}", table.at, r.id);
+                return Some(Outcome::Copy(r.copy.clone().unwrap_or_else(joined)));
             }
             KeyCode::Char('o') => {
-                let row = self.open.as_ref()?.selected()?;
-                return Some(match &row.path {
-                    Some(path) => Outcome::GoTo(path.clone()),
-                    None => Outcome::Notice(
-                        t(
-                            "이 행에는 경로가 없음 (절대 경로만)",
-                            "This row has no path (absolute only)",
-                        )
-                        .into(),
-                    ),
+                let row = self.open.as_ref()?.selected();
+                return Some(match row.map(|r| &r.path) {
+                    Some(Some(path)) => Outcome::GoTo(path.clone()),
+                    Some(None) => Outcome::Notice(no_path()),
+                    None => Outcome::Notice(self.no_row()),
                 });
             }
             _ => return None,
@@ -423,7 +473,7 @@ impl PluginPane {
                 return match none {
                     true => Outcome::Notice(t("동작이 없음", "No actions").into()),
                     false if order.is_none() && !opened && self.wants_row(None) => {
-                        Outcome::Notice(no_row())
+                        Outcome::Notice(self.no_row())
                     }
                     false => self.ordered(order),
                 };
@@ -499,7 +549,8 @@ impl PluginPane {
         Outcome::None
     }
 
-    pub fn hint(&self, width: usize) -> String {
+    /// `menu`: the key of the leader menu.
+    pub fn hint(&self, width: usize, menu: Option<char>) -> String {
         if self.choosing() {
             let items = [
                 (1, "Enter".into(), t("실행", "run")),
@@ -511,6 +562,9 @@ impl PluginPane {
             (2, "r".into(), t("새로고침", "refresh")),
             (4, "f".into(), t("전체", "full")),
         ];
+        if let Some(m) = menu {
+            items.push((4, m.to_string(), t("메뉴", "menu")));
+        }
         if let Some(table) = &self.open {
             items.insert(0, (1, "/".into(), t("거르기", "filter")));
             items.insert(1, (3, "< > =".into(), t("정렬", "sort")));

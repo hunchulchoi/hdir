@@ -877,6 +877,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Env => ".env",
         Context::Companion => t("동반 도구", "Companion tools"),
+        Context::Plugin => t("플러그인", "Plugins"),
         Context::Git => "Git",
         Context::Shell => t("패널 셸", "Panel shell"),
         Context::Favorites => t("즐겨찾기", "Favorites"),

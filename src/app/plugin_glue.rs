@@ -116,18 +116,53 @@ impl App {
         if self.plugin_key_still_down(key.code) {
             return;
         }
+        if self.leader_view() == Some(Context::Plugin)
+            && self.settings.keymap.lookup(Context::Panel, &key).is_none()
+            && self.open_leader(&key, Context::Plugin)
+        {
+            return;
+        }
         self.tell_plugin_where();
         let Some(pane) = self.plugin.as_mut() else {
             return;
         };
-        match pane.key(key, &self.settings.keymap) {
+        let out = pane.key(key, &self.settings.keymap);
+        self.plugin_outcome(out, key.code);
+    }
+
+    /// An entry of the window's leader menu.
+    pub(super) fn plugin_command(&mut self, cmd: crate::leader::Cmd) {
+        self.tell_plugin_where();
+        let Some(pane) = self.plugin.as_mut() else {
+            return;
+        };
+        let out = pane.command(cmd);
+        self.plugin_outcome(out, KeyCode::Null);
+    }
+
+    /// `code` chose an entry of the menu. Its repeats are not a key of the
+    /// plugin in the list, the place or beside the action it brought.
+    pub(super) fn hold_plugin_key(&mut self, code: KeyCode) {
+        let choosing = self.plugin.as_ref().is_some_and(PluginPane::choosing);
+        if choosing || self.plugin_acts.key.is_some() {
+            self.plugin_acts.key = Some(HeldAnswer {
+                code,
+                last: (self.mono)(),
+                repeating: false,
+            });
+        }
+    }
+
+    /// `code`: the key that brought it about.
+    fn plugin_outcome(&mut self, out: Outcome, code: KeyCode) {
+        match out {
             Outcome::None => {}
             Outcome::Close => self.tool_closes(Kind::Plugin),
             Outcome::Stop => self.ask_plugin_stop(),
             Outcome::Notice(said) => self.status = Some(said),
             Outcome::Act(dir, order) => {
                 self.plugin_acts.key = Some(HeldAnswer {
-                    code: key.code,
+                    code,
                     last: (self.mono)(),
                     repeating: false,
                 });
@@ -140,7 +175,7 @@ impl App {
             }
             Outcome::WentIn => {
                 self.plugin_acts.key = Some(HeldAnswer {
-                    code: key.code,
+                    code,
                     last: (self.mono)(),
                     repeating: false,
                 });
