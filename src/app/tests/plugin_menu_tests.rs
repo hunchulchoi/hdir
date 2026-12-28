@@ -128,9 +128,30 @@ fn where_text_is_typed_or_an_action_chosen_the_key_opens_nothing() {
     assert!(choosing(&s));
     press(&mut s.app, KeyCode::Char('\\'));
     assert!(s.app.leader.is_none() && choosing(&s));
-    // and the next one is the list's
+    // the one after it is no choice from the list, but the way to the jobs
+    hit(&mut s.app, KeyCode::Char('w'));
+    assert!(s.app.job_list.is_some());
     press(&mut s.app, KeyCode::Esc);
-    assert!(!choosing(&s), "{}", said(&s));
+    menu(&mut s, "u");
+    assert!(choosing(&s) && s.app.dialog.is_none());
+    assert!(s.tree.actions().is_empty(), "{:?}", s.tree.actions());
+}
+
+/// As before the menu: nothing is known of the place yet.
+#[test]
+fn enter_starts_nothing_while_a_place_is_read_for_the_first_time() {
+    let one = STORE.split("[[actions]]\nkey = \"w\"").next().unwrap();
+    assert_eq!(one.matches("[[actions]]").count(), 1);
+    let mut s = setup_with(one);
+    s.tree.held.lock().unwrap().insert("bkt/".into());
+    hit(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Enter);
+    press(&mut s.app, KeyCode::Enter);
+    let (now, asked) = (said(&s), s.app.dialog.is_some());
+    s.tree.held.lock().unwrap().clear();
+    settle(&mut s.app);
+    assert!(now.contains("읽는 중") && !asked, "{now}");
+    assert!(s.tree.actions().is_empty());
 }
 
 #[test]
