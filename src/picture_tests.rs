@@ -112,7 +112,13 @@ fn each_format_is_known_by_its_bytes_under_a_wrong_name() {
     ] {
         let bytes = encoded(&image(4, 2, |_, _| RED), format);
         assert_eq!(sniff(&bytes), Some(want));
-        let p = picture(shown("그림 it's \"q\".txt", &bytes));
+        // (Windows has no `"` in a name)
+        let name = if cfg!(windows) {
+            "그림 it's q.txt"
+        } else {
+            "그림 it's \"q\".txt"
+        };
+        let p = picture(shown(name, &bytes));
         assert_eq!((p.format, p.width, p.height), (want, 4, 2), "{format:?}");
         assert_eq!(p.size, bytes.len() as u64);
         let [r, g, b, a] = pixel(&p, 0, 0);
