@@ -461,7 +461,7 @@ impl App {
     pub(super) fn handle_server_form_key(&mut self, key: KeyEvent) {
         // a newline that was pasted does not save
         let last = |f: &ServerForm| f.field == 4;
-        if self.burst
+        if self.key_is_pasted()
             && key.code == KeyCode::Enter
             && self.server_ui.form.as_ref().is_some_and(last)
         {

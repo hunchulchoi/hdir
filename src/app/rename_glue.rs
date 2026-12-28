@@ -114,6 +114,7 @@ impl App {
         match form.key(key) {
             FormEvent::None => {}
             FormEvent::Cancel => self.rename = None,
+            FormEvent::Apply if self.enter_is_not_for_field() => {}
             FormEvent::Apply => {
                 if self.busy() {
                     // keep the form: nothing typed is lost

@@ -69,6 +69,10 @@ impl App {
         {
             return;
         }
+        // turns the line on or off in the file, and asks nothing
+        if !typing && matches!(key.code, KeyCode::Char('t' | ' ')) && self.pasted_key_refused() {
+            return;
+        }
         let Some(pane) = self.env.as_mut() else {
             return;
         };
@@ -80,6 +84,9 @@ impl App {
     /// letter.
     pub(super) fn env_command(&mut self, cmd: crate::leader::Cmd) {
         use crate::leader::Cmd;
+        if matches!(cmd, Cmd::Key(2) | Cmd::Letter('t')) && self.pasted_key_refused() {
+            return;
+        }
         let Some(pane) = self.env.as_mut() else {
             return;
         };
@@ -282,7 +289,7 @@ impl App {
 
     pub(super) fn handle_env_form_key(&mut self, key: KeyEvent) {
         // an Enter that was pasted does not save, from either field
-        if self.burst && key.code == KeyCode::Enter {
+        if self.key_is_pasted() && key.code == KeyCode::Enter {
             return;
         }
         // the screen has become too small to show it: only the way out works

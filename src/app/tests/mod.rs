@@ -246,6 +246,9 @@ mod packages_window;
 #[path = "panel_keys_tests.rs"]
 mod panel_keys;
 
+#[path = "pasted_tests.rs"]
+mod pasted;
+
 #[path = "perm_actions_tests.rs"]
 mod perm_actions;
 

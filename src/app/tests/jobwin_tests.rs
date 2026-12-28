@@ -438,6 +438,11 @@ fn x_and_del_cancel_the_job() {
     for key in [KeyCode::Char('x'), KeyCode::Delete] {
         let (tmp, mut app, gate) = held();
         settled(&mut app);
+        app.burst = true;
+        press(&mut app, key);
+        app.burst = false;
+        assert!(!cancelling(&app), "one of a paste");
+        advance(GUARD + 1);
         press(&mut app, key);
         assert!(cancelling(&app), "{key:?}");
         assert!(app.job_window().is_some(), "until the job is over");

@@ -620,6 +620,11 @@ enum MenuKind {
         query: String,
         rows: Vec<crate::locations::Row>,
     },
+    /// `u` / Alt+F1/F2 drive picker inside the directory tree (drives only, no servers).
+    TreeDrives {
+        query: String,
+        rows: Vec<crate::locations::Row>,
+    },
     /// What can be done with a row of that list (Tab).
     ServerActions {
         panel: usize,
@@ -825,7 +830,10 @@ pub struct OpenMenu {
 
 impl OpenMenu {
     fn filters_by_typing(&self) -> bool {
-        matches!(self.kind, MenuKind::Location { .. })
+        matches!(
+            self.kind,
+            MenuKind::Location { .. } | MenuKind::TreeDrives { .. }
+        )
     }
 }
 
@@ -1052,6 +1060,8 @@ struct ProbeReq {
     session: Option<Arc<RemoteSession>>,
     /// Said again once the probe's own outcome has set the status.
     note: Option<String>,
+    /// The Enter was part of a paste: it starts no program.
+    pasted: bool,
 }
 
 /// Computes one preview off the UI thread; tests may swap in a gated fake.
@@ -2063,6 +2073,8 @@ pub struct App {
     pub mono_epoch: Instant,
     /// The key being handled was read together with others (a paste).
     pub burst: bool,
+    /// What else makes it part of one.
+    pasted: pasted_glue::Pasted,
     /// Called by that worker before it starts (tests hold it back).
     pub perm_record_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called by the permanent delete's worker before each item (tests hold
@@ -2487,6 +2499,13 @@ pub struct App {
     tree_gen: u64,
     tree_tx: Sender<TreeListing>,
     tree_rx: Receiver<TreeListing>,
+    /// Dedicated single-slot channel for passive Favorites/Recent hover-sync
+    /// reads so a slow share never starves `TREE_READERS`.
+    tree_sync_tx: Sender<TreeListing>,
+    tree_sync_rx: Receiver<TreeListing>,
+    tree_sync_queue: VecDeque<PathBuf>,
+    tree_sync_running: bool,
+    tree_sync_due: Option<(Instant, Instant)>,
     /// Reads a tree folder (blocking, on a worker); replaceable in tests.
     pub tree_reader: TreeReader,
     /// Tree folders waiting for a reader, and readers running (any tree).
@@ -2754,6 +2773,7 @@ impl App {
         let (place_tx, place_rx) = mpsc::channel();
         let (pair_tx, pair_rx) = mpsc::channel();
         let (tree_tx, tree_rx) = mpsc::channel();
+        let (tree_sync_tx, tree_sync_rx) = mpsc::channel();
         let (connect_tx, connect_rx) = mpsc::channel();
         let shell = std::env::var("SHELL")
             .ok()
@@ -2855,6 +2875,7 @@ impl App {
             perm_records: None,
             mono_epoch: Instant::now(),
             burst: false,
+            pasted: pasted_glue::Pasted::default(),
             perm_record_hook: None,
             perm_delete_hook: None,
             theme: theme::builtin("mdir").expect("mdir is built in"),
@@ -3098,6 +3119,11 @@ impl App {
             tree_gen: 0,
             tree_tx,
             tree_rx,
+            tree_sync_tx,
+            tree_sync_rx,
+            tree_sync_queue: VecDeque::new(),
+            tree_sync_running: false,
+            tree_sync_due: None,
             tree_reader: Arc::new(crate::tree::read_subdirs),
             tree_queue: VecDeque::new(),
             tree_running: 0,
@@ -3583,6 +3609,7 @@ mod packages_glue;
 mod pair_glue;
 mod palette_glue;
 mod panes_glue;
+mod pasted_glue;
 mod perm_glue;
 mod place_glue;
 mod preview_full_glue;

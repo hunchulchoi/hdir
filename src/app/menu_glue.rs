@@ -355,6 +355,23 @@ impl App {
                 }
                 return;
             }
+            MenuKind::TreeDrives { rows, .. } => {
+                let chosen = match event {
+                    MenuEvent::Chosen(i) => rows.get(i).cloned(),
+                    _ => None,
+                };
+                match event {
+                    MenuEvent::Chosen(_) => {
+                        self.menu = None;
+                        if let Some(crate::locations::Row::Drive(d)) = chosen {
+                            self.tree_switch_drive(d.root);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
             MenuKind::OpenWith {
                 path,
                 choices,

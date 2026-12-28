@@ -300,12 +300,18 @@ impl App {
         if searching || !settled || !tree.pick(row) {
             return false;
         }
+        let on_place = tree.part() != crate::tree::Part::Tree;
         self.tree_note = None;
         let on = On::Pick(row);
         if before.is_some_and(|b| b.twice(&on, now)) {
             self.press_key(KeyEvent::from(KeyCode::Enter));
         } else {
             self.mouse.pressed = Some(Pressed { at: now, on });
+            if on_place {
+                self.schedule_tree_sync();
+            } else {
+                self.finish_tree_sync_into_tree();
+            }
         }
         true
     }

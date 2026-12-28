@@ -209,6 +209,9 @@ impl App {
     }
 
     fn open_trash_restore(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let idx = self.active;
         let entries = self.trash_targets(idx);
         if entries.is_empty() {

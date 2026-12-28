@@ -91,6 +91,18 @@ pub fn rows(
     rows
 }
 
+/// The drive rows matching `query`, in the order given (for the directory tree
+/// drive picker: drives only, no Local entry and no servers).
+pub fn drive_rows(drives: &[Drive], query: &str) -> Vec<Row> {
+    let query = folded(query);
+    let found = |text: &str| folded(text).contains(&query);
+    drives
+        .iter()
+        .filter(|d| found(&d.name) || found(&d.root.to_string_lossy()))
+        .map(|d| Row::Drive(d.clone()))
+        .collect()
+}
+
 /// Composed and lower case: a macOS volume name can be decomposed.
 fn folded(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase()

@@ -398,6 +398,31 @@ fn a_yes_or_no_question_is_answered_on_its_last_line() {
     assert!(app.dialog.is_none());
 }
 
+/// A press and its release are often read together; that is no paste. Nor is
+/// a click soon after one.
+#[test]
+fn a_click_read_with_its_release_is_an_answer() {
+    let (_t, mut app) = two_folders();
+    app.dialog = Some((
+        Dialog::confirm("t", vec!["m".into()]),
+        PendingAction::Notice,
+    ));
+    let (col, row) = find(&mut app, "Enter: ");
+    advance(500);
+    app.burst = true;
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Left)));
+    assert!(app.dialog.is_some());
+    let down = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col + 1,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let filter = std::cell::RefCell::new(crate::burst::Filter::default());
+    app.handle_burst_event(down, true, &filter);
+    assert!(app.dialog.is_none());
+}
+
 #[test]
 fn the_failure_box_is_closed_on_its_last_line() {
     let (_t, mut app) = two_folders();
@@ -589,17 +614,17 @@ fn the_panel_under_a_log_the_monitor_or_the_shell_is_not_pressed() {
 
 // ---- the lists of the other windows, and what the wheel turns
 
-/// The rows that can be pressed and have the cursor's colour at column `x`
-/// (a list behind a box shows its cursor as well).
+/// The rows that can be pressed and have the cursor's colour within their
+/// horizontal span (a list behind a box shows its cursor as well).
 fn cursor_rows(app: &mut App, x: u16) -> Vec<u16> {
     let mut t = Terminal::new(TestBackend::new(W, 24)).unwrap();
     t.draw(|f| app.draw(f)).unwrap();
     let buf = t.backend().buffer();
-    let on = |y: &u16| buf[(x, *y)].bg == app.theme.cursor_bg;
+    let on = |r: &&Rect| (r.x..r.right()).any(|c| buf[(c, r.y)].bg == app.theme.cursor_bg);
     let lines = app.mouse.spots.lines();
     // (lists may stand side by side)
     let here = lines.iter().filter(|r| (r.x..r.right()).contains(&x));
-    here.map(|r| r.y).filter(on).collect()
+    here.filter(on).map(|r| r.y).collect()
 }
 
 /// Presses the rows of the list that is on the screen, from the last one up

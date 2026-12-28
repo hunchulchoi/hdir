@@ -216,7 +216,10 @@ impl App {
         if mapped.code == KeyCode::Esc {
             return QuestionKey::Later;
         }
+        // (a letter of a paste chooses nothing either: the question refuses it)
+        let pasted = self.key_is_pasted();
         if let Some(i) = picks
+            && !pasted
             && self.ask_unasked.is_some()
             && self.ask_unasked == self.ask_job
             && let Some((Dialog::Choice { selected, .. }, _)) = &mut self.dialog
@@ -318,6 +321,10 @@ impl App {
             return false;
         }
         match self.settings.keymap.lookup(ctx, key).and_then(Leaving::of) {
+            Some(_) if self.key_is_pasted() => {
+                self.status = Some(pasted_glue::came_together());
+                true
+            }
             Some(how) => {
                 self.dialog = None;
                 self.quit_unless_refused(how, ctx);
@@ -335,7 +342,7 @@ impl App {
         let perm_ready = self.perm_ready();
         // monotonic: a wall clock set back or forward changes nothing here
         let now_ms = self.mono_ms();
-        let burst = self.burst;
+        let burst = self.key_is_pasted();
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
@@ -385,7 +392,19 @@ impl App {
         if burst {
             dlg.note_key(now_ms);
         }
+        let button = pasted_glue::button(dlg);
         let mut result = dlg.handle_key_at(key, Some(now_ms));
+        if burst {
+            pasted_glue::keep_button(dlg, button, &key);
+        }
+        if burst && pasted_glue::answers_at_once(dlg, &result) {
+            self.status = Some(pasted_glue::came_together());
+            return;
+        }
+        if matches!(result, DialogResult::Submitted(_)) && self.pasted.refuses_enter(burst) {
+            self.status = Some(pasted_glue::came_together());
+            return;
+        }
         // an Enter on Delete that was passed over: say so
         if result == DialogResult::Pending
             && key.code == KeyCode::Enter

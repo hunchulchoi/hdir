@@ -1325,11 +1325,11 @@ fn a_config_folder_that_does_not_answer_does_not_keep_hdir_from_starting() {
 
 // ---- HDIR-349: a shell that has the terminal for a while ----
 
-/// `\ !` typed on hdir's screen; `after` comes in the same write as the `!`.
-fn open_the_shell(p: &mut Pty, after: &[u8]) {
+/// `\ !` typed on hdir's screen.
+fn open_the_shell(p: &mut Pty) {
     p.send(b"\\");
     p.wait_text("Shell here");
-    p.send(&[b"!", after].concat());
+    p.send(b"!");
 }
 
 /// hdir with `shell` as the person's shell, the shell opened.
@@ -1337,7 +1337,7 @@ fn open_shell(home: &Home, shell: &Path, ignore_hup: bool) -> Pty {
     let mut cmd = home.hdir("cwd");
     cmd.env("SHELL", shell);
     let mut p = spawn(cmd, ignore_hup).drawn();
-    open_the_shell(&mut p, b"");
+    open_the_shell(&mut p);
     p
 }
 
@@ -1528,7 +1528,7 @@ fn ctrl_z_in_a_shell_without_job_control_stops_nothing_for_good() {
         .arg(home.path("cwd"))
         .arg(home.path("work"));
     let mut p = spawn(cmd, false).drawn();
-    open_the_shell(&mut p, b"");
+    open_the_shell(&mut p);
     p.wait_text("shell-is-on");
     p.send(b"\x1a");
     p.wait_for("the shell continued", |_| home.path("continued").exists());
@@ -1558,7 +1558,7 @@ fn an_ignored_sigquit_stays_ignored_in_the_shell() {
         .arg(home.path("cwd"))
         .arg(home.path("work"));
     let mut p = spawn(cmd, false).drawn();
-    open_the_shell(&mut p, b"");
+    open_the_shell(&mut p);
     quits_after_the_shell(&mut p, &home);
     assert!(home.path("survived").exists());
 }
@@ -1575,14 +1575,35 @@ fn what_follows_exit_does_not_reach_hdir() {
     stays_after_the_shell(&mut p, &home);
 }
 
-/// Nor is what was typed ahead before the shell was up.
+/// Nor is what was typed before the shell was up, and never read.
 #[test]
 fn what_is_typed_ahead_of_the_shell_does_not_reach_hdir() {
     let home = Home::new();
+    let shell = home.script("shell-here", &until_go(&home));
+    let mut p = start_with(&home, &shell);
+    open_the_shell(&mut p);
+    // the last words of hdir's own
+    p.wait_text("comes back");
+    p.send(b"q");
+    create(&home, "go");
+    stays_after_the_shell(&mut p, &home);
+}
+
+/// The key of a shell that comes with others is a paste: the rest of it would
+/// be typed into that shell (HDIR-484).
+#[test]
+fn a_shell_key_that_comes_with_other_keys_opens_none() {
+    let home = Home::new();
     let shell = home.script("shell-here", ":");
     let mut p = start_with(&home, &shell);
-    open_the_shell(&mut p, b"q");
-    stays_after_the_shell(&mut p, &home);
+    p.send(b"\\");
+    p.wait_text("Shell here");
+    p.send(b"!q");
+    p.drain(Duration::from_secs(1));
+    assert!(p.running(), "the `q` of a paste ended hdir");
+    assert!(!String::from_utf8_lossy(&p.seen).contains("comes back"));
+    p.send(b"q");
+    p.ended_cleanly(&home);
 }
 
 fn start_with(home: &Home, shell: &Path) -> Pty {

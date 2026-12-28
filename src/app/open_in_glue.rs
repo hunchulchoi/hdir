@@ -5,6 +5,9 @@ use super::*;
 impl App {
     /// Alt+E: open the active panel's folder in the configured (or default) IDE.
     pub(super) fn open_in_ide(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         let panel = self.active_panel();
         let cwd = panel.cwd.clone();
         if let Err(msg) = crate::platform::plain_only(&cwd) {
@@ -51,6 +54,9 @@ impl App {
     }
 
     pub(super) fn open_terminal_at(&mut self, cwd: PathBuf) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if let Err(msg) = crate::platform::plain_only(&cwd) {
             self.status = Some(msg);
             return;

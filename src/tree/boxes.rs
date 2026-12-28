@@ -88,6 +88,35 @@ impl TreeView {
         !self.places.is_empty()
     }
 
+    /// Whether the tree is currently drawn in boxed mode (wide enough for
+    /// separate Favorites/Recent boxes beside the tree).
+    pub fn is_boxed(&self) -> bool {
+        self.boxed
+    }
+
+    /// Leave Favorites/Recent focus for the tree, keeping any folders that
+    /// hover-sync opened so a later hover never closes what the user moved to.
+    pub(super) fn leave_place(&mut self) {
+        self.preview_opened.clear();
+        self.preview_ways.clear();
+        self.on_place = None;
+    }
+
+    /// Clear `Children::Loading` marks for queued folders whose reads were
+    /// dropped before starting, so they are never stuck on "Loading…".
+    pub fn cancel_loading(&mut self, dirs: &[PathBuf]) {
+        let mut changed = false;
+        for dir in dirs {
+            if matches!(self.children.get(dir), Some(Children::Loading)) {
+                self.children.remove(dir);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
     /// Into this list, to the row the cursor left it on. Whether there is one.
     pub fn enter_part(&mut self, part: Part) -> bool {
         if part == self.part() {
@@ -95,7 +124,7 @@ impl TreeView {
         }
         let kept = match part {
             Part::Tree => {
-                self.on_place = None;
+                self.leave_place();
                 return true;
             }
             Part::Favorites => self.kept[0],
@@ -107,6 +136,89 @@ impl TreeView {
         }
         self.on_place = Some((rows.start + kept).min(rows.end - 1));
         true
+    }
+
+    /// Path of the currently focused Favorite or Recent place, if any.
+    pub fn selected_place_path(&self) -> Option<&Path> {
+        self.on_place
+            .and_then(|i| self.places.get(i))
+            .map(|r| r.path.as_path())
+    }
+
+    /// Close folders that were opened only by passive hover-sync and drop
+    /// their non-failed `children` entries (as `collapse` does) so opening
+    /// them later by hand reads them afresh instead of sticking on `Loading`.
+    fn revert_place_preview(&mut self) {
+        for dir in self.preview_opened.drain() {
+            self.expanded.remove(&dir);
+            if !matches!(self.children.get(&dir), Some(Children::Failed(_))) {
+                self.children.remove(&dir);
+            }
+        }
+        for way in self.preview_ways.drain(..) {
+            if let Some(pos) = self.ways.iter().rposition(|w| *w == way) {
+                self.ways.remove(pos);
+            }
+        }
+    }
+
+    /// Undo any transient hover-sync expansion.
+    pub fn clear_place_preview(&mut self) {
+        if !self.preview_opened.is_empty() || !self.preview_ways.is_empty() {
+            self.revert_place_preview();
+            self.changed();
+        }
+    }
+
+    /// Synchronize the tree to the currently focused Favorite or Recent folder
+    /// while keeping focus on that place (`on_place` unchanged).
+    ///
+    /// Only active in boxed mode (`self.boxed`) and outside search.
+    /// Folders opened only by this preview are closed again when the cursor
+    /// moves to another place; user-opened folders stay untouched. Places
+    /// already known to be missing/failed or still unanswered are not re-read.
+    /// Returns `None` while searching, when not boxed, when not on a place, or
+    /// when the place is outside `self.root` (another drive).
+    pub fn sync_place(&mut self) -> Option<Vec<PathBuf>> {
+        if !self.boxed || self.search_active() {
+            return None;
+        }
+        let path = self.places.get(self.on_place?)?.path.clone();
+        self.revert_place_preview();
+        if !crate::platform::within(&path, &self.root) {
+            self.changed();
+            return None;
+        }
+        if path != self.start && !self.ways.contains(&path) {
+            self.ways.push(path.clone());
+            self.preview_ways.push(path.clone());
+        }
+        let mut reads = Vec::new();
+        for dir in chain(&path) {
+            if let Some(skip) = self.walk_skip.as_mut() {
+                skip.remove(&dir);
+            }
+            if self.expanded.insert(dir.clone()) {
+                self.preview_opened.insert(dir.clone());
+            }
+            match self.children.remove(&dir) {
+                Some(Children::Ready(subs)) => self.store(&dir, Ok(subs)),
+                Some(Children::Loading) => {
+                    self.children.insert(dir, Children::Loading);
+                }
+                Some(Children::Failed(msg)) => {
+                    // Do not re-read places already known to be missing/unreadable.
+                    self.children.insert(dir, Children::Failed(msg));
+                }
+                None => {
+                    self.children.insert(dir.clone(), Children::Loading);
+                    reads.push(dir);
+                }
+            }
+        }
+        self.cursor = path;
+        self.changed();
+        Some(reads)
     }
 
     /// The next list: from the tree to the favorites, the recent folders, and
@@ -151,6 +263,9 @@ impl TreeView {
         if !crate::platform::within(&path, &self.root) {
             return None;
         }
+        // Promote any previewed folders so explicit `→` keeps them open.
+        self.preview_opened.clear();
+        self.preview_ways.clear();
         if path != self.start && !self.ways.contains(&path) {
             self.ways.push(path.clone());
         }
@@ -172,10 +287,65 @@ impl TreeView {
                 }
             }
         }
-        self.on_place = None;
+        self.leave_place();
         self.cursor = path;
         self.changed();
         Some(reads)
+    }
+
+    /// Switch the tree to `drive_root`: if it is within `self.root` (macOS/Linux
+    /// volumes under `/`), expand down to it in the same tree; otherwise switch
+    /// `self.root` to its filesystem root while preserving favorites, recent
+    /// folders, layout and search preferences. Returns the folders to read.
+    pub fn go_to_drive(&mut self, drive_root: PathBuf) -> Vec<PathBuf> {
+        self.search = None;
+        self.revert_place_preview();
+        self.leave_place();
+        if crate::platform::within(&drive_root, &self.root) {
+            if drive_root != self.start && !self.ways.contains(&drive_root) {
+                self.ways.push(drive_root.clone());
+            }
+            let mut reads = Vec::new();
+            for dir in chain(&drive_root) {
+                if let Some(skip) = self.walk_skip.as_mut() {
+                    skip.remove(&dir);
+                }
+                self.expanded.insert(dir.clone());
+                match self.children.remove(&dir) {
+                    Some(Children::Ready(subs)) => self.store(&dir, Ok(subs)),
+                    Some(Children::Loading) => {
+                        self.children.insert(dir, Children::Loading);
+                    }
+                    None | Some(Children::Failed(_)) => {
+                        self.children.insert(dir.clone(), Children::Loading);
+                        reads.push(dir);
+                    }
+                }
+            }
+            self.cursor = drive_root;
+            self.changed();
+            reads
+        } else {
+            let ch: Vec<PathBuf> = chain(&drive_root)
+                .into_iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let new_root = ch.first().cloned().unwrap_or_else(|| drive_root.clone());
+            self.root = new_root;
+            self.start = drive_root.clone();
+            self.expanded = ch.iter().cloned().collect();
+            self.children.clear();
+            self.ways.clear();
+            self.walk_skip = None;
+            self.reads.clear();
+            self.cursor = drive_root;
+            self.scroll = 0;
+            for dir in &ch {
+                self.children.insert(dir.clone(), Children::Loading);
+            }
+            self.changed();
+            ch
+        }
     }
 
     /// The boxes on a screen of this size; `None`: one list.
@@ -689,5 +859,181 @@ mod tests {
         let plain = row("/srv/projects/the-end", false);
         let (name, dir) = place_line(&plain, None, 40);
         assert_eq!((name.as_str(), dir.as_str()), ("the-end", "/srv/projects"));
+    }
+
+    #[test]
+    fn sync_place_expands_transiently_keeps_user_opened_and_marks_inactive_folder() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = tree();
+        // Narrow mode (not boxed): sync_place does nothing
+        let _ = draw(&mut t, 40, 10);
+        assert!(!t.is_boxed());
+        assert!(t.enter_part(Part::Favorites));
+        assert!(t.sync_place().is_none(), "no sync when not boxed");
+        assert!(t.enter_part(Part::Tree));
+
+        // Wide mode (boxed): sync_place is active
+        let _ = draw(&mut t, 90, 14);
+        assert!(t.is_boxed());
+        // User has `/`, `/home`, `/home/me` expanded originally.
+        let orig_expanded = t.expanded.clone();
+        assert!(!t.is_expanded(Path::new("/srv")));
+
+        // Enter Favorites (on `/srv/web`) and sync: focus STAYS in Favorites,
+        // tree opens `/srv` and `/srv/web` transiently and moves tree.cursor there.
+        assert!(t.enter_part(Part::Favorites));
+        let reads = t.sync_place().expect("within root");
+        assert_eq!(t.part(), Part::Favorites, "focus stays in Favorites");
+        assert_eq!(t.cursor, PathBuf::from("/srv/web"));
+        assert!(t.is_expanded(Path::new("/srv")));
+        assert!(reads.contains(&PathBuf::from("/srv")));
+
+        // Simulate `/srv` loaded and `/srv/web` loaded
+        t.loaded(Path::new("/srv"), Ok(vec![sub("/srv", "web")]));
+        t.loaded(Path::new("/srv/web"), Ok(Vec::new()));
+
+        // Move to second favorite (`/home/you`) and sync: `/srv` and `/srv/web`
+        // (which only passing opened) MUST close again!
+        t.move_by(1);
+        let _ = t.sync_place();
+        assert_eq!(t.part(), Part::Favorites);
+        assert_eq!(t.cursor, PathBuf::from("/home/you"));
+        assert!(
+            !t.is_expanded(Path::new("/srv")),
+            "branch opened only by passing must close when moving on"
+        );
+        assert!(
+            !t.is_expanded(Path::new("/srv/web")),
+            "leaf opened only by passing must close when moving on"
+        );
+        // User's own open folders remain untouched
+        for d in &orig_expanded {
+            assert!(t.is_expanded(d), "user-opened {d:?} must stay open");
+        }
+
+        // Inactive synced mark in tree: bold + underlined + title color, NOT cursor_bg
+        let b = draw(&mut t, 90, 14);
+        let rows = text(&b);
+        let y_you = rows
+            .iter()
+            .position(|r| r.contains("└─") && r.contains("you"))
+            .expect("synced folder visible in tree") as u16;
+        // Find `y` of `you` in the tree box (x >= 30)
+        let x_you = (30..90u16)
+            .find(|&x| b[(x, y_you)].symbol() == "y")
+            .expect("you cell in tree");
+        assert_ne!(
+            b[(x_you, y_you)].bg,
+            theme.cursor_bg,
+            "only the focused box may have cursor_bg"
+        );
+        assert!(
+            b[(x_you, y_you)]
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED),
+            "synced folder mark must be bold + underlined for monochrome visibility"
+        );
+
+        // Pass over all remaining places and revert: expanded set matches original
+        t.enter_part(Part::Recent);
+        for _ in 0..3 {
+            let _ = t.sync_place();
+            t.move_by(1);
+        }
+        t.clear_place_preview();
+        assert_eq!(
+            t.expanded, orig_expanded,
+            "after passing over places and reverting, tree must be as before"
+        );
+
+        // Failed / still-loading place is NOT re-queued by sync_place
+        t.children
+            .insert(PathBuf::from("/opt"), Children::Failed("missing".into()));
+        t.enter_part(Part::Recent);
+        t.end(); // `/opt`
+        let reads_failed = t.sync_place().unwrap_or_default();
+        assert!(
+            !reads_failed.contains(&PathBuf::from("/opt")),
+            "failed place must not be re-read on hover: {reads_failed:?}"
+        );
+
+        // No sync while search is active
+        t.search_open();
+        assert!(t.sync_place().is_none());
+        t.search_cancel();
+
+        // Tab from box to Tree keeps the synced folder open and lands cursor on it
+        t.enter_part(Part::Favorites);
+        t.move_by(-1); // back to `/srv/web`
+        let _ = t.sync_place();
+        assert!(t.enter_part(Part::Tree));
+        assert_eq!(t.part(), Part::Tree);
+        assert_eq!(t.cursor, PathBuf::from("/srv/web"));
+        assert!(
+            t.is_expanded(Path::new("/srv")),
+            "Tab to tree keeps the synced branch open"
+        );
+    }
+
+    #[test]
+    fn go_to_drive_within_root_jumps_in_same_tree() {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "home"), sub("/", "mnt")]));
+        t.loaded(Path::new("/home"), Ok(vec![sub("/home", "me")]));
+        t.loaded(Path::new("/home/me"), Ok(Vec::new()));
+        t.set_places(
+            &[(PathBuf::from("/home/me"), Some("home".into()))],
+            &[PathBuf::from("/tmp")],
+        );
+        let _ = draw(&mut t, 90, 14);
+        assert!(t.enter_part(Part::Favorites));
+
+        let reads = t.go_to_drive(PathBuf::from("/mnt/usb"));
+        assert_eq!(t.root, PathBuf::from("/"));
+        assert_eq!(t.part(), Part::Tree);
+        assert_eq!(t.cursor, PathBuf::from("/mnt/usb"));
+        assert!(t.is_expanded(Path::new("/mnt")));
+        assert!(t.is_expanded(Path::new("/mnt/usb")));
+        assert!(reads.contains(&PathBuf::from("/mnt")));
+        assert!(reads.contains(&PathBuf::from("/mnt/usb")));
+        assert!(t.has_places());
+    }
+
+    #[test]
+    fn go_to_drive_outside_root_switches_root_and_keeps_places() {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "home")]));
+        t.set_places(
+            &[(PathBuf::from("/home/me"), Some("home".into()))],
+            &[PathBuf::from("/tmp")],
+        );
+        t.search_open();
+        assert!(t.search_active());
+
+        // A synthetic root outside `/` (analogous to switching `C:\` -> `D:\` on Windows).
+        let other = PathBuf::from("other_drive_root");
+        let reads = t.go_to_drive(other.clone());
+        assert_eq!(t.root, other);
+        assert_eq!(t.start, other);
+        assert_eq!(t.cursor, other);
+        assert!(!t.search_active());
+        assert!(t.has_places(), "favorites and recent must be preserved");
+        assert_eq!(reads, vec![other.clone()]);
+        assert!(!t.children.contains_key(Path::new("/")));
+        assert!(matches!(t.children.get(&other), Some(Children::Loading)));
+
+        // Operations on the new root stay on it and never pull in the old drive.
+        t.loaded(&other, Ok(vec![sub(&other.to_string_lossy(), "sub")]));
+        t.home();
+        assert_eq!(t.cursor, other);
+        assert!(
+            t.rows()
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Folder { .. }))
+                .all(|r| !r.path.starts_with("/home")),
+            "folder rows after cross-root switch must not include old drive"
+        );
+        t.collapse_all();
+        assert_eq!(t.cursor, other);
     }
 }

@@ -478,6 +478,10 @@ fn f6_suspends_and_runs_docker_exec_with_bash_then_sh_on_the_terminal() {
     let term = term();
     app.launcher = term.clone();
     assert!(!app.has_pending_monitor());
+    app.burst = true;
+    press(&mut app, KeyCode::F(6));
+    app.burst = false;
+    assert!(!app.has_pending_monitor(), "one key of a paste");
     press(&mut app, KeyCode::F(6));
     assert!(app.has_pending_monitor(), "queued for the main loop");
     assert!(

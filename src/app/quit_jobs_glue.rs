@@ -361,7 +361,7 @@ impl App {
         // `confirm_quit` says (HDIR-214)
         if self.settings.confirm_quit || self.quit_cuts_short() {
             self.dialog = Some(self.quit_dialog(cd, ctx));
-        } else {
+        } else if !self.pasted_key_refused() {
             self.quit(cd);
         }
     }

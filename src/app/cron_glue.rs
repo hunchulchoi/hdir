@@ -113,6 +113,7 @@ impl App {
                 self.cron_form = Some(*form);
             }
             Outcome::AskDelete(ask) => self.ask_cron_delete(*ask),
+            Outcome::Write(_) if self.pasted_key_refused() => {}
             Outcome::Write(change) => self.run_cron_write(*change),
         }
     }
@@ -141,7 +142,7 @@ impl App {
 
     pub(super) fn handle_cron_form_key(&mut self, key: KeyEvent) {
         // an Enter that was pasted does not save
-        if self.burst
+        if self.key_is_pasted()
             && key.code == KeyCode::Enter
             && self.cron_form.as_ref().is_some_and(|f| f.on_last_field())
         {

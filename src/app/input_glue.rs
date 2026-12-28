@@ -35,10 +35,12 @@ impl App {
             self.note_input();
         }
         let ended = self.ends_choice(&event);
+        self.note_pasted(&event);
         let changed = match self.drags(&event) {
             Some(changed) => changed,
             None => self.take_event(event),
         };
+        self.event_is_over();
         ended | changed
     }
 
@@ -253,6 +255,7 @@ impl App {
             return;
         }
         self.held_no = None;
+        self.places.tree_wanted = false;
         if self.side_closer_held(key.code) {
             return;
         }
@@ -335,6 +338,10 @@ impl App {
             let toggle =
                 self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::Properties);
             self.props.handle_key(&key, toggle);
+            return;
+        }
+        if self.tree_menu_open() {
+            self.handle_menu_key(key);
             return;
         }
         if self.tree.is_some() {
