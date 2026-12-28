@@ -2635,7 +2635,7 @@ mod tests {
             assert_eq!(got, want);
         }
         assert_eq!(panel().title, Label::Text("메뉴", "Menu"));
-        for preset in ["mdir", "vim", "VIM", "emacs"] {
+        for preset in ["mdir", "vim", "Vim", "VIM", "", "emacs"] {
             let (built, w) = build_both(&format!("[keys]\npreset = \"{preset}\"\n"));
             assert_eq!(built, Leader::default(), "{preset}");
             assert!(preset == "emacs" || w.is_empty(), "{preset}: {w:?}");

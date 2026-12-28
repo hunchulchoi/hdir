@@ -100,20 +100,23 @@ impl App {
     /// the end out, so a held one stays dropped. Any other key is delivered
     /// and ends the window: Enter was let go.
     pub(super) fn palette_guard_drops(&mut self, key: &KeyEvent) -> bool {
-        // "delete⏎y" pasted: no key within a few ms of the Enter that ran the
-        // command was typed by a person, so none answers its confirmation
-        if key.code != KeyCode::Esc
-            && matches!(self.dialog, Some((Dialog::Confirm { .. }, _)))
-            && self.palette_ran_at.is_some_and(|at| {
-                let since = at.elapsed();
-                // Events carry no time, so keys read together with others
-                // (`burst`: a paste, or keys that queued up behind a slow
-                // draw) cannot be told apart from typing by the clock. They
-                // count as pasted for the settle time: the safe side, the
-                // person presses the key again.
-                since < self.palette_paste_gap || (self.burst && since < self.palette_settle)
-            })
-        {
+        // Events carry no time, so keys read together with others (`burst`: a
+        // paste, or keys that queued up behind a slow draw) cannot be told
+        // apart from typing by the clock. They count as pasted for the settle
+        // time: the safe side, the person presses the key again.
+        let pasted = |at: Instant| {
+            let since = at.elapsed();
+            since < self.palette_paste_gap || (self.burst && since < self.palette_settle)
+        };
+        let answers = match self.dialog {
+            // "delete⏎y" pasted: no key within a few ms of the Enter that ran
+            // the command was typed by a person, so none answers its question
+            Some((Dialog::Confirm { .. }, _)) if key.code != KeyCode::Esc => self.palette_ran_at,
+            // `\yx⏎` pasted: `x` went into the target that was filled in
+            Some((Dialog::Input { .. }, _)) if key.code == KeyCode::Enter => self.filled_input_at,
+            _ => None,
+        };
+        if answers.is_some_and(pasted) {
             return true;
         }
         let Some(until) = self.palette_guard_until else {

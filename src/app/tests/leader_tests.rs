@@ -1129,8 +1129,9 @@ fn chars(s: &str) -> Vec<KeyCode> {
 /// may start a job or change a file under the new letters.
 fn old_paths() -> Vec<(String, Vec<KeyCode>)> {
     let mut paths: Vec<(String, Vec<KeyCode>)> = [
-        "c", "t", "m", "y", "a", "e a", "e +", "e -", "e *", "e x", "e u", "v q", "v f", "v t",
-        "v p", "v b", "v c", "v h", "v m", "v e", "v ?", "r l", "r r", "m j", "m k", "m /", "m q",
+        "c", "t", "m", "y", "a", "e", "v", "r", "e a", "e +", "e -", "e *", "e x", "e u", "v q",
+        "v f", "v t", "v p", "v b", "v c", "v h", "v m", "v e", "v ?", "r l", "r r", "m j", "m k",
+        "m /", "m q",
     ]
     .map(|p| (p.to_string(), chars(p)))
     .into();
@@ -1175,10 +1176,18 @@ fn an_old_mdir_path_typed_from_habit_starts_no_job_and_changes_nothing() {
         // here, starts it), and the key after goes to it
         assert_eq!(
             edits,
-            ["e a", "e +", "e -", "e *", "e x", "e u"],
+            ["e", "e a", "e +", "e -", "e *", "e x", "e u"],
             "{preset}"
         );
     }
+}
+
+/// Later, for the guards of a question that has just opened.
+fn time_goes_by(app: &mut App) {
+    app.burst = false;
+    app.palette_guard_until = None;
+    app.palette_ran_at = None;
+    app.filled_input_at = None;
 }
 
 /// `\ y` and `\ m` ask for the target with the other panel's folder filled in:
@@ -1196,14 +1205,39 @@ fn enter_after_backslash_y_copies_and_after_backslash_m_moves() {
                 assert!(t.app.dialog.is_some(), "{letter}: answered at once");
             }
             assert!(!t.app.jobs_run(), "{letter}");
-            // the time is over
-            t.app.palette_guard_until = Some(Instant::now());
+            time_goes_by(&mut t.app);
             press(&mut t.app, KeyCode::Enter);
             wait_job(&mut t.app);
             settle_all(&mut t.app);
             let name = "한글 'q' \"d\".txt";
             assert!(t.tmp.path().join("right").join(name).exists(), "{letter}");
             assert_eq!(t.tmp.path().join("left").join(name).exists(), stays);
+        }
+    }
+}
+
+/// Pasted, or queued up behind a slow draw: a key before the Enter does not
+/// make it an answer.
+#[test]
+fn a_pasted_letter_key_and_enter_start_nothing() {
+    for letter in ['y', 'm'] {
+        for between in ["x", "", "xyz"] {
+            let mut t = two_folders("mdir");
+            t.app.palette_settle = Duration::from_secs(3600);
+            t.app.burst = true;
+            press_path(&mut t.app, &chars(&format!("{letter}{between}")));
+            press(&mut t.app, KeyCode::Enter);
+            assert!(t.app.dialog.is_some(), "{letter}{between}: answered");
+            assert!(!t.app.jobs_run(), "{letter}{between}");
+            // what was typed is there, and an Enter of its own is taken
+            let Some((Dialog::Input { value, .. }, _)) = &t.app.dialog else {
+                panic!("{:?}", t.app.dialog.as_ref().map(|d| &d.0));
+            };
+            assert!(value.ends_with(between), "{value}");
+            time_goes_by(&mut t.app);
+            press(&mut t.app, KeyCode::Enter);
+            assert!(t.app.dialog.is_none(), "{letter}{between}");
+            wait_job(&mut t.app);
         }
     }
 }

@@ -142,12 +142,14 @@ impl App {
         let Some((dialog, _)) = &self.dialog else {
             return;
         };
-        let enter_does_it = match dialog {
-            Dialog::Confirm { .. } | Dialog::Choice { selected: 0, .. } => true,
-            Dialog::Input { value, .. } => !value.is_empty(),
-            _ => false,
-        };
+        let filled = matches!(dialog, Dialog::Input { value, .. } if !value.is_empty());
+        let enter_does_it = filled
+            || matches!(
+                dialog,
+                Dialog::Confirm { .. } | Dialog::Choice { selected: 0, .. }
+            );
         let now = Instant::now();
+        self.filled_input_at = filled.then_some(now);
         self.palette_ran_at = Some(now);
         self.held_no = Some(code);
         if enter_does_it {
