@@ -1,6 +1,8 @@
 //! HDIR-183: picture files in the preview.
 
 use super::*;
+use crate::config::ImagePreview;
+use crate::picture_term::{Painter, Protocol};
 
 fn png_bytes() -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
@@ -66,15 +68,23 @@ fn quick_view_shows_a_picture_through_the_worker() {
 fn the_setting_is_read_and_a_wrong_value_warns() {
     let load = |text| crate::config::load_settings(Some(config_with(text).path()));
     let s = load("");
-    assert!(s.image_preview && s.warnings.is_empty());
+    assert!(s.image_preview == ImagePreview::On && s.warnings.is_empty());
     let s = load("image_preview = false\n");
     assert!(
-        !s.image_preview && s.warnings.is_empty(),
+        s.image_preview == ImagePreview::Off && s.warnings.is_empty(),
+        "{:?}",
+        s.warnings
+    );
+    let s = load("image_preview = true\n");
+    assert!(s.image_preview == ImagePreview::On && s.warnings.is_empty());
+    let s = load("image_preview = \"blocks\"\n");
+    assert!(
+        s.image_preview == ImagePreview::Blocks && s.warnings.is_empty(),
         "{:?}",
         s.warnings
     );
     let s = load("image_preview = \"no\"\n");
-    assert!(s.image_preview);
+    assert!(s.image_preview == ImagePreview::On);
     assert!(
         s.warnings.iter().any(|w| w.contains("image_preview")),
         "{:?}",
@@ -226,4 +236,117 @@ fn a_neighbour_being_read_ahead_is_not_waited_for_twice() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(app.preview_shown(), Some(&first));
+}
+
+fn pixels_of(app: &App) -> Option<crate::picture::Pixels> {
+    match app.preview_shown() {
+        Some(Preview::Picture(p)) => p.pixels.clone(),
+        _ => None,
+    }
+}
+
+/// [`pictures_app`] on a terminal that shows pixels, with a picture big enough
+/// that a dialog in the middle lies on it.
+fn pixel_app() -> (TempDir, TempDir, App) {
+    let (t, cfg, mut app) = pictures_app("");
+    let big = image::RgbaImage::from_fn(120, 120, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
+    big.save(t.path().join("big.png")).unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
+    app.show_pixels(Some(Protocol::Kitty));
+    (t, cfg, app)
+}
+
+#[test]
+fn a_frame_names_the_area_of_a_whole_picture_with_its_payload() {
+    let (_t, _cfg, mut app) = pixel_app();
+    quick_view(&mut app, "big.png");
+    let rows = draw_app(&mut app, 100, 30);
+    let shown = app.picture_shown().expect("shown").clone();
+    assert!(shown.picture.pixels.is_some());
+    assert!(
+        shown.area.x >= 50 && shown.area.width > 10,
+        "{:?}",
+        shown.area
+    );
+    let first: String = rows[usize::from(shown.area.y)]
+        .chars()
+        .skip(usize::from(shown.area.x))
+        .take(usize::from(shown.area.width))
+        .collect();
+    assert!(first.chars().all(|c| c == '▀'), "{first}");
+    // the same frame again: the same picture at the same place
+    draw_app(&mut app, 100, 30);
+    assert_eq!(app.picture_shown(), Some(&shown));
+}
+
+#[test]
+fn a_window_over_the_picture_takes_it_away_and_closing_brings_it_back() {
+    let (_t, _cfg, mut app) = pixel_app();
+    quick_view(&mut app, "big.png");
+    draw_app(&mut app, 100, 30);
+    let shown = app.picture_shown().expect("shown").clone();
+    // the delete question, over a part of the picture
+    press(&mut app, KeyCode::F(8));
+    let covered = draw_app(&mut app, 100, 30).join("\n");
+    assert!(app.dialog.is_some() && covered.contains('▀'), "{covered}");
+    assert_eq!(app.picture_shown(), None, "{covered}");
+    press(&mut app, KeyCode::Esc);
+    draw_app(&mut app, 100, 30);
+    assert_eq!(app.picture_shown(), Some(&shown));
+}
+
+/// (the file's menu opens beside the cursor, in the other panel)
+#[test]
+fn a_menu_beside_the_picture_leaves_it() {
+    let (_t, _cfg, mut app) = pixel_app();
+    quick_view(&mut app, "big.png");
+    draw_app(&mut app, 100, 30);
+    let shown = app.picture_shown().expect("shown").clone();
+    press(&mut app, KeyCode::Char('|'));
+    let drawn = draw_app(&mut app, 100, 30).join("\n");
+    assert!(app.menu.is_some(), "{drawn}");
+    assert_eq!(app.picture_shown(), Some(&shown), "{drawn}");
+}
+
+#[test]
+fn a_reload_to_blocks_and_back_drops_and_makes_the_payload() {
+    let (_t, cfg, mut app) = pixel_app();
+    quick_view(&mut app, "big.png");
+    assert!(pixels_of(&app).is_some());
+    reload(&mut app, &cfg, "image_preview = \"blocks\"\n");
+    assert!(is_picture(&app) && pixels_of(&app).is_none());
+    reload(&mut app, &cfg, "image_preview = true\n");
+    assert!(pixels_of(&app).is_some());
+    reload(&mut app, &cfg, "image_preview = false\n");
+    assert!(is_binary(&app));
+    draw_app(&mut app, 100, 30);
+    assert!(app.picture_shown().is_none());
+}
+
+#[test]
+fn without_a_pixel_terminal_no_payload_is_made() {
+    let (_t, _cfg, mut app) = pictures_app("");
+    quick_view(&mut app, "그림 it's.png");
+    assert!(is_picture(&app) && pixels_of(&app).is_none());
+    // and a painter has nothing to write
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let buffer = t.backend().buffer().clone();
+    let mut painter = Painter::new(Protocol::Kitty, 7);
+    assert!(painter.frame(app.picture_shown(), &buffer).is_empty());
+}
+
+#[test]
+fn the_cell_size_shapes_the_picture() {
+    let (_t, _cfg, mut app) = pixel_app();
+    quick_view(&mut app, "big.png");
+    draw_app(&mut app, 100, 60);
+    let tall = app.picture_shown().expect("shown").area;
+    app.set_cell_size((1, 1));
+    draw_app(&mut app, 100, 60);
+    let square = app.picture_shown().expect("shown").area;
+    assert_eq!(tall.width, square.width);
+    assert_eq!(square.height, square.width, "{tall:?} {square:?}");
+    assert!(tall.height < square.height);
 }

@@ -8,11 +8,13 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         // (what another picture on this thread noted is not of this one)
         crate::spots::take();
+        crate::picture_layer::begin(self.cell);
         self.draw_all(frame);
         self.top_load.end_picture();
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.draw_chosen(frame);
+        self.picture_shown = crate::picture_layer::finish(frame.buffer_mut());
         self.mouse.moved = false;
     }
 

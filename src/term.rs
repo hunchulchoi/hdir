@@ -8,7 +8,7 @@ use std::io::{self, Stdout, Write as _};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use crate::config::KeyboardMode;
 
@@ -32,6 +32,8 @@ pub struct TermEnv {
     pub term_program: String,
     /// `GHOSTTY_RESOURCES_DIR` is set.
     pub ghostty_dir: bool,
+    /// Set by iTerm2, and carried over ssh.
+    pub lc_terminal: String,
     /// `TMUX` is set.
     pub tmux: bool,
     /// `STY` (GNU screen) is set.
@@ -50,6 +52,7 @@ impl TermEnv {
             term: text("TERM"),
             term_program: text("TERM_PROGRAM"),
             ghostty_dir: set("GHOSTTY_RESOURCES_DIR"),
+            lc_terminal: text("LC_TERMINAL"),
             tmux: set("TMUX"),
             sty: set("STY"),
             zellij: set("ZELLIJ"),
@@ -157,7 +160,24 @@ pub(crate) fn hand_back() -> Option<Vec<u8>> {
     if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
         return None;
     }
-    hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+    let mut out = picture_goodbye(PICTURE.swap(0, Ordering::SeqCst)).unwrap_or_default();
+    out.extend(hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()?);
+    Some(out)
+}
+
+/// What is written so that a Kitty picture of id `id` does not stay behind
+/// (0: none was placed).
+pub fn picture_goodbye(id: u32) -> Option<Vec<u8>> {
+    (id != 0).then(|| crate::picture_term::kitty_delete(id))
+}
+
+/// The Kitty picture that may be on the screen (0: none).
+static PICTURE: AtomicU32 = AtomicU32::new(0);
+
+/// A Kitty picture of id `id` is about to be written: it is deleted when the
+/// screen is left, however that comes about.
+pub fn keep_picture(id: u32) {
+    PICTURE.store(id, Ordering::SeqCst);
 }
 
 /// A push is on the terminal's stack: the pop is ours to do.
@@ -467,6 +487,10 @@ impl TermOps for CrosstermOps {
     }
     fn leave_screen(&mut self) -> io::Result<()> {
         SCREEN_HELD.store(false, Ordering::SeqCst);
+        // before the screen it is on is left
+        if let Some(bytes) = picture_goodbye(PICTURE.swap(0, Ordering::SeqCst)) {
+            let _ = io::stdout().write_all(&bytes);
+        }
         // what runs next, or the shell hdir came from, asks for itself
         let _ = set_paste(false);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
@@ -2087,5 +2111,19 @@ mod tests {
                 assert_eq!(st.code(), Some(20), "{mode}: {st:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::picture_goodbye;
+
+    #[test]
+    fn a_kitty_picture_is_deleted_at_the_end_only_when_one_was_placed() {
+        assert_eq!(picture_goodbye(0), None);
+        assert_eq!(
+            picture_goodbye(7).as_deref(),
+            Some(&b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\"[..])
+        );
     }
 }

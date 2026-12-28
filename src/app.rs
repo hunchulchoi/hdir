@@ -2072,6 +2072,10 @@ pub struct App {
     keep_temp: Vec<tempfile::TempDir>,
     pub preview: PreviewState,
     pub preview_runner: PreviewRunner,
+    /// How the terminal shows pixels; `None`: half blocks only.
+    pixels: Option<crate::picture_term::Protocol>,
+    cell: (u32, u32),
+    picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
     /// before every read the user did not ask for.
     pub away: crate::cloud::AwayPath,
@@ -2802,6 +2806,9 @@ impl App {
             keep_temp: Vec::new(),
             preview: PreviewState::new(),
             preview_runner: Arc::new(preview::preview_path),
+            pixels: None,
+            cell: (1, 2),
+            picture_shown: None,
             away: Arc::new(crate::cloud::path_not_downloaded),
             preview_debounce: Duration::from_millis(80),
             viewer: None,

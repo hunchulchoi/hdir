@@ -1,17 +1,20 @@
 //! Picture files in the preview, drawn with half blocks (HDIR-183).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbaImage};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use crate::clipboard::base64;
 use crate::i18n::t;
+use crate::picture_term::Protocol;
 use crate::preview::Preview;
 use crate::theme::to_256;
 use crate::ui::human_size;
@@ -136,6 +139,119 @@ fn is_bmp(head: &[u8]) -> bool {
             .is_some_and(|b| matches!(u32::from_le_bytes(b), 12 | 40 | 52 | 56 | 108 | 124))
 }
 
+/// The longer side of a picture sent as pixels.
+pub const PIXELS_SIDE: u32 = 1280;
+/// A bigger PNG is made smaller.
+pub const PNG_MAX: usize = 500 * 1024;
+/// iTerm2 takes one sequence below this.
+pub const SEQUENCE_MAX: usize = 1024 * 1024;
+
+/// A picture file ready to be sent to a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pixels {
+    pub protocol: Protocol,
+    /// Bytes of the PNG or JPEG.
+    pub bytes: usize,
+    pub base64: String,
+}
+
+thread_local! {
+    static SENDING: Cell<Option<Protocol>> = const { Cell::new(None) };
+}
+
+/// Run `read` with its pictures made ready for `protocol` too.
+pub fn sending<R>(protocol: Option<Protocol>, read: impl FnOnce() -> R) -> R {
+    struct Back(Option<Protocol>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SENDING.set(self.0);
+        }
+    }
+    let _back = Back(SENDING.replace(protocol));
+    read()
+}
+
+/// The size of a cell from what the terminal says of itself (columns × rows
+/// on `width` × `height` pixels); 1:2 when it says nothing, or something no
+/// font is shaped like.
+pub fn cell_size(columns: u16, rows: u16, width: u16, height: u16) -> (u32, u32) {
+    // a cell is width / columns wide and height / rows high: both times
+    // columns × rows, to stay whole
+    let wide = u32::from(width) * u32::from(rows);
+    let high = u32::from(height) * u32::from(columns);
+    let shaped = wide > 0 && high / 4 <= wide && wide <= high;
+    if shaped { (wide, high) } else { (1, 2) }
+}
+
+/// The sizes tried, longest side first.
+const SIDES: [u32; 4] = [PIXELS_SIDE, 960, 640, 480];
+
+/// The picture of `from` pixels, given by `get`, as a file for `protocol`. A
+/// PNG up to [`PNG_MAX`]; heavier, iTerm2 gets a JPEG that fits one sequence,
+/// and Kitty, which takes PNG only and in chunks, one of 960.
+fn pixels_of(
+    protocol: Protocol,
+    from: (u32, u32),
+    orientation: Orientation,
+    get: impl Fn(u32, u32) -> [u8; 4],
+) -> Option<Pixels> {
+    let longer = from.0.max(from.1);
+    let at = |side: u32| {
+        let side = side.min(longer);
+        let to = (scaled(from.0, side, longer), scaled(from.1, side, longer));
+        let mut img = RgbaImage::from_raw(to.0, to.1, shrink(from, to, &get))
+            .map(DynamicImage::ImageRgba8)?;
+        img.apply_orientation(orientation);
+        Some(img)
+    };
+    let ready = |bytes: Vec<u8>| Pixels {
+        protocol,
+        bytes: bytes.len(),
+        base64: base64(&bytes),
+    };
+    let first = png(&at(SIDES[0])?)?;
+    if first.len() <= PNG_MAX {
+        return Some(ready(first));
+    }
+    match protocol {
+        Protocol::Kitty => Some(ready(png(&at(SIDES[1])?)?)),
+        Protocol::Iterm => SIDES.iter().find_map(|&side| {
+            let jpeg = jpeg(&at(side)?)?;
+            // the sequence: the base64 and less than 200 bytes around it
+            (jpeg.len().div_ceil(3) * 4 + 200 < SEQUENCE_MAX).then(|| ready(jpeg))
+        }),
+    }
+}
+
+fn png(img: &DynamicImage) -> Option<Vec<u8>> {
+    let opaque = img.pixels().all(|(_, _, p)| p.0[3] == u8::MAX);
+    let mut out = Cursor::new(Vec::new());
+    let written = if opaque {
+        DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut out, image::ImageFormat::Png)
+    } else {
+        img.write_to(&mut out, image::ImageFormat::Png)
+    };
+    written.ok().map(|()| out.into_inner())
+}
+
+/// JPEG has no transparency: what is clear lies on white.
+fn jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
+    let rgba = img.to_rgba8();
+    let flat = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let on_white = |c: u8| {
+            let (c, a) = (u32::from(c), u32::from(a));
+            ((c * a + 255 * (255 - a) + 127) / 255) as u8
+        };
+        image::Rgb([on_white(r), on_white(g), on_white(b)])
+    });
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&flat)
+        .ok()
+        .map(|()| out)
+}
+
 /// A decoded picture, shrunk: what is kept and drawn from.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -149,6 +265,8 @@ pub struct Picture {
     pub thumb_height: u32,
     /// RGBA8, row by row, `thumb_width` × `thumb_height`.
     pub rgba: Vec<u8>,
+    /// For a terminal that shows pixels, when the preview asked.
+    pub pixels: Option<Pixels>,
 }
 
 impl std::fmt::Debug for Picture {
@@ -252,7 +370,12 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     // next to its pixels a decoder may keep a second canvas (GIF, WebP) or the
     // coefficients of a progressive JPEG, six bytes a pixel, and there is the
     // file itself; half of what is free is left alone
-    let need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6 + bytes.len() as u64;
+    let mut need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6 + bytes.len() as u64;
+    let protocol = SENDING.get();
+    if protocol.is_some() {
+        // the copy that is sent: its pixels, flattened and encoded
+        need += u64::from(PIXELS_SIDE) * u64::from(PIXELS_SIDE) * 16;
+    }
     if (caps.free)().is_some_and(|free| need > free / 2) {
         return Err(Refused::NoRoom);
     }
@@ -268,6 +391,8 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     };
     // read pixel by pixel: no second copy of the whole picture
     let rgba = shrink((w, h), (tw, th), |x, y| full.get_pixel(x, y).0);
+    let pixels =
+        protocol.and_then(|p| pixels_of(p, (w, h), orientation, |x, y| full.get_pixel(x, y).0));
     drop(full);
     let mut thumb = RgbaImage::from_raw(tw, th, rgba)
         .map(DynamicImage::ImageRgba8)
@@ -289,6 +414,7 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
         thumb_width: thumb.width(),
         thumb_height: thumb.height(),
         rgba: thumb.into_rgba8().into_raw(),
+        pixels,
     })
 }
 
@@ -425,6 +551,14 @@ pub fn fit(width: u32, height: u32, columns: u16, rows: u16) -> Fit {
     }
 }
 
+/// [`fit`] on a screen whose cells are `cell` wide and high.
+pub fn fit_in(width: u32, height: u32, columns: u16, rows: u16, cell: (u32, u32)) -> Fit {
+    // a half block is `cell.0` wide and `cell.1 / 2` high: the height in such
+    // pixels
+    let height = scaled(height.max(1), cell.0.saturating_mul(2), cell.1);
+    fit(width, height, columns, rows)
+}
+
 /// The rows of cells that show `picture` in `columns` × `rows` cells. A cell
 /// that is wholly transparent has no colour; half of one shows `background`.
 pub fn cells(
@@ -434,7 +568,17 @@ pub fn cells(
     truecolor: bool,
     background: Color,
 ) -> Vec<Line<'static>> {
-    let place = fit(picture.width, picture.height, columns, rows);
+    let place = fit_in(picture.width, picture.height, columns, rows, (1, 2));
+    cells_at(picture, place, truecolor, background)
+}
+
+/// [`cells`] at a place already worked out ([`fit_in`]).
+pub fn cells_at(
+    picture: &Picture,
+    place: Fit,
+    truecolor: bool,
+    background: Color,
+) -> Vec<Line<'static>> {
     let from = (picture.thumb_width, picture.thumb_height);
     let whole = from.0 as usize * from.1 as usize * 4;
     if place.width == 0 || whole == 0 || picture.rgba.len() < whole {

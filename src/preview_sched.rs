@@ -5,6 +5,7 @@
 //! Paths are always handed in complete by the caller (never `cwd + name`
 //! built here), so a virtual listing can name the real file.
 
+use crate::config::ImagePreview;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -127,7 +128,7 @@ pub struct CacheKey {
     /// Whether `.env` value masking was enabled when this preview was produced.
     mask_env: bool,
     /// Whether pictures were shown when this preview was produced.
-    pictures: bool,
+    pictures: ImagePreview,
 }
 
 impl CacheKey {
@@ -139,7 +140,7 @@ impl CacheKey {
             modified: modified?,
             rule: None,
             mask_env: true,
-            pictures: true,
+            pictures: ImagePreview::On,
         })
     }
 
@@ -157,7 +158,7 @@ impl CacheKey {
     }
 
     /// Tag the key with the `image_preview` setting, for the same reason.
-    pub fn with_pictures(mut self, pictures: bool) -> Self {
+    pub fn with_pictures(mut self, pictures: ImagePreview) -> Self {
         self.pictures = pictures;
         self
     }
@@ -178,7 +179,9 @@ fn approx_bytes(p: &Preview) -> usize {
                 .sum::<usize>()
         }
         Preview::Error(s) | Preview::Info(s) => base + s.len(),
-        Preview::Picture(p) => base + p.rgba.len(),
+        Preview::Picture(p) => {
+            base + p.rgba.len() + p.pixels.as_ref().map_or(0, |x| x.base64.len())
+        }
         _ => base,
     }
 }
@@ -377,6 +380,7 @@ mod tests {
                 thumb_width: 1,
                 thumb_height: 1,
                 rgba: vec![0; bytes],
+                pixels: None,
             }))
         };
         let mut c = PreviewCache::new(CACHE_ENTRIES, CACHE_BYTES);
@@ -386,7 +390,14 @@ mod tests {
             c.put(key(&format!("p{i}"), 1, 1), picture(640 * 640 * 4));
         }
         assert!(c.bytes() <= 16 * 1024 * 1024 && c.len() >= 9, "{}", c.len());
-        assert_ne!(key("a", 1, 1), key("a", 1, 1).with_pictures(false));
+        assert_ne!(
+            key("a", 1, 1),
+            key("a", 1, 1).with_pictures(ImagePreview::Off)
+        );
+        assert_ne!(
+            key("a", 1, 1),
+            key("a", 1, 1).with_pictures(ImagePreview::Blocks)
+        );
     }
 
     #[test]

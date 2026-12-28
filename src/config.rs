@@ -114,8 +114,9 @@ pub struct Config {
     /// `true` (default) or `false`: hide `.env` values in preview and the F3
     /// viewer; see [`crate::envfile`]. Read like `confirm_quit`.
     pub mask_env: Option<toml::Value>,
-    /// `true` (default) or `false`: show picture files as pictures in the
-    /// preview; see [`crate::picture`]. Read like `confirm_quit`.
+    /// `true` (default), `"blocks"` or `false`: show picture files as
+    /// pictures in the preview; see [`crate::picture`]. Read like
+    /// `confirm_quit`.
     pub image_preview: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
@@ -868,7 +869,7 @@ pub struct Settings {
     pub mask_env: bool,
     /// The `image_preview` setting: picture files as pictures in the preview
     /// (default on).
-    pub image_preview: bool,
+    pub image_preview: ImagePreview,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -1109,14 +1110,28 @@ fn resolve_mask_env(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
-/// The `image_preview` value, read the same way.
-fn resolve_image_preview(value: Option<&toml::Value>) -> Result<bool, String> {
+/// What the preview does with a picture file (`image_preview`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ImagePreview {
+    /// A picture, in real pixels where the terminal can.
+    #[default]
+    On,
+    /// Half blocks only.
+    Blocks,
+    /// The text line.
+    Off,
+}
+
+/// The `image_preview` value.
+fn resolve_image_preview(value: Option<&toml::Value>) -> Result<ImagePreview, String> {
     match value {
-        None => Ok(true),
-        Some(toml::Value::Boolean(b)) => Ok(*b),
+        None => Ok(ImagePreview::On),
+        Some(toml::Value::Boolean(true)) => Ok(ImagePreview::On),
+        Some(toml::Value::Boolean(false)) => Ok(ImagePreview::Off),
+        Some(toml::Value::String(s)) if s == "blocks" => Ok(ImagePreview::Blocks),
         Some(_) => Err(crate::tr!(
-            "config: image_preview는 true 또는 false여야 함, 기본값(true) 사용",
-            "config: image_preview must be true or false, using the default (true)"
+            "config: image_preview는 true, \"blocks\", false 중 하나여야 함, 기본값(true) 사용",
+            "config: image_preview must be true, \"blocks\" or false, using the default (true)"
         )),
     }
 }
@@ -1262,7 +1277,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         Ok(on) => on,
         Err(w) => {
             warnings.push(w);
-            true
+            ImagePreview::On
         }
     };
     let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {

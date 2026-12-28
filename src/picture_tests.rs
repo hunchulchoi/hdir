@@ -354,6 +354,7 @@ fn the_line_says_format_size_and_bytes() {
         thumb_width: 1,
         thumb_height: 1,
         rgba: RED.to_vec(),
+        pixels: None,
     };
     for lang in [Lang::Ko, Lang::En] {
         crate::i18n::set_lang(lang);
@@ -394,6 +395,7 @@ fn small(width: u32, height: u32, pixels: &[[u8; 4]]) -> Picture {
         thumb_width: width,
         thumb_height: height,
         rgba: pixels.concat(),
+        pixels: None,
     }
 }
 
@@ -682,4 +684,153 @@ fn a_file_that_went_to_the_cloud_is_not_read_as_a_picture() {
     fs::write(&f, png(4, 4)).unwrap();
     let p = asked(|| crate::preview::preview_unbidden(&f, &|_| true));
     assert_eq!(p, Preview::Info(crate::cloud::not_downloaded_note(false)));
+}
+
+use crate::picture_term::Protocol;
+
+fn noise(w: u32, h: u32, alpha: u8) -> RgbaImage {
+    let mut n = 0x2545_f491u32;
+    RgbaImage::from_fn(w, h, |_, _| {
+        n ^= n << 13;
+        n ^= n >> 17;
+        n ^= n << 5;
+        let [r, g, b, _] = n.to_le_bytes();
+        Rgba([r, g, b, alpha])
+    })
+}
+
+/// What a worker makes of `img` for a terminal of `protocol`.
+fn sent(img: &RgbaImage, protocol: Protocol) -> Pixels {
+    let bytes = encoded(img, image::ImageFormat::Png);
+    let p = sending(Some(protocol), || shown("p.png", &bytes));
+    picture(p).pixels.clone().expect("pixels")
+}
+
+fn unbase64(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let (mut out, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for c in text.bytes().filter(|&c| c != b'=') {
+        held = (held << 6) | u32::from(value(c));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn opened(p: &Pixels) -> (image::ImageFormat, image::DynamicImage) {
+    let bytes = unbase64(&p.base64);
+    assert_eq!(bytes.len(), p.bytes);
+    (
+        image::guess_format(&bytes).unwrap(),
+        image::load_from_memory(&bytes).unwrap(),
+    )
+}
+
+#[test]
+fn pixels_are_made_only_when_a_protocol_asks() {
+    assert!(picture(shown("a.png", &png(4, 4))).pixels.is_none());
+    let p = sent(&image(4, 3, |_, _| RED), Protocol::Kitty);
+    assert_eq!(p.protocol, Protocol::Kitty);
+    let (format, img) = opened(&p);
+    assert_eq!(format, image::ImageFormat::Png);
+    // never made larger
+    assert_eq!(img.dimensions(), (4, 3));
+    assert_eq!(img.to_rgba8().get_pixel(0, 0).0, RED);
+    // the question does not stay behind
+    assert!(picture(shown("a.png", &png(4, 4))).pixels.is_none());
+}
+
+#[test]
+fn a_big_picture_is_sent_1280_pixels_long() {
+    let p = sent(&image(3000, 1500, |_, _| BLUE), Protocol::Iterm);
+    assert_eq!(opened(&p).1.dimensions(), (1280, 640));
+}
+
+#[test]
+fn a_heavy_picture_is_a_jpeg_for_iterm_and_a_smaller_png_for_kitty() {
+    let img = noise(1600, 800, 255);
+    let iterm = sent(&img, Protocol::Iterm);
+    let (format, got) = opened(&iterm);
+    assert_eq!(format, image::ImageFormat::Jpeg);
+    assert!(got.width() <= 1280 && iterm.base64.len() + 200 < SEQUENCE_MAX);
+    let (format, got) = opened(&sent(&img, Protocol::Kitty));
+    assert_eq!(format, image::ImageFormat::Png);
+    assert_eq!(got.dimensions(), (960, 480));
+}
+
+#[test]
+fn an_iterm_sequence_stays_below_a_mebibyte() {
+    let p = sent(&noise(1280, 1280, 255), Protocol::Iterm);
+    let sequence = crate::picture_term::iterm_place(&p, u16::MAX, u16::MAX);
+    assert!(sequence.len() < SEQUENCE_MAX, "{}", sequence.len());
+    assert!(opened(&p).1.width() < 1280);
+}
+
+#[test]
+fn a_transparent_picture_turned_to_jpeg_lies_on_white() {
+    let mut img = noise(1600, 1600, 255);
+    for y in 0..400 {
+        for x in 0..1600 {
+            img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        }
+    }
+    let (format, got) = opened(&sent(&img, Protocol::Iterm));
+    assert_eq!(format, image::ImageFormat::Jpeg);
+    let top = got.to_rgb8().get_pixel(10, 10).0;
+    assert!(top.iter().all(|&c| c > 240), "{top:?}");
+}
+
+#[test]
+fn the_pixels_are_turned_as_the_half_blocks_are() {
+    let img = image(32, 16, |x, y| if x < 8 && y < 8 { RED } else { WHITE });
+    let jpeg = turned(&img, 6);
+    let p = sending(Some(Protocol::Kitty), || shown("t.jpg", &jpeg));
+    let p = picture(p);
+    let (_, img) = opened(p.pixels.as_ref().unwrap());
+    assert_eq!(img.dimensions(), (p.thumb_width, p.thumb_height));
+    let px = img.to_rgba8().get_pixel(12, 3).0;
+    let at = (3 * p.thumb_width as usize + 12) * 4;
+    let thumb = &p.rgba[at..at + 4];
+    assert!(px[0] > 200 && px[1] < 60, "{px:?}");
+    assert!(
+        px.iter().zip(thumb).all(|(a, b)| a.abs_diff(*b) < 8),
+        "{px:?} {thumb:?}"
+    );
+}
+
+#[test]
+fn the_cell_size_is_read_or_taken_as_one_by_two() {
+    // 80×24 cells on 640×384 pixels: 8×16 each
+    let (w, h) = cell_size(80, 24, 640, 384);
+    assert_eq!(h, 2 * w);
+    let (w, h) = cell_size(100, 50, 1000, 1000);
+    assert_eq!(h, 2 * w);
+    let (w, h) = cell_size(100, 40, 1000, 1000);
+    assert!(h * 2 == w * 5, "{w} {h}");
+    for none in [(0, 24, 640, 384), (80, 0, 640, 384), (80, 24, 0, 0)] {
+        assert_eq!(cell_size(none.0, none.1, none.2, none.3), (1, 2));
+    }
+    // not a cell: the terminal is wrong about itself
+    assert_eq!(cell_size(80, 24, 8000, 24), (1, 2));
+    assert_eq!(cell_size(80, 24, 80, 8000), (1, 2));
+}
+
+#[test]
+fn a_picture_keeps_its_shape_on_the_real_cells() {
+    assert_eq!(fit_in(100, 100, 40, 40, (1, 2)), fit(100, 100, 40, 40));
+    // square cells: as many rows as columns
+    let f = fit_in(100, 100, 20, 40, (10, 10));
+    assert_eq!((f.width, f.height.div_ceil(2)), (20, 20));
+    // cells three times as high as wide: a third as many rows
+    let f = fit_in(100, 100, 30, 40, (1, 3));
+    assert_eq!((f.width, f.height.div_ceil(2)), (30, 10));
 }
