@@ -1728,8 +1728,38 @@ pub struct PackReport {
     pub bytes: u64,
     pub entries: usize,
     pub skipped: usize,
+    /// The files that are not whole in it.
+    pub changed: ChangedFiles,
     /// Why the archive, which is there, may not be on the disk.
     pub unsure: Option<String>,
+}
+
+/// The files whose size changed while they were read, so that the archive has
+/// only a part of what they held at the end: the start of a `.tar.gz` source
+/// that grew, what was left of a `.zip` source that shrank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedFiles {
+    pub count: usize,
+    /// The name of the first, as it is in the archive.
+    pub first: String,
+}
+
+impl ChangedFiles {
+    fn add(&mut self, name: &str) {
+        if self.count == 0 {
+            self.first = name.to_string();
+        }
+        self.count += 1;
+    }
+}
+
+/// No archive can be made: its header already says another size.
+fn size_changed(name: &str) -> String {
+    crate::tr!(
+        "압축 중 파일 크기가 바뀜: {}",
+        "File changed size while it was read: {}",
+        crate::compare_view::sanitize(name)
+    )
 }
 
 /// One item collected for packing: its real path on disk and its POSIX archive name.
@@ -1877,6 +1907,8 @@ struct CancelReader<'a, R> {
     cancel: &'a AtomicBool,
     cancelled: bool,
     read_bytes: u64,
+    /// Told `read_bytes` after each piece.
+    on_read: &'a mut dyn FnMut(u64),
 }
 
 impl<R: Read> Read for CancelReader<'_, R> {
@@ -1889,6 +1921,9 @@ impl<R: Read> Read for CancelReader<'_, R> {
             match self.inner.read(buf) {
                 Ok(n) => {
                     self.read_bytes += n as u64;
+                    if n > 0 {
+                        (self.on_read)(self.read_bytes);
+                    }
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1930,6 +1965,8 @@ fn copy_with_cancel<R: Read, W: Write>(
 /// and atomically renames it into place on completion. Returns `Ok(None)` if
 /// `cancel` is set before finishing, leaving no partial archive behind.
 /// Symlinks, FIFOs, sockets, and devices are skipped and counted in `PackReport::skipped`.
+/// A source that changes size while it is read is named in `PackReport::changed`
+/// when the archive can still be made (see [`ChangedFiles`]), and an error otherwise.
 pub fn create_archive(
     dest: &Path,
     sources: &[PathBuf],
@@ -1991,6 +2028,7 @@ pub fn create_archive(
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     let mut written = 0u64;
     let mut entries = 0usize;
+    let mut changed = ChangedFiles::default();
     match kind {
         Kind::Zip => {
             let mut zw = zip::ZipWriter::new(tmp.as_file_mut());
@@ -2033,9 +2071,14 @@ pub fn create_archive(
                         .large_file(true)
                         .unix_permissions(meta_unix_mode(&meta));
                     zw.start_file(&item.name, opts).map_err(|e| e.to_string())?;
+                    let before = written;
                     let mut prog = |n| on_progress(&item.name, n);
                     if !copy_with_cancel(&mut f, &mut zw, cancel, &mut written, &mut prog)? {
                         return Ok(None);
+                    }
+                    // (one that grew is stored to its new end)
+                    if written - before < meta.len() {
+                        changed.add(&item.name);
                     }
                     entries += 1;
                     // an empty file reads nothing, and is still in the archive
@@ -2090,6 +2133,7 @@ pub fn create_archive(
                         cancel,
                         cancelled: false,
                         read_bytes: 0,
+                        on_read: &mut |n| on_progress(&item.name, written + n),
                     };
                     let res = tb.append_data(&mut header, &item.name, &mut cr);
                     if cr.cancelled {
@@ -2097,13 +2141,14 @@ pub fn create_archive(
                     }
                     res.map_err(|e| e.to_string())?;
                     if cr.read_bytes != size {
-                        return Err(crate::tr!(
-                            "압축 중 파일 크기가 바뀜: {}",
-                            "File changed size while archiving: {}",
-                            item.name
-                        ));
+                        return Err(size_changed(&item.name));
                     }
-                    written += cr.read_bytes;
+                    // one more byte: it grew, and that is not stored
+                    let mut f = cr.inner.into_inner();
+                    written += size;
+                    if matches!(f.read(&mut [0]), Ok(n) if n > 0) {
+                        changed.add(&item.name);
+                    }
                     entries += 1;
                     on_progress(&item.name, written);
                 }
@@ -2190,6 +2235,7 @@ pub fn create_archive(
         bytes: written,
         entries,
         skipped,
+        changed,
         unsure,
     }))
 }
@@ -4086,5 +4132,7 @@ mod flush_tests;
 
 #[cfg(test)]
 mod egg_tests;
+#[cfg(test)]
+mod pack_tests;
 #[cfg(test)]
 mod sevenz_tests;

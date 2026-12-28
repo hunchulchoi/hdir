@@ -174,26 +174,27 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             Ok(r) => Ok(r),
         };
-        let (text, clean) = match end {
+        let (text, state) = match end {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let dest = crate::platform::shown(&pk.dest);
                 let text = crate::tr!(
                     "압축이 아직 끝나지 않음: {dest} (만들어지지 않았을 수 있고, 같은 폴더에 임시 파일 .tmp*이 남을 수 있음)",
                     "the archive is not finished yet: {dest} (it may not be made, and a .tmp* file may be left beside it)"
                 );
-                (text, false)
+                (text, tasks::State::Failed)
             }
             end => {
                 let (state, text) = pack_ending(end.ok(), &pk.dest);
-                match state {
-                    tasks::State::Done => return true,
-                    state => (text, state == tasks::State::Cancelled),
+                if state == tasks::State::Done {
+                    return true;
                 }
+                (text, state)
             }
         };
+        let clean = state == tasks::State::Cancelled;
         let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(&text));
         if !clean {
-            let failure = Failure::new(pack_failed_title(), text, Vec::new());
+            let failure = Failure::new(pack_failed_title(state), text, Vec::new());
             self.record_failure(&fail_glue::about(failure, &[pk.dest], ""));
         }
         clean
