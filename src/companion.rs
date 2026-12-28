@@ -274,7 +274,7 @@ pub fn resolve_programs(value: Option<&toml::Value>) -> (Vec<UserProgram>, Vec<S
             }
         }
         let raw_program = match table.get("program").and_then(toml::Value::as_str) {
-            Some(s) if !s.trim().is_empty() && !s.chars().any(char::is_control) => s.trim(),
+            Some(s) if !s.trim().is_empty() && !s.chars().any(char::is_control) => s,
             _ => {
                 warnings.push(crate::tr!(
                     "config: programs[{n}].program은 비어 있지 않은 문자열이어야 함, 건너뜀",
