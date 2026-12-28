@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build an RPM package from a finished release build. Run on the oldest
-# system the package is for (Rocky Linux 9), on its architecture:
+# system the package is for (Rocky Linux 8), on its architecture:
 #   cargo build --release --locked && sh scripts/build-rpm.sh <version> <out dir>
 # Needs rpm-build.
 set -eu
