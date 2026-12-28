@@ -410,6 +410,8 @@ pub enum PendingAction {
     },
     /// Run an action of a plugin.
     PluginAct(Box<plugin_action_glue::Pending>),
+    /// Stop the running action of a plugin with this number.
+    PluginStop(u64),
     /// To open a repository with unknown settings: git's folder of it, and
     /// which settings were shown.
     GitTrust(Box<(PathBuf, crate::git_trust::Seal)>),

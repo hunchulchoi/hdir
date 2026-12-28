@@ -47,7 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Them
     let w = usize::from(inner.width);
     // the hint is below
     let height = usize::from(inner.height) - 1;
-    let running = pane.running.clone();
+    let running = pane.running.as_ref().map(|r| r.0.clone());
     let mut lines = match pane.open.as_mut() {
         Some(table) if table.menu.is_some() => menu_lines(table, inner, height, theme),
         Some(table) => table_lines(table, inner, height, running, theme),

@@ -120,6 +120,7 @@ impl App {
         match pane.key(key, &self.settings.keymap) {
             Outcome::None => {}
             Outcome::Close => self.tool_closes(Kind::Plugin),
+            Outcome::Stop => self.ask_plugin_stop(),
             Outcome::Notice(said) => self.status = Some(said),
             Outcome::Act(dir, order) => self.start_plugin_action(dir, *order),
             Outcome::Copy(id) => {

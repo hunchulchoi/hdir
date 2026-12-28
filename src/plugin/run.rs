@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::args::{self, Part, Template, Values};
 use super::find::{self, Plugin};
-use super::manifest::{Action, Manifest, Show};
+use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
 use super::{API, approval, drawable};
@@ -27,6 +27,8 @@ pub struct Command {
     /// `None`: not to be in the program's environment.
     pub env: Vec<(OsString, Option<OsString>)>,
     pub timeout: Duration,
+    /// See [`Options::to_the_end`].
+    pub to_the_end: bool,
 }
 
 /// What starts commands; tests give one that starts nothing.
@@ -42,6 +44,7 @@ impl Runner for System {
         let options = Options {
             cwd: Some(c.cwd.clone()),
             env: c.env.clone(),
+            to_the_end: c.to_the_end,
         };
         match run_in(&c.argv, c.timeout, output::CAPS, cancel, &options) {
             // a list of nothing
@@ -154,6 +157,7 @@ fn allowed<'a>(
     let files = trust::folder_files(dir, manifest, cfg!(windows))?;
     trust::check_safety(dir, &files)?;
     let print = trust::fingerprint(dir, &plugin.source, &files)?;
+    approval::trusted(&job.config_dir)?;
     if job.approve.as_ref() == Some(&print) {
         *unsaved = approval::remember(&job.config_dir, dir, &print).err();
     } else if job.session.as_ref() != Some(&print)
@@ -186,6 +190,7 @@ fn command(
         cwd: job.plugin_dir.clone(),
         env: environment(&job.env),
         timeout: manifest.timeout,
+        to_the_end: false,
     })
 }
 
@@ -267,7 +272,11 @@ fn perform(
         path: order.path.as_deref(),
         dir: Some(&job.env.dir),
     };
-    let command = command(&job, manifest, &action.run, values)?;
+    let mut command = command(&job, manifest, &action.run, values)?;
+    if action.show == Show::Quiet {
+        command.timeout = action.timeout.unwrap_or(QUIET_TIMEOUT);
+        command.to_the_end = true;
+    }
     match &order.confirmed {
         Some(shown) if *shown != command.argv => return Ok(Acted::Changed),
         None if action.asks() => return Ok(Acted::Confirm(command.argv)),
@@ -279,7 +288,14 @@ fn perform(
     let step = t("동작 명령", "The action's command");
     start(&command, runner, cancel)?
         .map(Acted::Ran)
-        .map_err(|f| failure(&f, manifest.timeout, step))
+        .map_err(|f| {
+            let why = failure(&f, command.timeout, step);
+            if action.show == Show::Quiet && f.error == RunError::Timeout {
+                let part = t("중간에 멈췄을 수 있음", "it may have stopped part-way");
+                return format!("{why} · {part}");
+            }
+            why
+        })
 }
 
 /// A command as it will run, to be read before it is allowed: every word, with
@@ -353,7 +369,7 @@ fn failure(failed: &Failed, timeout: Duration, step: &str) -> String {
 }
 
 /// `list` and every `run`, one line each, as they are written.
-fn commands(manifest: &Manifest) -> Vec<String> {
+pub(super) fn commands(manifest: &Manifest) -> Vec<String> {
     let line = |name: &str, words: &[Template]| {
         let words: Vec<String> = words.iter().map(shown_word).collect();
         format!("{name}: {}", words.join(" "))

@@ -20,6 +20,37 @@ pub fn approved(config_dir: &Path, plugin_dir: &Path, print: &str) -> bool {
     rows(config_dir).is_ok_and(|rows| rows.iter().any(|r| r.yes == yes))
 }
 
+/// Why the file may not be believed: another's, or another can write it.
+pub fn trusted(config_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = file(config_dir);
+        // SAFETY: a plain syscall
+        let own = unsafe { libc::geteuid() };
+        // (one that is not there, or cannot be looked at, is for `rows`)
+        let exposed = std::fs::metadata(&file)
+            .ok()
+            .and_then(|m| super::trust::exposed((m.uid(), m.gid()), m.mode(), own));
+        if let Some(how) = exposed {
+            let file = drawable(&file.to_string_lossy());
+            return Err(match how {
+                super::trust::Exposed::Owner => crate::tr!(
+                    "승인 파일의 주인이 다른 사용자라 읽지 않음: {file}",
+                    "the approvals are another user's, not read: {file}"
+                ),
+                super::trust::Exposed::Writable => crate::tr!(
+                    "남이 쓸 수 있는 승인 파일은 읽지 않음 (chmod go-w): {file}",
+                    "others can write the approvals, not read (chmod go-w): {file}"
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_dir;
+    Ok(())
+}
+
 /// Remember the yes, in place of an earlier one for the folder.
 pub fn remember(config_dir: &Path, plugin_dir: &Path, print: &str) -> Result<(), String> {
     let path = plugin_dir.to_string_lossy().into_owned();
@@ -74,6 +105,7 @@ fn seal(plugin_dir: &Path, print: &str) -> String {
 /// An error when there is a file that is not understood: nothing in it
 /// counts, and it is not written over.
 fn rows(config_dir: &Path) -> Result<Vec<Row>, String> {
+    trusted(config_dir)?;
     let file = file(config_dir);
     let wrong = |why: &dyn std::fmt::Display| {
         let file = drawable(&file.to_string_lossy());
@@ -128,5 +160,20 @@ mod tests {
         assert!(remember(tmp.path(), tmp.path(), "1").is_err());
         let kept = std::fs::read_to_string(file(tmp.path())).unwrap();
         assert_eq!(kept, "[[plugin]\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_others_can_write_approves_nothing_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        remember(tmp.path(), tmp.path(), "1").unwrap();
+        assert_eq!(trusted(tmp.path()), Ok(()));
+        let all = std::fs::Permissions::from_mode(0o666);
+        std::fs::set_permissions(file(tmp.path()), all).unwrap();
+        let why = trusted(tmp.path()).unwrap_err();
+        assert!(why.contains("plugin-approvals.toml"), "{why}");
+        assert!(!approved(tmp.path(), tmp.path(), "1"));
+        assert!(remember(tmp.path(), tmp.path(), "2").is_err());
     }
 }

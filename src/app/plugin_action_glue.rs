@@ -45,6 +45,10 @@ impl Pending {
 }
 
 struct Running {
+    /// Tells this run from a later one (a question may be left over).
+    id: u64,
+    /// The user had it stopped.
+    stopped: bool,
     pending: Pending,
     rx: Receiver<Acted>,
     cancel: Arc<AtomicBool>,
@@ -76,6 +80,7 @@ pub(super) struct ScreenRun {
 
 #[derive(Default)]
 pub(super) struct State {
+    last_id: u64,
     running: Option<Running>,
     held: Option<Held>,
     pub(super) screen: Option<ScreenRun>,
@@ -104,11 +109,12 @@ impl State {
 
     /// The title of the action whose command is running: not while it is
     /// only checked.
-    pub(super) fn running_title(&self) -> Option<String> {
+    pub(super) fn running_title(&self) -> Option<(String, bool)> {
         let pending = &self.running.as_ref()?.pending;
         let action = &pending.order.action;
         let allowed = !action.asks() || pending.order.confirmed.is_some();
-        (action.show != Show::Screen && allowed).then(|| action.title.clone())
+        let shown = action.show != Show::Screen && allowed;
+        shown.then(|| (action.title.clone(), pending.changes()))
     }
 
     /// The titles came from the window: an older look is not needed.
@@ -164,7 +170,10 @@ impl App {
             let _alive = alive;
             let _ = tx.send(run::act(&job, &order, &*runner, &stop));
         });
+        self.plugin_acts.last_id += 1;
         self.plugin_acts.running = Some(Running {
+            id: self.plugin_acts.last_id,
+            stopped: false,
             pending,
             rx,
             cancel,
@@ -175,6 +184,49 @@ impl App {
     pub(super) fn answer_plugin_action(&mut self, pending: Pending, yes: bool) {
         if yes {
             self.run_plugin_worker(pending);
+        }
+    }
+
+    /// Esc while a command that changes something runs: asked first, and a
+    /// bare Enter lets it go on.
+    pub(super) fn ask_plugin_stop(&mut self) {
+        let Some(running) = self.plugin_acts.running.as_ref() else {
+            return;
+        };
+        let (id, name) = (running.id, running.pending.name());
+        let message = vec![
+            crate::tr!("중지: {name}", "Stop: {name}"),
+            t(
+                "명령이 중간에 끊겨 일부만 바뀌었을 수 있습니다.",
+                "The command is cut off and may have changed only part of what it does.",
+            )
+            .into(),
+        ];
+        let options = [t("중지", "Stop"), t("계속 실행", "Let it run")];
+        let mut dialog = Dialog::choice_with_default(
+            t("플러그인 동작", "A plugin's action"),
+            message,
+            options.map(String::from).to_vec(),
+            1,
+        )
+        .yes_by_y()
+        .guarded(dialog::SETTLE_MS);
+        dialog.note_key(self.mono_ms());
+        self.status = None;
+        self.dialog = Some((dialog, PendingAction::PluginStop(id)));
+        self.guard_new_question(KeyCode::Enter);
+    }
+
+    pub(super) fn answer_plugin_stop(&mut self, id: u64, yes: bool) {
+        if !yes {
+            return;
+        }
+        match self.plugin_acts.running.as_mut().filter(|r| r.id == id) {
+            Some(running) => {
+                running.stopped = true;
+                running.cancel.store(true, Ordering::SeqCst);
+            }
+            None => self.status = Some(t("이미 끝남", "It has ended already").into()),
         }
     }
 
@@ -225,7 +277,21 @@ impl App {
         let Some(running) = self.plugin_acts.running.take() else {
             return false;
         };
-        self.plugin_acted(running.pending, acted);
+        // (one that ended by itself first is told as it ended)
+        match acted {
+            Acted::Failed(_) if running.stopped => {
+                let name = running.pending.name();
+                let dir = &running.pending.job.plugin_dir;
+                if let Some(pane) = self.plugin.as_mut() {
+                    pane.reread(dir);
+                }
+                self.status = Some(crate::tr!(
+                    "{name}: 중지함 (중간까지 실행되었을 수 있음)",
+                    "{name}: stopped (it may have run part-way)"
+                ));
+            }
+            acted => self.plugin_acted(running.pending, acted),
+        }
         true
     }
 

@@ -916,6 +916,9 @@ impl App {
                 self.remove_failure(entry)
             }
             (PendingAction::FailLogRemove(_), _) => {}
+            (PendingAction::PluginStop(id), answer) => {
+                self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
+            }
             (PendingAction::PluginAct(pending), answer) => {
                 self.answer_plugin_action(*pending, answer == DialogResult::Chosen(0))
             }

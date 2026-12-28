@@ -222,3 +222,138 @@ fn the_command_shown_keeps_every_word_whole() {
         format!("/p/x \"a b\" \"he's\" \"\" \\u{{202e}} {long}")
     );
 }
+
+/// Real scripts in the temporary folder: they print, and write one file there.
+#[cfg(unix)]
+mod real {
+    use super::*;
+
+    const SCRIPT: &str = "#!/bin/sh\nbig() { head -c 3000000 /dev/zero | tr '\\0' a; }\n\
+        case \"$1\" in\nbig) big; : > made ;;\nfail) big; exit 3 ;;\nslow) exec sleep 5 ;;\nesac\n";
+
+    const TOML: &str = r#"api = 1
+title = "p"
+list = ["./list.sh"]
+[[actions]]
+title = "big"
+run = ["./list.sh", "big"]
+show = "quiet"
+ask = false
+[[actions]]
+title = "fail"
+run = ["./list.sh", "fail"]
+show = "quiet"
+ask = false
+[[actions]]
+title = "slow"
+run = ["./list.sh", "slow"]
+show = "quiet"
+ask = false
+timeout_ms = 200
+[[actions]]
+title = "view"
+run = ["./list.sh", "big"]
+show = "view"
+"#;
+
+    fn scripted() -> Setup {
+        let s = setup();
+        fs::write(s.job.plugin_dir.join("plugin.toml"), TOML).unwrap();
+        crate::testutil::write_script(&s.job.plugin_dir.join("list.sh"), SCRIPT);
+        allow(&s);
+        s
+    }
+
+    fn done(s: &Setup, n: usize) -> Acted {
+        act(&s.job, &order(s, n, "a"), &System, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_quiet_command_that_prints_more_than_is_kept_runs_to_its_end() {
+        let s = scripted();
+        let got = done(&s, 0);
+        let Acted::Ran(out) = got else {
+            panic!("{got:?}");
+        };
+        assert!(out.truncated);
+        assert!(s.job.plugin_dir.join("made").exists(), "cut short");
+    }
+
+    #[test]
+    fn a_quiet_command_that_prints_much_and_fails_is_a_failure() {
+        let s = scripted();
+        let got = done(&s, 1);
+        assert!(
+            matches!(&got, Acted::Failed(w) if w.contains("exit 3")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_view_is_still_ended_where_the_output_is_cut() {
+        let s = scripted();
+        let got = done(&s, 3);
+        assert!(matches!(&got, Acted::Ran(o) if o.truncated), "{got:?}");
+    }
+
+    #[test]
+    fn a_quiet_command_out_of_time_may_have_stopped_part_way() {
+        let s = scripted();
+        let got = done(&s, 2);
+        assert!(
+            matches!(&got, Acted::Failed(w) if w.contains("중간에 멈췄을 수 있음")),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quiet_action_has_its_own_time_and_a_view_the_plugin_s() {
+    let s = setup();
+    let toml = TOML
+        .replace(
+            "list = [\"./list.sh\"]",
+            "list = [\"./list.sh\"]\ntimeout_ms = 7000",
+        )
+        .replace("show = \"quiet\"", "show = \"quiet\"\nask = false");
+    let longer = format!(
+        "{toml}[[actions]]\ntitle = \"long\"\nrun = [\"./list.sh\"]\nshow = \"quiet\"\n\
+         ask = false\ntimeout_ms = 120000\n"
+    );
+    fs::write(s.job.plugin_dir.join("plugin.toml"), longer).unwrap();
+    allow(&s);
+    let fake = Fake::default();
+    let time = |n: usize| {
+        go(&s, &order(&s, n, "a"), &fake);
+        fake.last().timeout.as_secs()
+    };
+    assert_eq!([time(0), time(1), time(3)], [600, 7, 120]);
+}
+
+#[cfg(unix)]
+#[test]
+fn with_an_approval_file_others_can_write_nothing_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup();
+    allow(&s);
+    let file = crate::plugin::approval::file(&s.job.config_dir);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+    let fake = Fake::default();
+    let got = go(&s, &order(&s, 1, "a"), &fake);
+    assert!(
+        matches!(&got, Acted::Failed(w) if w.contains("plugin-approvals.toml")),
+        "{got:?}"
+    );
+    let cancel = AtomicBool::new(false);
+    let got = read(&s.job, &fake, &cancel).answer;
+    assert!(matches!(got, Answer::Failed(_)), "{got:?}");
+    // nor with the yes just given
+    let job = Job {
+        approve: Some("x".into()),
+        session: Some("x".into()),
+        ..s.job.clone()
+    };
+    let got = read(&job, &fake, &cancel).answer;
+    assert!(matches!(got, Answer::Failed(_)), "{got:?}");
+    assert_eq!(fake.count(), 0);
+}

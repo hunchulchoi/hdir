@@ -4,11 +4,15 @@
 
 pub mod approval;
 pub mod args;
+pub mod check;
+#[cfg(test)]
+mod examples_tests;
 pub mod find;
 pub mod manifest;
 pub mod output;
 pub mod run;
 pub mod trust;
+pub mod words;
 
 /// The only `api` of a `plugin.toml` this hdir reads.
 pub const API: i64 = 1;

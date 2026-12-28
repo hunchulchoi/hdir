@@ -3,7 +3,7 @@
 //! wait and cwd file after it.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,12 @@ pub fn prepare_with(
         Ok(Cli::Version) => {
             println!("{}", cli::version_line());
             return Prepared::Exit(0, None);
+        }
+        Ok(Cli::PluginCheck(folder)) => {
+            let report = crate::plugin::check::check(&folder);
+            // (a closed pipe is no panic)
+            let _ = std::io::stdout().write_all(report.text.as_bytes());
+            return Prepared::Exit(u8::from(!report.ok), None);
         }
         Err(e) => {
             eprintln!("hdir: {e}\n\n{}", cli::usage());

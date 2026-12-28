@@ -800,3 +800,62 @@ fn a_real_script_is_run_for_each_kind_of_action() {
     let said = s.app.status.clone().unwrap_or_default();
     assert!(said.contains("끝남"), "{said}");
 }
+
+fn running() -> (Setup, Arc<Held>) {
+    let (mut s, held) = held();
+    press(&mut s.app, KeyCode::Char('v'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    (s, held)
+}
+
+#[test]
+fn esc_asks_before_it_stops_a_quiet_action_and_a_bare_enter_goes_on() {
+    let (mut s, held) = running();
+    let text = draw_text(&mut s.app, 100, 24);
+    assert!(
+        text.contains("Esc 중지") || text.contains("Esc:중지"),
+        "{text}"
+    );
+    press(&mut s.app, KeyCode::Esc);
+    let asked = format!("{:?}", s.app.dialog.as_ref().expect("asked").0);
+    assert!(asked.contains("바로함"), "{asked}");
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    s.app.tick();
+    assert!(s.app.dialog.is_none() && s.app.plugin.is_some());
+    assert!(!held.cancelled.load(Ordering::SeqCst));
+    assert!(s.app.quit_refused(), "still runs");
+    held.release.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn after_the_yes_the_action_is_stopped_and_that_is_no_failure() {
+    let (mut s, held) = running();
+    // from the window opened again too
+    press(&mut s.app, KeyCode::Char('q'));
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    s.app.tick();
+    press(&mut s.app, KeyCode::Esc);
+    assert!(s.app.dialog.is_some(), "not asked");
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Char('y'));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    until(&mut s.app, "stopped", || {
+        held.cancelled.load(Ordering::SeqCst)
+    });
+    tick_until(&mut s.app, "done", |a| !a.quit_refused());
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("중지함") && said.contains("바로함"), "{said}");
+    assert!(s.app.fail_box.is_empty());
+    assert!(s.app.flush_failure_log(Duration::from_secs(10)));
+    let log = crate::failure_log::read(s.cfg.path());
+    assert!(
+        log.iter().all(|e| e.title != "플러그인 동작 실패"),
+        "{log:?}"
+    );
+}

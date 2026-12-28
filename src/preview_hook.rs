@@ -408,6 +408,9 @@ pub struct Options {
     pub cwd: Option<std::path::PathBuf>,
     /// `None`: taken out of what hdir has.
     pub env: Vec<(OsString, Option<OsString>)>,
+    /// A command that changes something: past the caps its output is read
+    /// and dropped, not ended, and its exit code says how it went.
+    pub to_the_end: bool,
 }
 
 /// A command of [`run_in`] that did not succeed.
@@ -524,11 +527,23 @@ fn run_core(
             };
         }
     }
+    // its own group, so the kill reaches what the command started
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // its own group, so the kill reaches what the command started
-        cmd.process_group(0);
+    if side.is_some() {
+        // a plugin's: a session of its own too, so that one that asks on
+        // `/dev/tty` (ssh, sudo) fails, instead of stopping (SIGTTIN) with its
+        // question over the screen. The group's number is the pid as well.
+        // (`process_group` before this would make `setsid` fail)
+        // SAFETY: `setsid` may be called between fork and exec, and nothing
+        // else is done there.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    } else {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
     // it runs because the cursor moved: the file may have gone to the cloud
     // since it was asked about
@@ -542,6 +557,7 @@ fn run_core(
     let (mut child, job) = job::spawn(&mut cmd).map_err(spawn_error)?;
     register_live(child.id());
     let _live = Live(child.id());
+    let to_the_end = side.as_ref().is_some_and(|(o, _)| o.to_the_end);
     if let (Some((_, to)), Some(stderr)) = (side, child.stderr.take()) {
         std::thread::spawn(move || first_line(stderr, to));
     }
@@ -599,7 +615,7 @@ fn run_core(
         if status.is_some() && (eof || grace_ends.is_some_and(|g| now >= g)) {
             break;
         }
-        if truncated {
+        if truncated && !to_the_end {
             break;
         }
         let slice = deadline.saturating_duration_since(now).min(SLICE);
@@ -609,6 +625,8 @@ fn run_core(
             continue;
         }
         match rx.recv_timeout(slice) {
+            // only read, so that it does not wait on a full pipe
+            Ok(_) if truncated => {}
             Ok(chunk) => {
                 // where the last wanted line ends; past it, the rest is cut
                 let mut cut_at = chunk.len();
@@ -635,7 +653,7 @@ fn run_core(
             Err(RecvTimeoutError::Disconnected) => eof = true,
         }
     }
-    if truncated {
+    if truncated && !to_the_end {
         kill(&mut child, || status.is_some() || closed());
         return Ok(Captured { bytes, truncated });
     }
@@ -1429,6 +1447,7 @@ cmd = "cat"
 #[cfg(all(test, unix))]
 mod run_in_tests {
     use super::*;
+    use std::sync::Arc;
 
     fn sh(script: &str, options: &Options) -> Result<Captured, Failed> {
         let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
@@ -1452,6 +1471,7 @@ mod run_in_tests {
                 ("HDIR_TEST_A".into(), Some("a b".into())),
                 ("HOME".into(), None),
             ],
+            ..Options::default()
         };
         let out = sh("pwd -P; echo \"$HDIR_TEST_A/${HOME-none}\"", &options).unwrap();
         let want = format!("{}\na b/none\n", dir.display());
@@ -1464,5 +1484,48 @@ mod run_in_tests {
         assert_eq!(failed.stderr.as_deref(), Some("why not"));
         let failed = sh("exit 4", &options).unwrap_err();
         assert_eq!(failed.stderr, None);
+    }
+
+    #[test]
+    fn it_runs_in_a_session_of_its_own_and_a_cancel_ends_what_it_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let options = Options {
+            cwd: Some(dir.clone()),
+            ..Options::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let running = std::thread::spawn(move || {
+            let script = "sleep 30 & echo $! > child; echo $$ > pid; wait";
+            let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
+            let timeout = Duration::from_secs(20);
+            run_in(&argv, timeout, Caps::DEFAULT, &stop, &options)
+        });
+        let number = |name: &str| {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            text.trim().parse::<i32>().ok()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&|| number("pid").is_some() && number("child").is_some());
+        let (pid, child) = (number("pid").unwrap(), number("child").unwrap());
+        // SAFETY: plain syscall
+        assert_eq!(unsafe { libc::getsid(pid) }, pid, "no session of its own");
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = running.join().unwrap().unwrap_err();
+        assert_eq!(failed.error, RunError::Cancelled);
+        // (a container without an init keeps the dead one as a zombie)
+        let zombie = || {
+            std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .is_ok_and(|s| s.rsplit(')').next().is_some_and(|s| s.starts_with(" Z")))
+        };
+        // SAFETY: signal 0 sends nothing
+        until(&|| zombie() || unsafe { libc::kill(child, 0) } != 0);
     }
 }

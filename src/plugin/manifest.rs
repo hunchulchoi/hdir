@@ -11,6 +11,9 @@ use super::{API, MAX_COLUMNS, drawable};
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub const MIN_REFRESH_SECS: u64 = 2;
+/// A `quiet` action changes something: it is not ended as soon as a list is.
+pub const QUIET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const MAX_QUIET_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// Keys a tool window has itself (docs/plugins.md 4, docs/keys.md), with the
 /// cursor keys of the `vim` preset. Esc and Tab are no single character.
 pub const RESERVED_KEYS: &str = "fq?r/yo<>=\\jkgG";
@@ -36,6 +39,8 @@ pub struct Action {
     pub run: Vec<Template>,
     pub show: Show,
     pub danger: bool,
+    /// How long a `quiet` command may run, when it says so.
+    pub timeout: Option<Duration>,
     /// `ask` as written.
     pub ask: Option<bool>,
     /// Written with the key `d`, whether or not it got the key.
@@ -175,7 +180,7 @@ const KEYS: [&str; 8] = [
     "timeout_ms",
     "actions",
 ];
-const ACTION_KEYS: [&str; 6] = ["key", "title", "run", "show", "danger", "ask"];
+const ACTION_KEYS: [&str; 7] = ["key", "title", "run", "show", "danger", "ask", "timeout_ms"];
 
 fn unknown_keys(table: &toml::Table, known: &[&str], at: &str, warnings: &mut Vec<String>) {
     for key in table.keys().filter(|k| !known.contains(&k.as_str())) {
@@ -240,6 +245,7 @@ fn words(v: Option<&toml::Value>) -> Result<Vec<Template>, String> {
         )
         .into());
     }
+    super::words::check(&words)?;
     Ok(words)
 }
 
@@ -332,7 +338,26 @@ fn action(item: &toml::Value, at: &str, warnings: &mut Vec<String>) -> Result<Ac
             Some(c) => key = Some(c),
         }
     }
+    let timeout = table.get("timeout_ms").and_then(|v| {
+        let ms = v.as_integer().and_then(|n| u64::try_from(n).ok());
+        let fits = ms.filter(|n| (1..=MAX_QUIET_TIMEOUT_MS).contains(n));
+        if show != Show::Quiet {
+            warnings.push(crate::tr!(
+                "{at}timeout_ms는 quiet 동작에만 씀, 무시",
+                "{at}timeout_ms is for a quiet action only, ignored"
+            ));
+            return None;
+        }
+        if fits.is_none() {
+            warnings.push(crate::tr!(
+                "{at}timeout_ms 값이 범위 밖, 기본 10분 사용",
+                "{at}timeout_ms is out of range, using the default of 10 minutes"
+            ));
+        }
+        fits.map(Duration::from_millis)
+    });
     Ok(Action {
+        timeout,
         key,
         title,
         run,
@@ -556,5 +581,39 @@ danger = true
         }
         let (m, w) = ok("actions = 3");
         assert_eq!((m.actions.len(), w.len()), (0, 1));
+    }
+
+    #[test]
+    fn timeout_ms_of_an_action_is_for_a_quiet_one_and_within_an_hour() {
+        let act = |show: &str, ms: &str| {
+            let toml = format!(
+                "api = 1\ntitle = \"p\"\nlist = [\"x\"]\n[[actions]]\ntitle = \"a\"\n\
+                 run = [\"x\"]\nshow = \"{show}\"\ntimeout_ms = {ms}\n"
+            );
+            let (m, warnings) = parse(&toml).unwrap();
+            (m.actions[0].timeout.map(|t| t.as_millis()), warnings.len())
+        };
+        assert_eq!(act("quiet", "1"), (Some(1), 0));
+        assert_eq!(act("quiet", "3600000"), (Some(3_600_000), 0));
+        assert_eq!(act("quiet", "3600001"), (None, 1));
+        assert_eq!(act("quiet", "0"), (None, 1));
+        assert_eq!(act("quiet", "\"5\""), (None, 1));
+        assert_eq!(act("view", "5"), (None, 1));
+        assert_eq!(act("screen", "5"), (None, 1));
+    }
+
+    #[test]
+    fn a_row_that_would_choose_what_runs_drops_the_action_or_the_plugin() {
+        let toml = "api = 1\ntitle = \"p\"\nlist = [\"x\"]\n\
+            [[actions]]\ntitle = \"a\"\nrun = [\"sh\", \"{path}\"]\n\
+            [[actions]]\ntitle = \"b\"\nrun = [\"x\", \"{id}\"]\n";
+        let (m, warnings) = parse(toml).unwrap();
+        assert_eq!(m.actions.len(), 1);
+        assert_eq!(m.actions[0].title, "b");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("sh"), "{warnings:?}");
+        let toml = "api = 1\ntitle = \"p\"\nlist = [\"sh\", \"{dir}/build.sh\"]\n";
+        let why = parse(toml).unwrap_err();
+        assert!(why.starts_with("list: "), "{why}");
     }
 }

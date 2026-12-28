@@ -1,0 +1,31 @@
+# Kubernetes pods. Copy this folder to <config folder>/plugins/k8s-pods.
+# Needs kubectl and awk on the PATH. Try it with: hdir plugin check <folder>
+api = 1
+title = "Kubernetes 파드"
+list = ["./list.sh"]
+columns = ["파드", "상태", "노드"]
+timeout_ms = 15000
+
+[[actions]]
+key = "l"
+title = "로그"
+run = ["./pod.sh", "logs", "--", "{id}"]
+show = "view"
+
+[[actions]]
+key = "i"
+title = "자세히 (describe)"
+run = ["./pod.sh", "describe", "--", "{id}"]
+show = "view"
+
+[[actions]]
+key = "e"
+title = "셸"
+run = ["./pod.sh", "shell", "--", "{id}"]
+show = "screen"
+
+[[actions]]
+key = "d"
+title = "삭제"
+run = ["./pod.sh", "delete", "--", "{id}"]
+show = "quiet"

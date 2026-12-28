@@ -27,6 +27,8 @@ use table::Table;
 pub enum Outcome {
     None,
     Close,
+    /// Esc while an action that changes something runs.
+    Stop,
     /// A message for the status line.
     Notice(String),
     /// An action of the plugin in this folder, with the row it is for.
@@ -78,8 +80,8 @@ pub struct PluginPane {
     open: Option<Table>,
     /// The plugin to open when the looking is done.
     wanted: Option<PathBuf>,
-    /// The title of the action that runs.
-    running: Option<String>,
+    /// The title of the action that runs, and whether it can be stopped.
+    running: Option<(String, bool)>,
 }
 
 impl PluginPane {
@@ -148,8 +150,12 @@ impl PluginPane {
     }
 
     /// What the window says while an action runs.
-    pub fn set_running(&mut self, title: Option<String>) {
-        self.running = title;
+    pub fn set_running(&mut self, running: Option<(String, bool)>) {
+        self.running = running;
+    }
+
+    fn stoppable(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.1)
     }
 
     /// An action found that the plugin has to be allowed first.
@@ -428,6 +434,9 @@ impl PluginPane {
 
     /// Esc: the filter, then the list, then the window.
     fn back(&mut self) -> Outcome {
+        if self.stoppable() {
+            return Outcome::Stop;
+        }
         match self.open.as_mut() {
             Some(table) if !table.filter.is_empty() => table.set_filter(String::new()),
             // (dropping the table cancels its run)
@@ -452,7 +461,12 @@ impl PluginPane {
         if let Some(table) = &self.open {
             items.insert(0, (1, "/".into(), t("거르기", "filter")));
             items.insert(1, (3, "< > =".into(), t("정렬", "sort")));
-            items.push((0, "Esc".into(), t("위로", "up")));
+            let up = if self.stoppable() {
+                t("중지", "stop")
+            } else {
+                t("위로", "up")
+            };
+            items.push((0, "Esc".into(), up));
             // the plugin's own after hdir's, as many as fit
             items.extend(
                 table
@@ -462,7 +476,12 @@ impl PluginPane {
             );
         } else {
             items.insert(0, (1, "Enter".into(), t("열기", "open")));
-            items.push((0, "Esc".into(), t("닫기", "close")));
+            let close = if self.stoppable() {
+                t("중지", "stop")
+            } else {
+                t("닫기", "close")
+            };
+            items.push((0, "Esc".into(), close));
         }
         crate::toolwin::hint_line(&items, width, true)
     }

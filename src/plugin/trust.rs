@@ -69,6 +69,10 @@ pub fn resolve_program(dir: &Path, word: &str, windows: bool) -> Result<Program,
         if path.is_absolute() {
             Program::Absolute(path)
         } else if path.components().count() == 1 && path.file_name() == Some(path.as_os_str()) {
+            // `c:tool` is another drive's folder, `a:b` a stream of a file
+            if windows && word.contains(':') {
+                return refused("이름에 ':'을 쓸 수 없음", "a name may not have ':'");
+            }
             Program::Named(path)
         } else {
             return refused(
@@ -126,6 +130,26 @@ pub fn folder_files(
     Ok(files.into_iter().collect())
 }
 
+/// The absolute paths `list` and the `run`s name that are outside the folder:
+/// accepted, and a change of them is not noticed.
+pub fn outside_files(dir: &Path, manifest: &Manifest) -> Vec<String> {
+    let Ok(root) = fs::canonicalize(dir) else {
+        return Vec::new();
+    };
+    let commands = std::iter::once(&manifest.list).chain(manifest.actions.iter().map(|a| &a.run));
+    let outside: BTreeSet<String> = commands
+        .flat_map(|words| words.iter().skip(1).filter_map(Template::literal))
+        .filter(|word| {
+            let path = Path::new(word);
+            path.is_absolute()
+                && path.is_file()
+                && fs::canonicalize(path).is_ok_and(|real| !real.starts_with(&root))
+        })
+        .map(drawable)
+        .collect();
+    outside.into_iter().collect()
+}
+
 /// The name in the folder of the file `word` names from there, if it is one.
 fn in_folder(dir: &Path, root: &Path, word: &Path) -> Result<Option<PathBuf>, String> {
     let path = dir.join(word);
@@ -142,7 +166,13 @@ fn in_folder(dir: &Path, root: &Path, word: &Path) -> Result<Option<PathBuf>, St
             "a link that leaves the plugin's folder: {}",
             drawable(&word.to_string_lossy())
         )),
-        (None, Err(_)) => Ok(None),
+        // a full path is taken as it is; `..` may not lead out
+        (None, Err(_)) if word.has_root() => Ok(None),
+        (None, Err(_)) => Err(crate::tr!(
+            "플러그인 폴더 밖의 파일: {}",
+            "a file outside the plugin's folder: {}",
+            drawable(&word.to_string_lossy())
+        )),
     }
 }
 
@@ -461,5 +491,52 @@ mod tests {
     fn a_missing_file_has_no_fingerprint() {
         let tmp = folder(&[]);
         assert!(fingerprint(tmp.path(), b"s", &[PathBuf::from("gone")]).is_err());
+    }
+
+    #[test]
+    fn a_file_outside_the_folder_by_dots_is_refused_and_by_a_full_path_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/p 'q'");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("plugins/shared")).unwrap();
+        let shared = tmp.path().join("plugins/shared/x.sh");
+        std::fs::write(&shared, "x").unwrap();
+        std::fs::write(dir.join("in.sh"), "x").unwrap();
+        let manifest = |word: &str| {
+            let toml = format!(
+                "api = 1\ntitle = \"p\"\nlist = [\"sh\", {}]\n",
+                toml::Value::String(word.into())
+            );
+            super::super::manifest::parse(&toml).unwrap().0
+        };
+        for word in ["../shared/x.sh", "sub/../../shared/x.sh"] {
+            let why = folder_files(&dir, &manifest(word), false).unwrap_err();
+            assert!(why.contains("x.sh"), "{word}: {why}");
+        }
+        // back in, and a word that names no file
+        for word in ["sub/../in.sh", "../shared/no.sh", "a/.."] {
+            folder_files(&dir, &manifest(word), false).unwrap();
+        }
+        let full = manifest(shared.to_str().unwrap());
+        assert_eq!(
+            folder_files(&dir, &full, false).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        let outside = outside_files(&dir, &full);
+        assert_eq!(outside.len(), 1, "{outside:?}");
+        assert!(outside[0].contains("x.sh"));
+        let inside = dir.join("in.sh");
+        let inside = manifest(inside.to_str().unwrap());
+        assert_eq!(outside_files(&dir, &inside), Vec::<String>::new());
+    }
+
+    #[test]
+    fn on_windows_a_name_with_a_colon_is_not_looked_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(resolve_program(tmp.path(), "a:b", true).is_err());
+        assert!(resolve_program(tmp.path(), "c:tool.exe", true).is_err());
+        if cfg!(unix) {
+            assert!(resolve_program(tmp.path(), "a:b", false).is_ok());
+        }
     }
 }
