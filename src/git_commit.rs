@@ -432,11 +432,7 @@ mod tests {
         let name = format!(".git/hooks/{name}");
         write(dir, &name, &format!("#!/bin/sh\n{text}\n"));
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = PermissionsExt::from_mode(0o755);
-            std::fs::set_permissions(dir.join(name), mode).unwrap();
-        }
+        crate::testutil::make_script(&dir.join(name));
     }
 
     /// `a` changed and staged; the user who commits is set.
@@ -974,8 +970,7 @@ mod tests {
         git(d, &["config", "user.email", "t@t"]);
         write(d, "a", "1\n");
         write(d, "hk/pre-commit", "#!/bin/sh\necho x > .git/ran\n");
-        let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(d.join("hk/pre-commit"), run).unwrap();
+        crate::testutil::make_script(&d.join("hk/pre-commit"));
         git(d, &["add", "a"]);
         git(d, &["config", "core.hooksPath", "/proc/self/cwd/hk"]);
         let order = order(d, "one", "");

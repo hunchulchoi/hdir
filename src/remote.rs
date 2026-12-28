@@ -2183,15 +2183,12 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
     fn every_installed_login_shell_runs_the_crontab_install_script() {
         use std::io::{Seek, Write};
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("crontab");
-        std::fs::write(
+        crate::testutil::write_script(
             &fake,
             "#!/bin/sh\ncase $1 in -l) cat \"$FAKE_TAB\" ;; *) cat \"$1\" > \"$FAKE_TAB\" ;; esac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // run nothing unless the fake is what is found: never the real one
         let guard = [
             b"[ \"$(command -v crontab)\" = ".as_slice(),
@@ -3742,16 +3739,13 @@ HDIR_SUBSHELL=1; export HDIR_SUBSHELL; exec \"${SHELL:-/bin/sh}\" -l"
     #[cfg(unix)]
     #[test]
     fn a_folder_that_is_gone_is_said_and_the_shell_starts_in_the_login_folder() {
-        use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let home = t.path().canonicalize().unwrap();
         let shell = home.join("shell");
-        std::fs::write(
+        crate::testutil::write_script(
             &shell,
             "#!/bin/sh\necho \"at=$(pwd) mark=$HDIR_SUBSHELL args=$*\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // the control character is one a terminal would act on
         let gone = "/no such/it's $(x) `y` \x1b[2J 한글";
         let out = std::process::Command::new("sh")

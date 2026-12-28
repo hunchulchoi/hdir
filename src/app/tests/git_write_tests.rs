@@ -63,8 +63,7 @@ pub(super) fn says(app: &App) -> &str {
 
 #[cfg(unix)]
 fn may_run(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::make_script(path);
 }
 
 #[cfg(not(unix))]

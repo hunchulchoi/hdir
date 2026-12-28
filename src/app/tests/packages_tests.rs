@@ -276,16 +276,13 @@ fn packages_a_server_s_list_arrives_and_a_lost_session_says_what_helps() {
 #[cfg(unix)]
 #[test]
 fn packages_quitting_stops_a_reader_still_at_work() {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let brew = bin.path().join("brew");
-    fs::write(
+    crate::testutil::write_script(
         &brew,
         "#!/bin/sh\nd=$(dirname \"$0\"); echo $$ > \"$d/part\"; mv \"$d/part\" \"$d/pid\"\n\
          exec sleep 30\n",
-    )
-    .unwrap();
-    fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // the window open at the quit, and one closed just before it
     for close_first in [false, true] {
         let (_fake, _t, mut app) = env();
