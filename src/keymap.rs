@@ -2526,6 +2526,17 @@ view        = []
     }
 
     #[test]
+    fn a_users_own_ctrl_f5_wins_over_reload() {
+        let (km, w) = build(&cfg("[keys.bind]\nmonitor = \"Ctrl+F5\"\n"));
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(5), CTRL),
+            Some(Action::Monitor)
+        );
+        assert!(km.keys_for(Context::Panel, Action::Reload).is_empty());
+        assert!(w.iter().any(|w| w.contains("bound to both")), "{w:?}");
+    }
+
+    #[test]
     fn ctrl_f5_reloads_the_panel_in_both_presets() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();

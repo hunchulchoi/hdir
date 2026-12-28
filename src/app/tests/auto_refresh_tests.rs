@@ -972,3 +972,16 @@ fn watch_app_the_network_settings_reach_the_watcher() {
         "no watch is made again: {calls:?}"
     );
 }
+
+#[test]
+fn reload_is_refused_in_the_trash_view() {
+    let mut e = env();
+    e.app.trash_views[0] = Some(TrashView::new(e.left.clone()));
+    let before = e.loads();
+    press_mods(&mut e.app, KeyCode::F(5), KeyModifiers::CONTROL);
+    assert_eq!(e.loads(), before, "the key reads nothing there");
+    // the F9 menu runs the panel's action
+    e.app.panel_action(Action::Reload);
+    assert_eq!(e.loads(), before);
+    assert!(e.app.status.is_some(), "and says why");
+}
