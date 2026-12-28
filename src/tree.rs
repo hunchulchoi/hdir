@@ -2862,12 +2862,14 @@ fn render_inside(
     }
     let w = inner.width as usize;
     let cursor_style = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+    let mut folder_cursor: Option<(usize, usize, usize)> = None;
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
         .skip(tree.scroll)
         .take(h)
-        .map(|(i, r)| {
+        .enumerate()
+        .map(|(vis_y, (i, r))| {
             let folder = matches!(r.kind, RowKind::Folder { .. } | RowKind::Place);
             let favorite = folder && tree.favorites.contains(&r.path);
             // a place keeps the end of its path, which tells them apart
@@ -2906,11 +2908,13 @@ fn render_inside(
                     empty,
                 } = r.kind
                 {
-                    let lead =
-                        format!("{}{}", prefix(r), folder_mark(expanded, link, empty, icons));
-                    let star = if favorite { MARK } else { "" };
-                    let label = format!("{star}{}", r.name);
-                    folder_cursor_line(&lead, &label, w, row_style, cursor_style)
+                    use unicode_width::UnicodeWidthStr;
+                    let lead_w =
+                        prefix(r).width() + folder_mark(expanded, link, empty, icons).width();
+                    let star_w = if favorite { MARK.width() } else { 0 };
+                    let label_w = star_w + r.name.width();
+                    folder_cursor = Some((vis_y, lead_w, label_w));
+                    Line::styled(fitted, row_style)
                 } else {
                     Line::styled(fitted, cursor_style)
                 }
@@ -2920,73 +2924,22 @@ fn render_inside(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
-}
-
-/// Truncate `s` to at most `max_w` display columns without splitting a wide
-/// character, returning `(slice, used_columns)`.
-fn take_width(s: &str, max_w: usize) -> (&str, usize) {
-    let mut used = 0;
-    let mut end = 0;
-    for (i, c) in s.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + cw > max_w {
-            break;
-        }
-        used += cw;
-        end = i + c.len_utf8();
+    if w > 0
+        && h > 0
+        && let Some((vis_y, lead_w, label_w)) = folder_cursor
+    {
+        let start = lead_w.min(w - 1);
+        let end = (lead_w + label_w).clamp(start + 1, w);
+        frame.buffer_mut().set_style(
+            Rect::new(
+                inner.x + start as u16,
+                inner.y + vis_y as u16,
+                (end - start) as u16,
+                1,
+            ),
+            cursor_style,
+        );
     }
-    (&s[..end], used)
-}
-
-/// MDIR III (MCD) style folder highlight: keep connector lines and folder mark
-/// in `row_style`, highlight only `label` (`★` + folder name) without trailing
-/// blanks to the right edge. When nothing of `label` fits within `w`, highlight
-/// the last cell(s) of the row so the cursor stays visible at every width.
-fn folder_cursor_line(
-    lead: &str,
-    label: &str,
-    w: usize,
-    row_style: ratatui::style::Style,
-    cursor_style: ratatui::style::Style,
-) -> ratatui::text::Line<'static> {
-    use ratatui::text::{Line, Span};
-    use unicode_width::UnicodeWidthStr;
-    if w == 0 {
-        return Line::raw("");
-    }
-    let lead_w = lead.width();
-    if lead_w < w {
-        let (shown, shown_w) = take_width(label, w - lead_w);
-        if shown_w > 0 {
-            return Line::from(vec![
-                Span::styled(lead.to_string(), row_style),
-                Span::styled(shown.to_string(), cursor_style),
-            ]);
-        }
-    }
-    // Nothing of `label` fit (prefix >= width, empty label, or first wide char
-    // cut at the right edge): keep the cursor visible on the last cell(s).
-    let full = format!("{lead}{label}");
-    let (vis, vis_w) = take_width(&full, w);
-    if vis_w < w {
-        let mut spans = Vec::with_capacity(2);
-        if !vis.is_empty() {
-            spans.push(Span::styled(vis.to_string(), row_style));
-        }
-        spans.push(Span::styled(" ".repeat(w - vis_w), cursor_style));
-        return Line::from(spans);
-    }
-    let split = vis
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) > 0)
-        .map_or(0, |(i, _)| i);
-    let mut spans = Vec::with_capacity(2);
-    if split > 0 {
-        spans.push(Span::styled(vis[..split].to_string(), row_style));
-    }
-    spans.push(Span::styled(vis[split..].to_string(), cursor_style));
-    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -5503,9 +5456,10 @@ mod tests {
             "cursor must be visible when first Hangul char is cut at edge"
         );
         let bh_one = draw(&mut th, 11, 6);
-        // x=1..7 is "└─[+] ", x=7..9 is "한", x=9 is unhighlighted trailing cell
+        // x=1..7 is "└─[+] ", x=7..9 is "한", x=9 is "…" (the cut label keeps its ellipsis)
         assert_eq!(bh_one[(7, 2)].bg, theme.cursor_bg);
-        assert_eq!(bh_one[(9, 2)].bg, theme.bg);
+        assert_eq!(bh_one[(9, 2)].symbol(), "…");
+        assert_eq!(bh_one[(9, 2)].bg, theme.cursor_bg);
 
         // 4. Empty-looking name (blanks only "   ")
         let mut tb = TreeView::new(Path::new("/"));
@@ -5519,6 +5473,42 @@ mod tests {
             assert_eq!(bb[(x, 2)].bg, theme.cursor_bg, "blank name cell x={x}");
         }
         assert_eq!(bb[(10, 2)].bg, theme.bg);
+    }
+
+    #[test]
+    fn cursor_keeps_row_symbols_identical_across_widths_1_to_40() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let long_ascii = "very_long_directory_name_that_gets_cut_with_ellipsis";
+        let emoji = "👨\u{200d}👩\u{200d}👧\u{200d}👦family";
+        let flag = "🇰🇷korea";
+        for name in ["usr", long_ascii, "한글폴더", emoji, flag] {
+            let mut t = TreeView::new(Path::new("/"));
+            t.wanted();
+            t.loaded(Path::new("/"), Ok(vec![sub("/", name)]));
+            for inner_w in 1..=40u16 {
+                let total_w = inner_w + 2;
+                // Draw with cursor on `/` (row 1), so `name` (row 2) has no cursor
+                t.home();
+                let without = draw(&mut t, total_w, 6);
+                // Draw with cursor on `name` (row 2)
+                t.move_by(1);
+                let with = draw(&mut t, total_w, 6);
+                let row_syms = |b: &ratatui::buffer::Buffer| -> Vec<String> {
+                    (1..=inner_w)
+                        .map(|x| b[(x, 2)].symbol().to_string())
+                        .collect()
+                };
+                assert_eq!(
+                    row_syms(&with),
+                    row_syms(&without),
+                    "symbols changed under cursor for {name:?} at inner_w={inner_w}"
+                );
+                assert!(
+                    (1..=inner_w).any(|x| with[(x, 2)].bg == theme.cursor_bg),
+                    "cursor must be visible for {name:?} at inner_w={inner_w}"
+                );
+            }
+        }
     }
 
     #[test]
