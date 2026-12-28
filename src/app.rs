@@ -2356,6 +2356,9 @@ pub struct App {
     palette_at: Option<PanelsAt>,
     /// When the palette last ran a command.
     palette_ran_at: Option<Instant>,
+    /// When a menu key opened an input that was filled in already: an Enter
+    /// read together with that key does not take it.
+    filled_input_at: Option<Instant>,
     /// A `y` this soon after the run was pasted, not typed.
     pub palette_paste_gap: Duration,
     /// The jump to a favorite or often-visited folder (Alt+Z), a popup.
@@ -2991,6 +2994,7 @@ impl App {
             palette_guard_until: None,
             palette_at: None,
             palette_ran_at: None,
+            filled_input_at: None,
             palette_paste_gap: PALETTE_PASTE_GAP,
             dir_jump: None,
             visits: crate::frecency::Frecency::default(),

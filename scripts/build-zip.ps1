@@ -25,6 +25,8 @@ try {
         Copy-Item $from $work
     }
     Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'themes\THIRD_PARTY_LICENSES.md'), (Join-Path $repo 'README.md') $work
+    # the license of the font in hdir-gui.exe
+    Copy-Item (Join-Path $repo 'assets\fonts\OFL.txt') (Join-Path $work 'D2Coding-OFL.txt')
     Copy-Item (Join-Path $repo 'shell\hdir.ps1') (Join-Path $work 'shell')
     New-Item -ItemType Directory -Force $Out | Out-Null
     $zip = Join-Path $Out "hdir-$Version-$target.zip"

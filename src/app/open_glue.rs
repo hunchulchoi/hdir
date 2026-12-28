@@ -210,10 +210,19 @@ impl App {
     pub(super) fn open_readme_in_browser(&mut self) {
         let url = crate::README_URL;
         if self.settings.offline {
-            let said = config::offline_msg(crate::i18n::t(
-                "GitHub를 열지 않음. 내장 README는 도움말의 F2나 \\ v ?",
-                "GitHub is not opened. The built-in README: F2 in the help, or \\ v ?",
-            ));
+            let leader = &self.settings.leader;
+            let said =
+                config::offline_msg(&match leader.path_text(Context::Panel, Action::Readme) {
+                    Some(path) => crate::tr!(
+                        "GitHub를 열지 않음. 내장 README는 도움말의 F2나 {path}",
+                        "GitHub is not opened. The built-in README: F2 in the help, or {path}"
+                    ),
+                    None => crate::i18n::t(
+                        "GitHub를 열지 않음. 내장 README는 도움말의 F2",
+                        "GitHub is not opened. The built-in README: F2 in the help",
+                    )
+                    .to_string(),
+                });
             if let Some(v) = self.viewer.as_mut() {
                 v.notice = Some(said.clone());
             }
@@ -269,13 +278,25 @@ impl App {
         path: &Path,
         cwd: PathBuf,
     ) -> bool {
+        self.launch_with_shown(plan, mode, label, None, path, cwd)
+    }
+
+    pub(super) fn launch_with_shown(
+        &mut self,
+        plan: assoc::Plan,
+        mode: RunMode,
+        label: String,
+        shown_override: Option<String>,
+        path: &Path,
+        cwd: PathBuf,
+    ) -> bool {
         let name = path.file_name().map(OsString::from).unwrap_or_default();
         if mode == RunMode::Background {
             // spawn() and a script in a slow temp folder can take long (PATH
             // search, a hung mount): keep them off the UI thread and report through `tick`.
             let launcher = Arc::clone(&self.launcher);
             let tx = self.spawn_tx.clone();
-            let shown = name.to_string_lossy().into_owned();
+            let shown = shown_override.unwrap_or_else(|| name.to_string_lossy().into_owned());
             let err_label = label.clone();
             let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()

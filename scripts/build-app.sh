@@ -55,6 +55,8 @@ for size in 16 32 128 256 512; do
     done
 done
 iconutil -c icns -o "$app/Contents/Resources/hdir.icns" "$work/hdir.iconset"
+# the license of the font in the program
+cp "$root/assets/fonts/OFL.txt" "$app/Contents/Resources/D2Coding-OFL.txt"
 
 cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

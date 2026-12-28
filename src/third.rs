@@ -246,8 +246,8 @@ mod tests {
     #[test]
     fn the_leader_entries_follow_with_the_leader_key_in_front() {
         let r = rows(&sit(0, Place::Plain));
-        assert!(has(&r, "\\ m", "Monitor"), "{r:?}");
-        assert!(has(&r, "\\ e", "Select"), "a group: {r:?}");
+        assert!(has(&r, "\\ T", "Trash"), "{r:?}");
+        assert!(has(&r, "\\ V", "Select"), "a group: {r:?}");
         let first_leader = r.iter().position(|(k, _)| k.starts_with("\\ ")).unwrap();
         assert!(
             r[..first_leader].iter().all(|(k, _)| !k.starts_with("\\ ")),
@@ -315,7 +315,7 @@ mod tests {
             lead.iter().any(|(_, l)| l.starts_with("Tools")),
             "partly allowed: {lead:?}"
         );
-        assert!(lead.iter().any(|(_, l)| l == "Monitor"), "{lead:?}");
+        assert!(lead.iter().any(|(_, l)| l == "Trash"), "{lead:?}");
         // the situation rows obey it too
         let sel = with_lang(Lang::En, || {
             context_commands(&st.keymap, &st.leader, &sit(2, Place::Plain), &refuse)

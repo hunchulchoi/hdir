@@ -75,7 +75,7 @@ fn alt_a_opens_the_popup_which_takes_the_keys_and_alt_a_or_esc_closes_it() {
 fn the_main_menu_has_the_entry() {
     let (_d, _cfg, mut app) = configured_app();
     app.open_main_menu();
-    assert!(menu_items(&app)[MENU_ALIASES].contains("\\ a"));
+    assert!(menu_items(&app)[MENU_ALIASES].contains("\\ A"));
     for _ in 0..MENU_ALIASES {
         press(&mut app, KeyCode::Down);
     }

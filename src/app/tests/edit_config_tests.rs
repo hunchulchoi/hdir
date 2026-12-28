@@ -71,7 +71,7 @@ fn cfgedit_the_menu_the_palette_and_the_leader_offer_it() {
     assert_eq!(argv(&app), want, "palette");
 
     app.pending_edit = None;
-    for c in ['\\', 'v', 'e'] {
+    for c in ['\\', 'z', 'e'] {
         press(&mut app, KeyCode::Char(c));
     }
     assert_eq!(argv(&app), want, "leader");
