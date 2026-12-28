@@ -35,6 +35,8 @@ pub struct Row {
     pub state: Option<State>,
     /// Absolute.
     pub path: Option<PathBuf>,
+    /// What `y` copies instead of the place and the id, as it was given.
+    pub copy: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -134,6 +136,7 @@ fn tsv(mut bytes: &[u8], listing: &mut Listing) {
             cells,
             state: None,
             path: None,
+            copy: None,
         });
     }
 }
@@ -204,7 +207,13 @@ fn row(item: &Value) -> Option<Row> {
         .and_then(Value::as_str)
         .filter(|p| !p.contains('\0') && Path::new(p).is_absolute())
         .map(PathBuf::from);
+    let copy = item
+        .get("copy")
+        .and_then(Value::as_str)
+        .filter(|c| usable(c))
+        .map(str::to_string);
     Some(Row {
+        copy,
         id: id.to_string(),
         cells,
         state,
@@ -333,5 +342,19 @@ mod tests {
         }
         assert!(json(r#"{"rows":[]}"#).rows.is_empty());
         assert!(tsv("").rows.is_empty());
+    }
+
+    #[test]
+    fn copy_is_taken_as_it_is_or_not_at_all() {
+        let l = json(
+            r#"{"rows":[{"id":"a","copy":"s3://b/a\u200bb c"},{"id":"b","copy":""},
+                        {"id":"c","copy":"a\u001b[31mb"},{"id":"d","copy":7},{"id":"e"}]}"#,
+        );
+        let copies: Vec<_> = l.rows.iter().map(|r| r.copy.as_deref()).collect();
+        assert_eq!(
+            copies,
+            [Some("s3://b/a\u{200b}b c"), None, None, None, None]
+        );
+        assert_eq!(tsv("a\tb").rows[0].copy, None);
     }
 }

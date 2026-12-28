@@ -2,6 +2,7 @@
 //! reads them.
 
 use std::cmp::Ordering as Order;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,24 @@ use crate::plugin::manifest::Action;
 use crate::plugin::output::{Listing, Row};
 use crate::plugin::run::{self, Answer, Env, Job, Order as Chosen, Reply, Runner};
 
+/// `{at}` is not made longer than this.
+const MAX_AT: usize = 4096;
+
+/// A place that was gone into from, as it was left: for the way up.
+struct Kept {
+    at: String,
+    listing: Option<Listing>,
+    order: Vec<usize>,
+    widths: Vec<usize>,
+    cursor: usize,
+    top: usize,
+    filter: String,
+    sort: Option<usize>,
+    reverse: bool,
+    error: Option<String>,
+    stale: bool,
+}
+
 struct Reading {
     rx: Receiver<Reply>,
     cancel: Arc<AtomicBool>,
@@ -30,7 +49,9 @@ pub(super) struct Menu {
     pub actions: Vec<Action>,
     pub cursor: usize,
     pub top: usize,
-    pub id: String,
+    /// `None`: no row was there.
+    pub id: Option<String>,
+    at: String,
     path: Option<PathBuf>,
 }
 
@@ -42,6 +63,12 @@ pub(super) struct Table {
     pub warnings: Vec<String>,
     pub actions: Vec<Action>,
     pub menu: Option<Menu>,
+    /// Rows whose id ends with `/` can be gone into.
+    places: bool,
+    /// The place one is in; empty at the top.
+    pub at: String,
+    /// The places above, the top first.
+    back: Vec<Kept>,
     refresh: Option<Duration>,
     pub listing: Option<Listing>,
     /// Indexes into the rows that pass the filter, in the order shown.
@@ -68,8 +95,8 @@ pub(super) struct Table {
     pub declined: bool,
     /// The fingerprint said yes to in this window.
     pub session: Option<String>,
-    /// The failure that is in the log already.
-    logged: Option<String>,
+    /// The failure that is in the log already, by place.
+    logged: HashMap<String, String>,
 }
 
 impl Drop for Table {
@@ -90,6 +117,9 @@ impl Table {
             warnings: Vec::new(),
             actions: Vec::new(),
             menu: None,
+            places: false,
+            at: String::new(),
+            back: Vec::new(),
             refresh: None,
             listing: None,
             order: Vec::new(),
@@ -109,7 +139,7 @@ impl Table {
             asked: false,
             declined: false,
             session: None,
-            logged: None,
+            logged: HashMap::new(),
         };
         table.learn(plugin);
         table
@@ -122,6 +152,12 @@ impl Table {
             self.title.clone_from(&m.title);
             self.columns.clone_from(&m.columns);
             self.actions.clone_from(&m.actions);
+            self.places = m.places;
+            if !m.places && !self.back.is_empty() {
+                let top = self.back.swap_remove(0);
+                self.back.clear();
+                self.restore(top);
+            }
             self.refresh = (m.refresh_secs > 0).then(|| Duration::from_secs(m.refresh_secs));
         }
     }
@@ -146,6 +182,7 @@ impl Table {
             config_dir: config_dir.to_path_buf(),
             plugin_dir: self.dir.clone(),
             env: env.clone(),
+            at: self.at.clone(),
             approve: approve.clone(),
             session: self.session.clone(),
             search: std::env::var_os("PATH"),
@@ -195,7 +232,7 @@ impl Table {
             }
             Answer::Listed(listing) => {
                 self.error = None;
-                self.logged = None;
+                self.logged.remove(&self.at);
                 self.stale = false;
                 self.apply(listing);
             }
@@ -205,8 +242,8 @@ impl Table {
 
     fn fail(&mut self, why: String, tick: &mut Tick) {
         self.stale = self.listing.is_some();
-        if self.logged.as_ref() != Some(&why) {
-            self.logged = Some(why.clone());
+        if self.logged.get(&self.at) != Some(&why) {
+            self.logged.insert(self.at.clone(), why.clone());
             tick.failure = Some((self.title.clone(), why.clone()));
         }
         self.error = Some(why);
@@ -235,40 +272,140 @@ impl Table {
         });
     }
 
-    /// The action `action` on the row `id`.
-    pub fn order(&self, action: &Action, id: &str, path: Option<&Path>) -> Chosen {
+    /// The action `action` on the row `row` (its id and path), where one is.
+    fn order(&self, action: &Action, at: &str, row: Option<(&str, Option<&Path>)>) -> Chosen {
         Chosen {
             action: action.clone(),
-            id: id.to_string(),
-            path: path.map(Path::to_path_buf),
+            id: row.map(|r| r.0.to_string()),
+            at: at.to_string(),
+            path: row.and_then(|r| r.1).map(Path::to_path_buf),
+            files: Vec::new(),
             confirmed: None,
         }
     }
 
-    /// The action of the key `c` on the row under the cursor.
-    pub fn keyed(&self, c: char) -> Option<Chosen> {
-        let action = self.actions.iter().find(|a| a.key == Some(c))?;
+    fn row(&self) -> Option<(&str, Option<&Path>)> {
         let row = self.selected()?;
-        Some(self.order(action, &row.id, row.path.as_deref()))
+        Some((&row.id, row.path.as_deref()))
     }
 
-    /// Enter on a row: the only action at once, else the list of them.
+    /// The action of the key `c`, if there is what it needs.
+    pub fn keyed(&self, c: char) -> Option<Chosen> {
+        let action = self.actions.iter().find(|a| a.key == Some(c))?;
+        let row = self.row();
+        (row.is_some() || !action.needs_row()).then(|| self.order(action, &self.at, row))
+    }
+
+    /// Whether there is an action (of the key `c`, if given) but no row for it.
+    pub fn wants_row(&self, c: Option<char>) -> bool {
+        let mut actions = self.actions.iter();
+        self.row().is_none() && !self.reading() && actions.any(|a| c.is_none() || a.key == c)
+    }
+
+    /// Enter on a row: the only action at once, else the list of them. With
+    /// no row, those that need none.
     pub fn enter(&mut self) -> Option<Chosen> {
-        let row = self.selected()?;
-        let (id, path) = (row.id.clone(), row.path.clone());
-        if let [only] = self.actions.as_slice() {
-            return Some(self.order(only, &id, path.as_deref()));
+        let row = self.row();
+        // (nothing is known of a list that is still being read)
+        if row.is_none() && self.listing.is_none() && self.reading() {
+            return None;
         }
-        if !self.actions.is_empty() {
+        let fits = |a: &&Action| row.is_some() || !a.needs_row();
+        if let [only] = self.actions.as_slice() {
+            return Some(only)
+                .filter(fits)
+                .map(|a| self.order(a, &self.at, row));
+        }
+        let actions: Vec<Action> = self.actions.iter().filter(fits).cloned().collect();
+        if !actions.is_empty() {
             self.menu = Some(Menu {
-                actions: self.actions.clone(),
+                actions,
                 cursor: 0,
                 top: 0,
-                id,
-                path,
+                id: row.map(|r| r.0.to_string()),
+                at: self.at.clone(),
+                path: row.and_then(|r| r.1).map(Path::to_path_buf),
             });
         }
         None
+    }
+
+    /// The id of the row under the cursor, if it can be gone into.
+    pub fn place(&self) -> Option<&str> {
+        let id = &self.selected().filter(|_| self.places)?.id;
+        id.ends_with('/').then_some(id)
+    }
+
+    pub fn has_places(&self) -> bool {
+        self.places
+    }
+
+    /// The list being read is ended, so that its reply lands nowhere. The yes
+    /// it carried, for the next one.
+    fn stop_reading(&mut self) -> Option<String> {
+        let reading = self.reading.take()?;
+        reading.cancel.store(true, Ordering::SeqCst);
+        reading.approve
+    }
+
+    /// Into the place under the cursor; the list of it is still to be read.
+    /// `Ok`: the yes of a read that was ended.
+    pub fn go_in(&mut self) -> Result<Option<String>, String> {
+        let Some(id) = self.place().map(str::to_string) else {
+            return Ok(None);
+        };
+        if self.at.len() + id.len() > MAX_AT {
+            return Err(crate::tr!(
+                "{MAX_AT}바이트보다 깊이 들어갈 수 없음",
+                "cannot go deeper than {MAX_AT} bytes"
+            ));
+        }
+        let approve = self.stop_reading();
+        self.back.push(Kept {
+            at: self.at.clone(),
+            listing: self.listing.take(),
+            order: std::mem::take(&mut self.order),
+            widths: std::mem::take(&mut self.widths),
+            cursor: std::mem::take(&mut self.cursor),
+            top: std::mem::take(&mut self.top),
+            filter: std::mem::take(&mut self.filter),
+            sort: self.sort.take(),
+            reverse: std::mem::take(&mut self.reverse),
+            error: self.error.take(),
+            stale: std::mem::take(&mut self.stale),
+        });
+        self.at.push_str(&id);
+        self.finished = None;
+        Ok(approve)
+    }
+
+    /// Back to the place above, as it was left. `None`: this is the top.
+    pub fn go_up(&mut self) -> Option<Option<String>> {
+        let kept = self.back.pop()?;
+        let approve = self.stop_reading();
+        self.restore(kept);
+        self.finished = None;
+        Some(approve)
+    }
+
+    pub fn inside(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    fn restore(&mut self, kept: Kept) {
+        self.menu = None;
+        self.typing = false;
+        self.at = kept.at;
+        self.listing = kept.listing;
+        self.order = kept.order;
+        self.widths = kept.widths;
+        self.cursor = kept.cursor;
+        self.top = kept.top;
+        self.filter = kept.filter;
+        self.sort = kept.sort;
+        self.reverse = kept.reverse;
+        self.error = kept.error;
+        self.stale = kept.stale;
     }
 
     /// The action picked in the list, by its place or its key; closes it.
@@ -280,7 +417,8 @@ impl Table {
         };
         let menu = self.menu.take()?;
         let action = menu.actions.get(at)?;
-        Some(self.order(action, &menu.id, menu.path.as_deref()))
+        let row = menu.id.as_deref().map(|id| (id, menu.path.as_deref()));
+        Some(self.order(action, &menu.at, row))
     }
 
     pub fn move_menu(&mut self, delta: isize) {

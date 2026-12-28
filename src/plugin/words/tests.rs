@@ -105,3 +105,18 @@ fn what_reads_its_arguments_again_takes_no_row() {
     assert!(why.contains("서버의 셸이 다시 읽음"), "{why}");
     assert!(why.contains("스크립트") && !why.contains('\n'), "{why}");
 }
+
+#[test]
+fn a_place_and_chosen_files_go_by_the_rules_of_a_row() {
+    refused(&[
+        &["sh", "{files}"],
+        &["sh", "-c", "{at}"],
+        &["ssh", "host", "{files}"],
+        &["cmd", "/c", "{at}"],
+        &["env", "{at}"],
+    ]);
+    allowed(&[
+        &["sh", "./up.sh", "--", "{at}", "{files}"],
+        &["aws", "s3", "cp", "{files}", "s3://{at}"],
+    ]);
+}
