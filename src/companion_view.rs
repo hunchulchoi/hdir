@@ -87,7 +87,7 @@ pub struct CompanionPane {
     rows: usize,
     items: Vec<CompanionItem>,
     user_programs: Vec<UserProgram>,
-    preserve_key: Option<String>,
+    preserve_key: Option<(String, usize)>,
     manager: Option<Manager>,
     offline: bool,
     load_cancel: Arc<AtomicBool>,
@@ -425,7 +425,11 @@ impl CompanionPane {
                 let mut argv = Vec::with_capacity(1 + expanded.len());
                 argv.push(program.into_os_string());
                 argv.extend(expanded);
-                let expected_cursor = prog.needs_cursor.then(|| ctx.cursor_path.unwrap());
+                let expected_cursor = if prog.needs_cursor {
+                    ctx.cursor_path
+                } else {
+                    None
+                };
                 Outcome::Launch(PendingLaunch {
                     label: prog.name,
                     argv,

@@ -221,10 +221,12 @@ impl App {
             .expected_cursor
             .clone()
             .unwrap_or_else(|| PathBuf::from(&launch.label));
-        self.launch(
+        let shown = launch.label.clone();
+        self.launch_with_shown(
             Plan::from(launch.argv),
             launch.mode,
             launch.label,
+            Some(shown),
             &target,
             launch.cwd,
         );

@@ -2027,6 +2027,46 @@ mod tests {
             let o = r.run(&words(&["brew"]), READ_TIMEOUT, &AtomicBool::new(false));
             assert_eq!(o.code, Some(MISSING_CODE));
         }
+
+        #[cfg(unix)]
+        #[test]
+        fn find_program_path_ignores_relative_and_empty_dirs_and_returns_abs_path() {
+            let d = tempfile::tempdir().unwrap();
+            let tool = d.path().join("mytool-468");
+            crate::testutil::write_script(&tool, "#!/bin/sh\nexit 0\n");
+            let r = LocalRunner::with_dirs(vec![".".into(), "".into(), d.path().into()]);
+            let found = r.find_program_path(Path::new("mytool-468"));
+            assert_eq!(found.as_deref(), Some(tool.as_path()));
+            assert!(found.unwrap().is_absolute());
+            assert_eq!(r.find_program_path(&tool).as_deref(), Some(tool.as_path()));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn find_program_path_follows_pathext_and_dotted_names() {
+            let d = tempfile::tempdir().unwrap();
+            let cmd_file = d.path().join("mytool.cmd");
+            let exe_file = d.path().join("mytool.exe");
+            let py_file = d.path().join("python3.11.exe");
+            std::fs::write(&cmd_file, b"@echo off\r\n").unwrap();
+            std::fs::write(&exe_file, b"").unwrap();
+            std::fs::write(&py_file, b"").unwrap();
+
+            let r = LocalRunner::with_dirs(vec![".".into(), "".into(), d.path().into()]);
+            // Explicit extension finds the exact file
+            assert_eq!(
+                r.find_program_path(Path::new("mytool.cmd")).as_deref(),
+                Some(cmd_file.as_path())
+            );
+            // Bare name follows PATHEXT order (.EXE comes before .CMD in default PATHEXT)
+            let by_bare = r.find_program_path(Path::new("mytool")).unwrap();
+            assert!(by_bare == exe_file || by_bare == cmd_file, "{by_bare:?}");
+            // Dotted name whose suffix is not in PATHEXT still appends PATHEXT
+            assert_eq!(
+                r.find_program_path(Path::new("python3.11")).as_deref(),
+                Some(py_file.as_path())
+            );
+        }
     }
 
     mod apt_and_dnf {

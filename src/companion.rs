@@ -216,10 +216,15 @@ fn named_program(path: &Path) -> bool {
     path.file_name() == Some(path.as_os_str())
 }
 
-/// Strip all control characters (including ANSI escapes, newlines, tabs) before
-/// storing or drawing user-supplied names and descriptions.
+/// Strip all control characters (including ANSI escapes, newlines, tabs) and
+/// Unicode BiDi override/isolate controls before storing or drawing
+/// user-supplied names and descriptions.
 pub(crate) fn strip_controls(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 /// Parse `[[programs]]` from `config.toml` leniently, collecting warnings for
@@ -293,25 +298,41 @@ pub fn resolve_programs(value: Option<&toml::Value>) -> (Vec<UserProgram>, Vec<S
             continue;
         }
 
-        let name = match table.get("name") {
-            None => strip_controls(
+        let fallback_name = || {
+            let cleaned = strip_controls(
                 expanded
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(raw_program),
-            ),
-            Some(toml::Value::String(s)) if !s.trim().is_empty() => strip_controls(s.trim()),
+            );
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                raw_program.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let name = match table.get("name") {
+            None => fallback_name(),
+            Some(toml::Value::String(s)) => {
+                let cleaned = strip_controls(s.trim());
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    warnings.push(crate::tr!(
+                        "config: programs[{n}].name은 비어 있지 않은 문자열이어야 함, program 이름 사용",
+                        "config: programs[{n}].name must be a non-empty string, using program name"
+                    ));
+                    fallback_name()
+                } else {
+                    trimmed.to_string()
+                }
+            }
             Some(_) => {
                 warnings.push(crate::tr!(
                     "config: programs[{n}].name은 비어 있지 않은 문자열이어야 함, program 이름 사용",
                     "config: programs[{n}].name must be a non-empty string, using program name"
                 ));
-                strip_controls(
-                    expanded
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(raw_program),
-                )
+                fallback_name()
             }
         };
         let desc = match table.get("desc") {
@@ -526,6 +547,9 @@ pub enum ItemKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionItem {
     pub kind: ItemKind,
+    /// 0-based index among items sharing the same name (keeps cursor stable
+    /// when duplicate names exist).
+    pub occurrence: usize,
     /// Full path to the executable if found.
     pub found: Option<PathBuf>,
     /// Matched executable name (e.g. `"fdfind"` on Debian/Ubuntu).
@@ -533,11 +557,12 @@ pub struct CompanionItem {
 }
 
 impl CompanionItem {
-    /// Stable identifier used to preserve cursor position across config reloads.
-    pub fn key(&self) -> String {
+    /// Stable identifier used to preserve cursor position across reloads,
+    /// distinguishing duplicate names by their occurrence index.
+    pub fn key(&self) -> (String, usize) {
         match &self.kind {
-            ItemKind::User(u) => format!("user:{}", u.name),
-            ItemKind::Builtin(b) => format!("builtin:{}", b.id),
+            ItemKind::User(u) => (format!("user:{}", u.name), self.occurrence),
+            ItemKind::Builtin(b) => (format!("builtin:{}", b.id), self.occurrence),
         }
     }
 
@@ -593,7 +618,14 @@ pub fn probe_all_with_user(
 ) -> (Vec<CompanionItem>, Option<Manager>) {
     let (builtin, manager) = probe_all(runner, cancel);
     let mut items = Vec::with_capacity(user_programs.len() + builtin.len());
+    let mut seen_names: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for prog in user_programs {
+        let occ = {
+            let entry = seen_names.entry(prog.name.as_str()).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
         let found = runner.find_program_path(&prog.program);
         let found_name = found
             .as_ref()
@@ -602,6 +634,7 @@ pub fn probe_all_with_user(
             .map(String::from);
         items.push(CompanionItem {
             kind: ItemKind::User(prog.clone()),
+            occurrence: occ,
             found,
             found_name,
         });
@@ -609,6 +642,7 @@ pub fn probe_all_with_user(
     for st in builtin {
         items.push(CompanionItem {
             kind: ItemKind::Builtin(st.spec),
+            occurrence: 0,
             found: st.found,
             found_name: st.found_name.map(String::from),
         });
@@ -1262,20 +1296,23 @@ mod tests {
 
     #[test]
     fn resolve_programs_validates_paths_modes_placeholders_and_limit() {
-        let raw: toml::Value = toml::from_str(
+        let dir = tempfile::tempdir().unwrap();
+        let abs_viewer = dir.path().join("viewer");
+        let abs_viewer_toml = toml::Value::String(abs_viewer.to_string_lossy().into_owned());
+        let raw_text = format!(
             r#"
             [[programs]]
             name = "Neovim"
             program = "nvim"
-            args = ["--", "{file}", "{dir}", "{name}", "{{lit}}"]
-            desc = "Edit current file"
+            args = ["--", "{{file}}", "{{dir}}", "{{name}}", "{{{{lit}}}}"]
+            desc = "Edit\u202E current file"
 
             [[programs]]
-            program = "/usr/local/bin/viewer"
+            program = {abs_viewer_toml}
             background = true
 
             [[programs]]
-            name = "WaitTool"
+            name = "\u0007\u202E"
             program = "~/bin/mytool"
             wait = true
             background = true
@@ -1288,29 +1325,65 @@ mod tests {
             [[programs]]
             name = "BadPlaceholder"
             program = "nvim"
-            args = ["{unknown}"]
+            args = ["{{unknown}}"]
 
             [[programs]]
             name = "BadBrace"
             program = "nvim"
-            args = ["{dir"]
-            "#,
-        )
-        .unwrap();
+            args = ["{{dir"]
+            "#
+        );
+        let raw: toml::Value = toml::from_str(&raw_text).unwrap();
 
         let (progs, warnings) = resolve_programs(raw.get("programs"));
         assert_eq!(progs.len(), 3, "only 3 valid entries: {progs:?}");
         assert_eq!(progs[0].name, "Neovim");
+        assert_eq!(progs[0].desc, "Edit current file");
         assert_eq!(progs[0].mode, RunMode::Foreground);
         assert!(progs[0].needs_cursor);
         assert_eq!(progs[1].name, "viewer");
         assert_eq!(progs[1].mode, RunMode::Background);
         assert!(!progs[1].needs_cursor);
-        assert_eq!(progs[2].name, "WaitTool");
+        // Control-only + BiDi-only name falls back to program file name
+        assert_eq!(progs[2].name, "mytool");
         assert_eq!(progs[2].mode, RunMode::Wait);
+
+        // Specific warning assertions per invalid item
         assert!(
-            warnings.len() >= 5,
-            "expected warnings for wait+bg, unknown key, relative path, unknown placeholder, unmatched brace: {warnings:?}"
+            warnings
+                .iter()
+                .any(|w| w.contains("programs[3]") && w.contains("extra_unknown")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("programs[3]") && w.contains("name")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("programs[3]")
+                && w.contains("wait")
+                && w.contains("background")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("programs[4]") && w.contains("program")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("programs[5]") && w.contains("unknown")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("programs[6]") && w.contains("{dir")),
+            "{warnings:?}"
         );
 
         // Limit of 50 entries
@@ -1324,7 +1397,58 @@ mod tests {
             .collect();
         let (capped, cap_warn) = resolve_programs(Some(&toml::Value::Array(many)));
         assert_eq!(capped.len(), MAX_USER_PROGRAMS);
-        assert!(!cap_warn.is_empty());
+        assert!(cap_warn.iter().any(|w| w.contains("50")), "{cap_warn:?}");
+
+        // End-to-end config.toml -> Settings.programs
+        let cfg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg_dir.path().join("config.toml"),
+            r#"
+[[programs]]
+name = "MyEditor"
+program = "nvim"
+args = ["{file}"]
+"#,
+        )
+        .unwrap();
+        let settings = crate::config::load_settings(Some(cfg_dir.path()));
+        assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
+        assert_eq!(settings.programs.len(), 1);
+        assert_eq!(settings.programs[0].name, "MyEditor");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_windows_path_rejects_verbatim_and_trailing_dot_or_space() {
+        let verbatim = Path::new(r"\\?\C:\tools\app.exe");
+        let trailing_dot = Path::new(r"C:\tools\foo.");
+        let trailing_space = Path::new(r"C:\tools\bar ");
+
+        // program rejection in resolve_programs
+        for bad in [verbatim, trailing_dot, trailing_space] {
+            let mut t = toml::map::Map::new();
+            t.insert("name".into(), toml::Value::String("Bad".into()));
+            t.insert(
+                "program".into(),
+                toml::Value::String(bad.to_string_lossy().into_owned()),
+            );
+            let (progs, warnings) =
+                resolve_programs(Some(&toml::Value::Array(vec![toml::Value::Table(t)])));
+            assert!(progs.is_empty(), "must reject {bad:?}");
+            assert!(!warnings.is_empty(), "must warn for {bad:?}");
+        }
+
+        // {dir} and {file} rejection in expand_args
+        let dir_tmpl = vec![parse_arg_template("{dir}").unwrap()];
+        let file_tmpl = vec![parse_arg_template("{file}").unwrap()];
+        let ok_dir = Path::new(r"C:\tools");
+        for bad in [verbatim, trailing_dot, trailing_space] {
+            assert!(expand_args(&dir_tmpl, bad, None).is_err(), "{bad:?}");
+            assert!(
+                expand_args(&file_tmpl, ok_dir, Some(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
