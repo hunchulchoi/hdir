@@ -546,6 +546,9 @@ impl TreeView {
         }
         let fresh = self.expanded.insert(p.clone());
         if fresh {
+            if matches!(self.children.get(&p), Some(Children::Failed(_))) {
+                self.children.remove(&p);
+            }
             self.changed();
         }
         // only this folder: scanning every open folder for a missing

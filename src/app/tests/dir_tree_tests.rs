@@ -676,13 +676,18 @@ fn place_focus_syncs_after_debounce_uses_at_most_one_reader_and_keeps_esc_and_ta
         "focus remains in Favorites"
     );
 
-    // Drain single sync reader
-    for _ in 0..50 {
+    // Drain single sync reader with a 20 s deadline
+    let start = Instant::now();
+    loop {
+        app.tick_tree();
         if !app.tree_sync_running && app.tree_sync_queue.is_empty() {
             break;
         }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "tree sync reader timed out"
+        );
         std::thread::sleep(Duration::from_millis(5));
-        app.tick_tree();
     }
     assert!(sync_reads.load(Ordering::SeqCst) > 0);
     assert!(
@@ -737,7 +742,8 @@ fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
     });
 
     let drain_all = |app: &mut App| {
-        for _ in 0..100 {
+        let start = Instant::now();
+        loop {
             app.tick_tree();
             if app.tree_running == 0
                 && app.tree_queue.is_empty()
@@ -746,6 +752,10 @@ fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
             {
                 break;
             }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "tree readers timed out"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -841,4 +851,74 @@ fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
     assert!(!app.tree.as_ref().unwrap().is_boxed());
     press(&mut app, KeyCode::Tab);
     assert!(app.tree_sync_due.is_none(), "narrow mode must not sync");
+    press(&mut app, KeyCode::Esc);
+
+    // Case 5: Passing over a place whose reader fails caches Failed so hovering
+    // again reads nothing, yet opening it by hand later reads it afresh.
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (fo, fr, d1c) = (Arc::clone(&fail_once), Arc::clone(&fail_reads), d1.clone());
+    app.tree_reader = Arc::new(move |p: &Path, h: bool| {
+        if p == d1c {
+            fr.fetch_add(1, Ordering::SeqCst);
+            if fo.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+        }
+        crate::tree::read_subdirs(p, h)
+    });
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    draw_app(&mut app, 100, 24);
+    // Hover on d3 (through d1) -> d1 fails once
+    press(&mut app, KeyCode::Tab);
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree();
+    drain_all(&mut app);
+    assert_eq!(fail_reads.load(Ordering::SeqCst), 1);
+
+    // Move to other and back to d3 -> hovering again does NOT re-read failed d1
+    press(&mut app, KeyCode::Down);
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree();
+    drain_all(&mut app);
+    press(&mut app, KeyCode::Up);
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree();
+    drain_all(&mut app);
+    assert_eq!(
+        fail_reads.load(Ordering::SeqCst),
+        1,
+        "hovering again over a failed folder must not re-read it"
+    );
+
+    // Move back to `other` so `deep` is closed, then the share recovers:
+    // opening `deep` by hand reads it afresh
+    press(&mut app, KeyCode::Down);
+    NOW2_MS.with(|c| c.set(c.get() + 300));
+    app.tick_tree();
+    drain_all(&mut app);
+    assert!(!app.tree.as_ref().unwrap().is_expanded(&d1));
+
+    fail_once.store(false, Ordering::SeqCst);
+    press(&mut app, KeyCode::Tab); // into Tree
+    press(&mut app, KeyCode::Home);
+    draw_app(&mut app, 100, 24);
+    let deep_pos = app
+        .tree
+        .as_ref()
+        .unwrap()
+        .rows()
+        .iter()
+        .position(|r| r.path == d1)
+        .expect("deep row visible");
+    assert!(app.tree.as_mut().unwrap().pick(deep_pos));
+    press(&mut app, KeyCode::Right);
+    drain_all(&mut app);
+    assert!(fail_reads.load(Ordering::SeqCst) >= 2);
+    let lines = tree_lines(&app);
+    assert!(
+        lines.iter().any(|l| l.contains("lvl1")),
+        "manual expand after hover failure must read afresh: {lines:?}"
+    );
 }
