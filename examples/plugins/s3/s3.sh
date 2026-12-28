@@ -30,11 +30,13 @@ s3() {
 
 # --- the list -------------------------------------------------------------
 
-# Lines to JSON. Fields are parted by tabs:
-#   H <url|-> <prefix>          how the names below are written
-#   F <key>                     a folder
-#   K <key> <bytes> <time>      an object
-#   B <bucket> <time>           a bucket
+# Lines to JSON. Those of aws are JSON texts, one a line, with a name at the end:
+# whatever is in it, a tab or a line break too, it is one name and one row.
+#   "H <url|-> <prefix>"        how the names below are written
+#   "F <key>"                   a folder
+#   "K <bytes> <time> <key>"    an object
+#   "B <time> <bucket>"         a bucket
+# The lines of this script are parted by tabs:
 #   P <place> [<name>]          a profile, or a place of one's own
 #   N <text>                    the note
 # The JSON comes out with its backslashes doubled and other bytes than ASCII as
@@ -59,18 +61,40 @@ to_json() {
       }
       return out
     }
-    function name(s,   out, i) {
-      if (!url) return plain(s)
+    # of a JSON text already: for printf alone
+    function doubled(s,   out, i) {
+      out = ""
+      while ((i = index(s, BS)) > 0) {
+        out = out substr(s, 1, i) BS
+        s = substr(s, i + 1)
+      }
+      return out s
+    }
+    function name(s,   out, i, a, b) {
+      if (!url) return doubled(s)
       gsub(/\+/, " ", s)
       out = ""
       while ((i = index(s, "%")) > 0) {
-        out = out plain(substr(s, 1, i - 1)) \
-          chr(hex(substr(s, i + 1, 1)) * 16 + hex(substr(s, i + 2, 1)))
-        s = substr(s, i + 3)
+        a = hex(substr(s, i + 1, 1)); b = hex(substr(s, i + 2, 1))
+        if (a < 0 || b < 0 || length(s) < i + 2) {
+          out = out doubled(substr(s, 1, i))
+          s = substr(s, i + 1)
+        } else {
+          out = out doubled(substr(s, 1, i - 1)) chr(a * 16 + b)
+          s = substr(s, i + 3)
+        }
       }
-      return out plain(s)
+      return out doubled(s)
+    }
+    # takes the text up to the next space off `line`
+    function word(   i, w) {
+      i = index(line, " ")
+      w = substr(line, 1, i - 1)
+      line = substr(line, i + 1)
+      return w
     }
     function size(n,   u) {
+      n += 0
       if (n < 1024) return n " B"
       for (u = 1; n >= 1024 && u < 6; u++) n /= 1024
       return sprintf("%.1f %siB", n, substr("KMGTP", u - 1, 1))
@@ -84,15 +108,29 @@ to_json() {
       sep = ","
     }
     BEGIN { BS = sprintf("%c", 92); sep = ""; print "{\"rows\":[" }
-    $1 == "H" { url = $2 == "url"; cut = $3 == "None" ? 0 : length($3) }
-    # (the folder itself may be an object too)
-    ($1 == "F" || $1 == "K") && length($2) > cut {
-      copy = "s3://" bucket "/" name($2)
-      id = name(substr($2, cut + 1))
-      if ($1 == "F") row(id, copy, "", "", "")
-      else row(id, copy, size($3), time($4), $3)
+    /^[ \t]*"/ {
+      line = $0
+      sub(/^[ \t]*"/, "", line)
+      sub(/",?\r?$/, "", line)
+      kind = word()
+      if (kind == "H") {
+        url = word() == "url"
+        prefix = line
+      } else if (kind == "B") {
+        when = word()
+        row(doubled(line) "/", "s3://" doubled(line) "/", "", time(when), "")
+      } else if (kind == "F" || kind == "K") {
+        if (kind == "K") { bytes = word(); when = word() }
+        cut = length(prefix)
+        # (the folder itself may be an object too)
+        if (length(line) <= cut || substr(line, 1, cut) != prefix) next
+        id = name(substr(line, cut + 1))
+        copy = "s3://" bucket "/" name(line)
+        if (kind == "K") row(id, copy, size(bytes), time(when), bytes)
+        else if (id ~ /\/$/) row(id, copy, "", "", "")
+      }
+      next
     }
-    $1 == "B" { row($2 "/", "s3://" $2 "/", "", time($3), "") }
     $1 == "P" { row(plain($2), "", "", "", "", plain($3)) }
     $1 == "N" { note = plain($2) }
     END {
@@ -143,29 +181,33 @@ list_places() {
 }
 
 list_buckets() {
-  out=$(s3 s3api list-buckets --output text \
-    --query 'Buckets[].[`B`, Name, CreationDate]') || exit
+  out=$(s3 s3api list-buckets --output json \
+    --query "Buckets[].join(' ', ['B', CreationDate, Name])") || exit
   printf '%s\n' "$out" | rows
 }
 
-# The names are asked for in the form of an address (`%0A` ...): a tab or a
-# line break in one cannot make a row of its own.
+# (The names are asked for in the form of an address, which is ASCII. Not every
+# server does so.)
 list_folder() {
   all= token= page=0
   while :; do
     out=$(s3 s3api list-objects-v2 --bucket="$bucket" --prefix="$prefix" \
       --delimiter=/ --encoding-type=url --max-keys=1000 --no-paginate \
-      ${token:+--continuation-token="$token"} --output text --query '[
-        [[`H`, EncodingType || `-`, Prefix]],
-        CommonPrefixes[].[`F`, Prefix],
-        Contents[].[`K`, Key, Size, LastModified],
-        [[`T`, NextContinuationToken]]][]') || exit
+      ${token:+--continuation-token="$token"} --output json --query "[
+        [join(' ', ['H', EncodingType || '-', Prefix || ''])],
+        CommonPrefixes[].join(' ', ['F', Prefix]),
+        Contents[].join(' ', ['K', to_string(Size), LastModified, Key]),
+        [join(' ', ['T', to_string(IsTruncated), NextContinuationToken || ''])]][]") || exit
     all=$all$out'
 '
     page=$((page + 1))
-    token=$(printf '%s\n' "$out" | sed -n 's/^T[[:space:]]//p')
-    [ -n "$token" ] && [ "$token" != None ] || break
-    if [ "$page" -ge "$MAX_PAGES" ]; then
+    more=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"T \(.*\)",\{0,1\}$/\1/p')
+    token=$(printf '%s\n' "${more#* }" | sed 's/\\\(["\\]\)/\1/g')
+    if [ -z "$token" ]; then
+      [ "${more%% *}" != true ] || all=$all$(printf 'N\t%s' "$(say \
+        '이름이 더 있는데 서버가 이어서 주지 않음' 'there are more, but the server does not go on')")
+      break
+    elif [ "$page" -ge "$MAX_PAGES" ]; then
       all=$all$(printf 'N\t%s' "$(say '이름이 더 있음: 앞의 5,000개만 보임' \
         'there are more: the first 5,000 names are shown')")
       break
@@ -207,10 +249,21 @@ view() {
 
 end_of() {
   case $1 in
-    *.gz) view "$1" | tail -c 262144 ;;
-    # (no range fits an empty object; and what is wrong is said by the second)
-    *) s3 s3api get-object --bucket="$bucket" --key="$1" --range=bytes=-262144 \
-      /dev/fd/3 3>&1 >/dev/null 2>&1 || view "$1" ;;
+    *.gz) # (the pipe tells of `tail` only)
+      { bad=$({ { view "$1" || echo x >&4; } | tail -c 262144 >&3; } 4>&1); } 3>&1
+      [ -z "$bad" ]
+      ;;
+    *)
+      { why=$(s3 s3api get-object --bucket="$bucket" --key="$1" --range=bytes=-262144 \
+        /dev/fd/3 2>&1 >/dev/null 3>&4); } 4>&1 && return
+      # no range fits an empty object
+      size=$(s3 s3api head-object --bucket="$bucket" --key="$1" --output text \
+        --query ContentLength 2>/dev/null)
+      [ "$size" = 0 ] || {
+        printf '%s\n' "$why" >&2
+        return 1
+      }
+      ;;
   esac
 }
 
@@ -224,31 +277,46 @@ get() { # <id> <dir>
     die "패널의 폴더에 이미 있음: $name" "already in the panel's folder: $name"
   fi
   case $1 in
-    */) s3 s3 cp --recursive --only-show-errors "s3://$bucket/$prefix$1" "$to/" ;;
+    */) # a name in it that leads out of the folder: older ones of aws follow it
+      # (a number for each page)
+      odd=$(s3 s3api list-objects-v2 --bucket="$bucket" --prefix="$prefix$1" --output text \
+        --query "length((Contents || \`[]\`)[?contains(Key, '/../')])") || exit
+      case $odd in
+        *[!0[:space:]]*)
+          die "'..'이 든 이름이 있어 내려받지 않음: $name" "a name in it has '..': not downloaded: $name"
+          ;;
+      esac
+      s3 s3 cp --recursive --only-show-errors "s3://$bucket/$prefix$1" "$to/" ;;
     *) s3 s3 cp --only-show-errors "s3://$bucket/$prefix$1" "$to" ;;
   esac
 }
 
-# The first name that begins with <prefix>, if any. (Of all that begin with a
-# name, the name itself comes first.)
+# The first name that begins with <prefix>, if any, and a dot (`$(...)` takes
+# line breaks off the end). Of all that begin with a name, the name itself comes
+# first.
 first() {
   s3 s3api list-objects-v2 --bucket="$bucket" --prefix="$1" --max-keys=1 \
-    --no-paginate --output text --query 'Contents[0].Key'
+    --no-paginate --output text --query "join('', [Contents[0].Key || '', '.'])"
 }
 
 put() { # <file>...
   for file; do
     key=$prefix${file##*/}
     no_address "$key"
+    taken=
     if [ -d "$file" ]; then
+      # (aws would upload nothing, and say nothing)
+      [ ! -L "$file" ] ||
+        die "폴더로 가는 링크는 올리지 않음: ${file##*/}" "a link to a folder is not uploaded: ${file##*/}"
       found=$(first "$key/") || exit
-      [ "$found" = None ] || found=$key
+      [ "$found" = . ] || taken=1
     elif [ -f "$file" ]; then
       found=$(first "$key") || exit
+      [ "$found" != "$key." ] || taken=1
     else
       die "파일이나 폴더가 아님: ${file##*/}" "neither a file nor a folder: ${file##*/}"
     fi
-    [ "$found" != "$key" ] ||
+    [ -z "$taken" ] ||
       die "버킷에 이미 있음: ${file##*/}" "already in the bucket: ${file##*/}"
   done
   for file; do
@@ -268,9 +336,9 @@ command -v aws >/dev/null ||
 verb=$1 at=$3
 shift 3
 profile=${at%%/*}
-rest=${at#*/}
+case $at in */*) rest=${at#*/} ;; *) rest= ;; esac
 bucket=${rest%%/*}
-prefix=${rest#*/}
+case $rest in */*) prefix=${rest#*/} ;; *) prefix= ;; esac
 case $bucket in
   *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]* | -*)
     die '버킷 이름이 아님' 'not the name of a bucket'

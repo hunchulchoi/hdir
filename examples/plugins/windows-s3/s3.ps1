@@ -13,6 +13,7 @@ $Given = @($args)
 $EnvRow = '(env)'
 $MaxPages = 5 # of 1000 names: hdir shows 5000 rows
 $env:AWS_PAGER = ''
+$env:AWS_CLI_OUTPUT_ENCODING = 'UTF-8'
 
 # The words of both languages; `\u` is read by Regex.Unescape.
 $Korean = $env:HDIR_LANG -eq 'ko'
@@ -34,7 +35,7 @@ function Fail([string]$ko, [string]$en, [string]$what) {
 function Quoted([string]$word) {
     if ($word -ne '' -and $word -notmatch '[\s"]') { return $word }
     $word = [regex]::Replace($word, '(\\*)"', '$1$1\"')
-    '"' + [regex]::Replace($word, '(\\+)$', '$1$1') + '"'
+    '"' + [regex]::Replace($word, '(\\+)\z', '$1$1') + '"'
 }
 
 # Starts aws with the profile of the place. `$capture`: its output comes back;
@@ -47,6 +48,7 @@ function Start-Aws([string[]]$words, [bool]$capture) {
     $start.Arguments = (@($all + $words) | ForEach-Object { Quoted $_ }) -join ' '
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $capture
+    if ($capture) { $start.StandardOutputEncoding = New-Object Text.UTF8Encoding $false }
     [Diagnostics.Process]::Start($start)
 }
 # Ends this script when aws fails: it has said why.
@@ -89,7 +91,8 @@ function Time($at) {
     $at.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', $culture)
 }
 function Show-Rows($rows, [string]$note) {
-    $document = @{ rows = @($rows) }
+    # (no rows at all come in as one that is null)
+    $document = @{ rows = @($rows | Where-Object { $null -ne $_ }) }
     if ($note -ne '') { $document.note = $note }
     $text = ConvertTo-Json -Depth 4 -Compress -InputObject $document
     $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($text)
@@ -112,7 +115,7 @@ function Get-Profiles {
             if ($line -notmatch '^\s*\[\s*([^\]]*?)\s*\]') { continue }
             $name = $Matches[1]
             if ($file -eq $config -and $name -cne 'default') {
-                if ($name -cnotmatch '^profile\s+(?:"([^"]+)"|(\S+))$') { continue }
+                if ($name -cnotmatch '^profile\s+(?:"([^"]+)"|(\S+))\z') { continue }
                 $name = "$($Matches[1])$($Matches[2])"
             }
             if ($name -ne '' -and $name -notmatch '[/"\\]' -and $names -cnotcontains $name) {
@@ -152,8 +155,14 @@ function Show-Buckets {
     Show-Rows $rows ''
 }
 
-# The names are asked for in the form of an address, so that the output of aws
-# is the same in every code page.
+# Is it the name of something in the place? (The folder itself may be an object
+# too.)
+function Test-Below([string]$key) {
+    $key.Length -gt $Prefix.Length -and $key.StartsWith($Prefix, [StringComparison]::Ordinal)
+}
+
+# The names are asked for in the form of an address, which is ASCII. Not every
+# server does so.
 function Show-Folder {
     $rows = New-Object Collections.Generic.List[object]
     $note = ''
@@ -171,17 +180,22 @@ function Show-Folder {
         }
         foreach ($folder in $found.CommonPrefixes) {
             $key = & $name $folder.Prefix
+            if (-not (Test-Below $key) -or -not $key.EndsWith('/')) { continue }
             $rows.Add((Row $key.Substring($Prefix.Length) "s3://$Bucket/$key"))
         }
         foreach ($object in $found.Contents) {
             $key = & $name $object.Key
-            # (the folder itself may be an object too)
-            if ($key.Length -le $Prefix.Length) { continue }
+            if (-not (Test-Below $key)) { continue }
             $rows.Add((Row $key.Substring($Prefix.Length) "s3://$Bucket/$key" `
                     (Size $object.Size) (Time $object.LastModified) ([string]$object.Size)))
         }
         $token = [string]$found.NextContinuationToken
-        if ($token -eq '') { break }
+        if ($token -eq '') {
+            if ($found.IsTruncated) {
+                $note = Word '\uc774\ub984\uc774 \ub354 \uc788\ub294\ub370 \uc11c\ubc84\uac00 \uc774\uc5b4\uc11c \uc8fc\uc9c0 \uc54a\uc74c' 'there are more, but the server does not go on'
+            }
+            break
+        }
         if ($page -ge $MaxPages) {
             $note = Word '\uc774\ub984\uc774 \ub354 \uc788\uc74c: \uc55e\uc758 5,000\uac1c\ub9cc \ubcf4\uc784' 'there are more: the first 5,000 names are shown'
             break
@@ -211,33 +225,69 @@ function Get-Key([string]$id) {
     "$Prefix$id"
 }
 
-function Show-Object([string]$key) {
+function Write-Out([byte[]]$bytes, [int]$from, [int]$count) {
+    $stdout = [Console]::OpenStandardOutput()
+    $stdout.Write($bytes, $from, $count)
+    $stdout.Flush()
+}
+
+$Most = 262144 # of the end
+
+# (A .gz that is cut short is shown as far as it goes: .NET does not tell.)
+
+function Show-Object([string]$key, [bool]$end) {
     $words = @('s3', 'cp', '--only-show-errors', "s3://$Bucket/$key", '-')
     if (-not $key.EndsWith('.gz')) { return Invoke-Aws $words }
     $run = Start-Aws $words $true
-    $stdout = [Console]::OpenStandardOutput()
     $mode = [IO.Compression.CompressionMode]::Decompress
     $text = New-Object IO.Compression.GzipStream $run.StandardOutput.BaseStream, $mode
-    try { $text.CopyTo($stdout) } catch { }
-    $stdout.Flush()
+    $buffer = New-Object byte[] (4 * $Most)
+    $have = 0
+    $why = ''
+    try {
+        while (($n = $text.Read($buffer, $have, $buffer.Length - $have)) -gt 0) {
+            if (-not $end) {
+                Write-Out $buffer 0 $n
+                continue
+            }
+            $have += $n
+            if ($have -ge 3 * $Most) {
+                [Buffer]::BlockCopy($buffer, $have - $Most, $buffer, 0, $Most)
+                $have = $Most
+            }
+        }
+    } catch { $why = $_.Exception.GetBaseException().Message }
+    if ($why -ne '' -and -not $run.WaitForExit(2000)) { $run.Kill() }
     $run.WaitForExit()
+    $last = [Math]::Min($have, $Most)
+    Write-Out $buffer ($have - $last) $last
+    if ($why -ne '') { Fail '.gz\ub97c \ud480 \uc218 \uc5c6\uc74c: ' 'cannot unpack the .gz: ' $why }
     if ($run.ExitCode -ne 0) { exit $run.ExitCode }
 }
 
 # The last 256 KiB. (No range fits an empty object, and of a .gz only the whole
-# can be read: those are shown from the start.)
+# can be read.)
 function Show-End([string]$key) {
+    if ($key.EndsWith('.gz')) { return Show-Object $key $true }
+    $size = [long](Read-Json @('s3api', 'head-object', "--bucket=$Bucket", "--key=$key")).ContentLength
+    if ($size -eq 0) { return }
     $file = [IO.Path]::GetTempFileName()
     try {
-        $size = [long](Read-Json @('s3api', 'head-object', "--bucket=$Bucket", "--key=$key")).ContentLength
-        if ($size -eq 0 -or $key.EndsWith('.gz')) { return Show-Object $key }
-        $null = Read-Json @('s3api', 'get-object', "--bucket=$Bucket", "--key=$key", '--range=bytes=-262144', $file)
+        $null = Read-Json @('s3api', 'get-object', "--bucket=$Bucket", "--key=$key", "--range=bytes=-$Most", $file)
         $bytes = [IO.File]::ReadAllBytes($file)
-        $stdout = [Console]::OpenStandardOutput()
-        $stdout.Write($bytes, 0, $bytes.Length)
-        $stdout.Flush()
+        Write-Out $bytes 0 $bytes.Length
     } finally {
         [IO.File]::Delete($file)
+    }
+}
+
+# Is something there, a link that leads nowhere too?
+function Test-There([string]$path) {
+    try {
+        $null = [IO.File]::GetAttributes($path)
+        $true
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $false
     }
 }
 
@@ -247,16 +297,26 @@ function Save-Row([string]$id, [string]$dir) {
     if ($name.EndsWith('/')) { $name = $name.Substring(0, $name.Length - 1) }
     # What Windows takes for something else than a name: a folder above, another
     # stream or drive, a device, a dot or a space it drops.
-    $odd = '[/\\:*?"<>|\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)'
+    $odd = '[/\\:*?"<>|\x00-\x1f]|[. ]\z|^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|\z)'
     if ($name -eq '' -or $name -match $odd) {
         Fail '\uc774 \uc774\ub984\uc73c\ub85c\ub294 \uc800\uc7a5\ud560 \uc218 \uc5c6\uc74c' 'cannot be saved under that name'
     }
     $to = [IO.Path]::Combine($dir, $name)
-    if ([IO.File]::Exists($to) -or [IO.Directory]::Exists($to)) {
+    if (Test-There $to) {
         Fail '\ud328\ub110\uc758 \ud3f4\ub354\uc5d0 \uc774\ubbf8 \uc788\uc74c: ' "already in the panel's folder: " $name
     }
     $words = @('s3', 'cp', '--only-show-errors', "s3://$Bucket/$Prefix$id", $to)
-    if ($id.EndsWith('/')) { $words += '--recursive' }
+    if ($id.EndsWith('/')) {
+        # A name in it that leads out of the folder (older ones of aws follow it)
+        # or that Windows takes for another stream.
+        $odd = Read-Json @('s3api', 'list-objects-v2', "--bucket=$Bucket", "--prefix=$Prefix$id",
+            '--query', "Contents[?contains(Key, '..') || contains(Key, ':')].Key")
+        $odd = @($odd | Where-Object { $_ -and $_.Substring($Prefix.Length + $id.Length) -match '(^|[/\\])\.\.([/\\]|\z)|:' })
+        if ($odd.Count -gt 0) {
+            Fail '\uc774 \uc774\ub984\uc744 \uc800\uc7a5\ud560 \uc218 \uc5c6\uc5b4 \ub0b4\ub824\ubc1b\uc9c0 \uc54a\uc74c: ' 'not downloaded, this name cannot be saved: ' $odd[0]
+        }
+        $words += '--recursive'
+    }
     Invoke-Aws $words
 }
 
@@ -280,6 +340,10 @@ function Send-Files([string[]]$files) {
         $key = "$Prefix$name"
         Assert-NoAddress $key
         if ([IO.Directory]::Exists($file)) {
+            # (aws would upload nothing, and say nothing)
+            if ((Get-Item -Force -LiteralPath $file).LinkType -eq 'SymbolicLink') {
+                Fail '\ud3f4\ub354\ub85c \uac00\ub294 \ub9c1\ud06c\ub294 \uc62c\ub9ac\uc9c0 \uc54a\uc74c: ' 'a link to a folder is not uploaded: ' $name
+            }
             $taken = Test-Taken "$key/" $key
         } elseif ([IO.File]::Exists($file)) {
             $taken = Test-Taken $key $key
@@ -319,7 +383,7 @@ $Parts = $At.Split([char[]]'/', 3)
 $Profile_ = $Parts[0]
 $Bucket = if ($Parts.Count -gt 1) { $Parts[1] } else { '' }
 $Prefix = if ($Parts.Count -gt 2) { $Parts[2] } else { '' }
-if ($Bucket -notmatch '^([A-Za-z0-9._][A-Za-z0-9._-]*)?$') {
+if ($Bucket -notmatch '^([A-Za-z0-9._][A-Za-z0-9._-]*)?\z') {
     Fail '\ubc84\ud0b7 \uc774\ub984\uc774 \uc544\ub2d8' 'not the name of a bucket'
 }
 Assert-NoAddress $Prefix
@@ -332,7 +396,7 @@ switch ($Verb) {
     'list' {
         if ($At -eq '') { Show-Places } elseif ($Bucket -eq '') { Show-Buckets } else { Show-Folder }
     }
-    'view' { Show-Object (Get-Key $Rest[0]) }
+    'view' { Show-Object (Get-Key $Rest[0]) $false }
     'tail' { Show-End (Get-Key $Rest[0]) }
     'info' { Invoke-Aws @('s3api', 'head-object', "--bucket=$Bucket", "--key=$(Get-Key $Rest[0])", '--output', 'json') }
     'get' { Save-Row $Rest[0] $Rest[1] }
