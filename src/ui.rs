@@ -1350,12 +1350,34 @@ fn preview_lines(p: &Preview) -> Vec<String> {
 
 /// The Dev-mode preview area.
 pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewView>, theme: &Theme) {
+    draw_preview_box(frame, area, pv, theme, None);
+}
+
+/// The preview on the whole screen (`f`): the bottom edge says what the
+/// status line would.
+pub(crate) fn draw_full_preview(
+    frame: &mut Frame,
+    area: Rect,
+    pv: Option<&PreviewView>,
+    theme: &Theme,
+    said: &str,
+) {
+    draw_preview_box(frame, area, pv, theme, Some(said));
+}
+
+fn draw_preview_box(
+    frame: &mut Frame,
+    area: Rect,
+    pv: Option<&PreviewView>,
+    theme: &Theme,
+    said: Option<&str>,
+) {
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let mut title = crate::i18n::t(" 미리보기", " Preview").to_string();
     if let Some(pv) = pv {
         if !pv.title.is_empty() {
             title.push_str(": ");
-            title.push_str(&pv.title);
+            title.push_str(&crate::search_view::clean(&pv.title));
         }
         if let PreviewBody::Ready(
             Preview::Text {
@@ -1375,6 +1397,14 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
         .border_style(Style::default().fg(theme.border).bg(theme.preview_bg))
         .title(tail_width(&title, (area.width as usize).saturating_sub(2)))
         .style(base);
+    let block = match said {
+        Some(said) => {
+            let room = (area.width as usize).saturating_sub(4);
+            let said = fit_width(&crate::search_view::clean(said), room);
+            block.title_bottom(format!(" {} ", said.trim_end()))
+        }
+        None => block,
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(pv) = pv else {

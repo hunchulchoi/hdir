@@ -108,7 +108,7 @@ impl App {
     /// Width the info column would have, whatever covers the screen: none in
     /// Dev mode or while a log follow, the shell or a tool window takes
     /// a panel's half.
-    fn third_wanted_width(&self) -> u16 {
+    pub(super) fn third_wanted_width(&self) -> u16 {
         let beside = self.tool_beside().is_some() || (self.shell_shown() && !self.no_side());
         if self.mode != Mode::Classic || self.follow.is_some() || beside {
             return 0;
@@ -130,6 +130,7 @@ impl App {
             || self.cleanup.is_some()
             || self.rename.is_some()
             || self.tool_full()
+            || self.preview_full_shown()
     }
 
     /// Width of the info column on screen now (0: not shown).

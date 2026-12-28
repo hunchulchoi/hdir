@@ -134,8 +134,9 @@ impl App {
     /// A preview is on screen (Dev's area or Quick View's half), so it is
     /// worth computing. Otherwise nothing is read.
     pub(super) fn preview_enabled(&self) -> bool {
-        !self.tool_full()
-            && (self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted())
+        self.preview_full_shown()
+            || !self.tool_full()
+                && (self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted())
     }
 
     /// A preview is wanted and has not arrived yet.
@@ -211,6 +212,7 @@ impl App {
     /// Track the cursor, dispatch a debounced worker for the latest position
     /// and apply fresh results; returns true when a result changed the screen.
     pub(super) fn tick_preview(&mut self) -> bool {
+        self.sync_preview_full();
         let target = self.preview_target();
         let visible = target.is_some();
         if target != self.preview.wanted {

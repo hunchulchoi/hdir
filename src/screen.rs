@@ -675,6 +675,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::PreviewFull => ("미리보기를 전체 화면으로", "Preview on the whole screen"),
         Action::ThirdColumn => (
             "정보 열 켜고 끄기 (미리보기·명령, 넓은 화면)",
             "Info column on or off (preview and commands, wide screens)",
@@ -907,7 +908,7 @@ fn panel_group(a: Action) -> usize {
         | ThirdColumn | PanelCount | ToggleMode => 2,
         // find and look
         OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
-        | QuickView | FollowLog | Checksum | CompareChecksum => 3,
+        | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
         | Packages | Cron | FailureLog | Git | Env | CompanionTools | OpenIde | OpenTerminal
