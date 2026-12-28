@@ -13,7 +13,7 @@ on:
   push:
     tags: ["v[0-9]*"]
   pull_request:
-    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE, themes/THIRD_PARTY_LICENSES.md]
+    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/check-rpm-signed.sh, scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE, themes/THIRD_PARTY_LICENSES.md]
   workflow_dispatch:
 
 permissions:
@@ -349,6 +349,8 @@ jobs:
           assets="$RUNNER_TEMP/assets"
           mkdir "$assets"
           cp debs/*.deb site/rpm/packages/*.rpm "$assets/"
+          # what is attached is what people check with `rpm -K`
+          sh scripts/check-rpm-signed.sh "$assets"/*.rpm
           (cd "$assets" && sha256sum -- *.deb *.rpm > SHA256SUMS)
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" "$assets"/* --clobber -R "$GITHUB_REPOSITORY"
