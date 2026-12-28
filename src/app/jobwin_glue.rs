@@ -470,6 +470,8 @@ impl App {
         }
         self.jobwin.guard = None;
         if cancels && self.pasted_key_refused() {
+            // (the user's own press comes next: not held)
+            self.jobwin.cancel_key = None;
             return;
         }
         if cancels {
