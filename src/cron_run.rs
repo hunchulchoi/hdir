@@ -2073,6 +2073,23 @@ esac
         assert_eq!((out.code, s.tab().unwrap()), (Some(83), b"a\n".to_vec()));
     }
 
+    /// Not as an empty crontab.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_whose_output_was_lost_on_the_way_is_a_failed_one() {
+        let s = ShServer::new(Some(b"a\n"));
+        assert_eq!(read(&over_sh(&s), &NO), Read::Content(b"a\n".to_vec()));
+        let head = s.dir.path().join("bin/head");
+        crate::testutil::write_script(&head, "#!/bin/sh\nexit 1\n");
+        let got = read(&over_sh(&s), &NO);
+        let lost = crate::cron_sys::ReadError::Other(crate::docker::lost_msg());
+        assert_eq!(got, Read::Failed(lost));
+        // and one user without a crontab is not taken for having none
+        s.set(None);
+        let got = read(&over_sh(&s), &NO);
+        assert!(matches!(got, Read::Failed(_)), "{got:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_command_the_server_s_crontab_echoes_is_said_nowhere() {

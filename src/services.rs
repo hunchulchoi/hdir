@@ -11,7 +11,7 @@
 //! follows `--` (`journalctl -u` takes it as the option's value, which a
 //! name that does not start with `-` cannot turn into an option).
 
-use crate::docker::{Notes, capped_run, clip};
+use crate::docker::{LOST_CODE, Notes, capped_run, clip, lost_msg};
 use crate::i18n::t;
 
 /// Which systemd instance is asked: the system's, or the person's own.
@@ -448,6 +448,9 @@ pub fn classify(code: Option<i32>, stderr: &str) -> ServicesError {
     if code == Some(MISSING_CODE) {
         return ServicesError::Missing;
     }
+    if code == Some(LOST_CODE) {
+        return ServicesError::Other(lost_msg());
+    }
     let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
     if low.contains("failed to connect to")
         || low.contains("not been booted with systemd")
@@ -816,6 +819,8 @@ ok.service loaded active running e\n";
 
     #[test]
     fn a_missing_program_a_missing_bus_and_a_plain_failure_are_told_apart() {
+        let lost = classify(Some(LOST_CODE), "a warning\nhdir: the output was lost");
+        assert_eq!(lost, ServicesError::Other(lost_msg()));
         assert_eq!(
             classify(Some(127), "hdir: systemctl not found"),
             ServicesError::Missing
