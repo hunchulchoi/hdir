@@ -479,7 +479,10 @@ fn run_argv_with(
             }
         }
     });
-    // (the thread ends, and `tx` with it, when nobody holds the pipe)
+    // (the thread ends, and `tx` with it, when nobody holds the pipe). A
+    // child that is reaped is signalled once, for what it left in its group,
+    // and not until this: only a member keeps the group's number from being
+    // given to another.
     let closed = || loop {
         match rx.try_recv() {
             Ok(_) => {}
@@ -495,11 +498,11 @@ fn run_argv_with(
     loop {
         let now = clock();
         if cancel.load(Ordering::SeqCst) {
-            kill(&mut child, closed);
+            kill(&mut child, || status.is_some() || closed());
             return Err(RunError::Cancelled);
         }
         if now >= deadline {
-            kill(&mut child, closed);
+            kill(&mut child, || status.is_some() || closed());
             return Err(RunError::Timeout);
         }
         if status.is_none() {
@@ -555,7 +558,6 @@ fn run_argv_with(
         }
     }
     if truncated {
-        // (once only when it is reaped already: its number is free then)
         kill(&mut child, || status.is_some() || closed());
         return Ok(Captured { bytes, truncated });
     }

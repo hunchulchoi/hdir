@@ -308,7 +308,8 @@ pub fn run_pipe_cancellable(
             break None;
         }
         if Instant::now() >= deadline || is_set(cancel) {
-            // `a` leads the group `b` joined: one kill stops both.
+            // `a` leads the group `b` joined: one kill stops both. One of the
+            // two is not reaped, so the group's number is still theirs.
             kill_group(&mut a, KILL_FOR, || {
                 ea.is_finished() && ob.is_finished() && eb.is_finished()
             });
