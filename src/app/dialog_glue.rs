@@ -389,8 +389,16 @@ impl App {
         if burst {
             dlg.note_key(now_ms);
         }
+        let button = pasted_glue::button(dlg);
         let mut result = dlg.handle_key_at(key, Some(now_ms));
+        if burst {
+            pasted_glue::keep_button(dlg, button, &key);
+        }
         if burst && pasted_glue::answers_at_once(dlg, &result) {
+            self.status = Some(pasted_glue::came_together());
+            return;
+        }
+        if matches!(result, DialogResult::Submitted(_)) && self.pasted.refuses_enter(burst) {
             self.status = Some(pasted_glue::came_together());
             return;
         }

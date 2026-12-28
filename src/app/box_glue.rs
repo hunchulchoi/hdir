@@ -592,7 +592,12 @@ impl App {
             if now.saturating_duration_since(*since) < guard {
                 return;
             }
-            match dialog.handle_key(*key) {
+            let button = pasted_glue::button(dialog);
+            let result = dialog.handle_key(*key);
+            if pasted {
+                pasted_glue::keep_button(dialog, button, key);
+            }
+            match result {
                 DialogResult::Pending => {}
                 DialogResult::Chosen(0) if pasted => {}
                 DialogResult::Chosen(0) => b.stop(now),

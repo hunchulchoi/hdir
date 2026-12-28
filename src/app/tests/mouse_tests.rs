@@ -410,7 +410,7 @@ fn a_click_read_with_its_release_is_an_answer() {
     let (col, row) = find(&mut app, "Enter: ");
     advance(500);
     app.burst = true;
-    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Char('y'))));
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Left)));
     assert!(app.dialog.is_some());
     let down = Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),

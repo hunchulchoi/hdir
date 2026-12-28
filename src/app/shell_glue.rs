@@ -328,6 +328,9 @@ impl App {
             }
             return self.leave_shell();
         }
+        if self.pasted_key_refused() {
+            return;
+        }
         match self.place_for_shell() {
             Ok(server) => {
                 if self.bring_shell(|p| p.is_on(server.as_ref())) {
@@ -378,6 +381,9 @@ impl App {
 
     /// Show the shell, with the keys.
     pub(super) fn focus_shell(&mut self) {
+        if self.pasted_key_refused() {
+            return;
+        }
         if let Some(p) = self.shell_pane.as_mut() {
             p.shown = true;
             p.focused = true;

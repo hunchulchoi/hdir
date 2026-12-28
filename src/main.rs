@@ -162,6 +162,7 @@ fn run(
             if let Ok(size) = window_size() {
                 app.set_cell_size(cell_size(size.columns, size.rows, size.width, size.height));
             }
+            let began = Instant::now();
             match terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
                 Ok(drawn) => {
                     if let Some(p) = painter.as_mut() {
@@ -177,6 +178,7 @@ fn run(
                     return Err(e.into());
                 }
             }
+            app.drawing_took(began.elapsed());
             dirty = false;
         } else if let Some(p) = painter.as_mut()
             && p.due().is_some_and(|at| at <= Instant::now())

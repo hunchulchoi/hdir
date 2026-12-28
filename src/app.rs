@@ -1052,6 +1052,8 @@ struct ProbeReq {
     session: Option<Arc<RemoteSession>>,
     /// Said again once the probe's own outcome has set the status.
     note: Option<String>,
+    /// The Enter was part of a paste: it starts no program.
+    pasted: bool,
 }
 
 /// Computes one preview off the UI thread; tests may swap in a gated fake.

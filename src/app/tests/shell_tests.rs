@@ -433,6 +433,32 @@ fn a_backslash_that_came_with_many_keys_is_text() {
     assert!(app.leader.is_none());
 }
 
+/// The Tab of a pasted table must not send the rest of it to the shell.
+#[test]
+fn a_pasted_tab_does_not_go_to_the_shell() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    // (`true`: in the menu)
+    for menu in [false, true] {
+        if app.shell_takes_keys() {
+            keys(&mut app, "\\");
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(!app.shell_takes_keys());
+        app.burst = true;
+        if menu {
+            keys(&mut app, "\\");
+        }
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.shell_takes_keys(), "{menu}");
+        keys(&mut app, "ls");
+        app.burst = false;
+        assert_eq!(seen.take_sent(), "", "{menu}");
+    }
+    press(&mut app, KeyCode::Tab);
+    assert!(app.shell_takes_keys(), "the user's own Tab goes there");
+}
+
 #[test]
 fn when_the_shell_ends_the_files_are_back() {
     let (_tmp, mut app, seen, starts) = app_of(120, 30);

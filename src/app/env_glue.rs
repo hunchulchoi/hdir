@@ -282,7 +282,7 @@ impl App {
 
     pub(super) fn handle_env_form_key(&mut self, key: KeyEvent) {
         // an Enter that was pasted does not save, from either field
-        if self.burst && key.code == KeyCode::Enter {
+        if self.key_is_pasted() && key.code == KeyCode::Enter {
             return;
         }
         // the screen has become too small to show it: only the way out works

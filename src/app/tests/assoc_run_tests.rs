@@ -105,6 +105,18 @@ fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
+#[test]
+fn a_pasted_enter_runs_no_rule() {
+    let mut e = env(CAT);
+    e.app.burst = true;
+    press(&mut e.app, KeyCode::Enter);
+    e.app.burst = false;
+    assert!(!e.app.has_pending_run());
+    assert!(log(&e).is_empty());
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.has_pending_run());
+}
+
 #[cfg(unix)]
 #[test]
 fn enter_runs_a_foreground_rule_suspended_in_the_panel_cwd() {
