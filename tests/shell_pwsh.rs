@@ -15,15 +15,55 @@ if ($null -ne $env:FAKE_DIR) {
 exit [int]$env:FAKE_RC
 "#;
 
+/// A PowerShell for a test. PowerShell keeps one start-up cache per user
+/// (`StartupProfileData-*`) that all its processes read and write; when tests
+/// ran side by side, 7.6 met a damaged name in it and aborted after the right
+/// answer (exit code 134). This asks .NET for more processors than there are
+/// before it uses that cache; a PowerShell started by the test inherits it.
+fn powershell(host: &str) -> Command {
+    let mut c = Command::new(host);
+    c.env("DOTNET_MultiCoreJitMinNumCpus", "7FFFFFFF");
+    c
+}
+
 /// Whether pwsh runs here. On Windows it must: the Windows gate is where
 /// this integration is checked, so a missing pwsh fails instead of skipping.
 fn pwsh() -> bool {
-    let ok = Command::new("pwsh")
+    let ok = powershell("pwsh")
         .args(["-NoProfile", "-Command", "exit 0"])
         .output()
         .is_ok_and(|o| o.status.success());
     assert!(ok || !cfg!(windows), "pwsh must run on Windows");
     ok
+}
+
+/// The cache can be sent to a folder of the test only on unix.
+#[cfg(unix)]
+#[test]
+fn the_powershell_of_a_test_leaves_the_shared_start_up_cache_alone() {
+    if !pwsh() {
+        eprintln!("skipped: no pwsh");
+        return;
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let out = powershell("pwsh")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "pwsh -NoProfile -Command \"'in'\"",
+        ])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "in");
+    let written: Vec<_> = fs::read_dir(cache.path().join("powershell"))
+        .map(|d| d.flatten().map(|f| f.file_name()).collect())
+        .unwrap_or_default();
+    let profiles = written
+        .iter()
+        .filter(|n| n.to_string_lossy().starts_with("StartupProfileData"))
+        .count();
+    assert_eq!(profiles, 0, "{written:?}");
 }
 
 struct Env {
@@ -64,7 +104,7 @@ fn run(e: &Env, fake_dir: Option<&str>, rc: i32, args: &str) -> (String, String)
          Write-Output (\"rc=\" + $LASTEXITCODE); Write-Output (Get-Location).ProviderPath",
         src.display()
     );
-    let mut c = Command::new("pwsh");
+    let mut c = powershell("pwsh");
     c.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -191,7 +231,7 @@ exit 0
          Write-Output \"$before|$hadTempBefore|$after|$hasTempAfter\"",
         src.display()
     );
-    let out = Command::new("pwsh")
+    let out = powershell("pwsh")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -248,7 +288,7 @@ fn path_with(bin: &Path) -> String {
 
 /// Run `code` in a fresh `host` (no profile); returns stdout.
 fn host_run(host: &str, e: &Env, code: &str) -> String {
-    let out = Command::new(host)
+    let out = powershell(host)
         .args([
             "-NoProfile",
             "-ExecutionPolicy",

@@ -13,8 +13,19 @@ const FAMILY: &str = "D2KodingLigature Nerd Font Mono";
 const REGULAR: &str = "D2KodingLigatureNerdFontMono-Regular.ttf";
 const BOLD: &str = "D2KodingLigatureNerdFontMono-Bold.ttf";
 
+/// A PowerShell for a test. PowerShell keeps one start-up cache per user
+/// (`StartupProfileData-*`) that all its processes read and write; when tests
+/// ran side by side, 7.6 met a damaged name in it and aborted after the right
+/// answer (exit code 134). This asks .NET for more processors than there are
+/// before it uses that cache; a PowerShell started by the test inherits it.
+fn powershell(host: &str) -> Command {
+    let mut c = Command::new(host);
+    c.env("DOTNET_MultiCoreJitMinNumCpus", "7FFFFFFF");
+    c
+}
+
 fn pwsh() -> bool {
-    let ok = Command::new("pwsh")
+    let ok = powershell("pwsh")
         .args(["-NoProfile", "-Command", "exit 0"])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -72,7 +83,7 @@ fn env_in(parent: Option<&Path>, repo_name: &str) -> Env {
     fs::write(src.join(BOLD), "bold font bytes!!").unwrap();
     fs::write(src.join("D2KodingLigatureNerdFont-Regular.ttf"), "other").unwrap();
     let archive = base.join("D2Coding.zip");
-    let out = Command::new("pwsh")
+    let out = powershell("pwsh")
         .args([
             "-NoProfile",
             "-Command",
@@ -126,7 +137,7 @@ impl Env {
 
     /// Run the script; `extra` env pairs. Returns (success, stdout).
     fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
-        let mut c = Command::new("pwsh");
+        let mut c = powershell("pwsh");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(self.repo.join("scripts/install.ps1"))
             .args(args)
@@ -362,7 +373,7 @@ fn profile_line_is_added_once_and_quoted_for_odd_paths() {
         1
     );
     // the line really loads the wrapper, spaces and Korean included
-    let out = Command::new("pwsh")
+    let out = powershell("pwsh")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(format!(
             ". '{}'; if (Get-Command h -CommandType Function -ErrorAction SilentlyContinue) {{ 'LOADED' }}",
@@ -592,7 +603,7 @@ fn expected_hash(e: &Env, archive: Option<&str>) -> String {
     let extra = archive
         .map(|a| format!(" -FontArchive '{a}'"))
         .unwrap_or_default();
-    let out = Command::new("pwsh")
+    let out = powershell("pwsh")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(format!(
             ". '{}'{extra}; Get-ExpectedFontSha256",
