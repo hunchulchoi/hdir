@@ -22,6 +22,7 @@ fn at(picture: &Arc<Picture>, area: Rect) -> Shown {
     Shown {
         area,
         picture: Arc::clone(picture),
+        background: ratatui::style::Color::Reset,
         cells: vec![Cell::default(); area.area() as usize],
     }
 }
@@ -88,7 +89,7 @@ fn a_frame_gives_the_picture_only_when_it_is_whole() {
     buffer.set_string(2, 1, "▀▀▀▀", Style::default());
     begin((3, 7));
     assert_eq!(cell(), (3, 7));
-    note(AREA, &a, &buffer);
+    note(AREA, &a, ratatui::style::Color::Reset, &buffer);
     let got = finish(&buffer).expect("whole");
     assert_eq!((got.area, got.cells.len()), (AREA, 8));
     assert!(Arc::ptr_eq(&got.picture, &a));
@@ -98,14 +99,14 @@ fn a_frame_gives_the_picture_only_when_it_is_whole() {
     // one cell written over
     for p in AREA.positions() {
         begin((1, 2));
-        note(AREA, &a, &buffer);
+        note(AREA, &a, ratatui::style::Color::Reset, &buffer);
         let mut over = buffer.clone();
         over[p].set_char('│');
         assert_eq!(finish(&over), None, "{p:?}");
     }
     // a smaller screen than what was noted
     begin((1, 2));
-    note(AREA, &a, &buffer);
+    note(AREA, &a, ratatui::style::Color::Reset, &buffer);
     assert_eq!(finish(&Buffer::empty(Rect::new(0, 0, 3, 3))), None);
 }
 
@@ -115,12 +116,12 @@ fn of_two_notes_the_later_whole_one_counts() {
     let mut buffer = Buffer::empty(SCREEN);
     let below = Rect::new(2, 5, 4, 2);
     begin((1, 2));
-    note(AREA, &a, &buffer);
-    note(below, &b, &buffer);
+    note(AREA, &a, ratatui::style::Color::Reset, &buffer);
+    note(below, &b, ratatui::style::Color::Reset, &buffer);
     assert!(Arc::ptr_eq(&finish(&buffer).unwrap().picture, &b));
     begin((1, 2));
-    note(AREA, &a, &buffer);
-    note(below, &b, &buffer);
+    note(AREA, &a, ratatui::style::Color::Reset, &buffer);
+    note(below, &b, ratatui::style::Color::Reset, &buffer);
     buffer[(2, 5)].set_char('x');
     assert!(Arc::ptr_eq(&finish(&buffer).unwrap().picture, &a));
 }

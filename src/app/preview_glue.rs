@@ -87,6 +87,28 @@ impl App {
         self.pixels = protocol;
     }
 
+    /// The screen is hdir's own window (`hdir-gui`): pictures are kept at
+    /// its size, and more of them.
+    pub fn show_in_window(&mut self) {
+        self.in_window = true;
+        self.preview
+            .cache
+            .set_max_bytes(preview_sched::WINDOW_CACHE_BYTES);
+    }
+
+    /// What a worker is to make of a picture for this screen.
+    pub(super) fn picture_wish(&self) -> crate::picture::Wish {
+        let real = self.settings.image_preview == ImagePreview::On;
+        crate::picture::Wish {
+            protocol: self.pixels.filter(|_| real),
+            side: if self.in_window {
+                crate::picture::WINDOW_THUMB
+            } else {
+                crate::picture::THUMB
+            },
+        }
+    }
+
     /// The size of a cell of the screen, width and height.
     pub fn set_cell_size(&mut self, cell: (u32, u32)) {
         self.cell = cell;
@@ -266,7 +288,7 @@ impl App {
             let key = self.preview_key(&target);
             let mask_env = self.settings.mask_env;
             let pictures = self.settings.image_preview;
-            let protocol = self.pixels.filter(|_| pictures == ImagePreview::On);
+            let wish = self.picture_wish();
             let hook = hook_for(&self.settings.preview, &target, mask_env).cloned();
             let st = &mut self.preview;
             // remote and archive reads carry their own timeouts; a hook has
@@ -335,7 +357,7 @@ impl App {
                                     )
                                 };
                                 let asked = pictures != ImagePreview::Off && !is_secret;
-                                let (p, keep_out) = crate::picture::sending(protocol, || {
+                                let (p, keep_out) = crate::picture::sending(wish, || {
                                     crate::picture::asked_if(asked, &cancel, read)
                                 });
                                 uncached.set(keep_out);
@@ -418,7 +440,7 @@ impl App {
         let at = panel.cursor;
         let mask_env = self.settings.mask_env;
         let pictures = self.settings.image_preview;
-        let protocol = self.pixels.filter(|_| pictures == ImagePreview::On);
+        let wish = self.picture_wish();
         let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
             .into_iter()
             .flatten()
@@ -446,7 +468,7 @@ impl App {
                 let is_secret = mask_env && crate::env_guard::is_secret_env_resolved(&c.path);
                 let p = away_note(&away, &c.path).unwrap_or_else(|| {
                     let asked = pictures != ImagePreview::Off && !is_secret;
-                    crate::picture::sending(protocol, || {
+                    crate::picture::sending(wish, || {
                         crate::picture::asked_if(asked, &cancel, || runner(&c.path))
                     })
                 });

@@ -1,6 +1,7 @@
 //! Drawing the whole screen.
 
 use super::*;
+use crate::config::ImagePreview;
 use crate::host_name::Top;
 use ratatui::style::Color;
 
@@ -14,7 +15,9 @@ impl App {
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.draw_chosen(frame);
-        self.picture_shown = crate::picture_layer::finish(frame.buffer_mut());
+        // (half blocks only: nothing is laid over them)
+        self.picture_shown = crate::picture_layer::finish(frame.buffer_mut())
+            .filter(|_| self.settings.image_preview == ImagePreview::On);
         self.mouse.moved = false;
     }
 
@@ -280,6 +283,7 @@ impl App {
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
             v.log_colours = self.settings.log_colors;
+            v.truecolor = self.truecolor;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let menu = leader_key

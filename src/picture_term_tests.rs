@@ -220,8 +220,9 @@ fn kitty_data_goes_in_chunks_of_at_most_4096() {
             assert_eq!(got[0].0, first);
         } else {
             assert_eq!(got[0].0, format!("{first},m=1"));
-            assert_eq!(got.last().unwrap().0, "m=0");
-            assert!(got[1..got.len() - 1].iter().all(|c| c.0 == "m=1"));
+            // every chunk asks for no reply
+            assert_eq!(got.last().unwrap().0, "m=0,q=2");
+            assert!(got[1..got.len() - 1].iter().all(|c| c.0 == "m=1,q=2"));
         }
     }
 }
@@ -257,6 +258,7 @@ fn shown(picture: &Arc<Picture>, area: Rect, buffer: &Buffer) -> Shown {
     Shown {
         area,
         picture: Arc::clone(picture),
+        background: ratatui::style::Color::Reset,
         cells: area.positions().map(|p| buffer[p].clone()).collect(),
     }
 }
@@ -328,6 +330,9 @@ fn a_picture_made_for_another_protocol_is_not_sent() {
 
 /// iTerm2 keeps what of a picture is not written over: the whole rows are
 /// written again, wide characters as one.
+/// Unix only, this one and the next: on a Windows console without ANSI
+/// support crossterm sets colours through the console API, not the writer
+/// (and no protocol is detected on Windows).
 #[cfg(unix)]
 #[test]
 fn iterm_removes_a_picture_by_writing_its_rows_again() {

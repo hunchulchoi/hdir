@@ -827,7 +827,7 @@ fn watch_app_waits_while_the_viewer_is_still_loading() {
             move |app: &mut App| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 *held.lock().unwrap() = Some(tx); // the load stays "running"
-                app.viewer_load = Some(ViewerLoad { rx });
+                app.viewer_load = Some(ViewerLoad::new(rx));
             }
         },
         |app| {

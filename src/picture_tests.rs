@@ -757,7 +757,13 @@ fn a_big_picture_is_sent_1280_pixels_long() {
 
 #[test]
 fn a_heavy_picture_is_a_jpeg_for_iterm_and_a_smaller_png_for_kitty() {
-    let img = noise(1600, 800, 255);
+    // flat below the first quarter: heavy, but not beyond one write at 960
+    let mut img = noise(1600, 800, 255);
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        if y >= 200 {
+            *p = Rgba(BLUE);
+        }
+    }
     let iterm = sent(&img, Protocol::Iterm);
     let (format, got) = opened(&iterm);
     assert_eq!(format, image::ImageFormat::Jpeg);
@@ -765,6 +771,31 @@ fn a_heavy_picture_is_a_jpeg_for_iterm_and_a_smaller_png_for_kitty() {
     let (format, got) = opened(&sent(&img, Protocol::Kitty));
     assert_eq!(format, image::ImageFormat::Png);
     assert_eq!(got.dimensions(), (960, 480));
+}
+
+/// What Kitty gets is written by the UI thread at once: below 1 MiB.
+#[test]
+fn a_kitty_picture_is_made_smaller_until_its_bytes_fit_one_write() {
+    for (side, want) in [((1600, 800), 640), ((1280, 1280), 480)] {
+        let p = sent(&noise(side.0, side.1, 255), Protocol::Kitty);
+        let written = crate::picture_term::kitty_place(&p.base64, u16::MAX, u16::MAX, u32::MAX);
+        assert!(written.len() < SEQUENCE_MAX, "{}", written.len());
+        assert_eq!(opened(&p).1.width(), want, "{side:?}");
+    }
+}
+
+/// Noise in every channel, the alpha too: too heavy even at 480, so the half
+/// blocks are all there is.
+#[test]
+fn a_kitty_picture_too_heavy_at_480_is_not_sent() {
+    let mut img = noise(640, 640, 255);
+    let alpha = noise(641, 641, 255);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        p.0[3] = alpha.get_pixel(x, y).0[1] | 1;
+    }
+    let bytes = encoded(&img, image::ImageFormat::Png);
+    let p = sending(Some(Protocol::Kitty), || shown("p.png", &bytes));
+    assert!(picture(p).pixels.is_none());
 }
 
 #[test]

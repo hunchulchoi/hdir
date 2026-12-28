@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 
 use crate::picture::Picture;
 
@@ -15,6 +16,8 @@ pub struct Shown {
     /// The cells of the fitted picture.
     pub area: Rect,
     pub picture: Arc<Picture>,
+    /// What shows where the picture is clear or does not reach.
+    pub background: Color,
     /// Those cells as they were drawn, row by row.
     pub cells: Vec<Cell>,
 }
@@ -23,6 +26,7 @@ impl PartialEq for Shown {
     fn eq(&self, other: &Shown) -> bool {
         self.area == other.area
             && Arc::ptr_eq(&self.picture, &other.picture)
+            && self.background == other.background
             && self.cells == other.cells
     }
 }
@@ -44,7 +48,7 @@ pub fn cell() -> (u32, u32) {
 }
 
 /// A picture was drawn at `area` of `buffer`.
-pub fn note(area: Rect, picture: &Arc<Picture>, buffer: &Buffer) {
+pub fn note(area: Rect, picture: &Arc<Picture>, background: Color, buffer: &Buffer) {
     let area = area.intersection(buffer.area);
     if area.is_empty() {
         return;
@@ -52,6 +56,7 @@ pub fn note(area: Rect, picture: &Arc<Picture>, buffer: &Buffer) {
     let shown = Shown {
         area,
         picture: Arc::clone(picture),
+        background,
         cells: area.positions().map(|p| buffer[p].clone()).collect(),
     };
     FRAME.with(|f| f.borrow_mut().1.push(shown));

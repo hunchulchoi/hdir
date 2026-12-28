@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -25,6 +26,8 @@ const HSTEP: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
+    /// A picture file: its line and the picture under it.
+    Picture(std::sync::Arc<crate::picture::Picture>),
     Loading,
     Text {
         lines: Vec<String>,
@@ -324,6 +327,8 @@ pub struct Viewer {
     pub mask_env: bool,
     /// Whether this file (or its resolved local symlink target) is a secret `.env` file.
     pub env_secret: bool,
+    /// The terminal shows 24-bit colour: what a picture is drawn with.
+    pub truecolor: bool,
 }
 
 /// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
@@ -474,6 +479,7 @@ impl Viewer {
             log_colours: true,
             mask_env: true,
             env_secret,
+            truecolor: true,
         }
     }
 
@@ -599,6 +605,10 @@ impl Viewer {
         self.skipped = skipped;
         // kept for set_preview_at, which knows the part it is
         let goto = self.goto;
+        if let Preview::Picture(picture) = p {
+            self.content = Content::Picture(picture);
+            return;
+        }
         self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -1295,6 +1305,8 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
             base,
         )),
         Content::Message(m) => lines.push(Line::styled(fit_width(&format!(" {m}"), w), base)),
+        // drawn over the blank rows, below
+        Content::Picture(_) => {}
     }
     if h >= 2 {
         while lines.len() < h - 1 {
@@ -1333,6 +1345,20 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         lines.truncate(h);
     }
     frame.render_widget(Paragraph::new(lines), area);
+    if let Content::Picture(p) = &v.content {
+        let inner = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(2),
+            ..area
+        };
+        // (a picture opened before `mask_env` was turned on is not shown on)
+        if v.mask_env && v.env_secret {
+            let line = Line::styled(fit_width(&p.line(), w), base);
+            frame.render_widget(Paragraph::new(line), inner);
+        } else {
+            crate::ui::draw_picture(frame, inner, p, v.truecolor, base);
+        }
+    }
 }
 
 #[cfg(test)]

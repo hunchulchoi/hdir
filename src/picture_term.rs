@@ -68,7 +68,8 @@ const CHUNK: usize = 4096;
 
 /// Send the PNG in `data` (base64) as image `id` and show it over `columns` ×
 /// `rows` cells from the cursor, which stays. The keys go with the first
-/// chunk; `m=1` says another follows.
+/// chunk; `m=1` says another follows. Each command carries `q=2`: a reply
+/// would arrive as keys.
 pub fn kitty_place(data: &str, columns: u16, rows: u16, id: u32) -> Vec<u8> {
     let keys = format!("a=T,f=100,t=d,i={id},p=1,c={columns},r={rows},C=1,q=2");
     let chunks: Vec<&[u8]> = data.as_bytes().chunks(CHUNK).collect();
@@ -79,7 +80,7 @@ pub fn kitty_place(data: &str, columns: u16, rows: u16, id: u32) -> Vec<u8> {
         match (i, more) {
             (0, false) => out.extend_from_slice(keys.as_bytes()),
             (0, true) => out.extend_from_slice(format!("{keys},m=1").as_bytes()),
-            (_, more) => out.extend_from_slice(if more { b"m=1" } else { b"m=0" }),
+            (_, more) => out.extend_from_slice(if more { b"m=1,q=2" } else { b"m=0,q=2" }),
         }
         out.push(b';');
         out.extend_from_slice(chunk);

@@ -1641,6 +1641,25 @@ pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::Mask
 /// result of an abandoned load has nowhere to go.
 struct ViewerLoad {
     rx: Receiver<ViewerLoaded>,
+    /// Set when this load is let go of: a picture still waiting to be
+    /// decoded is not decoded then.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ViewerLoad {
+    fn new(rx: Receiver<ViewerLoaded>) -> Self {
+        Self {
+            rx,
+            dropped: Arc::default(),
+        }
+    }
+}
+
+impl Drop for ViewerLoad {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A short blocking filesystem operation (trash, undo) running on a worker
@@ -2074,6 +2093,8 @@ pub struct App {
     pub preview_runner: PreviewRunner,
     /// How the terminal shows pixels; `None`: half blocks only.
     pixels: Option<crate::picture_term::Protocol>,
+    /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
+    in_window: bool,
     cell: (u32, u32),
     picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
@@ -2807,6 +2828,7 @@ impl App {
             preview: PreviewState::new(),
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
+            in_window: false,
             cell: (1, 2),
             picture_shown: None,
             away: Arc::new(crate::cloud::path_not_downloaded),

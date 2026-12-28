@@ -23,6 +23,8 @@ use crate::ui::human_size;
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The longer side of the picture that is kept.
 pub const THUMB: u32 = 640;
+/// The same for `hdir-gui`, which lays it over its own pixels.
+pub const WINDOW_THUMB: u32 = 1280;
 
 /// What a picture may cost before it is refused.
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +145,8 @@ fn is_bmp(head: &[u8]) -> bool {
 pub const PIXELS_SIDE: u32 = 1280;
 /// A bigger PNG is made smaller.
 pub const PNG_MAX: usize = 500 * 1024;
-/// iTerm2 takes one sequence below this.
+/// iTerm2 takes one sequence below this; Kitty's commands together stay below
+/// it too, so that the one write on the UI thread is bounded.
 pub const SEQUENCE_MAX: usize = 1024 * 1024;
 
 /// A picture file ready to be sent to a terminal.
@@ -155,19 +158,42 @@ pub struct Pixels {
     pub base64: String,
 }
 
-thread_local! {
-    static SENDING: Cell<Option<Protocol>> = const { Cell::new(None) };
+/// What a picture is made ready for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wish {
+    /// A terminal that shows pixels: the file to send it.
+    pub protocol: Option<Protocol>,
+    /// The longer side of the raster that is kept.
+    pub side: u32,
 }
 
-/// Run `read` with its pictures made ready for `protocol` too.
-pub fn sending<R>(protocol: Option<Protocol>, read: impl FnOnce() -> R) -> R {
-    struct Back(Option<Protocol>);
+impl From<Option<Protocol>> for Wish {
+    fn from(protocol: Option<Protocol>) -> Wish {
+        Wish {
+            protocol,
+            side: THUMB,
+        }
+    }
+}
+
+thread_local! {
+    static SENDING: Cell<Wish> = const {
+        Cell::new(Wish {
+            protocol: None,
+            side: THUMB,
+        })
+    };
+}
+
+/// Run `read` with its pictures made ready as `wish` says.
+pub fn sending<R>(wish: impl Into<Wish>, read: impl FnOnce() -> R) -> R {
+    struct Back(Wish);
     impl Drop for Back {
         fn drop(&mut self) {
             SENDING.set(self.0);
         }
     }
-    let _back = Back(SENDING.replace(protocol));
+    let _back = Back(SENDING.replace(wish.into()));
     read()
 }
 
@@ -187,8 +213,9 @@ pub fn cell_size(columns: u16, rows: u16, width: u16, height: u16) -> (u32, u32)
 const SIDES: [u32; 4] = [PIXELS_SIDE, 960, 640, 480];
 
 /// The picture of `from` pixels, given by `get`, as a file for `protocol`. A
-/// PNG up to [`PNG_MAX`]; heavier, iTerm2 gets a JPEG that fits one sequence,
-/// and Kitty, which takes PNG only and in chunks, one of 960.
+/// PNG up to [`PNG_MAX`]; heavier, iTerm2 gets a JPEG and Kitty, which takes
+/// PNG only, a smaller one, as large as fits [`SEQUENCE_MAX`]. `None` when
+/// none does.
 fn pixels_of(
     protocol: Protocol,
     from: (u32, u32),
@@ -214,7 +241,12 @@ fn pixels_of(
         return Some(ready(first));
     }
     match protocol {
-        Protocol::Kitty => Some(ready(png(&at(SIDES[1])?)?)),
+        Protocol::Kitty => SIDES[1..].iter().find_map(|&side| {
+            let png = png(&at(side)?)?;
+            // the base64, and 16 bytes of command around each 4096 of it
+            let base64 = png.len().div_ceil(3) * 4;
+            (base64 + base64.div_ceil(4096) * 16 + 200 < SEQUENCE_MAX).then(|| ready(png))
+        }),
         Protocol::Iterm => SIDES.iter().find_map(|&side| {
             let jpeg = jpeg(&at(side)?)?;
             // the sequence: the base64 and less than 200 bytes around it
@@ -371,7 +403,11 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     // coefficients of a progressive JPEG, six bytes a pixel, and there is the
     // file itself; half of what is free is left alone
     let mut need = decoder.total_bytes() + u64::from(w) * u64::from(h) * 6 + bytes.len() as u64;
-    let protocol = SENDING.get();
+    let Wish { protocol, side } = SENDING.get();
+    if side > THUMB {
+        // the bigger raster that is kept, and its turned copy
+        need += u64::from(side) * u64::from(side) * 8;
+    }
     if protocol.is_some() {
         // the copy that is sent: its pixels, flattened and encoded
         need += u64::from(PIXELS_SIDE) * u64::from(PIXELS_SIDE) * 16;
@@ -383,10 +419,10 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let full = DynamicImage::from_decoder(decoder).map_err(refused)?;
     let longer = w.max(h);
-    let (tw, th) = if longer <= THUMB {
+    let (tw, th) = if longer <= side {
         (w, h)
     } else {
-        let of = |side: u32| scaled(side, THUMB, longer);
+        let of = |length: u32| scaled(length, side, longer);
         (of(w), of(h))
     };
     // read pixel by pixel: no second copy of the whole picture
@@ -419,14 +455,18 @@ fn decode_now(bytes: &[u8], format: Format, size: u64, caps: &Caps) -> Result<Pi
 }
 
 /// `side` × `to` / `of`, rounded, and never nothing.
-fn scaled(side: u32, to: u32, of: u32) -> u32 {
+pub(crate) fn scaled(side: u32, to: u32, of: u32) -> u32 {
     let of = u64::from(of.max(1));
     ((u64::from(side) * u64::from(to) + of / 2) / of).max(1) as u32
 }
 
 /// `from` pixels as `to` pixels: each is the average of those it covers, the
 /// colours weighted by their alpha, so that thin lines do not vanish.
-fn shrink(from: (u32, u32), to: (u32, u32), get: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+pub(crate) fn shrink(
+    from: (u32, u32),
+    to: (u32, u32),
+    get: impl Fn(u32, u32) -> [u8; 4],
+) -> Vec<u8> {
     let span = |i: u32, from: u32, to: u32| {
         let at = |i: u64| (i * u64::from(from) / u64::from(to)) as u32;
         let start = at(u64::from(i));

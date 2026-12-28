@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::ImagePreview;
 use crate::picture_term::{Painter, Protocol};
+use crate::viewer::Content;
 
 fn png_bytes() -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
@@ -349,4 +350,223 @@ fn the_cell_size_shapes_the_picture() {
     assert_eq!(tall.width, square.width);
     assert_eq!(square.height, square.width, "{tall:?} {square:?}");
     assert!(tall.height < square.height);
+}
+
+// ---- the F3 viewer ----
+
+fn f3(app: &mut App, name: &str) {
+    cursor_to(app, name);
+    press(app, KeyCode::F(3));
+    let start = Instant::now();
+    while app
+        .viewer
+        .as_ref()
+        .is_some_and(|v| v.content == Content::Loading)
+    {
+        assert!(start.elapsed() < Duration::from_secs(30), "no viewer load");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn viewed(app: &App) -> &Content {
+    &app.viewer.as_ref().expect("viewer").content
+}
+
+fn message(app: &App) -> String {
+    match viewed(app) {
+        Content::Message(m) => m.clone(),
+        other => panic!("not a message: {other:?}"),
+    }
+}
+
+#[test]
+fn f3_shows_the_line_and_a_big_picture_under_it() {
+    let (_t, _cfg, mut app) = pixel_app();
+    f3(&mut app, "big.png");
+    let Content::Picture(p) = viewed(&app) else {
+        panic!("{:?}", viewed(&app));
+    };
+    let line = p.line();
+    assert_eq!(p.pixels.as_ref().map(|p| p.protocol), Some(Protocol::Kitty));
+    let rows = draw_app(&mut app, 100, 30);
+    assert!(rows[0].contains("big.png"), "{}", rows[0]);
+    assert!(rows[1].contains(&line), "{}", rows[1]);
+    let area = app.picture_shown().expect("shown").area;
+    assert!(area.y >= 2 && area.bottom() <= 29, "{area:?}");
+    // 120×120 in 100×27 cells of 1×2: held by the height
+    assert_eq!((area.width, area.height), (54, 27), "{area:?}");
+    assert!(rows[usize::from(area.y)].contains('▀'));
+    press(&mut app, KeyCode::Esc);
+    draw_app(&mut app, 100, 30);
+    assert!(app.viewer.is_none() && app.picture_shown().is_none());
+}
+
+#[test]
+fn f3_follows_the_setting() {
+    for (config, picture, real) in [
+        ("image_preview = false\n", false, false),
+        ("image_preview = \"blocks\"\n", true, false),
+        ("", true, true),
+    ] {
+        let (_t, _cfg, mut app) = pictures_app(config);
+        app.show_pixels(Some(Protocol::Kitty));
+        f3(&mut app, "그림 it's.png");
+        draw_app(&mut app, 100, 30);
+        match viewed(&app) {
+            Content::Picture(p) => {
+                assert!(picture, "{config}");
+                assert_eq!(p.pixels.is_some(), real, "{config}");
+            }
+            _ => assert!(!picture && message(&app).contains("PNG"), "{config}"),
+        }
+        assert_eq!(app.picture_shown().is_some(), real, "{config}");
+    }
+}
+
+#[test]
+fn f3_says_a_broken_picture_cannot_be_read() {
+    let (t, _cfg, mut app) = pictures_app("");
+    fs::write(t.path().join("bad.png"), &png_bytes()[..20]).unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
+    f3(&mut app, "bad.png");
+    let want = crate::picture::note(
+        crate::picture::Format::Png,
+        20,
+        crate::picture::Refused::Unreadable,
+    );
+    assert_eq!(message(&app), want);
+}
+
+#[test]
+fn f3_never_decodes_a_secret_env_picture() {
+    let (_t, _cfg, mut app) = pictures_app("");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    app.viewer_loader = Arc::new(move |p: &std::path::Path| {
+        seen.lock()
+            .unwrap()
+            .push(crate::picture::wanted().is_some());
+        preview::preview_path_with(p, preview::Limits::VIEWER)
+    });
+    f3(&mut app, ".env.png");
+    assert!(
+        matches!(viewed(&app), Content::Message(_)),
+        "{:?}",
+        viewed(&app)
+    );
+    f3_again(&mut app, "그림 it's.png");
+    assert!(matches!(viewed(&app), Content::Picture(_)));
+    assert_eq!(*asked.lock().unwrap(), [false, true]);
+    // turned on while such a picture is open (mask_env was off): hidden again
+    let (_t, _cfg, mut app) = pictures_app("mask_env = false\n");
+    f3(&mut app, ".env.png");
+    assert!(matches!(viewed(&app), Content::Picture(_)));
+    app.viewer.as_mut().unwrap().set_mask_env(true);
+    let drawn = draw_app(&mut app, 100, 30).join("\n");
+    assert!(!drawn.contains('▀'), "{drawn}");
+    assert!(app.picture_shown().is_none());
+}
+
+fn f3_again(app: &mut App, name: &str) {
+    press(app, KeyCode::Esc);
+    f3(app, name);
+}
+
+/// The flag each load of the viewer watches, the load held until `go`.
+type Held = Arc<std::sync::Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>>;
+
+fn hold_viewer(app: &mut App) -> (std::sync::mpsc::Sender<()>, Held) {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let flags: Held = Arc::default();
+    let kept = Arc::clone(&flags);
+    app.viewer_loader = Arc::new(move |_: &std::path::Path| {
+        kept.lock()
+            .unwrap()
+            .push(crate::picture::wanted().expect("a picture is wanted"));
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        Preview::Empty
+    });
+    (go, flags)
+}
+
+fn loads(flags: &Held, n: usize) -> Vec<bool> {
+    let start = Instant::now();
+    while flags.lock().unwrap().len() < n {
+        assert!(start.elapsed() < Duration::from_secs(10), "no load");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let set = |f: &Arc<std::sync::atomic::AtomicBool>| f.load(std::sync::atomic::Ordering::SeqCst);
+    flags.lock().unwrap().iter().map(set).collect()
+}
+
+#[test]
+fn closing_the_viewer_while_it_decodes_drops_the_picture() {
+    let (_t, _cfg, mut app) = pictures_app("");
+    let (go, flags) = hold_viewer(&mut app);
+    cursor_to(&mut app, "그림 it's.png");
+    press(&mut app, KeyCode::F(3));
+    assert_eq!(loads(&flags, 1), [false]);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(loads(&flags, 1), [true]);
+    drop(go);
+}
+
+/// A load that another takes the place of is dropped; one that waits behind
+/// the bundled README is not.
+#[test]
+fn only_an_abandoned_viewer_load_is_dropped() {
+    let (t, _cfg, mut app) = pictures_app("");
+    let (go, flags) = hold_viewer(&mut app);
+    let path = t.path().join("그림 it's.png");
+    app.view_path(path.clone());
+    assert_eq!(loads(&flags, 1), [false]);
+    app.open_bundled_readme();
+    assert_eq!(loads(&flags, 1), [false]);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(loads(&flags, 1), [false]);
+    app.view_path(path);
+    drop(go);
+    assert_eq!(loads(&flags, 2), [true, false]);
+}
+
+/// `hdir-gui` keeps a picture at its window's size, and three times as many
+/// bytes of previews.
+#[test]
+fn in_a_window_the_picture_is_kept_bigger() {
+    let (t, _cfg, mut app) = pictures_app("");
+    let img = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([0, 0, 255, 255]));
+    img.save(t.path().join("wide.png")).unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
+    let size = |app: &App| match viewed(app) {
+        Content::Picture(p) => (p.thumb_width, p.thumb_height, p.pixels.is_some()),
+        other => panic!("{other:?}"),
+    };
+    f3(&mut app, "wide.png");
+    assert_eq!(size(&app), (640, 320, false));
+    press(&mut app, KeyCode::Esc);
+    app.show_in_window();
+    f3(&mut app, "wide.png");
+    assert_eq!(size(&app), (1280, 640, false));
+    press(&mut app, KeyCode::Esc);
+    quick_view(&mut app, "wide.png");
+    let Some(Preview::Picture(p)) = app.preview_shown().cloned() else {
+        panic!("{:?}", app.preview_shown());
+    };
+    assert_eq!(p.thumb_width, 1280);
+    // over the terminal's 16 MiB, under the window's 48 MiB
+    for n in 0..6 {
+        let key = preview_sched::CacheKey::new(
+            t.path().join(n.to_string()),
+            1,
+            Some(std::time::SystemTime::UNIX_EPOCH),
+        )
+        .unwrap();
+        app.preview.cache.put(key, Preview::Picture(Arc::clone(&p)));
+        assert!(app.preview.cache.len() > n);
+    }
+    assert!(app.preview.cache.bytes() > preview_sched::CACHE_BYTES);
 }

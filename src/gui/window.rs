@@ -30,9 +30,10 @@ use super::input;
 use super::macos_menu::MenuQuit;
 use super::mouse::Mouse;
 use super::picture::{Action, Close, Plan, Redraws};
-use super::raster::{Damage, Raster, copy_rects, draw_frame};
+use super::raster::{Damage, Raster, copy_rects, draw_screen};
 use super::syllable::Loose;
 use super::winit_keys;
+use crate::app::App;
 use crate::restore::Window as Kept;
 use crate::term;
 
@@ -344,6 +345,9 @@ impl Gui<'_> {
         let was = self.session.app().and_then(|app| app.restore.window);
         self.font = was.map_or(grid::FONT, |w| w.font);
         window.set_ime_allowed(true);
+        if let Some(app) = self.session.app() {
+            app.show_in_window();
+        }
         let fonts = self.fonts.take().context("the fonts were already used")?;
         let mut set = FontSet::from_fonts(
             fonts.regular,
@@ -849,7 +853,7 @@ impl Gui<'_> {
         let Some(app) = self.session.app() else {
             return;
         };
-        draw_frame(terminal, |f| app.draw(f));
+        draw_app(terminal, app);
         // the list of an input method opens beside the text
         if let Some((x, y)) = terminal.backend().cursor()
             && self.ime_at.replace((x, y, self.cell)) != Some((x, y, self.cell))
@@ -900,6 +904,17 @@ impl Gui<'_> {
             r.text()
         ));
     }
+}
+
+/// The app's screen in the window: its picture shaped by the window's cells
+/// and laid over the half blocks.
+fn draw_app(terminal: &mut Terminal<Raster>, app: &mut App) {
+    let cell = terminal.backend().cell_size();
+    app.set_cell_size((cell.w, cell.h));
+    draw_screen(terminal, |f| {
+        app.draw(f);
+        app.picture_shown().cloned()
+    });
 }
 
 /// Softbuffer's error is not `Send`, so it goes through its message.
@@ -1134,6 +1149,7 @@ fn window_returned(event: &WindowEvent, app: &mut crate::app::App) {
 mod tests {
     use super::super::fakefont::FakeFont;
     use super::*;
+    use crate::gui::raster::draw_frame;
     use std::cell::Cell;
 
     #[test]
@@ -1194,6 +1210,56 @@ mod tests {
             f.buffer_mut()
                 .set_string(0, 0, "abc 한글", ratatui::style::Style::new());
         });
+    }
+
+    #[test]
+    fn the_app_is_drawn_with_its_picture_laid_over_and_blocks_have_none() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        use std::time::{Duration, Instant};
+        let t = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([255, 0, 0, 255]));
+        img.save(t.path().join("그림 it's.png")).unwrap();
+        for (config, real) in [("", true), ("image_preview = \"blocks\"\n", false)] {
+            let cfg = tempfile::tempdir().unwrap();
+            std::fs::write(cfg.path().join("config.toml"), config).unwrap();
+            let mut app = crate::app::App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            app.show_in_window();
+            let mut terminal = fake_terminal(1.0, (1000, 600));
+            let start = Instant::now();
+            // down from `..` to the file, and F3
+            for code in [KeyCode::Down, KeyCode::F(3)] {
+                app.handle_event(Event::Key(KeyEvent::from(code)));
+            }
+            let loading = |app: &crate::app::App| {
+                let v = app.viewer.as_ref().expect("viewer");
+                v.content == crate::viewer::Content::Loading
+            };
+            while loading(&app) {
+                assert!(start.elapsed() < Duration::from_secs(30), "no picture");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            draw_app(&mut terminal, &mut app);
+            let shown = app.picture_shown().cloned();
+            assert_eq!(shown.is_some(), real, "{config}");
+            let Some(shown) = shown else {
+                continue;
+            };
+            assert_eq!(shown.picture.thumb_width, 1280);
+            // cells of 10×20: the area has the shape of 2:1 in pixels
+            let (w, h) = (
+                u32::from(shown.area.width) * 10,
+                u32::from(shown.area.height) * 20,
+            );
+            assert!(w.abs_diff(h * 2) <= 40, "{w}×{h}");
+            let raster = terminal.backend();
+            let (x, y) = (
+                u32::from(shown.area.x) * 10 + w / 2,
+                u32::from(shown.area.y) * 20 + h / 2,
+            );
+            assert_eq!(raster.pixels()[(y * 1000 + x) as usize], 0xFF0000);
+        }
     }
 
     #[test]

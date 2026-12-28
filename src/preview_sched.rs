@@ -26,6 +26,8 @@ pub const REMOTE_STUCK_AFTER: Duration = Duration::from_secs(40);
 pub const CACHE_ENTRIES: usize = 64;
 /// Rough bytes the cached previews may hold together.
 pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// The same in `hdir-gui`, whose pictures are bigger.
+pub const WINDOW_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Runs a read; a panic becomes an error result, so the worker still
 /// reports back and frees its slot.
@@ -206,6 +208,11 @@ impl PreviewCache {
             bytes: 0,
             clock: 0,
         }
+    }
+
+    /// Another byte total; what is over it goes when the next one comes.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
     }
 
     pub fn len(&self) -> usize {

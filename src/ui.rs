@@ -1417,7 +1417,7 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
 
 /// The text line of a picture and, where there is room for one, the picture
 /// below it.
-fn draw_picture(
+pub(crate) fn draw_picture(
     frame: &mut Frame,
     inner: Rect,
     picture: &std::sync::Arc<crate::picture::Picture>,
@@ -1454,7 +1454,13 @@ fn draw_picture(
         width: place.width as u16,
         height: place.height.div_ceil(2) as u16,
     };
-    crate::picture_layer::note(area.intersection(below), picture, frame.buffer_mut());
+    let background = if truecolor {
+        background
+    } else {
+        crate::theme::to_256(background)
+    };
+    let area = area.intersection(below);
+    crate::picture_layer::note(area, picture, background, frame.buffer_mut());
 }
 
 // ---- Classic (Mdir) screen ----
