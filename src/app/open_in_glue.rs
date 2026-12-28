@@ -92,9 +92,9 @@ pub(super) fn start_terminal(
         launcher::TerminalLaunch::Argv(argv) => {
             (called(&argv[0]), launcher.spawn_detached(&argv, cwd))
         }
-        launcher::TerminalLaunch::NewConsole { program } => {
+        launcher::TerminalLaunch::NewConsole { program, dir } => {
             let name = called(program.file_name().unwrap_or(program.as_os_str()));
-            (name, launcher.open_console(&program, cwd))
+            (name, launcher.open_console(&program, &dir))
         }
     }
 }

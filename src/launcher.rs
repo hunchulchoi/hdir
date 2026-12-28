@@ -179,6 +179,21 @@ fn is_network(dir: &Path) -> bool {
     }
 }
 
+/// `\\?\X:\rest` and `\\.\X:\rest` as `X:\rest`; any other path as it is.
+/// cmd takes the long forms for a network folder and goes to `C:\Windows`.
+fn plain_disk(dir: &Path) -> &Path {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    match bytes {
+        [b'\\', b'\\', b'?' | b'.', b'\\', drive, b':', b'\\', ..]
+            if drive.is_ascii_alphabetic() =>
+        {
+            // SAFETY: cut right after four ASCII bytes of an `OsStr`
+            Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[4..]) })
+        }
+        _ => dir,
+    }
+}
+
 /// The options of `wt` that say how the tab opens, not what runs in it nor
 /// where; and those of them with a value after them.
 const WT_FLAGS: [&str; 20] = [
@@ -263,9 +278,9 @@ fn wt_of_user(cmd: &str, dir: &Path) -> Option<Result<Vec<OsString>, String>> {
 pub enum TerminalLaunch {
     /// A program that opens the window, argv with the program first.
     Argv(Vec<OsString>),
-    /// `program` itself in a console window of its own
+    /// `program` itself in a console window of its own, in `dir`
     /// ([`Launcher::open_console`]).
-    NewConsole { program: PathBuf },
+    NewConsole { program: PathBuf, dir: PathBuf },
 }
 
 /// How to open a new terminal window at `dir` (started with `dir` as the
@@ -289,7 +304,8 @@ pub fn terminal_launch(
     // cmd refuses to be in a network folder
     if os == TargetOs::Windows && custom.is_none() && !have("wt.exe") && !is_network(dir) {
         let program = system_dir.join("cmd.exe");
-        return Ok(TerminalLaunch::NewConsole { program });
+        let dir = plain_disk(dir).to_path_buf();
+        return Ok(TerminalLaunch::NewConsole { program, dir });
     }
     terminal_argv(os, custom, dir, have).map(TerminalLaunch::Argv)
 }
@@ -1077,9 +1093,10 @@ mod argv_tests {
         })
     }
 
-    fn a_cmd_window() -> Result<TerminalLaunch, String> {
+    fn a_cmd_window(dir: &str) -> Result<TerminalLaunch, String> {
         Ok(TerminalLaunch::NewConsole {
             program: Path::new(SYSTEM_DIR).join("cmd.exe"),
+            dir: PathBuf::from(dir),
         })
     }
 
@@ -1087,9 +1104,27 @@ mod argv_tests {
     /// (Windows 10 1809, HDIR-460).
     #[test]
     fn windows_without_wt_starts_cmd_itself_in_a_new_console() {
-        for dir in [r"C:\work\a&calc;^%PATH%", r"C:\작업\my app's", r"\\?\C:\x"] {
+        for dir in [r"C:\work\a&calc;^%PATH%", r"C:\작업\my app's"] {
             let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
-            assert_eq!(got, a_cmd_window(), "{dir}");
+            assert_eq!(got, a_cmd_window(dir), "{dir}");
+        }
+    }
+
+    /// cmd takes `\\?\C:\x` for a network folder and goes to C:\Windows.
+    #[test]
+    fn a_new_console_is_given_the_plain_form_of_a_verbatim_disk_path() {
+        for (dir, plain) in [
+            (r"\\?\C:\x", r"C:\x"),
+            (r"\\?\d:\", r"d:\"),
+            (r"\\?\C:\작업\my app's & co", r"C:\작업\my app's & co"),
+            (r"\\.\C:\x", r"C:\x"),
+            // already plain, or no disk path
+            (r"C:\x", r"C:\x"),
+            (r"\\?\Volume{12}\x", r"\\?\Volume{12}\x"),
+            (r"\\?\C:", r"\\?\C:"),
+        ] {
+            let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
+            assert_eq!(got, a_cmd_window(plain), "{dir}");
         }
     }
 
@@ -1241,7 +1276,7 @@ mod argv_tests {
         }
         for dir in [r"C:\x", r"\\?\C:\x"] {
             let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
-            assert_eq!(got, a_cmd_window(), "{dir}");
+            assert_eq!(got, a_cmd_window(r"C:\x"), "{dir}");
         }
         let wt = terminal_argv(TargetOs::Windows, None, Path::new(r"\\nas\share"), |_| true);
         assert_eq!(wt, Ok(os_vec(&["wt.exe", "-d", "."])));
@@ -1258,6 +1293,9 @@ mod argv_tests {
         assert_eq!(SystemLauncher.open_console(&there, &folder), Ok(()));
         let gone = folder.join("no such.exe");
         assert!(SystemLauncher.open_console(&gone, &folder).is_err());
+        // the folder is in use until the program is gone, and `t` could not
+        // be removed
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     #[cfg(windows)]

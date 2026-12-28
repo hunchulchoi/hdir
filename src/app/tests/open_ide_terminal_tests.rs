@@ -88,12 +88,14 @@ fn a_console_terminal_is_opened_as_a_console_in_the_folder() {
     };
     let program = Path::new("system dir").join("cmd.exe");
     let cwd = Path::new("work").join("새 폴더 it's");
+    let dir = Path::new("plain").join("새 폴더 it's");
     let launch = crate::launcher::TerminalLaunch::NewConsole {
         program: program.clone(),
+        dir: dir.clone(),
     };
     let got = crate::app::open_in_glue::start_terminal(&rec, launch, &cwd);
     assert_eq!(got, ("cmd.exe".to_string(), Ok(())));
-    assert_eq!(*rec.consoles.lock().unwrap(), vec![(program, cwd)]);
+    assert_eq!(*rec.consoles.lock().unwrap(), vec![(program, dir)]);
 }
 
 #[test]

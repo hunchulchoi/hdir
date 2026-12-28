@@ -929,6 +929,52 @@ mod tests {
         }
     }
 
+    /// Takes consoles only: the trait's own `open_console` would come here as
+    /// `spawn_detached`.
+    struct Consoles(Mutex<Vec<(PathBuf, PathBuf)>>);
+
+    impl launcher::Launcher for Consoles {
+        fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+            panic!("run")
+        }
+        fn spawn_detached(&self, argv: &[OsString], _: &Path) -> Result<(), String> {
+            panic!("spawn_detached: {argv:?}")
+        }
+        fn open_console(&self, program: &Path, cwd: &Path) -> Result<(), String> {
+            let mut opened = self.0.lock().unwrap();
+            opened.push((program.to_path_buf(), cwd.to_path_buf()));
+            Ok(())
+        }
+        fn wait_key(&self) {}
+    }
+
+    #[test]
+    fn a_console_is_opened_by_the_launcher_under_the_box() {
+        use launcher::Launcher;
+        let under = Arc::new(Consoles(Mutex::default()));
+        let line = Arc::new(Line {
+            words: Mutex::new(mpsc::channel().0),
+            shared: Arc::new(Shared {
+                screen: Arc::new(Mutex::new(Screen::new(5, 20))),
+                said: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+            }),
+            started: AtomicBool::new(false),
+            start: Arc::new(|_| panic!("a program in the box")),
+            set: Vec::new(),
+            remove: Vec::new(),
+            lines: 0,
+        });
+        let boxed = BoxLauncher {
+            under: under.clone(),
+            line,
+        };
+        let (program, dir) = (PathBuf::from("cmd.exe"), PathBuf::from("새 폴더 it's"));
+        assert_eq!(boxed.open_console(&program, &dir), Ok(()));
+        assert_eq!(*under.0.lock().unwrap(), [(program, dir)]);
+    }
+
     #[test]
     fn a_program_beside_the_files_is_found_from_their_folder() {
         let cwd = std::env::temp_dir();
