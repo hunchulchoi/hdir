@@ -12,11 +12,11 @@
 //!   (one short-lived thread per watched folder, so a hung mount only stalls
 //!   its own folder); `fake::FakeWatcher` is the test double.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Number of panels (debounce keys are panel indexes).
@@ -65,11 +65,358 @@ pub trait PanelWatcher: Send {
     fn watch(&mut self, id: WatchId, path: &Path);
     fn unwatch(&mut self, id: WatchId);
     fn try_recv(&mut self) -> Option<WatchMsg>;
+    /// How network folders are watched from the next `watch` on.
+    fn set_network(&mut self, _refresh: NetworkRefresh) {}
+    /// The interval the network poll loops ask on every round.
+    fn share_interval(&mut self, _interval: NetInterval) {}
 }
 
 /// Creates the watcher on first use.
 pub type WatchFactory = fn() -> Box<dyn PanelWatcher>;
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+// ---------------------------------------------------------------- network
+
+/// The longest wait between two looks at a network folder, unless each look
+/// takes minutes (see [`NetPace`]).
+pub const NET_MAX: Duration = Duration::from_secs(120);
+
+/// How folders on the network are watched (`auto_refresh_network`,
+/// `auto_refresh_network_seconds`): other computers' changes send no event,
+/// so they are polled, seldom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkRefresh {
+    pub enabled: bool,
+    /// The wait between two looks at a folder that answers quickly.
+    pub start: Duration,
+}
+
+impl Default for NetworkRefresh {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The wait between two looks at a network folder that answers quickly: one
+/// value, shared by [`WatchState`] and every poll loop, which reads it before
+/// each wait.
+#[derive(Clone)]
+pub struct NetInterval(Arc<AtomicU64>);
+
+impl NetInterval {
+    /// Never under a second, like [`NetInterval::set`].
+    pub fn new(base: Duration) -> Self {
+        let interval = Self(Arc::default());
+        interval.set(base);
+        interval
+    }
+
+    /// Under the one second floor: tests poll in milliseconds.
+    #[cfg(test)]
+    fn unclamped(base: Duration) -> Self {
+        let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+        Self(Arc::new(AtomicU64::new(ms)))
+    }
+
+    pub fn base(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::Relaxed))
+    }
+
+    /// A loop takes it up after its next look. Never under a second: a
+    /// loop must not spin on a share.
+    pub fn set(&self, base: Duration) {
+        let base = base.max(Duration::from_secs(1));
+        let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+        self.0.store(ms, Ordering::Relaxed);
+    }
+}
+
+impl Default for NetInterval {
+    fn default() -> Self {
+        Self::new(NetworkRefresh::default().start)
+    }
+}
+
+/// What a watch thread does with its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    /// Nothing at all.
+    Skip,
+    /// OS events.
+    #[cfg(not(windows))]
+    Events,
+    /// The quick look at a local folder.
+    Poll,
+    /// The seldom look at a network folder.
+    NetworkPoll,
+    /// OS events for this computer's changes and the seldom look for others'.
+    #[cfg(not(windows))]
+    EventsAndNetworkPoll,
+}
+
+pub fn plan(backend: Backend, network: bool, refresh: NetworkRefresh) -> Plan {
+    match backend {
+        Backend::Poll if !network => Plan::Poll,
+        Backend::Poll if refresh.enabled => Plan::NetworkPoll,
+        Backend::Poll => Plan::Skip,
+        #[cfg(not(windows))]
+        Backend::Notify if network && refresh.enabled => Plan::EventsAndNetworkPoll,
+        #[cfg(not(windows))]
+        Backend::Notify => Plan::Events,
+    }
+}
+
+/// Linux `statfs` types of network file systems (NFS, SMB, CIFS, SMB2, 9p
+/// as in WSL2's `/mnt/c`, Ceph, AFS). FUSE mounts (sshfs and the like) all
+/// have one type, whatever is behind them, and are not told apart.
+#[cfg(any(target_os = "linux", test))]
+pub fn network_fs_magic(magic: u32) -> bool {
+    matches!(
+        magic,
+        0x6969 | 0x517B | 0xFF53_4D42 | 0xFE53_4D42 | 0x0102_1997 | 0x00C3_6400 | 0x5346_414F
+    )
+}
+
+/// macOS `f_fstypename` of network file systems.
+#[cfg(any(target_os = "macos", test))]
+pub fn network_fs_name(name: &[u8]) -> bool {
+    matches!(name, b"nfs" | b"smbfs" | b"afpfs" | b"webdav")
+}
+
+/// Whether a `statfs` that failed may have been about a network folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn maybe_network(error: &std::io::Error) -> bool {
+    // a folder that is not there is no dead mount: it is reported as such
+    !matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether `path` is on the network. Asking may hang on a dead mount: watch
+/// threads only.
+fn is_network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use poll_backend::{RootKind, drive_is_remote, root_kind};
+        match root_kind(path) {
+            RootKind::Unc => true,
+            RootKind::Drive(root) => drive_is_remote(&root),
+            RootKind::Other => false,
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `c` is NUL-terminated and `buf` has room for one `statfs`,
+        // both alive across the call.
+        if unsafe { libc::statfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+            return maybe_network(&std::io::Error::last_os_error());
+        }
+        // SAFETY: the call succeeded, so it filled `buf`.
+        let buf = unsafe { buf.assume_init() };
+        #[cfg(target_os = "linux")]
+        {
+            // (the width and sign of `f_type` differ between targets)
+            network_fs_magic(buf.f_type as u32)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let name: Vec<u8> = buf
+                .f_fstypename
+                .iter()
+                .map(|&c| c as u8)
+                .take_while(|&c| c != 0)
+                .collect();
+            network_fs_name(&name)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The folders being looked at right now: one look per folder, also when a
+/// look hangs and its watch has been dropped.
+#[derive(Clone, Default)]
+pub struct Looking {
+    busy: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Claims turned down so far.
+    #[cfg(test)]
+    refused: Arc<AtomicUsize>,
+}
+
+/// Holds the claim on a folder until dropped.
+struct Claim<'a> {
+    looking: &'a Looking,
+    path: &'a Path,
+}
+
+impl Looking {
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None` while another look at `path` has not returned.
+    fn claim<'a>(&'a self, path: &'a Path) -> Option<Claim<'a>> {
+        // (the lock is let go here: a `Claim` takes it again when dropped)
+        let fresh = self.set().insert(path.to_path_buf());
+        #[cfg(test)]
+        if !fresh {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+        }
+        // `then`, not `then_some`: a `Claim` made for a taken folder would
+        // free it when dropped
+        fresh.then(|| Claim {
+            looking: self,
+            path,
+        })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.looking.set().remove(self.path);
+    }
+}
+
+type Look = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+type IsNetwork = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// What a watch thread knows about network folders.
+#[derive(Clone)]
+pub struct NetJob {
+    refresh: NetworkRefresh,
+    base: NetInterval,
+    is_network: IsNetwork,
+    look: Look,
+    looking: Looking,
+}
+
+impl Default for NetJob {
+    fn default() -> Self {
+        Self {
+            refresh: NetworkRefresh::default(),
+            base: NetInterval::default(),
+            is_network: Arc::new(is_network_path),
+            look: Arc::new(poll_backend::snapshot),
+            looking: Looking::default(),
+        }
+    }
+}
+
+/// Time to the next look at a network folder: the rule of the local poll
+/// (thirty times a usual look) with a longer start and cap, never less than
+/// three usual looks, and twice as long after each look in a row that could
+/// not read. The start is asked anew at every look.
+pub struct NetPace {
+    base: NetInterval,
+    pace: poll_backend::Pace,
+    failures: u32,
+}
+
+impl NetPace {
+    pub fn new(base: NetInterval) -> Self {
+        Self {
+            base,
+            pace: poll_backend::Pace::default(),
+            failures: 0,
+        }
+    }
+
+    /// The last look took `scan` and could (`ok`) or could not read.
+    pub fn next(&mut self, scan: Duration, ok: bool) -> Duration {
+        let start = self.base.base();
+        let cap = NET_MAX.max(start);
+        self.pace.set_limits(start, cap);
+        if ok {
+            self.failures = 0;
+            let wait = self.pace.next(scan);
+            // the cap is for looks of seconds: a folder that always takes
+            // minutes is left alone for three times as long
+            return wait.max(self.pace.usual().saturating_mul(3));
+        }
+        // a failed look says nothing about how long a look takes
+        self.failures = self.failures.saturating_add(1);
+        start
+            .saturating_mul(1 << self.failures.min(10))
+            .max(scan.saturating_mul(3))
+            .min(cap)
+    }
+}
+
+/// The looks at one network folder.
+struct NetLook {
+    pace: NetPace,
+    wait: Duration,
+    /// The last listing that could be read.
+    last: Option<u64>,
+    /// What the panel shows is unknown: a look failed, so a reload may have
+    /// failed too and left its error, or none could be made yet.
+    missed: bool,
+}
+
+impl NetLook {
+    fn new(job: &WatchJob) -> Self {
+        let base = job.net.base.clone();
+        Self {
+            wait: base.base(),
+            pace: NetPace::new(base),
+            last: None,
+            missed: false,
+        }
+    }
+
+    /// Look once; `true` when the panel should read the folder again. A look
+    /// that fails says nothing: the next one is only later, and the first that
+    /// can read again has the panel read too, changed or not.
+    fn step(&mut self, job: &WatchJob) -> bool {
+        let Some(claim) = job.net.looking.claim(&job.path) else {
+            // another look at it is still out: no look, so no failure either,
+            // but what changes meanwhile goes unseen
+            self.missed |= self.last.is_none();
+            self.wait = job.net.base.base();
+            return false;
+        };
+        let started = Instant::now();
+        let seen = (job.net.look)(&job.path);
+        drop(claim);
+        self.wait = self.pace.next(started.elapsed(), seen.is_some());
+        let Some(seen) = seen else {
+            self.missed = true;
+            return false;
+        };
+        let missed = std::mem::take(&mut self.missed);
+        let last = self.last.replace(seen);
+        missed || last.is_some_and(|last| last != seen)
+    }
+}
+
+/// Poll a network folder until told to stop.
+fn poll_network(job: &WatchJob, stop: &Receiver<()>) {
+    let mut net = NetLook::new(job);
+    // before the look: a share that is slow to answer is no late start
+    let late = job.asked.elapsed() > CATCH_UP;
+    net.step(job);
+    if late && net.last.is_some() {
+        job.changed();
+    }
+    // until the sender is dropped (or sends)
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(net.wait) {
+        if net.step(job) {
+            job.changed();
+        }
+    }
+}
 
 // ---------------------------------------------------------------- debounce
 
@@ -198,6 +545,8 @@ pub struct WatchState {
     /// Watching was switched off and has not been on since: when it comes
     /// back, panels reload once (changes went unseen).
     was_off: bool,
+    network: NetworkRefresh,
+    interval: NetInterval,
     now: Clock,
 }
 
@@ -220,10 +569,15 @@ impl WatchState {
 
     fn build(
         factory: Option<WatchFactory>,
-        watcher: Option<Box<dyn PanelWatcher>>,
+        mut watcher: Option<Box<dyn PanelWatcher>>,
         now: Clock,
     ) -> Self {
+        let interval = NetInterval::default();
+        if let Some(w) = watcher.as_mut() {
+            w.share_interval(interval.clone());
+        }
         Self {
+            interval,
             factory,
             watcher,
             regs: Vec::new(),
@@ -231,7 +585,39 @@ impl WatchState {
             debounce: Debounce::default(),
             warned: Vec::new(),
             was_off: false,
+            network: NetworkRefresh::default(),
             now,
+        }
+    }
+
+    /// The poll interval of network folders, shared with every poll loop:
+    /// each asks it after a look, for the wait that follows, so a change
+    /// needs no new watches. HDIR-475 lengthens this while idle. A loop
+    /// already waiting finishes that wait first.
+    pub fn net_interval(&self) -> NetInterval {
+        self.interval.clone()
+    }
+
+    /// How network folders are watched. The interval is changed in place;
+    /// switching them on or off registers every folder anew at the next
+    /// [`WatchState::sync`].
+    pub fn set_network(&mut self, refresh: NetworkRefresh) {
+        if refresh == self.network {
+            return;
+        }
+        let switched = refresh.enabled != self.network.enabled;
+        if refresh.start != self.network.start {
+            self.interval.set(refresh.start);
+        }
+        self.network = refresh;
+        if !switched {
+            return;
+        }
+        if let Some(w) = self.watcher.as_mut() {
+            w.set_network(refresh);
+        }
+        if !self.regs.is_empty() {
+            self.sync(false, &[None, None]);
         }
     }
 
@@ -285,6 +671,10 @@ impl WatchState {
             }
             if self.watcher.is_none() {
                 self.watcher = self.factory.map(|f| f());
+                if let Some(w) = self.watcher.as_mut() {
+                    w.share_interval(self.interval.clone());
+                    w.set_network(self.network);
+                }
             }
             let Some(w) = self.watcher.as_mut() else {
                 continue;
@@ -389,6 +779,7 @@ pub struct NotifyWatcher {
     /// Threads alive: running watches and abandoned ones.
     live: Arc<AtomicUsize>,
     backend: Backend,
+    net: NetJob,
 }
 
 impl NotifyWatcher {
@@ -409,6 +800,7 @@ impl NotifyWatcher {
             dirty: HashMap::new(),
             live: Arc::new(AtomicUsize::new(0)),
             backend,
+            net: NetJob::default(),
         }
     }
 
@@ -451,6 +843,7 @@ impl NotifyWatcher {
             path,
             asked,
             backend: self.backend,
+            net: self.net.clone(),
             tx: self.tx.clone(),
             dirty: Arc::clone(&dirty),
         };
@@ -485,6 +878,14 @@ impl Default for NotifyWatcher {
 }
 
 impl PanelWatcher for NotifyWatcher {
+    fn set_network(&mut self, refresh: NetworkRefresh) {
+        self.net.refresh = refresh;
+    }
+
+    fn share_interval(&mut self, interval: NetInterval) {
+        self.net.base = interval;
+    }
+
     fn watch(&mut self, id: WatchId, path: &Path) {
         if self.stops.contains_key(&id) || self.waiting.iter().any(|(i, ..)| *i == id) {
             return;
@@ -527,6 +928,7 @@ struct WatchJob {
     path: PathBuf,
     asked: Instant,
     backend: Backend,
+    net: NetJob,
     tx: Sender<WatchMsg>,
     dirty: Arc<AtomicBool>,
 }
@@ -574,12 +976,37 @@ pub fn production_backend() -> Backend {
     Backend::Notify
 }
 
+/// How often a thread waiting its turn to ask about a folder tries again.
+const CLAIM_RETRY: Duration = Duration::from_millis(100);
+
+/// Whether the folder is on the network, asked under its claim: a mount that
+/// hangs keeps one thread, however often its watch is made again. `None`:
+/// told to stop while another one asks.
+fn ask_network(job: &WatchJob, stop: &Receiver<()>) -> Option<bool> {
+    loop {
+        if let Some(_claim) = job.net.looking.claim(&job.path) {
+            return Some((job.net.is_network)(&job.path));
+        }
+        let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(CLAIM_RETRY) else {
+            return None;
+        };
+    }
+}
+
 /// Body of a watch thread.
 fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
-    match job.backend {
+    // asked here, not on the UI thread: a dead mount can hang the question
+    let Some(network) = ask_network(job, stop) else {
+        return;
+    };
+    match plan(job.backend, network, job.net.refresh) {
+        Plan::Skip => {} // not watched, and not worth a message
         #[cfg(not(windows))]
-        Backend::Notify => run_notify(job, stop),
-        Backend::Poll => poll_backend::run_poll(job, stop),
+        Plan::Events => run_notify(job, stop, false),
+        #[cfg(not(windows))]
+        Plan::EventsAndNetworkPoll => run_notify(job, stop, true),
+        Plan::Poll => poll_backend::poll_with(job, stop, poll_backend::snapshot),
+        Plan::NetworkPoll => poll_network(job, stop),
     }
 }
 
@@ -749,10 +1176,11 @@ mod notify_backend {
     /// watch silently): when the folder is gone the watcher is dropped and a
     /// change reported once; when a folder is there that is not the one watched
     /// (or none was), it is watched anew and a change reported once.
-    pub(super) fn run_notify(job: &WatchJob, stop: &Receiver<()>) {
+    pub(super) fn run_notify(job: &WatchJob, stop: &Receiver<()>, network: bool) {
         let ended = Arc::new(AtomicBool::new(false));
         let mut current = match start_watcher(job, &ended) {
             Ok(w) => Some(w),
+            Err(_) if network => return poll_network(job, stop),
             Err(e) => {
                 job.failed(classify(&e), e.to_string());
                 return;
@@ -763,7 +1191,33 @@ mod notify_backend {
         }
         // until the sender is dropped (or sends); the watcher lives meanwhile
         let mut flips = 0;
-        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
+        // the looks at a network folder, and when the next one is due
+        let mut net = network.then(|| {
+            let mut net = NetLook::new(job);
+            net.step(job);
+            let due = Instant::now() + net.wait;
+            (net, due)
+        });
+        let mut check = Instant::now() + RETRY;
+        loop {
+            let next = net.as_ref().map_or(check, |&(_, due)| due.min(check));
+            let wait = next.saturating_duration_since(Instant::now());
+            // until the sender is dropped (or sends)
+            let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(wait) else {
+                break;
+            };
+            if let Some((net, due)) = net.as_mut()
+                && Instant::now() >= *due
+            {
+                if net.step(job) {
+                    job.changed();
+                }
+                *due = Instant::now() + net.wait;
+            }
+            if Instant::now() < check {
+                continue;
+            }
+            check = Instant::now() + RETRY;
             let was_ended = ended.swap(false, Ordering::SeqCst);
             match ident_of(&job.path) {
                 None => {
@@ -793,7 +1247,6 @@ use notify_backend::*;
 /// sizes, times), taken now and then. The folder is open only while it is
 /// read; a folder that cannot be read counts as gone, one that can be read
 /// again as back.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod poll_backend {
     use super::*;
 
@@ -806,6 +1259,7 @@ mod poll_backend {
     /// while it is listed, and on Windows that open handle is what refuses a
     /// rename of a parent folder: at 30 times the scan it is open about 3%
     /// of the time.
+    #[cfg(test)]
     pub fn poll_interval(scan: Duration) -> Duration {
         scan.saturating_mul(30).clamp(POLL_MIN, POLL_MAX)
     }
@@ -814,17 +1268,47 @@ mod poll_backend {
     /// every time is slow. One slow look among them is the computer being busy;
     /// after it the wait is three times the look, so that a huge folder is not
     /// kept open while the first looks at it are made.
-    #[derive(Default)]
-    pub struct Pace([Option<Duration>; 3]);
+    pub struct Pace {
+        looks: [Option<Duration>; 3],
+        min: Duration,
+        max: Duration,
+    }
+
+    impl Default for Pace {
+        fn default() -> Self {
+            Self {
+                looks: [None; 3],
+                min: POLL_MIN,
+                max: POLL_MAX,
+            }
+        }
+    }
 
     impl Pace {
+        /// Wait between `min` and `max` from the next look on.
+        pub fn set_limits(&mut self, min: Duration, max: Duration) {
+            (self.min, self.max) = (min, max);
+        }
+
         /// The last look took `scan`: how long to wait for the next one.
         pub fn next(&mut self, scan: Duration) -> Duration {
-            self.0.rotate_left(1);
-            self.0[2] = Some(scan);
+            self.looks.rotate_left(1);
+            self.looks[2] = Some(scan);
+            self.usual()
+                .saturating_mul(30)
+                .clamp(self.min, self.max)
+                .max(scan.saturating_mul(3).min(self.max))
+        }
+
+        /// The quickest of the last three looks; zero before the third.
+        pub fn usual(&self) -> Duration {
             // (None, a look that has not been made, is less than any time)
-            let usual = self.0.iter().min().copied().flatten().unwrap_or_default();
-            poll_interval(usual).max(scan.saturating_mul(3).min(POLL_MAX))
+            self.looks
+                .iter()
+                .min()
+                .copied()
+                .flatten()
+                .unwrap_or_default()
         }
     }
 
@@ -887,6 +1371,7 @@ mod poll_backend {
         Some(h.finish())
     }
 
+    #[cfg(any(windows, test))]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum RootKind {
         /// A drive letter: its root, `C:\`.
@@ -896,7 +1381,8 @@ mod poll_backend {
         Other,
     }
 
-    /// The root a Windows path starts at (any platform can ask).
+    /// The root a Windows path starts at.
+    #[cfg(any(windows, test))]
     pub fn root_kind(path: &Path) -> RootKind {
         // Windows takes `/` for `\\` too
         let text = path.to_string_lossy().replace('/', "\\");
@@ -920,19 +1406,8 @@ mod poll_backend {
         }
     }
 
-    /// Network paths are not watched (a listing over the network is slow
-    /// and its changes are not ours to chase).
-    fn is_remote_path(path: &Path) -> bool {
-        match root_kind(path) {
-            RootKind::Unc => true,
-            #[cfg(windows)]
-            RootKind::Drive(root) => drive_is_remote(&root),
-            _ => false,
-        }
-    }
-
     #[cfg(windows)]
-    fn drive_is_remote(root: &str) -> bool {
+    pub fn drive_is_remote(root: &str) -> bool {
         use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
         use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
         let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
@@ -941,14 +1416,8 @@ mod poll_backend {
         unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
     }
 
-    pub fn run_poll(job: &WatchJob, stop: &Receiver<()>) {
-        if is_remote_path(&job.path) {
-            return; // not watched, and not worth a message
-        }
-        poll_with(job, stop, snapshot);
-    }
-
-    /// [`run_poll`] with the look at the folder given (tests make slow ones).
+    /// The loop of the local poll, with the look at the folder given (tests
+    /// make slow ones).
     pub(super) fn poll_with(
         job: &WatchJob,
         stop: &Receiver<()>,
@@ -993,6 +1462,7 @@ pub mod fake {
         calls: Vec<String>,
         active: Vec<(WatchId, PathBuf)>,
         queue: VecDeque<WatchMsg>,
+        interval: Option<NetInterval>,
     }
 
     /// Clones share state: keep one in the test, give one to the App.
@@ -1000,6 +1470,10 @@ pub mod fake {
     pub struct FakeWatcher(Arc<Mutex<Inner>>);
 
     impl FakeWatcher {
+        /// The interval the state handed over.
+        pub fn interval(&self) -> Option<NetInterval> {
+            self.0.lock().unwrap().interval.clone()
+        }
         /// "watch <id> <path>" / "unwatch <id>", in call order.
         pub fn calls(&self) -> Vec<String> {
             self.0.lock().unwrap().calls.clone()
@@ -1043,6 +1517,13 @@ pub mod fake {
             let mut g = self.0.lock().unwrap();
             g.calls.push(format!("watch {id} {}", path.display()));
             g.active.push((id, path.to_path_buf()));
+        }
+        fn share_interval(&mut self, interval: NetInterval) {
+            self.0.lock().unwrap().interval = Some(interval);
+        }
+        fn set_network(&mut self, r: NetworkRefresh) {
+            let call = format!("network {} {}", r.enabled, r.start.as_secs());
+            self.0.lock().unwrap().calls.push(call);
         }
         fn unwatch(&mut self, id: WatchId) {
             let mut g = self.0.lock().unwrap();
@@ -1339,7 +1820,477 @@ mod tests {
         }
     }
 
+    // ---- network folders
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn watch_net_pace_starts_long_and_stretches_with_slow_looks() {
+        let mut pace = NetPace::new(NetInterval::new(secs(5)));
+        assert_eq!(pace.next(ms(10), true), secs(5));
+        assert_eq!(pace.next(ms(10), true), secs(5));
+        // slow every time: thirty times the look, up to the cap
+        for _ in 0..2 {
+            pace.next(secs(1), true);
+        }
+        assert_eq!(pace.next(secs(1), true), secs(30));
+        for _ in 0..2 {
+            pace.next(secs(10), true);
+        }
+        assert_eq!(pace.next(secs(10), true), NET_MAX);
+    }
+
+    /// A folder that always takes minutes to read (a hundred thousand files)
+    /// is not read a third of the time or more.
+    #[test]
+    fn watch_net_pace_waits_three_looks_when_every_look_is_long() {
+        let mut pace = NetPace::new(NetInterval::new(secs(5)));
+        pace.next(secs(200), true);
+        pace.next(secs(200), true);
+        assert_eq!(pace.next(secs(200), true), secs(600));
+        assert_eq!(pace.next(ms(10), true), secs(5), "quick again");
+        // one long look among quick ones is no reason to wait that long
+        assert_eq!(pace.next(secs(200), true), NET_MAX);
+        assert_eq!(pace.next(secs(200), false), NET_MAX, "nor a failed one");
+    }
+
+    #[test]
+    fn watch_net_pace_backs_off_after_failures_to_a_cap_and_recovers() {
+        let mut pace = NetPace::new(NetInterval::new(secs(5)));
+        assert_eq!(pace.next(ms(1), false), secs(10));
+        assert_eq!(pace.next(ms(1), false), secs(20));
+        assert_eq!(pace.next(ms(1), false), secs(40));
+        assert_eq!(pace.next(ms(1), false), secs(80));
+        for _ in 0..100 {
+            assert_eq!(pace.next(ms(1), false), NET_MAX);
+        }
+        assert_eq!(pace.next(ms(1), true), secs(5), "back to the start");
+        assert_eq!(pace.next(ms(1), false), secs(10));
+    }
+
+    #[test]
+    fn watch_net_plan_local_events_network_polls_and_config_turns_it_off() {
+        let on = NetworkRefresh::default();
+        let off = NetworkRefresh {
+            enabled: false,
+            ..on
+        };
+        assert!(on.enabled);
+        assert_eq!(on.start, secs(5));
+        assert_eq!(plan(Backend::Poll, false, on), Plan::Poll);
+        assert_eq!(plan(Backend::Poll, false, off), Plan::Poll);
+        assert_eq!(plan(Backend::Poll, true, on), Plan::NetworkPoll);
+        assert_eq!(plan(Backend::Poll, true, off), Plan::Skip);
+        #[cfg(not(windows))]
+        {
+            let n = Backend::Notify;
+            assert_eq!(plan(n, false, on), Plan::Events);
+            assert_eq!(plan(n, true, on), Plan::EventsAndNetworkPoll);
+            assert_eq!(plan(n, true, off), Plan::Events);
+        }
+    }
+
+    #[test]
+    fn watch_net_file_system_types_and_names() {
+        // NFS, SMB, CIFS, SMB2, 9p, Ceph, AFS
+        for magic in [
+            0x6969,
+            0x517B,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x0102_1997,
+            0x00C3_6400,
+            0x5346_414F,
+        ] {
+            assert!(network_fs_magic(magic), "{magic:x}");
+        }
+        // ext4, btrfs, tmpfs
+        for magic in [0xEF53, 0x9123_683E, 0x0102_1994] {
+            assert!(!network_fs_magic(magic), "{magic:x}");
+        }
+        for name in ["nfs", "smbfs", "afpfs", "webdav"] {
+            assert!(network_fs_name(name.as_bytes()), "{name}");
+        }
+        for name in ["apfs", "hfs", "exfat", "msdos", ""] {
+            assert!(!network_fs_name(name.as_bytes()), "{name}");
+        }
+    }
+
+    fn net_job(path: PathBuf, look: Look) -> (WatchJob, Receiver<WatchMsg>) {
+        let (tx, rx) = mpsc::channel();
+        let job = WatchJob {
+            id: 1,
+            path,
+            asked: Instant::now(),
+            backend: Backend::Poll,
+            net: NetJob {
+                look,
+                ..NetJob::default()
+            },
+            tx,
+            dirty: Arc::default(),
+        };
+        (job, rx)
+    }
+
+    /// A look answering what is put in the returned cell.
+    fn fake_look(first: Option<u64>) -> (Look, Arc<Mutex<Option<u64>>>) {
+        let cell = Arc::new(Mutex::new(first));
+        let seen = Arc::clone(&cell);
+        (Arc::new(move |_| *seen.lock().unwrap()), cell)
+    }
+
+    #[test]
+    fn watch_net_a_failed_look_reports_nothing_and_the_next_good_one_does() {
+        let (look, seen) = fake_look(Some(1));
+        let (job, _rx) = net_job(p("/net/share"), look);
+        let mut net = NetLook::new(&job);
+        assert!(!net.step(&job), "the first look");
+        assert!(!net.step(&job));
+        *seen.lock().unwrap() = None;
+        assert!(!net.step(&job), "the share is gone: nothing is said");
+        assert_eq!(net.wait, job.net.refresh.start * 2);
+        *seen.lock().unwrap() = Some(1);
+        // a reload that failed meanwhile left its error in the panel
+        assert!(net.step(&job), "back as it was: read again");
+        assert_eq!(net.wait, job.net.refresh.start);
+        assert!(!net.step(&job), "but only once");
+        *seen.lock().unwrap() = None;
+        assert!(!net.step(&job));
+        *seen.lock().unwrap() = Some(2);
+        assert!(net.step(&job), "back and changed");
+        assert!(!net.step(&job));
+    }
+
+    #[test]
+    fn watch_net_a_folder_first_read_late_is_read_again_once() {
+        let (look, seen) = fake_look(None);
+        let (job, rx) = net_job(p("/net/share"), look);
+        let mut net = NetLook::new(&job);
+        assert!(!net.step(&job));
+        assert!(!net.step(&job));
+        *seen.lock().unwrap() = Some(7);
+        assert!(net.step(&job));
+        assert!(!net.step(&job));
+        assert!(rx.try_recv().is_err(), "no failure message");
+    }
+
+    /// A watcher for which every folder is on the network.
+    fn net_watcher(backend: Backend, look: Look, start: Duration) -> NotifyWatcher {
+        let mut w = NotifyWatcher::with_backend(backend);
+        w.net.is_network = Arc::new(|_| true);
+        w.net.look = look;
+        w.net.base = NetInterval::unclamped(start);
+        w
+    }
+
+    fn next_msg(w: &mut NotifyWatcher, wait: Duration) -> Option<WatchMsg> {
+        let start = Instant::now();
+        loop {
+            if let Some(msg) = w.try_recv() {
+                return Some(msg);
+            }
+            if start.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(ms(5));
+        }
+    }
+
+    /// [`fake_look`] that also counts the looks made.
+    fn counted_look(first: u64) -> (Look, Arc<Mutex<Option<u64>>>, Arc<AtomicUsize>) {
+        let (look, seen) = fake_look(Some(first));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&looks);
+        let counted: Look = Arc::new(move |path| {
+            // counted after the answer is read
+            let answer = look(path);
+            n.fetch_add(1, Ordering::SeqCst);
+            answer
+        });
+        (counted, seen, looks)
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < secs(20), "{what}");
+            std::thread::sleep(ms(5));
+        }
+    }
+
+    #[test]
+    fn watch_net_poll_reports_a_change_on_a_network_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (look, seen, looks) = counted_look(1);
+        let mut w = net_watcher(Backend::Poll, look, ms(20));
+        w.watch(1, dir.path());
+        // the second look: the baseline, and a late start's report, are done
+        until("no second look", || looks.load(Ordering::SeqCst) >= 2);
+        while w.try_recv().is_some() {}
+        *seen.lock().unwrap() = Some(2);
+        assert_eq!(next_msg(&mut w, secs(20)), Some(WatchMsg::Changed(1)));
+    }
+
+    #[test]
+    fn watch_net_poll_switched_off_never_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&looks);
+        let look: Look = Arc::new(move |_| Some(n.fetch_add(1, Ordering::SeqCst) as u64));
+        let mut w = net_watcher(Backend::Poll, look, ms(10));
+        w.set_network(NetworkRefresh {
+            enabled: false,
+            start: ms(10),
+        });
+        w.watch(1, dir.path());
+        assert_eq!(next_msg(&mut w, ms(200)), None);
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn watch_net_a_hung_look_is_the_only_one_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let n = Arc::clone(&looks);
+        let look: Look = Arc::new(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = held.lock().unwrap().recv();
+            }
+            Some(0)
+        });
+        let mut w = net_watcher(Backend::Poll, look, ms(5));
+        let refused = Arc::clone(&w.net.looking.refused);
+        w.watch(1, dir.path());
+        until("no look", || looks.load(Ordering::SeqCst) >= 1);
+        // the panel leaves and comes back while the first look hangs
+        w.unwatch(1);
+        w.watch(2, dir.path());
+        until("the second watch never tried", || {
+            refused.load(Ordering::SeqCst) >= 2
+        });
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "no second look beside it");
+        release.send(()).unwrap();
+        until("not looked at again", || looks.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn watch_net_a_hung_mount_is_asked_about_by_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let n = Arc::clone(&asked);
+        let (look, _seen) = fake_look(Some(1));
+        let mut w = net_watcher(Backend::Poll, look, ms(5));
+        w.net.is_network = Arc::new(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = held.lock().unwrap().recv();
+            }
+            true
+        });
+        let refused = Arc::clone(&w.net.looking.refused);
+        w.watch(1, dir.path());
+        until("not asked", || asked.load(Ordering::SeqCst) >= 1);
+        w.unwatch(1);
+        w.watch(2, dir.path());
+        // the second watch either waits its turn or asks too
+        until("the second watch did nothing", || {
+            refused.load(Ordering::SeqCst) >= 2 || asked.load(Ordering::SeqCst) >= 2
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked beside a hung one");
+        release.send(()).unwrap();
+        until("never asked", || asked.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// inotify and FSEvents say nothing of other computers: a network folder
+    /// is polled beside them.
+    #[cfg(not(windows))]
+    #[test]
+    fn watch_net_with_events_a_network_folder_is_polled_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&looks);
+        let look: Look = Arc::new(move |_| Some(n.fetch_add(1, Ordering::SeqCst) as u64));
+        let mut w = net_watcher(Backend::Notify, look, ms(20));
+        w.watch(1, dir.path());
+        until("not polled", || looks.load(Ordering::SeqCst) >= 2);
+        assert_eq!(next_msg(&mut w, secs(20)), Some(WatchMsg::Changed(1)));
+    }
+
+    #[test]
+    fn watch_net_a_changed_interval_is_the_next_wait_of_a_running_loop() {
+        let (look, _seen) = fake_look(Some(1));
+        let (job, _rx) = net_job(p("/net/share"), look);
+        let mut net = NetLook::new(&job);
+        net.step(&job);
+        assert_eq!(net.wait, secs(5));
+        job.net.base.set(secs(60));
+        net.step(&job);
+        assert_eq!(net.wait, secs(60), "lengthened");
+        job.net.base.set(secs(600));
+        net.step(&job);
+        assert_eq!(net.wait, secs(600), "also beyond the usual cap");
+        job.net.base.set(secs(2));
+        net.step(&job);
+        assert_eq!(net.wait, secs(2), "and shortened again");
+    }
+
+    /// A share that is slow to answer is no late start.
+    #[test]
+    fn watch_net_a_slow_first_look_is_no_catch_up() {
+        let look: Look = Arc::new(|_| {
+            std::thread::sleep(CATCH_UP + ms(200));
+            Some(1)
+        });
+        let (mut job, rx) = net_job(p("/net/share"), look);
+        let (stop, stopped) = mpsc::channel::<()>();
+        drop(stop); // one look, then the end
+        job.asked = Instant::now(); // as late as this test may not be
+        poll_network(&job, &stopped);
+        assert!(rx.try_recv().is_err(), "no extra reload");
+    }
+
+    #[test]
+    fn watch_net_a_late_start_still_catches_up() {
+        let (look, _seen) = fake_look(Some(1));
+        let (mut job, rx) = net_job(p("/net/share"), look);
+        job.asked = Instant::now().checked_sub(secs(1)).unwrap();
+        let (stop, stopped) = mpsc::channel::<()>();
+        drop(stop);
+        poll_network(&job, &stopped);
+        assert_eq!(rx.try_recv(), Ok(WatchMsg::Changed(1)));
+    }
+
+    #[test]
+    fn watch_net_a_refused_claim_is_no_failure() {
+        let (look, _seen) = fake_look(Some(1));
+        let (job, _rx) = net_job(p("/net/share"), look);
+        let mut net = NetLook::new(&job);
+        let looking = job.net.looking.clone();
+        let other = looking.claim(&job.path).expect("free");
+        assert!(!net.step(&job));
+        assert!(!net.step(&job));
+        assert_eq!(net.wait, secs(5), "not backed off");
+        drop(other);
+        // what changed meanwhile went unseen: read the folder again, once
+        assert!(net.step(&job), "read again");
+        assert!(!net.step(&job));
+    }
+
+    #[test]
+    fn watch_net_a_refused_claim_leaves_the_pace_alone() {
+        let look: Look = Arc::new(|_| {
+            std::thread::sleep(ms(50));
+            Some(1)
+        });
+        let (mut job, _rx) = net_job(p("/net/share"), look);
+        job.net.base = NetInterval::new(secs(1));
+        let mut net = NetLook::new(&job);
+        net.step(&job);
+        net.step(&job);
+        let looking = job.net.looking.clone();
+        let other = looking.claim(&job.path).expect("free");
+        net.step(&job);
+        drop(other);
+        net.step(&job);
+        // thirty times the usual look
+        assert!(net.wait >= ms(1400), "{:?}", net.wait);
+    }
+
+    #[test]
+    fn watch_net_a_failed_look_leaves_the_pace_alone() {
+        let mut pace = NetPace::new(NetInterval::new(secs(5)));
+        pace.next(secs(1), true);
+        pace.next(secs(1), true);
+        pace.next(ms(1), false);
+        assert_eq!(pace.next(secs(1), true), secs(30), "slow every time");
+    }
+
+    #[test]
+    fn watch_net_the_interval_cannot_be_set_to_a_spin() {
+        assert_eq!(NetInterval::new(Duration::ZERO).base(), secs(1));
+        assert_eq!(NetInterval::new(ms(10)).base(), secs(1));
+        assert_eq!(NetInterval::new(secs(9)).base(), secs(9));
+        let interval = NetInterval::default();
+        interval.set(Duration::ZERO);
+        assert_eq!(interval.base(), secs(1));
+        interval.set(ms(10));
+        assert_eq!(interval.base(), secs(1));
+        interval.set(secs(9));
+        assert_eq!(interval.base(), secs(9));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn watch_net_a_statfs_error_may_be_a_network_folder() {
+        let of = |code| maybe_network(&std::io::Error::from_raw_os_error(code));
+        for code in [
+            libc::EIO,
+            libc::ESTALE,
+            libc::ETIMEDOUT,
+            libc::ENOTCONN,
+            libc::EACCES,
+        ] {
+            assert!(of(code), "{code}");
+        }
+        // a folder that is not there is reported as before
+        for code in [libc::ENOENT, libc::ENOTDIR] {
+            assert!(!of(code), "{code}");
+        }
+    }
+
     // ---- WatchState
+
+    #[test]
+    fn watch_state_the_network_interval_is_one_value_shared_with_the_watcher() {
+        let (mut st, fake, _c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        fake.clear_calls();
+        let slow = NetworkRefresh {
+            start: secs(30),
+            ..NetworkRefresh::default()
+        };
+        st.set_network(slow);
+        st.sync(true, &two(Some("/a"), None));
+        assert!(fake.calls().is_empty(), "in place: {:?}", fake.calls());
+        let shared = fake.interval().expect("handed to the watcher");
+        assert_eq!(shared.base(), secs(30));
+        // from outside (HDIR-475), and the same settings leave it alone
+        st.net_interval().set(secs(90));
+        st.set_network(slow);
+        assert_eq!(shared.base(), secs(90));
+    }
+
+    #[test]
+    fn watch_state_a_changed_network_setting_registers_anew() {
+        let (mut st, fake, c) = state();
+        st.set_network(NetworkRefresh::default());
+        st.sync(true, &two(Some("/a"), None));
+        assert_eq!(fake.calls().len(), 1, "the default: nothing to tell");
+        fake.clear_calls();
+        let off = NetworkRefresh {
+            enabled: false,
+            ..NetworkRefresh::default()
+        };
+        st.set_network(off);
+        st.sync(true, &two(Some("/a"), None));
+        let calls = fake.calls();
+        assert_eq!(calls[0], "network false 5", "{calls:?}");
+        assert!(calls.iter().any(|c| c.starts_with("unwatch")), "{calls:?}");
+        assert_eq!(fake.active().len(), 1);
+        // what happened in between is read
+        advance(&c, ms(500));
+        assert_eq!(st.take_due([true, true], None), vec![0]);
+        fake.clear_calls();
+        st.set_network(off);
+        st.sync(true, &two(Some("/a"), None));
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
 
     struct TestClock(Mutex<Instant>);
 
@@ -1803,6 +2754,7 @@ mod tests {
             path: std::env::temp_dir(),
             asked: Instant::now(),
             backend: Backend::Poll,
+            net: NetJob::default(),
             tx,
             dirty: Arc::default(),
         };

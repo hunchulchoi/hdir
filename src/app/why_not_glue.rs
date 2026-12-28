@@ -145,6 +145,10 @@ impl App {
                 .config_hangs()
                 .then(|| super::start_glue::not_answering().into()),
 
+            Reload => in_trash
+                .then(|| t("휴지통에서는 사용할 수 없음", "Not available in trash").into())
+                .or_else(|| self.why_disconnected()),
+
             // the entry under the cursor
             Rename => self.why_no_entry().or_else(|| self.why_disconnected()),
             Properties => self.why_no_entry(),

@@ -926,11 +926,11 @@ fn snapshot_the_bar_with_ctrl_held_and_a_user_override() {
     ctrl_down(&mut app);
     assert_eq!(
         bar_snapshot(&mut app, Mode::Classic),
-        "2          │3          │4          │5          │6          │7새 파일 (…│8          │9               "
+        "2          │3          │4          │5패널 새로…│6          │7새 파일 (…│8          │9               "
     );
     assert_eq!(
         bar_snapshot(&mut app, Mode::Dev),
-        "1         2         3         4         5         6         7새 파일 …8         9         10        "
+        "1         2         3         4         5패널 새… 6         7새 파일 …8         9         10        "
     );
 }
 
