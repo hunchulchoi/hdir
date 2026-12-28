@@ -351,6 +351,7 @@ impl App {
     /// Put a confirmed local delete in the line.
     pub(super) fn queue_trash(&mut self, paths: Vec<PathBuf>, asked: &[JobId]) {
         let expect = self.expected_stamps(&paths);
+        self.see_listed(&paths, &expect);
         let from = sources_label(&paths);
         let to = crate::i18n::t("휴지통", "Trash").to_string();
         let blockers = self.queue.blockers(asked);

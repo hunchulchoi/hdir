@@ -432,8 +432,6 @@ pub enum PendingAction {
     /// Delete for good, skipping the trash (Shift+F8): the exact items the
     /// user was asked about, as they were when the dialog opened.
     DeletePermanent {
-        panel: usize,
-        cwd: PathBuf,
         targets: Vec<crate::permdel::Target>,
     },
     /// Destination prompt for F5 (copy) / F6 (move).
@@ -2420,6 +2418,17 @@ pub struct App {
     /// The folder the open cleanup view reads, to read it again.
     cleanup_folder: Option<cleanup_glue::Folder>,
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
+    /// What was seen of the items on their way to the trash.
+    trash_seen: HashMap<PathBuf, Seen>,
+    /// The items that have no trash, to be asked about.
+    purge_offer: Option<Offer>,
+    /// The question nobody asked for takes no keys before this time.
+    purge_ready: Option<u64>,
+    /// The trash jobs whose refusals the red question is about: they do not
+    /// make it ask a second time.
+    purge_despite: Vec<JobId>,
+    /// What a cleanup scan saw of the items of the red question.
+    purge_rechecks: Vec<crate::cleanup::Candidate>,
     /// The move to the trash that runs, as far as the Finder is waited for.
     finder: Option<finder_glue::FinderRun>,
     /// The shell in the other panel's place, shown or hidden (HDIR-401).
@@ -3037,6 +3046,11 @@ impl App {
             downloads_dir: cleanup_glue::default_downloads(),
             cleanup_folder: None,
             cleanup_delete: None,
+            trash_seen: HashMap::new(),
+            purge_offer: None,
+            purge_ready: None,
+            purge_despite: Vec::new(),
+            purge_rechecks: Vec::new(),
             finder: None,
             shell_pane: None,
             shells_behind: Vec::new(),
@@ -3396,8 +3410,27 @@ fn delete_summary_core(report: &OpReport) -> String {
 /// `/`, links say so), how many more, what the folders and links mean, and
 /// that it cannot be undone.
 /// What the worker that records the targets of a permanent delete sends.
+/// What [`crate::permdel::record_of`] said of one target.
+type Recorded = Result<crate::permdel::Record, Option<String>>;
+
+/// An item as the user saw it when it was sent to the trash.
+struct Seen {
+    listed: Listed,
+    /// Where a cleanup scan offered it.
+    offered: Option<crate::cleanup::Candidate>,
+}
+
+/// "There is no trash there: delete for good?", not yet asked.
+#[derive(Default)]
+struct Offer {
+    items: Vec<(PathBuf, Seen)>,
+    jobs: Vec<JobId>,
+    /// What stopped the first of them that says so.
+    cause: Option<String>,
+}
+
 struct PermRecords {
-    rx: Receiver<Vec<(Option<crate::permdel::Record>, Option<Listed>)>>,
+    rx: Receiver<Vec<(Recorded, Option<Listed>)>>,
     /// What the panel's listing said about each target when the dialog opened.
     listed: Vec<Listed>,
     /// The records are in the dialog's targets (or will never come).

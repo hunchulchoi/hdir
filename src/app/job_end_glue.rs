@@ -282,6 +282,9 @@ impl App {
                 },
             });
         }
+        if job.kind == JobKind::Delete {
+            self.cleanup_after_purge();
+        }
         // (the selection of the sources left it when the job was confirmed)
         let mut status = match self.queue.get(job.id).map(|j| &j.meta) {
             _ if job.kind == JobKind::Delete => delete_summary(&report),
