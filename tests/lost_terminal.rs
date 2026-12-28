@@ -1183,12 +1183,14 @@ fn copying(home: &Home) -> Pty {
     big.set_len(4 << 30).unwrap();
     let mut p = start(home, false);
     // the other panel into `to`, back, the cursor on the last entry
+    // (`End` stops at the first file first when folders and files are both shown)
     for keys in [
         &b"\t"[..],
         b"\x1b[H",
         b"\x1b[B",
         b"\r",
         b"\t",
+        b"\x1b[F",
         b"\x1b[F",
         b"\x1b[15~",
     ] {
