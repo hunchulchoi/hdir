@@ -602,13 +602,158 @@ fn a_trash_that_fails_deletes_nothing_for_good() {
     assert!(status.contains("0개 이동"), "{status}");
 }
 
+/// Shift+F8, then what a person does who read the red question: `y` for the
+/// Delete button and Enter once it takes keys.
+fn ask_for_good(app: &mut App) {
+    perm_delete::use_fake_time(app);
+    press_mods(app, KeyCode::F(8), KeyModifiers::SHIFT);
+    let start = Instant::now();
+    while app.dialog.is_some() && !app.perm_ready() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no records");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    perm_delete::later(1000);
+}
+
+fn yes(app: &mut App) {
+    press(app, KeyCode::Char('y'));
+    perm_delete::later(1000);
+    press(app, KeyCode::Enter);
+}
+
+/// Until the delete for good is over and the folder is read again.
+fn settle_purge(app: &mut App) {
+    wait_idle(app);
+    app.tick();
+    app.dismiss_failures();
+    settle_scan(app);
+}
+
 #[test]
-fn shift_f8_never_deletes_for_good_here() {
-    let (_t, d, mut app, _fake) = opened();
+fn shift_f8_asks_in_red_and_a_bare_enter_cancels() {
+    let (_t, d, mut app, fake) = opened();
     mark(&mut app, DMG);
-    press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+    ask_for_good(&mut app);
+    match &app.dialog {
+        Some((
+            Dialog::Choice {
+                danger: true,
+                selected: 1,
+                message,
+                ..
+            },
+            PendingAction::DeletePermanent { .. },
+        )) => assert!(message.iter().any(|l| l == DMG), "{message:?}"),
+        other => panic!("{other:?}"),
+    }
+    press(&mut app, KeyCode::Enter); // the default: Cancel
+    wait_idle(&mut app);
     assert!(app.dialog.is_none() && app.job.is_none());
     assert!(d.path().join(DMG).exists());
+    assert_eq!(fake.count(), 0);
+}
+
+#[test]
+fn shift_delete_deletes_only_the_selected_items_for_good() {
+    let (_t, d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    perm_delete::use_fake_time(&mut app);
+    press_mods(&mut app, KeyCode::Delete, KeyModifiers::SHIFT);
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::DeletePermanent { .. }))
+    ));
+    press(&mut app, KeyCode::Esc);
+    ask_for_good(&mut app);
+    yes(&mut app);
+    settle_purge(&mut app);
+    assert!(!d.path().join(DMG).exists() && !d.path().join(OLD).exists());
+    for stays in [PART, KEPT, COPY] {
+        assert!(d.path().join(stays).exists(), "{stays}");
+    }
+    assert_eq!(fake.count(), 0, "not by way of the trash");
+    let left = listed(&app);
+    assert!(!left.iter().any(|n| n == DMG || n == OLD), "{left:?}");
+    assert!(selected(&app).is_empty());
+}
+
+#[test]
+fn a_delete_for_good_leaves_what_changed_since_the_scan() {
+    let (_t, d, mut app, _fake) = opened();
+    mark(&mut app, DMG);
+    mark(&mut app, COPY);
+    ask_for_good(&mut app);
+    // the copy's original leaves while the question is up
+    fs::remove_file(d.path().join(KEPT)).unwrap();
+    yes(&mut app);
+    settle_purge(&mut app);
+    assert!(!d.path().join(DMG).exists());
+    assert!(d.path().join(COPY).exists(), "it is the only one now");
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("남길 파일이 없음"), "{status}");
+}
+
+#[test]
+fn shift_f8_with_nothing_selected_says_so() {
+    let (_t, _d, mut app, _fake) = opened();
+    press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+    assert!(app.dialog.is_none() && app.job.is_none());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("선택한 항목이 없음"), "{status}");
+}
+
+/// Shift+F8 is what the refusal names: it must find them still selected.
+#[test]
+fn what_a_network_drive_refused_stays_selected() {
+    let (_t, d, mut app, fake) = opened();
+    fake.fail_paths
+        .lock()
+        .unwrap()
+        .insert(d.path().join(DMG), crate::recycle::no_trash_on_network());
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(selected(&app), [DMG]);
+}
+
+#[test]
+fn the_cleanup_asks_too_and_checks_each_item_again() {
+    let (_t, d, mut app, fake) = opened();
+    for name in [DMG, COPY] {
+        fake.fail_paths
+            .lock()
+            .unwrap()
+            .insert(d.path().join(name), crate::recycle::no_trash_on_network());
+    }
+    mark(&mut app, DMG);
+    mark(&mut app, COPY);
+    perm_delete::use_fake_time(&mut app);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert!(
+        matches!(app.dialog, Some((_, PendingAction::DeletePermanent { .. }))),
+        "{:?}",
+        app.dialog
+    );
+    let start = Instant::now();
+    while !app.perm_ready() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no records");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fs::remove_file(d.path().join(KEPT)).unwrap();
+    perm_delete::later(1000);
+    yes(&mut app);
+    settle_purge(&mut app);
+    assert!(!d.path().join(DMG).exists());
+    assert!(d.path().join(COPY).exists(), "it is the only one now");
+    let left = listed(&app);
+    assert!(!left.iter().any(|n| n == DMG), "{left:?}");
 }
 
 fn detached(app: &mut App) -> (crate::coalesce::Sender<Msg>, Probe) {

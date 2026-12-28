@@ -53,7 +53,7 @@ fn setup() -> (TempDir, App, Arc<Fake>) {
 
 fn target(path: PathBuf) -> Target {
     Target {
-        record: Some(Record {
+        record: Ok(Record {
             id: FileId(1, 2),
             parent: path.parent().unwrap().to_path_buf(),
             created: Some(std::time::UNIX_EPOCH),
@@ -420,7 +420,7 @@ fn a_file_in_a_locked_folder_ends_in_the_question() {
         unreachable!()
     };
     let record = crate::permdel::record_of(&file, &crate::permdel::Probe::real()).unwrap();
-    assert_eq!(targets[0].record, Some(record));
+    assert_eq!(targets[0].record, Ok(record));
     yes(&mut app);
     app.run_monitor(|go| Ok(go()));
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();

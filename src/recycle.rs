@@ -6,6 +6,11 @@
 //! just that). But it tells a progress sink before each item whether that can
 //! go to the bin, and stops when the sink says no.
 //!
+//! What is on a share or a mapped drive is not given to the Shell at all, nor
+//! looked at first: some file servers refuse that already, with a bare
+//! "access denied". The app asks whether to delete such items for good
+//! ([`no_trash_items`]).
+//!
 //! Not known this way: an item larger than the bin takes. The Shell says of
 //! one, too, that it can go there. Then it asks in a window of its own whether
 //! to delete it for good, and hdir would wait for that (without
@@ -41,10 +46,7 @@ impl Fate {
     fn result(self) -> Result<(), String> {
         let why = match self {
             Fate::Recycled => return Ok(()),
-            Fate::Refused => t(
-                "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음",
-                "Not moved to the trash, and left as it was. This disk may have no trash",
-            ),
+            Fate::Refused => may_have_no_trash(),
             Fate::Part => t(
                 "폴더 안에 휴지통으로 갈 수 없는 것이 있어 멈춤. 폴더와 휴지통을 확인하세요",
                 "Stopped: something in the folder cannot go to the trash. Look at the folder and the trash",
@@ -154,17 +156,60 @@ impl Load {
     }
 }
 
+/// Why an item on a share or a mapped drive is left where it is: Windows has
+/// no bin there.
+pub fn no_trash_on_network() -> String {
+    t(
+        "네트워크 드라이브라 휴지통이 없어 그대로 둠. 지우려면 Shift+F8(영구 삭제)",
+        "Left as it was: a network drive has no trash. Shift+F8 deletes for good",
+    )
+    .into()
+}
+
+/// The refusal of an item that could not go to a bin that may not be there;
+/// the system's own words may follow it.
+pub fn may_have_no_trash() -> &'static str {
+    t(
+        "휴지통으로 보내지 못해 그대로 둠. 이 디스크에는 휴지통이 없을 수 있음",
+        "Not moved to the trash, and left as it was. This disk may have no trash",
+    )
+}
+
+/// Was an item refused because there is no bin where it is? Nothing else
+/// (in use, too large, cancelled, part of a folder) counts.
+pub fn is_no_trash(why: &str) -> bool {
+    why == no_trash_on_network() || why.starts_with(may_have_no_trash())
+}
+
+/// Those of `results` that stayed only for want of a bin: the ones to ask
+/// about deleting for good.
+pub fn no_trash_items(results: &[(PathBuf, Result<(), String>)]) -> Vec<PathBuf> {
+    let refused = results
+        .iter()
+        .filter(|(_, result)| result.as_ref().is_err_and(|why| is_no_trash(why)));
+    refused.map(|(path, _)| path.clone()).collect()
+}
+
 /// Give `shell` those of `paths` that are fit for it, by their `exact` names
-/// and with the `limit` of the bin there. An answer for each.
+/// and with the `limit` of the bin there. What is on a `remote` drive, as
+/// named or as found, is left. An answer for each.
 fn what_fits(
     paths: &[PathBuf],
     load: &mut Load,
+    remote: impl Fn(&Path) -> bool,
     exact: impl Fn(&Path) -> Result<PathBuf, String>,
     limit: impl Fn(&Path) -> Result<Option<Limit>, String>,
     shell: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>,
 ) -> Vec<(PathBuf, Result<(), String>)> {
     let checked = paths.iter().map(|path| {
+        if remote(path) {
+            return Err(no_trash_on_network());
+        }
         let path = exact(path)?;
+        // (a link on the way may lead to a share)
+        if remote(&path) {
+            return Err(no_trash_on_network());
+        }
         if let Some(limit) = limit(&path)? {
             load.add(&path, limit)?;
         }
@@ -484,13 +529,20 @@ mod win {
         paths: &[PathBuf],
         load: &mut Load,
     ) -> Vec<(PathBuf, std::result::Result<(), String>)> {
-        what_fits(paths, load, exact, limit, recycle_exact)
+        what_fits(
+            paths,
+            load,
+            crate::platform::on_another_computer,
+            exact,
+            limit,
+            recycle_exact,
+        )
     }
 
     /// How many bytes the bin for `path` takes. Windows notes it for the user
     /// when it makes the bin: before that it is guessed. None for a volume
-    /// without a name, a share: the Shell refuses there by itself, and to
-    /// measure a folder over the network takes long.
+    /// without a name (the Shell refuses there by itself). Shares and mapped
+    /// drives do not come this far.
     pub fn limit(path: &Path) -> std::result::Result<Option<Limit>, String> {
         let unknown = || {
             t(
@@ -730,6 +782,82 @@ mod tests {
 
     /// The bin holds the last ones, and lets the first ones go for them.
     #[test]
+    fn what_is_on_a_network_drive_is_left_and_said_so() {
+        let paths = [
+            "/net/set up.dmg",
+            "/here/a b.txt",
+            "/net/한글 '문서'.txt",
+            "/here/\"c\".txt",
+            "/link/into the share",
+        ]
+        .map(PathBuf::from);
+        let remote = |path: &Path| path.starts_with("/net");
+        // what the share of the report answered, before the Shell was asked
+        let exact = |path: &Path| match path {
+            _ if path.starts_with("/net") => Err("os error 5".to_string()),
+            _ if path.starts_with("/link") => Ok(PathBuf::from("/net/target")),
+            _ => Ok(path.to_path_buf()),
+        };
+        let limit = |path: &Path| {
+            assert!(!path.starts_with("/net"), "{path:?} is measured");
+            Ok(None)
+        };
+        let shell = |got: &[PathBuf]| {
+            assert_eq!(got, [paths[1].clone(), paths[3].clone()]);
+            vec![Ok(()), Err("in use".into())]
+        };
+        let done = what_fits(&paths, &mut Load::default(), remote, exact, limit, shell);
+        let got: Vec<&PathBuf> = done.iter().map(|(path, _)| path).collect();
+        assert_eq!(got, paths.iter().collect::<Vec<_>>());
+        let no_bin = Err(no_trash_on_network());
+        assert_eq!(done[0].1, no_bin);
+        assert_eq!(done[1].1, Ok(()));
+        assert_eq!(done[2].1, no_bin);
+        assert_eq!(done[3].1, Err("in use".into()));
+        assert_eq!(done[4].1, no_bin);
+    }
+
+    #[test]
+    fn only_what_stayed_for_want_of_a_bin_is_offered_for_deleting() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let shell = Fate::Refused.result().unwrap_err();
+                let away = crate::trash::system_error("os error 13", true);
+                let results = [
+                    ("/n/set up.dmg", Err(no_trash_on_network())),
+                    ("/s/한글 '문서'.txt", Err(shell)),
+                    ("/a/b", Err(away)),
+                    ("/big", Load::default().add(Path::new("."), takes(0))),
+                    ("/part", Fate::Part.result()),
+                    ("/unseen", Fate::Unseen.result()),
+                    ("/busy", Err("in use".into())),
+                    ("/other", Err(crate::trash::system_error("x", false))),
+                    ("/cancel", Err(crate::trash::finder_cancelled_msg().into())),
+                    ("/gone", Ok(())),
+                ]
+                .map(|(path, result)| (PathBuf::from(path), result));
+                assert_eq!(
+                    no_trash_items(&results),
+                    ["/n/set up.dmg", "/s/한글 '문서'.txt", "/a/b"].map(PathBuf::from)
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn the_network_message_names_the_way_out() {
+        for (lang, has) in [
+            (crate::i18n::Lang::Ko, "휴지통이 없"),
+            (crate::i18n::Lang::En, "no trash"),
+        ] {
+            crate::i18n::with_lang(lang, || {
+                let said = no_trash_on_network();
+                assert!(said.contains(has) && said.contains("Shift+F8"), "{said}");
+            });
+        }
+    }
+
+    #[test]
     fn all_that_goes_at_once_has_to_fit() {
         let tmp = tempfile::tempdir().unwrap();
         let on = |name: &str| tmp.path().join(name);
@@ -747,7 +875,14 @@ mod tests {
             vec![Ok(()); 3]
         };
         let mut load = Load::default();
-        let done = what_fits(&paths, &mut load, |path| Ok(path.into()), limit, shell);
+        let done = what_fits(
+            &paths,
+            &mut load,
+            |_| false,
+            |path| Ok(path.into()),
+            limit,
+            shell,
+        );
         let ok: Vec<bool> = done.iter().map(|(_, result)| result.is_ok()).collect();
         // (with `e` it would be just the limit)
         assert_eq!(ok, [true, false, true, true, false]);
@@ -755,11 +890,19 @@ mod tests {
         // and with what went in the call before
         let shell = |got: &[PathBuf]| vec![Ok(()); got.len()];
         let one = &paths[4..];
-        let done = what_fits(one, &mut load, |path| Ok(path.into()), limit, shell);
+        let done = what_fits(
+            one,
+            &mut load,
+            |_| false,
+            |path| Ok(path.into()),
+            limit,
+            shell,
+        );
         assert!(done[0].1.is_err());
         let done = what_fits(
             one,
             &mut Load::default(),
+            |_| false,
             |path| Ok(path.into()),
             limit,
             shell,
@@ -770,6 +913,7 @@ mod tests {
         let done = what_fits(
             &gone,
             &mut load,
+            |_| false,
             |path| Ok(path.into()),
             |_| Ok(None),
             shell,
@@ -780,6 +924,7 @@ mod tests {
         let done = what_fits(
             &paths,
             &mut Load::default(),
+            |_| false,
             |path| Ok(path.into()),
             none,
             shell,
@@ -807,6 +952,7 @@ mod tests {
         let done = what_fits(
             &paths,
             &mut Load::default(),
+            |_| false,
             exact,
             |_| Ok(Some(takes(100))),
             shell,

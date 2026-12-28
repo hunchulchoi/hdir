@@ -36,6 +36,8 @@ pub enum Outcome {
     Jump(PathBuf),
     /// Ask before these go to the trash.
     Delete(Vec<Candidate>),
+    /// Ask, in red, before these are deleted for good.
+    DeletePermanent(Vec<Candidate>),
     Notice(String),
     Undo,
     Help,
@@ -223,6 +225,16 @@ impl CleanupView {
         report.groups.retain(|g| !g.items.is_empty());
         self.build_rows();
         self.follow(&was);
+    }
+
+    /// Select those of `paths` that are listed.
+    pub fn select(&mut self, paths: &[PathBuf]) {
+        let listed: Vec<PathBuf> = self
+            .items()
+            .filter(|c| paths.contains(&c.path))
+            .map(|c| c.path.clone())
+            .collect();
+        self.selected.extend(listed);
     }
 
     /// The rows as they are now, and where the cursor and the scroll are.
@@ -413,7 +425,7 @@ impl CleanupView {
     /// Why a command does nothing now.
     pub fn why_not(&self, action: Action) -> Option<String> {
         match action {
-            Action::Delete => self.why_nothing_chosen(),
+            Action::Delete | Action::DeletePermanent => self.why_nothing_chosen(),
             Action::SelectAll if self.rows.is_empty() => Some(self.no_rows()),
             _ => None,
         }
@@ -448,13 +460,10 @@ impl CleanupView {
             Action::SelectAll => return self.toggle_group(),
             Action::Delete => return self.ask(),
             Action::DeletePermanent => {
-                return Outcome::Notice(
-                    t(
-                        "여기서는 휴지통으로만 옮김 (F8)",
-                        "This view only moves to the trash (F8)",
-                    )
-                    .into(),
-                );
+                return match self.why_nothing_chosen() {
+                    Some(why) => Outcome::Notice(why),
+                    None => Outcome::DeletePermanent(self.chosen().cloned().collect()),
+                };
             }
             Action::Enter => {
                 if let Some(p) = self.current_path() {

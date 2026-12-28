@@ -114,7 +114,8 @@ pub struct Target {
     pub kind: Kind,
     /// What the item was when the dialog opened (see [`record_of`]). Without
     /// it nothing is deleted: there is no way to know it is the same item.
-    pub record: Option<Record>,
+    /// `Err`: why [`record_of`] failed, `None` when it was never asked.
+    pub record: Result<Record, Option<String>>,
     /// The panel's listing no longer matched the item when the records were
     /// taken (see the app): refused with a request to refresh.
     pub listing_stale: bool,
@@ -445,7 +446,10 @@ pub fn delete_all(
 }
 
 /// [`delete_all`] that also leaves the `held` paths alone, each failing with
-/// its reason. They still count when the batch is judged as a whole.
+/// its reason. They still count when the batch is judged as a whole. `veto`
+/// is asked right before each of the others goes: `Some` leaves it, and says
+/// why.
+#[allow(clippy::too_many_arguments)]
 pub fn delete_all_held(
     targets: &[Target],
     home: Option<&Path>,
@@ -454,6 +458,7 @@ pub fn delete_all_held(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
     after: &mut dyn FnMut(&Path, bool),
+    veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     run_all(
         targets,
@@ -464,6 +469,7 @@ pub fn delete_all_held(
         cancel,
         progress,
         after,
+        veto,
     )
 }
 
@@ -526,15 +532,17 @@ pub fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
+        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
     };
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if !follow {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
-    // no access wanted, so another program's exclusive lock does not matter
+    // only the attributes are asked for: another program's exclusive lock does
+    // not matter (share modes are about data and delete), and some file
+    // servers refuse an open that asks for nothing at all
     let f = fs::OpenOptions::new()
-        .access_mode(0)
+        .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(7)
         .custom_flags(flags)
         .open(path)?;
@@ -570,6 +578,7 @@ pub fn delete_all_with(
         cancel,
         progress,
         &mut |_, _| {},
+        &mut |_| None,
     )
 }
 
@@ -585,6 +594,7 @@ pub(crate) fn run_all(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
     after: &mut dyn FnMut(&Path, bool),
+    veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     let held: std::collections::HashMap<&Path, &str> = held
         .iter()
@@ -674,8 +684,9 @@ pub(crate) fn run_all(
             break;
         }
         progress(i, &t.path);
-        if let Some(why) = held.get(t.path.as_path()) {
-            report.failed.push((t.path.clone(), why.to_string()));
+        let held = held.get(t.path.as_path()).map(|why| why.to_string());
+        if let Some(why) = held.or_else(|| veto(&t.path)) {
+            report.failed.push((t.path.clone(), why));
             after(&t.path, false);
             continue;
         }
@@ -916,11 +927,20 @@ fn delete_one(
         ));
     }
     // what the dialog recorded; without it there is no telling it is the same
-    let Some(rec) = &t.record else {
-        return failed(crate::tr!(
-            "삭제 거부: 항목을 확인한 기록이 없음",
-            "Refused: the item was not recorded when it was confirmed"
-        ));
+    let rec = match &t.record {
+        Ok(rec) => rec,
+        Err(Some(why)) => {
+            return failed(crate::tr!(
+                "삭제 거부: 항목을 확인하지 못함: {why}",
+                "Refused: the item could not be checked: {why}"
+            ));
+        }
+        Err(None) => {
+            return failed(crate::tr!(
+                "삭제 거부: 항목을 확인한 기록이 없음",
+                "Refused: the item was not recorded when it was confirmed"
+            ));
+        }
     };
     // where it really is: the folder that was listed (a folder reached
     // through a link may be home), spelled exactly
@@ -1805,7 +1825,7 @@ mod tests {
         let t = |p: &Path, kind| Target {
             path: p.to_path_buf(),
             kind,
-            record: Some(record_of(p, &Probe::real()).unwrap()),
+            record: Ok(record_of(p, &Probe::real()).unwrap()),
             listing_stale: false,
         };
         let targets = [
@@ -1859,7 +1879,7 @@ mod tests {
         let target = |name: &str, kind| Target {
             path: root.join(name),
             kind,
-            record: Some(record_of(&root.join(name), &Probe::real()).unwrap()),
+            record: Ok(record_of(&root.join(name), &Probe::real()).unwrap()),
             listing_stale: false,
         };
         let targets = [target("f", Kind::File), target("d", Kind::Dir)];
@@ -1879,6 +1899,43 @@ mod tests {
     }
 
     #[test]
+    fn why_an_item_could_not_be_checked_is_told_and_it_stays() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["set up.dmg", "한글 '문서'.txt"] {
+            let path = t.path().join(name);
+            fs::write(&path, "x").unwrap();
+            let target = Target {
+                path: path.clone(),
+                kind: Kind::File,
+                record: Err(Some("액세스가 거부되었습니다. (os error 5)".into())),
+                listing_stale: false,
+            };
+            for (lang, said) in [
+                (crate::i18n::Lang::Ko, "삭제 거부: 항목을 확인하지 못함: "),
+                (
+                    crate::i18n::Lang::En,
+                    "Refused: the item could not be checked: ",
+                ),
+            ] {
+                crate::i18n::with_lang(lang, || {
+                    let done = delete_all(
+                        std::slice::from_ref(&target),
+                        None,
+                        &[],
+                        &|| false,
+                        &mut |_, _| {},
+                    );
+                    assert!(done.deleted.is_empty() && path.exists());
+                    assert_eq!(
+                        done.failed[0].1,
+                        format!("{said}액세스가 거부되었습니다. (os error 5)")
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
     fn a_refusal_of_hdirs_own_is_not_denied() {
         let home = tempdir().unwrap();
         let t = tempdir().unwrap();
@@ -1886,7 +1943,7 @@ mod tests {
         let mut target = Target {
             path: t.path().join("f"),
             kind: Kind::File,
-            record: None,
+            record: Err(None),
             listing_stale: false,
         };
         let r = delete_all(
@@ -1897,7 +1954,7 @@ mod tests {
             &mut |_, _| {},
         );
         assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
-        target.record = Some(record_of(&target.path, &Probe::real()).unwrap());
+        target.record = Ok(record_of(&target.path, &Probe::real()).unwrap());
         target.listing_stale = true;
         let r = delete_all(&[target], Some(home.path()), &[], &|| false, &mut |_, _| {});
         assert!(r.denied.is_empty() && r.failed.len() == 1, "{r:?}");
@@ -1923,7 +1980,7 @@ mod tests {
         Target {
             path: path.to_path_buf(),
             kind,
-            record: record_of(path, &Probe::real()).ok(),
+            record: record_of(path, &Probe::real()).map_err(|e| Some(e.to_string())),
             listing_stale: false,
         }
     }
@@ -3350,7 +3407,7 @@ mod tests {
         };
         // recorded through the same lens, as the dialog would see it
         let target = Target {
-            record: record_of(&bind, &probe).ok(),
+            record: record_of(&bind, &probe).map_err(|e| Some(e.to_string())),
             ..dir(&bind)
         };
         let r = delete_all_with(
@@ -3390,10 +3447,10 @@ mod tests {
             };
             // recorded through the same lens, as the dialog would see it
             let target = Target {
-                record: record_of(&d, &probe).ok(),
+                record: record_of(&d, &probe).map_err(|e| Some(e.to_string())),
                 ..dir(&d)
             };
-            assert!(target.record.is_some());
+            assert!(target.record.is_ok());
             let r = delete_all_with(
                 &[target],
                 Some(&home),
@@ -3478,7 +3535,7 @@ mod tests {
         };
         // the record exists (made before the identities went unreadable)
         let tg = file(&f);
-        assert!(tg.record.is_some());
+        assert!(tg.record.is_ok());
         let r = delete_all_with(
             &[tg],
             Some(home.path()),
@@ -3630,7 +3687,7 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         let (r, _h) = run(&[Target {
-            record: None,
+            record: Err(None),
             ..file(&f)
         }]);
         assert!(r.deleted.is_empty() && f.exists());
@@ -3643,8 +3700,8 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         let mut tg = file(&f);
-        let rec = tg.record.take().unwrap();
-        tg.record = Some(Record {
+        let rec = tg.record.clone().unwrap();
+        tg.record = Ok(Record {
             id: FileId(rec.id.0, rec.id.1 ^ 0xff),
             ..rec
         });
@@ -3654,8 +3711,8 @@ mod tests {
         let d = t.path().join("d");
         tree(&d);
         let mut tg = dir(&d);
-        let rec = tg.record.take().unwrap();
-        tg.record = Some(Record {
+        let rec = tg.record.clone().unwrap();
+        tg.record = Ok(Record {
             id: FileId(rec.id.0 ^ 1, rec.id.1),
             ..rec
         });
@@ -3679,7 +3736,7 @@ mod tests {
         make_dir_link(&current, &r41);
         // the dialog opens on current/data
         let target = file(&current.join("data"));
-        assert!(target.record.is_some());
+        assert!(target.record.is_ok());
         // then `current` is switched to r42
         crate::platform::remove_link(&current).unwrap();
         make_dir_link(&current, &r42);

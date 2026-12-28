@@ -811,7 +811,7 @@ fn a_permanent_delete_opens_it_and_lists_what_went() {
                 path: root.join(n),
                 kind: crate::permdel::Kind::File,
                 record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real())
-                    .ok(),
+                    .map_err(|e| Some(e.to_string())),
                 listing_stale: false,
             })
             .to_vec();
@@ -959,7 +959,8 @@ fn a_failed_line_pushed_out_of_the_window_is_still_in_the_failure_window() {
         .map(|n| crate::permdel::Target {
             path: root.join(n),
             kind: crate::permdel::Kind::File,
-            record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real()).ok(),
+            record: crate::permdel::record_of(&root.join(n), &crate::permdel::Probe::real())
+                .map_err(|e| Some(e.to_string())),
             listing_stale: false,
         })
         .to_vec();

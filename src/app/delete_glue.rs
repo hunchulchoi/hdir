@@ -151,7 +151,7 @@ impl App {
                     PermTarget {
                         path: cwd.join(n),
                         kind,
-                        record: None,
+                        record: Err(None),
                         listing_stale: false,
                     },
                     Listed {
@@ -165,7 +165,27 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        let message = permanent_delete_lines(&targets);
+        self.ask_permanent(targets, listed, cwd, Vec::new(), None);
+    }
+
+    /// The red question of Shift+F8. `listed`: what the user saw of each
+    /// target; `rechecks`: what a cleanup scan saw, if it offered them;
+    /// `first`: said instead of the usual first line.
+    pub(super) fn ask_permanent(
+        &mut self,
+        targets: Vec<PermTarget>,
+        listed: Vec<Listed>,
+        cwd: PathBuf,
+        rechecks: Vec<crate::cleanup::Candidate>,
+        first: Option<String>,
+    ) {
+        self.purge_rechecks = rechecks;
+        self.purge_ready = None;
+        self.purge_despite.clear();
+        let mut message = permanent_delete_lines(&targets);
+        if let Some(first) = first {
+            message[0] = first;
+        }
         self.start_perm_records(&targets, listed);
         self.status = Some(perm_checking_msg());
         self.dialog = Some((
@@ -188,6 +208,99 @@ impl App {
         ));
     }
 
+    /// Keep what the listing shows of `paths`, on their way to the trash.
+    pub(super) fn see_listed(&mut self, paths: &[PathBuf], expect: &[(PathBuf, tasks::Stamp)]) {
+        // (of one that is not listed now, nothing older is taken)
+        for path in paths {
+            self.trash_seen.remove(path);
+        }
+        for (path, stamp) in expect {
+            let kind = match stamp.kind {
+                tasks::SrcKind::File => PermKind::File,
+                tasks::SrcKind::Dir => PermKind::Dir,
+                tasks::SrcKind::Link => PermKind::Link,
+            };
+            let listed = Listed {
+                kind,
+                size: stamp.size,
+                modified: stamp.mtime,
+            };
+            let seen = Seen {
+                listed,
+                offered: None,
+            };
+            self.trash_seen.insert(path.clone(), seen);
+        }
+    }
+
+    /// A move to the trash is over: what stayed because there is no trash
+    /// is asked about once nothing is in the way.
+    pub(super) fn note_no_trash(
+        &mut self,
+        results: &[(PathBuf, Result<(), String>)],
+        job: Option<JobId>,
+    ) {
+        let refused = crate::recycle::no_trash_items(results);
+        let mut items = Vec::new();
+        for (path, _) in results {
+            if let Some(seen) = self.trash_seen.remove(path)
+                && refused.contains(path)
+            {
+                items.push((path.clone(), seen));
+            }
+        }
+        if !items.is_empty() {
+            let offer = self.purge_offer.get_or_insert_default();
+            offer.items.extend(items);
+            offer.jobs.extend(job);
+        }
+    }
+
+    /// Ask, as Shift+F8 does, about the items that have no trash. It waits
+    /// for jobs and for whatever is on the screen.
+    pub(super) fn tick_purge_offer(&mut self) -> bool {
+        let wait = !self.running
+            || self.quitting
+            || self.dialog.is_some()
+            || self.busy()
+            || self.cleanup_delete.is_some()
+            || !self.nothing_in_front();
+        if wait {
+            return false;
+        }
+        let Some(offer) = self.purge_offer.take() else {
+            return false;
+        };
+        let mut rechecks = Vec::new();
+        let (targets, listed): (Vec<PermTarget>, Vec<Listed>) = offer
+            .items
+            .into_iter()
+            .map(|(path, seen)| {
+                rechecks.extend(seen.offered);
+                let target = PermTarget {
+                    path,
+                    kind: seen.listed.kind,
+                    record: Err(None),
+                    listing_stale: false,
+                };
+                (target, seen.listed)
+            })
+            .unzip();
+        let n = targets.len();
+        let first = crate::tr!(
+            "휴지통이 없는 곳이라 {n}개를 휴지통으로 보내지 못했습니다. 영구 삭제할까요? (되돌릴 수 없음)",
+            "{n} item(s) cannot go to the trash here (no trash). Delete them for good? (cannot be undone)"
+        );
+        let cwd = self.active_panel().cwd.clone();
+        // what the trash job said stays on the status line
+        let status = self.status.clone();
+        self.ask_permanent(targets, listed, cwd, rechecks, Some(first));
+        self.status = status;
+        self.purge_ready = Some(self.mono_ms().saturating_add(crate::dialog::SETTLE_MS));
+        self.purge_despite = offer.jobs;
+        true
+    }
+
     /// The `삭제` answer of the red question. The delete goes through the job
     /// line like the others (so Esc, Alt+J and the quit question see it), but
     /// only when nothing else runs or waits, and it must start at once: a
@@ -202,6 +315,7 @@ impl App {
         let from = sources_label(&paths);
         let to = crate::i18n::t("영구 삭제", "Delete for good").to_string();
         let what = What::Purge(DeleteSpec {
+            recheck: std::mem::take(&mut self.purge_rechecks),
             targets,
             home: self.home_dir.clone(),
             system: self.system_dirs.clone(),
@@ -247,7 +361,7 @@ impl App {
                 .iter()
                 .map(|p| {
                     (
-                        crate::permdel::record_of(p, &probe).ok(),
+                        crate::permdel::record_of(p, &probe).map_err(|e| Some(e.to_string())),
                         Listed::of_disk(p),
                     )
                 })

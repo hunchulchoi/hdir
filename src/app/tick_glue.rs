@@ -80,6 +80,7 @@ impl App {
             | self.tick_git()
             | self.tick_git_write()
             | self.tick_cleanup()
+            | self.tick_purge_offer()
             | self.tick_update()
             | self.tick_hints()
             | self.tick_shell()
@@ -249,6 +250,7 @@ impl App {
                     .collect();
                 let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
                 self.follow_removed(None, &asked);
+                self.note_no_trash(&results, queued);
                 let ok = done.len();
                 let first = failed
                     .first()

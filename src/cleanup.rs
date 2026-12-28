@@ -136,6 +136,13 @@ pub struct Candidate {
     kept: Option<Kept>,
 }
 
+impl Candidate {
+    /// A folder, when the scan looked at it.
+    pub fn is_dir(&self) -> bool {
+        self.seen.is_dir
+    }
+}
+
 /// The copy of a candidate that is not offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kept {
@@ -1042,6 +1049,20 @@ pub enum Stale {
     /// Reading it now would download it.
     CloudOnly,
     Cancelled,
+}
+
+impl Stale {
+    pub fn text(&self) -> &'static str {
+        match self {
+            Stale::Gone => t("이미 없음", "already gone"),
+            Stale::Changed => t("그 뒤에 바뀜", "changed since"),
+            Stale::KeptGone => t("남길 파일이 없음", "the kept file is gone"),
+            Stale::KeptChanged => t("남길 파일이 바뀜", "the kept file changed"),
+            Stale::FolderGone => t("푼 폴더가 달라짐", "the unpacked folder differs"),
+            Stale::CloudOnly => t("클라우드에만 있음", "only in the cloud"),
+            Stale::Cancelled => t("취소함", "cancelled"),
+        }
+    }
 }
 
 /// The state of `path` now. `newest`: the time of a folder is that of the
