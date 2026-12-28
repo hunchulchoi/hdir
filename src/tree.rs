@@ -2861,6 +2861,7 @@ fn render_inside(
         spots::note_stops(inner, tree.scroll, cur, rows.len(), stops);
     }
     let w = inner.width as usize;
+    let cursor_style = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
@@ -2882,10 +2883,8 @@ fn render_inside(
                 }
                 _ => starred_row_text(r, icons, favorite),
             };
-            let text = crate::ui::fit_width(&text, w);
-            let style = if i == cur && here {
-                Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
-            } else if favorite && text.contains(MARK) {
+            let fitted = crate::ui::fit_width(&text, w);
+            let row_style = if favorite && fitted.contains(MARK) {
                 base.fg(theme.favorite)
             } else {
                 match r.kind {
@@ -2900,10 +2899,94 @@ fn render_inside(
                     RowKind::Place => base.fg(theme.dir),
                 }
             };
-            Line::styled(text, style)
+            if i == cur && here {
+                if let RowKind::Folder {
+                    expanded,
+                    link,
+                    empty,
+                } = r.kind
+                {
+                    let lead =
+                        format!("{}{}", prefix(r), folder_mark(expanded, link, empty, icons));
+                    let star = if favorite { MARK } else { "" };
+                    let label = format!("{star}{}", r.name);
+                    folder_cursor_line(&lead, &label, w, row_style, cursor_style)
+                } else {
+                    Line::styled(fitted, cursor_style)
+                }
+            } else {
+                Line::styled(fitted, row_style)
+            }
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
+}
+
+/// Truncate `s` to at most `max_w` display columns without splitting a wide
+/// character, returning `(slice, used_columns)`.
+fn take_width(s: &str, max_w: usize) -> (&str, usize) {
+    let mut used = 0;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw > max_w {
+            break;
+        }
+        used += cw;
+        end = i + c.len_utf8();
+    }
+    (&s[..end], used)
+}
+
+/// MDIR III (MCD) style folder highlight: keep connector lines and folder mark
+/// in `row_style`, highlight only `label` (`★` + folder name) without trailing
+/// blanks to the right edge. When nothing of `label` fits within `w`, highlight
+/// the last cell(s) of the row so the cursor stays visible at every width.
+fn folder_cursor_line(
+    lead: &str,
+    label: &str,
+    w: usize,
+    row_style: ratatui::style::Style,
+    cursor_style: ratatui::style::Style,
+) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+    use unicode_width::UnicodeWidthStr;
+    if w == 0 {
+        return Line::raw("");
+    }
+    let lead_w = lead.width();
+    if lead_w < w {
+        let (shown, shown_w) = take_width(label, w - lead_w);
+        if shown_w > 0 {
+            return Line::from(vec![
+                Span::styled(lead.to_string(), row_style),
+                Span::styled(shown.to_string(), cursor_style),
+            ]);
+        }
+    }
+    // Nothing of `label` fit (prefix >= width, empty label, or first wide char
+    // cut at the right edge): keep the cursor visible on the last cell(s).
+    let full = format!("{lead}{label}");
+    let (vis, vis_w) = take_width(&full, w);
+    if vis_w < w {
+        let mut spans = Vec::with_capacity(2);
+        if !vis.is_empty() {
+            spans.push(Span::styled(vis.to_string(), row_style));
+        }
+        spans.push(Span::styled(" ".repeat(w - vis_w), cursor_style));
+        return Line::from(spans);
+    }
+    let split = vis
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) > 0)
+        .map_or(0, |(i, _)| i);
+    let mut spans = Vec::with_capacity(2);
+    if split > 0 {
+        spans.push(Span::styled(vis[..split].to_string(), row_style));
+    }
+    spans.push(Span::styled(vis[split..].to_string(), cursor_style));
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -5214,6 +5297,228 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (5, 2), (3, 10)] {
             draw(&mut t, w, h);
         }
+    }
+
+    #[test]
+    fn folder_cursor_highlights_only_the_label_and_keeps_row_color_on_connectors() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = tree();
+        // Start folder `/home/me` (`title` color on connector+mark, cursor on `me`)
+        // Row 3: "││ ├─[-] me                  │"
+        // x=1..9 is "│ ├─[-] " (lead), x=9..11 is "me", x=11..29 is trailing spaces
+        let b = draw(&mut t, 30, 9);
+        for x in 1..9 {
+            assert_eq!(
+                b[(x, 3)].bg,
+                theme.bg,
+                "lead cell x={x} must not have cursor_bg"
+            );
+            assert_eq!(
+                b[(x, 3)].fg,
+                theme.title,
+                "start folder lead x={x} must keep title color"
+            );
+        }
+        for x in 9..11 {
+            assert_eq!(b[(x, 3)].bg, theme.cursor_bg, "label cell x={x}");
+            assert_eq!(b[(x, 3)].fg, theme.cursor_fg, "label cell x={x}");
+        }
+        for x in 11..29 {
+            assert_eq!(
+                b[(x, 3)].bg,
+                theme.bg,
+                "trailing cell x={x} must not have cursor_bg"
+            );
+        }
+
+        // Plain dir `usr` (`dir` color on connector+mark, cursor on `usr`)
+        t.end();
+        let b = draw(&mut t, 30, 9);
+        // Row 6: "│└─[+] usr                   │" -> lead x=1..7, label x=7..10, tail x=10..29
+        for x in 1..7 {
+            assert_eq!(b[(x, 6)].bg, theme.bg, "dir lead x={x}");
+            assert_eq!(b[(x, 6)].fg, theme.dir, "dir lead x={x} keeps dir color");
+        }
+        for x in 7..10 {
+            assert_eq!(b[(x, 6)].bg, theme.cursor_bg, "dir label x={x}");
+            assert_eq!(b[(x, 6)].fg, theme.cursor_fg, "dir label x={x}");
+        }
+        for x in 10..29 {
+            assert_eq!(b[(x, 6)].bg, theme.bg, "dir tail x={x}");
+        }
+
+        // Favorite folder keeps favorite color on connector+mark, cursor on ★+name
+        let favs =
+            crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::dir("/usr", None)]);
+        t.favorites = favs.marks();
+        let b = draw(&mut t, 30, 9);
+        // "│└─[+] ★usr                  │" -> lead x=1..7, label x=7..11, tail x=11..29
+        for x in 1..7 {
+            assert_eq!(b[(x, 6)].bg, theme.bg, "fav lead x={x}");
+            assert_eq!(
+                b[(x, 6)].fg,
+                theme.favorite,
+                "fav lead x={x} keeps favorite color"
+            );
+        }
+        for x in 7..11 {
+            assert_eq!(b[(x, 6)].bg, theme.cursor_bg, "fav label x={x}");
+        }
+        for x in 11..29 {
+            assert_eq!(b[(x, 6)].bg, theme.bg, "fav tail x={x}");
+        }
+
+        // Symlink folder keeps symlink color on connector+mark
+        let mut tl = TreeView::new(Path::new("/"));
+        tl.wanted();
+        tl.loaded(
+            Path::new("/"),
+            Ok(vec![Sub {
+                name: "lnk".into(),
+                path: PathBuf::from("/lnk"),
+                link: true,
+            }]),
+        );
+        tl.move_by(1); // cursor on /lnk
+        let b = draw(&mut tl, 30, 6);
+        // Row 2: "│└─ →  lnk                   │" -> lead x=1..7, label x=7..10, tail x=10..29
+        for x in 1..7 {
+            assert_eq!(b[(x, 2)].bg, theme.bg, "symlink lead x={x}");
+            assert_eq!(b[(x, 2)].fg, theme.symlink, "symlink lead x={x}");
+        }
+        for x in 7..10 {
+            assert_eq!(b[(x, 2)].bg, theme.cursor_bg, "symlink label x={x}");
+        }
+        for x in 10..29 {
+            assert_eq!(b[(x, 2)].bg, theme.bg, "symlink tail x={x}");
+        }
+    }
+
+    #[test]
+    fn folder_cursor_works_with_boxes_with_search_and_keeps_place_rows_full_width() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = tree();
+        t.set_places(&[(PathBuf::from("/usr"), None)], &[]);
+
+        // 1. With boxes (wide screen): tree pane highlights label only, not full row
+        let b = draw(&mut t, 90, 16);
+        // Find the row with `me` in the right (tree) box
+        let rows = text_rows(&b);
+        let y = rows.iter().position(|r| r.contains("├─[-] me")).unwrap() as u16;
+        let cur_xs: Vec<u16> = (0..90)
+            .filter(|&x| b[(x, y)].bg == theme.cursor_bg)
+            .collect();
+        assert_eq!(
+            cur_xs.len(),
+            2,
+            "only 'me' (2 cells) highlighted: {cur_xs:?}"
+        );
+        assert_eq!(b[(cur_xs[0], y)].symbol(), "m");
+        assert_eq!(b[(cur_xs[1], y)].symbol(), "e");
+
+        // 2. Narrow mode (no boxes): Place row stays full-width highlighted
+        t.enter_part(Part::Favorites);
+        let b_narrow = draw(&mut t, 40, 10);
+        let y_place = (1..9u16)
+            .find(|&y| (1..39u16).any(|x| b_narrow[(x, y)].bg == theme.cursor_bg))
+            .expect("place row must be highlighted");
+        assert_eq!(
+            b_narrow[(38, y_place)].bg,
+            theme.cursor_bg,
+            "Place row in narrow mode stays full width"
+        );
+
+        // 3. With search open (split view): tree pane highlights label only, hits stay full width
+        t.enter_part(Part::Tree);
+        t.search_open();
+        t.search_edit(|s, c| {
+            s.push_str("usr");
+            *c = 3;
+        });
+        let b_search = draw(&mut t, 100, 16);
+        let srows = text_rows(&b_search);
+        let y_usr = srows.iter().position(|r| r.contains("└─[+] usr")).unwrap() as u16;
+        // Count highlighted cells inside the left half of the tree pane
+        let left_cur: Vec<u16> = (31..65)
+            .filter(|&x| b_search[(x, y_usr)].bg == theme.cursor_bg)
+            .collect();
+        assert_eq!(
+            left_cur.len(),
+            3,
+            "tree pane highlights only 'usr' (3 cells) with search open: {left_cur:?}"
+        );
+    }
+
+    #[test]
+    fn folder_cursor_is_visible_at_width_1_deep_prefix_cut_hangul_and_blank_name() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let has_cursor = |b: &ratatui::buffer::Buffer, y: u16| {
+            (0..b.area.width).any(|x| b[(x, y)].bg == theme.cursor_bg)
+        };
+
+        // 1. Width 1 (inner width 1 => total box width 3)
+        let mut t = tree();
+        let b1 = draw(&mut t, 3, 9);
+        assert!(
+            (1..8u16).any(|y| has_cursor(&b1, y)),
+            "cursor must be visible at inner width 1"
+        );
+
+        // 2. Prefix wider than row (deep folder, inner width 6 => total width 8)
+        let mut td = TreeView::new(Path::new("/a/b/c/d/e"));
+        td.wanted();
+        td.loaded(Path::new("/"), Ok(vec![sub("/", "a")]));
+        td.loaded(Path::new("/a"), Ok(vec![sub("/a", "b")]));
+        td.loaded(Path::new("/a/b"), Ok(vec![sub("/a/b", "c")]));
+        td.loaded(Path::new("/a/b/c"), Ok(vec![sub("/a/b/c", "d")]));
+        td.loaded(Path::new("/a/b/c/d"), Ok(vec![sub("/a/b/c/d", "e")]));
+        td.loaded(Path::new("/a/b/c/d/e"), Ok(vec![]));
+        let bd = draw(&mut td, 8, 10);
+        let y_e = 6u16; // row for `e`
+        assert!(
+            has_cursor(&bd, y_e),
+            "cursor must be visible when prefix > width"
+        );
+        assert_eq!(
+            bd[(6, y_e)].bg,
+            theme.cursor_bg,
+            "last inner cell highlighted when prefix exceeds width"
+        );
+        assert_eq!(
+            bd[(1, y_e)].bg,
+            theme.bg,
+            "earlier prefix cells stay unhighlighted"
+        );
+
+        // 3. Wide (Hangul) letter cut at right edge:
+        // "└─[+] " is 6 cells; at inner width 7 (total 9), 1 cell remains so '한' (width 2) is cut.
+        // At inner width 9 (total 11), 3 cells remain so '한' (2) fits and '글' is cut.
+        let mut th = TreeView::new(Path::new("/"));
+        th.wanted();
+        th.loaded(Path::new("/"), Ok(vec![sub("/", "한글")]));
+        th.move_by(1); // cursor on /한글
+        let bh_cut = draw(&mut th, 9, 6);
+        assert!(
+            has_cursor(&bh_cut, 2),
+            "cursor must be visible when first Hangul char is cut at edge"
+        );
+        let bh_one = draw(&mut th, 11, 6);
+        // x=1..7 is "└─[+] ", x=7..9 is "한", x=9 is unhighlighted trailing cell
+        assert_eq!(bh_one[(7, 2)].bg, theme.cursor_bg);
+        assert_eq!(bh_one[(9, 2)].bg, theme.bg);
+
+        // 4. Empty-looking name (blanks only "   ")
+        let mut tb = TreeView::new(Path::new("/"));
+        tb.wanted();
+        tb.loaded(Path::new("/"), Ok(vec![sub("/", "   ")]));
+        tb.move_by(1); // cursor on "/   "
+        let bb = draw(&mut tb, 20, 6);
+        // x=1..7 is "└─[+] ", x=7..10 is "   ", x=10..19 is trailing space
+        assert_eq!(bb[(6, 2)].bg, theme.bg);
+        for x in 7..10 {
+            assert_eq!(bb[(x, 2)].bg, theme.cursor_bg, "blank name cell x={x}");
+        }
+        assert_eq!(bb[(10, 2)].bg, theme.bg);
     }
 
     #[test]
