@@ -20,6 +20,7 @@ use crate::cron_sys::{
 };
 use crate::docker::OUTPUT_CAP;
 use crate::docker_run::run_capped;
+use crate::file_lock::FileLock;
 use crate::monitor_remote::run_bounded;
 use crate::services::{Mode, remote_script};
 use crate::session::{CmdOutput, RemoteSession, run_through_files};
@@ -662,15 +663,15 @@ fn lock_path(dir: &Path, target: Option<&str>) -> PathBuf {
     dir.join(name)
 }
 
-/// Held for a whole write, so that two hdir take turns. It is let go when the
-/// file is closed. `crontab -e` knows nothing of it. Another's is waited for
+/// Held for a whole write, so that two hdir take turns. It is let go when it
+/// is dropped. `crontab -e` knows nothing of it. Another's is waited for
 /// as long as `wait`, on the write thread.
 fn lock(
     dir: &Path,
     target: Option<&str>,
     wait: Duration,
     cancel: &AtomicBool,
-) -> Result<std::fs::File, WriteError> {
+) -> Result<FileLock, WriteError> {
     let failed = |why: String| WriteError::Lock(why);
     crate::config::make_cache_dir(dir).map_err(failed)?;
     let mut options = std::fs::OpenOptions::new();
@@ -682,6 +683,7 @@ fn lock(
     }
     let file = options
         .open(lock_path(dir, target))
+        .map(FileLock::new)
         .map_err(|e| failed(e.to_string()))?;
     let start = Instant::now();
     loop {
@@ -2263,22 +2265,36 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn a_held_lock_stops_only_writes_of_the_same_crontab() {
+    fn a_program_that_is_just_starting_does_not_keep_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let on = |host: Option<&str>| {
+        let held = lock(dir.path(), None, Duration::ZERO, &NO).unwrap();
+        let start = crate::testutil::HeldStart::new();
+        drop(held);
+        let again = lock(dir.path(), None, Duration::ZERO, &NO);
+        drop(start);
+        assert!(again.is_ok(), "{again:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_lock_stops_only_writes_of_the_same_crontab() {
+        let on = |dir: &Path, host: Option<&str>| {
             let f = Fake::with("x\n");
             {
                 let mut s = f.state.lock().unwrap();
                 s.host = host.map(String::from);
                 s.lock_wait = Some(Duration::from_millis(100));
             }
-            put(&f, dir.path(), "x\n", "y\n", false)
+            put(&f, dir, "x\n", "y\n", false)
         };
         for held in [None, Some("a")] {
+            // (a folder of its own: a program that another test is starting
+            // may still have a copy of the file locked in the round before)
+            let dir = tempfile::tempdir().unwrap();
             let file = std::fs::File::create(lock_path(dir.path(), held)).unwrap();
             file.lock().unwrap();
             for host in [None, Some("a"), Some("b")] {
-                let got = on(host);
+                let got = on(dir.path(), host);
                 if host == held {
                     assert_eq!(got.unwrap_err(), WriteError::Busy, "{held:?} {host:?}");
                 } else {

@@ -68,6 +68,7 @@ pub mod favmark;
 pub mod favsync;
 pub mod feed;
 pub mod fetcher;
+pub mod file_lock;
 pub mod filter_complete;
 pub mod follow;
 pub mod follow_remote;

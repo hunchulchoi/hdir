@@ -929,3 +929,14 @@ fn an_answer_is_kept_while_another_one_reads_the_file() {
     let kept = std::fs::read_to_string(&file).unwrap();
     assert_eq!(kept, format!("{} 0.1.3\n", u64::MAX));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_just_starting_does_not_keep_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = alone(&dir.path().join("f"), crate::testutil::HeldStart::new);
+    let file = std::fs::File::open(dir.path().join("f.lock")).unwrap();
+    let again = file.try_lock();
+    drop(start);
+    assert!(again.is_ok(), "{again:?}");
+}

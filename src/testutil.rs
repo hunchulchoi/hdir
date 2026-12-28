@@ -310,6 +310,71 @@ pub fn session_mode(cmd: Arc<FakeCmd>, mode: ScpMode) -> Arc<RemoteSession> {
     ))
 }
 
+/// A program that has been forked and does not come to its `exec` until this
+/// is dropped: until then it has a copy of every file that was open. Hold it
+/// for a few lines only, since the files of the other tests are among them.
+#[cfg(unix)]
+pub struct HeldStart {
+    go: std::io::PipeWriter,
+    starter: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl HeldStart {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let (mut forked, tell) = std::io::pipe().unwrap();
+        let (wait, go) = std::io::pipe().unwrap();
+        let go_fd = go.as_raw_fd();
+        // (`spawn` returns after the `exec` only)
+        let starter = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("true");
+            // SAFETY: only `alarm`, `close`, `write` and `read` are called
+            // between fork and exec, on descriptors that are open there, and
+            // `errno` is read; nothing allocates or takes a lock.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut byte = [0u8];
+                    // when the test process dies, `read` ends: its own copy
+                    // is closed. (another held start may have one: then the
+                    // alarm ends this)
+                    libc::alarm(600);
+                    libc::close(go_fd);
+                    libc::write(tell.as_raw_fd(), byte.as_ptr().cast(), 1);
+                    while libc::read(wait.as_raw_fd(), byte.as_mut_ptr().cast(), 1) < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                    Ok(())
+                });
+            }
+            let _ = cmd.status();
+        });
+        // (made first: a failure below lets the program go as well)
+        let held = Self {
+            go,
+            starter: Some(starter),
+        };
+        forked.read_exact(&mut [0]).expect("nothing was started");
+        held
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldStart {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        // a byte, not the close alone: another held start may have a copy
+        let _ = self.go.write_all(&[1]);
+        if let Some(starter) = self.starter.take() {
+            let _ = starter.join();
+        }
+    }
+}
+
 /// Write a script that a test then runs. A child process writes it, because
 /// a file this process has open for writing can't be run on Linux ("text
 /// file busy"), and closing it first isn't enough: a program another test
