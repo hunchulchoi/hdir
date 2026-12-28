@@ -58,6 +58,14 @@ impl App {
             || self.splash.is_some()
     }
 
+    /// Is the directory tree's drive/volume picker open over the tree?
+    pub(super) fn tree_menu_open(&self) -> bool {
+        matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::TreeDrives { .. })
+        )
+    }
+
     /// The keymap context the next key is looked up in, in the order
     /// `handle_key_inner` gives the keys; `None` where the keys are not
     /// looked up in a table (the palette and the other boxes, the panes).
@@ -78,6 +86,9 @@ impl App {
             || self.props.open.is_some()
         {
             return None;
+        }
+        if self.tree_menu_open() {
+            return Some(Context::Menu);
         }
         if self.tree.is_some() {
             return Some(Context::Tree);

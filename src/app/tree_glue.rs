@@ -42,6 +42,7 @@ impl App {
         // what an earlier tree still waits for is no longer wanted
         self.tree_queue.clear();
         self.cancel_tree_sync();
+        self.places.tree_wanted = false;
         self.tree_note = None;
         let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
         self.track_history();
@@ -430,6 +431,7 @@ impl App {
         self.tree_gen += 1;
         self.tree_queue.clear();
         self.cancel_tree_sync();
+        self.places.tree_wanted = false;
         self.tree_note = None;
     }
 

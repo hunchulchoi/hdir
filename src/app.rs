@@ -801,7 +801,10 @@ pub struct OpenMenu {
 
 impl OpenMenu {
     fn filters_by_typing(&self) -> bool {
-        matches!(self.kind, MenuKind::Location { .. })
+        matches!(
+            self.kind,
+            MenuKind::Location { .. } | MenuKind::TreeDrives { .. }
+        )
     }
 }
 

@@ -192,6 +192,9 @@ impl App {
         if self.props.open.is_some() {
             return true;
         }
+        if self.tree_menu_open() {
+            return false;
+        }
         if let Some(tree) = &self.tree {
             return !tree.search_active();
         }

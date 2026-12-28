@@ -65,6 +65,9 @@ pub(super) struct Places {
     info: HashMap<PathBuf, Info>,
     /// Volume names asked for (Windows): kept, a volume keeps its name.
     names: HashMap<PathBuf, String>,
+    /// The user pressed `u` in the directory tree before the mount list had
+    /// arrived: open the picker (or show the no-other-drives note) once it does.
+    pub(super) tree_wanted: bool,
     /// How often the rows of the list were built.
     #[cfg(test)]
     pub(super) builds: std::cell::Cell<usize>,
@@ -88,6 +91,7 @@ impl Default for Places {
             asking: HashMap::new(),
             info: HashMap::new(),
             names: HashMap::new(),
+            tree_wanted: false,
             #[cfg(test)]
             builds: Default::default(),
             #[cfg(test)]
@@ -240,16 +244,31 @@ impl App {
     }
 
     /// Open the drive/volume picker inside the directory tree (drives only, no
-    /// servers). With only one drive, informs the user instead of opening a
-    /// list of one.
+    /// servers). When at most one drive is known and a background mount-list
+    /// read is under way (typical on first `u` on macOS/Linux), waits for that
+    /// read and opens the picker when it arrives; with only one drive once
+    /// known, informs the user instead of opening a list of one.
     pub(super) fn open_tree_drives_menu(&mut self) {
         self.places.info.clear();
         self.tree_note = None;
         self.read_drive_list();
-        if self.drives.len() <= 1 {
-            self.tree_note = Some(crate::i18n::t("다른 드라이브가 없음", "No other drives").into());
+        if self.drives.len() >= 2 {
+            self.places.tree_wanted = false;
+            self.open_tree_drives_menu_now();
             return;
         }
+        if self.places.list.is_some() {
+            self.places.tree_wanted = true;
+            self.tree_note =
+                Some(crate::i18n::t("드라이브 목록을 읽는 중…", "Reading the drives…").into());
+            return;
+        }
+        self.places.tree_wanted = false;
+        self.tree_note = Some(crate::i18n::t("다른 드라이브가 없음", "No other drives").into());
+    }
+
+    fn open_tree_drives_menu_now(&mut self) {
+        self.tree_note = None;
         let current = self.tree.as_ref().and_then(|t| {
             self.drives
                 .iter()
@@ -457,11 +476,13 @@ impl App {
             Some(MenuKind::Location { .. } | MenuKind::TreeDrives { .. })
         );
         let mut came = false;
+        let mut list_finished = false;
         if let Some((rx, _)) = &self.places.list {
             match rx.try_recv() {
                 Ok(drives) => {
                     self.places.list = None;
                     came = true;
+                    list_finished = true;
                     if let Some(drives) = drives {
                         self.places.forget_gone(&drives);
                         self.drives = drives;
@@ -470,8 +491,27 @@ impl App {
                         self.ask_drives();
                     }
                 }
-                Err(TryRecvError::Disconnected) => self.places.list = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.places.list = None;
+                    list_finished = true;
+                }
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut tree_changed = false;
+        if list_finished && self.places.tree_wanted {
+            self.places.tree_wanted = false;
+            let ready = self.dispatch_context() == Some(Context::Tree)
+                && self.tree.as_ref().is_some_and(|t| !t.search_active());
+            if ready {
+                if self.drives.len() >= 2 {
+                    self.open_tree_drives_menu_now();
+                    self.ask_drives();
+                } else {
+                    self.tree_note =
+                        Some(crate::i18n::t("다른 드라이브가 없음", "No other drives").into());
+                }
+                tree_changed = true;
             }
         }
         if let Some((rx, _)) = &self.places.hosts {
@@ -514,6 +554,7 @@ impl App {
             }
             _ => false,
         };
-        (came || self.menu.as_ref().is_some_and(stale)) && self.refresh_location_menu(None)
+        tree_changed
+            || ((came || self.menu.as_ref().is_some_and(stale)) && self.refresh_location_menu(None))
     }
 }

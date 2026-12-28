@@ -243,6 +243,7 @@ impl App {
             return;
         }
         self.held_no = None;
+        self.places.tree_wanted = false;
         if self.side_closer_held(key.code) {
             return;
         }
@@ -327,10 +328,7 @@ impl App {
             self.props.handle_key(&key, toggle);
             return;
         }
-        if matches!(
-            self.menu.as_ref().map(|m| &m.kind),
-            Some(MenuKind::TreeDrives { .. })
-        ) {
+        if self.tree_menu_open() {
             self.handle_menu_key(key);
             return;
         }

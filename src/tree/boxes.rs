@@ -332,6 +332,7 @@ impl TreeView {
                 .collect();
             let new_root = ch.first().cloned().unwrap_or_else(|| drive_root.clone());
             self.root = new_root;
+            self.start = drive_root.clone();
             self.expanded = ch.iter().cloned().collect();
             self.children.clear();
             self.ways.clear();
@@ -1013,11 +1014,26 @@ mod tests {
         let other = PathBuf::from("other_drive_root");
         let reads = t.go_to_drive(other.clone());
         assert_eq!(t.root, other);
+        assert_eq!(t.start, other);
         assert_eq!(t.cursor, other);
         assert!(!t.search_active());
         assert!(t.has_places(), "favorites and recent must be preserved");
         assert_eq!(reads, vec![other.clone()]);
         assert!(!t.children.contains_key(Path::new("/")));
         assert!(matches!(t.children.get(&other), Some(Children::Loading)));
+
+        // Operations on the new root stay on it and never pull in the old drive.
+        t.loaded(&other, Ok(vec![sub(&other.to_string_lossy(), "sub")]));
+        t.home();
+        assert_eq!(t.cursor, other);
+        assert!(
+            t.rows()
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Folder { .. }))
+                .all(|r| !r.path.starts_with("/home")),
+            "folder rows after cross-root switch must not include old drive"
+        );
+        t.collapse_all();
+        assert_eq!(t.cursor, other);
     }
 }
