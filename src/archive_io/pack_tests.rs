@@ -152,6 +152,33 @@ fn a_tar_source_that_shrinks_while_it_is_read_is_an_error() {
     assert_eq!(names(t.path()), ["a", "b", "c"]);
 }
 
+/// On a thread of its own: one that does not stop is a failure, not a test
+/// that never ends.
+#[test]
+fn a_cancel_in_the_middle_of_a_file_ends_and_leaves_nothing() {
+    use std::sync::mpsc;
+    for kind in [Kind::Zip, Kind::TarGz, Kind::SevenZ] {
+        let t = tempfile::tempdir().unwrap();
+        let sources = three(t.path());
+        let dest = t.path().join("out");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let r = create_archive(&dest, &sources, kind, false, &cancel, |name, _| {
+                if name == "b" {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{kind:?} goes on"));
+        assert_eq!(r, Ok(None), "{kind:?}");
+        assert_eq!(names(t.path()), ["a", "b", "c"], "{kind:?}");
+    }
+}
+
 #[test]
 fn a_file_that_changed_before_its_turn_is_stored_as_it_is_then() {
     for kind in [Kind::Zip, Kind::TarGz] {

@@ -1916,7 +1916,8 @@ impl<R: Read> Read for CancelReader<'_, R> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 self.cancelled = true;
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                // (not `Interrupted`: `io::copy` would try again for ever)
+                return Err(io::Error::other("cancelled"));
             }
             match self.inner.read(buf) {
                 Ok(n) => {
