@@ -36,7 +36,8 @@ fn contents(path: &Path, kind: Kind) -> Vec<(String, Vec<u8>)> {
         for i in 0..z.len() {
             let mut f = z.by_index(i).unwrap();
             if f.is_file() {
-                add(f.name().to_string(), &mut f);
+                let name = f.name().unwrap().into_owned();
+                add(name, &mut f);
             }
         }
     } else {
