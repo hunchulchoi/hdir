@@ -2,6 +2,7 @@
 //! permissions are in `perm_glue.rs`.
 
 use super::*;
+use std::collections::HashSet;
 
 fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     // the warning first with the total (a short terminal drops lines from
@@ -234,12 +235,13 @@ impl App {
     }
 
     /// A move to the trash is over: what stayed because there is no trash
-    /// is asked about once nothing is in the way.
+    /// is asked about once nothing is in the way. Returns those, which the
+    /// failure report leaves to the question.
     pub(super) fn note_no_trash(
         &mut self,
         results: &[(PathBuf, Result<(), String>)],
         job: Option<JobId>,
-    ) {
+    ) -> HashSet<PathBuf> {
         let refused = crate::recycle::no_trash_items(results);
         let mut items = Vec::new();
         for (path, _) in results {
@@ -249,11 +251,17 @@ impl App {
                 items.push((path.clone(), seen));
             }
         }
+        // (on the way out no question comes: they are reported)
+        if !self.running || self.quitting {
+            return HashSet::new();
+        }
+        let asked = items.iter().map(|(path, _)| path.clone()).collect();
         if !items.is_empty() {
             let offer = self.purge_offer.get_or_insert_default();
             offer.items.extend(items);
             offer.jobs.extend(job);
         }
+        asked
     }
 
     /// Ask, as Shift+F8 does, about the items that have no trash. It waits

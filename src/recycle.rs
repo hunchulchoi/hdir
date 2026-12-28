@@ -646,7 +646,8 @@ mod win {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(t("드라이브 전체임", "a whole drive").into());
         };
-        let path = folder.canonicalize().map_err(|e| e.to_string())?.join(name);
+        let folder = crate::permdel::final_path(folder).map_err(|e| e.to_string())?;
+        let path = folder.join(name);
         // (the Shell would take the look-alike)
         crate::platform::plain_only(&path)?;
         if path.to_str().is_none() {

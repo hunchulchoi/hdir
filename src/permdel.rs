@@ -380,11 +380,67 @@ fn misread(path: &Path) -> bool {
     }
 }
 
+/// The answer of a Windows call that fills a buffer of wide characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wide_answer(mut call: impl FnMut(&mut [u16]) -> io::Result<usize>) -> io::Result<Vec<u16>> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // the length without the NUL when it fits, else the room it wants
+        let n = call(&mut buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(n.max(buf.len() + 1), 0);
+    }
+}
+
+/// Where the folder `dir` really is: links followed, spelled as
+/// `canonicalize` spells it.
+#[cfg(not(windows))]
+pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(dir)
+}
+
+/// Where the folder `dir` really is: links followed, spelled as
+/// `canonicalize` spells it (`\\?\C:\…`, `\\?\UNC\server\share\…`). Not by
+/// that: its open asks for no access at all, which some file servers refuse.
+#[cfg(windows)]
+pub fn final_path(dir: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFinalPathNameByHandleW,
+        VOLUME_NAME_DOS,
+    };
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    let wide = wide_answer(|buf| {
+        let room = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: a live handle, and `buf` holds `room` wide characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), room, VOLUME_NAME_DOS)
+        };
+        match n {
+            0 => Err(io::Error::last_os_error()),
+            n => Ok(n as usize),
+        }
+    })?;
+    Ok(std::ffi::OsString::from_wide(&wide).into())
+}
+
 /// The folder part of `path` resolved through links, plus its own name: where
 /// the item physically is, without following the item itself if it is a link.
 fn physical(path: &Path) -> io::Result<PathBuf> {
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(fs::canonicalize(exact(parent)?)?.join(name)),
+        (Some(parent), Some(name)) => Ok(final_path(&exact(parent)?)?.join(name)),
         _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
     }
 }
@@ -1896,6 +1952,66 @@ mod tests {
         for (_, why) in &r.failed {
             assert!(why.contains("Get Info"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_wide_answer_is_asked_again_until_it_fits() {
+        for len in [0usize, 5, 259, 260, 261, 4000] {
+            let want: Vec<u16> = (0..len).map(|i| b'a' as u16 + (i % 26) as u16).collect();
+            let mut calls = 0;
+            let got = wide_answer(|buf| {
+                calls += 1;
+                // as Windows does: the length without the NUL when it fits,
+                // else the room it wants, NUL included
+                if want.len() < buf.len() {
+                    buf[..want.len()].copy_from_slice(&want);
+                    Ok(want.len())
+                } else {
+                    Ok(want.len() + 1)
+                }
+            });
+            if len == 0 {
+                // nothing at all is no path
+                assert!(got.is_err());
+            } else {
+                assert_eq!(got.unwrap(), want, "{len}");
+                assert_eq!(calls, if len < 260 { 1 } else { 2 }, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_answer_that_grows_between_the_calls_is_asked_once_more() {
+        let mut wants = [300usize, 700, 700].into_iter();
+        let got = wide_answer(|buf| {
+            let len = wants.next().unwrap();
+            if len < buf.len() {
+                buf[..len].fill(7);
+                Ok(len)
+            } else {
+                Ok(len + 1)
+            }
+        });
+        assert_eq!(got.unwrap(), vec![7u16; 700]);
+    }
+
+    #[test]
+    fn a_wide_call_that_fails_says_why() {
+        let got = wide_answer(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// The records keep the form that `canonicalize` gives (on Windows it is
+    /// our own open and `GetFinalPathNameByHandleW`).
+    #[test]
+    fn the_final_path_is_what_canonicalize_gives() {
+        let t = tempfile::tempdir().unwrap();
+        let sub = t.path().join("한글 폴더");
+        fs::create_dir(&sub).unwrap();
+        for dir in [t.path(), &sub] {
+            assert_eq!(final_path(dir).unwrap(), fs::canonicalize(dir).unwrap());
+        }
+        assert!(final_path(&t.path().join("none")).is_err());
     }
 
     #[test]

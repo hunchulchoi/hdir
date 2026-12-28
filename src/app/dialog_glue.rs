@@ -429,6 +429,17 @@ impl App {
         let Some((_, action)) = self.dialog.take() else {
             return;
         };
+        // no to the question nobody asked for: the failure box left these out
+        if let PendingAction::DeletePermanent { targets, .. } = &action
+            && self.purge_ready.take().is_some()
+            && matches!(result, DialogResult::Cancelled | DialogResult::Chosen(1))
+        {
+            let n = targets.len();
+            self.status = Some(crate::tr!(
+                "휴지통이 없는 곳의 {n}개는 그대로 두었습니다",
+                "{n} item(s) with no trash were left where they are"
+            ));
+        }
         if is_perm {
             self.perm_records = None;
             if self.status.as_deref() == Some(perm_checking_msg().as_str()) {

@@ -2554,3 +2554,51 @@ fn the_question_waits_for_one_that_is_already_up() {
     app.tick();
     assert_eq!(target_names(&app), ["f.txt"]);
 }
+
+fn boxed(app: &App) -> String {
+    app.fail_box
+        .waiting()
+        .flat_map(|f| std::iter::once(f.summary.clone()).chain(f.details.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn what_is_asked_about_is_not_in_the_failure_box_too() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &THREE, &refused_two());
+    let said = boxed(&app);
+    assert!(
+        said.contains("g.txt") && said.contains("실패 1개"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("f.txt") && !said.contains("한글 파일.txt"),
+        "{said}"
+    );
+}
+
+#[test]
+fn nothing_but_questions_makes_no_failure_box() {
+    let (_t, _h, mut app, fake) = env();
+    f8_refused(&mut app, &fake, &["f.txt"], &[("f.txt", no_bin())]);
+    assert!(app.fail_box.is_empty(), "{}", boxed(&app));
+    assert_eq!(target_names(&app), ["f.txt"]);
+}
+
+#[test]
+fn saying_no_tells_that_the_items_stay() {
+    for code in [KeyCode::Enter, KeyCode::Esc] {
+        let (t, _h, mut app, fake) = env();
+        f8_refused(&mut app, &fake, &THREE, &refused_two());
+        calm(&mut app);
+        press(&mut app, code);
+        assert!(app.dialog.is_none());
+        let status = app.status.clone().unwrap();
+        assert!(
+            status.contains("2개") && status.contains("그대로 두었"),
+            "{status}"
+        );
+        assert!(t.path().join("f.txt").exists());
+    }
+}
