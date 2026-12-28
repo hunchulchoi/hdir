@@ -196,8 +196,11 @@ fn one_action_only_asks_at_once() {
 fn a_quiet_action_shows_the_command_and_a_bare_enter_runs_nothing() {
     let mut s = table();
     key_(&mut s.app, 's');
-    let text = screen(&mut s.app);
-    assert!(text.contains("restart -- web-1"), "{text}");
+    // (on the screen a long folder may part the words)
+    let asked = format!("{:?}", s.app.dialog.as_ref().expect("asked").0);
+    assert!(asked.contains("restart -- web-1"), "{asked}");
+    let text: String = screen(&mut s.app).split_whitespace().collect();
+    assert!(text.contains("list.sh") && text.contains("web-1"), "{text}");
     assert!(!red(&s.app));
     wait_guard(&mut s.app);
     press(&mut s.app, KeyCode::Enter);
@@ -242,6 +245,51 @@ fn ask_false_runs_at_once() {
     settle(&mut s.app);
     assert!(s.app.dialog.is_none());
     assert_eq!(ran(&s.fake)[1], ["now", "--", "web-1"]);
+}
+
+/// A terminal sends the repeats of a held key as presses.
+#[test]
+fn a_held_key_runs_an_action_once() {
+    let mut s = table();
+    s.app.ask_guard = Duration::from_millis(700);
+    let count = |s: &mut Setup| {
+        settle(&mut s.app);
+        let ran = ran(&s.fake);
+        ran.iter().filter(|a| a.iter().any(|w| w == "now")).count()
+    };
+    press(&mut s.app, KeyCode::Char('v'));
+    assert_eq!(count(&mut s), 1);
+    advance(500);
+    for _ in 0..5 {
+        press(&mut s.app, KeyCode::Char('v'));
+        assert_eq!(count(&mut s), 1, "held");
+        advance(50);
+    }
+    // let go, and pressed again
+    advance(1000);
+    press(&mut s.app, KeyCode::Char('v'));
+    assert_eq!(count(&mut s), 2);
+    // on another row it is another press
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Char('v'));
+    assert_eq!(count(&mut s), 3);
+    // Enter in the list of the actions neither opens it again nor picks
+    advance(1000);
+    press(&mut s.app, KeyCode::Enter);
+    for _ in 0..4 {
+        press(&mut s.app, KeyCode::Down);
+    }
+    press(&mut s.app, KeyCode::Enter);
+    assert_eq!(count(&mut s), 4);
+    let all = s.fake.count();
+    advance(500);
+    for _ in 0..3 {
+        press(&mut s.app, KeyCode::Enter);
+        settle(&mut s.app);
+        advance(50);
+    }
+    assert_eq!(s.fake.count(), all);
+    assert!(s.app.viewer.is_none() && s.app.dialog.is_none());
 }
 
 /// HDIR-484: the letters of a pasted text.

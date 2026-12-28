@@ -17,7 +17,7 @@ impl App {
     /// (on a server) monitor windows and wait, briefly, until each has killed
     /// its command (a `dnf check-update` would go on for minutes, a
     /// `docker ps` for seconds). One wait for all of them, never past `by`;
-    /// actions are not waited for.
+    /// actions are not waited for, but for a plugin's, which was told to stop.
     pub(super) fn stop_list_readers(&mut self, by: Instant) {
         self.packages = None;
         self.docker = None;

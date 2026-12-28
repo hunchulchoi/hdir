@@ -24,8 +24,10 @@ struct Reading {
     approve: Option<String>,
 }
 
-/// The actions of one row, listed: the row as it was when Enter was pressed.
+/// The actions of one row, listed: the row and they as they were when Enter
+/// was pressed.
 pub(super) struct Menu {
+    pub actions: Vec<Action>,
     pub cursor: usize,
     pub top: usize,
     pub id: String,
@@ -259,6 +261,7 @@ impl Table {
         }
         if !self.actions.is_empty() {
             self.menu = Some(Menu {
+                actions: self.actions.clone(),
                 cursor: 0,
                 top: 0,
                 id,
@@ -273,16 +276,16 @@ impl Table {
         let menu = self.menu.as_ref()?;
         let at = match key {
             None => menu.cursor,
-            Some(c) => self.actions.iter().position(|a| a.key == Some(c))?,
+            Some(c) => menu.actions.iter().position(|a| a.key == Some(c))?,
         };
         let menu = self.menu.take()?;
-        let action = self.actions.get(at)?;
+        let action = menu.actions.get(at)?;
         Some(self.order(action, &menu.id, menu.path.as_deref()))
     }
 
     pub fn move_menu(&mut self, delta: isize) {
-        let last = self.actions.len().saturating_sub(1);
         if let Some(menu) = self.menu.as_mut() {
+            let last = menu.actions.len().saturating_sub(1);
             menu.cursor = menu.cursor.saturating_add_signed(delta).min(last);
         }
     }
@@ -354,10 +357,12 @@ impl Table {
             // (stable: equal cells keep the plugin's order, either way)
             Some(column) => {
                 let cell = |i: usize| rows[i].cells.get(column).map_or("", String::as_str);
-                order.sort_by(|&a, &b| {
-                    let by = compare(cell(a), cell(b));
-                    if self.reverse { by.reverse() } else { by }
-                });
+                // (each cell is read once, not at every comparison)
+                if self.reverse {
+                    order.sort_by_cached_key(|&i| std::cmp::Reverse(sort_key(cell(i))));
+                } else {
+                    order.sort_by_cached_key(|&i| sort_key(cell(i)));
+                }
             }
             None if self.reverse => order.reverse(),
             None => {}
@@ -425,16 +430,34 @@ impl Table {
 }
 
 /// Numbers as numbers, before texts; texts without regard to case.
-fn compare(a: &str, b: &str) -> Order {
-    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
-    match (number(a), number(b)) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), None) => Order::Less,
-        (None, Some(_)) => Order::Greater,
-        (None, None) => a
-            .to_lowercase()
-            .cmp(&b.to_lowercase())
-            .then_with(|| a.cmp(b)),
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey<'a> {
+    Number(Finite),
+    Text(String, &'a str),
+}
+
+#[derive(PartialEq)]
+struct Finite(f64);
+
+impl Eq for Finite {}
+
+impl PartialOrd for Finite {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Finite {
+    fn cmp(&self, other: &Self) -> Order {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+fn sort_key(cell: &str) -> SortKey<'_> {
+    match cell.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
+        // (`+ 0.0`: minus nothing is nothing)
+        Some(n) => SortKey::Number(Finite(n + 0.0)),
+        None => SortKey::Text(cell.to_lowercase(), cell),
     }
 }
 
@@ -445,7 +468,47 @@ mod tests {
     #[test]
     fn numbers_compare_as_numbers_and_stand_before_texts() {
         let mut v = vec!["b", "10", "A", "9", "", "-1.5"];
-        v.sort_by(|a, b| compare(a, b));
+        v.sort_by_cached_key(|c| sort_key(c));
         assert_eq!(v, ["-1.5", "9", "10", "", "A", "b"]);
+    }
+
+    /// A read that ends while the actions are listed may bring other ones.
+    #[test]
+    fn the_action_picked_is_the_one_that_was_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let load = |title: &str| {
+            let toml = format!(
+                "api = 1\ntitle = \"p\"\nlist = [\"x\"]\n[[actions]]\ntitle = \"{title}\"\nrun = [\"x\"]\n\
+                 [[actions]]\nkey = \"b\"\ntitle = \"b\"\nrun = [\"x\"]\n"
+            );
+            std::fs::write(tmp.path().join("plugin.toml"), toml).unwrap();
+            crate::plugin::find::load(tmp.path(), "p".as_ref())
+        };
+        let mut table = Table::new(&load("first"));
+        let rows = crate::plugin::output::parse(b"one\n", false, Default::default());
+        table.apply(rows.unwrap());
+        assert!(table.enter().is_none() && table.menu.is_some());
+        table.learn(&load("other"));
+        assert_eq!(table.pick(None).unwrap().action.title, "first");
+    }
+
+    #[test]
+    fn a_sorted_column_goes_by_number_then_text_and_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "api = 1\ntitle = \"p\"\nlist = [\"x\"]\n";
+        std::fs::write(tmp.path().join("plugin.toml"), toml).unwrap();
+        let mut table = Table::new(&crate::plugin::find::load(tmp.path(), "p".as_ref()));
+        let text = b"b\t1\n10\t2\nA\t3\n9\t4\na\t5\n9.0\t6\n";
+        let rows = crate::plugin::output::parse(text, false, Default::default());
+        table.apply(rows.unwrap());
+        let ids = |t: &Table| -> String {
+            let rows = t.order.iter().map(|&i| t.rows()[i].cells[1].as_str());
+            rows.collect()
+        };
+        table.command('>');
+        assert_eq!(ids(&table), "462351");
+        // equal ones keep the plugin's order both ways
+        table.command('=');
+        assert_eq!(ids(&table), "153246");
     }
 }

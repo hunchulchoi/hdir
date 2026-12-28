@@ -113,6 +113,9 @@ impl App {
     }
 
     pub(super) fn handle_plugin_key(&mut self, key: KeyEvent) {
+        if self.plugin_key_still_down(key.code) {
+            return;
+        }
         self.tell_plugin_where();
         let Some(pane) = self.plugin.as_mut() else {
             return;
@@ -122,7 +125,14 @@ impl App {
             Outcome::Close => self.tool_closes(Kind::Plugin),
             Outcome::Stop => self.ask_plugin_stop(),
             Outcome::Notice(said) => self.status = Some(said),
-            Outcome::Act(dir, order) => self.start_plugin_action(dir, *order),
+            Outcome::Act(dir, order) => {
+                self.plugin_acts.key = Some(HeldAnswer {
+                    code: key.code,
+                    last: (self.mono)(),
+                    repeating: false,
+                });
+                self.start_plugin_action(dir, *order)
+            }
             Outcome::Copy(id) => {
                 let done = crate::tr!("복사함: {id}", "Copied: {id}");
                 self.copy_raw_text(&id, done);

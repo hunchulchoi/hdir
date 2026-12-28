@@ -138,7 +138,8 @@ fn the_command_line_checks_a_folder_and_exits_by_the_result() {
 
 #[test]
 fn the_readme_names_the_keys_and_its_smallest_plugin_is_one() {
-    let readme = crate::BUNDLED_README;
+    // (git may have given it Windows line ends)
+    let readme = crate::BUNDLED_README.replace("\r\n", "\n");
     let from = readme.find("\n## 플러그인 (시험판)").expect("the section");
     let section = &readme[from + 1..];
     let section = &section[..section.find("\n## ").unwrap_or(section.len())];

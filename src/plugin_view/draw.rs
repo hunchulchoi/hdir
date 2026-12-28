@@ -252,8 +252,8 @@ fn menu_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> V
     let rows = height.saturating_sub(1).max(1);
     menu.top = crate::ui::visible_offset(menu.cursor, menu.top, rows);
     let list = spots::rows(inner, 1, height.saturating_sub(1));
-    spots::note_lines(list, menu.top, menu.cursor, table.actions.len());
-    let shown = table.actions.iter().enumerate().skip(menu.top).take(rows);
+    spots::note_lines(list, menu.top, menu.cursor, menu.actions.len());
+    let shown = menu.actions.iter().enumerate().skip(menu.top).take(rows);
     lines.extend(shown.map(|(i, a)| {
         let style = if i == menu.cursor {
             Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)

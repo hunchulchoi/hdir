@@ -81,6 +81,8 @@ pub(super) struct ScreenRun {
 #[derive(Default)]
 pub(super) struct State {
     last_id: u64,
+    /// The key that chose the last action: held down, it is one press.
+    pub(super) key: Option<HeldAnswer>,
     running: Option<Running>,
     held: Option<Held>,
     pub(super) screen: Option<ScreenRun>,
@@ -125,6 +127,20 @@ impl State {
 }
 
 impl App {
+    /// Is `code` a repeat of the key that chose the last action? One that is
+    /// not asked about would run again as soon as it ended.
+    pub(super) fn plugin_key_still_down(&mut self, code: KeyCode) -> bool {
+        let held = self.plugin_acts.key.take().filter(|h| h.code == code);
+        let now = (self.mono)();
+        self.plugin_acts.key = held.and_then(|h| h.again(now));
+        self.plugin_acts.key.is_some() && !self.ask_guard.is_zero()
+    }
+
+    /// A terminal that reports releases says that the key is up.
+    pub(super) fn plugin_key_released(&mut self, code: KeyCode) {
+        self.plugin_acts.key.take_if(|h| h.code == code);
+    }
+
     pub(super) fn start_plugin_action(&mut self, dir: PathBuf, order: Order) {
         if self.pasted_key_refused() {
             return;
