@@ -620,6 +620,11 @@ enum MenuKind {
         query: String,
         rows: Vec<crate::locations::Row>,
     },
+    /// `u` / Alt+F1/F2 drive picker inside the directory tree (drives only, no servers).
+    TreeDrives {
+        query: String,
+        rows: Vec<crate::locations::Row>,
+    },
     /// What can be done with a row of that list (Tab).
     ServerActions {
         panel: usize,
@@ -825,7 +830,10 @@ pub struct OpenMenu {
 
 impl OpenMenu {
     fn filters_by_typing(&self) -> bool {
-        matches!(self.kind, MenuKind::Location { .. })
+        matches!(
+            self.kind,
+            MenuKind::Location { .. } | MenuKind::TreeDrives { .. }
+        )
     }
 }
 

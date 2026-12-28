@@ -922,3 +922,440 @@ fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
         "manual expand after hover failure must read afresh: {lines:?}"
     );
 }
+
+#[test]
+fn tree_drive_picker_keys_filter_switch_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let vol_a = dir.path().join("vol_a");
+    let vol_b = dir.path().join("vol_b");
+    let vol_b_sub = vol_b.join("inside_b");
+    fs::create_dir_all(&vol_a).unwrap();
+    fs::create_dir_all(&vol_b_sub).unwrap();
+
+    let mut app = App::new(vol_a.clone(), vol_a.clone());
+    app.drives = vec![
+        crate::drives::Drive {
+            root: vol_a.clone(),
+            name: "AlphaVol".into(),
+        },
+        crate::drives::Drive {
+            root: vol_b.clone(),
+            name: "BetaVol".into(),
+        },
+    ];
+    // Add an SSH host to verify TreeDrives never shows servers or Row::Local.
+    app.ssh_hosts = vec![crate::servers::SshHost {
+        alias: "prod-server".into(),
+        hostname: Some("192.0.2.10".into()),
+        user: Some("root".into()),
+        port: None,
+        source: dir.path().join("ssh_config"),
+        line: 1,
+    }];
+
+    // Open tree and press `u` in default (mdir) preset
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Char('u'));
+    match app.menu.as_ref().map(|m| &m.kind) {
+        Some(MenuKind::TreeDrives { rows, .. }) => {
+            assert_eq!(
+                rows.len(),
+                2,
+                "only the 2 drives should be listed: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| matches!(r, crate::locations::Row::Drive(_))),
+                "TreeDrives must contain drives only (no Local, no servers): {rows:?}"
+            );
+        }
+        other => panic!("expected TreeDrives menu on `u`, got {other:?}"),
+    }
+
+    // Typing narrows the list, Enter switches to vol_b and keeps tree open
+    for ch in "beta".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    match app.menu.as_ref().map(|m| &m.kind) {
+        Some(MenuKind::TreeDrives { rows, .. }) => assert_eq!(rows.len(), 1),
+        other => panic!("expected narrowed TreeDrives, got {other:?}"),
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(app.menu.is_none(), "Enter closes the drive menu");
+    assert!(app.tree.is_some(), "tree stays open after drive switch");
+    settle_tree(&mut app);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), vol_b.as_path());
+    assert!(
+        tree_lines(&app).iter().any(|l| l.contains("inside_b")),
+        "switched drive folder should be expanded and read"
+    );
+
+    // Alt+F1 and Alt+F2 fallback also open TreeDrives
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::ALT));
+    assert!(matches!(
+        app.menu.as_ref().map(|m| &m.kind),
+        Some(MenuKind::TreeDrives { .. })
+    ));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.menu.is_none());
+
+    app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
+    assert!(matches!(
+        app.menu.as_ref().map(|m| &m.kind),
+        Some(MenuKind::TreeDrives { .. })
+    ));
+    press(&mut app, KeyCode::Esc);
+
+    // While tree search is active, `u` types a letter instead of opening drives
+    press(&mut app, KeyCode::Char('/'));
+    assert!(app.tree.as_ref().unwrap().search_active());
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        app.menu.is_none(),
+        "`u` must not open drive menu while searching"
+    );
+    assert_eq!(app.tree.as_ref().unwrap().search_query(), "u");
+    press(&mut app, KeyCode::Esc); // close search
+
+    // Vim preset also binds `u` in Tree to Locations (TreeDrives)
+    app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        matches!(
+            app.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::TreeDrives { .. })
+        ),
+        "`u` must open TreeDrives in vim preset too"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Failing / unresponsive drive reader never closes the tree
+    let vol_b_err = vol_b.clone();
+    app.tree_reader = Arc::new(move |p: &Path, h: bool| {
+        if p == vol_b_err {
+            return Err("device not ready".into());
+        }
+        crate::tree::read_subdirs(p, h)
+    });
+    app.tree_switch_drive(vol_b.clone());
+    settle_tree(&mut app);
+    assert!(
+        app.tree.is_some(),
+        "an unresponsive/failing drive must never close the open tree"
+    );
+
+    // Single drive: `u` does not open a list of one, shows a notice instead
+    app.drives.truncate(1);
+    let one = app.drives.clone();
+    app.drive_source.list = Arc::new(move || Some(one.clone()));
+    app.tree_note = None;
+    press(&mut app, KeyCode::Char('u'));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.places.list.is_some() {
+        assert!(Instant::now() < deadline, "drive list worker timed out");
+        app.tick_locations();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        app.menu.is_none(),
+        "with only one drive, `u` must not open a menu"
+    );
+    assert!(
+        app.tree_note.is_some(),
+        "with only one drive, `u` must show a notice"
+    );
+}
+
+#[test]
+fn tree_drive_picker_waits_for_first_drive_read_and_cancels_on_other_key() {
+    use std::sync::Mutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vol_a = dir.path().join("vol_a");
+    let vol_b = dir.path().join("vol_b");
+    fs::create_dir_all(&vol_a).unwrap();
+    fs::create_dir_all(&vol_b).unwrap();
+
+    let wait_list = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut changed = false;
+        while app.places.list.is_some() {
+            assert!(Instant::now() < deadline, "drive list worker timed out");
+            changed |= app.tick_locations();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        changed |= app.tick_locations();
+        changed
+    };
+
+    // Case 1: Empty initial drives (macOS/Linux at startup) -> `u` shows
+    // "Reading the drives…", then opens picker when 2 drives arrive.
+    let mut app = App::new(vol_a.clone(), vol_a.clone());
+    app.drives.clear();
+    let gate = Arc::new(Mutex::new(()));
+    let (g1, va, vb) = (Arc::clone(&gate), vol_a.clone(), vol_b.clone());
+    app.drive_source.list = Arc::new(move || {
+        let _lock = g1.lock().unwrap();
+        Some(vec![
+            crate::drives::Drive {
+                root: va.clone(),
+                name: "AlphaVol".into(),
+            },
+            crate::drives::Drive {
+                root: vb.clone(),
+                name: "BetaVol".into(),
+            },
+        ])
+    });
+
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let held = gate.lock().unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.menu.is_none(), "picker waits for the first drive read");
+    assert!(
+        app.tree_note
+            .as_deref()
+            .is_some_and(|n| n.contains("읽는 중") || n.contains("Reading")),
+        "note should say drives are being read: {:?}",
+        app.tree_note
+    );
+    drop(held);
+    assert!(wait_list(&mut app), "tick_locations should report change");
+    assert!(
+        matches!(
+            app.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::TreeDrives { rows, .. }) if rows.len() == 2
+        ),
+        "picker must open automatically when 2 drives arrive: {:?}",
+        app.menu.as_ref().map(|m| &m.kind)
+    );
+    assert!(app.tree_note.is_none());
+    press(&mut app, KeyCode::Esc); // close picker
+
+    // Case 2: Only 1 drive arrives -> no picker, "No other drives" note.
+    app.drives.clear();
+    let va = vol_a.clone();
+    app.drive_source.list = Arc::new(move || {
+        Some(vec![crate::drives::Drive {
+            root: va.clone(),
+            name: "OnlyOne".into(),
+        }])
+    });
+    press(&mut app, KeyCode::Char('u'));
+    wait_list(&mut app);
+    assert!(app.menu.is_none());
+    assert!(
+        app.tree_note
+            .as_deref()
+            .is_some_and(|n| n.contains("다른 드라이브") || n.contains("No other")),
+        "expected no-other-drives note, got {:?}",
+        app.tree_note
+    );
+
+    // Case 3: Another key pressed while waiting cancels the pending open.
+    app.drives.clear();
+    let gate3 = Arc::new(Mutex::new(()));
+    let (g3, va, vb) = (Arc::clone(&gate3), vol_a.clone(), vol_b.clone());
+    app.drive_source.list = Arc::new(move || {
+        let _lock = g3.lock().unwrap();
+        Some(vec![
+            crate::drives::Drive {
+                root: va.clone(),
+                name: "AlphaVol".into(),
+            },
+            crate::drives::Drive {
+                root: vb.clone(),
+                name: "BetaVol".into(),
+            },
+        ])
+    });
+    let held3 = gate3.lock().unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.places.tree_wanted);
+    press(&mut app, KeyCode::Down); // another key in between
+    assert!(!app.places.tree_wanted);
+    drop(held3);
+    wait_list(&mut app);
+    assert!(
+        app.menu.is_none(),
+        "picker must not open after another key was pressed"
+    );
+
+    // Case 4: Esc closes the tree while waiting -> nothing opens when drives arrive.
+    app.drives.clear();
+    let gate4 = Arc::new(Mutex::new(()));
+    let (g4, va, vb) = (Arc::clone(&gate4), vol_a.clone(), vol_b.clone());
+    app.drive_source.list = Arc::new(move || {
+        let _lock = g4.lock().unwrap();
+        Some(vec![
+            crate::drives::Drive {
+                root: va.clone(),
+                name: "AlphaVol".into(),
+            },
+            crate::drives::Drive {
+                root: vb.clone(),
+                name: "BetaVol".into(),
+            },
+        ])
+    });
+    let held4 = gate4.lock().unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    press(&mut app, KeyCode::Esc); // close tree
+    assert!(app.tree.is_none());
+    drop(held4);
+    wait_list(&mut app);
+    assert!(app.menu.is_none(), "picker must not open after tree closed");
+}
+
+#[test]
+fn tree_drive_picker_context_mouse_and_hangul_filter() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vol_a = dir.path().join("vol_a");
+    let vol_b = dir.path().join("vol_b");
+    let sub_a = vol_a.join("sub_a");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&vol_b).unwrap();
+
+    let mut app = App::new(vol_a.clone(), vol_a.clone());
+    let drives = vec![
+        crate::drives::Drive {
+            root: vol_a.clone(),
+            name: "내장디스크".into(),
+        },
+        crate::drives::Drive {
+            root: vol_b.clone(),
+            name: "외장디스크".into(),
+        },
+    ];
+    app.drives = drives.clone();
+    app.drive_source.list = Arc::new(move || Some(drives.clone()));
+    // Deterministic clock so mouse spots settle immediately after draw.
+    static CLICK_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLICK_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(10_000) };
+    }
+    let _ = CLICK_ORIGIN.get_or_init(Instant::now);
+    CLICK_MS.with(|c| c.set(10_000));
+    app.mono = || *CLICK_ORIGIN.get().unwrap() + Duration::from_millis(CLICK_MS.with(|c| c.get()));
+
+    app.favorites =
+        crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::dir(&vol_a, None)]);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    // Record a tree row coordinate outside the centered menu area BEFORE opening
+    // the drive picker (once the picker opens, dialog::clear's note_modal +
+    // dispatch_context == Context::Menu both block tree clicks).
+    draw_app(&mut app, 100, 30);
+    let mut tree_row_spot = None;
+    'tree_spot: for r in 0..30u16 {
+        for c in 0..100u16 {
+            if matches!(
+                app.mouse.spots.at(c, r),
+                Some((crate::spots::Spot::Pick(_), _))
+            ) {
+                tree_row_spot = Some((c, r));
+                break 'tree_spot;
+            }
+        }
+    }
+    let (ox, oy) = tree_row_spot.expect("tree Pick spot should exist before menu opens");
+
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.dispatch_context(), Some(Context::Menu));
+    assert!(
+        app.takes_text(),
+        "TreeDrives must accept Hangul/IME text input like Location"
+    );
+
+    // Draw so mouse spots for the drive list exist.
+    draw_app(&mut app, 100, 30);
+    CLICK_MS.with(|c| c.set(c.get() + 500));
+
+    let click = |col: u16, row: u16| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Clicking a tree row outside the drive list must NOT move the tree
+    // cursor or close the tree (even on double-click).
+    let cursor_before = app.tree.as_ref().unwrap().cursor().to_path_buf();
+    app.mouse(click(ox, oy));
+    app.mouse(click(ox, oy));
+    assert!(
+        app.tree.is_some(),
+        "clicking outside menu must not close tree"
+    );
+    assert!(app.tree_menu_open(), "drive menu must stay open");
+    assert_eq!(
+        app.tree.as_ref().unwrap().cursor(),
+        cursor_before.as_path(),
+        "clicking a tree row outside the picker must not move tree cursor"
+    );
+
+    // 2. Typing Hangul letters into the drive list filter narrows the list.
+    press(&mut app, KeyCode::Char('외'));
+    press(&mut app, KeyCode::Char('장'));
+    match app.menu.as_ref().map(|m| &m.kind) {
+        Some(MenuKind::TreeDrives { query, rows }) => {
+            assert_eq!(query, "외장");
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(&rows[0], crate::locations::Row::Drive(d) if d.root == vol_b));
+        }
+        other => panic!("expected narrowed TreeDrives for Hangul query, got {other:?}"),
+    }
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+
+    // 3. Clicking the second row of the drive list (index 1 = vol_b) selects it;
+    // a second click at the same spot does not disturb the tree underneath.
+    draw_app(&mut app, 100, 30);
+    CLICK_MS.with(|c| c.set(c.get() + 500));
+    let mut second_row = None;
+    'item: for r in 0..30u16 {
+        for c in 0..100u16 {
+            if matches!(
+                app.mouse.spots.at(c, r),
+                Some((crate::spots::Spot::Item { index: 1, .. }, _))
+            ) {
+                second_row = Some((c, r));
+                break 'item;
+            }
+        }
+    }
+    let (ix, iy) = second_row.expect("second row Spot::Item { index: 1 } should exist");
+    app.mouse(click(ix, iy));
+    assert!(app.menu.is_none(), "clicking the second row chooses it");
+    assert!(app.tree.is_some(), "tree stays open on chosen drive");
+    settle_tree(&mut app);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), vol_b.as_path());
+    // Second click at the same spot before redraw (places forgotten): no panic, tree stays open
+    app.mouse(click(ix, iy));
+    assert!(app.tree.is_some());
+}
+
+#[test]
+fn tree_hint_with_drives_fits_80_columns() {
+    let km = crate::keymap::Keymap::preset("mdir").unwrap();
+    for mode in [
+        crate::tree::HintMode::Idle,
+        crate::tree::HintMode::Lists,
+        crate::tree::HintMode::Place,
+    ] {
+        let h = crate::tree::hint(&km, mode, 80);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(h.as_str()) <= 76,
+            "hint too wide for 80 cols ({mode:?}): {h:?}"
+        );
+    }
+    let wide = crate::tree::hint(&km, crate::tree::HintMode::Lists, 120);
+    assert!(
+        wide.contains("드라이브") || wide.contains("drives"),
+        "wide hint should mention drive key: {wide:?}"
+    );
+}

@@ -2541,6 +2541,7 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     let arrows = Some(crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string());
     let up = key_text(km, Action::Parent).map(|k| crate::tr!("{k} 위로", "{k} up"));
     let top = key_text(km, Action::Home).map(|k| crate::tr!("{k} 최상위", "{k} top"));
+    let drives = key_text(km, Action::Locations).map(|k| crate::tr!("{k} 드라이브", "{k} drives"));
     let search = key_text(km, Action::Search).map(|k| crate::tr!("{k} 검색", "{k} search"));
     let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
     let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
@@ -2548,13 +2549,22 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     // longest
     longest(
         [
-            [&next, &arrows, &up, &top, &all, &search, &enter, &esc],
-            [&next, &arrows, &up, &top, &all_short, &search, &enter, &esc],
-            [&next, &arrows, &up, &top, &all_short, &search, &None, &esc],
-            [&next, &None, &up, &top, &None, &search, &enter, &esc],
-            [&next, &None, &up, &top, &None, &None, &None, &esc],
-            [&None, &None, &up, &top, &None, &None, &None, &esc],
-            [&None, &None, &None, &top, &None, &None, &None, &esc],
+            [
+                &next, &arrows, &up, &top, &drives, &all, &search, &enter, &esc,
+            ],
+            [
+                &next, &arrows, &up, &top, &drives, &all_short, &search, &enter, &esc,
+            ],
+            [
+                &next, &arrows, &up, &top, &drives, &all_short, &search, &None, &esc,
+            ],
+            [
+                &next, &arrows, &up, &top, &None, &all_short, &search, &None, &esc,
+            ],
+            [&next, &None, &up, &top, &None, &None, &search, &enter, &esc],
+            [&next, &None, &up, &top, &None, &None, &None, &None, &esc],
+            [&None, &None, &up, &top, &None, &None, &None, &None, &esc],
+            [&None, &None, &None, &top, &None, &None, &None, &None, &esc],
         ],
         cols,
     )

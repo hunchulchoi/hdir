@@ -253,6 +253,7 @@ impl App {
             return;
         }
         self.held_no = None;
+        self.places.tree_wanted = false;
         if self.side_closer_held(key.code) {
             return;
         }
@@ -335,6 +336,10 @@ impl App {
             let toggle =
                 self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::Properties);
             self.props.handle_key(&key, toggle);
+            return;
+        }
+        if self.tree_menu_open() {
+            self.handle_menu_key(key);
             return;
         }
         if self.tree.is_some() {

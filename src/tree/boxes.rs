@@ -293,6 +293,61 @@ impl TreeView {
         Some(reads)
     }
 
+    /// Switch the tree to `drive_root`: if it is within `self.root` (macOS/Linux
+    /// volumes under `/`), expand down to it in the same tree; otherwise switch
+    /// `self.root` to its filesystem root while preserving favorites, recent
+    /// folders, layout and search preferences. Returns the folders to read.
+    pub fn go_to_drive(&mut self, drive_root: PathBuf) -> Vec<PathBuf> {
+        self.search = None;
+        self.revert_place_preview();
+        self.leave_place();
+        if crate::platform::within(&drive_root, &self.root) {
+            if drive_root != self.start && !self.ways.contains(&drive_root) {
+                self.ways.push(drive_root.clone());
+            }
+            let mut reads = Vec::new();
+            for dir in chain(&drive_root) {
+                if let Some(skip) = self.walk_skip.as_mut() {
+                    skip.remove(&dir);
+                }
+                self.expanded.insert(dir.clone());
+                match self.children.remove(&dir) {
+                    Some(Children::Ready(subs)) => self.store(&dir, Ok(subs)),
+                    Some(Children::Loading) => {
+                        self.children.insert(dir, Children::Loading);
+                    }
+                    None | Some(Children::Failed(_)) => {
+                        self.children.insert(dir.clone(), Children::Loading);
+                        reads.push(dir);
+                    }
+                }
+            }
+            self.cursor = drive_root;
+            self.changed();
+            reads
+        } else {
+            let ch: Vec<PathBuf> = chain(&drive_root)
+                .into_iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let new_root = ch.first().cloned().unwrap_or_else(|| drive_root.clone());
+            self.root = new_root;
+            self.start = drive_root.clone();
+            self.expanded = ch.iter().cloned().collect();
+            self.children.clear();
+            self.ways.clear();
+            self.walk_skip = None;
+            self.reads.clear();
+            self.cursor = drive_root;
+            self.scroll = 0;
+            for dir in &ch {
+                self.children.insert(dir.clone(), Children::Loading);
+            }
+            self.changed();
+            ch
+        }
+    }
+
     /// The boxes on a screen of this size; `None`: one list.
     fn boxes(&self, area: Rect) -> Option<Boxes> {
         if !self.has_places() || area.width < BOXES_MIN.0 || area.height < BOXES_MIN.1 {
@@ -918,5 +973,67 @@ mod tests {
             t.is_expanded(Path::new("/srv")),
             "Tab to tree keeps the synced branch open"
         );
+    }
+
+    #[test]
+    fn go_to_drive_within_root_jumps_in_same_tree() {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "home"), sub("/", "mnt")]));
+        t.loaded(Path::new("/home"), Ok(vec![sub("/home", "me")]));
+        t.loaded(Path::new("/home/me"), Ok(Vec::new()));
+        t.set_places(
+            &[(PathBuf::from("/home/me"), Some("home".into()))],
+            &[PathBuf::from("/tmp")],
+        );
+        let _ = draw(&mut t, 90, 14);
+        assert!(t.enter_part(Part::Favorites));
+
+        let reads = t.go_to_drive(PathBuf::from("/mnt/usb"));
+        assert_eq!(t.root, PathBuf::from("/"));
+        assert_eq!(t.part(), Part::Tree);
+        assert_eq!(t.cursor, PathBuf::from("/mnt/usb"));
+        assert!(t.is_expanded(Path::new("/mnt")));
+        assert!(t.is_expanded(Path::new("/mnt/usb")));
+        assert!(reads.contains(&PathBuf::from("/mnt")));
+        assert!(reads.contains(&PathBuf::from("/mnt/usb")));
+        assert!(t.has_places());
+    }
+
+    #[test]
+    fn go_to_drive_outside_root_switches_root_and_keeps_places() {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "home")]));
+        t.set_places(
+            &[(PathBuf::from("/home/me"), Some("home".into()))],
+            &[PathBuf::from("/tmp")],
+        );
+        t.search_open();
+        assert!(t.search_active());
+
+        // A synthetic root outside `/` (analogous to switching `C:\` -> `D:\` on Windows).
+        let other = PathBuf::from("other_drive_root");
+        let reads = t.go_to_drive(other.clone());
+        assert_eq!(t.root, other);
+        assert_eq!(t.start, other);
+        assert_eq!(t.cursor, other);
+        assert!(!t.search_active());
+        assert!(t.has_places(), "favorites and recent must be preserved");
+        assert_eq!(reads, vec![other.clone()]);
+        assert!(!t.children.contains_key(Path::new("/")));
+        assert!(matches!(t.children.get(&other), Some(Children::Loading)));
+
+        // Operations on the new root stay on it and never pull in the old drive.
+        t.loaded(&other, Ok(vec![sub(&other.to_string_lossy(), "sub")]));
+        t.home();
+        assert_eq!(t.cursor, other);
+        assert!(
+            t.rows()
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Folder { .. }))
+                .all(|r| !r.path.starts_with("/home")),
+            "folder rows after cross-root switch must not include old drive"
+        );
+        t.collapse_all();
+        assert_eq!(t.cursor, other);
     }
 }
