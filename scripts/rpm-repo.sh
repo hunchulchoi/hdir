@@ -4,6 +4,7 @@
 # Needs rpm (rpmsign), createrepo_c and gpg with the secret key.
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
 usage='usage: rpm-repo.sh RPM_DIR REPO_DIR KEY URL'
 rpms=${1:?$usage}
 repo=${2:?$usage}
@@ -18,9 +19,7 @@ cp "$rpms"/*.rpm "$repo/packages/"
 cd "$repo"
 # Ubuntu's rpm looks for a gpg2 that is not there
 rpmsign --define "_gpg_name $key" --define "__gpg $(command -v gpg)" --addsign packages/*.rpm
-for f in packages/*.rpm; do
-  [ -n "$(rpm -qp --nosignature --qf '%{RSAHEADER:pgpsig}' "$f" | grep -i 'key id')" ] || { echo "$f is not signed" >&2; exit 1; }
-done
+sh "$here/check-rpm-signed.sh" packages/*.rpm
 createrepo_c --quiet .
 gpg --batch --yes --local-user "$key" --armor --detach-sign -o repodata/repomd.xml.asc repodata/repomd.xml
 gpg --batch --armor --export "$key" > hdir.asc
