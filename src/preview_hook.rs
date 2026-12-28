@@ -404,8 +404,8 @@ pub struct Captured {
 
 /// Runs `argv` (program first) with no stdin, collecting stdout up to the
 /// caps. Past the caps, past `timeout` or once `cancel` is set, the child
-/// and what it started (its process group, or its job on Windows) is killed. Blocks, but never longer than
-/// `timeout`: a command that ended and left a grandchild on the pipe is
+/// and what it started (its process group, or its job on Windows) is killed.
+/// Blocks, but never much longer than `timeout`: a command that ended and left a grandchild on the pipe is
 /// given a moment to flush, then its output is taken as it is. Call it from
 /// a worker thread.
 pub fn run_argv(
@@ -433,7 +433,7 @@ fn run_argv_with(
 ) -> Result<Captured, RunError> {
     use std::io::Read;
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError, sync_channel};
     use std::time::Instant;
 
     /// How often the flags and the child are looked at.
@@ -479,6 +479,16 @@ fn run_argv_with(
             }
         }
     });
+    // (the thread ends, and `tx` with it, when nobody holds the pipe). A
+    // child that is reaped is signalled once, for what it left in its group,
+    // and not until this: only a member keeps the group's number from being
+    // given to another.
+    let closed = || loop {
+        match rx.try_recv() {
+            Ok(_) => {}
+            Err(e) => break e == TryRecvError::Disconnected,
+        }
+    };
     let mut bytes: Vec<u8> = Vec::new();
     let mut newlines = 0;
     let mut truncated = false;
@@ -488,11 +498,11 @@ fn run_argv_with(
     loop {
         let now = clock();
         if cancel.load(Ordering::SeqCst) {
-            kill(&mut child);
+            kill(&mut child, || status.is_some() || closed());
             return Err(RunError::Cancelled);
         }
         if now >= deadline {
-            kill(&mut child);
+            kill(&mut child, || status.is_some() || closed());
             return Err(RunError::Timeout);
         }
         if status.is_none() {
@@ -503,7 +513,7 @@ fn run_argv_with(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    kill(&mut child);
+                    kill(&mut child, closed);
                     return Err(RunError::Spawn(e.to_string()));
                 }
             }
@@ -548,7 +558,7 @@ fn run_argv_with(
         }
     }
     if truncated {
-        kill(&mut child);
+        kill(&mut child, || status.is_some() || closed());
         return Ok(Captured { bytes, truncated });
     }
     let status = status.expect("the loop ends with the exit seen");
@@ -565,8 +575,13 @@ fn run_argv_with(
     Ok(Captured { bytes, truncated })
 }
 
-/// Kills the child and what it started, and reaps the child.
-fn kill(child: &mut std::process::Child) {
+/// Kills the child and what it started (on unix until `closed`, see
+/// [`crate::session::kill_group`]), and reaps the child.
+fn kill(child: &mut std::process::Child, closed: impl Fn() -> bool) {
+    #[cfg(unix)]
+    crate::session::kill_group(child, Duration::from_millis(200), closed);
+    #[cfg(not(unix))]
+    let _ = closed;
     kill_pids(&[child.id()]);
     let _ = child.kill();
     let _ = child.wait();

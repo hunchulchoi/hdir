@@ -297,12 +297,9 @@ pub fn run_capped(
     let out = read_capped(child.stdout.take(), cap, Some(Arc::clone(&capped)));
     let err = read_capped(child.stderr.take(), cap, None);
     let kill = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        // SAFETY: a signal to the group of our own child
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
+        crate::session::kill_group(child, crate::session::KILL_FOR, || {
+            out.is_finished() && err.is_finished()
+        });
         let _ = child.wait();
     };
     let deadline = Instant::now() + limit;
