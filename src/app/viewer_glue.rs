@@ -1,6 +1,7 @@
 //! HDIR-13: the F3 viewer.
 
 use super::*;
+use crate::config::ImagePreview;
 
 impl App {
     /// F3: view the current file (directories and `..` do nothing).
@@ -65,7 +66,7 @@ impl App {
                 .flatten();
             let _ = tx.send((preview, 0, env_secret, masked));
         });
-        self.viewer_load = Some(ViewerLoad { rx });
+        self.viewer_load = Some(ViewerLoad::new(rx));
     }
 
     pub(super) fn view_path(&mut self, path: PathBuf) {
@@ -149,7 +150,7 @@ impl App {
                 .flatten();
             let _ = tx.send((preview, skipped, env_secret, masked));
         });
-        self.viewer_load = Some(ViewerLoad { rx });
+        self.viewer_load = Some(ViewerLoad::new(rx));
     }
 
     /// F3 / Enter / Open-with on a remote file: read its head over ssh.
@@ -212,7 +213,7 @@ impl App {
                 .flatten();
             let _ = tx.send((preview, skipped, env_secret, masked));
         });
-        self.viewer_load = Some(ViewerLoad { rx });
+        self.viewer_load = Some(ViewerLoad::new(rx));
     }
 
     /// Read `path` for the open viewer on a worker; replaces (abandons) any
@@ -222,6 +223,10 @@ impl App {
         let loader = Arc::clone(&self.viewer_loader);
         let session = self.viewer_session.clone();
         let mask_env = self.settings.mask_env;
+        let pictures = self.settings.image_preview;
+        let wish = self.picture_wish();
+        let load = ViewerLoad::new(rx);
+        let dropped = Arc::clone(&load.dropped);
         std::thread::spawn(move || {
             let env_secret = match (&session, mask_env) {
                 (Some(s), true) => remote_ops::is_secret_env_remote_probe(s, &path),
@@ -231,14 +236,20 @@ impl App {
             };
             let preview = match session {
                 Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),
-                None => loader(&path),
+                None => {
+                    // a secret file is not even decoded
+                    let asked = pictures != ImagePreview::Off && !(mask_env && env_secret);
+                    crate::picture::sending(wish, || {
+                        crate::picture::asked_if(asked, &dropped, || loader(&path))
+                    })
+                }
             };
             let masked = (mask_env && env_secret)
                 .then(|| crate::viewer::MaskedEnv::from_preview(&preview, 0))
                 .flatten();
             let _ = tx.send((preview, 0, env_secret, masked));
         });
-        self.viewer_load = Some(ViewerLoad { rx });
+        self.viewer_load = Some(load);
     }
 
     fn close_viewer(&mut self) {

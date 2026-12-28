@@ -1519,7 +1519,6 @@ triggers-pending\tinstall\tt\tall\t1\td
     #[cfg(unix)]
     #[test]
     fn apt_s_index_is_asked_about_in_one_command() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         for (name, body) in [
             ("stat", r#"printf '%s\n' "$3" >&2; echo 100"#),
@@ -1527,8 +1526,7 @@ triggers-pending\tinstall\tt\tall\t1\td
             ("apt-get", r#"printf '%s|' "$@""#),
         ] {
             let p = d.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         }
         let (code, out) = sh(&apt_index_args(""), d.path());
         assert_eq!(code, Some(0));

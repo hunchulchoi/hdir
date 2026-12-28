@@ -35,7 +35,7 @@ exts = ["sh", "command"]
 color = "#A6E3A1"
 
 [ext_colors.archive]
-exts = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]
+exts = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "egg", "rar"]
 color = "#F5C2E7"
 
 [ext_colors.doc]

@@ -635,13 +635,16 @@ impl App {
                 let dest = if p.is_absolute() { p } else { dest_dir.join(p) };
                 let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(raw);
                 let Some(kind) = crate::archive::pack_kind_of(name) else {
-                    self.status = Some(
-                        crate::i18n::t(
-                            "지원하지 않는 압축 형식 (.zip 또는 .tar.gz만 가능)",
-                            "Unsupported archive format (use .zip or .tar.gz)",
-                        )
-                        .into(),
-                    );
+                    let why = match crate::archive::kind_of(name) {
+                        Some(crate::archive::Kind::Egg) => {
+                            crate::i18n::t("EGG는 풀기만 됨", "EGG archives can only be opened")
+                        }
+                        _ => crate::i18n::t(
+                            "지원하지 않는 압축 형식 (.zip, .tar.gz, .7z만 가능)",
+                            "Unsupported archive format (use .zip, .tar.gz or .7z)",
+                        ),
+                    };
+                    self.status = Some(why.into());
                     return;
                 };
                 if dest.is_dir() {

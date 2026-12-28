@@ -1,6 +1,6 @@
 [package]
 name = "hdir"
-version = "0.1.39"
+version = "0.1.40"
 edition = "2024"
 rust-version = "1.95"
 description = "Mdir-style dual-panel TUI file manager"
@@ -46,6 +46,10 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "d
 tailspin = { version = "7", default-features = false }
 # pictures in the preview (picture.rs): these formats only, and no threads
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# .7z and .egg archives (archive_io/sevenz.rs, egg.rs): pure Rust; no method
+# that needs C code, and no decryption of 7z
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "bzip2", "ppmd", "deflate"] }
+unegg = "0.3"
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]
@@ -73,7 +77,7 @@ libc = "0.2.191"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
 
 
 [profile.release]

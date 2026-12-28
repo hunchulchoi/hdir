@@ -1,6 +1,7 @@
 //! Drawing the whole screen.
 
 use super::*;
+use crate::config::ImagePreview;
 use crate::host_name::Top;
 use ratatui::style::Color;
 
@@ -8,11 +9,15 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         // (what another picture on this thread noted is not of this one)
         crate::spots::take();
+        crate::picture_layer::begin(self.cell);
         self.draw_all(frame);
         self.top_load.end_picture();
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.draw_chosen(frame);
+        // (half blocks only: nothing is laid over them)
+        self.picture_shown = crate::picture_layer::finish(frame.buffer_mut())
+            .filter(|_| self.settings.image_preview == ImagePreview::On);
         self.mouse.moved = false;
     }
 
@@ -20,6 +25,7 @@ impl App {
         self.settle_splash();
         self.term_width = frame.area().width;
         self.term_height = frame.area().height;
+        self.sync_preview_full();
         if self.box_is_open() {
             return self.draw_box(frame);
         }
@@ -59,8 +65,11 @@ impl App {
             .into(),
         );
         let in_trash = self.trash_views[self.active].is_some();
+        let full_preview = self.preview_full_shown();
         // Quick View says so; Dev keeps what it had instead of flickering.
-        let loading = quick && self.active_panel().loading_visible();
+        let loading = (quick || full_preview && self.mode == Mode::Classic)
+            && self.active_panel().loading_visible();
+        let place = self.place_in_list().filter(|_| full_preview);
         let preview_view = self.preview_enabled().then(|| {
             // Nothing to name while the answer is a note or "loading".
             let now = in_trash || loading;
@@ -72,6 +81,10 @@ impl App {
                 .and_then(|t| t.path.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let title = match &place {
+                Some(place) if !title.is_empty() => format!("{title} {place}"),
+                _ => title,
+            };
             let body = if in_trash {
                 PreviewBody::Ready(&trash_note)
             } else if loading {
@@ -101,6 +114,7 @@ impl App {
         } else {
             None
         };
+        let whole_preview = preview_view.clone().filter(|_| full_preview);
         let themes = [self.panel_theme(0), self.panel_theme(1)];
         let third_w = self.third_width_now();
         let third_rows = if third_w > 0 {
@@ -278,6 +292,7 @@ impl App {
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
             v.log_colours = self.settings.log_colors;
+            v.truecolor = self.truecolor;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let menu = leader_key
@@ -337,6 +352,17 @@ impl App {
             self.draw_cleanup(frame, status_text.as_deref());
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
+        } else if full_preview {
+            // (a message, not the panel's counts)
+            let said = status_text
+                .clone()
+                .unwrap_or_else(|| self.preview_full_hint());
+            let area = frame.area();
+            crate::spots::note_modal();
+            // (the wheel moves the cursor)
+            crate::spots::note(area, crate::spots::Spot::Turns);
+            let pv = whole_preview.as_ref();
+            ui::draw_full_preview(frame, area, pv, &self.theme, &said);
         } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
             pane.colours = self.settings.log_colors;
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);

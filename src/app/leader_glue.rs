@@ -278,6 +278,13 @@ impl App {
     /// Run what a menu entry names, in the context the menu was opened in.
     pub(super) fn run_leader(&mut self, ctx: Context, cmd: Cmd) {
         self.status = None;
+        // (an action is asked where it is done; a sort is done here)
+        if ctx == Context::Panel {
+            self.before_command(match cmd {
+                Cmd::Action(a) => Some(a),
+                _ => None,
+            });
+        }
         match (ctx, cmd) {
             (Context::Panel, Cmd::Action(a)) => self.panel_action(a),
             (Context::Trash, Cmd::Action(a)) => self.trash_action(a),

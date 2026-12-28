@@ -45,7 +45,7 @@ exts = ["bat", "cmd", "bash", "zsh", "fish", "ps1"]
 color = "#55FF55"
 
 [ext_colors.archive]
-exts = ["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "arj", "lzh"]
+exts = ["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "egg", "rar", "arj", "lzh"]
 color = "#FF55FF"
 
 [ext_colors.image]

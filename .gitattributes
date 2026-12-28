@@ -2,3 +2,6 @@
 *.bash text eol=lf
 *.zsh text eol=lf
 *.fish text eol=lf
+# small real archives the tests read
+*.7z binary
+*.egg binary

@@ -360,6 +360,7 @@ fn the_line_says_format_size_and_bytes() {
         thumb_width: 1,
         thumb_height: 1,
         rgba: RED.to_vec(),
+        pixels: None,
     };
     for lang in [Lang::Ko, Lang::En] {
         crate::i18n::set_lang(lang);
@@ -400,6 +401,7 @@ fn small(width: u32, height: u32, pixels: &[[u8; 4]]) -> Picture {
         thumb_width: width,
         thumb_height: height,
         rgba: pixels.concat(),
+        pixels: None,
     }
 }
 
@@ -729,4 +731,365 @@ fn a_file_that_went_to_the_cloud_is_not_read_as_a_picture() {
     fs::write(&f, png(4, 4)).unwrap();
     let p = asked(|| crate::preview::preview_unbidden(&f, &|_| true));
     assert_eq!(p, Preview::Info(crate::cloud::not_downloaded_note(false)));
+}
+
+use crate::picture_term::Protocol;
+
+fn noise(w: u32, h: u32, alpha: u8) -> RgbaImage {
+    let mut n = 0x2545_f491u32;
+    RgbaImage::from_fn(w, h, |_, _| {
+        n ^= n << 13;
+        n ^= n >> 17;
+        n ^= n << 5;
+        let [r, g, b, _] = n.to_le_bytes();
+        Rgba([r, g, b, alpha])
+    })
+}
+
+/// What a worker makes of `img` for a terminal of `protocol`.
+fn sent(img: &RgbaImage, protocol: Protocol) -> Pixels {
+    let bytes = encoded(img, image::ImageFormat::Png);
+    let p = sending(Some(protocol), || shown("p.png", &bytes));
+    picture(p).pixels.clone().expect("pixels")
+}
+
+fn unbase64(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let (mut out, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for c in text.bytes().filter(|&c| c != b'=') {
+        held = (held << 6) | u32::from(value(c));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn opened(p: &Pixels) -> (image::ImageFormat, image::DynamicImage) {
+    let bytes = unbase64(&p.base64);
+    assert_eq!(bytes.len(), p.bytes);
+    (
+        image::guess_format(&bytes).unwrap(),
+        image::load_from_memory(&bytes).unwrap(),
+    )
+}
+
+#[test]
+fn pixels_are_made_only_when_a_protocol_asks() {
+    assert!(picture(shown("a.png", &png(4, 4))).pixels.is_none());
+    let p = sent(&image(4, 3, |_, _| RED), Protocol::Kitty);
+    assert_eq!(p.protocol, Protocol::Kitty);
+    let (format, img) = opened(&p);
+    assert_eq!(format, image::ImageFormat::Png);
+    // never made larger
+    assert_eq!(img.dimensions(), (4, 3));
+    assert_eq!(img.to_rgba8().get_pixel(0, 0).0, RED);
+    // the question does not stay behind
+    assert!(picture(shown("a.png", &png(4, 4))).pixels.is_none());
+}
+
+#[test]
+fn a_big_picture_is_sent_1280_pixels_long() {
+    let p = sent(&image(3000, 1500, |_, _| BLUE), Protocol::Iterm);
+    assert_eq!(opened(&p).1.dimensions(), (1280, 640));
+}
+
+#[test]
+fn a_heavy_picture_is_a_jpeg_for_iterm_and_a_smaller_png_for_kitty() {
+    // flat below the first quarter: heavy, but not beyond one write at 960
+    let mut img = noise(1600, 800, 255);
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        if y >= 200 {
+            *p = Rgba(BLUE);
+        }
+    }
+    let iterm = sent(&img, Protocol::Iterm);
+    let (format, got) = opened(&iterm);
+    assert_eq!(format, image::ImageFormat::Jpeg);
+    assert!(got.width() <= 1280 && iterm.base64.len() + 200 < SEQUENCE_MAX);
+    let (format, got) = opened(&sent(&img, Protocol::Kitty));
+    assert_eq!(format, image::ImageFormat::Png);
+    assert_eq!(got.dimensions(), (960, 480));
+}
+
+/// What Kitty gets is written by the UI thread at once: below 1 MiB.
+#[test]
+fn a_kitty_picture_is_made_smaller_until_its_bytes_fit_one_write() {
+    for (side, want) in [((1600, 800), 640), ((1280, 1280), 480)] {
+        let p = sent(&noise(side.0, side.1, 255), Protocol::Kitty);
+        let written = crate::picture_term::kitty_place(&p.base64, u16::MAX, u16::MAX, u32::MAX);
+        assert!(written.len() < SEQUENCE_MAX, "{}", written.len());
+        assert_eq!(opened(&p).1.width(), want, "{side:?}");
+    }
+}
+
+/// Noise in every channel, the alpha too: too heavy even at 480, so the half
+/// blocks are all there is.
+#[test]
+fn a_kitty_picture_too_heavy_at_480_is_not_sent() {
+    let mut img = noise(640, 640, 255);
+    let alpha = noise(641, 641, 255);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        p.0[3] = alpha.get_pixel(x, y).0[1] | 1;
+    }
+    let bytes = encoded(&img, image::ImageFormat::Png);
+    let p = sending(Some(Protocol::Kitty), || shown("p.png", &bytes));
+    assert!(picture(p).pixels.is_none());
+}
+
+#[test]
+fn an_iterm_sequence_stays_below_a_mebibyte() {
+    let p = sent(&noise(1280, 1280, 255), Protocol::Iterm);
+    let sequence = crate::picture_term::iterm_place(&p, u16::MAX, u16::MAX);
+    assert!(sequence.len() < SEQUENCE_MAX, "{}", sequence.len());
+    assert!(opened(&p).1.width() < 1280);
+}
+
+#[test]
+fn a_transparent_picture_turned_to_jpeg_lies_on_white() {
+    let mut img = noise(1600, 1600, 255);
+    for y in 0..400 {
+        for x in 0..1600 {
+            img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        }
+    }
+    let (format, got) = opened(&sent(&img, Protocol::Iterm));
+    assert_eq!(format, image::ImageFormat::Jpeg);
+    let top = got.to_rgb8().get_pixel(10, 10).0;
+    assert!(top.iter().all(|&c| c > 240), "{top:?}");
+}
+
+#[test]
+fn the_pixels_are_turned_as_the_half_blocks_are() {
+    let img = image(32, 16, |x, y| if x < 8 && y < 8 { RED } else { WHITE });
+    let jpeg = turned(&img, 6);
+    let p = sending(Some(Protocol::Kitty), || shown("t.jpg", &jpeg));
+    let p = picture(p);
+    let (_, img) = opened(p.pixels.as_ref().unwrap());
+    assert_eq!(img.dimensions(), (p.thumb_width, p.thumb_height));
+    let px = img.to_rgba8().get_pixel(12, 3).0;
+    let at = (3 * p.thumb_width as usize + 12) * 4;
+    let thumb = &p.rgba[at..at + 4];
+    assert!(px[0] > 200 && px[1] < 60, "{px:?}");
+    assert!(
+        px.iter().zip(thumb).all(|(a, b)| a.abs_diff(*b) < 8),
+        "{px:?} {thumb:?}"
+    );
+}
+
+#[test]
+fn the_cell_size_is_read_or_taken_as_one_by_two() {
+    // 80×24 cells on 640×384 pixels: 8×16 each
+    let (w, h) = cell_size(80, 24, 640, 384);
+    assert_eq!(h, 2 * w);
+    let (w, h) = cell_size(100, 50, 1000, 1000);
+    assert_eq!(h, 2 * w);
+    let (w, h) = cell_size(100, 40, 1000, 1000);
+    assert!(h * 2 == w * 5, "{w} {h}");
+    for none in [(0, 24, 640, 384), (80, 0, 640, 384), (80, 24, 0, 0)] {
+        assert_eq!(cell_size(none.0, none.1, none.2, none.3), (1, 2));
+    }
+    // not a cell: the terminal is wrong about itself
+    assert_eq!(cell_size(80, 24, 8000, 24), (1, 2));
+    assert_eq!(cell_size(80, 24, 80, 8000), (1, 2));
+}
+
+#[test]
+fn a_picture_keeps_its_shape_on_the_real_cells() {
+    assert_eq!(fit_in(100, 100, 40, 40, (1, 2)), fit(100, 100, 40, 40));
+    // square cells: as many rows as columns
+    let f = fit_in(100, 100, 20, 40, (10, 10));
+    assert_eq!((f.width, f.height.div_ceil(2)), (20, 20));
+    // cells three times as high as wide: a third as many rows
+    let f = fit_in(100, 100, 30, 40, (1, 3));
+    assert_eq!((f.width, f.height.div_ceil(2)), (30, 10));
+}
+
+// ---- what a frame and a worker cost ----
+
+fn worked_out() -> usize {
+    WORKED_OUT.get()
+}
+
+#[test]
+fn the_half_blocks_are_worked_out_once_until_something_changes() {
+    let (a, b) = (red_square(), red_square());
+    let before = worked_out();
+    let since = || worked_out() - before;
+    let first = preview_buffer(&a, 20, 10, true);
+    assert_eq!(preview_buffer(&a, 20, 10, true), first);
+    assert_eq!(since(), 1, "the same picture at the same place");
+    preview_buffer(&a, 20, 10, false);
+    assert_eq!(since(), 2, "other colours");
+    preview_buffer(&a, 30, 10, false);
+    assert_eq!(since(), 3, "another place");
+    preview_buffer(&b, 30, 10, false);
+    assert_eq!(since(), 4, "another picture");
+    preview_buffer(&b, 30, 10, false);
+    assert_eq!(since(), 4);
+}
+
+fn made(
+    protocol: Protocol,
+    img: &RgbaImage,
+    budget: usize,
+    gone: impl Fn() -> bool,
+    reads: &std::cell::Cell<usize>,
+) -> Option<Pixels> {
+    pixels_of(
+        protocol,
+        img.dimensions(),
+        Orientation::NoTransforms,
+        budget,
+        gone,
+        |x, y| {
+            reads.set(reads.get() + 1);
+            img.get_pixel(x, y).0
+        },
+    )
+}
+
+#[test]
+fn every_smaller_size_comes_from_one_pass_over_the_picture() {
+    let img = noise(1600, 1600, 255);
+    for protocol in [Protocol::Kitty, Protocol::Iterm] {
+        let reads = std::cell::Cell::new(0);
+        let p = made(protocol, &img, SEQUENCE_MAX, || false, &reads).expect("pixels");
+        assert!(opened(&p).1.width() < 1280, "a smaller size was needed");
+        assert_eq!(reads.get(), 1600 * 1600, "{protocol:?}");
+    }
+}
+
+#[test]
+fn a_dropped_picture_is_not_encoded_again() {
+    let img = noise(1280, 1280, 255);
+    for protocol in [Protocol::Kitty, Protocol::Iterm] {
+        // asked before the pass and before each size
+        let (asked, reads) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let gone = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 3
+        };
+        assert_eq!(made(protocol, &img, SEQUENCE_MAX, gone, &reads), None);
+        assert_eq!(asked.get(), 3, "{protocol:?}");
+        let reads = std::cell::Cell::new(0);
+        assert_eq!(made(protocol, &img, SEQUENCE_MAX, || true, &reads), None);
+        assert_eq!(reads.get(), 0, "{protocol:?}");
+    }
+}
+
+/// Not a picture without its pixels: that one would be kept in the cache.
+#[test]
+fn a_decode_dropped_on_the_way_gives_no_picture() {
+    let bytes = png(8, 8);
+    let decode = || {
+        decode_now(
+            &bytes,
+            Format::Png,
+            1,
+            &Caps::DEFAULT,
+            &AtomicBool::new(true),
+        )
+    };
+    let got = sending(Some(Protocol::Kitty), decode);
+    assert_eq!(got.map(|p| p.line()), Err(Refused::Dropped));
+}
+
+/// What places `p` on the terminal.
+fn placing(p: &Pixels) -> usize {
+    match p.protocol {
+        Protocol::Kitty => {
+            crate::picture_term::kitty_place(&p.base64, u16::MAX, u16::MAX, u32::MAX).len()
+        }
+        Protocol::Iterm => crate::picture_term::iterm_place(p, u16::MAX, u16::MAX).len(),
+    }
+}
+
+#[test]
+fn over_ssh_a_picture_is_made_smaller_or_left_to_the_half_blocks() {
+    let budget = crate::picture_term::SSH_SEQUENCE_MAX;
+    // a PNG below PNG_MAX, and above what goes over ssh
+    let mut img = noise(1280, 1280, 255);
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        if y >= 90 {
+            *p = Rgba(BLUE);
+        }
+    }
+    for protocol in [Protocol::Kitty, Protocol::Iterm] {
+        let reads = std::cell::Cell::new(0);
+        let near = made(protocol, &img, SEQUENCE_MAX, || false, &reads).expect("pixels");
+        assert!(near.bytes <= PNG_MAX && placing(&near) > budget);
+        let far = made(protocol, &img, budget, || false, &reads).expect("pixels");
+        assert!(placing(&far) < budget, "{protocol:?}: {}", placing(&far));
+    }
+    let heavy = noise(1280, 1280, 255);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        made(Protocol::Kitty, &heavy, budget, || false, &reads),
+        None
+    );
+}
+
+#[test]
+fn a_worker_keeps_to_the_budget_it_is_given() {
+    // noise in the upper quarter only
+    let mut img = noise(1280, 1280, 255);
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        if y >= 320 {
+            *p = Rgba(BLUE);
+        }
+    }
+    let bytes = encoded(&img, image::ImageFormat::Png);
+    let near = picture(sending(Some(Protocol::Iterm), || shown("p.png", &bytes)));
+    let wish = Wish {
+        budget: crate::picture_term::SSH_SEQUENCE_MAX,
+        ..Wish::from(Some(Protocol::Iterm))
+    };
+    let p = picture(sending(wish, || shown("p.png", &bytes)));
+    assert!(placing(p.pixels.as_ref().expect("pixels")) < wish.budget);
+    assert!(placing(near.pixels.as_ref().expect("pixels")) > wish.budget);
+}
+
+/// Kitty takes PNG only, heavy for a photo: over ssh it goes down to 320.
+#[test]
+fn over_ssh_there_is_a_smaller_size_still() {
+    let mut img = noise(1280, 1280, 255);
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        if y >= 576 {
+            *p = Rgba(BLUE);
+        }
+    }
+    let reads = std::cell::Cell::new(0);
+    let budget = crate::picture_term::SSH_SEQUENCE_MAX;
+    let p = made(Protocol::Kitty, &img, budget, || false, &reads).expect("pixels");
+    assert_eq!(opened(&p).1.width(), 320);
+}
+
+/// Sizes that are no smaller than the picture give the same file again.
+#[test]
+fn a_small_picture_is_encoded_once_for_each_size_it_has() {
+    let encodes = |protocol, side, budget| {
+        let img = noise(side, side, 255);
+        let reads = std::cell::Cell::new(0);
+        let before = ENCODED.get();
+        let p = made(protocol, &img, budget, || false, &reads);
+        (ENCODED.get() - before, p)
+    };
+    // over PNG_MAX with nothing smaller to make: the budget alone decides
+    let (n, p) = encodes(Protocol::Kitty, 480, SEQUENCE_MAX);
+    let p = p.expect("pixels");
+    assert!(p.bytes > PNG_MAX && placing(&p) < SEQUENCE_MAX);
+    assert_eq!(n, 1);
+    // nothing fits 1000 bytes: 600, 480, 320
+    assert_eq!(encodes(Protocol::Kitty, 600, 1000), (3, None));
+    // the same, a PNG first and then a JPEG of each
+    assert_eq!(encodes(Protocol::Iterm, 600, 1000), (4, None));
 }

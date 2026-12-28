@@ -3,7 +3,8 @@
 use super::*;
 
 impl App {
-    /// Alt+F5: prompt for destination `.zip` or `.tar.gz` and pack selected items.
+    /// Alt+F5: prompt for destination `.zip`, `.tar.gz` or `.7z` and pack selected
+    /// items.
     pub(super) fn open_pack(&mut self) {
         let active = self.active_panel();
         let names = self.selected_or_current();
@@ -22,8 +23,8 @@ impl App {
         self.dialog = Some((
             Dialog::input(
                 crate::i18n::t(
-                    "압축 생성 (.zip / .tar.gz)",
-                    "Create archive (.zip / .tar.gz)",
+                    "압축 생성 (.zip / .tar.gz / .7z)",
+                    "Create archive (.zip / .tar.gz / .7z)",
                 ),
                 crate::i18n::t("대상 파일:", "Destination:"),
                 &suggested.to_string_lossy(),
@@ -92,11 +93,12 @@ impl App {
             return Err(why);
         }
         self.archives_among(self.active, &self.selected_or_current())
+            .map(crate::archive::one_of_each_set)
             .map_err(|name| {
                 let name = crate::search_view::clean(&name.to_string_lossy());
                 crate::tr!(
-                    "압축 파일이 아님: {name} (.zip .tar .tar.gz .tgz만)",
-                    "Not an archive: {name} (.zip .tar .tar.gz .tgz only)"
+                    "압축 파일이 아님: {name} (.zip .tar .tar.gz .tgz .7z .egg만)",
+                    "Not an archive: {name} (.zip .tar .tar.gz .tgz .7z .egg only)"
                 )
             })
     }

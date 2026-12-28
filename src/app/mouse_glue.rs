@@ -514,6 +514,7 @@ impl App {
     pub(crate) fn files_take_presses(&self) -> bool {
         let side = |kind| self.tool_beside() == Some(kind);
         !self.over_the_files()
+            && !self.preview_full_shown()
             && self.viewer.is_none()
             && self.tool_window().is_none_or(side)
             && self.leader.is_none()

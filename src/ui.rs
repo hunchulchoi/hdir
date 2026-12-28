@@ -1350,12 +1350,34 @@ fn preview_lines(p: &Preview) -> Vec<String> {
 
 /// The Dev-mode preview area.
 pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewView>, theme: &Theme) {
+    draw_preview_box(frame, area, pv, theme, None);
+}
+
+/// The preview on the whole screen (`f`): the bottom edge says what the
+/// status line would.
+pub(crate) fn draw_full_preview(
+    frame: &mut Frame,
+    area: Rect,
+    pv: Option<&PreviewView>,
+    theme: &Theme,
+    said: &str,
+) {
+    draw_preview_box(frame, area, pv, theme, Some(said));
+}
+
+fn draw_preview_box(
+    frame: &mut Frame,
+    area: Rect,
+    pv: Option<&PreviewView>,
+    theme: &Theme,
+    said: Option<&str>,
+) {
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let mut title = crate::i18n::t(" 미리보기", " Preview").to_string();
     if let Some(pv) = pv {
         if !pv.title.is_empty() {
             title.push_str(": ");
-            title.push_str(&pv.title);
+            title.push_str(&crate::search_view::clean(&pv.title));
         }
         if let PreviewBody::Ready(
             Preview::Text {
@@ -1375,6 +1397,14 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
         .border_style(Style::default().fg(theme.border).bg(theme.preview_bg))
         .title(tail_width(&title, (area.width as usize).saturating_sub(2)))
         .style(base);
+    let block = match said {
+        Some(said) => {
+            let room = (area.width as usize).saturating_sub(4);
+            let said = fit_width(&crate::search_view::clean(said), room);
+            block.title_bottom(format!(" {} ", said.trim_end()))
+        }
+        None => block,
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(pv) = pv else {
@@ -1417,10 +1447,10 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
 
 /// The text line of a picture and, where there is room for one, the picture
 /// below it.
-fn draw_picture(
+pub(crate) fn draw_picture(
     frame: &mut Frame,
     inner: Rect,
-    picture: &crate::picture::Picture,
+    picture: &std::sync::Arc<crate::picture::Picture>,
     truecolor: bool,
     base: Style,
 ) {
@@ -1435,8 +1465,32 @@ fn draw_picture(
         ..inner
     };
     let background = base.bg.unwrap_or(ratatui::style::Color::Reset);
-    let lines = crate::picture::cells(picture, below.width, below.height, truecolor, background);
+    let place = crate::picture::fit_in(
+        picture.width,
+        picture.height,
+        below.width,
+        below.height,
+        crate::picture_layer::cell(),
+    );
+    let lines = crate::picture::cells_cached(picture, place, truecolor, background);
+    if lines.is_empty() {
+        return;
+    }
     frame.render_widget(Paragraph::new(lines), below);
+    // where a real picture can be laid over it
+    let area = Rect {
+        x: below.x + place.left,
+        y: below.y + place.top,
+        width: place.width as u16,
+        height: place.height.div_ceil(2) as u16,
+    };
+    let background = if truecolor {
+        background
+    } else {
+        crate::theme::to_256(background)
+    };
+    let area = area.intersection(below);
+    crate::picture_layer::note(area, picture, background, frame.buffer_mut());
 }
 
 // ---- Classic (Mdir) screen ----

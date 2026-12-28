@@ -213,7 +213,7 @@ const PARTIAL: &[&str] = &[
 /// A data file beside `<name><suffix>` belongs to that download.
 const COMPANIONS: &[&str] = &[".aria2", ".part"];
 const ARCHIVES: &[&str] = &[
-    ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tar", ".zip", ".7z", ".rar",
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tar", ".zip", ".7z", ".egg", ".rar",
 ];
 const INSTALLERS: &[&str] = &[
     ".dmg",
@@ -493,6 +493,10 @@ fn list(root: &Path, cancel: &AtomicBool, access: &Access) -> io::Result<Vec<Ent
 fn folder_beside(path: &Path, access: &Access) -> Option<(archive::Kind, PathBuf)> {
     let name = path.file_name()?;
     let kind = archive::kind_of(&name.to_string_lossy())?;
+    // one volume of a set is not the archive: deleting it breaks the rest
+    if archive::volume_of(&name.to_string_lossy()).is_some() {
+        return None;
+    }
     let suffix = suffix_of(name.as_encoded_bytes(), ARCHIVES)?;
     let stem = crate::platform::os_bytes(name);
     let stem = stem[..stem.len() - suffix.len()].to_vec();
@@ -2733,6 +2737,45 @@ mod tests {
             ["a.ZIP", "b.tar", "c.tar.gz", "d.tgz"]
         );
         assert_eq!(all_names(&r).len(), 4);
+    }
+
+    #[test]
+    fn a_7z_and_an_egg_beside_their_folder_are_offered_but_no_volume() {
+        let t = tempfile::tempdir().unwrap();
+        let egg = include_bytes!("../tests/fixtures/archives/plain.egg");
+        let cancel = AtomicBool::new(false);
+        let numbers: String = (1..=200).map(|n| format!("{n}\n")).collect();
+        let held: Files = &[
+            ("empty.txt", b""),
+            ("numbers.txt", numbers.as_bytes()),
+            ("폴더 a/b.txt", b"inside the folder\n"),
+            ("한글 파일.txt", b"hello egg and 7z\n"),
+        ];
+        // the folders first: a 7z of one of them, the EGG of macegg, and a
+        // file named like a volume of a set
+        unpacked(t.path(), "seven", &[("f", b"data")]);
+        unpacked(t.path(), "egg", held);
+        unpacked(t.path(), "set.vol1", held);
+        let source = tempfile::tempdir().unwrap();
+        let inner = source.path().join("f");
+        fs::write(&inner, "data").unwrap();
+        let sevenz = t.path().join("seven.7z");
+        archive_io::create_archive(
+            &sevenz,
+            &[inner],
+            archive::Kind::SevenZ,
+            false,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        set_time(&sevenz, ago(SETTLED));
+        file(t.path(), "egg.egg", egg, SETTLED);
+        let mut other = egg.to_vec();
+        other[6] ^= 1;
+        file(t.path(), "set.vol1.egg", &other, SETTLED);
+        let r = run(t.path());
+        assert_eq!(names(&r, Kind::Extracted), ["egg.egg", "seven.7z"]);
     }
 
     #[cfg(unix)]

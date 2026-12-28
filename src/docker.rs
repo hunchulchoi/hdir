@@ -495,13 +495,28 @@ pub fn remote_script_follow(command: Option<&str>, args: &[String]) -> Vec<u8> {
 /// server and its exit status kept. The program's status goes down fd 3 into
 /// the substitution, its output through `head` to the real stdout (fd 4). A
 /// cut is a SIGPIPE (141) for the program, but 141 alone proves nothing (a
-/// `head` that is missing dies the same way): the reader calls it a cut only
-/// when it got the whole cap.
+/// `head` that ends at once does the same): the reader calls it a cut only
+/// when it got the whole cap. A `head` that failed may have lost a short
+/// output while the program ended well, so its own failure is
+/// [`LOST_CODE`], never the program's status.
 pub(crate) fn capped_run(cmd: &str, cap: usize) -> String {
     format!(
-        "exec 4>&1; r=$({{ {{ {cmd}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
+        "exec 4>&1; r=$({{ {{ {cmd}; echo $? >&3; }} | head -c {cap} >&4 || echo lost >&3; }} 3>&1); \
+case $r in *lost*) echo 'hdir: the output was lost (head failed)' >&2; exit {LOST_CODE} ;; esac; \
 exit ${{r:-1}}"
     )
+}
+
+/// The exit code of [`capped_run`] when the output did not come through.
+pub(crate) const LOST_CODE: i32 = 74;
+
+/// What is said then, whatever else the server wrote.
+pub(crate) fn lost_msg() -> String {
+    t(
+        "서버에서 출력을 받지 못함 (head가 실패함)",
+        "The output of the server was lost (head failed)",
+    )
+    .into()
 }
 
 /// [`remote_script`] with the folders added after the user's `PATH` named
@@ -586,6 +601,9 @@ pub fn classify(code: Option<i32>, stderr: &str) -> DockerError {
     let low = stderr.to_lowercase();
     if code == Some(MISSING_CODE) {
         return DockerError::Missing;
+    }
+    if code == Some(LOST_CODE) {
+        return DockerError::Other(lost_msg());
     }
     if low.contains("permission denied") {
         return DockerError::Permission;
@@ -872,6 +890,26 @@ mod tests {
             assert_eq!(out.status.code(), Some(141), "the real status stays");
         }
 
+        /// A short output is in the pipe before `head` is seen to fail, and
+        /// the program ends well: the lost output is no empty answer.
+        #[test]
+        fn a_short_output_that_a_failed_head_lost_is_not_a_success() {
+            let t = tempfile::tempdir().unwrap();
+            for (program, head) in [
+                ("echo short", "exit 1"),
+                ("echo short", "kill -9 $$"),
+                ("echo short; exit 3", "exit 1"),
+                ("exit 0", "exit 1"),
+            ] {
+                fake(t.path(), "docker", program);
+                fake(t.path(), "head", head);
+                let out = run_mode(Mode::Capped(1000), t.path());
+                assert_eq!(out.status.code(), Some(74), "{program}, {head}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains("hdir: the output was lost"), "{said}");
+            }
+        }
+
         #[test]
         fn a_follow_script_ends_when_its_stdin_closes() {
             let t = tempfile::tempdir().unwrap();
@@ -946,6 +984,9 @@ mod tests {
             system using `podman system connection list`";
         assert_eq!(classify(Some(125), podman), DockerError::Daemon);
         assert_eq!(classify(Some(MISSING_CODE), ""), DockerError::Missing);
+        // whatever the program had said before
+        let lost = classify(Some(LOST_CODE), "a warning\nhdir: the output was lost");
+        assert_eq!(lost, DockerError::Other(lost_msg()));
         assert_eq!(
             classify(None, "docker: No such file or directory (os error 2)"),
             DockerError::Missing

@@ -6,13 +6,18 @@ use hdir::burst::{Filter, Step};
 use hdir::config;
 use hdir::console_symbols;
 use hdir::key_hints;
+use hdir::picture::cell_size;
+use hdir::picture_layer::wait_for;
+use hdir::picture_term::{self, Painter};
 use hdir::restart;
 use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Leave, Prepared};
 use hdir::term;
 use hdir::ttyguard;
 use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::terminal::window_size;
 use std::cell::RefCell;
+use std::io::Write as _;
 
 fn main() -> ExitCode {
     // first of all: as root this process only deletes (HDIR-429)
@@ -85,6 +90,19 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     result
 }
 
+/// Write what places or removes a picture.
+fn send_picture(painter: &Painter, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(id) = painter.image_id() {
+        term::keep_picture(id);
+    }
+    // a terminal that is gone is found by the poll
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes).and_then(|()| out.flush());
+}
+
 fn run(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
@@ -94,6 +112,11 @@ fn run(
     let mut load_only = false;
     // (asked once: a font changed later is not followed)
     let wide = console_symbols::wide_here();
+    // real pictures, on a terminal that can (the environment says)
+    let env = term::TermEnv::from_env();
+    let mut painter = picture_term::detect(&env).map(|p| Painter::new(p, std::process::id()));
+    app.show_pixels(painter.as_ref().map(Painter::protocol));
+    app.limit_pictures(picture_term::budget(&env));
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
@@ -134,17 +157,44 @@ fn run(
         // top row asks nothing, and must not make a key look like that
         let queued_before_draw = dirty && !load_only && poll()?;
         if dirty {
-            if let Err(e) = terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
-                // a terminal that is gone is no error: end as for a signal
-                if ttyguard::gone() {
-                    continue;
+            // the shape of a cell, for pictures (no question is asked)
+            if let Ok(size) = window_size() {
+                app.set_cell_size(cell_size(size.columns, size.rows, size.width, size.height));
+            }
+            match terminal.draw(|f| console_symbols::draw(app, f, &wide)) {
+                Ok(drawn) => {
+                    if let Some(p) = painter.as_mut() {
+                        let bytes = p.frame(app.picture_shown(), drawn.buffer, Instant::now());
+                        send_picture(p, &bytes);
+                    }
                 }
-                return Err(e.into());
+                Err(e) => {
+                    // a terminal that is gone is no error: end as for a signal
+                    if ttyguard::gone() {
+                        continue;
+                    }
+                    return Err(e.into());
+                }
             }
             dirty = false;
+        } else if let Some(p) = painter.as_mut()
+            && p.due().is_some_and(|at| at <= Instant::now())
+        {
+            // a picture that has been wanted long enough: no frame is needed.
+            // (a screen that cannot be measured is not the one drawn on)
+            let size = terminal.size().unwrap_or_default();
+            let bytes = p.tick(
+                Instant::now(),
+                (ratatui::layout::Position::ORIGIN, size).into(),
+            );
+            send_picture(p, &bytes);
         }
         // a key found by the poll above waits in the filter: no wait for it
-        let waiting = poll()? || (ttyguard::poll(|| event::poll(app.next_look()))? && poll()?);
+        let waiting = poll()?
+            || (ttyguard::poll(|| {
+                let due = painter.as_ref().and_then(Painter::due);
+                event::poll(wait_for(app.next_look(), due, Instant::now()))
+            })? && poll()?);
         // what was set aside goes to the app first: it keeps the order
         for ev in filter.borrow_mut().take_noise() {
             dirty |= app.handle_event(ev);
@@ -250,6 +300,10 @@ fn run(
         }
         if suspended {
             app.terminal_returned();
+            // the screen was cleared
+            if let Some(p) = painter.as_mut() {
+                p.forget();
+            }
         }
         let drawn = !dirty;
         dirty |= app.tick();

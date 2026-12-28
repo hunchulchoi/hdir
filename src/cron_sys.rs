@@ -82,6 +82,8 @@ fn failure(out: &CmdOutput) -> ReadError {
     let low = String::from_utf8_lossy(&out.stderr).to_lowercase();
     if out.code == Some(MISSING_CODE) {
         ReadError::Missing
+    } else if out.code == Some(crate::docker::LOST_CODE) {
+        ReadError::Other(crate::docker::lost_msg())
     } else if low.contains("operation not permitted") {
         ReadError::Privacy
     } else if low.contains("not allowed") || low.starts_with("pam ") {

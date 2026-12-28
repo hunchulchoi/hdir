@@ -1654,6 +1654,25 @@ pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::Mask
 /// result of an abandoned load has nowhere to go.
 struct ViewerLoad {
     rx: Receiver<ViewerLoaded>,
+    /// Set when this load is let go of: a picture still waiting to be
+    /// decoded is not decoded then.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ViewerLoad {
+    fn new(rx: Receiver<ViewerLoaded>) -> Self {
+        Self {
+            rx,
+            dropped: Arc::default(),
+        }
+    }
+}
+
+impl Drop for ViewerLoad {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A short blocking filesystem operation (trash, undo) running on a worker
@@ -1994,6 +2013,8 @@ pub struct App {
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
+    /// `f`: the preview has the whole screen. For this run only.
+    preview_full: bool,
     /// One panel or two, as the menu last said; this run only.
     panel_count: crate::panels_layout::Override,
     /// The info column toggle of this run (`ThirdColumn`): `None` follows
@@ -2085,6 +2106,14 @@ pub struct App {
     keep_temp: Vec<tempfile::TempDir>,
     pub preview: PreviewState,
     pub preview_runner: PreviewRunner,
+    /// How the terminal shows pixels; `None`: half blocks only.
+    pixels: Option<crate::picture_term::Protocol>,
+    /// What places a picture stays below this: see [`App::limit_pictures`].
+    picture_budget: usize,
+    /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
+    in_window: bool,
+    cell: (u32, u32),
+    picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
     /// before every read the user did not ask for.
     pub away: crate::cloud::AwayPath,
@@ -2777,6 +2806,7 @@ impl App {
                 Some(crate::fetcher::Fetcher::new(crate::gitstat::provider()))
             },
             quick_view: false,
+            preview_full: false,
             panel_count: Default::default(),
             third_override: None,
             term_width: 80,
@@ -2826,6 +2856,11 @@ impl App {
             keep_temp: Vec::new(),
             preview: PreviewState::new(),
             preview_runner: Arc::new(preview::preview_path),
+            pixels: None,
+            in_window: false,
+            picture_budget: crate::picture::SEQUENCE_MAX,
+            cell: (1, 2),
+            picture_shown: None,
             away: Arc::new(crate::cloud::path_not_downloaded),
             preview_debounce: Duration::from_millis(80),
             viewer: None,
@@ -3503,6 +3538,7 @@ mod palette_glue;
 mod panes_glue;
 mod perm_glue;
 mod place_glue;
+mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;
 mod quit_glue;

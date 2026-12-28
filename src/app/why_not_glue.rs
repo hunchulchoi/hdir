@@ -303,6 +303,7 @@ impl App {
                 )
                 .into()
             }),
+            PreviewFull => (!self.has_preview()).then(|| self.why_no_preview()),
             ThirdColumn => (self.mode != Mode::Classic).then(|| {
                 t(
                     "정보 열은 클래식 화면에만 있음",

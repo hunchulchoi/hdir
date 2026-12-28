@@ -6,7 +6,8 @@
 use crate::job_window::Mark;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,9 @@ use crate::fs_ops::{
 use crate::loader::Listing;
 use crate::platform::rename_replace;
 use crate::vfs::Vfs;
+
+mod egg;
+mod sevenz;
 
 /// An opened archive file: its entry list is read once (on the first
 /// listing, on a loader worker) and kept until the file changes.
@@ -540,8 +544,97 @@ fn read_into(
                 idx.truncated = true;
             }
         }
+        Kind::SevenZ => guarded(path, || sevenz::index(path, &mut idx, None))?,
+        Kind::Egg => guarded(path, || egg::index(path, &mut idx, None))?,
     }
     Ok(idx)
+}
+
+/// A look that must stay short: at most `cap` entries, given up once `stop`
+/// says so.
+#[derive(Clone, Copy)]
+struct Quick<'a> {
+    cap: usize,
+    stop: &'a dyn Fn() -> bool,
+}
+
+/// `f` over an archive: a panic of a library is an error of that archive.
+fn guarded<T>(path: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    guarded_as(panicked, path, f)
+}
+
+/// [`guarded`] with its own words for what stopped.
+fn guarded_as<T>(
+    said: fn(&Path) -> String,
+    path: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(|| crate::term::quiet_panic(f)))
+        .unwrap_or_else(|_| Err(said(path)))
+}
+
+fn not_made(path: &Path) -> String {
+    crate::tr!(
+        "압축 파일을 만들다가 중단됨: {}",
+        "Making the archive stopped: {}",
+        path.display()
+    )
+}
+
+fn panicked(path: &Path) -> String {
+    read_err(
+        path,
+        crate::i18n::t(
+            "파일이 잘못되어 읽기가 중단됨",
+            "Reading stopped: the file is malformed",
+        ),
+    )
+}
+
+/// Most memory a 7z or EGG may make its reader take.
+const MAX_ARCHIVE_MEMORY: u64 = 512 << 20;
+
+/// [`MAX_ARCHIVE_MEMORY`], and on Linux at most half of what is free.
+fn memory_limit() -> u64 {
+    crate::picture::free_memory()
+        .map_or(MAX_ARCHIVE_MEMORY, |free| MAX_ARCHIVE_MEMORY.min(free / 2))
+}
+
+fn memory_msg() -> String {
+    crate::i18n::t(
+        "풀려면 메모리가 너무 많이 필요함",
+        "Unpacking it would take too much memory",
+    )
+    .to_string()
+}
+
+fn too_many_msg() -> String {
+    crate::i18n::t("항목이 너무 많음", "Too many entries").to_string()
+}
+
+fn no_entry_msg() -> String {
+    crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
+}
+
+fn not_a_file_msg() -> String {
+    crate::i18n::t(
+        "폴더나 링크는 열 수 없음",
+        "Folders and links cannot be opened",
+    )
+    .to_string()
+}
+
+/// The bytes of the archive at `path` on the disk: of a split EGG, of all
+/// its volumes.
+pub fn packed_len(path: &Path, kind: Kind) -> Result<u64, String> {
+    let files = match kind {
+        Kind::Egg => egg::volumes(path)?,
+        _ => vec![path.to_path_buf()],
+    };
+    files.iter().try_fold(0u64, |sum, f| {
+        let len = fs::metadata(f).map_err(|e| read_err(f, e))?.len();
+        Ok(sum.saturating_add(len))
+    })
 }
 
 /// A reader that fails once `stop` says so.
@@ -600,6 +693,16 @@ pub fn read_index_until(
             tar_index(path, StopRead { inner, stop }, &mut idx)?;
             idx
         }
+        Kind::SevenZ => {
+            let quick = Some(Quick { cap, stop });
+            guarded(path, || sevenz::index(path, &mut idx, quick))?;
+            idx
+        }
+        Kind::Egg => {
+            let quick = Some(Quick { cap, stop });
+            guarded(path, || egg::index(path, &mut idx, quick))?;
+            idx
+        }
     };
     if stop() {
         return Err(gave_up());
@@ -623,7 +726,6 @@ fn zip_entry_count(f: &mut File) -> Option<u64> {
 /// locator, or no readable record behind it) counts as "huge" (`u64::MAX`),
 /// so the callers refuse it.
 pub fn zip_eocd_info<R: Read + std::io::Seek>(r: &mut R) -> Option<(u64, u64)> {
-    use std::io::SeekFrom;
     const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
     const RECORD64: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
@@ -683,6 +785,8 @@ pub struct Limits {
     /// Free bytes at the destination (None: unknown, not checked).
     pub free_bytes: Option<u64>,
     pub max_ratio: u64,
+    /// For 7z and EGG instead of `max_ratio`.
+    pub max_ratio_lzma: u64,
     pub ratio_floor: u64,
 }
 
@@ -691,6 +795,7 @@ impl Default for Limits {
         Limits {
             free_bytes: None,
             max_ratio: crate::archive::MAX_RATIO,
+            max_ratio_lzma: crate::archive::MAX_RATIO_LZMA,
             ratio_floor: crate::archive::RATIO_FLOOR,
         }
     }
@@ -839,6 +944,12 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+impl<R: Seek> Seek for Counting<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 /// What the ratio of an entry is held against.
 #[derive(Clone)]
 enum Basis {
@@ -855,10 +966,32 @@ enum Stop {
     Fatal(String),
 }
 
+/// A file being written: its temp file, removed unless it got into place.
+struct Pending {
+    part: PathBuf,
+    target: PathBuf,
+    /// The user let what is at `target` be replaced.
+    approved: bool,
+    out: Option<File>,
+    written: u64,
+    placed: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.placed {
+            self.out = None;
+            let _ = fs::remove_file(&self.part);
+        }
+    }
+}
+
 struct Extractor<'a> {
     dest: &'a Path,
     /// The archive file: never written over.
     archive: &'a Path,
+    /// Its other files (the volumes of a split EGG): neither.
+    volumes: Vec<PathBuf>,
     ctl: &'a mut dyn OpControl,
     limits: &'a Limits,
     made: HashSet<PathBuf>,
@@ -899,6 +1032,7 @@ impl<'a> Extractor<'a> {
         Extractor {
             dest,
             archive,
+            volumes: Vec::new(),
             ctl,
             limits,
             made: HashSet::new(),
@@ -975,6 +1109,17 @@ impl<'a> Extractor<'a> {
         );
     }
 
+    fn skip_missing(&mut self, item: &PlanItem) {
+        self.skip(
+            &item.rel,
+            crate::tr!(
+                "압축 파일에서 찾지 못함: {}",
+                "Not found in the archive: {}",
+                item.rel.display()
+            ),
+        );
+    }
+
     fn skip_encrypted(&mut self, item: &PlanItem) {
         self.skip(
             &item.rel,
@@ -990,13 +1135,35 @@ impl<'a> Extractor<'a> {
         reader: &mut dyn Read,
         basis: &Basis,
     ) -> Result<(), Stop> {
+        let Some(mut file) = self.begin(item)? else {
+            return Ok(());
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if self.ctl.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| Stop::Fatal(read_err(&file.target, e)))?;
+            if n == 0 {
+                return self.end(item, file);
+            }
+            self.put(item, &mut file, basis, &buf[..n])?;
+        }
+    }
+
+    /// Open the temp file of a planned file; `None` when it is left out.
+    fn begin(&mut self, item: &PlanItem) -> Result<Option<Pending>, Stop> {
         let target = self.dest.join(&item.rel);
         let parent = item.rel.parent().unwrap_or(Path::new(""));
         if let Err(e) = self.ensure_dir(parent) {
             self.skip(&item.rel, e);
-            return Ok(());
+            return Ok(None);
         }
-        if is_archive_itself(&target, self.archive) {
+        if is_archive_itself(&target, self.archive)
+            || self.volumes.iter().any(|v| is_archive_itself(&target, v))
+        {
             self.skip(
                 &item.rel,
                 crate::tr!(
@@ -1005,7 +1172,7 @@ impl<'a> Extractor<'a> {
                     item.rel.display()
                 ),
             );
-            return Ok(());
+            return Ok(None);
         }
         let mut approved = false;
         match fs::symlink_metadata(&target) {
@@ -1018,18 +1185,18 @@ impl<'a> Extractor<'a> {
                         item.rel.display()
                     ),
                 );
-                return Ok(());
+                return Ok(None);
             }
             Ok(_) => {
                 if !self.ask(item, &target)? {
-                    return Ok(());
+                    return Ok(None);
                 }
                 approved = true;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 self.skip(&item.rel, format!("{}: {e}", target.display()));
-                return Ok(());
+                return Ok(None);
             }
         }
         self.parts += 1;
@@ -1042,19 +1209,79 @@ impl<'a> Extractor<'a> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600); // private while it is being written
         }
-        let mut out = match opts.open(&part) {
-            Ok(f) => f,
+        match opts.open(&part) {
+            Ok(out) => Ok(Some(Pending {
+                part,
+                target,
+                approved,
+                out: Some(out),
+                written: 0,
+                placed: false,
+            })),
             Err(e) => {
                 self.skip(&item.rel, format!("{}: {e}", target.display()));
-                return Ok(());
+                Ok(None)
             }
-        };
-        let r = self.copy(item, reader, basis, &mut out, &target);
-        if let Err(e) = r {
-            drop(out);
-            let _ = fs::remove_file(&part);
-            return Err(e);
         }
+    }
+
+    /// The next bytes of a file.
+    fn put(
+        &mut self,
+        item: &PlanItem,
+        file: &mut Pending,
+        basis: &Basis,
+        data: &[u8],
+    ) -> Result<(), Stop> {
+        if self.ctl.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        let n = data.len() as u64;
+        file.written += n;
+        self.total += n;
+        // sizes in a header are only claims: more than it says, or more
+        // than the packed size makes believable, stops it
+        if file.written > item.size {
+            return Err(Stop::Fatal(crate::tr!(
+                "항목이 선언된 크기보다 커서 중단함: {}",
+                "Stopped, the entry is bigger than it says: {}",
+                item.rel.display()
+            )));
+        }
+        let ok = match basis {
+            Basis::Entry(p) => self.limits.ratio_ok(*p, file.written),
+            Basis::Stream(p) => self.limits.ratio_ok(p.load(Ordering::Relaxed), self.total),
+            Basis::None => true,
+        };
+        if !ok {
+            return Err(Stop::Fatal(crate::tr!(
+                "압축률이 너무 높아 중단함 (압축 폭탄?): {}",
+                "Stopped, the compression ratio is too high (zip bomb?): {}",
+                item.rel.display()
+            )));
+        }
+        let Some(out) = file.out.as_mut() else {
+            return Ok(());
+        };
+        out.write_all(data)
+            .map_err(|e| Stop::Fatal(format!("{}: {e}", file.target.display())))?;
+        self.ctl.on_progress(n, &file.target);
+        Ok(())
+    }
+
+    /// Everything of a file is written: time, mode and into place.
+    fn end(&mut self, item: &PlanItem, mut file: Pending) -> Result<(), Stop> {
+        self.seal(item, &file)?;
+        // Windows renames it closed; it was flushed when written
+        let held = file.out.take().filter(|_| !cfg!(windows));
+        self.commit(item, file, held)
+    }
+
+    /// The written temp file gets the time and mode of its entry.
+    fn seal(&mut self, item: &PlanItem, file: &Pending) -> Result<(), Stop> {
+        let Some(out) = file.out.as_ref() else {
+            return Ok(());
+        };
         if let Some(t) = item.mtime {
             let _ = out.set_modified(t);
         }
@@ -1064,26 +1291,24 @@ impl<'a> Extractor<'a> {
             // what the archive says, less the umask, never writable by others
             let _ = out.set_permissions(fs::Permissions::from_mode(final_mode(item.mode, umask())));
         }
-        if let Err(e) = self.disk.written(&out, &target) {
-            drop(out);
-            let _ = fs::remove_file(&part);
-            return Err(Stop::Fatal(format!("{}: {e}", target.display())));
-        }
-        // Windows renames it closed; it was flushed when written
-        let held = if cfg!(windows) {
-            drop(out);
-            None
-        } else {
-            Some(out)
+        self.disk
+            .written(out, &file.target)
+            .map_err(|e| Stop::Fatal(format!("{}: {e}", file.target.display())))
+    }
+
+    /// Put a sealed temp file at its name; `held` is it, still open.
+    fn commit(
+        &mut self,
+        item: &PlanItem,
+        mut file: Pending,
+        held: Option<File>,
+    ) -> Result<(), Stop> {
+        let target = file.target.clone();
+        let placed = self.place(item, &file.part, &target, file.approved, held.as_ref())?;
+        let Some(replaced) = placed else {
+            return Ok(());
         };
-        let placed = self.place(item, &part, &target, approved, held.as_ref());
-        let replaced = match placed {
-            Ok(Some(replaced)) => replaced,
-            other => {
-                let _ = fs::remove_file(&part);
-                return other.map(|_| ());
-            }
-        };
+        file.placed = true;
         if replaced {
             self.overwritten += 1;
         }
@@ -1223,55 +1448,6 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn copy(
-        &mut self,
-        item: &PlanItem,
-        reader: &mut dyn Read,
-        basis: &Basis,
-        out: &mut File,
-        target: &Path,
-    ) -> Result<(), Stop> {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut written = 0u64;
-        loop {
-            if self.ctl.is_cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| Stop::Fatal(read_err(target, e)))?;
-            if n == 0 {
-                return Ok(());
-            }
-            written += n as u64;
-            self.total += n as u64;
-            // sizes in a header are only claims: more than it says, or more
-            // than the packed size makes believable, stops it
-            if written > item.size {
-                return Err(Stop::Fatal(crate::tr!(
-                    "항목이 선언된 크기보다 커서 중단함: {}",
-                    "Stopped, the entry is bigger than it says: {}",
-                    item.rel.display()
-                )));
-            }
-            let ok = match basis {
-                Basis::Entry(p) => self.limits.ratio_ok(*p, written),
-                Basis::Stream(p) => self.limits.ratio_ok(p.load(Ordering::Relaxed), self.total),
-                Basis::None => true,
-            };
-            if !ok {
-                return Err(Stop::Fatal(crate::tr!(
-                    "압축률이 너무 높아 중단함 (압축 폭탄?): {}",
-                    "Stopped, the compression ratio is too high (zip bomb?): {}",
-                    item.rel.display()
-                )));
-            }
-            out.write_all(&buf[..n])
-                .map_err(|e| Stop::Fatal(format!("{}: {e}", target.display())))?;
-            self.ctl.on_progress(n as u64, target);
-        }
-    }
-
     fn zip(&mut self, path: &Path, plan: &Plan) -> Result<(), Stop> {
         let file = File::open(path).map_err(|e| Stop::Fatal(read_err(path, e)))?;
         let mut z = zip::ZipArchive::new(BufReader::new(file))
@@ -1338,14 +1514,7 @@ impl<'a> Extractor<'a> {
             })?;
         }
         for item in wanted.into_values() {
-            self.skip(
-                &item.rel,
-                crate::tr!(
-                    "압축 파일에서 찾지 못함: {}",
-                    "Not found in the archive: {}",
-                    item.rel.display()
-                ),
-            );
+            self.skip_missing(item);
         }
         Ok(())
     }
@@ -1394,6 +1563,14 @@ pub fn extract(
     if let Err(why) = check_room(plan, limits) {
         return OpReport::failed(why);
     }
+    let lzma = Limits {
+        max_ratio: limits.max_ratio_lzma,
+        ..*limits
+    };
+    let limits = match kind {
+        Kind::SevenZ | Kind::Egg => &lzma,
+        _ => limits,
+    };
     let mut x = Extractor::new(dest, path, ctl, limits, plan);
     if made {
         x.unflushed.folder(dest);
@@ -1407,6 +1584,13 @@ pub fn extract(
         Kind::Zip => x.zip(path, plan),
         Kind::Tar => x.tar(path, plan, false),
         Kind::TarGz => x.tar(path, plan, true),
+        Kind::SevenZ | Kind::Egg => catch_unwind(AssertUnwindSafe(|| {
+            crate::term::quiet_panic(|| match kind {
+                Kind::SevenZ => x.sevenz(path, plan),
+                _ => x.egg(path, plan),
+            })
+        }))
+        .unwrap_or_else(|_| Err(Stop::Fatal(panicked(path)))),
     };
     // also after a stop: what is in place stays
     let flushed = x.flush();
@@ -1475,13 +1659,7 @@ pub fn extract_head_cancellable(
     out: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let not_a_file = || {
-        crate::i18n::t(
-            "폴더나 링크는 열 수 없음",
-            "Folders and links cannot be opened",
-        )
-        .to_string()
-    };
+    let not_a_file = not_a_file_msg;
     let write = |r: &mut dyn Read| -> Result<(), String> {
         let mut f = File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
         let mut r = CancelRead {
@@ -1515,6 +1693,8 @@ pub fn extract_head_cancellable(
             };
             tar_head(path, r, ordinal, &write, &not_a_file)
         }
+        Kind::SevenZ => guarded(path, || sevenz::head(path, ordinal, cancel, &write)),
+        Kind::Egg => guarded(path, || egg::head(path, ordinal, max_bytes, out, cancel)),
     }
 }
 
@@ -1539,9 +1719,7 @@ fn tar_head(
         );
         Ok(false)
     })?;
-    found.unwrap_or_else(|| {
-        Err(crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string())
-    })
+    found.unwrap_or_else(|| Err(no_entry_msg()))
 }
 
 /// Summary of a completed archive creation.
@@ -1746,7 +1924,7 @@ fn copy_with_cancel<R: Read, W: Write>(
     }
 }
 
-/// Create a `.zip` or `.tar.gz` archive at `dest` containing `sources`.
+/// Create a `.zip`, `.tar.gz` or `.7z` archive at `dest` containing `sources`.
 ///
 /// Writes into a temporary file beside `dest`, sets `0o644` permissions on Unix,
 /// and atomically renames it into place on completion. Returns `Ok(None)` if
@@ -1760,10 +1938,10 @@ pub fn create_archive(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(&str, u64),
 ) -> Result<Option<PackReport>, String> {
-    if !matches!(kind, Kind::Zip | Kind::TarGz) {
+    if !matches!(kind, Kind::Zip | Kind::TarGz | Kind::SevenZ) {
         return Err(crate::i18n::t(
-            "지원하지 않는 압축 형식 (.zip 또는 .tar.gz만 가능)",
-            "Unsupported archive format (only .zip or .tar.gz)",
+            "지원하지 않는 압축 형식 (.zip, .tar.gz, .7z만 가능)",
+            "Unsupported archive format (only .zip, .tar.gz or .7z)",
         )
         .to_string());
     }
@@ -1933,7 +2111,17 @@ pub fn create_archive(
             let enc = tb.into_inner().map_err(|e| e.to_string())?;
             enc.finish().map_err(|e| e.to_string())?;
         }
-        Kind::Tar => unreachable!(),
+        Kind::SevenZ => {
+            let made = guarded_as(not_made, dest, || {
+                let out = tmp.as_file_mut();
+                sevenz::create(&items, out, cancel, &mut on_progress, &mut skipped)
+            })?;
+            let Some(made) = made else {
+                return Ok(None);
+            };
+            entries = made;
+        }
+        Kind::Tar | Kind::Egg => unreachable!(),
     }
 
     if entries == 0 {
@@ -2168,6 +2356,7 @@ mod tests {
             Kind::Zip => zip_with(path, items),
             Kind::Tar => tar_with(path, items),
             Kind::TarGz => tgz_with(path, items),
+            Kind::SevenZ | Kind::Egg => unreachable!("see sevenz_tests, egg_tests"),
         }
     }
 
@@ -2178,13 +2367,13 @@ mod tests {
     ];
 
     #[derive(Default)]
-    struct Ctl {
-        answer: Option<ConflictAction>,
-        asked: Vec<PathBuf>,
-        cancel: bool,
-        bytes: u64,
-        files: Vec<PathBuf>,
-        lines: Vec<(Mark, PathBuf)>,
+    pub(super) struct Ctl {
+        pub(super) answer: Option<ConflictAction>,
+        pub(super) asked: Vec<PathBuf>,
+        pub(super) cancel: bool,
+        pub(super) bytes: u64,
+        pub(super) files: Vec<PathBuf>,
+        pub(super) lines: Vec<(Mark, PathBuf)>,
     }
 
     impl OpControl for Ctl {
@@ -2853,6 +3042,7 @@ mod tests {
                 free_bytes: None,
                 max_ratio: 10,
                 ratio_floor: 1000,
+                ..Limits::default()
             };
             let r = run(
                 &p,
@@ -3893,3 +4083,8 @@ mod tests {
 #[cfg(test)]
 #[path = "archive_io_flush_tests.rs"]
 mod flush_tests;
+
+#[cfg(test)]
+mod egg_tests;
+#[cfg(test)]
+mod sevenz_tests;
