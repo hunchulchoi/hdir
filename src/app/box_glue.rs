@@ -349,6 +349,10 @@ impl launcher::Launcher for BoxLauncher {
         self.under.spawn_watched(argv, cwd, on_exit)
     }
 
+    fn open_console(&self, program: &Path, cwd: &Path) -> Result<(), String> {
+        self.under.open_console(program, cwd)
+    }
+
     fn wait_key(&self) {
         self.line.wait_key(None);
     }

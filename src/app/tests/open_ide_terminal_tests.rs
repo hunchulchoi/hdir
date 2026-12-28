@@ -59,6 +59,43 @@ fn open_ide_and_terminal_spawn_detached_in_panel_cwd() {
     );
 }
 
+/// Records what is opened in a console of its own apart from the rest.
+struct ConsoleLauncher {
+    consoles: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+}
+
+impl crate::launcher::Launcher for ConsoleLauncher {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        panic!("run")
+    }
+    fn spawn_detached(&self, argv: &[OsString], _: &Path) -> Result<(), String> {
+        panic!("spawn_detached: {argv:?}")
+    }
+    fn open_console(&self, program: &Path, cwd: &Path) -> Result<(), String> {
+        self.consoles
+            .lock()
+            .unwrap()
+            .push((program.to_path_buf(), cwd.to_path_buf()));
+        Ok(())
+    }
+    fn wait_key(&self) {}
+}
+
+#[test]
+fn a_console_terminal_is_opened_as_a_console_in_the_folder() {
+    let rec = ConsoleLauncher {
+        consoles: std::sync::Mutex::new(Vec::new()),
+    };
+    let program = Path::new("system dir").join("cmd.exe");
+    let cwd = Path::new("work").join("새 폴더 it's");
+    let launch = crate::launcher::TerminalLaunch::NewConsole {
+        program: program.clone(),
+    };
+    let got = crate::app::open_in_glue::start_terminal(&rec, launch, &cwd);
+    assert_eq!(got, ("cmd.exe".to_string(), Ok(())));
+    assert_eq!(*rec.consoles.lock().unwrap(), vec![(program, cwd)]);
+}
+
 #[test]
 fn open_ide_and_terminal_refuse_remote_panel() {
     let (_t, mut app) = configured("ide = \"code\"\nterminal = \"kitty\"\n", Some("truecolor"));

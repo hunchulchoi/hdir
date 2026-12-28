@@ -56,20 +56,20 @@ impl App {
             return;
         }
         let path_env = std::env::var_os("PATH");
-        let argv = match launcher::terminal_argv(
+        let launch = match launcher::terminal_launch(
             launcher::TargetOs::current(),
             self.settings.terminal.as_deref(),
             &cwd,
             |p| crate::clipboard::on_path(p, path_env.as_deref()),
+            &launcher::system_dir(),
         ) {
-            Ok(a) => a,
+            Ok(l) => l,
             Err(e) => {
                 self.status = Some(e);
                 return;
             }
         };
-        let name = argv[0].to_string_lossy().into_owned();
-        let started = self.launcher.spawn_detached(&argv, &cwd);
+        let (name, started) = start_terminal(&*self.launcher, launch, &cwd);
         if let Err(e) = &started {
             self.tell_not_started(&name, e);
         }
@@ -77,5 +77,24 @@ impl App {
             Ok(()) => crate::tr!("새 터미널 열기: {name}", "Opened terminal: {name}"),
             Err(e) => crate::tr!("터미널 실행 실패: {e}", "Failed to open terminal: {e}"),
         });
+    }
+}
+
+/// Start the terminal of `launch` in `cwd`: what it is called, and how that
+/// went.
+pub(super) fn start_terminal(
+    launcher: &dyn launcher::Launcher,
+    launch: launcher::TerminalLaunch,
+    cwd: &Path,
+) -> (String, Result<(), String>) {
+    let called = |program: &std::ffi::OsStr| program.to_string_lossy().into_owned();
+    match launch {
+        launcher::TerminalLaunch::Argv(argv) => {
+            (called(&argv[0]), launcher.spawn_detached(&argv, cwd))
+        }
+        launcher::TerminalLaunch::NewConsole { program } => {
+            let name = called(program.file_name().unwrap_or(program.as_os_str()));
+            (name, launcher.open_console(&program, cwd))
+        }
     }
 }

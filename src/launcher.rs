@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -258,18 +258,49 @@ fn wt_of_user(cmd: &str, dir: &Path) -> Option<Result<Vec<OsString>, String>> {
     Some(split_program_with_dir(cmd, &dir))
 }
 
-/// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
-/// On Windows, neither `wt.exe` nor `cmd.exe /c start` receives `dir` as an argument so
-/// `;`, `&`, `^`, `%` in folder names can never split or inject commands.
-/// (cmd runs a program of the current folder before one of the PATH: no bare
-/// name for it to look up.)
-pub fn terminal_argv(
+/// How a new terminal window is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLaunch {
+    /// A program that opens the window, argv with the program first.
+    Argv(Vec<OsString>),
+    /// `program` itself in a console window of its own
+    /// ([`Launcher::open_console`]).
+    NewConsole { program: PathBuf },
+}
+
+/// How to open a new terminal window at `dir` (started with `dir` as the
+/// current folder). On Windows, neither `wt.exe` nor cmd receives `dir` as an
+/// argument so `;`, `&`, `^`, `%` in folder names can never split or inject
+/// commands.
+///
+/// cmd is started itself, by its whole path in `system_dir` (a bare name is
+/// looked up in the current folder first), in a new console. Not through
+/// `cmd /c start`: the cmd it opened on Windows 10 1809 said it was out of
+/// memory (HDIR-460; the NUL standard handles of the one in between are the
+/// suspected cause).
+pub fn terminal_launch(
+    os: TargetOs,
+    custom: Option<&str>,
+    dir: &Path,
+    have: impl Fn(&str) -> bool,
+    system_dir: &Path,
+) -> Result<TerminalLaunch, String> {
+    let custom = custom.map(str::trim).filter(|s| !s.is_empty());
+    // cmd refuses to be in a network folder
+    if os == TargetOs::Windows && custom.is_none() && !have("wt.exe") && !is_network(dir) {
+        let program = system_dir.join("cmd.exe");
+        return Ok(TerminalLaunch::NewConsole { program });
+    }
+    terminal_argv(os, custom, dir, have).map(TerminalLaunch::Argv)
+}
+
+fn terminal_argv(
     os: TargetOs,
     custom: Option<&str>,
     dir: &Path,
     have: impl Fn(&str) -> bool,
 ) -> Result<Vec<OsString>, String> {
-    if let Some(cmd) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cmd) = custom {
         let wt = (os == TargetOs::Windows).then(|| wt_of_user(cmd, dir));
         return wt
             .flatten()
@@ -286,18 +317,10 @@ pub fn terminal_argv(
             if have("wt.exe") {
                 // (else it opens in the folder of its profile, measured)
                 Ok(["wt.exe", "-d", "."].map(OsString::from).into())
-            } else if is_network(dir) {
+            } else {
+                // what is left is a network folder ([`terminal_launch`])
                 let argv = ["powershell.exe", "-NoProfile", "-Command", IN_POWERSHELL];
                 Ok(argv.map(OsString::from).into())
-            } else {
-                Ok(vec![
-                    OsString::from("cmd.exe"),
-                    OsString::from("/c"),
-                    OsString::from("start"),
-                    OsString::from(""),
-                    // (`start` runs a cmd.exe of the folder otherwise)
-                    OsString::from(r"%SystemRoot%\System32\cmd.exe"),
-                ])
             }
         }
         TargetOs::Linux => {
@@ -413,6 +436,12 @@ pub trait Launcher: Send + Sync {
         _on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
     ) -> Result<(), String> {
         self.spawn_detached(argv, cwd)
+    }
+    /// Start `program` in `cwd` in a console window of its own, which gives it
+    /// its standard handles, and do not wait for it. Only Windows has such
+    /// windows: elsewhere this is [`spawn_detached`](Self::spawn_detached).
+    fn open_console(&self, program: &Path, cwd: &Path) -> Result<(), String> {
+        self.spawn_detached(&[program.as_os_str().to_owned()], cwd)
     }
     /// Print [`press_any_key`] and block until a key is pressed.
     fn wait_key(&self);
@@ -554,6 +583,85 @@ fn command(argv: &[OsString], cwd: &Path) -> Result<Command, String> {
     Ok(c)
 }
 
+/// The folder of the programs of Windows (`C:\Windows\System32`); empty on
+/// other systems, which start none from it.
+pub fn system_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 260];
+        // SAFETY: a buffer of the length that is given
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        match buf.get(..len as usize) {
+            Some(dir) if !dir.is_empty() => OsString::from_wide(dir).into(),
+            _ => PathBuf::from(r"C:\Windows\System32"),
+        }
+    }
+    #[cfg(not(windows))]
+    PathBuf::new()
+}
+
+/// [`Launcher::open_console`]. Not through [`Command`]: std always hands its
+/// program standard handles, and these are to be those of the new console.
+#[cfg(windows)]
+fn create_console(program: &Path, cwd: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let wide = |s: &std::ffi::OsStr| -> Result<Vec<u16>, String> {
+        let mut w: Vec<u16> = s.encode_wide().collect();
+        if w.contains(&0) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).to_string());
+        }
+        w.push(0);
+        Ok(w)
+    };
+    let application = wide(program.as_os_str())?;
+    // the first word of the line is the program itself
+    let mut quoted = OsString::from("\"");
+    quoted.push(program);
+    quoted.push("\"");
+    let mut line = wide(&quoted)?;
+    let folder = wide(cwd.as_os_str())?;
+    // no `STARTF_USESTDHANDLES`: no handles are named
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: the strings end in NUL and outlive the call, `line` may be
+    // written to, and both structures are valid. No handle is inherited and
+    // the environment is that of this process.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            folder.as_ptr(),
+            &startup,
+            &mut process,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // nobody waits for it
+    // SAFETY: the two handles were just opened for us
+    unsafe {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
 /// What cmd.exe is given after its name for `[cmd, /C, line]`. It reads its
 /// command line itself and knows no `\"`, which is how std would pass the
 /// quotes of `line`: it is handed over as it is, between quotes that `/S`
@@ -595,6 +703,11 @@ impl Launcher for SystemLauncher {
 
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
         self.spawn_watched(argv, cwd, Box::new(|_| ()))
+    }
+
+    #[cfg(windows)]
+    fn open_console(&self, program: &Path, cwd: &Path) -> Result<(), String> {
+        create_console(program, cwd)
     }
 
     fn spawn_watched(
@@ -940,6 +1053,46 @@ mod argv_tests {
         );
     }
 
+    fn launch(
+        os: TargetOs,
+        custom: Option<&str>,
+        dir: &Path,
+        have: impl Fn(&str) -> bool,
+    ) -> Result<TerminalLaunch, String> {
+        terminal_launch(os, custom, dir, have, Path::new(SYSTEM_DIR))
+    }
+
+    const SYSTEM_DIR: &str = r"C:\Windows\System32";
+
+    /// The launch of those that are an argv.
+    fn terminal_argv(
+        os: TargetOs,
+        custom: Option<&str>,
+        dir: &Path,
+        have: impl Fn(&str) -> bool,
+    ) -> Result<Vec<OsString>, String> {
+        launch(os, custom, dir, have).map(|l| match l {
+            TerminalLaunch::Argv(argv) => argv,
+            other => panic!("not an argv: {other:?}"),
+        })
+    }
+
+    fn a_cmd_window() -> Result<TerminalLaunch, String> {
+        Ok(TerminalLaunch::NewConsole {
+            program: Path::new(SYSTEM_DIR).join("cmd.exe"),
+        })
+    }
+
+    /// Through `cmd /c start` the new cmd said it was out of memory
+    /// (Windows 10 1809, HDIR-460).
+    #[test]
+    fn windows_without_wt_starts_cmd_itself_in_a_new_console() {
+        for dir in [r"C:\work\a&calc;^%PATH%", r"C:\작업\my app's", r"\\?\C:\x"] {
+            let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
+            assert_eq!(got, a_cmd_window(), "{dir}");
+        }
+    }
+
     #[test]
     fn terminal_argv_per_os_and_custom() {
         let dir = Path::new("/work/my app");
@@ -982,16 +1135,6 @@ mod argv_tests {
         assert_eq!(
             terminal_argv(TargetOs::Windows, None, win_evil, |p| p == "wt.exe"),
             Ok(os_vec(&["wt.exe", "-d", "."]))
-        );
-        assert_eq!(
-            terminal_argv(TargetOs::Windows, None, win_evil, |_| false),
-            Ok(os_vec(&[
-                "cmd.exe",
-                "/c",
-                "start",
-                "",
-                r"%SystemRoot%\System32\cmd.exe"
-            ]))
         );
         // Inline {dir} substitution inside a token
         assert_eq!(
@@ -1097,10 +1240,24 @@ mod argv_tests {
             assert_eq!(of(dir), "powershell.exe", "{dir}");
         }
         for dir in [r"C:\x", r"\\?\C:\x"] {
-            assert_eq!(of(dir), "cmd.exe", "{dir}");
+            let got = launch(TargetOs::Windows, None, Path::new(dir), |_| false);
+            assert_eq!(got, a_cmd_window(), "{dir}");
         }
         let wt = terminal_argv(TargetOs::Windows, None, Path::new(r"\\nas\share"), |_| true);
         assert_eq!(wt, Ok(os_vec(&["wt.exe", "-d", "."])));
+    }
+
+    /// (A program that ends at once: its window closes with it.)
+    #[cfg(windows)]
+    #[test]
+    fn a_console_is_opened_for_a_program_that_is_there() {
+        let t = tempfile::tempdir().unwrap();
+        let folder = t.path().join("새 폴더 it's & more");
+        std::fs::create_dir(&folder).unwrap();
+        let there = system_dir().join("hostname.exe");
+        assert_eq!(SystemLauncher.open_console(&there, &folder), Ok(()));
+        let gone = folder.join("no such.exe");
+        assert!(SystemLauncher.open_console(&gone, &folder).is_err());
     }
 
     #[cfg(windows)]
@@ -1110,9 +1267,8 @@ mod argv_tests {
             let out = Command::new(argv[0]).args(&argv[1..]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        let argv = terminal_argv(TargetOs::Windows, None, Path::new(r"C:\"), |_| false).unwrap();
-        let named = run(&["cmd.exe", "/c", "echo", argv[4].to_str().unwrap()]);
-        assert!(Path::new(&named).is_file(), "{named}");
+        let system = system_dir();
+        assert!(system.join("cmd.exe").is_file(), "{}", system.display());
         let shell = r"$PSHOME+'\powershell.exe'";
         assert!(IN_POWERSHELL.contains(shell));
         let named = run(&["powershell.exe", "-NoProfile", "-Command", shell]);
