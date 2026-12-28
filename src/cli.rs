@@ -9,13 +9,17 @@ use crate::{fs_ops, platform};
 pub fn usage() -> &'static str {
     crate::i18n::t(
         "사용법: hdir [--cwd-file PATH] [START_DIR]\n\
-       hdir plugin check <폴더>\n\n\
+       hdir plugin check <폴더>\n\
+       hdir plugin add [이름]\n\n\
 옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n\n\
-plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n",
+plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n\
+plugin add: hdir에 든 예제 플러그인을 설정 폴더에 넣음, 이름이 없으면 목록\n",
         "Usage: hdir [--cwd-file PATH] [START_DIR]\n\
-       hdir plugin check <folder>\n\n\
+       hdir plugin check <folder>\n\
+       hdir plugin add [name]\n\n\
 Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n\n\
-plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n",
+plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n\
+plugin add: put an example plugin of hdir into the config folder; without a name, list them\n",
     )
 }
 
@@ -32,6 +36,8 @@ pub enum Cli {
     Version,
     /// `plugin check <folder>`.
     PluginCheck(PathBuf),
+    /// `plugin add [name]`.
+    PluginAdd(Option<OsString>),
 }
 
 /// What `--version` of `hdir` and `hdir-gui` prints; an update reads it back
@@ -57,9 +63,13 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, Stri
     // (two start folders are refused, so these two words are free)
     if let [first, second, rest @ ..] = args.as_slice()
         && first == "plugin"
-        && second == "check"
     {
-        return plugin_check(rest);
+        if second == "check" {
+            return plugin_check(rest);
+        }
+        if second == "add" {
+            return plugin_add(rest);
+        }
     }
     let mut opts = Options::default();
     let mut only_positional = false;
@@ -96,6 +106,18 @@ fn plugin_check(rest: &[OsString]) -> Result<Cli, String> {
         _ => Err(crate::tr!(
             "plugin check: 플러그인 폴더 하나가 필요함",
             "plugin check: one plugin folder is required"
+        )),
+    }
+}
+
+fn plugin_add(rest: &[OsString]) -> Result<Cli, String> {
+    match rest {
+        [help] if help == "-h" || help == "--help" => Ok(Cli::Help),
+        [] => Ok(Cli::PluginAdd(None)),
+        [name] => Ok(Cli::PluginAdd(Some(name.clone()))),
+        _ => Err(crate::tr!(
+            "plugin add: 이름은 하나만 받음",
+            "plugin add: one name at a time"
         )),
     }
 }
@@ -271,6 +293,16 @@ mod tests {
         assert!(run(&["plugin", "check"]).is_err());
         assert!(run(&["plugin", "check", "a", "b"]).is_err());
         assert!(usage().contains("plugin check"));
+    }
+
+    #[test]
+    fn plugin_add_takes_one_name_or_none() {
+        assert_eq!(run(&["plugin", "add"]), Ok(Cli::PluginAdd(None)));
+        let s3 = Some("s3".into());
+        assert_eq!(run(&["plugin", "add", "s3"]), Ok(Cli::PluginAdd(s3)));
+        assert_eq!(run(&["plugin", "add", "--help"]), Ok(Cli::Help));
+        assert!(run(&["plugin", "add", "a", "b"]).is_err());
+        assert!(usage().contains("plugin add"));
     }
 
     #[test]

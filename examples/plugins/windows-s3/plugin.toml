@@ -1,0 +1,60 @@
+# S3 buckets (AWS, MinIO, R2 ...) through the aws program, which must be on the
+# PATH: https://aws.amazon.com/cli/
+#
+# Who you are and where the server is come from ~/.aws/config,
+# ~/.aws/credentials and the AWS_ variables; aws reads them, this plugin reads
+# only the names of the profiles. For a server that is not Amazon's:
+#
+#   [profile minio]
+#   region = us-east-1
+#   endpoint_url = https://minio.example.com:9000
+#
+# (aws 2.13 or 1.29 and later: older ones pass over that line and go to Amazon.)
+#
+# If your key may not list the buckets, write the places you use into a file
+# `places` beside this one, one a line: <profile>/<bucket>/ or a folder in it.
+api = 1
+title = "S3"
+list = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "list", "--", "{at}"]
+format = "json"
+columns = ["이름", "크기", "바뀐 때 (UTC)", "바이트"]
+places = true
+timeout_ms = 30000
+
+[[actions]]
+key = "v"
+title = "보기"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "view", "--", "{at}", "{id}"]
+show = "view"
+
+[[actions]]
+key = "t"
+title = "끝부분 보기 (로그)"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "tail", "--", "{at}", "{id}"]
+show = "view"
+
+[[actions]]
+key = "i"
+title = "정보"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "info", "--", "{at}", "{id}"]
+show = "view"
+
+[[actions]]
+key = "c"
+title = "패널의 폴더로 내려받기"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "get", "--", "{at}", "{id}", "{dir}"]
+show = "quiet"
+timeout_ms = 3600000
+
+[[actions]]
+key = "u"
+title = "패널에서 고른 파일 올리기"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "put", "--", "{at}", "{files}"]
+show = "quiet"
+timeout_ms = 3600000
+
+[[actions]]
+key = "d"
+title = "삭제"
+run = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./s3.ps1", "delete", "--", "{at}", "{id}"]
+show = "quiet"

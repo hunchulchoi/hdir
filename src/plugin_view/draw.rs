@@ -12,10 +12,11 @@ use super::table::Table;
 use crate::compare_view::sanitize;
 use crate::dialog::{wrap_exact, wrap_line};
 use crate::i18n::t;
+use crate::plugin::drawable;
 use crate::plugin::output::State;
 use crate::spots;
 use crate::theme::Theme;
-use crate::ui::fit_width;
+use crate::ui::{fit_width, tail_width};
 
 /// A column is not made narrower than this to fit the others.
 const NARROWEST: usize = 4;
@@ -33,7 +34,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Them
         .bg(theme.preview_bg)
         .add_modifier(Modifier::BOLD);
     let room = usize::from(area.width).saturating_sub(2);
-    let title = fit_width(&format!(" {} ", title_text(pane)), room);
+    // (a space on each side)
+    let title = fit_width(
+        &format!(" {} ", title_text(pane, room.saturating_sub(2))),
+        room,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
@@ -71,7 +76,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Them
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn title_text(pane: &PluginPane) -> String {
+/// What of a place is kept at least, however long the rest of the title.
+const PLACE_LEAST: usize = 8;
+
+fn title_text(pane: &PluginPane, room: usize) -> String {
     let Some(table) = &pane.open else {
         let name = t("플러그인", "Plugins");
         return match pane.plugins().len() {
@@ -79,19 +87,26 @@ fn title_text(pane: &PluginPane) -> String {
             n => format!("{name} · {n}"),
         };
     };
-    let mut title = table.title.clone();
+    let mut tail = String::new();
     if table.listing.is_some() {
         let (shown, all) = (table.order.len(), table.rows().len());
         if table.filter.is_empty() {
-            title += &format!(" · {all}");
+            tail += &format!(" · {all}");
         } else {
-            title += &format!(" · {shown}/{all} · /{}", sanitize(&table.filter));
+            tail += &format!(" · {shown}/{all} · /{}", sanitize(&table.filter));
         }
     }
     if table.reading() {
-        title += &format!(" · {}", t("읽는 중", "loading"));
+        tail += &format!(" · {}", t("읽는 중", "loading"));
     }
-    title
+    let mut title = table.title.clone();
+    if !table.at.is_empty() {
+        let used = title.width() + " · ".width() + tail.width();
+        let least = room.saturating_sub(used).max(PLACE_LEAST);
+        title += " · ";
+        title += &tail_width(&drawable(&table.at), least);
+    }
+    title + &tail
 }
 
 fn list_lines(
@@ -246,7 +261,10 @@ fn menu_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> V
     let Some(menu) = table.menu.as_mut() else {
         return Vec::new();
     };
-    let head = crate::tr!("동작: {}", "Actions: {}", menu.id);
+    let head = match &menu.id {
+        Some(id) => crate::tr!("동작: {}", "Actions: {}", drawable(id)),
+        None => t("동작", "Actions").to_string(),
+    };
     let bold = base.add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::styled(fit_width(&format!(" {head}"), w), bold)];
     let rows = height.saturating_sub(1).max(1);

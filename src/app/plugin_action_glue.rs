@@ -15,6 +15,7 @@ use super::work::Work;
 use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::t;
+use crate::plugin::args;
 use crate::plugin::manifest::Show;
 use crate::plugin::output::MAX_ROWS;
 use crate::plugin::run::{self, Acted, Command, Job, Order, System};
@@ -141,7 +142,7 @@ impl App {
         self.plugin_acts.key.take_if(|h| h.code == code);
     }
 
-    pub(super) fn start_plugin_action(&mut self, dir: PathBuf, order: Order) {
+    pub(super) fn start_plugin_action(&mut self, dir: PathBuf, mut order: Order) {
         if self.pasted_key_refused() {
             return;
         }
@@ -155,6 +156,16 @@ impl App {
             );
             return;
         }
+        // the files as they are at this key
+        if order.action.uses_files() {
+            match self.plugin_files() {
+                Ok(files) => order.files = files,
+                Err(why) => {
+                    self.status = Some(why);
+                    return;
+                }
+            }
+        }
         let (Some(pane), Some(config)) = (self.plugin.as_ref(), self.config_dir.clone()) else {
             return;
         };
@@ -162,6 +173,7 @@ impl App {
             config_dir: config,
             plugin_dir: dir,
             env: pane.env(),
+            at: order.at.clone(),
             approve: None,
             session: pane.session(),
             search: std::env::var_os("PATH"),
@@ -174,6 +186,30 @@ impl App {
         };
         self.status = None;
         self.run_plugin_worker(pending);
+    }
+
+    /// What `{files}` stands for: the marked entries of the panel, else the
+    /// one under its cursor.
+    fn plugin_files(&self) -> Result<Vec<PathBuf>, String> {
+        if let Some(why) = self.why_no_plugins() {
+            return Err(why);
+        }
+        let panel = self.active_panel();
+        args::check_file_count(panel.selected.len())?;
+        let names = self.selected_or_current();
+        let files: Vec<PathBuf> = names.iter().map(|n| panel.path_of(n)).collect();
+        args::check_files(&files, cfg!(windows))?;
+        Ok(files)
+    }
+
+    /// The panels of this computer, after a command that may have changed
+    /// their folders.
+    fn reload_local_panels(&mut self) {
+        for i in 0..2 {
+            if !self.panels[i].location.is_remote() {
+                self.reload_after_op(i, None);
+            }
+        }
     }
 
     fn run_plugin_worker(&mut self, pending: Pending) {
@@ -301,6 +337,7 @@ impl App {
             Acted::Failed(_) if running.stopped => {
                 let name = running.pending.name();
                 let dir = &running.pending.job.plugin_dir;
+                self.reload_local_panels();
                 if let Some(pane) = self.plugin.as_mut() {
                     pane.reread(dir);
                 }
@@ -322,7 +359,7 @@ impl App {
                 self.plugin_acts.held = Some(Held::View(pending, out));
             }
             Acted::Ran(_) => {
-                self.reload_both();
+                self.reload_local_panels();
                 if let Some(pane) = self.plugin.as_mut() {
                     pane.reread(&dir);
                 }
@@ -353,10 +390,11 @@ impl App {
                     name,
                     vec![why],
                 ));
-                if pending.changes()
-                    && let Some(pane) = self.plugin.as_mut()
-                {
-                    pane.reread(&dir);
+                if pending.changes() {
+                    self.reload_local_panels();
+                    if let Some(pane) = self.plugin.as_mut() {
+                        pane.reread(&dir);
+                    }
                 }
             }
         }
@@ -392,13 +430,20 @@ impl App {
     /// is `y`, then Enter, to a command that is all on screen.
     fn ask_plugin_action(&mut self, mut pending: Pending, argv: Vec<OsString>) {
         let name = pending.name();
-        let line = run::command_line(&argv);
+        let files = &pending.order.files;
+        let line = run::drawn_command(&argv, &pending.order.action, files);
+        let names = run::file_names(files);
         let folder = crate::search_view::escaped(&pending.job.plugin_dir.to_string_lossy());
-        let message = vec![
-            crate::tr!("실행: {name}", "Run: {name}"),
-            line,
-            crate::tr!("폴더: {folder}", "Folder: {folder}"),
-        ];
+        let mut message = vec![crate::tr!("실행: {name}", "Run: {name}"), line];
+        // (the lines that a narrow screen may cut)
+        let cut = match names {
+            Some(names) => {
+                message.extend(names);
+                vec![0, 2]
+            }
+            None => vec![0],
+        };
+        message.push(crate::tr!("폴더: {folder}", "Folder: {folder}"));
         let action = &pending.order.action;
         let red = action.danger || action.deletes || action.key == Some('d');
         let title = t("플러그인 동작", "A plugin's action");
@@ -410,7 +455,7 @@ impl App {
         } else {
             let buttons = vec![yes.to_string(), no.to_string()];
             Dialog::choice_with_default(title, message, buttons, 1)
-                .cut_lines(vec![0])
+                .cut_lines(cut)
                 .exact_lines(vec![1])
                 .yes_by_y()
                 .guarded(dialog::ALIAS_SETTLE_MS)
@@ -505,7 +550,7 @@ impl App {
         came: Option<Result<i32, String>>,
         left: std::io::Result<()>,
     ) {
-        self.reload_both();
+        self.reload_local_panels();
         if let Some(pane) = self.plugin.as_mut() {
             pane.reread(dir);
         }

@@ -52,6 +52,32 @@ fn the_services_example_reads_without_a_warning_and_only_looks() {
     assert!(script.is_ascii());
 }
 
+/// Both read buckets the same way, one by `sh` and one by PowerShell.
+#[test]
+fn the_bucket_examples_have_the_same_places_and_actions() {
+    let (sh, files) = read("s3");
+    assert_eq!(files, [PathBuf::from("s3.sh")]);
+    let (ps, files) = read("windows-s3");
+    assert_eq!(files, [PathBuf::from("s3.ps1")]);
+    assert!(sh.places && ps.places);
+    let what = |m: &manifest::Manifest| {
+        let actions = m.actions.iter();
+        let actions = actions.map(|a| (a.key, a.title.clone(), a.show, a.asks(), a.timeout));
+        (m.columns.clone(), actions.collect::<Vec<_>>())
+    };
+    assert_eq!(what(&sh), what(&ps));
+    // what writes is shown and asked about first
+    let asked: Vec<_> = sh.actions.iter().filter(|a| a.asks()).collect();
+    let asked: Vec<_> = asked.iter().filter_map(|a| a.key).collect();
+    assert_eq!(asked, ['c', 'u', 'd']);
+    // Windows PowerShell reads a script with no mark as the system's code page
+    let script = fs::read_to_string(example("windows-s3").join("s3.ps1")).unwrap();
+    assert!(script.is_ascii());
+}
+
+#[cfg(unix)]
+mod buckets;
+
 #[cfg(unix)]
 mod shell {
     use std::process::{Command, Output};

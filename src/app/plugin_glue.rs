@@ -133,9 +133,17 @@ impl App {
                 });
                 self.start_plugin_action(dir, *order)
             }
-            Outcome::Copy(id) => {
-                let done = crate::tr!("복사함: {id}", "Copied: {id}");
-                self.copy_raw_text(&id, done);
+            Outcome::Copy(text) => {
+                let shown = crate::search_view::escaped(&text);
+                let done = crate::tr!("복사함: {shown}", "Copied: {shown}");
+                self.copy_raw_text(&text, done);
+            }
+            Outcome::WentIn => {
+                self.plugin_acts.key = Some(HeldAnswer {
+                    code: key.code,
+                    last: (self.mono)(),
+                    repeating: false,
+                });
             }
             Outcome::GoTo(path) => self.go_to_plugin_path(path),
         }
