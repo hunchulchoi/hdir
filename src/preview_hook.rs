@@ -443,15 +443,20 @@ pub fn run_in(
     })
 }
 
-/// Sends the first line of `from`, then drains it, so that a command that
-/// says much is not held up.
+/// Sends the first line of `from` that is not blank, then drains it, so that a
+/// command that says much is not held up.
 fn first_line(from: impl std::io::Read, to: std::sync::mpsc::SyncSender<String>) {
     use std::io::{BufRead, BufReader, Read};
     const MOST: u64 = 4096;
     let mut reader = BufReader::new(from);
+    let mut start = (&mut reader).take(MOST);
     let mut line = Vec::new();
-    let _ = (&mut reader).take(MOST).read_until(b'\n', &mut line);
-    let _ = to.send(String::from_utf8_lossy(&line).trim().to_string());
+    let mut said = String::new();
+    while said.is_empty() && start.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        said = String::from_utf8_lossy(&line).trim().to_string();
+        line.clear();
+    }
+    let _ = to.send(said);
     let _ = std::io::copy(&mut reader, &mut std::io::sink());
 }
 
@@ -1482,6 +1487,14 @@ mod run_in_tests {
         let failed = sh("printf 'why not\\nmore\\n' >&2; exit 3", &options).unwrap_err();
         assert_eq!(failed.error, RunError::Exit(Some(3)));
         assert_eq!(failed.stderr.as_deref(), Some("why not"));
+        // (`aws` begins with an empty line)
+        let failed = sh(
+            "printf '\\n \\r\\n\\nwhy not\\nmore\\n' >&2; exit 3",
+            &options,
+        );
+        assert_eq!(failed.unwrap_err().stderr.as_deref(), Some("why not"));
+        let failed = sh("printf '\\n\\n' >&2; exit 4", &options).unwrap_err();
+        assert_eq!(failed.stderr, None);
         let failed = sh("exit 4", &options).unwrap_err();
         assert_eq!(failed.stderr, None);
     }
