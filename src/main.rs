@@ -121,7 +121,7 @@ fn run(
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
-    let raw_poll = || ttyguard::poll(|| event::poll(Duration::ZERO));
+    let raw_poll = || ttyguard::poll(term::event_waits);
     let codes = RefCell::new(AltCodes::default());
     let raw_read = || {
         event::read().map(|event| match cfg!(windows) {

@@ -9,6 +9,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::time::Duration;
 
 use crate::config::KeyboardMode;
 
@@ -461,6 +462,59 @@ trait TermOps {
     /// Another program has the terminal for good (HDIR-270): nothing is to
     /// be written to it or set on it.
     fn handed_over(&self) -> bool;
+}
+
+/// Is an event there now? On Windows crossterm looks at one record of the
+/// console and says no when that is none for it (Shift pressed or let go, in
+/// front of every capital of a paste), whatever waits behind it.
+pub fn event_waits() -> io::Result<bool> {
+    waits(&mut || crossterm::event::poll(Duration::ZERO), &mut || {
+        records_left() > 0
+    })
+}
+
+/// As long as something is `left`, `poll` is asked again: each time it takes
+/// one record away.
+fn waits(
+    poll: &mut dyn FnMut() -> io::Result<bool>,
+    left: &mut dyn FnMut() -> bool,
+) -> io::Result<bool> {
+    /// (a character typed as an Alt code has six such records)
+    const MOST: usize = 256;
+    for _ in 0..MOST {
+        if poll()? {
+            return Ok(true);
+        }
+        if !left() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn records_left() -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents;
+    // the console itself, as crossterm reads it: stdin may be something else
+    static CONSOLE: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let console = CONSOLE.get_or_init(|| {
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).write(true).open("CONIN$").ok()
+    });
+    let Some(console) = console else {
+        return 0;
+    };
+    let mut n = 0;
+    // SAFETY: the handle stays open, and `n` lives through the call
+    let known = unsafe { GetNumberOfConsoleInputEvents(console.as_raw_handle(), &mut n) };
+    if known == 0 { 0 } else { n }
+}
+
+/// Elsewhere all that has come is looked at.
+#[cfg(not(windows))]
+fn records_left() -> u32 {
+    0
 }
 
 /// The terminal hands pastes over in one piece now.
@@ -1063,6 +1117,32 @@ fn reenter<B: ratatui::backend::Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_that_is_no_event_does_not_hide_the_next() {
+        // events, and records that are none; each poll takes one of those
+        let look = |records: &[bool]| {
+            let queue = std::cell::RefCell::new(records.to_vec());
+            let found = waits(
+                &mut || {
+                    let mut queue = queue.borrow_mut();
+                    let event = queue.first() == Some(&true);
+                    if !event && !queue.is_empty() {
+                        queue.remove(0);
+                    }
+                    Ok(event)
+                },
+                &mut || !queue.borrow().is_empty(),
+            );
+            (found.unwrap(), queue.into_inner().len())
+        };
+        assert_eq!(look(&[]), (false, 0));
+        assert_eq!(look(&[true, false]), (true, 2));
+        assert_eq!(look(&[false, false, true, true]), (true, 2));
+        assert_eq!(look(&[false, false]), (false, 0));
+        // a console that never runs dry does not hold hdir up
+        assert!(!waits(&mut || Ok(false), &mut || true).unwrap());
+    }
 
     #[cfg(unix)]
     #[test]
