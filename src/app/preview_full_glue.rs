@@ -54,12 +54,20 @@ impl App {
         self.preview_full && self.has_preview()
     }
 
-    /// Why `f` does nothing: there is no preview.
+    /// Why `f` does nothing: there is no preview, or (Quick View is on)
+    /// something else has its place.
     pub(super) fn why_no_preview(&self) -> String {
         if self.mode == Mode::Dev {
             return crate::i18n::t(
                 "압축 파일 안에서는 개발 모드의 미리보기가 없음",
                 "Dev mode shows no preview inside an archive",
+            )
+            .into();
+        }
+        if self.quick_view {
+            return crate::i18n::t(
+                "로그·셸·도구 창이 미리보기 자리를 쓰는 중 (닫으면 보임)",
+                "A log, shell or tool window has the place of the preview (close it first)",
             )
             .into();
         }

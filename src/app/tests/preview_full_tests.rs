@@ -190,6 +190,45 @@ fn the_reason_names_the_key_that_is_bound() {
 }
 
 #[test]
+fn a_log_in_the_place_of_quick_view_is_the_reason_not_the_setting() {
+    for (lang, want) in [
+        (
+            Lang::Ko,
+            "로그·셸·도구 창이 미리보기 자리를 쓰는 중 (닫으면 보임)",
+        ),
+        (
+            Lang::En,
+            "A log, shell or tool window has the place of the preview (close it first)",
+        ),
+    ] {
+        let (_t, mut app) = quick();
+        press_mods(&mut app, KeyCode::F(3), SHIFT);
+        assert!(app.follow.is_some(), "{:?}", app.status);
+        // the keys are the files' again
+        app.follow.as_mut().unwrap().focused = false;
+        assert!(app.quick_view);
+        with_lang(lang, || f(&mut app));
+        assert_eq!(app.status.as_deref(), Some(want));
+        assert!(!is_full(&mut app));
+    }
+}
+
+#[test]
+fn a_name_that_turns_the_text_around_is_shown_harmless_in_the_title() {
+    let (t, mut app, _log) = previewing();
+    fs::write(t.path().join("a\u{202e}gpj.exe"), "x").unwrap();
+    app.active_panel_mut().reload();
+    cursor_to(&mut app, "a\u{202e}gpj.exe");
+    screen(&mut app, 100, 30);
+    press_mods(&mut app, KeyCode::Char('q'), CTRL);
+    f(&mut app);
+    assert!(is_full(&mut app));
+    let top = title(&mut app, 100, 30);
+    assert!(top.contains("a?gpj.exe ("), "{top:?}");
+    assert!(!top.contains('\u{202e}'), "{top:?}");
+}
+
+#[test]
 fn movement_keys_move_the_cursor_and_the_preview_follows() {
     let (_t, mut app) = full();
     for (key, name) in [

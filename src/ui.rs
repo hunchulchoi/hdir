@@ -1377,7 +1377,7 @@ fn draw_preview_box(
     if let Some(pv) = pv {
         if !pv.title.is_empty() {
             title.push_str(": ");
-            title.push_str(&pv.title);
+            title.push_str(&crate::search_view::clean(&pv.title));
         }
         if let PreviewBody::Ready(
             Preview::Text {
