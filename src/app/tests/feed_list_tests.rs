@@ -1504,6 +1504,7 @@ fn nothing_is_left_of_the_list_in_a_second_search() {
 fn a_list_of_found_files_takes_no_drop() {
     let mut f = fx();
     feed(&mut f, "*.txt");
+    f.app.mono = super::job_window::fake_mono;
     f.app.dropped_files(vec![f.root.join("d")]);
     let start = Instant::now();
     while f.app.drop_is_checked() {

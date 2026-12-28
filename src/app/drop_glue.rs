@@ -28,6 +28,8 @@ pub(super) struct Incoming {
     check: Option<Check>,
     /// A worker has not come back: there is one at a time.
     out: Arc<AtomicBool>,
+    /// When the last one was sent.
+    sent: Option<Instant>,
     /// Keys a paste turned out to be, for the loop to feed back.
     replay: Vec<Event>,
 }
@@ -62,6 +64,11 @@ const SAY_AFTER: Duration = Duration::from_secs(1);
 /// press keys on a panel long after it.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(5);
 
+/// Said while a check is waited for.
+fn checking() -> &'static str {
+    crate::i18n::t("경로 확인 중…", "Checking the paths…")
+}
+
 /// The worker is back when this goes.
 struct Out(Arc<AtomicBool>);
 
@@ -77,6 +84,7 @@ impl Default for Incoming {
             kind_of: Arc::new(SrcKind::now),
             check: None,
             out: Arc::default(),
+            sent: None,
             replay: Vec::new(),
         }
     }
@@ -205,6 +213,7 @@ impl App {
         match started {
             Ok(_) => {
                 let at = self.panels_at();
+                self.incoming.sent = Some((self.mono)());
                 self.incoming.check = Some(Check {
                     rx,
                     at,
@@ -228,14 +237,23 @@ impl App {
         !self.incoming.out.load(Ordering::SeqCst)
     }
 
+    /// Why nothing more is taken: a worker is still out. Longer than a
+    /// check is waited for, it is stuck.
     fn say_still_checking(&mut self) {
-        self.status = Some(
-            crate::i18n::t(
+        let now = (self.mono)();
+        let stuck = (self.incoming.sent)
+            .is_some_and(|sent| now.saturating_duration_since(sent) >= GIVE_UP_AFTER);
+        let why = match stuck {
+            true => crate::i18n::t(
+                "이전 경로 확인이 멈춰 있어 받지 않음 (응답 없는 드라이브)",
+                "Not taken: an earlier path check is stuck (a drive that does not answer)",
+            ),
+            false => crate::i18n::t(
                 "앞의 경로를 아직 확인하는 중이라 받지 않았습니다",
                 "Not taken: earlier paths are still being checked",
-            )
-            .into(),
-        );
+            ),
+        };
+        self.status = Some(why.into());
     }
 
     pub(super) fn drop_is_checked(&self) -> bool {
@@ -317,7 +335,7 @@ impl App {
             )
         } else if waited >= SAY_AFTER && !check.said {
             check.said = true;
-            crate::i18n::t("경로 확인 중…", "Checking the paths…")
+            checking()
         } else {
             return false;
         };
@@ -345,7 +363,7 @@ impl App {
             return false;
         };
         // (the word about waiting is out of date)
-        if said {
+        if said && self.status.as_deref() == Some(checking()) {
             self.status = None;
         }
         let same = self.takes_drop() && at == self.panels_at();

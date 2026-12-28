@@ -16,9 +16,12 @@ fn quoted(p: &Path) -> String {
     }
 }
 
-/// The job fixture, and a folder elsewhere with files to drop.
+/// The job fixture, and a folder elsewhere with files to drop. The clock
+/// stands still: a check is given up after a while, which a loaded machine
+/// must not reach by itself.
 fn env() -> (TempDir, App, Vec<PathBuf>) {
-    let (t, app) = fixture_job();
+    let (t, mut app) = fixture_job();
+    app.mono = super::job_window::fake_mono;
     let from = t.path().join("from");
     fs::create_dir(&from).unwrap();
     let files: Vec<PathBuf> = ["one two.txt", "한글 it's.txt"]
@@ -168,6 +171,7 @@ fn two_files_of_one_name_are_not_dropped_together() {
 #[test]
 fn a_server_panel_takes_no_drop() {
     let (_t, mut app, _ssh) = super::ssh_panels::env();
+    app.mono = super::job_window::fake_mono;
     super::ssh_panels::connect_prod(&mut app);
     let outside = tempfile::tempdir().unwrap();
     let file = outside.path().join("a b");
@@ -332,6 +336,7 @@ fn a_folder_is_not_dropped_into_itself() {
 #[test]
 fn the_trash_view_takes_no_drop() {
     let (_t, mut app, _fake) = fixture_trash();
+    app.mono = super::job_window::fake_mono;
     enter_trash(&mut app);
     let outside = tempfile::tempdir().unwrap();
     let file = outside.path().join("a b");
@@ -383,7 +388,6 @@ fn stuck(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
 #[test]
 fn a_check_that_takes_too_long_says_so_and_is_given_up() {
     let (_t, mut app, files) = env();
-    app.mono = super::job_window::fake_mono;
     let idle = app.next_look();
     let (release, asked) = stuck(&mut app);
     app.handle_event(Event::Paste(quoted(&files[0])));
@@ -405,10 +409,16 @@ fn a_check_that_takes_too_long_says_so_and_is_given_up() {
     app.status = None;
     app.handle_event(Event::Paste(quoted(&files[1])));
     assert!(!app.drop_is_checked());
-    assert!(app.status.as_deref().unwrap().contains("아직"));
+    assert!(app.status.as_deref().unwrap().contains("멈춰"));
     app.status = None;
     app.dropped_files(files.clone());
-    assert!(app.status.as_deref().unwrap().contains("아직"));
+    assert!(app.status.as_deref().unwrap().contains("멈춰"));
+    // (the clock is made up: the worker may not have run at all yet)
+    let start = Instant::now();
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no worker");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     drop(release);
     let start = Instant::now();
@@ -456,9 +466,10 @@ fn the_loop_reads_the_keys_of_a_paste_next() {
             &|_| false,
         )
     };
+    let at = Instant::now();
     crate::burst::drain(
         false,
-        &mut Instant::now,
+        &mut || at,
         &mut poll,
         &mut || {
             filter
@@ -493,4 +504,41 @@ fn the_loop_gets_the_keys_of_a_late_answer_from_its_tick() {
         got.push(filter.read(&mut never).unwrap());
     }
     assert_eq!(got, dropin::keys(&text));
+}
+
+/// A check let go early is not yet known to be stuck.
+#[test]
+fn a_worker_still_out_is_called_stuck_only_after_the_wait() {
+    let (_t, mut app, files) = env();
+    let (release, _) = stuck(&mut app);
+    app.handle_event(Event::Paste(quoted(&files[0])));
+    press(&mut app, KeyCode::Down);
+    assert!(!app.drop_is_checked());
+    for (wait, word) in [(0, "아직"), (4900, "아직"), (200, "멈춰")] {
+        super::job_window::advance(wait);
+        app.status = None;
+        app.dropped_files(files.clone());
+        let status = app.status.as_deref().unwrap();
+        assert!(status.contains(word), "{wait}: {status}");
+    }
+    drop(release);
+}
+
+/// "Checking" is taken back with the answer, another message is not.
+#[test]
+fn an_answer_takes_back_only_its_own_word() {
+    for other in [None, Some("다른 알림")] {
+        let (t, mut app, _files) = env();
+        let (release, _) = stuck(&mut app);
+        app.handle_event(Event::Paste(quoted(&t.path().join("no such"))));
+        super::job_window::advance(1100);
+        app.tick();
+        assert!(app.status.as_deref().unwrap().contains("확인 중"));
+        if let Some(other) = other {
+            app.status = Some(other.into());
+        }
+        drop(release);
+        checked(&mut app);
+        assert_eq!(app.status.as_deref(), other);
+    }
 }

@@ -861,6 +861,7 @@ fn quick_view_previews_archive_entries() {
 #[test]
 fn an_archive_panel_takes_no_drop() {
     let (tmp, mut app) = env();
+    app.mono = super::job_window::fake_mono;
     open_zip(&mut app);
     app.dropped_files(vec![tmp.path().join("src").join("plain.txt")]);
     let start = Instant::now();
