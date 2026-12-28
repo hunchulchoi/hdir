@@ -941,7 +941,9 @@ mod tests {
         assert_eq!(bar[2], ("3".to_string(), String::new()));
         let ctrl = fkey_bar(&km, Context::Panel, KeyModifiers::CONTROL);
         assert_eq!(ctrl.len(), 10);
-        assert!(ctrl.iter().all(|(_, l)| l.is_empty()), "no Ctrl+F keys yet");
+        // Ctrl+F5 reloads the panel, the only Ctrl+F key
+        assert_eq!(ctrl[4].1, name_of(crate::keymap::Action::Reload));
+        assert_eq!(ctrl.iter().filter(|(_, l)| !l.is_empty()).count(), 1);
     }
 
     fn with_binds(src: &str) -> Keymap {
@@ -984,7 +986,8 @@ mod tests {
         assert_eq!(bar[4].1, name_of(Action::Copy));
         assert_eq!(bar.iter().filter(|(_, l)| !l.is_empty()).count(), 1);
         let ctrl = fkey_bar(&km, Context::Panel, KeyModifiers::CONTROL);
-        assert!(ctrl.iter().all(|(_, l)| l.is_empty()));
+        assert_eq!(ctrl[4].1, name_of(Action::Reload), "Ctrl alone: its own");
+        assert_eq!(ctrl.iter().filter(|(_, l)| !l.is_empty()).count(), 1);
         // the plain bar is not a modifier bar
         assert!(
             fkey_bar(&mdir(), Context::Panel, both)

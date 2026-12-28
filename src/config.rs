@@ -106,6 +106,11 @@ pub struct Config {
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
+    /// `true` (default) or `false`: watch folders on the network too, by
+    /// looking at them now and then. Read like `confirm_quit`.
+    pub auto_refresh_network: Option<toml::Value>,
+    /// The seconds between two looks at such a folder (default 5).
+    pub auto_refresh_network_seconds: Option<toml::Value>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
     /// `true` (default) or `false`: the box for a key that arrives as Hangul.
@@ -857,6 +862,8 @@ pub struct Settings {
     pub panel_shell_lines: usize,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
+    /// The `auto_refresh_network` and `auto_refresh_network_seconds` settings.
+    pub network_refresh: crate::watch::NetworkRefresh,
     /// The `offline_mode` setting (default off): this computer has no
     /// internet, or must not ask it anything. Its own network is used.
     pub offline: bool,
@@ -956,6 +963,37 @@ fn resolve_panel_shell_lines(value: Option<&toml::Value>) -> Result<usize, Strin
             "config: panel_shell_lines must be an integer from 0 to {MAX_SCROLLBACK}, using the default ({SCROLLBACK})"
         )
     })
+}
+
+/// The `auto_refresh_network` value, read like `confirm_quit`.
+fn resolve_auto_refresh_network(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: auto_refresh_network는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: auto_refresh_network must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// The `auto_refresh_network_seconds` value.
+fn resolve_network_seconds(value: Option<&toml::Value>) -> Result<std::time::Duration, String> {
+    let default = crate::watch::NetworkRefresh::default().start;
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let max = crate::watch::NET_MAX.as_secs();
+    let secs = value.as_integer().and_then(|n| u64::try_from(n).ok());
+    secs.filter(|n| (2..=max).contains(n))
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| {
+            let default = default.as_secs();
+            crate::tr!(
+                "config: auto_refresh_network_seconds는 2~{max} 정수여야 함, 기본값({default}) 사용",
+                "config: auto_refresh_network_seconds must be an integer from 2 to {max}, using the default ({default})"
+            )
+        })
 }
 
 /// The `job_window` value, read like `confirm_quit`.
@@ -1235,6 +1273,15 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         warnings.push(w);
         crate::shellpane::screen::SCROLLBACK
     });
+    let mut network_refresh = crate::watch::NetworkRefresh::default();
+    match resolve_auto_refresh_network(config.auto_refresh_network.as_ref()) {
+        Ok(on) => network_refresh.enabled = on,
+        Err(w) => warnings.push(w),
+    }
+    match resolve_network_seconds(config.auto_refresh_network_seconds.as_ref()) {
+        Ok(start) => network_refresh.start = start,
+        Err(w) => warnings.push(w),
+    }
     let mut offline = match resolve_offline_mode(config.offline_mode.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1358,6 +1405,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         panel_shell,
         panel_shell_lines,
         failure_log,
+        network_refresh,
         offline,
         splash,
         hangul_notice,
@@ -2171,6 +2219,54 @@ cmd = "x {}"
         assert_eq!(
             s.keymap.lookup(keymap::Context::Panel, &ev),
             Some(keymap::Action::Copy)
+        );
+    }
+
+    #[test]
+    fn auto_refresh_network_defaults_and_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.network_refresh.enabled);
+        assert_eq!(s.network_refresh.start.as_secs(), 5);
+        write_cfg(
+            tmp.path(),
+            "auto_refresh_network = false\nauto_refresh_network_seconds = 30\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.network_refresh.enabled);
+        assert_eq!(s.network_refresh.start.as_secs(), 30);
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        for good in [2, 120] {
+            write_cfg(
+                tmp.path(),
+                &format!("auto_refresh_network_seconds = {good}\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.network_refresh.start.as_secs(), good);
+        }
+    }
+
+    #[test]
+    fn auto_refresh_network_bad_values_warn_and_keep_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in ["1", "0", "-5", "121", "\"10\"", "2.5"] {
+            write_cfg(
+                tmp.path(),
+                &format!("auto_refresh_network_seconds = {bad}\nsplash = false\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.network_refresh.start.as_secs(), 5, "{bad}");
+            assert!(!s.splash, "the rest is kept");
+            let said = |w: &String| w.contains("auto_refresh_network_seconds");
+            assert!(s.warnings.iter().any(said), "{bad}: {:?}", s.warnings);
+        }
+        write_cfg(tmp.path(), "auto_refresh_network = \"no\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.network_refresh.enabled);
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("auto_refresh_network"))
         );
     }
 

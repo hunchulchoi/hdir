@@ -704,6 +704,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::Update => ("업데이트", "Update hdir"),
         Action::EditConfig => ("설정 파일 편집", "Edit config file"),
+        Action::Reload => ("패널 새로 고침", "Reload the panel"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",
@@ -904,8 +905,8 @@ fn panel_group(a: Action) -> usize {
         | FocusLeft | FocusRight => 1,
         // selection and view
         ToggleSelect | SelectAll | SelectOlder | SelectPattern | UnselectPattern | InvertSelect
-        | SelectSameExt | UnselectSameExt | ToggleHidden | Sort | Filter | CycleColumns
-        | ThirdColumn | PanelCount | ToggleMode => 2,
+        | SelectSameExt | UnselectSameExt | ToggleHidden | Reload | Sort | Filter
+        | CycleColumns | ThirdColumn | PanelCount | ToggleMode => 2,
         // find and look
         OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
         | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,

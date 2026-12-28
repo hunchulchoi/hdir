@@ -91,6 +91,9 @@ pub enum Action {
     /// Edit config.toml in the editor and read it again. No default key:
     /// the F9 menu, the leader menu `\ z e` or the palette.
     EditConfig,
+    /// Read the active panel's folder again (Ctrl+F5; also `\ z r`, the F9
+    /// menu and the palette).
+    Reload,
     /// Manage command aliases synced to shell profiles (Alt+A).
     Aliases,
     /// Jump the panel to a favorite or often-visited folder, found by a
@@ -654,6 +657,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CancelJob, &["Esc"]),
     (A::JobList, &["Alt+J"]),
     (A::Aliases, &["Alt+A"]),
+    // Ctrl+R is the batch rename and F5 is Copy
+    (A::Reload, &["Ctrl+F5"]),
 ];
 
 /// `~` goes home and Ctrl+G asks for a path to go to, in every preset.
@@ -2503,7 +2508,7 @@ view        = []
             );
         }
         let (km, w) = build(&cfg(
-            "[keys.bind]\nhotlist3 = [\"Alt+!\", \"Ctrl+F5\"]\nhotlist1 = \"Ctrl+1\"\n",
+            "[keys.bind]\nhotlist3 = [\"Alt+!\", \"Ctrl+F9\"]\nhotlist1 = \"Ctrl+1\"\n",
         ));
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(
@@ -2511,13 +2516,49 @@ view        = []
             Some(Action::Hotlist3)
         );
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::F(5), CTRL),
+            look(&km, Context::Panel, KeyCode::F(9), CTRL),
             Some(Action::Hotlist3)
         );
         assert_eq!(
             look(&km, Context::Panel, KeyCode::Char('1'), CTRL),
             Some(Action::Hotlist1)
         );
+    }
+
+    #[test]
+    fn a_users_own_ctrl_f5_wins_over_reload() {
+        let (km, w) = build(&cfg("[keys.bind]\nmonitor = \"Ctrl+F5\"\n"));
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(5), CTRL),
+            Some(Action::Monitor)
+        );
+        assert!(km.keys_for(Context::Panel, Action::Reload).is_empty());
+        assert!(w.iter().any(|w| w.contains("bound to both")), "{w:?}");
+    }
+
+    #[test]
+    fn ctrl_f5_reloads_the_panel_in_both_presets() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::F(5), CTRL),
+                Some(Action::Reload),
+                "{name}"
+            );
+            assert_eq!(
+                km.keys_for(Context::Panel, Action::Reload),
+                vec![ks("Ctrl+F5")],
+                "{name}"
+            );
+            // F5 stays Copy, and no other view takes the chord
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::F(5), NONE),
+                Some(Action::Copy),
+                "{name}"
+            );
+            assert_eq!(look(&km, Context::Trash, KeyCode::F(5), CTRL), None);
+        }
+        assert_eq!(Action::from_name("reload"), Some(Action::Reload));
     }
 
     #[test]
