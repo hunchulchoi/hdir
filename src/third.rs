@@ -156,31 +156,55 @@ pub fn context_commands(
 /// Maximum number of completion candidates shown at once in the info column.
 const INFO_CAND_ROWS: usize = 10;
 
+/// Essential key rows (`Tab`, `Shift+Tab`, `Enter`, `Esc`) kept visible even
+/// in a low info column.
+const ESSENTIAL_KEY_ROWS: usize = 4;
+
 /// Rows for the info column while typing in the quick filter (`Ctrl+F` / `\ f`)
 /// or the pattern selection dialog (`+` / `-`). Usual file commands and leader
 /// rows are omitted because those keys are text while typing.
+///
+/// When `max_rows` is given, candidate rows are capped to what remains after
+/// the essential key rows (`Tab`, `Shift+Tab`, `Enter`, `Esc`) so those keys
+/// never fall off the bottom of a short info column.
 pub fn filter_help_rows(
     select_dialog: bool,
     candidates: Option<(&[crate::filter_complete::FilterCand], Option<usize>, usize)>,
+    max_rows: Option<usize>,
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
+    let cand_budget = match max_rows {
+        Some(h) => h.saturating_sub(ESSENTIAL_KEY_ROWS).min(INFO_CAND_ROWS),
+        None => INFO_CAND_ROWS,
+    };
     if let Some((items, selected, total)) = candidates
         && !items.is_empty()
+        && cand_budget > 0
     {
+        let need_overflow = total > cand_budget;
+        let show_limit = if need_overflow && cand_budget >= 2 {
+            cand_budget - 1
+        } else {
+            cand_budget
+        };
         let start = selected
-            .map(|s| s.saturating_sub(INFO_CAND_ROWS / 2))
+            .map(|s| s.saturating_sub(show_limit / 2))
             .unwrap_or(0)
-            .min(items.len().saturating_sub(INFO_CAND_ROWS));
-        let end = (start + INFO_CAND_ROWS).min(items.len());
+            .min(items.len().saturating_sub(show_limit));
+        let end = (start + show_limit).min(items.len());
         for (idx, cand) in items.iter().enumerate().take(end).skip(start) {
             let mark = if selected == Some(idx) { "▸" } else { " " };
             rows.push((mark.to_string(), cand.display.clone()));
         }
         let left_out = total.saturating_sub(end - start);
-        if left_out > 0 {
+        if left_out > 0 && (!need_overflow || cand_budget >= 2) {
             rows.push((
                 format!("+{left_out}"),
-                t("더 있음 (Tab 순환)", "more (Tab to cycle)").into(),
+                t(
+                    "더 있음 (더 입력해 좁히기)",
+                    "more (type more to narrow it)",
+                )
+                .into(),
             ));
         }
     }
@@ -227,7 +251,11 @@ pub fn filter_help_rows(
     ));
     rows.push((
         "* ? /".into(),
-        t("와일드카드, 끝 / 폴더만", "Wildcards, trailing / dirs").into(),
+        t(
+            "* 여러 글자 · ? 한 글자 · 끝 / 폴더만",
+            "* any text · ? any char · end / dirs",
+        )
+        .into(),
     ));
     rows.push((
         ";".into(),
@@ -448,5 +476,34 @@ mod tests {
             let k = format!("\\ {d}");
             assert!(!r.iter().any(|(key, _)| *key == k), "{k}: {r:?}");
         }
+    }
+
+    #[test]
+    fn filter_help_keeps_key_rows_in_height_8_and_uses_narrow_overflow_and_wildcard_note() {
+        let cands: Vec<crate::filter_complete::FilterCand> = (0..20)
+            .map(|i| crate::filter_complete::FilterCand {
+                display: format!("f{i:02}.txt"),
+                insert: format!("f{i:02}.txt"),
+                is_dir: false,
+            })
+            .collect();
+        let r_en = with_lang(Lang::En, || {
+            filter_help_rows(false, Some((&cands, Some(0), 600)), Some(8))
+        });
+        assert!(
+            r_en.iter()
+                .any(|(k, l)| k.starts_with('+') && l.contains("type more to narrow")),
+            "overflow should say type more to narrow: {r_en:?}"
+        );
+        assert!(
+            r_en.iter()
+                .any(|(k, l)| k.contains('?') && l.contains("any char")),
+            "wildcard help should explain ?: {r_en:?}"
+        );
+        let top8: Vec<&str> = r_en.iter().take(8).map(|(k, _)| k.as_str()).collect();
+        assert!(
+            top8.contains(&"Tab") && top8.contains(&"Enter") && top8.contains(&"Esc"),
+            "key rows must stay visible in height 8: {top8:?}"
+        );
     }
 }

@@ -893,3 +893,35 @@ fn refresh_removing_file_closes_open_completion_and_works_on_remote_archive_list
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.filter_input.as_ref().unwrap().value, "remote_cfg.yaml");
 }
+
+#[test]
+fn middle_file_replacement_closes_completion_and_hangul_mid_cursor_keeps_tail() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), b"1").unwrap();
+    fs::write(t.path().join("b.txt"), b"2").unwrap();
+    fs::write(t.path().join("c.txt"), b"3").unwrap();
+    fs::write(t.path().join("한글파일.txt"), b"4").unwrap();
+    let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+
+    // Middle file replaced (same count, same first & last) -> listing_gen changes -> closes list
+    ctrl_f(&mut app);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.filter_complete.is_some());
+    fs::remove_file(t.path().join("b.txt")).unwrap();
+    fs::write(t.path().join("b2.txt"), b"2").unwrap();
+    app.panels[0].reload();
+    app.sync_filter();
+    assert!(
+        app.filter_complete.is_none(),
+        "replacing a middle file with same count must close completion"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Hangul before cursor keeps the tail after cursor
+    ctrl_f(&mut app);
+    type_text(&mut app, "한글꼬리");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "한글파일.txt꼬리");
+}

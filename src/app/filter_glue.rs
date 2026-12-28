@@ -12,9 +12,7 @@ const TOOK_GUARD: Duration = Duration::from_millis(300);
 pub(super) struct FilterCompletion {
     panel: usize,
     cwd: PathBuf,
-    entry_count: usize,
-    first_name: Option<OsString>,
-    last_name: Option<OsString>,
+    listing_gen: u64,
     select_mode: bool,
     orig_value: String,
     orig_cursor: usize,
@@ -187,9 +185,7 @@ impl App {
     ) {
         let panel = &self.panels[panel_idx];
         let raw_entries = panel.unfiltered_entries();
-        let entry_count = raw_entries.len();
-        let first_name = raw_entries.first().map(|e| e.os_name.clone());
-        let last_name = raw_entries.last().map(|e| e.os_name.clone());
+        let listing_gen = panel.listing_gen;
         let cwd = panel.cwd.clone();
         let entries: Vec<EntryRef<'_>> = raw_entries
             .iter()
@@ -246,9 +242,7 @@ impl App {
         self.filter_complete = Some(FilterCompletion {
             panel: panel_idx,
             cwd,
-            entry_count,
-            first_name,
-            last_name,
+            listing_gen,
             select_mode,
             orig_value,
             orig_cursor,
@@ -407,11 +401,7 @@ impl App {
                     .is_some_and(|f| f.panel == c.panel)
             };
             let panel = &self.panels[c.panel.min(1)];
-            let raw = panel.unfiltered_entries();
-            let same_listing = panel.cwd == c.cwd
-                && raw.len() == c.entry_count
-                && raw.first().map(|e| &e.os_name) == c.first_name.as_ref()
-                && raw.last().map(|e| &e.os_name) == c.last_name.as_ref();
+            let same_listing = panel.cwd == c.cwd && panel.listing_gen == c.listing_gen;
             if !input_alive || c.panel != self.active || !same_listing {
                 self.filter_complete = None;
             }

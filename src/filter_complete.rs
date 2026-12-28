@@ -51,12 +51,20 @@ pub enum TargetKind {
     Size { op: String, typed: String },
 }
 
+/// Kind constraint already present in the current `;`-term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermKind {
+    Dir,
+    File,
+}
+
 /// Slice of the input line (in char indices) that a completion replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub start: usize,
     pub end: usize,
     pub kind: TargetKind,
+    pub term_kind: Option<TermKind>,
 }
 
 /// One completion candidate.
@@ -67,8 +75,6 @@ pub struct FilterCand {
     /// Exact text to splice into `[target.start..target.end]`.
     pub insert: String,
     pub is_dir: bool,
-    /// Whether pressing Enter to accept this candidate should append a space.
-    pub add_space_on_enter: bool,
 }
 
 /// Result of matching a target against in-memory panel entries.
@@ -81,14 +87,14 @@ pub struct FilterMatches {
     pub common: String,
 }
 
-const KEYWORDS: [(&str, bool); 7] = [
-    ("ext:", false),
-    ("kind:dir", true),
-    ("kind:file", true),
-    ("newer:", false),
-    ("older:", false),
-    (">", false),
-    ("<", false),
+const KEYWORDS: [&str; 7] = [
+    "ext:",
+    "kind:dir",
+    "kind:file",
+    "newer:",
+    "older:",
+    ">",
+    "<",
 ];
 
 const WHEN_PRESETS: [&str; 5] = ["1h", "1d", "7d", "30d", "90d"];
@@ -116,6 +122,7 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
                 typed: String::new(),
                 after_bare_size: false,
             },
+            term_kind: None,
         };
     }
 
@@ -123,9 +130,6 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
     let term_start = input[..cursor_byte]
         .rfind(';')
         .map_or(0, |i| i + ';'.len_utf8());
-    let term_end = input[cursor_byte..]
-        .find(';')
-        .map_or(input.len(), |i| cursor_byte + i);
 
     let before = &input[term_start..cursor_byte];
 
@@ -150,11 +154,12 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
     };
 
     // Replay Rule::parse_term's condition/name classification on completed words
-    // to find where the current contiguous name run (if any) started and
-    // whether the previous word was a bare size condition.
+    // to find where the current contiguous name run (if any) started, whether
+    // the previous word was a bare size condition, and any kind constraint.
     let mut after_bare_size = false;
     let mut name_run_start: Option<usize> = None;
     let mut name_run_after_bare_size = false;
+    let mut term_kind: Option<TermKind> = None;
 
     for &(ws, we) in completed {
         let w = &input[ws..we];
@@ -167,11 +172,21 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
                 || (prev_bare && pattern::size_unit(esc).is_some())
         });
         if !escaped && pattern::is_condition_word(w) {
+            if w.eq_ignore_ascii_case("kind:dir") {
+                term_kind = Some(TermKind::Dir);
+            } else if w.eq_ignore_ascii_case("kind:file") {
+                term_kind = Some(TermKind::File);
+            }
             after_bare_size = pattern::is_bare_size_word(w);
             name_run_start = None;
-        } else if name_run_start.is_none() {
-            name_run_start = Some(ws);
-            name_run_after_bare_size = prev_bare;
+        } else {
+            if w.ends_with('/') {
+                term_kind = Some(TermKind::Dir);
+            }
+            if name_run_start.is_none() {
+                name_run_start = Some(ws);
+                name_run_after_bare_size = prev_bare;
+            }
         }
     }
 
@@ -185,6 +200,7 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
                     typed: input[ns..cursor_byte].to_string(),
                     after_bare_size: name_run_after_bare_size,
                 },
+                term_kind,
             };
         }
         return Target {
@@ -194,13 +210,12 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
                 typed: String::new(),
                 after_bare_size,
             },
+            term_kind,
         };
     };
 
-    // Extend word end across any remaining non-whitespace chars up to term_end.
-    let w_end = input[cursor_byte..term_end]
-        .find(char::is_whitespace)
-        .map_or(term_end, |i| cursor_byte + i);
+    // Replace only up to the cursor, keeping any text after the cursor
+    // (matching the `:` command line in `complete.rs`).
     let word_typed = &input[w_start..cursor_byte];
     let lower = word_typed.to_ascii_lowercase();
 
@@ -217,40 +232,44 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
             };
             return Target {
                 start: byte_to_char(input, w_start),
-                end: byte_to_char(input, w_end),
+                end: cursor,
                 kind: TargetKind::Ext {
                     prefix_before_comma,
                     typed,
                 },
+                term_kind,
             };
         }
         if lower.starts_with("kind:") {
             return Target {
                 start: byte_to_char(input, w_start),
-                end: byte_to_char(input, w_end),
+                end: cursor,
                 kind: TargetKind::Kind {
                     typed: word_typed[5..].to_string(),
                 },
+                term_kind,
             };
         }
         if lower.starts_with("newer:") {
             return Target {
                 start: byte_to_char(input, w_start),
-                end: byte_to_char(input, w_end),
+                end: cursor,
                 kind: TargetKind::When {
                     key: "newer:",
                     typed: word_typed[6..].to_string(),
                 },
+                term_kind,
             };
         }
         if lower.starts_with("older:") {
             return Target {
                 start: byte_to_char(input, w_start),
-                end: byte_to_char(input, w_end),
+                end: cursor,
                 kind: TargetKind::When {
                     key: "older:",
                     typed: word_typed[6..].to_string(),
                 },
+                term_kind,
             };
         }
         if let Some(op) = [">=", "<=", ">", "<", "="]
@@ -259,11 +278,12 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
         {
             return Target {
                 start: byte_to_char(input, w_start),
-                end: byte_to_char(input, w_end),
+                end: cursor,
                 kind: TargetKind::Size {
                     op: op.to_string(),
                     typed: word_typed[op.len()..].to_string(),
                 },
+                term_kind,
             };
         }
     }
@@ -272,21 +292,23 @@ pub fn target_at(input: &str, cursor: usize, select_mode: bool) -> Target {
     if let Some(ns) = name_run_start {
         return Target {
             start: byte_to_char(input, ns),
-            end: byte_to_char(input, w_end),
+            end: cursor,
             kind: TargetKind::NameRun {
                 typed: input[ns..cursor_byte].to_string(),
                 after_bare_size: name_run_after_bare_size,
             },
+            term_kind,
         };
     }
 
     Target {
         start: byte_to_char(input, w_start),
-        end: byte_to_char(input, w_end),
+        end: cursor,
         kind: TargetKind::KeywordOrName {
             typed: word_typed.to_string(),
             after_bare_size,
         },
+        term_kind,
     }
 }
 
@@ -356,6 +378,9 @@ fn update_common(common: &mut Option<String>, candidate: &str) {
     match common {
         None => *common = Some(candidate.to_string()),
         Some(prefix) => {
+            if prefix.is_empty() {
+                return;
+            }
             let keep = prefix
                 .chars()
                 .zip(candidate.chars())
@@ -364,6 +389,85 @@ fn update_common(common: &mut Option<String>, candidate: &str) {
                 .sum();
             prefix.truncate(keep);
         }
+    }
+}
+
+fn update_common_dir(common: &mut Option<String>, name: &str) {
+    match common {
+        None => {
+            let mut s = String::with_capacity(name.len() + 1);
+            s.push_str(name);
+            if !s.ends_with('/') {
+                s.push('/');
+            }
+            *common = Some(s);
+        }
+        Some(prefix) => {
+            if prefix.is_empty() {
+                return;
+            }
+            let extra = if name.ends_with('/') { None } else { Some('/') };
+            let keep = prefix
+                .chars()
+                .zip(name.chars().chain(extra))
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
+            prefix.truncate(keep);
+        }
+    }
+}
+
+fn is_unsafe_fast(s: &str) -> bool {
+    if s.is_ascii() {
+        s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    } else {
+        s.chars().any(is_unsafe)
+    }
+}
+
+/// True when `name` is plain ASCII that needs no escaping or NFC normalization
+/// for `Rule::parse` (so `escape_name_for_rule` would return `name` / `name/`
+/// verbatim without allocating).
+fn is_simple_ascii_name(name: &str, after_bare_size: bool) -> bool {
+    if name.is_empty() || !name.is_ascii() {
+        return false;
+    }
+    if name.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7f
+            || b.is_ascii_whitespace()
+            || matches!(b, b';' | b'\\' | b'=' | b'<' | b'>' | b':')
+    }) {
+        return false;
+    }
+    !(after_bare_size && pattern::size_unit(name).is_some())
+}
+
+fn cmp_ascii_entries(a: &EntryRef<'_>, b: &EntryRef<'_>) -> std::cmp::Ordering {
+    a.name
+        .bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+        .then_with(|| a.name.cmp(b.name))
+        .then_with(|| a.is_dir.cmp(&b.is_dir))
+}
+
+fn display_for_entry(entry: EntryRef<'_>, insert: &str) -> String {
+    if insert.contains(['*', '?']) {
+        clean(insert)
+    } else if entry.name.is_ascii() {
+        if entry.is_dir && !entry.name.ends_with('/') {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.to_string()
+        }
+    } else {
+        let mut display = clean(&entry.name.nfc().collect::<String>());
+        if entry.is_dir && !display.ends_with('/') {
+            display.push('/');
+        }
+        display
     }
 }
 
@@ -388,19 +492,26 @@ pub fn complete(
             prefix_before_comma,
             typed,
         } => complete_ext(prefix_before_comma, typed, entries),
-        TargetKind::Kind { typed } => complete_kind(typed),
+        TargetKind::Kind { typed } => complete_kind(typed, target.term_kind),
         TargetKind::When { key, typed } => complete_when(key, typed),
         TargetKind::Size { op, typed } => complete_size(op, typed),
         TargetKind::KeywordOrName {
             typed,
             after_bare_size,
-        } => complete_keywords_and_names(typed, *after_bare_size, entries, true),
+        } => complete_keywords_and_names(typed, *after_bare_size, target.term_kind, entries, true),
         TargetKind::NameRun {
             typed,
             after_bare_size,
-        } => complete_keywords_and_names(typed, *after_bare_size, entries, false),
+        } => complete_keywords_and_names(typed, *after_bare_size, target.term_kind, entries, false),
     };
     (target, matches)
+}
+
+fn is_valid_ext(ext: &str) -> bool {
+    !ext.is_empty()
+        && !ext
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | ','))
 }
 
 fn complete_ext(prefix_before_comma: &str, typed: &str, entries: &[EntryRef<'_>]) -> FilterMatches {
@@ -411,14 +522,48 @@ fn complete_ext(prefix_before_comma: &str, typed: &str, entries: &[EntryRef<'_>]
         .filter(|s| !s.is_empty())
         .map(|s| fold_text(s.strip_prefix('.').unwrap_or(s)))
         .collect();
-    let folded = fold_text(typed.strip_prefix('.').unwrap_or(typed));
+    let raw_typed = typed.strip_prefix('.').unwrap_or(typed);
+    let folded = fold_text(raw_typed);
+    let ascii_typed = raw_typed.is_ascii();
 
     let mut exts = BTreeSet::new();
+    let mut ascii_seen: HashSet<&str> = HashSet::new();
     for entry in entries {
-        if entry.is_dir || entry.name.chars().any(is_unsafe) {
+        if entry.is_dir || is_unsafe_fast(entry.name) {
             continue;
         }
-        if let Some(ext) = pattern::extension(entry.name)
+        if entry.name.is_ascii() {
+            let Some(i) = entry.name.rfind('.') else {
+                continue;
+            };
+            if i == 0 {
+                continue;
+            }
+            let raw = &entry.name[i + 1..];
+            if raw.is_empty()
+                || raw
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || matches!(b, b';' | b','))
+            {
+                continue;
+            }
+            if !ascii_typed {
+                continue;
+            }
+            if raw.len() < raw_typed.len()
+                || !raw.as_bytes()[..raw_typed.len()].eq_ignore_ascii_case(raw_typed.as_bytes())
+            {
+                continue;
+            }
+            if !ascii_seen.insert(raw) {
+                continue;
+            }
+            let lower = raw.to_ascii_lowercase();
+            if !already.contains(&lower) {
+                exts.insert(lower);
+            }
+        } else if let Some(ext) = pattern::extension(entry.name)
+            && is_valid_ext(&ext)
             && !already.contains(&ext)
             && ext.starts_with(&folded)
         {
@@ -438,19 +583,21 @@ fn complete_ext(prefix_before_comma: &str, typed: &str, entries: &[EntryRef<'_>]
                 display: format!(".{ext}"),
                 insert,
                 is_dir: false,
-                add_space_on_enter: false,
             });
         }
     }
     finish_matches(items, total, common)
 }
 
-fn complete_kind(typed: &str) -> FilterMatches {
+fn complete_kind(typed: &str, term_kind: Option<TermKind>) -> FilterMatches {
     let folded = fold_text(typed);
     let mut items = Vec::new();
     let mut total = 0usize;
     let mut common = None;
-    for val in ["dir", "file"] {
+    for (val, kind) in [("dir", TermKind::Dir), ("file", TermKind::File)] {
+        if term_kind.is_some_and(|tk| tk != kind) {
+            continue;
+        }
         if val.starts_with(&folded) {
             let insert = format!("kind:{val}");
             total += 1;
@@ -459,7 +606,6 @@ fn complete_kind(typed: &str) -> FilterMatches {
                 display: insert.clone(),
                 insert,
                 is_dir: val == "dir",
-                add_space_on_enter: true,
             });
         }
     }
@@ -480,7 +626,6 @@ fn complete_when(key: &'static str, typed: &str) -> FilterMatches {
                 display: insert.clone(),
                 insert,
                 is_dir: false,
-                add_space_on_enter: true,
             });
         }
     }
@@ -501,7 +646,6 @@ fn complete_size(op: &str, typed: &str) -> FilterMatches {
                 display: insert.clone(),
                 insert,
                 is_dir: false,
-                add_space_on_enter: true,
             });
         }
     }
@@ -511,6 +655,7 @@ fn complete_size(op: &str, typed: &str) -> FilterMatches {
 fn complete_keywords_and_names(
     typed: &str,
     after_bare_size: bool,
+    term_kind: Option<TermKind>,
     entries: &[EntryRef<'_>],
     include_keywords: bool,
 ) -> FilterMatches {
@@ -521,7 +666,12 @@ fn complete_keywords_and_names(
 
     if include_keywords && !typed.starts_with('\\') {
         let lower = typed.to_ascii_lowercase();
-        for &(kw, add_space) in &KEYWORDS {
+        for &kw in &KEYWORDS {
+            if (term_kind == Some(TermKind::File) && kw == "kind:dir")
+                || (term_kind == Some(TermKind::Dir) && kw == "kind:file")
+            {
+                continue;
+            }
             if kw.starts_with(&lower) && seen_inserts.insert(kw.to_string()) {
                 total += 1;
                 update_common(&mut common, kw);
@@ -530,7 +680,6 @@ fn complete_keywords_and_names(
                         display: kw.to_string(),
                         insert: kw.to_string(),
                         is_dir: false,
-                        add_space_on_enter: add_space,
                     });
                 }
             }
@@ -542,61 +691,164 @@ fn complete_keywords_and_names(
     let folded_exact = fold_text(typed);
     let ascii_raw = unescaped_typed.is_ascii();
     let ascii_exact = typed.is_ascii();
+    let mut common_done = common.as_deref() == Some("");
 
-    let mut name_items: Vec<FilterCand> = Vec::new();
-    for entry in entries {
-        if entry.name.chars().any(is_unsafe) {
+    let mut matched: Vec<usize> = Vec::new();
+    let mut all_simple_ascii = true;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if (term_kind == Some(TermKind::File) && entry.is_dir)
+            || (term_kind == Some(TermKind::Dir) && !entry.is_dir)
+        {
             continue;
         }
-        // Fast pre-filter before calling NFC / escape_name_for_rule:
-        // when the typed prefix is ASCII and the entry name is ASCII,
-        // avoid allocating `Vec<char>` for non-matching entries (100k panels).
-        if !folded_raw.is_empty() && ascii_raw && ascii_exact && entry.name.is_ascii() {
-            let raw_ok = entry.name.len() >= unescaped_typed.len()
-                && entry.name.as_bytes()[..unescaped_typed.len()]
-                    .eq_ignore_ascii_case(unescaped_typed.as_bytes());
-            if !raw_ok
-                && !typed.starts_with('\\')
-                && !typed.contains('?')
-                && !entry.name.starts_with(char::is_whitespace)
-            {
-                continue;
-            }
+        if is_unsafe_fast(entry.name) {
+            continue;
         }
+        if is_simple_ascii_name(entry.name, after_bare_size) {
+            if !folded_raw.is_empty() {
+                if !ascii_raw || !ascii_exact {
+                    continue;
+                }
+                let raw_ok = if entry.name.len() >= unescaped_typed.len() {
+                    entry.name.as_bytes()[..unescaped_typed.len()]
+                        .eq_ignore_ascii_case(unescaped_typed.as_bytes())
+                } else if entry.is_dir && unescaped_typed.len() == entry.name.len() + 1 {
+                    unescaped_typed.ends_with('/')
+                        && entry
+                            .name
+                            .as_bytes()
+                            .eq_ignore_ascii_case(&unescaped_typed.as_bytes()[..entry.name.len()])
+                } else {
+                    false
+                };
+                if !raw_ok {
+                    continue;
+                }
+            }
+            if !common_done {
+                if entry.is_dir {
+                    update_common_dir(&mut common, entry.name);
+                } else {
+                    update_common(&mut common, entry.name);
+                }
+                if common.as_deref() == Some("") {
+                    common_done = true;
+                }
+            }
+            matched.push(idx);
+            continue;
+        }
+
+        // Non-ASCII or special-character entry: full escape & match check.
         let Some(insert) = escape_name_for_rule(entry.name, entry.is_dir, after_bare_size) else {
             continue;
         };
-        let matches = folded_raw.is_empty()
+        let ok = folded_raw.is_empty()
             || fold_text(entry.name).starts_with(&folded_raw)
             || fold_text(&insert).starts_with(&folded_exact);
-        if !matches {
+        if !ok {
             continue;
         }
-        if !seen_inserts.insert(insert.clone()) {
-            continue;
+        if !common_done {
+            update_common(&mut common, &insert);
+            if common.as_deref() == Some("") {
+                common_done = true;
+            }
         }
-        total += 1;
-        update_common(&mut common, &insert);
-        let mut display = clean(&entry.name.nfc().collect::<String>());
-        if entry.is_dir && !display.ends_with('/') {
-            display.push('/');
-        }
-        name_items.push(FilterCand {
-            display,
-            insert,
-            is_dir: entry.is_dir,
-            add_space_on_enter: true,
-        });
+        all_simple_ascii = false;
+        matched.push(idx);
     }
-    // Sort names case-insensitively (matching `complete::matching`), then cap
-    // the combined list at `MAX_CANDIDATES`.
-    name_items.sort_by(|a, b| {
-        fold_text(&a.display)
-            .cmp(&fold_text(&b.display))
-            .then_with(|| a.display.cmp(&b.display))
-    });
+
     let room = MAX_CANDIDATES.saturating_sub(items.len());
-    items.extend(name_items.into_iter().take(room));
+    if all_simple_ascii {
+        matched.sort_unstable_by(|&a, &b| cmp_ascii_entries(&entries[a], &entries[b]));
+        matched.dedup_by(|a, b| {
+            entries[*a].is_dir == entries[*b].is_dir && entries[*a].name == entries[*b].name
+        });
+        total += matched.len();
+        for idx in matched.into_iter().take(room) {
+            let entry = entries[idx];
+            let insert = if entry.is_dir && !entry.name.ends_with('/') {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.to_string()
+            };
+            let display = insert.clone();
+            items.push(FilterCand {
+                display,
+                insert,
+                is_dir: entry.is_dir,
+            });
+        }
+    } else {
+        // Compute sort keys once (O(N) fold_text calls instead of O(N log N))
+        // and build `FilterCand` only for the kept candidates.
+        let mut keyed: Vec<(String, usize)> = matched
+            .into_iter()
+            .map(|idx| {
+                let name = entries[idx].name;
+                let key = if name.is_ascii() {
+                    name.to_ascii_lowercase()
+                } else {
+                    fold_text(name)
+                };
+                (key, idx)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| entries[a.1].name.cmp(entries[b.1].name))
+                .then_with(|| entries[a.1].is_dir.cmp(&entries[b.1].is_dir))
+        });
+        keyed.dedup_by(|a, b| {
+            entries[a.1].is_dir == entries[b.1].is_dir && entries[a.1].name == entries[b.1].name
+        });
+        if keyed.len() <= MAX_CANDIDATES * 4 {
+            // Exact insert deduplication for small/medium folders.
+            for (_, idx) in keyed {
+                let entry = entries[idx];
+                let Some(insert) = escape_name_for_rule(entry.name, entry.is_dir, after_bare_size)
+                else {
+                    continue;
+                };
+                if !seen_inserts.insert(insert.clone()) {
+                    continue;
+                }
+                total += 1;
+                if items.len() < MAX_CANDIDATES {
+                    let display = display_for_entry(entry, &insert);
+                    items.push(FilterCand {
+                        display,
+                        insert,
+                        is_dir: entry.is_dir,
+                    });
+                }
+            }
+        } else {
+            total += keyed.len();
+            for (_, idx) in keyed {
+                if items.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                let entry = entries[idx];
+                let Some(insert) = escape_name_for_rule(entry.name, entry.is_dir, after_bare_size)
+                else {
+                    continue;
+                };
+                if !seen_inserts.insert(insert.clone()) {
+                    total = total.saturating_sub(1);
+                    continue;
+                }
+                let display = display_for_entry(entry, &insert);
+                items.push(FilterCand {
+                    display,
+                    insert,
+                    is_dir: entry.is_dir,
+                });
+            }
+        }
+    }
 
     finish_matches(items, total, common)
 }
@@ -856,15 +1108,109 @@ mod tests {
             .collect();
         let entries: Vec<EntryRef<'_>> = names.iter().map(|s| e(s, false)).collect();
         let t0 = Instant::now();
-        let (_, m_name) = complete("item_05", 7, &entries, false);
-        let name_ms = t0.elapsed().as_millis();
-        assert_eq!(m_name.items.len(), MAX_CANDIDATES);
-        assert_eq!(m_name.total, 10_000);
+        let (_, m_empty) = complete("", 0, &entries, false);
+        let empty_ms = t0.elapsed().as_millis();
+        assert_eq!(m_empty.items.len(), MAX_CANDIDATES);
+        assert_eq!(m_empty.total, 100_000 + KEYWORDS.len());
 
         let t1 = Instant::now();
+        let (_, m_star) = complete("*", 1, &entries, true);
+        let star_ms = t1.elapsed().as_millis();
+        assert_eq!(m_star.items.len(), MAX_CANDIDATES);
+        assert_eq!(m_star.total, 100_000 + KEYWORDS.len());
+
+        let t2 = Instant::now();
+        let (_, m_one) = complete("i", 1, &entries, false);
+        let one_ms = t2.elapsed().as_millis();
+        assert_eq!(m_one.items.len(), MAX_CANDIDATES);
+        assert_eq!(m_one.total, 100_000);
+        assert_eq!(m_one.common, "item_0");
+
+        let t3 = Instant::now();
         let (_, m_ext) = complete("ext:", 4, &entries, false);
-        let ext_ms = t1.elapsed().as_millis();
+        let ext_ms = t3.elapsed().as_millis();
         assert_eq!(m_ext.items.len(), 2);
-        eprintln!("100k filter_complete: name={name_ms}ms ext={ext_ms}ms");
+        eprintln!(
+            "100k filter_complete: empty={empty_ms}ms star={star_ms}ms one_letter={one_ms}ms ext={ext_ms}ms"
+        );
+    }
+
+    #[test]
+    fn ext_completion_skips_extensions_with_whitespace_semicolon_or_comma() {
+        let entries = [
+            e("report.final copy", false),
+            e("a.b;c", false),
+            e("a.;x", false),
+            e("a.rs,toml", false),
+            e("ok.rs", false),
+        ];
+        let (t, m) = complete("ext:", 4, &entries, false);
+        assert_eq!(
+            m.items.len(),
+            1,
+            "only valid ext:rs expected: {:?}",
+            m.items
+        );
+        assert_eq!(m.items[0].insert, "ext:rs");
+        for cand in &m.items {
+            let (line, _) = splice("ext:", t.start, t.end, &cand.insert, false);
+            let (f_ok, s_ok) = matches_entry(&line, "ok.rs", false);
+            assert!(f_ok && s_ok, "ext candidate {line:?} must match ok.rs");
+        }
+    }
+
+    #[test]
+    fn target_at_keeps_text_after_cursor_for_ascii_and_hangul() {
+        let t = target_at("ext:rs", 3, false);
+        assert_eq!((t.start, t.end), (0, 3));
+        let (spliced, cur) = splice("ext:rs", t.start, t.end, "ext:", false);
+        assert_eq!(spliced, "ext::rs");
+        assert_eq!(cur, 4);
+
+        let entries = [e("한글파일.txt", false)];
+        let (th, mh) = complete("한글꼬리", 2, &entries, false);
+        assert_eq!((th.start, th.end), (0, 2));
+        assert_eq!(mh.items.len(), 1);
+        let (out, cur) = splice("한글꼬리", th.start, th.end, &mh.items[0].insert, false);
+        assert_eq!(out, "한글파일.txt꼬리");
+        assert_eq!(cur, "한글파일.txt".chars().count());
+    }
+
+    #[test]
+    fn wildcard_entries_display_their_inserted_pattern() {
+        let entries = [
+            e("a;b.txt", false),
+            e("what?.log", false),
+            e(" *glob*.txt ", false),
+        ];
+        let (_, m) = complete("", 0, &entries, false);
+        let by_insert = |ins: &str| m.items.iter().find(|c| c.insert == ins);
+        assert_eq!(by_insert("a?b.txt").unwrap().display, "a?b.txt");
+        assert_eq!(by_insert("what?.log").unwrap().display, "what?.log");
+        assert_eq!(by_insert("*glob*.txt*").unwrap().display, "*glob*.txt*");
+    }
+
+    #[test]
+    fn kind_conflicts_are_omitted_from_candidates() {
+        let entries = [e("docs", true), e("readme.md", false)];
+        let (_, m1) = complete("kind:file ", 10, &entries, false);
+        assert!(
+            !m1.items.iter().any(|c| c.insert == "docs/"),
+            "kind:file must not offer dirs: {:?}",
+            m1.items
+        );
+        assert!(
+            !m1.items.iter().any(|c| c.insert == "kind:dir"),
+            "kind:file must not offer kind:dir: {:?}",
+            m1.items
+        );
+        assert!(m1.items.iter().any(|c| c.insert == "readme.md"));
+
+        let (_, m2) = complete("kind:dir kind:f", 15, &entries, false);
+        assert!(
+            m2.items.is_empty(),
+            "kind:dir kind:f must not offer kind:file: {:?}",
+            m2.items
+        );
     }
 }
