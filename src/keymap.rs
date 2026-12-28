@@ -791,6 +791,7 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::Parent, &["Backspace"]),
     (A::ExpandAll, &["*"]),
     (A::CollapseAll, &["_"]),
+    (A::Locations, &["u"]),
     (A::Search, &["/", "Ctrl+F"]),
     (A::Enter, &["Enter"]),
     (A::Cancel, &["Esc", "Alt+F10"]),

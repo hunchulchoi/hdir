@@ -327,6 +327,13 @@ impl App {
             self.props.handle_key(&key, toggle);
             return;
         }
+        if matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::TreeDrives { .. })
+        ) {
+            self.handle_menu_key(key);
+            return;
+        }
         if self.tree.is_some() {
             self.handle_tree_key(key);
             return;

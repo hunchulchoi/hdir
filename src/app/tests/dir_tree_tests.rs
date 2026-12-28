@@ -922,3 +922,160 @@ fn held_sync_reader_never_leaves_folders_stuck_on_loading() {
         "manual expand after hover failure must read afresh: {lines:?}"
     );
 }
+
+#[test]
+fn tree_drive_picker_keys_filter_switch_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let vol_a = dir.path().join("vol_a");
+    let vol_b = dir.path().join("vol_b");
+    let vol_b_sub = vol_b.join("inside_b");
+    fs::create_dir_all(&vol_a).unwrap();
+    fs::create_dir_all(&vol_b_sub).unwrap();
+
+    let mut app = App::new(vol_a.clone(), vol_a.clone());
+    app.drives = vec![
+        crate::drives::Drive {
+            root: vol_a.clone(),
+            name: "AlphaVol".into(),
+        },
+        crate::drives::Drive {
+            root: vol_b.clone(),
+            name: "BetaVol".into(),
+        },
+    ];
+    // Add an SSH host to verify TreeDrives never shows servers or Row::Local.
+    app.ssh_hosts = vec![crate::servers::SshHost {
+        alias: "prod-server".into(),
+        hostname: Some("10.0.0.1".into()),
+        user: Some("root".into()),
+        port: None,
+        source: dir.path().join("ssh_config"),
+        line: 1,
+    }];
+
+    // Open tree and press `u` in default (mdir) preset
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    press(&mut app, KeyCode::Char('u'));
+    match app.menu.as_ref().map(|m| &m.kind) {
+        Some(MenuKind::TreeDrives { rows, .. }) => {
+            assert_eq!(
+                rows.len(),
+                2,
+                "only the 2 drives should be listed: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| matches!(r, crate::locations::Row::Drive(_))),
+                "TreeDrives must contain drives only (no Local, no servers): {rows:?}"
+            );
+        }
+        other => panic!("expected TreeDrives menu on `u`, got {other:?}"),
+    }
+
+    // Typing narrows the list, Enter switches to vol_b and keeps tree open
+    for ch in "beta".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    match app.menu.as_ref().map(|m| &m.kind) {
+        Some(MenuKind::TreeDrives { rows, .. }) => assert_eq!(rows.len(), 1),
+        other => panic!("expected narrowed TreeDrives, got {other:?}"),
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(app.menu.is_none(), "Enter closes the drive menu");
+    assert!(app.tree.is_some(), "tree stays open after drive switch");
+    settle_tree(&mut app);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), vol_b.as_path());
+    assert!(
+        tree_lines(&app).iter().any(|l| l.contains("inside_b")),
+        "switched drive folder should be expanded and read"
+    );
+
+    // Alt+F1 and Alt+F2 fallback also open TreeDrives
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::ALT));
+    assert!(matches!(
+        app.menu.as_ref().map(|m| &m.kind),
+        Some(MenuKind::TreeDrives { .. })
+    ));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.menu.is_none());
+
+    app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
+    assert!(matches!(
+        app.menu.as_ref().map(|m| &m.kind),
+        Some(MenuKind::TreeDrives { .. })
+    ));
+    press(&mut app, KeyCode::Esc);
+
+    // While tree search is active, `u` types a letter instead of opening drives
+    press(&mut app, KeyCode::Char('/'));
+    assert!(app.tree.as_ref().unwrap().search_active());
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        app.menu.is_none(),
+        "`u` must not open drive menu while searching"
+    );
+    assert_eq!(app.tree.as_ref().unwrap().search_query(), "u");
+    press(&mut app, KeyCode::Esc); // close search
+
+    // Vim preset also binds `u` in Tree to Locations (TreeDrives)
+    app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        matches!(
+            app.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::TreeDrives { .. })
+        ),
+        "`u` must open TreeDrives in vim preset too"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Failing / unresponsive drive reader never closes the tree
+    let vol_b_err = vol_b.clone();
+    app.tree_reader = Arc::new(move |p: &Path, h: bool| {
+        if p == vol_b_err {
+            return Err("device not ready".into());
+        }
+        crate::tree::read_subdirs(p, h)
+    });
+    app.tree_switch_drive(vol_b.clone());
+    settle_tree(&mut app);
+    assert!(
+        app.tree.is_some(),
+        "an unresponsive/failing drive must never close the open tree"
+    );
+
+    // Single drive: `u` does not open a list of one, shows a notice instead
+    app.drives.truncate(1);
+    app.tree_note = None;
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        app.menu.is_none(),
+        "with only one drive, `u` must not open a menu"
+    );
+    assert!(
+        app.tree_note.is_some(),
+        "with only one drive, `u` must show a notice"
+    );
+}
+
+#[test]
+fn tree_hint_with_drives_fits_80_columns() {
+    let km = crate::keymap::Keymap::preset("mdir").unwrap();
+    for mode in [
+        crate::tree::HintMode::Idle,
+        crate::tree::HintMode::Lists,
+        crate::tree::HintMode::Place,
+    ] {
+        let h = crate::tree::hint(&km, mode, 80);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(h.as_str()) <= 76,
+            "hint too wide for 80 cols ({mode:?}): {h:?}"
+        );
+    }
+    let wide = crate::tree::hint(&km, crate::tree::HintMode::Lists, 120);
+    assert!(
+        wide.contains("드라이브") || wide.contains("drives"),
+        "wide hint should mention drive key: {wide:?}"
+    );
+}

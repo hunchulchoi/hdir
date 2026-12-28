@@ -239,31 +239,89 @@ impl App {
             .collect()
     }
 
+    /// Open the drive/volume picker inside the directory tree (drives only, no
+    /// servers). With only one drive, informs the user instead of opening a
+    /// list of one.
+    pub(super) fn open_tree_drives_menu(&mut self) {
+        self.places.info.clear();
+        self.tree_note = None;
+        self.read_drive_list();
+        if self.drives.len() <= 1 {
+            self.tree_note = Some(crate::i18n::t("다른 드라이브가 없음", "No other drives").into());
+            return;
+        }
+        let current = self.tree.as_ref().and_then(|t| {
+            self.drives
+                .iter()
+                .filter(|d| crate::platform::within(t.cursor(), &d.root))
+                .max_by_key(|d| d.root.as_os_str().len())
+                .map(|d| Row::Drive(d.clone()))
+        });
+        self.menu = Some(self.tree_drives_menu(String::new(), current.as_ref()));
+    }
+
+    pub(super) fn tree_drives_menu(&self, query: String, on: Option<&Row>) -> OpenMenu {
+        #[cfg(test)]
+        self.places.builds.set(self.places.builds.get() + 1);
+        let mut drives = self.drives.clone();
+        for d in drives.iter_mut().filter(|d| d.name.is_empty()) {
+            if let Some(name) = self.places.names.get(&d.root) {
+                d.name = name.clone();
+            }
+        }
+        let rows = locations::drive_rows(&drives, &query);
+        let notes = self.drive_notes(&rows);
+        let base_title = crate::i18n::t("드라이브", "Drives");
+        let title = if query.is_empty() {
+            base_title.to_string()
+        } else {
+            format!("{base_title} /{query}{}", ui::CARET)
+        };
+        let cursor = on
+            .and_then(|on| rows.iter().position(|r| same(r, on)))
+            .unwrap_or(0);
+        let hint = crate::i18n::t("글자를 치면 거르기", "Type to narrow");
+        let labels = locations::labels(&rows, &[]);
+        OpenMenu {
+            menu: Menu::new(&title, labels, cursor)
+                .with_notes(notes)
+                .with_hint(Some(hint.to_string())),
+            kind: MenuKind::TreeDrives { query, rows },
+        }
+    }
+
     /// Show the open list as things are now, narrowed by `query` (`None`: as
     /// before). `true` when it changed.
     pub(super) fn refresh_location_menu(&mut self, query: Option<String>) -> bool {
-        let Some(OpenMenu {
-            menu,
-            kind:
-                MenuKind::Location {
-                    panel,
-                    query: old,
-                    rows,
-                },
-        }) = self.menu.as_ref()
-        else {
+        let Some(open) = self.menu.as_ref() else {
             return false;
         };
-        let query = query.unwrap_or_else(|| old.clone());
-        let new = self.location_menu(*panel, query, rows.get(menu.cursor));
-        let changed = new.menu != *menu;
+        let new = match &open.kind {
+            MenuKind::Location {
+                panel,
+                query: old,
+                rows,
+            } => {
+                let query = query.unwrap_or_else(|| old.clone());
+                self.location_menu(*panel, query, rows.get(open.menu.cursor))
+            }
+            MenuKind::TreeDrives { query: old, rows } => {
+                let query = query.unwrap_or_else(|| old.clone());
+                self.tree_drives_menu(query, rows.get(open.menu.cursor))
+            }
+            _ => return false,
+        };
+        let changed = new.menu != open.menu;
         self.menu = Some(new);
         changed
     }
 
     /// A key typed into the list narrows it. `true` when `key` was text.
     pub(super) fn location_menu_typed(&mut self, key: &KeyEvent) -> bool {
-        let Some(MenuKind::Location { query, .. }) = self.menu.as_ref().map(|m| &m.kind) else {
+        let Some(query) = self.menu.as_ref().and_then(|m| match &m.kind {
+            MenuKind::Location { query, .. } | MenuKind::TreeDrives { query, .. } => Some(query),
+            _ => None,
+        }) else {
             return false;
         };
         let mut query = query.clone();
@@ -396,7 +454,7 @@ impl App {
     pub(super) fn tick_locations(&mut self) -> bool {
         let open = matches!(
             self.menu.as_ref().map(|m| &m.kind),
-            Some(MenuKind::Location { .. })
+            Some(MenuKind::Location { .. } | MenuKind::TreeDrives { .. })
         );
         let mut came = false;
         if let Some((rx, _)) = &self.places.list {
@@ -451,7 +509,9 @@ impl App {
         }
         // a row also changes with no answer: by the clock, or when asked
         let stale = |m: &OpenMenu| match &m.kind {
-            MenuKind::Location { rows, .. } => m.menu.notes != self.drive_notes(rows),
+            MenuKind::Location { rows, .. } | MenuKind::TreeDrives { rows, .. } => {
+                m.menu.notes != self.drive_notes(rows)
+            }
             _ => false,
         };
         (came || self.menu.as_ref().is_some_and(stale)) && self.refresh_location_menu(None)

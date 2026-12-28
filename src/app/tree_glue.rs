@@ -395,6 +395,32 @@ impl App {
         }
     }
 
+    /// Switch the open directory tree to `drive_root`.
+    ///
+    /// Within the same root (macOS/Linux volumes under `/`), jumps to the mount
+    /// folder in the same tree. Across roots (Windows drive letters), switches
+    /// the tree's root and cancels in-flight walks/reads while keeping
+    /// favorites and recent folders. An unresponsive drive never closes the
+    /// open tree.
+    pub(super) fn tree_switch_drive(&mut self, drive_root: PathBuf) {
+        self.cancel_tree_sync();
+        self.stop_walk();
+        self.stop_find();
+        let same_root = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| crate::platform::within(&drive_root, &t.root));
+        if !same_root {
+            self.tree_gen += 1;
+            self.tree_queue.clear();
+        }
+        self.tree_note = None;
+        if let Some(t) = self.tree.as_mut() {
+            let reads = t.go_to_drive(drive_root);
+            self.read_tree(reads);
+        }
+    }
+
     /// Close the tree: what it still reads or waits for is dropped, and
     /// listings still on their way are void.
     fn close_tree(&mut self) {
@@ -735,22 +761,36 @@ impl App {
             .as_ref()
             .and_then(|t| t.selected_place_path().map(Path::to_path_buf));
         let Some(action) = self.settings.keymap.lookup(Context::Tree, &key) else {
-            // the keys the headings of the two lists name
-            let (part, none) = match self.settings.keymap.lookup(Context::Panel, &key) {
-                Some(Action::Favorites) => (
-                    Part::Favorites,
-                    crate::i18n::t("즐겨찾기가 없음", "No favorites"),
-                ),
-                Some(Action::History) => (
-                    Part::Recent,
-                    crate::i18n::t("최근 방문한 폴더가 없음", "No recent folders"),
-                ),
-                _ => return,
-            };
-            let there = self.tree.as_mut().is_some_and(|t| t.enter_part(part));
-            self.tree_note = (!there).then(|| none.to_string());
-            if there {
-                self.schedule_tree_sync();
+            // the keys the headings of the two lists name, plus the panel's
+            // drive/location keys as a second way into the drive picker
+            match self.settings.keymap.lookup(Context::Panel, &key) {
+                Some(Action::Favorites) => {
+                    let there = self
+                        .tree
+                        .as_mut()
+                        .is_some_and(|t| t.enter_part(Part::Favorites));
+                    self.tree_note = (!there)
+                        .then(|| crate::i18n::t("즐겨찾기가 없음", "No favorites").to_string());
+                    if there {
+                        self.schedule_tree_sync();
+                    }
+                }
+                Some(Action::History) => {
+                    let there = self
+                        .tree
+                        .as_mut()
+                        .is_some_and(|t| t.enter_part(Part::Recent));
+                    self.tree_note = (!there).then(|| {
+                        crate::i18n::t("최근 방문한 폴더가 없음", "No recent folders").to_string()
+                    });
+                    if there {
+                        self.schedule_tree_sync();
+                    }
+                }
+                Some(Action::Locations | Action::ConnectLeft | Action::ConnectRight) => {
+                    self.open_tree_drives_menu();
+                }
+                _ => {}
             }
             return;
         };
@@ -805,6 +845,7 @@ impl App {
             }
             Action::Collapse => tree.collapse(),
             Action::Parent => tree.go_parent(),
+            Action::Locations => self.open_tree_drives_menu(),
             Action::Search => {
                 tree.search_open();
                 self.cancel_tree_sync();
