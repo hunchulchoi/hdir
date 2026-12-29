@@ -52,6 +52,8 @@ pub const EXIT_CHANGED: i32 = 35;
 pub const EXIT_EXISTS: i32 = 36;
 pub const EXIT_SIZE: i32 = 37;
 pub const EXIT_IS_DIR: i32 = 38;
+pub const EXIT_NO_SAFE_MV: i32 = 39;
+pub const EXIT_CHANGED_AFTER_SAVE: i32 = 40;
 
 /// Result of scanning `wiki_dir` for `.md` pages.
 #[derive(Debug, Clone)]
@@ -635,14 +637,21 @@ pub fn create_wiki_draft_in(
 }
 
 /// True when `part` is a reserved Windows device name (with or without an
-/// extension), matching `plugin/registry.rs::device`.
+/// extension), including `CONIN$`, `CONOUT$`, and `COM`/`LPT` with ASCII or
+/// superscript digits (`¹`, `²`, `³`).
 fn is_windows_device_name(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
     let numbered = |p: &str| {
-        stem.strip_prefix(p)
-            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        stem.strip_prefix(p).is_some_and(|n| {
+            matches!(n.as_bytes(), [b'1'..=b'9'])
+                || matches!(n, "\u{00b9}" | "\u{00b2}" | "\u{00b3}")
+        })
     };
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
 }
 
 /// Validate and split a relative wiki file path (`index.md` or
@@ -832,8 +841,10 @@ pub fn remote_wiki_read_for_edit_cmd(
     let stamp_cmd = stat_stamp_no_follow(os, "\"./$base\"");
     let acl_cmd = acl_check_snippet(os, "\"./$base\"", EXIT_HAS_ACL);
 
-    let mut script = Vec::with_capacity(quoted_dir.len() + 640);
-    script.extend_from_slice(b"unset CDPATH; LC_ALL=C; d=");
+    let mut script = Vec::with_capacity(quoted_dir.len() + 720);
+    script.extend_from_slice(
+        b"unset CDPATH; LC_ALL=C; tmo=''; if timeout 1 true 2>/dev/null; then tmo='timeout 10'; fi; d=",
+    );
     script.extend_from_slice(&quoted_dir);
     script.extend_from_slice(
         format!(
@@ -855,14 +866,13 @@ pub fn remote_wiki_read_for_edit_cmd(
                  ; if [ ! -e \"./$seg\" ]; then exit {EXIT_FILE_MISSING}; fi\
                  ; if [ ! -d \"./$seg\" ]; then exit {EXIT_NOT_DIR}; fi\
                  ; cd -P -- \"./$seg\" || exit {EXIT_DENIED}\
-                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi"
+                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi\
+                 ; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}"
             )
             .as_bytes(),
         );
     }
-    script.extend_from_slice(
-        format!("; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}; base=").as_bytes(),
-    );
+    script.extend_from_slice(b"; base=");
     script.extend_from_slice(&q_base);
     script.extend_from_slice(
         format!(
@@ -873,10 +883,11 @@ pub fn remote_wiki_read_for_edit_cmd(
              ; [ \"$sz\" -le {MAX_WIKI_BYTES} ] || exit {EXIT_TOO_LARGE}\
              ; {acl_cmd}\
              ; s=$({stamp_cmd}) || exit {EXIT_DENIED}\
-             ; k=$(cksum < \"./$base\") || exit {EXIT_DENIED}\
+             ; if [ -L \"./$base\" ] || [ ! -f \"./$base\" ]; then exit {EXIT_CHANGED}; fi\
+             ; raw_k=$($tmo cksum -- \"./$base\") || exit {EXIT_DENIED}; set -- $raw_k; k=\"$1 $2\"\
              ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
              ; printf '%s %s\\0' \"$s\" \"$k\"\
-             ; cat -- \"./$base\" || exit {EXIT_DENIED}\
+             ; $tmo cat -- \"./$base\" || exit {EXIT_DENIED}\
              ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}"
         )
         .as_bytes(),
@@ -984,9 +995,9 @@ pub fn remote_wiki_write_cmd(
     let parent_chk = parent_dirs_check_snippet(os);
     let wiki_chk = wiki_dir_check_snippet(os);
 
-    let mut script = Vec::with_capacity(quoted_dir.len() + 2048);
+    let mut script = Vec::with_capacity(quoted_dir.len() + 2600);
     script.extend_from_slice(
-        b"unset CDPATH; LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; d=",
+        b"unset CDPATH; LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; tmo=''; if timeout 1 true 2>/dev/null; then tmo='timeout 10'; fi; d=",
     );
     script.extend_from_slice(&quoted_dir);
     script.extend_from_slice(
@@ -1007,7 +1018,8 @@ pub fn remote_wiki_write_cmd(
         .as_bytes(),
     );
     // New subfolders: plain `mkdir` under the right umask and NOTHING by name
-    // after it (a 2775/2770 setgid parent hands on group and setgid itself).
+    // after it; verify `pwd -P` right after EVERY `cd -P` inside the loop so a
+    // swapped parent can never redirect a subsequent `mkdir` outside wiki_dir.
     for seg in &dir_segs {
         let q_seg = sh_quote(seg.as_bytes());
         script.extend_from_slice(b"; seg=");
@@ -1019,25 +1031,25 @@ pub fn remote_wiki_write_cmd(
                  ; if [ -L \"./$seg\" ]; then exit {EXIT_SYMLINK}; fi\
                  ; if [ ! -d \"./$seg\" ]; then exit {EXIT_NOT_DIR}; fi\
                  ; cd -P -- \"./$seg\" || exit {EXIT_DENIED}\
-                 ; chk_wiki_dir .\
-                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi"
+                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi\
+                 ; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}\
+                 ; chk_wiki_dir ."
             )
             .as_bytes(),
         );
     }
-    script.extend_from_slice(
-        format!("; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}; base=").as_bytes(),
-    );
+    script.extend_from_slice(b"; base=");
     script.extend_from_slice(&q_base);
     // Create private 0700 staging directory, pin it as cwd, verify pwd -P,
-    // uid == me, and mode & 0777 == 0700. All writes/chgrp/chown/chmod run on
-    // `./t` inside this private directory where nobody else can reach it.
+    // uid == me, and mode & 0777 == 0700. Probe `mv -fT` (GNU) vs `mv -fh`
+    // (BSD/macOS) inside the private dir so we never follow a swapped
+    // symlink-to-directory on replace.
     script.extend_from_slice(
         format!(
             "; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
              ; if [ -d \"./$base\" ]; then exit {EXIT_IS_DIR}; fi\
              ; st_dir=''\
-             ; cleanup() {{ if [ -n \"$st_dir\" ]; then rm -f -- ./t 2>/dev/null; cd .. 2>/dev/null && rmdir -- \"./$st_dir\" 2>/dev/null; st_dir=''; fi; }}\
+             ; cleanup() {{ if [ -n \"$st_dir\" ]; then rm -f -- ./t ./.pl ./.pf 2>/dev/null; rmdir -- ./.pd 2>/dev/null; cd .. 2>/dev/null && rmdir -- \"./$st_dir\" 2>/dev/null; st_dir=''; fi; }}\
              ; trap 'cleanup' EXIT\
              ; trap 'cleanup; exit 143' HUP INT TERM\
              ; s=$(umask 077 && mktemp -d ./.hdir-wiki.XXXXXX) || exit {EXIT_DENIED}\
@@ -1049,6 +1061,15 @@ pub fn remote_wiki_write_cmd(
              ; sm=$({meta_cmd} .) || exit {EXIT_DENIED}; set -- $sm\
              ; [ \"$2\" = \"$me\" ] && [ $(( 0$1 & 511 )) -eq 448 ] || exit {EXIT_DIR_NOT_ALLOWED}\
              ; st_dir=\"$st_name\"\
+             ; mv_flag=''; mv_nflag=''\
+             ; if mkdir ./.pd && ln -s ./.pd ./.pl && : > ./.pf; then \
+                 if mv -fT ./.pf ./.pl 2>/dev/null && [ -f ./.pl ] && [ ! -L ./.pl ]; then mv_flag='-fT'; mv_nflag='-nT'; \
+                 else \
+                   rm -f -- ./.pl ./.pf; \
+                   if ln -s ./.pd ./.pl && : > ./.pf && mv -fh ./.pf ./.pl 2>/dev/null && [ -f ./.pl ] && [ ! -L ./.pl ]; then mv_flag='-fh'; mv_nflag='-nh'; fi; \
+                 fi; \
+               fi\
+             ; rm -f -- ./.pl ./.pf; rmdir -- ./.pd 2>/dev/null\
              ; (umask 077 && cat > ./t) || exit 1\
              ; [ \"$(wc -c < ./t | tr -d ' ')\" = {size} ] || exit {EXIT_SIZE}"
         )
@@ -1070,13 +1091,17 @@ pub fn remote_wiki_write_cmd(
                      ; t_ino=$({ino_cmd} ./t) || exit 1\
                      ; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
                      ; if [ -d \"../$base\" ]; then exit {EXIT_IS_DIR}; fi\
-                     ; if ln -- ./t \"../$base\" 2>/dev/null; then \
-                         [ ! -L \"../$base\" ] && [ -f \"../$base\" ] && [ \"$({ino_cmd} \"../$base\")\" = \"$t_ino\" ] || exit 1; \
+                     ; if ln -n -- ./t \"../$base\" 2>/dev/null; then \
+                         if [ -L \"../$base\" ] || [ ! -f \"../$base\" ]; then exit 1; fi; \
+                         if [ \"$({ino_cmd} \"../$base\")\" != \"$t_ino\" ]; then cleanup; trap - EXIT HUP INT TERM; exit {EXIT_CHANGED_AFTER_SAVE}; fi; \
                          cleanup; trap - EXIT HUP INT TERM; exit 0; \
                        fi\
                      ; if [ -e \"../$base\" ] || [ -L \"../$base\" ]; then exit {EXIT_EXISTS}; fi\
-                     ; mv -n -- ./t \"../$base\" && [ ! -e ./t ] && [ ! -L \"../$base\" ] && [ -f \"../$base\" ] && [ \"$({ino_cmd} \"../$base\")\" = \"$t_ino\" ] && {{ cleanup; trap - EXIT HUP INT TERM; exit 0; }}\
-                     ; exit {EXIT_EXISTS}"
+                     ; if [ -z \"$mv_nflag\" ] && [ \"$me\" = 0 ] && [ $(( 0$wd_mode & 18 )) -ne 0 ]; then exit {EXIT_NO_SAFE_MV}; fi\
+                     ; mv ${{mv_nflag:--n}} -- ./t \"../$base\" && [ ! -e ./t ] || exit {EXIT_EXISTS}\
+                     ; if [ -L \"../$base\" ] || [ ! -f \"../$base\" ]; then exit 1; fi\
+                     ; if [ \"$({ino_cmd} \"../$base\")\" != \"$t_ino\" ]; then cleanup; trap - EXIT HUP INT TERM; exit {EXIT_CHANGED_AFTER_SAVE}; fi\
+                     ; cleanup; trap - EXIT HUP INT TERM; exit 0"
                 )
                 .as_bytes(),
             );
@@ -1085,7 +1110,8 @@ pub fn remote_wiki_write_cmd(
             let q_expect = sh_quote(stamp);
             script.extend_from_slice(
                 format!(
-                    "; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
+                    "; if [ -z \"$mv_flag\" ] && [ \"$me\" = 0 ] && [ $(( 0$wd_mode & 18 )) -ne 0 ]; then exit {EXIT_NO_SAFE_MV}; fi\
+                     ; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
                      ; if [ ! -e \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
                      ; if [ ! -f \"../$base\" ]; then exit {EXIT_NOT_REGULAR}; fi\
                      ; {acl_cmd}\
@@ -1103,8 +1129,8 @@ pub fn remote_wiki_write_cmd(
                      ; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
                      ; if [ ! -f \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
                      ; s=$({stamp_cmd}) || exit {EXIT_CHANGED}\
-                     ; if [ ! -f \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
-                     ; k=$(cksum < \"../$base\") || exit {EXIT_CHANGED}\
+                     ; if [ -L \"../$base\" ] || [ ! -f \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
+                     ; raw_k=$($tmo cksum -- \"../$base\") || exit {EXIT_CHANGED}; set -- $raw_k; k=\"$1 $2\"\
                      ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
                      ; [ \"$s $k\" = "
                 )
@@ -1116,8 +1142,9 @@ pub fn remote_wiki_write_cmd(
                     " ] || exit {EXIT_CHANGED}\
                      ; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
                      ; if [ -d \"../$base\" ]; then exit {EXIT_IS_DIR}; fi\
-                     ; mv -f -- ./t \"../$base\" || exit 1\
-                     ; [ ! -L \"../$base\" ] && [ -f \"../$base\" ] && [ \"$({ino_cmd} \"../$base\")\" = \"$t_ino\" ] || exit 1\
+                     ; mv ${{mv_flag:--f}} -- ./t \"../$base\" || exit 1\
+                     ; if [ -L \"../$base\" ] || [ ! -f \"../$base\" ]; then exit 1; fi\
+                     ; if [ \"$({ino_cmd} \"../$base\")\" != \"$t_ino\" ]; then cleanup; trap - EXIT HUP INT TERM; exit {EXIT_CHANGED_AFTER_SAVE}; fi\
                      ; cleanup; trap - EXIT HUP INT TERM"
                 )
                 .as_bytes(),
@@ -1216,6 +1243,20 @@ pub fn parse_remote_write(
         Some(EXIT_SIZE) => Err(WikiWriteError::Other(
             t("저장된 파일 크기가 맞지 않습니다.", "Written file size does not match.").to_string(),
         )),
+        Some(EXIT_NO_SAFE_MV) => Err(WikiWriteError::Unsafe(
+            t(
+                "이 서버의 mv가 링크 비추적(-T/-h)을 지원하지 않아 root 권한으로 공유 폴더의 문서를 교체하지 않습니다.",
+                "Refused: this server's mv lacks -T/-h, so root will not replace a page in a shared writable folder.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_CHANGED_AFTER_SAVE) => Err(WikiWriteError::Conflict(
+            t(
+                "저장되었지만 직후 다른 사람이 문서를 수정했습니다.",
+                "Saved, but someone else changed the page right after.",
+            )
+            .to_string(),
+        )),
         Some(EXIT_DENIED) => Err(WikiWriteError::Permission(first_stderr_line(
             stderr,
             t("위키 폴더에 쓸 권한이 없습니다.", "Permission denied writing wiki page."),
@@ -1246,9 +1287,9 @@ pub fn remote_wiki_delete_cmd(
     let parent_chk = parent_dirs_check_snippet(os);
     let wiki_chk = wiki_dir_check_snippet(os);
 
-    let mut script = Vec::with_capacity(quoted_dir.len() + 1024);
+    let mut script = Vec::with_capacity(quoted_dir.len() + 1100);
     script.extend_from_slice(
-        b"unset CDPATH; LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; d=",
+        b"unset CDPATH; LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; tmo=''; if timeout 1 true 2>/dev/null; then tmo='timeout 10'; fi; d=",
     );
     script.extend_from_slice(&quoted_dir);
     script.extend_from_slice(
@@ -1274,15 +1315,14 @@ pub fn remote_wiki_delete_cmd(
                  ; if [ ! -e \"./$seg\" ]; then exit {EXIT_FILE_MISSING}; fi\
                  ; if [ ! -d \"./$seg\" ]; then exit {EXIT_NOT_DIR}; fi\
                  ; cd -P -- \"./$seg\" || exit {EXIT_DENIED}\
-                 ; chk_wiki_dir .\
-                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi"
+                 ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/$seg\"; else expect_dir=\"$expect_dir/$seg\"; fi\
+                 ; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}\
+                 ; chk_wiki_dir ."
             )
             .as_bytes(),
         );
     }
-    script.extend_from_slice(
-        format!("; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}; base=").as_bytes(),
-    );
+    script.extend_from_slice(b"; base=");
     script.extend_from_slice(&q_base);
     script.extend_from_slice(
         format!(
@@ -1292,7 +1332,8 @@ pub fn remote_wiki_delete_cmd(
              ; om=$({meta_cmd} \"./$base\") || exit {EXIT_DENIED}; set -- $om; orig_uid=$2\
              ; if [ \"$me\" != 0 ] && [ $(( 0$wd_mode & 512 )) -ne 0 ] && [ \"$orig_uid\" != \"$me\" ]; then exit {EXIT_STICKY_OTHER_OWNER}; fi\
              ; s=$({stamp_cmd}) || exit {EXIT_CHANGED}\
-             ; k=$(cksum < \"./$base\") || exit {EXIT_CHANGED}\
+             ; if [ -L \"./$base\" ] || [ ! -f \"./$base\" ]; then exit {EXIT_CHANGED}; fi\
+             ; raw_k=$($tmo cksum -- \"./$base\") || exit {EXIT_CHANGED}; set -- $raw_k; k=\"$1 $2\"\
              ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
              ; [ \"$s $k\" = "
         )
@@ -1805,7 +1846,9 @@ pub fn local_wiki_write(
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(m) = fs::symlink_metadata(&target) {
                     let clean_mode = m.permissions().mode() & 0o666;
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(clean_mode));
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(clean_mode)).map_err(
+                        |e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())),
+                    )?;
                 }
             }
             fs::rename(&tmp, &target)
@@ -2340,12 +2383,16 @@ head -c {} -- \"$f\"",
         assert_eq!(fs::read(&draft_file).unwrap(), b"# Unsaved\n");
         let _ = fs::remove_dir_all(&draft_dir);
 
-        // 9. Windows path validation: refuses `:`, device names (with/without ext), trailing `.`/` `
+        // 9. Windows path validation: refuses `:`, device names (incl. CONIN$, CONOUT$, superscript digits), trailing `.`/` `
         for bad in [
             "pages/a:b/x.md",
             "pages/CON/x.md",
+            "pages/CONIN$/x.md",
+            "pages/CONOUT$.md",
             "pages/nul.md",
             "pages/COM1.md",
+            "pages/COM\u{00b9}.md",
+            "pages/LPT\u{00b2}/x.md",
             "pages/LPT9/x.md",
             "pages/dir./x.md",
             "pages/dir /x.md",
@@ -2774,7 +2821,9 @@ head -c {} -- \"$f\"",
                 "[{image}] 2775 mallory must get EXIT_DIR_NOT_ALLOWED"
             );
 
-            // root edits bob's page -> preserves bob:ops ownership!
+            // root edits bob's page:
+            // - on Debian (GNU mv -fT): succeeds and preserves bob:ops ownership!
+            // - on Alpine (BusyBox lacks mv -T/-h): refuses with EXIT_NO_SAFE_MV (39)!
             let r_root = remote_wiki_read_for_edit_cmd(&RemoteOs::Linux, w2775, p_nginx).unwrap();
             let o = exec_as("root", r_root, None);
             let p_root = parse_remote_read_for_edit(
@@ -2793,18 +2842,26 @@ head -c {} -- \"$f\"",
             )
             .unwrap();
             let o = exec_as("root", e_root, Some(b"# Root v3\n"));
-            assert_eq!(
-                o.status.code(),
-                Some(0),
-                "[{image}] 2775 root edit failed: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            let st = exec_root("stat -c '%a %U:%G' /srv/w2775/pages/etc/nginx.md");
-            assert_eq!(
-                String::from_utf8_lossy(&st.stdout).trim(),
-                "664 bob:ops",
-                "[{image}] root edit must keep bob:ops owner & group"
-            );
+            if image.starts_with("alpine") {
+                assert_eq!(
+                    o.status.code(),
+                    Some(EXIT_NO_SAFE_MV),
+                    "[{image}] root in 2775 without mv -T/-h must refuse with EXIT_NO_SAFE_MV"
+                );
+            } else {
+                assert_eq!(
+                    o.status.code(),
+                    Some(0),
+                    "[{image}] 2775 root edit failed: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let st = exec_root("stat -c '%a %U:%G' /srv/w2775/pages/etc/nginx.md");
+                assert_eq!(
+                    String::from_utf8_lossy(&st.stdout).trim(),
+                    "664 bob:ops",
+                    "[{image}] root edit must keep bob:ops owner & group"
+                );
+            }
 
             // root creates a new page -> gets folder group ops
             let c_root = remote_wiki_write_cmd(
@@ -3018,14 +3075,23 @@ head -c {} -- \"$f\"",
                 "[{image}] 1777 must return EXIT_WORLD_WRITABLE"
             );
 
-            // --- 5. Deterministic PATH-swap attack as normal user (bob) AND as root ---
+            // --- 5. Deterministic PATH-swap attacks as bob AND as root ---
+            // (a) mktemp -d swapped to symlink to outside dir
+            // (b) cksum swaps ../page to symlink to outside folder (no `t` may land there!)
+            // (c) cksum swaps ../page to symlink to victim file (content/owner/mode untouched!)
+            // (d) mkdir swaps `swaproot` to symlink to outside folder (no subdir created there!)
             exec_root(
                 "printf 'VICTIM_SECRET\\n' > /srv/victim.txt && chown root:root /srv/victim.txt && chmod 0600 /srv/victim.txt && \
-                 mkdir -p /srv/fakebin /srv/evil_dir && chmod 0777 /srv/evil_dir && \
-                 printf '#!/bin/sh\\np=$(/bin/mktemp \"$@\" 2>/dev/null || /usr/bin/mktemp \"$@\") || exit $?\\nrm -rf \"$p\" && ln -s /srv/evil_dir \"$p\"\\nprintf \"%%s\\\\n\" \"$p\"\\n' > /srv/fakebin/mktemp && \
-                 chmod 0755 /srv/fakebin/mktemp",
+                 mkdir -p /srv/evil_dir /srv/fake_mktemp /srv/fake_cksum_dir /srv/fake_cksum_file /srv/fake_mkdir && \
+                 chmod 0777 /srv/evil_dir && \
+                 printf '#!/bin/sh\\np=$(/bin/mktemp \"$@\" 2>/dev/null || /usr/bin/mktemp \"$@\") || exit $?\\nrm -rf \"$p\" && ln -s /srv/evil_dir \"$p\"\\nprintf \"%%s\\\\n\" \"$p\"\\n' > /srv/fake_mktemp/mktemp && \
+                 printf '#!/bin/sh\\nout=$(/usr/bin/cksum \"$@\" 2>/dev/null || /bin/cksum \"$@\") || exit $?\\nrm -f ../target.md && ln -s /srv/evil_dir ../target.md\\nprintf \"%%s\\\\n\" \"$out\"\\n' > /srv/fake_cksum_dir/cksum && \
+                 printf '#!/bin/sh\\nout=$(/usr/bin/cksum \"$@\" 2>/dev/null || /bin/cksum \"$@\") || exit $?\\nrm -f ../target.md && ln -s /srv/victim.txt ../target.md\\nprintf \"%%s\\\\n\" \"$out\"\\n' > /srv/fake_cksum_file/cksum && \
+                 printf '#!/bin/sh\\n/bin/mkdir \"$@\" 2>/dev/null || /usr/bin/mkdir \"$@\" || exit $?\\nif [ -d ./swaproot ]; then rm -rf ./swaproot && ln -s /srv/evil_dir ./swaproot; fi\\n' > /srv/fake_mkdir/mkdir && \
+                 chmod 0755 /srv/fake_mktemp/mktemp /srv/fake_cksum_dir/cksum /srv/fake_cksum_file/cksum /srv/fake_mkdir/mkdir",
             );
             for attacker_victim_user in ["bob", "root"] {
+                // (a) mktemp -d swap
                 let swap_cmd = remote_wiki_write_cmd(
                     &RemoteOs::Linux,
                     w2775,
@@ -3034,7 +3100,7 @@ head -c {} -- \"$f\"",
                     &WikiStamp::MustNotExist,
                 )
                 .unwrap();
-                let mut wrapped = b"PATH=/srv/fakebin:$PATH; export PATH; ".to_vec();
+                let mut wrapped = b"PATH=/srv/fake_mktemp:$PATH; export PATH; ".to_vec();
                 wrapped.extend_from_slice(&swap_cmd);
                 let o = exec_as(attacker_victim_user, wrapped, Some(b"# Swapped\n"));
                 assert_ne!(
@@ -3042,11 +3108,69 @@ head -c {} -- \"$f\"",
                     Some(0),
                     "[{image}] {attacker_victim_user} must refuse swapped staging dir"
                 );
-                let v = exec_root("cat /srv/victim.txt && stat -c '%a %U:%G' /srv/victim.txt");
+
+                // (b) & (c) cksum swaps ../target.md to symlink-to-folder / symlink-to-file
+                for fake_dir in ["/srv/fake_cksum_dir", "/srv/fake_cksum_file"] {
+                    exec_root(
+                        "rm -f /srv/w2775/pages/etc/target.md && printf '# Init\\n' > /srv/w2775/pages/etc/target.md && chown bob:ops /srv/w2775/pages/etc/target.md && chmod 0664 /srv/w2775/pages/etc/target.md",
+                    );
+                    let r_t = remote_wiki_read_for_edit_cmd(
+                        &RemoteOs::Linux,
+                        w2775,
+                        Path::new("pages/etc/target.md"),
+                    )
+                    .unwrap();
+                    let ro = exec_as(attacker_victim_user, r_t, None);
+                    let pt = parse_remote_read_for_edit(
+                        ro.status.code(),
+                        &ro.stdout,
+                        &ro.stderr,
+                        Path::new("/srv/w2775"),
+                    )
+                    .unwrap();
+                    let w_t = remote_wiki_write_cmd(
+                        &RemoteOs::Linux,
+                        w2775,
+                        Path::new("pages/etc/target.md"),
+                        b"# Attack\\n".len(),
+                        &pt.stamp,
+                    )
+                    .unwrap();
+                    let mut wrapped = format!("PATH={fake_dir}:$PATH; export PATH; ").into_bytes();
+                    wrapped.extend_from_slice(&w_t);
+                    let o = exec_as(attacker_victim_user, wrapped, Some(b"# Attack\\n"));
+                    assert_ne!(
+                        o.status.code(),
+                        Some(0),
+                        "[{image}] {attacker_victim_user} with {fake_dir} must fail"
+                    );
+                }
+
+                // (d) mkdir swaps `swaproot` to symlink to /srv/evil_dir -> no `nested` dir in /srv/evil_dir!
+                exec_root("rm -rf /srv/w2775/swaproot /srv/evil_dir/nested /srv/evil_dir/t");
+                let mk_cmd = remote_wiki_write_cmd(
+                    &RemoteOs::Linux,
+                    w2775,
+                    Path::new("swaproot/nested/p.md"),
+                    b"# Sub\n".len(),
+                    &WikiStamp::MustNotExist,
+                )
+                .unwrap();
+                let mut wrapped = b"PATH=/srv/fake_mkdir:$PATH; export PATH; ".to_vec();
+                wrapped.extend_from_slice(&mk_cmd);
+                let o = exec_as(attacker_victim_user, wrapped, Some(b"# Sub\n"));
+                assert_ne!(
+                    o.status.code(),
+                    Some(0),
+                    "[{image}] {attacker_victim_user} must refuse swapped subdir before nested mkdir"
+                );
+                let check_evil = exec_root(
+                    "ls -A /srv/evil_dir && cat /srv/victim.txt && stat -c '%a %U:%G' /srv/victim.txt",
+                );
                 assert_eq!(
-                    String::from_utf8_lossy(&v.stdout).trim(),
+                    String::from_utf8_lossy(&check_evil.stdout).trim(),
                     "VICTIM_SECRET\n600 root:root",
-                    "[{image}] victim.txt must be completely untouched after {attacker_victim_user} swap attack"
+                    "[{image}] evil_dir must stay empty (no t/nested) and victim.txt untouched for {attacker_victim_user}"
                 );
             }
             eprintln!("Docker two-user test PASSED on {image} ({shell})!");
@@ -3055,7 +3179,7 @@ head -c {} -- \"$f\"",
 
     #[cfg(unix)]
     #[test]
-    fn remote_write_resists_deterministic_path_swap_attack_on_staging_file() {
+    fn remote_write_resists_deterministic_path_swap_attacks_and_read_change() {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
@@ -3076,61 +3200,172 @@ head -c {} -- \"$f\"",
         let victim = root.join("victim.txt");
         fs::write(&victim, b"ORIGINAL_SECRET\n").unwrap();
         fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
-
-        // Stand-in `mktemp` first in PATH: creates the real temp file, then
-        // swaps a plain `.hdir-wiki.*` file (old design) for a symlink to
-        // `victim.txt` before `cat > "$t"` runs! (A 0700 private staging
-        // directory created with `mktemp -d` is NOT a plain file, and even if
-        // swapped before `cd -P`, `pwd -P` + `uid/mode 700` check catches it!)
-        let fake_bin = root.join("fake_bin");
-        fs::create_dir(&fake_bin).unwrap();
-        let fake_mktemp = fake_bin.join("mktemp");
-        let shim = format!(
-            "#!/bin/sh\n\
-             p=$(/usr/bin/mktemp \"$@\") || exit $?\n\
-             if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then\n\
-               rm -f \"$p\" && ln -s '{}' \"$p\"\n\
-             fi\n\
-             printf '%s\\n' \"$p\"\n",
-            victim.display()
-        );
-        fs::write(&fake_mktemp, shim).unwrap();
-        fs::set_permissions(&fake_mktemp, fs::Permissions::from_mode(0o755)).unwrap();
+        let evil_dir = root.join("evil_dir");
+        fs::create_dir(&evil_dir).unwrap();
 
         let old_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{old_path}", fake_bin.display());
+        let run_with_fake = |bin_dir: &Path, script: Vec<u8>, stdin_bytes: Option<&[u8]>| {
+            let new_path = format!("{}:{old_path}", bin_dir.display());
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(String::from_utf8(script).unwrap())
+                .env("PATH", &new_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if stdin_bytes.is_some() {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+            let mut child = cmd.spawn().unwrap();
+            if let Some(data) = stdin_bytes {
+                child.stdin.take().unwrap().write_all(data).unwrap();
+            }
+            child.wait_with_output().unwrap()
+        };
 
+        // 1. Stand-in `mktemp -d`: swaps staging dir to a symlink to `evil_dir`
+        let fake_mktemp = root.join("fake_mktemp");
+        fs::create_dir(&fake_mktemp).unwrap();
+        fs::write(
+            fake_mktemp.join("mktemp"),
+            format!(
+                "#!/bin/sh\n\
+                 p=$(/usr/bin/mktemp \"$@\") || exit $?\n\
+                 rm -rf \"$p\" && ln -s '{}' \"$p\"\n\
+                 printf '%s\\n' \"$p\"\n",
+                evil_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            fake_mktemp.join("mktemp"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         let cmd = remote_wiki_write_cmd(
             &host_os,
             &remote_bytes(wiki.as_os_str()),
             Path::new("pages/etc/nginx.md"),
-            b"ATTACKER_PAYLOAD\n".len(),
+            b"ATTACKER\n".len(),
             &WikiStamp::MustNotExist,
         )
         .unwrap();
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(String::from_utf8(cmd).unwrap())
-            .env("PATH", &new_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let out = run_with_fake(&fake_mktemp, cmd, Some(b"ATTACKER\n"));
+        assert_eq!(out.status.code(), Some(EXIT_SYMLINK));
+        assert!(fs::read_dir(&evil_dir).unwrap().next().is_none());
+
+        // 2. Stand-in `cksum`: swaps `../target.md` to symlink to `evil_dir` (folder)
+        //    and then to symlink to `victim.txt` (file) right before `mv`!
+        let target_path = wiki.join("pages/etc/target.md");
+        for (tag, link_target) in [("dir", &evil_dir), ("file", &victim)] {
+            let _ = fs::remove_file(&target_path);
+            fs::write(&target_path, b"# Base\n").unwrap();
+            let r_cmd = remote_wiki_read_for_edit_cmd(
+                &host_os,
+                &remote_bytes(wiki.as_os_str()),
+                Path::new("pages/etc/target.md"),
+            )
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"ATTACKER_PAYLOAD\n")
+            let ro = Command::new("sh")
+                .arg("-c")
+                .arg(String::from_utf8(r_cmd).unwrap())
+                .output()
+                .unwrap();
+            let payload =
+                parse_remote_read_for_edit(ro.status.code(), &ro.stdout, &ro.stderr, &wiki)
+                    .unwrap();
+
+            let fake_cksum = root.join(format!("fake_cksum_{tag}"));
+            fs::create_dir(&fake_cksum).unwrap();
+            fs::write(
+                fake_cksum.join("cksum"),
+                format!(
+                    "#!/bin/sh\n\
+                     out=$(/usr/bin/cksum \"$@\") || exit $?\n\
+                     rm -f ../target.md && ln -s '{}' ../target.md\n\
+                     printf '%s\\n' \"$out\"\n",
+                    link_target.display()
+                ),
+            )
             .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(
-            fs::read(&victim).unwrap(),
-            b"ORIGINAL_SECRET\n",
-            "PATH-swap attacker must NEVER overwrite victim file (exit={:?})",
-            out.status.code()
+            fs::set_permissions(fake_cksum.join("cksum"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let w_cmd = remote_wiki_write_cmd(
+                &host_os,
+                &remote_bytes(wiki.as_os_str()),
+                Path::new("pages/etc/target.md"),
+                b"# Payload\n".len(),
+                &payload.stamp,
+            )
+            .unwrap();
+            let out = run_with_fake(&fake_cksum, w_cmd, Some(b"# Payload\n"));
+            assert_ne!(out.status.code(), Some(0), "cksum swap to {tag} must fail");
+            assert!(
+                fs::read_dir(&evil_dir).unwrap().next().is_none(),
+                "no file `t` may appear inside evil_dir"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"ORIGINAL_SECRET\n");
+            assert_eq!(
+                fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 3. Stand-in `mkdir`: swaps `swapsub` to symlink to `evil_dir` -> per-loop pwd -P catches it!
+        let fake_mkdir = root.join("fake_mkdir");
+        fs::create_dir(&fake_mkdir).unwrap();
+        fs::write(
+            fake_mkdir.join("mkdir"),
+            format!(
+                "#!/bin/sh\n\
+                 /bin/mkdir \"$@\" || exit $?\n\
+                 if [ -d ./swapsub ]; then rm -rf ./swapsub && ln -s '{}' ./swapsub; fi\n",
+                evil_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(fake_mkdir.join("mkdir"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mk_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("swapsub/nested/p.md"),
+            b"# Sub\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        let out = run_with_fake(&fake_mkdir, mk_cmd, Some(b"# Sub\n"));
+        assert_eq!(out.status.code(), Some(EXIT_SYMLINK));
+        assert!(
+            fs::read_dir(&evil_dir).unwrap().next().is_none(),
+            "nested folder must NOT be created inside evil_dir"
         );
-        let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
-        assert_eq!(victim_mode, 0o600, "victim file mode must remain untouched");
+
+        // 4. Stand-in `cat` during `remote_wiki_read_for_edit_cmd`: modifies the
+        //    page while it is being read -> post-cat stamp check returns EXIT_CHANGED!
+        let _ = fs::remove_file(&target_path);
+        fs::write(&target_path, b"# BeforeRead\n").unwrap();
+        let fake_cat = root.join("fake_cat");
+        fs::create_dir(&fake_cat).unwrap();
+        fs::write(
+            fake_cat.join("cat"),
+            "#!/bin/sh\n\
+             /bin/cat \"$@\" || exit $?\n\
+             printf '# ModifiedDuringRead\\n' > ./target.md\n",
+        )
+        .unwrap();
+        fs::set_permissions(fake_cat.join("cat"), fs::Permissions::from_mode(0o755)).unwrap();
+        let r_cmd = remote_wiki_read_for_edit_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/target.md"),
+        )
+        .unwrap();
+        let out = run_with_fake(&fake_cat, r_cmd, None);
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_CHANGED),
+            "modifying page during read-for-edit cat must return EXIT_CHANGED"
+        );
     }
 }
