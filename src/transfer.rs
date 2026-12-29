@@ -4923,7 +4923,7 @@ impl Received {
     }
 
     /// Whether the `waiting` sources have waited for a flush long enough.
-    fn batch_is_full(&self, waiting: usize) -> bool {
+    pub(crate) fn batch_is_full(&self, waiting: usize) -> bool {
         let (files, bytes) = self.disk.batch();
         waiting > 0 && (self.set.files.len().max(waiting) >= files || self.set.bytes >= bytes)
     }

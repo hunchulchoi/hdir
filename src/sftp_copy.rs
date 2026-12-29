@@ -2,7 +2,7 @@
 //! (docs/sftp.md sections 4 to 6). Blocking: the job worker's.
 
 use std::collections::{HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
@@ -22,8 +22,42 @@ use crate::transfer::{Placed, Placing, Received, Side, Stage, TransferCtl, Trans
 
 /// Folders below the chosen item.
 const DEPTH: usize = 200;
-/// Entries of one chosen item from a server.
-const ENTRIES: usize = 200_000;
+/// Entries of one job, all chosen items together.
+const ENTRIES: usize = 500_000;
+#[cfg(test)]
+thread_local! {
+    /// [`ENTRIES`] of a test.
+    pub(crate) static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(ENTRIES) };
+}
+
+fn entry_limit() -> usize {
+    #[cfg(test)]
+    return LIMIT.get();
+    #[cfg(not(test))]
+    ENTRIES
+}
+
+/// A link or a junction: a reparse point that stands for another name. A
+/// cloud placeholder is a reparse point too and is not one.
+#[cfg(any(windows, test))]
+fn stands_for_another(tag: u32) -> bool {
+    // the "name surrogate" bit
+    tag & 0x2000_0000 != 0
+}
+
+/// [`takes_home`] of both as the disk has them.
+fn local_takes_home(source: &Path, home: &Path) -> bool {
+    // the folder of the source, not the source: a link to the home goes as a
+    // link
+    let (Some(dir), Some(name)) = (source.parent(), source.file_name()) else {
+        return true;
+    };
+    match (fs::canonicalize(dir), fs::canonicalize(home)) {
+        (Ok(dir), Ok(home)) => takes_home(&dir.join(name), &home),
+        _ => true,
+    }
+}
+
 /// WRITEs sent before the first answer is waited for.
 const WRITES_AHEAD: usize = 8;
 /// What removing a part file may take once the job has given up.
@@ -79,6 +113,8 @@ fn takes_home(source: &Path, home: &Path) -> bool {
 enum Halt {
     /// This entry fails; the rest goes on.
     Entry(String),
+    /// The chosen item fails as a whole: it cannot be listed.
+    Full(String),
     /// The job ends: the connection is gone, or what is there is unknown.
     Job(String),
     Cancelled,
@@ -128,6 +164,13 @@ struct Job<'a> {
     r: OpReport,
     /// What failed, for the outcome of a job that went to its end.
     failed: Vec<String>,
+    /// Entries planned so far.
+    count: usize,
+    /// Into the server: (folder, folded name) of what this job has put
+    /// there.
+    written: HashSet<(Vec<u8>, String)>,
+    /// From the server: which files this job has put into the destination.
+    placed: Vec<down::Id>,
 }
 
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
@@ -150,6 +193,9 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         ctl,
         r,
         failed: Vec::new(),
+        count: 0,
+        written: HashSet::new(),
+        placed: Vec::new(),
     };
     if up {
         job.up()
@@ -193,6 +239,24 @@ fn linked_msg() -> String {
         "연결된 폴더라 들어가지 않음",
         "A linked folder: not entered"
     )
+}
+
+fn many_msg() -> String {
+    crate::tr!("항목이 너무 많음", "Too many entries")
+}
+
+fn same_folder_msg() -> String {
+    crate::tr!(
+        "같은 폴더로는 옮길 수 없음",
+        "Cannot move into the same folder"
+    )
+}
+
+/// A name as a server that does not tell case or composition apart has it.
+fn fold(name: &[u8]) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let name: String = String::from_utf8_lossy(name).nfc().collect();
+    name.to_lowercase().nfc().collect()
 }
 
 /// A path of the server, for a text.
@@ -269,16 +333,16 @@ impl Job<'_> {
         let name = crate::search_view::clean(&name);
         let mut item = item;
         match halt {
-            Some(Halt::Entry(why)) => item.failed.push(format!("{name}: {why}")),
+            Some(Halt::Entry(why) | Halt::Full(why)) => item.failed.push(format!("{name}: {why}")),
             Some(Halt::Job(why)) => {
                 self.ctl.on_line(Mark::Failed, &src);
-                self.r.warnings.extend(item.failed);
-                self.r.warnings.extend(item.left);
+                self.tell(item);
                 let why = format!("{name}: {why}");
                 self.r.outcome = OpOutcome::Failed(why);
                 return false;
             }
             Some(Halt::Cancelled) => {
+                self.tell(item);
                 self.r.outcome = OpOutcome::Cancelled;
                 return false;
             }
@@ -302,6 +366,22 @@ impl Job<'_> {
         true
     }
 
+    /// What an item that was not gone through had to tell.
+    fn tell(&mut self, item: Item) {
+        self.r.skipped += item.skipped;
+        self.r.warnings.extend(item.failed);
+        self.r.warnings.extend(item.left);
+    }
+
+    /// The same for one that was only planned.
+    fn tell_planned<T>(&mut self, src: &Path, item: Item, planned: Result<T, Halt>) {
+        self.tell(item);
+        if let Err(Halt::Entry(why) | Halt::Full(why) | Halt::Job(why)) = planned {
+            let why = format!("{}: {why}", crate::platform::shown(src));
+            self.r.warnings.push(why);
+        }
+    }
+
     // ---- into the server ----
 
     fn up(&mut self) {
@@ -315,30 +395,56 @@ impl Job<'_> {
                 return;
             }
         }
+        let is_move = spec.kind == JobKind::Move;
+        if is_move && let Err(why) = self.source_is_elsewhere(&dest) {
+            self.r.outcome = why;
+            return;
+        }
         let sources: Vec<PathBuf> = spec.names.iter().map(|n| spec.src_dir.join(n)).collect();
-        let bytes = sources.iter().map(|p| self.size_of(p)).sum();
+        // all as it was before anything is sent: a move takes only that,
+        // and what the job makes is not sent again
+        let before: Vec<Option<String>> = sources
+            .iter()
+            .map(|src| {
+                is_move
+                    .then(|| crate::transfer::local_stamp(src, self.ctl.cancel_flag()))
+                    .flatten()
+            })
+            .collect();
+        let mut plans = Vec::new();
+        for (name, src) in spec.names.iter().zip(&sources) {
+            let mut item = Item::default();
+            let planned = if is_move && dirs::home_dir().is_some_and(|h| local_takes_home(src, &h))
+            {
+                Err(Halt::Entry(home_msg()))
+            } else {
+                self.plan_local(src, name.clone(), 0, &mut item)
+            };
+            let stop = matches!(planned, Err(Halt::Cancelled));
+            plans.push((item, planned));
+            if stop {
+                break;
+            }
+        }
+        let bytes = plans
+            .iter()
+            .filter_map(|(_, p)| p.as_ref().ok())
+            .fold(0_u64, |sum, node| sum.saturating_add(local_bytes(node)));
         self.ctl.started(Totals {
             files: spec.names.len() as u64,
             bytes,
         });
-        for (name, src) in spec.names.iter().zip(sources) {
+        let mut rest = spec.names.iter().zip(sources).zip(before).zip(plans);
+        for (((name, src), before), (mut item, planned)) in rest.by_ref() {
             if self.ctl.is_cancelled() {
                 self.r.outcome = OpOutcome::Cancelled;
-                return;
+                self.tell_planned(&src, item, planned);
+                break;
             }
             self.ctl.on_progress(0, &src);
-            let mut item = Item::default();
-            let is_move = spec.kind == JobKind::Move;
-            // as it was before anything was read: a move takes only that
-            let before = is_move
-                .then(|| crate::transfer::local_stamp(&src, self.ctl.cancel_flag()))
-                .flatten();
-            let went = if is_move && dirs::home_dir().is_some_and(|h| takes_home(&src, &h)) {
-                Err(Halt::Entry(home_msg()))
-            } else {
-                self.send(&src, name, &dest, 0, &mut item)
-            };
-            let halt = went.err();
+            let halt = planned
+                .and_then(|node| self.send(&src, &node, &dest, 0, &mut item))
+                .err();
             if is_move && halt.is_none() && item.whole() {
                 let now = crate::transfer::local_stamp(&src, self.ctl.cancel_flag());
                 if before.is_none() || now != before {
@@ -353,88 +459,167 @@ impl Job<'_> {
                 }
             }
             if !self.settle(src, item, halt) {
-                return;
-            }
-        }
-    }
-
-    /// The bytes of the files at `path`, for the progress bar.
-    fn size_of(&self, path: &Path) -> u64 {
-        let mut sum = 0;
-        let mut todo = vec![path.to_path_buf()];
-        while let Some(p) = todo.pop() {
-            if self.ctl.is_cancelled() {
                 break;
             }
-            match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_file() => sum += m.len(),
-                Ok(m) if m.is_dir() => {
-                    let inside = fs::read_dir(&p).into_iter().flatten().flatten();
-                    todo.extend(inside.map(|e| e.path()));
-                }
-                _ => {}
-            }
         }
-        sum
+        for (((_, src), _), (item, planned)) in rest {
+            self.tell_planned(&src, item, planned);
+        }
     }
 
-    /// Send `local` as `name` into the server's folder `into`.
+    /// `Err` when the server's folder `dest` is the folder the sources are
+    /// in (a server that is this computer): a move would trash what it has
+    /// just written over them.
+    fn source_is_elsewhere(&self, dest: &[u8]) -> Result<(), OpOutcome> {
+        let mark = tempfile::Builder::new()
+            .prefix(".hdir-mark-")
+            .tempfile_in(&self.spec.src_dir)
+            .map_err(|e| {
+                OpOutcome::Failed(crate::tr!(
+                    "원본 폴더에 쓸 수 없어 옮기지 않음: {e}",
+                    "Not moved, the source folder cannot be written: {e}"
+                ))
+            })?;
+        self.absent(dest, mark.path())
+    }
+
+    /// `Err` when the server's folder `dir` has the file `mark` of this
+    /// computer.
+    fn absent(&self, dir: &[u8], mark: &Path) -> Result<(), OpOutcome> {
+        let name = remote_bytes(mark.file_name().unwrap_or_default());
+        match self.sftp.lstat(&child(dir, &name), self.ctl.cancel_flag()) {
+            Err(SftpError::NoSuchFile) => Ok(()),
+            Ok(_) => Err(OpOutcome::Failed(same_folder_msg())),
+            Err(SftpError::Cancelled) => Err(OpOutcome::Cancelled),
+            Err(e) => Err(OpOutcome::Failed(e.message())),
+        }
+    }
+
+    /// What is at `path` and below it, names and kinds, before anything is
+    /// sent.
+    fn plan_local(
+        &mut self,
+        path: &Path,
+        name: OsString,
+        depth: usize,
+        item: &mut Item,
+    ) -> Result<LocalNode, Halt> {
+        self.cancelled()?;
+        self.count += 1;
+        if self.count > entry_limit() {
+            return Err(Halt::Full(many_msg()));
+        }
+        if depth > DEPTH {
+            return Err(Halt::Entry(too_deep_msg()));
+        }
+        let meta = fs::symlink_metadata(path)?;
+        let what = if meta.is_dir() {
+            self.ctl.on_progress(0, path);
+            self.cancelled()?;
+            let mut names: Vec<OsString> = Vec::new();
+            for e in fs::read_dir(path)? {
+                let e = e?;
+                // `._` files are the extended attributes, which are not carried
+                if !crate::apple_double::is_companion(&e.path()) {
+                    names.push(e.file_name());
+                }
+            }
+            names.sort();
+            let mut inside = Vec::new();
+            for name in names {
+                let below = path.join(&name);
+                match self.plan_local(&below, name, depth + 1, item) {
+                    Ok(node) => inside.push(node),
+                    Err(Halt::Entry(why)) => item
+                        .failed
+                        .push(format!("{}: {why}", crate::platform::shown(&below))),
+                    Err(halt) => return Err(halt),
+                }
+            }
+            Local::Folder(inside)
+        } else if meta.is_file() {
+            Local::File(meta.len())
+        } else if meta.file_type().is_symlink() {
+            Local::Link
+        } else {
+            Local::Special
+        };
+        Ok(LocalNode { name, what })
+    }
+
+    /// Send `node`, which is at `local`, into the server's folder `into`.
     fn send(
         &mut self,
         local: &Path,
-        name: &OsStr,
+        node: &LocalNode,
         into: &[u8],
         depth: usize,
         item: &mut Item,
     ) -> Result<(), Halt> {
         self.cancelled()?;
-        let bytes = remote_bytes(name);
+        let bytes = remote_bytes(&node.name);
         if self.windows && !windows_can_hold(&bytes) {
             return Err(Halt::Entry(crate::tr!(
                 "Windows 서버가 그대로 만들 수 없는 이름이라 보내지 않음",
                 "Not sent: a Windows server cannot make this name as it is"
             )));
         }
-        if depth > DEPTH {
-            return Err(Halt::Entry(too_deep_msg()));
-        }
         let at = child(into, &bytes);
-        let meta = fs::symlink_metadata(local)?;
-        if meta.is_dir() {
-            self.send_folder(local, &meta, &at, depth, item)
-        } else if meta.is_file() {
-            self.send_entry(local, into, &at, depth, item, None)
-        } else if meta.file_type().is_symlink() {
-            // a target written for this system means nothing elsewhere
-            if self.windows || cfg!(windows) {
+        // the server says whether it takes the two names for one
+        let written = (into.to_vec(), fold(&bytes));
+        if self.written.contains(&written) && self.look(&at)?.is_some() {
+            return Err(Halt::Entry(crate::tr!(
+                "이 작업이 방금 쓴 파일과 같은 이름이라 보내지 않음(대소문자나 글자 조합만 다름)",
+                "Not sent: the same name as a file this job has just written (only letter case or composition differs)"
+            )));
+        }
+        match &node.what {
+            Local::Folder(inside) => {
+                self.send_folder(local, inside, &at, depth, item)?;
+            }
+            Local::File(_) => {
+                if !self.send_entry(local, into, &at, depth, item, None)? {
+                    return Ok(());
+                }
+            }
+            Local::Link => {
+                // a target written for this system means nothing elsewhere
+                if self.windows || cfg!(windows) {
+                    item.left.push(crate::tr!(
+                        "링크는 보내지 않음: {}",
+                        "A link is not sent: {}",
+                        crate::platform::shown(local)
+                    ));
+                    return Ok(());
+                }
+                let target = fs::read_link(local)?;
+                let target = remote_bytes(target.as_os_str()).into_owned();
+                if !self.send_entry(local, into, &at, depth, item, Some(target))? {
+                    return Ok(());
+                }
+            }
+            Local::Special => {
                 item.left.push(crate::tr!(
-                    "링크는 보내지 않음: {}",
-                    "A link is not sent: {}",
+                    "특수 파일은 옮기지 않음: {}",
+                    "Special files are not moved: {}",
                     crate::platform::shown(local)
                 ));
                 return Ok(());
             }
-            let target = fs::read_link(local)?;
-            let target = remote_bytes(target.as_os_str()).into_owned();
-            self.send_entry(local, into, &at, depth, item, Some(target))
-        } else {
-            item.left.push(crate::tr!(
-                "특수 파일은 옮기지 않음: {}",
-                "Special files are not moved: {}",
-                crate::platform::shown(local)
-            ));
-            Ok(())
         }
+        self.written.insert(written);
+        Ok(())
     }
 
     fn send_folder(
         &mut self,
         local: &Path,
-        meta: &fs::Metadata,
+        inside: &[LocalNode],
         at: &[u8],
         depth: usize,
         item: &mut Item,
     ) -> Result<(), Halt> {
+        let meta = fs::symlink_metadata(local)?;
         let made = match self.look(at)? {
             None => {
                 self.sftp.mkdir(at, Some(0o700), self.ctl.cancel_flag())?;
@@ -446,34 +631,25 @@ impl Job<'_> {
                 }
                 false
             }
-            Some(a) if kind(&a) == LINK => {
-                let leads = self.sftp.stat(at, self.ctl.cancel_flag());
-                return Err(Halt::Entry(match leads {
-                    Ok(a) if kind(&a) == DIR => linked_msg(),
-                    _ => crate::tr!(
+            Some(a) => {
+                let linked = kind(&a) == LINK
+                    && matches!(
+                        self.sftp.stat(at, self.ctl.cancel_flag()),
+                        Ok(a) if kind(&a) == DIR
+                    );
+                return Err(Halt::Entry(if linked {
+                    linked_msg()
+                } else {
+                    crate::tr!(
                         "파일이 있어 폴더를 만들 수 없음",
                         "A file is in the way of the folder"
-                    ),
+                    )
                 }));
             }
-            Some(_) => {
-                return Err(Halt::Entry(crate::tr!(
-                    "파일이 있어 폴더를 만들 수 없음",
-                    "A file is in the way of the folder"
-                )));
-            }
         };
-        let mut names: Vec<OsString> = Vec::new();
-        for e in fs::read_dir(local)? {
-            let e = e?;
-            if !crate::apple_double::is_companion(&e.path()) {
-                names.push(e.file_name());
-            }
-        }
-        names.sort();
-        for name in names {
-            let path = local.join(&name);
-            match self.send(&path, &name, at, depth + 1, item) {
+        for node in inside {
+            let path = local.join(&node.name);
+            match self.send(&path, node, at, depth + 1, item) {
                 Ok(()) => {}
                 Err(Halt::Entry(why)) => {
                     item.failed
@@ -486,7 +662,7 @@ impl Job<'_> {
         if made {
             let time = seconds(meta.modified());
             let attrs = Attrs {
-                mode: mode_of(meta).filter(|_| !self.windows),
+                mode: mode_of(&meta).filter(|_| !self.windows),
                 times: Some((time, time)),
                 ..Attrs::default()
             };
@@ -522,7 +698,7 @@ impl Job<'_> {
         depth: usize,
         item: &mut Item,
         link: Option<Vec<u8>>,
-    ) -> Result<(), Halt> {
+    ) -> Result<bool, Halt> {
         let replace = match self.look(at)? {
             None => false,
             Some(a) => {
@@ -549,7 +725,7 @@ impl Job<'_> {
                 {
                     ConflictAction::Skip => {
                         item.skipped += 1;
-                        return Ok(());
+                        return Ok(false);
                     }
                     ConflictAction::Cancel => return Err(Halt::Cancelled),
                     ConflictAction::Overwrite if self.sftp.has(POSIX_RENAME) => true,
@@ -593,7 +769,10 @@ impl Job<'_> {
                 let never = AtomicBool::new(false);
                 let there = self.sftp.lstat(at, &never);
                 let gone = matches!(self.sftp.lstat(&part, &never), Err(SftpError::NoSuchFile));
-                let whole = there.is_ok_and(|a| size.is_none_or(|n| a.size == Some(n)));
+                let whole = match (&link, size) {
+                    (Some(target), _) => self.sftp.readlink(at, &never).is_ok_and(|t| t == *target),
+                    (None, size) => there.is_ok_and(|a| size.is_some_and(|n| a.size == Some(n))),
+                };
                 if !(gone && whole) {
                     return Err(self.drop_part(&part, e.into()));
                 }
@@ -611,7 +790,7 @@ impl Job<'_> {
                         "Skipped: the same name just appeared in the destination: {}",
                         shown(at)
                     ));
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(halt);
             }
@@ -620,7 +799,7 @@ impl Job<'_> {
         if depth > 0 {
             self.ctl.on_file_done(local);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Remove a part file, whatever stopped the job; nothing else.
@@ -756,6 +935,7 @@ impl Job<'_> {
 
 /// Open a file to send; a link or a pipe put there since it was looked at is
 /// not followed or waited for.
+#[cfg(not(windows))]
 fn open_plain(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true);
@@ -765,6 +945,88 @@ fn open_plain(path: &Path) -> std::io::Result<fs::File> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
+}
+
+/// Open a file to send; a link or a junction put there since it was looked at
+/// is not followed. A cloud placeholder is a reparse point too and is read.
+#[cfg(windows)]
+fn open_plain(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let refused = || std::io::Error::other(linked_msg());
+    let same = |f: &fs::File| -> std::io::Result<(u32, u32, u32)> {
+        // SAFETY: plain data, filled in by the call; a live handle.
+        unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        }
+    };
+    let first = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // SAFETY: plain data of the size told to the call; a live handle.
+    let tag = unsafe {
+        let mut info: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            first.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        );
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.ReparseTag)
+    };
+    match tag {
+        None => Ok(first),
+        Some(tag) if stands_for_another(tag) => Err(refused()),
+        // read through its provider; still the same file, not a link put
+        // there between the two opens
+        Some(_) => {
+            let again = fs::File::open(path)?;
+            if same(&again)? != same(&first)? {
+                return Err(refused());
+            }
+            Ok(again)
+        }
+    }
+}
+
+/// An entry of this computer as it was planned.
+struct LocalNode {
+    name: OsString,
+    what: Local,
+}
+
+enum Local {
+    Folder(Vec<LocalNode>),
+    File(u64),
+    Link,
+    Special,
+}
+
+fn local_bytes(node: &LocalNode) -> u64 {
+    match &node.what {
+        Local::Folder(inside) => inside
+            .iter()
+            .fold(0, |sum, n| sum.saturating_add(local_bytes(n))),
+        Local::File(size) => *size,
+        _ => 0,
+    }
 }
 
 mod down;

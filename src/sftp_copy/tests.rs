@@ -22,13 +22,17 @@ const QUOTED: &str = if cfg!(windows) {
 type Hook = Box<dyn FnMut(&Path) -> bool>;
 
 struct Ctl {
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     answers: VecDeque<ConflictAction>,
     asked: Vec<PathBuf>,
     totals: Option<Totals>,
     bytes: u64,
     /// Called with every step of progress; `true`: Esc.
     hook: Option<Hook>,
+    /// What was shown without a byte moving.
+    shown: Vec<PathBuf>,
+    /// Esc once this is shown.
+    esc_at: Option<&'static str>,
 }
 
 impl Ctl {
@@ -37,12 +41,14 @@ impl Ctl {
     }
     fn answering(a: &[ConflictAction]) -> Ctl {
         Ctl {
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             answers: a.iter().copied().collect(),
             asked: Vec::new(),
             totals: None,
             bytes: 0,
             hook: None,
+            shown: Vec::new(),
+            esc_at: None,
         }
     }
 }
@@ -50,6 +56,12 @@ impl Ctl {
 impl OpControl for Ctl {
     fn on_progress(&mut self, delta: u64, current: &Path) {
         self.bytes += delta;
+        if delta == 0 {
+            self.shown.push(current.to_path_buf());
+            if self.esc_at.is_some_and(|e| current.ends_with(e)) {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         if delta > 0
             && let Some(hook) = &mut self.hook
             && hook(current)
@@ -601,9 +613,13 @@ fn sftp_down_keeps_to_the_size_of_the_open() {
     let mut fs_ = unix(&[("/srv/f", file("longer"))]);
     fs_.short = 2;
     fs_.tree.lock().unwrap().claimed.insert("/srv/f".into(), 4);
+    fs_.tree.lock().unwrap().grown.push("/srv/f".into());
     let e = env(&fs_);
-    done(&e.down(JobKind::Copy, &["f"], &mut Ctl::new()));
+    let r = e.down(JobKind::Copy, &["f"], &mut Ctl::new());
+    done(&r);
     assert_eq!(e.read("f").unwrap(), b"long");
+    let warned = "읽는 동안 파일이 바뀜: f".to_string();
+    assert!(r.warnings.contains(&warned), "{r:?}");
 }
 
 #[test]
@@ -686,7 +702,8 @@ fn sftp_down_move_deletes_only_what_is_still_as_it_was() {
     assert!(fs_.file("/srv/d/a").is_some(), "changed: kept");
     assert_eq!(fs_.file("/srv/d/b"), None);
     assert!(fs_.node("/srv/d").is_some());
-    assert!(said(&r, "a"), "{r:?}");
+    let kept = "원본을 지우지 않음: /srv/d/a: 바뀌었음".to_string();
+    assert!(r.warnings.contains(&kept), "{r:?}");
     assert_eq!((r.partial, r.done_sources.len()), (1, 0));
 }
 
@@ -840,4 +857,475 @@ fn sftp_real_server_there_and_back_and_moves() {
     done(&run(&up, &mut Ctl::new()));
     check(&there);
     assert!(!back.join("d").exists() && root.join("trash/d").exists());
+}
+
+// ---- after the review ----
+
+const SAME_UP: &str = "이 작업이 방금 쓴 파일과 같은 이름이라 보내지 않음";
+const SAME_DOWN: &str = "이 작업이 방금 쓴 파일과 같은 이름이라 받지 않음";
+
+/// Whether the disk of the test takes `a` and `A` for one name.
+fn folds_case() -> bool {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a"), "").unwrap();
+    t.path().join("A").exists()
+}
+
+#[test]
+fn sftp_down_never_replaces_what_the_job_has_put_there() {
+    let mut pairs = vec![("Readme", "readme")];
+    if cfg!(target_os = "macos") {
+        pairs.push(("\u{e9}", "e\u{301}"));
+    }
+    for (first, second) in pairs {
+        let fs_ = unix(&[
+            (&format!("/srv/{first}"), file("first")),
+            (&format!("/srv/{second}"), file("second")),
+        ]);
+        let e = env(&fs_);
+        let mut ctl = Ctl::answering(&[ConflictAction::Overwrite]);
+        let r = e.down(JobKind::Move, &[first, second], &mut ctl);
+        assert!(ctl.asked.is_empty(), "{r:?}");
+        if folds_case() {
+            assert_eq!(e.read(first).unwrap(), b"first", "{r:?}");
+            assert!(said(&r, SAME_DOWN), "{r:?}");
+            assert!(fs_.file(&format!("/srv/{second}")).is_some());
+        } else {
+            done(&r);
+            assert_eq!(e.listing().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn sftp_down_of_two_names_in_a_folder_that_are_one_here_says_so() {
+    let fs_ = unix(&[("/srv/d/A", file("1")), ("/srv/d/a", file("2"))]);
+    let e = env(&fs_);
+    let r = e.down(JobKind::Move, &["d"], &mut Ctl::new());
+    if folds_case() {
+        assert!(said(&r, SAME_DOWN), "{r:?}");
+        assert!(e.listing().is_empty() && fs_.asked(13).is_empty());
+    } else {
+        done(&r);
+    }
+}
+
+/// One local name sent twice stands for two that the server takes for one.
+#[test]
+fn sftp_up_never_replaces_what_the_job_has_put_there() {
+    let fs_ = windows(&[]);
+    fs_.tree.lock().unwrap().folds = true;
+    let e = env(&fs_);
+    e.put("Readme", b"first");
+    e.put("Dir/in", b"in");
+    // (the disk here takes these for the same, as the server does)
+    let names = if folds_case() {
+        ["Readme", "readme", "Dir", "dir"]
+    } else {
+        ["Readme", "Readme", "Dir", "Dir"]
+    };
+    let here = e.here.to_str().unwrap();
+    let mut ctl = Ctl::answering(&[ConflictAction::Overwrite; 4]);
+    let r = run(&e.spec(JobKind::Copy, true, here, &names, WIN), &mut ctl);
+    assert!(ctl.asked.is_empty(), "{:?} {r:?}", ctl.asked);
+    assert!(said(&r, SAME_UP), "{r:?}");
+    assert_eq!(r.copied, 2, "{r:?}");
+}
+
+#[test]
+fn sftp_up_to_a_server_that_tells_names_apart_sends_both() {
+    if folds_case() {
+        eprintln!("skipped: this disk has no two such names");
+        return;
+    }
+    let fs_ = unix(&[]);
+    let e = env(&fs_);
+    e.put("a", b"1");
+    e.put("A", b"2");
+    done(&e.up(JobKind::Copy, &["a", "A"], &mut Ctl::new()));
+    assert!(fs_.file("/srv/a").is_some() && fs_.file("/srv/A").is_some());
+}
+
+#[test]
+fn sftp_down_of_a_file_without_a_size_fails() {
+    let fs_ = unix(&[("/srv/f", file("data")), ("/srv/d/g", file("data"))]);
+    fs_.tree.lock().unwrap().no_size = vec!["/srv/f".into(), "/srv/d/g".into()];
+    let e = env(&fs_);
+    let r = e.down(JobKind::Move, &["f", "d"], &mut Ctl::new());
+    assert!(said(&r, "서버가 크기를 알려 주지 않음"), "{r:?}");
+    assert!(e.listing().is_empty() && fs_.asked(13).is_empty(), "{r:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_up_into_the_source_itself_is_finite_and_keeps_the_source() {
+    let fs_ = unix(&[]);
+    let e = env(&fs_);
+    let Some(e) = real(e) else { return };
+    e.put("d/sub/f", b"f");
+    let here = e.here.to_str().unwrap();
+    let dest = format!("{here}/d/sub");
+    let r = run(
+        &e.spec(JobKind::Move, true, here, &["d"], &dest),
+        &mut Ctl::new(),
+    );
+    assert!(e.here.join("d/sub/d/sub/f").exists(), "{r:?}");
+    assert!(!e.here.join("d/sub/d/sub/d").exists(), "{r:?}");
+    assert!(e.here.join("d/sub/f").exists(), "the source stays");
+}
+
+/// An item whose copy went into the next one must not be trashed with it.
+#[cfg(unix)]
+#[test]
+fn sftp_up_move_keeps_a_source_the_job_has_written_into() {
+    let e = env(&unix(&[]));
+    let Some(e) = real(e) else { return };
+    e.put("a/f", b"f");
+    e.put("b/keep", b"k");
+    let here = e.here.to_str().unwrap();
+    let dest = format!("{here}/b");
+    let spec = e.spec(JobKind::Move, true, here, &["a", "b"], &dest);
+    let r = run(&spec, &mut Ctl::new());
+    assert!(e.here.join("b/a/f").exists(), "{r:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_up_move_onto_itself_is_refused() {
+    let e = env(&unix(&[]));
+    let Some(e) = real(e) else { return };
+    e.put("f", b"f");
+    let here = e.here.to_str().unwrap();
+    let mut ctl = Ctl::answering(&[ConflictAction::Overwrite]);
+    let r = run(&e.spec(JobKind::Move, true, here, &["f"], here), &mut ctl);
+    assert!(said(&r, "같은 폴더"), "{r:?}");
+    assert!(ctl.asked.is_empty());
+    assert_eq!(e.listing(), ["f"]);
+}
+
+/// `e` on the real `sftp-server` of this computer, which sees its folders.
+#[cfg(unix)]
+fn real(mut e: Env) -> Option<Env> {
+    let server = [
+        "/usr/libexec/sftp-server",
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+    ]
+    .iter()
+    .find(|p| Path::new(p).exists());
+    let Some(server) = server else {
+        eprintln!("skipped: no sftp-server");
+        return None;
+    };
+    let argv: Vec<std::ffi::OsString> = vec![server.into()];
+    let connect = move || crate::sftp::Sftp::start(&argv, std::time::Duration::from_secs(30));
+    let target = e.session.target.clone();
+    let cmd = FakeCmd::new(|_| ok(""));
+    cmd.serve_sftp(connect.clone());
+    let home = e.tmp.path().join("home").into_os_string();
+    e.session = Arc::new(RemoteSession::new_sftp(
+        "real".into(),
+        target,
+        cmd.clone(),
+        connect().unwrap(),
+        false,
+        home.into_encoded_bytes(),
+    ));
+    e.cmd = cmd;
+    Some(e)
+}
+
+#[test]
+fn sftp_down_that_cannot_be_flushed_counts_nothing_and_stops() {
+    let fs_ = unix(&[("/srv/f", file("f")), ("/srv/g", file("g"))]);
+    let e = env(&fs_);
+    let disk = Arc::new(crate::fs_ops::flush_tests::Recorder {
+        fail: true,
+        ..Default::default()
+    });
+    let r = crate::durable::with_disk(disk, || e.down(JobKind::Move, &["f", "g"], &mut Ctl::new()));
+    assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+    assert_eq!((r.copied, r.done_sources.len()), (0, 0), "{r:?}");
+    assert_eq!(e.read("g"), None);
+    assert!(fs_.asked(13).is_empty());
+}
+
+#[test]
+fn sftp_down_move_without_times_keeps_the_source() {
+    let fs_ = unix(&[("/srv/f", file("f"))]);
+    fs_.tree.lock().unwrap().no_times = vec!["/srv/f".into()];
+    let e = env(&fs_);
+    let r = e.down(JobKind::Move, &["f"], &mut Ctl::new());
+    assert_eq!(e.read("f").unwrap(), b"f");
+    assert!(fs_.file("/srv/f").is_some(), "{r:?}");
+    assert!(said(&r, "/srv/f"), "{r:?}");
+}
+
+#[test]
+fn sftp_down_move_keeps_a_file_that_grew_while_it_was_read() {
+    let fs_ = unix(&[("/srv/f", file("longer"))]);
+    fs_.tree.lock().unwrap().claimed.insert("/srv/f".into(), 4);
+    fs_.tree.lock().unwrap().grown.push("/srv/f".into());
+    let e = env(&fs_);
+    let r = e.down(JobKind::Move, &["f"], &mut Ctl::new());
+    assert_eq!(e.read("f").unwrap(), b"long");
+    assert!(said(&r, "읽는 동안 파일이 바뀜: f"), "{r:?}");
+    assert!(fs_.file("/srv/f").is_some() && fs_.asked(13).is_empty());
+}
+
+#[test]
+fn sftp_move_asks_the_server_where_the_source_really_is() {
+    let fs_ = FakeFs::new(
+        "/srv/home/me",
+        &[
+            ("/srv/home/me/f", file("f")),
+            ("/srv/alias", Node::Link("/srv/home")),
+        ],
+    );
+    let e = env(&fs_);
+    let here = e.here.to_str().unwrap();
+    let spec = e.spec(JobKind::Move, false, "/srv/alias", &["me"], here);
+    let r = run(&spec, &mut Ctl::new());
+    assert!(said(&r, "홈"), "{r:?}");
+    assert!(e.listing().is_empty() && fs_.asked(13).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_local_home_is_found_behind_a_link() {
+    let t = tempfile::tempdir().unwrap();
+    let real = t.path().join("real");
+    fs::create_dir_all(real.join("home/a")).unwrap();
+    std::os::unix::fs::symlink(&real, t.path().join("alias")).unwrap();
+    let home = real.join("home");
+    assert!(local_takes_home(&t.path().join("alias/home"), &home));
+    assert!(!local_takes_home(&t.path().join("alias/home/a"), &home));
+    // what cannot be told is refused
+    assert!(local_takes_home(&t.path().join("gone/x"), &home));
+}
+
+#[test]
+fn sftp_only_a_link_or_junction_stands_for_another_name() {
+    for tag in [0xA000_000C_u32, 0xA000_0003] {
+        assert!(stands_for_another(tag), "{tag:x}");
+    }
+    // cloud placeholders, deduplicated and compressed files
+    for tag in [0x9000_001A_u32, 0x9000_601A, 0x8000_0013, 0x8000_0017, 0] {
+        assert!(!stands_for_another(tag), "{tag:x}");
+    }
+}
+
+#[test]
+fn sftp_planning_counts_for_the_whole_job() {
+    let fs_ = unix(&[
+        ("/srv/a/1", file("1")),
+        ("/srv/a/2", file("2")),
+        ("/srv/b/1", file("1")),
+        ("/srv/b/2", file("2")),
+    ]);
+    let e = env(&fs_);
+    LIMIT.set(3);
+    let r = e.down(JobKind::Copy, &["a", "b"], &mut Ctl::new());
+    assert!(said(&r, "항목이 너무 많음"), "{r:?}");
+    assert_eq!(e.listing(), ["a"]);
+    e.put("c/1", b"1");
+    e.put("c/2", b"2");
+    e.put("e/1", b"1");
+    e.put("e/2", b"2");
+    let r = e.up(JobKind::Copy, &["c", "e"], &mut Ctl::new());
+    LIMIT.set(200_000);
+    assert!(said(&r, "항목이 너무 많음"), "{r:?}");
+    assert!(fs_.node("/srv/e").is_none());
+}
+
+#[test]
+fn sftp_planning_shows_each_folder_and_can_be_cancelled() {
+    let fs_ = unix(&[("/srv/a/deeper/deepest/f", file("f"))]);
+    let e = env(&fs_);
+    let mut ctl = Ctl::new();
+    ctl.esc_at = Some("deeper");
+    let r = e.down(JobKind::Move, &["a"], &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?} {r:?}", ctl.shown);
+    assert!(fs_.asked(11).iter().all(|p| !p.ends_with("deepest")));
+    assert!(e.listing().is_empty());
+    e.put("u/deeper/deepest/f", b"f");
+    let mut ctl = Ctl::new();
+    ctl.esc_at = Some("deeper");
+    let r = e.up(JobKind::Move, &["u"], &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?} {r:?}", ctl.shown);
+    assert!(fs_.node("/srv/u").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_cancelled_job_still_tells_what_it_had_left() {
+    let fs_ = unix(&[
+        ("/srv/d/a", Node::Special),
+        ("/srv/d/b", Node::File(vec![7; 2_000_000])),
+    ]);
+    let e = env(&fs_);
+    let mut ctl = Ctl::new();
+    ctl.hook = Some(Box::new(|_| true));
+    let r = e.down(JobKind::Copy, &["d"], &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Cancelled);
+    assert!(said(&r, "/srv/d/a"), "{r:?}");
+
+    let fs_ = windows(&[]);
+    let e = env(&fs_);
+    e.put("d/b", &vec![7; 2_000_000]);
+    std::os::unix::fs::symlink("b", e.here.join("d/a")).unwrap();
+    let here = e.here.to_str().unwrap();
+    let mut ctl = Ctl::new();
+    ctl.hook = Some(Box::new(|_| true));
+    let r = run(&e.spec(JobKind::Copy, true, here, &["d"], WIN), &mut ctl);
+    assert_eq!(r.outcome, OpOutcome::Cancelled);
+    assert!(said(&r, "d/a"), "{r:?}");
+}
+
+#[test]
+fn sftp_up_unanswered_rename_of_a_file_is_looked_at() {
+    let fs_ = unix(&[]);
+    let e = env(&fs_);
+    e.put("f", b"f");
+    let mut ctl = Ctl::new();
+    fs_.tree.lock().unwrap().mute_rename = Some((ctl.cancel.clone(), None));
+    let r = e.up(JobKind::Copy, &["f"], &mut ctl);
+    assert_eq!((r.copied, r.warnings.len()), (1, 0), "{r:?}");
+    assert_eq!(fs_.file("/srv/f").unwrap(), b"f");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_up_unanswered_rename_of_a_link_is_read_back() {
+    for (theirs, copied) in [(None, 1), (Some("elsewhere"), 0)] {
+        let fs_ = unix(&[]);
+        let e = env(&fs_);
+        std::os::unix::fs::symlink("mine", e.here.join("l")).unwrap();
+        let mut ctl = Ctl::new();
+        fs_.tree.lock().unwrap().mute_rename = Some((ctl.cancel.clone(), theirs));
+        // (a copy: the Esc that ended the wait keeps a move's source anyway)
+        let r = e.up(JobKind::Copy, &["l"], &mut ctl);
+        assert_eq!(r.copied, copied, "{theirs:?} {r:?}");
+    }
+}
+
+#[test]
+fn sftp_listing_that_took_too_long_is_not_called_too_many() {
+    let fs_ = unix(&[("/srv/d/f", file("f"))]);
+    let e = env(&fs_);
+    crate::sftp::LIST_TIME_OF_TEST.set(Some(std::time::Duration::ZERO));
+    let r = e.down(JobKind::Copy, &["d"], &mut Ctl::new());
+    crate::sftp::LIST_TIME_OF_TEST.set(None);
+    assert!(said(&r, "목록을 읽는 데 너무 오래 걸림"), "{r:?}");
+}
+
+#[test]
+fn sftp_up_folder_the_server_refuses_to_make() {
+    let fs_ = unix(&[]);
+    fs_.tree.lock().unwrap().denied.push("/srv/d".into());
+    let e = env(&fs_);
+    e.put("d/f", b"f");
+    let r = e.up(JobKind::Move, &["d"], &mut Ctl::new());
+    assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+    assert!(e.here.join("d/f").exists());
+    assert!(fs_.asked(6).is_empty());
+}
+
+#[test]
+fn sftp_up_times_the_server_refuses_to_set_are_a_warning() {
+    let fs_ = unix(&[]);
+    fs_.tree.lock().unwrap().no_setstat = true;
+    let e = env(&fs_);
+    e.put("d/f", b"f");
+    let r = e.up(JobKind::Copy, &["d"], &mut Ctl::new());
+    done(&r);
+    assert_eq!(fs_.file("/srv/d/f").unwrap(), b"f");
+    assert!(said(&r, "옮기지 못함"), "{r:?}");
+}
+
+#[test]
+fn sftp_down_cut_or_hung_places_nothing_and_keeps_the_source() {
+    for hang in [false, true] {
+        let fs_ = unix(&[("/srv/f", Node::File(vec![7; 2_000_000]))]);
+        {
+            let mut tree = fs_.tree.lock().unwrap();
+            if hang {
+                tree.hang_read = Some(1);
+            } else {
+                tree.cut_read = Some(1);
+            }
+        }
+        let e = env(&fs_);
+        let mut ctl = Ctl::new();
+        if hang {
+            ctl.hook = Some(Box::new(|_| true));
+        }
+        let r = e.down(JobKind::Move, &["f"], &mut ctl);
+        if hang {
+            assert_eq!(r.outcome, OpOutcome::Cancelled, "{r:?}");
+        } else {
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+        }
+        assert!(e.listing().is_empty() && fs_.asked(13).is_empty());
+        assert!(fs_.file("/srv/f").is_some());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_up_move_from_a_folder_that_takes_no_marker_sends_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fs_ = unix(&[]);
+    let e = env(&fs_);
+    e.put("f", b"f");
+    let mode = |m| fs::set_permissions(&e.here, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    // (root writes anywhere)
+    if fs::write(e.here.join("probe"), "").is_ok() {
+        mode(0o700);
+        return;
+    }
+    let r = e.up(JobKind::Move, &["f"], &mut Ctl::new());
+    mode(0o700);
+    assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+    assert!(
+        fs_.node("/srv/f").is_none() && fs_.asked(6).is_empty(),
+        "{r:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn sftp_open_to_send_refuses_a_link() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("f");
+    fs::write(&file, "f").unwrap();
+    assert!(open_plain(&file).is_ok());
+    let link = t.path().join("l");
+    // making one takes developer mode or an administrator
+    if std::os::windows::fs::symlink_file(&file, &link).is_err() {
+        eprintln!("skipped: no symlink");
+        return;
+    }
+    assert!(open_plain(&link).is_err());
+}
+
+#[test]
+fn sftp_cancelled_upload_names_the_item_that_could_not_be_planned() {
+    let fs_ = unix(&[]);
+    let e = env(&fs_);
+    e.put("a", &vec![7; 2_000_000]);
+    e.put("b/1", b"1");
+    e.put("b/2", b"2");
+    let mut ctl = Ctl::new();
+    ctl.hook = Some(Box::new(|_| true));
+    LIMIT.set(2);
+    let r = e.up(JobKind::Copy, &["a", "b"], &mut ctl);
+    LIMIT.set(200_000);
+    assert_eq!(r.outcome, OpOutcome::Cancelled);
+    let want = format!(
+        "{}: 항목이 너무 많음",
+        crate::platform::shown(&e.here.join("b"))
+    );
+    assert!(r.warnings.contains(&want), "{r:?}");
 }

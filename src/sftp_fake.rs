@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{PipeReader, PipeWriter, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,6 +45,22 @@ pub struct Tree {
     /// Another program makes this file as the first handle is closed.
     pub appears: Option<String>,
     writes: usize,
+    /// Names are found whatever their letter case (Windows).
+    pub folds: bool,
+    /// The server says no size of these.
+    pub no_size: Vec<String>,
+    /// These say their real size once they have been read from.
+    pub grown: Vec<String>,
+    /// End the connection, or stop answering, at this READ.
+    pub cut_read: Option<usize>,
+    pub hang_read: Option<usize>,
+    pub no_setstat: bool,
+    /// The next rename is not answered; the flag is set. With a text,
+    /// somebody else's link to it stands at the new name instead.
+    pub mute_rename: Option<(Arc<AtomicBool>, Option<&'static str>)>,
+    reads: usize,
+    /// The server says no times of these.
+    pub no_times: Vec<String>,
 }
 
 pub const MTIME: u32 = 3000;
@@ -107,6 +124,16 @@ fn through(tree: &Tree, path: &str) -> String {
         }
     }
     if at.is_empty() { "/".into() } else { at }
+}
+
+/// The name the server has for `at`, where case does not tell names apart.
+fn folded(tree: &Tree, at: String) -> String {
+    if !tree.folds || tree.nodes.contains_key(&at) {
+        return at;
+    }
+    let want = at.to_lowercase();
+    let found = tree.nodes.keys().find(|k| k.to_lowercase() == want);
+    found.cloned().unwrap_or(at)
 }
 
 /// `at`, a link or junction in the last place followed.
@@ -235,11 +262,26 @@ impl FakeFs {
                         continue;
                     }
                 }
+                if kind == 5 {
+                    let n = tree.reads;
+                    tree.reads += 1;
+                    if tree.cut_read.is_some_and(|at| n >= at) {
+                        tree.cut = true;
+                        return;
+                    }
+                    if tree.hang_read.is_some_and(|at| n >= at) {
+                        continue;
+                    }
+                }
                 drop(tree);
                 self.answer(kind, id, b, &mut handles, &mut next)
             };
             let mut framed = Vec::new();
             put_str(&mut framed, &reply);
+            // an empty answer: none is sent
+            if reply.is_empty() {
+                continue;
+            }
             if to.write_all(&framed).is_err() {
                 return;
             }
@@ -289,7 +331,7 @@ impl FakeFs {
         let dotted = if path == "." {
             self.home.to_string()
         } else {
-            through(&tree, &normal(&path))
+            folded(&tree, through(&tree, &normal(&path)))
         };
         let follow = target;
         let attrs = |tree: &Tree, at: &str| -> Option<Vec<u8>> {
@@ -306,9 +348,17 @@ impl FakeFs {
                 .get(at)
                 .map_or(mode, |m| mode & 0o170000 | m & 0o7777);
             let mtime = tree.times.get(at).copied().unwrap_or(MTIME);
-            let mut v = 0x0f_u32.to_be_bytes().to_vec();
-            v.extend_from_slice(&size.to_be_bytes());
-            for n in [1000, 1001, mode, 2000, mtime] {
+            let sized = !tree.no_size.iter().any(|p| p == at);
+            let timed = !tree.no_times.iter().any(|p| p == at);
+            let flags: u32 = 0x0f & if sized { !0 } else { !1 } & if timed { !0 } else { !8 };
+            let mut v = flags.to_be_bytes().to_vec();
+            if sized {
+                v.extend_from_slice(&size.to_be_bytes());
+            }
+            for n in [1000, 1001, mode] {
+                v.extend_from_slice(&n.to_be_bytes());
+            }
+            for n in [2000, mtime].iter().filter(|_| timed) {
                 v.extend_from_slice(&n.to_be_bytes());
             }
             Some(v)
@@ -441,6 +491,9 @@ impl FakeFs {
             5 => {
                 let offset = usize::try_from(b.u64()).unwrap_or(usize::MAX);
                 let len = b.u32() as usize;
+                if tree.grown.contains(&path) {
+                    tree.claimed.remove(&path);
+                }
                 match tree.nodes.get(&path) {
                     Some(Node::File(d)) if offset < d.len() => {
                         let n = len.min(self.short).min(d.len() - offset);
@@ -474,6 +527,7 @@ impl FakeFs {
                 }
             }
             // setstat, fsetstat
+            9 | 10 if tree.no_setstat => status(3),
             9 | 10 => {
                 let at = if kind == 9 { dotted } else { path };
                 let flags = b.u32();
@@ -539,6 +593,12 @@ impl FakeFs {
                 let Some(node) = tree.nodes.remove(&dotted) else {
                     return status(2);
                 };
+                let muted = tree.mute_rename.take();
+                if let Some((flag, Some(theirs))) = &muted {
+                    tree.nodes.insert(to, Node::Link(theirs));
+                    flag.store(true, Ordering::SeqCst);
+                    return Vec::new();
+                }
                 if let Some(m) = tree.modes.remove(&dotted) {
                     tree.modes.insert(to.clone(), m);
                 }
@@ -546,7 +606,13 @@ impl FakeFs {
                     tree.times.insert(to.clone(), m);
                 }
                 tree.nodes.insert(to, node);
-                status(0)
+                match muted {
+                    Some((flag, _)) => {
+                        flag.store(true, Ordering::SeqCst);
+                        Vec::new()
+                    }
+                    None => status(0),
+                }
             }
             // symlink, in OpenSSH's order: the target, then the link
             20 => {
