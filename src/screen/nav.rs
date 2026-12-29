@@ -8,9 +8,9 @@ use super::*;
 
 /// Columns inside the box from which on there is a list beside the table.
 const LISTED: u16 = 60;
-/// The list takes at least and at most this many columns, and no more than a
-/// third of the box.
-const LIST_WIDTH: Range<usize> = 14..36;
+/// The list takes at most this many columns, and no more than a third of the
+/// box.
+const LIST_MOST: usize = 36;
 
 /// One of the sets of keys that Tab goes through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub(super) struct Nav {
     /// Never empty.
     sets: Vec<Set>,
     set: usize,
+    /// How many entries of each set the search finds; empty without one.
+    found: Vec<usize>,
     /// The section shown, counted in the set without the search; `None` is
     /// all of them.
     topic: Option<usize>,
@@ -45,6 +47,7 @@ impl Nav {
         Self {
             sets,
             set: 0,
+            found: Vec::new(),
             topic: None,
             on_list: true,
             listed: true,
@@ -62,8 +65,17 @@ impl Nav {
         self.topic
     }
 
-    /// Everything that `query` leaves, from its start: the arrows go over
-    /// the matches, without a search over the topics.
+    /// Count what `query` finds in each set.
+    pub(super) fn count(&mut self, query: &str) {
+        self.found.clear();
+        if !query.is_empty() {
+            let found = |s: &Set| help_table::filter(&s.sections, query).1;
+            self.found = self.sets.iter().map(found).collect();
+        }
+    }
+
+    /// Back to all topics. The arrows go over what `query` finds, and without
+    /// a search through the list.
     pub(super) fn start(&mut self, query: &str) {
         self.topic = None;
         self.on_list = query.is_empty();
@@ -76,9 +88,10 @@ impl Nav {
     }
 
     /// Where Tab goes.
-    fn other(&self) -> Option<&Set> {
+    fn other(&self) -> Option<(usize, &Set)> {
         let next = (self.set + 1) % self.sets.len().max(1);
-        self.sets.get(next).filter(|_| next != self.set)
+        let set = self.sets.get(next).filter(|_| next != self.set)?;
+        Some((next, set))
     }
 
     fn list_has_keys(&self) -> bool {
@@ -112,16 +125,19 @@ impl TextScreen {
 
     /// Tab: the other keys, with the same search.
     pub(super) fn next_set(&mut self) {
-        let Some(nav) = self.nav.as_mut().filter(|n| n.other().is_some()) else {
+        let Some(nav) = self.nav.as_mut() else {
             return;
         };
-        nav.set = (nav.set + 1) % nav.sets.len();
+        let Some((next, _)) = nav.other() else {
+            return;
+        };
+        nav.set = next;
         self.lines = help_table::to_lines(nav.sections());
         self.refilter();
     }
 
     /// Enter goes from the list into the table.
-    pub(super) fn enter_enters(&self) -> bool {
+    pub(super) fn enter_goes_in(&self) -> bool {
         self.nav.as_ref().is_some_and(Nav::list_has_keys)
     }
 
@@ -164,17 +180,14 @@ impl TextScreen {
         }
     }
 
-    /// The table that has the arrows has a cursor, and it is in view.
+    /// The table that has the arrows gets a cursor, and it is in view.
     pub(super) fn settle_cursor(&mut self) {
         if self.nav.as_ref().is_none_or(Nav::list_has_keys) {
             return;
         }
         match self.cursor() {
             Some(_) => self.show_cursor(),
-            None => {
-                let first = self.entry_from(self.scroll);
-                self.set_cursor(first);
-            }
+            None => self.cursor_near(self.scroll),
         }
     }
 
@@ -225,7 +238,7 @@ impl TextScreen {
     pub(super) fn go(&mut self, action: Action) {
         let on_list = self.nav.as_ref().is_some_and(Nav::list_has_keys);
         if let Some(nav) = self.nav.as_mut().filter(|n| !n.listed) {
-            // (a list that comes with a wider window does not take them)
+            // (they are in the table, also when a wider box brings the list)
             nav.on_list = false;
         }
         match action {
@@ -245,18 +258,26 @@ impl TextScreen {
             Action::CursorDown => self.go_entry(true),
             Action::Home => {
                 self.scroll = 0;
-                let first = self.entry_from(0);
-                self.set_cursor(first);
+                let first = self.page.iter().find_map(|l| l.pairs.first());
+                self.cursor_at_end(first.map(|p| p.0));
             }
             Action::End => {
                 self.scroll = self.max_scroll();
                 // (in the last line, that of its last column)
                 let last = self.page.iter().rev().find_map(|l| l.pairs.last());
-                let last = last.map(|p| p.0);
-                self.set_cursor(last);
+                self.cursor_at_end(last.map(|p| p.0));
             }
             _ => {}
         }
+    }
+
+    /// The cursor onto the first or last entry, unless notes keep it out of
+    /// view.
+    fn cursor_at_end(&mut self, row: Option<usize>) {
+        let view = self.view();
+        let place = row.and_then(|r| self.place(r));
+        let seen = place.is_some_and(|(l, _)| l.start < view.end && l.end > view.start);
+        self.set_cursor(row.filter(|_| seen));
     }
 
     fn go_topic(&mut self, action: Action) {
@@ -312,7 +333,9 @@ impl TextScreen {
         let next = match at {
             Some((lines, _)) if down => self.entry_from(lines.end),
             Some((lines, _)) => self.entry_above(lines.start),
-            None => self.entry_from(self.scroll),
+            // (only notes in view)
+            None if down => self.entry_from(self.scroll),
+            None => self.entry_above(self.scroll),
         };
         match next {
             Some(row) => {
@@ -342,7 +365,8 @@ impl TextScreen {
                     };
                     next.map(|p| p.0)
                 };
-                // (a column may end a line above the one before it)
+                // (from a last line without one, to the end of the shorter
+                // column beside)
                 self.page[..=lines.start]
                     .iter()
                     .rev()
@@ -363,8 +387,9 @@ impl TextScreen {
         }
     }
 
-    /// A page up or down. A cursor in the table goes along, and where the
-    /// page does not turn any more, to its first or last entry.
+    /// A page up or down. A cursor in the table goes along: to the entry in
+    /// view that is nearest to where it would be, and where the page does not
+    /// turn any more, to the first or last of them.
     fn turn_page(&mut self, down: bool, on_list: bool) {
         let was = self.scroll;
         let page = self.rows.max(1);
@@ -375,27 +400,19 @@ impl TextScreen {
         if on_list {
             return;
         }
-        let turned = self.scroll.abs_diff(was);
         let at = self.cursor().and_then(|row| self.place(row));
         let at = at.map_or(was, |(lines, _)| lines.start);
-        let next = match (down, turned) {
-            (true, 0) => self.entry_above(self.page.len()),
-            (false, 0) => self.entry_from(0),
-            _ => {
-                let to = match down {
-                    true => at + turned,
-                    false => at.saturating_sub(turned),
-                };
-                self.entry_from(to).or_else(|| self.entry_above(to))
-            }
+        let to = match (down, self.scroll.abs_diff(was)) {
+            (true, 0) => self.page.len(),
+            (false, 0) => 0,
+            (true, turned) => at + turned,
+            (false, turned) => at.saturating_sub(turned),
         };
-        if let Some(nav) = self.nav.as_mut().filter(|_| next.is_some()) {
-            nav.cursor = next;
-        }
-        self.show_cursor();
+        self.cursor_near(to);
     }
 
-    /// The wheel over the table: it turns, whoever has the arrows.
+    /// The wheel over the table: it turns, whoever has the arrows. A cursor
+    /// that would leave the view goes to the entry nearest to it.
     pub fn roll(&mut self, down: bool) -> bool {
         if self.nav.is_none() {
             return false;
@@ -404,28 +421,40 @@ impl TextScreen {
             true => (self.scroll + 1).min(self.max_scroll()),
             false => self.scroll.saturating_sub(1),
         };
-        // (a cursor that goes out of view comes along)
-        let in_table = self.nav.as_ref().is_some_and(|n| !n.list_has_keys());
         let at = self.cursor().and_then(|row| self.place(row));
-        if let Some((lines, _)) = at.filter(|_| in_table) {
-            let view = self.scroll..self.scroll + self.rows;
-            let whole = |row: &usize| {
-                self.place(*row)
-                    .is_some_and(|(l, _)| l.start >= view.start && l.end <= view.end)
-            };
-            let mut seen = view.clone().filter_map(|y| self.entry_on(y)).filter(whole);
-            let next = if lines.start < view.start {
-                seen.next()
-            } else if lines.end > view.end {
-                seen.next_back()
-            } else {
-                None
-            };
-            if let Some(nav) = self.nav.as_mut().filter(|_| next.is_some()) {
-                nav.cursor = next;
-            }
+        let view = self.view();
+        let whole = at
+            .as_ref()
+            .is_some_and(|(l, _)| l.start >= view.start && l.end <= view.end);
+        if !whole && self.nav.as_ref().is_some_and(|n| !n.list_has_keys()) {
+            self.cursor_near(at.map_or(view.start, |(lines, _)| lines.start));
         }
         true
+    }
+
+    /// The lines of the page that are on the screen.
+    fn view(&self) -> Range<usize> {
+        self.scroll..(self.scroll + self.rows).min(self.page.len())
+    }
+
+    /// The cursor onto the entry in view nearest to line `y`: one that is
+    /// seen whole, or else one that is seen in part. Among nothing but notes
+    /// there is no cursor.
+    fn cursor_near(&mut self, y: usize) {
+        let view = self.view();
+        let seen: Vec<(usize, Range<usize>)> = view
+            .clone()
+            .filter_map(|y| self.entry_on(y))
+            .filter_map(|row| Some((row, self.place(row)?.0)))
+            .collect();
+        let near = |of: &&(usize, Range<usize>)| of.1.start.abs_diff(y);
+        let whole = |of: &&(usize, Range<usize>)| of.1.start >= view.start && of.1.end <= view.end;
+        let next = seen.iter().filter(whole).min_by_key(near);
+        let next = next.or(seen.iter().min_by_key(near)).map(|of| of.0);
+        // (the column stays the one the cursor came from)
+        if let Some(nav) = self.nav.as_mut() {
+            nav.cursor = next;
+        }
     }
 
     /// Draw the tabs and the list where there is room, and say what is left
@@ -439,14 +468,13 @@ impl TextScreen {
         theme: &Theme,
     ) -> Rect {
         let id = self.id();
-        let query = self.query.clone();
         let topics = self.topics();
         let Some(nav) = self.nav.as_mut() else {
             return inner;
         };
         if nav.other().is_some() && inner.height > 4 {
             let row = Rect { height: 1, ..inner };
-            tabs(frame, row, nav, &query, id, base, accent);
+            tabs(frame, row, nav, id, base, accent);
             inner.y += 1;
             inner.height -= 1;
         }
@@ -457,8 +485,8 @@ impl TextScreen {
         if !nav.listed {
             return inner;
         }
-        let most = LIST_WIDTH.end.min(usize::from(inner.width) / 3);
-        let width = widest.clamp(LIST_WIDTH.start, most) as u16;
+        let most = LIST_MOST.min(usize::from(inner.width) / 3);
+        let width = widest.min(most) as u16;
         let list = Rect {
             width,
             height: inner.height - 1,
@@ -537,7 +565,7 @@ impl TextScreen {
                 keys.push(t("← 주제로", "← topics").into());
             }
         }
-        if let Some(other) = nav.and_then(Nav::other) {
+        if let Some((_, other)) = nav.and_then(Nav::other) {
             keys.push(format!("Tab {}", other.name));
         }
         if self.query.is_empty() {
@@ -552,12 +580,12 @@ impl TextScreen {
     }
 
     /// What stands in the table when nothing in it matches.
-    pub(super) fn nothing(&self) -> String {
+    pub(super) fn no_match_text(&self) -> String {
         let none = t("일치하는 항목 없음", "No matches");
         let others = self.nav.as_ref().and_then(|nav| {
-            let set = nav.other()?;
-            let n = help_table::filter(&set.sections, &self.query).1;
-            (n > 0).then(|| crate::tr!("Tab: {}에 {n}개", "Tab: {n} in {}", set.name))
+            let (at, set) = nav.other()?;
+            let n = nav.found.get(at).filter(|&&n| n > 0)?;
+            Some(crate::tr!("Tab: {}에 {n}개", "Tab: {n} in {}", set.name))
         });
         match others {
             Some(others) => format!("{none} · {others}"),
@@ -573,12 +601,12 @@ impl TextScreen {
 
 /// The names of the sets, the one shown in brackets; with a search, how many
 /// match in each.
-fn tabs(frame: &mut Frame, row: Rect, nav: &Nav, query: &str, id: u64, base: Style, accent: Style) {
+fn tabs(frame: &mut Frame, row: Rect, nav: &Nav, id: u64, base: Style, accent: Style) {
     let mut x = row.x + 1;
     for (i, set) in nav.sets.iter().enumerate() {
         let mut name = set.name.clone();
-        if !query.is_empty() {
-            name += &format!(" {}", help_table::filter(&set.sections, query).1);
+        if let Some(n) = nav.found.get(i) {
+            name += &format!(" {n}");
         }
         let (text, style) = match i == nav.set {
             true => (format!("[{name}]"), accent.add_modifier(Modifier::BOLD)),
@@ -658,6 +686,13 @@ impl TextScreen {
         }
         self.set_cursor(Some(row));
         self.show_cursor();
+    }
+
+    pub(crate) fn cursor_touches_view(&self) -> bool {
+        let place = self.cursor().and_then(|row| self.place(row));
+        place.is_some_and(|(lines, _)| {
+            lines.start < self.scroll + self.rows && lines.end > self.scroll
+        })
     }
 
     pub(crate) fn cursor_in_view(&self) -> bool {

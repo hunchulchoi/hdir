@@ -146,10 +146,10 @@ impl App {
     ) -> Vec<screen::Set> {
         keys.extend(self.hangul_help());
         let mut sets = vec![(crate::i18n::t("일반 단축키", "Keys").to_string(), keys)];
-        if let Some(lead) = self.settings.leader.keys.first() {
+        let lead = self.settings.leader.keys.first();
+        if let Some(lead) = lead.filter(|_| !leader.is_empty()) {
             sets.push((crate::tr!("{lead} 단축키", "{lead} keys"), leader));
         }
-        sets.retain(|(_, sections)| !sections.is_empty());
         let set = |(name, mut sections): (String, Vec<_>)| {
             screen::explain_dim(&mut sections);
             screen::Set { name, sections }

@@ -203,6 +203,9 @@ impl TextScreen {
     }
 
     fn filter(&mut self) {
+        if let Some(nav) = self.nav.as_mut() {
+            nav.count(&self.query);
+        }
         self.filtered = (!self.query.is_empty()).then(|| {
             let (mut sections, mut from, mut matches) = (Vec::new(), Vec::new(), 0);
             for (i, section) in self.sections().iter().enumerate() {
@@ -269,6 +272,8 @@ impl TextScreen {
                 let at = self.page.iter().position(|l| l.rows.contains(&top));
                 self.scroll = at.unwrap_or(0);
             }
+            // (its column is another one)
+            self.set_cursor(self.cursor());
         }
         self.scroll = self.scroll.min(self.max_scroll());
         if sized || self.cursor().is_none() {
@@ -401,7 +406,7 @@ impl TextScreen {
                     HelpOutcome::Close
                 };
             }
-            KeyCode::Enter if self.enter_enters() => {
+            KeyCode::Enter if self.enter_goes_in() => {
                 self.apply(Action::ScrollRight);
                 return HelpOutcome::Stay;
             }
@@ -603,7 +608,7 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let w = usize::from(body.width);
     screen.resize(w, body.height.into());
     let lines = if screen.on_page().is_empty() {
-        vec![Line::styled(fit_width(&screen.nothing(), w), base)]
+        vec![Line::styled(fit_width(&screen.no_match_text(), w), base)]
     } else {
         table_lines(screen, base, accent, theme)
     };

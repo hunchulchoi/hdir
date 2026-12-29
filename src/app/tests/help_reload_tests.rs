@@ -85,10 +85,12 @@ fn hreload_the_help_keeps_its_scroll_and_search() {
         press(&mut app, KeyCode::Char(c));
     }
     shot(&mut app, 80, 14);
-    while page(&app).scroll == 0 {
+    for _ in 0..12 {
         press(&mut app, KeyCode::Down);
     }
     let before = shot(&mut app, 80, 14);
+    assert!(page(&app).scroll > 0);
+    let below = table_line(&mut app, 3);
     assert!(!before.contains("Ctrl+J"));
     let (at, matches) = (page(&app).entry(), page(&app).match_count());
     land(&mut app, &cfg, tx, REBOUND);
@@ -96,8 +98,7 @@ fn hreload_the_help_keeps_its_scroll_and_search() {
     assert_eq!(page(&app).match_count(), matches);
     assert_eq!(page(&app).entry(), at, "the same entry has the cursor");
     // the rows under the rebound one stay where they were on the screen
-    let seen = shot(&mut app, 80, 14);
-    assert_eq!(seen.lines().nth(5), before.lines().nth(5), "{seen}");
+    assert_eq!(table_line(&mut app, 3), below);
     // and the box draws the new key where the action is listed now
     press(&mut app, KeyCode::Home);
     assert!((0..200).any(|_| {

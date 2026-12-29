@@ -115,11 +115,15 @@ fn the_help_scrolls_the_filtered_list_with_the_arrow_keys() {
     press(&mut app, KeyCode::F(1));
     type_text(&mut app, "a");
     draw_text(&mut app, 80, 12);
-    for _ in 0..12 {
+    // from match to match, and the page goes along
+    let s = app.screen.as_ref().unwrap();
+    let matches = s.entries();
+    assert_eq!(s.cursor_at(), matches.first().copied());
+    for want in &matches[1..=12] {
         press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen.as_ref().unwrap().cursor_at(), Some(*want));
     }
-    let at = app.screen.as_ref().unwrap().scroll;
-    assert!((1..12).contains(&at), "{at}: with the cursor");
+    assert!(app.screen.as_ref().unwrap().scroll > 0);
     press(&mut app, KeyCode::End);
     // by drawn lines: the box's bottom border says "last/total"
     let end = app.screen.as_ref().unwrap().scroll;
