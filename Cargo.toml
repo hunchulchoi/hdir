@@ -59,6 +59,11 @@ notify = "8.2.2"
 # Native window front end (`hdir-gui`). Off by default so the TUI build stays small.
 gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph", "dep:ttf-parser", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
+# a copy of it plays the new version: it has a `main` of its own
+[[test]]
+name = "hand_over"
+harness = false
+
 [[bin]]
 name = "hdir-gui"
 path = "src/bin/hdir-gui.rs"

@@ -291,6 +291,19 @@ impl App {
             self.favorites_digit(c as usize - '0' as usize);
             return;
         }
+        let of_server = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::ServerPlaces(_))
+        );
+        if of_server
+            && let KeyCode::Char(c @ '1'..='9') = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.server_places_digit(c as usize - '0' as usize);
+            return;
+        }
         match self.settings.keymap.lookup(Context::Menu, &key) {
             Some(action) => self.menu_action(action),
             None if in_favorites => {
@@ -351,6 +364,30 @@ impl App {
                     }
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
+                }
+                return;
+            }
+            MenuKind::ServerPlaces(_) => {
+                match event {
+                    MenuEvent::Chosen(row) => self.choose_server_place(row),
+                    MenuEvent::Cancelled => self.menu = None,
+                    MenuEvent::Moved => {}
+                    MenuEvent::Delete(_) => self.say_server_places_stay(),
+                    MenuEvent::None => {
+                        let changes = matches!(
+                            action,
+                            Action::Rename
+                                | Action::AddLabeled
+                                | Action::AddPair
+                                | Action::AddPairLabeled
+                                | Action::ItemUp
+                                | Action::ItemDown
+                                | Action::Separator
+                        );
+                        if changes {
+                            self.say_server_places_stay();
+                        }
+                    }
                 }
                 return;
             }

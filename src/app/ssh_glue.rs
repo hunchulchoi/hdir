@@ -418,6 +418,7 @@ impl App {
         } else {
             crate::tr!("{name} 연결됨", "{name} connected")
         });
+        self.read_server_home(&est.session);
         self.panels[idx].set_location(Location::Remote(est.session), est.start);
         self.active = idx;
         self.reload_panel(idx, None);
@@ -555,11 +556,30 @@ impl App {
     }
 
     /// Theme used to draw panel `idx`: remote panels follow their server's
-    /// theme rule, everything else the current mode's theme.
+    /// theme rule, or the theme hdir has on the server, everything else the
+    /// current mode's theme.
     pub fn panel_theme(&self, idx: usize) -> Theme {
-        let Some(sess) = self.panels[idx].location.session() else {
-            return self.theme.clone();
+        let t = match (self.chosen_theme(idx), self.theme_of_server(idx)) {
+            (Some(name), _) if name == self.settings.config.theme.name_for(self.mode) => {
+                return self.theme.clone();
+            }
+            (Some(name), _) => theme::resolve(&name, &self.settings.user_themes).0,
+            (None, Some(theirs)) => theirs.clone(),
+            (None, None) => return self.theme.clone(),
         };
+        if self.truecolor { t } else { t.to_256() }
+    }
+
+    /// The theme that came from the server of panel `idx`, where it is used:
+    /// for the panel, never for what is around it.
+    pub(super) fn theme_of_server(&self, idx: usize) -> Option<&Theme> {
+        let theirs = self.server_home(idx)?.theme(self.mode)?;
+        self.chosen_theme(idx).is_none().then_some(theirs)
+    }
+
+    /// The name of the theme the person set for the server of panel `idx`.
+    fn chosen_theme(&self, idx: usize) -> Option<String> {
+        let sess = self.panels[idx].location.session()?;
         // (opened with options: the theme is that of the server's own name)
         let own = |c: &servers::ServerConfig| c.name.as_ref() == Some(&sess.name);
         let name = match cmdline::parse_ssh_line(&sess.name) {
@@ -574,12 +594,6 @@ impl App {
             theme: None,
             from_ssh_config: false,
         };
-        let global = self.settings.config.theme.name_for(self.mode);
-        let name = servers::theme_for(&server, &self.settings.config.servers, global);
-        if name == global {
-            return self.theme.clone();
-        }
-        let (t, _) = theme::resolve(&name, &self.settings.user_themes);
-        if self.truecolor { t } else { t.to_256() }
+        servers::own_theme_for(&server, &self.settings.config.servers)
     }
 }
