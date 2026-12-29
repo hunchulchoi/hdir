@@ -203,3 +203,18 @@ fn an_installed_plugin_that_was_withdrawn_is_told_of_on_update() {
     let next = e.bundle(6, &[gone]);
     said(&e.update(&next, None, false), &["철회됨", "leaks"]);
 }
+
+#[test]
+fn a_plugin_whose_folder_is_gone_is_told_once_and_forgotten() {
+    let e = env();
+    let from = e.bundle(5, &[plugin("a", "1"), plugin("b", "1")]);
+    assert_eq!(e.install(&from, "a").code, 0);
+    assert_eq!(e.install(&from, "b").code, 0);
+    fs::remove_dir_all(e.config.join("plugins/a")).unwrap();
+    let o = e.update(&from, None, false);
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(&o, &["a: ", "기록에서 지움"]);
+    let o = e.update(&from, None, false);
+    assert!(!o.err.contains("기록에서 지움"), "{}", o.err);
+    assert_eq!(e.update(&from, Some("a"), false).code, 1);
+}

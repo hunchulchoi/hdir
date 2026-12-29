@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::plugin::registry::{SOURCE, Status, status};
 use crate::plugin::testkit::{Fake, folder, plugin};
-use crate::plugin::{approval, find, trust};
+use crate::plugin::{approval, find, run, trust};
 
 const HDIR: Version = Version(0, 1, 48);
 
@@ -275,10 +275,10 @@ fn a_failed_swap_puts_the_old_one_back() {
         true => Err(io::Error::other("no")),
         false => fs::rename(from, to),
     };
-    assert!(swap(&new, &dest, &old, failing).is_err());
+    assert!(swap(&new, &dest, &old, 1, failing).is_err());
     assert_eq!(fs::read_to_string(dest.join("f")).unwrap(), "old");
     assert!(!old.exists());
-    swap(&new, &dest, &old, |a: &Path, b: &Path| fs::rename(a, b)).unwrap();
+    swap(&new, &dest, &old, 1, |a: &Path, b: &Path| fs::rename(a, b)).unwrap();
     assert_eq!(fs::read_to_string(dest.join("f")).unwrap(), "new");
     assert_eq!(fs::read_to_string(old.join("f")).unwrap(), "old");
 }
@@ -362,4 +362,238 @@ fn the_status_follows_the_folder() {
     // and it can be installed again
     install(&e.config, &b, entry, HDIR).unwrap();
     assert_eq!(records(&e.config).unwrap().len(), 1);
+}
+
+#[test]
+fn the_new_folder_is_tried_again_before_the_old_one_goes_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [new, dest, old] = ["new", "dest", "old"].map(|n| tmp.path().join(n));
+    fs::create_dir(&new).unwrap();
+    fs::create_dir(&dest).unwrap();
+    let failures = std::cell::Cell::new(2);
+    let twice = |from: &Path, to: &Path| {
+        if from == new && failures.get() > 0 {
+            failures.set(failures.get() - 1);
+            return Err(io::Error::other("in use"));
+        }
+        fs::rename(from, to)
+    };
+    swap(&new, &dest, &old, 3, twice).unwrap();
+    assert!(dest.is_dir() && old.is_dir() && !new.exists());
+}
+
+fn unsaved(_: &Path, _: &[Record], _: Record) -> Result<(), String> {
+    Err("disk full".into())
+}
+
+#[test]
+fn an_install_whose_record_cannot_be_written_leaves_nothing() {
+    let e = env();
+    let b = e.bundle(5, &[plugin("a", "1")]);
+    let done = install_with(&e.config, &b, &b.index.entries[0], HDIR, unsaved);
+    assert_eq!(done.unwrap_err(), "disk full");
+    assert!(!e.dir().exists());
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+#[test]
+fn an_update_whose_record_cannot_be_written_puts_the_old_one_back() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    let done = update_with(&e.config, &b, entry, HDIR, false, unsaved);
+    assert_eq!(done.unwrap_err(), "disk full");
+    assert!(e.script().contains("echo 1"));
+    assert_eq!(records(&e.config).unwrap()[0].serial, 5);
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+#[test]
+fn a_second_install_waits_its_turn() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let held = fs::File::open(staging_dir(&e.config).join(".lock")).unwrap();
+    held.try_lock().unwrap();
+    let b = e.bundle(6, &[plugin("b", "1")]);
+    let why = install(&e.config, &b, &b.index.entries[0], HDIR).unwrap_err();
+    assert!(why.contains("다른 hdir"), "{why}");
+    assert!(!e.config.join("plugins/b").exists());
+    assert!(e.up(6, "2", false).is_err());
+    assert!(e.script().contains("echo 1"));
+    held.unlock().unwrap();
+}
+
+#[test]
+fn a_staging_folder_that_is_a_file_is_refused() {
+    let e = env();
+    fs::create_dir_all(&e.config).unwrap();
+    fs::write(staging_dir(&e.config), "x").unwrap();
+    assert!(e.put(5, "1").is_err());
+    assert!(!e.dir().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staging_folder_that_is_a_link_or_open_to_others_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let e = env();
+    let away = e.tmp.path().join("away");
+    fs::create_dir_all(away.join("hdir-keep")).unwrap();
+    fs::create_dir_all(&e.config).unwrap();
+    symlink(&away, staging_dir(&e.config)).unwrap();
+    assert!(e.put(5, "1").is_err());
+    assert!(away.join("hdir-keep").is_dir(), "nothing was cleared there");
+    fs::remove_file(staging_dir(&e.config)).unwrap();
+    fs::create_dir(staging_dir(&e.config)).unwrap();
+    let mode = |m| fs::Permissions::from_mode(m);
+    fs::set_permissions(staging_dir(&e.config), mode(0o777)).unwrap();
+    let why = e.put(5, "1").unwrap_err();
+    assert!(why.contains("plugin-staging"), "{why}");
+    assert!(!e.dir().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_staging_folder_is_the_user_s_alone_and_the_plugin_is_as_trust_asks() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    fs::create_dir_all(staging_dir(&e.config)).unwrap();
+    let open = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(staging_dir(&e.config), open).unwrap();
+    e.put(5, "1").unwrap();
+    let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(staging_dir(&e.config)), 0o700);
+    assert_eq!(mode(e.dir()), 0o755);
+}
+
+#[test]
+fn a_folder_moved_aside_before_is_cleared_out_of_the_way() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    fs::create_dir(staging_dir(&e.config).join("a.old")).unwrap();
+    assert!(matches!(e.up(6, "2", false), Ok(Updated::Updated(_))));
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+/// What is no folder of hdir's is neither cleared nor put back.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_the_folder_moved_aside_stops_the_update() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let away = e.tmp.path().join("away");
+    fs::create_dir(&away).unwrap();
+    let link = staging_dir(&e.config).join("a.old");
+    std::os::unix::fs::symlink(&away, &link).unwrap();
+    assert!(e.up(6, "2", false).is_err());
+    assert!(e.script().contains("echo 1"));
+    fs::remove_dir_all(e.dir()).unwrap();
+    clean_staging(&e.config);
+    assert!(!e.dir().exists() && away.is_dir());
+}
+
+/// A delete that fails after an update must not bring the old version back
+/// when the user removes the plugin.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_deleted_after_an_update_does_not_come_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    e.put(5, "1").unwrap();
+    let stuck = e.dir().join("stuck");
+    fs::create_dir(&stuck).unwrap();
+    fs::write(stuck.join("f"), "x").unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+    e.up(6, "2", true).unwrap();
+    let aside = staging_dir(&e.config).join("a.old");
+    let left = aside.exists();
+    fs::remove_dir_all(e.dir()).unwrap();
+    clean_staging(&e.config);
+    let back = e.dir().exists();
+    // (so that the temporary folder can be removed)
+    let mut stack = vec![e.tmp.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let inner = fs::read_dir(&dir).into_iter().flatten().flatten();
+        stack.extend(
+            inner
+                .filter(|i| i.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|i| i.path()),
+        );
+    }
+    assert!(!left && !back, "left {left}, back {back}");
+}
+
+#[test]
+fn a_full_or_deep_plugin_folder_counts_as_edited() {
+    for deep in [false, true] {
+        let e = env();
+        e.put(5, "1").unwrap();
+        if deep {
+            fs::create_dir_all(e.dir().join("a/b/c/d")).unwrap();
+        } else {
+            for i in 0..MAX_WALKED + 5 {
+                fs::write(e.dir().join(format!("f{i}")), "").unwrap();
+            }
+        }
+        assert!(e.up(6, "2", false).is_err(), "deep {deep}");
+        assert!(e.script().contains("echo 1"));
+    }
+}
+
+struct Nothing;
+
+impl run::Runner for Nothing {
+    fn run(
+        &self,
+        _: &run::Command,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::preview_hook::Captured, crate::preview_hook::Failed> {
+        Ok(crate::preview_hook::Captured {
+            bytes: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+/// The yes an open window keeps is the fingerprint, which does not see a file
+/// the script reads by itself.
+#[test]
+fn a_window_s_yes_does_not_outlive_an_update() {
+    let e = env();
+    let with = |serial, lib: &str| {
+        let mut p = plugin("a", "1");
+        p.files.push(("lib.sh", format!("echo {lib}\n")));
+        e.bundle(serial, &[p])
+    };
+    let b = with(5, "old");
+    install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
+    let mut job = run::Job {
+        config_dir: e.config.clone(),
+        plugin_dir: e.dir(),
+        ..run::Job::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let answer = |job: &run::Job| run::read(job, &Nothing, &cancel).answer;
+    let run::Answer::Ask { print, .. } = answer(&job) else {
+        panic!("not asked");
+    };
+    job.session = Some(print);
+    assert!(!matches!(answer(&job), run::Answer::Ask { .. }));
+    let b = with(6, "new");
+    update(&e.config, &b, &b.index.entries[0], HDIR, false).unwrap();
+    assert!(matches!(answer(&job), run::Answer::Ask { .. }));
+}
+
+#[test]
+fn an_older_plugin_format_is_named_as_such() {
+    let e = env();
+    let mut p = plugin("a", "1");
+    p.extra = json!({"plugin_api": 0});
+    let b = e.bundle(5, &[p]);
+    let entry = &b.index.entries[0];
+    assert_eq!(status(entry, 5, HDIR, Here::Absent), Status::OldFormat);
+    let why = install(&e.config, &b, entry, HDIR).unwrap_err();
+    assert!(why.contains("옛 플러그인 형식"), "{why}");
 }

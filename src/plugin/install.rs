@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ use crate::update::Version;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// A plugin folder with more in it is taken as edited without reading it all.
 const MAX_WALKED: usize = 200;
+/// How often the new folder is moved in: on Windows a scanner may hold a file
+/// that was just written.
+const TRIES: u32 = if cfg!(windows) { 5 } else { 1 };
 
 #[derive(Default, Serialize, Deserialize)]
 struct Installs {
@@ -192,6 +196,54 @@ pub fn plugin_dir(config_dir: &Path, name: &str) -> PathBuf {
     config_dir.join("plugins").join(name)
 }
 
+/// Drop the records of plugins whose folder is gone; their names.
+pub fn forget_gone(config_dir: &Path) -> Result<Vec<String>, String> {
+    if records(config_dir)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _lock = prepare(config_dir)?;
+    // (a `plugins` that leads nowhere just now says nothing of what is in it)
+    if !config_dir.join("plugins").is_dir() {
+        return Ok(Vec::new());
+    }
+    let gone = |r: &Record| {
+        fs::symlink_metadata(plugin_dir(config_dir, &r.name))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let (gone, plugin): (Vec<_>, Vec<_>) = records(config_dir)?.into_iter().partition(gone);
+    if !gone.is_empty() {
+        save_state(config_dir, &records_file(config_dir), &Installs { plugin })?;
+    }
+    Ok(gone.into_iter().map(|r| r.name).collect())
+}
+
+/// The fingerprint of a plugin that has an install record, with what the
+/// record says of its files: an update then changes it even where it changed
+/// no file the fingerprint has, and a yes an open window keeps ends with it.
+pub(super) fn with_record(config_dir: &Path, dir: &Path, print: String) -> String {
+    if dir.parent() != Some(config_dir.join("plugins").as_path()) {
+        return print;
+    }
+    let files = match records(config_dir) {
+        Ok(all) => {
+            let name = dir.file_name().unwrap_or_default();
+            match all.into_iter().find(|r| name == r.name.as_str()) {
+                Some(r) => r.files,
+                None => return print,
+            }
+        }
+        // what was installed cannot be told: ask
+        Err(_) => BTreeMap::new(),
+    };
+    let mut sha = Sha256::new();
+    sha.update(print.as_bytes());
+    for (path, hash) in files {
+        // (neither has a line end)
+        sha.update(format!("\n{path}\n{hash}").as_bytes());
+    }
+    sha.finalize_hex()
+}
+
 /// What the plugins folder has under `name`, for [`super::registry::status`].
 pub fn here<'a>(config_dir: &Path, records: &'a [Record], name: &str) -> Here<'a> {
     let dir = plugin_dir(config_dir, name);
@@ -220,30 +272,60 @@ fn folder_builder() -> fs::DirBuilder {
 
 /// 0755 or 0644, whatever the umask: what `trust` asks for.
 fn set_mode(path: &Path, exec: bool) -> Result<(), String> {
+    chmod(path, if exec { 0o755 } else { 0o644 })
+}
+
+fn chmod(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if exec { 0o755 } else { 0o644 };
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| cannot(path, e))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, exec);
+    let _ = (path, mode);
     Ok(())
+}
+
+/// `plugin-staging` is the user's alone: nothing in it is run, and nobody
+/// else may put something there that would be moved to `plugins`.
+fn own_staging(staging: &Path) -> Result<(), String> {
+    match folder_builder().create(staging) {
+        Ok(()) => chmod(staging, 0o700)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(cannot(staging, e)),
+    }
+    let meta = fs::symlink_metadata(staging).map_err(|e| cannot(staging, e))?;
+    if !meta.is_dir() {
+        return Err(cannot(staging, t("폴더가 아님", "not a folder")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: a plain syscall
+        let own = unsafe { libc::geteuid() };
+        if super::trust::exposed((meta.uid(), meta.gid()), meta.mode(), own).is_some() {
+            return Err(cannot(
+                staging,
+                t(
+                    "주인이 다르거나 남이 쓸 수 있어 쓰지 않음",
+                    "another's, or others can write it, not used",
+                ),
+            ));
+        }
+    }
+    chmod(staging, 0o700)
 }
 
 /// The folders there are to be, and this hdir alone in them.
 fn prepare(config_dir: &Path) -> Result<FileLock, String> {
     crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, why))?;
     let staging = staging_dir(config_dir);
-    for dir in [&staging, &config_dir.join("plugins")] {
-        match folder_builder().create(dir) {
-            Ok(()) => set_mode(dir, true)?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(cannot(dir, e)),
-        }
-    }
-    if !fs::symlink_metadata(&staging).is_ok_and(|m| m.is_dir()) {
-        return Err(cannot(&staging, t("폴더가 아님", "not a folder")));
+    own_staging(&staging)?;
+    let plugins = config_dir.join("plugins");
+    match folder_builder().create(&plugins) {
+        Ok(()) => set_mode(&plugins, true)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(cannot(&plugins, e)),
     }
     let path = staging.join(".lock");
     let file = fs::OpenOptions::new()
@@ -273,6 +355,13 @@ fn usable(entry: &Entry, hdir: Version) -> Result<(), String> {
             "{name}: withdrawn ({why})"
         ));
     }
+    if entry.old_format() {
+        let api = entry.plugin_api;
+        return Err(crate::tr!(
+            "{name}: 옛 플러그인 형식 (api = {api})",
+            "{name}: an older plugin format (api = {api})"
+        ));
+    }
     if entry.needs_newer(hdir) {
         return Err(crate::tr!(
             "{name}: 더 새 hdir가 필요함",
@@ -291,7 +380,8 @@ fn stage(config_dir: &Path, bundle: &Bundle, entry: &Entry) -> Result<tempfile::
         .prefix("hdir-")
         .tempdir_in(&staging)
         .map_err(|e| cannot(&staging, e))?;
-    set_mode(tmp.path(), true)?;
+    // closed until it is moved to `plugins`
+    chmod(tmp.path(), 0o700)?;
     for (f, bytes) in entry.files.iter().zip(files) {
         let mut path = tmp.path().to_path_buf();
         let mut parts = f.path.split('/').peekable();
@@ -370,6 +460,18 @@ pub fn install(
     entry: &Entry,
     hdir: Version,
 ) -> Result<Done, String> {
+    install_with(config_dir, bundle, entry, hdir, save_record)
+}
+
+type Save = fn(&Path, &[Record], Record) -> Result<(), String>;
+
+fn install_with(
+    config_dir: &Path,
+    bundle: &Bundle,
+    entry: &Entry,
+    hdir: Version,
+    save: Save,
+) -> Result<Done, String> {
     usable(entry, hdir)?;
     let _lock = prepare(config_dir)?;
     let records = records(config_dir)?;
@@ -387,12 +489,13 @@ pub fn install(
     }
     let staged = stage(config_dir, bundle, entry)?;
     approval::forget(config_dir, &dest)?;
+    set_mode(staged.path(), true)?;
     rename_noreplace(staged.path(), &dest).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => there(),
         _ => cannot(&dest, e),
     })?;
     let record = record_of(entry, bundle.index.serial);
-    if let Err(why) = save_record(config_dir, &records, record) {
+    if let Err(why) = save(config_dir, &records, record) {
         // no plugin without its record
         let _ = rename_noreplace(&dest, staged.path());
         return Err(why);
@@ -414,6 +517,17 @@ pub fn update(
     entry: &Entry,
     hdir: Version,
     overwrite: bool,
+) -> Result<Updated, String> {
+    update_with(config_dir, bundle, entry, hdir, overwrite, save_record)
+}
+
+fn update_with(
+    config_dir: &Path,
+    bundle: &Bundle,
+    entry: &Entry,
+    hdir: Version,
+    overwrite: bool,
+    save: Save,
 ) -> Result<Updated, String> {
     let _lock = prepare(config_dir)?;
     let records = records(config_dir)?;
@@ -465,15 +579,16 @@ pub fn update(
     }
     let staged = stage(config_dir, bundle, entry)?;
     approval::forget(config_dir, &dest)?;
+    set_mode(staged.path(), true)?;
     let old = staging_dir(config_dir).join(format!("{name}.old"));
-    swap(staged.path(), &dest, &old, rename_noreplace).map_err(|e| cannot(&dest, e))?;
-    if let Err(why) = save_record(config_dir, &records, record_of(entry, serial)) {
+    swap(staged.path(), &dest, &old, TRIES, rename_noreplace).map_err(|e| cannot(&dest, e))?;
+    if let Err(why) = save(config_dir, &records, record_of(entry, serial)) {
         if rename_noreplace(&dest, staged.path()).is_ok() {
             let _ = rename_noreplace(&old, &dest);
         }
         return Err(why);
     }
-    let _ = fs::remove_dir_all(&old);
+    discard(config_dir, &old);
     Ok(Updated::Updated(after(config_dir, bundle, name)))
 }
 
@@ -482,13 +597,37 @@ fn swap(
     new: &Path,
     dest: &Path,
     old: &Path,
+    tries: u32,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     rename(dest, old)?;
-    rename(new, dest).inspect_err(|_| {
+    let mut moved = rename(new, dest);
+    for _ in 1..tries {
+        if moved.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        moved = rename(new, dest);
+    }
+    moved.inspect_err(|_| {
         // (where this fails too, `clean_staging` brings it back)
         let _ = rename(old, dest);
     })
+}
+
+/// Delete a folder that was moved aside. Under another name first: one that
+/// ends in `.old` is taken for an update that was interrupted, and would be
+/// put back where its delete failed and the plugin was removed since.
+fn discard(config_dir: &Path, aside: &Path) {
+    let trash = tempfile::Builder::new()
+        .prefix("hdir-")
+        .tempdir_in(staging_dir(config_dir));
+    let moved = trash
+        .as_ref()
+        .is_ok_and(|t| rename_noreplace(aside, &t.path().join("old")).is_ok());
+    if !moved {
+        let _ = fs::remove_dir_all(aside);
+    }
 }
 
 /// Staging folders of hdir that are left over. A plugin that was moved aside
@@ -517,7 +656,9 @@ fn clean_staging(config_dir: &Path) {
                 continue;
             }
         }
-        if aside.is_some() || name.starts_with("hdir-") {
+        if aside.is_some() {
+            discard(config_dir, &path);
+        } else if name.starts_with("hdir-") {
             let _ = fs::remove_dir_all(&path);
         }
     }

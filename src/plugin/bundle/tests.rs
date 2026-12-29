@@ -320,3 +320,81 @@ fn a_file_that_is_not_as_signed_is_told_as_a_damaged_bundle() {
         }
     }
 }
+
+/// `bytes` of the file at `path` that read `from` now read `to`.
+fn patch(path: &Path, from: &[u8], to: &[u8]) {
+    let mut bytes = fs::read(path).unwrap();
+    let at: Vec<usize> = (0..=bytes.len() - from.len())
+        .filter(|&i| bytes[i..].starts_with(from))
+        .collect();
+    assert!(!at.is_empty());
+    for i in at {
+        bytes[i..i + to.len()].copy_from_slice(to);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+/// The third cannot be read at all: nothing may get that far.
+#[test]
+fn a_second_folder_with_an_index_is_refused_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    for file in ["index.json", "index.json.minisig"] {
+        let path = tmp.path().join(format!("{file}.zip"));
+        let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (i, text) in ["one", "two", "MARK"].iter().enumerate() {
+            z.start_file(format!("{i}/{file}"), stored).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        patch(&path, b"MARK", b"KRAM");
+        let why = testkit::open(&path).unwrap_err();
+        assert!(why.contains("둘 이상"), "{why}");
+    }
+}
+
+#[test]
+fn a_zip_that_unpacks_to_more_than_the_limit_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = members(5, &[plugin("a", "1")]);
+    m.push(("big".into(), vec![0; 100_000]));
+    let path = tmp.path().join("z.zip");
+    zip_of(&path, &m, |_| {});
+    let limits = Limits {
+        bytes: 50_000,
+        entries: 100,
+    };
+    assert!(fs::metadata(&path).unwrap().len() < limits.bytes);
+    let why = open_with(&path, fake_verify, limits).unwrap_err();
+    assert!(why.contains("너무 큼"), "{why}");
+}
+
+#[test]
+fn a_zip_member_twice_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = members(5, &[plugin("a", "1")]);
+    for name in ["index.json", "plugins/a/list.sh"] {
+        let same = m.iter().find(|x| x.0 == name).unwrap().1.clone();
+        let other = format!("{}_", &name[..name.len() - 1]);
+        m.push((other.clone(), same));
+        let path = tmp.path().join("t.zip");
+        zip_of(&path, &m, |_| {});
+        patch(&path, other.as_bytes(), name.as_bytes());
+        let done = testkit::open(&path).and_then(|b| read_all(&b));
+        assert!(done.is_err(), "{name}");
+        m.pop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_s_name_is_not_printed_raw() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("a\u{1b}[31m.zip");
+    fs::write(&path, "PK").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let why = testkit::open(&path).unwrap_err();
+    assert!(!why.contains('\u{1b}'), "{why:?}");
+}

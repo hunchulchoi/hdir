@@ -53,7 +53,11 @@ impl Entry {
     }
 
     pub fn needs_newer(&self, hdir: Version) -> bool {
-        self.plugin_api != API || self.min_hdir.is_some_and(|min| min > hdir)
+        self.plugin_api > API || self.min_hdir.is_some_and(|min| min > hdir)
+    }
+
+    pub fn old_format(&self) -> bool {
+        self.plugin_api < API
     }
 }
 
@@ -121,6 +125,8 @@ pub enum Status {
     Own,
     Withdrawn,
     NeedsNewer,
+    /// Written for a `plugin.toml` this hdir no longer reads.
+    OldFormat,
 }
 
 /// `serial` is that of the index the entry is from.
@@ -129,6 +135,7 @@ pub fn status(entry: &Entry, serial: u64, hdir: Version, here: Here<'_>) -> Stat
     match here {
         Here::Own => Status::Own,
         _ if withdrawn => Status::Withdrawn,
+        Here::Absent if entry.old_format() => Status::OldFormat,
         Here::Absent if entry.needs_newer(hdir) => Status::NeedsNewer,
         Here::Absent => Status::NotInstalled,
         Here::Installed { edited: true, .. } => Status::Edited,
@@ -138,6 +145,7 @@ pub fn status(entry: &Entry, serial: u64, hdir: Version, here: Here<'_>) -> Stat
         {
             Status::Installed
         }
+        Here::Installed { .. } if entry.old_format() => Status::OldFormat,
         Here::Installed { .. } if entry.needs_newer(hdir) => Status::NeedsNewer,
         Here::Installed { .. } => Status::Update,
     }

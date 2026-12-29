@@ -62,6 +62,8 @@ pub fn open(path: &Path) -> Result<Bundle, String> {
 pub(super) fn open_with(path: &Path, verify: Verify, limits: Limits) -> Result<Bundle, String> {
     open_bundle(path, verify, limits).map_err(|why| {
         let path = escaped(&path.to_string_lossy());
+        // (a message may have a path in it as it is)
+        let why = escaped(&why);
         format!("{path}: {why}")
     })
 }
@@ -121,11 +123,16 @@ fn missing(name: &str) -> String {
     crate::tr!("묶음에 없음: {name}", "not in the bundle: {name}")
 }
 
+/// [`open_regular`], whose message has the path as it is.
+fn open_file(path: &Path) -> Result<fs::File, String> {
+    open_regular(path).map_err(|why| escaped(&why))
+}
+
 fn kind_of(path: &Path, limits: Limits) -> Result<Kind, String> {
     if fs::metadata(path).map_err(unreadable)?.is_dir() {
         return Ok(Kind::Folder);
     }
-    let file = open_regular(path)?;
+    let file = open_file(path)?;
     if file.metadata().map_err(unreadable)?.len() > limits.bytes {
         return Err(too_big());
     }
@@ -178,7 +185,7 @@ fn folder_file(root: &Path, name: &str, cap: u64) -> Result<Vec<u8>, String> {
             return Err(damaged(name));
         }
     }
-    read_capped(open_regular(&path)?, cap)
+    read_capped(open_file(&path)?, cap)
 }
 
 type Head = (String, Vec<u8>, Vec<u8>);
@@ -211,12 +218,16 @@ fn only(mut prefixes: Vec<String>) -> Result<String, String> {
     match prefixes.len() {
         1 => Ok(prefixes.remove(0)),
         0 => Err(missing(INDEX)),
-        _ => Err(t(
-            "index.json이 있는 폴더가 둘 이상",
-            "more than one folder has an index.json",
-        )
-        .into()),
+        _ => Err(two_folders()),
     }
+}
+
+fn two_folders() -> String {
+    t(
+        "index.json이 있는 폴더가 둘 이상",
+        "more than one folder has an index.json",
+    )
+    .into()
 }
 
 /// The size cap of `name` as the index or its signature: at the top or one
@@ -238,6 +249,15 @@ fn archive_head(path: &Path, kind: Kind, limits: Limits) -> Result<Head, String>
     walk(path, kind, limits, head_name, |name, bytes| {
         if head_name(name).is_some_and(|cap| bytes.len() as u64 > cap) {
             return Err(too_big());
+        }
+        // one folder only: the others are not even read, however many
+        if let Some((_, file)) = name.split_once('/') {
+            let elsewhere = |other: &String| {
+                other != name && other.split_once('/').is_some_and(|(_, f)| f == file)
+            };
+            if found.keys().any(elsewhere) {
+                return Err(two_folders());
+            }
         }
         match found.insert(name.to_string(), bytes) {
             Some(_) => Err(twice(name)),
@@ -273,12 +293,13 @@ fn walk(
     want: impl Fn(&str) -> Option<u64>,
     mut got: impl FnMut(&str, Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut file = open_regular(path)?;
+    let mut file = open_file(path)?;
     // `git archive` and `tar c .` write `./` before a name
     let plain = |name: &str| name.strip_prefix("./").unwrap_or(name).to_string();
     if kind == Kind::Zip {
         // the whole list is read into memory: look at its size first
-        if let Some((entries, list)) = zip_eocd_info(&mut file)
+        let said = zip_eocd_info(&mut file);
+        if let Some((entries, list)) = said
             && (entries > limits.entries || list > MAX_ZIP_LIST_BYTES)
         {
             return Err(too_big());
@@ -287,22 +308,41 @@ fn walk(
         if zip.len() as u64 > limits.entries {
             return Err(too_big());
         }
+        // the crate keeps one of those with the same name
+        if said.is_some_and(|(entries, _)| entries != zip.len() as u64) {
+            return Err(t(
+                "zip에 같은 이름의 항목이 있음",
+                "the zip has a name more than once",
+            )
+            .into());
+        }
+        let mut wanted = Vec::new();
+        let mut total = 0u64;
         for i in 0..zip.len() {
-            let name = {
-                let e = zip.by_index_raw(i).map_err(unreadable)?;
-                let kind = e.unix_mode().unwrap_or(0) & 0o170000;
-                if e.is_dir() || e.is_symlink() || !matches!(kind, 0 | 0o100000) {
-                    continue;
-                }
-                match e.name() {
-                    Ok(name) => plain(&name),
-                    Err(_) => continue,
-                }
-            };
-            if let Some(cap) = want(&name) {
-                let data = zip.by_index(i).map_err(unreadable)?;
-                got(&name, read_upto(data, cap)?)?;
+            let e = zip.by_index_raw(i).map_err(unreadable)?;
+            total = total.saturating_add(e.size());
+            let kind = e.unix_mode().unwrap_or(0) & 0o170000;
+            if e.is_dir() || e.is_symlink() || !matches!(kind, 0 | 0o100000) {
+                continue;
             }
+            let Ok(name) = e.name() else {
+                continue;
+            };
+            let name = plain(&name);
+            if let Some(cap) = want(&name) {
+                wanted.push((i, name, cap));
+            }
+        }
+        // what it says it unpacks to, and below what really comes
+        if total > limits.bytes {
+            return Err(too_big());
+        }
+        let mut left = limits.bytes;
+        for (i, name, cap) in wanted {
+            let data = zip.by_index(i).map_err(unreadable)?;
+            let bytes = read_upto(data, cap.min(left))?;
+            left = left.checked_sub(bytes.len() as u64).ok_or_else(too_big)?;
+            got(&name, bytes)?;
         }
         return Ok(());
     }

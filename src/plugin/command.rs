@@ -88,6 +88,7 @@ fn label(status: Status) -> &'static str {
         Status::Own => t("직접 넣음", "your own"),
         Status::Withdrawn => t("철회됨", "withdrawn"),
         Status::NeedsNewer => t("새 hdir 필요", "needs a newer hdir"),
+        Status::OldFormat => t("옛 플러그인 형식", "older plugin format"),
     }
 }
 
@@ -152,6 +153,14 @@ fn attempt(
             name, overwrite, ..
         } => {
             let named = name.is_some();
+            if !named {
+                for gone in install::forget_gone(config)? {
+                    o.warn(&crate::tr!(
+                        "{gone}: 폴더가 없어 설치 기록에서 지움",
+                        "{gone}: its folder is gone, dropped from the install records"
+                    ));
+                }
+            }
             let names: Vec<String> = match name {
                 Some(name) => vec![name.to_string_lossy().into_owned()],
                 None => install::records(config)?
