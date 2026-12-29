@@ -38,14 +38,18 @@ const DEFAULT_IO: usize = 32 * 1024;
 const MAX_IO: usize = 255 * 1024;
 /// How often a waiting request looks at its cancel flag.
 const TICK: Duration = Duration::from_millis(20);
-/// How long the child's last words are waited for when the pipe ends.
+/// How long the child's last words are waited for when the pipe ends, and
+/// when it goes on after an answer that made no sense.
 const STDERR_WAIT: Duration = Duration::from_secs(2);
+const STDERR_WAIT_ALIVE: Duration = Duration::from_millis(200);
 /// How much of the child's stderr is kept.
 const STDERR_KEPT: usize = 4096;
 /// Text of the server or the child shown at most, in characters.
 const TEXT_CHARS: usize = 300;
 /// Listing batches in a row that may bring no name before it is given up.
 const EMPTY_BATCHES: usize = 1000;
+/// Names of one listing kept at most, in bytes.
+const LIST_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SftpError {
@@ -63,6 +67,11 @@ pub enum SftpError {
     TimedOut,
     Cancelled,
     BadAnswer,
+    /// A request that changes something was sent and no answer came (time,
+    /// cancel, lost connection: the text says which). It may have been done,
+    /// or be done yet: look before saying that it failed. Whether the
+    /// connection is lost is for [`Sftp::is_alive`].
+    Unsure(String),
 }
 
 impl SftpError {
@@ -84,6 +93,10 @@ impl SftpError {
             SftpError::BadAnswer => crate::tr!(
                 "원격 응답을 해석할 수 없음",
                 "Cannot parse the remote response"
+            ),
+            SftpError::Unsure(why) => crate::tr!(
+                "{why} · 서버에서 되었는지 알 수 없음",
+                "{why} · it may have been done on the server"
             ),
         }
     }
@@ -137,13 +150,23 @@ fn unexpected(answer: Answer) -> SftpError {
     }
 }
 
-/// A file or folder open on the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handle(pub Vec<u8>);
+/// A file or folder open on the server. Not `Clone`: the server gives the
+/// number of a closed handle to the next file, which a copy would then name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Handle(Vec<u8>);
+
+impl Handle {
+    /// For a [`Request`] built by hand.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 enum Slot {
+    /// `sent`: it has left the queue, so the server may have it.
     Waiting {
         opens: bool,
+        sent: bool,
     },
     /// An open nobody waits for: its handle is closed when it comes.
     Abandoned,
@@ -179,6 +202,27 @@ impl State {
         self.queue.push_back(packet);
     }
 
+    /// The next packet to write.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let packet = self.queue.pop_front()?;
+        self.queued -= packet.len();
+        if let Some(Slot::Waiting { sent, .. }) =
+            packet_id(&packet).and_then(|id| self.slots.get_mut(&id))
+        {
+            *sent = true;
+        }
+        Some(packet)
+    }
+
+    /// Take a request that was not written yet out of the queue.
+    fn withdraw(&mut self, id: u32) {
+        if let Some(at) = self.queue.iter().position(|p| packet_id(p) == Some(id))
+            && let Some(packet) = self.queue.remove(at)
+        {
+            self.queued -= packet.len();
+        }
+    }
+
     /// Ask for `handle` to be closed, without waiting and whatever the queue
     /// holds: there is at most one for each open that was asked for.
     fn push_close(&mut self, handle: &[u8]) {
@@ -195,6 +239,13 @@ impl State {
             self.queued = 0;
         }
     }
+}
+
+/// The request id in a packet with its length.
+fn packet_id(packet: &[u8]) -> Option<u32> {
+    // (INIT has its version there, and is written before any request)
+    let id = packet.get(5..9)?.try_into().ok()?;
+    Some(u32::from_be_bytes(id))
 }
 
 struct Shared {
@@ -221,10 +272,10 @@ impl Shared {
     }
 
     /// The connection is given up. `culprit`: the request whose answer could
-    /// not be read.
-    fn die(&self, why: &str, culprit: Option<u32>) {
+    /// not be read. `last_words`: how long the child's stderr is waited for.
+    fn die(&self, why: &str, culprit: Option<u32>, last_words: Duration) {
         let mut st = self.lock();
-        let end = Instant::now() + STDERR_WAIT;
+        let end = Instant::now() + last_words;
         while st.stderr_open && st.dead.is_none() && Instant::now() < end {
             st = self.wait(st, TICK);
         }
@@ -269,13 +320,13 @@ impl Shared {
             let packet = match proto::read_packet(&mut from) {
                 Ok(p) => p,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    return self.die(&garbled(), None);
+                    return self.die(&garbled(), None, STDERR_WAIT_ALIVE);
                 }
-                Err(_) => return self.die(&ended(), None),
+                Err(_) => return self.die(&ended(), None, STDERR_WAIT),
             };
             if !greeted {
                 let Ok(version) = proto::decode_version(&packet) else {
-                    return self.die(&garbled(), None);
+                    return self.die(&garbled(), None, STDERR_WAIT_ALIVE);
                 };
                 greeted = true;
                 self.lock().version = Some(version);
@@ -283,10 +334,15 @@ impl Shared {
                 continue;
             }
             match proto::decode(&packet) {
+                // NO_CONNECTION, CONNECTION_LOST
+                Ok((_, Answer::Status { code: 6 | 7, .. })) => {
+                    return self.die(&ended(), None, STDERR_WAIT_ALIVE);
+                }
                 Ok((id, answer)) => self.deliver(id, answer),
                 Err(proto::BadPacket) => {
                     let id = packet.get(1..5).and_then(|b| b.try_into().ok());
-                    return self.die(&garbled(), id.map(u32::from_be_bytes));
+                    let id = id.map(u32::from_be_bytes);
+                    return self.die(&garbled(), id, STDERR_WAIT_ALIVE);
                 }
             }
         }
@@ -300,8 +356,7 @@ impl Shared {
                     if st.dead.is_some() {
                         return;
                     }
-                    if let Some(p) = st.queue.pop_front() {
-                        st.queued -= p.len();
+                    if let Some(p) = st.pop() {
                         break p;
                     }
                     st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -309,7 +364,8 @@ impl Shared {
             };
             self.changed.notify_all(); // there is room again
             if to.write_all(&packet).and_then(|()| to.flush()).is_err() {
-                return self.die(&crate::tr!("SFTP가 끝남", "SFTP ended"), None);
+                let why = crate::tr!("SFTP가 끝남", "SFTP ended");
+                return self.die(&why, None, STDERR_WAIT);
             }
         }
     }
@@ -338,20 +394,38 @@ impl Shared {
         let shared = self.clone();
         let token = self.token.clone();
         std::thread::spawn(move || {
+            let guard = EndOnPanic(&shared);
             work(&shared);
+            drop(guard);
             drop(token);
         });
     }
 }
 
-/// A request that has been sent. Dropped before it was waited for, its place
-/// is freed, and a handle that comes for it is closed.
+/// A thread that panics would leave every request waiting for its limit.
+struct EndOnPanic<'a>(&'a Shared);
+
+impl Drop for EndOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let why = crate::tr!("SFTP가 끝남", "SFTP ended");
+            self.0.lock().end(why);
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+/// A request that has been asked for. Dropped before it was waited for, it is
+/// taken back when it was not written yet; else its place is freed, and a
+/// handle that comes for it is closed. (What the server said to it is lost
+/// then: a WRITE has to be waited for.)
 #[must_use]
 pub struct Pending {
     shared: Arc<Shared>,
     id: u32,
     /// The bytes a READ asked for.
     asked: Option<u32>,
+    changes: bool,
     taken: bool,
 }
 
@@ -375,17 +449,26 @@ impl Pending {
                 self.taken = true;
                 break answer?;
             }
-            if let Some(why) = &st.dead {
-                return Err(SftpError::Disconnected(why.clone()));
-            }
-            if cancel.load(Ordering::SeqCst) {
-                return Err(SftpError::Cancelled);
-            }
             let left = limit.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err(SftpError::TimedOut);
-            }
-            st = self.shared.wait(st, left.min(TICK));
+            let given_up = if let Some(why) = &st.dead {
+                SftpError::Disconnected(why.clone())
+            } else if cancel.load(Ordering::SeqCst) {
+                SftpError::Cancelled
+            } else if left.is_zero() {
+                SftpError::TimedOut
+            } else {
+                st = self.shared.wait(st, left.min(TICK));
+                continue;
+            };
+            let sent = matches!(
+                st.slots.get(&self.id),
+                Some(Slot::Waiting { sent: true, .. })
+            );
+            return Err(if self.changes && sent {
+                SftpError::Unsure(given_up.message())
+            } else {
+                given_up
+            });
         };
         match answer {
             Answer::Status { code, message } if code > proto::EOF => {
@@ -406,7 +489,8 @@ impl Drop for Pending {
         }
         let mut st = self.shared.lock();
         match st.slots.remove(&self.id) {
-            Some(Slot::Waiting { opens: true }) if st.dead.is_none() => {
+            Some(Slot::Waiting { sent: false, .. }) => st.withdraw(self.id),
+            Some(Slot::Waiting { opens: true, .. }) if st.dead.is_none() => {
                 st.slots.insert(self.id, Slot::Abandoned);
             }
             Some(Slot::Answered(Ok(Answer::Handle(h)))) => st.push_close(&h),
@@ -417,7 +501,7 @@ impl Drop for Pending {
     }
 }
 
-/// Ends what is at the other side of the pipes. Must not wait long.
+/// Ends what is at the other side of the pipes, and may wait a moment for it.
 pub type Stopper = Box<dyn FnOnce() + Send>;
 
 /// One SFTP connection.
@@ -565,7 +649,7 @@ impl Sftp {
                     "SFTP {version}판은 지원하지 않음",
                     "SFTP version {version} is not supported"
                 );
-                self.shared.die(&why, None);
+                self.shared.die(&why, None, STDERR_WAIT_ALIVE);
                 st = self.shared.lock();
             }
             if let Some(why) = &st.dead {
@@ -574,7 +658,7 @@ impl Sftp {
             let left = self.limit.saturating_sub(start.elapsed());
             if left.is_zero() {
                 drop(st);
-                self.shared.die(timeout_msg(), None);
+                self.shared.die(timeout_msg(), None, STDERR_WAIT_ALIVE);
                 st = self.shared.lock();
                 continue;
             }
@@ -586,19 +670,24 @@ impl Sftp {
         self.shared.lock().dead.is_none()
     }
 
-    /// End the connection, the child and what it started. Waits a moment for
-    /// the threads, never long. May be called more than once.
-    pub fn stop(&self) {
+    /// Every request is over from now on.
+    fn end(&self) -> Option<Stopper> {
         self.shared
             .lock()
             .end(crate::tr!("연결을 닫음", "Connection closed"));
         self.shared.changed.notify_all();
-        let stop = self
-            .stopper
+        self.stopper
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(stop) = stop {
+            .take()
+    }
+
+    /// End the connection, the child and what it started, and wait for them:
+    /// a moment as a rule, some seconds at most. Not for the UI thread;
+    /// dropping an [`Sftp`] does the same behind it. May be called more than
+    /// once.
+    pub fn stop(&self) {
+        if let Some(stop) = self.end() {
             stop();
         }
         let end = Instant::now() + KILL_FOR;
@@ -654,8 +743,8 @@ impl Sftp {
         }
         let id = st.new_id();
         packet[5..9].copy_from_slice(&id.to_be_bytes());
-        let opens = request.opens();
-        st.slots.insert(id, Slot::Waiting { opens });
+        let (opens, sent) = (request.opens(), false);
+        st.slots.insert(id, Slot::Waiting { opens, sent });
         st.push(packet);
         drop(st);
         self.shared.changed.notify_all();
@@ -666,6 +755,7 @@ impl Sftp {
                 Request::Read { len, .. } => Some(len),
                 _ => None,
             },
+            changes: request.changes(),
             taken: false,
         })
     }
@@ -732,13 +822,23 @@ impl Sftp {
         self.attrs(Request::Fstat { handle: &handle.0 }, cancel)
     }
 
-    /// The names in a folder without `.` and `..`, `cap` at most, and whether
-    /// there were more. The names are the server's: one may hold `/`, and
+    /// The names in a folder without `.` and `..`, `cap` at most (and not
+    /// more than hdir can hold), and whether there were more. The names are the server's: one may hold `/`, and
     /// must be checked before it names a local file.
     pub fn read_dir(
         &self,
         path: &[u8],
         cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<Entry>, bool), SftpError> {
+        self.read_dir_within(path, cap, LIST_BYTES, cancel)
+    }
+
+    fn read_dir_within(
+        &self,
+        path: &[u8],
+        cap: usize,
+        mut bytes: usize,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool), SftpError> {
         let folder = CloseOnDrop(self, self.handle(Request::Opendir { path }, cancel)?);
@@ -758,9 +858,10 @@ impl Sftp {
                 if entry.name == b"." || entry.name == b".." {
                     continue;
                 }
-                if list.len() == cap {
+                if list.len() == cap || entry.name.len() > bytes {
                     return Ok((list, true));
                 }
+                bytes -= entry.name.len();
                 list.push(entry);
             }
             empty = if list.len() == before { empty + 1 } else { 0 };
@@ -943,7 +1044,11 @@ impl Sftp {
 }
 
 impl Drop for Sftp {
+    /// Does not wait: the last user of a connection may be the UI thread. (A
+    /// child left behind when hdir ends meanwhile finds its stdin closed.)
     fn drop(&mut self) {
-        self.stop();
+        if let Some(stop) = self.end() {
+            std::thread::spawn(stop);
+        }
     }
 }

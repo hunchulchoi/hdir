@@ -161,6 +161,37 @@ impl Request<'_> {
         }
     }
 
+    /// Whether it changes something on the server, so that a missing answer
+    /// leaves open what is there now.
+    pub fn changes(&self) -> bool {
+        use Request as R;
+        match self {
+            R::Open { flags, .. } => flags.create || flags.trunc,
+            R::Write { .. }
+            | R::Setstat { .. }
+            | R::Fsetstat { .. }
+            | R::Remove { .. }
+            | R::Mkdir { .. }
+            | R::Rmdir { .. }
+            | R::Rename { .. }
+            | R::Symlink { .. }
+            | R::PosixRename { .. }
+            | R::CopyData { .. } => true,
+            R::Close { .. }
+            | R::Read { .. }
+            | R::Lstat { .. }
+            | R::Fstat { .. }
+            | R::Opendir { .. }
+            | R::Readdir { .. }
+            | R::Realpath { .. }
+            | R::Stat { .. }
+            | R::Readlink { .. }
+            | R::Fsync { .. }
+            | R::Limits
+            | R::Statvfs { .. } => false,
+        }
+    }
+
     /// Whether the answer is a handle, which then has to be closed.
     pub fn opens(&self) -> bool {
         matches!(self, Request::Open { .. } | Request::Opendir { .. })

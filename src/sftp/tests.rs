@@ -542,15 +542,19 @@ fn sftp_status_codes_become_typed_errors() {
 
 #[test]
 fn sftp_slow_request_times_out_and_the_connection_goes_on() {
-    let sftp = fake(|mut p| {
+    let (tell, seen) = mpsc::channel();
+    let sftp = fake(move |mut p| {
         p.hello(&[]);
         let slow = p.read().unwrap();
+        tell.send(()).unwrap();
         let g = p.read().unwrap();
         p.send(&attrs_answer(slow.id, 1));
         p.send(&attrs_answer(g.id, 2));
         p.hang();
     });
     let slow = sftp.send(stat_req(b"slow"), &no()).unwrap();
+    // (on the wire: else it would be taken back)
+    seen.recv_timeout(LONG).unwrap();
     assert_eq!(slow.wait(SHORT, &no()), Err(SftpError::TimedOut));
     assert!(sftp.is_alive());
     assert_eq!(sftp.stat(b"next", &no()).unwrap().size, Some(2));
@@ -586,10 +590,12 @@ fn sftp_handle_nobody_waits_for_is_closed() {
     let (tell, closed) = mpsc::channel();
     let (go, gone_ahead) = mpsc::channel::<()>();
     let (answered, was_answered) = mpsc::channel();
+    let (tell_read, was_read) = mpsc::channel();
     let sftp = fake(move |mut p| {
         p.hello(&[]);
         // dropped before the answer
         let g = p.read().unwrap();
+        tell_read.send(()).unwrap();
         gone_ahead.recv_timeout(LONG).unwrap();
         p.send(&handle(g.id, b"late"));
         let close = p.read().unwrap();
@@ -617,7 +623,9 @@ fn sftp_handle_nobody_waits_for_is_closed() {
         s(&mut v, h);
         (4u8, v)
     };
-    drop(sftp.send(open(), &no()).unwrap());
+    let late = sftp.send(open(), &no()).unwrap();
+    was_read.recv_timeout(LONG).unwrap();
+    drop(late);
     go.send(()).unwrap();
     assert_eq!(closed.recv_timeout(LONG).unwrap(), wire(b"late"));
 
@@ -861,6 +869,9 @@ fn sftp_stop_ends_what_the_child_started() {
 /// no `sftp-server`.
 fn real() -> Option<(Sftp, tempfile::TempDir)> {
     let Some(program) = crate::testutil::sftp_server() else {
+        if cfg!(target_os = "macos") {
+            panic!("every Mac has one");
+        }
         eprintln!("skipped: no sftp-server on this machine");
         return None;
     };
@@ -1094,4 +1105,254 @@ fn sftp_real_server_makes_changes_and_removes() {
         sftp.close(to, &c).unwrap();
         assert_eq!(std::fs::read(dir.path().join("to")).unwrap(), b"23456");
     }
+}
+
+// ---- after the review ----
+
+/// Kind and body of the requests no other test spells out.
+#[test]
+fn sftp_other_requests_are_encoded_as_their_descriptions_say() {
+    let long = |v: &mut Vec<u8>, x: u64| v.extend_from_slice(&x.to_be_bytes());
+    let text = |t: &[u8]| {
+        let mut v = Vec::new();
+        s(&mut v, t);
+        v
+    };
+    let attrs = Attrs {
+        size: Some(5),
+        uid_gid: Some((501, 20)),
+        mode: Some(0o644),
+        times: Some((1, 2)),
+    };
+    let mut all = Vec::new();
+    n(&mut all, 1 | 2 | 4 | 8);
+    long(&mut all, 5);
+    for x in [501, 20, 0o644, 1, 2] {
+        n(&mut all, x);
+    }
+    let (from, to) = (b"f".as_slice(), b"t".as_slice());
+    let mut read = text(b"h");
+    long(&mut read, 9);
+    n(&mut read, 7);
+    let mut copy = [text(b"copy-data"), text(from)].concat();
+    long(&mut copy, 1);
+    long(&mut copy, 2);
+    s(&mut copy, to);
+    long(&mut copy, 3);
+    let read_req = Request::Read {
+        handle: b"h",
+        offset: 9,
+        len: 7,
+    };
+    let copy_req = Request::CopyData {
+        from,
+        from_offset: 1,
+        len: 2,
+        to,
+        to_offset: 3,
+    };
+    let no_attrs = [0; 4].to_vec();
+    let table = [
+        (Request::Close { handle: b"h" }, 4, text(b"h")),
+        (read_req, 5, read),
+        (Request::Lstat { path: b"p" }, 7, text(b"p")),
+        (Request::Fstat { handle: b"h" }, 8, text(b"h")),
+        (
+            Request::Setstat { path: b"p", attrs },
+            9,
+            [text(b"p"), all.clone()].concat(),
+        ),
+        (
+            Request::Fsetstat {
+                handle: b"h",
+                attrs,
+            },
+            10,
+            [text(b"h"), all].concat(),
+        ),
+        (Request::Opendir { path: b"p" }, 11, text(b"p")),
+        (Request::Readdir { handle: b"h" }, 12, text(b"h")),
+        (Request::Remove { path: b"p" }, 13, text(b"p")),
+        (
+            Request::Mkdir {
+                path: b"p",
+                mode: None,
+            },
+            14,
+            [text(b"p"), no_attrs].concat(),
+        ),
+        (Request::Rmdir { path: b"p" }, 15, text(b"p")),
+        (Request::Realpath { path: b"p" }, 16, text(b"p")),
+        (Request::Stat { path: b"p" }, 17, text(b"p")),
+        (
+            Request::Rename { from, to },
+            18,
+            [text(from), text(to)].concat(),
+        ),
+        (Request::Readlink { path: b"p" }, 19, text(b"p")),
+        (Request::Limits, 200, text(b"limits@openssh.com")),
+        (
+            Request::Fsync { handle: b"h" },
+            200,
+            [text(b"fsync@openssh.com"), text(b"h")].concat(),
+        ),
+        (
+            Request::Statvfs { path: b"p" },
+            200,
+            [text(b"statvfs@openssh.com"), text(b"p")].concat(),
+        ),
+        (copy_req, 200, copy),
+    ];
+    for (request, kind, rest) in table {
+        assert_eq!(encode(3, &request)[4..], body(kind, 3, &rest), "{kind}");
+    }
+}
+
+/// What was given up while it still stood in line must never be done.
+#[test]
+fn sftp_request_given_up_in_the_queue_is_never_sent() {
+    let (go, wait) = mpsc::channel::<()>();
+    let (tell, seen) = mpsc::channel();
+    let sftp = fake(move |mut p| {
+        p.hello(&[]);
+        wait.recv().unwrap();
+        while let Some(g) = p.read() {
+            tell.send(g.kind).unwrap();
+            p.send(&attrs_answer(g.id, 0));
+        }
+    });
+    // more than the pipe takes: the writing thread is held by the first ones
+    let data = vec![0; 32 * 1024];
+    let req = |offset| Request::Write {
+        handle: b"h",
+        offset,
+        data: &data,
+    };
+    let held: Vec<_> = (0..20).map(|i| sftp.send(req(i), &no()).unwrap()).collect();
+    let remove = sftp.send(Request::Remove { path: b"/x" }, &no()).unwrap();
+    let before = sftp.shared.lock().queued;
+    // it never left, so it is sure that nothing was done
+    assert_eq!(remove.wait(SHORT, &no()), Err(SftpError::TimedOut));
+    assert!(sftp.shared.lock().queued < before);
+    go.send(()).unwrap();
+    for h in held {
+        h.wait(LONG, &no()).unwrap();
+    }
+    sftp.stat(b"after", &no()).unwrap();
+    let kinds: Vec<u8> = seen.try_iter().collect();
+    assert_eq!((kinds.len(), kinds.last()), (21, Some(&17)));
+    assert!(!kinds.contains(&13), "the REMOVE was sent: {kinds:?}");
+}
+
+/// Sent and not answered: nobody may say that it failed.
+#[test]
+fn sftp_change_without_an_answer_is_called_unsure() {
+    let unsure = |r| assert!(matches!(r, Err(SftpError::Unsure(_))), "{r:?}");
+    let (tell, seen) = mpsc::channel();
+    let sftp = fake(move |mut p| {
+        p.hello(&[]);
+        for _ in 0..3 {
+            p.read().unwrap();
+            tell.send(()).unwrap();
+        }
+        // then the connection ends
+    });
+    let send = |r| {
+        let pending = sftp.send(r, &no()).unwrap();
+        seen.recv().unwrap();
+        pending
+    };
+    let remove = send(Request::Remove { path: b"/x" });
+    unsure(remove.wait(SHORT, &no()).map(|_| ()));
+    // asking changes nothing
+    let ask = send(stat_req(b"/x"));
+    assert_eq!(ask.wait(SHORT, &no()), Err(SftpError::TimedOut));
+    let rename = send(Request::Rename {
+        from: b"a",
+        to: b"b",
+    });
+    unsure(rename.wait(LONG, &no()).map(|_| ()));
+    assert!(!sftp.is_alive());
+    let why = SftpError::Unsure("gone".into()).message();
+    assert!(why.contains("gone") && why.chars().count() > 10, "{why}");
+}
+
+#[test]
+fn sftp_status_that_says_the_connection_is_lost_ends_it() {
+    for code in [6, 7] {
+        let sftp = fake(move |mut p| {
+            p.hello(&[]);
+            let g = p.read().unwrap();
+            p.send(&status(g.id, code, b"lost"));
+            p.hang();
+        });
+        disconnected(sftp.stat(b"a", &no()));
+        disconnected(sftp.stat(b"b", &no()));
+        assert!(!sftp.is_alive());
+    }
+}
+
+/// `Drop` may run on the UI thread.
+#[test]
+fn sftp_drop_does_not_wait_for_the_end_of_the_child() {
+    let (from, _keep) = std::io::pipe().unwrap();
+    let (mut greet, to) = (_keep, std::io::sink());
+    let mut hello = vec![0, 0, 0, 5, 2];
+    n(&mut hello, 3);
+    greet.write_all(&hello).unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let (tell, stopped) = mpsc::channel();
+    let stop: Stopper = Box::new(move || {
+        let released = held.recv_timeout(LONG).is_ok();
+        drop(greet);
+        tell.send(released).unwrap();
+    });
+    let sftp = Sftp::over(from, to, stop, LONG).unwrap();
+    let token = sftp.token();
+    drop(sftp);
+    release.send(()).unwrap();
+    assert!(stopped.recv().unwrap(), "drop waited for the stopper");
+    gone(token);
+}
+
+#[test]
+fn sftp_panic_in_the_reading_thread_ends_the_connection() {
+    struct Bad(std::io::Cursor<Vec<u8>>, mpsc::Receiver<()>);
+    impl Read for Bad {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => {
+                    let _ = self.1.recv();
+                    panic!("on purpose: a bug in the reading thread")
+                }
+                k => Ok(k),
+            }
+        }
+    }
+    let mut hello = vec![0, 0, 0, 5, 2];
+    n(&mut hello, 3);
+    let (go, wait) = mpsc::channel();
+    let from = Bad(std::io::Cursor::new(hello), wait);
+    let sftp = Sftp::over(from, std::io::sink(), Box::new(|| {}), LONG).unwrap();
+    let pending = sftp.send(stat_req(b"a"), &no()).unwrap();
+    go.send(()).unwrap();
+    disconnected(pending.wait(LONG, &no()));
+    assert!(!sftp.is_alive());
+}
+
+#[test]
+fn sftp_read_dir_stops_at_its_bytes_too() {
+    let sftp = fake(|mut p| {
+        p.hello(&[]);
+        let open = p.read().unwrap();
+        p.send(&handle(open.id, b"d"));
+        while let Some(g) = p.read() {
+            // for ever
+            p.send(&names(g.id, &[&[b'n'; 1000]]));
+        }
+    });
+    let (list, more) = sftp
+        .read_dir_within(b"/d", usize::MAX, 10_000, &no())
+        .unwrap();
+    assert_eq!((list.len(), more), (10, true));
 }

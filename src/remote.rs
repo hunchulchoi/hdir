@@ -522,8 +522,12 @@ pub fn exec_argv(t: &SshTarget, remote_cmd: &[u8]) -> Vec<OsString> {
 pub fn sftp_argv(t: &SshTarget) -> Vec<OsString> {
     let mut v = vec![os("ssh")];
     control_args(t, &mut v);
-    v.push(os("-o"));
-    v.push(os("BatchMode=yes"));
+    // it is ended with its process group: it must not become the master of
+    // others (`ControlMaster auto` in the user's own config)
+    for o in ["ControlMaster=no", "BatchMode=yes"] {
+        v.push(os("-o"));
+        v.push(os(o));
+    }
     net_opts(&mut v);
     port_args(t.port, "-p", &mut v);
     v.push(os("-s"));
@@ -2112,6 +2116,8 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         for target in [t(None), t(Some(2200))] {
             let mut want = exec_argv(&target, b"x");
             want.truncate(want.len() - 3);
+            let at = want.iter().position(|a| a == "BatchMode=yes").unwrap() - 1;
+            want.splice(at..at, ["-o", "ControlMaster=no"].map(OsString::from));
             want.extend(["-s", "--", "prod", "sftp"].map(OsString::from));
             assert_eq!(sftp_argv(&target), want);
         }
