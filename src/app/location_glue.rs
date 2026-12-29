@@ -249,6 +249,10 @@ impl App {
     /// read and opens the picker when it arrives; with only one drive once
     /// known, informs the user instead of opening a list of one.
     pub(super) fn open_tree_drives_menu(&mut self) {
+        if self.tree_server.is_some() {
+            self.tree_note = Some(Self::none_on_a_server());
+            return;
+        }
         self.places.info.clear();
         self.tree_note = None;
         self.read_drive_list();

@@ -85,6 +85,9 @@ mod dir_jump;
 
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
+#[cfg(unix)]
+#[path = "tree_server_tests.rs"]
+mod tree_server;
 
 #[path = "tree_boxes_tests.rs"]
 mod tree_boxes;
