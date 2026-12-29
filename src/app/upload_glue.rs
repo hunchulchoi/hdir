@@ -64,12 +64,20 @@ impl App {
         });
     }
 
-    /// Why `path` on the server of `session` is to be left alone for now: a
-    /// file there, or in that folder, is being written by an edit from here.
-    pub(super) fn saving_in(&self, session: &RemoteSession, path: &Path) -> Option<String> {
-        let u = self.uploads.iter().find(|u| {
-            super::shell_glue::same_server(&u.session, session) && u.remote.starts_with(path)
-        })?;
+    /// The edit from here that is being written on the computer of `at`, into
+    /// one of `paths` or into a folder among them.
+    fn save_into(&self, at: (&str, Option<u16>), paths: &[PathBuf]) -> Option<&Upload> {
+        let machine = |host: &str, port| servers::machine(host, port, &self.ssh_hosts);
+        let there = machine(at.0, at.1);
+        self.uploads.iter().find(|u| {
+            let t = &u.session.target;
+            paths.iter().any(|p| u.remote.starts_with(p)) && machine(&t.host, t.port) == there
+        })
+    }
+
+    /// Why `paths` on the server of `session` are to be left alone for now.
+    pub(super) fn saving_in(&self, session: &RemoteSession, paths: &[PathBuf]) -> Option<String> {
+        let u = self.save_into((&session.target.host, session.target.port), paths)?;
         Some(crate::tr!(
             "저장하는 중: {}. 끝난 뒤에 다시 하세요",
             "Being saved: {}. Try again after that",
@@ -77,21 +85,13 @@ impl App {
         ))
     }
 
-    /// The next job in the line reads or removes something that an edit from
-    /// here is just writing: it waits for the save.
-    pub(super) fn next_job_waits_for_a_save(&self) -> bool {
-        let Some(meta) = self.queue.next_waiting().map(|j| &j.meta) else {
-            return false;
-        };
-        self.uploads.iter().any(|u| {
-            let t = &u.session.target;
-            let there = meta.host.as_deref() == Some(&u.session.name)
-                || meta
-                    .at
-                    .as_ref()
-                    .is_some_and(|(host, port)| *host == t.host && *port == t.port);
-            there && meta.paths.iter().any(|p| u.remote.starts_with(p))
-        })
+    /// The file whose save the next job in the line waits for: the job reads
+    /// or removes it.
+    pub(super) fn next_job_waits_for(&self) -> Option<String> {
+        let meta = &self.queue.next_waiting()?.meta;
+        let (host, port) = meta.at.as_ref()?;
+        let u = self.save_into((host, *port), &meta.paths)?;
+        Some(crate::search_view::clean(&u.name))
     }
 
     pub fn has_uploads(&self) -> bool {

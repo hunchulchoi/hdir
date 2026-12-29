@@ -99,7 +99,7 @@ impl App {
         }
         let for_edit = matches!(purpose, FetchPurpose::Edit | FetchPurpose::ViewerEdit);
         // (what came would be half of it, or the text of before)
-        if for_edit && let Some(why) = self.saving_in(&session, &remote) {
+        if for_edit && let Some(why) = self.saving_in(&session, std::slice::from_ref(&remote)) {
             self.status = Some(why);
             return;
         }

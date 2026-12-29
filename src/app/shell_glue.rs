@@ -114,7 +114,7 @@ fn from_command() -> Arc<ClipReader> {
     })
 }
 
-pub(super) fn same_server(a: &RemoteSession, b: &RemoteSession) -> bool {
+fn same_server(a: &RemoteSession, b: &RemoteSession) -> bool {
     a.target.host == b.target.host && a.target.port == b.target.port
 }
 

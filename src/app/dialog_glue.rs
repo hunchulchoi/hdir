@@ -638,7 +638,7 @@ impl App {
                 }
                 let (f, n) = (from.clone(), name.clone());
                 if let Some(session) = self.active_panel().location.session().cloned() {
-                    if let Some(why) = self.saving_in(&session, &from) {
+                    if let Some(why) = self.saving_in(&session, std::slice::from_ref(&from)) {
                         self.status = Some(why);
                         return;
                     }
@@ -771,6 +771,9 @@ impl App {
                         return;
                     }
                 };
+                if self.perm_waits_for_a_save(remote.as_deref(), &paths) {
+                    return;
+                }
                 let n = paths.len();
                 let mode = spec.mode;
                 let rec = spec.recursive;
@@ -813,6 +816,9 @@ impl App {
                         return;
                     }
                 };
+                if self.perm_waits_for_a_save(remote.as_deref(), &paths) {
+                    return;
+                }
                 let arg = spec.to_arg();
                 let rec = spec.recursive;
                 let n = paths.len();
