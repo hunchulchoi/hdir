@@ -207,18 +207,24 @@ impl App {
         true
     }
 
-    /// An Enter has chosen a theme of the list, and `key` came with it: the
-    /// Enter was the first of a pasted text, and `key` goes to the window.
+    /// An Enter has just chosen a theme of the list, faster before `key` than
+    /// a hand is: it may be the first of a pasted text. White space behind it
+    /// does nothing (nor does an Enter that is held), and the bracket opens
+    /// the window.
     pub(super) fn rest_of_theme(&mut self, key: KeyEvent) -> bool {
-        let Some(chosen) = self.theme_chosen.take() else {
-            return false;
-        };
-        let late = (self.mono)().saturating_duration_since(chosen) >= super::pasted_glue::TAIL;
-        if late || !self.key_is_pasted() || !self.calm() {
+        let now = (self.mono)();
+        let soon = |at| now.saturating_duration_since(at) < super::pasted_glue::TAIL;
+        if !self.theme_chosen.take().is_some_and(soon) || !self.calm() {
             return false;
         }
-        self.open_theme_paste(None);
-        self.theme_paste_key(key);
+        match key.code {
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Char(' ') => self.theme_chosen = Some(now),
+            KeyCode::Char('{' | '[') => {
+                self.open_theme_paste(None);
+                self.theme_paste_key(key);
+            }
+            _ => return false,
+        }
         true
     }
 

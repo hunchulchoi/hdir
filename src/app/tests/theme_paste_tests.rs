@@ -189,24 +189,69 @@ fn a_paste_of_keys_onto_the_list_of_themes_goes_to_the_window() {
     }
 }
 
-/// An Enter by hand chooses a theme, and the next key is the panel's.
+/// The Enter comes alone, and the rest after the screen was drawn.
+#[test]
+fn a_paste_onto_the_list_that_comes_in_two_waves_goes_to_the_window() {
+    let (_t, _cfg, mut app) = app();
+    app.open_theme_menu();
+    let before = place(&app);
+    keys(&mut app, "\n");
+    assert!(app.menu.is_none());
+    app.drawing_took(Duration::from_millis(200));
+    advance(260);
+    keys(&mut app, " \n");
+    advance(80);
+    keys(&mut app, NIGHT);
+    assert!(is_open(&app));
+    advance(400);
+    finish(&mut app);
+    assert_eq!(app.theme.name, "밤 하늘");
+    assert_eq!(place(&app), before);
+}
+
+/// A theme is chosen by hand: no window opens. An Enter that is held does
+/// not go on to the panel, and the next key is the panel's.
 #[test]
 fn a_key_after_a_chosen_theme_opens_no_window() {
     let (_t, _cfg, mut app) = app();
-    for wait in [0, 300] {
+    let choose = |app: &mut App| {
         app.open_theme_menu();
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
+        press(app, KeyCode::Down);
+        press(app, KeyCode::Enter);
+    };
+    let cursor = |app: &App| app.active_panel().cursor;
+    // a quick key, one that was read with others, a bracket typed later
+    for (wait, burst) in [(0, false), (30, true)] {
+        choose(&mut app);
         advance(wait);
-        // read with others, but not with the Enter
-        app.burst = wait > 0;
-        let cursor = app.active_panel().cursor;
+        let was = cursor(&app);
+        app.burst = burst;
         press(&mut app, KeyCode::Down);
         app.burst = false;
         assert!(app.dialog.is_none());
-        assert_ne!(app.active_panel().cursor, cursor);
+        assert_ne!(cursor(&app), was);
         press(&mut app, KeyCode::Up);
     }
+    choose(&mut app);
+    advance(150);
+    press(&mut app, KeyCode::Char('{'));
+    assert!(app.dialog.is_none());
+    // on a folder: an Enter goes into it
+    choose(&mut app);
+    advance(150);
+    cursor_to(&mut app, "adir");
+    let before = place(&app);
+    choose(&mut app);
+    for _ in 0..20 {
+        advance(40);
+        press(&mut app, KeyCode::Enter);
+    }
+    assert_eq!(place(&app), before);
+    assert!(app.dialog.is_none());
+    advance(200);
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert_eq!(place(&app).0, before.0.join("adir"));
 }
 
 /// An Esc among the keys is a part of the text; one by hand closes.

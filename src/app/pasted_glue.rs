@@ -135,6 +135,9 @@ impl App {
         if let Some(until) = &mut self.pasted.until {
             *until += took;
         }
+        if let Some(chosen) = &mut self.theme_chosen {
+            *chosen += took;
+        }
     }
 
     /// The command line, a question for a text, or the window for many names.
