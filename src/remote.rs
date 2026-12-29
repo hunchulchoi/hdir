@@ -517,6 +517,22 @@ pub fn exec_argv(t: &SshTarget, remote_cmd: &[u8]) -> Vec<OsString> {
     v
 }
 
+/// `ssh` argv that speaks SFTP on its stdin and stdout (the server's `sftp`
+/// subsystem), over the master when there is one.
+pub fn sftp_argv(t: &SshTarget) -> Vec<OsString> {
+    let mut v = vec![os("ssh")];
+    control_args(t, &mut v);
+    v.push(os("-o"));
+    v.push(os("BatchMode=yes"));
+    net_opts(&mut v);
+    port_args(t.port, "-p", &mut v);
+    v.push(os("-s"));
+    v.push(os("--"));
+    v.push(os(&t.host));
+    v.push(os("sftp"));
+    v
+}
+
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
@@ -2089,6 +2105,16 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 login_unwrap(b.as_bytes()).map_or(a, os_from_bytes)
             })
             .collect()
+    }
+
+    #[test]
+    fn sftp_argv_is_exec_argv_asking_for_the_subsystem() {
+        for target in [t(None), t(Some(2200))] {
+            let mut want = exec_argv(&target, b"x");
+            want.truncate(want.len() - 3);
+            want.extend(["-s", "--", "prod", "sftp"].map(OsString::from));
+            assert_eq!(sftp_argv(&target), want);
+        }
     }
 
     #[test]

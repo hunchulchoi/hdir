@@ -189,7 +189,7 @@ pub(super) fn contain_running(child: &Child) -> Option<Contained> {
 }
 
 /// Starts `cmd` in a job of its own.
-pub(super) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Contained>)> {
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Contained>)> {
     spawn_with(cmd, contain, resume)
 }
 

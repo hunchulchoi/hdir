@@ -965,3 +965,17 @@ impl Cmd for FakeStreamCmd {
             .ok_or_else(|| "no child was queued".to_string())
     }
 }
+
+/// OpenSSH's `sftp-server` where this system keeps it; it speaks on its
+/// stdin and stdout, so it needs no network.
+pub fn sftp_server() -> Option<PathBuf> {
+    [
+        "/usr/libexec/sftp-server",
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        r"C:\Windows\System32\OpenSSH\sftp-server.exe",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+}
