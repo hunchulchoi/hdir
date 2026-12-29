@@ -24,15 +24,8 @@ pub fn approved(config_dir: &Path, plugin_dir: &Path, print: &str) -> bool {
 pub fn trusted(config_dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let file = file(config_dir);
-        // SAFETY: a plain syscall
-        let own = unsafe { libc::geteuid() };
-        // (one that is not there, or cannot be looked at, is for `rows`)
-        let exposed = std::fs::metadata(&file)
-            .ok()
-            .and_then(|m| super::trust::exposed((m.uid(), m.gid()), m.mode(), own));
-        if let Some(how) = exposed {
+        if let Some(how) = exposed_file(&file) {
             let file = drawable(&file.to_string_lossy());
             return Err(match how {
                 super::trust::Exposed::Owner => crate::tr!(
@@ -51,6 +44,30 @@ pub fn trusted(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Who else may have written `file`. (One that is not there, or cannot be
+/// looked at, is for whoever reads it.)
+#[cfg(unix)]
+pub(super) fn exposed_file(file: &Path) -> Option<super::trust::Exposed> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: a plain syscall
+    let own = unsafe { libc::geteuid() };
+    let m = std::fs::metadata(file).ok()?;
+    super::trust::exposed((m.uid(), m.gid()), m.mode(), own)
+}
+
+/// Take back the yes for the folder: what is put there next is asked about,
+/// even where its fingerprint is the same.
+pub fn forget(config_dir: &Path, plugin_dir: &Path) -> Result<(), String> {
+    let path = plugin_dir.to_string_lossy().into_owned();
+    let mut rows = rows(config_dir)?;
+    let before = rows.len();
+    rows.retain(|r| r.path != path);
+    if rows.len() == before {
+        return Ok(());
+    }
+    save(config_dir, &rows)
+}
+
 /// Remember the yes, in place of an earlier one for the folder.
 pub fn remember(config_dir: &Path, plugin_dir: &Path, print: &str) -> Result<(), String> {
     let path = plugin_dir.to_string_lossy().into_owned();
@@ -60,6 +77,10 @@ pub fn remember(config_dir: &Path, plugin_dir: &Path, print: &str) -> Result<(),
         path,
         yes: seal(plugin_dir, print),
     });
+    save(config_dir, &rows)
+}
+
+fn save(config_dir: &Path, rows: &[Row]) -> Result<(), String> {
     let mut text =
         String::from("# Plugins that were allowed to run. Safe to delete: hdir asks again.\n");
     for r in &rows[rows.len().saturating_sub(MOST)..] {

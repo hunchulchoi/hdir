@@ -1329,6 +1329,21 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - 오프라인 모드는 플러그인에 `HDIR_OFFLINE=1`로 알려 줄 뿐입니다. 지키는지는 플러그인에 달렸습니다.
 - 서버(ssh) 패널에서 실행하기와 실시간 갱신은 안 됩니다. 자세한 것은 [docs/plugins.md](docs/plugins.md).
 
+### 플러그인 저장소
+
+[hdir_plugins](https://github.com/hunchulchoi/hdir_plugins)의 플러그인을 내려받은 묶음에서 넣고 업데이트합니다. 지금은 hdir가 직접 받지 않습니다(온라인 설치는 다음 판). [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 그대로 주면 됩니다(폴더와 tar.gz도 됩니다).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- 묶음의 목록은 **서명(minisign)**이 맞아야 하고, 파일은 목록의 크기와 SHA-256이 맞아야 합니다. 하나라도 틀리면 아무것도 쓰지 않습니다.
+- 설치와 업데이트는 아무것도 실행하지 않습니다. 처음 열 때(업데이트한 뒤에도) 명령을 보이고 묻습니다.
+- 직접 고친(파일을 더한 것도) 플러그인은 `--overwrite-edited` 없이는 업데이트하지 않습니다. 이 옵션은 고친 것을 버립니다.
+- 서명은 저장소가 냈다는 것만 보증합니다. 플러그인이 안전하다는 보증은 아닙니다. 자세한 것은 [docs/plugin-registry.md](docs/plugin-registry.md).
+
 ### S3 버킷 (플러그인)
 
 AWS S3, MinIO, Cloudflare R2처럼 S3로 말하는 저장소를 폴더처럼 다닙니다. [`aws` 명령](https://aws.amazon.com/cli/)이 있어야 합니다.
@@ -1378,6 +1393,21 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - **S3 buckets** (AWS, MinIO, R2; needs the [`aws` program](https://aws.amazon.com/cli/)): `hdir plugin add s3`, then `\` `x` `+`. Enter goes from the profiles into buckets and folders, Esc goes up. `v` view, `t` the last 256 KiB, `i` details, `c` download into the panel's folder, `u` upload what is selected in the panel, `d` delete one object, `y` copy `s3://bucket/key`. Nothing that exists is written over (an object another person uploads between the check and the upload is the exception). `aws` reads your keys from `~/.aws` and the `AWS_` variables; the plugin reads only the names of the profiles. For a server that is not Amazon's set `endpoint_url` in the profile (`aws` 2.13 or 1.29 and later: older ones pass over the line and go to Amazon). If your key may not list the buckets, write `profile/bucket/` lines into the file `places` in the plugin's folder.
 - Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
 - Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
+
+### Plugin registry
+
+Plugins of [hdir_plugins](https://github.com/hunchulchoi/hdir_plugins) are installed and updated from a bundle you have downloaded. hdir does not fetch them itself yet (online install comes with the next version). Download the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) and give it as it is (a folder or a tar.gz works too).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- The bundle's index must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
+- Install and update run nothing. hdir shows the commands and asks before the first run, and again after an update.
+- A plugin you changed (added files too) is not updated without `--overwrite-edited`, which throws the changes away.
+- The signature says that the registry issued the files, not that a plugin is safe. More in [docs/plugin-registry.md](docs/plugin-registry.md) (Korean).
 
 ## 설정
 
