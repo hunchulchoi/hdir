@@ -1037,7 +1037,7 @@ pub fn remote_wiki_write_cmd(
             "; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
              ; if [ -d \"./$base\" ]; then exit {EXIT_IS_DIR}; fi\
              ; st_dir=''\
-             ; cleanup() {{ if [ -n \"$st_dir\" ]; then rm -f -- ./t 2>/dev/null; cd -- \"$expect_dir\" 2>/dev/null || cd .. 2>/dev/null; rmdir -- \"./$st_dir\" 2>/dev/null; st_dir=''; fi; }}\
+             ; cleanup() {{ if [ -n \"$st_dir\" ]; then rm -f -- ./t 2>/dev/null; cd .. 2>/dev/null && rmdir -- \"./$st_dir\" 2>/dev/null; st_dir=''; fi; }}\
              ; trap 'cleanup' EXIT\
              ; trap 'cleanup; exit 143' HUP INT TERM\
              ; s=$(umask 077 && mktemp -d ./.hdir-wiki.XXXXXX) || exit {EXIT_DENIED}\
@@ -1103,6 +1103,7 @@ pub fn remote_wiki_write_cmd(
                      ; if [ -L \"../$base\" ]; then exit {EXIT_SYMLINK}; fi\
                      ; if [ ! -f \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
                      ; s=$({stamp_cmd}) || exit {EXIT_CHANGED}\
+                     ; if [ ! -f \"../$base\" ]; then exit {EXIT_CHANGED}; fi\
                      ; k=$(cksum < \"../$base\") || exit {EXIT_CHANGED}\
                      ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
                      ; [ \"$s $k\" = "
