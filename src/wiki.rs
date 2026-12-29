@@ -588,18 +588,23 @@ pub struct WikiDoc {
     pub title: Option<String>,
     pub clean_source: String,
     pub truncated: bool,
+    /// Info-column prefix layouts (fast 16 KiB / 120-line prefix).
     layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
+    /// Full-document layouts for the scrollable wiki tool window (HDIR-497).
+    full_layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
     renders: AtomicUsize,
 }
 
 impl Clone for WikiDoc {
     fn clone(&self) -> Self {
         let cached = self.layouts.lock().unwrap().clone();
+        let full_cached = self.full_layouts.lock().unwrap().clone();
         Self {
             title: self.title.clone(),
             clean_source: self.clean_source.clone(),
             truncated: self.truncated,
             layouts: Mutex::new(cached),
+            full_layouts: Mutex::new(full_cached),
             renders: AtomicUsize::new(self.renders.load(Ordering::Relaxed)),
         }
     }
@@ -624,8 +629,72 @@ impl WikiDoc {
             clean_source,
             truncated,
             layouts: Mutex::new(Vec::new()),
+            full_layouts: Mutex::new(Vec::new()),
             renders: AtomicUsize::new(0),
         }
+    }
+
+    /// Full sanitized Markdown lines for the scrollable wiki tool window
+    /// (HDIR-497), cached per width (up to 2 widths) separately from the info
+    /// column's 16 KiB prefix cache.
+    pub fn full_md_lines(&self, width: usize) -> Arc<Vec<MdLine>> {
+        let width = width.max(1);
+        if let Some((_, lines)) = self
+            .full_layouts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(w, _)| *w == width)
+        {
+            return Arc::clone(lines);
+        }
+        let mut rendered = markdown::render(&self.clean_source, width);
+        if self.truncated {
+            if !rendered.is_empty() {
+                rendered.push(Vec::new());
+            }
+            rendered.push(vec![(
+                crate::i18n::t("… (문서가 길어 잘림)", "… (truncated)").to_string(),
+                markdown::Style {
+                    kind: markdown::Kind::Url,
+                    bold: false,
+                    italic: false,
+                    strike: false,
+                },
+            )]);
+        }
+        let arc = Arc::new(rendered);
+        let mut cache = self.full_layouts.lock().unwrap();
+        if cache.len() >= 2 {
+            cache.remove(0);
+        }
+        cache.push((width, Arc::clone(&arc)));
+        arc
+    }
+
+    /// Look up an already-cached full layout at `width`, or `None` if not yet rendered.
+    pub fn cached_full_md_lines(&self, width: usize) -> Option<Arc<Vec<MdLine>>> {
+        let width = width.max(1);
+        self.full_layouts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(w, _)| *w == width)
+            .map(|(_, lines)| Arc::clone(lines))
+    }
+
+    /// Store a pre-rendered full layout (e.g. from a background worker) for `width`.
+    pub fn store_full_md_lines(&self, width: usize, lines: Arc<Vec<MdLine>>) {
+        let width = width.max(1);
+        let mut cache = self.full_layouts.lock().unwrap();
+        if let Some(pos) = cache.iter().position(|(w, _)| *w == width) {
+            cache[pos].1 = lines;
+            return;
+        }
+        if cache.len() >= 2 {
+            cache.remove(0);
+        }
+        cache.push((width, lines));
     }
 
     /// Rendered Markdown lines for the non-scrolling info column at `width`
