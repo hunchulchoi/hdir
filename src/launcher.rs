@@ -504,6 +504,18 @@ pub trait Launcher: Send + Sync {
         self.run_shell(argv, cwd)
     }
 
+    /// [`run_shell_env`](Self::run_shell_env) with the variables `without`
+    /// taken out of what the program gets from hdir.
+    fn run_shell_env_without(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        _without: &[&str],
+    ) -> Result<i32, String> {
+        self.run_shell_env(argv, cwd, env)
+    }
+
     /// [`run_shell_env`](Self::run_shell_env) for the shell the person works
     /// in (HDIR-349), which may stop itself.
     fn run_subshell(
@@ -812,6 +824,22 @@ impl Launcher for SystemLauncher {
         Ok(status.code().unwrap_or(-1))
     }
 
+    fn run_shell_env_without(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        without: &[&str],
+    ) -> Result<i32, String> {
+        let mut c = command(argv, cwd)?;
+        c.envs(env.iter().map(|(k, v)| (k, v)));
+        for name in without {
+            c.env_remove(name);
+        }
+        let status = c.status().map_err(|e| e.to_string())?;
+        Ok(status.code().unwrap_or(-1))
+    }
+
     #[cfg(unix)]
     fn run_subshell(
         &self,
@@ -918,6 +946,18 @@ mod tests {
         let ok = sh("test \"$HDIR_T\" = \"한글 'x\"");
         assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &env), Ok(0));
         assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &[]), Ok(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_env_without_takes_out_what_hdir_has() {
+        let t = tempfile::tempdir().unwrap();
+        // (whoever starts the tests has one, and no sh sets it by itself)
+        let ok = sh("test -z \"${HOME+set}\" && test \"$HDIR_T\" = x");
+        let env = [(OsString::from("HDIR_T"), OsString::from("x"))];
+        assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &env), Ok(1));
+        let got = SystemLauncher.run_shell_env_without(&ok, t.path(), &env, &["HOME"]);
+        assert_eq!(got, Ok(0));
     }
 
     #[cfg(unix)]

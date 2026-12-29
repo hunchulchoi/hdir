@@ -9,6 +9,7 @@ pub mod bundled;
 pub mod catalog;
 pub mod check;
 pub mod command;
+pub mod data;
 #[cfg(test)]
 mod examples_tests;
 pub mod find;

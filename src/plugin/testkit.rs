@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -106,6 +106,8 @@ pub(crate) struct FakeWeb {
     gate: Mutex<Gate>,
     moved: Condvar,
     hook: Hook,
+    /// What each request takes of the clock, and what all took.
+    pace: Mutex<(Duration, Duration)>,
 }
 
 #[derive(Debug, Default)]
@@ -171,6 +173,11 @@ impl FakeWeb {
         *self.hook.0.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Every request takes so long from now on, by the clock of [`Fetch::now`].
+    pub fn each_takes(&self, long: Duration) {
+        self.pace.lock().unwrap().0 = long;
+    }
+
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
@@ -183,6 +190,10 @@ impl Fetch for FakeWeb {
             return Err(Ended::Stopped);
         }
         self.asked.lock().unwrap().push(path.into());
+        let mut pace = self.pace.lock().unwrap();
+        let long = pace.0;
+        pace.1 += long;
+        drop(pace);
         if let Some(hook) = self.hook.0.lock().unwrap().as_ref() {
             hook(path);
         }
@@ -212,6 +223,10 @@ impl Fetch for FakeWeb {
             Some(bytes) if bytes.len() as u64 > cap => Err(Ended::TooLong),
             Some(bytes) => Ok(bytes.clone()),
         }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + self.pace.lock().unwrap().1
     }
 
     fn stop(&self) {

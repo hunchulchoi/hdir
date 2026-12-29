@@ -330,9 +330,20 @@ fn a_plugin_whose_folder_is_gone_is_told_once_and_forgotten() {
     assert_eq!(e.install(&from, "a").code, 0);
     assert_eq!(e.install(&from, "b").code, 0);
     fs::remove_dir_all(e.config.join("plugins/a")).unwrap();
+    fs::remove_dir_all(e.config.join("plugins/b")).unwrap();
+    // (a has kept data of its own)
+    let data = e.config.join("plugin-data").join("a");
+    fs::create_dir_all(&data).unwrap();
     let o = e.update(&from, None, false);
     assert_eq!(o.code, 0, "{}", o.err);
     said(&o, &["a: ", "기록에서 지움"]);
+    let told = |name: &str| {
+        let line = o.err.lines().find(|l| l.contains(&format!("{name}: ")));
+        line.unwrap_or_else(|| panic!("{}", o.err)).to_string()
+    };
+    let left = escaped(&data.to_string_lossy());
+    assert!(told("a").contains(&left), "{}", o.err);
+    assert!(!told("b").contains("plugin-data"), "{}", o.err);
     let o = e.update(&from, None, false);
     assert!(!o.err.contains("기록에서 지움"), "{}", o.err);
     assert_eq!(e.update(&from, Some("a"), false).code, 1);

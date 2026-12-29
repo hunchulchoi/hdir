@@ -692,7 +692,7 @@ type Given = (Vec<String>, PathBuf, Vec<(String, String)>);
 
 /// Keeps what the terminal was given.
 #[derive(Default)]
-struct Term(Mutex<Vec<Given>>);
+struct Term(Mutex<Vec<Given>>, Mutex<Vec<String>>);
 
 impl Launcher for Term {
     fn run(&self, _: &[std::ffi::OsString], _: &Path) -> Result<(), String> {
@@ -702,6 +702,17 @@ impl Launcher for Term {
         panic!("not this way")
     }
     fn wait_key(&self) {}
+    fn run_shell_env_without(
+        &self,
+        argv: &[std::ffi::OsString],
+        cwd: &Path,
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+        without: &[&str],
+    ) -> Result<i32, String> {
+        let names = without.iter().map(|n| n.to_string());
+        self.1.lock().unwrap().extend(names);
+        self.run_shell_env(argv, cwd, env)
+    }
     fn run_shell_env(
         &self,
         argv: &[std::ffi::OsString],
@@ -742,8 +753,40 @@ fn a_screen_action_takes_the_terminal_after_the_yes_and_the_list_is_read_again()
         env.contains(&("HDIR_PLUGIN_API".into(), "1".into())),
         "{env:?}"
     );
+    let data = s.cfg.path().join("plugin-data").join("pods");
+    assert!(data.is_dir());
+    let data = data.to_string_lossy().into_owned();
+    assert!(env.contains(&("HDIR_PLUGIN_DATA".into(), data)), "{env:?}");
     // the list, then the list again: the worker ran no action
     assert_eq!(ran(&s.fake), [Vec::<String>::new(), Vec::new()]);
+}
+
+#[test]
+fn a_screen_action_of_a_plugin_without_a_data_folder_takes_the_variable_out() {
+    let mut s = setup_with(PODS, ROWS);
+    // a folder name that is no plugin name
+    fs::remove_dir_all(s.cfg.path().join("plugins/pods")).unwrap();
+    allowed(s.cfg.path(), "my_pods", PODS);
+    let term = Arc::new(Term::default());
+    s.app.launcher = term.clone();
+    let _ = draw_text(&mut s.app, 80, 24);
+    for c in ['\\', 'x', '+'] {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Down);
+    key_(&mut s.app, 'e');
+    yes(&mut s.app);
+    settle(&mut s.app);
+    s.app.run_pending(|f| Ok(f()));
+    settle(&mut s.app);
+    let gone = term.1.lock().unwrap().clone();
+    assert!(gone.contains(&"HDIR_PLUGIN_DATA".into()), "{gone:?}");
+    let got = term.0.lock().unwrap().clone();
+    let env = &got[0].2;
+    assert!(env.iter().all(|(n, _)| n != "HDIR_PLUGIN_DATA"), "{env:?}");
 }
 
 #[derive(Default)]

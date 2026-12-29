@@ -1393,6 +1393,7 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - **검사**: `hdir plugin check <폴더>`는 오류와 경고, 권한, 지문에 들어가는 파일, 명령을 보여 줍니다. 아무것도 실행하지 않고 허락하지도 않습니다.
 - **예제**: S3 버킷(아래), [Kubernetes 파드](examples/plugins/k8s-pods)(`sh`, `kubectl`), [Windows 서비스](examples/plugins/windows-services)(PowerShell, 보기만). `hdir plugin add`가 목록을 보여 주고, `hdir plugin add k8s-pods`처럼 쓰면 설정 폴더에 넣습니다. 이미 있는 폴더는 건드리지 않습니다.
 - 오프라인 모드는 플러그인에 `HDIR_OFFLINE=1`로 알려 줄 뿐입니다. 지키는지는 플러그인에 달렸습니다.
+- **자료 폴더**: 플러그인은 `HDIR_PLUGIN_DATA`(`<설정 폴더>/plugin-data/<이름>`)에 자료를 둡니다. 업데이트하거나 플러그인을 지워도 남습니다. 비밀번호를 평문으로 두는 곳이 아닙니다.
 - 서버(ssh) 패널에서 실행하기와 실시간 갱신은 안 됩니다. 자세한 것은 [docs/plugins.md](docs/plugins.md).
 
 ### 플러그인 저장소
@@ -1469,6 +1470,7 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - **Examples**: S3 buckets (below), [Kubernetes pods](examples/plugins/k8s-pods), [Windows services](examples/plugins/windows-services) (view only). `hdir plugin add` lists them and `hdir plugin add k8s-pods` puts one into the config folder; a folder that is there is left alone.
 - **S3 buckets** (AWS, MinIO, R2; needs the [`aws` program](https://aws.amazon.com/cli/)): `hdir plugin add s3`, then `\` `x` `+`. Enter goes from the profiles into buckets and folders, Esc goes up. `v` view, `t` the last 256 KiB, `i` details, `c` download into the panel's folder, `u` upload what is selected in the panel, `d` delete one object, `y` copy `s3://bucket/key`. Nothing that exists is written over (an object another person uploads between the check and the upload is the exception). `aws` reads your keys from `~/.aws` and the `AWS_` variables; the plugin reads only the names of the profiles. For a server that is not Amazon's set `endpoint_url` in the profile (`aws` 2.13 or 1.29 and later: older ones pass over the line and go to Amazon). If your key may not list the buckets, write `profile/bucket/` lines into the file `places` in the plugin's folder.
 - Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
+- **Data folder**: a plugin keeps its data in `HDIR_PLUGIN_DATA` (`<config folder>/plugin-data/<name>`). It stays through updates and after the plugin is deleted. It is no place for plain-text secrets.
 - Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
 
 ### Plugin registry

@@ -477,16 +477,22 @@ impl Bundle {
             Some(entry.files[at].size)
         };
         let files: Vec<Vec<u8>> = match (&self.web, self.kind) {
-            (Some(web), _) => names
-                .iter()
-                .zip(&entry.files)
-                .map(|(name, f)| {
-                    web.get(name, f.size).map_err(|ended| {
+            (Some(web), _) => {
+                let begun = web.now();
+                let mut files = Vec::with_capacity(names.len());
+                for (name, f) in names.iter().zip(&entry.files) {
+                    // (each has a limit of its own, which many slow ones keep)
+                    if web.now().saturating_duration_since(begun) >= online::ALL_FILES {
+                        self.failed(Failure::of_curl(Ended::Late));
+                        return Err(online::too_slow(files.len(), names.len()));
+                    }
+                    files.push(web.get(name, f.size).map_err(|ended| {
                         self.failed(Failure::of_curl(ended));
                         online::file_not_fetched(name, ended)
-                    })
-                })
-                .collect::<Result<_, _>>()?,
+                    })?);
+                }
+                files
+            }
             (None, Kind::Folder) => names
                 .iter()
                 .zip(&entry.files)

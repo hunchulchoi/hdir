@@ -106,12 +106,16 @@ fn yes(app: &mut App) {
 
 /// The table of the one plugin, allowed and read.
 fn table(s: &mut Setup) {
-    open(&mut s.app);
-    press(&mut s.app, KeyCode::Enter);
-    settle(&mut s.app);
-    assert!(s.app.dialog.is_some(), "not asked");
-    yes(&mut s.app);
-    assert_eq!(s.fake.count(), 1);
+    table_shown(&s.fake, &mut s.app);
+}
+
+fn table_shown(fake: &Fake, app: &mut App) {
+    open(app);
+    press(app, KeyCode::Enter);
+    settle(app);
+    assert!(app.dialog.is_some(), "not asked");
+    yes(app);
+    assert_eq!(fake.count(), 1);
 }
 
 fn screen(app: &mut App) -> String {
@@ -648,4 +652,64 @@ fn the_question_loses_no_part_of_a_long_command() {
     }
     settle(&mut s.app);
     assert_eq!(s.fake.count(), 0);
+}
+
+/// A folder that nothing can be made in, until this goes: the temporary one
+/// could not be removed otherwise.
+#[cfg(unix)]
+struct Closed(PathBuf);
+
+#[cfg(unix)]
+impl Closed {
+    fn new(dir: &Path) -> Closed {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        Closed(dir.into())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Both reasons of a folder for settings that is read-only.
+#[cfg(unix)]
+#[test]
+fn a_yes_that_cannot_be_kept_does_not_hide_that_there_is_no_data_folder() {
+    let mut s = pods();
+    open(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    let closed = Closed::new(s.cfg.path());
+    yes(&mut s.app);
+    drop(closed);
+    let said = s.app.status.take().unwrap_or_default();
+    assert!(said.contains("쓰기 실패"), "{said}");
+    assert!(said.contains("HDIR_PLUGIN_DATA"), "{said}");
+    assert_eq!(s.fake.count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_data_folder_that_cannot_be_made_is_told_once() {
+    let mut s = pods();
+    table_shown(&s.fake, &mut s.app);
+    fs::remove_dir_all(s.cfg.path().join("plugin-data")).unwrap();
+    let closed = Closed::new(s.cfg.path());
+    s.app.status = None;
+    press(&mut s.app, KeyCode::Char('r'));
+    settle(&mut s.app);
+    let first = s.app.status.take().unwrap_or_default();
+    press(&mut s.app, KeyCode::Char('r'));
+    settle(&mut s.app);
+    let second = s.app.status.take().unwrap_or_default();
+    drop(closed);
+    assert!(first.contains("HDIR_PLUGIN_DATA"), "{first}");
+    assert!(!second.contains("HDIR_PLUGIN_DATA"), "{second}");
+    assert_eq!(s.fake.count(), 3);
+    assert!(screen(&mut s.app).contains("web-1"));
 }

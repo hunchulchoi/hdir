@@ -171,9 +171,8 @@ pub(super) fn keep(config: &Path, index: &[u8], signature: &[u8]) {
     let _ = write(config, KEPT, &bytes);
 }
 
-/// The last index taken, checked again as when it came. Not one older than
-/// one that has been seen since.
-fn kept(source: &Source, config: &Path) -> Option<Index> {
+/// The last index taken, checked again as when it came.
+fn kept_index(config: &Path, verify: Verify) -> Option<Index> {
     let cap = registry::MAX_INDEX_BYTES + MAX_SIGNATURE_BYTES + 32;
     let bytes = read_capped(&cache_dir(config).join(KEPT), cap)?;
     let at = bytes.iter().take(16).position(|b| *b == b'\n')?;
@@ -184,7 +183,17 @@ fn kept(source: &Source, config: &Path) -> Option<Index> {
     {
         return None;
     }
-    let index = signed_index(index, signature, source.verify).ok()?;
+    signed_index(index, signature, verify).ok()
+}
+
+/// The serial of the last index taken.
+pub(super) fn kept_serial(config: &Path, verify: Verify) -> Option<u64> {
+    kept_index(config, verify).map(|index| index.serial)
+}
+
+/// [`kept_index`], if it is not older than one that has been seen since.
+fn kept(source: &Source, config: &Path) -> Option<Index> {
+    let index = kept_index(config, source.verify)?;
     let seen = install::seen_serial(config, SOURCE).ok()?;
     seen.is_none_or(|seen| index.serial >= seen)
         .then_some(index)

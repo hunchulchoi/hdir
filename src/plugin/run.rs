@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::args::{self, Part, Template, Values};
+use super::data::No;
 use super::find::{self, Plugin};
 use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
-use super::{API, approval, drawable, install};
+use super::{API, approval, data, drawable, install};
 use crate::companion::check_windows_path;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner as _};
@@ -105,17 +106,21 @@ pub struct Reply {
     pub answer: Answer,
     /// Why the yes could not be written.
     pub unsaved: Option<String>,
+    /// Why it ran without its data folder.
+    pub no_data: Option<String>,
 }
 
 pub fn read(job: &Job, runner: &dyn Runner, cancel: &AtomicBool) -> Reply {
     let name = job.plugin_dir.file_name().unwrap_or_default();
     let plugin = find::load(&job.plugin_dir, name);
-    let mut unsaved = None;
-    let answer = answer(job, &plugin, runner, cancel, &mut unsaved).unwrap_or_else(Answer::Failed);
+    let (mut unsaved, mut no_data) = (None, None);
+    let answer = answer(job, &plugin, runner, cancel, &mut unsaved, &mut no_data)
+        .unwrap_or_else(Answer::Failed);
     Reply {
         plugin,
         answer,
         unsaved,
+        no_data,
     }
 }
 
@@ -125,6 +130,7 @@ fn answer(
     runner: &dyn Runner,
     cancel: &AtomicBool,
     unsaved: &mut Option<String>,
+    no_data: &mut Option<String>,
 ) -> Result<Answer, String> {
     let manifest = match allowed(job, plugin, unsaved)? {
         Gate::Ask { print, commands } => return Ok(Answer::Ask { print, commands }),
@@ -135,7 +141,8 @@ fn answer(
         at: Some(&job.at),
         ..Values::default()
     };
-    let command = command(job, manifest, &manifest.list, values)?;
+    let mut command = command(job, manifest, &manifest.list, values)?;
+    *no_data = make_data(job, &mut command, cancel)?;
     let out = start(&command, runner, cancel)?
         .map_err(|f| failure(&f, manifest.timeout, list_words()))?;
     output::parse(&out.bytes, out.truncated, manifest.format).map(Answer::Listed)
@@ -189,13 +196,43 @@ fn command(
         Program::Named(name) => on_path(&name, job.search.as_deref())?.into(),
         other => other.path().into(),
     };
+    let mut env = environment(&job.env);
+    // `None` takes an inherited one out
+    let data = data::dir(&job.config_dir, plugin_name(job));
+    env.push((data::VAR.into(), data.map(PathBuf::into_os_string)));
     Ok(Command {
         argv,
         cwd: job.plugin_dir.clone(),
-        env: environment(&job.env),
+        env,
         timeout: manifest.timeout,
         to_the_end: false,
     })
+}
+
+fn plugin_name(job: &Job) -> &OsStr {
+    job.plugin_dir.file_name().unwrap_or_default()
+}
+
+/// The data folder `command` is told of: made only when one is to run. Where
+/// there can be none it is not told of one, and why is given back.
+fn make_data(
+    job: &Job,
+    command: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    // ([`start`] says that it was cancelled)
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    match data::ensure(&job.config_dir, plugin_name(job)) {
+        Ok(()) => Ok(None),
+        Err(No::Trust(why)) => Err(why),
+        Err(No::Room(why)) => {
+            let told = command.env.iter_mut().filter(|(name, _)| name == data::VAR);
+            told.for_each(|(_, value)| *value = None);
+            Ok(Some(why))
+        }
+    }
 }
 
 /// Run it, unless the window has gone since.
@@ -296,6 +333,9 @@ fn perform(
         None if action.asks() => return Ok(Acted::Confirm(command.argv)),
         _ => {}
     }
+    // (a screen command is started by the app, right after this)
+    // (without a folder: the list, which ran before, has said so)
+    make_data(&job, &mut command, cancel)?;
     if action.show == Show::Screen {
         return Ok(Acted::Screen(command));
     }
@@ -490,6 +530,8 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod act_tests;
+#[cfg(test)]
+mod data_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
