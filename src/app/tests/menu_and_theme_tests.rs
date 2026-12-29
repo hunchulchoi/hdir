@@ -556,6 +556,168 @@ fn the_reload_result_carries_icons_resolved_off_the_ui_thread() {
 }
 
 #[test]
+fn startup_configure_within_resolves_auto_icons_off_the_ui_thread() {
+    static STARTUP_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+        std::sync::Mutex::new(None);
+    static STARTUP_GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let gate = STARTUP_GATE.get_or_init(|| std::sync::Mutex::new(()));
+    *STARTUP_THREAD.lock().unwrap() = None;
+
+    let cfg = config_with("icons = \"auto\"\n");
+    let cfg_path = cfg.path().to_path_buf();
+    let (configured_tx, configured_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    // Hold the resolver behind a gate (like a slow/dead PrefsCustomFolder) and
+    // run `configure_within` on a worker thread with `recv_timeout` so a
+    // regression fails instead of hanging.
+    let held = gate.lock().unwrap();
+    std::thread::spawn(move || {
+        let (_t, mut app) = fixture();
+        app.icons_resolve = |_| {
+            let _g = STARTUP_GATE.get().unwrap().lock().unwrap();
+            *STARTUP_THREAD.lock().unwrap() = Some(std::thread::current().id());
+            true
+        };
+        let caller = std::thread::current().id();
+        app.configure_within(Some(cfg_path), None, std::time::Duration::from_millis(30));
+        // (a) All config files arrived, only icons are slow: no false config
+        // warning, no status notice, and no waiting on `start.config` at exit.
+        let _ = configured_tx.send((
+            app.icons_on,
+            app.status.clone(),
+            app.settings.warnings.clone(),
+            app.start.config.is_some(),
+            caller,
+        ));
+        let _ = release_rx.recv();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.icons_on && std::time::Instant::now() < deadline {
+            let _ = app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = done_tx.send(app.icons_on);
+    });
+
+    let (icons_at_start, status, warnings, waits_config, caller) = configured_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("configure_within hung on slow icons_resolve");
+    assert!(
+        !icons_at_start,
+        "auto icons must stay off while the startup worker is still reading"
+    );
+    assert!(
+        status.is_none(),
+        "slow terminal icons must not show a config-folder notice: {status:?}"
+    );
+    assert!(
+        warnings.is_empty(),
+        "slow terminal icons must not add a config warning: {warnings:?}"
+    );
+    assert!(
+        !waits_config,
+        "slow terminal icons must not keep start.config open for end-of-run waits"
+    );
+    drop(held);
+    let _ = release_tx.send(());
+
+    let icons_after = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("startup worker test thread hung");
+    assert!(icons_after, "late start.icons answer never arrived");
+    let on = STARTUP_THREAD.lock().unwrap().expect("resolver ran");
+    assert_ne!(
+        on, caller,
+        "startup auto icons must resolve off the UI thread"
+    );
+}
+
+#[test]
+fn startup_auto_icons_turn_on_even_when_config_folder_does_not_answer() {
+    let (_t, mut app) = fixture();
+    let cfg = config_with("");
+    let cfg_path = cfg.path().to_path_buf();
+    // Simulate a hanging config folder (channel stays open with no parts sent).
+    let (_hold_cfg, cfg_rx) = std::sync::mpsc::channel();
+    let (_hold_home, home_rx) = std::sync::mpsc::channel();
+    app.reads_began(
+        Some(cfg_path.clone()),
+        crate::start_files::Reads {
+            config: cfg_rx,
+            home: home_rx,
+        },
+    );
+    app.icons_resolve = |_| true;
+    app.configure_within(Some(cfg_path), None, std::time::Duration::from_millis(50));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.icons_on {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "auto icons must turn on when terminal has Nerd Font even if config folder hangs"
+        );
+        let _ = app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn startup_icons_none_never_calls_resolver_and_reload_beats_late_startup_icons() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    CALLS.store(0, Ordering::SeqCst);
+
+    // (c) `icons = "none"` never calls the resolver at startup.
+    let (_t, mut app) = fixture();
+    let cfg = config_with("icons = \"none\"\n");
+    app.icons_resolve = |_| {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    app.configure_within(
+        Some(cfg.path().to_path_buf()),
+        None,
+        std::time::Duration::from_millis(50),
+    );
+    assert!(!app.icons_on);
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        0,
+        "icons = \"none\" must not call icons_resolve"
+    );
+
+    // Late startup answer must not overwrite a reloaded config.
+    static LATE_GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let gate = LATE_GATE.get_or_init(|| std::sync::Mutex::new(()));
+    let cfg2 = config_with("icons = \"auto\"\n");
+    let (_t2, mut app2) = fixture();
+    app2.icons_resolve = |_| {
+        let _g = LATE_GATE.get().unwrap().lock().unwrap();
+        true
+    };
+    let held = gate.lock().unwrap();
+    app2.configure_within(
+        Some(cfg2.path().to_path_buf()),
+        None,
+        std::time::Duration::from_millis(20),
+    );
+    assert!(!app2.icons_on);
+    // Reload config to resolve `auto` -> `false` before the startup worker finishes.
+    app2.icons_resolve = |_| false;
+    app2.reload_config();
+    settle_task(&mut app2);
+    assert!(!app2.icons_on);
+    // Release startup worker (which returns `true`): reload must win!
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let _ = app2.tick();
+    assert!(
+        !app2.icons_on,
+        "late startup icons answer must not override a reloaded config"
+    );
+}
+
+#[test]
 fn reload_config_runs_on_the_background_runner() {
     let (_t, cfg, mut app) = app_with_dir("");
     fs::write(
