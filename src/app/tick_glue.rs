@@ -28,6 +28,7 @@ impl App {
     /// Poll background loads and the job; returns true when the screen needs a redraw.
     pub fn tick(&mut self) -> bool {
         let boxes = self.fail_box.rev();
+        let copied = self.tick_let_go();
         self.tick_netcheck();
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
@@ -129,6 +130,7 @@ impl App {
             || asked
             || pumped
             || splash
+            || copied
             || told;
         self.load_only = load && !news;
         news || load
@@ -726,6 +728,7 @@ impl App {
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 let mask_changed = self.settings.mask_env != settings.mask_env;
                 let pictures_changed = self.settings.image_preview != settings.image_preview;
+                self.mouse_setting(settings.mouse);
                 self.settings = *settings;
                 if mask_changed || pictures_changed {
                     self.preview.cache.clear();

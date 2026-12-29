@@ -311,6 +311,13 @@ impl App {
                 .into()
             }),
             PreviewFull => (!self.has_preview()).then(|| self.why_no_preview()),
+            ToggleMouse => self.in_window.then(|| {
+                t(
+                    "창에서는 마우스가 언제나 켜져 있음",
+                    "The mouse is always on in the window",
+                )
+                .into()
+            }),
             ThirdColumn => (self.mode != Mode::Classic).then(|| {
                 t(
                     "정보 열은 클래식 화면에만 있음",

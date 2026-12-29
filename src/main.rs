@@ -14,6 +14,7 @@ use hdir::restart;
 use hdir::start_files::START_WAIT;
 use hdir::startup::{self, Leave, Prepared};
 use hdir::term;
+use hdir::term_mouse::TermMouse;
 use hdir::ttyguard;
 use ratatui::crossterm::event::{self, Event};
 use ratatui::crossterm::terminal::window_size;
@@ -118,6 +119,7 @@ fn run(
     let mut painter = picture_term::detect(&env).map(|p| Painter::new(p, std::process::id()));
     app.show_pixels(painter.as_ref().map(Painter::protocol));
     app.limit_pictures(picture_term::budget(&env));
+    let mut mouse = TermMouse::new(&env);
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
     // every wait in crossterm goes through `ttyguard`
@@ -161,6 +163,7 @@ fn run(
         // into
         // (and on a file panel: a drop onto the terminal pastes paths)
         let _ = term::set_paste(app.wants_paste() || app.takes_drop());
+        let _ = term::set_mouse(app.wants_mouse());
         // keys that were already waiting before this frame was drawn were
         // not answers to it (a paste, a key held down); a cat that runs in the
         // top row asks nothing, and must not make a key look like that
@@ -231,7 +234,19 @@ fn run(
                     for noise in filter.borrow_mut().take_noise() {
                         app.handle_event(noise);
                     }
-                    app.handle_burst_event(ev, burst, &filter)
+                    if matches!(ev, Event::Mouse(_)) {
+                        term::mouse_came();
+                    }
+                    let mut step = Step::default();
+                    for ev in mouse.read(ev) {
+                        let one = app.handle_burst_event(ev, burst, &filter);
+                        step.dirty |= one.dirty;
+                        step.stop |= one.stop;
+                        if step.stop {
+                            break;
+                        }
+                    }
+                    step
                 },
             );
             app.burst = false;
@@ -301,6 +316,7 @@ fn run(
         }
         if suspended {
             codes.borrow_mut().forget();
+            mouse.forget();
             app.terminal_returned();
             // the screen was cleared
             if let Some(p) = painter.as_mut() {

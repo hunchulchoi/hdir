@@ -1,5 +1,5 @@
-//! What a press or a turn of the mouse does (docs/mouse.md). Only the window
-//! version sends them: a terminal keeps its mouse to itself.
+//! What a press or a turn of the mouse does (docs/mouse.md), in the window
+//! version and, through [`crate::term_mouse`], in a terminal.
 
 use super::*;
 use crate::dragout::{self, Decision, Grabbed, Left, Source};
@@ -26,6 +26,11 @@ pub(super) struct Mouse {
     grab: Option<(usize, OsString)>,
     /// That dragging out is not supported here was said once.
     told_not_here: bool,
+    /// On or off for this run, whatever the settings say.
+    here: Option<bool>,
+    /// The button was let go in a terminal: what was chosen is copied, once
+    /// a picture has shown it.
+    let_go: bool,
 }
 
 struct Held {
@@ -554,6 +559,54 @@ impl App {
         true
     }
 
+    /// The terminal is to tell of its mouse.
+    pub fn wants_mouse(&self) -> bool {
+        self.mouse.here.unwrap_or(self.settings.mouse)
+    }
+
+    /// The mouse on or off, for this run.
+    pub(super) fn toggle_mouse(&mut self) {
+        let on = !self.wants_mouse();
+        self.mouse.here = Some(on);
+        let t = crate::i18n::t;
+        let told = match (on, self.settings.mouse) {
+            (true, _) => t(
+                "마우스 켬. 터미널의 글자 고르기는 Option(iTerm2)이나 Shift를 누른 채 끌기",
+                "Mouse on. To select as the terminal does, drag with Option (iTerm2) or Shift",
+            ),
+            (false, true) => t(
+                "마우스 끔, 이번만. 늘 끄려면 config.toml 맨 위에 mouse = false",
+                "Mouse off, this time. To keep it off: mouse = false atop config.toml",
+            ),
+            (false, false) => t("마우스 끔", "Mouse off"),
+        };
+        self.status = Some(told.into());
+    }
+
+    /// Settings read again, in which the mouse is `now`: what was turned on
+    /// or off by hand holds until they say something else.
+    pub(super) fn mouse_setting(&mut self, now: bool) {
+        if self.settings.mouse != now {
+            self.mouse.here = None;
+        }
+    }
+
+    /// What was chosen in a terminal is still to be copied.
+    pub(super) fn copy_is_due(&self) -> bool {
+        self.mouse.let_go
+    }
+
+    /// Copy what was chosen in a terminal, once a picture has shown it: that
+    /// is the text. A terminal has no key for it that would reach hdir.
+    pub(super) fn tick_let_go(&mut self) -> bool {
+        let drawn = self.mouse.held.as_ref().is_none_or(|h| h.to.is_none());
+        if !drawn || !std::mem::take(&mut self.mouse.let_go) {
+            return false;
+        }
+        let blank = |text: &str| text.trim().is_empty();
+        !self.chosen_text().is_none_or(blank) && self.copy_chosen()
+    }
+
     /// A press or a key ends what was chosen: `true` if there was something.
     pub(super) fn ends_choice(&mut self, event: &Event) -> bool {
         let ends = match event {
@@ -595,6 +648,7 @@ impl App {
             }
             MouseEventKind::Up(_) => {
                 self.mouse.grab = None;
+                self.mouse.let_go = !self.in_window;
                 Some(false)
             }
             _ => None,

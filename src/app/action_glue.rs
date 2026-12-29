@@ -202,6 +202,7 @@ impl App {
             Action::PreviewFull => self.toggle_preview_full(),
             Action::ThirdColumn => self.toggle_third_column(),
             Action::PanelCount => self.toggle_panel_count(),
+            Action::ToggleMouse => self.toggle_mouse(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),

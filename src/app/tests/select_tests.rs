@@ -258,3 +258,134 @@ fn what_a_press_opened_is_not_chosen_from() {
     draw_app(&mut app, W, H);
     assert_eq!(copied(&mut app), None);
 }
+
+// ---- in a terminal (HDIR-503) ----
+
+/// What went out to the terminal's clipboard.
+fn sent(app: &mut App) -> Vec<String> {
+    let bytes = std::mem::take(&mut app.osc_out);
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    bytes.into_iter().map(text).collect()
+}
+
+fn osc(text: &str) -> String {
+    let wrap = crate::clipboard::Wrap::Plain;
+    let out = crate::clipboard::emit(text.as_bytes(), wrap).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn what_was_chosen_in_a_terminal_is_copied_as_the_button_is_let_go() {
+    let (_t, mut app) = files();
+    let from = find(&mut app, "adir");
+    let to = (from.0 + 3, from.1);
+    mouse(&mut app, MouseEventKind::Down(LEFT), from);
+    mouse(&mut app, MouseEventKind::Drag(LEFT), to);
+    app.tick();
+    // the button is still down
+    draw_app(&mut app, W, H);
+    app.tick();
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+    // (in one go with the last step of the drag: nothing was drawn yet)
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (to.0 - 1, to.1));
+    mouse(&mut app, MouseEventKind::Up(LEFT), (to.0 - 1, to.1));
+    app.tick();
+    assert!(sent(&mut app).is_empty());
+    // the loop does not wait to draw it and to look again
+    assert!(app.copy_is_due() && app.next_look() < Duration::from_millis(50));
+    draw_app(&mut app, W, H);
+    assert!(app.tick(), "the status line says so");
+    assert_eq!(sent(&mut app), [osc("adi")]);
+    assert!(app.status.as_deref().unwrap().contains('1'));
+    // once
+    draw_app(&mut app, W, H);
+    app.tick();
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+    // it stays to be seen until something is pressed
+    assert_eq!(app.chosen_text(), Some("adi"));
+}
+
+#[test]
+fn nothing_chosen_leaves_the_clipboard() {
+    let (_t, mut app) = files();
+    let from = find(&mut app, "adir");
+    // a click
+    mouse(&mut app, MouseEventKind::Down(LEFT), from);
+    mouse(&mut app, MouseEventKind::Up(LEFT), from);
+    draw_app(&mut app, W, H);
+    app.tick();
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+    // empty rows of the list
+    drag(&mut app, (from.0, H - 6), (from.0 + 9, H - 5));
+    app.tick();
+    assert!(app.chosen_text().is_none_or(|t| t.trim().is_empty()));
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+    // a key before it could be copied
+    mouse(&mut app, MouseEventKind::Down(LEFT), from);
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (from.0 + 3, from.1));
+    draw_app(&mut app, W, H);
+    mouse(&mut app, MouseEventKind::Up(LEFT), (from.0 + 3, from.1));
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Down)));
+    app.tick();
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+}
+
+/// The window has a copy key: a drag alone changes no clipboard there.
+#[test]
+fn in_the_window_nothing_is_copied_without_its_key() {
+    let (_t, mut app) = files();
+    app.show_in_window();
+    let from = find(&mut app, "adir");
+    drag(&mut app, from, (from.0 + 3, from.1));
+    app.tick();
+    assert!(sent(&mut app).is_empty() && !app.copy_is_due());
+    assert_eq!(app.chosen_text(), Some("adir"));
+}
+
+#[test]
+fn the_leader_menu_turns_the_mouse_off_and_on_for_this_run() {
+    let (_t, mut app) = files();
+    let hit = |app: &mut App| {
+        for c in ['\\', 'z', 's'] {
+            press_event(app, KeyCode::Char(c));
+        }
+        draw_app(app, W, H);
+    };
+    assert!(app.wants_mouse());
+    let from = find(&mut app, "adir");
+    drag(&mut app, from, (from.0 + 3, from.1));
+    hit(&mut app);
+    assert!(!app.wants_mouse());
+    assert!(app.status.as_deref().unwrap().contains("mouse = false"));
+    assert_eq!(app.chosen_text(), None);
+    hit(&mut app);
+    assert!(app.wants_mouse());
+    assert!(app.status.as_deref().unwrap().contains("Option"));
+    // the window has its own
+    app.show_in_window();
+    app.status = None;
+    hit(&mut app);
+    assert!(app.wants_mouse());
+    assert!(app.status.is_some(), "why not");
+}
+
+#[test]
+fn the_setting_decides_until_the_menu_does() {
+    let (_t, mut app) = fixture();
+    let config = config_with("mouse = false\n");
+    app.configure(Some(config.path().to_path_buf()), None);
+    assert!(!app.wants_mouse());
+    app.toggle_mouse();
+    assert!(app.wants_mouse());
+    assert!(!app.status.as_deref().unwrap().contains("mouse = false"));
+    // a reload that says the same leaves it, another setting wins
+    app.reload_config();
+    settle_task(&mut app);
+    assert!(app.wants_mouse());
+    app.toggle_mouse();
+    assert!(!app.wants_mouse());
+    fs::write(config.path().join("config.toml"), "mouse = true\n").unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert!(app.wants_mouse());
+}

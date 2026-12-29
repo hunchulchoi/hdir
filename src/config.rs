@@ -111,6 +111,9 @@ pub struct Config {
     pub auto_refresh_network: Option<toml::Value>,
     /// The seconds between two looks at such a folder (default 5).
     pub auto_refresh_network_seconds: Option<toml::Value>,
+    /// `true` (default) or `false`: the mouse in a terminal. Read like
+    /// `confirm_quit`.
+    pub mouse: Option<toml::Value>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
     /// `true` (default) or `false`: the box for a key that arrives as Hangul.
@@ -863,6 +866,9 @@ pub struct Settings {
     pub terminal: Option<String>,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
+    /// The `mouse` setting: hdir takes the mouse of the terminal it is in
+    /// (default on). The window version has its own.
+    pub mouse: bool,
     /// The `job_window` setting: a long job opens its window (default on).
     pub job_window: bool,
     /// The `panel_follows_shell` setting (default off).
@@ -1115,6 +1121,18 @@ fn resolve_confirm_quit(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `mouse` value, read the same way.
+fn resolve_mouse(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: mouse는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: mouse must be true or false, using the default (true)"
+        )),
+    }
+}
+
 /// The `splash` value, read the same way.
 fn resolve_splash(value: Option<&toml::Value>) -> Result<bool, String> {
     match value {
@@ -1260,6 +1278,10 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let mouse = resolve_mouse(config.mouse.as_ref()).unwrap_or_else(|w| {
+        warnings.push(w);
+        true
+    });
     let job_window = match resolve_job_window(config.job_window.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1411,6 +1433,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         ide,
         terminal,
         confirm_quit,
+        mouse,
         job_window,
         panel_follows_shell,
         panel_shell,
@@ -2440,6 +2463,22 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn the_mouse_is_on_unless_turned_off_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(None).mouse);
+        for (text, on, warned) in [
+            ("mouse = false\n", false, false),
+            ("mouse = true\n", true, false),
+            ("mouse = \"off\"\n", true, true),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.mouse, on, "{text}");
+            assert_eq!(s.warnings.iter().any(|w| w.contains("mouse")), warned);
+        }
     }
 
     #[test]

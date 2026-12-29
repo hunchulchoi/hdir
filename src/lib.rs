@@ -205,6 +205,7 @@ pub mod sudoedit;
 pub mod sysmon;
 pub mod tasks;
 pub mod term;
+pub mod term_mouse;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;
