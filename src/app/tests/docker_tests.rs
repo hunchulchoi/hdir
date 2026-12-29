@@ -1173,7 +1173,7 @@ fn why_not_the_docker_menu_on_a_stack_line() {
 
 // ---- the details (HDIR-515)
 
-const INSPECT: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["A=1"]},"State":{"Status":"running","Pid":7,"Running":true}}]"#;
+const INSPECT: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["API_KEY=1"]},"State":{"Status":"running","Pid":7,"Running":true}}]"#;
 
 fn details_env(out: crate::session::CmdOutput) -> (Arc<FakeDocker>, TempDir, App) {
     let list = sample();

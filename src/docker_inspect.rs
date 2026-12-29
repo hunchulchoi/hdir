@@ -56,10 +56,9 @@ pub fn parse(out: &[u8]) -> Result<Node, String> {
     })
 }
 
-/// The object with its secrets behind [`Node::Hidden`]: every value of the
-/// environment, as the `.env` views hide every value, the values of the words
-/// of a command, the labels and the options of the log driver that name a
-/// password or the like, and the logins in addresses.
+/// The object with its secrets behind [`Node::Hidden`]: the values of the
+/// environment, of the words of a command, of the labels and of the options
+/// of the log driver whose name looks secret, and the logins in addresses.
 pub fn mask(c: Node) -> Node {
     match c {
         Node::Map(m) => Node::Map(
@@ -99,12 +98,20 @@ fn hidden(masked: String, real: Node) -> Node {
     }
 }
 
-/// `NAME=value` of the environment: the name stays, an empty value too.
+/// `NAME=value` of the environment: the name stays, an empty value too. The
+/// value is hidden by its name, or by what a command line would hide in it.
 fn entry(n: Node) -> Node {
     match n {
         Node::Str(s) => match s.split_once('=') {
             Some((name, value)) if !value.is_empty() => {
-                hidden(format!("{name}={MASK}"), Node::Str(s))
+                let masked = match secret_name(name) {
+                    true => Some(MASK.to_string()),
+                    false => masked_word(value, &mut Before::Nothing),
+                };
+                match masked {
+                    Some(masked) => hidden(format!("{name}={masked}"), Node::Str(s)),
+                    None => Node::Str(s),
+                }
             }
             _ => Node::Str(s),
         },
@@ -137,24 +144,28 @@ enum Before {
     Nothing,
     /// `--password`: the next is its value.
     Secret,
-    /// `-e`: the next is an entry of the environment.
-    Env,
 }
 
-/// Whether a flag or a variable of this name holds something to hide.
+/// A name with one of these in it holds something to hide: of a variable of
+/// the environment as of a flag.
+const SECRET_NAMES: [&str; 12] = [
+    "PASS",
+    "PWD",
+    "TOKEN",
+    "SECRET",
+    "KEY",
+    "CREDENTIAL",
+    "AUTH",
+    "PRIVATE",
+    "CERT",
+    "SESSION",
+    "COOKIE",
+    "DSN",
+];
+
 fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "pass",
-        "pwd",
-        "token",
-        "secret",
-        "key",
-        "credential",
-        "auth",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
+    let name = name.to_ascii_uppercase();
+    SECRET_NAMES.iter().any(|part| name.contains(part))
 }
 
 /// `word` with its secrets masked (`None`: it has none). It may be a whole
@@ -170,22 +181,21 @@ fn masked_word(word: &str, before: &mut Before) -> Option<String> {
             continue;
         }
         let was = std::mem::replace(before, Before::Nothing);
-        // (where the name's `=` is: `--env=NAME=value` has two)
-        let skip = if part.starts_with("--env=") { 6 } else { 0 };
-        let split = part[skip..].find('=').map(|i| skip + i);
+        // the `=` after a secret name (`--env=NAME=value` has two)
+        let split = part
+            .match_indices('=')
+            .map(|(i, _)| i)
+            .find(|&i| secret_name(&part[..i]));
         // (what a secret flag is followed by, a `=` in it or not)
         let value_of_flag = was == Before::Secret && !part.starts_with('-');
         let masked = match split {
             _ if value_of_flag => Some((MASK.to_string(), part)),
             Some(i) => {
-                let (name, value) = (&part[..i], &part[i + 1..]);
-                let secret = was == Before::Env || skip > 0 || secret_name(name);
-                (secret && !value.is_empty()).then(|| (format!("{name}={MASK}"), value))
+                let value = &part[i + 1..];
+                (!value.is_empty()).then(|| (format!("{}={MASK}", &part[..i]), value))
             }
             None => {
-                if matches!(part, "-e" | "--env") {
-                    *before = Before::Env;
-                } else if part.starts_with('-') && secret_name(part) {
+                if part.starts_with('-') && secret_name(part) {
                     *before = Before::Secret;
                 }
                 None
@@ -559,11 +569,17 @@ mod tests {
       "Path": "redis-server",
       "Args": ["--requirepass", "hunter2", "--port", "6379"],
       "Config": {
-        "Env": ["PASSWORD=hunter2", "PATH=/bin", "EMPTY=", "BARE"],
+        "Env": ["PASSWORD=hunter2", "PATH=/bin", "EMPTY=", "BARE", "LANG=C.UTF-8", "TZ=Asia/Seoul",
+          "DB_PASSWORD=dbpw1", "api_key=apik1", "GITHUB_TOKEN=ghp1", "SENTRY_DSN=dsn1",
+          "DATABASE_URL=postgres://app:urlpw1@db:5432/x", "CACHE=redis://:urlpw2@cache",
+          "SLASHED=postgres://u:url/pw3@db", "SITE=http://web:8080/a@b",
+          "JAVA_OPTS=-Xmx1g -Ddb.password=javapw"],
         "Entrypoint": "run --token=tok123",
         "Cmd": ["--password=hunter2", "sh -c 'DB_SECRET=s3 app'", "--name=web",
-          "--requirepass", "dGVzdA==", "--token", "abc=def"],
-        "CreateCommand": ["podman", "run", "-e", "K=v4lue", "--env=L=other", "img"],
+          "--requirepass", "dGVzdA==", "--token", "abc=def", "amqp://u:urlpw4@mq",
+          "--broker=amqp://u:urlpw5@mq"],
+        "CreateCommand": ["podman", "run", "-e", "API_KEY=v4lue", "--env=L_TOKEN=other",
+          "-e", "MODE=fast", "--env=REGION=kr", "img"],
         "Healthcheck": {"Test": ["CMD", "ping", "--pass=pingpw"]}
       }
     }]"#;
@@ -610,7 +626,7 @@ mod tests {
 
     #[test]
     fn labels_and_the_options_of_the_log_driver_hide_what_is_named_a_secret() {
-        let all = r#"[{"Args": ["--db", "DSN=mysql://u:pw1@h/x", "mysql://u:pw2@h"],
+        let all = r#"[{"Args": ["--db", "DB=mysql://u:pw1@h/x", "mysql://u:pw2@h"],
           "Config": {"Labels": {"api.token": "pw3", "db": "http://u:pw4@h", "a": "b", "key": ""}},
           "HostConfig": {"LogConfig": {"Type": "splunk", "Config": {"splunk-token": "pw5", "tag": "t"}}},
           "State": {"Health": {"Log": [{"Output": "no http://u:pw6@h/"}]}}}]"#;
@@ -618,7 +634,7 @@ mod tests {
         let json = c.to_json();
         assert!(!json.contains("pw"), "{json}");
         for kept in [
-            "DSN=mysql://u:",
+            "DB=mysql://u:",
             "\"a\": \"b\"",
             "\"key\": \"\"",
             "splunk",
@@ -633,25 +649,38 @@ mod tests {
     }
 
     #[test]
-    fn env_values_and_secret_words_are_hidden_and_names_stay() {
+    fn secret_names_and_url_logins_are_hidden_and_the_rest_stays() {
         let c = mask(parse(SECRETS.as_bytes()).unwrap());
         let json = c.to_json();
-        for secret in [
-            "hunter2", "/bin", "tok123", "s3 app", "v4lue", "other", "pingpw", "dGVzdA", "abc",
-            "def",
-        ] {
+        let secrets = [
+            "hunter2", "tok123", "s3 app", "v4lue", "other", "pingpw", "dGVzdA", "abc", "def",
+            "dbpw1", "apik1", "ghp1", "dsn1", "urlpw1", "urlpw2", "url/pw3", "urlpw4", "urlpw5",
+            "javapw",
+        ];
+        for secret in secrets {
             assert!(!json.contains(secret), "{secret}: {json}");
         }
         for kept in [
             "PASSWORD=••••••••",
-            "PATH=••••••••",
+            "DB_PASSWORD=••••••••",
+            "api_key=••••••••",
+            "GITHUB_TOKEN=••••••••",
+            "DATABASE_URL=postgres://app:••••••••@db:5432/x",
+            "PATH=/bin",
+            "LANG=C.UTF-8",
+            "TZ=Asia/Seoul",
+            "SITE=http://web:8080/a@b",
             "\"EMPTY=\"",
             "\"BARE\"",
             "--password=••••••••",
             "--token=••••••••",
             "DB_SECRET=••••••••",
-            "K=••••••••",
-            "--env=L=••••••••",
+            "API_KEY=••••••••",
+            "--env=L_TOKEN=••••••••",
+            "MODE=fast",
+            "--env=REGION=kr",
+            "--broker=amqp://u:••••••••@mq",
+            "JAVA_OPTS=-Xmx1g -Ddb.password=••••••••",
             "--requirepass",
             "--name=web",
             "6379",
@@ -663,7 +692,7 @@ mod tests {
             .find(|l| l.starts_with("Command:"))
             .unwrap();
         assert!(command.contains("--password=••••••••"), "{command}");
-        for secret in ["hunter2", "tok123", "dGVzdA", "abc", "def"] {
+        for secret in secrets {
             assert!(!command.contains(secret), "{secret}: {command}");
         }
     }
