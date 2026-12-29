@@ -168,6 +168,38 @@ fn with_data_deletes_the_data_folder_and_no_other() {
     assert!(!e.data().exists() && other.is_dir() && !e.dir().exists());
 }
 
+/// Removed without its data, or the data could not be deleted that time.
+#[test]
+fn the_data_of_a_plugin_that_is_gone_is_told_and_can_be_deleted() {
+    let e = env();
+    remove(&e.config, "a", false).unwrap();
+    let why = remove(&e.config, "a", false).unwrap_err();
+    assert!(why.contains("설치되어 있지 않음"), "{why}");
+    assert!(
+        why.contains("plugin-data") && why.contains("--with-data"),
+        "{why}"
+    );
+    assert!(e.data().join("places").is_file());
+    let done = remove(&e.config, "a", true).unwrap();
+    assert_eq!(done.data, DataFolder::Deleted(e.data()));
+    assert!(done.kept.is_none() && !e.data().exists());
+    let why = remove(&e.config, "a", true).unwrap_err();
+    assert!(!why.contains("plugin-data"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_data_of_a_plugin_that_is_gone_is_not_deleted_through_a_link() {
+    let e = env();
+    remove(&e.config, "a", false).unwrap();
+    let target = e.tmp.path().join("elsewhere");
+    fs::rename(e.data(), &target).unwrap();
+    std::os::unix::fs::symlink(&target, e.data()).unwrap();
+    let done = remove(&e.config, "a", true).unwrap();
+    assert_eq!(done.data, DataFolder::Left(e.data()));
+    assert_eq!(fs::read_to_string(target.join("places")).unwrap(), "mine");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_data_folder_that_is_or_is_under_a_link_is_left() {

@@ -61,7 +61,13 @@ pub fn remove(name: &OsStr, with_data: bool, config_dir: Option<&Path>) -> Outpu
         .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())
         .and_then(|config| install::remove(config, &name, with_data));
     match done {
-        Ok(done) => removed(&mut o, &name, &done),
+        Ok(done) => {
+            removed(&mut o, &name, &done);
+            // (asked for, and not done)
+            if with_data && matches!(done.data, install::DataFolder::Left(_)) {
+                o.code = 1;
+            }
+        }
         Err(why) => o.fail(&why),
     }
     o
@@ -69,11 +75,13 @@ pub fn remove(name: &OsStr, with_data: bool, config_dir: Option<&Path>) -> Outpu
 
 fn removed(o: &mut Output, name: &str, done: &install::Removed) {
     let path = |p: &Path| escaped(&p.to_string_lossy());
-    let dir = path(&done.dir);
-    o.say(&crate::tr!(
-        "제거함: {name}\n{dir}",
-        "removed: {name}\n{dir}"
-    ));
+    if let Some(dir) = &done.dir {
+        let dir = path(dir);
+        o.say(&crate::tr!(
+            "제거함: {name}\n{dir}",
+            "removed: {name}\n{dir}"
+        ));
+    }
     if let Some(kept) = &done.kept {
         let kept = path(kept);
         o.say(&crate::tr!(

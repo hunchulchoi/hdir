@@ -679,7 +679,7 @@ fn removed_msg(name: &str, done: &Removed) -> String {
         let kept = path(kept);
         said.push(crate::tr!("지우지 않고 남긴 곳: {kept}", "kept in: {kept}"));
     }
-    said.extend(done.warnings.first().cloned());
+    said.extend(done.warnings.iter().cloned());
     match &done.data {
         DataFolder::None => {}
         DataFolder::Left(at) => {

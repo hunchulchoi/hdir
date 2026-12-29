@@ -25,7 +25,8 @@ pub enum DataFolder {
 
 #[derive(Debug)]
 pub struct Removed {
-    pub dir: PathBuf,
+    /// Where it was; `None`: it was gone before, only its data was there.
+    pub dir: Option<PathBuf>,
     /// Where the folder was kept; `None`: it was deleted.
     pub kept: Option<PathBuf>,
     pub data: DataFolder,
@@ -107,7 +108,19 @@ fn remove_with(
     moved: fn(&Path),
 ) -> Result<Removed, String> {
     // before the folders of an install are made
-    removable(config_dir, name)?;
+    if let Err(why) = removable(config_dir, name) {
+        return match data_alone(config_dir, name) {
+            Some(at) if with_data => remove_data(config_dir, name, at),
+            Some(at) => {
+                let at = shown(&at);
+                Err(crate::tr!(
+                    "{why}\n자료 폴더는 남아 있음: {at}\n--with-data로 지울 수 있음",
+                    "{why}\nits data folder is still there: {at}\n--with-data deletes it"
+                ))
+            }
+            None => Err(why),
+        };
+    }
     let (_lock, mut warnings) = prepare(config_dir)?;
     let dest = removable(config_dir, name)?;
     let mut records = records(config_dir)?;
@@ -177,20 +190,47 @@ fn remove_with(
     let data = match data_there(config_dir, name) {
         None => DataFolder::None,
         Some(at) if !with_data => DataFolder::Left(at),
-        Some(at) => match delete_data(&at) {
-            Ok(()) => DataFolder::Deleted(at),
-            Err(why) => {
-                warnings.push(why);
-                DataFolder::Left(at)
-            }
-        },
+        Some(at) => data_deleted(at, &mut warnings),
     };
     Ok(Removed {
-        dir: dest,
+        dir: Some(dest),
         kept,
         data,
         warnings,
     })
+}
+
+/// The data of a plugin that is not there any more.
+fn data_alone(config_dir: &Path, name: &str) -> Option<PathBuf> {
+    let gone = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    let absent = registry::valid_name(name)
+        && fs::symlink_metadata(plugin_dir(config_dir, name)).is_err_and(gone);
+    absent.then(|| data_there(config_dir, name)).flatten()
+}
+
+fn remove_data(config_dir: &Path, name: &str, at: PathBuf) -> Result<Removed, String> {
+    let (_lock, mut warnings) = prepare(config_dir)?;
+    // (installed again, or put back, since)
+    let data = match data_alone(config_dir, name) {
+        Some(at) => data_deleted(at, &mut warnings),
+        None => DataFolder::Left(at),
+    };
+    Ok(Removed {
+        dir: None,
+        kept: None,
+        data,
+        warnings,
+    })
+}
+
+fn data_deleted(at: PathBuf, warnings: &mut Vec<String>) -> DataFolder {
+    match delete_data(&at) {
+        Ok(()) => DataFolder::Deleted(at),
+        Err(why) => {
+            warnings.push(why);
+            DataFolder::Left(at)
+        }
+    }
 }
 
 /// Only a real folder in a real `plugin-data`: nothing is deleted through a

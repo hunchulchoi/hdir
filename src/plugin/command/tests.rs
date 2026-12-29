@@ -429,15 +429,21 @@ fn remove_says_where_things_are_and_needs_no_network() {
     let o = remove_it("b", true);
     assert_eq!(o.code, 0, "{}", o.err);
     said(&o, &["지우지 않고", "removed-b-"]);
+    let o = remove_it("a", true);
+    assert_eq!((o.code, o.err.as_str()), (0, ""));
+    said(&o, &["자료 폴더를 지움", "plugin-data"]);
+    assert!(!o.out.contains("제거함") && !data.exists(), "{}", o.out);
+    // (a file in its place is not deleted: it was asked for and not done)
+    fs::write(&data, "mine").unwrap();
+    let o = remove_it("a", true);
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(data.is_file());
+    fs::remove_file(&data).unwrap();
     for name in ["a", "..", "a/b", ""] {
         let o = remove_it(name, true);
         assert_eq!(o.code, 1, "{name:?}");
         assert!(o.out.is_empty() && !o.err.is_empty(), "{name:?}");
     }
-    assert!(
-        data.is_dir(),
-        "a removed plugin's data is not removed by name"
-    );
     assert_eq!(super::remove("a".as_ref(), false, None).code, 1);
     assert!(e.web.asked().is_empty());
 }
