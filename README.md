@@ -1487,6 +1487,9 @@ clipboard = "auto"
 confirm_quit = true
 job_window = true
 
+# 서버에 있는 hdir 설정(즐겨찾기·최근 폴더·테마)을 그 서버의 패널에서 쓰기: true(기본), false
+server_config = true
+
 # 패널 셸에서 cd하면 옆의 패널도 그 폴더로: false(기본), true
 # panel_follows_shell = true
 
@@ -1786,6 +1789,30 @@ Windows로 받은 항목은 대상 폴더의 권한을 따릅니다. 다만 서�
 Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 풀립니다. 이 PC에서 권한을 따로 정해 둔(폴더 권한 상속을 끊은) 항목이 들어 있으면 올린 뒤 알려 주니, 필요하면 서버에서 `chmod`로 막으세요. 링크·정션 뒤는 보내지 않으므로 보지 않습니다.
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
+
+### 서버에 있는 hdir 설정
+
+접속한 서버에 내 hdir 설정이 있으면 그 서버를 보는 패널에서만 씁니다. 접속한 뒤 뒤에서 한 번 읽고, 다 읽으면 상태 줄에 무엇을 찾았는지 나옵니다.
+
+- **즐겨찾기**(F11, `\` `g` `f`)와 **최근 경로**(F12)는 서버의 목록을 엽니다. 고르면 접속한 채로 그 폴더로 갑니다. 즐겨찾기는 `1`~`9`로도 고릅니다. 맨 아래 줄은 이 컴퓨터의 내 목록을 엽니다. Ctrl+1~9는 늘 내 즐겨찾기입니다.
+- **테마**는 그 패널에만 씁니다. 이 컴퓨터의 `[[servers]]`에 그 서버의 `theme`이 있으면 그것이 먼저입니다. 서버의 `themes/`에 직접 만든 테마도 됩니다.
+- 서버의 목록은 읽기만 합니다. 편집 키는 서버의 파일도 내 즐겨찾기도 고치지 않습니다. 다른 서버의 폴더(`user@host:/경로`)와 두 패널 묶음은 흐리게 나오고 열리지 않습니다. 서버의 단축키나 명령 설정은 쓰지 않습니다.
+- 읽는 곳은 접속한 사용자의 `$XDG_CONFIG_HOME/hdir`, 없으면 `~/.config/hdir`입니다. macOS도 같습니다. `XDG_CONFIG_HOME`을 `.bashrc` 같은 셸 설정에서만 정하면, SSH로 명령을 실행할 때는 읽히지 않아 `~/.config/hdir`을 봅니다.
+- 파일 하나가 256 KB를 넘거나 읽을 수 없으면 그 파일만 빼고 상태 줄에 알립니다. 즐겨찾기는 200개, 최근 경로는 50개까지 보입니다.
+- 오프라인 모드에서도 읽습니다. 인터넷이 아니라 이미 연결된 SSH로 묻기 때문입니다.
+- 끄려면 `config.toml`에 `server_config = false`를 적습니다.
+
+### hdir settings on the server
+
+If the server has your hdir settings, the panel that shows the server uses them, and no other panel does. They are read once, in the background, after connecting; the status line then says what was found.
+
+- **Favorites** (F11, `\` `g` `f`) and **History** (F12) open the lists of the server. Choosing a folder goes there over the same connection; `1`-`9` choose a favorite. The last row opens your own list of this computer. Ctrl+1-9 are always your own favorites.
+- The **theme** is for that panel only. A `theme` for the server in `[[servers]]` here comes first. Your own themes in `themes/` on the server work too.
+- The lists of the server are only read: the editing keys change neither the server's files nor your own favorites. A folder of another server (`user@host:/path`) and a pair of folders are shown dimmed and do not open. Keys and commands set on the server are not used.
+- They are read from `$XDG_CONFIG_HOME/hdir` of the user you log in as, or else `~/.config/hdir`, on macOS too. An `XDG_CONFIG_HOME` that is set only in a shell file such as `.bashrc` is not seen by commands over SSH.
+- A file longer than 256 KB, or one that cannot be read, is left out and the status line says so. Up to 200 favorites and 50 recent folders are shown.
+- Offline mode does not stop it: it goes over the SSH connection that is already there, not to the internet.
+- `server_config = false` in `config.toml` turns this off.
 
 ## GUI 창 (`hdir-gui`)
 

@@ -449,30 +449,48 @@ pub fn builtin(name: &str) -> Option<Theme> {
 /// directory is not an error. A TOML theme's `base` may be another user theme
 /// or a built-in (a user theme may extend the built-in of the same name).
 pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
-    let mut warnings = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return (Vec::new(), warnings);
+        return (Vec::new(), Vec::new());
     };
-    let mut toml_paths: Vec<_> = Vec::new();
-    let mut json_paths: Vec<_> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        match p.extension().and_then(|x| x.to_str()) {
-            Some("toml") => toml_paths.push(p),
-            Some("json") => json_paths.push(p),
-            _ => {}
-        }
-    }
-    toml_paths.sort();
-    json_paths.sort();
+    let files = rd
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            let text = match p.extension().and_then(|x| x.to_str()) {
+                Some("toml") => std::fs::read_to_string(&p).map_err(|e| e.to_string()),
+                Some("json") => read_regular_utf8(&p, crate::theme_wt::MAX_JSON_BYTES),
+                _ => return None,
+            };
+            Some((p, text))
+        })
+        .collect();
+    themes_of_files(files)
+}
+
+/// The themes of the files in a folder `themes` of another computer: their
+/// names, and what is in them.
+pub fn themes_of(files: Vec<(String, Result<String, String>)>) -> (Vec<Theme>, Vec<String>) {
+    let files = files.into_iter().map(|(name, text)| (name.into(), text));
+    themes_of_files(files.collect())
+}
+
+fn themes_of_files(
+    mut files: Vec<(std::path::PathBuf, Result<String, String>)>,
+) -> (Vec<Theme>, Vec<String>) {
+    let mut warnings = Vec::new();
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let (json, toml): (Vec<_>, Vec<_>) =
+        (files.into_iter()).partition(|(p, _)| p.extension().is_some_and(|x| x == "json"));
+    let stem_of = |p: &Path| {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
 
     let mut json_themes: Vec<Theme> = Vec::new();
-    for p in json_paths {
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match read_regular_utf8(&p, crate::theme_wt::MAX_JSON_BYTES) {
+    for (p, text) in json {
+        let stem = stem_of(&p);
+        match text {
             Ok(src) => {
                 let (loaded, ws) = crate::theme_wt::load_json_themes(&src, &stem);
                 warnings.extend(ws);
@@ -502,12 +520,9 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
 
     // name -> (source, base)
     let mut sources: Vec<(String, String)> = Vec::new();
-    for p in toml_paths {
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match std::fs::read_to_string(&p) {
+    for (p, text) in toml {
+        let stem = stem_of(&p);
+        match text {
             Ok(src) => match src.parse::<toml::Table>() {
                 Ok(t) => {
                     let name = t

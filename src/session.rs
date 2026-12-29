@@ -904,6 +904,8 @@ pub struct RemoteSession {
     mac: std::sync::OnceLock<bool>,
     /// This boot of the server ([`crate::transfer::HOST_ID_CMD`]), once asked.
     host_id: std::sync::OnceLock<Option<String>>,
+    /// What hdir has on the server, once read.
+    server_home: std::sync::OnceLock<crate::server_home::ServerHome>,
 }
 
 impl std::fmt::Debug for RemoteSession {
@@ -946,6 +948,7 @@ impl RemoteSession {
             acl_tidy: std::sync::OnceLock::new(),
             mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
+            server_home: std::sync::OnceLock::new(),
         }
     }
 
@@ -975,6 +978,16 @@ impl RemoteSession {
     /// Like [`tar_acls`](Self::tar_acls): asked once per connection.
     pub fn host_id(&self, ask: impl FnOnce() -> Option<String>) -> Option<String> {
         self.host_id.get_or_init(ask).clone()
+    }
+
+    /// What hdir has on the server, once a worker has read it.
+    pub fn server_home(&self) -> Option<&crate::server_home::ServerHome> {
+        self.server_home.get()
+    }
+
+    pub fn keep_server_home(&self, home: crate::server_home::ServerHome) {
+        // (read twice, the first stays)
+        let _ = self.server_home.set(home);
     }
 
     pub fn is_alive(&self) -> bool {

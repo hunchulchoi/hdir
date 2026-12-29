@@ -185,6 +185,7 @@ pub mod search;
 pub mod search_view;
 mod select;
 pub mod server_form;
+pub mod server_home;
 pub mod servers;
 pub mod services;
 pub mod services_logs;

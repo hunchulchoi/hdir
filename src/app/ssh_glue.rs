@@ -398,6 +398,7 @@ impl App {
         self.prev_dirs[idx] = None;
         self.invalidate_probe();
         self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
+        self.read_server_home(&est.session);
         self.panels[idx].set_location(Location::Remote(est.session), est.start);
         self.active = idx;
         self.reload_panel(idx, None);
@@ -535,7 +536,8 @@ impl App {
     }
 
     /// Theme used to draw panel `idx`: remote panels follow their server's
-    /// theme rule, everything else the current mode's theme.
+    /// theme rule, or the theme hdir has on the server, everything else the
+    /// current mode's theme.
     pub fn panel_theme(&self, idx: usize) -> Theme {
         let Some(sess) = self.panels[idx].location.session() else {
             return self.theme.clone();
@@ -555,11 +557,15 @@ impl App {
             from_ssh_config: false,
         };
         let global = self.settings.config.theme.name_for(self.mode);
-        let name = servers::theme_for(&server, &self.settings.config.servers, global);
-        if name == global {
-            return self.theme.clone();
-        }
-        let (t, _) = theme::resolve(&name, &self.settings.user_themes);
+        let t = match servers::own_theme_for(&server, &self.settings.config.servers) {
+            Some(name) if name == global => return self.theme.clone(),
+            Some(name) => theme::resolve(&name, &self.settings.user_themes).0,
+            // the one the person has on that server
+            None => match self.server_home(idx).and_then(|h| h.theme(self.mode)) {
+                Some(theirs) => theirs.clone(),
+                None => return self.theme.clone(),
+            },
+        };
         if self.truecolor { t } else { t.to_256() }
     }
 }

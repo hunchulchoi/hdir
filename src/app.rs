@@ -619,6 +619,8 @@ enum MenuKind {
     /// Where a container comes from (`o` in the Docker window), parallel to
     /// the menu items.
     DockerPlaces(Vec<crate::docker_places::Place>),
+    /// Favorites or recent folders that hdir has on the server of the panel.
+    ServerPlaces(server_home_glue::ServerPlaces),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -2192,6 +2194,11 @@ pub struct App {
     picture_budget: usize,
     /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
     in_window: bool,
+    /// What hdir has on a server is read after connecting: not in tests,
+    /// which count what is asked of their server.
+    pub(crate) reads_server_home: bool,
+    /// It was there at the last tick, for each panel.
+    server_home_seen: [bool; 2],
     cell: (u32, u32),
     picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
@@ -2967,6 +2974,8 @@ impl App {
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
             in_window: false,
+            reads_server_home: false,
+            server_home_seen: [false; 2],
             picture_budget: crate::picture::SEQUENCE_MAX,
             cell: (1, 2),
             picture_shown: None,
@@ -3675,6 +3684,7 @@ mod quit_glue;
 mod quit_jobs_glue;
 mod rename_glue;
 mod server_glue;
+mod server_home_glue;
 mod services_glue;
 mod settings_glue;
 mod shell_glue;

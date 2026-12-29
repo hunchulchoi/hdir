@@ -619,11 +619,8 @@ impl App {
                 return;
             }
             Err(e) => {
-                self.status = Some(if docker {
-                    crate::compare_view::sanitize(&e)
-                } else {
-                    e
-                });
+                // (the shell of the server repeats the path)
+                self.status = Some(crate::compare_view::sanitize(&e));
                 return;
             }
         };

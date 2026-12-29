@@ -96,6 +96,9 @@ pub struct Config {
     /// `true` (default) or `false`: the window of a long job opens by
     /// itself. Read like `confirm_quit`.
     pub job_window: Option<toml::Value>,
+    /// `true` (default) or `false`: favorites, recent folders and theme that
+    /// hdir has on a server, for its panel. Read like `confirm_quit`.
+    pub server_config: Option<toml::Value>,
     /// `true` or `false` (default): the panel beside the shell in the other
     /// one's place goes where a `cd` in it goes. Read like `confirm_quit`.
     pub panel_follows_shell: Option<toml::Value>,
@@ -871,6 +874,9 @@ pub struct Settings {
     pub mouse: bool,
     /// The `job_window` setting: a long job opens its window (default on).
     pub job_window: bool,
+    /// The `server_config` setting: what hdir has on a server is used in its
+    /// panel (default on).
+    pub server_config: bool,
     /// The `panel_follows_shell` setting (default off).
     pub panel_follows_shell: bool,
     /// The `panel_shell` setting (default: the shell hdir finds itself).
@@ -1021,6 +1027,18 @@ fn resolve_job_window(value: Option<&toml::Value>) -> Result<bool, String> {
         Some(_) => Err(crate::tr!(
             "config: job_window는 true 또는 false여야 함, 기본값(true) 사용",
             "config: job_window must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// The `server_config` value, read like `confirm_quit`.
+fn resolve_server_config(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: server_config는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: server_config must be true or false, using the default (true)"
         )),
     }
 }
@@ -1289,6 +1307,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let server_config = match resolve_server_config(config.server_config.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let panel_follows_shell = match resolve_panel_follows_shell(config.panel_follows_shell.as_ref())
     {
         Ok(on) => on,
@@ -1435,6 +1460,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         confirm_quit,
         mouse,
         job_window,
+        server_config,
         panel_follows_shell,
         panel_shell,
         panel_shell_lines,
@@ -2615,6 +2641,20 @@ cmd = "x {}"
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn server_config_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).server_config);
+        write_cfg(tmp.path(), "server_config = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.server_config && s.warnings.is_empty());
+        write_cfg(tmp.path(), "server_config = \"no\"\nicons = \"nerd\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.server_config);
+        assert!(s.warnings.iter().any(|w| w.contains("server_config")));
+        assert_eq!(s.config.icons.as_deref(), Some("nerd"));
     }
 
     #[test]

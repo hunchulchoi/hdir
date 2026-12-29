@@ -442,11 +442,11 @@ pub fn expand_tilde(p: &str) -> PathBuf {
     }
 }
 
-fn plain(paths: Vec<String>) -> Hotlist {
+fn plain(paths: Vec<String>, expand: &dyn Fn(&str) -> PathBuf) -> Hotlist {
     Hotlist::from_entries(
         paths
             .into_iter()
-            .map(|p| HotEntry::dir(expand_tilde(&p), None))
+            .map(|p| HotEntry::dir(expand(&p), None))
             .collect(),
     )
 }
@@ -594,6 +594,11 @@ pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
 
 /// [`parse_favorites`], also saying whether the text was unreadable.
 pub fn parse_favorites_checked(text: &str) -> Loaded {
+    parse_favorites_at(text, &expand_tilde)
+}
+
+/// The same for the file of another computer: `expand` says where `~` is.
+pub fn parse_favorites_at(text: &str, expand: &dyn Fn(&str) -> PathBuf) -> Loaded {
     let f = match toml::from_str::<FavoritesFile>(text) {
         Ok(f) => f,
         Err(e) => {
@@ -623,13 +628,11 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
                             "favorites.toml: an entry with path and left/right uses only path"
                         ));
                     }
-                    Some(HotEntry::dir(expand_tilde(&p), e.label.as_deref()))
+                    Some(HotEntry::dir(expand(&p), e.label.as_deref()))
                 }
-                (false, None, Some(l), Some(r)) => Some(HotEntry::pair(
-                    expand_tilde(&l),
-                    expand_tilde(&r),
-                    e.label.as_deref(),
-                )),
+                (false, None, Some(l), Some(r)) => {
+                    Some(HotEntry::pair(expand(&l), expand(&r), e.label.as_deref()))
+                }
                 (false, None, Some(_), None) | (false, None, None, Some(_)) => {
                     warnings.push(crate::tr!(
                         "favorites.toml: left·right 중 하나만 있는 항목은 건너뜀",
@@ -649,7 +652,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
     });
     let list = match (f.paths, items) {
         (None, None) => Hotlist::default(),
-        (Some(paths), None) => plain(paths),
+        (Some(paths), None) => plain(paths, expand),
         (None, Some(items)) => {
             duplicate_label_warnings(&items, &mut warnings);
             Hotlist::from_entries(items)
@@ -657,7 +660,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
         (Some(paths), Some(items)) => {
             duplicate_label_warnings(&items, &mut warnings);
             let full = Hotlist::from_entries(items);
-            let by_paths = plain(paths);
+            let by_paths = plain(paths, expand);
             if folders(&full) == folders(&by_paths) {
                 full
             } else {

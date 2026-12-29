@@ -56,6 +56,7 @@ impl App {
             | self.tick_locations()
             | self.tick_owner()
             | self.tick_servers()
+            | self.tick_server_home()
             | self.tick_compare()
             | self.tick_env_compare()
             | self.tick_dircmp()
