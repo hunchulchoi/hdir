@@ -417,6 +417,20 @@ impl Drop for EndOnPanic<'_> {
     }
 }
 
+/// Why a listing is not whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    Many,
+    Time,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The time limit of a listing, of a test.
+    pub(crate) static LIST_TIME_OF_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// A request that has been asked for. Dropped before it was waited for, it is
 /// taken back when it was not written yet; else its place is freed, and a
 /// handle that comes for it is closed. (What the server said to it is lost
@@ -440,8 +454,20 @@ impl std::fmt::Debug for Pending {
 impl Pending {
     /// The answer: a status that says "failed" comes as an error, `OK` and
     /// `EOF` as [`Answer::Status`].
-    pub fn wait(mut self, limit: Duration, cancel: &AtomicBool) -> Result<Answer, SftpError> {
+    pub fn wait(self, limit: Duration, cancel: &AtomicBool) -> Result<Answer, SftpError> {
+        self.wait_after(limit, cancel, Duration::ZERO)
+    }
+
+    /// [`Pending::wait`], giving the answer `grace` more once `cancel` is
+    /// set: what was asked may well be done by then.
+    pub fn wait_after(
+        mut self,
+        limit: Duration,
+        cancel: &AtomicBool,
+        grace: Duration,
+    ) -> Result<Answer, SftpError> {
         let start = Instant::now();
+        let mut cancelled = None;
         let mut st = self.shared.lock();
         let answer = loop {
             if matches!(st.slots.get(&self.id), Some(Slot::Answered(_))) {
@@ -454,7 +480,9 @@ impl Pending {
             let left = limit.saturating_sub(start.elapsed());
             let given_up = if let Some(why) = &st.dead {
                 SftpError::Disconnected(why.clone())
-            } else if cancel.load(Ordering::SeqCst) {
+            } else if cancel.load(Ordering::SeqCst)
+                && cancelled.get_or_insert_with(Instant::now).elapsed() >= grace
+            {
                 SftpError::Cancelled
             } else if left.is_zero() {
                 SftpError::TimedOut
@@ -842,17 +870,47 @@ impl Sftp {
         cap: usize,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool), SftpError> {
-        self.read_dir_within(path, cap, LIST_BYTES, LIST_TIME, cancel)
+        #[cfg(test)]
+        let time = LIST_TIME_OF_TEST.get().unwrap_or(LIST_TIME);
+        #[cfg(not(test))]
+        let time = LIST_TIME;
+        self.read_dir_within(path, cap, LIST_BYTES, time, cancel)
     }
 
     fn read_dir_within(
         &self,
         path: &[u8],
         cap: usize,
-        mut bytes: usize,
+        bytes: usize,
         time: Duration,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool), SftpError> {
+        let (list, cut) = self.listing(path, cap, bytes, time, cancel)?;
+        Ok((list, cut.is_some()))
+    }
+
+    /// [`Sftp::read_dir`] that says why names are missing.
+    pub fn read_dir_told(
+        &self,
+        path: &[u8],
+        cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<Entry>, Option<Cut>), SftpError> {
+        #[cfg(test)]
+        let time = LIST_TIME_OF_TEST.get().unwrap_or(LIST_TIME);
+        #[cfg(not(test))]
+        let time = LIST_TIME;
+        self.listing(path, cap, LIST_BYTES, time, cancel)
+    }
+
+    fn listing(
+        &self,
+        path: &[u8],
+        cap: usize,
+        mut bytes: usize,
+        time: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<Entry>, Option<Cut>), SftpError> {
         let begun = Instant::now();
         let folder = CloseOnDrop(self, self.handle(Request::Opendir { path }, cancel)?);
         let mut list = Vec::new();
@@ -863,11 +921,11 @@ impl Sftp {
                 Answer::Name(batch) => batch,
                 Answer::Status {
                     code: proto::EOF, ..
-                } => return Ok((list, false)),
+                } => return Ok((list, None)),
                 other => return Err(unexpected(other)),
             };
             if begun.elapsed() > time {
-                return Ok((list, true));
+                return Ok((list, Some(Cut::Time)));
             }
             let before = list.len();
             for entry in batch {
@@ -875,7 +933,7 @@ impl Sftp {
                     continue;
                 }
                 if list.len() == cap || entry.name.len() > bytes {
-                    return Ok((list, true));
+                    return Ok((list, Some(Cut::Many)));
                 }
                 bytes -= entry.name.len();
                 list.push(entry);

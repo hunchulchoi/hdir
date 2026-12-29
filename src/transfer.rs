@@ -2267,7 +2267,7 @@ fn kind(side: &Side, path: &Path) -> Result<Kind, String> {
 
 /// Check the destination folder. A local one is resolved and checked for
 /// safety here, once; the physical path is what staging and placing use.
-fn dest_dir_ok(side: &Side, dir: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn dest_dir_ok(side: &Side, dir: &Path) -> Result<Option<PathBuf>, String> {
     match side {
         Side::Local => {
             if !dir.is_dir() {
@@ -2528,13 +2528,13 @@ fn scan(
 
 /// A local staging directory only this user can look into.
 #[cfg(not(windows))]
-type LocalStage = tempfile::TempDir;
+pub(crate) type LocalStage = tempfile::TempDir;
 #[cfg(windows)]
-type LocalStage = crate::platform::PrivateDir;
+pub(crate) type LocalStage = crate::platform::PrivateDir;
 
 /// A new [`LocalStage`] in `dir`: private while it fills, so others cannot
 /// list, open or change what lands.
-fn local_stage(dir: &Path) -> std::io::Result<LocalStage> {
+pub(crate) fn local_stage(dir: &Path) -> std::io::Result<LocalStage> {
     #[cfg(windows)]
     {
         LocalStage::create_in(STAGE_PREFIX, dir)
@@ -2553,7 +2553,7 @@ fn local_stage(dir: &Path) -> std::io::Result<LocalStage> {
 }
 
 /// A staging directory inside the destination.
-enum Stage<'a> {
+pub(crate) enum Stage<'a> {
     /// The staging dir and the physical destination dir.
     Local(LocalStage, PathBuf),
     /// Session, physical destination dir, staging dir.
@@ -2619,7 +2619,7 @@ fn left_behind(path: &str) -> String {
 
 /// How placing went.
 #[derive(Debug)]
-enum Placed {
+pub(crate) enum Placed {
     /// In place; maybe with a warning (the stage stayed).
     Done(Option<String>),
     /// In place on a server ([`Placing`]): its ctime, and the stage that
@@ -2691,7 +2691,7 @@ fn share_warning(e: &std::io::Error) -> String {
 /// item cannot be placed and `restore` is given (a same-server move: the
 /// staged item *is* the source), it is first moved back there; if that
 /// fails too, the stage is kept and named.
-fn place(
+pub(crate) fn place(
     stage: Stage,
     name: &OsString,
     how: Placing,
@@ -3422,7 +3422,7 @@ fn count(side: &Side, dir: &Path, name: &OsString, cancel: &AtomicBool) -> Optio
 }
 
 #[cfg(unix)]
-fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
+pub(crate) fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
     use std::hash::{Hash, Hasher};
     use std::os::unix::fs::MetadataExt;
     let mut all = Vec::new();
@@ -3487,7 +3487,7 @@ fn content_hash(p: &Path, cancel: &AtomicBool) -> Option<u64> {
 /// Windows: no inodes or ctime; the tree's relative paths, kinds, sizes,
 /// modification times (100 ns) and file contents.
 #[cfg(not(unix))]
-fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
+pub(crate) fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut all = Vec::new();
     let mut todo = vec![path.to_path_buf()];
@@ -3524,7 +3524,7 @@ fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
 }
 
 /// Remove a moved source once its copy is in place.
-fn delete_source(
+pub(crate) fn delete_source(
     spec: &TransferSpec,
     name: &OsString,
     finder: &crate::trash::Watch,
@@ -4891,7 +4891,7 @@ fn try_rsync_with_bin(
 
 /// What a download put in place and is not yet known to be on the disk. tar,
 /// scp and rsync write without flushing.
-struct Received {
+pub(crate) struct Received {
     disk: Arc<dyn Disk>,
     set: Unflushed,
     missed: Vec<PathBuf>,
@@ -4912,7 +4912,7 @@ enum Unsure {
 }
 
 impl Received {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Received {
             disk: durable::disk(),
             set: Unflushed::default(),
@@ -4923,13 +4923,13 @@ impl Received {
     }
 
     /// Whether the `waiting` sources have waited for a flush long enough.
-    fn batch_is_full(&self, waiting: usize) -> bool {
+    pub(crate) fn batch_is_full(&self, waiting: usize) -> bool {
         let (files, bytes) = self.disk.batch();
         waiting > 0 && (self.set.files.len().max(waiting) >= files || self.set.bytes >= bytes)
     }
 
     /// Note `path` and everything below it, now in place.
-    fn take_in(&mut self, path: &Path, ctl: &mut dyn TransferCtl) {
+    pub(crate) fn take_in(&mut self, path: &Path, ctl: &mut dyn TransferCtl) {
         // a cancel from before does not stop it, as for the flush itself
         let before = ctl.is_cancelled();
         let mut todo = vec![path.to_path_buf()];
@@ -5012,8 +5012,16 @@ impl Received {
         Err(why)
     }
 
+    /// Flush what was taken in; `false`: it may not be on the disk, and
+    /// that is how the job ends.
+    pub(crate) fn flush_or_end(&mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) -> bool {
+        self.flush(ctl, r)
+            .map_err(|why| ended_unsure(r, why))
+            .is_ok()
+    }
+
     /// [`Received::flush`] at the end of the job: a failure is how it ended.
-    fn finish(mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) {
+    pub(crate) fn finish(mut self, ctl: &mut dyn TransferCtl, r: &mut OpReport) {
         if let Err(why) = self.flush(ctl, r) {
             ended_unsure(r, why);
         }
@@ -5579,7 +5587,7 @@ fn unsure(e: Option<std::io::Error>) -> Unsure {
 
 /// The staged file that is about to replace `dest` gets to the drive before the
 /// rename does: a power cut must leave the old file or the new one.
-fn flush_staged(disk: &dyn Disk, staged: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn flush_staged(disk: &dyn Disk, staged: &Path, dest: &Path) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(staged)?.is_file() {
         return Ok(()); // a link: nothing but its entry
     }
@@ -5654,6 +5662,13 @@ fn without_companions(spec: &TransferSpec) -> Option<(TransferSpec, Vec<(PathBuf
 /// [`run`] for every name in `spec`.
 fn run_all(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     LAST_RUN_USED_RSYNC.with(|f| f.set(false));
+    // a server without `sh` takes none of what follows
+    if [&spec.src, &spec.dst]
+        .iter()
+        .any(|side| side.session().is_some_and(|s| s.is_sftp()))
+    {
+        return crate::sftp_copy::run(spec, ctl);
+    }
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
     }

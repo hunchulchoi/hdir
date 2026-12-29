@@ -589,7 +589,16 @@ impl App {
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
-            (BgKind::RemoteDelete { panel, cwd, paths }, Some(BgResult::RemoteDelete(res))) => {
+            (
+                BgKind::RemoteDelete {
+                    panel,
+                    cwd,
+                    paths,
+                    stop,
+                },
+                Some(BgResult::RemoteDelete(res)),
+            ) => {
+                let cancelled = stop.is_some_and(|s| s.load(Ordering::SeqCst));
                 self.disk_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
@@ -605,7 +614,9 @@ impl App {
                         "원격 영구 삭제 실패: {e} · 일부는 이미 지워졌을 수 있음",
                         "Remote delete failed: {e} · part of it may already be deleted"
                     ));
-                } else if let Err(e) = &res {
+                } else if let Err(e) = &res
+                    && !cancelled
+                {
                     let n = paths.len();
                     let mut details = vec![e.clone()];
                     details.extend(paths.iter().map(|p| p.display().to_string()));
@@ -634,6 +645,8 @@ impl App {
                         "Permanently deleted: {} items (remote delete cannot be undone)",
                         paths.len()
                     ),
+                    // (what was asked for is no error)
+                    Err(e) if cancelled => e,
                     Err(e) => crate::tr!("오류: {e}", "Error: {e}"),
                 });
             }

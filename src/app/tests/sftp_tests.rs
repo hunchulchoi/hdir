@@ -7,6 +7,7 @@ use crate::vfs::Location;
 
 const NOT_YET: &str = "SFTP 서버에서는 아직 안 됨";
 const NO_SH: &str = "이 서버에는 sh가 없어 쓸 수 없음";
+const SERVERS: &str = "서버끼리는 바로 보낼 수 없음: 이 컴퓨터를 거쳐 두 번에 나눠 복사하세요";
 
 fn server_fs() -> FakeFs {
     FakeFs::new(
@@ -64,16 +65,11 @@ fn sftp_panel_says_why_each_action_is_dim() {
     use Action::*;
     let (_t, mut app, cmd) = on_sftp(0);
     on(&mut app, "f.txt");
+    for a in [Delete, DeletePermanent, Rename, Mkdir, NewFile, Edit] {
+        assert_eq!(why(&app, a), None, "{a:?}");
+    }
     for a in [
-        Copy,
-        Move,
-        Delete,
-        DeletePermanent,
-        Rename,
         MultiRename,
-        Mkdir,
-        NewFile,
-        Edit,
         Chmod,
         Chown,
         ToggleExec,
@@ -115,6 +111,8 @@ fn sftp_panel_says_why_each_action_is_dim() {
         CopyPath,
         CommandLine,
         QuickView,
+        Copy,
+        Move,
     ] {
         assert_eq!(why(&app, a), None, "{a:?}");
     }
@@ -125,8 +123,9 @@ fn sftp_panel_says_why_each_action_is_dim() {
 fn sftp_other_panel_refuses_what_would_write_there() {
     let (_t, mut app, _) = on_sftp(1);
     on(&mut app, "f.txt");
-    for a in [Action::Copy, Action::Move, Action::Unpack] {
-        assert_eq!(why(&app, a).as_deref(), Some(NOT_YET), "{a:?}");
+    assert_eq!(why(&app, Action::Unpack).as_deref(), Some(NOT_YET));
+    for a in [Action::Copy, Action::Move] {
+        assert_eq!(why(&app, a), None, "{a:?}");
     }
     for a in [
         Action::Rename,
@@ -140,7 +139,7 @@ fn sftp_other_panel_refuses_what_would_write_there() {
     // server to server goes through this computer
     let other = sftp_session(FakeCmd::new(|_| ok("")), &server_fs());
     app.panels[0].location = Location::Remote(other);
-    assert_eq!(why(&app, Action::Copy).as_deref(), Some(NO_SH));
+    assert_eq!(why(&app, Action::Copy).as_deref(), Some(SERVERS));
 }
 
 #[test]
@@ -152,8 +151,8 @@ fn sftp_keys_start_nothing_and_say_why() {
         Action::Monitor,
         Action::SystemMonitor,
         Action::Docker,
-        Action::Delete,
-        Action::Mkdir,
+        Action::Chmod,
+        Action::Pack,
     ] {
         on(&mut app, "f.txt");
         app.status = None;
@@ -224,20 +223,103 @@ fn sftp_cd_takes_a_windows_path_as_it_is_written() {
 }
 
 #[test]
-fn sftp_takes_no_copy_from_elsewhere() {
+fn sftp_takes_no_drop() {
     let (t, mut app, cmd) = on_sftp(1);
-    let file = t.path().join("f.txt");
-    app.start_job(JobKind::Copy, vec![file], "/srv");
-    assert_eq!(app.status.as_deref(), Some(NOT_YET));
-    assert!(app.job.is_none() && app.pending_conflict.is_none());
     app.active = 1;
-    app.status = None;
     app.dropped_files(vec![t.path().join("f.txt")]);
     while app.drop_is_checked() {
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(app.dialog.is_none() && app.job.is_none());
+    assert!(started(&cmd).is_empty());
+}
+
+#[test]
+fn sftp_copies_between_two_servers_are_refused() {
+    let (_t, mut app, cmd) = on_sftp(1);
+    let other = sftp_session(FakeCmd::new(|_| ok("")), &server_fs());
+    app.panels[0].location = Location::Remote(other);
+    app.panels[0].cwd = "/srv".into();
+    app.start_job(JobKind::Copy, vec!["/srv/f.txt".into()], "/srv");
+    assert_eq!(app.status.as_deref(), Some(SERVERS));
+    assert!(app.job.is_none());
+    assert!(started(&cmd).is_empty());
+}
+
+fn wait_done(app: &mut App) {
+    wait_job(app);
+    settle_loads(app);
+}
+
+fn names(app: &App, side: usize) -> Vec<String> {
+    let entries = app.panels[side].entries.iter();
+    entries.map(|e| e.name.clone()).collect()
+}
+
+#[test]
+fn sftp_f5_sends_asks_and_brings_back() {
+    let (t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs_ = server_fs();
+    app.cmd = cmd.clone();
+    app.panels[1].location = Location::Remote(sftp_session(cmd.clone(), &fs_));
+    app.panels[1].cwd = "/srv".into();
+    app.reload_panel(1, None);
+    settle_loads(&mut app);
+    std::fs::write(t.path().join("f.txt"), "from here").unwrap();
+    on(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_some(), "{:?}", app.status);
+    press(&mut app, KeyCode::Enter);
+    // there is one already: asked
+    wait_dialog(&mut app);
+    assert_eq!(fs_.file("/srv/f.txt").unwrap(), b"plain");
+    press(&mut app, KeyCode::Char('o'));
+    wait_done(&mut app);
+    assert_eq!(fs_.file("/srv/f.txt").unwrap(), b"from here");
+    // a new one shows in the panel without asking for it
+    std::fs::write(t.path().join("new.txt"), "new").unwrap();
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    on(&mut app, "new.txt");
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    wait_done(&mut app);
+    assert!(names(&app, 1).contains(&"new.txt".to_string()));
+    // and back, moved
+    app.active = 1;
+    on(&mut app, "adir");
+    std::fs::remove_dir_all(t.path().join("adir")).unwrap();
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Enter);
+    wait_done(&mut app);
+    assert!(t.path().join("adir/inner").exists(), "{:?}", app.status);
+    assert!(fs_.node("/srv/adir").is_none());
+    assert!(!names(&app, 1).contains(&"adir".to_string()));
+    assert!(names(&app, 0).contains(&"adir".to_string()));
+    assert!(started(&cmd).is_empty());
+}
+
+/// What is typed as the destination is a path of the server.
+#[test]
+fn sftp_typed_destination_is_taken_as_the_server_writes_it() {
+    let (t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs_ = FakeFs::new("/C:/Users/me", &[("/C:/srv/in/x", Node::File(Vec::new()))]);
+    app.panels[1].location = Location::Remote(sftp_session(cmd.clone(), &fs_));
+    app.panels[1].cwd = "/C:/srv".into();
+    std::fs::write(t.path().join("f.txt"), "typed").unwrap();
+    app.start_job(JobKind::Copy, vec![t.path().join("f.txt")], "C:\\srv\\in");
+    wait_job(&mut app);
+    assert_eq!(
+        fs_.file("/C:/srv/in/f.txt").unwrap(),
+        b"typed",
+        "{:?}",
+        app.status
+    );
     assert!(started(&cmd).is_empty());
 }
 
@@ -303,9 +385,194 @@ fn sftp_env_file_behind_a_link_is_masked_in_quick_view_and_viewer() {
     assert!(seen.contains("API_KEY="), "{seen}");
     assert!(!seen.contains("sftp_secret_42"), "{seen}");
     // the viewer's edit key
-    assert_eq!(
-        app.why_not(Context::Viewer, Action::Edit).as_deref(),
-        Some(NOT_YET)
-    );
+    assert_eq!(app.why_not(Context::Viewer, Action::Edit), None);
     assert!(started(&cmd).is_empty());
+}
+
+// ---- step 4: making, naming, removing and saving
+
+/// The panel on the server `fs`, in `/srv`.
+fn writing() -> (TempDir, App, FakeFs) {
+    let (t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs = server_fs();
+    let session = sftp_session(cmd.clone(), &fs);
+    app.cmd = cmd;
+    app.panels[0].location = Location::Remote(session);
+    app.panels[0].cwd = "/srv".into();
+    app.preview_debounce = Duration::ZERO;
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    (t, app, fs)
+}
+
+fn typed(app: &mut App, text: &str) {
+    for _ in 0..40 {
+        press(app, KeyCode::Backspace);
+    }
+    type_str(app, text);
+    press(app, KeyCode::Enter);
+    settle_loads(app);
+}
+
+#[test]
+fn sftp_f7_new_file_rename_and_their_undo() {
+    let (_t, mut app, fs) = writing();
+    press(&mut app, KeyCode::F(7));
+    typed(&mut app, "새 폴더");
+    assert_eq!(app.status.as_deref(), Some("폴더 생성: 새 폴더"));
+    assert!(matches!(fs.node("/srv/새 폴더"), Some(Node::Dir)));
+    ctrl_z(&mut app);
+    settle_loads(&mut app);
+    assert!(fs.node("/srv/새 폴더").is_none(), "{:?}", app.status);
+
+    press_mods(&mut app, KeyCode::F(7), KeyModifiers::SHIFT);
+    typed(&mut app, "a 'b'.txt");
+    assert_eq!(app.status.as_deref(), Some("파일 생성: a 'b'.txt"));
+    assert_eq!(fs.file("/srv/a 'b'.txt"), Some(Vec::new()));
+
+    on(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(2));
+    typed(&mut app, "g \"h\".txt");
+    assert_eq!(app.status.as_deref(), Some("이름 변경: g \"h\".txt"));
+    assert_eq!(fs.file("/srv/g \"h\".txt"), Some(b"plain".to_vec()));
+    ctrl_z(&mut app);
+    settle_loads(&mut app);
+    assert_eq!(
+        fs.file("/srv/f.txt"),
+        Some(b"plain".to_vec()),
+        "{:?}",
+        app.status
+    );
+    ctrl_z(&mut app);
+    settle_loads(&mut app);
+    assert!(fs.node("/srv/a 'b'.txt").is_none(), "{:?}", app.status);
+}
+
+#[test]
+fn sftp_f8_asks_with_cancel_first_and_then_deletes() {
+    let (_t, mut app, fs) = writing();
+    on(&mut app, "adir");
+    press(&mut app, KeyCode::F(8));
+    assert_eq!(red_question(&app).0, 1, "Cancel is highlighted");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none() && app.task.is_none());
+    assert!(fs.node("/srv/adir/inner").is_some());
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    settle_loads(&mut app);
+    assert!(fs.node("/srv/adir").is_none(), "{:?}", app.status);
+}
+
+#[test]
+fn sftp_delete_is_stopped_by_esc() {
+    let (_t, mut app, fs) = writing();
+    fs.tree.lock().unwrap().hang_remove = true;
+    on(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    // (under way: the request that is never answered has gone out)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs.asked(13).is_empty() {
+        assert!(Instant::now() < deadline, "never asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.task.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("취소 중…"));
+    settle_loads(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert_eq!(
+        status,
+        "삭제를 취소함: 1개 중 0개 지움 · 답이 오지 않은 1개는 지워졌을 수 있음"
+    );
+    assert!(app.dialog.is_none(), "a cancel is no failure");
+}
+
+/// F4 on `/srv/f.txt` with a new content, and the save begun.
+#[cfg(unix)]
+fn saving(app: &mut App) {
+    app.editor_vars = (None, Some("ed".into()));
+    super::ssh_panels::edit_with(app, Some("edited here"));
+    on(app, "f.txt");
+    press(app, KeyCode::F(4));
+    settle_loads(app);
+    app.run_edit(|f| Ok(f()));
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_save_that_leaves_its_upload_behind_names_it() {
+    let (_t, mut app, fs) = writing();
+    fs.tree.lock().unwrap().keeps = Some(".hdir-edit-");
+    saving(&mut app);
+    super::ssh_panels::wait_uploads(&mut app);
+    assert_eq!(fs.file("/srv/f.txt"), Some(b"edited here".to_vec()));
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.starts_with("편집 완료: f.txt"), "{status}");
+    assert!(status.contains("/srv/.hdir-edit-"), "{status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_quitting_during_a_save_names_the_old_and_the_new_content() {
+    let (_t, mut app, fs) = writing();
+    // (the first goes beside the file, the second into it)
+    fs.tree.lock().unwrap().hang_write = Some(1);
+    saving(&mut app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs.tree.lock().unwrap().writes < 2 {
+        assert!(Instant::now() < deadline, "never written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut out = Vec::new();
+    assert!(!app.quit_uploads(Duration::from_millis(30), &mut || None, &mut out));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("덜 쓴 상태일 수 있음"), "{text}");
+    assert!(text.contains("/srv/.hdir-edit-"), "{text}");
+    let old = text.split("원래 내용의 사본: ").nth(1).expect(&text);
+    let old = Path::new(old.lines().next().unwrap());
+    assert_eq!(std::fs::read(old).unwrap(), b"plain");
+    std::fs::remove_dir_all(old.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_f4_edits_a_copy_and_saves_it_back() {
+    let (_t, mut app, fs) = writing();
+    app.editor_vars = (None, Some("ed".into()));
+    let seen = super::ssh_panels::edit_with(&mut app, Some("edited here"));
+    for viewer in [false, true] {
+        on(&mut app, "f.txt");
+        if viewer {
+            press(&mut app, KeyCode::F(3));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.viewer_load.is_some() {
+                assert!(Instant::now() < deadline, "no viewer");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        press(&mut app, KeyCode::F(4));
+        settle_loads(&mut app);
+        assert!(app.has_pending_edit(), "{viewer}: {:?}", app.status);
+        app.run_edit(|f| Ok(f()));
+        super::ssh_panels::wait_uploads(&mut app);
+        settle_loads(&mut app);
+        if !viewer {
+            assert_eq!(
+                fs.file("/srv/f.txt"),
+                Some(b"edited here".to_vec()),
+                "{:?}",
+                app.status
+            );
+            fs.tree
+                .lock()
+                .unwrap()
+                .nodes
+                .insert("/srv/f.txt".into(), Node::File(b"plain".to_vec()));
+        }
+    }
+    assert_eq!(fs.file("/srv/f.txt"), Some(b"edited here".to_vec()));
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }

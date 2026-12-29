@@ -91,7 +91,7 @@ fn without_slashes(mut path: Vec<u8>) -> Vec<u8> {
 }
 
 /// The folder and the name of `path`; `None` for `/`.
-fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = path.iter().rposition(|&b| b == b'/')?;
     let name = &path[at + 1..];
     let dir = if at == 0 { &path[..1] } else { &path[..at] };
@@ -296,7 +296,7 @@ pub fn resolve(
 }
 
 /// Why a path is not read.
-enum NotRead {
+pub(crate) enum NotRead {
     Folder,
     Special,
     Missing,
@@ -316,7 +316,7 @@ impl From<SftpError> for NotRead {
 }
 
 impl NotRead {
-    fn message(&self, s: &RemoteSession) -> String {
+    pub(crate) fn message(&self, s: &RemoteSession) -> String {
         match self {
             NotRead::Folder => crate::tr!("디렉터리", "Directory"),
             NotRead::Special => crate::remote_ops::special_file().into(),
@@ -348,12 +348,32 @@ fn on_conn<T>(
     }
 }
 
+/// Where the bytes of a file go.
+pub(crate) trait Sink {
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn cancel(&self) -> &AtomicBool;
+}
+
+struct Plain<'a> {
+    to: &'a mut dyn Write,
+    cancel: &'a AtomicBool,
+}
+
+impl Sink for Plain<'_> {
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.to.write_all(bytes)
+    }
+    fn cancel(&self) -> &AtomicBool {
+        self.cancel
+    }
+}
+
 /// A file open for reading, closed on every way out.
-struct Reading<'a> {
+pub(crate) struct Reading<'a> {
     sftp: &'a Sftp,
     handle: Option<Handle>,
     /// What the server says the file has.
-    size: Option<u64>,
+    pub(crate) size: Option<u64>,
 }
 
 impl Drop for Reading<'_> {
@@ -366,7 +386,11 @@ impl Drop for Reading<'_> {
 
 /// Open the regular file at `at` (links followed). A device, a pipe or a
 /// socket is never opened: the server could hang on it.
-fn open_file<'a>(sftp: &'a Sftp, at: &[u8], cancel: &AtomicBool) -> Result<Reading<'a>, NotRead> {
+pub(crate) fn open_file<'a>(
+    sftp: &'a Sftp,
+    at: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Reading<'a>, NotRead> {
     let mut attrs = sftp.lstat(at, cancel)?;
     if kind_of(&attrs) == LINK {
         attrs = match sftp.stat(at, cancel) {
@@ -400,10 +424,42 @@ fn open_file<'a>(sftp: &'a Sftp, at: &[u8], cancel: &AtomicBool) -> Result<Readi
     Ok(file)
 }
 
-impl Reading<'_> {
+impl<'a> Reading<'a> {
+    /// The file behind `handle`, opened by the caller.
+    pub(crate) fn of(sftp: &'a Sftp, handle: Handle, size: Option<u64>) -> Reading<'a> {
+        Reading {
+            sftp,
+            handle: Some(handle),
+            size,
+        }
+    }
+
+    /// The handle, still open.
+    pub(crate) fn into_handle(mut self) -> Option<Handle> {
+        self.handle.take()
+    }
+
+    /// What the server says of the open file now.
+    pub(crate) fn stat(&self, cancel: &AtomicBool) -> Result<Attrs, NotRead> {
+        match &self.handle {
+            Some(h) => Ok(self.sftp.fstat(h, cancel)?),
+            None => Err(NotRead::Sftp(SftpError::BadAnswer)),
+        }
+    }
+
     /// Write the file into `to`, `max` bytes at most however long it is,
     /// with several requests in flight. How many bytes that were.
-    fn copy(&self, max: u64, to: &mut dyn Write, cancel: &AtomicBool) -> Result<u64, NotRead> {
+    pub(crate) fn copy(
+        &self,
+        max: u64,
+        to: &mut dyn Write,
+        cancel: &AtomicBool,
+    ) -> Result<u64, NotRead> {
+        self.copy_into(max, &mut Plain { to, cancel })
+    }
+
+    /// [`Reading::copy`] where what takes the bytes also says when to stop.
+    pub(crate) fn copy_into(&self, max: u64, to: &mut dyn Sink) -> Result<u64, NotRead> {
         let Some(handle) = &self.handle else {
             return Err(NotRead::Sftp(SftpError::BadAnswer));
         };
@@ -419,13 +475,13 @@ impl Reading<'_> {
                     offset: next,
                     len,
                 };
-                flying.push_back((next, len as usize, self.sftp.send(request, cancel)?));
+                flying.push_back((next, len as usize, self.sftp.send(request, to.cancel())?));
                 next += u64::from(len);
             }
             let Some((offset, len, pending)) = flying.pop_front() else {
                 return Ok(written);
             };
-            let mut got = match pending.wait(CMD_TIMEOUT, cancel)? {
+            let mut got = match pending.wait(CMD_TIMEOUT, to.cancel())? {
                 Answer::Data(d) => d,
                 Answer::Status {
                     code: crate::sftp::proto::EOF,
@@ -435,19 +491,19 @@ impl Reading<'_> {
             };
             // a short read is not the end: the rest is asked for again
             while got.len() < len {
-                if cancel.load(Ordering::SeqCst) {
+                if to.cancel().load(Ordering::SeqCst) {
                     return Err(NotRead::Sftp(SftpError::Cancelled));
                 }
                 let at = offset + got.len() as u64;
                 let more = self
                     .sftp
-                    .read(handle, at, (len - got.len()) as u32, cancel)?;
+                    .read(handle, at, (len - got.len()) as u32, to.cancel())?;
                 if more.is_empty() {
                     break;
                 }
                 got.extend(more);
             }
-            to.write_all(&got).map_err(NotRead::Here)?;
+            to.put(&got).map_err(NotRead::Here)?;
             written += got.len() as u64;
             if got.len() < len {
                 return Ok(written);

@@ -729,6 +729,16 @@ impl App {
         }
     }
 
+    /// Stop the delete over SFTP that is under way, when there is one.
+    pub(super) fn stop_remote_delete(&self) -> bool {
+        let Some(BgKind::RemoteDelete { stop: Some(s), .. }) = self.task.as_ref().map(|t| &t.kind)
+        else {
+            return false;
+        };
+        s.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
     /// A delete on a server is under way (it is not a job of the queue).
     fn remote_deleting(&self) -> bool {
         self.task

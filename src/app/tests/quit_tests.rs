@@ -258,6 +258,7 @@ fn every_cutting_job_is_named_in_the_window() {
         (BgKind::TrashRestore { panel: 0 }, "휴지통 복원"),
         (
             BgKind::RemoteDelete {
+                stop: None,
                 panel: 0,
                 cwd: PathBuf::new(),
                 paths: vec![],
