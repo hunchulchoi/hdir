@@ -456,7 +456,13 @@ fn a_key_that_comes_with_its_release_answers_a_red_question() {
         Some((_, PendingAction::DeletePermanent { .. }))
     ));
     wait_idle(&mut c.app);
-    assert!(c.app.perm_ready());
+    // (a worker of its own looks at what is to be deleted)
+    let start = Instant::now();
+    while !c.app.perm_ready() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never ready");
+        c.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     advance(1_000);
     c.presses(KeyCode::Left, KeyModifiers::NONE);
     c.settles();
