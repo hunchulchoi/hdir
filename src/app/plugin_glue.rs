@@ -5,6 +5,7 @@
 use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::{Lang, t};
+use crate::plugin::catalog::Trigger;
 use crate::plugin::run::{Env, Runner, System};
 use crate::plugin_view::{Outcome, PluginPane, Question};
 use crate::toolwin::Kind;
@@ -50,10 +51,14 @@ impl App {
             self.config_dir.clone(),
             runner,
             &self.list_readers,
+            self.plugin_registry_source(),
         );
         self.plugin = Some(pane);
         self.tool_opened(Kind::Plugin);
         self.tell_plugin_where();
+        self.look_at_registry(Trigger::Open);
+        // (before a plugin can be opened in it)
+        self.tell_plugin_registry();
         if let (Some(dir), Some(pane)) = (show, self.plugin.as_mut()) {
             pane.show(dir);
         }
@@ -181,6 +186,9 @@ impl App {
                 });
             }
             Outcome::GoTo(path) => self.go_to_plugin_path(path),
+            Outcome::Lookup => self.look_at_registry(Trigger::Press),
+            Outcome::Install(row) => self.ask_plugin_install(*row),
+            Outcome::Update(name) => self.update_plugin(name),
         }
     }
 

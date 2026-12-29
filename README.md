@@ -1397,7 +1397,17 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 
 ### 플러그인 저장소
 
-[hdir_plugins](https://github.com/hunchulchoi/hdir_plugins)의 플러그인을 내려받은 묶음에서 넣고 업데이트합니다. 지금은 hdir가 직접 받지 않습니다(온라인 설치는 다음 판). [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 그대로 주면 됩니다(폴더와 tar.gz도 됩니다).
+[hdir_plugins](https://github.com/hunchulchoi/hdir_plugins)의 플러그인을 찾고, 넣고, 업데이트합니다. 저장소에서 바로 받습니다(`curl`, HTTPS만).
+
+```sh
+hdir plugin search
+hdir plugin install s3
+hdir plugin update
+```
+
+hdir 안에서는 플러그인 창(`\` `x` `+`, F9 메뉴, 명령 팔레트)의 목록에 저장소의 플러그인도 보입니다. `i` 설치, `u` 업데이트, `r` 지금 확인, `/` 찾기. 직접 고친 플러그인을 업데이트할 때는 빨간 창으로 묻습니다. 저장소는 창을 열 때와 하루 한 번 확인하며, `config.toml`의 `[plugins] check_updates = false`로 끄면 `r`을 누를 때만 확인합니다.
+
+인터넷이 없는 곳에서는 [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 옮긴 다음 `--from`에 그대로 줍니다(폴더와 tar.gz도 됩니다). 오프라인 모드(`offline_mode = true`)에서는 저장소에 아무것도 묻지 않고 `--from`만 됩니다.
 
 ```sh
 hdir plugin search --from signed.zip
@@ -1405,7 +1415,8 @@ hdir plugin install --from signed.zip s3
 hdir plugin update --from signed.zip
 ```
 
-- 묶음의 목록은 **서명(minisign)**이 맞아야 하고, 파일은 목록의 크기와 SHA-256이 맞아야 합니다. 하나라도 틀리면 아무것도 쓰지 않습니다.
+- 목록은 **서명(minisign)**이 맞아야 하고, 파일은 목록의 크기와 SHA-256이 맞아야 합니다. 하나라도 틀리면 아무것도 쓰지 않습니다.
+- 저장소에서 바로 받을 때 해시가 다르면 저장소가 바뀌는 중일 수 있습니다. 몇 분 뒤에 다시 하세요. 설치된 플러그인은 그대로입니다.
 - 설치와 업데이트는 아무것도 실행하지 않습니다. 처음 열 때(업데이트한 뒤에도) 명령을 보이고 묻습니다.
 - 직접 고친(파일을 더한 것도) 플러그인은 `--overwrite-edited` 없이는 업데이트하지 않습니다. 이 옵션은 고친 것을 버립니다.
 - 서명은 저장소가 냈다는 것만 보증합니다. 플러그인이 안전하다는 보증은 아닙니다. 자세한 것은 [docs/plugin-registry.md](docs/plugin-registry.md).
@@ -1462,7 +1473,17 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 
 ### Plugin registry
 
-Plugins of [hdir_plugins](https://github.com/hunchulchoi/hdir_plugins) are installed and updated from a bundle you have downloaded. hdir does not fetch them itself yet (online install comes with the next version). Download the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) and give it as it is (a folder or a tar.gz works too).
+Search, install and update the plugins of [hdir_plugins](https://github.com/hunchulchoi/hdir_plugins). hdir fetches them itself (`curl`, HTTPS only).
+
+```sh
+hdir plugin search
+hdir plugin install s3
+hdir plugin update
+```
+
+Inside hdir the plugin window (`\` `x` `+`, the F9 menu, the command palette) lists the registry's plugins too: `i` installs, `u` updates, `r` looks now, `/` searches. Updating a plugin you changed asks in red first. The registry is looked at when the window opens and once a day; with `[plugins] check_updates = false` in `config.toml` only `r` does.
+
+Without internet, take the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) there and give it to `--from` as it is (a folder or a tar.gz works too). In the offline mode (`offline_mode = true`) the registry is never asked and only `--from` works.
 
 ```sh
 hdir plugin search --from signed.zip
@@ -1470,7 +1491,8 @@ hdir plugin install --from signed.zip s3
 hdir plugin update --from signed.zip
 ```
 
-- The bundle's index must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
+- The list of plugins must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
+- When a hash differs on a fetch from the registry, it may be changing: try again in a few minutes. What is installed stays as it is.
 - Install and update run nothing. hdir shows the commands and asks before the first run, and again after an update.
 - A plugin you changed (added files too) is not updated without `--overwrite-edited`, which throws the changes away.
 - The signature says that the registry issued the files, not that a plugin is safe. More in [docs/plugin-registry.md](docs/plugin-registry.md) (Korean).

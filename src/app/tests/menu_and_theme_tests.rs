@@ -36,6 +36,7 @@ fn f9_opens_the_menu_with_the_listed_items_and_esc_or_f9_closes() {
             "명령 팔레트 (\\ p)",
             "영구 삭제 (\\ D)",
             "동반 도구 (\\ x z)",
+            "플러그인 (\\ x +)",
             "드라이브·서버 (\\ g d)",
             "셸 열기 (\\ !)",
             "패널 새로 고침 (\\ z r)",

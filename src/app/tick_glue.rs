@@ -82,6 +82,7 @@ impl App {
             | self.tick_faillog()
             | self.tick_setting_win()
             | self.tick_plugins()
+            | self.tick_plugin_repo()
             | self.tick_wiki()
             | self.tick_git()
             | self.tick_git_write()

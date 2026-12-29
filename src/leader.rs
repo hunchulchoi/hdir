@@ -415,7 +415,7 @@ impl Cmd {
                     )
             }
             (Context::Plugin, Cmd::Letter(c)) => {
-                matches!(c, 'a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'r')
+                matches!(c, 'a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'r' | 'i' | 'u')
             }
             (Context::Plugin, Cmd::Action(a)) => {
                 moves(a)
@@ -1281,6 +1281,8 @@ fn plugin_menu() -> Group {
         letter('y', "복사", "Copy"),
         letter('o', "패널에서 보기", "Show in the panel"),
         letter('r', "새로고침", "Reload"),
+        letter('i', "저장소에서 설치", "Install"),
+        letter('u', "업데이트", "Update"),
         named('h', A::FailureLog, "실패 기록", "Failures"),
         named('x', A::Quit, "닫기", "Close"),
     ])
