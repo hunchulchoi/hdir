@@ -316,6 +316,46 @@ impl App {
         self.run_filter_completion(key, true)
     }
 
+    /// The keys the path line names beside the filter and the order of the
+    /// active panel: only where they do that now.
+    pub(super) fn clear_keys(&self) -> (Option<String>, Option<String>) {
+        let panel = self.active_panel();
+        let plain = panel.filter().is_none() && panel.sort == Default::default();
+        if plain
+            || self.over_the_files()
+            || self.jobwin.is_open()
+            || self.quit_block.is_open()
+            || self.fail_box_visible()
+            || self.work_box.is_some()
+            || self.hangul_notice.is_some()
+            || self.drop_is_checked()
+            || self.follow_takes_keys()
+            || self.tool_window().is_some()
+            || self.shell_takes_keys()
+            || self.move_waits()
+        {
+            return (None, None);
+        }
+        let leader = &self.settings.leader;
+        // (Esc stops a job first)
+        let works =
+            self.cleanup_delete.is_some() || self.job.is_some() || !self.beside().is_empty();
+        // (nor is it the filter's in the leader menu, which goes on to the
+        // keys of the order)
+        let filter = (!works && self.leader.is_none())
+            .then(|| leader.label_for(&self.settings.keymap, Context::Panel, Action::CancelJob))
+            .flatten();
+        // (a leader key that the config gave to something else opens no menu)
+        let opens = |c: char| {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            (self.settings.keymap.lookup(Context::Panel, &key)).is_none()
+        };
+        let sort = (self.leader_hint_key(Context::Panel))
+            .filter(|&c| opens(c))
+            .and_then(|_| leader.cmd_text(Context::Panel, crate::leader::Cmd::SortDefault));
+        (filter, sort)
+    }
+
     /// Each edit narrows the panel at once; Enter keeps the filter, Esc
     /// removes it. Up/Down and paging still move the cursor in the list.
     pub(super) fn handle_filter_key(&mut self, key: KeyEvent) {

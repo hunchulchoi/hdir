@@ -134,6 +134,9 @@ pub enum Action {
     ThirdColumn,
     /// One panel or two, for this run. No default key: the leader menu `\ z p`.
     PanelCount,
+    /// The mouse in a terminal on or off, for this run. No default key: the
+    /// leader menu `\ z s`.
+    ToggleMouse,
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
     FollowLog,

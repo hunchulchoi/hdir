@@ -466,6 +466,7 @@ impl App {
         // a modifier let go while the program had the terminal was never
         // reported
         self.release_modifiers();
+        self.esc_may_be_down();
         self.note_return();
         // (what was typed there was not seen here)
         self.note_input();

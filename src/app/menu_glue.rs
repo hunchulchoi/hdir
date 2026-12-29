@@ -93,6 +93,17 @@ fn main_menu_action(row: usize) -> Option<Action> {
     })
 }
 
+/// The lines of the sort menu and their letters, as in the leader's menu.
+const SORT_LETTERS: [(char, crate::panel::SortKey); 4] = {
+    use crate::panel::SortKey as K;
+    [
+        ('n', K::Name),
+        ('e', K::Ext),
+        ('s', K::Size),
+        ('d', K::Time),
+    ]
+};
+
 impl App {
     /// What does nothing now in an open F9 menu, looked up at every drawing:
     /// a job may end while it is open.
@@ -183,16 +194,37 @@ impl App {
     /// again turns the order round).
     pub(super) fn open_sort(&mut self) {
         let now = self.active_panel().sort;
-        let items = crate::panel::SortKey::ALL
+        // (a letter the config gave to the menus does that)
+        let free = |c: char| {
+            let key = KeyEvent::from(KeyCode::Char(c));
+            (self.settings.keymap.lookup(Context::Menu, &key)).is_none()
+        };
+        let mut items: Vec<String> = SORT_LETTERS
             .iter()
-            .map(|&k| {
-                if k == now.key {
+            .map(|&(c, k)| {
+                let name = if k == now.key {
                     format!("✓ {}", now.label())
                 } else {
                     format!("  {}", k.label())
+                };
+                let up = c.to_ascii_uppercase();
+                match (free(c), free(up)) {
+                    (true, true) => {
+                        crate::tr!("{name} ({c}, 반대로 {up})", "{name} ({c}, reversed {up})")
+                    }
+                    (true, false) => format!("{name} ({c})"),
+                    (false, true) => crate::tr!("{name} (반대로 {up})", "{name} (reversed {up})"),
+                    (false, false) => name,
                 }
             })
             .collect();
+        if now != crate::panel::Sort::default() {
+            let key = if free('x') { " (x)" } else { "" };
+            items.push(format!(
+                "  {}{key}",
+                crate::i18n::t("기본으로", "Default order")
+            ));
+        }
         let at = crate::panel::SortKey::ALL
             .iter()
             .position(|&k| k == now.key)
@@ -204,7 +236,39 @@ impl App {
         });
     }
 
+    /// A letter in the sort menu, as in the leader's: a capital is the other
+    /// way round, `x` the order a panel starts with.
+    fn sort_menu_letter(&mut self, key: &KeyEvent) -> bool {
+        let KeyCode::Char(c) = key.code else {
+            return false;
+        };
+        let chord = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+        let sorting = matches!(self.menu.as_ref().map(|m| &m.kind), Some(MenuKind::Sort));
+        // (a letter the config gave to the menus stays that)
+        let bound = self.settings.keymap.lookup(Context::Menu, key).is_some();
+        if !sorting || bound || key.modifiers.intersects(chord) {
+            return false;
+        }
+        let named = SORT_LETTERS
+            .iter()
+            .find(|(l, _)| *l == c.to_ascii_lowercase());
+        match named {
+            Some(&(_, key)) if c.is_ascii_uppercase() => {
+                self.apply_sort(crate::panel::Sort { key, reverse: true });
+            }
+            Some(&(_, key)) => self.sort_by(key),
+            // (Caps Lock may be on)
+            None if c.eq_ignore_ascii_case(&'x') => self.apply_sort(Default::default()),
+            None => return false,
+        }
+        self.menu = None;
+        true
+    }
+
     pub(super) fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.sort_menu_letter(&key) {
+            return;
+        }
         if self.server_actions_left(&key) {
             return;
         }
@@ -277,8 +341,9 @@ impl App {
                 match event {
                     MenuEvent::Chosen(i) => {
                         self.menu = None;
-                        if let Some(&key) = crate::panel::SortKey::ALL.get(i) {
-                            self.sort_by(key);
+                        match SORT_LETTERS.get(i) {
+                            Some(&(_, key)) => self.sort_by(key),
+                            None => self.apply_sort(Default::default()),
                         }
                     }
                     MenuEvent::Cancelled => self.menu = None,

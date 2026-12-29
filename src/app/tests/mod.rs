@@ -264,6 +264,9 @@ mod packages_window;
 #[path = "panel_keys_tests.rs"]
 mod panel_keys;
 
+#[path = "sort_filter_tests.rs"]
+mod sort_filter;
+
 #[path = "pasted_tests.rs"]
 mod pasted;
 

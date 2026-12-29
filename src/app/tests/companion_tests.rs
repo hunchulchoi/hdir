@@ -96,7 +96,7 @@ fn brew_install_opens_cancel_default_packages_dialog_and_offline_blocks_install(
 
     // Offline mode blocks install cleanly
     app.settings.offline = true;
-    app.companion.as_mut().unwrap().set_offline(true);
+    app.settle_offline();
     let before = fake.asked();
     press(&mut app, KeyCode::Char('i'));
     settle_companion(&mut app);

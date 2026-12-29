@@ -337,6 +337,10 @@ impl App {
             (Context::Locations, Cmd::Action(Action::Cancel)) => self.menu = None,
             (Context::Locations, Cmd::Action(a)) => self.server_list_action(a),
             (Context::Panel, Cmd::Sort(key)) => self.sort_by(key),
+            (Context::Panel, Cmd::SortDown(key)) => {
+                self.apply_sort(crate::panel::Sort { key, reverse: true });
+            }
+            (Context::Panel, Cmd::SortDefault) => self.apply_sort(Default::default()),
             (Context::Panel, Cmd::SortReverse) => {
                 let now = self.active_panel().sort;
                 self.apply_sort(crate::panel::Sort {
@@ -359,7 +363,7 @@ impl App {
         self.apply_sort(crate::panel::Sort { key, reverse });
     }
 
-    fn apply_sort(&mut self, sort: crate::panel::Sort) {
+    pub(super) fn apply_sort(&mut self, sort: crate::panel::Sort) {
         let a = self.active;
         self.panels[a].set_sort(sort);
         // its later listings are sorted on the loader

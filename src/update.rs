@@ -6,6 +6,7 @@
 //! What a server answers is untrusted: only the three numbers of a strict
 //! `N.N.N` ([`Version`]) ever leave the parsers.
 
+use crate::net_fails::{Failure, NetFails};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
@@ -424,11 +425,30 @@ pub fn shown(argv: &[OsString]) -> String {
     words.join(" ")
 }
 
+/// Why a program of a check gave nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    NotStarted,
+    /// By [`System::stop`], which may also have kept it from starting.
+    Stopped,
+    /// Killed at the deadline.
+    Late,
+    /// Not well; `None`: by a signal.
+    Code(Option<i32>),
+    /// It wrote more than was wanted.
+    TooLong,
+    Unread,
+}
+
 /// Runs the programs of a check.
 pub trait System: Send + Sync {
     /// The stdout of a program that ended well and wrote at most `limit`
     /// bytes. Blocks: worker threads only.
-    fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>>;
+    fn run(&self, argv: &[OsString], limit: usize) -> Result<Vec<u8>, Ended>;
+    /// [`run`](System::run) where it does not matter why there is nothing.
+    fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>> {
+        self.run(argv, limit).ok()
+    }
     /// Kill what runs and start nothing any more (hdir is quitting).
     fn stop(&self) {}
     /// Start programs again after a `stop`.
@@ -470,9 +490,9 @@ impl Processes {
 }
 
 impl System for Processes {
-    fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>> {
+    fn run(&self, argv: &[OsString], limit: usize) -> Result<Vec<u8>, Ended> {
         use std::process::{Command, Stdio};
-        let (program, args) = argv.split_first()?;
+        let (program, args) = argv.split_first().ok_or(Ended::NotStarted)?;
         let mut command = Command::new(program);
         command
             .args(args)
@@ -489,10 +509,10 @@ impl System for Processes {
             // spawned under the lock: `stop` cannot miss it
             let mut c = self.lock();
             if c.stopped {
-                return None;
+                return Err(Ended::Stopped);
             }
-            let mut child = command.spawn().ok()?;
-            let stdout = child.stdout.take()?;
+            let mut child = command.spawn().map_err(|_| Ended::NotStarted)?;
+            let stdout = child.stdout.take().ok_or(Ended::NotStarted)?;
             c.next += 1;
             let id = c.next;
             c.live.push((id, child));
@@ -511,26 +531,38 @@ impl System for Processes {
             })
             .ok();
         let end = Instant::now() + self.deadline;
+        let mut late = false;
         loop {
             {
                 let mut c = self.lock();
-                let at = c.live.iter().position(|(i, _)| *i == id)?;
+                // (`stop` takes them all)
+                let at = (c.live.iter().position(|(i, _)| *i == id)).ok_or(Ended::Stopped)?;
                 if Instant::now() >= end {
+                    late = true;
                     let _ = c.live[at].1.kill();
                 }
                 match c.live[at].1.try_wait() {
                     Ok(None) => {}
                     done => {
                         c.live.swap_remove(at);
-                        done.ok().flatten().filter(|s| s.success())?;
-                        break;
+                        match done {
+                            Ok(Some(s)) if s.success() => break,
+                            _ if late => return Err(Ended::Late),
+                            Ok(Some(s)) => return Err(Ended::Code(s.code())),
+                            _ => return Err(Ended::Unread),
+                        }
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let out = rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
-        (out.len() <= limit).then_some(out)
+        let out = (rx.recv_timeout(Duration::from_secs(1)).ok())
+            .and_then(Result::ok)
+            .ok_or(Ended::Unread)?;
+        if out.len() > limit {
+            return Err(Ended::TooLong);
+        }
+        Ok(out)
     }
 
     fn stop(&self) {
@@ -721,7 +753,7 @@ pub fn keep_quiet(path: &Path, quiet: Quiet) {
 /// `work` on the file at `path`, no other hdir at the same time: between
 /// reading and writing it could write too. Without the lock (a folder that
 /// has none, or one that is held for long) it goes on all the same.
-fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+pub(crate) fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let mut options = std::fs::OpenOptions::new();
@@ -752,7 +784,7 @@ fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
 }
 
 /// Put `line` in the place of the file at `path`, in the cache folder.
-fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
+pub(crate) fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     crate::config::make_cache_dir(dir).map_err(std::io::Error::other)?;
@@ -794,6 +826,8 @@ pub struct Report {
     /// or another hdir of the same installation, and the file that keeps it.
     pub quiet: Option<Quiet>,
     pub quiet_file: Option<PathBuf>,
+    /// The internet was not reached again: see [`NetFails::should_offer`].
+    pub offer_offline: bool,
 }
 
 /// One check at `now` (unix seconds). `force`: the person asked, so neither
@@ -813,6 +847,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             program: None,
             quiet: None,
             quiet_file: None,
+            offer_offline: false,
         };
     }
     let source = match by_path {
@@ -826,13 +861,24 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
     let kept = state.as_deref().and_then(|p| read_kept(p, source));
     // a time ahead of the clock (it went back) is not fresh
     let fresh = kept.filter(|k| now.checked_sub(k.checked).is_some_and(|d| d < FRESH_SECS));
+    let mut offer_offline = false;
     let (latest, checked, ok) = match fresh {
         Some(k) if !force => (k.latest, k.checked, true),
         _ => {
-            let answer = env
-                .system
-                .output(&curl_argv(source), source.limit())
-                .and_then(|body| source.parse(&body));
+            // (in the offline mode there is no check)
+            let fails = NetFails::new(env.state.as_deref().map(NetFails::file_beside), false);
+            let answer = match env.system.run(&curl_argv(source), source.limit()) {
+                Ok(body) => source.parse(&body).ok_or(Failure::Answered),
+                Err(ended) => Err(Failure::of_curl(ended)),
+            };
+            match answer {
+                Ok(_) => fails.succeeded(),
+                Err(why) => {
+                    fails.failed(why, now);
+                    offer_offline = fails.should_offer(now);
+                }
+            }
+            let answer = answer.ok();
             // a failure is not kept: the next start asks again
             if let (Some(path), Some(_)) = (state.as_deref(), answer) {
                 let kept = Kept {
@@ -873,6 +919,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         program,
         quiet: quiet_file.as_deref().and_then(read_quiet),
         quiet_file,
+        offer_offline,
     }
 }
 
