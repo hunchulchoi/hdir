@@ -19,6 +19,12 @@ use crate::{startup, term};
 pub const PLACE_VAR: &str = "HDIR_RESTART_PLACE";
 /// Tells the new process which version was updated (HDIR-508).
 pub const FROM_VAR: &str = "HDIR_UPDATED_FROM";
+
+/// `sshd` on Windows tells a program without a terminal what its handles are
+/// (asynchronous pipes) in this variable, and everything below that program
+/// inherits it. An `ssh.exe` that hdir starts would take hdir's pipes for such
+/// ones and never answer.
+pub const FD_STATE: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
 /// A longer value is not ours.
 const PLACE_MAX: usize = 64 * 1024;
 /// How long the folder of the new process may take to answer.
@@ -197,14 +203,20 @@ pub struct Began {
 /// handed things out of the environment, so that no program hdir starts gets
 /// them. To be called before any thread.
 pub fn begin() -> Began {
-    let take = |name| {
+    began(&mut |name| {
         let var = std::env::var_os(name);
         if var.is_some() {
-            // SAFETY: no other thread is running yet (see above).
+            // SAFETY: no other thread is running yet (see above); on Windows,
+            // where `hand_over` may have left one, this is safe with threads.
             unsafe { std::env::remove_var(name) };
         }
         var
-    };
+    })
+}
+
+/// `take` gives a variable and removes it.
+fn began(take: &mut dyn FnMut(&str) -> Option<OsString>) -> Began {
+    let _ = take(FD_STATE);
     Began {
         argv0: std::env::args_os().next().unwrap_or_default(),
         dir: std::env::current_dir().unwrap_or_default(),
@@ -405,6 +417,14 @@ fn start_window(again: &Again) -> std::io::Result<()> {
         // a Ctrl+C for this one's group is not for it
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // on the console of the shell, which has its prompt back, a Ctrl+C
+        // there or its closing would end the window: a console of its own,
+        // that nobody sees (HDIR-510)
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     command.spawn().map(drop)
 }
 
@@ -581,6 +601,20 @@ mod tests {
         assert_eq!(code, 1);
         let written = std::fs::read_to_string(t.path().join("cwd file")).unwrap();
         assert!(crate::platform::same_dir(Path::new(&written), &here));
+    }
+
+    #[test]
+    fn what_was_for_hdir_alone_is_not_handed_on() {
+        let mut taken = Vec::new();
+        let began = began(&mut |name| {
+            taken.push(name.to_string());
+            (name == FROM_VAR).then(|| "0.1.50".into())
+        });
+        taken.sort();
+        let mut want = [PLACE_VAR, FROM_VAR, FD_STATE];
+        want.sort();
+        assert_eq!(taken, want);
+        assert_eq!(began.from, Some(Version(0, 1, 50)));
     }
 
     #[test]
@@ -791,5 +825,158 @@ mod tests {
             ..again
         };
         assert_eq!(bare.command().get_envs().count(), 0);
+    }
+    /// HDIR-510, with real processes: a shell with a console starts a window
+    /// as `hdir-gui` does when it restarts, then Ctrl+C is pressed there. The
+    /// roles are this same test, told by [`ROLE`], in a console that is not
+    /// that of whoever runs the tests.
+    #[cfg(windows)]
+    mod console {
+        use super::*;
+        use std::os::windows::process::CommandExt;
+        use std::time::Instant;
+        use windows_sys::Win32::System::Console::{
+            CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+        };
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        const ROLE: &str = "HDIR_TEST_RESTART_ROLE";
+        /// The folder of the marks. (Nobody works in it, so that it can go.)
+        const MARKS: &str = "HDIR_TEST_RESTART_MARKS";
+        const NAME: &str =
+            "restart::tests::console::a_ctrl_c_in_the_shell_does_not_end_the_new_window";
+        const ENDED_BY_CTRL_C: i32 = 0xC000_013A_u32.cast_signed();
+
+        #[test]
+        fn a_ctrl_c_in_the_shell_does_not_end_the_new_window() {
+            match std::env::var(ROLE).as_deref() {
+                Ok("shell") => return shell(),
+                Ok(name @ ("plain" | "box")) => return on_a_console(name),
+                Ok(name) => return window(name),
+                Err(_) => {}
+            }
+            let t = tempfile::tempdir().unwrap();
+            let said = t.path().join("said");
+            let out = std::fs::File::create(&said).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(ROLE, "shell")
+                .env(MARKS, t.path())
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            let said = std::fs::read(&said).unwrap();
+            assert!(status.success(), "{}", String::from_utf8_lossy(&said));
+            for name in ["new.lived", "plain.ran", "box.ran"] {
+                assert!(t.path().join(name).exists(), "{name}");
+            }
+        }
+
+        fn wait(what: &str, mut ok: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn mark(name: &str) -> PathBuf {
+            PathBuf::from(std::env::var_os(MARKS).unwrap()).join(name)
+        }
+
+        /// Lets the others end, also when the shell fails.
+        struct End;
+
+        impl Drop for End {
+            fn drop(&mut self) {
+                let _ = std::fs::write(mark("end"), "");
+            }
+        }
+
+        /// Whoever started the tests may ignore Ctrl+C, which is inherited.
+        fn take_ctrl_c() {
+            // SAFETY: no handler is named, only the mark is taken off
+            unsafe { SetConsoleCtrlHandler(None, 0) };
+        }
+
+        fn window(name: &str) {
+            take_ctrl_c();
+            std::fs::write(mark(&format!("{name}.up")), "").unwrap();
+            wait("the end", || mark("end").exists());
+            std::fs::write(mark(&format!("{name}.lived")), "").unwrap();
+            starts_programs();
+        }
+
+        /// What the new window starts has a console as before: a program as
+        /// git and ssh are started, and one in a box as the editor is.
+        fn starts_programs() {
+            let exe = std::env::current_exe().unwrap();
+            let args = ["--exact", NAME];
+            let mut plain = Command::new(&exe);
+            plain.args(args).env(ROLE, "plain").stdin(Stdio::null());
+            assert!(plain.output().unwrap().status.success());
+            let argv = [exe.into_os_string(), args[0].into(), args[1].into()];
+            let role = [(ROLE.into(), "box".into())];
+            let here = std::env::current_dir().unwrap();
+            let boxed = crate::shellpane::pty::spawn(&argv, &here, &role, &[], 24, 80, 0);
+            let mut boxed = boxed.unwrap();
+            wait("the program in the box", || {
+                crate::shellpane::pty::Pty::ended(&mut boxed).is_some()
+            });
+        }
+
+        /// Keys can be read from a console, and it can be written to.
+        fn on_a_console(name: &str) {
+            for device in ["CONIN$", "CONOUT$"] {
+                let mut open = std::fs::File::options();
+                open.read(true).write(true).open(device).unwrap();
+            }
+            std::fs::write(mark(&format!("{name}.ran")), "").unwrap();
+        }
+
+        fn shell() {
+            take_ctrl_c();
+            let _not_me = term::ChildInterrupts::hold();
+            let end = End;
+            let again = Again {
+                program: std::env::current_exe().unwrap(),
+                args: ["--exact", NAME].map(OsString::from).into(),
+                dir: std::env::current_dir().unwrap(),
+                place: None,
+                from: None,
+            };
+            // SAFETY: on Windows this is safe with threads
+            let role = |name: &str| unsafe { std::env::set_var(ROLE, name) };
+            // one on this console: it shows that the key does come
+            role("old");
+            let mut old = again.command().stdin(Stdio::null()).spawn().unwrap();
+            role("new");
+            start_window(&again).unwrap();
+            for name in ["old.up", "new.up"] {
+                wait(name, || mark(name).exists());
+            }
+            let press = || {
+                term::forget_interrupt();
+                // SAFETY: 0 stands for everybody on this console
+                assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+                wait("the key", term::interrupted);
+            };
+            press();
+            let mut code = None;
+            wait("the end of the one on this console", || {
+                code = old.try_wait().unwrap();
+                code.is_some()
+            });
+            assert_eq!(code.unwrap().code(), Some(ENDED_BY_CTRL_C));
+            press();
+            drop(end);
+            wait("the new window ended too", || mark("new.lived").exists());
+            for name in ["plain.ran", "box.ran"] {
+                wait(name, || mark(name).exists());
+            }
+        }
     }
 }

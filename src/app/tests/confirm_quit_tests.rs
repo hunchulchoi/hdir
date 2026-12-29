@@ -109,6 +109,7 @@ fn running_upload(app: &mut App) -> mpsc::Sender<UploadDone> {
         abandon: Arc::new(AtomicBool::new(false)),
         edited: true,
         editor_status: String::new(),
+        hold: None,
     });
     tx
 }

@@ -53,7 +53,7 @@ fn on_sftp(action: Action) -> OnSftp {
         Unpack => OnSftp::Into,
         Delete | DeletePermanent | Rename | Mkdir | NewFile | Edit => OnSftp::Works,
         Chmod | Chown | ToggleExec | MultiRename | MakeSymlink | Pack => OnSftp::NotYet,
-        Subshell | PanelShell | FollowLog | FindFiles | SystemMonitor | Checksum
+        Subshell | PanelShell | FollowLog | FindFiles | FindComputer | SystemMonitor | Checksum
         | CompareChecksum | OpenTerminal | OpenIde => OnSftp::NoSh,
         DiskUsage => OnSftp::Window(Kind::DiskUsage),
         Monitor => OnSftp::Window(Kind::Monitor),
@@ -69,19 +69,19 @@ fn on_sftp(action: Action) -> OnSftp {
         | SelectPattern | UnselectPattern | InvertSelect | Menu | Help | Quit | QuitNoCd
         | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
         | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter | PanelCount
-        | ContextMenu | FailureLog | Readme | GoToPath | CleanDownloads | CancelJob | JobList
-        | Confirm | Cancel | EditConfig | Reload | Properties | View | OpenWith | ShowFolder
-        | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath | CopyPathMenu
-        | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools | QuickView
-        | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo | Update | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase | FollowPause
-        | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
-        | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
-        | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
-        | AddPair | AddPairLabeled => OnSftp::Works,
+        | ContextMenu | FailureLog | Settings | Readme | GoToPath | CleanDownloads | CancelJob
+        | JobList | Confirm | Cancel | EditConfig | Reload | Properties | View | OpenWith
+        | ShowFolder | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath
+        | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools
+        | QuickView | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo | Update
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase
+        | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear
+        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll
+        | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
+        | Separator | AddLabeled | AddPair | AddPairLabeled => OnSftp::Works,
     }
 }
 
@@ -249,7 +249,7 @@ impl App {
             FollowLog => self.why_no_follow(),
 
             // the folder, or the server it is on
-            Mkdir | NewFile | FindFiles | GoHome | ToggleHidden => self.why_disconnected(),
+            Mkdir | NewFile | FindFiles | GoHome | ToggleHidden | Tree => self.why_disconnected(),
             Parent if !here.is_list() && here.cwd.parent().is_none() => Some(
                 t(
                     "맨 위 폴더라 더 올라갈 곳이 없음",
@@ -258,13 +258,13 @@ impl App {
                 .into(),
             ),
             TrashView => not_remote("원격: 휴지통 없음", "Remote: no trash"),
-            Tree => not_remote(
-                "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
-                "The directory tree is not available on remote panels yet",
-            ),
             FileJump => not_remote(
                 "원격 패널에서는 파일 점프를 아직 지원하지 않음",
                 "Jumping to a file is not available on remote panels yet",
+            ),
+            FindComputer => not_remote(
+                "이 컴퓨터의 색인에서 찾는 것이라 서버 패널에서는 못 씀",
+                "It asks the index of this computer: not on a server panel",
             ),
             CompareDirs => self.why_no_dircmp(),
             CleanFolder => (!matches!(here.location, Location::Local)).then(|| {
@@ -422,8 +422,8 @@ impl App {
             | QuitNoCd | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight
             | Locations | Favorites | History | DirJump | CommandPalette | Aliases | Sort
             | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount
-            | Monitor | ContextMenu | FailureLog | Readme | GoToPath | CleanDownloads
-            | CancelJob | JobList | Confirm | Cancel => None,
+            | Monitor | ContextMenu | FailureLog | Settings | Readme | GoToPath
+            | CleanDownloads | CancelJob | JobList | Confirm | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull

@@ -21,7 +21,11 @@ impl App {
         if self.busy() {
             return Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
         }
-        (self.undo.is_empty()).then(|| crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into())
+        let Some(op) = self.undo.last() else {
+            return Some(crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into());
+        };
+        let server = op.server()?;
+        self.saving_in(server, &op.takes_away().1)
     }
 
     pub(super) fn undo(&mut self) {

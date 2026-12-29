@@ -85,9 +85,15 @@ mod dir_jump;
 
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
+#[cfg(unix)]
+#[path = "tree_server_tests.rs"]
+mod tree_server;
 
 #[path = "tree_boxes_tests.rs"]
 mod tree_boxes;
+
+#[path = "wiki_tests.rs"]
+mod wiki_tests;
 
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
@@ -152,6 +158,8 @@ mod plugin_tests;
 
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
+#[path = "setting_tests.rs"]
+mod setting_tests;
 
 #[path = "fav_delete_tests.rs"]
 mod fav_delete;
@@ -173,6 +181,10 @@ mod file_ops;
 
 #[path = "filter_and_pattern_tests.rs"]
 mod filter_and_pattern;
+
+#[cfg(unix)]
+#[path = "find_computer_tests.rs"]
+mod find_computer;
 
 #[path = "find_files_tests.rs"]
 mod find_files;

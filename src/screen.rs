@@ -715,6 +715,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::History => ("최근 경로", "History"),
         Action::Tree => ("디렉터리 트리", "Directory tree"),
         Action::FindFiles => ("파일 찾기", "Find files"),
+        Action::FindComputer => (
+            "컴퓨터 전체에서 이름으로 찾기 (색인)",
+            "Find by name on the whole computer (index)",
+        ),
         Action::FileJump => (
             "하위 파일로 바로 이동 (퍼지)",
             "Jump to a file below (fuzzy)",
@@ -799,6 +803,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::Update => ("업데이트", "Update hdir"),
         Action::EditConfig => ("설정 파일 편집", "Edit config file"),
+        Action::Settings => ("설정 (보기·바꾸기)", "Settings (see and change)"),
         Action::Reload => ("패널 새로 고침", "Reload the panel"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
@@ -1008,12 +1013,12 @@ fn panel_group(a: Action) -> usize {
         | SelectSameExt | UnselectSameExt | ToggleHidden | Reload | Sort | Filter
         | CycleColumns | ThirdColumn | PanelCount | ToggleMode | ToggleMouse => 2,
         // find and look
-        OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
-        | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
+        OpenWith | FindFiles | FindComputer | FileJump | FeedPanel | ShowFolder | CompareFiles
+        | CompareDirs | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Plugins | Git | Env | CompanionTools | OpenIde
-        | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
+        | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools
+        | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
         | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7

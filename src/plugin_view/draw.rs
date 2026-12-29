@@ -331,8 +331,8 @@ fn menu_lines(table: &mut Table, inner: Rect, height: usize, theme: &Theme) -> V
     let Some(menu) = table.menu.as_mut() else {
         return Vec::new();
     };
-    let head = match &menu.id {
-        Some(id) => crate::tr!("동작: {}", "Actions: {}", drawable(id)),
+    let head = match &menu.row {
+        Some(row) => crate::tr!("동작: {}", "Actions: {}", drawable(&row.id)),
         None => t("동작", "Actions").to_string(),
     };
     let bold = base.add_modifier(Modifier::BOLD);

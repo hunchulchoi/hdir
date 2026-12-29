@@ -321,8 +321,12 @@ pub enum PendingAction {
     },
     /// Alt+F7, first question: the name pattern.
     FindName,
+    /// The name to find on the whole computer.
+    FindComputer,
     /// Ctrl+G: the path to go to.
     GoToPath,
+    /// A number or a colour for the settings window.
+    Setting(crate::setting_text::Key),
     /// Alt+F7, second question: the text to find (may be empty).
     FindText {
         pattern: String,
@@ -607,7 +611,7 @@ enum ConnectMsg {
 }
 
 /// What an open F9 menu is choosing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum MenuKind {
     Main,
     /// Row 0 adds the current folder; row `i` is `self.favorites` entry
@@ -629,6 +633,9 @@ enum MenuKind {
     DockerPlaces(Vec<crate::docker_places::Place>),
     /// Favorites or recent folders that hdir has on the server of the panel.
     ServerPlaces(server_home_glue::ServerPlaces),
+    /// The values of a setting, parallel to the menu items; `None`: back to
+    /// the default.
+    Setting(crate::setting_text::Key, Vec<Option<toml::Value>>),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -844,7 +851,7 @@ struct VisitWatch {
 }
 
 /// The open popup menu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenMenu {
     pub menu: Menu,
     kind: MenuKind,
@@ -1007,6 +1014,9 @@ struct Upload {
     edited: bool,
     /// What to show when the content turns out unchanged after an editor error.
     editor_status: String,
+    /// The worker writes nothing until it is told so here: the job that runs
+    /// still reads the file. See [`Upload::go_on`].
+    hold: Option<mpsc::Sender<()>>,
 }
 
 struct UploadDone {
@@ -1547,6 +1557,13 @@ impl Queued {
     }
 }
 
+impl BgKind {
+    /// It writes the name of a theme into config.toml.
+    fn saves_a_theme(&self) -> bool {
+        matches!(self, BgKind::ThemeSave { .. } | BgKind::ThemeImport { .. })
+    }
+}
+
 /// What a background task is doing (and what to do when it ends).
 enum BgKind {
     Trash,
@@ -1791,8 +1808,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if here {
         return match action {
             Move | Mkdir | NewFile | Rename | Delete | DeletePermanent | Edit | MultiRename
-            | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
-            | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
+            | CompareDirs | CompareFiles | FindFiles | FindComputer | Undo | TrashView | Pack
+            | ToggleExec | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
@@ -1959,6 +1976,11 @@ pub struct App {
     theme_chosen: Option<Instant>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
+    /// The settings window (`app/setting_glue.rs`).
+    pub(crate) setting_win: Option<crate::setting_view::SettingsPane>,
+    setting_threads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Closed ones that are still saving a change.
+    setting_left: Vec<crate::setting_view::SettingsPane>,
     /// Workers on the failure log alive, also of closed windows.
     faillog_threads: Arc<std::sync::atomic::AtomicUsize>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
@@ -2137,6 +2159,8 @@ pub struct App {
     pub mode: Mode,
     /// Directory holding `config.toml` and `themes/`; `None` = defaults only.
     pub config_dir: Option<PathBuf>,
+    /// Shared server/folder wiki index and page cache (`HDIR-496`).
+    pub(crate) wiki: wiki_glue::WikiState,
     /// What of the start's files has not been read yet.
     start: start_glue::Start,
     /// Config-derived state (keymap, themes, assoc, warnings).
@@ -2454,6 +2478,8 @@ pub struct App {
     pub(crate) history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
+    /// The server whose folders it shows; `None`: this computer's.
+    tree_server: Option<Arc<RemoteSession>>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
     /// Regex and case for the next search (Alt+R / Alt+C on the results).
@@ -2585,9 +2611,14 @@ pub struct App {
     tree_walk: Option<TreeWalk>,
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
+    /// The same for servers: one that is silent takes no place of a walk or
+    /// a search on this computer.
+    server_walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
     /// The properties popup (Alt+I) and its reader.
     pub props: crate::props::Props,
+    /// The index of names the system keeps.
+    index_env: crate::name_index::Env,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -2879,6 +2910,9 @@ impl App {
             key_down: None,
             key_held: KeyHeld::No,
             key_cleared: false,
+            setting_win: None,
+            setting_threads: Default::default(),
+            setting_left: Vec::new(),
             faillog: None,
             faillog_threads: Default::default(),
             launch_failures: Default::default(),
@@ -2962,6 +2996,7 @@ impl App {
             theme: theme::builtin("mdir").expect("mdir is built in"),
             mode: Mode::Classic,
             config_dir: None,
+            wiki: Default::default(),
             start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
@@ -3148,6 +3183,7 @@ impl App {
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
+            tree_server: None,
             search: None,
             search_flags: crate::search::Flags::default(),
             jump: None,
@@ -3221,8 +3257,10 @@ impl App {
             tree_walk: None,
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            server_walkers_live: Arc::default(),
             tree_device: Arc::new(crate::search::device_of),
             props: crate::props::Props::new(),
+            index_env: crate::name_index::Env::system(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,
@@ -3722,6 +3760,7 @@ mod rename_glue;
 mod server_glue;
 mod server_home_glue;
 mod services_glue;
+mod setting_glue;
 mod settings_glue;
 mod shell_glue;
 mod ssh_glue;
@@ -3741,6 +3780,7 @@ mod upload_glue;
 mod viewer_glue;
 mod visits_glue;
 mod why_not_glue;
+mod wiki_glue;
 mod windows_glue;
 mod work;
 
@@ -3754,8 +3794,8 @@ use load_glue::not_in_list_note;
 use menu_glue::{
     MENU_ALIASES, MENU_COLUMNS, MENU_COMPARE, MENU_DIRCMP, MENU_DIRJUMP, MENU_FAILURES,
     MENU_FAVORITES, MENU_FIND, MENU_FOLLOW, MENU_HISTORY, MENU_JOBS, MENU_JUMP, MENU_PALETTE,
-    MENU_PLACES, MENU_PURGE, MENU_QUICK, MENU_REFRESH, MENU_RENAME, MENU_SORT, MENU_SUBSHELL,
-    MENU_THEME, MENU_TREE,
+    MENU_PLACES, MENU_PURGE, MENU_QUICK, MENU_REFRESH, MENU_RENAME, MENU_SETTINGS, MENU_SORT,
+    MENU_SUBSHELL, MENU_THEME, MENU_TREE,
 };
 #[cfg(test)]
 use panes_glue::third_refused;

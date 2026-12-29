@@ -512,6 +512,10 @@ impl App {
             return;
         }
         let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        if let Some(why) = self.saving_in(&session, &paths) {
+            self.status = Some(why);
+            return;
+        }
         let dir = cwd.clone();
         // only the delete over SFTP has a way to stop part-way
         let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
@@ -593,12 +597,20 @@ impl App {
         }
         if let Some(n) = self.queue.position(e.id) {
             self.queue.set_waited(e.id);
-            self.status = Some(crate::tr!(
-                "대기열에 넣음: {name} (앞에 {}개, 대기 {n}번째) · 목록 {}",
-                "Queued: {name} ({} ahead, waiting #{n}) · list {}",
-                e.ahead,
-                self.jobs_keys()
-            ));
+            let save = self.next_job_waits_for().filter(|_| e.ahead == 0);
+            self.status = Some(match save {
+                Some(file) => crate::tr!(
+                    "대기열에 넣음: {name} ({file} 저장이 끝나면 시작) · 목록 {}",
+                    "Queued: {name} (starts once {file} is saved) · list {}",
+                    self.jobs_keys()
+                ),
+                None => crate::tr!(
+                    "대기열에 넣음: {name} (앞에 {}개, 대기 {n}번째) · 목록 {}",
+                    "Queued: {name} ({} ahead, waiting #{n}) · list {}",
+                    e.ahead,
+                    self.jobs_keys()
+                ),
+            });
         }
         Some(e.id)
     }
@@ -628,10 +640,10 @@ impl App {
         paths: &[PathBuf],
     ) -> Option<tasks::SelectionBack> {
         let p = &mut self.panels[panel];
-        let list = p.is_list();
+        let (list, by) = (p.is_list(), p.names());
         let mut names: Vec<OsString> = paths
             .iter()
-            .filter_map(|q| crate::panel::selection_key(list, &at.1, q))
+            .filter_map(|q| crate::panel::selection_key(by, &at.1, q))
             .filter(|k| p.selected.remove(k))
             .collect();
         if list {
@@ -823,6 +835,7 @@ impl App {
             && !self.box_is_alone()
             && self.job.is_none()
             && self.task.is_none()
+            && self.next_job_waits_for().is_none()
         {
             let Some(start) = self.queue.next_start() else {
                 break;

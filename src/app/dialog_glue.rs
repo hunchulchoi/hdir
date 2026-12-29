@@ -538,6 +538,9 @@ impl App {
                 self.status = Some(panels_changed_msg().into());
             }
             (PendingAction::GoToPath, DialogResult::Submitted(text)) => self.run_go_to_path(&text),
+            (PendingAction::Setting(key), DialogResult::Submitted(text)) => {
+                self.setting_typed(key, &text);
+            }
             (PendingAction::TrashSelectOlder { panel }, DialogResult::Submitted(text)) => {
                 self.select_trash_older(panel, &text);
             }
@@ -558,6 +561,9 @@ impl App {
                     ),
                     PendingAction::FindText { pattern },
                 ));
+            }
+            (PendingAction::FindComputer, DialogResult::Submitted(name)) => {
+                self.start_find_computer(name);
             }
             (PendingAction::FindText { pattern }, DialogResult::Submitted(text)) => {
                 self.start_search(pattern, text);
@@ -638,6 +644,10 @@ impl App {
                 }
                 let (f, n) = (from.clone(), name.clone());
                 if let Some(session) = self.active_panel().location.session().cloned() {
+                    if let Some(why) = self.saving_in(&session, std::slice::from_ref(&from)) {
+                        self.status = Some(why);
+                        return;
+                    }
                     let sess = Arc::clone(&session);
                     self.task = Some(BgTask::spawn(
                         BgKind::RemoteRename {
@@ -767,6 +777,9 @@ impl App {
                         return;
                     }
                 };
+                if self.perm_waits_for_a_save(remote.as_deref(), &paths) {
+                    return;
+                }
                 let n = paths.len();
                 let mode = spec.mode;
                 let rec = spec.recursive;
@@ -809,6 +822,9 @@ impl App {
                         return;
                     }
                 };
+                if self.perm_waits_for_a_save(remote.as_deref(), &paths) {
+                    return;
+                }
                 let arg = spec.to_arg();
                 let rec = spec.recursive;
                 let n = paths.len();

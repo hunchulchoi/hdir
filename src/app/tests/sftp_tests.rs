@@ -576,3 +576,187 @@ fn sftp_f4_edits_a_copy_and_saves_it_back() {
     assert_eq!(fs.file("/srv/f.txt"), Some(b"edited here".to_vec()));
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
+
+/// F4 on `/srv/<edited>`, whose editor writes `after` once it is run, and a
+/// copy of `/srv/<copied>` that was begun while the editor is open; its first
+/// read is never answered.
+#[cfg(unix)]
+fn copying_while_editing(
+    edited: &str,
+    copied: &str,
+    after: Option<&'static str>,
+) -> (TempDir, App, FakeFs, work::Work) {
+    let (t, mut app, fs) = writing();
+    for (path, node) in [
+        ("only.txt", Node::File(b"plain".to_vec())),
+        ("big.txt", Node::File(b"big".to_vec())),
+        ("sub", Node::Dir),
+        ("sub/in.txt", Node::File(b"plain".to_vec())),
+    ] {
+        let mut tree = fs.tree.lock().unwrap();
+        tree.nodes.insert(format!("/srv/{path}"), node);
+    }
+    let look = |app: &mut App, dir: &Path, name: &str| {
+        app.panels[0].cwd = dir.to_path_buf();
+        app.reload_panel(0, None);
+        settle_loads(app);
+        on(app, name);
+    };
+    let file = Path::new("/srv").join(edited);
+    app.editor_vars = (None, Some("ed".into()));
+    super::ssh_panels::edit_with(&mut app, after);
+    let name = file.file_name().unwrap().to_str().unwrap();
+    look(&mut app, file.parent().unwrap(), name);
+    press(&mut app, KeyCode::F(4));
+    settle_loads(&mut app);
+    let editor = app.edit_work().expect("an editor");
+    look(&mut app, Path::new("/srv"), copied);
+    let reads = || fs.tree.lock().unwrap().reads;
+    let before = reads();
+    fs.tree.lock().unwrap().hang_read = Some(0);
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reads() == before {
+        assert!(Instant::now() < deadline, "never read: {:?}", app.status);
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fs.tree.lock().unwrap().hang_read = None;
+    // (what the copy told before that read is taken in)
+    app.tick();
+    assert!(app.job.is_some());
+    (t, app, fs, editor)
+}
+
+/// In `hdir-gui` the editor runs in a box and a copy can start meanwhile. A
+/// save writes into the file itself: it waits until that copy is done.
+#[cfg(unix)]
+#[test]
+fn sftp_save_waits_for_the_copy_that_reads_the_file() {
+    for (edited, copied) in [("only.txt", "only.txt"), ("sub/in.txt", "sub")] {
+        let (_t, mut app, fs, editor) = copying_while_editing(edited, copied, Some("mine"));
+        app.run_here(Some(editor), |f| Ok(f()));
+        let name = edited.rsplit('/').next().unwrap();
+        let told = format!("저장 기다림: {name} (도는 작업이 끝나면 올림)");
+        assert_eq!(app.status.as_deref(), Some(told.as_str()));
+        // the line that tells how far the copy is says it as well
+        assert_eq!(app.with_queue_note("x".into()), "x · 저장 기다림");
+        for _ in 0..100 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let there = format!("/srv/{edited}");
+        assert!(app.has_uploads(), "{copied}");
+        assert_eq!(fs.file(&there), Some(b"plain".to_vec()), "{copied}");
+        stop_job(&mut app);
+        super::ssh_panels::wait_uploads(&mut app);
+        assert_eq!(fs.file(&there), Some(b"mine".to_vec()), "{copied}");
+        assert!(!app.with_queue_note("x".into()).contains("저장"));
+    }
+}
+
+/// hdir breaks down while a save waits: what is on the server stays whole,
+/// and the edited copy is kept.
+#[cfg(unix)]
+#[test]
+fn sftp_save_that_waits_is_not_begun_when_hdir_breaks_down() {
+    let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "only.txt", Some("mine"));
+    app.run_here(Some(editor), |f| Ok(f()));
+    // as the unwinding does
+    let mut save = app.uploads.pop().unwrap();
+    save.hold = None;
+    let done = save.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(done.result.is_err());
+    assert_eq!(fs.file("/srv/only.txt"), Some(b"plain".to_vec()));
+    let kept = done.kept.unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"mine");
+    // (only what is empty by then)
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::remove_dir(kept.parent().unwrap()).unwrap();
+    stop_job(&mut app);
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_save_does_not_wait_for_a_copy_of_something_else() {
+    let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "big.txt", Some("mine"));
+    app.run_here(Some(editor), |f| Ok(f()));
+    super::ssh_panels::wait_uploads(&mut app);
+    assert_eq!(fs.file("/srv/only.txt"), Some(b"mine".to_vec()));
+    assert!(app.job.is_some(), "still copying");
+    stop_job(&mut app);
+}
+
+/// Nothing is written: nothing is waited for.
+#[cfg(unix)]
+#[test]
+fn sftp_edit_without_a_change_does_not_wait_for_the_copy() {
+    let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "only.txt", None);
+    app.run_here(Some(editor), |f| Ok(f()));
+    super::ssh_panels::wait_uploads(&mut app);
+    let told = "편집 완료: only.txt (변경 없음)";
+    assert_eq!(app.status.as_deref(), Some(told));
+    assert_eq!(fs.file("/srv/only.txt"), Some(b"plain".to_vec()));
+    assert!(app.job.is_some(), "still copying");
+    stop_job(&mut app);
+}
+
+/// At the end the save goes on at once: it is not lost.
+#[cfg(unix)]
+#[test]
+fn sftp_quitting_does_not_lose_a_save_that_waits() {
+    let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "only.txt", Some("mine"));
+    app.run_here(Some(editor), |f| Ok(f()));
+    let mut out = Vec::new();
+    // (the order of `startup::finish`: the copy is stopped first)
+    app.quit_jobs(Duration::from_secs(30), &mut out);
+    assert!(app.job.as_ref().is_none_or(|j| j.handle.is_finished()));
+    assert!(app.quit_uploads(Duration::from_secs(30), &mut || None, &mut out));
+    assert_eq!(fs.file("/srv/only.txt"), Some(b"mine".to_vec()));
+}
+
+/// A Windows server, which has its drives below `/`.
+#[test]
+fn tree_of_an_sftp_server_shows_its_drives_and_goes_into_them() {
+    let (_t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs = FakeFs::new(
+        "/C:/Users/me",
+        &[
+            ("/C:/Users/me/doc", Node::Dir),
+            ("/C:/Users/me/a.txt", Node::File(Vec::new())),
+            ("/D:/data", Node::Dir),
+        ],
+    );
+    app.cmd = cmd.clone();
+    app.panels[0].location = Location::Remote(sftp_session(cmd, &fs));
+    app.panels[0].cwd = "/C:/Users/me".into();
+    app.tree_reader = Arc::new(|p: &Path, _| panic!("read here: {}", p.display()));
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let want = [
+        "/",
+        "/C:",
+        "/C:/Users",
+        "/C:/Users/me",
+        "/C:/Users/me/doc",
+        "/D:",
+    ];
+    let shown = |app: &App| -> Vec<PathBuf> {
+        let rows = app.tree.as_ref().unwrap().rows();
+        rows.iter().map(|r| r.path.clone()).collect()
+    };
+    assert_eq!(shown(&app), want.map(PathBuf::from));
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), Path::new("/D:"));
+    press(&mut app, KeyCode::Right);
+    settle_tree(&mut app);
+    assert!(shown(&app).contains(&PathBuf::from("/D:/data")));
+    press(&mut app, KeyCode::Enter);
+    settle_loads(&mut app);
+    assert_eq!(app.active_panel().cwd, Path::new("/D:"));
+    assert!(app.active_panel().entries.iter().any(|e| e.name == "data"));
+}

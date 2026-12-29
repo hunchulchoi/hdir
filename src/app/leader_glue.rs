@@ -96,11 +96,15 @@ impl App {
             || self.du_takes_keys()
             || self.monitor_takes_keys()
             || self.faillog_takes_keys()
+            || self.setting_win_takes_keys()
         {
             return None;
         }
         if let Some(log) = self.tool_log() {
             return (!log.typing()).then_some(Context::Follow);
+        }
+        if self.tool_details() {
+            return None;
         }
         if self.docker_takes_keys() {
             let typing = self.docker.as_ref().is_some_and(DockerPane::typing);

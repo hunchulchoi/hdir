@@ -270,7 +270,7 @@ fn it_draws_full_screen_and_the_menu_and_help_list_it() {
     assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
     press(&mut app, KeyCode::Esc);
     app.open_main_menu();
-    assert_eq!(menu_items(&app).len(), MENU_REFRESH + 1);
+    assert_eq!(menu_items(&app).len(), MENU_SETTINGS + 1);
     assert!(menu_items(&app)[MENU_COMPARE].contains("\\ x c"));
     for _ in 0..MENU_COMPARE {
         press(&mut app, KeyCode::Down);
