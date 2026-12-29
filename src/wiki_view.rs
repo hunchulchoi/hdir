@@ -28,19 +28,25 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::dialog::clean;
 use crate::i18n::t;
-use crate::markdown::{self, MdLine};
+use crate::keymap::Action;
+use crate::leader::Cmd;
+use crate::markdown::MdLine;
 use crate::theme::Theme;
 use crate::toolwin::{HintKey, hint_line};
-use crate::wiki::{MatchKind, WikiDoc, WikiEntry, md_style};
+use crate::wiki::{FullLayout, MatchKind, RawLayout, WikiDoc, WikiEntry, md_style};
 
-/// Threshold after which a running TOC scan notes that the drive/server is not
-/// answering (open point from #504).
+/// Threshold after which a running TOC scan or page read notes that the
+/// drive/server is not answering (open point from #504).
 pub const SCAN_SLOW_AFTER_SECS: u64 = 5;
 /// Resize drag debounce for full-document Markdown re-layout (Remark 3).
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
-/// Threshold above which a resize drag keeps the previous width's cached layout
-/// briefly before re-rendering at the new width.
-const DEBOUNCE_MIN_BYTES: usize = 32 * 1024;
+
+/// What background layout `WikiPane::draw` needs rendered off the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTarget {
+    Formatted(usize),
+    Raw,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WikiTab {
@@ -60,6 +66,7 @@ pub enum WikiBodyState {
     },
     LoadingPage {
         folder: PathBuf,
+        elapsed_secs: u64,
     },
     Scanning {
         wiki_dir: PathBuf,
@@ -84,12 +91,28 @@ pub enum WikiBodyState {
     },
 }
 
-/// One TOC row passed from `WikiIndex::entries()`.
+/// One TOC row passed from `WikiIndex::entries()`, with precomputed lowercase
+/// keys so live filtering never reallocates every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocItem {
     pub entry: WikiEntry,
     /// Set when this entry is the active panel's current match.
     pub match_kind: Option<MatchKind>,
+    folder_lower: String,
+    rel_lower: String,
+}
+
+impl TocItem {
+    pub fn new(entry: WikiEntry, match_kind: Option<MatchKind>) -> Self {
+        let folder_lower = entry.folder.to_string_lossy().to_lowercase();
+        let rel_lower = entry.rel_file.to_string_lossy().to_lowercase();
+        Self {
+            entry,
+            match_kind,
+            folder_lower,
+            rel_lower,
+        }
+    }
 }
 
 /// Action requested by [`WikiPane::handle_key`] or [`WikiPane::handle_click`].
@@ -110,9 +133,39 @@ pub enum WikiOutcome {
 struct Spots {
     tab_body: Option<Rect>,
     tab_toc: Option<Rect>,
-    /// `(row_rect, filtered_index)`
-    toc_rows: Vec<(Rect, usize)>,
+    /// `(row_rect, drawn_entry)` so a click always targets what was drawn.
+    toc_rows: Vec<(Rect, WikiEntry)>,
     body_area: Option<Rect>,
+}
+
+/// Cached layout currently displayed in the Body tab (O(1) Arc handle).
+#[derive(Debug, Clone)]
+enum ActiveBody {
+    Formatted {
+        doc_id: u64,
+        width: usize,
+        layout: Arc<FullLayout>,
+    },
+    Raw {
+        doc_id: u64,
+        layout: Arc<RawLayout>,
+    },
+}
+
+impl ActiveBody {
+    fn line_count(&self) -> usize {
+        match self {
+            ActiveBody::Formatted { layout, .. } => layout.lines.len(),
+            ActiveBody::Raw { layout, .. } => layout.lines.len(),
+        }
+    }
+
+    fn lower_lines(&self) -> &[String] {
+        match self {
+            ActiveBody::Formatted { layout, .. } => &layout.plain_lower,
+            ActiveBody::Raw { layout, .. } => &layout.lines_lower,
+        }
+    }
 }
 
 /// Read-only wiki tool window state.
@@ -142,13 +195,20 @@ pub struct WikiPane {
     pub toc_scroll: usize,
     /// Snapshot of TOC items from `WikiIndex`.
     pub toc: Vec<TocItem>,
+    /// Cached filtered indices into `self.toc`, recomputed only on `set_toc` or
+    /// when `self.toc_filter` changes.
+    filtered_toc: Vec<usize>,
     /// Last scan elapsed seconds drawn (for 1-second redraw throttling).
     pub last_scan_secs: Option<u64>,
-    /// Last rendered width for resize-drag debouncing on large documents.
+    /// Last page-load elapsed seconds drawn (for 1-second redraw throttling).
+    pub last_load_secs: Option<u64>,
+    /// Last rendered width for resize-drag debouncing.
     last_width: usize,
     pending_width: Option<(usize, Instant)>,
-    /// Cached plain lines of the last rendered Body (for `/` search).
-    last_plain_lines: Vec<String>,
+    /// Background render request needed by the last `draw_body` frame.
+    pub wanted_render: Option<(u64, RenderTarget)>,
+    /// Layout currently displayed in Body (if loaded and prepared).
+    active_body: Option<ActiveBody>,
     /// Transient status note shown in the pane footer (e.g. "not found").
     pub note: Option<String>,
     /// Last drawn outer rectangle (for mouse hit-testing).
@@ -177,13 +237,44 @@ impl WikiPane {
             toc_cursor: 0,
             toc_scroll: 0,
             toc: Vec::new(),
+            filtered_toc: Vec::new(),
             last_scan_secs: None,
+            last_load_secs: None,
             last_width: 0,
             pending_width: None,
-            last_plain_lines: Vec::new(),
+            wanted_render: None,
+            active_body: None,
             note: None,
             area: Rect::default(),
             spots: Spots::default(),
+        }
+    }
+
+    /// Why a leader command is dimmed in the current wiki tab, or `None`.
+    pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        match (self.tab, cmd) {
+            (WikiTab::Body, Cmd::Action(Action::Enter)) => Some(
+                t(
+                    "목차 탭에서만 열 수 있습니다",
+                    "Only available in the index tab",
+                )
+                .to_string(),
+            ),
+            (WikiTab::Body, Cmd::Letter('o')) => Some(
+                t(
+                    "목차 탭에서만 폴더로 이동할 수 있습니다",
+                    "Only available in the index tab",
+                )
+                .to_string(),
+            ),
+            (WikiTab::Toc, Cmd::Letter('m')) => Some(
+                t(
+                    "본문 탭에서만 전환할 수 있습니다",
+                    "Only available in the body tab",
+                )
+                .to_string(),
+            ),
+            _ => None,
         }
     }
 
@@ -231,7 +322,22 @@ impl WikiPane {
     /// Update the TOC list while keeping cursor/scroll clamped.
     pub fn set_toc(&mut self, items: Vec<TocItem>) {
         self.toc = items;
-        let len = self.filtered_toc_indices().len();
+        self.recompute_filtered_toc();
+    }
+
+    fn recompute_filtered_toc(&mut self) {
+        let q = self.toc_filter.trim().to_lowercase();
+        self.filtered_toc.clear();
+        if q.is_empty() {
+            self.filtered_toc.extend(0..self.toc.len());
+        } else {
+            for (i, item) in self.toc.iter().enumerate() {
+                if item.folder_lower.contains(&q) || item.rel_lower.contains(&q) {
+                    self.filtered_toc.push(i);
+                }
+            }
+        }
+        let len = self.filtered_toc.len();
         if len == 0 {
             self.toc_cursor = 0;
             self.toc_scroll = 0;
@@ -257,28 +363,18 @@ impl WikiPane {
         self.note = None;
     }
 
-    /// Indices into `self.toc` matching `self.toc_filter` (case-insensitive).
-    pub fn filtered_toc_indices(&self) -> Vec<usize> {
-        let q = self.toc_filter.trim().to_lowercase();
-        if q.is_empty() {
-            return (0..self.toc.len()).collect();
-        }
-        self.toc
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                let folder = item.entry.folder.to_string_lossy().to_lowercase();
-                let rel = item.entry.rel_file.to_string_lossy().to_lowercase();
-                folder.contains(&q) || rel.contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect()
+    /// Cached indices into `self.toc` matching `self.toc_filter`.
+    pub fn filtered_toc_indices(&self) -> &[usize] {
+        &self.filtered_toc
     }
 
     fn selected_toc_item(&self) -> Option<&TocItem> {
-        let indices = self.filtered_toc_indices();
-        let idx = *indices.get(self.toc_cursor)?;
+        let idx = *self.filtered_toc.get(self.toc_cursor)?;
         self.toc.get(idx)
+    }
+
+    fn body_line_count(&self) -> usize {
+        self.active_body.as_ref().map_or(0, ActiveBody::line_count)
     }
 
     fn recompute_search_hits(&mut self) {
@@ -288,8 +384,11 @@ impl WikiPane {
         if q.is_empty() {
             return;
         }
-        for (i, line) in self.last_plain_lines.iter().enumerate() {
-            if line.to_lowercase().contains(&q) {
+        let Some(body) = self.active_body.as_ref() else {
+            return;
+        };
+        for (i, line_lower) in body.lower_lines().iter().enumerate() {
+            if line_lower.contains(&q) {
                 self.search_hits.push(i);
             }
         }
@@ -306,6 +405,18 @@ impl WikiPane {
     }
 
     fn jump_search(&mut self, forward: bool) {
+        if self.active_body.is_none() {
+            if !self.search_query.is_empty() {
+                self.note = Some(
+                    t(
+                        "문서를 아직 불러오지 않았습니다.",
+                        "Page is not loaded yet.",
+                    )
+                    .to_string(),
+                );
+            }
+            return;
+        }
         if self.search_hits.is_empty() {
             if !self.search_query.is_empty() {
                 self.note = Some(t("찾는 글자 없음", "Pattern not found").to_string());
@@ -335,7 +446,7 @@ impl WikiPane {
         self.note = None;
 
         match key.code {
-            // 4-step Esc (Remark 2):
+            // 4-step Esc (Remark 2, in BOTH tabs):
             // 1. clear active filter/search -> 2. unpin -> 3. shrink fullscreen -> 4. close
             KeyCode::Esc => {
                 if self.tab == WikiTab::Body && !self.search_query.is_empty() {
@@ -348,9 +459,10 @@ impl WikiPane {
                     self.toc_filter.clear();
                     self.toc_cursor = 0;
                     self.toc_scroll = 0;
+                    self.recompute_filtered_toc();
                     return WikiOutcome::None;
                 }
-                if self.tab == WikiTab::Body && self.pinned.is_some() {
+                if self.pinned.is_some() {
                     self.unpin();
                     return WikiOutcome::Unpin;
                 }
@@ -368,6 +480,9 @@ impl WikiPane {
                     WikiTab::Body => WikiTab::Toc,
                     WikiTab::Toc => WikiTab::Body,
                 };
+                if self.tab != WikiTab::Body {
+                    self.pending_width = None;
+                }
                 WikiOutcome::None
             }
             KeyCode::Char('/') => {
@@ -401,6 +516,18 @@ impl WikiPane {
             KeyCode::Enter => {
                 self.search_open = false;
                 self.search_query = self.search_input.clone();
+                if self.active_body.is_none() {
+                    if !self.search_query.is_empty() {
+                        self.note = Some(
+                            t(
+                                "문서를 아직 불러오지 않았습니다.",
+                                "Page is not loaded yet.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    return WikiOutcome::None;
+                }
                 self.recompute_search_hits();
                 if !self.search_query.is_empty() && self.search_hits.is_empty() {
                     self.note = Some(t("찾는 글자 없음", "Pattern not found").to_string());
@@ -426,6 +553,7 @@ impl WikiPane {
                 self.toc_filter.clear();
                 self.toc_cursor = 0;
                 self.toc_scroll = 0;
+                self.recompute_filtered_toc();
             }
             KeyCode::Enter => {
                 self.toc_filter_open = false;
@@ -434,6 +562,7 @@ impl WikiPane {
                 self.toc_filter.pop();
                 self.toc_cursor = 0;
                 self.toc_scroll = 0;
+                self.recompute_filtered_toc();
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
@@ -441,6 +570,7 @@ impl WikiPane {
                 self.toc_filter.push(c);
                 self.toc_cursor = 0;
                 self.toc_scroll = 0;
+                self.recompute_filtered_toc();
             }
             _ => {}
         }
@@ -449,8 +579,7 @@ impl WikiPane {
 
     fn handle_body_key(&mut self, key: KeyEvent) -> WikiOutcome {
         let max_y = self
-            .last_plain_lines
-            .len()
+            .body_line_count()
             .saturating_sub(self.page_height.max(1));
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
@@ -484,6 +613,9 @@ impl WikiPane {
             }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
                 self.raw = !self.raw;
+                if self.raw {
+                    self.pending_width = None;
+                }
                 self.scroll_y = 0;
                 self.scroll_x = 0;
             }
@@ -499,7 +631,7 @@ impl WikiPane {
     }
 
     fn handle_toc_key(&mut self, key: KeyEvent) -> WikiOutcome {
-        let len = self.filtered_toc_indices().len();
+        let len = self.filtered_toc.len();
         match key.code {
             KeyCode::Down | KeyCode::Char('j') if len > 0 => {
                 self.toc_cursor = (self.toc_cursor + 1).min(len - 1);
@@ -546,21 +678,32 @@ impl WikiPane {
         }
         if self.spots.tab_toc.is_some_and(|r| r.contains(pos)) {
             self.tab = WikiTab::Toc;
+            self.pending_width = None;
             return WikiOutcome::None;
         }
         if self.tab == WikiTab::Toc {
-            for &(rect, filtered_idx) in &self.spots.toc_rows {
-                if rect.contains(pos) {
-                    if self.toc_cursor == filtered_idx {
-                        if let Some(item) = self.selected_toc_item().cloned() {
-                            self.pin_page(item.entry.clone());
-                            return WikiOutcome::OpenPage(item.entry);
-                        }
-                    } else {
-                        self.toc_cursor = filtered_idx;
-                    }
-                    return WikiOutcome::None;
+            let hit = self
+                .spots
+                .toc_rows
+                .iter()
+                .find(|(rect, _)| rect.contains(pos))
+                .map(|(_, entry)| entry.clone());
+            if let Some(entry) = hit {
+                let already_selected = self
+                    .selected_toc_item()
+                    .is_some_and(|item| item.entry == entry);
+                if already_selected {
+                    self.pin_page(entry.clone());
+                    return WikiOutcome::OpenPage(entry);
                 }
+                if let Some(pos_in_filtered) = self
+                    .filtered_toc
+                    .iter()
+                    .position(|&orig_idx| self.toc[orig_idx].entry == entry)
+                {
+                    self.toc_cursor = pos_in_filtered;
+                }
+                return WikiOutcome::None;
             }
         }
         WikiOutcome::None
@@ -571,8 +714,7 @@ impl WikiPane {
         match self.tab {
             WikiTab::Body => {
                 let max_y = self
-                    .last_plain_lines
-                    .len()
+                    .body_line_count()
                     .saturating_sub(self.page_height.max(1));
                 if delta > 0 {
                     self.scroll_y = (self.scroll_y + delta as usize).min(max_y);
@@ -581,7 +723,7 @@ impl WikiPane {
                 }
             }
             WikiTab::Toc => {
-                let len = self.filtered_toc_indices().len();
+                let len = self.filtered_toc.len();
                 if len == 0 {
                     return;
                 }
@@ -654,7 +796,11 @@ impl WikiPane {
 
         match self.tab {
             WikiTab::Body => self.draw_body(frame, chunks[1], body, theme, now),
-            WikiTab::Toc => self.draw_toc(frame, chunks[1], theme),
+            WikiTab::Toc => {
+                self.pending_width = None;
+                self.wanted_render = None;
+                self.draw_toc(frame, chunks[1], theme);
+            }
         }
         self.draw_footer(frame, chunks[2], footer_hint, theme);
     }
@@ -757,9 +903,9 @@ impl WikiPane {
         );
     }
 
-    fn effective_render_width(&mut self, width: usize, doc_len: usize, now: Instant) -> usize {
+    fn effective_render_width(&mut self, width: usize, now: Instant) -> usize {
         let width = width.max(1);
-        if self.last_width == 0 || doc_len < DEBOUNCE_MIN_BYTES {
+        if self.last_width == 0 {
             self.last_width = width;
             self.pending_width = None;
             return width;
@@ -798,74 +944,129 @@ impl WikiPane {
         let base = Style::default().fg(theme.fg).bg(theme.bg);
         let dim = Style::default().fg(theme.hidden).bg(theme.bg);
         let err = Style::default().fg(theme.error).bg(theme.bg);
+        self.wanted_render = None;
 
         match body {
             WikiBodyState::Page { doc, .. } => {
                 if self.raw {
-                    let raw_lines: Vec<String> =
-                        doc.clean_source.lines().map(str::to_string).collect();
-                    let changed = self.last_plain_lines != raw_lines;
-                    self.last_plain_lines = raw_lines;
-                    if changed && !self.search_query.is_empty() {
-                        self.recompute_search_hits();
+                    self.pending_width = None;
+                    let Some(layout) = doc.cached_raw_lines() else {
+                        self.active_body = None;
+                        self.wanted_render = Some((doc.id, RenderTarget::Raw));
+                        let lines = vec![Line::styled(
+                            t("문서 준비 중…", "Preparing wiki page…"),
+                            dim,
+                        )];
+                        frame.render_widget(Paragraph::new(lines).style(base), area);
+                        return;
+                    };
+                    let changed = !matches!(
+                        &self.active_body,
+                        Some(ActiveBody::Raw { doc_id, .. }) if *doc_id == doc.id
+                    );
+                    if changed {
+                        self.active_body = Some(ActiveBody::Raw {
+                            doc_id: doc.id,
+                            layout: Arc::clone(&layout),
+                        });
+                        if !self.search_query.is_empty() {
+                            self.recompute_search_hits();
+                        }
                     }
-                    let max_y = self.last_plain_lines.len().saturating_sub(height);
+                    let max_y = layout.lines.len().saturating_sub(height);
                     self.scroll_y = self.scroll_y.min(max_y);
                     let query_lower = self.search_query.trim().to_lowercase();
-                    let visible: Vec<Line<'static>> = self
-                        .last_plain_lines
+                    let visible: Vec<Line<'static>> = layout
+                        .lines
                         .iter()
+                        .zip(layout.lines_lower.iter())
                         .skip(self.scroll_y)
                         .take(height)
-                        .map(|line| {
+                        .map(|(line, line_lower)| {
                             let sliced = slice_columns(line, self.scroll_x, width);
-                            highlight_query_line(&sliced, &query_lower, base, theme)
+                            let hit = !query_lower.is_empty() && line_lower.contains(&query_lower);
+                            highlight_hit_line(sliced, hit, base, theme)
                         })
                         .collect();
                     frame.render_widget(Paragraph::new(visible).style(base), area);
                 } else {
-                    let eff_w = self.effective_render_width(width, doc.clean_source.len(), now);
-                    let md: Arc<Vec<MdLine>> = doc.full_md_lines(eff_w);
-                    let plain: Vec<String> = md.iter().map(markdown::plain).collect();
-                    let changed = self.last_plain_lines != plain;
-                    self.last_plain_lines = plain;
-                    if changed && !self.search_query.is_empty() {
-                        self.recompute_search_hits();
+                    let eff_w = self.effective_render_width(width, now);
+                    let Some(layout) = doc.cached_full_md_lines(eff_w) else {
+                        self.active_body = None;
+                        self.wanted_render = Some((doc.id, RenderTarget::Formatted(eff_w)));
+                        let lines = vec![Line::styled(
+                            t("문서 준비 중…", "Preparing wiki page…"),
+                            dim,
+                        )];
+                        frame.render_widget(Paragraph::new(lines).style(base), area);
+                        return;
+                    };
+                    let changed = !matches!(
+                        &self.active_body,
+                        Some(ActiveBody::Formatted { doc_id, width: w, .. })
+                            if *doc_id == doc.id && *w == eff_w
+                    );
+                    if changed {
+                        self.active_body = Some(ActiveBody::Formatted {
+                            doc_id: doc.id,
+                            width: eff_w,
+                            layout: Arc::clone(&layout),
+                        });
+                        if !self.search_query.is_empty() {
+                            self.recompute_search_hits();
+                        }
                     }
-                    let max_y = md.len().saturating_sub(height);
+                    let max_y = layout.lines.len().saturating_sub(height);
                     self.scroll_y = self.scroll_y.min(max_y);
                     let query_lower = self.search_query.trim().to_lowercase();
-                    let visible: Vec<Line<'static>> = md
+                    let visible: Vec<Line<'static>> = layout
+                        .lines
                         .iter()
+                        .zip(layout.plain_lower.iter())
                         .skip(self.scroll_y)
                         .take(height)
-                        .map(|md_line| {
-                            render_md_line_scrolled(
-                                md_line,
-                                self.scroll_x,
-                                width,
-                                &query_lower,
-                                theme,
-                            )
+                        .map(|(md_line, plain_lower)| {
+                            let hit = !query_lower.is_empty() && plain_lower.contains(&query_lower);
+                            render_md_line_scrolled(md_line, self.scroll_x, width, hit, theme)
                         })
                         .collect();
                     frame.render_widget(Paragraph::new(visible).style(base), area);
                 }
             }
-            WikiBodyState::LoadingPage { folder } => {
-                self.last_plain_lines.clear();
+            WikiBodyState::LoadingPage {
+                folder,
+                elapsed_secs,
+            } => {
+                self.pending_width = None;
+                self.active_body = None;
                 let p = clean(&folder.to_string_lossy());
-                let lines = vec![
-                    Line::styled(t("문서 읽는 중…", "Reading wiki page…"), dim),
-                    Line::styled(p, dim),
-                ];
+                let heading = if *elapsed_secs > 0 {
+                    crate::tr!(
+                        "문서 읽는 중… ({elapsed_secs}초)",
+                        "Reading wiki page… ({elapsed_secs}s)"
+                    )
+                } else {
+                    t("문서 읽는 중…", "Reading wiki page…").to_string()
+                };
+                let mut lines = vec![Line::styled(heading, dim), Line::styled(p, dim)];
+                if *elapsed_secs >= SCAN_SLOW_AFTER_SECS {
+                    lines.push(Line::default());
+                    lines.push(Line::styled(
+                        t(
+                            "드라이브나 서버가 응답하지 않고 있습니다. 계속 기다리거나 Esc로 닫을 수 있습니다.",
+                            "The drive or server is not answering. Keep waiting or press Esc to close.",
+                        ),
+                        err,
+                    ));
+                }
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::Scanning {
                 wiki_dir,
                 elapsed_secs,
             } => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let dir = clean(&wiki_dir.to_string_lossy());
                 let mut lines = vec![
                     Line::styled(
@@ -890,15 +1091,17 @@ impl WikiPane {
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::Disabled { reason } => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let lines = vec![
-                    Line::styled(t("위키가 꺼져 있습니다.", "Wiki is disabled."), dim),
+                    Line::styled(t("위키를 표시할 수 없습니다.", "Wiki is unavailable."), dim),
                     Line::styled(clean(reason), dim),
                 ];
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::SftpOnly => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let lines = vec![Line::styled(
                     t(
                         "SFTP 전용 서버(sh 없음)에서는 공용 위키를 사용할 수 없습니다.",
@@ -909,7 +1112,8 @@ impl WikiPane {
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::Denied { wiki_dir, reason } => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let dir = clean(&wiki_dir.to_string_lossy());
                 let lines = vec![
                     Line::styled(
@@ -930,7 +1134,8 @@ impl WikiPane {
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::ReadError { folder, reason } => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let p = clean(&folder.to_string_lossy());
                 let lines = vec![
                     Line::styled(
@@ -952,7 +1157,8 @@ impl WikiPane {
                 wiki_dir,
                 toc_count,
             } => {
-                self.last_plain_lines.clear();
+                self.pending_width = None;
+                self.active_body = None;
                 let p = clean(&cwd.to_string_lossy());
                 let dir = clean(&wiki_dir.to_string_lossy());
                 let mut lines = vec![
@@ -984,8 +1190,7 @@ impl WikiPane {
     fn draw_toc(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let base = Style::default().fg(theme.fg).bg(theme.bg);
         let dim = Style::default().fg(theme.hidden).bg(theme.bg);
-        let indices = self.filtered_toc_indices();
-        if indices.is_empty() {
+        if self.filtered_toc.is_empty() {
             let msg = if self.toc.is_empty() {
                 t("등록된 위키 문서가 없습니다.", "No wiki pages indexed.")
             } else {
@@ -995,8 +1200,9 @@ impl WikiPane {
             return;
         }
         let height = area.height as usize;
-        if self.toc_cursor >= indices.len() {
-            self.toc_cursor = indices.len() - 1;
+        let len = self.filtered_toc.len();
+        if self.toc_cursor >= len {
+            self.toc_cursor = len - 1;
         }
         if self.toc_cursor < self.toc_scroll {
             self.toc_scroll = self.toc_cursor;
@@ -1006,7 +1212,8 @@ impl WikiPane {
 
         let width = area.width as usize;
         let mut lines = Vec::with_capacity(height);
-        for (row_offset, (filtered_idx, &orig_idx)) in indices
+        for (row_offset, (filtered_idx, &orig_idx)) in self
+            .filtered_toc
             .iter()
             .enumerate()
             .skip(self.toc_scroll)
@@ -1035,7 +1242,7 @@ impl WikiPane {
             lines.push(Line::styled(text, style));
             self.spots.toc_rows.push((
                 Rect::new(area.x, area.y + row_offset as u16, area.width, 1),
-                filtered_idx,
+                item.entry.clone(),
             ));
         }
         frame.render_widget(Paragraph::new(lines).style(base), area);
@@ -1101,42 +1308,27 @@ fn slice_columns(s: &str, skip_cols: usize, max_cols: usize) -> String {
     out
 }
 
-fn highlight_query_line(
-    text: &str,
-    query_lower: &str,
-    base: Style,
-    theme: &Theme,
-) -> Line<'static> {
-    if query_lower.is_empty() {
-        return Line::styled(text.to_string(), base);
+fn highlight_hit_line(text: String, hit: bool, base: Style, theme: &Theme) -> Line<'static> {
+    if !hit {
+        return Line::styled(text, base);
     }
-    let lower = text.to_lowercase();
-    if !lower.contains(query_lower) {
-        return Line::styled(text.to_string(), base);
-    }
-    // Highlight whole line match safely (avoids byte-offset mismatch across
-    // Unicode case folding like Turkish İ).
     let hi = Style::default()
         .fg(theme.cursor_fg)
         .bg(theme.cursor_bg)
         .add_modifier(Modifier::BOLD);
-    Line::styled(text.to_string(), hi)
+    Line::styled(text, hi)
 }
 
 fn render_md_line_scrolled(
     md_line: &MdLine,
     skip_cols: usize,
     max_cols: usize,
-    query_lower: &str,
+    line_hit: bool,
     theme: &Theme,
 ) -> Line<'static> {
     if md_line.is_empty() {
         return Line::default();
     }
-    let line_hit = !query_lower.is_empty()
-        && markdown::plain(md_line)
-            .to_lowercase()
-            .contains(query_lower);
     let mut spans = Vec::new();
     let mut col = 0usize;
     let mut used = 0usize;
@@ -1216,6 +1408,7 @@ mod tests {
             "# Runbook\n\nline one\n\nalpha match\n\nline two\n\nalpha second\n",
             false,
         ));
+        let _ = doc.full_md_lines(58);
         let entry = WikiEntry {
             folder: PathBuf::from("/etc/nginx"),
             rel_file: PathBuf::from("pages/etc/nginx.md"),
@@ -1283,48 +1476,196 @@ mod tests {
             folder: PathBuf::from("/srv/app\u{202e}spoof"),
             rel_file: PathBuf::from("pages/srv/app.md"),
         };
+        let e3 = WikiEntry {
+            folder: PathBuf::from("/srv/한글폴더"),
+            rel_file: PathBuf::from("pages/srv/hangul.md"),
+        };
+        let e4 = WikiEntry {
+            folder: PathBuf::from("/var/log/a"),
+            rel_file: PathBuf::from("pages/var/log/a.md"),
+        };
+        let e5 = WikiEntry {
+            folder: PathBuf::from("/var/log/b"),
+            rel_file: PathBuf::from("pages/var/log/b.md"),
+        };
+        let e6 = WikiEntry {
+            folder: PathBuf::from("/var/log/c"),
+            rel_file: PathBuf::from("pages/var/log/c.md"),
+        };
         pane.set_toc(vec![
-            TocItem {
-                entry: e1.clone(),
-                match_kind: Some(MatchKind::Exact),
-            },
-            TocItem {
-                entry: e2.clone(),
-                match_kind: None,
-            },
+            TocItem::new(e1.clone(), Some(MatchKind::Exact)),
+            TocItem::new(e2.clone(), None),
+            TocItem::new(e3.clone(), None),
+            TocItem::new(e4.clone(), None),
+            TocItem::new(e5.clone(), None),
+            TocItem::new(e6.clone(), None),
         ]);
-        // Switch to TOC tab via `]`
-        pane.handle_key(key(KeyCode::Char(']')), false, false);
-        assert_eq!(pane.tab, WikiTab::Toc);
 
         let empty_body = WikiBodyState::NoPage {
             cwd: PathBuf::from("/"),
             wiki_dir: PathBuf::from("/tmp/wiki"),
-            toc_count: 2,
+            toc_count: 6,
         };
-        let screen = render_pane(&mut pane, &empty_body, 60, 12);
+        // Draw Body first, then click the TOC tab!
+        let _ = render_pane(&mut pane, &empty_body, 60, 8);
+        let toc_tab = pane.spots.tab_toc.expect("TOC tab spot recorded");
+        assert_eq!(
+            pane.handle_click(toc_tab.x + 1, toc_tab.y),
+            WikiOutcome::None
+        );
+        assert_eq!(pane.tab, WikiTab::Toc);
+
+        // Draw TOC (content height = 8 - 2 borders - 2 bars = 4 rows visible)
+        let screen = render_pane(&mut pane, &empty_body, 60, 8);
         assert!(
             !screen.contains('\u{202e}'),
             "BiDi char must be sanitized in TOC"
         );
 
-        // Filter to "srv"
+        // Click row 2 (Hangul row e3): first click selects, second click opens e3
+        let hangul_rect = pane.spots.toc_rows[2].0;
+        assert_eq!(
+            pane.handle_click(hangul_rect.x + 2, hangul_rect.y),
+            WikiOutcome::None
+        );
+        assert_eq!(
+            pane.handle_click(hangul_rect.x + 2, hangul_rect.y),
+            WikiOutcome::OpenPage(e3.clone())
+        );
+        assert_eq!(pane.tab, WikiTab::Body);
+        assert_eq!(pane.pinned, Some(e3.clone()));
+
+        // Click back to TOC tab, scroll down to the last row (e6), draw, and click it!
+        let _ = render_pane(&mut pane, &empty_body, 60, 8);
+        let toc_tab = pane.spots.tab_toc.unwrap();
+        pane.handle_click(toc_tab.x + 1, toc_tab.y);
+        assert_eq!(pane.tab, WikiTab::Toc);
+        pane.handle_key(key(KeyCode::End), false, false);
+        let _ = render_pane(&mut pane, &empty_body, 60, 8);
+        let last_row = pane.spots.toc_rows.last().unwrap().0;
+        assert_eq!(
+            pane.handle_click(last_row.x + 1, last_row.y),
+            WikiOutcome::OpenPage(e6.clone())
+        );
+
+        // Switch to TOC, filter to "srv", draw, click filtered row (e2)
+        pane.handle_key(key(KeyCode::Char(']')), false, false);
         pane.handle_key(key(KeyCode::Char('/')), false, false);
         for c in "srv".chars() {
             pane.handle_key(key(KeyCode::Char(c)), false, false);
         }
         pane.handle_key(key(KeyCode::Enter), false, false);
-        assert_eq!(pane.filtered_toc_indices().len(), 1);
+        assert_eq!(pane.filtered_toc_indices().len(), 2);
+        let _ = render_pane(&mut pane, &empty_body, 60, 8);
         assert_eq!(
             pane.handle_key(key(KeyCode::Char('o')), false, false),
             WikiOutcome::JumpFolder(e2.folder.clone())
         );
+        let row0 = pane.spots.toc_rows[0].0;
         assert_eq!(
-            pane.handle_key(key(KeyCode::Enter), false, false),
+            pane.handle_click(row0.x + 1, row0.y),
             WikiOutcome::OpenPage(e2.clone())
         );
         assert_eq!(pane.tab, WikiTab::Body);
         assert_eq!(pane.pinned, Some(e2));
+    }
+
+    #[test]
+    fn esc_in_toc_unpins_before_closing_and_click_uses_drawn_entry() {
+        let mut pane = WikiPane::new("local".into());
+        let e1 = WikiEntry {
+            folder: PathBuf::from("/alpha"),
+            rel_file: PathBuf::from("pages/alpha.md"),
+        };
+        let e2 = WikiEntry {
+            folder: PathBuf::from("/beta"),
+            rel_file: PathBuf::from("pages/beta.md"),
+        };
+        pane.set_toc(vec![
+            TocItem::new(e1.clone(), None),
+            TocItem::new(e2.clone(), None),
+        ]);
+        pane.pin_page(e1.clone());
+        pane.tab = WikiTab::Toc;
+
+        // Medium 6: Esc in TOC must unpin BEFORE shrinking/closing!
+        assert_eq!(
+            pane.handle_key(key(KeyCode::Esc), true, true),
+            WikiOutcome::Unpin
+        );
+        assert!(pane.pinned.is_none());
+
+        // Medium 8: draw TOC with both rows, then change filter to "beta" BEFORE clicking
+        // the spot where "/alpha" was drawn -> must NOT open "/beta"!
+        let empty_body = WikiBodyState::NoPage {
+            cwd: PathBuf::from("/"),
+            wiki_dir: PathBuf::from("/tmp/wiki"),
+            toc_count: 2,
+        };
+        let _ = render_pane(&mut pane, &empty_body, 60, 10);
+        let alpha_rect = pane.spots.toc_rows[0].0;
+        pane.toc_filter = "beta".into();
+        pane.recompute_filtered_toc();
+        let outcome = pane.handle_click(alpha_rect.x + 1, alpha_rect.y);
+        assert_ne!(
+            outcome,
+            WikiOutcome::OpenPage(e2),
+            "clicking drawn row 0 (/alpha) after filter changed must never open /beta"
+        );
+    }
+
+    #[test]
+    fn search_enter_while_loading_says_not_loaded_yet() {
+        let mut pane = WikiPane::new("local".into());
+        let loading = WikiBodyState::LoadingPage {
+            folder: PathBuf::from("/etc/nginx"),
+            elapsed_secs: 0,
+        };
+        let _ = render_pane(&mut pane, &loading, 60, 10);
+        pane.handle_key(key(KeyCode::Char('/')), false, false);
+        for c in "nginx".chars() {
+            pane.handle_key(key(KeyCode::Char(c)), false, false);
+        }
+        pane.handle_key(key(KeyCode::Enter), false, false);
+        let note = pane.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("아직") || note.contains("not loaded"),
+            "Enter during loading must say page is not loaded yet, got: {note:?}"
+        );
+    }
+
+    #[test]
+    fn switching_tab_or_raw_clears_resize_pending() {
+        let mut raw = String::from("# Big\n\n");
+        while raw.len() < 40 * 1024 {
+            raw.push_str("alpha beta gamma delta\n");
+        }
+        let doc = Arc::new(WikiDoc::parse(&raw, false));
+        let body = WikiBodyState::Page {
+            doc,
+            folder: PathBuf::from("/etc/nginx"),
+            kind: MatchKind::Exact,
+            pinned: false,
+            status_note: None,
+        };
+        let mut pane = WikiPane::new("local".into());
+        let t0 = Instant::now();
+        let backend = TestBackend::new(80, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        let theme = crate::theme::builtin("mdir").unwrap();
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, 80, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        // Resize to 60 within debounce window -> pending_width is set
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, 60, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        let after_debounce = t0 + Duration::from_millis(120);
+        assert!(pane.resize_pending(after_debounce));
+        // Toggle raw (`m`) -> must clear resize_pending immediately!
+        pane.handle_key(key(KeyCode::Char('m')), false, false);
+        assert!(
+            !pane.resize_pending(after_debounce),
+            "toggling raw mode must clear resize_pending"
+        );
     }
 
     #[test]
@@ -1355,24 +1696,65 @@ mod tests {
 
     #[test]
     fn full_256kib_tables_and_code_renders_cleanly_at_100_cols() {
-        let mut raw = String::from("# Ops\n\n");
+        let mut raw = String::from("# Ops\x1b[31m\u{202e}\n\n");
         let block = "| ColA | ColB | ColC |\n| --- | --- | --- |\n| alpha | beta | gamma |\n\n```sh\nsystemctl status nginx --no-pager\n```\n\n";
         while raw.len() < crate::wiki::MAX_WIKI_BYTES {
             raw.push_str(block);
         }
         raw.truncate(crate::wiki::MAX_WIKI_BYTES);
         let doc = Arc::new(WikiDoc::parse(&raw, false));
-        let t0 = Instant::now();
-        let lines = doc.full_md_lines(100);
-        let dt = t0.elapsed();
-        assert!(!lines.is_empty());
+        let layout = doc.full_md_lines(100);
+        assert!(!layout.lines.is_empty());
+        assert_eq!(layout.lines.len(), layout.plain.len());
+        assert_eq!(layout.lines.len(), layout.plain_lower.len());
         // Cache hit on second call
-        let lines2 = doc.full_md_lines(100);
-        assert!(Arc::ptr_eq(&lines, &lines2));
+        let layout2 = doc.full_md_lines(100);
+        assert!(Arc::ptr_eq(&layout, &layout2));
+        for line in &layout.plain {
+            assert!(
+                line.width() <= 100,
+                "rendered line exceeded 100 cols ({}): {line:?}",
+                line.width()
+            );
+            assert!(
+                !line.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                "control or BiDi char leaked into rendered line: {line:?}"
+            );
+        }
+
+        // Measure one steady-state draw frame (100 inner cols), one width change
+        // (100 -> 80 cols on worker), and one `/` search pass.
+        let mut pane = WikiPane::new("prod".into());
+        let body = WikiBodyState::Page {
+            doc: Arc::clone(&doc),
+            folder: PathBuf::from("/etc/nginx"),
+            kind: MatchKind::Exact,
+            pinned: false,
+            status_note: None,
+        };
+        let _ = render_pane(&mut pane, &body, 102, 40);
+        let t_frame = Instant::now();
+        let _ = render_pane(&mut pane, &body, 102, 40);
+        let dt_frame = t_frame.elapsed();
+
+        let t_width = Instant::now();
+        let layout_80 = WikiDoc::build_full_layout(&doc.clean_source, doc.truncated, 80);
+        doc.store_full_md_lines(80, layout_80);
+        let dt_width = t_width.elapsed();
+
+        pane.search_query = "gamma".into();
+        let t_search = Instant::now();
+        pane.recompute_search_hits();
+        let dt_search = t_search.elapsed();
+        assert!(!pane.search_hits.is_empty());
         eprintln!(
-            "256 KiB tables+code @100 cols: {} lines in {:?}",
-            lines.len(),
-            dt
+            "256 KiB tables+code @100 cols ({} lines, {} hits): frame={:.3}ms width_change={:.3}ms search={:.3}ms",
+            layout.lines.len(),
+            pane.search_hits.len(),
+            dt_frame.as_secs_f64() * 1000.0,
+            dt_width.as_secs_f64() * 1000.0,
+            dt_search.as_secs_f64() * 1000.0,
         );
     }
 }

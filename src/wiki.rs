@@ -581,17 +581,38 @@ fn info_prefix(src: &str) -> (&str, bool) {
     (&src[..end], cut)
 }
 
+/// Pre-rendered full Markdown layout plus cached plain and lowercased text
+/// lines so drawing and `/` search never allocate per frame (HDIR-497).
+#[derive(Debug)]
+pub struct FullLayout {
+    pub lines: Vec<MdLine>,
+    pub plain: Vec<String>,
+    pub plain_lower: Vec<String>,
+}
+
+/// Pre-split raw text lines plus cached lowercased lines for `m` raw view.
+#[derive(Debug)]
+pub struct RawLayout {
+    pub lines: Vec<String>,
+    pub lines_lower: Vec<String>,
+}
+
+static NEXT_WIKI_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A loaded, sanitized wiki document with per-width layout caching so the body
 /// is rendered at most once per column width.
 #[derive(Debug)]
 pub struct WikiDoc {
+    pub id: u64,
     pub title: Option<String>,
     pub clean_source: String,
     pub truncated: bool,
     /// Info-column prefix layouts (fast 16 KiB / 120-line prefix).
     layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
     /// Full-document layouts for the scrollable wiki tool window (HDIR-497).
-    full_layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
+    full_layouts: Mutex<Vec<(usize, Arc<FullLayout>)>>,
+    /// Pre-split raw lines for the `m` raw toggle (HDIR-497).
+    raw_layout: Mutex<Option<Arc<RawLayout>>>,
     renders: AtomicUsize,
 }
 
@@ -599,12 +620,15 @@ impl Clone for WikiDoc {
     fn clone(&self) -> Self {
         let cached = self.layouts.lock().unwrap().clone();
         let full_cached = self.full_layouts.lock().unwrap().clone();
+        let raw_cached = self.raw_layout.lock().unwrap().clone();
         Self {
+            id: self.id,
             title: self.title.clone(),
             clean_source: self.clean_source.clone(),
             truncated: self.truncated,
             layouts: Mutex::new(cached),
             full_layouts: Mutex::new(full_cached),
+            raw_layout: Mutex::new(raw_cached),
             renders: AtomicUsize::new(self.renders.load(Ordering::Relaxed)),
         }
     }
@@ -625,31 +649,23 @@ impl WikiDoc {
     pub fn parse(raw: &str, truncated: bool) -> Self {
         let (title, clean_source) = sanitize_markdown(raw);
         Self {
+            id: NEXT_WIKI_DOC_ID.fetch_add(1, Ordering::Relaxed),
             title,
             clean_source,
             truncated,
             layouts: Mutex::new(Vec::new()),
             full_layouts: Mutex::new(Vec::new()),
+            raw_layout: Mutex::new(None),
             renders: AtomicUsize::new(0),
         }
     }
 
-    /// Full sanitized Markdown lines for the scrollable wiki tool window
-    /// (HDIR-497), cached per width (up to 2 widths) separately from the info
-    /// column's 16 KiB prefix cache.
-    pub fn full_md_lines(&self, width: usize) -> Arc<Vec<MdLine>> {
+    /// Build a full sanitized Markdown layout plus plain/lowercased search
+    /// lines for `width`. Safe to run on a background worker thread.
+    pub fn build_full_layout(clean_source: &str, truncated: bool, width: usize) -> Arc<FullLayout> {
         let width = width.max(1);
-        if let Some((_, lines)) = self
-            .full_layouts
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(w, _)| *w == width)
-        {
-            return Arc::clone(lines);
-        }
-        let mut rendered = markdown::render(&self.clean_source, width);
-        if self.truncated {
+        let mut rendered = markdown::render(clean_source, width);
+        if truncated {
             if !rendered.is_empty() {
                 rendered.push(Vec::new());
             }
@@ -663,38 +679,78 @@ impl WikiDoc {
                 },
             )]);
         }
-        let arc = Arc::new(rendered);
-        let mut cache = self.full_layouts.lock().unwrap();
-        if cache.len() >= 2 {
-            cache.remove(0);
+        let mut plain = Vec::with_capacity(rendered.len());
+        let mut plain_lower = Vec::with_capacity(rendered.len());
+        for line in &rendered {
+            let p = markdown::plain(line);
+            plain_lower.push(p.to_lowercase());
+            plain.push(p);
         }
-        cache.push((width, Arc::clone(&arc)));
+        Arc::new(FullLayout {
+            lines: rendered,
+            plain,
+            plain_lower,
+        })
+    }
+
+    /// Build pre-split raw text lines plus lowercased search lines. Safe to
+    /// run on a background worker thread.
+    pub fn build_raw_layout(clean_source: &str) -> Arc<RawLayout> {
+        let mut lines = Vec::new();
+        let mut lines_lower = Vec::new();
+        for line in clean_source.lines() {
+            lines.push(line.to_string());
+            lines_lower.push(line.to_lowercase());
+        }
+        Arc::new(RawLayout { lines, lines_lower })
+    }
+
+    /// Full sanitized Markdown lines for the scrollable wiki tool window
+    /// (HDIR-497), cached per width (up to 2 widths) separately from the info
+    /// column's 16 KiB prefix cache.
+    pub fn full_md_lines(&self, width: usize) -> Arc<FullLayout> {
+        let width = width.max(1);
+        if let Some(layout) = self.cached_full_md_lines(width) {
+            return layout;
+        }
+        let arc = Self::build_full_layout(&self.clean_source, self.truncated, width);
+        self.store_full_md_lines(width, Arc::clone(&arc));
         arc
     }
 
     /// Look up an already-cached full layout at `width`, or `None` if not yet rendered.
-    pub fn cached_full_md_lines(&self, width: usize) -> Option<Arc<Vec<MdLine>>> {
+    pub fn cached_full_md_lines(&self, width: usize) -> Option<Arc<FullLayout>> {
         let width = width.max(1);
         self.full_layouts
             .lock()
             .unwrap()
             .iter()
             .find(|(w, _)| *w == width)
-            .map(|(_, lines)| Arc::clone(lines))
+            .map(|(_, layout)| Arc::clone(layout))
     }
 
-    /// Store a pre-rendered full layout (e.g. from a background worker) for `width`.
-    pub fn store_full_md_lines(&self, width: usize, lines: Arc<Vec<MdLine>>) {
+    /// Store a pre-rendered full layout (from a background worker) for `width`.
+    pub fn store_full_md_lines(&self, width: usize, layout: Arc<FullLayout>) {
         let width = width.max(1);
         let mut cache = self.full_layouts.lock().unwrap();
         if let Some(pos) = cache.iter().position(|(w, _)| *w == width) {
-            cache[pos].1 = lines;
+            cache[pos].1 = layout;
             return;
         }
         if cache.len() >= 2 {
             cache.remove(0);
         }
-        cache.push((width, lines));
+        cache.push((width, layout));
+    }
+
+    /// Look up the cached raw-text layout, or `None` if not yet prepared.
+    pub fn cached_raw_lines(&self) -> Option<Arc<RawLayout>> {
+        self.raw_layout.lock().unwrap().clone()
+    }
+
+    /// Store a pre-built raw-text layout (from a background worker).
+    pub fn store_raw_lines(&self, layout: Arc<RawLayout>) {
+        *self.raw_layout.lock().unwrap() = Some(layout);
     }
 
     /// Rendered Markdown lines for the non-scrolling info column at `width`
