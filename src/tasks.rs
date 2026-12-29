@@ -510,6 +510,11 @@ impl<P> Queue<P> {
         Enqueued { id, ahead }
     }
 
+    /// The job that [`Self::next_start`] would hand out once none is running.
+    pub fn next_waiting(&self) -> Option<&Job<P>> {
+        self.live.iter().find(|j| j.state == State::Waiting)
+    }
+
     /// Hand out the next job when none is running.
     pub fn next_start(&mut self) -> Option<Start<P>> {
         if self.running().is_some() {
