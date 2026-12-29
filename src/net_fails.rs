@@ -5,7 +5,8 @@
 //! A worker that asked a public server of the internet says how it went
 //! ([`NetFails::succeeded`], [`NetFails::failed`]) and carries what
 //! [`NetFails::should_offer`] says to the app, whose `offer_offline_mode`
-//! opens the question. Not to be recorded: a server that may be one of the
+//! opens the question. One that succeeded takes back a question that has not
+//! opened yet (`App::withdraw_offline_offer`). Not to be recorded: a server that may be one of the
 //! person's own network, whose answer says nothing about the internet, and an
 //! answer taken from a file.
 //!
@@ -19,6 +20,9 @@ pub const IN_A_ROW: u32 = 2;
 /// Failures closer together than this are one: the same moment, seen by two
 /// requests or two hdir.
 pub const APART_SECS: u64 = 60;
+/// So long has the hdir that took the question time to open it: when something
+/// comes in between, maybe never, another one may ask.
+pub const TAKEN_SECS: u64 = 120;
 /// So long is a "no" good, and until something was reached: a laptop is not
 /// asked on every trip.
 pub const NO_SECS: u64 = 30 * 24 * 60 * 60;
@@ -45,11 +49,15 @@ impl Failure {
         match ended {
             Ended::Late => Failure::NoAnswer,
             Ended::Code(Some(code)) => match code {
+                // the curl of Windows says no TLS also for a certificate it
+                // cannot look up, as behind a proxy that reads along
+                35 if cfg!(windows) => Failure::Unknown,
                 // proxy or host not found, not connected, timed out, no TLS,
                 // nothing or no more came, a proxy that refuses to connect
                 5 | 6 | 7 | 28 | 35 | 52 | 55 | 56 | 97 => Failure::NoAnswer,
-                // an HTTP error, too many redirects, too long
-                22 | 47 | 63 => Failure::Answered,
+                // sent on to an address without TLS, an HTTP error (22, and
+                // those of HTTP/2), only a part, too many redirects, too long
+                1 | 16 | 18 | 22 | 47 | 63 | 92 => Failure::Answered,
                 _ => Failure::Unknown,
             },
             Ended::TooLong => Failure::Answered,
@@ -72,6 +80,8 @@ pub enum Answer {
 enum Said {
     #[default]
     Nothing,
+    /// One hdir is about to ask, since then.
+    Taken(u64),
     /// No (or yes), then (Unix seconds); nothing was reached since.
     No(u64),
     /// The same, and something was reached since.
@@ -107,6 +117,7 @@ impl State {
         let at = words.next()?.parse().ok()?;
         let said = match said {
             "-" => Said::Nothing,
+            "taken" => Said::Taken(at),
             "no" => Said::No(at),
             "reached" => Said::NoAndReached(at),
             "never" => Said::Never,
@@ -118,6 +129,7 @@ impl State {
     fn line(self) -> String {
         let (said, at) = match self.said {
             Said::Nothing => ("-", 0),
+            Said::Taken(at) => ("taken", at),
             Said::No(at) => ("no", at),
             Said::NoAndReached(at) => ("reached", at),
             Said::Never => ("never", 0),
@@ -126,8 +138,9 @@ impl State {
     }
 
     fn failed(mut self, now: u64) -> State {
-        // (a time ahead of the clock, which went back, is no such moment)
-        let same = now.checked_sub(self.last).is_some_and(|d| d < APART_SECS);
+        // (either way: a request that waited for its answer may have begun
+        // before the last one that failed)
+        let same = now.abs_diff(self.last) < APART_SECS;
         if self.count == 0 || !same {
             self.count = self.count.saturating_add(1).min(IN_A_ROW);
             self.last = now;
@@ -148,7 +161,9 @@ impl State {
         let quiet = match self.said {
             Said::Nothing => false,
             Said::No(_) | Said::Never => true,
-            Said::NoAndReached(at) => now.saturating_sub(at) < NO_SECS,
+            // (either way: a clock that was years ahead is put right)
+            Said::Taken(at) => now.abs_diff(at) < TAKEN_SECS,
+            Said::NoAndReached(at) => now.abs_diff(at) < NO_SECS,
         };
         self.count >= IN_A_ROW && !quiet
     }
@@ -194,18 +209,23 @@ impl NetFails {
     }
 
     /// Just before the question opens: `true` for one of the hdir that want
-    /// to ask, and that one has asked. Whatever becomes of its question, it is
-    /// a "no" until [`NetFails::answered`] says something else.
+    /// to ask, for [`TAKEN_SECS`]. When it is open: [`NetFails::asked`].
     pub fn take_offer(&self, now: u64) -> bool {
         self.file().is_some_and(|file| {
             crate::update::alone(file, || {
                 let s = State::read(file);
-                let said = Said::No(now);
+                let said = Said::Taken(now);
                 // (where it cannot be kept, each hdir would ask at each check)
                 s.offers(now)
                     && crate::update::write_line(file, &State { said, ..s }.line()).is_ok()
             })
         })
+    }
+
+    /// The question is open. Whatever becomes of it, it is a "no" until
+    /// [`NetFails::answered`] says something else.
+    pub fn asked(&self, now: u64) {
+        self.answered(Answer::No, now);
     }
 
     pub fn answered(&self, answer: Answer, now: u64) {
@@ -307,6 +327,9 @@ mod tests {
             c.failed(Failure::NoAnswer, T + s);
         }
         assert!(!c.should_offer(T + APART_SECS));
+        // one that waited for its answer, begun before the others
+        c.failed(Failure::NoAnswer, T - 13);
+        assert!(!c.should_offer(T));
         // the clock went back: another moment
         c.failed(Failure::NoAnswer, T - DAY);
         assert!(c.should_offer(T - DAY));
@@ -337,6 +360,22 @@ mod tests {
         assert!(a.should_offer(T) && b.should_offer(T));
         assert!(b.take_offer(T));
         assert!(!a.take_offer(T) && !a.should_offer(T));
+        // it did not come to it: another one may
+        let later = T + TAKEN_SECS;
+        assert!(!a.take_offer(later - 1) && a.take_offer(later));
+        a.asked(later);
+        assert!(!b.take_offer(later + 9 * TAKEN_SECS));
+    }
+
+    #[test]
+    fn a_no_of_a_clock_that_was_years_ahead_does_not_last_as_long() {
+        let d = tempfile::tempdir().unwrap();
+        let c = counter(&d);
+        twice(&c, T + 9_000 * DAY);
+        c.asked(T + 9_000 * DAY);
+        c.succeeded();
+        twice(&c, T);
+        assert!(c.should_offer(T));
     }
 
     /// Until something is reached, and then for a month.
@@ -400,12 +439,18 @@ mod tests {
             (Ended::Code(Some(6)), NoAnswer),
             (Ended::Code(Some(7)), NoAnswer),
             (Ended::Code(Some(28)), NoAnswer),
-            (Ended::Code(Some(35)), NoAnswer),
+            (
+                Ended::Code(Some(35)),
+                if cfg!(windows) { Unknown } else { NoAnswer },
+            ),
             // a proxy that does not let it through
             (Ended::Code(Some(56)), NoAnswer),
             (Ended::Late, NoAnswer),
             (Ended::Code(Some(22)), Answered),
             (Ended::Code(Some(63)), Answered),
+            (Ended::Code(Some(1)), Answered),
+            (Ended::Code(Some(18)), Answered),
+            (Ended::Code(Some(92)), Answered),
             (Ended::TooLong, Answered),
             // a certificate, an option it does not know, a signal
             (Ended::Code(Some(60)), Unknown),

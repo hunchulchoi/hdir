@@ -1614,8 +1614,6 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
-    /// Write `offline_mode = true` to config.toml.
-    OfflineSave,
     /// Import a Windows Terminal JSON theme from the clipboard and apply it.
     ThemeImport {
         mode: Mode,
@@ -1647,7 +1645,6 @@ impl BgKind {
             | BgKind::RemoteRename { .. }
             | BgKind::RemoteDelete { .. }
             | BgKind::ThemeSave { .. }
-            | BgKind::OfflineSave
             | BgKind::ThemeImport { .. }
             | BgKind::TrashRestore { .. }
             | BgKind::TrashPurge { .. } => true,
@@ -1673,7 +1670,6 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
-    OfflineSaved(Result<(), String>),
     ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.

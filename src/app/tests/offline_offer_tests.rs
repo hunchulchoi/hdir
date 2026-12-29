@@ -329,6 +329,7 @@ fn a_config_that_cannot_be_written_is_told() {
         "{}",
         status(&t.app)
     );
+    assert!(!t.app.fail_box.is_empty(), "with the reason");
     // no config folder at all
     let mut t = asked("");
     t.app.config_dir = None;
@@ -337,6 +338,82 @@ fn a_config_that_cannot_be_written_is_told() {
     done(&mut t.app);
     assert!(t.app.settings.offline);
     assert!(status(&t.app).contains("offline_mode = true"));
+    // it holds for this run, whatever is read again
+    t.app.reload_config();
+    done(&mut t.app);
+    assert!(t.app.settings.offline);
+}
+
+/// A folder that does not answer holds the one task for long.
+#[test]
+fn a_yes_is_written_whatever_else_runs() {
+    let mut t = asked("");
+    let hold = busy(&mut t.app);
+    pass(1_000);
+    press(&mut t.app, 'y');
+    assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+    assert_eq!(config_text(&t), "offline_mode = true\n");
+    drop(hold);
+    done(&mut t.app);
+}
+
+#[test]
+fn a_never_is_written_before_the_program_ends() {
+    let mut t = asked("");
+    pass(1_000);
+    press(&mut t.app, 'd');
+    assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+    let file = t.dir.path().join("상태 'x'").join("net-fails");
+    assert!(fs::read_to_string(file).unwrap().contains("never"));
+}
+
+/// The question waits behind the leader menu, and the person looks for a new
+/// version by hand.
+#[test]
+fn it_does_not_open_over_a_check_the_person_asked_for() {
+    let mut t = without_net("");
+    done(&mut t.app);
+    press(&mut t.app, '\\');
+    next_check(&mut t);
+    // one that is under way
+    hit(&mut t.app, KeyCode::Esc);
+    t.app.update.as_mut().unwrap().asked = Some(0);
+    pass(5_000);
+    done(&mut t.app);
+    assert!(question(&t.app).is_none());
+    t.app.update.as_mut().unwrap().asked = None;
+    // and after it told that it failed
+    ask(&mut t.app);
+    let told = status(&t.app);
+    pass(5_000);
+    done(&mut t.app);
+    assert!(question(&t.app).is_none());
+    assert_eq!(status(&t.app), told);
+    // the next one of the timer asks again
+    t.app.status = None;
+    next_check(&mut t);
+    assert!(question(&t.app).is_some());
+}
+
+/// Both want to, and look at the file one after the other.
+#[test]
+fn of_two_that_waited_one_asks() {
+    let mut one = without_net("");
+    let mut two = beside(&one);
+    done(&mut one.app);
+    done(&mut two.app);
+    NOW.set(NOW.get() + 15 * 60);
+    pass(15 * 60 * 1_000);
+    for t in [&mut one, &mut two] {
+        press(&mut t.app, '\\');
+        done(&mut t.app);
+        hit(&mut t.app, KeyCode::Esc);
+        assert!(question(&t.app).is_none());
+    }
+    pass(5_000);
+    done(&mut one.app);
+    done(&mut two.app);
+    assert!(question(&one.app).is_some() && question(&two.app).is_none());
 }
 
 #[test]

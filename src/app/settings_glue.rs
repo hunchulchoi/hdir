@@ -66,6 +66,9 @@ impl App {
         let offline = self.settings.offline;
         self.settle_update(offline);
         self.settle_offline_offer(offline);
+        if let Some(pane) = self.companion.as_mut() {
+            pane.set_offline(offline);
+        }
         if let Some(pane) = self.packages.as_mut() {
             pane.set_offline(offline);
             self.settle_packages_question();

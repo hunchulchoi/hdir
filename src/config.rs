@@ -1969,7 +1969,7 @@ pub fn save_offline(dir: &Path) -> Result<(), String> {
 /// it was.
 fn set_offline_in_text(text: &str) -> Result<String, String> {
     let bare = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let mut doc: toml_edit::DocumentMut = bare.parse().map_err(|e: toml_edit::TomlError| {
+    let doc = toml_edit::Document::parse(bare).map_err(|e| {
         crate::tr!(
             "config.toml을 해석할 수 없음: {}",
             "config.toml cannot be parsed: {}",
@@ -1977,35 +1977,34 @@ fn set_offline_in_text(text: &str) -> Result<String, String> {
         )
     })?;
     let bom = &text[..text.len() - bare.len()];
-    let crlf = text.contains("\r\n");
-    let Some(old) = doc.get_mut("offline_mode") else {
+    let Some(old) = doc.get("offline_mode") else {
         // above everything, so that it is in no table
-        let end = if crlf { "\r\n" } else { "\n" };
+        let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let gap = if bare.is_empty() { "" } else { end };
         return Ok(format!("{bom}offline_mode = true{end}{gap}{bare}"));
     };
     if old.as_bool() == Some(true) {
         return Ok(text.into());
     }
-    let Some(old) = old.as_value_mut() else {
+    let Some(at) = old.as_value().and_then(|v| v.span()) else {
         return Err(crate::i18n::t(
             "config.toml의 offline_mode가 값이 아님",
             "offline_mode in config.toml is not a value",
         )
         .into());
     };
-    replace_value(old, true.into());
-    let mut out = doc.to_string();
-    if crlf {
-        out = out.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
-    Ok(format!("{bom}{out}"))
+    Ok(format!("{bom}{}true{}", &bare[..at.start], &bare[at.end..]))
 }
+
+/// One write of config.toml by this program at a time: each reads the file,
+/// changes its own line and writes all of it.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn save_setting(
     dir: &Path,
     change: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
+    let _alone = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_file(dir);
     let real = real_config_path(&path)?;
     let existing = match std::fs::read_to_string(&real) {
@@ -2624,7 +2623,6 @@ cmd = "x {}"
         }
     }
 
-    /// Read wrongly, it must not send anything out of a closed network.
     #[test]
     fn a_new_theme_leaves_the_comment_above_it() {
         for (before, after) in [
@@ -2675,6 +2673,11 @@ cmd = "x {}"
                 "\u{FEFF}lang = \"ko\"\r\noffline_mode = false\r\n",
                 "\u{FEFF}lang = \"ko\"\r\noffline_mode = true\r\n",
             ),
+            // two kinds of line ends
+            (
+                "a = 1\r\noffline_mode = false\nb = 2\n",
+                "a = 1\r\noffline_mode = true\nb = 2\n",
+            ),
         ] {
             let d = tempfile::tempdir().unwrap();
             write_cfg(d.path(), before);
@@ -2703,6 +2706,7 @@ cmd = "x {}"
         }
     }
 
+    /// Read wrongly, it must not send anything out of a closed network.
     #[test]
     fn offline_mode_is_off_until_set_and_a_doubtful_one_is_on() {
         let tmp = tempfile::tempdir().unwrap();

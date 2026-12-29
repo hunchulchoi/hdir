@@ -115,7 +115,7 @@ pub(super) struct Updates {
     /// How long nothing has to be pressed before it.
     pub(super) idle_wait: Duration,
     /// The person asked for an update, after this many key presses.
-    asked: Option<u64>,
+    pub(super) asked: Option<u64>,
     /// The commands ran: the new version waits for a restart.
     upgraded: bool,
 }
@@ -320,9 +320,10 @@ impl App {
             u.known = None;
         }
         let by_hand = u.asked.is_some();
-        if report.ok {
+        if report.ok || by_hand {
+            // (one asked for says itself that it failed)
             self.withdraw_offline_offer();
-        } else if !by_hand {
+        } else {
             self.offer_offline_mode(report.offer_offline);
         }
         let Some(u) = self.update.as_mut() else {

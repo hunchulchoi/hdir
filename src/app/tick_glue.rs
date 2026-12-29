@@ -728,6 +728,7 @@ impl App {
                 let mask_changed = self.settings.mask_env != settings.mask_env;
                 let pictures_changed = self.settings.image_preview != settings.image_preview;
                 self.settings = *settings;
+                self.keep_offline_over_reload();
                 if mask_changed || pictures_changed {
                     self.preview.cache.clear();
                     self.preview.shown = None;
@@ -809,9 +810,6 @@ impl App {
                     ),
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
-            }
-            (BgKind::OfflineSave, Some(BgResult::OfflineSaved(res))) => {
-                self.offline_mode_saved(res);
             }
             (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
                 Ok((imported, first_name)) => {
