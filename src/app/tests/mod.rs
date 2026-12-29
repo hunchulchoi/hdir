@@ -191,6 +191,9 @@ mod find_files;
 #[path = "finder_tests.rs"]
 mod finder_tests;
 
+#[path = "fold_files_tests.rs"]
+mod fold_files;
+
 #[path = "follow_log_tests.rs"]
 mod follow_log;
 
