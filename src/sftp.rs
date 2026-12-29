@@ -578,6 +578,7 @@ impl Sftp {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        crate::session::nor_ask_for_a_jump_host(&mut command, argv);
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| failed(e.to_string()))?;
         // (`restart::begin` has done it for hdir; the tests do not go through it)

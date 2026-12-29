@@ -410,6 +410,33 @@ pub fn run_off_console(argv: &[OsString], limit: Duration, cancel: &AtomicBool) 
         .0
 }
 
+/// Is `argv` an ssh or scp that must not ask? Its `BatchMode` is not handed on
+/// to the ssh that `ProxyJump` or a `ProxyCommand` starts for a jump host
+/// (HDIR-518). On Windows that one asked at the console, where nobody saw or
+/// answered it, and it was left running when the first was ended.
+fn asks_nobody(argv: &[OsString]) -> bool {
+    argv.iter().any(|a| a == "BatchMode=yes")
+}
+
+/// Has the ssh of a jump host end where it would ask. (On unix it has no
+/// terminal to ask at in the window, and belongs to the group that is ended.)
+pub(crate) fn nor_ask_for_a_jump_host(command: &mut Command, argv: &[OsString]) {
+    if asks_nobody(argv) {
+        command.envs(crate::git_push::nobody_here().0);
+    }
+}
+
+/// `stderr` without what ssh says of the program to ask with that is not
+/// there: that is our doing ([`nor_ask_for_a_jump_host`]).
+fn without_our_words(stderr: Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(&stderr) {
+        Ok(said) if said.contains("ssh_askpass: ") => {
+            crate::git_push::without_nobody(said).into_bytes()
+        }
+        _ => stderr,
+    }
+}
+
 /// [`run_through_files`], `Err` when nothing was started.
 fn try_through_files(
     argv: &[OsString],
@@ -461,12 +488,16 @@ fn try_through_files(
     }
     #[cfg(not(windows))]
     let _ = off_console;
+    let alone = asks_nobody(argv);
+    nor_ask_for_a_jump_host(&mut command, argv);
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
-    // what a batch file starts is stopped with it
+    // what a batch file starts is stopped with it, and the ssh of a jump host.
+    // (That one starts once the first has read its settings. To hold the first
+    // back until it is in the job would cost every command up to 0.1 s.)
     #[cfg(windows)]
-    let held = off_console
+    let held = (off_console || alone)
         .then(|| crate::preview_hook::contain_running(&child))
         .flatten();
     let deadline = Instant::now() + limit;
@@ -502,7 +533,10 @@ fn try_through_files(
         }
         v
     };
-    let stderr = read_all(&mut err);
+    let mut stderr = read_all(&mut err);
+    if cfg!(windows) && alone && !crate::git_push::nobody_here().1 {
+        stderr = without_our_words(stderr);
+    }
     Ok(match status {
         Err(msg) => (spawn_failed(msg), None),
         Ok(st) => {
@@ -616,7 +650,13 @@ pub(crate) fn kill_group(
 /// A child until it is reaped, then only its exit code: its pid may belong to
 /// another process by then and must not be signalled.
 enum Running {
-    Child(std::process::Child),
+    Child {
+        /// What ends with it when it is killed: the ssh of a jump host. Before
+        /// `child`, whose number is its own only as long as that is there.
+        #[cfg(windows)]
+        job: Option<crate::preview_hook::job::Contained>,
+        child: std::process::Child,
+    },
     Ended(Option<i32>),
 }
 
@@ -636,12 +676,19 @@ impl ChildHandle {
         };
         let code = match &mut *child {
             Running::Ended(code) => return Some(*code),
-            Running::Child(c) => match c.try_wait() {
+            Running::Child { child: c, .. } => match c.try_wait() {
                 Ok(Some(st)) => st.code(),
                 Ok(None) => return None,
                 Err(_) => None,
             },
         };
+        // it ended by itself: what it left running stays
+        #[cfg(windows)]
+        if let Running::Child { job, .. } = &mut *child
+            && let Some(job) = job.take()
+        {
+            job.release();
+        }
         *child = Running::Ended(code);
         Some(code)
     }
@@ -650,9 +697,15 @@ impl ChildHandle {
 impl StreamHandle for ChildHandle {
     fn kill(&self) {
         if let Ok(mut child) = self.child.lock()
-            && let Running::Child(c) = &mut *child
+            && let Running::Child {
+                child: c,
+                #[cfg(windows)]
+                job,
+            } = &mut *child
         {
             kill_tree(c, self.group);
+            #[cfg(windows)]
+            drop(job.take());
         }
         if let Ok(mut stdin) = self.stdin.lock() {
             stdin.take();
@@ -698,9 +751,16 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
+    let failed = |e: std::io::Error| format!("{}: {e}", prog.to_string_lossy());
+    nor_ask_for_a_jump_host(&mut command, argv);
+    #[cfg(windows)]
+    let (mut child, job) = if asks_nobody(argv) {
+        crate::preview_hook::job::spawn(&mut command).map_err(failed)?
+    } else {
+        (command.spawn().map_err(failed)?, None)
+    };
+    #[cfg(not(windows))]
+    let mut child = command.spawn().map_err(failed)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         kill_tree(&mut child, cfg!(unix));
         let _ = child.wait();
@@ -708,7 +768,11 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
     };
     let handle = ChildHandle {
         stdin: std::sync::Mutex::new(child.stdin.take()),
-        child: std::sync::Mutex::new(Running::Child(child)),
+        child: std::sync::Mutex::new(Running::Child {
+            #[cfg(windows)]
+            job,
+            child,
+        }),
         group: cfg!(unix),
     };
     Ok(Stream {
@@ -3969,5 +4033,210 @@ mod tests {
             start_master(&*f, &target()),
             Err(cancelled_msg().to_string())
         );
+    }
+
+    #[test]
+    fn the_words_about_nobody_to_ask_are_left_out_of_a_reason() {
+        let asked = "CreateProcessW failed error:2\r\n\
+            ssh_askpass: posix_spawnp: No such file or directory\r\n";
+        let (host, closed) = (
+            "Host key verification failed.",
+            "Connection closed by UNKNOWN port 65535",
+        );
+        let said = format!("{asked}{host}\r\n{closed}\r\n");
+        let left = without_our_words(said.into_bytes());
+        assert_eq!(
+            String::from_utf8(left.clone()).unwrap(),
+            format!("{host}\n{closed}")
+        );
+        let why = batch_login_error(Some(255), &left, "far");
+        assert!(why.contains("ssh far") && !why.contains("askpass"), "{why}");
+        // as it is, to the byte, where it is not about that
+        for other in [&b"a\r\nb\r\n"[..], b"\xff ssh_askpass: x\n"] {
+            assert_eq!(without_our_words(other.to_vec()), other);
+        }
+    }
+
+    /// HDIR-518, with real processes in the place of the two ssh. The roles
+    /// are this same test, told by its arguments: a filter that fits no test
+    /// is no matter.
+    #[cfg(windows)]
+    mod jump_host {
+        use super::super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const NAME: &str =
+            "session::tests::jump_host::the_second_ssh_asks_nobody_and_ends_with_the_first";
+        const BATCH: &str = "BatchMode=yes";
+
+        fn argv(role: &str, marks: &Path, more: &[&str]) -> Vec<OsString> {
+            let mut argv = vec![std::env::current_exe().unwrap().into_os_string()];
+            argv.extend(["--exact", NAME, "--nocapture"].map(OsString::from));
+            argv.push(format!("role={role}").into());
+            argv.push(format!("marks={}", marks.display()).into());
+            argv.extend(more.iter().map(OsString::from));
+            argv
+        }
+
+        fn told(name: &str) -> Option<String> {
+            std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string))
+        }
+
+        fn wait(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < Duration::from_secs(secs), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The file that the second ssh has for itself as long as it runs.
+        fn alone_with(held: &Path) -> std::io::Result<std::fs::File> {
+            let mut open = std::fs::File::options();
+            open.write(true).create(true).truncate(false).share_mode(0);
+            open.open(held)
+        }
+
+        // (one role is to leave a program running)
+        #[expect(clippy::zombie_processes)]
+        fn play(role: &str, marks: &Path) {
+            match role {
+                "second" => {
+                    let _held = alone_with(&marks.join("held")).unwrap();
+                    std::fs::write(marks.join("up"), "").unwrap();
+                    let end = marks.join("end");
+                    wait("the end", 300, || end.exists() || !marks.exists());
+                    let _ = std::fs::write(marks.join("lived"), "");
+                }
+                "first" | "leaves" => {
+                    let second = argv("second", marks, &[]);
+                    let mut child = Command::new(&second[0])
+                        .args(&second[1..])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    let up = marks.join("up");
+                    wait("the second", 60, || up.exists());
+                    if role == "first" {
+                        let _ = child.wait();
+                    }
+                }
+                "says" => {
+                    let get = |name| std::env::var(name).unwrap_or_default();
+                    let said = format!("{} {}", get("SSH_ASKPASS_REQUIRE"), get("SSH_ASKPASS"));
+                    eprintln!("ssh_askpass: posix_spawnp: No such file or directory\nsaid");
+                    // (whole at once, for who waits for it)
+                    std::fs::write(marks.join("new"), said).unwrap();
+                    std::fs::rename(marks.join("new"), marks.join("says")).unwrap();
+                }
+                other => panic!("{other}"),
+            }
+        }
+
+        /// Lets the second ssh end, also when the test fails.
+        struct Marks(tempfile::TempDir);
+
+        impl Marks {
+            fn new() -> Marks {
+                Marks(tempfile::tempdir().unwrap())
+            }
+            fn at(&self, name: &str) -> PathBuf {
+                self.0.path().join(name)
+            }
+            fn up(&self) {
+                wait("the second is up", 60, || self.at("up").exists());
+                assert!(alone_with(&self.at("held")).is_err(), "it runs");
+            }
+            /// It goes on until it is told to end.
+            fn stays(&self, how: &str) {
+                self.up();
+                std::fs::write(self.at("end"), "").unwrap();
+                wait(how, 60, || self.at("lived").exists());
+            }
+            fn gone(&self, how: &str) {
+                let held = self.at("held");
+                wait(how, 60, || alone_with(&held).is_ok());
+            }
+        }
+
+        impl Drop for Marks {
+            fn drop(&mut self) {
+                let _ = std::fs::write(self.at("end"), "");
+            }
+        }
+
+        #[test]
+        fn the_second_ssh_asks_nobody_and_ends_with_the_first() {
+            if let Some(role) = told("role=") {
+                return play(&role, Path::new(&told("marks=").unwrap()));
+            }
+            let limit = Duration::from_secs(120);
+
+            // a command that is cancelled
+            let m = Marks::new();
+            let cancel = AtomicBool::new(false);
+            let first = argv("first", m.0.path(), &[BATCH]);
+            std::thread::scope(|s| {
+                let run = s.spawn(|| SystemCmd.run_cancellable_within(&first, limit, &cancel));
+                m.up();
+                cancel.store(true, Ordering::SeqCst);
+                assert_eq!(run.join().unwrap().code, None);
+            });
+            m.gone("the second of a command stays");
+
+            // a stream that is stopped
+            let m = Marks::new();
+            let first = argv("first", m.0.path(), &[BATCH]);
+            let stream = SystemCmd.spawn_stream(&first).unwrap();
+            m.up();
+            stream.handle.kill();
+            m.gone("the second of a stream stays");
+
+            // what a command or a stream leaves running when it ends by itself
+            let m = Marks::new();
+            let leaves = argv("leaves", m.0.path(), &[BATCH]);
+            assert_eq!(SystemCmd.run_detaching(&leaves).code, Some(0));
+            m.stays("what a command left is gone");
+            let m = Marks::new();
+            let leaves = argv("leaves", m.0.path(), &[BATCH]);
+            let stream = SystemCmd.spawn_stream(&leaves).unwrap();
+            assert_eq!(stream.handle.wait(), Some(0));
+            drop(stream);
+            m.stays("what a stream left is gone");
+
+            // told to ask nobody, all three ways, and only who is not to ask
+            let said = |more: &[&str], run: &dyn Fn(&[OsString])| {
+                let m = Marks::new();
+                run(&argv("says", m.0.path(), more));
+                wait("what it says", 60, || m.at("says").exists());
+                std::fs::read_to_string(m.at("says")).unwrap()
+            };
+            let own = |name| std::env::var(name).unwrap_or_default();
+            let command = |argv: &[OsString]| {
+                let out = SystemCmd.run(argv);
+                let err = String::from_utf8(out.stderr).unwrap();
+                let ours = argv.iter().any(|a| a == BATCH) && own("SSH_ASKPASS").is_empty();
+                assert_eq!(!err.contains("ssh_askpass"), ours, "{err}");
+                assert!(err.contains("said"), "{err}");
+            };
+            let stream = |argv: &[OsString]| {
+                SystemCmd.spawn_stream(argv).unwrap().handle.wait();
+            };
+            let sftp = |argv: &[OsString]| {
+                assert!(Sftp::start(argv, limit).is_err());
+            };
+            let mut asked = format!("force {}", own("SSH_ASKPASS"));
+            if asked == "force " {
+                let nobody = crate::git_push::nobody_here().0;
+                asked += &nobody.iter().find(|(n, _)| *n == "SSH_ASKPASS").unwrap().1;
+            }
+            let plain = format!("{} {}", own("SSH_ASKPASS_REQUIRE"), own("SSH_ASKPASS"));
+            for run in [&command as &dyn Fn(&[OsString]), &stream, &sftp] {
+                assert_eq!(said(&[BATCH], run), asked);
+                assert_eq!(said(&[], run), plain);
+            }
+        }
     }
 }

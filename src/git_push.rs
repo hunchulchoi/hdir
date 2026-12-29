@@ -521,9 +521,18 @@ pub(crate) fn wants_an_answer(said: &str) -> bool {
         .any(|text| said.contains(text))
 }
 
+/// [`ask_nobody`] on this computer, and whether the user has a program of
+/// their own.
+pub(crate) fn nobody_here() -> (Vec<(&'static str, String)>, bool) {
+    let windows =
+        cfg!(windows).then(|| std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into()));
+    let own = std::env::var_os("SSH_ASKPASS").is_some_and(|program| !program.is_empty());
+    (ask_nobody(windows.as_deref(), own), own)
+}
+
 /// `said` without the lines about [`NOBODY`], who is our doing. ssh says it
 /// in two; the first alone is of another program that is not there.
-fn without_nobody(said: &str) -> String {
+pub(crate) fn without_nobody(said: &str) -> String {
     let ssh = |line: &str| line.starts_with("ssh_askpass: ");
     let mut lines = said.lines().peekable();
     let mut kept = Vec::new();
@@ -545,10 +554,7 @@ impl Writer {
         args: &[OsString],
         progress: &Progress,
     ) -> Result<Ran, RunError> {
-        let windows = cfg!(windows)
-            .then(|| std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into()));
-        let own = std::env::var_os("SSH_ASKPASS").is_some_and(|program| !program.is_empty());
-        let nobody = ask_nobody(windows.as_deref(), own);
+        let (nobody, own) = nobody_here();
         let mut envs = vec![ENGLISH[0], ("GIT_TERMINAL_PROMPT", "0")];
         envs.extend(nobody.iter().map(|(name, value)| (*name, &**value)));
         let mut ran = self.run_with(args, &envs, progress)?;
