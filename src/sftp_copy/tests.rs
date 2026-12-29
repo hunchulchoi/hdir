@@ -682,6 +682,39 @@ fn sftp_down_makes_links_and_opens_no_pipe() {
     assert_eq!(r.partial, 1, "{r:?}");
 }
 
+/// A move deletes there, so it takes no more than a delete does.
+#[test]
+fn sftp_down_move_leaves_the_system_folders_of_windows() {
+    let fs_ = windows(&[
+        ("/C:/Windows/System32/x.dll", file("dll")),
+        ("/C:/Windows/Temp/t.txt", file("t")),
+    ]);
+    let e = env(&fs_);
+    let here = e.here.to_str().unwrap();
+    for (dir, name) in [
+        ("/C:/Windows", "System32"),
+        ("/C:/Windows/System32", "x.dll"),
+    ] {
+        let spec = e.spec(JobKind::Move, false, dir, &[name], here);
+        let r = run(&spec, &mut Ctl::new());
+        assert!(said(&r, "시스템 폴더"), "{name}: {r:?}");
+        assert_eq!(e.listing(), Vec::<String>::new());
+    }
+    assert_eq!(fs_.file("/C:/Windows/System32/x.dll").unwrap(), b"dll");
+    // a copy takes nothing away
+    let spec = e.spec(
+        JobKind::Copy,
+        false,
+        "/C:/Windows/System32",
+        &["x.dll"],
+        here,
+    );
+    done(&run(&spec, &mut Ctl::new()));
+    let spec = e.spec(JobKind::Move, false, "/C:/Windows/Temp", &["t.txt"], here);
+    done(&run(&spec, &mut Ctl::new()));
+    assert!(fs_.file("/C:/Windows/Temp/t.txt").is_none());
+}
+
 #[test]
 fn sftp_down_move_deletes_only_what_is_still_as_it_was() {
     let fs_ = unix(&[("/srv/d/a", file("a")), ("/srv/d/b", file("b"))]);

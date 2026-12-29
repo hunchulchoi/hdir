@@ -424,7 +424,21 @@ pub(crate) fn open_file<'a>(
     Ok(file)
 }
 
-impl Reading<'_> {
+impl<'a> Reading<'a> {
+    /// The file behind `handle`, opened by the caller.
+    pub(crate) fn of(sftp: &'a Sftp, handle: Handle, size: Option<u64>) -> Reading<'a> {
+        Reading {
+            sftp,
+            handle: Some(handle),
+            size,
+        }
+    }
+
+    /// The handle, still open.
+    pub(crate) fn into_handle(mut self) -> Option<Handle> {
+        self.handle.take()
+    }
+
     /// What the server says of the open file now.
     pub(crate) fn stat(&self, cancel: &AtomicBool) -> Result<Attrs, NotRead> {
         match &self.handle {

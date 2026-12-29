@@ -44,7 +44,8 @@ pub struct Tree {
     pub hang_write: Option<usize>,
     /// Another program makes this file as the first handle is closed.
     pub appears: Option<String>,
-    writes: usize,
+    /// How many WRITEs have come.
+    pub writes: usize,
     /// Names are found whatever their letter case (Windows).
     pub folds: bool,
     /// The server says no size of these.
@@ -72,10 +73,18 @@ pub struct Tree {
     pub cut_write_to: Option<String>,
     /// Another program saves this into the file as a new one is made.
     pub saves: Option<(String, &'static str)>,
+    /// The same once the file has been read to its end.
+    pub saves_after_read: Option<(String, &'static str)>,
+    /// Another program removes this with the next REMOVE.
+    pub removes_too: Option<String>,
+    /// No REMOVE of a name with this in it is done.
+    pub keeps: Option<&'static str>,
     /// Set at the first REMOVE.
     pub at_remove: Option<Arc<AtomicBool>>,
     /// No REMOVE is answered.
     pub hang_remove: bool,
+    /// A plain rename to this name is refused.
+    pub refuse_rename_to: Option<String>,
     /// The next rename is neither done nor answered; the flag is set.
     pub lose_rename: Option<Arc<AtomicBool>>,
 }
@@ -554,6 +563,12 @@ impl FakeFs {
                         let n = len.min(self.short).min(d.len() - offset);
                         let mut v = head(103);
                         put_str(&mut v, &d[offset..offset + n]);
+                        let ended = offset + n == d.len();
+                        if ended && tree.saves_after_read.as_ref().is_some_and(|s| s.0 == path) {
+                            let (_, text) = tree.saves_after_read.take().unwrap();
+                            tree.times.insert(path.clone(), MTIME + 1);
+                            tree.nodes.insert(path, Node::File(text.into()));
+                        }
                         v
                     }
                     Some(Node::File(_)) => status(1),
@@ -617,6 +632,7 @@ impl FakeFs {
             13 if tree.hang_remove => Vec::new(),
             13 => match tree.nodes.get(&dotted) {
                 _ if tree.readonly.contains(&dotted) => status(3),
+                _ if tree.keeps.is_some_and(|k| dotted.contains(k)) => status(4),
                 Some(Node::Dir) => status(4),
                 // Windows removes a link to a folder as a folder
                 Some(Node::Link(_)) if self.windows() && is_folder_link(&tree, &dotted) => {
@@ -627,6 +643,9 @@ impl FakeFs {
                         flag.store(true, Ordering::SeqCst);
                     }
                     tree.nodes.remove(&dotted);
+                    if let Some(path) = tree.removes_too.take() {
+                        tree.nodes.remove(&path);
+                    }
                     status(0)
                 }
                 None => status(2),
@@ -675,12 +694,33 @@ impl FakeFs {
                 if kind == 18 && tree.nodes.contains_key(&folded(&tree, to.clone())) {
                     return status(4);
                 }
-                if matches!(tree.nodes.get(&to), Some(Node::Dir)) {
+                if kind == 18 && tree.refuse_rename_to.as_ref() == Some(&to) {
+                    return status(4);
+                }
+                let folder =
+                    |at: &String| matches!(tree.nodes.get(at), Some(Node::Dir | Node::Junction(_)));
+                let taken = folded(&tree, to.clone());
+                if folder(&taken) && !(self.windows() && folder(&dotted)) {
+                    return status(4);
+                }
+                // Windows' OpenSSH removes an empty folder at the new name
+                // first, also when that is the very folder to be renamed
+                let inside = format!("{taken}/");
+                if folder(&taken) && !tree.nodes.keys().any(|k| k.starts_with(&inside)) {
+                    tree.nodes.remove(&taken);
+                } else if folder(&taken) && taken != dotted {
                     return status(4);
                 }
                 let Some(node) = tree.nodes.remove(&dotted) else {
                     return status(2);
                 };
+                let inside = format!("{dotted}/");
+                let moved: Vec<String> = tree.nodes.keys().cloned().collect();
+                for old in moved.iter().filter(|k| k.starts_with(&inside)) {
+                    let node = tree.nodes.remove(old).unwrap();
+                    let new = format!("{to}/{}", &old[inside.len()..]);
+                    tree.nodes.insert(new, node);
+                }
                 let muted = tree.mute_rename.take();
                 if let Some((flag, Some(theirs))) = &muted {
                     tree.nodes.insert(to, Node::Link(theirs));

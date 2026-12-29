@@ -155,6 +155,16 @@ impl Job<'_> {
                 Some(Err(e)) => Some(e.message()),
                 None => None,
             };
+            let refused = match refused {
+                None if really.is_some() && self.windows => {
+                    match crate::sftp_ops::system_folder(&self.sftp, &at) {
+                        Ok(true) => Some(crate::sftp_ops::system_refused(&bytes)),
+                        Ok(false) => None,
+                        Err(e) => Some(e.message()),
+                    }
+                }
+                refused => refused,
+            };
             let planned = if let Some(why) = refused {
                 Err(Halt::Entry(why))
             } else if !usable(&bytes) {

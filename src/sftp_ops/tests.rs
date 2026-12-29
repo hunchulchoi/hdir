@@ -10,7 +10,7 @@ use crate::sftp_fake::{FakeFs, Node};
 use crate::testutil::{FakeCmd, ok, sftp_session};
 
 const HOME_MSG: &str = "삭제 거부: 원격 홈 디렉터리(또는 상위)는 지울 수 없음";
-const SYSTEM_MSG: &str = "시스템 폴더는 지울 수 없음";
+const SYSTEM_MSG: &str = "시스템 폴더나 그 안의 것은 지울 수 없음";
 const CHANGED_MSG: &str = "편집하는 동안 원격 파일이 바뀌어 교체하지 않음";
 const RESTORED_MSG: &str = "원격 파일 쓰기 실패, 원본을 복원함";
 
@@ -186,6 +186,39 @@ fn sftp_rename_of_the_case_alone_where_the_server_takes_both_for_one() {
     assert_eq!(e.text("/home/u/A"), "2");
 }
 
+/// `posix-rename` there deletes an empty folder that only changes its case.
+#[test]
+fn sftp_rename_of_the_case_alone_keeps_a_folder_on_windows() {
+    let e = win(&[
+        ("/C:/Users/u/empty", Node::Dir),
+        ("/C:/Users/u/full/x", file("x")),
+        ("/C:/Users/u/keep/k", file("k")),
+        ("/C:/Users/u/junc", Node::Junction("/C:/Users/u/keep")),
+    ]);
+    e.set(|t| t.folds = true);
+    for (old, new) in [("empty", "EMPTY"), ("full", "Full"), ("junc", "JUNC")] {
+        let from = p("/C:/Users/u").join(old);
+        remote_ops::rename(&e.s, &from, new).unwrap();
+        assert!(e.has(&format!("/C:/Users/u/{new}")), "{new}");
+        assert!(!e.has(&format!("/C:/Users/u/{old}")), "{old}");
+    }
+    assert_eq!(e.text("/C:/Users/u/Full/x"), "x");
+    assert_eq!(e.text("/C:/Users/u/keep/k"), "k");
+    assert!(!e.fs.paths().iter().any(|p| p.contains(".hdir-name-")));
+}
+
+#[test]
+fn sftp_rename_of_a_folders_case_that_fails_half_way_goes_back() {
+    let e = win(&[("/C:/Users/u/dir/x", file("x"))]);
+    e.set(|t| {
+        t.folds = true;
+        t.refuse_rename_to = Some("/C:/Users/u/DIR".into());
+    });
+    remote_ops::rename(&e.s, &p("/C:/Users/u/dir"), "DIR").unwrap_err();
+    assert_eq!(e.text("/C:/Users/u/dir/x"), "x");
+    assert!(!e.fs.paths().iter().any(|p| p.contains(".hdir-name-")));
+}
+
 #[test]
 fn sftp_rename_without_an_answer_looks_at_both_names() {
     let e = unix(&[("/home/u/a", file("1"))]);
@@ -306,6 +339,30 @@ fn sftp_delete_refuses_the_system_folders_of_a_windows_server() {
     delete(&e, "/C:/Users/other", &["f"]).unwrap();
 }
 
+/// What belongs to Windows itself is refused however deep it lies.
+#[test]
+fn sftp_delete_refuses_what_is_in_the_windows_folder() {
+    let e = win(&[
+        ("/C:/Windows/System32/drivers/etc/hosts", file("h")),
+        ("/C:/Windows/notepad.exe", file("n")),
+        ("/C:/Windows/Temp/old/x", file("t")),
+        ("/C:/Program Files/App/x", file("a")),
+    ]);
+    for (dir, name) in [
+        ("/C:/Windows", "System32"),
+        ("/C:/Windows", "notepad.exe"),
+        ("/C:/Windows", "Temp"),
+        ("/C:/WINDOWS/system32", "drivers"),
+        ("/C:/Windows/System32/drivers/etc", "hosts"),
+    ] {
+        let err = delete(&e, dir, &[name]).unwrap_err();
+        assert!(err.contains(SYSTEM_MSG), "{dir} {name}: {err}");
+    }
+    assert!(e.untouched());
+    delete(&e, "/C:/Windows/Temp", &["old"]).unwrap();
+    delete(&e, "/C:/Program Files", &["App"]).unwrap();
+}
+
 #[test]
 fn sftp_delete_of_a_folder_on_windows_needs_a_surely_plain_way() {
     let e = win(&[
@@ -406,7 +463,7 @@ fn sftp_delete_says_when_something_appears_meanwhile() {
     let e = unix(&[("/home/u/w/d/x", file("x"))]);
     e.set(|t| t.appears = Some("/home/u/w/d/late".into()));
     let err = delete(&e, "/home/u/w", &["d"]).unwrap_err();
-    assert!(err.contains('d'), "{err}");
+    assert!(err.starts_with("d: ") || err.contains(": d: "), "{err}");
     assert!(
         e.has("/home/u/w/d/late"),
         "what came later is not listed, so it stays"
@@ -563,6 +620,29 @@ fn sftp_save_touches_nothing_when_the_file_changed_during_the_upload() {
         assert_eq!(e.text("/home/u/f"), his);
         assert!(leftovers(&e).is_empty());
     }
+}
+
+/// Between the look at the old content and the write.
+#[test]
+fn sftp_save_touches_nothing_when_the_file_changed_once_it_was_read() {
+    for his in ["his", "old"] {
+        let e = unix(&[("/home/u/f", file("old"))]);
+        let copy = edited(&e, "/home/u/f", "mine");
+        e.set(|t| t.saves_after_read = Some(("/home/u/f".into(), his)));
+        assert_eq!(save(&e, "/home/u/f", &copy).unwrap_err(), CHANGED_MSG);
+        assert_eq!(e.text("/home/u/f"), his);
+        assert!(leftovers(&e).is_empty());
+    }
+}
+
+/// On Unix a removed file still takes what is written into it.
+#[test]
+fn sftp_save_of_a_file_removed_meanwhile_is_not_told_as_saved() {
+    let e = unix(&[("/home/u/f", file("old"))]);
+    let copy = edited(&e, "/home/u/f", "mine");
+    e.set(|t| t.removes_too = Some("/home/u/f".into()));
+    let err = save(&e, "/home/u/f", &copy).unwrap_err();
+    assert!(err.contains("지워지거나 이름이 바뀜"), "{err}");
 }
 
 /// A server that says it has `copy-data` and fails at it.

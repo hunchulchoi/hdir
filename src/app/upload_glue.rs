@@ -104,7 +104,14 @@ impl App {
                     "Edited: {name} (unchanged)"
                 ),
                 Ok(()) if d.unchanged => editor_status,
-                Ok(()) => crate::tr!("편집 완료: {name} (업로드됨)", "Edited: {name} (uploaded)"),
+                Ok(()) => {
+                    let told =
+                        crate::tr!("편집 완료: {name} (업로드됨)", "Edited: {name} (uploaded)");
+                    match crate::sftp_ops::take_note(&session, &remote) {
+                        Some(left) => format!("{told} · {left}"),
+                        None => told,
+                    }
+                }
                 Err(e) => {
                     let kept = d
                         .kept
@@ -203,18 +210,25 @@ impl App {
         let mut notes = std::mem::take(&mut self.failed_copies);
         let mut left = Vec::new();
         for u in &self.uploads {
+            // the file itself may be half written, and its old content here
+            let half = crate::sftp_ops::take_note(&u.session, &u.remote);
             if !u.abandon.swap(true, Ordering::SeqCst) {
-                left.push(fail_glue::unfinished_upload(
-                    &u.name, &u.session, &u.remote, &u.local,
-                ));
+                let mut failure =
+                    fail_glue::unfinished_upload(&u.name, &u.session, &u.remote, &u.local);
+                failure.details.extend(half.clone());
+                left.push(failure);
             }
+            let half = half.map_or(String::new(), |h| {
+                format!("\n  {}", crate::search_view::clean(&h))
+            });
             notes.push(crate::tr!(
-                "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
-                "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}",
+                "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}{}",
+                "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}{}",
                 crate::search_view::clean(&u.name),
                 crate::search_view::clean(&u.local.display().to_string()),
                 crate::search_view::clean(&u.session.target.host),
-                crate::search_view::clean(&u.remote.display().to_string())
+                crate::search_view::clean(&u.remote.display().to_string()),
+                half
             ));
         }
         for failure in &left {

@@ -8,6 +8,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::checksum::Sha256;
@@ -18,7 +19,7 @@ use crate::sftp::proto::{
 };
 use crate::sftp::{Handle, Sftp, SftpError};
 use crate::sftp_copy::{child, fold, holds_home, windows_can_hold};
-use crate::sftp_panel::{split, wire};
+use crate::sftp_panel::{Reading, split, wire};
 
 const TYPE: u32 = 0o170_000;
 const DIR: u32 = 0o040_000;
@@ -246,7 +247,8 @@ pub(crate) fn rename_with(
     on_panel(s, |sftp| {
         // something answers to the new name: only the very file, where the
         // server takes both spellings for one, may be renamed to it
-        let respell = look(sftp, &to, windows)?.is_some();
+        let there = look(sftp, &to, windows)?;
+        let respell = there.is_some();
         if respell {
             let alike = old != new && fold(old) == fold(new) && sftp.has(POSIX_RENAME);
             let only_old = alike && {
@@ -257,6 +259,12 @@ pub(crate) fn rename_with(
             if !only_old {
                 return Err(exists(new_name));
             }
+        }
+        // posix-rename of Windows' OpenSSH deletes an empty folder at the new
+        // name first, and that is the folder itself (docs/sftp.md, section 6)
+        let plain = there.is_some_and(|a| a.mode.is_some_and(|m| m & 0o170_000 == 0o100_000));
+        if respell && windows && !plain {
+            return over_another_name(sftp, dir, (&w_from, &w_to), cancel);
         }
         let done = match respell {
             true => sftp.posix_rename(&w_from, &w_to, cancel),
@@ -290,6 +298,40 @@ pub(crate) fn rename_with(
     Ok(as_path(to))
 }
 
+/// Rename a folder in `dir` in two steps that never replace anything.
+fn over_another_name(
+    sftp: &Sftp,
+    dir: &[u8],
+    (from, to): (&[u8], &[u8]),
+    cancel: &AtomicBool,
+) -> Result<(), Why> {
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let between = child(dir, format!(".hdir-name-{random:016x}").as_bytes());
+    let w_between = wire(&between, true);
+    let left_at = |why: SftpError| {
+        let (name, why) = (shown(&between), why.message());
+        Why::Text(crate::tr!(
+            "이름을 바꾸다 멈춤: 폴더가 {name}(으)로 남아 있을 수 있음: {why}",
+            "Stopped while renaming: the folder may be left as {name}: {why}"
+        ))
+    };
+    match sftp.rename(from, &w_between, cancel) {
+        Ok(()) => {}
+        Err(why @ SftpError::Unsure(_)) => return Err(left_at(why)),
+        Err(why) => return Err(why.into()),
+    }
+    match sftp.rename(&w_between, to, cancel) {
+        Ok(()) => Ok(()),
+        Err(why @ SftpError::Unsure(_)) => Err(left_at(why)),
+        Err(why) => match sftp.rename(&w_between, from, &AtomicBool::new(false)) {
+            Ok(()) => Err(why.into()),
+            Err(_) => Err(left_at(why)),
+        },
+    }
+}
+
 // ---- delete
 
 fn home_refused() -> String {
@@ -298,6 +340,14 @@ fn home_refused() -> String {
         "Delete refused: the remote home directory (or above) cannot be deleted",
     )
     .into()
+}
+
+pub(crate) fn system_refused(name: &[u8]) -> String {
+    let name = shown(name);
+    crate::tr!(
+        "삭제 거부: 시스템 폴더나 그 안의 것은 지울 수 없음 ({name})",
+        "Delete refused: a system folder, or what is in it, cannot be deleted ({name})"
+    )
 }
 
 fn swap_refused() -> String {
@@ -327,9 +377,11 @@ fn parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Whether `full`, on a Windows server, is a folder of the system.
-fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError> {
+pub(crate) fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError> {
     let parts: Vec<String> = parts(full).map(fold).collect();
     Ok(match parts.as_slice() {
+        // Windows' own, however deep, but for what lies in its Temp
+        [_, windows, rest @ ..] if windows == "windows" => rest.len() < 2 || rest[0] != "temp",
         [_, one] => SYSTEM.contains(&one.as_str()),
         [_, users, _] if users == "users" => {
             look(sftp, full, true)?.is_some_and(|a| kind(&a) != FILE)
@@ -383,11 +435,7 @@ fn check(
         }
         if windows {
             if system_folder(sftp, &full).map_err(why)? {
-                let name = shown(name);
-                return Err(crate::tr!(
-                    "삭제 거부: 시스템 폴더는 지울 수 없음 ({name})",
-                    "Delete refused: a system folder cannot be deleted ({name})"
-                ));
+                return Err(system_refused(name));
             }
             // (Windows would open another name than the one listed)
             let drive = parts(&full).next().is_some_and(|d| d.ends_with(b":"));
@@ -434,6 +482,8 @@ struct Walk<'a> {
     /// What could not be removed, and why; `failed` counts them all.
     reasons: Vec<String>,
     failed: usize,
+    /// Asked for, and no answer came: these may be gone.
+    unsure: usize,
 }
 
 impl Walk<'_> {
@@ -454,7 +504,10 @@ impl Walk<'_> {
                 self.note(at, &e.message());
                 Ok(false)
             }
-            e => Err(Stop(e)),
+            e => {
+                self.unsure += usize::from(matches!(e, SftpError::Unsure(_)));
+                Err(Stop(e))
+            }
         }
     }
 
@@ -635,21 +688,28 @@ pub fn delete(
     let windows = s.sftp_windows();
     let total = names.len();
     // `inside`: entries that went out of folders that are still there
-    let stopped_at = |gone: usize, inside: usize| {
+    let stopped_at = |gone: usize, inside: usize, unsure: usize| {
         let told = crate::tr!(
             "삭제를 취소함: {total}개 중 {gone}개 지움",
             "Delete cancelled: {gone} of {total} deleted"
         );
-        match inside {
+        let told = match inside {
             0 => told,
             _ => crate::tr!(
                 "{told} (폴더 안에서는 {inside}개 지움)",
                 "{told} ({inside} inside folders)"
             ),
+        };
+        match unsure {
+            0 => told,
+            _ => crate::tr!(
+                "{told} · 답이 오지 않은 {unsure}개는 지워졌을 수 있음",
+                "{told} · {unsure} without an answer may be gone, too"
+            ),
         }
     };
     check(s, &conn, &base, &names, cancel).map_err(|why| match cancel.load(Ordering::SeqCst) {
-        true => stopped_at(0, 0),
+        true => stopped_at(0, 0, 0),
         false => why,
     })?;
     let mut walk = Walk {
@@ -659,6 +719,7 @@ pub fn delete(
         removed: 0,
         reasons: Vec::new(),
         failed: 0,
+        unsure: 0,
     };
     let (mut gone, mut inside) = (0, 0);
     let mut stopped = None;
@@ -675,7 +736,7 @@ pub fn delete(
         }
     }
     if cancel.load(Ordering::SeqCst) && stopped.is_some() {
-        return Err(stopped_at(gone, inside));
+        return Err(stopped_at(gone, inside, walk.unsure));
     }
     if let Some(e) = &stopped {
         walk.reasons.insert(0, s.sftp_why(e));
@@ -869,6 +930,29 @@ fn said(why: Why) -> String {
     }
 }
 
+/// What there is to say about a save beside its result, by session and file:
+/// where both contents are while the file itself is being written, and what
+/// could not be cleaned up after it.
+static NOTES: Mutex<Vec<(usize, PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn note(s: &RemoteSession, remote: &Path, text: Option<String>) {
+    let _ = take_note(s, remote);
+    if let Some(text) = text {
+        let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.push((std::ptr::from_ref(s) as usize, remote.to_path_buf(), text));
+    }
+}
+
+/// The note about the save of `remote`, once.
+pub(crate) fn take_note(s: &RemoteSession, remote: &Path) -> Option<String> {
+    let session = std::ptr::from_ref(s) as usize;
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = notes
+        .iter()
+        .position(|(of, path, _)| *of == session && path == remote)?;
+    Some(notes.swap_remove(at).2)
+}
+
 /// Write `local` into the file `remote` itself, so that it stays the same
 /// file (hard links, access rules, owner): only after the new content is
 /// whole beside it, and only when the file still reads as `expect` says.
@@ -908,17 +992,6 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
         .open(&kept_at)
         .map_err(here)?;
     let at = wire(&real, windows);
-    let old_size = {
-        let message = |e: crate::sftp_panel::NotRead| e.message(s);
-        let file = crate::sftp_panel::open_file(sftp, &at, &never).map_err(message)?;
-        let size = file.size.ok_or_else(changed)?;
-        file.copy(size, &mut old, &never).map_err(message)?
-    };
-    let sum = hash(&mut old).map_err(here)?;
-    if expect.rsplit(|&b| b == b' ').next() != Some(sum.as_bytes()) {
-        return Err(changed());
-    }
-
     let flags = OpenFlags {
         read: true,
         write: true,
@@ -931,7 +1004,18 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
             "Cannot write the remote file (nothing was changed): {e}"
         )
     })?;
+    // (its size and time from before it is read: what changes later shows)
     let as_read = sftp.fstat(&target, &never).map_err(why)?;
+    let size_read = as_read.size.filter(|_| kind(&as_read) == FILE);
+    let reading = Reading::of(sftp, target, as_read.size);
+    let old_size = reading
+        .copy(size_read.ok_or_else(changed)?, &mut old, &never)
+        .map_err(|e| e.message(s))?;
+    let target = reading.into_handle().ok_or_else(changed)?;
+    let sum = hash(&mut old).map_err(here)?;
+    if expect.rsplit(|&b| b == b' ').next() != Some(sum.as_bytes()) {
+        return Err(changed());
+    }
 
     let random = std::collections::hash_map::RandomState::new()
         .build_hasher()
@@ -977,6 +1061,15 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
         ));
     }
 
+    let (part_at, old_at) = (shown(&part), kept_at.display().to_string());
+    note(
+        s,
+        remote,
+        Some(crate::tr!(
+            "원격 파일은 덜 쓴 상태일 수 있음 · 새 내용: 서버의 {part_at} · 원래 내용의 사본: {old_at}",
+            "The remote file may be half written · the new content: {part_at} on the server · copy of the old content: {old_at}"
+        )),
+    );
     let written = (|| {
         let copied = sftp.has(COPY_DATA) && size > 0 && {
             let request = Request::CopyData {
@@ -1004,10 +1097,10 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
             if restored.is_err() {
                 // both are kept: the new content there, the old one here
                 let _ = kept.keep();
-                let (part, old) = (shown(&part), kept_at.display());
+                note(s, remote, None);
                 return Err(crate::tr!(
-                    "원격 파일 쓰기와 복원 실패, 새 내용은 서버의 {part}에 남음 (원본 사본: {old}, {e})",
-                    "Remote write and restore failed, the new content is left in {part} on the server (copy of the original: {old}, {e})"
+                    "원격 파일 쓰기와 복원 실패, 새 내용은 서버의 {part_at}에 남음 (원본 사본: {old_at}, {e})",
+                    "Remote write and restore failed, the new content is left in {part_at} on the server (copy of the original: {old_at}, {e})"
                 ));
             }
             Err(crate::tr!(
@@ -1017,9 +1110,30 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
         }
     };
     let _ = sftp.close(beside, &never);
-    let _ = sftp.remove(&w_part, &never);
+    let left = sftp.remove(&w_part, &never).err().map(|_| {
+        crate::tr!(
+            "서버에 임시 파일이 남음: {part_at}",
+            "a temporary file is left on the server: {part_at}"
+        )
+    });
     let _ = sftp.close(target, &never);
-    done
+    note(s, remote, None);
+    match (done, left) {
+        (Ok(()), left) => {
+            // what is written into a removed file is lost with it
+            if matches!(look(sftp, &real, windows), Ok(None)) {
+                return Err(crate::i18n::t(
+                    "저장하는 동안 원격 파일이 지워지거나 이름이 바뀜",
+                    "The remote file was removed or renamed while it was saved",
+                )
+                .into());
+            }
+            note(s, remote, left);
+            Ok(())
+        }
+        (Err(e), Some(left)) => Err(format!("{e} · {left}")),
+        (done, None) => done,
+    }
 }
 
 #[cfg(test)]

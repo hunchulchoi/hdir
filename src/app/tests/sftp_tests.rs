@@ -444,6 +444,9 @@ fn sftp_f7_new_file_rename_and_their_undo() {
         "{:?}",
         app.status
     );
+    ctrl_z(&mut app);
+    settle_loads(&mut app);
+    assert!(fs.node("/srv/a 'b'.txt").is_none(), "{:?}", app.status);
 }
 
 #[test]
@@ -479,8 +482,58 @@ fn sftp_delete_is_stopped_by_esc() {
     assert_eq!(app.status.as_deref(), Some("취소 중…"));
     settle_loads(&mut app);
     let status = app.status.clone().unwrap_or_default();
-    assert!(status.starts_with("삭제를 취소함"), "{status}");
+    assert_eq!(
+        status,
+        "삭제를 취소함: 1개 중 0개 지움 · 답이 오지 않은 1개는 지워졌을 수 있음"
+    );
     assert!(app.dialog.is_none(), "a cancel is no failure");
+}
+
+/// F4 on `/srv/f.txt` with a new content, and the save begun.
+#[cfg(unix)]
+fn saving(app: &mut App) {
+    app.editor_vars = (None, Some("ed".into()));
+    super::ssh_panels::edit_with(app, Some("edited here"));
+    on(app, "f.txt");
+    press(app, KeyCode::F(4));
+    settle_loads(app);
+    app.run_edit(|f| Ok(f()));
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_save_that_leaves_its_upload_behind_names_it() {
+    let (_t, mut app, fs) = writing();
+    fs.tree.lock().unwrap().keeps = Some(".hdir-edit-");
+    saving(&mut app);
+    super::ssh_panels::wait_uploads(&mut app);
+    assert_eq!(fs.file("/srv/f.txt"), Some(b"edited here".to_vec()));
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.starts_with("편집 완료: f.txt"), "{status}");
+    assert!(status.contains("/srv/.hdir-edit-"), "{status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_quitting_during_a_save_names_the_old_and_the_new_content() {
+    let (_t, mut app, fs) = writing();
+    // (the first goes beside the file, the second into it)
+    fs.tree.lock().unwrap().hang_write = Some(1);
+    saving(&mut app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs.tree.lock().unwrap().writes < 2 {
+        assert!(Instant::now() < deadline, "never written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut out = Vec::new();
+    assert!(!app.quit_uploads(Duration::from_millis(30), &mut || None, &mut out));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("덜 쓴 상태일 수 있음"), "{text}");
+    assert!(text.contains("/srv/.hdir-edit-"), "{text}");
+    let old = text.split("원래 내용의 사본: ").nth(1).expect(&text);
+    let old = Path::new(old.lines().next().unwrap());
+    assert_eq!(std::fs::read(old).unwrap(), b"plain");
+    std::fs::remove_dir_all(old.parent().unwrap()).unwrap();
 }
 
 #[cfg(unix)]
