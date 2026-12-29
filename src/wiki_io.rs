@@ -668,6 +668,41 @@ pub(crate) fn wiki_heir_for(euid: u32, folder_uid: u32, folder_gid: u32) -> Opti
     (euid == 0 && folder_uid != 0).then_some((folder_uid, folder_gid))
 }
 
+/// Ownership rule for local wiki page writes when run as root:
+/// - existing page: preserve its own `(uid, gid)` (even if different from folder)
+/// - new page: inherit non-root folder's `(uid, gid)`
+#[cfg(unix)]
+pub(crate) fn local_page_owner_for(
+    euid: u32,
+    existing: Option<(u32, u32)>,
+    folder: (u32, u32),
+) -> Option<(u32, u32)> {
+    if euid != 0 {
+        return None;
+    }
+    match existing {
+        Some(owner) => Some(owner),
+        None => (folder.0 != 0).then_some(folder),
+    }
+}
+
+/// True when running as root and `path` is owned by root (e.g. a draft in
+/// `/tmp`), so messages can tell the user it is root's `0600` file.
+pub(crate) fn is_root_owned_draft(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        euid == 0 && fs::symlink_metadata(path).is_ok_and(|m| m.uid() == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// True when `part` is a reserved Windows device name (with or without an
 /// extension), including `CONIN$`, `CONOUT$`, and `COM`/`LPT` with ASCII or
 /// superscript digits (`¹`, `²`, `³`).
@@ -1710,6 +1745,7 @@ pub fn local_wiki_write(
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                #[cfg(unix)]
                 let heir = crate::platform::Heir::of(cur.parent().unwrap_or(&canon_root));
                 fs::create_dir(&cur).map_err(|e| {
                     WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
@@ -1739,6 +1775,8 @@ pub fn local_wiki_write(
     }
 
     let target = actual_dir.join(&base);
+    #[cfg(unix)]
+    let mut existing_owner: Option<(u32, u32)> = None;
     match fs::symlink_metadata(&target) {
         Ok(m) if is_link_or_reparse(&m) => {
             return Err(WikiWriteError::Unsafe(
@@ -1763,7 +1801,7 @@ pub fn local_wiki_write(
                 t("일반 파일이 아닙니다.", "Target is not a regular file.").to_string(),
             ));
         }
-        Ok(_) => {
+        Ok(m) => {
             if matches!(expect, WikiStamp::MustNotExist) {
                 return Err(WikiWriteError::Conflict(
                     t(
@@ -1773,6 +1811,13 @@ pub fn local_wiki_write(
                     .to_string(),
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                existing_owner = Some((m.uid(), m.gid()));
+            }
+            #[cfg(not(unix))]
+            let _ = m;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if matches!(expect, WikiStamp::Existing(_)) {
@@ -1793,7 +1838,18 @@ pub fn local_wiki_write(
     }
 
     // Create private temp file in the same directory using `create_new(true)`.
-    let dir_heir = crate::platform::Heir::of(&actual_dir);
+    // When root edits an existing page, preserve the page's own owner/group;
+    // when root creates a new page, inherit the folder's owner/group via Heir.
+    #[cfg(unix)]
+    let page_owner: Option<(u32, u32)> = {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let folder_owner = fs::metadata(&actual_dir)
+            .map(|m| (m.uid(), m.gid()))
+            .unwrap_or((0, 0));
+        local_page_owner_for(euid, existing_owner, folder_owner)
+    };
     let mut tmp_path = None;
     let pid = std::process::id();
     for attempt in 0..64u32 {
@@ -1807,7 +1863,10 @@ pub fn local_wiki_write(
         }
         match opts.open(&candidate) {
             Ok(mut f) => {
-                dir_heir.give(&f);
+                #[cfg(unix)]
+                if let Some((uid, gid)) = page_owner {
+                    let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));
+                }
                 if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     let _ = fs::remove_file(&candidate);
                     return Err(WikiWriteError::Other(crate::dialog::clean(&e.to_string())));

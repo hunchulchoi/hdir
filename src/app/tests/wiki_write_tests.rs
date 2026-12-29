@@ -770,7 +770,7 @@ fn hdir_gui_edit_work_runs_wiki_editor_in_box_and_leader_has_a_e_d() {
 #[cfg(unix)]
 #[test]
 fn wiki_heir_for_parameterized_uid_inherits_user_owner_only_when_root() {
-    use crate::wiki_io::wiki_heir_for;
+    use crate::wiki_io::{local_page_owner_for, wiki_heir_for};
     // Root (euid 0) inside a non-root user's folder (uid 501, gid 20): inherits user.
     assert_eq!(wiki_heir_for(0, 501, 20), Some((501, 20)));
     // Root inside a root-owned folder (/tmp, uid 0): stays root (None).
@@ -778,4 +778,339 @@ fn wiki_heir_for_parameterized_uid_inherits_user_owner_only_when_root() {
     // Normal user (euid 501) inside any folder: never attempts chown (None).
     assert_eq!(wiki_heir_for(501, 501, 20), None);
     assert_eq!(wiki_heir_for(501, 502, 20), None);
+
+    // Review point 10: root editing an EXISTING page preserves ITS owner/group,
+    // not the folder's; root creating a NEW page inherits the folder's owner/group.
+    assert_eq!(
+        local_page_owner_for(0, Some((1001, 1002)), (501, 20)),
+        Some((1001, 1002))
+    );
+    assert_eq!(local_page_owner_for(0, None, (501, 20)), Some((501, 20)));
+    assert_eq!(local_page_owner_for(0, None, (0, 0)), None);
+    assert_eq!(
+        local_page_owner_for(501, Some((1001, 1002)), (501, 20)),
+        None
+    );
+}
+
+#[test]
+fn review_1_delete_inherited_page_warns_about_parent_and_names_both_folders() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("parent_dir");
+    let child = parent.join("child_dir");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &parent, "# Parent\n");
+
+    let mut app = setup_local_wiki_app(&child, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    app.handle_key(key_char('d'));
+    tick_until(&mut app, "delete dialog opens", |a| a.dialog.is_some());
+
+    let dialog_text = format!("{:?}", app.dialog.as_ref().unwrap().0);
+    assert!(
+        dialog_text.contains("상위 폴더의 문서") || dialog_text.contains("parent folder"),
+        "inherited delete dialog must warn about parent folder: {dialog_text}"
+    );
+    assert!(
+        dialog_text.contains("parent_dir") && dialog_text.contains("child_dir"),
+        "inherited delete dialog must name both parent and child folders: {dialog_text}"
+    );
+}
+
+#[test]
+fn review_2_save_while_scanning_does_not_replace_index_with_single_page() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("cur");
+    let other = tmp.path().join("other");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &other, "# Other\n");
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    let (scope, _) = app.panel_wiki_scope(0).unwrap();
+
+    app.editor_runner = Arc::new(|argv| {
+        let p = PathBuf::from(argv.last().unwrap());
+        fs::write(&p, "# New Cur\n").unwrap();
+        Ok(())
+    });
+    app.handle_key(key_char('a'));
+    tick_until(&mut app, "add prepares", App::has_pending_edit);
+
+    // Simulate that the scope is currently Scanning when the save completes.
+    app.wiki.scopes.insert(
+        scope.clone(),
+        crate::app::wiki_glue::ScopeState::Scanning {
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        },
+    );
+    app.run_edit(|f| Ok(f()));
+    tick_until(&mut app, "save finishes", |a| !a.has_wiki_writes());
+
+    // Must NOT have fabricated a 1-page Ready index overwriting Scanning!
+    if let Some(crate::app::wiki_glue::ScopeState::Ready { index, .. }) =
+        app.wiki.scopes.get(&scope)
+    {
+        assert!(
+            index.len() >= 2,
+            "must not replace Scanning with a 1-page Ready index (got len={})",
+            index.len()
+        );
+    }
+}
+
+#[test]
+fn review_3_edit_while_scanning_says_still_loading_and_does_not_start_new_page() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("proj");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&wiki_dir).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    let (scope, _) = app.panel_wiki_scope(0).unwrap();
+    app.wiki.scopes.insert(
+        scope,
+        crate::app::wiki_glue::ScopeState::Scanning {
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        },
+    );
+
+    app.handle_key(key_char('e'));
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = app.tick();
+    assert!(
+        !app.has_pending_edit() && app.wiki.preparing.is_empty(),
+        "e while Scanning must not start a new page"
+    );
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("불러오는 중") || status.contains("loading"),
+        "e while Scanning must say still loading: {status}"
+    );
+}
+
+#[test]
+fn review_4_second_edit_refused_while_preparing_and_reset_drops_late_draft() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("proj");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &folder, "# Page\n");
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+
+    // Start edit, then immediately reset_wiki() before tick_wiki drains EditReady.
+    app.handle_key(key_char('e'));
+    app.reset_wiki();
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = app.tick();
+
+    assert!(
+        !app.has_pending_edit(),
+        "EditReady from before reset() must be dropped"
+    );
+    assert!(
+        find_draft_files(&draft_dir).is_empty(),
+        "untouched draft from stale generation must be cleaned up"
+    );
+}
+
+#[test]
+fn review_5_closing_wiki_while_preparing_cancels_edit_and_cleans_draft() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("proj");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &folder, "# Page\n");
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    app.handle_key(key_char('e'));
+    // Close wiki window while prepare worker runs.
+    app.close_wiki();
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = app.tick();
+
+    assert!(
+        !app.has_pending_edit(),
+        "editor must not open after wiki window was closed"
+    );
+    assert!(
+        find_draft_files(&draft_dir).is_empty(),
+        "untouched draft must be cleaned when edit is cancelled on close"
+    );
+}
+
+#[test]
+fn review_7_quit_reports_waiting_and_active_edit_drafts() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("proj");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &folder, "# Page\n");
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    app.handle_key(key_char('e'));
+    tick_until(&mut app, "edit prepares", App::has_pending_edit);
+    let drafts = find_draft_files(&draft_dir);
+    assert_eq!(drafts.len(), 1);
+
+    // Quit while edit is still waiting (never ran editor).
+    let mut err = Vec::new();
+    let ok = app.quit_uploads(Duration::from_millis(30), &mut || None, &mut err);
+    let err_text = String::from_utf8_lossy(&err);
+    assert!(!ok, "quitting with waiting wiki draft must report it");
+    assert!(
+        err_text.contains(&drafts[0].display().to_string()),
+        "quit report must name waiting draft path: {err_text}"
+    );
+    assert!(drafts[0].exists(), "waiting draft must survive quit");
+}
+
+#[test]
+fn review_8_wiki_target_busy_matches_across_reconnect_new_session_id() {
+    let draft_tmp = TempDir::new().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let _guard = gate.lock().unwrap();
+
+    let mut pages = std::collections::HashMap::new();
+    pages.insert("pages/etc/a.md".into(), b"# Page A\n".to_vec());
+    let cmd = Arc::new(RemoteWikiFake {
+        calls: Mutex::new(Vec::new()),
+        write_gate: Some(Arc::clone(&gate)),
+        toc: b"./pages/etc/a.md\0".to_vec(),
+        pages: Mutex::new(pages),
+    });
+    let (mut app, _) = make_remote_wiki_app(Arc::clone(&cmd), draft_tmp.path());
+
+    app.editor_runner = Arc::new(|argv| {
+        let p = PathBuf::from(argv.last().unwrap());
+        fs::write(&p, "# Edited\n").unwrap();
+        Ok(())
+    });
+    app.handle_key(key_char('e'));
+    tick_until(&mut app, "remote edit prepares", App::has_pending_edit);
+    app.run_edit(|f| Ok(f()));
+    assert!(app.has_wiki_writes());
+
+    // Simulate reconnect: brand new RemoteSession with a different session_id for the same host!
+    let sess2 = Arc::new(RemoteSession::new(
+        "srv-alias".into(),
+        SshTarget {
+            host: "srv.example".into(),
+            port: None,
+            control_path: PathBuf::new(),
+        },
+        RemoteOs::Linux,
+        ScpMode::Legacy,
+        Arc::clone(&cmd) as Arc<dyn Cmd>,
+    ));
+    let new_scope = crate::app::wiki_glue::WikiScopeKey::Remote {
+        session_id: sess2.id,
+        server_name: "srv-alias".into(),
+        wiki_dir: PathBuf::from("/srv/wiki"),
+    };
+    assert!(
+        app.wiki_target_busy(&new_scope, Some(&sess2), Path::new("pages/etc/a.md")),
+        "wiki_target_busy must match across reconnect (new session_id) for same host/port/wiki_dir"
+    );
+}
+
+#[test]
+fn review_9_delete_does_not_unpin_other_servers_same_rel_file() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("same");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    write_local_page(&wiki_dir, &folder, "# Local\n");
+
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    let canon = fs::canonicalize(&folder).unwrap();
+    let rel = folder_to_rel(&canon, cfg!(windows)).unwrap();
+
+    // Pin a page with the SAME rel_file belonging to ANOTHER scope (e.g. a remote server).
+    let other_scope = crate::app::wiki_glue::WikiScopeKey::Remote {
+        session_id: 9999,
+        server_name: "other-srv".into(),
+        wiki_dir: PathBuf::from("/srv/wiki"),
+    };
+    app.wiki_win
+        .as_mut()
+        .unwrap()
+        .pin_page(crate::wiki::WikiEntry {
+            folder: canon.clone(),
+            rel_file: rel.clone(),
+        });
+    app.wiki.pinned_scope = Some(crate::app::wiki_glue::PinnedScope::new_for_test(
+        other_scope,
+        "other-srv".into(),
+    ));
+
+    // Now delete the LOCAL page with the same rel_file via TOC tab.
+    let entry = crate::wiki::WikiEntry {
+        folder: canon,
+        rel_file: rel,
+    };
+    app.start_wiki_delete_entry(entry);
+    tick_until(&mut app, "local delete dialog opens", |a| {
+        a.dialog.is_some()
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 30));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    tick_until(&mut app, "local delete finishes", |a| !a.has_wiki_writes());
+
+    // The pinned page from `other-srv` must STILL be pinned!
+    assert!(
+        app.wiki_win.as_ref().unwrap().pinned.is_some(),
+        "deleting local page must NOT unpin another server's page with the same rel_file"
+    );
+}
+
+#[test]
+fn review_12_leader_wiki_menu_has_open_action_and_dims_e_on_no_page() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("empty_folder");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&wiki_dir).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+
+    let app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    let leader = crate::leader::Leader::default();
+    let menu = leader.menu_for(Context::Wiki).expect("wiki leader menu");
+    let has_open = menu.items.iter().any(|i| {
+        matches!(
+            i.node,
+            crate::leader::Node::Cmd(crate::leader::Cmd::Action(Action::Enter))
+        )
+    });
+    assert!(
+        has_open,
+        "wiki leader menu must include an Open (Enter) entry"
+    );
+
+    let why_e = app.wiki_why_not(crate::leader::Cmd::Key(4));
+    assert!(
+        why_e.is_some(),
+        "e must be dimmed on NoPage with a hint to press a"
+    );
 }

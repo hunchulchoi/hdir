@@ -1293,6 +1293,7 @@ fn wiki_menu() -> Group {
         fk(7, "추가", "Add"),
         fk(8, "삭제", "Delete"),
         f('0', A::Quit, "닫기", "Close"),
+        named('v', A::Enter, "열기", "Open"),
         kk('a', 7, "추가", "Add"),
         kk('e', 4, "편집", "Edit"),
         kk('d', 8, "삭제", "Delete"),

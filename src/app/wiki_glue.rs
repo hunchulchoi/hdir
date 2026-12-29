@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub(super) use super::wiki_write_glue::{
-    WaitingWikiEdit, WikiDeleteTarget, WikiPrepMsg, WikiWriteOp,
+    ActiveWikiDraft, WaitingWikiEdit, WikiDeleteTarget, WikiPrepMsg, WikiTargetId, WikiWriteOp,
 };
 use super::*;
 use crate::session::RemoteSession;
@@ -204,6 +204,7 @@ pub(crate) enum WikiMsg {
     Scanned {
         generation: u64,
         scope: WikiScopeKey,
+        scan_mutation_rev: u64,
         outcome: ScanOutcome,
     },
     Read {
@@ -268,6 +269,17 @@ pub(super) struct PinnedScope {
     remote_id: Option<(String, String, Option<u16>)>,
 }
 
+#[cfg(test)]
+impl PinnedScope {
+    pub(crate) fn new_for_test(scope: WikiScopeKey, label: String) -> Self {
+        Self {
+            scope,
+            label,
+            remote_id: None,
+        }
+    }
+}
+
 pub(super) enum PinRemoteState {
     Live(WikiScopeKey, Arc<RemoteSession>),
     Disconnected,
@@ -313,10 +325,14 @@ pub(crate) struct WikiState {
     rx: Receiver<WikiMsg>,
     pub(super) prep_tx: Sender<WikiPrepMsg>,
     pub(super) prep_rx: Receiver<WikiPrepMsg>,
-    pub(super) preparing: HashMap<(WikiScopeKey, PathBuf), Arc<AtomicBool>>,
-    pub(super) active_edit: Option<(WikiScopeKey, PathBuf)>,
+    pub(super) preparing: HashMap<WikiTargetId, Arc<AtomicBool>>,
+    pub(super) active_edit: Option<WikiTargetId>,
+    pub(super) active_edit_draft: Option<ActiveWikiDraft>,
     pub(super) writes: Vec<WikiWriteOp>,
     pub(super) next_write_id: u64,
+    /// Per-scope mutation counter incremented on every wiki save or delete so a
+    /// scan started before the mutation knows to re-scan once it finishes.
+    pub(super) mutation_rev: HashMap<WikiScopeKey, u64>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
     pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>, Instant)>,
     pub(crate) live_local_scanners: Arc<AtomicUsize>,
@@ -362,8 +378,10 @@ impl Default for WikiState {
             prep_rx,
             preparing: HashMap::new(),
             active_edit: None,
+            active_edit_draft: None,
             writes: Vec::new(),
             next_write_id: 1,
+            mutation_rev: HashMap::new(),
             scopes: HashMap::new(),
             in_flight: HashMap::new(),
             live_local_scanners: Arc::new(AtomicUsize::new(0)),
@@ -764,6 +782,7 @@ impl App {
                 WikiMsg::Scanned {
                     generation,
                     scope,
+                    scan_mutation_rev,
                     outcome,
                 } => {
                     if generation != self.wiki.generation {
@@ -774,6 +793,9 @@ impl App {
                         self.wiki.scopes.remove(&scope);
                         continue;
                     }
+                    let mutated_meanwhile =
+                        self.wiki.mutation_rev.get(&scope).copied().unwrap_or(0)
+                            > scan_mutation_rev;
                     match outcome {
                         ScanOutcome::Ready(index) => {
                             let list_changed = match self.wiki.scopes.get(&scope) {
@@ -786,7 +808,7 @@ impl App {
                             let rev = self.wiki.next_toc_rev;
                             self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
                             self.wiki.scopes.insert(
-                                scope,
+                                scope.clone(),
                                 ScopeState::Ready {
                                     index,
                                     rev,
@@ -811,7 +833,7 @@ impl App {
                             }
                             _ => {
                                 self.wiki.scopes.insert(
-                                    scope,
+                                    scope.clone(),
                                     ScopeState::Denied {
                                         reason,
                                         at: now,
@@ -820,6 +842,10 @@ impl App {
                                 );
                             }
                         },
+                    }
+                    if mutated_meanwhile {
+                        let sess = self.session_for_wiki_scope(&scope);
+                        self.start_wiki_scan(scope, sess);
                     }
                     changed = true;
                 }
@@ -1134,7 +1160,26 @@ impl App {
         changed
     }
 
-    fn start_wiki_scan(&mut self, scope: WikiScopeKey, session: Option<Arc<RemoteSession>>) {
+    pub(super) fn session_for_wiki_scope(
+        &self,
+        scope: &WikiScopeKey,
+    ) -> Option<Arc<RemoteSession>> {
+        let WikiScopeKey::Remote { session_id, .. } = scope else {
+            return None;
+        };
+        self.panels.iter().find_map(|p| {
+            p.location
+                .session()
+                .filter(|s| s.id == *session_id && s.is_alive())
+                .cloned()
+        })
+    }
+
+    pub(super) fn start_wiki_scan(
+        &mut self,
+        scope: WikiScopeKey,
+        session: Option<Arc<RemoteSession>>,
+    ) {
         if self
             .wiki
             .scopes
@@ -1151,6 +1196,7 @@ impl App {
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
         let generation = self.wiki.generation;
+        let scan_mutation_rev = self.wiki.mutation_rev.get(&scope).copied().unwrap_or(0);
         let scope_worker = scope.clone();
         let local_scanner = Arc::clone(&self.wiki.local_scanner);
         let started = std::thread::Builder::new()
@@ -1170,6 +1216,7 @@ impl App {
                     let _ = tx.send(WikiMsg::Scanned {
                         generation,
                         scope: scope_worker,
+                        scan_mutation_rev,
                         outcome,
                     });
                 }

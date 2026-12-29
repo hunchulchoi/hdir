@@ -1,23 +1,28 @@
 //! HDIR-498 part 2: wiki add (`a`), edit (`e`), and delete (`d`) orchestration.
 //!
 //! Invariants:
-//! - Every read, draft creation, write, and delete runs on a background worker.
-//! - A second save or delete of the same `(WikiScopeKey, rel_file)` while one
-//!   is preparing, editing, saving, or deleting is refused.
-//! - Drafts are created persistently (`create_wiki_draft` / `create_wiki_draft_in`
-//!   with `TempDir::keep()`) BEFORE the editor opens, are deleted ONLY after a
-//!   confirmed save (when not abandoned) or confirmed unchanged, and survive
-//!   editor errors, conflicts, disconnects, and quitting.
-//! - Quitting, updates, and F4 on the same remote wiki file are guarded via
-//!   `blockers()`, `cut_short_lines()`, `saving_in()`, and `finish_uploads()`.
+//! - Every read, draft creation, Markdown parse, write, and delete runs on a
+//!   background worker.
+//! - Target identity uses `(machine, wiki_dir, rel_file)` via `servers::machine`
+//!   (never `session_id`), so reconnects and server aliases never bypass the
+//!   duplicate-operation guard.
+//! - Only one edit preparation or waiting edit is allowed at a time; stale
+//!   preparations from before `reset()` or after closing/moving away are
+//!   dropped and their untouched drafts cleaned up.
+//! - Drafts are created persistently (`TempDir::keep()`) BEFORE the editor
+//!   opens, and a single atomic `compare_exchange` decides between worker
+//!   deletion-on-save vs quit-time preservation-and-reporting.
 //! - Delete always uses `Dialog::danger_choice` with Cancel default and settle
-//!   time, captures the exact target in `PendingAction::WikiDelete`, warns
-//!   "for good" on servers, and goes through `self.trash` locally.
+//!   time, captures the exact target (including `inherited_from` and
+//!   `current_folder`) in `PendingAction::WikiDelete`, warns clearly when
+//!   deleting a parent folder's page or deleting permanently on a server, and
+//!   goes through `self.trash` locally.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use super::*;
 use crate::checksum::Sha256;
@@ -29,30 +34,69 @@ use crate::vfs::Location;
 use crate::wiki::{MatchKind, WikiDoc, WikiEntry, folder_to_rel};
 use crate::wiki_io::{
     WikiStamp, WikiWriteError, admin_mkdir_hint, create_wiki_draft, create_wiki_draft_in,
-    delete_remote, ensure_default_local_wiki_dir, local_wiki_delete, local_wiki_read_for_edit,
-    local_wiki_write, read_remote_for_edit, validate_wiki_write_bytes, write_remote,
+    delete_remote, ensure_default_local_wiki_dir, is_root_owned_draft, local_wiki_delete,
+    local_wiki_read_for_edit, local_wiki_write, read_remote_for_edit, validate_wiki_write_bytes,
+    write_remote,
 };
 use crate::wiki_view::WikiTab;
 
 use super::wiki_glue::{PinRemoteState, ScopeState, WikiScopeKey};
+
+/// Atomic state shared between a save worker and `finish_wiki_writes_notes`
+/// so either the worker deletes the draft on save OR quit keeps and reports it
+/// — never both, and never a false "interrupted" after a real save.
+const SAVE_STATE_RUNNING: u8 = 0;
+const SAVE_STATE_SAVED: u8 = 1;
+const SAVE_STATE_ABANDONED: u8 = 2;
+
+/// Session-independent wiki location identity (`servers::machine` for remote).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WikiMachineKey {
+    Local(PathBuf),
+    Remote {
+        machine: (String, u16),
+        wiki_dir: PathBuf,
+    },
+}
+
+/// Session-independent target key for duplicate-operation detection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WikiTargetId {
+    pub(super) machine: WikiMachineKey,
+    pub(super) rel_file: PathBuf,
+}
 
 /// Exact target captured when the delete confirmation dialog opens so moving
 /// the panel or changing selection/pin never deletes a different page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WikiDeleteTarget {
     pub(super) scope: WikiScopeKey,
+    pub(super) target_id: WikiTargetId,
     pub(super) session: Option<Arc<RemoteSession>>,
     pub(super) wiki_dir: PathBuf,
     pub(super) folder: PathBuf,
     pub(super) rel_file: PathBuf,
     pub(super) scope_label: String,
     pub(super) stamp: Vec<u8>,
+    /// Set when deleting an inherited parent folder's page from Body.
+    pub(super) inherited_from: Option<PathBuf>,
+    /// Panel folder at the moment `d` was pressed (shown beside `inherited_from`).
+    pub(super) current_folder: PathBuf,
+}
+
+/// Metadata of a draft currently open in the external editor (for quit/SIGHUP reporting).
+pub(super) struct ActiveWikiDraft {
+    pub(super) folder: PathBuf,
+    pub(super) rel_file: PathBuf,
+    pub(super) scope_label: String,
+    pub(super) draft_file: PathBuf,
 }
 
 /// Prepared wiki edit waiting for `App::edit_work()` (works in TUI and `hdir-gui`).
 pub(super) struct WaitingWikiEdit {
     pub(super) ticket: u64,
     pub(super) scope: WikiScopeKey,
+    pub(super) target_id: WikiTargetId,
     pub(super) session: Option<Arc<RemoteSession>>,
     pub(super) wiki_dir: PathBuf,
     pub(super) folder: PathBuf,
@@ -60,6 +104,10 @@ pub(super) struct WaitingWikiEdit {
     pub(super) scope_label: String,
     /// Set when editing an inherited parent folder's page.
     pub(super) inherited_from: Option<PathBuf>,
+    /// Context where the edit was requested (`clear_for` guard).
+    pub(super) asked_panel: usize,
+    pub(super) asked_cwd: PathBuf,
+    pub(super) asked_pinned: Option<PathBuf>,
     pub(super) stamp: WikiStamp,
     pub(super) draft_dir: PathBuf,
     pub(super) draft_file: PathBuf,
@@ -69,12 +117,16 @@ pub(super) struct WaitingWikiEdit {
 
 pub(super) struct PreparedWikiEdit {
     scope: WikiScopeKey,
+    target_id: WikiTargetId,
     session: Option<Arc<RemoteSession>>,
     wiki_dir: PathBuf,
     folder: PathBuf,
     rel_file: PathBuf,
     scope_label: String,
     inherited_from: Option<PathBuf>,
+    asked_panel: usize,
+    asked_cwd: PathBuf,
+    asked_pinned: Option<PathBuf>,
     stamp: WikiStamp,
     draft_dir: PathBuf,
     draft_file: PathBuf,
@@ -83,11 +135,13 @@ pub(super) struct PreparedWikiEdit {
 
 pub(crate) enum WikiPrepMsg {
     EditReady {
-        key: (WikiScopeKey, PathBuf),
+        generation: u64,
+        target_id: WikiTargetId,
         result: Result<PreparedWikiEdit, WikiWriteError>,
     },
     DeleteReady {
-        key: (WikiScopeKey, PathBuf),
+        generation: u64,
+        target_id: WikiTargetId,
         result: Result<WikiDeleteTarget, WikiWriteError>,
     },
 }
@@ -103,9 +157,9 @@ pub(crate) enum WikiWriteKind {
 
 pub(crate) enum WikiWriteDone {
     Unchanged,
-    Saved { bytes: Vec<u8> },
+    Saved { doc: Arc<WikiDoc> },
+    SavedAfterAbandon { doc: Arc<WikiDoc> },
     SaveFailed { err: WikiWriteError, kept: PathBuf },
-    SaveAbandoned { kept: PathBuf },
     Deleted,
     DeleteFailed(WikiWriteError),
 }
@@ -113,14 +167,32 @@ pub(crate) enum WikiWriteDone {
 pub(crate) struct WikiWriteOp {
     pub(super) id: u64,
     pub(super) scope: WikiScopeKey,
+    pub(super) target_id: WikiTargetId,
     pub(super) session: Option<Arc<RemoteSession>>,
-    pub(super) wiki_dir: PathBuf,
     pub(super) folder: PathBuf,
     pub(super) rel_file: PathBuf,
     pub(super) scope_label: String,
     pub(super) kind: WikiWriteKind,
-    pub(super) abandon: Arc<AtomicBool>,
+    pub(super) state: Arc<AtomicU8>,
     pub(super) rx: Receiver<WikiWriteDone>,
+}
+
+struct ActiveWriteScope {
+    scope: WikiScopeKey,
+    session: Option<Arc<RemoteSession>>,
+    wiki_dir: PathBuf,
+    label: String,
+    is_default_local: bool,
+}
+
+struct BodyTarget {
+    scope: WikiScopeKey,
+    session: Option<Arc<RemoteSession>>,
+    wiki_dir: PathBuf,
+    label: String,
+    entry: WikiEntry,
+    inherited_from: Option<PathBuf>,
+    pinned: bool,
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -168,27 +240,23 @@ fn make_draft(
     slug: &str,
     content: &[u8],
 ) -> Result<(PathBuf, PathBuf), WikiWriteError> {
+    #[cfg(test)]
+    assert!(
+        base_dir.is_some(),
+        "tests must set app.wiki.draft_base_dir so no test writes into real system temp"
+    );
     match base_dir {
         Some(base) => create_wiki_draft_in(base, slug, content),
         None => create_wiki_draft(slug, content),
     }
 }
 
-struct ActiveWriteScope {
-    scope: WikiScopeKey,
-    session: Option<Arc<RemoteSession>>,
-    wiki_dir: PathBuf,
-    label: String,
-    is_default_local: bool,
-}
-
-struct BodyTarget {
-    scope: WikiScopeKey,
-    session: Option<Arc<RemoteSession>>,
-    wiki_dir: PathBuf,
-    label: String,
-    entry: WikiEntry,
-    inherited_from: Option<PathBuf>,
+fn root_draft_suffix(draft_file: &Path) -> &'static str {
+    if is_root_owned_draft(draft_file) {
+        t(" (root 소유, 0600)", " (owned by root, 0600)")
+    } else {
+        ""
+    }
 }
 
 impl App {
@@ -197,21 +265,59 @@ impl App {
         !self.wiki.writes.is_empty()
     }
 
-    /// Whether a specific `(scope, rel_file)` already has an in-flight prepare,
-    /// queued/active edit, save, or delete.
-    pub(super) fn wiki_target_busy(&self, scope: &WikiScopeKey, rel_file: &Path) -> bool {
-        let key = (scope.clone(), rel_file.to_path_buf());
-        self.wiki.preparing.contains_key(&key)
-            || self.wiki.active_edit.as_ref() == Some(&key)
+    pub(super) fn wiki_machine_key(
+        &self,
+        scope: &WikiScopeKey,
+        session: Option<&Arc<RemoteSession>>,
+    ) -> WikiMachineKey {
+        match scope {
+            WikiScopeKey::Local(dir) => WikiMachineKey::Local(dir.clone()),
+            WikiScopeKey::Remote {
+                server_name,
+                wiki_dir,
+                ..
+            } => {
+                let machine = match session {
+                    Some(s) => servers::machine(&s.target.host, s.target.port, &self.ssh_hosts),
+                    None => servers::machine(server_name, None, &self.ssh_hosts),
+                };
+                WikiMachineKey::Remote {
+                    machine,
+                    wiki_dir: wiki_dir.clone(),
+                }
+            }
+        }
+    }
+
+    pub(super) fn wiki_target_id(
+        &self,
+        scope: &WikiScopeKey,
+        session: Option<&Arc<RemoteSession>>,
+        rel_file: &Path,
+    ) -> WikiTargetId {
+        WikiTargetId {
+            machine: self.wiki_machine_key(scope, session),
+            rel_file: rel_file.to_path_buf(),
+        }
+    }
+
+    /// Whether a specific `(machine, wiki_dir, rel_file)` already has an
+    /// in-flight prepare, queued/active edit, save, or delete (works across
+    /// reconnects and server aliases via `servers::machine`).
+    pub(super) fn wiki_target_busy(
+        &self,
+        scope: &WikiScopeKey,
+        session: Option<&Arc<RemoteSession>>,
+        rel_file: &Path,
+    ) -> bool {
+        let id = self.wiki_target_id(scope, session, rel_file);
+        self.wiki.preparing.contains_key(&id)
+            || self.wiki.active_edit.as_ref() == Some(&id)
             || self
                 .waiting_wiki_edit
                 .as_ref()
-                .is_some_and(|w| w.scope == *scope && w.rel_file == rel_file)
-            || self
-                .wiki
-                .writes
-                .iter()
-                .any(|op| op.scope == *scope && op.rel_file == rel_file)
+                .is_some_and(|w| w.target_id == id)
+            || self.wiki.writes.iter().any(|op| op.target_id == id)
     }
 
     /// Whether any in-flight wiki save/delete targets one of `paths` on `session`'s
@@ -221,14 +327,13 @@ impl App {
         session: &RemoteSession,
         paths: &[PathBuf],
     ) -> Option<String> {
-        let machine = |host: &str, port| servers::machine(host, port, &self.ssh_hosts);
-        let there = machine(&session.target.host, session.target.port);
+        let there = servers::machine(&session.target.host, session.target.port, &self.ssh_hosts);
         let op = self.wiki.writes.iter().find(|op| {
-            let Some(s) = &op.session else {
+            let WikiMachineKey::Remote { machine, wiki_dir } = &op.target_id.machine else {
                 return false;
             };
-            let full = op.wiki_dir.join(&op.rel_file);
-            machine(&s.target.host, s.target.port) == there
+            let full = wiki_dir.join(&op.rel_file);
+            *machine == there
                 && paths
                     .iter()
                     .any(|p| full.starts_with(p) || p.starts_with(&full))
@@ -240,12 +345,28 @@ impl App {
         ))
     }
 
+    /// Whether the wiki window and context still match where `w` was asked for
+    /// (so a slow worker never steals keys after closing or moving away).
+    fn wiki_context_still_matches(&self, w: &WaitingWikiEdit) -> bool {
+        let Some(pane) = self.wiki_win.as_ref() else {
+            return false;
+        };
+        if let Some(pin_rel) = &w.asked_pinned {
+            pane.pinned.as_ref().is_some_and(|p| p.rel_file == *pin_rel)
+        } else {
+            self.active == w.asked_panel && self.panels[self.active].cwd == w.asked_cwd
+        }
+    }
+
     /// Ready to hand a prepared wiki edit to `App::edit_work()`.
     pub(super) fn wiki_edit_is_ready(&self) -> bool {
         self.pending_edit.is_none()
             && self.terminal_free()
-            && self.waiting_wiki_edit.is_some()
             && self.windows_in_the_way() == 0
+            && self
+                .waiting_wiki_edit
+                .as_ref()
+                .is_some_and(|w| self.wiki_context_still_matches(w))
     }
 
     fn set_wiki_notice(&mut self, msg: String) {
@@ -253,6 +374,11 @@ impl App {
             pane.note = Some(msg.clone());
         }
         self.status = Some(msg);
+    }
+
+    fn bump_wiki_mutation(&mut self, scope: &WikiScopeKey) {
+        let entry = self.wiki.mutation_rev.entry(scope.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     /// Resolve the active panel's scope for creating a new page for `panel.cwd`.
@@ -328,7 +454,8 @@ impl App {
     }
 
     /// Resolve the current page target in Body (pinned page or active folder's
-    /// exact/inherited page).
+    /// exact/inherited page). Returns `Err` if the index is not `Ready` yet so
+    /// `e` never starts a duplicate new page while still scanning.
     fn current_body_target(&self) -> Result<Option<BodyTarget>, String> {
         if !self.settings.wiki {
             return Err(t(
@@ -337,7 +464,8 @@ impl App {
             )
             .into());
         }
-        // Pinned page takes precedence over active panel.
+        // Pinned page takes precedence over active panel (even if the panel
+        // currently shows an archive or search list).
         if let (Some(pin), Some(pin_info)) = (
             self.wiki_win.as_ref().and_then(|p| p.pinned.clone()),
             self.wiki.pinned_scope.clone(),
@@ -359,6 +487,7 @@ impl App {
                 label: pin_info.label,
                 entry: pin,
                 inherited_from: None,
+                pinned: true,
             }));
         }
         let ActiveWriteScope {
@@ -369,8 +498,16 @@ impl App {
             ..
         } = self.active_write_scope()?;
         let cwd = self.panels[self.active].cwd.clone();
-        let Some(index) = self.wiki.scopes.get(&scope).and_then(ScopeState::index) else {
-            return Ok(None);
+        let index = match self.wiki.scopes.get(&scope) {
+            Some(ScopeState::Ready { index, .. }) => index,
+            Some(ScopeState::Denied { reason, .. }) => return Err(reason.clone()),
+            Some(ScopeState::Scanning { .. }) | None => {
+                return Err(t(
+                    "목차를 불러오는 중입니다. 잠시 뒤 다시 하세요",
+                    "Still loading the index. Try again in a moment",
+                )
+                .into());
+            }
         };
         let Some(resolved) = index.resolve(&cwd) else {
             return Ok(None);
@@ -384,6 +521,7 @@ impl App {
             label,
             entry: resolved.entry,
             inherited_from,
+            pinned: false,
         }))
     }
 
@@ -392,11 +530,11 @@ impl App {
         if self.pasted_key_refused() {
             return;
         }
-        if self.waiting_wiki_edit.is_some() {
+        if !self.wiki.preparing.is_empty() || self.waiting_wiki_edit.is_some() {
             self.set_wiki_notice(
                 t(
-                    "이미 열릴 위키 편집기가 기다리고 있습니다",
-                    "A wiki editor is already waiting to open",
+                    "이미 위키 편집을 준비하는 중입니다",
+                    "Another wiki edit is already being prepared",
                 )
                 .into(),
             );
@@ -442,7 +580,7 @@ impl App {
             );
             return;
         }
-        if self.wiki_target_busy(&scope, &rel_file) {
+        if self.wiki_target_busy(&scope, session.as_ref(), &rel_file) {
             self.set_wiki_notice(
                 t(
                     "이미 이 문서를 처리하는 중입니다",
@@ -453,10 +591,15 @@ impl App {
             return;
         }
 
-        let key = (scope.clone(), rel_file.clone());
+        let target_id = self.wiki_target_id(&scope, session.as_ref(), &rel_file);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.wiki.preparing.insert(key.clone(), Arc::clone(&cancel));
+        self.wiki
+            .preparing
+            .insert(target_id.clone(), Arc::clone(&cancel));
         let tx = self.wiki.prep_tx.clone();
+        let generation = self.wiki.generation;
+        let asked_panel = self.active;
+        let asked_cwd = folder.clone();
         #[cfg(test)]
         let draft_base = self.wiki.draft_base_dir.clone();
         #[cfg(not(test))]
@@ -465,6 +608,7 @@ impl App {
         self.set_wiki_notice(t("새 위키 초안 준비 중…", "Preparing new wiki draft…").into());
 
         std::thread::spawn(move || {
+            let tid = target_id.clone();
             let result = (|| -> Result<PreparedWikiEdit, WikiWriteError> {
                 if session.is_none() {
                     if is_default_local {
@@ -487,11 +631,17 @@ impl App {
                         ));
                     }
                 } else if let Some(sess) = &session {
-                    // Verify server wiki_dir exists before opening the editor.
+                    // Verify server wiki_dir exists AND the target page does not already exist.
                     let hint = admin_mkdir_hint(&wiki_dir);
+                    let q_dir = String::from_utf8_lossy(&crate::wiki_io::sh_quote_path(&wiki_dir))
+                        .into_owned();
+                    let rel_str = rel_file.to_string_lossy().replace('\\', "/");
+                    let q_rel = String::from_utf8_lossy(&crate::wiki_io::sh_quote_path(Path::new(
+                        &rel_str,
+                    )))
+                    .into_owned();
                     let probe = format!(
-                        "d={}; [ -d \"$d\" ]",
-                        String::from_utf8_lossy(&crate::wiki_io::sh_quote_path(&wiki_dir))
+                        "d={q_dir}; r={q_rel}; [ -d \"$d\" ] || exit 1; if [ -e \"$d/$r\" ] || [ -L \"$d/$r\" ]; then exit 2; fi; exit 0"
                     );
                     match sess.exec_cancellable_within_quiet(
                         probe.as_bytes(),
@@ -499,6 +649,15 @@ impl App {
                         &cancel,
                     ) {
                         Ok(out) if out.code == Some(0) => {}
+                        Ok(out) if out.code == Some(2) => {
+                            return Err(WikiWriteError::Conflict(
+                                t(
+                                    "이 폴더의 위키 문서가 이미 있습니다.",
+                                    "A wiki page for this folder already exists.",
+                                )
+                                .into(),
+                            ));
+                        }
                         Ok(_) => {
                             return Err(WikiWriteError::MissingWikiDir(crate::tr!(
                                 "서버에 위키 폴더가 없습니다. 관리자 명령: {hint}",
@@ -514,29 +673,39 @@ impl App {
                 let (draft_dir, draft_file) = make_draft(draft_base.as_deref(), &slug, &template)?;
                 Ok(PreparedWikiEdit {
                     scope,
+                    target_id: tid,
                     session,
                     wiki_dir,
                     folder,
                     rel_file,
                     scope_label,
                     inherited_from: None,
+                    asked_panel,
+                    asked_cwd,
+                    asked_pinned: None,
                     stamp: WikiStamp::MustNotExist,
                     draft_dir,
                     draft_file,
                     initial_hash,
                 })
             })();
-            let _ = tx.send(WikiPrepMsg::EditReady { key, result });
+            let _ = tx.send(WikiPrepMsg::EditReady {
+                generation,
+                target_id,
+                result,
+            });
         });
     }
 
-    /// `e` / `F4` in Body: edit currently shown page (or add if `NoPage`).
+    /// `e` / `F4` in Body: edit currently shown page (if `NoPage`, tell the
+    /// user to press `a` to create a new page).
     pub(super) fn start_wiki_edit_current(&mut self) {
         if self.pasted_key_refused() {
             return;
         }
         match self.current_body_target() {
             Ok(Some(t)) => {
+                let asked_pinned = t.pinned.then(|| t.entry.rel_file.clone());
                 self.spawn_wiki_edit_prepare(
                     t.scope,
                     t.session,
@@ -544,9 +713,16 @@ impl App {
                     t.label,
                     t.entry,
                     t.inherited_from,
+                    asked_pinned,
                 );
             }
-            Ok(None) => self.start_wiki_add(),
+            Ok(None) => self.set_wiki_notice(
+                t(
+                    "문서가 없습니다 (a로 새로 쓰기)",
+                    "No page here (press a to add)",
+                )
+                .into(),
+            ),
             Err(why) => self.set_wiki_notice(why),
         }
     }
@@ -569,9 +745,10 @@ impl App {
                 return;
             }
         };
-        self.spawn_wiki_edit_prepare(scope, session, wiki_dir, scope_label, entry, None);
+        self.spawn_wiki_edit_prepare(scope, session, wiki_dir, scope_label, entry, None, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_wiki_edit_prepare(
         &mut self,
         scope: WikiScopeKey,
@@ -580,18 +757,19 @@ impl App {
         scope_label: String,
         entry: WikiEntry,
         inherited_from: Option<PathBuf>,
+        asked_pinned: Option<PathBuf>,
     ) {
-        if self.waiting_wiki_edit.is_some() {
+        if !self.wiki.preparing.is_empty() || self.waiting_wiki_edit.is_some() {
             self.set_wiki_notice(
                 t(
-                    "이미 열릴 위키 편집기가 기다리고 있습니다",
-                    "A wiki editor is already waiting to open",
+                    "이미 위키 편집을 준비하는 중입니다",
+                    "Another wiki edit is already being prepared",
                 )
                 .into(),
             );
             return;
         }
-        if self.wiki_target_busy(&scope, &entry.rel_file) {
+        if self.wiki_target_busy(&scope, session.as_ref(), &entry.rel_file) {
             self.set_wiki_notice(
                 t(
                     "이미 이 문서를 처리하는 중입니다",
@@ -602,10 +780,15 @@ impl App {
             return;
         }
 
-        let key = (scope.clone(), entry.rel_file.clone());
+        let target_id = self.wiki_target_id(&scope, session.as_ref(), &entry.rel_file);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.wiki.preparing.insert(key.clone(), Arc::clone(&cancel));
+        self.wiki
+            .preparing
+            .insert(target_id.clone(), Arc::clone(&cancel));
         let tx = self.wiki.prep_tx.clone();
+        let generation = self.wiki.generation;
+        let asked_panel = self.active;
+        let asked_cwd = self.panels[self.active].cwd.clone();
         #[cfg(test)]
         let draft_base = self.wiki.draft_base_dir.clone();
         #[cfg(not(test))]
@@ -622,6 +805,7 @@ impl App {
         self.set_wiki_notice(notice);
 
         std::thread::spawn(move || {
+            let tid = target_id.clone();
             let result = (|| -> Result<PreparedWikiEdit, WikiWriteError> {
                 let payload = match &session {
                     Some(sess) => read_remote_for_edit(sess, &wiki_dir, &entry.rel_file, &cancel)?,
@@ -633,19 +817,27 @@ impl App {
                     make_draft(draft_base.as_deref(), &slug, &payload.bytes)?;
                 Ok(PreparedWikiEdit {
                     scope,
+                    target_id: tid,
                     session,
                     wiki_dir,
                     folder: entry.folder,
                     rel_file: entry.rel_file,
                     scope_label,
                     inherited_from,
+                    asked_panel,
+                    asked_cwd,
+                    asked_pinned,
                     stamp: payload.stamp,
                     draft_dir,
                     draft_file,
                     initial_hash,
                 })
             })();
-            let _ = tx.send(WikiPrepMsg::EditReady { key, result });
+            let _ = tx.send(WikiPrepMsg::EditReady {
+                generation,
+                target_id,
+                result,
+            });
         });
     }
 
@@ -657,7 +849,14 @@ impl App {
         }
         match self.current_body_target() {
             Ok(Some(t)) => {
-                self.spawn_wiki_delete_prepare(t.scope, t.session, t.wiki_dir, t.label, t.entry);
+                self.spawn_wiki_delete_prepare(
+                    t.scope,
+                    t.session,
+                    t.wiki_dir,
+                    t.label,
+                    t.entry,
+                    t.inherited_from,
+                );
             }
             Ok(None) => self
                 .set_wiki_notice(t("삭제할 위키 문서가 없습니다", "No wiki page to delete").into()),
@@ -683,7 +882,7 @@ impl App {
                 return;
             }
         };
-        self.spawn_wiki_delete_prepare(scope, session, wiki_dir, scope_label, entry);
+        self.spawn_wiki_delete_prepare(scope, session, wiki_dir, scope_label, entry, None);
     }
 
     fn spawn_wiki_delete_prepare(
@@ -693,8 +892,9 @@ impl App {
         wiki_dir: PathBuf,
         scope_label: String,
         entry: WikiEntry,
+        inherited_from: Option<PathBuf>,
     ) {
-        if self.wiki_target_busy(&scope, &entry.rel_file) {
+        if self.wiki_target_busy(&scope, session.as_ref(), &entry.rel_file) {
             self.set_wiki_notice(
                 t(
                     "이미 이 문서를 처리하는 중입니다",
@@ -704,13 +904,18 @@ impl App {
             );
             return;
         }
-        let key = (scope.clone(), entry.rel_file.clone());
+        let target_id = self.wiki_target_id(&scope, session.as_ref(), &entry.rel_file);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.wiki.preparing.insert(key.clone(), Arc::clone(&cancel));
+        self.wiki
+            .preparing
+            .insert(target_id.clone(), Arc::clone(&cancel));
         let tx = self.wiki.prep_tx.clone();
+        let generation = self.wiki.generation;
+        let current_folder = self.panels[self.active].cwd.clone();
         self.set_wiki_notice(t("삭제 대상 확인 중…", "Checking page before delete…").into());
 
         std::thread::spawn(move || {
+            let tid = target_id.clone();
             let result = (|| -> Result<WikiDeleteTarget, WikiWriteError> {
                 let payload = match &session {
                     Some(sess) => read_remote_for_edit(sess, &wiki_dir, &entry.rel_file, &cancel)?,
@@ -726,15 +931,22 @@ impl App {
                 };
                 Ok(WikiDeleteTarget {
                     scope,
+                    target_id: tid,
                     session,
                     wiki_dir,
                     folder: entry.folder,
                     rel_file: entry.rel_file,
                     scope_label,
                     stamp,
+                    inherited_from,
+                    current_folder,
                 })
             })();
-            let _ = tx.send(WikiPrepMsg::DeleteReady { key, result });
+            let _ = tx.send(WikiPrepMsg::DeleteReady {
+                generation,
+                target_id,
+                result,
+            });
         });
     }
 
@@ -764,12 +976,30 @@ impl App {
                 t("휴지통으로", "Move to trash"),
             )
         };
-        let msg = vec![
-            lead.to_string(),
-            crate::tr!("위치: {scope_label}", "In: {scope_label}"),
-            crate::tr!("폴더: {folder}", "Folder: {folder}"),
-            crate::tr!("파일: {rel}", "File: {rel}"),
-        ];
+        let mut msg = vec![lead.to_string()];
+        if let Some(parent) = &target.inherited_from {
+            let parent_clean = dialog::clean(&parent.display().to_string());
+            let cur_clean = dialog::clean(&target.current_folder.display().to_string());
+            msg.push(
+                t(
+                    "상위 폴더의 문서입니다. 그 아래 모든 폴더에서 사라집니다",
+                    "This is the page of a parent folder: it goes for every folder below it",
+                )
+                .to_string(),
+            );
+            msg.push(crate::tr!(
+                "현재 폴더: {cur_clean}",
+                "Current folder: {cur_clean}"
+            ));
+            msg.push(crate::tr!(
+                "상위 폴더: {parent_clean}",
+                "Parent folder: {parent_clean}"
+            ));
+        } else {
+            msg.push(crate::tr!("폴더: {folder}", "Folder: {folder}"));
+        }
+        msg.push(crate::tr!("위치: {scope_label}", "In: {scope_label}"));
+        msg.push(crate::tr!("파일: {rel}", "File: {rel}"));
         let mut d = Dialog::danger_choice(title, msg, confirm_label, t("취소", "Cancel"))
             .guarded(dialog::SETTLE_MS)
             .reflow();
@@ -780,7 +1010,7 @@ impl App {
 
     /// Confirmed in the delete dialog: run the delete on a background worker.
     pub(super) fn run_wiki_delete(&mut self, target: WikiDeleteTarget) {
-        if self.wiki_target_busy(&target.scope, &target.rel_file) {
+        if self.wiki_target_busy(&target.scope, target.session.as_ref(), &target.rel_file) {
             self.set_wiki_notice(
                 t(
                     "이미 이 문서를 처리하는 중입니다",
@@ -792,7 +1022,7 @@ impl App {
         }
         let id = self.wiki.next_write_id;
         self.wiki.next_write_id = self.wiki.next_write_id.wrapping_add(1);
-        let abandon = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(SAVE_STATE_RUNNING));
         let (tx, rx) = mpsc::channel();
         let session = target.session.clone();
         let wiki_dir = target.wiki_dir.clone();
@@ -828,13 +1058,13 @@ impl App {
         self.wiki.writes.push(WikiWriteOp {
             id,
             scope: target.scope,
+            target_id: target.target_id,
             session: target.session,
-            wiki_dir: target.wiki_dir,
             folder: target.folder,
             rel_file: target.rel_file,
             scope_label: target.scope_label,
             kind: WikiWriteKind::Delete,
-            abandon,
+            state,
             rx,
         });
         self.set_wiki_notice(t("위키 문서 삭제 중…", "Deleting wiki page…").into());
@@ -854,7 +1084,13 @@ impl App {
             }
             None => crate::tr!("위키 편집: {folder_clean}", "Wiki edit: {folder_clean}"),
         };
-        self.wiki.active_edit = Some((w.scope.clone(), w.rel_file.clone()));
+        self.wiki.active_edit = Some(w.target_id.clone());
+        self.wiki.active_edit_draft = Some(ActiveWikiDraft {
+            folder: w.folder.clone(),
+            rel_file: w.rel_file.clone(),
+            scope_label: w.scope_label.clone(),
+            draft_file: w.draft_file.clone(),
+        });
         let work = Work::new(
             w,
             |w, hands| {
@@ -871,15 +1107,17 @@ impl App {
     /// Called after the editor finishes on a wiki draft.
     fn wiki_edited(&mut self, w: WaitingWikiEdit, outcome: std::io::Result<EditResult>) {
         self.wiki.active_edit = None;
+        self.wiki.active_edit_draft = None;
         let folder_clean = dialog::clean(&w.folder.display().to_string());
         if let Ok(Err(e)) = &outcome
             && crate::editor::did_not_start(e)
         {
             // Draft is KEPT and its path is reported!
             let draft_str = w.draft_file.display().to_string();
+            let root_note = root_draft_suffix(&w.draft_file);
             let msg = crate::tr!(
-                "편집기 실행 실패: {e} · 초안: {draft_str}",
-                "Editor not started: {e} · draft: {draft_str}"
+                "편집기 실행 실패: {e} · 초안: {draft_str}{root_note}",
+                "Editor not started: {e} · draft: {draft_str}{root_note}"
             );
             self.record_kept_wiki_draft(
                 t("편집기 실행 실패", "Editor not started"),
@@ -907,8 +1145,8 @@ impl App {
     fn start_wiki_save(&mut self, w: WaitingWikiEdit, edited: bool, editor_status: String) {
         let id = self.wiki.next_write_id;
         self.wiki.next_write_id = self.wiki.next_write_id.wrapping_add(1);
-        let abandon = Arc::new(AtomicBool::new(false));
-        let ab = Arc::clone(&abandon);
+        let state = Arc::new(AtomicU8::new(SAVE_STATE_RUNNING));
+        let st = Arc::clone(&state);
         let (tx, rx) = mpsc::channel();
 
         let session = w.session.clone();
@@ -942,7 +1180,15 @@ impl App {
             let empty_new = matches!(stamp, WikiStamp::MustNotExist)
                 && bytes.iter().all(|b| b.is_ascii_whitespace());
             if new_hash == initial_hash || empty_new {
-                if !ab.load(Ordering::SeqCst) {
+                if st
+                    .compare_exchange(
+                        SAVE_STATE_RUNNING,
+                        SAVE_STATE_SAVED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
                     remove_draft(&draft_dir, &draft_file);
                 }
                 let _ = tx.send(WikiWriteDone::Unchanged);
@@ -961,12 +1207,23 @@ impl App {
             };
             match write_res {
                 Ok(()) => {
-                    if ab.load(Ordering::SeqCst) {
-                        // Abandoned during quit: draft survives!
-                        let _ = tx.send(WikiWriteDone::SaveAbandoned { kept: draft_file });
-                    } else {
+                    // Parse sanitized WikiDoc off the UI thread (Review point 6).
+                    let text = String::from_utf8_lossy(&bytes);
+                    let doc = Arc::new(WikiDoc::parse(&text, false));
+                    // Single atomic decision: worker deletes draft OR quit keeps & names it.
+                    if st
+                        .compare_exchange(
+                            SAVE_STATE_RUNNING,
+                            SAVE_STATE_SAVED,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
                         remove_draft(&draft_dir, &draft_file);
-                        let _ = tx.send(WikiWriteDone::Saved { bytes });
+                        let _ = tx.send(WikiWriteDone::Saved { doc });
+                    } else {
+                        let _ = tx.send(WikiWriteDone::SavedAfterAbandon { doc });
                     }
                 }
                 Err(err) => {
@@ -981,8 +1238,8 @@ impl App {
         self.wiki.writes.push(WikiWriteOp {
             id,
             scope: w.scope,
+            target_id: w.target_id,
             session: w.session,
-            wiki_dir: w.wiki_dir,
             folder: w.folder,
             rel_file: w.rel_file,
             scope_label: w.scope_label,
@@ -991,7 +1248,7 @@ impl App {
                 edited,
                 editor_status,
             },
-            abandon,
+            state,
             rx,
         });
         self.set_wiki_notice(t("위키 저장 중…", "Saving wiki page…").into());
@@ -1011,13 +1268,18 @@ impl App {
         let kept_clean = crate::search_view::clean(&kept.display().to_string());
         let scope_clean = crate::search_view::clean(scope_label);
         let rel_clean = crate::search_view::clean(&rel_file.display().to_string());
+        let root_note = root_draft_suffix(kept);
         self.failed_copies.push(crate::tr!(
-            "위키 저장 실패: {folder_clean}: {err_clean}\n  편집한 초안: {kept_clean}\n  위키 대상: {scope_clean}:{rel_clean}",
-            "Wiki save failed: {folder_clean}: {err_clean}\n  Draft copy: {kept_clean}\n  Wiki target: {scope_clean}:{rel_clean}"
+            "위키 저장 실패: {folder_clean}: {err_clean}\n  편집한 초안: {kept_clean}{root_note}\n  위키 대상: {scope_clean}:{rel_clean}",
+            "Wiki save failed: {folder_clean}: {err_clean}\n  Draft copy: {kept_clean}{root_note}\n  Wiki target: {scope_clean}:{rel_clean}"
         ));
         let details = vec![
             err.to_string(),
-            crate::tr!("편집한 초안: {}", "Draft copy: {}", kept.display()),
+            crate::tr!(
+                "편집한 초안: {}{root_note}",
+                "Draft copy: {}{root_note}",
+                kept.display()
+            ),
             crate::tr!(
                 "위키 대상: {scope_label}:{}",
                 "Wiki target: {scope_label}:{}",
@@ -1034,12 +1296,39 @@ impl App {
     pub(super) fn tick_wiki_writes(&mut self) -> bool {
         let mut changed = false;
 
+        // If a waiting edit's context disappeared (wiki closed or panel moved),
+        // cancel it and clean up its untouched draft so it never steals keys.
+        if let Some(w) = &self.waiting_wiki_edit
+            && !self.wiki_context_still_matches(w)
+            && let Some(w) = self.waiting_wiki_edit.take()
+        {
+            remove_draft(&w.draft_dir, &w.draft_file);
+            self.status = Some(
+                t(
+                    "위키 편집 취소: 창이 닫히거나 폴더가 바뀜",
+                    "Wiki edit cancelled: window closed or folder changed",
+                )
+                .into(),
+            );
+            changed = true;
+        }
+
         // 1. Drain preparation messages (edit & delete).
         while let Ok(msg) = self.wiki.prep_rx.try_recv() {
             changed = true;
             match msg {
-                WikiPrepMsg::EditReady { key, result } => {
-                    self.wiki.preparing.remove(&key);
+                WikiPrepMsg::EditReady {
+                    generation,
+                    target_id,
+                    result,
+                } => {
+                    self.wiki.preparing.remove(&target_id);
+                    if generation != self.wiki.generation {
+                        if let Ok(prep) = result {
+                            remove_draft(&prep.draft_dir, &prep.draft_file);
+                        }
+                        continue;
+                    }
                     match result {
                         Ok(prep) => {
                             let (visual, editor) = &self.editor_vars;
@@ -1050,25 +1339,41 @@ impl App {
                             ) {
                                 Ok(argv) => {
                                     let ticket = self.next_id();
-                                    self.waiting_wiki_edit = Some(WaitingWikiEdit {
+                                    let waiting = WaitingWikiEdit {
                                         ticket,
                                         scope: prep.scope,
+                                        target_id: prep.target_id,
                                         session: prep.session,
                                         wiki_dir: prep.wiki_dir,
                                         folder: prep.folder,
                                         rel_file: prep.rel_file,
                                         scope_label: prep.scope_label,
                                         inherited_from: prep.inherited_from,
+                                        asked_panel: prep.asked_panel,
+                                        asked_cwd: prep.asked_cwd,
+                                        asked_pinned: prep.asked_pinned,
                                         stamp: prep.stamp,
                                         draft_dir: prep.draft_dir,
                                         draft_file: prep.draft_file,
                                         initial_hash: prep.initial_hash,
                                         argv,
-                                    });
+                                    };
+                                    if !self.wiki_context_still_matches(&waiting) {
+                                        remove_draft(&waiting.draft_dir, &waiting.draft_file);
+                                        self.status = Some(
+                                            t(
+                                                "위키 편집 취소: 창이 닫히거나 폴더가 바뀜",
+                                                "Wiki edit cancelled: window closed or folder changed",
+                                            )
+                                            .into(),
+                                        );
+                                    } else {
+                                        self.waiting_wiki_edit = Some(waiting);
+                                    }
                                 }
                                 Err(e) => {
-                                    // Draft is kept and its path is told.
                                     let draft_str = prep.draft_file.display().to_string();
+                                    let root_note = root_draft_suffix(&prep.draft_file);
                                     self.record_kept_wiki_draft(
                                         t("편집기 설정 오류", "Editor configuration error"),
                                         &prep.scope_label,
@@ -1078,8 +1383,8 @@ impl App {
                                         &prep.draft_file,
                                     );
                                     self.set_wiki_notice(crate::tr!(
-                                        "{e} · 초안: {draft_str}",
-                                        "{e} · draft: {draft_str}"
+                                        "{e} · 초안: {draft_str}{root_note}",
+                                        "{e} · draft: {draft_str}{root_note}"
                                     ));
                                 }
                             }
@@ -1089,8 +1394,15 @@ impl App {
                         }
                     }
                 }
-                WikiPrepMsg::DeleteReady { key, result } => {
-                    self.wiki.preparing.remove(&key);
+                WikiPrepMsg::DeleteReady {
+                    generation,
+                    target_id,
+                    result,
+                } => {
+                    self.wiki.preparing.remove(&target_id);
+                    if generation != self.wiki.generation {
+                        continue;
+                    }
                     match result {
                         Ok(target) => {
                             if self.dialog.is_none() {
@@ -1145,202 +1457,284 @@ impl App {
 
         let now = (self.mono)();
         for (op, res) in done {
-            let folder_clean = dialog::clean(&op.folder.display().to_string());
-            match res {
-                WikiWriteDone::Unchanged => {
-                    let msg = match op.kind {
-                        WikiWriteKind::Save { edited: true, .. } => crate::tr!(
-                            "위키 편집 완료: {folder_clean} (변경 없음)",
-                            "Wiki edited: {folder_clean} (unchanged)"
-                        ),
-                        WikiWriteKind::Save { editor_status, .. } => editor_status,
-                        WikiWriteKind::Delete => String::new(),
-                    };
-                    self.set_wiki_notice(msg);
-                }
-                WikiWriteDone::Saved { bytes } => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let doc = Arc::new(WikiDoc::parse(&text, false));
-                    self.wiki
-                        .store_doc(op.scope.clone(), op.rel_file.clone(), doc, now);
-                    self.wiki
-                        .failed
-                        .remove(&(op.scope.clone(), op.rel_file.clone()));
-                    // Update in-memory TOC immediately so Body & TOC reflect the saved page.
-                    let entry = WikiEntry {
-                        folder: op.folder.clone(),
-                        rel_file: op.rel_file.clone(),
-                    };
-                    let next_rev = self.wiki.next_toc_rev;
-                    self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
-                    match self.wiki.scopes.get_mut(&op.scope) {
-                        Some(ScopeState::Ready { index, rev, .. }) => {
-                            index.upsert(entry);
-                            *rev = next_rev;
-                        }
-                        _ => {
-                            let is_local = matches!(op.scope, WikiScopeKey::Local(_));
-                            let is_win = is_local && cfg!(windows);
-                            let names = if is_local {
-                                crate::dircmp::NameRule::platform()
-                            } else {
-                                crate::dircmp::NameRule::EXACT
-                            };
-                            let mut index = crate::wiki::WikiIndex::new(is_win, names);
-                            index.upsert(entry);
-                            self.wiki.scopes.insert(
-                                op.scope.clone(),
-                                ScopeState::Ready {
-                                    index,
-                                    rev: next_rev,
-                                    at: now,
-                                    refreshing: None,
-                                    refresh_failed: None,
-                                },
-                            );
-                        }
-                    }
-                    self.set_wiki_notice(crate::tr!(
-                        "위키 저장됨: {folder_clean}",
-                        "Wiki saved: {folder_clean}"
-                    ));
-                }
-                WikiWriteDone::SaveAbandoned { kept } => {
-                    let err_msg = t("종료 중 저장이 중단됨", "Save interrupted while quitting");
-                    self.record_kept_wiki_draft(
-                        t("위키 저장 중단", "Wiki save interrupted"),
-                        &op.scope_label,
-                        &op.folder,
-                        &op.rel_file,
-                        err_msg,
-                        &kept,
-                    );
-                }
-                WikiWriteDone::SaveFailed { err, kept } => {
-                    let is_conflict = matches!(err, WikiWriteError::Conflict(_));
-                    let err_msg = err.message().to_string();
-                    self.record_kept_wiki_draft(
-                        t("위키 저장 실패", "Wiki save failed"),
-                        &op.scope_label,
-                        &op.folder,
-                        &op.rel_file,
-                        &err_msg,
-                        &kept,
-                    );
-                    let kept_str = kept.display().to_string();
-                    self.set_wiki_notice(crate::tr!(
-                        "위키 저장 실패: {err_msg} · 초안: {kept_str}",
-                        "Wiki save failed: {err_msg} · draft: {kept_str}"
-                    ));
-                    if is_conflict {
-                        // Reload the latest version immediately so the user sees it.
-                        self.wiki.remove_doc(&op.scope, &op.rel_file);
-                        self.wiki
-                            .failed
-                            .remove(&(op.scope.clone(), op.rel_file.clone()));
-                        self.start_wiki_read(op.scope, op.session, op.rel_file);
-                    }
-                }
-                WikiWriteDone::Deleted => {
-                    self.wiki.remove_doc(&op.scope, &op.rel_file);
-                    self.wiki
-                        .failed
-                        .remove(&(op.scope.clone(), op.rel_file.clone()));
-                    let next_rev = self.wiki.next_toc_rev;
-                    self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
-                    if let Some(ScopeState::Ready { index, rev, .. }) =
-                        self.wiki.scopes.get_mut(&op.scope)
-                    {
-                        index.remove_rel(&op.rel_file);
-                        *rev = next_rev;
-                    }
-                    // Unpin if the deleted page was currently pinned.
-                    if self
-                        .wiki_win
-                        .as_ref()
-                        .and_then(|p| p.pinned.as_ref())
-                        .is_some_and(|p| p.rel_file == op.rel_file)
-                    {
-                        if let Some(pane) = self.wiki_win.as_mut() {
-                            pane.unpin();
-                        }
-                        self.wiki.pinned_scope = None;
-                    }
-                    self.set_wiki_notice(crate::tr!(
-                        "위키 문서 삭제됨: {folder_clean}",
-                        "Wiki page deleted: {folder_clean}"
-                    ));
-                }
-                WikiWriteDone::DeleteFailed(err) => {
-                    let is_conflict = matches!(err, WikiWriteError::Conflict(_));
-                    let err_msg = err.message().to_string();
-                    let failure = Failure::new(
-                        t("위키 삭제 실패", "Wiki delete failed"),
-                        folder_clean.clone(),
-                        vec![err_msg.clone()],
-                    );
-                    self.tell_failure(failure);
-                    self.set_wiki_notice(crate::tr!(
-                        "위키 삭제 실패: {err_msg}",
-                        "Wiki delete failed: {err_msg}"
-                    ));
-                    if is_conflict {
-                        self.wiki.remove_doc(&op.scope, &op.rel_file);
-                        self.wiki
-                            .failed
-                            .remove(&(op.scope.clone(), op.rel_file.clone()));
-                        self.start_wiki_read(op.scope, op.session, op.rel_file);
-                    }
-                }
-            }
+            self.apply_wiki_write_done(op, res, now);
         }
 
         changed
     }
 
-    /// Report any still-running wiki saves/deletes at quit time (called from
-    /// `finish_uploads`). Marks saves as abandoned so their drafts survive.
+    fn apply_wiki_write_done(&mut self, op: WikiWriteOp, res: WikiWriteDone, now: Instant) {
+        let folder_clean = dialog::clean(&op.folder.display().to_string());
+        match res {
+            WikiWriteDone::Unchanged => {
+                let msg = match op.kind {
+                    WikiWriteKind::Save { edited: true, .. } => crate::tr!(
+                        "위키 편집 완료: {folder_clean} (변경 없음)",
+                        "Wiki edited: {folder_clean} (unchanged)"
+                    ),
+                    WikiWriteKind::Save { editor_status, .. } => editor_status,
+                    WikiWriteKind::Delete => String::new(),
+                };
+                self.set_wiki_notice(msg);
+            }
+            WikiWriteDone::Saved { doc } | WikiWriteDone::SavedAfterAbandon { doc } => {
+                self.bump_wiki_mutation(&op.scope);
+                self.wiki
+                    .store_doc(op.scope.clone(), op.rel_file.clone(), doc, now);
+                self.wiki
+                    .failed
+                    .remove(&(op.scope.clone(), op.rel_file.clone()));
+                // Only upsert into an already-Ready index; never fabricate a 1-page
+                // Ready index while Scanning/Denied/absent (Review point 2).
+                let entry = WikiEntry {
+                    folder: op.folder.clone(),
+                    rel_file: op.rel_file.clone(),
+                };
+                let next_rev = self.wiki.next_toc_rev;
+                self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
+                if let Some(ScopeState::Ready { index, rev, .. }) =
+                    self.wiki.scopes.get_mut(&op.scope)
+                {
+                    index.upsert(entry);
+                    *rev = next_rev;
+                } else {
+                    self.start_wiki_scan(op.scope.clone(), op.session.clone());
+                }
+                self.set_wiki_notice(crate::tr!(
+                    "위키 저장됨: {folder_clean}",
+                    "Wiki saved: {folder_clean}"
+                ));
+            }
+            WikiWriteDone::SaveFailed { err, kept } => {
+                let is_conflict = matches!(err, WikiWriteError::Conflict(_));
+                let err_msg = err.message().to_string();
+                self.record_kept_wiki_draft(
+                    t("위키 저장 실패", "Wiki save failed"),
+                    &op.scope_label,
+                    &op.folder,
+                    &op.rel_file,
+                    &err_msg,
+                    &kept,
+                );
+                let kept_str = kept.display().to_string();
+                let root_note = root_draft_suffix(&kept);
+                self.set_wiki_notice(crate::tr!(
+                    "위키 저장 실패: {err_msg} · 초안: {kept_str}{root_note}",
+                    "Wiki save failed: {err_msg} · draft: {kept_str}{root_note}"
+                ));
+                if is_conflict {
+                    self.wiki.remove_doc(&op.scope, &op.rel_file);
+                    self.wiki
+                        .failed
+                        .remove(&(op.scope.clone(), op.rel_file.clone()));
+                    self.start_wiki_read(op.scope, op.session, op.rel_file);
+                }
+            }
+            WikiWriteDone::Deleted => {
+                self.bump_wiki_mutation(&op.scope);
+                self.wiki.remove_doc(&op.scope, &op.rel_file);
+                self.wiki
+                    .failed
+                    .remove(&(op.scope.clone(), op.rel_file.clone()));
+                let next_rev = self.wiki.next_toc_rev;
+                self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
+                if let Some(ScopeState::Ready { index, rev, .. }) =
+                    self.wiki.scopes.get_mut(&op.scope)
+                {
+                    index.remove_rel(&op.rel_file);
+                    *rev = next_rev;
+                } else {
+                    self.start_wiki_scan(op.scope.clone(), op.session.clone());
+                }
+                // Unpin ONLY when both rel_file AND scope match (Review point 9).
+                let pin_same_scope = self.wiki.pinned_scope.as_ref().is_some_and(|ps| {
+                    let pin_sess = self.session_for_wiki_scope(&ps.scope);
+                    self.wiki_machine_key(&ps.scope, pin_sess.as_ref()) == op.target_id.machine
+                });
+                if pin_same_scope
+                    && self
+                        .wiki_win
+                        .as_ref()
+                        .and_then(|p| p.pinned.as_ref())
+                        .is_some_and(|p| p.rel_file == op.rel_file)
+                {
+                    if let Some(pane) = self.wiki_win.as_mut() {
+                        pane.unpin();
+                    }
+                    self.wiki.pinned_scope = None;
+                }
+                self.set_wiki_notice(crate::tr!(
+                    "위키 문서 삭제됨: {folder_clean}",
+                    "Wiki page deleted: {folder_clean}"
+                ));
+            }
+            WikiWriteDone::DeleteFailed(err) => {
+                let is_conflict = matches!(err, WikiWriteError::Conflict(_));
+                let err_msg = err.message().to_string();
+                let failure = Failure::new(
+                    t("위키 삭제 실패", "Wiki delete failed"),
+                    folder_clean.clone(),
+                    vec![err_msg.clone()],
+                );
+                self.tell_failure(failure);
+                self.set_wiki_notice(crate::tr!(
+                    "위키 삭제 실패: {err_msg}",
+                    "Wiki delete failed: {err_msg}"
+                ));
+                if is_conflict {
+                    self.wiki.remove_doc(&op.scope, &op.rel_file);
+                    self.wiki
+                        .failed
+                        .remove(&(op.scope.clone(), op.rel_file.clone()));
+                    self.start_wiki_read(op.scope, op.session, op.rel_file);
+                }
+            }
+        }
+    }
+
+    /// Report any still-running wiki saves/deletes, active editor draft, or
+    /// waiting edit draft at quit time (called from `finish_uploads`).
+    /// Uses `compare_exchange` so a draft is never deleted after quit names it
+    /// and a completed save is never misreported as interrupted.
     pub(super) fn finish_wiki_writes_notes(&mut self, notes: &mut Vec<String>) {
         let mut left = Vec::new();
-        for op in &self.wiki.writes {
+        let now = (self.mono)();
+
+        // 1. In-flight save/delete workers.
+        let mut still_running = Vec::new();
+        for op in std::mem::take(&mut self.wiki.writes) {
+            if let Ok(done) = op.rx.try_recv() {
+                self.apply_wiki_write_done(op, done, now);
+                continue;
+            }
             let folder_clean = crate::search_view::clean(&op.folder.display().to_string());
             let scope_clean = crate::search_view::clean(&op.scope_label);
             let rel_clean = crate::search_view::clean(&op.rel_file.display().to_string());
             match &op.kind {
                 WikiWriteKind::Save { draft_file, .. } => {
-                    let draft_clean = crate::search_view::clean(&draft_file.display().to_string());
-                    if !op.abandon.swap(true, Ordering::SeqCst) {
-                        let details = vec![
-                            crate::tr!("편집한 초안: {}", "Draft copy: {}", draft_file.display()),
-                            crate::tr!(
-                                "위키 대상: {}:{}",
-                                "Wiki target: {}:{}",
-                                op.scope_label,
-                                op.rel_file.display()
-                            ),
-                        ];
-                        let mut f = Failure::new(
-                            t("위키 저장 미완료", "Wiki save not finished"),
-                            folder_clean.clone(),
-                            details,
-                        );
-                        f.items = vec![folder_clean.clone()];
-                        f.said_at_exit = true;
-                        left.push(f);
+                    // Single atomic handoff: claim ABANDONED before naming the draft.
+                    match op.state.compare_exchange(
+                        SAVE_STATE_RUNNING,
+                        SAVE_STATE_ABANDONED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            let draft_clean =
+                                crate::search_view::clean(&draft_file.display().to_string());
+                            let root_note = root_draft_suffix(draft_file);
+                            let details = vec![
+                                crate::tr!(
+                                    "편집한 초안: {}{root_note}",
+                                    "Draft copy: {}{root_note}",
+                                    draft_file.display()
+                                ),
+                                crate::tr!(
+                                    "위키 대상: {}:{}",
+                                    "Wiki target: {}:{}",
+                                    op.scope_label,
+                                    op.rel_file.display()
+                                ),
+                            ];
+                            let mut f = Failure::new(
+                                t("위키 저장 미완료", "Wiki save not finished"),
+                                folder_clean.clone(),
+                                details,
+                            );
+                            f.items = vec![folder_clean.clone()];
+                            f.said_at_exit = true;
+                            left.push(f);
+                            notes.push(crate::tr!(
+                                "위키 저장이 끝나지 않음: {folder_clean}\n  편집한 초안: {draft_clean}{root_note}\n  위키 대상: {scope_clean}:{rel_clean}",
+                                "Wiki save not finished: {folder_clean}\n  Draft copy: {draft_clean}{root_note}\n  Wiki target: {scope_clean}:{rel_clean}"
+                            ));
+                            still_running.push(op);
+                        }
+                        Err(_) => {
+                            // Worker already claimed SAVED (and removed draft): drain its real result!
+                            if let Ok(done) = op.rx.recv_timeout(Duration::from_millis(200)) {
+                                self.apply_wiki_write_done(op, done, now);
+                            }
+                        }
                     }
-                    notes.push(crate::tr!(
-                        "위키 저장이 끝나지 않음: {folder_clean}\n  편집한 초안: {draft_clean}\n  위키 대상: {scope_clean}:{rel_clean}",
-                        "Wiki save not finished: {folder_clean}\n  Draft copy: {draft_clean}\n  Wiki target: {scope_clean}:{rel_clean}"
-                    ));
                 }
                 WikiWriteKind::Delete => {
                     notes.push(crate::tr!(
                         "위키 삭제가 끝나지 않음: {folder_clean} ({scope_clean}:{rel_clean})",
                         "Wiki delete not finished: {folder_clean} ({scope_clean}:{rel_clean})"
                     ));
+                    still_running.push(op);
                 }
             }
         }
+        self.wiki.writes = still_running;
+
+        // 2. Draft currently open in the editor (e.g. SIGHUP / closed terminal).
+        if let Some(active) = self.wiki.active_edit_draft.take() {
+            let folder_clean = crate::search_view::clean(&active.folder.display().to_string());
+            let scope_clean = crate::search_view::clean(&active.scope_label);
+            let rel_clean = crate::search_view::clean(&active.rel_file.display().to_string());
+            let draft_clean = crate::search_view::clean(&active.draft_file.display().to_string());
+            let root_note = root_draft_suffix(&active.draft_file);
+            let mut f = Failure::new(
+                t("위키 편집 중 종료됨", "Quit while editing wiki"),
+                folder_clean.clone(),
+                vec![
+                    crate::tr!(
+                        "편집한 초안: {}{root_note}",
+                        "Draft copy: {}{root_note}",
+                        active.draft_file.display()
+                    ),
+                    crate::tr!(
+                        "위키 대상: {}:{}",
+                        "Wiki target: {}:{}",
+                        active.scope_label,
+                        active.rel_file.display()
+                    ),
+                ],
+            );
+            f.items = vec![folder_clean.clone()];
+            f.said_at_exit = true;
+            left.push(f);
+            notes.push(crate::tr!(
+                "위키 편집 중 종료됨: {folder_clean}\n  편집한 초안: {draft_clean}{root_note}\n  위키 대상: {scope_clean}:{rel_clean}",
+                "Quit while editing wiki: {folder_clean}\n  Draft copy: {draft_clean}{root_note}\n  Wiki target: {scope_clean}:{rel_clean}"
+            ));
+        }
+
+        // 3. Prepared draft waiting for the editor to open when hdir quits.
+        if let Some(w) = self.waiting_wiki_edit.take() {
+            let folder_clean = crate::search_view::clean(&w.folder.display().to_string());
+            let scope_clean = crate::search_view::clean(&w.scope_label);
+            let rel_clean = crate::search_view::clean(&w.rel_file.display().to_string());
+            let draft_clean = crate::search_view::clean(&w.draft_file.display().to_string());
+            let root_note = root_draft_suffix(&w.draft_file);
+            let mut f = Failure::new(
+                t("위키 편집 대기 중 종료됨", "Quit with waiting wiki edit"),
+                folder_clean.clone(),
+                vec![
+                    crate::tr!(
+                        "편집한 초안: {}{root_note}",
+                        "Draft copy: {}{root_note}",
+                        w.draft_file.display()
+                    ),
+                    crate::tr!(
+                        "위키 대상: {}:{}",
+                        "Wiki target: {}:{}",
+                        w.scope_label,
+                        w.rel_file.display()
+                    ),
+                ],
+            );
+            f.items = vec![folder_clean.clone()];
+            f.said_at_exit = true;
+            left.push(f);
+            notes.push(crate::tr!(
+                "위키 편집 대기 중 종료됨: {folder_clean}\n  편집한 초안: {draft_clean}{root_note}\n  위키 대상: {scope_clean}:{rel_clean}",
+                "Quit with waiting wiki edit: {folder_clean}\n  Draft copy: {draft_clean}{root_note}\n  Wiki target: {scope_clean}:{rel_clean}"
+            ));
+        }
+
         for f in &left {
             self.record_failure(f);
         }
@@ -1378,7 +1772,17 @@ impl App {
             Cmd::Key(4) => {
                 // Edit (`e` / F4)
                 match pane.tab {
-                    WikiTab::Body => self.current_body_target().err(),
+                    WikiTab::Body => match self.current_body_target() {
+                        Err(why) => Some(why),
+                        Ok(None) => Some(
+                            t(
+                                "문서가 없습니다 (a로 새로 쓰기)",
+                                "No page here (press a to add)",
+                            )
+                            .into(),
+                        ),
+                        Ok(Some(_)) => None,
+                    },
                     WikiTab::Toc => {
                         if let Err(why) = self.active_write_scope() {
                             return Some(why);
