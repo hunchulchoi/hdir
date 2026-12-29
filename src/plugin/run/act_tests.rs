@@ -71,6 +71,7 @@ fn order(s: &Setup, n: usize, id: &str) -> Order {
     Order {
         action: plugin.manifest.unwrap().actions[n].clone(),
         id: Some(id.into()),
+        cells: Vec::new(),
         at: String::new(),
         files: Vec::new(),
         path: Some(s.job.config_dir.join("a 'b'")),

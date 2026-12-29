@@ -50,9 +50,8 @@ pub(super) struct Menu {
     pub cursor: usize,
     pub top: usize,
     /// `None`: no row was there.
-    pub id: Option<String>,
+    pub row: Option<Row>,
     at: String,
-    path: Option<PathBuf>,
 }
 
 pub(super) struct Table {
@@ -272,34 +271,30 @@ impl Table {
         });
     }
 
-    /// The action `action` on the row `row` (its id and path), where one is.
-    fn order(&self, action: &Action, at: &str, row: Option<(&str, Option<&Path>)>) -> Chosen {
+    /// The action `action` on the row `row`, where one is.
+    fn order(&self, action: &Action, at: &str, row: Option<&Row>) -> Chosen {
         Chosen {
             action: action.clone(),
-            id: row.map(|r| r.0.to_string()),
+            id: row.map(|r| r.id.clone()),
+            cells: row.map_or_else(Vec::new, |r| r.cells.clone()),
             at: at.to_string(),
-            path: row.and_then(|r| r.1).map(Path::to_path_buf),
+            path: row.and_then(|r| r.path.clone()),
             files: Vec::new(),
             confirmed: None,
         }
     }
 
-    fn row(&self) -> Option<(&str, Option<&Path>)> {
-        let row = self.selected()?;
-        Some((&row.id, row.path.as_deref()))
-    }
-
     /// The action of the key `c`, if there is what it needs.
     pub fn keyed(&self, c: char) -> Option<Chosen> {
         let action = self.actions.iter().find(|a| a.key == Some(c))?;
-        let row = self.row();
+        let row = self.selected();
         (row.is_some() || !action.needs_row()).then(|| self.order(action, &self.at, row))
     }
 
     /// Whether there is an action (of the key `c`, if given) but no row for it.
     pub fn wants_row(&self, c: Option<char>) -> bool {
         let mut actions = self.actions.iter();
-        self.row().is_none() && actions.any(|a| c.is_none() || a.key == c)
+        self.selected().is_none() && actions.any(|a| c.is_none() || a.key == c)
     }
 
     /// Enter on a row: the only action at once, else the list of them. With
@@ -307,7 +302,7 @@ impl Table {
     pub fn enter(&mut self) -> Option<Chosen> {
         if let [only] = self.actions.as_slice() {
             let fits = !self.fitting().is_empty();
-            return fits.then(|| self.order(only, &self.at, self.row()));
+            return fits.then(|| self.order(only, &self.at, self.selected()));
         }
         self.list_actions();
         None
@@ -315,7 +310,7 @@ impl Table {
 
     /// The actions that can be done here: without a row, those that need none.
     pub fn fitting(&self) -> Vec<Action> {
-        let row = self.row().is_some();
+        let row = self.selected().is_some();
         // (nothing is known of a list that is still being read)
         if !row && self.listing.is_none() && self.reading() {
             return Vec::new();
@@ -327,15 +322,14 @@ impl Table {
     /// Choose from them, on the row the cursor is on now.
     pub fn list_actions(&mut self) {
         let actions = self.fitting();
-        let row = self.row();
+        let row = self.selected().cloned();
         if !actions.is_empty() {
             self.menu = Some(Menu {
                 actions,
                 cursor: 0,
                 top: 0,
-                id: row.map(|r| r.0.to_string()),
+                row,
                 at: self.at.clone(),
-                path: row.and_then(|r| r.1).map(Path::to_path_buf),
             });
         }
     }
@@ -427,8 +421,7 @@ impl Table {
         };
         let menu = self.menu.take()?;
         let action = menu.actions.get(at)?;
-        let row = menu.id.as_deref().map(|id| (id, menu.path.as_deref()));
-        Some(self.order(action, &menu.at, row))
+        Some(self.order(action, &menu.at, menu.row.as_ref()))
     }
 
     pub fn move_menu(&mut self, delta: isize) {
