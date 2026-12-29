@@ -88,6 +88,18 @@ fn last_value(table: &dyn TableLike) -> Option<usize> {
     ends.max()
 }
 
+fn not_alone(key: Key) -> String {
+    crate::tr!(
+        "{key}만 바꿀 수 없음, 편집기로 고치세요",
+        "{key} cannot be changed alone, use the editor"
+    )
+}
+
+/// What stands between two parts of a line, or of several, says something.
+fn has_comment(between: Option<&toml_edit::RawString>) -> bool {
+    between.is_some_and(|raw| raw.as_str().is_none_or(|s| s.contains('#')))
+}
+
 /// What `value` is written as.
 fn written(value: &toml::Value) -> String {
     match value {
@@ -171,10 +183,7 @@ impl<'a> Text<'a> {
             is
         });
         if is.ok() != Some(want) {
-            return Err(crate::tr!(
-                "{key}만 바꿀 수 없음, 편집기로 고치세요",
-                "{key} cannot be changed alone, use the editor"
-            ));
+            return Err(not_alone(key));
         }
         Ok(format!("{}{new}", self.bom))
     }
@@ -283,7 +292,8 @@ impl<'a> Text<'a> {
     }
 
     /// A change inside `ui = { … }`, which has its commas. Nothing outside of
-    /// the braces is touched.
+    /// the braces is touched. Refused where a comment would go with the key,
+    /// or come to stand beside another one.
     fn edited(&self, key: Key, value: Option<&str>) -> Result<String, String> {
         let parse = |text: &str| -> Result<toml_edit::Value, String> {
             text.parse()
@@ -300,6 +310,9 @@ impl<'a> Text<'a> {
                     // (the space before the `}` stays there)
                     if let Some((_, last)) = table.iter_mut().last() {
                         let decor = last.decor_mut();
+                        if has_comment(decor.suffix()) {
+                            return Err(not_alone(key));
+                        }
                         let end = decor.suffix().and_then(|s| s.as_str());
                         value.decor_mut().set_suffix(end.unwrap_or_default());
                         value.decor_mut().set_prefix(" ");
@@ -308,6 +321,11 @@ impl<'a> Text<'a> {
                     table.insert(key.name, value);
                 }
                 None => {
+                    let before = table.key(key.name).map(|k| k.leaf_decor().prefix());
+                    let behind = table.get(key.name).map(|v| v.decor().suffix());
+                    if has_comment(before.flatten()) || has_comment(behind.flatten()) {
+                        return Err(not_alone(key));
+                    }
                     table.remove(key.name);
                 }
             }
@@ -508,6 +526,26 @@ mod tests {
             assert!(changed(text, key, Some(&no())).is_err(), "{text}");
         }
         assert!(changed("[splash]\na = 1\n", SPLASH, None).is_err());
+    }
+
+    /// The comment behind a comma belongs to the line before, and would go
+    /// with the key after it.
+    #[test]
+    fn no_comment_in_braces_is_lost() {
+        let text = "ui = {\n  git_status = true, # keep this\n  show_host = true\n}\n";
+        assert!(changed(text, HOST, None).is_err());
+        assert_eq!(
+            changed(text, HOST, Some(&no())).unwrap(),
+            text.replace("show_host = true", "show_host = false")
+        );
+        let text = "ui = {\n  git_status = true # keep this\n}\n";
+        assert!(changed(text, HOST, Some(&no())).is_err());
+        let text = "ui = {\n  # about it\n  show_host = true,\n  git_status = true\n}\n";
+        assert!(changed(text, HOST, None).is_err());
+        // without one it is only the key
+        let text = "ui = {\n  git_status = true,\n  show_host = true\n}\n";
+        let new = changed(text, HOST, None).unwrap();
+        assert!(new.contains("git_status = true") && !new.contains("show_host"));
     }
 
     #[test]

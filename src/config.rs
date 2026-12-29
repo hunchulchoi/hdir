@@ -1972,8 +1972,8 @@ pub fn save_offline(dir: &Path) -> Result<(), String> {
 /// Make the change of the settings window in `<dir>/config.toml`, unless that
 /// says something else there than the window showed.
 pub fn save_value(dir: &Path, change: &crate::setting_view::Change) -> Result<(), String> {
-    save_setting(dir, |text| {
-        let key = change.key;
+    let key = change.key;
+    let set = |text: &str| {
         let text = setting_text::Text::parse(text).map_err(|e| e.to_string())?;
         if text.value(key) != change.shown.as_ref() {
             return Err(crate::tr!(
@@ -1982,7 +1982,12 @@ pub fn save_value(dir: &Path, change: &crate::setting_view::Change) -> Result<()
             ));
         }
         text.with(key, change.value.as_ref())
-    })
+    };
+    if change.stays() {
+        // (nothing to write, but the window may show an old value)
+        return set(&read_text(dir)?).map(drop);
+    }
+    save_setting(dir, set)
 }
 
 /// The text of `<dir>/config.toml`, empty where there is no file.

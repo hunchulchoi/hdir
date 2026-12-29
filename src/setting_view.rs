@@ -55,6 +55,14 @@ pub struct Change {
     pub value: Option<Value>,
 }
 
+impl Change {
+    /// What the window shows was picked: it is only to be seen that the file
+    /// still says so.
+    pub fn stays(&self) -> bool {
+        self.value == self.shown
+    }
+}
+
 /// What a worker sent back.
 pub struct Done {
     report: Result<Report, String>,
@@ -127,6 +135,11 @@ impl SettingsPane {
         self.rx.is_some()
     }
 
+    /// What it shows may be old: the file is to be read again.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
     /// A change is being written.
     pub fn saving(&self) -> bool {
         self.writes && self.rx.is_some()
@@ -163,7 +176,7 @@ impl SettingsPane {
         let full = self.threads.load(Ordering::SeqCst) >= MAX_THREADS;
         self.blocked = full && self.rx.is_none();
         if (self.rx.is_some() && !hangs) || full {
-            self.stale |= change.is_none();
+            self.stale |= change.is_none() || full;
             return None;
         }
         let (send, receive) = mpsc::channel();

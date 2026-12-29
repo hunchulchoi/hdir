@@ -21,7 +21,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - [설치](#설치) ([업데이트](#업데이트) · [설치 스크립트](#설치-스크립트))
 - [셸 통합](#셸-통합) ([명령줄 완성](#명령줄-완성-tab) · [패널에서 셸 쓰기](#패널에서-셸-쓰기))
 - [기본 키 (`mdir` 프리셋)](#기본-키-mdir-프리셋) ([키 목록 보기](#키-목록-보기-alt--ctrl-누르고-있기) · [리더 키 (`\`)](#리더-키-))
-- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
+- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
 - [플러그인 (시험판)](#플러그인-시험판)
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
@@ -885,9 +885,9 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록·설정)
 
-일곱 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
+여덟 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
 
 - **파일과 오가기**: 열면 창이 키를 받습니다. Tab이나 파일 쪽을 향한 ←/→가 파일 패널로, 파일 패널의 Tab이나 창 쪽을 향한 ←/→가 다시 창으로 옮깁니다(로그 안에서 ←/→는 옆으로 넘기기라 Tab만). 키가 파일에 있으면 창의 테두리가 흐려지고 아래 줄에 돌아가는 키가 나옵니다. 파일 패널에서 `q`는 창을 먼저 닫습니다.
 - **여는 키를 다시 누르면**: 창에서는 닫고, 파일 패널에서는 그 창으로 갑니다. 파일 패널이 그동안 다른 서버로, 또는 (Git·디스크 사용량은) 창이 보여 주는 폴더 밖으로 옮겨 갔으면 지금 있는 곳의 것으로 새로 엽니다.
@@ -1276,7 +1276,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|

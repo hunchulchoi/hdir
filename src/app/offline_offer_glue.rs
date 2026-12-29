@@ -155,7 +155,7 @@ impl App {
 
     /// Do `work`, which writes a file, on a thread of its own: no other task
     /// is to keep an answer waiting.
-    pub(super) fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
+    pub(crate) fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
         let before = self.offline_offer.writing.take();
         self.offline_offer.writing = std::thread::Builder::new()
             .name("hdir-offline-answer".into())

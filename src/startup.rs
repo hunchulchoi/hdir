@@ -1169,6 +1169,8 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             let mouse = crate::setting_text::Key::top("mouse");
             app.pick_setting(mouse, Some(toml::Value::Boolean(false)));
+            // (how long that takes is not looked at here)
+            assert!(app.flush_offline_mode(Duration::from_secs(30)));
             let mut q = Quit {
                 app: &mut app,
                 cwd_file: None,
@@ -1186,6 +1188,31 @@ mod tests {
             let saved = std::fs::read_to_string(&file).unwrap();
             assert_eq!(saved.contains("mouse = false"), !told, "{saved}");
         }
+    }
+
+    #[test]
+    fn the_end_does_not_wait_for_good_for_a_setting_and_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        app.write_answer(move || {
+            let _ = held.recv();
+        });
+        let mut q = Quit {
+            app: &mut app,
+            cwd_file: None,
+            result: Ok(()),
+            stopped: &|| false,
+            by: None,
+            ok: true,
+            saves: None,
+            fav_failed: false,
+            said: false,
+        };
+        let step = *steps().iter().find(|s| s.0 == "settings").expect("step");
+        run_steps(&mut q, &[step]);
+        assert!(q.said);
+        drop(go);
     }
 
     #[test]

@@ -21,6 +21,7 @@ impl App {
             )
         {
             self.faillog = None;
+            self.leave_setting_win();
         }
         self.before_command(Some(action));
         // what the menus show dim, with the reason they give

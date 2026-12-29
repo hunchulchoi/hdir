@@ -86,10 +86,17 @@ impl App {
             );
             return Some(why.into());
         }
-        // (the offline mode is saved past the window: until then the window
-        // does not show what was picked)
-        (pane.loading() || pane.report().is_none() || self.offline_mode_saving())
+        // (the offline mode and a theme are saved past the window, as is what a closed one
+        // still saves: until then this one does not show what was picked)
+        let past =
+            self.offline_mode_saving() || !self.setting_left.is_empty() || self.theme_saving();
+        (pane.loading() || pane.stale() || pane.report().is_none() || past)
             .then(|| t("설정 파일을 읽거나 쓰는 중", "The config file is in use").into())
+    }
+
+    /// The theme menu is writing the file.
+    fn theme_saving(&self) -> bool {
+        (self.task.as_ref()).is_some_and(|t| t.kind.saves_a_theme())
     }
 
     /// Enter on `row`: the list or the box to pick a value in.
@@ -210,17 +217,10 @@ impl App {
             return;
         };
         let wrong = matches!(state.from, Origin::Wrong(..));
-        if state.raw == value || (value.is_some() && state.value == value && !wrong) {
-            self.end_setting_override(key);
-            let differs = table::row(key).is_some_and(|row| self.setting_now(row).is_some());
-            if differs {
-                // the file was changed since it was read
-                self.config_reread = true;
-            }
-            self.status = Some(t("이미 그 값", "It is that already").into());
-            return;
-        }
-        if key == OFFLINE && value == Some(Value::Boolean(true)) {
+        // (the default is not written where it counts already)
+        let same = state.raw == value || (value.is_some() && state.value == value && !wrong);
+        let value = if same { state.raw.clone() } else { value };
+        if key == OFFLINE && !same && value == Some(Value::Boolean(true)) {
             self.offline_mode_chosen();
             return;
         }
@@ -257,6 +257,15 @@ impl App {
     fn setting_done(&mut self, done: Option<setting_view::Done>) {
         match done.and_then(|d| d.change) {
             None => {}
+            Some((change, Ok(()))) if change.stays() => {
+                self.end_setting_override(change.key);
+                let row = table::row(change.key);
+                if row.is_some_and(|row| self.setting_now(row).is_some()) {
+                    // the file was changed since hdir read it
+                    self.config_reread = true;
+                }
+                self.status = Some(t("이미 그 값", "It is that already").into());
+            }
             Some((change, Ok(()))) => self.setting_saved(&change),
             Some((_, Err(why))) => {
                 let why = crate::compare_view::sanitize(&why);
@@ -271,6 +280,10 @@ impl App {
         let told = left.iter().any(Option::is_some);
         for done in left {
             self.setting_done(done);
+        }
+        if told {
+            // (one opened meanwhile may have read what was there before)
+            self.read_setting_win();
         }
         self.tick_open_setting_win() | told
     }

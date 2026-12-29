@@ -1548,6 +1548,13 @@ impl Queued {
     }
 }
 
+impl BgKind {
+    /// It writes the name of a theme into config.toml.
+    fn saves_a_theme(&self) -> bool {
+        matches!(self, BgKind::ThemeSave { .. } | BgKind::ThemeImport { .. })
+    }
+}
+
 /// What a background task is doing (and what to do when it ends).
 enum BgKind {
     Trash,

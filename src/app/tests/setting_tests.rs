@@ -209,6 +209,99 @@ fn settings_window_closed_while_it_saves_the_choice_still_counts() {
     });
 }
 
+/// Closed and opened again before that is written: the window has read the old
+/// value, and picking that must not pass for "it is that already".
+#[test]
+fn settings_window_opened_again_waits_for_what_the_closed_one_saves() {
+    with_lang(Lang::Ko, || {
+        let mut e = env(None);
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        e.app.write_answer(move || {
+            let _ = held.recv();
+        });
+        e.on("confirm_quit");
+        press(&mut e.app, KeyCode::Char(' '));
+        press(&mut e.app, KeyCode::Char('q'));
+        e.app.panel_action(Action::Settings);
+        settle(&mut e.app);
+        let key = Key::top("confirm_quit");
+        let on = Some(toml::Value::Boolean(true));
+        e.app.pick_setting(key, on.clone());
+        assert!(e.said().contains("읽거나 쓰는 중"), "{}", e.said());
+        go.send(()).unwrap();
+        tick_until(&mut e.app, "it counts", |a| !a.settings.confirm_quit);
+        settle(&mut e.app);
+        assert_eq!(e.file(), "confirm_quit = false\n");
+        e.app.pick_setting(key, on);
+        settle(&mut e.app);
+        assert_eq!(e.file(), "confirm_quit = true\n");
+        assert!(e.app.settings.confirm_quit);
+    });
+}
+
+/// The theme menu writes the same file: what the window shows is old then.
+#[test]
+fn settings_window_a_theme_of_the_menu_is_followed() {
+    with_lang(Lang::Ko, || {
+        let mut e = env(None);
+        let key = Key::of("theme", "classic");
+        let mdir = Some(toml::Value::String("mdir".into()));
+        e.app.commit_theme("dark");
+        e.app.pick_setting(key, mdir.clone());
+        assert!(e.said().contains("읽거나 쓰는 중"), "{}", e.said());
+        settle(&mut e.app);
+        assert!(e.file().contains("classic = \"dark\""), "{}", e.file());
+        e.app.pick_setting(key, mdir);
+        settle(&mut e.app);
+        assert!(e.file().contains("classic = \"mdir\""), "{}", e.file());
+        assert_eq!(e.app.theme.name, "mdir");
+    });
+}
+
+/// It shows "on", which somebody has changed in the file: picking "on" is no
+/// "it is that already".
+#[test]
+fn settings_window_looks_at_the_file_also_for_the_value_it_shows() {
+    with_lang(Lang::Ko, || {
+        let mut e = env(None);
+        let key = Key::top("mask_env");
+        let on = Some(toml::Value::Boolean(true));
+        e.write("mask_env = false\n");
+        e.app.pick_setting(key, on.clone());
+        settle(&mut e.app);
+        assert!(e.said().contains("저장하지 않음"), "{}", e.said());
+        e.app.pick_setting(key, on);
+        settle(&mut e.app);
+        assert_eq!(e.file(), "mask_env = true\n");
+        assert!(e.app.settings.mask_env);
+    });
+}
+
+#[test]
+fn settings_window_says_that_it_cannot_save_where_the_folder_hangs() {
+    with_lang(Lang::Ko, || {
+        let mut e = env(None);
+        let key = Key::top("mouse");
+        let off = Some(toml::Value::Boolean(false));
+        let threads = Arc::clone(&e.app.setting_threads);
+        // (the worker of the read may still be ending)
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while threads.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        threads.store(9, std::sync::atomic::Ordering::SeqCst);
+        e.app.pick_setting(key, off.clone());
+        assert!(e.said().contains("답하지 않음"), "{}", e.said());
+        threads.store(0, std::sync::atomic::Ordering::SeqCst);
+        e.app.tick();
+        settle(&mut e.app);
+        e.app.pick_setting(key, off);
+        settle(&mut e.app);
+        assert_eq!(e.file(), "mouse = false\n");
+    });
+}
+
 #[test]
 fn settings_window_picking_what_is_there_writes_nothing() {
     with_lang(Lang::Ko, || {
