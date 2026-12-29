@@ -615,13 +615,13 @@ When a permanent delete (Shift+F8) on this computer fails for lack of rights (Li
 
 리더 키 `\ W`(휴지통 보기도 같음), 명령 팔레트의 `hdir 다시 시작`, 또는 `[keys.bind]`의 `restart`(기본 단축키 없음)로 hdir를 끝내고 곧바로 다시 켭니다. 업데이트를 설치한 뒤에는 새 버전이 켜집니다. 두 패널의 폴더, 커서가 놓인 이름, 활성 패널이 그대로이고 `hdir-gui`는 창 크기도 그대로입니다. 설정의 `restore`와 명령줄에 준 폴더는 이때 보지 않습니다. 선택(마크), 보던 화면의 기록, 열어 둔 도구 창은 남지 않습니다. 서버, 압축 파일, 휴지통, 찾은 목록을 보던 패널은 이 컴퓨터의 폴더(마지막에 있던 곳)로 돌아오며, 질문에도 그렇게 적힙니다.
 
-끝내기와 규칙이 같습니다. 작업·업로드·패널 셸의 프로그램이 있으면 거절하는 창이 열리고("모두 취소하고 다시 시작" 가능), 멈추지 않는 작업은 강제 종료를 묻고, `confirm_quit = false`면 묻지 않고 다시 시작합니다. 질문 중에 종료 키를 누르거나 `hdir-gui` 창을 닫으면 다시 켜지 않고 끝냅니다. 신호(SIGTERM·SIGHUP)를 받았거나 오류로 끝날 때도 다시 켜지 않습니다. 끝내는 동안 터미널에 알린 것이 있으면 새 화면에 가려지지 않게 Enter를 기다립니다. 다시 켜지 못하면 이유를 알리고 끝내며, `h`로 실행했다면 셸은 평소처럼 활성 패널의 폴더로 갑니다. Windows의 터미널에서는 처음 실행한 `hdir`가 새 `hdir`가 끝날 때까지 뒤에서 기다립니다.
+끝내기와 규칙이 같습니다. 작업·업로드·패널 셸의 프로그램이 있으면 거절하는 창이 열리고("모두 취소하고 다시 시작" 가능), 멈추지 않는 작업은 강제 종료를 묻고, `confirm_quit = false`면 묻지 않고 다시 시작합니다. 질문 중에 종료 키를 누르거나 `hdir-gui` 창을 닫으면 다시 켜지 않고 끝냅니다. 신호(SIGTERM·SIGHUP)를 받았거나 오류로 끝날 때도 다시 켜지 않습니다. 끝내는 동안 터미널에 알린 것이 있으면 새 화면에 가려지지 않게 Enter를 기다립니다. 다시 켜지 못하면 이유를 알리고 끝내며, `h`로 실행했다면 셸은 평소처럼 활성 패널의 폴더로 갑니다. Windows의 터미널에서는 처음 실행한 `hdir`가 새 `hdir`가 끝날 때까지 뒤에서 기다립니다. 셸에서 연 `hdir-gui`는 다시 켜지면서 셸을 놓아줍니다. 프롬프트가 돌아오고, 그 셸에서 누른 Ctrl+C나 터미널을 닫는 일은 새 창에 닿지 않습니다.
 
 ### Restart hdir
 
 `\ W` in the leader menu (in the trash view too), `Restart hdir` in the command palette, or a key you bind to `restart` in `[keys.bind]` (none by default) ends hdir and starts it again; after an update was installed, the new version. Both panels come back in their folders with the cursor on the same name, the same panel is active, and `hdir-gui` keeps its window size. The `restore` setting and a folder given on the command line do not apply here. Marks, the history of a view and open tool windows are not kept. A panel on a server, an archive, the trash or a found list comes back in a folder of this computer (the last one it was in), and the question says so.
 
-The rules of quitting apply: with jobs, uploads or a program in a panel shell it is refused ("cancel all and restart" works), a job that does not stop is asked about, and `confirm_quit = false` asks nothing. A quit key pressed at the question, or closing the `hdir-gui` window, quits without starting again, and so do a signal (SIGTERM, SIGHUP) and an end by an error. If something was said in the terminal while ending, it waits for Enter so that the new screen does not hide it. If the new one cannot be started, the reason is shown and hdir ends; run through `h`, the shell then follows the active panel as usual. In a Windows terminal the first `hdir` waits in the background until the new one ends.
+The rules of quitting apply: with jobs, uploads or a program in a panel shell it is refused ("cancel all and restart" works), a job that does not stop is asked about, and `confirm_quit = false` asks nothing. A quit key pressed at the question, or closing the `hdir-gui` window, quits without starting again, and so do a signal (SIGTERM, SIGHUP) and an end by an error. If something was said in the terminal while ending, it waits for Enter so that the new screen does not hide it. If the new one cannot be started, the reason is shown and hdir ends; run through `h`, the shell then follows the active panel as usual. In a Windows terminal the first `hdir` waits in the background until the new one ends. An `hdir-gui` opened from a shell lets go of the shell as it restarts: the prompt is back, and neither a Ctrl+C there nor closing the terminal reaches the new window.
 
 **작업 중 종료**: 끝내면 중간에 끊기는 일이 있으면 `confirm_quit`과 관계없이 끝낼 수 없습니다. 실행 중이거나 대기 중인 작업(복사·이동·삭제 등 작업 큐), 폴더·파일을 바꾸는 백그라운드 작업(휴지통 보내기·복원·비우기, 되돌리기, 이름 바꾸기, 원격 삭제 등), 압축 만들기, 권한·소유자 바꾸기와 링크 만들기, 수정한 원격 파일 업로드, ssh 설정 저장, 예약 작업의 crontab 쓰기가 해당합니다. 목록 읽기·설정 다시 읽기·체크섬 계산처럼 아무것도 바꾸지 않는 작업(원격 폴더 열기·연결, 휴지통 목록 등)만 있을 때는 평소대로 끝납니다.
 
@@ -1972,7 +1972,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - 편집기(F4), 명령줄(`:`), 확장자 연결 프로그램(`background = true` 제외)은 [창 안에서](#창에서-프로그램-쓰기) 돕니다. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
 - 패널, 메뉴, 확인창의 단추를 [마우스로](#마우스-쓰기) 누를 수 있습니다.
 - 아직 안 되는 것: OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다).
-- 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
+- 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다. [다시 시작](#hdir-다시-시작)한 뒤에는 콘솔 창이 없습니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
 - SSH 서버에는 먼저 묻지 않고(`BatchMode=yes`, ssh-agent나 암호 없는 키) 접속해 보고, ssh가 물어볼 것이 있으면 창 안의 작업 상자에서 다시 접속해 비밀번호 등을 받습니다. 연결을 함께 쓰지 못하는 곳(Windows의 ssh, 소켓을 만들 수 없는 경우)에서는 명령마다 다시 물어야 하므로 **키 인증만** 되고, 거절되면 ssh가 말한 이유를 보여 줍니다. 호스트 키가 바뀐 서버에는 접속하지 않습니다.
 - 창에 그림을 보내지 못하면(softbuffer가 오류로 알려 주는 경우: 창 크기를 바꾸는 중이거나 화면이 사라질 때) 다시 보내 보고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다. Windows에서는 softbuffer가 화면 복사 실패를 알리지 않아 그런 실패는 감지하지 못하고, softbuffer가 버퍼를 만들지 못하면 패닉이 되는데, 이것만 오류로 바꿔 보고한 뒤 즐겨찾기·업로드·cwd 파일 정리를 하고 끝납니다. 그림을 그리는 쪽(글자 그림 캐시, 그림 버퍼)의 메모리 부족은 잡히지 않고 프로그램이 바로 중단됩니다.
