@@ -1654,3 +1654,65 @@ fn a_terminal_closed_under_a_shell_ends_hdir_after_it() {
     create(&home, "go");
     p.ended_cleanly(&home);
 }
+
+// ---- the mouse of the terminal (HDIR-503) ----
+
+const MOUSE_ASK: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_END: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+/// What the terminal was last told of its mouse in `text`.
+fn mouse_is_on(text: &str) -> bool {
+    text.rfind(MOUSE_ASK) > text.rfind(MOUSE_END)
+}
+
+#[test]
+fn an_editor_and_the_shell_after_hdir_have_the_mouse_to_themselves() {
+    let home = Home::new();
+    let editor = home.script(
+        "editor.sh",
+        &format!(
+            "printf editor-is-on; until [ -e '{}' ]; do sleep 0.1; done; printf editor-is-off",
+            home.path("go").display()
+        ),
+    );
+    let mut cmd = home.hdir("cwd");
+    cmd.env("EDITOR", editor);
+    let mut p = spawn(cmd, false).drawn();
+    assert!(mouse_is_on(&String::from_utf8_lossy(&p.seen)));
+    // a press on the file, which is in the second row of the list: without
+    // it the cursor is on `..`, which no editor opens
+    p.send(b"\x1b[<0;5;5M\x1b[<0;5;5m");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\x1bOS");
+    p.wait_text("editor-is-on");
+    let text = String::from_utf8_lossy(&p.seen).into_owned();
+    let (before, _) = text.split_once("editor-is-on").unwrap();
+    assert!(!mouse_is_on(before));
+    create(&home, "go");
+    p.wait_for("mouse after the editor", |p| {
+        let text = String::from_utf8_lossy(&p.seen);
+        let after = text.split_once("editor-is-off");
+        after.is_some_and(|(_, after)| after.contains(MOUSE_ASK))
+    });
+    p.send(b"q");
+    p.ended_cleanly(&home);
+    p.drain(Duration::from_millis(100));
+    let text = String::from_utf8_lossy(&p.seen);
+    assert!(!mouse_is_on(&text));
+    // and before the screen is left
+    assert!(text.rfind(MOUSE_END) < text.rfind("\x1b[?1049l"));
+}
+
+#[test]
+fn a_mouse_turned_off_in_the_settings_is_never_asked_for() {
+    let home = Home::new();
+    std::fs::write(
+        home.path(".config/hdir/config.toml"),
+        "splash = false\nconfirm_quit = false\nmouse = false\n",
+    )
+    .unwrap();
+    let mut p = start(&home, false);
+    p.send(b"q");
+    p.ended_cleanly(&home);
+    assert!(!String::from_utf8_lossy(&p.seen).contains("\x1b[?100"));
+}

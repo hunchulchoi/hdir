@@ -771,6 +771,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "정보 열 켜고 끄기 (미리보기·명령, 넓은 화면)",
             "Info column on or off (preview and commands, wide screens)",
         ),
+        Action::ToggleMouse => (
+            "터미널의 마우스 켜고 끄기 (이번 실행만)",
+            "The mouse in a terminal on or off (for this run)",
+        ),
         Action::PanelCount => ("패널 수 (한 개 또는 두 개)", "One or two panels"),
         Action::FollowLog => (
             "로그 따라가기 (tail -f, 커서 파일)",
@@ -1002,7 +1006,7 @@ fn panel_group(a: Action) -> usize {
         // selection and view
         ToggleSelect | SelectAll | SelectOlder | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | ToggleHidden | Reload | Sort | Filter
-        | CycleColumns | ThirdColumn | PanelCount | ToggleMode => 2,
+        | CycleColumns | ThirdColumn | PanelCount | ToggleMode | ToggleMouse => 2,
         // find and look
         OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
         | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,

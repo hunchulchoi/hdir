@@ -50,12 +50,12 @@ pub fn offer(action: Action) -> Offer {
         | FileJump | DirJump | Aliases | Sort | Filter | SelectPattern | UnselectPattern
         | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt | MultiRename
         | CompareFiles | CompareDirs | QuickView | PreviewFull | ThirdColumn | PanelCount
-        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | Packages | Cron
-        | Env | CompanionTools | Git | FailureLog | Plugins | Readme | CycleColumns | CopyPath
-        | Pack | Unpack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3
-        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties
-        | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | Subshell
-        | PanelShell | CopyPathMenu | ContextMenu | DeletePermanent | CleanDownloads
+        | ToggleMouse | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services
+        | Packages | Cron | Env | CompanionTools | Git | FailureLog | Plugins | Readme
+        | CycleColumns | CopyPath | Pack | Unpack | Checksum | CompareChecksum | Hotlist1
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
+        | Subshell | PanelShell | CopyPathMenu | ContextMenu | DeletePermanent | CleanDownloads
         | CleanFolder | Update | EditConfig | Reload => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
@@ -150,6 +150,7 @@ pub const ORDER: &[Action] = &{
         PreviewFull,
         ThirdColumn,
         PanelCount,
+        ToggleMouse,
         FollowLog,
         DiskUsage,
         CleanDownloads,
@@ -683,6 +684,7 @@ mod tests {
             PreviewFull,
             ThirdColumn,
             PanelCount,
+            ToggleMouse,
             FollowLog,
             DiskUsage,
             CleanDownloads,

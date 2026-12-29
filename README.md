@@ -25,7 +25,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - [플러그인 (시험판)](#플러그인-시험판)
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
-- [GUI 창 (`hdir-gui`)](#gui-창-hdir-gui) ([macOS 앱](#macos-앱-hdirapp) · [마우스 쓰기](#창에서-마우스-쓰기) · [창에서 프로그램 쓰기](#창에서-프로그램-쓰기))
+- [GUI 창 (`hdir-gui`)](#gui-창-hdir-gui) ([macOS 앱](#macos-앱-hdirapp) · [마우스 쓰기](#마우스-쓰기) · [창에서 프로그램 쓰기](#창에서-프로그램-쓰기))
 - [개발](#개발) · [라이선스](#라이선스)
 
 ## 지원 플랫폼
@@ -369,7 +369,7 @@ Hold Alt or Ctrl alone for about half a second and a list of the keys that use i
 
 ### 파일 메뉴
 
-`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ z b`(휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#창에서-마우스-쓰기)에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
+`|`(Shift+`\`, 한국어 키보드에서는 Shift+`₩`)를 누르면 커서에 있는 것에 할 수 있는 일이 그 줄 옆에 뜹니다. `\ z b`(휴지통 보기에서는 `\ b`)로도, 명령 팔레트(`커서에 있는 파일의 메뉴`)로도 열리고, [창 버전](#마우스-쓰기)과 마우스를 켠 터미널에서는 오른쪽 단추로도 열립니다. ↑/↓와 Enter로 고르고 Esc로 닫습니다. 키는 `[keys.bind]`의 `context_menu`로 바꿉니다.
 
 - 파일, 폴더, 압축 파일, 빈 자리, 휴지통 항목에 따라 줄이 다릅니다. 그 패널에서 할 수 없는 일(예: 서버의 파일 압축)은 나오지 않습니다. 지금만 안 되는 줄은 흐리게 보이고, 커서를 두면 이유가 아래에 나옵니다.
 - 압축 파일(`.zip` `.tar` `.tar.gz` `.tgz` `.7z` `.egg`)에는 `압축` 다음에 `압축 풀기` 줄이 있습니다. 여러 개를 골랐으면 모두 압축 파일일 때만 나옵니다(아래 `압축 풀기(열지 않고)` 문단 참고).
@@ -377,7 +377,7 @@ Hold Alt or Ctrl alone for about half a second and a list of the keys that use i
 - 고르면 그 일의 키를 누른 것과 같습니다. 삭제, 복사 등의 확인 창도 그대로 뜹니다.
 - 메뉴가 떠 있는 동안 그 파일이 없어지거나 선택이 달라졌으면 아무것도 하지 않고 알립니다.
 
-**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ z b` (`\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and in the [window version](#창에서-마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. A line that cannot run just now is dim, and the reason is below when the cursor is on it. An archive file has an `Unpack` line after `Pack` (with entries selected, only when all of them are archive files), which unpacks it without opening it. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
+**File menu**: `|` (Shift+`\`) shows what can be done with the entry under the cursor, beside its row. `\ z b` (`\ b` in the trash view) and the command palette (`Menu of the file at the cursor`) open it too, and [with the mouse](#마우스-쓰기) the right button does. ↑/↓ and Enter choose, Esc closes; bind another key with `context_menu` under `[keys.bind]`. The lines depend on what is there (file, folder, archive, empty place, trash entry), and what the panel cannot do is left out. A line that cannot run just now is dim, and the reason is below when the cursor is on it. An archive file has an `Unpack` line after `Pack` (with entries selected, only when all of them are archive files), which unpacks it without opening it. With entries selected it is the menu of all of them, as with F8; the title always says which. A line does what its key does, with the same questions. When the file is gone or the selection has changed meanwhile, nothing is done and you are told.
 
 ### 리더 키 (`\`)
 
@@ -1190,7 +1190,7 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 - 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
 - 빠른 보기(Ctrl+Q)가 켜져 있으면 같은 미리보기가 반대편 패널에 이미 있으므로 정보 열은 명령만 보여 주고 열 전체 높이를 씁니다.
-- 마우스는 [창 버전](#창에서-마우스-쓰기)에서만 씁니다. 터미널의 `hdir`는 마우스 입력을 받지 않으므로 터미널에서 글자를 고르고 복사하는 기능이 그대로 됩니다.
+- 마우스를 쓸 수 있습니다. 터미널에서 다른 점(글자 고르기, iTerm2 설정, 끄기)은 [마우스 쓰기](#마우스-쓰기)에 있습니다.
 
 속성 보기(Alt+I / Alt+Enter): 커서 항목 하나(선택 항목이 아니고 `..`는 제외)의 속성을 가운데 팝업으로 보여 줍니다. 열자마자 목록이 이미 아는 값(종류, 크기, 수정 시각, 권한)을 먼저 그리고 `읽는 중…`을 붙이며, 작업 스레드가 나머지를 읽어 오면 표를 채웁니다(UI 스레드는 파일을 읽지 않습니다). 로컬 파일은 이름·전체 경로·종류(일반 파일은 앞 4 KiB로 텍스트/이미지/바이너리 등 구분)·크기(바이트와 단위)·수정/접근/생성 시각·권한(8진수와 `-rw-r--r--`)·소유자·그룹·하드 링크 수·아이노드를 보이고(Windows는 권한 대신 읽기 전용/숨김/시스템 속성), 심볼릭 링크는 링크에 적힌 대상, 실제 경로, 상태(정상/깨짐/순환), 대상의 종류와 크기를 더합니다. FIFO나 소켓은 열지 않고 종류만 봅니다. 원격(SSH) 패널은 열자마자 목록이 아는 값을 보이고, 이어서 서버에서 `stat`(GNU `-c` 또는 BSD `-f`)을 한 번 실행해 권한·소유자와 그룹(이름과 번호)·크기·수정/접근/변경/생성 시각·링크 수·아이노드·링크 대상과 상태·`file`이 있으면 MIME 유형을 채웁니다(워커 스레드, 명령은 `sh -c`로 감싸 fish·csh 로그인 셸에서도 같음; 실패하면 목록 값을 두고 이유를 안내). 압축 파일 안의 항목은 목록이 아는 값만 보여 주고 모르는 값의 행은 빼며, 읽는 중 닫거나 다른 항목을 열면 늦게 온 답은 버립니다. 로컬 zip·tar·tar.gz·7z·egg 파일 위에서는 항목 수(파일·폴더·링크)·압축 전/후 크기·압축률·가장 큰 항목을 더하고(압축 후 크기·압축률은 zip·tar.gz·7z·egg만, 앞쪽 5만 항목과 풀린 크기 1 GiB까지만 읽고 넘으면 `(앞쪽 항목만 읽음)`으로 표시, 256 MiB가 넘는 tar는 읽지 않음, zip 중앙 디렉터리가 64 MiB를 넘으면 읽지 않고 이유를 안내). 끝 기록(zip64 포함)이 항목 수·디렉터리 크기 한도를 넘는다고 적힌 조작된 zip은 속성 보기뿐 아니라 열어 보기에서도 거절합니다, 변경 시각(ctime)도 보입니다. 이름과 링크 대상의 제어 문자는 `?`로 바꾸고 긴 값(경로 등)은 여러 줄로 줄바꿈해 전체를 보여 주고(한 값은 512칸까지, 넘으면 `…`), 내용이 길면 ↑↓ / PageUp / PageDown / Home / End로 스크롤합니다. 아직 내려받지 않은 클라우드 파일은 읽으면 내려받기가 시작되므로 내용·체크섬·압축 파일 통계·확장 속성을 읽지 않고 종류에 `내려받지 않은 클라우드 파일`이라고 보입니다. 폴더는 종류 아래에 안에 든 것 전체의 `크기`(파일 길이의 합), `디스크 사용`(할당된 블록, Windows에는 없음), `항목`(`파일 1,234 · 폴더 56`)을 더합니다. 작업 스레드가 디스크 사용량 창과 같은 방식(링크는 따라가지 않고, 다른 파일 시스템은 들어가지 않으며, 하드 링크는 한 번만)으로 세고, 그동안 숫자가 늘며 `계산 중…`이 붙습니다. 읽지 못한 폴더, 건너뛴 파일 시스템, 제외한 클라우드 폴더(`클라우드 폴더 N개 제외`, 디스크 사용량 창과 같은 규칙)는 세기가 끝난 뒤 아래에 줄을 더해 알립니다. 창을 닫거나 다른 항목을 열면 세기를 멈춥니다. 로컬 폴더의 계산은 디스크 사용량 창과 합쳐 동시에 4개까지이며 넘으면 자리가 날 때까지 기다립니다. 원격 폴더는 서버의 `du`로 세어 크기 하나만 보입니다(GNU·BusyBox는 `디스크 사용`, BSD·macOS는 `크기`, 항목 수 없음). Esc, Enter, 같은 키로 닫고 열려 있는 동안 다른 키는 패널로 가지 않습니다. 네트워크 마운트처럼 느린 곳을 읽는 요청이 멈춰도 스레드가 쌓이지 않도록 읽기 스레드는 동시에 2개까지만 만들며, 가득 차면 목록의 값만 보여 주고 `자세한 정보를 읽는 중인 이전 요청이 끝나지 않음`이라고 알린 뒤, 자리가 나면 알아서 읽기 시작합니다. 확장 속성(macOS·Linux 로컬)은 `xattr 이름` 행으로 값 크기와 짧은 글자 값을 보이고(32개까지, 나머지는 개수만; 링크는 따라가지 않음), macOS의 `com.apple.quarantine`은 값 그대로, `kMDItemWhereFroms`는 URL 목록으로 풀어 보입니다. Windows의 대체 데이터 스트림은 아직 보여 주지 않습니다. 키는 `[keys.bind]`의 `properties`로 바꿀 수 있고, Windows Terminal은 Alt+Enter를 전체 화면 전환에 써서 앱에 전달하지 않을 수 있으니 거기서는 Alt+I를 쓰세요.
 
@@ -1515,6 +1515,9 @@ auto_refresh = true
 # 네트워크 폴더도 긴 간격으로 확인: true(기본) 또는 false, 시작 간격(초) 2~120
 auto_refresh_network = true
 auto_refresh_network_seconds = 5
+
+# 터미널에서 마우스 쓰기: true(기본) 또는 false (hdir-gui에서는 언제나 켜짐)
+mouse = true
 
 # 시작 화면: true(기본), false면 띄우지 않음
 splash = true
@@ -1849,7 +1852,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - macOS의 Cmd+Q와 앱 메뉴의 Quit은 창 닫기 버튼과 같습니다(묻는 것도 같고, 최소화한 창은 되살려서 묻습니다). Dock의 종료와 로그아웃은 묻지 않고 끝냅니다. 즐겨찾기·마지막 위치·cwd 파일은 똑같이 저장하며 cwd 파일까지 먼저 씁니다. 실행 중인 파일 작업은 취소되고 대기 중인 작업은 버려지며, 작업 정리와 업로드는 합쳐서 10초까지만 기다립니다.
 - macOS의 `hdir-gui` 창에서는 왼쪽 Option이 Alt이고(왼쪽 Option+J는 Alt+J), 오른쪽 Option은 자판의 기호와 악센트를 입력합니다(예: 독일어 자판의 `@ [ ] { } ~`, 데드 키). 오른쪽 Option과 화살표·F키는 그 키만 누른 것과 같습니다(예: 오른쪽 Option+F8은 F8이라 삭제 확인이 뜹니다). 데드 키는 다음 글자를 칠 때까지 화면에 보이지 않습니다. 두 Option을 함께 누르면 Alt입니다. Cmd 조합은 글자로 입력되지 않습니다.
 - 편집기(F4), 명령줄(`:`), 확장자 연결 프로그램(`background = true` 제외)은 [창 안에서](#창에서-프로그램-쓰기) 돕니다. 셸은 [패널에서](#패널에서-셸-쓰기) 쓸 수 있습니다.
-- 패널, 메뉴, 확인창의 단추를 [마우스로](#창에서-마우스-쓰기) 누를 수 있습니다.
+- 패널, 메뉴, 확인창의 단추를 [마우스로](#마우스-쓰기) 누를 수 있습니다.
 - 아직 안 되는 것: OSC 52 클립보드 복사(상태줄에 안내하고 취소합니다).
 - 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
 - 배율이 다른 모니터로 창을 옮기면 글자 크기도 그 배율에 맞춰 바뀝니다.
@@ -1858,9 +1861,9 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
 - `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
 
-### 창에서 마우스 쓰기
+### 마우스 쓰기
 
-`hdir-gui`에서만 됩니다. 누르는 것은 언제나 어떤 키와 같으므로, 마우스가 없어도 못 하는 일은 없습니다.
+`hdir-gui`와 터미널의 `hdir`에서 같습니다([터미널에서 다른 점](#터미널에서-마우스-쓰기)). 누르는 것은 언제나 어떤 키와 같으므로, 마우스가 없어도 못 하는 일은 없습니다.
 
 - **목록**: 누르면 그 패널로 가고 커서가 그 줄에 놓입니다. 두 번 누르면 Enter와 같습니다(폴더로 들어가기, 파일 열기). Cmd(Linux와 Windows는 Ctrl)를 누른 채 누르면 고르거나 고르기를 풉니다. 오른쪽 단추는 [파일 메뉴](#파일-메뉴)를 엽니다. 고른 줄 위에서 누르면 고른 것 모두의 메뉴이고, 다른 줄 위에서 누르면 그 줄 하나의 메뉴입니다. 휠은 포인터가 있는 목록을 한 칸에 세 줄씩 움직입니다.
 - **기능키 줄**: 누르면 그 F키입니다. Shift·Ctrl·Alt를 누른 채 누르면 그 조합입니다.
@@ -1875,7 +1878,18 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
 - 아직 안 되는 것: 패널에서 패널로 파일 끌어 옮기기. 다른 프로그램과 주고받는 것은 [파일 끌어다 놓기](#파일-끌어다-놓기)에 있습니다.
 
-The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the terminal, so selecting and copying text there still works. A press is always the same as some key.
+#### 터미널에서 마우스 쓰기
+
+기본으로 켜져 있습니다. `\ z s`나 명령 팔레트(동작 `toggle_mouse`)로 이번 실행에서만 끄고 켜고, 늘 끄려면 `config.toml`에 `mouse = false`를 적으세요.
+
+- **글자 고르고 복사하기**: 끌어서 고르고 단추를 놓으면 바로 복사됩니다(터미널의 복사 키는 hdir에 오지 않으므로). 두 칸 이상 끌어야 고르기가 시작됩니다. 복사하는 방법은 `clipboard` 설정을 따릅니다.
+- **터미널의 글자 고르기**: iTerm2는 Option, macOS의 터미널은 Fn, Windows Terminal·WezTerm·kitty·Ghostty·GNOME 터미널 등은 Shift를 누른 채 끕니다.
+- **iTerm2**: Settings > Profiles > Terminal의 "Enable mouse reporting"이 켜져 있어야 합니다(기본으로 켜져 있음). Ctrl+누름과 오른쪽 단추(두 손가락 누름)는 iTerm2가 자기 메뉴를 여는 데 씁니다. hdir에서 쓰려면 Settings > Pointer에서 "^-Click reported to apps, does not open menu"와 오른쪽 단추의 같은 항목을 켜세요. 켜지 않아도 고르기는 Space, 파일 메뉴는 `|`로 합니다.
+- **휠**: 한 칸에 세 줄입니다. 돌린 만큼 여러 번 알려 주는 iTerm2, macOS의 터미널, kitty, Ghostty에서는 터미널이 알려 준 만큼 움직입니다.
+- 편집기나 셸처럼 hdir이 화면을 넘겨준 프로그램이 도는 동안과 끝난 뒤에는 마우스를 터미널에 돌려줍니다. tmux 안에서도, SSH로 접속한 서버의 hdir에서도 됩니다. hdir이 `kill -9`처럼 치울 틈 없이 끝나 터미널을 누를 때마다 글자가 찍히면 `reset`을 치세요.
+- **Windows**: 오른쪽 단추로 붙여넣기와 옛 콘솔 창의 끌어서 고르기(빠른 편집)는 마우스가 켜져 있는 동안 hdir의 것이 됩니다. 콘솔의 것을 쓰려면 끄세요.
+
+The mouse works the same in `hdir-gui` and in the terminal's `hdir` ([what differs in a terminal](#mouse-in-a-terminal)). A press is always the same as some key.
 
 - **Lists**: a click goes to that panel and puts the cursor on the row; a double click is Enter. A click with Cmd (Ctrl on Linux and Windows) held selects the entry or takes the mark off. The right button opens the [file menu](#파일-메뉴): on a selected row that of all selected entries, on another row that of this one alone. The wheel moves the list under the pointer, three rows a notch.
 - **Key bar**: a slot is its F key, together with Shift, Ctrl or Alt if held.
@@ -1889,6 +1903,17 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.
 - Not yet: dragging files from panel to panel. For other programs see [Drag and drop](#drag-and-drop).
+
+#### Mouse in a terminal
+
+It is on by default. `\ z s` or the command palette (action `toggle_mouse`) turns it off and on for this run; `mouse = false` in `config.toml` keeps it off.
+
+- **Selecting and copying text**: drag, and it is copied as the button is let go (a terminal's own copy key does not reach hdir). The selection begins once the pointer is two cells away. How it is copied follows the `clipboard` setting.
+- **Selecting as the terminal does**: drag with Option held in iTerm2, Fn in the Terminal of macOS, Shift in Windows Terminal, WezTerm, kitty, Ghostty, GNOME Terminal and most others.
+- **iTerm2**: "Enable mouse reporting" in Settings > Profiles > Terminal has to be on (it is by default). iTerm2 opens its own menu for Ctrl+click and for the right button (a tap with two fingers). To have them in hdir, turn on "^-Click reported to apps, does not open menu" and the same for the right button in Settings > Pointer. Without that Space selects and `|` opens the file menu.
+- **The wheel**: three rows a notch. iTerm2, the Terminal of macOS, kitty and Ghostty tell of a turn several times, by how far it is: there the list moves as often as they do.
+- A program that hdir hands the screen to, such as an editor or a shell, finds the mouse as it was, and so does the terminal after hdir. It works inside tmux, and in an hdir on a server over SSH. If hdir ended without a chance to clean up (`kill -9`) and every click types something, run `reset`.
+- **Windows**: pasting with the right button, and selecting by a drag in the old console window (quick edit), are hdir's while the mouse is on. Turn it off to have those of the console.
 
 ### 파일 끌어다 놓기
 
