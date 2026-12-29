@@ -79,6 +79,8 @@ impl App {
     /// changes but the warnings, which say so once, and the offline mode
     /// where a line of the file turns it on.
     pub(super) fn keep_settings(&mut self, why: config::Unread, offline: bool) {
+        self.settings.unread = matches!(why, config::Unread::Io(_));
+        self.read_setting_win();
         let note = match why {
             config::Unread::Io(e) => crate::tr!(
                 "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",
@@ -534,15 +536,6 @@ impl App {
             self.status = Some(why.to_string());
         }
         any
-    }
-
-    /// Decide whether the lists show icons for the current `icons` setting.
-    /// `auto` reads Windows Terminal's settings file, so this is only for
-    /// startup (before the first draw); a reload resolves it on the
-    /// background runner and carries the result.
-    pub(super) fn apply_icons(&mut self) {
-        self.icons_on =
-            resolve_icons_with(self.icons_resolve, self.icons_auto, self.settings.icons);
     }
 
     /// The config's `lang`, or the startup language when it has none.

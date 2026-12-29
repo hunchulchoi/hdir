@@ -685,6 +685,17 @@ fn sftp_notes_of_saves_are_kept_apart() {
     assert!(super::half_written(&e.s, &at).is_empty());
 }
 
+/// A later session may lie in memory where one that is gone lay.
+#[test]
+fn sftp_note_of_a_session_that_is_gone_is_not_told_for_another() {
+    let at = p("/home/u/f");
+    for i in 0..60 {
+        let e = unix(&[]);
+        assert_eq!(super::take_left(&e.s, &at), None, "{i}");
+        super::leave_note(&e.s, &at, "left".into());
+    }
+}
+
 /// On Unix a removed file still takes what is written into it.
 #[test]
 fn sftp_save_of_a_file_removed_meanwhile_is_not_told_as_saved() {

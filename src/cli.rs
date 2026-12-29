@@ -10,16 +10,24 @@ pub fn usage() -> &'static str {
     crate::i18n::t(
         "사용법: hdir [--cwd-file PATH] [START_DIR]\n\
        hdir plugin check <폴더>\n\
-       hdir plugin add [이름]\n\n\
+       hdir plugin add [이름]\n\
+       hdir plugin search --from <묶음> [낱말]\n\
+       hdir plugin install --from <묶음> <이름>\n\
+       hdir plugin update [이름] --from <묶음> [--overwrite-edited]\n\n\
 옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n\n\
 plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n\
-plugin add: hdir에 든 예제 플러그인을 설정 폴더에 넣음, 이름이 없으면 목록\n",
+plugin add: hdir에 든 예제 플러그인을 설정 폴더에 넣음, 이름이 없으면 목록\n\
+plugin search, install, update: 플러그인 저장소의 묶음(폴더, zip, tar.gz)에서 찾기, 설치, 업데이트\n",
         "Usage: hdir [--cwd-file PATH] [START_DIR]\n\
        hdir plugin check <folder>\n\
-       hdir plugin add [name]\n\n\
+       hdir plugin add [name]\n\
+       hdir plugin search --from <bundle> [word]\n\
+       hdir plugin install --from <bundle> <name>\n\
+       hdir plugin update [name] --from <bundle> [--overwrite-edited]\n\n\
 Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n\n\
 plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n\
-plugin add: put an example plugin of hdir into the config folder; without a name, list them\n",
+plugin add: put an example plugin of hdir into the config folder; without a name, list them\n\
+plugin search, install, update: from a bundle (folder, zip, tar.gz) of the plugin registry\n",
     )
 }
 
@@ -27,6 +35,24 @@ plugin add: put an example plugin of hdir into the config folder; without a name
 pub struct Options {
     pub cwd_file: Option<PathBuf>,
     pub start_dir: Option<PathBuf>,
+}
+
+/// The commands of the plugin registry. `from`: a bundle on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repo {
+    Search {
+        from: Option<PathBuf>,
+        word: Option<OsString>,
+    },
+    Install {
+        from: Option<PathBuf>,
+        name: OsString,
+    },
+    Update {
+        from: Option<PathBuf>,
+        name: Option<OsString>,
+        overwrite: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +64,8 @@ pub enum Cli {
     PluginCheck(PathBuf),
     /// `plugin add [name]`.
     PluginAdd(Option<OsString>),
+    /// `plugin search`, `install` and `update`.
+    PluginRepo(Repo),
 }
 
 /// What `--version` of `hdir` and `hdir-gui` prints; an update reads it back
@@ -69,6 +97,9 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, Stri
         }
         if second == "add" {
             return plugin_add(rest);
+        }
+        if let Some(what @ ("search" | "install" | "update")) = second.to_str() {
+            return plugin_repo(what, rest);
         }
     }
     let mut opts = Options::default();
@@ -120,6 +151,69 @@ fn plugin_add(rest: &[OsString]) -> Result<Cli, String> {
             "plugin add: one name at a time"
         )),
     }
+}
+
+/// `plugin search`, `install` and `update`.
+fn plugin_repo(what: &str, rest: &[OsString]) -> Result<Cli, String> {
+    let mut from = None;
+    let mut overwrite = false;
+    let mut words = Vec::new();
+    let mut args = rest.iter();
+    let needs_bundle = || {
+        crate::tr!(
+            "--from: 폴더, zip, tar.gz 하나가 필요함",
+            "--from: one folder, zip or tar.gz is required"
+        )
+    };
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        let value = if text == "-h" || text == "--help" {
+            return Ok(Cli::Help);
+        } else if text == "--from" {
+            args.next().cloned().ok_or_else(needs_bundle)?
+        } else if text.starts_with("--from=") {
+            value_after_eq(arg, "--from=".len())
+        } else if text == "--overwrite-edited" && what == "update" {
+            overwrite = true;
+            continue;
+        } else if text.starts_with('-') {
+            return Err(crate::tr!(
+                "알 수 없는 옵션: {text}",
+                "Unknown option: {text}"
+            ));
+        } else {
+            words.push(arg.clone());
+            continue;
+        };
+        if value.is_empty() || from.replace(PathBuf::from(value)).is_some() {
+            return Err(needs_bundle());
+        }
+    }
+    let mut words = words.into_iter();
+    let (first, more) = (words.next(), words.next());
+    if more.is_some() {
+        return Err(crate::tr!(
+            "plugin {what}: 이름이나 낱말은 하나만",
+            "plugin {what}: one name or word at a time"
+        ));
+    }
+    Ok(Cli::PluginRepo(match what {
+        "search" => Repo::Search { from, word: first },
+        "install" => Repo::Install {
+            from,
+            name: first.ok_or_else(|| {
+                crate::tr!(
+                    "plugin install: 플러그인 이름이 필요함",
+                    "plugin install: a plugin name is required"
+                )
+            })?,
+        },
+        _ => Repo::Update {
+            from,
+            name: first,
+            overwrite,
+        },
+    }))
 }
 
 /// `arg` without its first `skip` bytes, keeping non-UTF-8 bytes on unix
@@ -293,6 +387,68 @@ mod tests {
         assert!(run(&["plugin", "check"]).is_err());
         assert!(run(&["plugin", "check", "a", "b"]).is_err());
         assert!(usage().contains("plugin check"));
+    }
+
+    #[test]
+    fn plugin_search_install_and_update_read_a_bundle() {
+        let from = "a b/한글's.zip";
+        let some = || Some(PathBuf::from(from));
+        let repo = |r| Ok(Cli::PluginRepo(r));
+        assert_eq!(
+            run(&["plugin", "search", "--from", from, "s 3"]),
+            repo(Repo::Search {
+                from: some(),
+                word: Some("s 3".into())
+            })
+        );
+        assert_eq!(
+            run(&["plugin", "search"]),
+            repo(Repo::Search {
+                from: None,
+                word: None
+            })
+        );
+        let install = || {
+            repo(Repo::Install {
+                from: some(),
+                name: "s3".into(),
+            })
+        };
+        assert_eq!(run(&["plugin", "install", "--from", from, "s3"]), install());
+        let joined = format!("--from={from}");
+        assert_eq!(run(&["plugin", "install", "s3", &joined]), install());
+        assert_eq!(
+            run(&["plugin", "update", "--from", from, "--overwrite-edited"]),
+            repo(Repo::Update {
+                from: some(),
+                name: None,
+                overwrite: true
+            })
+        );
+        assert_eq!(
+            run(&["plugin", "update", "s3"]),
+            repo(Repo::Update {
+                from: None,
+                name: Some("s3".into()),
+                overwrite: false
+            })
+        );
+        for bad in [
+            &["plugin", "install"][..],
+            &["plugin", "install", "a", "b"],
+            &["plugin", "search", "a", "b"],
+            &["plugin", "search", "--from"],
+            &["plugin", "search", "--from="],
+            &["plugin", "search", "--from", "x", "--from", "y"],
+            &["plugin", "install", "a", "--overwrite-edited"],
+            &["plugin", "update", "--force"],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(run(&["plugin", "update", "--help"]), Ok(Cli::Help));
+        for word in ["plugin search", "plugin install", "plugin update"] {
+            assert!(usage().contains(word), "{word}");
+        }
     }
 
     #[test]

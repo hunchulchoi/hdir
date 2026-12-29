@@ -21,7 +21,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - [설치](#설치) ([업데이트](#업데이트) · [설치 스크립트](#설치-스크립트))
 - [셸 통합](#셸-통합) ([명령줄 완성](#명령줄-완성-tab) · [패널에서 셸 쓰기](#패널에서-셸-쓰기))
 - [기본 키 (`mdir` 프리셋)](#기본-키-mdir-프리셋) ([키 목록 보기](#키-목록-보기-alt--ctrl-누르고-있기) · [리더 키 (`\`)](#리더-키-))
-- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
+- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
 - [플러그인 (시험판)](#플러그인-시험판)
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
@@ -159,7 +159,7 @@ PowerShell 7과 5.1은 `$PROFILE`이 서로 다릅니다. 둘 다에서 `h`를 �
 | 1. 설치 | `cargo install --path <저장소> --locked`. `cargo`가 없으면 [rustup](https://rustup.rs) 안내 후 멈춥니다. |
 | 2. 아이콘 글꼴 | Nerd Fonts v3.5.1의 D2Coding(`D2KodingLigature Nerd Font Mono`) Regular·Bold를 사용자 폴더에 설치합니다. 공식 릴리스에서 내려받고 SHA-256을 고정값과 비교해, 다르면 아무것도 설치하지 않습니다. 글꼴은 SIL OFL 라이선스입니다. 이미 같은 크기의 파일이 있으면 건너뜁니다. 위치: Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts`(관리자 권한 불필요, 사용자 레지스트리에 등록), macOS `~/Library/Fonts`, Linux `${XDG_DATA_HOME:-~/.local/share}/fonts`(`fc-cache -f`). |
 | 3. 터미널 글꼴 | Windows: Windows Terminal `settings.json`이 있으면 `profiles.defaults.font.face`를 설정합니다(원본은 `settings.json.hdir-backup-<시각>`으로 백업, 주석·서식 유지, 고친 결과를 쓰기 전에 메모리에서 검증하고 실패하면 파일은 그대로 두며, 쓰다가 실패하면 백업으로 되돌림). `defaults`에 이미 글꼴이 있거나 구조가 낯설면 건드리지 않고 직접 하는 방법만 알려 줍니다. `profiles.list`의 프로필이 자체 `font.face`를 가지면 그 프로필은 기본 글꼴을 따르지 않으므로 경고하고, `auto`는 프로필마다 글꼴을 보므로 그런 프로필만 아이콘이 꺼진 채로 남습니다(`icons = "nerd"`를 권하지 않고, 그 프로필의 글꼴을 바꾸라고 안내합니다. `-IconsNerd`를 명시하면 경고하고 씁니다). macOS·Linux: 터미널별 설정 방법만 안내합니다. |
-| 4. icons | macOS·Linux: `auto`는 Windows Terminal만 감지하므로 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음, 같은 폴더의 임시 파일에 써서 바꾸므로 실패해도 원본은 그대로). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
+| 4. icons | macOS·Linux: `auto`는 Windows Terminal과 macOS iTerm2만 감지하므로, 그 밖의 터미널을 위해 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음, 같은 폴더의 임시 파일에 써서 바꾸므로 실패해도 원본은 그대로). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
 | 5. 셸 통합 | PowerShell `$PROFILE`, 또는 현재 셸의 설정 파일에 `shell/hdir.*`를 불러오는 줄을 한 번만 추가합니다(백업 후, 경로는 인용). bash는 Linux에서 `~/.bashrc`, macOS에서 로그인 셸이 읽는 파일(`~/.bash_profile`, 없으면 이미 있는 `~/.bash_login`, `~/.profile` 순, 하나도 없으면 `~/.bash_profile`을 만듭니다), zsh는 `$ZDOTDIR/.zshrc`(`ZDOTDIR`가 없으면 `~/.zshrc`), fish는 `~/.config/fish/config.fish`입니다. |
 
 옵션 (Windows / Unix):
@@ -433,7 +433,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `U` | 업데이트 | `Q` | 이동 없이 종료 |
 | `W` | [다시 시작](#hdir-다시-시작) | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, 대문자 `N` `S` `D` `E`는 반대로, `r` 뒤집기, `x` 기본으로 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `o` 설정, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
@@ -885,9 +885,9 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록·설정)
 
-일곱 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
+여덟 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
 
 - **파일과 오가기**: 열면 창이 키를 받습니다. Tab이나 파일 쪽을 향한 ←/→가 파일 패널로, 파일 패널의 Tab이나 창 쪽을 향한 ←/→가 다시 창으로 옮깁니다(로그 안에서 ←/→는 옆으로 넘기기라 Tab만). 키가 파일에 있으면 창의 테두리가 흐려지고 아래 줄에 돌아가는 키가 나옵니다. 파일 패널에서 `q`는 창을 먼저 닫습니다.
 - **여는 키를 다시 누르면**: 창에서는 닫고, 파일 패널에서는 그 창으로 갑니다. 파일 패널이 그동안 다른 서버로, 또는 (Git·디스크 사용량은) 창이 보여 주는 폴더 밖으로 옮겨 갔으면 지금 있는 곳의 것으로 새로 엽니다.
@@ -904,7 +904,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log, settings) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
 
 - **Between the window and the files**: a window has the keys when it opens. Tab, or the arrow towards the files, goes to the file panel; there Tab, or the arrow towards the window, goes back (inside a log the arrows scroll sideways, so only Tab). While the files have the keys the frame of the window is dim and its bottom line names the way back. `q` on the files closes the window first.
 - **The key that opens it**, pressed again, closes it from the window and goes to it from the files. If the files have gone to another server meanwhile, or (Git, disk usage) out of the folder the window shows, it opens anew for where they are.
@@ -1211,7 +1211,8 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 - **필터·패턴 선택 안내와 `Tab` 자동완성**: 빠른 필터(`Ctrl+F` / `\ f`)나 패턴 선택(`+` / `-`)을 입력하는 동안에는 정보 열(명령 패널)이 평소 명령 대신 필터 문법(`ext:`, `kind:`, `>10M`, `newer:`, `;`)과 자동완성 후보를 보여 줍니다. `Tab` / `Shift+Tab`으로 조건 키워드·현재 폴더의 확장자(`ext:`)·파일/폴더 이름을 완성할 수 있고, 정보 열이 없는 좁은 화면에서는 상태줄에 후보가 표시됩니다(후보가 열린 상태에서 첫 `Esc`는 후보만 닫고 원래 입력을 복원하며, `Enter`는 후보를 확정한 뒤 다음 `Enter`로 적용합니다).
 - 이번 실행에서만 켜고 끄기: 동작 `third_column`(리더 메뉴 `\ z t`, 명령 팔레트, 기본 키 없음; `[keys.bind]`의 `third_column`으로 키를 줄 수 있음). 끄면 `false`, 켜면 `true`처럼 동작합니다(좁은 창에서 켜면 넓힐 때까지 보이지 않는다고 알림).
 - 정보 열은 두 패널 화면(클래식)에서만 나옵니다. 뷰어·트리·도움말 화면·검색 결과·파일 점프·파일/폴더 비교·이름 일괄 변경 같은 전체 화면이 덮는 동안, 로그 따라가기나 도구 창이 패널 자리를 쓰는 동안, 개발 모드에서는 보이지 않고 미리보기도 읽지 않습니다(뷰어는 닫으면 같은 파일을 다시 읽지 않도록 읽은 결과만 들고 있습니다). 휴지통 보기(패널 안)에서는 보이며 복원·영구 삭제 명령을 보여 줍니다.
-- 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
+- 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다(폴더 위키가 있는 경우에는 위쪽에 위키를 보여 줌). 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
+- **서버·폴더별 공용 위키**: 서버의 공용 위키 폴더(기본 `/var/lib/hdir/wiki`, `[[servers]]`의 `wiki_dir`로 서버별 지정 가능; 이 컴퓨터는 기본 `<설정 폴더>/wiki`, 전역 `wiki_dir`로 변경 가능)에 마크다운 문서를 두면 해당 폴더에 들어갔을 때 자동으로 읽혀 보입니다. 매핑은 1:1로 `/`는 `index.md`, `/etc/nginx`는 `pages/etc/nginx.md`(Windows 로컬 `C:\Work`는 `pages/C/Work.md`)이며, 위키 안의 심볼릭 링크(파일·중간 폴더 모두)는 읽지 않습니다. 한도는 문서당 256 KiB, 목차 2,000개, `pages/` 아래 12단계 깊이, 파일명 255바이트(폴더명 252바이트)입니다(한도를 넘거나 일부 하위 폴더를 읽지 못하면 위키 상자 아래에 `목차 일부만 읽음`을 표시). 그 폴더 자체의 문서가 있으면 경로 줄에 `[W]`가 붙고 정보 열 맨 위에 위키 상자가 나오며(커서가 있는 파일의 미리보기는 그 아래에 최소 절반 이상 유지됨), 직접 문서가 없고 상위 폴더나 루트 `index.md` 문서만 있으면 경로 줄에 흐린 `[w]`만 붙고 미리보기가 비어 있을 때(원격 패널, 빠른 보기 중, 커서가 `..`일 때 등)만 본문을 보여 주어 파일 미리보기 자리를 뺏지 않습니다. 문서 본문은 다른 사용자가 작성한 글일 수 있으므로 ANSI·제어문자·방향 바꿈 문자를 걸러 표시하며, 외부 링크·그림을 자동으로 열거나 내려받지 않고 `[[경로|이름]]` 링크는 실제 경로를 함께 드러냅니다. `sh`가 없는 SFTP 전용 서버에서는 동작하지 않습니다. 열린 서버 패널(세션)마다 위키 목차를 읽는 명령(`find ... -print0`)이 한 번 실행되고(5분마다 갱신되어 한 시간에 12번, 또는 `Ctrl+R` 새로 고침 시 즉시 갱신), 문서가 있는 폴더를 열 때 그 문서를 한 번 읽습니다(같은 폴더에 머무는 동안에는 다시 읽지 않고, 읽기에 실패한 문서는 10초·60초·5분 간격으로 재시도하며, 1분 지난 뒤 다시 들어가거나 `Ctrl+R`을 누르면 새로 읽음). 위키 폴더에 읽기 권한이 없으면 배지가 나오지 않으므로 `ls -ld <wiki_dir>`로 권한이나 `wiki_dir` 설정을 확인하세요(잘못된 상대 경로 등을 적으면 경고와 함께 해당 위키가 꺼짐). 쓰지 않으려면 전역 `wiki = false`(로컬·원격 모두 끔), 전역 `wiki_dir = ""`(로컬만 끔), 또는 `[[servers]]`에 `wiki_dir = ""`(그 서버 또는 `match` 규칙에 맞는 서버만 끔)를 적으면 명령을 보내지 않습니다. (In English: shared folder/server Markdown wiki pages live under `/var/lib/hdir/wiki` on remote servers by default — overridable via `wiki_dir` in `[[servers]]` — and `<config_dir>/wiki` locally (`wiki_dir` at top level). Mapping is strict 1:1: `index.md` maps to `/` and `pages/<rel>.md` maps to `/<rel>` (`pages/C/Work.md` for `C:\Work` on Windows); symlinks anywhere inside `wiki_dir` are not read. Limits: 256 KiB per page, 2,000 indexed pages, depth 12 under `pages/`, and 255-byte filenames (252-byte folder names); truncated or partially unreadable indexes show `some of the index could not be read` on the wiki box. An exact folder match adds `[W]` to the path bar and shows a `Wiki` box above the preview (leaving at least half of the upper area for the cursor preview); an inherited ancestor/root match adds a dim `[w]` and shows its body in the info column only when the preview is empty. Untrusted Markdown is sanitized against ANSI/controls/BiDi characters, external links/images are never opened or fetched, and `[[path|name]]` always reveals `path`. Not available on SFTP-only servers without `sh`. Each opened server panel runs one background TOC scan (`find ... -print0`, refreshed every 5 minutes — 12 lists per hour while open — or on `Ctrl+R`), and each visited documented folder reads its page once (no further page reads while staying in the same folder — a page that failed to read retries after 10 s, 60 s, then every 5 minutes — and re-reads on re-entry after 1 minute or on `Ctrl+R`). If `wiki_dir` lacks read permission no badge is shown — check folder permissions or `wiki_dir` in `config.toml` (invalid/relative `wiki_dir` warns and disables that wiki). Set `wiki = false` globally or `wiki_dir = ""` globally/per-server to send no wiki commands.)
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
 - 빠른 보기(Ctrl+Q)가 켜져 있으면 같은 미리보기가 반대편 패널에 이미 있으므로 정보 열은 명령만 보여 주고 열 전체 높이를 씁니다.
 - 마우스를 쓸 수 있습니다. 터미널에서 다른 점(글자 고르기, iTerm2 설정, 끄기)은 [마우스 쓰기](#마우스-쓰기)에 있습니다.
@@ -1278,7 +1279,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|
@@ -1383,6 +1384,21 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - 오프라인 모드는 플러그인에 `HDIR_OFFLINE=1`로 알려 줄 뿐입니다. 지키는지는 플러그인에 달렸습니다.
 - 서버(ssh) 패널에서 실행하기와 실시간 갱신은 안 됩니다. 자세한 것은 [docs/plugins.md](docs/plugins.md).
 
+### 플러그인 저장소
+
+[hdir_plugins](https://github.com/hunchulchoi/hdir_plugins)의 플러그인을 내려받은 묶음에서 넣고 업데이트합니다. 지금은 hdir가 직접 받지 않습니다(온라인 설치는 다음 판). [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 그대로 주면 됩니다(폴더와 tar.gz도 됩니다).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- 묶음의 목록은 **서명(minisign)**이 맞아야 하고, 파일은 목록의 크기와 SHA-256이 맞아야 합니다. 하나라도 틀리면 아무것도 쓰지 않습니다.
+- 설치와 업데이트는 아무것도 실행하지 않습니다. 처음 열 때(업데이트한 뒤에도) 명령을 보이고 묻습니다.
+- 직접 고친(파일을 더한 것도) 플러그인은 `--overwrite-edited` 없이는 업데이트하지 않습니다. 이 옵션은 고친 것을 버립니다.
+- 서명은 저장소가 냈다는 것만 보증합니다. 플러그인이 안전하다는 보증은 아닙니다. 자세한 것은 [docs/plugin-registry.md](docs/plugin-registry.md).
+
 ### S3 버킷 (플러그인)
 
 AWS S3, MinIO, Cloudflare R2처럼 S3로 말하는 저장소를 폴더처럼 다닙니다. [`aws` 명령](https://aws.amazon.com/cli/)이 있어야 합니다.
@@ -1433,6 +1449,21 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
 - Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
 
+### Plugin registry
+
+Plugins of [hdir_plugins](https://github.com/hunchulchoi/hdir_plugins) are installed and updated from a bundle you have downloaded. hdir does not fetch them itself yet (online install comes with the next version). Download the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) and give it as it is (a folder or a tar.gz works too).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- The bundle's index must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
+- Install and update run nothing. hdir shows the commands and asks before the first run, and again after an update.
+- A plugin you changed (added files too) is not updated without `--overwrite-edited`, which throws the changes away.
+- The signature says that the registry issued the files, not that a plugin is safe. More in [docs/plugin-registry.md](docs/plugin-registry.md) (Korean).
+
 ## 설정
 
 설정 파일은 다음 위치에 있습니다. 없으면 기본값으로 동작합니다.
@@ -1440,6 +1471,22 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - Windows: `%APPDATA%\hdir\config.toml`
 
 잘못된 값이 있어도 hdir는 멈추지 않습니다. 해당 부분만 기본값으로 돌아가고, 상태줄에 경고가 뜹니다(F9 메뉴에서 전체 경고 보기). 메뉴에서 설정을 다시 읽거나 테마를 바꿀 수 있습니다.
+
+**설정 창**: `\` `z` `o`, F9 메뉴의 `설정`, 명령 팔레트(`settings`)로 모든 설정을 목록으로 보고 바꿉니다. 커서가 있는 설정은 아래에 설명, 파일의 키, 기본값인지 파일의 몇 번째 줄인지, 언제부터 쓰이는지가 나옵니다.
+
+- Enter로 값을 고르거나(숫자와 색은 적기) Space나 `t`로 켜고 끕니다. 고르면 바로 `config.toml`에 저장하고 설정을 다시 읽습니다. 그 설정의 줄만 바꾸고 주석과 순서는 그대로 둡니다. 목록의 `기본값으로`(숫자와 색은 비우기)는 그 줄을 지웁니다.
+- `/` 거르기(이름, 키, 설명), `e` 편집기로 열기, `r` 파일 다시 읽기, `f` 전체 화면, Esc 닫기.
+- 명령(`ide`, `terminal`, `monitor` 등)과 키·서버·확장자 표는 정해 두었는지만 보이고 편집기로 고칩니다.
+- `지금은 다름`은 이번 실행에서만 바꾼 것(`\` `z` `s`의 마우스 등)이 있다는 뜻입니다. 창에서 같은 설정을 고르면 그 값이 쓰입니다.
+- 파일을 해석할 수 없으면 틀린 줄을 알리고 아무것도 쓰지 않습니다. 켤 때 설정 파일을 읽지 못했으면 설정을 다시 읽을 때까지 저장하지 않습니다. 창이 보여 준 뒤에 같은 설정이 파일에서 바뀌었으면 쓰지 않고 다시 보여 줍니다.
+
+**Settings window**: `\` `z` `o`, the F9 menu entry `Settings` or the command palette (`settings`) lists every setting. Below the list: what the one under the cursor is about, its key, whether it is the default or on which line of the file it is, and from when a change counts.
+
+- Enter picks a value (numbers and colours are typed), Space or `t` turns on and off. It is saved in `config.toml` at once and the config is read again. Only the line of that setting changes; comments and order stay. `Back to the default` (for numbers and colours: leave it empty) takes the line out.
+- `/` filters (name, key, description), `e` opens the editor, `r` reads the file again, `f` full screen, Esc closes.
+- Commands (`ide`, `terminal`, `monitor`, …) and the tables of keys, servers and extensions only show whether they are set; change them in the editor.
+- `Now it is another` means that something was changed for this run only (the mouse by `\` `z` `s`, for one). Picking the same setting in the window ends that.
+- A file that cannot be parsed is not written; the window names the line. If the config file could not be read at the start, nothing is saved until the config is reloaded. If the same setting was changed in the file after the window showed it, it is not written but shown again.
 
 **설정 파일 편집**: F9 메뉴의 `설정 파일 편집`, 리더 키 `\` `z` `e`, 명령 팔레트(`edit_config`)로 `config.toml`을 F4와 같은 편집기(`$VISUAL`, `$EDITOR`)에서 엽니다. 원격 패널이나 압축 파일 안에서도 항상 이 컴퓨터의 파일입니다. 파일이 없으면 편집기를 실행하기 직전에 주석으로 된 예시를 담아 새로 만들고(폴더도 만들며, Linux·macOS에서는 0600) 상태줄에 `설정 파일을 새로 만들었습니다: <경로>`를 보입니다. 편집기가 실행되지 않으면 만들지 않습니다. 이미 있는 파일은 심볼릭 링크이거나 읽을 수 없어도 덮어쓰거나 다시 만들지 않습니다. 편집기를 닫으면 설정을 다시 읽습니다. 파일에 오류가 있으면 지금 설정을 그대로 쓰고 오류가 난 줄을 알려 줍니다(설정 경고 보기). 기본 직접 키는 없고 `[keys.bind]`의 `edit_config`로 묶을 수 있습니다.
 
@@ -1449,7 +1496,7 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 
 **Pictures in the preview** (`image_preview`: `true` by default, `"blocks"` for half blocks only, `false` for the text line): Quick View, the Dev preview, the info column and the F3 viewer show a local PNG, JPEG, GIF, WebP or BMP file (known by its first bytes, not its name) as one line, `PNG · 1920×1080 · 1.2M`, with the picture below it made of half blocks (`▀`, `▄`: two pixels in a cell), in proportion, centred and never larger than itself. The JPEG orientation (EXIF) is applied, a GIF shows its first frame, and the preview background shows through where the picture is less than half opaque. It works in any terminal with colours, through tmux and ssh, and in `hdir-gui` (256 colours without 24-bit colour). F3 on a picture file shows its line with a picture as big as the screen has room for under it. Where the terminal can show pixels (iTerm2 and WezTerm with the iTerm2 protocol, kitty and Ghostty with the Kitty protocol), the real picture (up to 1280 px on the longer side) is laid over the half-block one; while a window or menu covers it, it is taken away. `hdir-gui` uses none of these protocols and draws the real picture in its window itself, never larger than the file's picture (so a very small one is smaller than its half-block form). The terminal is not asked: the environment decides (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`, `GHOSTTY_RESOURCES_DIR`, `LC_TERMINAL`; `LC_TERMINAL=iTerm2` crosses ssh; `TERM=xterm-kitty` or `xterm-ghostty` decides first, then `TERM_PROGRAM`, and the other variables count only when `TERM_PROGRAM` is empty). The real picture is put up once the same one has been wanted for about 0.15 s. Over ssh (`SSH_TTY`, `SSH_CONNECTION`) one placement stays below 256 KiB: the picture is made smaller (down to 320 px), and one still too heavy is shown in half blocks only. The terminal stretches the real picture over all the cells the half blocks take, so a small preview may look up to half a row taller; `hdir-gui` does not enlarge small pictures. Half blocks only in tmux, screen and zellij, on Windows and in hdir's own shell pane; Sixel is not supported (Windows Terminal stays with half blocks). A picture that stays over 1 MiB for Kitty even at 480 px is shown in half blocks only. The picture is shaped by the cell size the terminal reports (1:2 when it reports none). Below 8 columns or 3 rows inside the preview only the line is shown. A file over 64 MiB, or a picture over 67,108,864 pixels (8192×8192; 32768 on a side) or 256 MiB of memory, says `the picture is too big to show`; a broken one `the picture cannot be read`. On Linux a picture that may need more than half of the free memory is not decoded: `too little free memory to show the picture`. Not drawn: pictures on a remote panel or inside an archive (only their first bytes are read), HEIC, SVG, animation. With `mask_env` on, a picture under a secret `.env` name is not decoded. A matching `[[preview]]` rule goes first. `false` leaves the text line only; reloading the config applies it at once.
 
-`icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal에서 현재 프로필의 글꼴(`settings.json`의 `font.face`, 없으면 `profiles.defaults`)이 Nerd Font일 때만 켭니다. 글꼴 이름에 "Nerd Font"가 들어 있거나 ` NF`·` NFM`·` NFP`로 끝나는 경우입니다. 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 봅니다. Windows Terminal 안에서 실행한 프로그램은 `WT_SESSION`을 그대로 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, macOS·Linux 터미널)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 창 버전 `hdir-gui`에는 Nerd Font가 들어 있어 `auto`면 켜집니다. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. 한중일 글꼴을 쓰는 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다.
+`icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal(`settings.json`의 현재 프로필 `font.face`, 없으면 `profiles.defaults`)이나 macOS iTerm2(`TERM_PROGRAM=iTerm.app`, `~/Library/Preferences/com.googlecode.iterm2.plist` 또는 절대 경로·`~/` 사용자 지정 설정 폴더의 현재 프로필에서 `Use Non-ASCII Font`가 켜져 있으면 `Non Ascii Font`만, 꺼져 있으면 `Normal Font`만 확인)의 글꼴이 Nerd Font일 때 켭니다. 글꼴 이름에 "Nerd Font"·"NerdFont"가 들어 있거나 `NF`·`NFM`·`NFP` 표기(`CaskaydiaCove NF`, `MesloLGS-NF-Regular`, `HackNFM-Regular` 등)가 있는 경우입니다. Windows Terminal에서 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 보고, iTerm2에서 `ITERM_PROFILE`이 없으면 기본 프로필(`Default Bookmark Guid`)을 봅니다. iTerm2에서 세션에서만 바꾼 글꼴, 동적 프로필(Dynamic Profiles), 같은 이름의 프로필이 서로 다른 글꼴을 쓰는 경우, `tmux` 안(`TERM_PROGRAM`이 바뀜 — `icons = "nerd"`로 직접 켜기), 1 MiB를 넘는 plist 파일은 감지하지 않고 꺼진 채로 둡니다. Windows Terminal 안에서 실행한 프로그램은 세션 환경 변수를 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, Apple Terminal, Linux 터미널 등)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 창 버전 `hdir-gui`에는 Nerd Font가 들어 있어 `auto`면 켜집니다. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. 한중일 글꼴을 쓰는 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다. (In English: `icons = "auto"` turns Nerd Font icons on in `hdir-gui`, in Windows Terminal when the active profile's `font.face` or `profiles.defaults` is a Nerd Font, and in macOS iTerm2 when `TERM_PROGRAM=iTerm.app` and the active profile in `~/Library/Preferences/com.googlecode.iterm2.plist` or a local custom preferences folder uses a Nerd Font — checking `Non Ascii Font` only when "Use a different font for non-ASCII text" is on, and `Normal Font` only when it is off. In iTerm2, `auto` stays off for a font changed for the current session only, dynamic profiles, duplicate profile names with conflicting fonts, inside `tmux` — set `icons = "nerd"` there — and plist files over 1 MiB.)
 
 `clipboard`는 경로 복사(Ctrl+Insert / Alt+C)가 쓸 방법을 정합니다. `"auto"`(기본)는 hdir이 SSH 세션 안에서 돌면(`SSH_CONNECTION`·`SSH_TTY`) 터미널에 OSC 52 시퀀스를 보내고, 아니면 OS 명령(macOS `pbcopy`, Linux `wl-copy`·`xclip`·`xsel`, Windows `clip.exe`)을 쓰며, 명령이 없으면 OSC 52로 갑니다. `"osc52"`는 항상 OSC 52, `"off"`는 OS 명령만 씁니다. 선택한 항목(없으면 커서 항목, `..` 제외)의 전체 경로를 줄바꿈으로 이어 복사하며, 원격 패널에서는 원격 경로 문자열 그대로입니다. 이름에 제어 문자(개행 포함)가 있거나 UTF-8이 아니면 붙여 넣을 때 줄이 갈리거나 셸에서 실행될 수 있어 전체를 복사하지 않고 알립니다. OSC 52는 base64로 약 75000바이트까지이며 넘으면 자르지 않고 복사를 거부합니다. OSC 52를 쓰려면 터미널이 지원·허용해야 하고, tmux 안에서는 `set -g set-clipboard on`과 `set -g allow-passthrough on` 중 하나만 켜져 있으면 됩니다(두 형식을 모두 보냅니다). Linux에서 화면(`WAYLAND_DISPLAY`·`DISPLAY`)이 없으면 `xclip` 등이 설치돼 있어도 OS 명령이 없는 것으로 봅니다. OS 명령은 별도 스레드에서 3초 안에 끝나야 하며 실패하면 상태 줄에 알립니다.
 
@@ -1502,7 +1549,7 @@ history = true
 # 화면 언어: "ko", "en", "auto"(기본, 로케일을 따름)
 lang = "ko"
 
-# 파일 아이콘: "auto"(기본, Windows Terminal의 글꼴이 Nerd Font일 때와 hdir-gui에서 켬), "nerd"(항상), "none"(끔)
+# 파일 아이콘: "auto"(기본, Windows Terminal·iTerm2의 글꼴이 Nerd Font일 때와 hdir-gui에서 켬), "nerd"(항상), "none"(끔)
 icons = "auto"
 
 # 경로 복사(Ctrl+Insert / Alt+C): "auto"(기본, SSH 안이면 OSC 52, 아니면 OS 명령), "osc52", "off"
@@ -1533,6 +1580,11 @@ log_colors = true
 
 # 미리보기·F3 뷰어에서 .env 비밀 값 가리기: true(기본) 또는 false
 mask_env = true
+
+# 서버·폴더별 공용 위키 읽기: true(기본) 또는 false(로컬·원격 모두 끔)
+wiki = true
+# 로컬 폴더용 위키 경로 (생략 시 <설정 폴더>/wiki, ""이면 로컬 위키 끔)
+# wiki_dir = "~/wiki"
 
 # 미리보기에서 그림 파일(PNG·JPEG·GIF·WebP·BMP)을 그림으로: true(기본), "blocks"(반칸 문자만), false
 image_preview = true
@@ -1670,6 +1722,7 @@ host = "deploy@prod.example.com"   # ssh 대상 (별칭 또는 user@host)
 port = 22
 path = "/srv/app"                  # 연결 직후 열 폴더 (없으면 홈)
 theme = "mdir-red"                 # 이 서버를 보는 패널의 테마
+wiki_dir = "/srv/hdir-wiki"        # 공용 위키 폴더 (기본 /var/lib/hdir/wiki, ""이면 끔)
 
 [[servers]]
 match = "stg-*"                    # host 없이 match만: ssh 별칭에 테마만 지정
@@ -1788,7 +1841,7 @@ Alt+F1(왼쪽) / Alt+F2(오른쪽), 또는 활성 패널은 `\` `g` `d`(F9 메�
 - 맥 서버의 문서·데스크탑·다운로드 폴더에서 "권한 없음"이 나오면, macOS가 SSH로 들어온 프로그램에 그 폴더를 막은 것입니다. 그 맥의 시스템 설정 > 일반 > 공유 > 원격 로그인(ⓘ)에서 "원격 사용자의 전체 디스크 접근 허용"을 켜고 다시 접속하세요.
 - 연결 소켓을 쓸 수 없으면(상태줄에 `연결 공유 안 함`과 이유) 공유 없이 접속합니다. 키 인증(ssh-agent)이 필요하고, 터미널에서 실행하는 명령(`ssh -t`: 명령줄, 모니터, 셸 등)은 비밀번호를 쓰는 서버라면 매번 비밀번호를 묻습니다.
 - 연결이 끊기면 패널에 "연결 끊김"이 뜹니다. Enter로 다시 연결합니다.
-- F3 보기, F4 편집: 편집은 내려받아 로컬 `$EDITOR`로 열고 저장하면 다시 올립니다. 편집하는 동안 원격 파일이 바뀌었거나, 다른 사용자가 쓸 수 있는 폴더라 바꿔치기될 수 있으면 올리지 않고 로컬 사본을 남깁니다.
+- F3 보기, F4 편집: 편집은 내려받아 로컬 `$EDITOR`로 열고 저장하면 다시 올립니다. 편집하는 동안 원격 파일이 바뀌었거나, 다른 사용자가 쓸 수 있는 폴더라 바꿔치기될 수 있으면 올리지 않고 로컬 사본을 남깁니다. 올리는 동안에는 그 파일을 다시 편집하거나, 그 파일이나 그 파일이 든 폴더의 이름·권한·소유자를 바꾸거나(되돌리기 포함) 지울 수 없고(`저장하는 중`), 복사·이동은 다 올린 뒤에 시작합니다. 링크를 지나 다른 경로로 연 같은 파일은 알아보지 못합니다. (While an edited file goes back to the server it is not edited again, and neither it nor a folder it lies in is renamed, deleted or given other rights, also not by an undo; a copy or move of it starts after that. The same file reached by another path, through a link, is not recognized.)
 - F7 폴더, Shift+F7 빈 파일, F2 이름 바꾸기, F8 삭제를 지원합니다. 원격 삭제는 휴지통 없이 영구 삭제이며(확인 창은 처음에 `취소`가 골라져 있고, `삭제`로 옮긴 뒤 Enter를 눌러야 지움), 홈·`/`와 그 상위 폴더는 거부합니다.
 - F5/F6 복사·이동은 패널 조합에 따라 방식이 다릅니다.
 

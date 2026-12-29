@@ -151,12 +151,30 @@ impl App {
         (paths, remote)
     }
 
+    /// The new content of a file that is being saved comes with the rights and
+    /// the owner it had when it was read: a change of them now would be lost.
+    pub(super) fn perm_waits_for_a_save(
+        &mut self,
+        on: Option<&RemoteSession>,
+        paths: &[PathBuf],
+    ) -> bool {
+        let why = on.and_then(|s| self.saving_in(s, paths));
+        let waits = why.is_some();
+        if waits {
+            self.status = why;
+        }
+        waits
+    }
+
     /// Quick execute permission toggle (+x / -x) on selected or cursor entries.
     pub(super) fn run_toggle_exec(&mut self) {
         if self.pasted_key_refused() {
             return;
         }
         let (paths, remote) = self.selected_perm_targets();
+        if self.perm_waits_for_a_save(remote.as_deref(), &paths) {
+            return;
+        }
         let n = paths.len();
         let what = perm_what("+x/-x", &paths);
         let log = Arc::clone(&self.perm_failed);

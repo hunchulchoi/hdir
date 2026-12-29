@@ -155,7 +155,7 @@ impl App {
 
     /// Do `work`, which writes a file, on a thread of its own: no other task
     /// is to keep an answer waiting.
-    pub(super) fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
+    pub(crate) fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
         let before = self.offline_offer.writing.take();
         self.offline_offer.writing = std::thread::Builder::new()
             .name("hdir-offline-answer".into())
@@ -184,6 +184,11 @@ impl App {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// It is being written, or nobody has looked how that went.
+    pub(crate) fn offline_mode_saving(&self) -> bool {
+        self.offline_offer.saved.is_some()
     }
 
     /// Why the offline mode could not be written, where nothing told so yet:
@@ -260,22 +265,37 @@ impl App {
             DialogResult::Chosen(2) => Answer::Never,
             _ => Answer::No,
         };
+        if answer == Answer::Yes {
+            self.offline_mode_chosen();
+            return;
+        }
         // (that it is a no was written as it was asked)
         if answer != Answer::No {
             let (file, now) = (self.net_fails_file(), self.unix_now());
             self.write_answer(move || NetFails::new(file, false).answered(answer, now));
         }
         let told = match answer {
-            Answer::Yes => {
-                self.settings.offline = true;
-                self.settle_offline();
-                self.save_offline_mode();
-                Told::Saving
-            }
-            Answer::No => Told::No,
             Answer::Never => Told::Never,
+            _ => Told::No,
         };
         self.status = Some(told.text().into());
+    }
+
+    /// The person wants the offline mode on, in the question or in the
+    /// settings window: nothing goes out from now on, whether it can be saved
+    /// or not.
+    pub(super) fn offline_mode_chosen(&mut self) {
+        let (file, now) = (self.net_fails_file(), self.unix_now());
+        self.write_answer(move || NetFails::new(file, false).answered(Answer::Yes, now));
+        self.settings.offline = true;
+        self.settle_offline();
+        self.save_offline_mode();
+        self.status = Some(Told::Saving.text().into());
+    }
+
+    /// The settings window has written it: the file is right again.
+    pub(super) fn offline_mode_let_go(&mut self) {
+        self.offline_offer.held = Held::No;
     }
 
     pub(crate) fn save_offline_mode(&mut self) {
@@ -333,6 +353,7 @@ impl App {
             }
         };
         self.status = Some(told.text().into());
+        self.read_setting_win();
         true
     }
 }

@@ -235,7 +235,8 @@ fn run(
                             stop: true,
                         };
                     }
-                    for noise in filter.borrow_mut().take_noise() {
+                    // (what came after this event is handled after it)
+                    for noise in filter.borrow_mut().take_noise_before() {
                         app.handle_event(noise);
                     }
                     if matches!(ev, Event::Mouse(_)) {

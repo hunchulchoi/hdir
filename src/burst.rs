@@ -83,6 +83,8 @@ pub struct Filter<E> {
     front: VecDeque<E>,
     /// The last one read was of these.
     again: bool,
+    /// How many of `noise` came after the event read last.
+    after: usize,
 }
 
 impl<E> Default for Filter<E> {
@@ -92,6 +94,7 @@ impl<E> Default for Filter<E> {
             noise: Vec::new(),
             front: VecDeque::new(),
             again: false,
+            after: 0,
         }
     }
 }
@@ -112,6 +115,7 @@ impl<E> Filter<E> {
             let ev = raw_read()?;
             if is_noise(&ev) {
                 self.noise.push(ev);
+                self.after += 1;
             } else {
                 self.stash = Some(ev);
             }
@@ -123,6 +127,8 @@ impl<E> Filter<E> {
     pub fn read(&mut self, raw_read: &mut dyn FnMut() -> io::Result<E>) -> io::Result<E> {
         let made = self.front.pop_front();
         self.again = made.is_some();
+        // all that was set aside came before this one
+        self.after = 0;
         match made.or_else(|| self.stash.take()) {
             Some(ev) => Ok(ev),
             None => raw_read(),
@@ -172,12 +178,24 @@ impl<E> Filter<E> {
                 self.noise.push(ev);
             }
         }
+        // (what is kept came after the event read last)
+        self.after = self.noise.len();
         Ok(())
     }
 
     /// The noise set aside so far, in the order it came.
     pub fn take_noise(&mut self) -> Vec<E> {
+        self.after = 0;
         std::mem::take(&mut self.noise)
+    }
+
+    /// The noise that came before the event [`read`](Self::read) gave last,
+    /// in order. What a poll set aside after it (looking for more) came
+    /// after it: it stays for the next take. A key and its release that came
+    /// at once (ssh into Windows gives every key so) are handled as they came.
+    pub fn take_noise_before(&mut self) -> Vec<E> {
+        let before = self.noise.len().saturating_sub(self.after);
+        self.noise.drain(..before).collect()
     }
 }
 
@@ -405,6 +423,51 @@ mod tests {
         .unwrap();
         assert_eq!(seen, vec![(2, false)]);
         assert_eq!(f.borrow_mut().take_noise(), vec![1]);
+    }
+
+    /// HDIR-511: noise read after an event (looking ahead for more) came
+    /// after it, and is not handed on before it.
+    #[test]
+    fn the_noise_that_came_after_an_event_is_not_taken_before_it() {
+        let (f, s) = (RefCell::new(Filter::default()), Src::new(&[1, 2, 3, 4, 5]));
+        let mut seen = Vec::new();
+        assert!(fpoll(&mut f.borrow_mut(), &s));
+        seen.extend(f.borrow_mut().take_noise());
+        drain(
+            false,
+            &mut Instant::now,
+            &mut || Ok(fpoll(&mut f.borrow_mut(), &s)),
+            &mut || f.borrow_mut().read(&mut || s.read()),
+            &mut |e, _| {
+                seen.extend(f.borrow_mut().take_noise_before());
+                seen.push(e);
+                Step::default()
+            },
+        )
+        .unwrap();
+        seen.extend(f.borrow_mut().take_noise());
+        assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_key_and_its_release_are_handled_in_the_order_they_came() {
+        let (f, s) = (RefCell::new(Filter::default()), Src::new(&[2, 1]));
+        let mut seen = Vec::new();
+        assert!(fpoll(&mut f.borrow_mut(), &s));
+        drain(
+            false,
+            &mut Instant::now,
+            &mut || Ok(fpoll(&mut f.borrow_mut(), &s)),
+            &mut || f.borrow_mut().read(&mut || s.read()),
+            &mut |e, _| {
+                seen.extend(f.borrow_mut().take_noise_before());
+                seen.push(e);
+                Step::default()
+            },
+        )
+        .unwrap();
+        seen.extend(f.borrow_mut().take_noise());
+        assert_eq!(seen, vec![2, 1]);
     }
 
     #[test]

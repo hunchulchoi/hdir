@@ -32,11 +32,12 @@ pub enum Kind {
     Monitor,
     DiskUsage,
     FailureLog,
+    Settings,
     Plugin,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Git,
         Kind::Cron,
         Kind::Env,
@@ -47,6 +48,7 @@ impl Kind {
         Kind::Monitor,
         Kind::DiskUsage,
         Kind::FailureLog,
+        Kind::Settings,
         Kind::Plugin,
     ];
 
@@ -63,6 +65,7 @@ impl Kind {
             Kind::Monitor => t("모니터", "Monitor"),
             Kind::DiskUsage => t("디스크 사용량", "Disk usage"),
             Kind::FailureLog => t("실패 기록", "Failure log"),
+            Kind::Settings => t("설정", "Settings"),
             Kind::Plugin => t("플러그인", "Plugins"),
         }
     }

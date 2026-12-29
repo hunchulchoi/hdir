@@ -21,6 +21,7 @@ impl App {
             )
         {
             self.faillog = None;
+            self.leave_setting_win();
         }
         self.before_command(Some(action));
         // what the menus show dim, with the reason they give
@@ -233,6 +234,7 @@ impl App {
             Action::Env => self.toggle_env(),
             Action::CompanionTools => self.toggle_companion(),
             Action::FailureLog => self.toggle_faillog(),
+            Action::Settings => self.toggle_settings(),
             Action::Plugins => self.toggle_plugins(),
             Action::Readme => self.open_bundled_readme(),
             Action::Git => self.toggle_git(),
@@ -244,6 +246,7 @@ impl App {
             Action::Reload => {
                 self.status = None;
                 self.reload_after_op(self.active, None);
+                self.refresh_active_wiki();
             }
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
