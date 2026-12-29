@@ -1106,16 +1106,21 @@ fn take_notes(config_dir: &Path, warnings: &mut Vec<String>) {
         let noted = state::<Installs>(&entry.path()).ok().map(|i| i.plugin);
         let noted = noted.and_then(|all| all.into_iter().find(|r| r.name == name));
         let dest = plugin_dir(config_dir, name);
-        let may_be = |r: &Record| {
-            let newer = records
+        let not_older = |r: &Record| {
+            !records
                 .iter()
-                .any(|o| o.name == name && o.serial > r.serial);
-            !newer && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir())
+                .any(|o| o.name == name && o.serial > r.serial)
         };
-        if let Some(record) = noted.filter(may_be) {
-            let taken = match edited(&dest, &record) {
-                Ok(changed) if changed.is_empty() => save_record(config_dir, &records, record),
-                Ok(_) => Ok(()),
+        if let Some(record) = noted.filter(not_older) {
+            let changed = match fs::symlink_metadata(&dest) {
+                Ok(m) if m.is_dir() => edited(&dest, &record).map(|c| !c.is_empty()),
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(cannot(&dest, e)),
+            };
+            let taken = match changed {
+                Ok(false) => save_record(config_dir, &records, record),
+                Ok(true) => Ok(()),
                 // (it cannot be looked at just now: left for later)
                 Err(why) => Err(why),
             };

@@ -1342,6 +1342,32 @@ fn a_note_waits_for_a_folder_that_cannot_be_read() {
     whole(&e, 5, "1");
 }
 
+/// The folder above it cannot be entered: whether the plugin is there is not
+/// known, and that is not the same as gone.
+#[cfg(unix)]
+#[test]
+fn a_note_waits_for_a_folder_that_cannot_be_reached() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    killed_install(&e, |_, _, _| panic!("killed"));
+    let plugins = e.config.join("plugins");
+    let mode = |m| fs::set_permissions(&plugins, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // (root gets there all the same)
+    let reached = fs::symlink_metadata(e.dir()).is_ok();
+    let warnings = tidy(&e.config);
+    let kept = note(&e).is_file();
+    mode(0o755);
+    if reached {
+        return;
+    }
+    let warnings = warnings.unwrap();
+    assert!(kept, "{warnings:?}");
+    assert!(!warnings.is_empty());
+    tidy(&e.config).unwrap();
+    whole(&e, 5, "1");
+}
+
 /// Every file and folder under `dir`, with what is in the files.
 fn everything(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut all = BTreeMap::new();
