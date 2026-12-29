@@ -829,6 +829,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "동반 도구 (lazygit·lazydocker 실행 및 CLI 도구 설치)",
             "Companion tools (run lazygit, lazydocker, install CLI tools)",
         ),
+        Action::Wiki => (
+            "공용 위키 (본문·목차 보기 및 폴더 이동)",
+            "Shared wiki (read pages, browse index, jump to folder)",
+        ),
         Action::Git => (
             "Git (바뀐 파일·diff 보기)",
             "Git (changed files and their diffs)",
@@ -977,6 +981,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Cron => t("예약 작업", "Scheduled jobs"),
         Context::Env => ".env",
         Context::Companion => t("동반 도구", "Companion tools"),
+        Context::Wiki => t("위키", "Wiki"),
         Context::Plugin => t("플러그인", "Plugins"),
         Context::Git => "Git",
         Context::Shell => t("패널 셸", "Panel shell"),
@@ -1017,7 +1022,7 @@ fn panel_group(a: Action) -> usize {
         | CompareDirs | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools
+        | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools | Wiki
         | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome

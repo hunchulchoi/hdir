@@ -73,9 +73,9 @@ fn on_sftp(action: Action) -> OnSftp {
         | JobList | Confirm | Cancel | EditConfig | Reload | Properties | View | OpenWith
         | ShowFolder | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath
         | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools
-        | QuickView | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo | Update
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase
+        | Wiki | QuickView | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo
+        | Update | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
+        | Hotlist8 | Hotlist9 | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase
         | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear
         | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
         | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
@@ -131,6 +131,7 @@ impl App {
             Context::Cron => self.cron.as_ref()?.why_not(cmd),
             Context::Git => (self.git.as_ref()?).why_not(cmd, self.git_write.running()),
             Context::Plugin => self.plugin.as_ref()?.why_not(cmd),
+            Context::Wiki => self.wiki_win.as_ref()?.why_not(cmd),
             Context::Search => self.why_not_search(cmd),
             Context::Cleanup => self.why_not_cleanup(cmd),
             _ => None,
@@ -305,6 +306,13 @@ impl App {
                 "동반 도구는 이 컴퓨터에서만 쓸 수 있음",
                 "Companion tools are only available on this computer",
             ),
+            Wiki if self.tool_only_toggles(Kind::Wiki) => None,
+            Wiki => match &here.location {
+                Location::Remote(s) if !s.is_alive() => {
+                    Some(t("서버 연결이 끊어졌음", "Not connected to the server").into())
+                }
+                _ => None,
+            },
             OpenIde if here.is_list() => Some(
                 t(
                     "검색 결과 목록에서는 IDE를 열 수 없음",

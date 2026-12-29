@@ -581,13 +581,35 @@ fn info_prefix(src: &str) -> (&str, bool) {
     (&src[..end], cut)
 }
 
-/// A loaded, sanitized wiki document with per-width layout caching so the body
-/// is rendered at most once per column width.
+/// Pre-rendered full Markdown layout plus cached plain and lowercased text
+/// lines so drawing and `/` search never allocate per frame (HDIR-497).
+#[derive(Debug)]
+pub struct FullLayout {
+    pub lines: Vec<MdLine>,
+    pub plain: Vec<String>,
+    pub plain_lower: Vec<String>,
+}
+
+/// Pre-split raw text lines plus cached lowercased lines for `m` raw view.
+#[derive(Debug)]
+pub struct RawLayout {
+    pub lines: Vec<String>,
+    pub lines_lower: Vec<String>,
+}
+
+static NEXT_WIKI_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A loaded, sanitized wiki document with per-width info-column layout caching.
+/// Full-window and raw layouts for the scrollable wiki window live on
+/// `WikiPane` (only for the currently shown page) so closing the window or
+/// switching pages drops them immediately (HDIR-497).
 #[derive(Debug)]
 pub struct WikiDoc {
+    pub id: u64,
     pub title: Option<String>,
     pub clean_source: String,
     pub truncated: bool,
+    /// Info-column prefix layouts (fast 16 KiB / 120-line prefix).
     layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
     renders: AtomicUsize,
 }
@@ -596,6 +618,7 @@ impl Clone for WikiDoc {
     fn clone(&self) -> Self {
         let cached = self.layouts.lock().unwrap().clone();
         Self {
+            id: self.id,
             title: self.title.clone(),
             clean_source: self.clean_source.clone(),
             truncated: self.truncated,
@@ -620,12 +643,64 @@ impl WikiDoc {
     pub fn parse(raw: &str, truncated: bool) -> Self {
         let (title, clean_source) = sanitize_markdown(raw);
         Self {
+            id: NEXT_WIKI_DOC_ID.fetch_add(1, Ordering::Relaxed),
             title,
             clean_source,
             truncated,
             layouts: Mutex::new(Vec::new()),
             renders: AtomicUsize::new(0),
         }
+    }
+
+    /// Build a full sanitized Markdown layout plus plain/lowercased search
+    /// lines for `width`. Safe to run on a background worker thread.
+    pub fn build_full_layout(clean_source: &str, truncated: bool, width: usize) -> Arc<FullLayout> {
+        let width = width.max(1);
+        let mut rendered = markdown::render(clean_source, width);
+        if truncated {
+            if !rendered.is_empty() {
+                rendered.push(Vec::new());
+            }
+            rendered.push(vec![(
+                crate::i18n::t("… (문서가 길어 잘림)", "… (truncated)").to_string(),
+                markdown::Style {
+                    kind: markdown::Kind::Url,
+                    bold: false,
+                    italic: false,
+                    strike: false,
+                },
+            )]);
+        }
+        let mut plain = Vec::with_capacity(rendered.len());
+        let mut plain_lower = Vec::with_capacity(rendered.len());
+        for line in &rendered {
+            let p = markdown::plain(line);
+            plain_lower.push(p.to_lowercase());
+            plain.push(p);
+        }
+        Arc::new(FullLayout {
+            lines: rendered,
+            plain,
+            plain_lower,
+        })
+    }
+
+    /// Build pre-split raw text lines plus lowercased search lines. Safe to
+    /// run on a background worker thread.
+    pub fn build_raw_layout(clean_source: &str) -> Arc<RawLayout> {
+        let mut lines = Vec::new();
+        let mut lines_lower = Vec::new();
+        for line in clean_source.lines() {
+            lines.push(line.to_string());
+            lines_lower.push(line.to_lowercase());
+        }
+        Arc::new(RawLayout { lines, lines_lower })
+    }
+
+    /// Convenience helper for unit tests.
+    #[cfg(test)]
+    pub fn full_md_lines(&self, width: usize) -> Arc<FullLayout> {
+        Self::build_full_layout(&self.clean_source, self.truncated, width)
     }
 
     /// Rendered Markdown lines for the non-scrolling info column at `width`

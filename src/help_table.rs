@@ -998,7 +998,7 @@ mod tests {
         }
     }
 
-    const VIEWS: [Context; 16] = [
+    const VIEWS: [Context; 17] = [
         Context::Viewer,
         Context::Trash,
         Context::Search,
@@ -1009,6 +1009,7 @@ mod tests {
         Context::Cron,
         Context::Env,
         Context::Companion,
+        Context::Wiki,
         Context::Plugin,
         Context::Git,
         Context::Shell,

@@ -51,8 +51,8 @@ pub fn offer(action: Action) -> Offer {
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
         | MultiRename | CompareFiles | CompareDirs | QuickView | PreviewFull | ThirdColumn
         | PanelCount | ToggleMouse | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker
-        | Services | Packages | Cron | Env | CompanionTools | Git | FailureLog | Settings
-        | Plugins | Readme | CycleColumns | CopyPath | Pack | Unpack | Checksum
+        | Services | Packages | Cron | Env | CompanionTools | Wiki | Git | FailureLog
+        | Settings | Plugins | Readme | CycleColumns | CopyPath | Pack | Unpack | Checksum
         | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
         | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder | GoHome
         | GoToPath | OpenIde | OpenTerminal | Subshell | PanelShell | CopyPathMenu
@@ -165,6 +165,7 @@ pub const ORDER: &[Action] = &{
         Cron,
         Env,
         CompanionTools,
+        Wiki,
         Git,
         FailureLog,
         Plugins,
@@ -703,6 +704,7 @@ mod tests {
             Cron,
             Env,
             CompanionTools,
+            Wiki,
             Git,
             FailureLog,
             Plugins,

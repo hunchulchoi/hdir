@@ -2336,6 +2336,8 @@ pub struct App {
     companion_serial: u64,
     /// The window of the plugins (`app/plugin_glue.rs`).
     pub(crate) plugin: Option<crate::plugin_view::PluginPane>,
+    /// The read-only shared wiki tool window (`HDIR-497`).
+    pub(crate) wiki_win: Option<crate::wiki_view::WikiPane>,
     /// What runs a plugin's command; tests give one that starts nothing.
     pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
     plugin_serial: u64,
@@ -3089,6 +3091,7 @@ impl App {
             companion_serial: 0,
             plugin: None,
             plugin_runner: None,
+            wiki_win: None,
             plugin_serial: 0,
             plugin_acts: Default::default(),
             plugin_repo: Default::default(),

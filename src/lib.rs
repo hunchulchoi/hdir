@@ -245,6 +245,7 @@ pub mod viewer;
 pub mod watch;
 pub mod wiki;
 pub mod wiki_io;
+pub mod wiki_view;
 pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";
