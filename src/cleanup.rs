@@ -302,7 +302,7 @@ fn reparse_attributes(attributes: u32) -> bool {
     attributes & 0x400 != 0
 }
 
-fn is_link(md: &fs::Metadata) -> bool {
+pub(crate) fn is_link(md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

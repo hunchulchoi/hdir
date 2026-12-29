@@ -12,7 +12,7 @@ use super::find::{self, Plugin};
 use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
-use super::{API, approval, drawable, install};
+use super::{API, approval, data, drawable, install};
 use crate::companion::check_windows_path;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner as _};
@@ -136,6 +136,7 @@ fn answer(
         ..Values::default()
     };
     let command = command(job, manifest, &manifest.list, values)?;
+    make_data(job, cancel)?;
     let out = start(&command, runner, cancel)?
         .map_err(|f| failure(&f, manifest.timeout, list_words()))?;
     output::parse(&out.bytes, out.truncated, manifest.format).map(Answer::Listed)
@@ -189,13 +190,30 @@ fn command(
         Program::Named(name) => on_path(&name, job.search.as_deref())?.into(),
         other => other.path().into(),
     };
+    let mut env = environment(&job.env);
+    // `None` takes an inherited one out
+    let data = data::dir(&job.config_dir, plugin_name(job));
+    env.push((data::VAR.into(), data.map(PathBuf::into_os_string)));
     Ok(Command {
         argv,
         cwd: job.plugin_dir.clone(),
-        env: environment(&job.env),
+        env,
         timeout: manifest.timeout,
         to_the_end: false,
     })
+}
+
+fn plugin_name(job: &Job) -> &OsStr {
+    job.plugin_dir.file_name().unwrap_or_default()
+}
+
+/// The data folder the command is told of: made only when one is to run.
+fn make_data(job: &Job, cancel: &AtomicBool) -> Result<(), String> {
+    // ([`start`] says that it was cancelled)
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    data::ensure(&job.config_dir, plugin_name(job))
 }
 
 /// Run it, unless the window has gone since.
@@ -294,6 +312,8 @@ fn perform(
         None if action.asks() => return Ok(Acted::Confirm(command.argv)),
         _ => {}
     }
+    // (a screen command is started by the app, right after this)
+    make_data(&job, cancel)?;
     if action.show == Show::Screen {
         return Ok(Acted::Screen(command));
     }
@@ -469,6 +489,8 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod act_tests;
+#[cfg(test)]
+mod data_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]

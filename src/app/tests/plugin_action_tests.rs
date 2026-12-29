@@ -663,6 +663,10 @@ fn a_screen_action_takes_the_terminal_after_the_yes_and_the_list_is_read_again()
         env.contains(&("HDIR_PLUGIN_API".into(), "1".into())),
         "{env:?}"
     );
+    let data = s.cfg.path().join("plugin-data").join("pods");
+    assert!(data.is_dir());
+    let data = data.to_string_lossy().into_owned();
+    assert!(env.contains(&("HDIR_PLUGIN_DATA".into(), data)), "{env:?}");
     // the list, then the list again: the worker ran no action
     assert_eq!(ran(&s.fake), [Vec::<String>::new(), Vec::new()]);
 }
