@@ -63,6 +63,16 @@ impl Console {
         }
     }
 
+    /// A key pressed by itself: the console gives it with its release, both
+    /// at once (ssh into Windows does this for every key).
+    fn presses(&self, code: KeyCode, mods: KeyModifiers) {
+        let down = KeyEvent::new(code, mods);
+        let up = KeyEvent::new_with_kind(code, mods, KeyEventKind::Release);
+        self.waiting
+            .borrow_mut()
+            .extend([Event::Key(down), Event::Key(up)]);
+    }
+
     /// Once around the loop.
     fn round(&mut self) {
         let (filter, waiting) = (&self.filter, &self.waiting);
@@ -92,7 +102,7 @@ impl Console {
                         .read(&mut || Ok(waiting.borrow_mut().pop_front().unwrap()))
                 },
                 &mut |event, burst| {
-                    for noise in filter.borrow_mut().take_noise() {
+                    for noise in filter.borrow_mut().take_noise_before() {
                         app.handle_event(noise);
                     }
                     app.handle_burst_event(event, burst, filter)
@@ -428,4 +438,29 @@ fn a_dropped_file_is_copied() {
     wait_job(&mut c.app);
     let to = c.app.panels[0].cwd.join("한글 it's.txt");
     assert_eq!(fs::read_to_string(to).unwrap(), "dropped");
+}
+
+/// HDIR-511: a key and its release that come at once are one key, and the
+/// release is handled after it: a red question takes the Enter.
+#[test]
+fn a_key_that_comes_with_its_release_answers_a_red_question() {
+    let mut c = console("mdir");
+    c.app.incoming.bare = false;
+    c.presses(KeyCode::F(8), KeyModifiers::SHIFT);
+    c.settles();
+    assert!(matches!(
+        c.app.dialog,
+        Some((_, PendingAction::DeletePermanent { .. }))
+    ));
+    wait_idle(&mut c.app);
+    assert!(c.app.perm_ready());
+    advance(1_000);
+    c.presses(KeyCode::Left, KeyModifiers::NONE);
+    c.settles();
+    advance(1_000);
+    c.presses(KeyCode::Enter, KeyModifiers::NONE);
+    c.settles();
+    assert!(c.app.dialog.is_none(), "{:?}", c.app.status);
+    wait_idle(&mut c.app);
+    assert!(!c._tmp.path().join("f.txt").exists());
 }
