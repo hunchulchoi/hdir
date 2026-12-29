@@ -264,6 +264,8 @@ pub enum PendingAction {
     /// The window that tells of a new version by itself: the commands (none
     /// where they cannot run from here), later, or never.
     NewVersion(update_glue::NewVersion),
+    /// Whether this computer is to be in the offline mode (HDIR-491).
+    OfflineMode(update_glue::Unasked),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// The folder to unpack `archives` into (one), or below (several).
@@ -1338,6 +1340,14 @@ const REPEAT_DELAY: Duration = Duration::from_millis(750);
 /// ...and then keeps coming with gaps shorter than this.
 const REPEAT_GAP: Duration = Duration::from_millis(200);
 
+/// Is a key the one before it, held on?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyHeld {
+    No,
+    Maybe,
+    Yes,
+}
+
 /// The key that answered a job's question.
 struct HeldAnswer {
     code: KeyCode,
@@ -1937,6 +1947,16 @@ pub struct App {
     faillog_threads: Arc<std::sync::atomic::AtomicUsize>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
     fail_box: crate::fail_box::FailBox,
+    /// The Esc being handled gave up something that was waited for: no filter
+    /// is cleared with it too.
+    esc_spares_filter: bool,
+    /// The last key, while it may still be down.
+    key_down: Option<HeldAnswer>,
+    /// The key being handled is the one before it, held on: told so by the
+    /// terminal, or guessed (it may be a quick second one).
+    key_held: KeyHeld,
+    /// This key, or the one it is held on from, cleared a filter.
+    key_cleared: bool,
     /// The undo that runs only answers that it cannot be done.
     undo_refused: bool,
     /// Programs that did not start, noted by the threads that start them.
@@ -2294,6 +2314,7 @@ pub struct App {
     /// The new version check (HDIR-268); `None` until real start-up turns
     /// it on ([`App::enable_update_check`]), so tests never have one.
     update: Option<Box<update_glue::Updates>>,
+    offline_offer: offline_offer_glue::OfflineOffer,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
     /// Commands on packages for the terminal (HDIR-340).
@@ -2820,6 +2841,10 @@ impl App {
             side_closer: None,
             hangul_notice: None,
             fail_box: Default::default(),
+            esc_spares_filter: false,
+            key_down: None,
+            key_held: KeyHeld::No,
+            key_cleared: false,
             faillog: None,
             faillog_threads: Default::default(),
             launch_failures: Default::default(),
@@ -3001,6 +3026,7 @@ impl App {
             clipboard_read: crate::clipboard::read_text,
             pending_run: None,
             update: None,
+            offline_offer: Default::default(),
             pending_update: None,
             pending_packages: None,
             packages_pasted: None,
@@ -3629,6 +3655,7 @@ mod menu_glue;
 mod monitor_glue;
 mod mouse_glue;
 mod new_name_glue;
+mod offline_offer_glue;
 mod open_glue;
 mod open_in_glue;
 mod pack_glue;

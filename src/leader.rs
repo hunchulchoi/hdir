@@ -21,8 +21,12 @@ pub enum Cmd {
     Action(Action),
     /// Order the active panel by this key (again on the same key: reversed).
     Sort(SortKey),
+    /// Order the active panel by this key, the other way round.
+    SortDown(SortKey),
     /// Reverse the active panel's order.
     SortReverse,
+    /// Back to the order a panel starts with.
+    SortDefault,
     /// Press the F key with this number in a pane whose F keys are its own
     /// (Docker, services): `"f4"` in the config.
     Key(u8),
@@ -37,7 +41,11 @@ impl Cmd {
         match self {
             Cmd::Key(n) => Some(KeyCode::F(n)),
             Cmd::Letter(c) => Some(KeyCode::Char(c)),
-            Cmd::Action(_) | Cmd::Sort(_) | Cmd::SortReverse => None,
+            Cmd::Action(_)
+            | Cmd::Sort(_)
+            | Cmd::SortDown(_)
+            | Cmd::SortReverse
+            | Cmd::SortDefault => None,
         }
     }
 }
@@ -236,7 +244,8 @@ pub const DEFAULT_KEYS: [char; 2] = ['\\', '₩'];
 
 impl Cmd {
     /// The snake_case name `config.toml` uses: an action's own name, or
-    /// `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`.
+    /// `sort_name`, `sort_ext`, `sort_size`, `sort_date` (each also with
+    /// `_reversed`), `sort_reverse`, `sort_default`.
     pub fn name(&self) -> String {
         match self {
             Cmd::Action(a) => a.name(),
@@ -244,7 +253,9 @@ impl Cmd {
             Cmd::Sort(SortKey::Ext) => "sort_ext".into(),
             Cmd::Sort(SortKey::Size) => "sort_size".into(),
             Cmd::Sort(SortKey::Time) => "sort_date".into(),
+            Cmd::SortDown(key) => format!("{}_reversed", Cmd::Sort(*key).name()),
             Cmd::SortReverse => "sort_reverse".into(),
+            Cmd::SortDefault => "sort_default".into(),
             Cmd::Key(n) => format!("f{n}"),
             Cmd::Letter(c) => format!("key_{c}"),
         }
@@ -257,6 +268,13 @@ impl Cmd {
             "sort_size" => Some(Cmd::Sort(SortKey::Size)),
             "sort_date" => Some(Cmd::Sort(SortKey::Time)),
             "sort_reverse" => Some(Cmd::SortReverse),
+            "sort_default" => Some(Cmd::SortDefault),
+            _ if s.starts_with("sort_") && s.ends_with("_reversed") => {
+                match Cmd::from_name(s.strip_suffix("_reversed")?) {
+                    Some(Cmd::Sort(key)) => Some(Cmd::SortDown(key)),
+                    _ => None,
+                }
+            }
             _ if s.starts_with("key_") => {
                 let mut letter = s["key_".len()..].chars();
                 match (letter.next(), letter.next()) {
@@ -276,7 +294,9 @@ impl Cmd {
         match self {
             Cmd::Action(a) => crate::screen::action_label(*a).to_string(),
             Cmd::Sort(k) => k.label().to_string(),
+            Cmd::SortDown(k) => crate::tr!("{} 반대로", "{} reversed", k.label()),
             Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
+            Cmd::SortDefault => t("기본으로", "Default").to_string(),
             Cmd::Key(n) => format!("F{n}"),
             Cmd::Letter(c) => c.to_string(),
         }
@@ -565,14 +585,17 @@ impl Item {
     /// The label as the popup shows it (a group's ends in `▸`).
     pub fn text(&self) -> String {
         match &self.node {
-            Node::Cmd(c) => self.label.text(Some(c)),
-            Node::Group(g) => {
-                let l = match self.label {
-                    Label::Auto => &g.title,
-                    _ => &self.label,
-                };
-                format!("{} {GROUP_MARK}", l.text(None))
-            }
+            Node::Cmd(_) => self.name(),
+            Node::Group(_) => format!("{} {GROUP_MARK}", self.name()),
+        }
+    }
+
+    /// The label alone.
+    fn name(&self) -> String {
+        match (&self.node, &self.label) {
+            (Node::Cmd(c), label) => label.text(Some(c)),
+            (Node::Group(g), Label::Auto) => g.title.text(None),
+            (Node::Group(_), label) => label.text(None),
         }
     }
 }
@@ -733,6 +756,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::PreviewFull => ("미리보기 전체 화면", "Full preview"),
         A::ThirdColumn => ("정보 열", "Info column"),
         A::PanelCount => ("패널 수", "One or two panels"),
+        A::ToggleMouse => ("마우스", "Mouse"),
         A::CycleColumns => ("열 전환", "Columns"),
         A::Reload => ("새로 고침", "Reload"),
         A::ToggleHidden => ("숨김 파일", "Hidden files"),
@@ -885,6 +909,11 @@ fn panel_menu() -> Group {
                 cmd('d', Cmd::Sort(SortKey::Time)),
                 cmd('e', Cmd::Sort(SortKey::Ext)),
                 cmd('r', Cmd::SortReverse),
+                cmd('N', Cmd::SortDown(SortKey::Name)),
+                cmd('S', Cmd::SortDown(SortKey::Size)),
+                cmd('D', Cmd::SortDown(SortKey::Time)),
+                cmd('E', Cmd::SortDown(SortKey::Ext)),
+                cmd('x', Cmd::SortDefault),
             ],
         ),
         group(
@@ -914,6 +943,7 @@ fn panel_menu() -> Group {
                 act('h', A::ToggleHidden),
                 act('r', A::Reload),
                 act('m', A::ToggleMode),
+                act('s', A::ToggleMouse),
                 act('e', A::EditConfig),
                 act('?', A::Readme),
             ],
@@ -1402,6 +1432,11 @@ impl Leader {
         self.spoken(path)
     }
 
+    /// [`path_text`](Self::path_text) for any command.
+    pub fn cmd_text(&self, ctx: Context, cmd: Cmd) -> Option<String> {
+        self.spoken(self.menu_for(ctx)?.path_to(cmd)?)
+    }
+
     /// The leader key and the path under it that press the F key `n` in the
     /// pane of `ctx`, for a terminal that does not send it. Without blanks
     /// (`\4`): it stands in a line of keys with blanks between them.
@@ -1424,7 +1459,12 @@ impl Leader {
     /// `action` opens a choice of, where it has one (sorting: `s`).
     fn submenu_text(&self, ctx: Context, action: Action) -> Option<String> {
         let only: fn(&Cmd) -> bool = match action {
-            Action::Sort => |c: &Cmd| matches!(c, Cmd::Sort(_) | Cmd::SortReverse),
+            Action::Sort => |c: &Cmd| {
+                matches!(
+                    c,
+                    Cmd::Sort(_) | Cmd::SortDown(_) | Cmd::SortReverse | Cmd::SortDefault
+                )
+            },
             _ => return None,
         };
         let path = self.menu_for(ctx)?.group_path(only)?;
@@ -2187,12 +2227,12 @@ fn help_row(key: String, it: &Item, off: &dyn Fn(Cmd) -> bool) -> Row {
     }
 }
 
-/// The help page section of one context's menu: what a note says about the
-/// keys, then every entry, sub-menus included. `off`: the command does
-/// nothing now.
-pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Option<Section> {
+/// The help page's sections of one context's menu: what a note says about the
+/// keys and the entries of the menu, then a section for each of its sub-menus
+/// with all that is in it. `off`: the command does nothing now.
+pub fn help_sections(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Vec<Section> {
     let (Some(lead), Some(menu)) = (l.keys.first(), l.menu_for(ctx)) else {
-        return None;
+        return Vec::new();
     };
     let mut rows = vec![
         Row::Note(
@@ -2228,12 +2268,24 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
             }
         }
     }
-    entries(menu, &lead.to_string(), off, &mut rows);
-    Some(Section {
-        title: crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})"),
+    let keys = |it: &Item| format!("{lead} {}", it.key);
+    rows.extend(menu.items.iter().map(|it| help_row(keys(it), it, off)));
+    let section = |title, rows| Section {
+        title,
         whole_by: None,
         rows,
-    })
+    };
+    let mut out = vec![section(crate::tr!("{lead} 메뉴", "{lead} menu"), rows)];
+    for it in &menu.items {
+        if let Node::Group(sub) = &it.node {
+            let mut rows = Vec::new();
+            entries(sub, &keys(it), off, &mut rows);
+            if !rows.is_empty() {
+                out.push(section(format!("{} {}", keys(it), it.name()), rows));
+            }
+        }
+    }
+    out
 }
 
 /// The help page's short list of the other screens' menus: a section each,
@@ -2244,6 +2296,8 @@ pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Ve
         return Vec::new();
     };
     let views = [
+        (Context::Viewer, t("뷰어", "Viewer")),
+        (Context::Trash, t("휴지통", "Trash")),
         (Context::Search, t("검색 결과", "Find results")),
         (Context::Cleanup, t("다운로드 정리", "Cleanup")),
         (Context::Docker, "Docker"),
@@ -2264,12 +2318,12 @@ pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Ve
         .filter_map(|(ctx, name)| {
             let menu = l.menu_for(ctx).filter(|m| !m.items.is_empty())?;
             Some(Section {
-                title: format!("{}: {name} ({lead})", t("리더 키 메뉴", "Leader key menu")),
+                title: name.to_string(),
                 whole_by: None,
                 rows: menu
                     .items
                     .iter()
-                    .map(|it| help_row(it.key.to_string(), it, &|cmd| off(ctx, cmd)))
+                    .map(|it| help_row(format!("{lead} {}", it.key), it, &|cmd| off(ctx, cmd)))
                     .collect(),
             })
         })
@@ -2463,6 +2517,11 @@ mod tests {
             run("sd", Cmd::Sort(SortKey::Time)),
             run("se", Cmd::Sort(SortKey::Ext)),
             run("sr", Cmd::SortReverse),
+            run("sN", Cmd::SortDown(SortKey::Name)),
+            run("sS", Cmd::SortDown(SortKey::Size)),
+            run("sD", Cmd::SortDown(SortKey::Time)),
+            run("sE", Cmd::SortDown(SortKey::Ext)),
+            run("sx", Cmd::SortDefault),
             sub("V"),
             act("Va", A::SelectAll),
             act("V+", A::SelectPattern),
@@ -2480,6 +2539,7 @@ mod tests {
             act("zh", A::ToggleHidden),
             act("zr", A::Reload),
             act("zm", A::ToggleMode),
+            act("zs", A::ToggleMouse),
             act("ze", A::EditConfig),
             act("z?", A::Readme),
             sub("g"),
@@ -2580,6 +2640,11 @@ mod tests {
             "sd -",
             "se -",
             "sr -",
+            "sN -",
+            "sS -",
+            "sD -",
+            "sE -",
+            "sx -",
             "V 선택|Select > 선택|Select",
             "Va 전체 선택|Select all",
             "V+ 패턴 선택|Select by pattern",
@@ -2597,6 +2662,7 @@ mod tests {
             "zh 숨김 파일|Hidden files",
             "zr 새로 고침|Reload",
             "zm 모드 전환|Mode",
+            "zs 마우스|Mouse",
             "ze 설정 파일 편집|Edit config file",
             "z? 설명서 (README)|Manual (README)",
             "g 이동|Go > 이동|Go",
@@ -3840,13 +3906,13 @@ mod tests {
 
     #[test]
     fn help_lists_the_menu_and_is_empty_when_off() {
-        let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
-        let text = crate::help_table::to_lines(&[section]).join("\n");
+        let sections = help_sections(&Leader::default(), Context::Panel, &|_| false);
+        let text = crate::help_table::to_lines(&sections).join("\n");
         assert!(text.contains("\u{2191}\u{2193}\u{2190}\u{2192}"), "{text}");
         assert!(text.contains("\\ m"), "{text}");
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
-        assert_eq!(help_section(&off, Context::Panel, &|_| false), None);
+        assert!(help_sections(&off, Context::Panel, &|_| false).is_empty());
         assert!(help_other_sections(&off, &|_, _| false).is_empty());
     }
 
@@ -4699,8 +4765,8 @@ d = "none"
         use crate::i18n::{Lang, with_lang};
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
-                let lines = crate::help_table::to_lines(&[section]);
+                let sections = help_sections(&Leader::default(), Context::Panel, &|_| false);
+                let lines = crate::help_table::to_lines(&sections);
                 assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
             });
         }

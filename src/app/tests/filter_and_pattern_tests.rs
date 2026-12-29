@@ -104,8 +104,9 @@ fn the_title_and_the_input_line_show_the_filter() {
     );
     press(&mut app, KeyCode::Enter);
     let text = draw_text(&mut app, 100, 24);
-    assert!(!text.contains("Filter: rs") && !text.contains("필터: rs "));
-    assert!(text.contains("[필터: rs]") || text.contains("[filter: rs]"));
+    assert!(app.filter_input.is_none() && !text.contains("Filter: rs"));
+    // with the key that clears it now, where there is room for it
+    assert!(text.contains("[필터: rs") || text.contains("[filter: rs"));
 }
 
 #[test]
@@ -598,8 +599,10 @@ fn pattern_select_only_reaches_what_the_filter_shows() {
     press(&mut app, KeyCode::Char('+'));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.panels[0].selected.len(), 1);
-    press(&mut app, KeyCode::Esc); // nothing open: harmless
-    assert_eq!(app.panels[0].filter(), Some("md"));
+    // nothing open: the filter goes, what was chosen stays
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.panels[0].filter(), None);
+    assert_eq!(app.panels[0].selected.len(), 1);
 }
 
 #[test]

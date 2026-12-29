@@ -1,5 +1,5 @@
-//! What a press or a turn of the mouse does (docs/mouse.md). Only the window
-//! version sends them: a terminal keeps its mouse to itself.
+//! What a press or a turn of the mouse does (docs/mouse.md), in the window
+//! version and, through [`crate::term_mouse`], in a terminal.
 
 use super::*;
 use crate::dragout::{self, Decision, Grabbed, Left, Source};
@@ -26,6 +26,14 @@ pub(super) struct Mouse {
     grab: Option<(usize, OsString)>,
     /// That dragging out is not supported here was said once.
     told_not_here: bool,
+    /// On or off for this run, whatever the settings say.
+    here: Option<bool>,
+    /// The button was let go in a terminal: what was chosen is copied, once
+    /// a picture has shown it.
+    let_go: bool,
+    /// What was shown as chosen in a terminal with the button down, where
+    /// something else has come to stand since: it is still what is meant.
+    gone: Option<String>,
 }
 
 struct Held {
@@ -138,7 +146,10 @@ impl App {
                 self.press_key(KeyEvent::from(KeyCode::Enter));
                 match &mut self.dialog {
                     // passed over: none of its buttons stays chosen for Enter
-                    Some((dialog, PendingAction::NewVersion(_))) => {
+                    Some((
+                        dialog,
+                        PendingAction::NewVersion(_) | PendingAction::OfflineMode(_),
+                    )) => {
                         dialog.choose(before, of);
                     }
                     Some((dialog, _)) => dialog.refused(before, of),
@@ -282,6 +293,16 @@ impl App {
         let now = (self.mono)();
         let turns = turn_of(event.kind);
         let settled = self.mouse.spots.settled(event.column, event.row, now);
+        if self.help_has_keys() {
+            let Some(page) = self.screen.as_mut() else {
+                return false;
+            };
+            // (the wheel over the list goes from topic to topic)
+            return match turns {
+                Some(down) => page.next_topic(down),
+                None => settled && page.pick_topic(row),
+            };
+        }
         let free = self.dispatch_context() == Some(Context::Tree)
             && self.leader.is_none()
             && !self.fail_box_visible()
@@ -316,8 +337,23 @@ impl App {
         true
     }
 
+    /// The help box is what the keys go to.
+    fn help_has_keys(&self) -> bool {
+        self.screen.as_ref().is_some_and(TextScreen::is_modal)
+            && self.dispatch_context() == Some(Context::Viewer)
+            && self.leader.is_none()
+            && !self.fail_box_visible()
+            && !self.boxes_came()
+    }
+
     /// One row of the wheel, where the arrows turn what has the keys.
     fn turn(&mut self, down: bool) -> bool {
+        // (there the arrows may be in the list beside the table)
+        if self.help_has_keys()
+            && let Some(page) = self.screen.as_mut()
+        {
+            return page.roll(down);
+        }
         let Some(key) = self.arrow_key(down) else {
             return false;
         };
@@ -523,9 +559,67 @@ impl App {
         let Some(text) = self.chosen_text().map(str::to_string) else {
             return false;
         };
+        self.copy_what_was_chosen(&text);
+        true
+    }
+
+    fn copy_what_was_chosen(&mut self, text: &str) {
         let n = text.lines().count();
         let done = crate::tr!("글자를 복사함 ({n}줄)", "Text copied ({n} lines)");
-        self.copy_raw_text(&text, done);
+        self.copy_raw_text(text, done);
+    }
+
+    /// The terminal is to tell of its mouse.
+    pub fn wants_mouse(&self) -> bool {
+        self.mouse.here.unwrap_or(self.settings.mouse)
+    }
+
+    /// The mouse on or off, for this run.
+    pub(super) fn toggle_mouse(&mut self) {
+        let on = !self.wants_mouse();
+        self.mouse.here = Some(on);
+        let t = crate::i18n::t;
+        let key = crate::term_mouse::own_key(&crate::term::TermEnv::from_env());
+        self.status = Some(match (on, self.settings.mouse) {
+            (true, _) => crate::tr!(
+                "마우스 켬. 터미널의 글자 고르기는 {key} 키를 누른 채 끌기",
+                "Mouse on. To select as the terminal does, drag with {key} held"
+            ),
+            (false, true) => t(
+                "마우스 끔, 이번만. 늘 끄려면 config.toml 맨 위에 mouse = false",
+                "Mouse off, this time. To keep it off: mouse = false atop config.toml",
+            )
+            .into(),
+            (false, false) => t("마우스 끔", "Mouse off").into(),
+        });
+    }
+
+    /// Settings read again, in which the mouse is `now`: what was turned on
+    /// or off by hand holds until they say something else.
+    pub(super) fn mouse_setting(&mut self, now: bool) {
+        if self.settings.mouse != now {
+            self.mouse.here = None;
+        }
+    }
+
+    /// What was chosen in a terminal is still to be copied.
+    pub(super) fn copy_is_due(&self) -> bool {
+        self.mouse.let_go
+    }
+
+    /// Copy what was chosen in a terminal, once a picture has shown it: that
+    /// is the text. A terminal has no key for it that would reach hdir.
+    pub(super) fn tick_let_go(&mut self) -> bool {
+        let drawn = self.mouse.held.as_ref().is_none_or(|h| h.to.is_none());
+        if !drawn || !std::mem::take(&mut self.mouse.let_go) {
+            return false;
+        }
+        let gone = self.mouse.gone.take();
+        let text = self.chosen_text().map(str::to_string).or(gone);
+        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+            return false;
+        };
+        self.copy_what_was_chosen(&text);
         true
     }
 
@@ -539,6 +633,9 @@ impl App {
             Event::Paste(_) => true,
             _ => false,
         };
+        if ends {
+            self.mouse.gone = None;
+        }
         ends && self.mouse.chosen.take().is_some()
     }
 
@@ -570,6 +667,7 @@ impl App {
             }
             MouseEventKind::Up(_) => {
                 self.mouse.grab = None;
+                self.mouse.let_go = !self.in_window;
                 Some(false)
             }
             _ => None,
@@ -582,6 +680,9 @@ impl App {
         let spots = &self.mouse.spots;
         let there = |place: Rect, from: Position| spots.place(from.x, from.y) == Some(place);
         self.mouse.held.take_if(|h| !there(h.place, h.from));
+        if self.mouse.held.is_none() {
+            self.mouse.gone = None;
+        }
         let mut chosen = self.mouse.chosen.take();
         if let Some(held) = &mut self.mouse.held
             && let Some(to) = held.to.take()
@@ -603,7 +704,10 @@ impl App {
             wraps.get(row).is_some_and(|w| *w)
         };
         if chosen.lay(frame.buffer_mut(), on) {
+            self.mouse.gone = None;
             self.mouse.chosen = Some(chosen);
+        } else if !self.in_window {
+            self.mouse.gone = chosen.text().map(str::to_string);
         }
     }
 

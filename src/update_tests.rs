@@ -10,6 +10,8 @@ pub struct Fake {
     pub calls: Mutex<Vec<Vec<OsString>>>,
     /// curl's answer; `None`: it fails.
     pub body: Mutex<Option<Vec<u8>>>,
+    /// How curl ends without one; `None`: the name of the server is not found.
+    pub ended: Mutex<Option<Ended>>,
     pub dpkg: Option<String>,
     pub rpm: Option<String>,
     /// What `<program> --version` prints; `None`: it cannot be run.
@@ -38,12 +40,14 @@ impl Fake {
 }
 
 impl System for Fake {
-    fn output(&self, argv: &[OsString], _: usize) -> Option<Vec<u8>> {
+    fn run(&self, argv: &[OsString], _: usize) -> Result<Vec<u8>, Ended> {
         self.calls.lock().unwrap().push(argv.to_vec());
+        let not_run = Ended::NotStarted;
         if argv.get(1).is_some_and(|a| a == "--version") {
-            return self.version.lock().unwrap().clone().map(String::into_bytes);
+            let version = self.version.lock().unwrap().clone();
+            return version.map(String::into_bytes).ok_or(not_run);
         }
-        match argv[0].to_str()? {
+        match argv[0].to_str().unwrap() {
             "curl" => {
                 if let Some(limit) = self.hang {
                     let start = Instant::now();
@@ -52,12 +56,14 @@ impl System for Fake {
                     {
                         std::thread::sleep(Duration::from_millis(2));
                     }
-                    return None;
+                    let stopped = self.stopped.load(std::sync::atomic::Ordering::SeqCst);
+                    return Err(if stopped { Ended::Stopped } else { Ended::Late });
                 }
-                self.body.lock().unwrap().clone()
+                let ended = self.ended.lock().unwrap().unwrap_or(Ended::Code(Some(6)));
+                self.body.lock().unwrap().clone().ok_or(ended)
             }
-            "dpkg-query" => self.dpkg.clone().map(String::into_bytes),
-            "rpm" => self.rpm.clone().map(String::into_bytes),
+            "dpkg-query" => self.dpkg.clone().map(String::into_bytes).ok_or(not_run),
+            "rpm" => self.rpm.clone().map(String::into_bytes).ok_or(not_run),
             other => panic!("unexpected program {other}"),
         }
     }
@@ -601,6 +607,13 @@ fn processes_give_stdout_of_a_success_only_and_bounded() {
     assert_eq!(p.output(&sh("printf abc; exit 3"), 10), None);
     assert_eq!(p.output(&sh("yes"), 100), None);
     assert_eq!(p.output(&[OsString::from("/no/such curl")], 10), None);
+    // and why
+    let why = |s: &str| p.run(&sh(s), 10).unwrap_err();
+    assert_eq!(why("printf abc; exit 3"), Ended::Code(Some(3)));
+    assert_eq!(why("kill -9 $$"), Ended::Code(None));
+    assert_eq!(why("printf 12345678901"), Ended::TooLong);
+    let none = p.run(&[OsString::from("/no/such curl")], 10);
+    assert_eq!(none, Err(Ended::NotStarted));
 }
 
 #[cfg(unix)]
@@ -612,7 +625,7 @@ fn a_program_that_does_not_end_is_killed_at_the_deadline() {
     };
     let start = Instant::now();
     let argv = ["/bin/sh", "-c", "exec sleep 30"].map(OsString::from);
-    assert_eq!(p.output(&argv, 10), None);
+    assert_eq!(p.run(&argv, 10), Err(Ended::Late));
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
@@ -622,16 +635,16 @@ fn stop_kills_the_running_program_and_starts_no_other() {
     let p = Arc::new(Processes::default());
     let q = p.clone();
     let argv = ["/bin/sh", "-c", "exec sleep 30"].map(OsString::from);
-    let worker = std::thread::spawn(move || q.output(&argv, 10));
+    let worker = std::thread::spawn(move || q.run(&argv, 10));
     while p.lock().live.is_empty() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let start = Instant::now();
     p.stop();
-    assert_eq!(worker.join().unwrap(), None);
+    assert_eq!(worker.join().unwrap(), Err(Ended::Stopped));
     assert!(start.elapsed() < Duration::from_secs(5));
     let echo = ["/bin/sh", "-c", "echo x"].map(OsString::from);
-    assert_eq!(p.output(&echo, 10), None);
+    assert_eq!(p.run(&echo, 10), Err(Ended::Stopped));
 }
 
 const GUI_CELLAR: &str = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";

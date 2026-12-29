@@ -592,3 +592,26 @@ fn an_answer_takes_back_only_its_own_word() {
         assert_eq!(app.status.as_deref(), other);
     }
 }
+
+/// Esc for paths that are still looked for is not for the filter too.
+#[test]
+fn esc_lets_a_drop_go_and_leaves_the_filter() {
+    let (_t, mut app, files) = env();
+    app.panels[0].set_filter("a");
+    let (_hold, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    app.incoming.kind_of = Arc::new(move |p| {
+        let _ = wait.lock().unwrap().recv();
+        SrcKind::now(p)
+    });
+    app.handle_event(Event::Paste(quoted(&files[0])));
+    assert!(app.drop_is_checked());
+    assert_eq!(app.clear_keys(), (None, None));
+    super::job_window::advance(5_000);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.drop_is_checked());
+    assert_eq!(app.panels[0].filter(), Some("a"));
+    super::job_window::advance(5_000);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.panels[0].filter(), None);
+}

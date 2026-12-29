@@ -326,6 +326,7 @@ fn steps() -> Vec<Step> {
         ("visits", visits),
         ("favorites", favorites),
         ("aliases", aliases),
+        ("settings", settings),
         ("place", place),
         ("cwd", cwd),
         ("zoxide", zoxide),
@@ -410,6 +411,36 @@ fn aliases(q: &mut Quit) {
     }
 }
 
+/// The answer to the question about the offline mode.
+fn settings(q: &mut Quit) {
+    // (a wait of no use is not counted among those of the config folder)
+    if !q.app.offline_mode_written() {
+        let wait = q.config_wait(WRITE_WAIT);
+        if !q.app.flush_offline_mode(wait) {
+            q.said = true;
+            say!(
+                "hdir: {}",
+                crate::tr!(
+                    "오프라인 모드 설정이 저장되지 않았을 수 있음",
+                    "the offline mode may not have been saved"
+                )
+            );
+            return;
+        }
+    }
+    if let Some(why) = q.app.offline_mode_unsaved() {
+        let why = crate::search_view::clean(&why);
+        q.said = true;
+        say!(
+            "hdir: {}",
+            crate::tr!(
+                "오프라인 모드 저장 실패: {why}",
+                "the offline mode was not saved: {why}"
+            )
+        );
+    }
+}
+
 /// How long the steps that save to the config folder may take together: when
 /// it does not answer one of them, it does not answer the others.
 const CONFIG_WAIT: Duration = Duration::from_secs(4);
@@ -432,6 +463,7 @@ fn longest_config_wait() -> Duration {
         WRITE_WAIT, // visits
         WRITE_WAIT, // favorites
         crate::aliases::SAVE_WAIT,
+        WRITE_WAIT, // settings
         crate::restore::SAVE_WAIT,
         WRITE_WAIT, // favorites again, after the jobs (a move that ended)
         WRITE_WAIT, // failures
@@ -848,10 +880,10 @@ mod tests {
     fn the_longest_end_wait_adds_the_shared_config_wait_once() {
         let none = longest_end_wait(false, false, false);
         assert_eq!(none, Duration::ZERO);
-        // visits 2 + favorites 2 (the 4 s they share), then four floors
-        // (aliases, place, favorites after the jobs, failures)
+        // visits 2 + favorites 2 (the 4 s they share), then five floors
+        // (aliases, settings, place, favorites after the jobs, failures)
         let config = longest_end_wait(true, false, false);
-        assert_eq!(config, Duration::from_millis(5200));
+        assert_eq!(config, Duration::from_millis(5500));
         assert_eq!(longest_end_wait(false, true, false), CWD_WAIT);
         assert_eq!(longest_end_wait(false, false, true), ZOXIDE_WAIT);
         assert_eq!(
@@ -955,6 +987,7 @@ mod tests {
                 "visits",
                 "favorites",
                 "aliases",
+                "settings",
                 "place",
                 "cwd",
                 "zoxide",
@@ -1075,6 +1108,33 @@ mod tests {
         assert!(!q.fav_failed);
         let list = crate::places::load_favorites(Some(cfg.path())).0;
         assert_eq!(list.len(), 1, "{list:?}");
+    }
+
+    #[test]
+    fn the_end_says_that_the_offline_mode_was_not_saved() {
+        let t = tempfile::tempdir().unwrap();
+        for (text, told) in [("[ui\n", true), ("lang = \"ko\"\n", false)] {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            std::fs::write(cfg.path().join("config.toml"), text).unwrap();
+            app.save_offline_mode();
+            let mut q = Quit {
+                app: &mut app,
+                cwd_file: None,
+                result: Ok(()),
+                stopped: &|| false,
+                by: None,
+                ok: true,
+                saves: None,
+                fav_failed: false,
+                said: false,
+            };
+            let step = *steps().iter().find(|s| s.0 == "settings").expect("step");
+            run_steps(&mut q, &[step]);
+            assert!(q.ok);
+            assert_eq!(q.said, told, "{text}");
+        }
     }
 
     #[test]
