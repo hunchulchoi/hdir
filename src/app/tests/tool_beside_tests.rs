@@ -230,6 +230,7 @@ fn what_opens_from_the_files_takes_its_place() {
                 e.app.companion.is_some(),
                 e.app.git.is_some(),
                 e.app.plugin.is_some(),
+                e.app.wiki_win.is_some(),
             ];
             assert_eq!(open.iter().filter(|o| **o).count(), 1, "{kind:?} {other:?}");
             press(&mut e.app, KeyCode::Tab);

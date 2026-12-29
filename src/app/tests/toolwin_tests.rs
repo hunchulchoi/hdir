@@ -109,6 +109,7 @@ fn action(kind: Kind) -> Action {
         Kind::FailureLog => Action::FailureLog,
         Kind::Settings => Action::Settings,
         Kind::Plugin => Action::Plugins,
+        Kind::Wiki => Action::Wiki,
     }
 }
 
@@ -144,7 +145,7 @@ fn open_at(kind: Kind, w: u16, h: u16) -> Env {
 fn has_filter(kind: Kind) -> bool {
     !matches!(
         kind,
-        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin
+        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki
     )
 }
 
@@ -180,7 +181,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             press(&mut e.app, KeyCode::Enter);
             settle(&mut e.app);
         }
-        Kind::Monitor | Kind::Companion | Kind::Settings => return false,
+        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
     true
@@ -199,7 +200,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Plugin => e.app.plugin.as_ref().is_some_and(|p| p.title().is_some()),
-        Kind::Monitor | Kind::Companion | Kind::Settings => false,
+        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki => false,
     }
 }
 
@@ -213,7 +214,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
         Kind::Settings => app.setting_win.as_ref().unwrap().filter().to_string(),
-        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin => String::new(),
+        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki => String::new(),
     }
 }
 
@@ -921,7 +922,12 @@ fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
                 // the git list's `inside` is read off the Korean hint
                 if matches!(
                     kind,
-                    Kind::Cron | Kind::Env | Kind::Companion | Kind::Monitor | Kind::Settings
+                    Kind::Cron
+                        | Kind::Env
+                        | Kind::Companion
+                        | Kind::Monitor
+                        | Kind::Settings
+                        | Kind::Wiki
                 ) {
                     continue;
                 }

@@ -125,6 +125,13 @@ impl App {
         if self.companion_takes_keys() {
             return Some(Context::Companion);
         }
+        if self.wiki_takes_keys() {
+            let typing = self
+                .wiki_win
+                .as_ref()
+                .is_some_and(crate::wiki_view::WikiPane::typing);
+            return (!typing).then_some(Context::Wiki);
+        }
         if self.plugin_takes_keys() {
             let busy = |p: &PluginPane| p.typing() || p.choosing();
             return (!self.plugin.as_ref().is_some_and(busy)).then_some(Context::Plugin);
@@ -323,6 +330,9 @@ impl App {
             }
             (Context::Companion, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.companion_command(c)
+            }
+            (Context::Wiki, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
+                self.wiki_command(c)
             }
             // (the window of another subject: as from the panels)
             (Context::Plugin, Cmd::Action(a @ Action::FailureLog)) => self.panel_action(a),

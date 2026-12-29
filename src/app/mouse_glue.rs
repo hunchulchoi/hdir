@@ -86,6 +86,22 @@ impl App {
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         let now = (self.mono)();
+        if self.tool_window() == Some(crate::toolwin::Kind::Wiki)
+            && !self.over_the_files()
+            && self
+                .wiki_win
+                .as_ref()
+                .is_some_and(|p| p.contains(event.column, event.row))
+        {
+            if let Some(down) = turn_of(event.kind) {
+                self.handle_wiki_scroll(if down { 3 } else { -3 });
+                return true;
+            }
+            if left {
+                self.handle_wiki_click(event.column, event.row);
+                return true;
+            }
+        }
         if self.mouse.spots.beside(event.column, event.row) {
             return self.mouse_beside(&event, before);
         }
@@ -421,6 +437,15 @@ impl App {
             return false;
         }
         if let Some(kind) = self.tool_beside() {
+            if kind == crate::toolwin::Kind::Wiki {
+                if let Some(down) = turns {
+                    self.handle_wiki_scroll(if down { 3 } else { -3 });
+                    return true;
+                }
+                self.tool_away = false;
+                self.handle_wiki_click(event.column, event.row);
+                return true;
+            }
             let spot = self.mouse.spots.at(event.column, event.row);
             let line = match spot {
                 Some((&Spot::Line { steps }, _)) => Some(steps),

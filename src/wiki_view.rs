@@ -119,6 +119,7 @@ struct Spots {
 pub struct WikiPane {
     pub scope_label: String,
     pub tab: WikiTab,
+    pub full: bool,
     pub raw: bool,
     pub scroll_y: usize,
     pub scroll_x: usize,
@@ -150,6 +151,8 @@ pub struct WikiPane {
     last_plain_lines: Vec<String>,
     /// Transient status note shown in the pane footer (e.g. "not found").
     pub note: Option<String>,
+    /// Last drawn outer rectangle (for mouse hit-testing).
+    area: Rect,
     spots: Spots,
 }
 
@@ -158,6 +161,7 @@ impl WikiPane {
         Self {
             scope_label: clean(&scope_label),
             tab: WikiTab::Body,
+            full: false,
             raw: false,
             scroll_y: 0,
             scroll_x: 0,
@@ -178,8 +182,38 @@ impl WikiPane {
             pending_width: None,
             last_plain_lines: Vec::new(),
             note: None,
+            area: Rect::default(),
             spots: Spots::default(),
         }
+    }
+
+    /// True if `(col, row)` lies inside this window's last drawn area.
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        self.area.contains(Position::new(col, row))
+    }
+
+    /// Bottom-bar hint for `toolwin_glue.rs`.
+    pub fn hint(&self, width: usize, _menu: bool) -> String {
+        let items: Vec<HintKey<'_>> = match self.tab {
+            WikiTab::Body => vec![
+                (1, "[/]".into(), t("목차", "Index")),
+                (2, "/".into(), t("찾기", "Find")),
+                (3, "n".into(), t("다음", "Next")),
+                (4, "m".into(), t("원문", "Raw")),
+                (5, "r".into(), t("새로고침", "Refresh")),
+                (6, "f".into(), t("전체", "Full")),
+                (0, "Esc".into(), t("닫기", "close")),
+            ],
+            WikiTab::Toc => vec![
+                (1, "Enter".into(), t("열기", "Open")),
+                (2, "o".into(), t("폴더로", "Go dir")),
+                (3, "/".into(), t("필터", "Filter")),
+                (4, "r".into(), t("새로고침", "Refresh")),
+                (5, "f".into(), t("전체", "Full")),
+                (0, "Esc".into(), t("닫기", "close")),
+            ],
+        };
+        hint_line(&items, width, false)
     }
 
     /// True when the user is currently typing in `/` search or TOC filter
@@ -375,10 +409,10 @@ impl WikiPane {
             KeyCode::Backspace => {
                 self.search_input.pop();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !c.is_control() {
-                    self.search_input.push(c);
-                }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+            {
+                self.search_input.push(c);
             }
             _ => {}
         }
@@ -401,12 +435,12 @@ impl WikiPane {
                 self.toc_cursor = 0;
                 self.toc_scroll = 0;
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !c.is_control() {
-                    self.toc_filter.push(c);
-                    self.toc_cursor = 0;
-                    self.toc_scroll = 0;
-                }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+            {
+                self.toc_filter.push(c);
+                self.toc_cursor = 0;
+                self.toc_scroll = 0;
             }
             _ => {}
         }
@@ -561,6 +595,7 @@ impl WikiPane {
     }
 
     /// Render the wiki window into `area`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         frame: &mut Frame,
@@ -569,7 +604,9 @@ impl WikiPane {
         theme: &Theme,
         now: Instant,
         focused: bool,
+        footer_hint: &str,
     ) {
+        self.area = area;
         self.spots = Spots::default();
         if area.width < 4 || area.height < 4 {
             return;
@@ -619,7 +656,7 @@ impl WikiPane {
             WikiTab::Body => self.draw_body(frame, chunks[1], body, theme, now),
             WikiTab::Toc => self.draw_toc(frame, chunks[1], theme),
         }
-        self.draw_footer(frame, chunks[2], body, theme);
+        self.draw_footer(frame, chunks[2], footer_hint, theme);
     }
 
     fn window_title(&self, body: &WikiBodyState) -> String {
@@ -634,8 +671,8 @@ impl WikiPane {
                 let path = clean(&folder.to_string_lossy());
                 if *pinned {
                     crate::tr!(
-                        " 위키 [{scope}] · {path} (고정) ",
-                        " Wiki [{scope}] · {path} (pinned) "
+                        " 위키 [{scope}] (고정) · {path} ",
+                        " Wiki [{scope}] (pinned) · {path} "
                     )
                 } else if *kind == MatchKind::Inherited {
                     crate::tr!(
@@ -1004,7 +1041,7 @@ impl WikiPane {
         frame.render_widget(Paragraph::new(lines).style(base), area);
     }
 
-    fn draw_footer(&self, frame: &mut Frame, area: Rect, body: &WikiBodyState, theme: &Theme) {
+    fn draw_footer(&self, frame: &mut Frame, area: Rect, footer_hint: &str, theme: &Theme) {
         let base = Style::default().fg(theme.status_fg).bg(theme.status_bg);
         if self.search_open {
             let text = format!("/{}▌", clean(&self.search_input));
@@ -1024,27 +1061,11 @@ impl WikiPane {
             return;
         }
 
-        let _ = body;
-        let items: Vec<HintKey<'_>> = match self.tab {
-            WikiTab::Body => vec![
-                (1, "[/]".into(), t("목차", "Index")),
-                (2, "/".into(), t("찾기", "Find")),
-                (3, "n".into(), t("다음", "Next")),
-                (4, "m".into(), t("원문", "Raw")),
-                (5, "r".into(), t("새로고침", "Refresh")),
-                (6, "f".into(), t("전체", "Full")),
-                (0, "Esc".into(), t("닫기", "Close")),
-            ],
-            WikiTab::Toc => vec![
-                (1, "Enter".into(), t("열기", "Open")),
-                (2, "o".into(), t("폴더로", "Go dir")),
-                (3, "/".into(), t("필터", "Filter")),
-                (4, "r".into(), t("새로고침", "Refresh")),
-                (5, "f".into(), t("전체", "Full")),
-                (0, "Esc".into(), t("닫기", "Close")),
-            ],
+        let hint = if footer_hint.is_empty() {
+            self.hint(area.width as usize, false)
+        } else {
+            footer_hint.to_string()
         };
-        let hint = hint_line(&items, area.width as usize, false);
         frame.render_widget(Paragraph::new(Line::styled(hint, base)).style(base), area);
     }
 }
@@ -1171,7 +1192,7 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         let theme = crate::theme::builtin("mdir").unwrap();
         let now = Instant::now();
-        term.draw(|f| pane.draw(f, Rect::new(0, 0, w, h), body, &theme, now, true))
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, w, h), body, &theme, now, true, ""))
             .unwrap();
         let buf = term.backend().buffer();
         (0..h)

@@ -1540,3 +1540,212 @@ fn ctrl_r_throttles_fast_repeated_refreshes_within_2_seconds() {
     assert_eq!(scans.load(Ordering::SeqCst) - base_scans, 2);
     assert_eq!(reads.load(Ordering::SeqCst) - base_reads, 2);
 }
+
+#[test]
+fn wiki_window_beside_panel_toc_open_pin_jump_and_esc_order() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj_a = root.join("alpha");
+    let proj_b = root.join("beta");
+    let gone = root.join("deleted_dir");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    for (f, body) in [
+        (&proj_a, "# AlphaDoc\n\nAlpha body\n"),
+        (&proj_b, "# BetaDoc\n\nBeta body\n"),
+        (&gone, "# GoneDoc\n\nFolder removed\n"),
+    ] {
+        let rel = folder_to_rel(f, cfg!(windows)).unwrap();
+        fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+        fs::write(wiki_dir.join(&rel), body).unwrap();
+    }
+
+    let mut app = App::new(proj_a.clone(), proj_a.clone());
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+
+    // Open beside the files via Action::Wiki
+    app.panel_action(crate::keymap::Action::Wiki);
+    assert_eq!(app.tool_window(), Some(crate::toolwin::Kind::Wiki));
+    assert_eq!(app.tool_beside(), Some(crate::toolwin::Kind::Wiki));
+    let screen = draw_app(&mut app, 120, 40).join("\n");
+    assert!(
+        screen.contains("AlphaDoc"),
+        "Body shows current folder page"
+    );
+
+    // Switch to TOC tab, filter for "beta", press Enter -> pins BetaDoc & reads on demand
+    app.handle_key(key(KeyCode::Char(']')));
+    app.handle_key(key(KeyCode::Char('/')));
+    for c in "beta".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter));
+    settle_wiki(&mut app);
+    assert!(
+        app.wiki_win.as_ref().unwrap().pinned.is_some(),
+        "opening from TOC must pin the page"
+    );
+    let pinned_screen = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(pinned_screen.contains("BetaDoc"));
+    assert!(pinned_screen.contains("고정") || pinned_screen.contains("pinned"));
+
+    // Move file panel while pinned -> BetaDoc stays pinned!
+    app.go_local_dir(0, proj_a.clone());
+    settle(&mut app);
+    settle_wiki(&mut app);
+    let still_pinned = draw_app(&mut app, 120, 40).join("\n");
+    assert!(still_pinned.contains("BetaDoc"));
+
+    // Esc unpins (does NOT close the window yet!) and returns to AlphaDoc
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.tool_window(), Some(crate::toolwin::Kind::Wiki));
+    assert!(app.wiki_win.as_ref().unwrap().pinned.is_none());
+    let unpinned_screen = draw_app(&mut app, 120, 40).join("\n");
+    assert!(unpinned_screen.contains("AlphaDoc"));
+
+    // TOC `o` on existing folder jumps panel; `o` on missing folder keeps panel & sets status
+    app.handle_key(key(KeyCode::Char(']')));
+    app.handle_key(key(KeyCode::Char('o')));
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, proj_b);
+
+    // Filter to "deleted_dir" and press `o` -> panel stays on proj_b, status says missing
+    app.handle_key(key(KeyCode::Esc)); // clear old filter "beta"
+    app.handle_key(key(KeyCode::Char('/')));
+    for c in "deleted_dir".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('o')));
+    assert_eq!(
+        app.panels[0].cwd, proj_b,
+        "missing folder must leave panel unchanged"
+    );
+    assert!(
+        app.status.is_some(),
+        "missing folder must report in status line"
+    );
+}
+
+#[test]
+fn wiki_window_stuck_local_scan_ticks_once_per_sec_only_when_open_and_r_warns() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    static ORIGIN_STUCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLK_STUCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN_STUCK.get_or_init(Instant::now);
+    CLK_STUCK.with(|c| c.set(0));
+
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let rel_w = Arc::clone(&release);
+    let scans = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&scans);
+
+    let mut app = App::new(proj.clone(), proj.clone());
+    app.enable_wiki();
+    app.mono = || *ORIGIN_STUCK.get().unwrap() + Duration::from_secs(CLK_STUCK.with(|c| c.get()));
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        sc.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*rel_w;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        crate::wiki_io::scan_local(dir)
+    });
+
+    // Start stuck first scan with window CLOSED: advancing clock must NOT tick!
+    let _ = app.tick();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scans.load(Ordering::SeqCst) < 1 {
+        assert!(Instant::now() < deadline, "stuck scanner never entered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    CLK_STUCK.with(|c| c.set(3));
+    assert!(
+        !app.tick(),
+        "closed wiki window must not redraw on stuck scan"
+    );
+
+    // Open Wiki window: first tick updates elapsed_secs (true), same second tick is false!
+    let _ = draw_app(&mut app, 120, 40);
+    app.panel_action(crate::keymap::Action::Wiki);
+    assert!(app.tick());
+    assert!(
+        !app.tick(),
+        "same second must not redraw again (idle at rest)"
+    );
+
+    // Advance to 6s (>= SCAN_SLOW_AFTER_SECS): screen notes drive is not answering
+    CLK_STUCK.with(|c| c.set(6));
+    assert!(app.tick());
+    let screen = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(
+        screen.contains("응답하지") || screen.contains("notanswering"),
+        "slow scan must tell user drive is not answering: {screen}"
+    );
+
+    // Press `r` while stuck: tells user earlier scan is running and starts NO second thread!
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    let note = app.wiki_win.as_ref().unwrap().note.as_deref().unwrap_or("");
+    assert!(
+        note.contains("진행 중") || note.contains("still running"),
+        "r on stuck scan must explain why: {note:?}"
+    );
+
+    // Closing and reopening starts NO second scan either!
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert_eq!(app.tool_window(), None);
+    app.panel_action(crate::keymap::Action::Wiki);
+    let _ = app.tick();
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+    // Release stuck scanner cleanly.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.wiki.live_local_scanners.load(Ordering::Acquire) > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn wiki_window_shows_disabled_diagnostics_when_wiki_is_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let mut app = App::new(root.clone(), root);
+    app.enable_wiki();
+    app.settings.wiki = false;
+    let _ = draw_app(&mut app, 120, 40);
+    app.panel_action(crate::keymap::Action::Wiki);
+    assert_eq!(app.tool_window(), Some(crate::toolwin::Kind::Wiki));
+    let screen = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(
+        screen.contains("wiki=false"),
+        "disabled window must explain config: {screen}"
+    );
+}

@@ -53,6 +53,8 @@ impl App {
             Some(Kind::Env)
         } else if self.companion.is_some() {
             Some(Kind::Companion)
+        } else if self.wiki_win.is_some() {
+            Some(Kind::Wiki)
         } else if self.git.is_some() {
             Some(Kind::Git)
         } else if self.plugin.is_some() {
@@ -75,7 +77,7 @@ impl App {
     }
 
     /// Full screen where it has a place beside the files.
-    fn tool_could_shrink(&self) -> bool {
+    pub(super) fn tool_could_shrink(&self) -> bool {
         self.tool_open().is_some_and(|k| self.tool_sized_full(k))
             && !self.no_side()
             && !self.no_room_around()
@@ -150,6 +152,7 @@ impl App {
             Kind::Cron => self.close_cron(),
             Kind::Env => self.close_env(),
             Kind::Companion => self.close_companion(),
+            Kind::Wiki => self.close_wiki(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
             Kind::Settings => self.leave_setting_win(),
@@ -319,6 +322,10 @@ impl App {
         self.tool_window() == Some(Kind::Companion)
     }
 
+    pub(super) fn wiki_takes_keys(&self) -> bool {
+        self.tool_window() == Some(Kind::Wiki)
+    }
+
     pub(super) fn git_takes_keys(&self) -> bool {
         self.tool_window() == Some(Kind::Git)
     }
@@ -334,6 +341,7 @@ impl App {
             Kind::Cron => self.cron.as_mut().map(|p| &mut p.full),
             Kind::Env => self.env.as_mut().map(|p| &mut p.full),
             Kind::Companion => self.companion.as_mut().map(|p| &mut p.full),
+            Kind::Wiki => self.wiki_win.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
             Kind::Settings => self.setting_win.as_mut().map(|p| &mut p.full),
@@ -352,6 +360,7 @@ impl App {
             Kind::Cron => self.cron.as_ref().is_some_and(|p| p.full),
             Kind::Env => self.env.as_ref().is_some_and(|p| p.full),
             Kind::Companion => self.companion.as_ref().is_some_and(|p| p.full),
+            Kind::Wiki => self.wiki_win.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
             Kind::Settings => self.setting_win.as_ref().is_some_and(|p| p.full),
@@ -367,7 +376,7 @@ impl App {
     }
 
     /// The screen is too narrow or too low for a window with room around it.
-    fn no_room_around(&self) -> bool {
+    pub(super) fn no_room_around(&self) -> bool {
         self.term_width < MODAL_MIN_WIDTH || self.term_height < MODAL_MIN_HEIGHT
     }
 
@@ -609,6 +618,7 @@ impl App {
             Kind::Cron => self.handle_cron_key(key),
             Kind::Env => self.handle_env_key(key),
             Kind::Companion => self.handle_companion_key(key),
+            Kind::Wiki => self.handle_wiki_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
             Kind::Settings => self.handle_setting_key(key),
@@ -650,6 +660,10 @@ impl App {
             Kind::Settings => crate::setting_view::hint(width),
             Kind::Env => crate::env_view::hint(width, menu),
             Kind::Companion => crate::companion_view::hint(width, menu),
+            Kind::Wiki => self
+                .wiki_win
+                .as_ref()
+                .map_or_else(String::new, |p| p.hint(width, menu.is_some())),
             Kind::Git => self
                 .git
                 .as_ref()
@@ -808,6 +822,9 @@ impl App {
                 if let Some(p) = self.companion.as_mut() {
                     crate::companion_view::render(frame, area, p, theme, hint);
                 }
+            }
+            Kind::Wiki => {
+                self.draw_wiki(frame, area, hint);
             }
             Kind::Git => {
                 if let Some(p) = self.git.as_mut() {

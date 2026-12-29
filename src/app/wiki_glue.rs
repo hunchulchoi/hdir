@@ -89,6 +89,7 @@ pub(crate) enum WikiScopeKey {
 pub(crate) enum ScopeState {
     Scanning {
         cancel: Arc<AtomicBool>,
+        started: Instant,
     },
     Ready {
         index: WikiIndex,
@@ -156,7 +157,7 @@ impl ScopeState {
 
     fn cancel_in_flight(&self) {
         match self {
-            ScopeState::Scanning { cancel } => cancel.store(true, Ordering::Relaxed),
+            ScopeState::Scanning { cancel, .. } => cancel.store(true, Ordering::Relaxed),
             ScopeState::Ready {
                 refreshing: Some(c),
                 ..
@@ -176,10 +177,11 @@ struct CachedDoc {
     at: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FailedRead {
     at: Instant,
     attempts: u32,
+    last_error: Option<String>,
 }
 
 impl FailedRead {
@@ -328,13 +330,25 @@ impl WikiState {
         }
     }
 
-    fn record_failure(&mut self, key: (WikiScopeKey, PathBuf), now: Instant) {
+    fn record_failure(
+        &mut self,
+        key: (WikiScopeKey, PathBuf),
+        now: Instant,
+        reason: Option<String>,
+    ) {
         let attempts = self
             .failed
             .get(&key)
             .map(|f| f.attempts.saturating_add(1))
             .unwrap_or(1);
-        self.failed.insert(key, FailedRead { at: now, attempts });
+        self.failed.insert(
+            key,
+            FailedRead {
+                at: now,
+                attempts,
+                last_error: reason,
+            },
+        );
     }
 }
 
@@ -622,11 +636,24 @@ impl App {
                         }
                         ReadOutcome::Missing => {
                             self.wiki.remove_doc(&scope, &rel_file);
-                            self.wiki.record_failure(key, now);
+                            self.wiki.record_failure(
+                                key,
+                                now,
+                                Some(
+                                    crate::i18n::t(
+                                        "위키 파일이 사라졌습니다",
+                                        "Wiki file is missing",
+                                    )
+                                    .to_string(),
+                                ),
+                            );
                             changed = true;
                         }
-                        ReadOutcome::Error(_) => {
-                            self.wiki.record_failure(key, now);
+                        ReadOutcome::Error(err) => {
+                            self.wiki.record_failure(key, now, Some(err));
+                            if self.wiki_win.is_some() {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -652,8 +679,8 @@ impl App {
             }
         }
 
-        // 2. Determine what page (if any) the active panel currently wants, and
-        // immediately cancel any in-flight read that is no longer wanted!
+        // 2. Determine what page(s) the active panel (or pinned wiki window)
+        // currently wants, and cancel any in-flight read no longer wanted.
         let active_ctx = self
             .panel_wiki_scope(self.active)
             .map(|(s, sess)| (s, sess, self.panels[self.active].cwd.clone()));
@@ -663,11 +690,18 @@ impl App {
         let folder_entered = active_place != self.wiki.last_active;
         self.wiki.last_active = active_place;
 
-        let wanted = active_ctx.as_ref().and_then(|(scope, _, cwd)| {
+        let pinned_rel = self
+            .wiki_win
+            .as_ref()
+            .and_then(|p| p.pinned.as_ref().map(|e| e.rel_file.clone()));
+        let panel_rel = active_ctx.as_ref().and_then(|(scope, _, cwd)| {
             let index = self.wiki.scopes.get(scope)?.index()?;
-            let resolved = index.resolve(cwd)?;
-            Some((scope.clone(), resolved.entry.rel_file))
+            Some(index.resolve(cwd)?.entry.rel_file)
         });
+        let primary_rel = pinned_rel.clone().or(panel_rel.clone());
+        let wanted = active_ctx
+            .as_ref()
+            .and_then(|(scope, _, _)| primary_rel.clone().map(|rel| (scope.clone(), rel)));
 
         self.wiki.in_flight.retain(|key, (_, cancel)| {
             let keep = wanted.as_ref().is_some_and(|w| w == key);
@@ -679,10 +713,10 @@ impl App {
 
         // 3. Start a page read when uncached (and past exponential backoff), or
         // when the folder was just entered and the cached copy is older than `DOC_TTL`.
-        if let Some((scope, session, _)) = active_ctx
+        if let Some((scope, session, _)) = active_ctx.as_ref()
             && let Some((_, rel_file)) = wanted
             && {
-                let (counter, limit) = self.wiki.reader_pool(&scope);
+                let (counter, limit) = self.wiki.reader_pool(scope);
                 counter.load(Ordering::Acquire) < limit
             }
         {
@@ -697,16 +731,37 @@ impl App {
                 };
                 now.saturating_duration_since(f.at) < wait
             });
-            let needs_read = match self.wiki.cached_doc(&scope, &rel_file) {
+            let needs_read = match self.wiki.cached_doc(scope, &rel_file) {
                 None => !in_backoff,
                 Some(cached) => {
                     folder_entered
+                        && pinned_rel.is_none()
                         && !in_backoff
                         && now.saturating_duration_since(cached.at) >= DOC_TTL
                 }
             };
             if needs_read && !self.wiki.in_flight.contains_key(&key) {
-                self.start_wiki_read(scope, session, rel_file);
+                self.start_wiki_read(scope.clone(), session.clone(), rel_file);
+            }
+        }
+
+        // 4. While the wiki tool window is open, redraw once per second ONLY
+        // when its scope is actively scanning (Remark 4: zero ticks at rest),
+        // or when a debounced resize has settled.
+        if let Some(pane) = self.wiki_win.as_mut() {
+            if let Some((scope, _, _)) = active_ctx.as_ref()
+                && let Some(ScopeState::Scanning { started, .. }) = self.wiki.scopes.get(scope)
+            {
+                let secs = now.saturating_duration_since(*started).as_secs();
+                if pane.last_scan_secs != Some(secs) {
+                    pane.last_scan_secs = Some(secs);
+                    changed = true;
+                }
+            } else if pane.last_scan_secs.take().is_some() {
+                changed = true;
+            }
+            if pane.resize_pending(now) {
+                changed = true;
             }
         }
 
@@ -760,9 +815,14 @@ impl App {
                     *refreshing = Some(cancel);
                 }
                 _ => {
-                    self.wiki
-                        .scopes
-                        .insert(scope, ScopeState::Scanning { cancel });
+                    let now = (self.mono)();
+                    self.wiki.scopes.insert(
+                        scope,
+                        ScopeState::Scanning {
+                            cancel,
+                            started: now,
+                        },
+                    );
                 }
             },
             Err(e) => {
@@ -841,9 +901,321 @@ impl App {
                     .in_flight
                     .insert((scope, rel_file), (read_id, cancel));
             }
-            Err(_) => {
+            Err(e) => {
                 let now = (self.mono)();
-                self.wiki.record_failure((scope, rel_file), now);
+                self.wiki
+                    .record_failure((scope, rel_file), now, Some(e.to_string()));
+            }
+        }
+    }
+
+    // --- HDIR-497: read-only wiki tool window (`\ x W`) ---
+
+    pub(super) fn toggle_wiki(&mut self) {
+        if self.tool_toggles(crate::toolwin::Kind::Wiki) {
+            return;
+        }
+        if let Some(why) = self.why_not(Context::Panel, Action::Wiki) {
+            self.status = Some(why);
+            return;
+        }
+        let scope_label = match &self.panels[self.active].location {
+            Location::Local => crate::i18n::t("로컬", "Local").to_string(),
+            Location::Remote(sess) => sess.name.clone(),
+            Location::Archive(_) => crate::i18n::t("압축", "Archive").to_string(),
+            Location::List(_) => crate::i18n::t("목록", "List").to_string(),
+        };
+        self.status = None;
+        self.close_tools();
+        let mut pane = crate::wiki_view::WikiPane::new(scope_label);
+        pane.full = self.tool_sizes.full(crate::toolwin::Kind::Wiki);
+        self.wiki_win = Some(pane);
+        self.sync_wiki_toc();
+        self.tool_opened(crate::toolwin::Kind::Wiki);
+    }
+
+    pub(super) fn close_wiki(&mut self) {
+        self.wiki_win = None;
+    }
+
+    fn sync_wiki_toc(&mut self) {
+        let Some((scope, _)) = self.panel_wiki_scope(self.active) else {
+            if let Some(pane) = self.wiki_win.as_mut() {
+                pane.set_toc(Vec::new());
+            }
+            return;
+        };
+        let resolved = self.resolved_panel_wiki(self.active).map(|(_, r)| r);
+        let items: Vec<crate::wiki_view::TocItem> = self
+            .wiki
+            .scopes
+            .get(&scope)
+            .and_then(ScopeState::index)
+            .map(|idx| {
+                idx.entries()
+                    .map(|e| {
+                        let match_kind = resolved
+                            .as_ref()
+                            .filter(|r| r.entry.rel_file == e.rel_file)
+                            .map(|r| r.kind);
+                        crate::wiki_view::TocItem {
+                            entry: e.clone(),
+                            match_kind,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(pane) = self.wiki_win.as_mut() {
+            pane.set_toc(items);
+        }
+    }
+
+    fn wiki_body_state(&self) -> crate::wiki_view::WikiBodyState {
+        use crate::wiki_view::WikiBodyState;
+        let now = (self.mono)();
+        if !self.settings.wiki {
+            return WikiBodyState::Disabled {
+                reason: crate::i18n::t(
+                    "config.toml에서 wiki = false로 설정되어 있습니다.",
+                    "wiki = false is set in config.toml.",
+                )
+                .to_string(),
+            };
+        }
+        let panel = &self.panels[self.active];
+        match &panel.location {
+            Location::Remote(sess) if sess.is_sftp() => return WikiBodyState::SftpOnly,
+            Location::Remote(sess) if !sess.is_alive() => {
+                return WikiBodyState::Disabled {
+                    reason: crate::i18n::t("서버 연결이 끊어졌습니다.", "Server is disconnected.")
+                        .to_string(),
+                };
+            }
+            Location::Archive(_) => {
+                return WikiBodyState::Disabled {
+                    reason: crate::i18n::t(
+                        "압축 파일 안에서는 위키를 볼 수 없습니다.",
+                        "Wiki is not available inside archives.",
+                    )
+                    .to_string(),
+                };
+            }
+            _ => {}
+        }
+        let Some((scope, _)) = self.panel_wiki_scope(self.active) else {
+            return WikiBodyState::Disabled {
+                reason: crate::i18n::t(
+                    "config.toml의 wiki_dir 설정이 비어 있거나 잘못되었습니다.",
+                    "wiki_dir in config.toml is disabled or invalid.",
+                )
+                .to_string(),
+            };
+        };
+        let wiki_dir = match &scope {
+            WikiScopeKey::Local(d) | WikiScopeKey::Remote { wiki_dir: d, .. } => d.clone(),
+        };
+        let Some(state) = self.wiki.scopes.get(&scope) else {
+            return WikiBodyState::Scanning {
+                wiki_dir,
+                elapsed_secs: 0,
+            };
+        };
+        match state {
+            ScopeState::Scanning { started, .. } => WikiBodyState::Scanning {
+                wiki_dir,
+                elapsed_secs: now.saturating_duration_since(*started).as_secs(),
+            },
+            ScopeState::Denied { reason, .. } => WikiBodyState::Denied {
+                wiki_dir,
+                reason: reason.clone(),
+            },
+            ScopeState::Ready { index, .. } => {
+                let status_note = state.status_note().map(str::to_string);
+                let pinned = self.wiki_win.as_ref().and_then(|p| p.pinned.clone());
+                let (entry, kind, is_pinned) = if let Some(pin) = pinned {
+                    (pin, MatchKind::Exact, true)
+                } else if let Some(resolved) = index.resolve(&panel.cwd) {
+                    (resolved.entry, resolved.kind, false)
+                } else {
+                    return WikiBodyState::NoPage {
+                        cwd: panel.cwd.clone(),
+                        wiki_dir,
+                        toc_count: index.len(),
+                    };
+                };
+                if let Some(cached) = self.wiki.cached_doc(&scope, &entry.rel_file) {
+                    return WikiBodyState::Page {
+                        doc: Arc::clone(&cached.doc),
+                        folder: entry.folder,
+                        kind,
+                        pinned: is_pinned,
+                        status_note,
+                    };
+                }
+                let key = (scope.clone(), entry.rel_file.clone());
+                if self.wiki.in_flight.contains_key(&key) {
+                    return WikiBodyState::LoadingPage {
+                        folder: entry.folder,
+                    };
+                }
+                if let Some(fail) = self.wiki.failed.get(&key) {
+                    return WikiBodyState::ReadError {
+                        folder: entry.folder,
+                        reason: fail
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| crate::i18n::t("읽기 실패", "Read failed").into()),
+                    };
+                }
+                WikiBodyState::LoadingPage {
+                    folder: entry.folder,
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw_wiki(&mut self, frame: &mut Frame, area: ratatui::layout::Rect, hint: &str) {
+        self.sync_wiki_toc();
+        let body = self.wiki_body_state();
+        let now = (self.mono)();
+        let focused = self.wiki_takes_keys();
+        let theme = self.theme.clone();
+        if let Some(pane) = self.wiki_win.as_mut() {
+            pane.draw(frame, area, &body, &theme, now, focused, hint);
+        }
+    }
+
+    pub(super) fn handle_wiki_key(&mut self, key: KeyEvent) {
+        let typing = self
+            .wiki_win
+            .as_ref()
+            .is_some_and(crate::wiki_view::WikiPane::typing);
+        if !typing && self.open_leader(&key, Context::Wiki) {
+            return;
+        }
+        let is_full = self.tool_full();
+        let can_shrink = self.tool_could_shrink();
+        let outcome = match self.wiki_win.as_mut() {
+            Some(pane) => pane.handle_key(key, is_full, can_shrink),
+            None => return,
+        };
+        self.apply_wiki_outcome(outcome);
+    }
+
+    pub(super) fn wiki_command(&mut self, cmd: crate::leader::Cmd) {
+        use crate::leader::Cmd;
+        let key = match cmd {
+            Cmd::Action(Action::Quit | Action::Cancel | Action::Wiki) => {
+                self.tool_closes(crate::toolwin::Kind::Wiki);
+                return;
+            }
+            Cmd::Action(Action::Enter) => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Cmd::Key(5) | Cmd::Letter('r') => KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+            Cmd::Letter(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            _ => return,
+        };
+        self.handle_wiki_key(key);
+    }
+
+    pub(super) fn handle_wiki_click(&mut self, col: u16, row: u16) {
+        let outcome = match self.wiki_win.as_mut() {
+            Some(pane) => pane.handle_click(col, row),
+            None => return,
+        };
+        self.apply_wiki_outcome(outcome);
+    }
+
+    pub(super) fn handle_wiki_scroll(&mut self, delta: isize) {
+        if let Some(pane) = self.wiki_win.as_mut() {
+            pane.handle_scroll(delta);
+        }
+    }
+
+    fn apply_wiki_outcome(&mut self, outcome: crate::wiki_view::WikiOutcome) {
+        use crate::wiki_view::WikiOutcome;
+        match outcome {
+            WikiOutcome::None => {}
+            WikiOutcome::Close => self.tool_closes(crate::toolwin::Kind::Wiki),
+            WikiOutcome::ShrinkFullscreen => {
+                if let Some(pane) = self.wiki_win.as_mut() {
+                    pane.full = false;
+                }
+                self.tool_sizes.set(crate::toolwin::Kind::Wiki, false);
+            }
+            WikiOutcome::ToggleFullscreen => {
+                if !self.no_room_around()
+                    && let Some(pane) = self.wiki_win.as_mut()
+                {
+                    pane.full = !pane.full;
+                    let full = pane.full;
+                    self.tool_sizes.set(crate::toolwin::Kind::Wiki, full);
+                }
+            }
+            WikiOutcome::Refresh => {
+                if let Some((scope, session)) = self.panel_wiki_scope(self.active) {
+                    if self
+                        .wiki
+                        .scopes
+                        .get(&scope)
+                        .is_some_and(ScopeState::is_scanning)
+                    {
+                        if let Some(pane) = self.wiki_win.as_mut() {
+                            pane.note = Some(
+                                crate::i18n::t(
+                                    "이전 목차 읽기가 아직 진행 중입니다",
+                                    "An earlier index scan is still running",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        return;
+                    }
+                    self.refresh_active_wiki();
+                    if let Some(pin) = self.wiki_win.as_ref().and_then(|p| p.pinned.clone()) {
+                        let key = (scope.clone(), pin.rel_file.clone());
+                        if !self.wiki.in_flight.contains_key(&key) {
+                            self.start_wiki_read(scope, session, pin.rel_file);
+                        }
+                    }
+                }
+            }
+            WikiOutcome::OpenPage(entry) => {
+                if let Some((scope, session)) = self.panel_wiki_scope(self.active) {
+                    let key = (scope.clone(), entry.rel_file.clone());
+                    self.wiki.failed.remove(&key);
+                    if self.wiki.cached_doc(&scope, &entry.rel_file).is_none()
+                        && !self.wiki.in_flight.contains_key(&key)
+                    {
+                        self.start_wiki_read(scope, session, entry.rel_file);
+                    }
+                }
+            }
+            WikiOutcome::Unpin => {}
+            WikiOutcome::JumpFolder(folder) => {
+                let idx = self.active;
+                match &self.panels[idx].location {
+                    Location::Local => {
+                        if folder.is_dir() {
+                            self.go_local_dir(idx, folder);
+                        } else {
+                            let msg = crate::tr!(
+                                "폴더가 존재하지 않습니다: {}",
+                                "Folder does not exist: {}",
+                                crate::dialog::clean(&folder.to_string_lossy())
+                            );
+                            self.status = Some(msg.clone());
+                            if let Some(pane) = self.wiki_win.as_mut() {
+                                pane.note = Some(msg);
+                            }
+                        }
+                    }
+                    Location::Remote(sess) => {
+                        let sess = Arc::clone(sess);
+                        self.go_remote_found(&sess, &folder);
+                    }
+                    Location::Archive(_) | Location::List(_) => {}
+                }
             }
         }
     }
