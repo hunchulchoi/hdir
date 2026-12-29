@@ -471,6 +471,28 @@ pub const GROUPS: &[Group] = &[
                 when: When::Now,
                 now: |s| number(s.network_refresh.start.as_secs()),
             },
+            Row {
+                key: Key::top("wiki"),
+                name: ("폴더 위키", "Folder wiki"),
+                about: (
+                    "폴더에 딸린 문서를 공용 위키 폴더에서 찾아 보임. 서버에서도",
+                    "Shows a folder's page from the shared wiki folder, on servers too",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.wiki),
+            },
+            Row {
+                key: Key::top("wiki_dir"),
+                name: ("이 컴퓨터의 위키 폴더", "Wiki folder of this computer"),
+                about: (
+                    "기본은 설정 폴더의 wiki. 서버의 것은 [[servers]]에 적습니다",
+                    "The folder wiki beside the config file by default. A server's is set in [[servers]]",
+                ),
+                kind: Kind::Shown,
+                when: When::Now,
+                now: |_| Bool(false),
+            },
         ],
     },
     Group {

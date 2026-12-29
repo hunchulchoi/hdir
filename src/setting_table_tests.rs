@@ -145,7 +145,8 @@ fn no_setting_is_missing_from_the_window() {
         panel_follows_shell panel_shell panel_shell_lines auto_refresh
         auto_refresh_network auto_refresh_network_seconds mouse splash
         hangul_notice log_colors mask_env image_preview restore failure_log
-        offline_mode columns dir_jump rsync ui monitor docker services update)
+        offline_mode columns wiki wiki_dir dir_jump rsync ui monitor docker services
+        update)
     .into_iter()
     .filter(|name| tables.iter().all(|(table, _)| table != name))
     .map(str::to_string)

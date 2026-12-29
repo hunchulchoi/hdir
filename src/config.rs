@@ -128,6 +128,11 @@ pub struct Config {
     /// `true` (default) or `false`: hide `.env` values in preview and the F3
     /// viewer; see [`crate::envfile`]. Read like `confirm_quit`.
     pub mask_env: Option<toml::Value>,
+    /// `true` (default) or `false`: shared server/folder wiki lookup and info
+    /// column display; see [`crate::wiki`].
+    pub wiki: Option<toml::Value>,
+    /// Local wiki folder path (`""` disables local wiki; default `<config_dir>/wiki`).
+    pub wiki_dir: Option<toml::Value>,
     /// `true` (default), `"blocks"` or `false`: show picture files as
     /// pictures in the preview; see [`crate::picture`]. Read like
     /// `confirm_quit`.
@@ -902,6 +907,10 @@ pub struct Settings {
     /// The `mask_env` setting: hide secret `.env` values in preview and F3
     /// viewer by default (default on).
     pub mask_env: bool,
+    /// The `wiki` setting: enable server/folder wiki lookup (default on).
+    pub wiki: bool,
+    /// The `wiki_dir` setting for local folders.
+    pub wiki_dir: LocalWikiDir,
     /// The `image_preview` setting: picture files as pictures in the preview
     /// (default on).
     pub image_preview: ImagePreview,
@@ -1202,6 +1211,81 @@ fn resolve_mask_env(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// Where local panels read wiki pages (`wiki_dir` in `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LocalWikiDir {
+    /// `<config_dir>/wiki` when `config_dir` is present.
+    #[default]
+    Default,
+    /// Explicitly disabled (`wiki_dir = ""`).
+    Disabled,
+    /// Explicit absolute (or `~/`-expanded) folder path.
+    Custom(PathBuf),
+}
+
+impl LocalWikiDir {
+    /// Effective local wiki directory given `config_dir`.
+    pub fn resolve(&self, config_dir: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            LocalWikiDir::Default => config_dir.map(|d| d.join("wiki")),
+            LocalWikiDir::Disabled => None,
+            LocalWikiDir::Custom(p) => Some(p.clone()),
+        }
+    }
+}
+
+fn resolve_wiki(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: wiki는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: wiki must be true or false, using the default (true)"
+        )),
+    }
+}
+
+fn resolve_local_wiki_dir(value: Option<&toml::Value>) -> Result<LocalWikiDir, String> {
+    let Some(value) = value else {
+        return Ok(LocalWikiDir::Default);
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(crate::tr!(
+            "config: wiki_dir는 경로 문자열 또는 \"\"여야 함, 로컬 위키 끔",
+            "config: wiki_dir must be a path string or \"\", local wiki disabled"
+        ));
+    };
+    if raw.is_empty() {
+        return Ok(LocalWikiDir::Disabled);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(crate::tr!(
+            "config: wiki_dir에 제어문자가 들어 있음, 로컬 위키 끔",
+            "config: wiki_dir contains control characters, local wiki disabled"
+        ));
+    }
+    let expanded = if raw == "~" {
+        dirs::home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            raw.strip_prefix(r"~\")
+        } else {
+            None
+        }
+    }) {
+        dirs::home_dir().map(|h| h.join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    };
+    match expanded.filter(|p| p.is_absolute()) {
+        Some(p) => Ok(LocalWikiDir::Custom(p)),
+        None => Err(crate::tr!(
+            "config: wiki_dir는 절대 경로, ~/ 경로, 또는 \"\"여야 함, 로컬 위키 끔",
+            "config: wiki_dir must be an absolute path, ~/ path, or \"\", local wiki disabled"
+        )),
+    }
+}
+
 /// What the preview does with a picture file (`image_preview`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ImagePreview {
@@ -1395,6 +1479,20 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let wiki = match resolve_wiki(config.wiki.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
+    let wiki_dir = match resolve_local_wiki_dir(config.wiki_dir.as_ref()) {
+        Ok(d) => d,
+        Err(w) => {
+            warnings.push(w);
+            LocalWikiDir::Disabled
+        }
+    };
     let image_preview = match resolve_image_preview(config.image_preview.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1484,6 +1582,8 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         hangul_notice,
         log_colors,
         mask_env,
+        wiki,
+        wiki_dir,
         image_preview,
         restore,
         columns,
