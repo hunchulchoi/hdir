@@ -1,7 +1,7 @@
 //! HDIR-501: a name on the whole computer, from the index of the system.
 
 use super::*;
-use crate::find_index::{Env, Tool};
+use crate::name_index::{Env, Tool};
 use crate::session::CmdOutput;
 use crate::testutil::{FakeCmd, fail, ok};
 

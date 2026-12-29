@@ -38,7 +38,7 @@ impl App {
 
     /// Ask the system's index and show the results page.
     pub(super) fn start_find_computer(&mut self, name: String) {
-        if !crate::find_index::names_something(&crate::pattern::Matcher::new(&name)) {
+        if !crate::name_index::names_something(&crate::pattern::Matcher::new(&name)) {
             // back to the question, with what was typed
             self.open_find_computer(&name);
             self.status = Some(

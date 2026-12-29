@@ -2608,7 +2608,7 @@ pub struct App {
     /// The properties popup (Alt+I) and its reader.
     pub props: crate::props::Props,
     /// The index of names the system keeps.
-    index_env: crate::find_index::Env,
+    index_env: crate::name_index::Env,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -3247,7 +3247,7 @@ impl App {
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tree_device: Arc::new(crate::search::device_of),
             props: crate::props::Props::new(),
-            index_env: crate::find_index::Env::system(),
+            index_env: crate::name_index::Env::system(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,

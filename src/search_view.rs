@@ -97,7 +97,7 @@ enum What {
     /// A walk below the folder.
     Walk(Query, search::Env),
     /// A question to the system's index.
-    Index(crate::find_index::Job, Arc<crate::follow_src::Kill>),
+    Index(crate::name_index::Job, Arc<crate::follow_src::Kill>),
 }
 
 pub struct SearchView {
@@ -596,7 +596,7 @@ impl SearchView {
                 let (query, env) = match what {
                     What::Walk(query, env) => (query, env),
                     What::Index(job, kill) => {
-                        crate::find_index::run(&job, &tx, &cancel, &kill, &waited, slot);
+                        crate::name_index::run(&job, &tx, &cancel, &kill, &waited, slot);
                         return;
                     }
                 };
@@ -618,13 +618,13 @@ impl SearchView {
 
     /// A search of the whole computer by the system's index: names only.
     pub fn spawn_index(
-        env: crate::find_index::Env,
+        env: crate::name_index::Env,
         pattern: String,
         hidden: bool,
         slots: Slots,
     ) -> SearchView {
         let kill = Arc::new(crate::follow_src::Kill::default());
-        let job = crate::find_index::Job {
+        let job = crate::name_index::Job {
             env,
             name: crate::pattern::Matcher::new(&pattern),
             hidden,

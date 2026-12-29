@@ -71,7 +71,6 @@ pub mod feed;
 pub mod fetcher;
 pub mod file_lock;
 pub mod filter_complete;
-pub mod find_index;
 pub mod follow;
 pub mod follow_remote;
 pub mod follow_src;
@@ -125,6 +124,7 @@ pub mod menu;
 pub mod monitor;
 pub mod monitor_remote;
 pub mod monitor_view;
+pub mod name_index;
 pub mod ndjson;
 #[cfg(all(test, unix))]
 mod needs_root;
