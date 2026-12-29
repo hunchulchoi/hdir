@@ -66,13 +66,15 @@ pub fn mask(c: Node) -> Node {
                 .map(|(key, v)| {
                     let v = match (key.as_str(), v) {
                         ("Env", Node::List(l)) => Node::List(l.into_iter().map(entry).collect()),
-                        ("Cmd" | "Args" | "Entrypoint" | "CreateCommand" | "Test", v) => command(v),
+                        ("Path" | "Cmd" | "Args" | "Entrypoint" | "CreateCommand" | "Test", v) => {
+                            command(v)
+                        }
                         ("Labels", Node::Map(m)) => named(m),
                         ("LogConfig", Node::Map(m)) => Node::Map(
                             m.into_iter()
                                 .map(|(key, v)| match v {
                                     Node::Map(options) => (key, named(options)),
-                                    v => (key, v),
+                                    v => (key, mask(v)),
                                 })
                                 .collect(),
                         ),
@@ -113,7 +115,7 @@ fn entry(n: Node) -> Node {
                     None => Node::Str(s),
                 }
             }
-            _ => Node::Str(s),
+            _ => mask(Node::Str(s)),
         },
         Node::Null => Node::Null,
         other => hidden(MASK.into(), other),
@@ -163,13 +165,20 @@ const SECRET_NAMES: [&str; 12] = [
     "DSN",
 ];
 
-fn secret_name(name: &str) -> bool {
+/// Where the first of them ends in `name`.
+fn secret_end(name: &str) -> Option<usize> {
     let name = name.to_ascii_uppercase();
-    SECRET_NAMES.iter().any(|part| name.contains(part))
+    let end = |part: &&str| Some(name.find(*part)? + part.len());
+    SECRET_NAMES.iter().filter_map(end).min()
+}
+
+fn secret_name(name: &str) -> bool {
+    secret_end(name).is_some()
 }
 
 /// `word` with its secrets masked (`None`: it has none). It may be a whole
-/// shell line, so each part between blanks is looked at.
+/// shell line, so each part between blanks is looked at. Nothing is shown
+/// after the value of a secret name: a value may have blanks in it.
 fn masked_word(word: &str, before: &mut Before) -> Option<String> {
     let mut out = String::new();
     let mut found = false;
@@ -181,98 +190,70 @@ fn masked_word(word: &str, before: &mut Before) -> Option<String> {
             continue;
         }
         let was = std::mem::replace(before, Before::Nothing);
-        // the `=` after a secret name (`--env=NAME=value` has two)
-        let split = part
-            .match_indices('=')
-            .map(|(i, _)| i)
-            .find(|&i| secret_name(&part[..i]));
-        // (what a secret flag is followed by, a `=` in it or not)
-        let value_of_flag = was == Before::Secret && !part.starts_with('-');
-        let masked = match split {
-            _ if value_of_flag => Some((MASK.to_string(), part)),
-            Some(i) => {
-                let value = &part[i + 1..];
-                (!value.is_empty()).then(|| (format!("{}={MASK}", &part[..i]), value))
-            }
-            None => {
-                if part.starts_with('-') && secret_name(part) {
-                    *before = Before::Secret;
-                }
-                None
-            }
-        };
-        match masked {
-            Some((masked, value)) => {
-                found = true;
-                out.push_str(&masked);
-                // a quoted value that goes on over blanks: nothing after it
-                // is shown
-                let open = value.starts_with(['"', '\'']) && !value[1..].contains(&value[..1]);
-                if open {
-                    break;
-                }
-                out.push_str(blank);
-            }
-            None => match masked_urls(part) {
-                Some(masked) => {
-                    found = true;
-                    out.push_str(&masked);
-                    out.push_str(blank);
-                }
-                None => out.push_str(piece),
-            },
+        if was == Before::Secret && !part.starts_with('-') {
+            return Some(out + MASK);
         }
+        let login = masked_urls(part);
+        found |= login.is_some();
+        let part = login.as_deref().unwrap_or(part);
+        if let Some(end) = secret_end(part) {
+            // (the `=` after the name: `--env=NAME=value` has two)
+            match part[end..].find('=').map(|i| end + i + 1) {
+                Some(value) if value < part.len() => {
+                    return Some(out + &part[..value] + MASK);
+                }
+                None if part.starts_with('-') => *before = Before::Secret,
+                _ => {}
+            }
+        }
+        out.push_str(part);
+        out.push_str(blank);
     }
     found.then_some(out)
 }
 
 /// `text` with the logins in its addresses masked (`None`: it has none):
-/// the password of `scheme://user:password@host`, and what stands before
-/// the `@` of a web address (a token).
+/// the password of `scheme://user:password@host`, and all that stands before
+/// the `@` of a web address (the user of one is often a token).
 fn masked_urls(text: &str) -> Option<String> {
     let mut out = String::new();
     let mut shown = 0;
-    let mut from = 0;
-    while let Some(i) = text[from..].find("://") {
-        let web = text[..from + i].ends_with("http") || text[..from + i].ends_with("https");
-        from += i + 3;
-        let Some(login) = login_of(&text[from..]) else {
-            continue;
-        };
-        let user = match login.split_once(':') {
-            Some((_, "")) => continue,
-            Some((user, _)) => user.len() + 1,
-            None if web => 0,
-            None => continue,
-        };
-        out.push_str(&text[shown..from + user]);
-        out.push_str(MASK);
-        shown = from + login.len();
-        from = shown;
+    let mut start = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let last = word.rfind('@').unwrap_or(0);
+        let mut from = 0;
+        while let Some(i) = word[from..last.max(from)].find("://") {
+            let scheme = word[from..from + i].to_ascii_lowercase();
+            from += i + 3;
+            let Some(login) = login_of(&word[from..=last]) else {
+                continue;
+            };
+            let user = match login.split_once(':') {
+                _ if scheme.ends_with("http") || scheme.ends_with("https") => 0,
+                Some((user, password)) if !password.is_empty() => user.len() + 1,
+                _ => continue,
+            };
+            out.push_str(&text[shown..start + from + user]);
+            out.push_str(MASK);
+            from += login.len();
+            shown = start + from;
+        }
+        start += word.len();
     }
     (shown > 0).then(|| out + &text[shown..])
 }
 
-/// What stands before the `@` of an address (`after`: from its `://` on).
+/// What stands before the `@` of an address (`after`: from its `://` to the
+/// last `@` before the next blank).
 fn login_of(after: &str) -> Option<&str> {
-    let blank = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>');
-    // (a login is not long: many addresses in one long word stay cheap)
-    let most = after.char_indices().take(1024);
-    let end = most
-        .take_while(|&(_, c)| !blank(c))
-        .last()
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &after[..end];
-    let host = &word[..word.find(['/', '?', '#']).unwrap_or(end)];
+    let host = after.split(['/', '?', '#']).next()?;
     let at = host.rfind('@').or_else(|| {
         // a password may hold a `/`; what follows the `:` of a host is a port
         let (user, rest) = host.split_once(':')?;
         let port = rest.bytes().all(|b| b.is_ascii_digit());
-        (!port && !user.starts_with('['))
-            .then(|| word.rfind('@'))
-            .flatten()
+        (!port && !user.starts_with('[')).then(|| after.len() - 1)
     })?;
-    Some(&word[..at]).filter(|l| !l.is_empty())
+    Some(&after[..at]).filter(|l| !l.is_empty())
 }
 
 /// The values of labels or options: hidden where the name says so.
@@ -593,19 +574,22 @@ mod tests {
             // (a password with a `/` or an `@` of its own)
             ("amqp://u:p/w@h", "amqp://u:••••••••@h"),
             ("amqp://u:p@w@h/v", "amqp://u:••••••••@h/v"),
-            // a token in the place of the user
+            ("mongodb://u:p'a\"s<s>@h", "mongodb://u:••••••••@h"),
+            // of a web address the user too: it may be the token
             (
                 "https://ghp_x@github.com/a",
                 "https://••••••••@github.com/a",
             ),
+            ("HTTPS://ghp_x:x@h ok", "HTTPS://••••••••@h ok"),
             (
-                "two http://a:b@c, http://d:e@f ok",
-                "two http://a:••••••••@c, http://d:••••••••@f ok",
+                "two http://a:b@c, http://d:e@f\tok",
+                "two http://••••••••@c, http://••••••••@f\tok",
             ),
             (
                 "curl 'http://u:p@h/' failed",
-                "curl 'http://u:••••••••@h/' failed",
+                "curl 'http://••••••••@h/' failed",
             ),
+            ("a://b:c@d,e://f:g@h", "a://b:••••••••@d,e://f:••••••••@h"),
             ("한글://사용자:암호@서버", "한글://사용자:••••••••@서버"),
         ] {
             assert_eq!(shown(text), want);
@@ -615,13 +599,54 @@ mod tests {
             "http://host:8080/mail@x",
             "http://host/?q=a:b@c",
             "ssh://git@host/r",
-            "http://u:@h",
+            "x://u:@h",
+            "http://@h",
+            "x://[::1]:80/a@b",
+            "docker://localhost:5000/img@sha256:0f",
             "://",
             "a@b://",
             "",
         ] {
             assert_eq!(masked_urls(plain), None, "{plain}");
         }
+        // (the login of a registry is a token of some thousand characters)
+        let long = format!("x://u:{}@h", "p".repeat(5_000));
+        assert_eq!(shown(&long), "x://u:••••••••@h");
+    }
+
+    #[test]
+    fn what_follows_a_secret_in_its_word_is_hidden_with_it() {
+        let shown = |s: &str, before| masked_word(s, &mut { before }).unwrap_or_else(|| s.into());
+        for (word, want) in [
+            ("--password=hunter two", "--password=••••••••"),
+            ("run --token 'a b' -p 1", "run --token ••••••••"),
+            ("-Xmx1g -Dpassword=x y", "-Xmx1g -Dpassword=••••••••"),
+            // a login, then a secret of a name
+            ("x://u:pw@h/?token=abc", "x://u:••••••••@h/?token=••••••••"),
+            ("x://u:passkey=1@h", "x://u:••••••••@h"),
+            ("--password= --port", "--password= --port"),
+        ] {
+            assert_eq!(shown(word, Before::Nothing), want);
+        }
+        assert_eq!(shown("my secret", Before::Secret), "••••••••");
+        let mut list = parse(
+            br#"[{"Env": ["x://u:pw@h"], "LogConfig": {"a": "x://u:pw@h"},
+            "Path": "--key=pw"}]"#,
+        )
+        .unwrap();
+        list = mask(list);
+        assert!(!list.to_json().contains("pw"), "{}", list.to_json());
+    }
+
+    #[test]
+    fn a_word_full_of_signs_is_masked_at_once() {
+        let started = std::time::Instant::now();
+        for sign in ["=", "://", "a:b@c://", "token", "x://u:p"] {
+            let word = format!("X={}", sign.repeat(2_000_000 / sign.len()));
+            entry(Node::Str(word.clone()));
+            masked_word(&word, &mut Before::Nothing);
+        }
+        assert!(started.elapsed().as_secs() < 20);
     }
 
     #[test]
@@ -645,7 +670,7 @@ mod tests {
         let head = text(&summary(&c)).join("\n");
         assert!(!head.contains("pw"), "{head}");
         assert!(head.contains("api.token: ••••••••"), "{head}");
-        assert!(head.contains("db: http://u:••••••••@h"), "{head}");
+        assert!(head.contains("db: http://••••••••@h"), "{head}");
     }
 
     #[test]
