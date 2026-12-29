@@ -2299,6 +2299,105 @@ fn editing_with_uploader(
     (t, app, f)
 }
 
+/// a.txt is being written on the server until the sender is used.
+fn saving_a_txt() -> (TempDir, App, Arc<FakeSsh>, std::sync::mpsc::Sender<()>) {
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (t, app, f) = editing_with_uploader(move |_, _, _, _| {
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        Ok(())
+    });
+    (t, app, f, go)
+}
+
+#[test]
+fn a_server_file_that_is_being_saved_is_not_edited_renamed_or_deleted() {
+    let (_t, mut app, f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    let wait = "저장하는 중: a.txt. 끝난 뒤에 다시 하세요";
+    let before = f.calls.lock().unwrap().len();
+    cursor_to(&mut app, "a.txt");
+    press(&mut app, KeyCode::F(4));
+    assert_eq!(app.status.as_deref(), Some(wait), "edit");
+    let here = app.panels[1].location.session().cloned().unwrap();
+    app.status = None;
+    app.start_remote_fetch(here, "/srv/data/a.txt".into(), FetchPurpose::ViewerEdit);
+    assert_eq!(app.status.as_deref(), Some(wait), "edit from the viewer");
+    rename_to(&mut app, "b.txt");
+    assert_eq!(app.status.as_deref(), Some(wait), "rename");
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    assert_eq!(app.status.as_deref(), Some(wait), "delete");
+    assert!(app.task.is_none());
+    assert_eq!(f.calls.lock().unwrap().len(), before, "nothing was sent");
+    // another file of that folder is free
+    cursor_to(&mut app, "한글 b.txt");
+    rename_to(&mut app, "c.txt");
+    assert_eq!(app.status.as_deref(), Some("이름 변경 중…"));
+    wait_idle(&mut app);
+    go.send(()).unwrap();
+    wait_uploads(&mut app);
+    wait_remote(&mut app);
+    press(&mut app, KeyCode::Home);
+    cursor_to(&mut app, "a.txt");
+    rename_to(&mut app, "b.txt");
+    assert_eq!(app.status.as_deref(), Some("이름 변경 중…"), "saved: free");
+    wait_idle(&mut app);
+}
+
+/// The folder it lies in is not taken away either.
+#[test]
+fn what_is_being_saved_is_known_by_its_folder_and_by_its_server() {
+    let (_t, app, _f, go) = saving_a_txt();
+    let here = app.panels[1].location.session().cloned().unwrap();
+    let saved = |s: &RemoteSession, p: &str| app.saving_in(s, Path::new(p)).is_some();
+    assert!(saved(&here, "/srv/data/a.txt"));
+    assert!(saved(&here, "/srv/data"));
+    assert!(saved(&here, "/"));
+    assert!(!saved(&here, "/srv/data/a.txt.bak"));
+    assert!(!saved(&here, "/srv/data/sub"));
+    // a second login on the same server, and another server
+    let mut target = here.target.clone();
+    let login = |target| {
+        RemoteSession::new(
+            "x".into(),
+            target,
+            here.os.clone(),
+            here.scp_mode,
+            crate::testutil::FakeCmd::new(|_| crate::testutil::fail(1, "")),
+        )
+    };
+    assert!(saved(&login(target.clone()), "/srv/data/a.txt"));
+    target.host = "elsewhere".into();
+    assert!(!saved(&login(target), "/srv/data/a.txt"));
+    go.send(()).unwrap();
+}
+
+/// F6 would read a file that is half written, and delete it then.
+#[test]
+fn a_move_of_a_file_that_is_being_saved_starts_after_the_save() {
+    let (t, mut app, _f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..20 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.job.is_none(), "it waits");
+    assert_eq!(app.queue.waiting(), 1);
+    assert!(!t.path().join("a.txt").exists());
+    go.send(()).unwrap();
+    wait_uploads(&mut app);
+    let start = Instant::now();
+    while app.queue.waiting() > 0 || app.job.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn quitting_waits_for_a_running_upload() {
     let (_t, mut app, _f) = editing_with_uploader(|_, _, _, _| {

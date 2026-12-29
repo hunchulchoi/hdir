@@ -512,6 +512,10 @@ impl App {
             return;
         }
         let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        if let Some(why) = paths.iter().find_map(|p| self.saving_in(&session, p)) {
+            self.status = Some(why);
+            return;
+        }
         let dir = cwd.clone();
         // only the delete over SFTP has a way to stop part-way
         let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
@@ -823,6 +827,7 @@ impl App {
             && !self.box_is_alone()
             && self.job.is_none()
             && self.task.is_none()
+            && !self.next_job_waits_for_a_save()
         {
             let Some(start) = self.queue.next_start() else {
                 break;

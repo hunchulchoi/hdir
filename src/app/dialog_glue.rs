@@ -638,6 +638,10 @@ impl App {
                 }
                 let (f, n) = (from.clone(), name.clone());
                 if let Some(session) = self.active_panel().location.session().cloned() {
+                    if let Some(why) = self.saving_in(&session, &from) {
+                        self.status = Some(why);
+                        return;
+                    }
                     let sess = Arc::clone(&session);
                     self.task = Some(BgTask::spawn(
                         BgKind::RemoteRename {

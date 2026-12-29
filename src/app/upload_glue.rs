@@ -64,6 +64,36 @@ impl App {
         });
     }
 
+    /// Why `path` on the server of `session` is to be left alone for now: a
+    /// file there, or in that folder, is being written by an edit from here.
+    pub(super) fn saving_in(&self, session: &RemoteSession, path: &Path) -> Option<String> {
+        let u = self.uploads.iter().find(|u| {
+            super::shell_glue::same_server(&u.session, session) && u.remote.starts_with(path)
+        })?;
+        Some(crate::tr!(
+            "저장하는 중: {}. 끝난 뒤에 다시 하세요",
+            "Being saved: {}. Try again after that",
+            crate::search_view::clean(&u.name)
+        ))
+    }
+
+    /// The next job in the line reads or removes something that an edit from
+    /// here is just writing: it waits for the save.
+    pub(super) fn next_job_waits_for_a_save(&self) -> bool {
+        let Some(meta) = self.queue.next_waiting().map(|j| &j.meta) else {
+            return false;
+        };
+        self.uploads.iter().any(|u| {
+            let t = &u.session.target;
+            let there = meta.host.as_deref() == Some(&u.session.name)
+                || meta
+                    .at
+                    .as_ref()
+                    .is_some_and(|(host, port)| *host == t.host && *port == t.port);
+            there && meta.paths.iter().any(|p| u.remote.starts_with(p))
+        })
+    }
+
     pub fn has_uploads(&self) -> bool {
         !self.uploads.is_empty()
     }

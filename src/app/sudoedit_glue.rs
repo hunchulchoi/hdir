@@ -40,6 +40,10 @@ impl App {
             self.status = Some(t("작업 진행 중", "Operation in progress").into());
             return;
         }
+        if let Some(why) = self.saving_in(&session, &remote) {
+            self.status = Some(why);
+            return;
+        }
         let (r, sess) = (remote.clone(), Arc::clone(&session));
         self.task = Some(BgTask::spawn(
             BgKind::RemoteAccess {

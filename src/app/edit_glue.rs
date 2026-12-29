@@ -97,8 +97,13 @@ impl App {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
         }
-        let (r, sess) = (remote.clone(), Arc::clone(&session));
         let for_edit = matches!(purpose, FetchPurpose::Edit | FetchPurpose::ViewerEdit);
+        // (what came would be half of it, or the text of before)
+        if for_edit && let Some(why) = self.saving_in(&session, &remote) {
+            self.status = Some(why);
+            return;
+        }
+        let (r, sess) = (remote.clone(), Arc::clone(&session));
         self.task = Some(BgTask::spawn(
             BgKind::RemoteFetch {
                 panel: self.active,
