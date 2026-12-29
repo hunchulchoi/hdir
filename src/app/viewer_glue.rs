@@ -6,7 +6,7 @@ use crate::config::ImagePreview;
 impl ViewerLoaded {
     /// `read`: the content and, where it is the whole of the file at `path`,
     /// its text ([`preview::with_text`]). `stop`: nobody waits for it now.
-    fn new(
+    pub(super) fn new(
         path: &Path,
         read: (Preview, Option<String>),
         skipped: usize,
@@ -281,6 +281,8 @@ impl App {
     }
 
     fn close_viewer(&mut self) {
+        let seen = self.viewer.as_mut().and_then(|v| v.seen.take());
+        self.status = self.status.take().or(seen);
         if self.viewer_readonly == Some(ViewerReadOnly::BundledDoc)
             && let Some(back) = self.viewer_back.take()
         {
@@ -350,7 +352,7 @@ impl App {
         }
         // what was said is read by now
         v.notice = None;
-        self.status = None;
+        v.seen = self.status.take().or(v.seen.take());
         let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
             if let Some(out) = v.fold_key(&key) {
                 if let crate::fold_view::Outcome::Copy(text, _) = out {

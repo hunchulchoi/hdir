@@ -314,7 +314,22 @@ fn a_file_in_an_archive_folds_too() {
 }
 
 #[test]
-fn closing_it_while_it_is_read_ends_the_reading() {
+fn a_secret_file_is_not_even_read_as_a_tree() {
+    let read = |name: &str, mask: bool| {
+        let path = Path::new(name);
+        let secret = crate::env_guard::is_secret_env_path(path);
+        let got = crate::preview::with_text(|| crate::preview::classify(b"{\"a\": 1}", 8));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        ViewerLoaded::new(path, got, 0, (secret, mask), &stop)
+    };
+    let hidden = read(".env.json", true);
+    assert!(hidden.env_secret && hidden.fold.is_none() && hidden.masked.is_some());
+    assert!(matches!(read(".env.json", false).fold, Some(Ok(_))));
+    assert!(matches!(read("a.json", true).fold, Some(Ok(_))));
+}
+
+#[test]
+fn closing_it_while_it_is_read_tells_the_reader() {
     let (t, mut app) = fixture();
     fs::write(t.path().join("a.yaml"), "- a\n".repeat(10)).unwrap();
     app.reload_panel(0, None);

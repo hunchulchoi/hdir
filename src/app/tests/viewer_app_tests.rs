@@ -124,6 +124,27 @@ fn why_a_key_does_nothing_is_said_in_the_viewer_until_the_next_key() {
 }
 
 #[test]
+fn a_message_that_came_meanwhile_is_seen_there_and_is_still_there_after_it() {
+    let (_t, mut app) = fixture();
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    app.status = Some("a job ended".into());
+    assert!(draw_app(&mut app, 80, 8)[7].contains("a job ended"));
+    press(&mut app, KeyCode::Down);
+    assert!(!draw_app(&mut app, 80, 8)[7].contains("a job ended"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("a job ended"));
+    // a newer one is not covered by it
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    app.status = Some("old".into());
+    press(&mut app, KeyCode::Down);
+    app.status = Some("new".into());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("new"));
+}
+
+#[test]
 fn closing_the_viewer_while_loading_drops_the_result() {
     let (_t, mut app) = fixture();
     open_view(&mut app, "f.txt");

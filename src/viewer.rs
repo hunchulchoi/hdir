@@ -316,6 +316,8 @@ pub struct Viewer {
     fold: Option<Fold>,
     /// Nerd Font marks in the tree of a JSON or YAML file.
     pub icons: bool,
+    /// A message of the program that was seen here: for after the viewer.
+    pub seen: Option<String>,
     /// The line (1-based) to open at, taken by the first content that comes.
     goto: Option<usize>,
     /// Text the line at `goto` held when it was found (a snippet, maybe
@@ -535,6 +537,7 @@ impl Viewer {
             env: None,
             fold: None,
             icons: false,
+            seen: None,
             goto: None,
             expect: None,
             skipped: 0,

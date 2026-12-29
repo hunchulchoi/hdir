@@ -248,10 +248,27 @@ struct Open {
     key: Option<String>,
 }
 
+impl Open {
+    /// The levels it makes: a tag is one of its own.
+    fn levels(&self) -> usize {
+        1 + usize::from(self.tag.is_some())
+    }
+}
+
+/// `node`, with a tag as the one key of a map around it.
+fn tagged(node: Node, tag: Option<String>) -> Node {
+    match tag {
+        Some(tag) => Node::Map(vec![(tag, node)]),
+        None => node,
+    }
+}
+
 #[derive(Default)]
 struct Builder {
     docs: Vec<Node>,
     open: Vec<Open>,
+    /// The levels of `open`.
+    levels: usize,
     known: HashMap<usize, Node>,
     /// Entries so far, those of aliases too.
     rows: usize,
@@ -263,17 +280,18 @@ impl Builder {
     fn event(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Scalar(text, style, anchor, tag) => {
-                let tag = tag.as_deref();
                 let bare = style == ScalarStyle::Plain;
-                if self.wants_key() {
-                    if anchor > 0 {
-                        self.known.insert(anchor, scalar(&text, bare, tag).0);
-                    }
-                    self.key(text.into_owned());
-                    return Ok(());
+                let (node, tag) = scalar(&text, bare, tag.as_deref());
+                if !self.wants_key() {
+                    return self.done(node, anchor, tag);
                 }
-                let (node, tag) = scalar(&text, bare, tag);
-                self.done(node, anchor, tag)
+                let key = match &tag {
+                    Some(tag) => format!("{tag} {text}"),
+                    None => text.into_owned(),
+                };
+                self.keep(anchor, &tagged(node, tag));
+                self.key(key);
+                Ok(())
             }
             Event::SequenceStart(anchor, tag) => {
                 self.start(Node::List(Vec::new()), anchor, tag.as_deref())
@@ -282,7 +300,10 @@ impl Builder {
                 self.start(Node::Map(Vec::new()), anchor, tag.as_deref())
             }
             Event::SequenceEnd | Event::MappingEnd => match self.open.pop() {
-                Some(o) => self.done(o.node, o.anchor, o.tag),
+                Some(o) => {
+                    self.levels -= o.levels();
+                    self.done(o.node, o.anchor, o.tag)
+                }
                 None => Ok(()),
             },
             Event::Alias(of) => {
@@ -293,17 +314,8 @@ impl Builder {
                     )
                     .to_string()
                 })?;
-                if self.wants_key() {
-                    let key = match node {
-                        Node::Str(s) | Node::Word(s) | Node::Num(s) => s.clone(),
-                        Node::Map(_) | Node::List(_) => return Err(odd_key()),
-                        plain => plain.to_json(),
-                    };
-                    self.key(key);
-                    return Ok(());
-                }
                 let Weight { rows, bytes, deep } = weight(node);
-                if self.open.len() + deep > DEEPEST {
+                if self.levels + deep > DEEPEST {
                     return Err(too_deep());
                 }
                 self.repeated += bytes;
@@ -313,7 +325,16 @@ impl Builder {
                     return Err(t("별칭을 펴면 너무 큼", "too large with its aliases").into());
                 }
                 let node = node.clone();
-                self.done(node, 0, None)
+                if !self.wants_key() {
+                    return self.done(node, 0, None);
+                }
+                let key = match node {
+                    Node::Str(s) | Node::Word(s) | Node::Num(s) => s,
+                    Node::Map(_) | Node::List(_) => return Err(odd_key()),
+                    plain => plain.to_json(),
+                };
+                self.key(key);
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -341,20 +362,34 @@ impl Builder {
         if self.wants_key() {
             return Err(odd_key());
         }
-        if self.open.len() >= DEEPEST {
-            return Err(too_deep());
-        }
         let tag = tag
             .filter(|t| !matches!((t.is_yaml_core_schema(), &*t.suffix), (true, "map" | "seq")))
             .map(tag_name);
-        let key = None;
-        self.open.push(Open {
+        let open = Open {
             anchor,
             tag,
             node,
-            key,
-        });
+            key: None,
+        };
+        self.levels += open.levels();
+        self.open.push(open);
+        if self.levels > DEEPEST {
+            return Err(too_deep());
+        }
         Ok(())
+    }
+
+    /// Remember what `anchor` stands for. One that is too large is not kept:
+    /// it is missed only when an alias asks for it.
+    fn keep(&mut self, anchor: usize, node: &Node) {
+        if anchor == 0 {
+            return;
+        }
+        let bytes = weight(node).bytes;
+        if self.repeated + bytes <= REPEATED {
+            self.repeated += bytes;
+            self.known.insert(anchor, node.clone());
+        }
     }
 
     /// `node` is whole: it goes where it belongs.
@@ -366,18 +401,8 @@ impl Builder {
                 "over {ROW_LIMIT} entries"
             ));
         }
-        let node = match tag {
-            Some(tag) => Node::Map(vec![(tag, node)]),
-            None => node,
-        };
-        if anchor > 0 {
-            // (one that is not kept is missed only when an alias asks for it)
-            let bytes = weight(&node).bytes;
-            if self.repeated + bytes <= REPEATED {
-                self.repeated += bytes;
-                self.known.insert(anchor, node.clone());
-            }
-        }
+        let node = tagged(node, tag);
+        self.keep(anchor, &node);
         match self.open.last_mut() {
             None => self.docs.push(node),
             Some(Open {
@@ -732,6 +757,10 @@ mod tests {
             vec!["*a"; 1000].join(",")
         );
         assert!(y(&long).is_err());
+        // or as a key
+        let keys = format!("&a {}: 0\n{}", "x".repeat(1000), "*a : 0\n".repeat(100_000));
+        let why = y(&keys).map(|docs| docs.len()).unwrap_err();
+        assert!(why.contains("별칭"), "{why}");
         // anchors in anchors that nobody uses cost nothing
         let deep: String = (0..100).map(|i| format!("&n{i} [")).collect();
         let deep = format!("{deep}{}{}", "'a',".repeat(50_000), "]".repeat(100));
@@ -763,6 +792,22 @@ mod tests {
                 r#""c": { "!!binary": "aGk=" }, "d": {}, "e": "12" }"#
             )
         );
+    }
+
+    #[test]
+    fn a_tag_of_a_key_is_shown_with_it() {
+        assert_eq!(
+            y1("!Foo bar: 1\n!!str 12: 2\n&k !X y: 3\nz: *k\n"),
+            r#"{ "!Foo bar": 1, "12": 2, "!X y": 3, "z": { "!X": "y" } }"#
+        );
+    }
+
+    #[test]
+    fn tags_count_as_the_levels_they_make() {
+        let nest = |n: usize| format!("{}{}", "!t [".repeat(n), "]".repeat(n));
+        assert!(y(&nest(60)).is_ok());
+        let why = y(&nest(70)).map(|docs| docs.len()).unwrap_err();
+        assert!(why.contains("128"), "{why}");
     }
 
     #[test]

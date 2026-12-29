@@ -894,8 +894,12 @@ impl FoldView {
         let indent = whole.chars().take_while(|&c| c == ' ').count();
         let indent = (indent + 4).min(width / 2);
         let mut rows: Vec<Vec<(char, Ink, bool)>> = vec![Vec::new()];
-        let (mut used, mut byte) = (0, 0);
+        let (mut used, mut byte, mut hit) = (0, 0, 0);
         for (c, ink) in text {
+            // (they come in their order, and a line may have thousands)
+            while hits.get(hit).is_some_and(|h| h.end <= byte) {
+                hit += 1;
+            }
             let bytes = c.len_utf8();
             // wider than the whole window: something else stands for it
             let c = if c.width().unwrap_or(0) > width {
@@ -921,7 +925,7 @@ impl FoldView {
                 used = indent;
             }
             if let Some(row) = rows.last_mut() {
-                row.push((c, ink, hits.iter().any(|h| h.contains(&byte))));
+                row.push((c, ink, hits.get(hit).is_some_and(|h| h.start <= byte)));
                 used += w;
             }
             byte += bytes;
@@ -1736,6 +1740,20 @@ mod tests {
                 assert!(w <= 1, "{row:?}");
             }
         }
+    }
+
+    #[test]
+    fn many_matches_on_a_line_are_each_marked() {
+        let text = "ab a  aab 한a글a".repeat(20);
+        let v = file(&format!(r#"{{"p":"{text}"}}"#));
+        let re = regex::Regex::new("a").unwrap();
+        let rows = v.wrapped(1, 30, 100, Some(&re));
+        let hits: Vec<(char, bool)> = (rows.iter().flatten())
+            .filter(|c| c.0 != ' ')
+            .map(|c| (c.0, c.2))
+            .collect();
+        assert!(hits.iter().all(|&(c, hit)| hit == (c == 'a')), "{hits:?}");
+        assert_eq!(hits.iter().filter(|h| h.1).count(), 120);
     }
 
     #[test]
