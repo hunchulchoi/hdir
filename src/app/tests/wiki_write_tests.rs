@@ -418,6 +418,9 @@ fn local_delete_uses_danger_choice_cancel_default_settle_time_and_trash_shim() {
         a.dialog.is_some()
     });
 
+    let note = |a: &App| a.wiki_win.as_ref().unwrap().note.clone();
+    assert_eq!((note(&app), app.status.clone()), (None, None), "asked now");
+
     // Bare Enter must cancel (Cancel is selected by default!).
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.dialog.is_none(), "bare Enter must cancel");
@@ -427,9 +430,11 @@ fn local_delete_uses_danger_choice_cancel_default_settle_time_and_trash_shim() {
     // Press `d` again, move selection to confirm (Left), verify settle time ignores
     // immediate Enter, then wait past settle time and press Enter.
     app.handle_key(key_char('d'));
+    app.status = Some("of another job".into());
     tick_until(&mut app, "delete dialog opens again", |a| {
         a.dialog.is_some()
     });
+    assert_eq!(app.status.as_deref(), Some("of another job"));
     app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
