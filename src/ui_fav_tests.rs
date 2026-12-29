@@ -62,6 +62,7 @@ fn render(mode: Mode, panels: [&Panel; 2], list: &Hotlist, rule: Rule, w: u16) -
     let view = View {
         columns: [&columns, &columns],
         third: None,
+        clear: Default::default(),
         favorites: Some(&marks),
         panels,
         active: 0,

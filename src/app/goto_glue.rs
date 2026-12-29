@@ -158,7 +158,7 @@ impl App {
     }
 
     /// Something asked for is still looked up and would move a panel.
-    fn move_waits(&self) -> bool {
+    pub(super) fn move_waits(&self) -> bool {
         self.cd_pending.is_some()
             || self.goto_waits()
             || self.pair_wanted.is_some()

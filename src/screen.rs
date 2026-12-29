@@ -817,7 +817,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Collapse => ("접기 / 상위", "Collapse / up"),
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),
         Action::CollapseAll => ("하위 폴더 모두 접기", "Collapse all folders below"),
-        Action::CancelJob => ("작업 취소", "Cancel job"),
+        Action::CancelJob => ("작업 취소, 필터 해제", "Cancel job, clear filter"),
         Action::JobList => (
             "작업 목록 (대기·진행·완료)",
             "Job list (waiting, running, done)",

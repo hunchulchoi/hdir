@@ -108,6 +108,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let mut let_go = false;
+        self.note_esc(&key);
         if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
             self.last_input = Some((self.mono)());
             if key.code != KeyCode::Esc {
@@ -129,7 +130,9 @@ impl App {
         if cancelled && docker && key.code == KeyCode::Esc {
             return;
         }
+        self.esc_spares_filter = cancelled || let_go;
         self.handle_user_key(key);
+        self.esc_spares_filter = false;
         self.git_question_waits();
         self.keep_tool_size();
         if cancelled {
@@ -227,6 +230,32 @@ impl App {
         {
             self.invalidate_probe();
         }
+    }
+
+    /// Is this Esc the one before it, held on? Not every terminal tells a
+    /// repeat from a press, nor when a key is let go.
+    fn note_esc(&mut self, key: &KeyEvent) {
+        self.esc_held = EscHeld::No;
+        let before = self.esc_down.take();
+        if key.code != KeyCode::Esc || key.kind == KeyEventKind::Release {
+            self.esc_cleared = false;
+            return;
+        }
+        let now = (self.mono)();
+        let held = before.and_then(|h| h.again(now));
+        self.esc_held = if key.kind == KeyEventKind::Repeat {
+            EscHeld::Yes
+        } else if held.is_some() && !self.ask_guard.is_zero() {
+            EscHeld::Maybe
+        } else {
+            self.esc_cleared = false;
+            EscHeld::No
+        };
+        self.esc_down = held.or(Some(HeldAnswer {
+            code: key.code,
+            last: now,
+            repeating: false,
+        }));
     }
 
     /// A key arrived: is it still the one that answered a job's question?

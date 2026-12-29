@@ -1514,3 +1514,47 @@ fn a_list_of_found_files_takes_no_drop() {
     assert!(f.app.dialog.is_none() && f.app.job.is_none());
     assert!(f.app.status.as_deref().unwrap().contains("목록"));
 }
+
+#[test]
+fn esc_clears_the_filter_of_a_list_before_it_leaves_the_list() {
+    let (_t, mut app) = same_names();
+    press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    type_str(&mut app, "one");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_panel().filter(), Some("one"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.active_panel().filter(), None);
+    assert!(app.active_panel().is_list(), "the whole list first");
+    press(&mut app, KeyCode::Esc);
+    settle(&mut app);
+    assert!(!app.active_panel().is_list());
+}
+
+/// Not every terminal says that a key was let go: a quick second Esc still
+/// leaves the list as ever, but not the one that has just cleared the filter.
+#[test]
+fn a_quick_second_esc_leaves_the_list_unless_the_first_cleared_its_filter() {
+    use super::job_window::{advance, fake_mono};
+    for (filter, left) in [(false, true), (true, false)] {
+        let (_t, mut app) = same_names();
+        app.mono = fake_mono;
+        app.ask_guard = Duration::from_millis(400);
+        advance(5_000);
+        if filter {
+            app.panels[0].set_filter("one");
+        } else {
+            app.panel_action(Action::Properties);
+            assert!(app.props.open.is_some());
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.active_panel().is_list() && app.props.open.is_none());
+        advance(300);
+        press(&mut app, KeyCode::Esc);
+        settle(&mut app);
+        assert_eq!(!app.active_panel().is_list(), left, "filter: {filter}");
+        advance(300);
+        press(&mut app, KeyCode::Esc);
+        settle(&mut app);
+        assert!(!app.active_panel().is_list());
+    }
+}

@@ -54,9 +54,12 @@ impl App {
     pub(super) fn why_not_cmd(&self, ctx: Context, cmd: Cmd) -> Option<String> {
         match cmd {
             Cmd::Action(action) => self.why_not(ctx, action),
-            Cmd::Sort(_) | Cmd::SortReverse | Cmd::Key(_) | Cmd::Letter(_) => {
-                self.why_not_window(ctx, cmd)
-            }
+            Cmd::Sort(_)
+            | Cmd::SortDown(_)
+            | Cmd::SortReverse
+            | Cmd::SortDefault
+            | Cmd::Key(_)
+            | Cmd::Letter(_) => self.why_not_window(ctx, cmd),
         }
     }
 

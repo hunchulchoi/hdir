@@ -65,7 +65,27 @@ impl App {
                     } else {
                         self.cancel_beside(id);
                     }
-                } else if self.active_panel().is_list() {
+                } else if self.active_panel().filter().is_some() {
+                    // the whole list first, and one more Esc is another step
+                    if self.esc_held == EscHeld::Maybe {
+                        // (a quick second Esc is told what it takes)
+                        self.status = Some(
+                            crate::i18n::t(
+                                "Esc를 놓았다가 다시 누르면 필터가 풀림",
+                                "Let go of Esc and press it again to clear the filter",
+                            )
+                            .into(),
+                        );
+                    } else if !self.esc_spares_filter && self.esc_held == EscHeld::No {
+                        self.esc_cleared = true;
+                        let active = self.active;
+                        self.panels[active].clear_filter();
+                        self.status = Some(crate::i18n::t("필터를 풂", "Filter cleared").into());
+                    }
+                } else if self.active_panel().is_list()
+                    && self.esc_held != EscHeld::Yes
+                    && !(self.esc_held == EscHeld::Maybe && self.esc_cleared)
+                {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
                 }

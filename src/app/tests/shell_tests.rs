@@ -1238,3 +1238,15 @@ fn the_panel_follows_a_cd_only_when_set_to() {
     prompt(&mut app);
     assert!(at(&app, &sub));
 }
+
+#[test]
+fn esc_goes_to_the_shell_and_not_to_the_filter_of_the_files() {
+    let (_t, mut app, seen, _) = app_of(120, 40);
+    app.panels[0].set_filter("a");
+    open(&mut app);
+    assert!(app.shell_takes_keys());
+    seen.take_sent();
+    press(&mut app, KeyCode::Esc);
+    until(&mut app, |_| !seen.sent.lock().unwrap().is_empty());
+    assert_eq!(app.panels[0].filter(), Some("a"));
+}
