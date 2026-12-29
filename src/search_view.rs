@@ -1036,11 +1036,11 @@ impl SearchView {
 
 /// A character that must not reach the screen as itself: a control character
 /// (a newline in a name) or an invisible format character that hides or
-/// reorders text (zero-width, bidi marks and overrides, the BOM).
+/// reorders text (zero-width, bidi marks and overrides, the BOM, tags).
 pub(crate) fn is_unsafe(c: char) -> bool {
     c.is_control()
         || c == crate::ui::CARET
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{061C}' | '\u{00AD}')
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{061C}' | '\u{00AD}' | '\u{180E}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}'..='\u{E007F}')
 }
 
 /// Unsafe characters (see [`is_unsafe`]) become `?`.

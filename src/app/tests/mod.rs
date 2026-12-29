@@ -313,6 +313,10 @@ mod shell_tests;
 mod single_panel;
 
 #[cfg(unix)]
+#[path = "server_home_tests.rs"]
+mod server_home;
+
+#[cfg(unix)]
 #[path = "ssh_panels_tests.rs"]
 mod ssh_panels;
 

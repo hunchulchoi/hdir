@@ -401,18 +401,22 @@ pub fn merge(ssh: &[SshHost], cfg: &[ServerConfig]) -> (Vec<Server>, Vec<String>
 
 /// Theme resolution: exact name entry -> first `match` glob -> global.
 pub fn theme_for(server: &Server, cfg: &[ServerConfig], global: &str) -> String {
+    own_theme_for(server, cfg).unwrap_or_else(|| global.to_string())
+}
+
+/// The theme that `[[servers]]` names for `server`.
+pub fn own_theme_for(server: &Server, cfg: &[ServerConfig]) -> Option<String> {
     if let Some(t) = cfg
         .iter()
         .find(|c| c.name.as_deref() == Some(server.name.as_str()) && c.theme.is_some())
         .and_then(|c| c.theme.clone())
     {
-        return t;
+        return Some(t);
     }
     cfg.iter()
         .filter_map(|c| Some((c.match_glob.as_deref()?, c.theme.as_ref()?)))
         .find(|(g, _)| glob_match(g, &server.name) || glob_match(g, &server.host))
         .map(|(_, t)| t.clone())
-        .unwrap_or_else(|| global.to_string())
 }
 
 #[cfg(test)]

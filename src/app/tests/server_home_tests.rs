@@ -1,0 +1,484 @@
+//! HDIR-500: favorites, recent folders and the theme kept on a server, in its
+//! panel only. The server is a fake one.
+
+use super::ssh_panels::{FakeSsh, connect_prod, env, out, script, wait_remote};
+use super::*;
+use crate::config::Mode;
+use crate::i18n::{Lang, with_lang};
+
+const FAVORITES: &str = "[[entries]]\npath = \"~/일감\"\nlabel = \"일 \\u001b[2J\"\n\
+    [[entries]]\npath = \"me@other:/x\"\n\
+    [[entries]]\nleft = \"/a\"\nright = \"/b\"\n\
+    [[entries]]\npath = \"/srv/www\"\n";
+const VISITS: &str = "[[dirs]]\npath = \"/old\"\nlast = 1\n[[dirs]]\npath = \"/new\"\nlast = 2\n";
+const CONFIG: &str = "[theme]\nclassic = \"nord\"\ndev = \"nord\"\n";
+
+/// The server has these files of hdir, and every folder that is asked for
+/// (nothing is in it).
+fn has(fake: &FakeSsh, files: &'static [(&'static str, &'static str)]) {
+    script(fake, move |a| {
+        let cmd = crate::testutil::remote_cmd(a)?;
+        if cmd.contains("visits.toml") {
+            let mut text = "/home/choi\0".to_string();
+            for (name, body) in files {
+                text += &format!("{name}\0{body}\0");
+            }
+            return Some(out(0, &text));
+        }
+        let last = cmd.strip_prefix("cd -- ")?.rsplit("cd -- ").next()?;
+        let dir = last.split(" && ").next()?.trim_matches('\'');
+        if dir == "/srv/data" {
+            return None;
+        }
+        let listing = !cmd.contains("$PWD");
+        Some(out(
+            0,
+            &if listing {
+                String::new()
+            } else {
+                format!("{dir}\0")
+            },
+        ))
+    });
+}
+
+fn all(fake: &FakeSsh) {
+    has(
+        fake,
+        &[
+            ("config.toml", CONFIG),
+            ("favorites.toml", FAVORITES),
+            ("visits.toml", VISITS),
+        ],
+    );
+}
+
+/// The right panel is on the server and its files are read.
+fn on_server(app: &mut App) {
+    app.reads_server_home = true;
+    connect_prod(app);
+    let start = Instant::now();
+    while !app.server_home_seen[1] {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30), "not read");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The folder is looked up on the server, then listed.
+fn arrive(app: &mut App) {
+    wait_idle(app);
+    wait_remote(app);
+}
+
+fn rows(app: &App) -> Vec<String> {
+    app.menu
+        .as_ref()
+        .map_or(Vec::new(), |m| m.menu.items.clone())
+}
+
+fn at(app: &App) -> String {
+    app.panels[1].cwd.to_string_lossy().into_owned()
+}
+
+/// Nothing was written: neither here nor there.
+fn untouched(app: &App, cfg: &TempDir, fake: &FakeSsh) {
+    assert!(app.favorites.is_empty());
+    assert_eq!(fs::read_dir(cfg.path()).unwrap().count(), 0);
+    for call in fake.sent() {
+        let reads = call.starts_with("cd -- ") || call.contains("visits.toml");
+        let writes = ["mv ", "rm ", "tee ", "mkdir ", "cat >"];
+        assert!(reads && !writes.iter().any(|w| call.contains(w)), "{call}");
+    }
+}
+
+#[test]
+fn the_favorites_of_the_server_open_on_it() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app, fake) = env();
+        all(&fake);
+        on_server(&mut app);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains("prod 연결됨"), "{status}");
+        assert!(status.contains("즐겨찾기 4") && status.contains("최근 폴더 2"));
+        assert!(!status.contains("테마"), "`[[servers]]` has one: {status}");
+        press(&mut app, KeyCode::F(11));
+        assert_eq!(
+            rows(&app),
+            [
+                "1 일  [2J",
+                "  me@other:/x",
+                "  /a ⇄ /b",
+                "2 /srv/www",
+                "",
+                "내 즐겨찾기…"
+            ]
+        );
+        let menu = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(menu.notes[0], "/home/choi/일감", "the path beside a label");
+        // another server and a pair do not open, and say why
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.menu.is_some() && app.status.is_some());
+            assert_eq!(at(&app), "/srv/data");
+        }
+        press(&mut app, KeyCode::Char('2'));
+        arrive(&mut app);
+        assert_eq!(at(&app), "/srv/www");
+        assert!(app.panels[1].location.is_remote());
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        arrive(&mut app);
+        assert_eq!(at(&app), "/home/choi/일감");
+    });
+}
+
+#[test]
+fn the_recent_folders_of_the_server_open_on_it() {
+    let (_t, mut app, fake) = env();
+    all(&fake);
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(12));
+    assert_eq!(rows(&app)[..2], ["/new", "/old"]);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    arrive(&mut app);
+    assert_eq!(at(&app), "/old");
+    assert!(app.panels[1].location.is_remote());
+}
+
+/// The last row leads to the person's own, which is also what the other
+/// panel shows at once.
+#[test]
+fn the_own_lists_are_one_step_away_and_the_other_panel_has_only_those() {
+    for (key, own) in [(11, favorites_title()), (12, "History")] {
+        with_lang(Lang::En, || {
+            let (_t, mut app, fake) = env();
+            all(&fake);
+            on_server(&mut app);
+            press(&mut app, KeyCode::F(key));
+            press(&mut app, KeyCode::End);
+            press(&mut app, KeyCode::Enter);
+            let kind = |app: &App| {
+                let open = app.menu.as_ref().expect("a list");
+                matches!(open.kind, MenuKind::Favorites | MenuKind::History(_))
+            };
+            assert!(kind(&app), "{own}");
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::F(key));
+            assert!(kind(&app), "{own} of the local panel");
+        });
+    }
+}
+
+#[test]
+fn no_key_in_the_list_of_the_server_changes_a_favorite() {
+    let (_t, mut app, fake) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    all(&fake);
+    on_server(&mut app);
+    let none = KeyModifiers::NONE;
+    let (shift, ctrl, alt) = (
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    );
+    let mut keys = vec![
+        (KeyCode::Delete, none),
+        (KeyCode::F(8), none),
+        (KeyCode::F(2), none),
+        (KeyCode::Enter, shift),
+        (KeyCode::Insert, none),
+    ];
+    for code in [KeyCode::Up, KeyCode::Down] {
+        keys.extend([(code, shift), (code, ctrl), (code, alt)]);
+    }
+    keys.extend("adeprsx-+\\\\".chars().map(|c| (KeyCode::Char(c), none)));
+    for (code, mods) in keys {
+        press(&mut app, KeyCode::F(11));
+        let before = rows(&app);
+        press_mods(&mut app, code, mods);
+        assert!(app.dialog.is_none(), "{code:?} {mods:?}");
+        assert!(rows(&app).is_empty() || rows(&app) == before, "{code:?}");
+        app.menu = None;
+        app.leader = None;
+        untouched(&app, &cfg, &fake);
+    }
+}
+
+#[test]
+fn the_theme_of_the_server_is_for_its_panel_unless_the_person_set_one() {
+    let (_t, mut app, fake) = env();
+    all(&fake);
+    on_server(&mut app);
+    // `[[servers]]` names a theme for it
+    assert_eq!(app.panel_theme(1).name, "mdir-red");
+    app.settings.config.servers[0].theme = None;
+    assert_eq!(app.panel_theme(1).name, "nord");
+    assert_eq!(app.panel_theme(0).name, app.theme.name, "the local panel");
+    assert_ne!(app.theme.name, "nord");
+    // a terminal with 256 colours gets it in those
+    let theirs = crate::theme::builtin("nord").unwrap();
+    assert_eq!(app.panel_theme(1), theirs);
+    app.truecolor = false;
+    assert_eq!(app.panel_theme(1), theirs.to_256());
+    assert_ne!(theirs, theirs.to_256());
+    app.truecolor = true;
+    // turned off
+    app.settings.server_config = false;
+    assert_eq!(app.panel_theme(1).name, app.theme.name);
+    press(&mut app, KeyCode::F(11));
+    let open = app.menu.as_ref().unwrap();
+    assert!(matches!(open.kind, MenuKind::Favorites));
+}
+
+/// Its colours may make text unreadable: that must end at its panel.
+#[test]
+fn the_theme_of_the_server_colours_nothing_but_its_panel() {
+    use ratatui::style::Color;
+    const ONE: &str = "base = \"mdir\"\n[colors]\nbg = \"#010203\"\nfg = \"#010203\"\n\
+        title = \"#010203\"\nborder = \"#010203\"\nborder_active = \"#010203\"\n\
+        status_bg = \"#010203\"\nstatus_fg = \"#010203\"\nfkey_num_fg = \"#010203\"\n\
+        fkey_num_bg = \"#010203\"\nfkey_label_fg = \"#010203\"\nfkey_label_bg = \"#010203\"\n\
+        cursor_bg = \"#010203\"\npreview_bg = \"#010203\"\n";
+    const NAMED: &str = "[theme]\nclassic = \"one\"\ndev = \"one\"\n";
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app, fake) = env();
+        app.mode = mode;
+        app.settings.config.servers[0].theme = None;
+        has(&fake, &[("config.toml", NAMED), ("themes/one.toml", ONE)]);
+        on_server(&mut app);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains(" one"), "{status}");
+        for active in [1, 0] {
+            app.active = active;
+            let (w, h) = (120, 30);
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer();
+            let theirs = |x, y| {
+                let cell = &buf[(x, y)];
+                [cell.fg, cell.bg].contains(&Color::Rgb(1, 2, 3))
+            };
+            assert!((60..w).any(|x| theirs(x, 5)), "its panel has them");
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let outside = x < 60 || y == 0 || y >= h - 2;
+                assert!(!outside || !theirs(x, y), "{mode:?} {active}: {x},{y}");
+            }
+        }
+    }
+}
+
+/// A login that may run no commands is no news at every connection.
+#[test]
+fn a_server_that_refuses_the_question_is_only_in_the_record() {
+    let (_t, mut app, fake) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    script(&fake, |a| {
+        let cmd = crate::testutil::remote_cmd(a)?;
+        cmd.contains("visits.toml")
+            .then(|| crate::session::CmdOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: "This login is for files only\n".into(),
+            })
+    });
+    on_server(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        !status.contains("hdir") && !status.contains("files only"),
+        "{status}"
+    );
+    press(&mut app, KeyCode::F(11));
+    let status = app.status.clone().unwrap_or_default();
+    assert!(!status.contains("files only"), "{status}");
+    // and there once
+    app.server_home_seen[1] = false;
+    app.tick();
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::read(cfg.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].summary, "This login is for files only");
+    assert_eq!(kept[0].server.as_deref(), Some("prod"));
+}
+
+#[test]
+fn a_folder_with_a_newline_in_its_name_opens() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[("favorites.toml", "paths = [\"/a\\nb\"]\n")]);
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(11));
+    assert_eq!(rows(&app)[0], "1 /a?b");
+    press(&mut app, KeyCode::Enter);
+    arrive(&mut app);
+    assert_eq!(at(&app), "/a\nb");
+}
+
+#[test]
+fn a_server_with_nothing_of_hdir_is_as_before() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    on_server(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(!status.contains('·'), "{status}");
+    press(&mut app, KeyCode::F(11));
+    assert!(matches!(
+        app.menu.as_ref().unwrap().kind,
+        MenuKind::Favorites
+    ));
+}
+
+#[test]
+fn turned_off_the_server_is_not_asked() {
+    let (_t, mut app, fake) = env();
+    all(&fake);
+    app.reads_server_home = true;
+    app.settings.server_config = false;
+    connect_prod(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    assert!(!app.read_server_home(&session), "nothing was started");
+    assert!(fake.sent().iter().all(|c| !c.contains("visits.toml")));
+    app.settings.server_config = true;
+    assert!(app.read_server_home(&session));
+}
+
+/// A slow answer is for the connection it was asked over, not for what the
+/// panel shows by then.
+#[test]
+fn a_late_answer_stays_with_its_connection() {
+    let (_t, mut app, _fake) = env();
+    connect_prod(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    app.switch_local(1);
+    settle(&mut app);
+    let text = format!("/home/choi\0favorites.toml\0{FAVORITES}\0");
+    session.keep_server_home(crate::server_home::parse(text.as_bytes()));
+    app.tick();
+    assert!(app.server_home(0).is_none() && app.server_home(1).is_none());
+    // nor is it for a new connection with the same server
+    let new = crate::testutil::session(crate::testutil::FakeCmd::new(|_| out(0, "")));
+    app.panels[1].set_location(Location::Remote(new), "/srv/data".into());
+    app.tick();
+    assert!(app.server_home(1).is_none());
+    app.active = 1;
+    press(&mut app, KeyCode::F(11));
+    assert!(matches!(
+        app.menu.as_ref().unwrap().kind,
+        MenuKind::Favorites
+    ));
+}
+
+#[test]
+fn a_broken_file_is_told_once_and_the_connection_stays() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app, fake) = env();
+        has(
+            &fake,
+            &[("favorites.toml", "[[entries"), ("visits.toml", VISITS)],
+        );
+        on_server(&mut app);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains("prod 연결됨"), "{status}");
+        assert!(status.contains("favorites.toml"), "{status}");
+        assert!(
+            status.contains("최근 폴더 2"),
+            "what there is too: {status}"
+        );
+        assert!(app.panels[1].location.is_remote());
+        press(&mut app, KeyCode::F(12));
+        assert_eq!(rows(&app)[0], "/new");
+        press(&mut app, KeyCode::Esc);
+        // and again where the list would be
+        app.status = None;
+        press(&mut app, KeyCode::F(11));
+        assert!(matches!(
+            app.menu.as_ref().unwrap().kind,
+            MenuKind::Favorites
+        ));
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains("favorites.toml"), "{status}");
+        // a key pressed before the answer, or more said beside it
+        press(&mut app, KeyCode::Esc);
+        for (before, starts) in [
+            (None, "prod: "),
+            (
+                Some("prod 연결됨 · 연결 공유 안 함: x"),
+                "prod 연결됨 · 연결 공유",
+            ),
+        ] {
+            app.server_home_seen[1] = false;
+            app.status = before.map(String::from);
+            app.tick();
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.starts_with(starts), "{status}");
+            assert!(status.contains("favorites.toml"), "{status}");
+        }
+        app.server_home_seen[1] = false;
+        app.status = Some("다른 말".into());
+        app.tick();
+        assert_eq!(app.status.as_deref(), Some("다른 말"));
+    });
+}
+
+/// A label as wide as the screen would hide which folder it opens.
+#[test]
+fn a_long_label_leaves_room_for_the_path() {
+    let (_t, mut app, fake) = env();
+    has(
+        &fake,
+        &[(
+            "favorites.toml",
+            "[[entries]]\npath = \"/other\"\nlabel = \"/srv/www                                                                                x\"\n",
+        )],
+    );
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(11));
+    for width in [50, 80] {
+        let shot = draw_text(&mut app, width, 24);
+        assert!(shot.contains("/other"), "{shot}");
+    }
+}
+
+/// What the shell of the server says of a folder that is not there has the
+/// name in it.
+#[test]
+fn the_name_of_a_folder_that_is_gone_is_made_harmless() {
+    let (_t, mut app, fake) = env();
+    script(&fake, |a| {
+        let cmd = crate::testutil::remote_cmd(a)?;
+        if cmd.contains("visits.toml") {
+            let list = "[[dirs]]\npath = \"/gone\u{202e}x\"\nlast = 1\n";
+            return Some(out(0, &format!("/home/choi\0visits.toml\0{list}\0")));
+        }
+        cmd.contains("gone").then(|| crate::session::CmdOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: "sh: cd: /gone\u{202e}x: not there\n".into(),
+        })
+    });
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(12));
+    press(&mut app, KeyCode::Enter);
+    arrive(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.contains("/gone"), "{status}");
+    assert!(!status.contains('\u{202e}'), "{status}");
+    let said = goto_glue::one_line("cd: /gone\u{202e}x:\r\nnot there\n");
+    assert_eq!(said, "cd: /gone?x: not there");
+}
+
+/// Marks have no width: a label of nothing else is not drawn whole.
+#[test]
+fn a_label_without_a_width_is_cut_too() {
+    let marks: &'static str = "\u{301}".repeat(50_000).leak();
+    let list = format!("[[entries]]\npath = \"/a\"\nlabel = \"{marks}\"\n");
+    let (_t, mut app, fake) = env();
+    has(&fake, vec![("favorites.toml", &*list.leak())].leak());
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(11));
+    assert!(rows(&app)[0].chars().count() <= 100);
+}

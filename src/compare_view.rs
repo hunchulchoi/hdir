@@ -1321,8 +1321,19 @@ mod tests {
     #[test]
     fn unsafe_characters_never_reach_the_screen() {
         for c in [
-            '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+            '\u{200B}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{FEFF}',
             '\u{1b}',
+            '\u{180E}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{E0001}',
+            '\u{E007F}',
         ] {
             assert_eq!(sanitize(&format!("a{c}b")), "a?b", "{c:?}");
             assert_eq!(crate::search_view::clean(&format!("a{c}b")), "a?b", "{c:?}");
