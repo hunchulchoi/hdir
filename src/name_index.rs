@@ -241,8 +241,11 @@ fn windows_questions(globs: &[String]) -> Vec<String> {
     first.into_iter().chain([all]).collect()
 }
 
-/// What means something in a `LIKE`, or ends a string.
-const SQL_MEANS: &str = "*%'\"[]^\\\u{2018}\u{2019}\u{2bc}\u{ff07}";
+/// What means something in a `LIKE`, or ends a string: with everything that is
+/// drawn like a quote, as nobody says which of them the index takes for one.
+const SQL_MEANS: &str = "*%'\"[]^\\\u{b4}\u{2b9}\u{2ba}\u{2bb}\u{2bc}\u{2bd}\u{2c8}\u{2ca}\u{2cb}\
+                         \u{2018}\u{2019}\u{201a}\u{201b}\u{201c}\u{201d}\u{201e}\u{201f}\
+                         \u{2032}\u{2033}\u{2035}\u{ff02}\u{ff07}";
 
 /// `glob` between the quotes of a `LIKE`: what means something there or ends
 /// the string becomes the wildcard. (`_` stands for any character and stays.)
@@ -716,6 +719,17 @@ mod tests {
             assert!(!asked.iter().any(|a| a.contains(curved)), "{asked:?}");
             assert_eq!(asked[1].matches('\'').count(), 4, "{asked:?}");
         }
+        // every other sign that is drawn like a quote
+        let quotes = "\u{b4}\u{2b9}\u{2ba}\u{2bb}\u{2bd}\u{2c8}\u{2ca}\u{2cb}\u{201a}\u{201b}\
+                      \u{201c}\u{201d}\u{201e}\u{201f}\u{2032}\u{2033}\u{2035}\u{ff02}";
+        for q in quotes.chars() {
+            let asked = windows(&format!("a{q}b"));
+            assert_eq!(asked[1], sql("System.FileName LIKE '%a%b%'"), "{q:?}");
+            assert!(!asked[0].contains(q), "{asked:?}");
+        }
+        // other signs are part of a name
+        let asked = windows("a→📁b");
+        assert_eq!(asked[1], sql("System.FileName LIKE '%a→📁b%'"));
     }
 
     /// See [`ASK_WINDOWS`]: a command is named `Verb-Noun`.

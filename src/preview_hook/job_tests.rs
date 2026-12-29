@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 use super::job;
@@ -33,6 +34,11 @@ fn helper() {
     match mode {
         "sleep" => std::thread::sleep(HELPER_LIFE),
         "print" => println!("hi"),
+        // SAFETY: no argument
+        "window" => match unsafe { GetConsoleWindow() }.is_null() {
+            true => println!("window-none"),
+            false => println!("window-some"),
+        },
         "parent-waits" | "parent-exits" => {
             let pids = PathBuf::from(arg("hdir-pids=").unwrap());
             // inherits the output pipe
@@ -295,6 +301,22 @@ fn closing_the_job_ends_the_whole_tree() {
         drop(contained);
         assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
         child.wait().unwrap();
+    }
+}
+
+/// (Where the tests themselves have no console, this shows only that it runs.)
+#[test]
+fn a_program_off_the_console_has_no_window_however_it_was_started() {
+    let ways: [fn(&std::process::Child) -> bool; 2] = [job::resume, |_| false];
+    for resume in ways {
+        let mut cmd = command(&helper_argv("window", None));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child, contained) =
+            job::spawn_with(&mut cmd, CREATE_NO_WINDOW, job::contain, resume).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains("window-none"), "{out}");
+        drop(contained);
     }
 }
 
