@@ -461,12 +461,16 @@ fn try_through_files(
     }
     #[cfg(not(windows))]
     let _ = off_console;
+    let alone = crate::jump_host::asks_nobody(argv);
+    crate::jump_host::nor_ask(&mut command, argv);
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
-    // what a batch file starts is stopped with it
+    // what a batch file starts is stopped with it, and the ssh of a jump host.
+    // (That one starts once the first has read its settings. To hold the first
+    // back until it is in the job would cost every command up to 0.1 s.)
     #[cfg(windows)]
-    let held = off_console
+    let held = (off_console || alone)
         .then(|| crate::preview_hook::contain_running(&child))
         .flatten();
     let deadline = Instant::now() + limit;
@@ -502,7 +506,10 @@ fn try_through_files(
         }
         v
     };
-    let stderr = read_all(&mut err);
+    let mut stderr = read_all(&mut err);
+    if alone {
+        stderr = crate::jump_host::without_our_words(&stderr);
+    }
     Ok(match status {
         Err(msg) => (spawn_failed(msg), None),
         Ok(st) => {
@@ -616,7 +623,13 @@ pub(crate) fn kill_group(
 /// A child until it is reaped, then only its exit code: its pid may belong to
 /// another process by then and must not be signalled.
 enum Running {
-    Child(std::process::Child),
+    Child {
+        /// What ends with it when it is killed: the ssh of a jump host. Before
+        /// `child`, whose number is its own only as long as that is there.
+        #[cfg(windows)]
+        job: Option<crate::preview_hook::job::Contained>,
+        child: std::process::Child,
+    },
     Ended(Option<i32>),
 }
 
@@ -636,12 +649,19 @@ impl ChildHandle {
         };
         let code = match &mut *child {
             Running::Ended(code) => return Some(*code),
-            Running::Child(c) => match c.try_wait() {
+            Running::Child { child: c, .. } => match c.try_wait() {
                 Ok(Some(st)) => st.code(),
                 Ok(None) => return None,
                 Err(_) => None,
             },
         };
+        // it ended by itself: what it left running stays
+        #[cfg(windows)]
+        if let Running::Child { job, .. } = &mut *child
+            && let Some(job) = job.take()
+        {
+            job.release();
+        }
         *child = Running::Ended(code);
         Some(code)
     }
@@ -650,9 +670,15 @@ impl ChildHandle {
 impl StreamHandle for ChildHandle {
     fn kill(&self) {
         if let Ok(mut child) = self.child.lock()
-            && let Running::Child(c) = &mut *child
+            && let Running::Child {
+                child: c,
+                #[cfg(windows)]
+                job,
+            } = &mut *child
         {
             kill_tree(c, self.group);
+            #[cfg(windows)]
+            drop(job.take());
         }
         if let Ok(mut stdin) = self.stdin.lock() {
             stdin.take();
@@ -699,19 +725,25 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
         command.process_group(0);
     }
     #[cfg(windows)]
-    if off_console {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    if off_console && let Some(neutral) = std::env::var_os("SystemRoot") {
         // (it would keep the folder hdir was started in from being deleted)
-        if let Some(neutral) = std::env::var_os("SystemRoot") {
-            command.current_dir(neutral);
-        }
+        command.current_dir(neutral);
     }
+    let failed = |e: std::io::Error| format!("{}: {e}", prog.to_string_lossy());
+    let alone = crate::jump_host::asks_nobody(argv);
+    crate::jump_host::nor_ask(&mut command, argv);
+    #[cfg(windows)]
+    let (mut child, job) = if off_console {
+        crate::preview_hook::job::spawn_off_console(&mut command).map_err(failed)?
+    } else if alone {
+        crate::preview_hook::job::spawn(&mut command).map_err(failed)?
+    } else {
+        (command.spawn().map_err(failed)?, None)
+    };
     #[cfg(not(windows))]
     let _ = off_console;
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn().map_err(failed)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         kill_tree(&mut child, cfg!(unix));
         let _ = child.wait();
@@ -719,12 +751,19 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
     };
     let handle = ChildHandle {
         stdin: std::sync::Mutex::new(child.stdin.take()),
-        child: std::sync::Mutex::new(Running::Child(child)),
+        child: std::sync::Mutex::new(Running::Child {
+            #[cfg(windows)]
+            job,
+            child,
+        }),
         group: cfg!(unix),
     };
     Ok(Stream {
         stdout: Box::new(stdout),
-        stderr: Box::new(stderr),
+        stderr: match alone {
+            true => Box::new(crate::jump_host::WithoutOurWords::new(stderr)),
+            false => Box::new(stderr),
+        },
         handle: Arc::new(handle),
     })
 }
@@ -1731,16 +1770,34 @@ fn login_error(code: Option<i32>, stderr: &[u8]) -> String {
     head.into_iter().chain(words).collect::<Vec<_>>().join("\n")
 }
 
+/// What to do where a key is not enough. On Windows the terminal is no way
+/// out: nothing is shared there, and each command logs in anew.
+fn only_keys(too_many: bool) -> &'static str {
+    if cfg!(windows) && too_many {
+        return crate::i18n::t(
+            "ssh 설정에서 이 서버에 쓸 키를 정하세요 (IdentityFile, IdentitiesOnly yes)",
+            "Name the key for this server in the ssh config (IdentityFile, IdentitiesOnly yes)",
+        );
+    }
+    if cfg!(windows) {
+        return crate::i18n::t(
+            "Windows에서는 키 인증만 됩니다. ssh-agent에 키를 넣거나 암호 없는 키를 쓰세요",
+            "Only key authentication works on Windows. Use ssh-agent or a key without a passphrase",
+        );
+    }
+    crate::i18n::t(
+        "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
+        "Only key authentication works in the app. Use hdir in a terminal",
+    )
+}
+
 /// Why a login without a terminal failed: [`login_error`], then what to do.
 pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String {
     let why = login_error(code, stderr);
     let text = String::from_utf8_lossy(stderr);
     let refused = ["Permission denied (", "Too many authentication failures"];
     let hint = if code == Some(255) && refused.iter().any(|r| text.contains(r)) {
-        crate::tr!(
-            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
-            "Only key authentication works in the app. Use hdir in a terminal"
-        )
+        only_keys(!text.contains(refused[0])).into()
     } else if text.contains("Host key verification failed") {
         crate::tr!(
             "서버의 호스트 키를 확인할 수 없음. 터미널에서 ssh {host} 로 확인하세요",
@@ -2178,16 +2235,29 @@ mod tests {
         let told = |lang, code, stderr: &str| {
             with_lang(lang, || batch_login_error(code, stderr.as_bytes(), "h 'x'"))
         };
-        for auth in [
-            "u@h: Permission denied (publickey,password).\n",
-            "Received disconnect from 1.2.3.4: Too many authentication failures\n",
+        let terminal = [
+            "Only key authentication works in the app. Use hdir in a terminal",
+            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
+        ];
+        let agent = [
+            "Only key authentication works on Windows. Use ssh-agent or a key without a passphrase",
+            "Windows에서는 키 인증만 됩니다. ssh-agent에 키를 넣거나 암호 없는 키를 쓰세요",
+        ];
+        let which = [
+            "Name the key for this server in the ssh config (IdentityFile, IdentitiesOnly yes)",
+            "ssh 설정에서 이 서버에 쓸 키를 정하세요 (IdentityFile, IdentitiesOnly yes)",
+        ];
+        for (auth, on_windows) in [
+            ("u@h: Permission denied (publickey,password).\n", agent),
+            (
+                "Received disconnect from 1.2.3.4: Too many authentication failures\n",
+                which,
+            ),
         ] {
+            let to_do = if cfg!(windows) { on_windows } else { terminal };
             let en = told(Lang::En, Some(255), auth);
             let (why, hint) = en.rsplit_once('\n').unwrap();
-            assert_eq!(
-                hint,
-                "Only key authentication works in the app. Use hdir in a terminal"
-            );
+            assert_eq!(hint, to_do[0]);
             assert_eq!(in_one_line(&en), hint);
             // and the same as the terminal says
             let f = Fake::new(move |_| CmdOutput {
@@ -2199,8 +2269,7 @@ mod tests {
             assert_eq!(terminal, Err(why.to_string()));
             assert!(why.ends_with(auth.trim()), "{why}");
             let ko = told(Lang::Ko, Some(255), auth);
-            let hint = "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요";
-            assert_eq!(in_one_line(&ko), hint);
+            assert_eq!(in_one_line(&ko), to_do[1]);
         }
         let key = told(Lang::En, Some(255), "Host key verification failed.\n");
         assert!(key.contains("host key") && key.contains("h 'x'"), "{key}");

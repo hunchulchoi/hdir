@@ -11,23 +11,23 @@ pub fn usage() -> &'static str {
         "사용법: hdir [--cwd-file PATH] [START_DIR]\n\
        hdir plugin check <폴더>\n\
        hdir plugin add [이름]\n\
-       hdir plugin search --from <묶음> [낱말]\n\
-       hdir plugin install --from <묶음> <이름>\n\
-       hdir plugin update [이름] --from <묶음> [--overwrite-edited]\n\n\
+       hdir plugin search [--from <묶음>] [낱말]\n\
+       hdir plugin install [--from <묶음>] <이름>\n\
+       hdir plugin update [이름] [--from <묶음>] [--overwrite-edited]\n\n\
 옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n\n\
 plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n\
 plugin add: hdir에 든 예제 플러그인을 설정 폴더에 넣음, 이름이 없으면 목록\n\
-plugin search, install, update: 플러그인 저장소의 묶음(폴더, zip, tar.gz)에서 찾기, 설치, 업데이트\n",
+plugin search, install, update: 플러그인 저장소에서 찾기, 설치, 업데이트 (--from: 내려받은 묶음인 폴더, zip, tar.gz에서)\n",
         "Usage: hdir [--cwd-file PATH] [START_DIR]\n\
        hdir plugin check <folder>\n\
        hdir plugin add [name]\n\
-       hdir plugin search --from <bundle> [word]\n\
-       hdir plugin install --from <bundle> <name>\n\
-       hdir plugin update [name] --from <bundle> [--overwrite-edited]\n\n\
+       hdir plugin search [--from <bundle>] [word]\n\
+       hdir plugin install [--from <bundle>] <name>\n\
+       hdir plugin update [name] [--from <bundle>] [--overwrite-edited]\n\n\
 Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n\n\
 plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n\
 plugin add: put an example plugin of hdir into the config folder; without a name, list them\n\
-plugin search, install, update: from a bundle (folder, zip, tar.gz) of the plugin registry\n",
+plugin search, install, update: from the plugin registry (--from: from a downloaded folder, zip or tar.gz of it)\n",
     )
 }
 
@@ -37,7 +37,8 @@ pub struct Options {
     pub start_dir: Option<PathBuf>,
 }
 
-/// The commands of the plugin registry. `from`: a bundle on this computer.
+/// The commands of the plugin registry. `from`: a bundle on this computer;
+/// without one the registry is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repo {
     Search {

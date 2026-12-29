@@ -578,6 +578,7 @@ impl Sftp {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        crate::jump_host::nor_ask(&mut command, argv);
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| failed(e.to_string()))?;
         // (`restart::begin` has done it for hdir; the tests do not go through it)
@@ -596,7 +597,12 @@ impl Sftp {
         };
         let shared = Self::shared();
         shared.lock().stderr_open = true;
-        shared.thread(move |s| s.keep_stderr(stderr));
+        if crate::jump_host::asks_nobody(argv) {
+            let stderr = crate::jump_host::WithoutOurWords::new(stderr);
+            shared.thread(move |s| s.keep_stderr(stderr));
+        } else {
+            shared.thread(move |s| s.keep_stderr(stderr));
+        }
         let watched = shared.clone();
         let stop: Stopper = Box::new(move || {
             #[cfg(windows)]

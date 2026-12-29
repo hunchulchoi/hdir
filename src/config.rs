@@ -162,6 +162,8 @@ pub struct Config {
     pub services: Option<toml::Value>,
     /// `[update]`, read leniently by [`resolve_update`].
     pub update: Option<toml::Value>,
+    /// `[plugins]`, read leniently by [`crate::plugin::prefs::resolve_plugins`].
+    pub plugins: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -834,6 +836,20 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
 
 #[cfg(test)]
 #[test]
+fn the_plugins_table_is_read_and_a_broken_config_looks_up_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let settings = || load_settings(Some(t.path()));
+    assert!(settings().plugins.check_updates, "no file");
+    std::fs::write(config_file(t.path()), "[plugins]\ncheck_updates = false\n").unwrap();
+    assert!(!settings().plugins.check_updates);
+    std::fs::write(config_file(t.path()), "[plugins]\nsurprise = 1\n").unwrap();
+    assert!(settings().warnings.iter().any(|w| w.contains("surprise")));
+    std::fs::write(config_file(t.path()), "a = \n").unwrap();
+    assert!(!settings().plugins.check_updates);
+}
+
+#[cfg(test)]
+#[test]
 fn a_config_that_cannot_be_read_asks_no_server() {
     let t = tempfile::tempdir().unwrap();
     let check = || load_settings(Some(t.path())).update.check;
@@ -895,6 +911,8 @@ pub struct Settings {
     pub network_refresh: crate::watch::NetworkRefresh,
     /// The `offline_mode` setting (default off): this computer has no
     /// internet, or must not ask it anything. Its own network is used.
+    /// The `[plugins]` table.
+    pub plugins: crate::plugin::prefs::PluginsConfig,
     pub offline: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
@@ -1545,9 +1563,12 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     warnings.extend(w);
     let (services, w) = crate::services::resolve_services(config.services.as_ref());
     warnings.extend(w);
+    let (mut plugins, w) = crate::plugin::prefs::resolve_plugins(config.plugins.as_ref());
+    warnings.extend(w);
     let (mut update, w) = resolve_update(config.update.as_ref());
     // (it may be turned off in there)
     update.check &= !broken;
+    plugins.check_updates &= !broken;
     if broken {
         failure_log = dir.is_some_and(failure_log_in_broken);
         offline = dir.is_some_and(|d| offline_in_broken(d).unwrap_or(true));
@@ -1590,6 +1611,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         dir_jump,
         rsync,
         ui,
+        plugins,
         monitor,
         docker,
         services,

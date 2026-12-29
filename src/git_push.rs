@@ -477,14 +477,14 @@ pub(crate) fn no_talk(ran: Ran, commands: &Commands) -> End {
 /// A program for ssh to ask with that is not there. (Named whole, in a folder
 /// that only an administrator writes to: one of the repository, or on the
 /// PATH, must not be found by that name.)
-const NOBODY: &str = "/System32/hdir-asks-nobody";
+pub(crate) const NOBODY: &str = "/System32/hdir-asks-nobody";
 
 /// What makes the ssh of Windows end where it would ask. It waits for good
 /// at a console that nobody sees, also with `GIT_TERMINAL_PROMPT=0`; the
 /// others end by themselves (measured). `own`: the user has a program that
 /// asks in a window, and it is that one's turn. ssh before 8.4 knows nothing
 /// of this.
-fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
+pub(crate) fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
     let Some(windows) = windows else {
         return Vec::new();
     };

@@ -36,13 +36,15 @@ pub fn parse(out: &[u8]) -> Result<Node, String> {
         )
         .into());
     }
-    // (cut, broken or too deeply nested: serde says which, and where)
-    let answer = serde_json::from_slice::<Node>(out).map_err(|e| {
+    let not_json = |e: String| {
         crate::tr!(
             "docker의 답이 JSON이 아님: {e}",
             "docker's answer is not JSON: {e}"
         )
-    })?;
+    };
+    let text = std::str::from_utf8(out).map_err(|e| not_json(e.to_string()))?;
+    // (cut, broken or too deeply nested: it is said where)
+    let answer = crate::fold_doc::json(text).map_err(not_json)?;
     let first = match answer {
         Node::List(list) => list.into_iter().next(),
         _ => None,
@@ -521,10 +523,10 @@ mod tests {
     fn a_cut_or_broken_answer_says_why() {
         let cut = &FULL[..FULL.len() / 2];
         let why = parse(cut.as_bytes()).unwrap_err();
-        assert!(why.contains("JSON") && why.contains("line"), "{why}");
+        assert!(why.contains("JSON") && why.contains("번째 줄"), "{why}");
         let deep = format!("[{}{}]", "[".repeat(200), "]".repeat(200));
         let why = parse(deep.as_bytes()).unwrap_err();
-        assert!(why.contains("JSON") && why.contains("line"), "{why}");
+        assert!(why.contains("JSON") && why.contains("번째 줄"), "{why}");
         let big = format!(r#"[{{"a":"{}"}}]"#, "x".repeat(2 << 20));
         let why = parse(big.as_bytes()).unwrap_err();
         assert!(why.contains("2 MiB"), "{why}");

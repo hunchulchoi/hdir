@@ -418,6 +418,10 @@ pub enum PendingAction {
     },
     /// Run an action of a plugin.
     PluginAct(Box<plugin_action_glue::Pending>),
+    /// Install this plugin of the registry.
+    PluginInstall(Box<crate::plugin::catalog::Row>),
+    /// Update this plugin though files of it were changed.
+    PluginOverwrite(Box<crate::plugin::catalog::Confirmed>),
     /// Stop the running action of a plugin with this number.
     PluginStop(u64),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -1727,10 +1731,18 @@ enum BgResult {
     LocalGoto(Result<crate::goto::Landing, String>),
 }
 
-/// Result produced by a viewer-loading worker thread (content, skipped lines,
-/// whether the target or its resolved local symlink is a secret `.env` file,
-/// and any precomputed masked lines built off the UI thread).
-pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::MaskedEnv>);
+/// What a viewer-loading worker thread read and made of it, so that the UI
+/// thread has only to show it.
+struct ViewerLoaded {
+    preview: Preview,
+    /// Lines of the file before the first one here.
+    skipped: usize,
+    /// The file, or what its link leads to, is a secret `.env` file.
+    env_secret: bool,
+    masked: Option<crate::viewer::MaskedEnv>,
+    /// A JSON or YAML file as a tree, or why it is none.
+    fold: Option<Result<crate::fold_view::FoldView, String>>,
+}
 
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
 /// Closing the viewer or starting another load drops the receiver, so a late
@@ -2328,6 +2340,7 @@ pub struct App {
     pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
     plugin_serial: u64,
     plugin_acts: plugin_action_glue::State,
+    plugin_repo: plugin_repo_glue::State,
     /// Runner for companion tool probing/installs; tests may inject a fake.
     pub companion_local: Option<Arc<dyn crate::packages_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
@@ -3078,6 +3091,7 @@ impl App {
             plugin_runner: None,
             plugin_serial: 0,
             plugin_acts: Default::default(),
+            plugin_repo: Default::default(),
             companion_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
@@ -3744,6 +3758,7 @@ mod perm_glue;
 mod place_glue;
 mod plugin_action_glue;
 mod plugin_glue;
+mod plugin_repo_glue;
 mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;

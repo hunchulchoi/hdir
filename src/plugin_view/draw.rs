@@ -11,9 +11,11 @@ use super::PluginPane;
 use super::table::Table;
 use crate::compare_view::sanitize;
 use crate::dialog::{wrap_exact, wrap_line};
-use crate::i18n::t;
+use crate::i18n::{Lang, lang, t};
+use crate::plugin::catalog::{Mark, Row};
 use crate::plugin::drawable;
 use crate::plugin::output::State;
+use crate::plugin::registry::Status;
 use crate::spots;
 use crate::theme::Theme;
 use crate::ui::{fit_width, tail_width};
@@ -63,10 +65,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PluginPane, theme: &Them
         lines.push(Line::styled(" ".repeat(w), base));
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
-    let foot = match pane.open.as_ref().filter(|t| t.typing) {
-        Some(table) => crate::ui::typing_foot(
+    let typed = match &pane.open {
+        Some(table) => table.typing.then_some(&table.filter),
+        None => pane.list_typing.then_some(&pane.list_filter),
+    };
+    let foot = match typed {
+        Some(filter) => crate::ui::typing_foot(
             " /",
-            &sanitize(&table.filter),
+            &sanitize(filter),
             t(" · Enter 확인 · Esc 지우기", " · Enter ok · Esc clear"),
             w,
         ),
@@ -82,9 +88,11 @@ const PLACE_LEAST: usize = 8;
 fn title_text(pane: &PluginPane, room: usize) -> String {
     let Some(table) = &pane.open else {
         let name = t("플러그인", "Plugins");
-        return match pane.plugins().len() {
+        let (shown, all) = (pane.visible().len(), pane.listing.rows.len());
+        return match all {
             0 => name.into(),
-            n => format!("{name} · {n}"),
+            n if pane.list_filter.is_empty() => format!("{name} · {n}"),
+            n => format!("{name} · {shown}/{n} · /{}", sanitize(&pane.list_filter)),
         };
     };
     let mut tail = String::new();
@@ -127,7 +135,12 @@ fn list_lines(
         .flat_map(|m| wrapped(m))
         .map(|m| line(&m, warn))
         .collect();
-    if pane.plugins().is_empty() {
+    for (note, is_warning) in pane.registry_notes() {
+        let style = if is_warning { warn } else { base };
+        lines.extend(wrapped(&note).iter().map(|m| line(m, style)));
+    }
+    let visible = pane.visible();
+    if visible.is_empty() {
         let (why, folder) = pane.nothing();
         lines.push(line(&why, base));
         if let Some(folder) = folder {
@@ -145,44 +158,101 @@ fn list_lines(
         }
         return lines;
     }
+    let of = |row: &Row| {
+        let dir = row.dir.as_ref()?;
+        pane.found.plugins.iter().find(|p| p.dir == *dir)
+    };
     // what is said about the plugin under the cursor, below the list
-    let detail: Vec<Line> = pane.plugins().get(pane.cursor).map_or_else(Vec::new, |p| {
-        p.manifest
-            .as_ref()
-            .err()
-            .into_iter()
-            .chain(&p.warnings)
-            .flat_map(|m| wrapped(m))
+    let detail: Vec<Line> = pane.current().map_or_else(Vec::new, |row| {
+        let mut said: Vec<(String, Style)> = Vec::new();
+        if let Some(p) = of(row) {
+            let errors = p.manifest.as_ref().err().into_iter();
+            said.extend(errors.chain(&p.warnings).map(|m| (m.clone(), warn)));
+        }
+        if let Some(why) = &row.withdrawn {
+            said.push((crate::tr!("철회: {why}", "withdrawn: {why}"), warn));
+        }
+        let about = match lang() {
+            Lang::Ko => &row.about.0,
+            Lang::En => &row.about.1,
+        };
+        if !about.is_empty() {
+            said.push((about.clone(), base));
+        }
+        if !row.needs.is_empty() {
+            let needs = row.needs.join(", ");
+            said.push((
+                crate::tr!("필요한 프로그램: {needs}", "needs: {needs}"),
+                base,
+            ));
+        }
+        said.iter()
+            .flat_map(|(m, style)| wrapped(m).into_iter().map(|m| (m, *style)))
             .take(NOTE_LINES.min(height / 2))
-            .map(|m| line(&m, warn))
+            .map(|(m, style)| line(&m, style))
             .collect()
     });
+    let count = visible.len();
+    let all = &pane.listing.rows;
+    let widest = |of: &dyn Fn(&Row) -> usize| all.iter().map(of).max().unwrap_or(0);
+    let name_width = widest(&|r| r.name.width()).min(w / 3).max(NARROWEST);
+    let status_width = widest(&|r| r.mark.map_or(0, |m| mark_label(m).width()));
+    let version_width = widest(&|r| version_text(r).width());
+    let texts: Vec<(String, Style)> = visible
+        .iter()
+        .map(|&i| {
+            let row = &all[i];
+            let plugin = of(row);
+            let what = match plugin.map(|p| (&p.manifest, &p.warnings)) {
+                Some((Err(why), _)) => format!("x {why}"),
+                Some((Ok(m), warnings)) if warnings.is_empty() => format!("  {}", m.title),
+                Some((Ok(m), _)) => format!("! {}", m.title),
+                None => format!("  {}", row.title),
+            };
+            let bad = plugin.is_some_and(|p| p.manifest.is_err())
+                || row.mark == Some(Mark::Is(Status::Withdrawn));
+            let mut text = fit_width(&row.name, name_width);
+            // (without a registry the list is as it always was)
+            if status_width > 0 {
+                let status = row.mark.map_or("", mark_label);
+                text += &format!(" {}", fit_width(status, status_width));
+                text += &format!(" {}", fit_width(&version_text(row), version_width));
+            }
+            let style = if bad { warn } else { base };
+            (format!("{text} {what}"), style)
+        })
+        .collect();
     let rows = height.saturating_sub(lines.len() + detail.len()).max(1);
     pane.page = rows;
     pane.top = crate::ui::visible_offset(pane.cursor, pane.top, rows);
-    let count = pane.plugins().len();
     let list = spots::rows(inner, lines.len(), rows.min(height));
     spots::note_lines(list, pane.top, pane.cursor, count);
-    let names = pane.plugins().iter().map(|p| p.name.width()).max();
-    let name_width = names.unwrap_or(0).min(w / 3).max(NARROWEST);
-    for (i, p) in pane.plugins().iter().enumerate().skip(pane.top).take(rows) {
-        let what = match &p.manifest {
-            Err(why) => format!("x {why}"),
-            Ok(m) if p.warnings.is_empty() => format!("  {}", m.title),
-            Ok(m) => format!("! {}", m.title),
-        };
+    for (i, (text, style)) in texts.iter().enumerate().skip(pane.top).take(rows) {
         let style = if i == pane.cursor {
             Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
-        } else if p.manifest.is_err() {
-            warn
         } else {
-            base
+            *style
         };
-        let name = fit_width(&p.name, name_width);
-        lines.push(line(&format!("{name} {what}"), style));
+        lines.push(line(text, style));
     }
     lines.extend(detail);
     lines
+}
+
+fn mark_label(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Is(status) => crate::plugin::command::label(status),
+        Mark::NotForOs => t("이 OS용 아님", "not for this OS"),
+    }
+}
+
+/// Installed, and after an arrow what the registry has instead.
+fn version_text(row: &Row) -> String {
+    match (&row.installed, &row.available) {
+        (Some(have), Some(there)) if have != there => format!("{have}→{there}"),
+        (Some(version), _) | (None, Some(version)) => version.clone(),
+        (None, None) => String::new(),
+    }
 }
 
 /// What stands above the rows.

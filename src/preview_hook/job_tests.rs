@@ -289,17 +289,19 @@ fn spawned_waiting(
 #[test]
 fn closing_the_job_ends_the_whole_tree() {
     // what the system does with the handle when hdir is gone
-    let (mut child, contained, c, g) = spawned_waiting(|cmd| job::spawn(cmd).unwrap());
-    assert!(contained.as_ref().unwrap().has_job(), "a job was made");
-    drop(contained);
-    assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
-    child.wait().unwrap();
+    for spawn in [job::spawn, job::spawn_off_console] {
+        let (mut child, contained, c, g) = spawned_waiting(|cmd| spawn(cmd).unwrap());
+        assert!(contained.as_ref().unwrap().has_job(), "a job was made");
+        drop(contained);
+        assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
+        child.wait().unwrap();
+    }
 }
 
 #[test]
 fn a_hook_still_runs_when_no_job_can_be_made() {
     let (mut child, contained, c, g) =
-        spawned_waiting(|cmd| job::spawn_with(cmd, |_| None, job::resume).unwrap());
+        spawned_waiting(|cmd| job::spawn_with(cmd, 0, |_| None, job::resume).unwrap());
     assert!(!contained.as_ref().unwrap().has_job());
     assert!(!c.ends_within(Duration::from_millis(100)), "it is running");
     // `kill_live` and the timeout path both come through here
@@ -314,7 +316,7 @@ fn a_hook_still_runs_when_no_job_can_be_made() {
 fn a_hook_that_cannot_be_resumed_is_started_again_without_suspending() {
     let mut first = None;
     let (mut child, contained, c, g) = spawned_waiting(|cmd| {
-        job::spawn_with(cmd, job::contain, |child| {
+        job::spawn_with(cmd, 0, job::contain, |child| {
             first = Some(Proc::open(child.id()));
             false
         })

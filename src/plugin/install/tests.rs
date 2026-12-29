@@ -1037,3 +1037,34 @@ fn a_name_the_index_also_withdraws_is_not_taken_from_that_index() {
     let b = e.bundle(10, &[plugin("a", "2"), unread("plan9")]);
     install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
 }
+
+/// The yes covers what was shown: a later edit, made while the new version was
+/// being put there, is kept.
+#[test]
+fn an_edit_that_the_yes_did_not_cover_is_kept_aside() {
+    let e = env();
+    let a = folder(e.tmp.path(), 5, &[plugin("a", "1")]);
+    install(&e.config, &a, &a.index.entries[0], HDIR).unwrap();
+    let script = e.config.join("plugins/a/list.sh");
+    fs::write(&script, "mine").unwrap();
+    let record = &records(&e.config).unwrap()[0];
+    let shown = edits(&plugin_dir(&e.config, "a"), record).unwrap();
+    let b = folder(e.tmp.path(), 6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    let only = Overwrite::Only(shown);
+    let done = update_with(&e.config, &b, entry, HDIR, only, save_record, |dir| {
+        fs::write(dir.join("list.sh"), "later").unwrap();
+    })
+    .unwrap();
+    let Updated::Updated(done) = done else {
+        panic!("not updated");
+    };
+    let told = done.warnings.join("\n");
+    assert!(told.contains("남김"), "{told}");
+    let kept = fs::read_dir(staging_dir(&e.config))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.to_string_lossy().contains("edited-a-"))
+        .expect("kept");
+    assert_eq!(fs::read_to_string(kept.join("a/list.sh")).unwrap(), "later");
+}
