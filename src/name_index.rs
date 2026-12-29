@@ -218,8 +218,9 @@ fn windows_questions(globs: &[String]) -> Vec<String> {
         format!("SELECT System.ItemUrl FROM SystemIndex WHERE scope='file:' AND ({any})")
     };
     let quick = |g: &String| {
-        // letters and digits only: nothing that ends a string
-        let words = g.split(|c: char| !c.is_alphanumeric());
+        // letters and digits only: nothing that ends a string (one of the
+        // quotes counts as a letter)
+        let words = g.split(|c: char| !c.is_alphanumeric() || SQL_MEANS.contains(c));
         let words = words.filter(|w| !w.is_empty()).map(|w| format!("\"{w}*\""));
         let words = words.collect::<Vec<_>>().join(" AND ");
         (!words.is_empty()).then(|| format!("CONTAINS(System.FileName,'{words}')"))
@@ -240,6 +241,9 @@ fn windows_questions(globs: &[String]) -> Vec<String> {
     first.into_iter().chain([all]).collect()
 }
 
+/// What means something in a `LIKE`, or ends a string.
+const SQL_MEANS: &str = "*%'\"[]^\\\u{2018}\u{2019}\u{2bc}\u{ff07}";
+
 /// `glob` between the quotes of a `LIKE`: what means something there or ends
 /// the string becomes the wildcard. (`_` stands for any character and stays.)
 /// So does a letter that does not come back from its capital (`ß`, `ς`): the
@@ -247,9 +251,8 @@ fn windows_questions(globs: &[String]) -> Vec<String> {
 fn for_like(glob: &str) -> String {
     let mut out = String::with_capacity(glob.len());
     for c in glob.chars() {
-        let special = "*%'\"[]^\\\u{2018}\u{2019}\u{2bc}\u{ff07}".contains(c);
         let back = c.to_uppercase().flat_map(char::to_lowercase).eq([c]);
-        let c = if special || c.is_control() || !back {
+        let c = if SQL_MEANS.contains(c) || c.is_control() || !back {
             '%'
         } else {
             c
@@ -709,6 +712,8 @@ mod tests {
             assert_eq!(asked.len(), 2, "{asked:?}");
             assert_eq!(asked[1], sql(&format!("System.FileName LIKE '{like}'")));
             assert_eq!(asked[0].matches('\'').count(), 4, "{asked:?}");
+            let curved = ['\u{2018}', '\u{2019}', '\u{2bc}', '\u{ff07}'];
+            assert!(!asked.iter().any(|a| a.contains(curved)), "{asked:?}");
             assert_eq!(asked[1].matches('\'').count(), 4, "{asked:?}");
         }
     }
