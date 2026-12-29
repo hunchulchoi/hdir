@@ -604,6 +604,7 @@ impl Gui<'_> {
                 self.feed_mouse(released.into_iter().collect());
                 let old = self.held();
                 self.mods.left();
+                self.ime.left();
                 self.gate_ime();
                 self.feed(input::modifier_events(old, input::GuiMods::default()));
             }
@@ -1219,8 +1220,7 @@ impl ApplicationHandler for Gui<'_> {
         self.own_drag.clear();
         self.take_dropped(now);
         self.tick(now);
-        self.mods
-            .asked_again(|| macos_keys::option_down().is_some());
+        self.mods.asked_again(macos_keys::option_down);
         // after every key and tick: what takes the next key may have changed
         self.gate_ime();
         if !self.settle(event_loop) {

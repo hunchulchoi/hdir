@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bracket_with_any_modifier_but_shift_changes_no_tab() {
+    fn a_letter_or_bracket_with_any_modifier_but_shift_is_another_key() {
         let mut r = rig(Tab::Processes);
         for m in [
             KeyModifiers::CONTROL,
@@ -1488,9 +1488,11 @@ mod tests {
             KeyModifiers::HYPER,
             KeyModifiers::META,
         ] {
-            for c in ['[', ']'] {
-                r.pane.key(KeyEvent::new(KeyCode::Char(c), m), &km());
+            for c in ['[', ']', 'f', 'q', 'r'] {
+                let done = r.pane.key(KeyEvent::new(KeyCode::Char(c), m), &km());
                 assert_eq!(r.pane.tab(), Tab::Processes, "{m:?} {c}");
+                assert!(!matches!(done, Outcome::Close), "{m:?} {c}");
+                assert!(!r.pane.full, "{m:?} {c}");
             }
         }
         let shifted = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::SHIFT);

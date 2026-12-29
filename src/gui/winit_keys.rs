@@ -323,6 +323,12 @@ impl ImeGate {
         }
     }
 
+    /// The window has lost the focus: what was being composed is no longer
+    /// known. The input method commits it, or it is gone.
+    pub fn left(&mut self) {
+        self.made.clear();
+    }
+
     /// A syllable is being composed.
     pub fn composing(&self) -> bool {
         !self.made.is_empty()
@@ -432,10 +438,12 @@ impl Held {
         self.before = option.is_some_and(|(left, right)| left || !right);
     }
 
-    /// `down` says whether Option still is; asked only while winit would not
+    /// `option` is what is down of it now; asked only while winit would not
     /// tell that it is let go.
-    pub fn asked_again(&mut self, down: impl FnOnce() -> bool) {
-        self.before = self.before && down();
+    pub fn asked_again(&mut self, option: impl FnOnce() -> Option<(bool, bool)>) {
+        if self.before {
+            self.returned(option());
+        }
     }
 
     /// The input method stays out of the keys, see [`ImeGate`].
@@ -780,6 +788,22 @@ mod tests {
         // where a letter is a command it was one already
         gate.heard(&preedit("하"));
         assert_eq!(gate.finished_by(true, false), None);
+    }
+
+    /// What becomes of it is the input method's to say, by a commit: Option
+    /// after the return must not type it late.
+    #[test]
+    fn a_syllable_left_behind_with_the_window_is_not_typed_later() {
+        let mut gate = ImeGate::default();
+        gate.heard(&preedit("하"));
+        gate.left();
+        assert!(!gate.composing());
+        assert_eq!(gate.finished_by(true, true), None);
+        // one that was a command already is still not one twice
+        gate.heard(&preedit("ㅌ"));
+        assert_eq!(gate.held_back(&preedit("ㅌ"), false), Some("ㅌ"));
+        gate.left();
+        assert_eq!(gate.held_back(&Ime::Commit("ㅌ".into()), true), Some(""));
     }
 
     #[test]
@@ -1217,9 +1241,13 @@ mod tests {
         assert!(!held.mods(true).alt, "no key list for it");
         assert!(!held.keeps_ime_off(false), "elsewhere it is never off");
         // still down when it is asked again, then let go: winit is silent
-        held.asked_again(|| true);
+        held.asked_again(|| Some((true, false)));
         assert!(held.keeps_ime_off(true));
-        held.asked_again(|| false);
+        held.asked_again(|| None);
+        assert!(!held.keeps_ime_off(true));
+        // the left one is let go, the right one is still down
+        held.returned(Some((true, true)));
+        held.asked_again(|| Some((false, true)));
         assert!(!held.keeps_ime_off(true));
         // what winit tells counts from then on, and nobody is asked
         for (told, off) in [(&Sides(DOWN, UP), true), (&Sides(UP, DOWN), false)] {
