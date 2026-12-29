@@ -282,7 +282,7 @@ fn sftp_up_copies_a_tree_over_a_connection_of_its_own() {
     done(&r);
     assert_eq!(fs_.file("/srv/d/in/one.txt").unwrap(), b"one");
     assert_eq!(fs_.file("/srv/d/empty").unwrap(), b"");
-    assert_eq!(fs_.file("/srv/한 'quote\".txt").unwrap(), b"two");
+    assert_eq!(fs_.file(&format!("/srv/{QUOTED}")).unwrap(), b"two");
     assert_eq!((r.copied, r.done_sources.len()), (2, 2));
     assert_eq!(ctl.totals.unwrap().bytes, 6);
     assert_eq!(ctl.bytes, 6);
