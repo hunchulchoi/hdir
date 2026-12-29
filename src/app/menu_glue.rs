@@ -63,7 +63,7 @@ pub(super) const MENU_SUBSHELL: usize = 28;
 
 pub(super) const MENU_REFRESH: usize = 29;
 
-pub(super) const MENU_SETTINGS: usize = 29;
+pub(super) const MENU_SETTINGS: usize = 30;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
