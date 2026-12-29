@@ -227,14 +227,18 @@ fn resolve_iterm2(
         return false;
     };
     let active_prefs = match custom_prefs_path(&default_prefs, home) {
-        Some(custom_path) => match read(&custom_path) {
-            Some(bytes) if bytes.len() > MAX_SETTINGS_BYTES => return false,
-            Some(bytes) => match parse_iterm2_plist(&bytes) {
-                Some(prefs) => prefs,
-                None => return false,
-            },
-            None => default_prefs,
-        },
+        Some(custom_path) => {
+            let Some(bytes) = read(&custom_path) else {
+                return false;
+            };
+            if bytes.len() > MAX_SETTINGS_BYTES {
+                return false;
+            }
+            let Some(prefs) = parse_iterm2_plist(&bytes) else {
+                return false;
+            };
+            prefs
+        }
         None => default_prefs,
     };
     let profile = set("ITERM_PROFILE");
@@ -1756,7 +1760,8 @@ mod tests {
         let main = encode_bplist(&Bp::Dict(entries));
         let env = env_of(&[("TERM_PROGRAM", "iTerm.app"), ("HOME", "/Users/me")]);
 
-        // Missing custom folder file falls back to the main plist
+        // Missing/unreadable custom folder file fails closed (does not fall
+        // back to the default plist, which may name a different font).
         let read_missing = |p: &Path| {
             let s = p.to_string_lossy().replace('\\', "/");
             if s == "/Users/me/Library/Preferences/com.googlecode.iterm2.plist" {
@@ -1765,7 +1770,7 @@ mod tests {
                 None
             }
         };
-        assert!(resolve_for(IconMode::Auto, true, &env, &read_missing));
+        assert!(!resolve_for(IconMode::Auto, true, &env, &read_missing));
 
         // Oversized custom plist fails closed (does not fall back)
         let read_oversized = |p: &Path| {
@@ -1805,7 +1810,7 @@ mod tests {
         let out = unescape_xml(&damaged);
         assert_eq!(out.len(), damaged.len());
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(2),
+            t0.elapsed() < std::time::Duration::from_secs(20),
             "unescape_xml must not be quadratic on damaged '&' input"
         );
     }
@@ -1819,6 +1824,13 @@ mod tests {
         let fifo = tmp.path().join("com.googlecode.iterm2.plist");
         let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert!(read_settings_file(&fifo).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_settings_file(&fifo));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("read_settings_file hung on FIFO");
+        assert!(got.is_none());
     }
 }

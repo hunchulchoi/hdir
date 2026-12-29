@@ -563,40 +563,51 @@ fn startup_configure_within_resolves_auto_icons_off_the_ui_thread() {
     *STARTUP_THREAD.lock().unwrap() = None;
 
     let cfg = config_with("icons = \"auto\"\n");
-    let (_t, mut app) = fixture();
-    app.icons_resolve = |_| {
-        let _g = STARTUP_GATE.get().unwrap().lock().unwrap();
-        *STARTUP_THREAD.lock().unwrap() = Some(std::thread::current().id());
-        true
-    };
+    let cfg_path = cfg.path().to_path_buf();
+    let (configured_tx, configured_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    // Hold the resolver behind a gate (like a slow/dead PrefsCustomFolder):
-    // configure_within must not block and starts with icons OFF.
+    // Hold the resolver behind a gate (like a slow/dead PrefsCustomFolder) and
+    // run `configure_within` on a worker thread with `recv_timeout` so a
+    // regression fails instead of hanging.
     let held = gate.lock().unwrap();
-    app.configure_within(
-        Some(cfg.path().to_path_buf()),
-        None,
-        std::time::Duration::from_millis(30),
-    );
+    std::thread::spawn(move || {
+        let (_t, mut app) = fixture();
+        app.icons_resolve = |_| {
+            let _g = STARTUP_GATE.get().unwrap().lock().unwrap();
+            *STARTUP_THREAD.lock().unwrap() = Some(std::thread::current().id());
+            true
+        };
+        let caller = std::thread::current().id();
+        app.configure_within(Some(cfg_path), None, std::time::Duration::from_millis(30));
+        let _ = configured_tx.send((app.icons_on, caller));
+        let _ = release_rx.recv();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.icons_on && std::time::Instant::now() < deadline {
+            let _ = app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = done_tx.send(app.icons_on);
+    });
+
+    let (icons_at_start, caller) = configured_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("configure_within hung on slow icons_resolve");
     assert!(
-        !app.icons_on,
+        !icons_at_start,
         "auto icons must stay off while the startup worker is still reading"
     );
     drop(held);
+    let _ = release_tx.send(());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !app.icons_on {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "late Part::Icons never arrived"
-        );
-        let _ = app.tick();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let icons_after = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("startup worker test thread hung");
+    assert!(icons_after, "late Part::Icons never arrived");
     let on = STARTUP_THREAD.lock().unwrap().expect("resolver ran");
     assert_ne!(
-        on,
-        std::thread::current().id(),
+        on, caller,
         "startup auto icons must resolve off the UI thread"
     );
 }

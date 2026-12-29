@@ -313,6 +313,8 @@ impl Job {
                 _ => Frecency::default(),
             }));
         });
+        // If the config folder does not answer, auto icons stay off until it
+        // does, because hdir does not know yet whether the user turned them off.
         let icons_on = match (icons_mode, self.icons_auto) {
             (crate::icons::IconMode::Auto, Some(on)) => on,
             _ => (self.icons_resolve)(icons_mode),
