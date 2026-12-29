@@ -713,9 +713,7 @@ impl App {
     /// worker. True when it was asked for.
     pub fn paste_from_clipboard(&mut self) -> bool {
         if self.takes_theme() {
-            if self.menu.take().is_some() {
-                self.apply_theme();
-            }
+            self.close_theme_list();
             self.read_theme_from_clipboard();
             return true;
         }

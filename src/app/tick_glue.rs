@@ -816,7 +816,8 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
-            (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
+            (BgKind::ThemeImport { mode, pasted }, Some(BgResult::ThemeImported(res))) => match res
+            {
                 Ok((imported, first_name)) => {
                     let count = imported.len();
                     for t in imported {
@@ -860,7 +861,7 @@ impl App {
                         )
                     });
                 }
-                Err(e) if self.no_theme_came(&e) => self.status = None,
+                Err(e) if self.no_theme_came(&e, pasted) => self.status = None,
                 Err(NoTheme::Text(e) | NoTheme::Disk(e)) => {
                     let safe = crate::compare_view::sanitize(&e);
                     self.status = Some(crate::tr!(

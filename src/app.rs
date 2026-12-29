@@ -1627,6 +1627,7 @@ enum BgKind {
     /// Import a Windows Terminal JSON theme and apply it.
     ThemeImport {
         mode: Mode,
+        pasted: bool,
     },
     TrashList {
         panel: usize,

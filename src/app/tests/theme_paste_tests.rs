@@ -69,6 +69,23 @@ fn over_ssh_the_servers_clipboard_is_not_asked() {
     assert!(text.contains("Cmd+V"), "{text}");
 }
 
+/// With `ssh -X` the clipboard is the user's own.
+#[test]
+fn a_forwarded_display_is_not_the_servers() {
+    use crate::clipboard::{ClipEnv, Platform, is_the_servers, os_command};
+    let env = |ssh, x11| ClipEnv {
+        ssh,
+        tmux: false,
+        os: os_command(Platform::Linux, false, x11, |p| p == "xclip"),
+    };
+    assert!(is_the_servers(&env(true, false), Platform::Linux));
+    assert!(!is_the_servers(&env(true, true), Platform::Linux));
+    assert!(!is_the_servers(&env(false, false), Platform::Linux));
+    // a Mac or Windows PC always has one of its own
+    assert!(is_the_servers(&env(true, true), Platform::Mac));
+    assert!(is_the_servers(&env(true, true), Platform::Windows));
+}
+
 #[test]
 fn a_theme_can_be_pasted_onto_the_list_of_themes() {
     let (_t, _cfg, mut app) = app();
@@ -90,65 +107,166 @@ fn a_theme_can_be_pasted_onto_the_list_of_themes() {
     assert!(app.menu.is_none() && !is_open(&app));
 }
 
-/// Windows gives a paste as keys. None of them may do anything else.
-#[test]
-fn a_paste_that_comes_as_keys_is_taken_when_it_is_over() {
-    let (_t, _cfg, mut app) = app();
-    import(&mut app);
-    let (cwd, cursor) = (app.active_panel().cwd.clone(), app.active_panel().cursor);
-    let mut typed = String::new();
-    for c in NIGHT.chars() {
+/// `text` as the keys of a paste.
+fn keys(app: &mut App, text: &str) {
+    for c in text.chars() {
         let code = match c {
             '\n' => KeyCode::Enter,
             '\t' => KeyCode::Tab,
             c => KeyCode::Char(c),
         };
         app.handle_event(Event::Key(KeyEvent::from(code)));
-        typed.push(c);
-        // a slow line stops in the middle
-        if typed.ends_with("#101020") {
-            advance(1_500);
-            app.tick();
-            assert!(app.task.is_none(), "half a theme was tried");
-        }
     }
-    // the last brackets have come, but the Enter behind them may follow
+}
+
+type Place = (PathBuf, usize, usize);
+
+fn place(app: &App) -> Place {
+    let p = app.active_panel();
+    (p.cwd.clone(), p.cursor, app.active)
+}
+
+/// Windows gives a paste as keys. None of them may do anything else.
+#[test]
+fn a_paste_that_comes_as_keys_is_taken_when_it_is_over() {
+    let (_t, _cfg, mut app) = app();
+    import(&mut app);
+    let before = place(&app);
+    let (head, tail) = NIGHT.split_at(NIGHT.find(",\n\t\"fore").unwrap());
+    keys(&mut app, head);
+    // a slow line stops in the middle
+    advance(4_500);
+    app.tick();
+    assert!(app.task.is_none(), "half a theme was tried");
+    keys(&mut app, tail.trim_end());
+    // the last bracket has come, but the Enter behind it may follow
     advance(200);
     app.tick();
     assert!(app.task.is_none());
     let text = window(&mut app);
-    let n = NIGHT.chars().count();
+    let n = NIGHT.trim_end().chars().count();
     assert!(text.contains(&format!("받은 글자: {n}")), "{text}");
     advance(150);
     finish(&mut app);
     assert_eq!(app.theme.name, "밤 하늘");
+    // it comes late: the window is still there to take it
+    assert!(is_open(&app));
+    keys(&mut app, "\n\n");
+    assert!(is_open(&app));
+    advance(900);
+    app.tick();
+    assert!(is_open(&app));
+    advance(200);
+    app.tick();
     assert!(!is_open(&app));
-    let here = (app.active_panel().cwd.clone(), app.active_panel().cursor);
-    assert_eq!(here, (cwd, cursor));
+    assert_eq!(place(&app), before);
+    assert!(app.status.clone().unwrap().contains("테마 가져옴"));
+}
+
+/// The first Enter of the text would choose a theme of the list, and the
+/// keys behind it would be pressed on the panel.
+#[test]
+fn a_paste_of_keys_onto_the_list_of_themes_goes_to_the_window() {
+    let (_t, _cfg, mut app) = app();
+    app.open_theme_menu();
+    press(&mut app, KeyCode::Down);
+    let before = place(&app);
+    keys(&mut app, NIGHT);
+    assert!(app.menu.is_none() && is_open(&app));
+    assert_eq!(app.theme.name, "mdir", "a theme was chosen");
+    advance(400);
+    finish(&mut app);
+    assert_eq!(app.theme.name, "밤 하늘");
+    assert_eq!(place(&app), before);
+}
+
+/// A bracket in the middle, or in a name, is not the end of the text.
+#[test]
+fn a_pause_behind_an_inner_bracket_does_not_end_the_text() {
+    let (_t, _cfg, mut app) = app();
+    import(&mut app);
+    let odd = r##"{"name":"a \"}]\" b","background":"#101010","foreground":"#EEEEEE"}"##;
+    let list = format!("[{odd},{NIGHT}]");
+    for at in [list.find("}]").unwrap() + 2, list.find(",{").unwrap()] {
+        app.open_theme_paste(None);
+        keys(&mut app, &list[..at]);
+        advance(1_000);
+        app.tick();
+        assert!(app.task.is_none(), "{}", &list[..at]);
+        keys(&mut app, &list[at..]);
+        advance(400);
+        finish(&mut app);
+        assert_eq!(app.theme.name, "a \"}]\" b");
+        assert_eq!(app.settings.user_themes.len(), 2);
+        app.dialog = None;
+    }
 }
 
 #[test]
 fn keys_that_are_no_theme_say_so_and_the_next_paste_begins_anew() {
     let (_t, _cfg, mut app) = app();
     import(&mut app);
-    for c in "q}x".chars() {
-        press(&mut app, KeyCode::Char(c));
+    // no bracket at all, one that is never closed, a whole text that is none
+    for (text, wait) in [("q}x", 2_100), ("{\"a\"", 5_100), ("{\"a\":1}\n", 400)] {
+        keys(&mut app, text);
+        advance(wait);
+        finish(&mut app);
+        let shown = window(&mut app);
+        assert!(shown.contains("테마 JSON이 아님"), "{text}: {shown}");
+        // once: it is not tried again and again
+        advance(20_000);
+        app.tick();
+        assert!(app.task.is_none(), "{text}");
     }
-    advance(2_100);
-    finish(&mut app);
-    let text = window(&mut app);
-    assert!(text.contains("테마 JSON이 아님"), "{text}");
-    assert!(!text.contains("받은 글자"), "{text}");
-    // once: it is not tried again and again
-    advance(5_000);
-    app.tick();
-    assert!(app.task.is_none());
-    for c in NIGHT.chars().filter(|c| !c.is_whitespace()) {
-        press(&mut app, KeyCode::Char(c));
-    }
+    keys(&mut app, NIGHT);
     advance(400);
     finish(&mut app);
-    assert_eq!(app.theme.name, "밤하늘");
+    assert_eq!(app.theme.name, "밤 하늘");
+}
+
+/// The window was closed while the import ran: it does not come back.
+#[test]
+fn esc_during_the_import_is_the_last_word() {
+    let (_t, _cfg, mut app) = app();
+    import(&mut app);
+    app.handle_event(Event::Paste("no theme".into()));
+    assert!(app.task.is_some());
+    press(&mut app, KeyCode::Esc);
+    settle_task(&mut app);
+    assert!(app.dialog.is_none());
+}
+
+/// A second paste while the first is being written is not lost.
+#[test]
+fn a_paste_during_the_import_is_imported_after_it() {
+    let (_t, _cfg, mut app) = app();
+    import(&mut app);
+    app.handle_event(Event::Paste(NIGHT.into()));
+    assert!(app.task.is_some());
+    app.handle_event(Event::Paste(NIGHT.replace("밤 하늘", "낮")));
+    // (the tick that ends the first begins the second)
+    settle_task(&mut app);
+    let names = |app: &App| -> Vec<String> {
+        let themes = app.settings.user_themes.iter();
+        themes.map(|t| t.name.clone()).collect()
+    };
+    let mut both = names(&app);
+    both.sort();
+    assert_eq!(both, ["낮", "밤 하늘"]);
+    assert_eq!(app.theme.name, "낮");
+    assert!(!is_open(&app));
+}
+
+/// A key costs the same however much has come.
+#[test]
+fn what_is_too_much_is_counted_but_not_kept() {
+    let mut paste = super::super::theme_paste_glue::ThemePaste::default();
+    let now = Instant::now();
+    let much = crate::clipboard::MAX_READ + 1_000;
+    for _ in 0..much {
+        paste.key('[', now);
+    }
+    assert_eq!(paste.kept(), (crate::clipboard::MAX_READ + 1, much));
 }
 
 #[test]
@@ -176,6 +294,11 @@ fn ctrl_v_that_reaches_hdir_is_explained() {
     let text = window(&mut app);
     assert!(text.contains("Ctrl+V가 붙여넣기가 아님"), "{text}");
     assert!(!text.contains("받은 글자"), "{text}");
+    // AltGr is reported as both: a character
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    press_mods(&mut app, KeyCode::Char('{'), altgr);
+    let text = window(&mut app);
+    assert!(text.contains("받은 글자: 1"), "{text}");
 }
 
 /// The right button of the terminal pastes only while hdir has no mouse.
@@ -213,7 +336,21 @@ fn a_theme_that_cannot_be_saved_is_told_in_the_window() {
     assert_eq!(app.theme.name, "mdir");
     assert_eq!(fs::read_to_string(cfg.path().join("themes")).unwrap(), "x");
     let text = window(&mut app);
-    assert!(!text.contains("받은 글자"), "{text}");
+    // (the words are the system's)
+    let why = fs::create_dir_all(cfg.path().join("themes")).unwrap_err();
+    let why: String = why.to_string().chars().take(20).collect();
+    assert!(text.contains(&why), "{why}: {text}");
+}
+
+#[test]
+fn without_a_config_folder_the_window_says_so() {
+    let (_t, _cfg, mut app) = app();
+    app.clip_env.ssh = true;
+    app.config_dir = None;
+    app.import_theme_from_clipboard();
+    app.handle_event(Event::Paste(NIGHT.into()));
+    let text = window(&mut app);
+    assert!(text.contains("설정 디렉터리를 알 수 없음"), "{text}");
 }
 
 #[test]

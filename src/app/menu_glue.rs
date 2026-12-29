@@ -266,6 +266,9 @@ impl App {
     }
 
     pub(super) fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.theme_list_key(key) {
+            return;
+        }
         if self.sort_menu_letter(&key) {
             return;
         }
