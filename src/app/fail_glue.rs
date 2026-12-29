@@ -161,12 +161,13 @@ impl App {
         let closed = self.fail_box.key(key, now, settle);
         if let Some(target) = self.fail_box.wants_check() {
             // (one that still runs is dropped, and with that given up)
-            self.netcheck = Some(crate::netcheck::spawn(
+            let check = crate::netcheck::spawn(
                 Arc::clone(&self.cmd),
                 target,
                 Arc::clone(&self.net),
                 crate::netcheck::Limits::default(),
-            ));
+            );
+            self.netcheck = Some(check.after_login(self.fail_box.checks_logged_in()));
         }
         if closed {
             // its repeats are not for what is behind
@@ -237,6 +238,11 @@ impl App {
     /// A login to the server of panel `idx` failed with `why`; one the user
     /// broke off is no failure.
     pub(super) fn tell_connect_failure(&mut self, idx: usize, why: &str) {
+        self.tell_connect_failure_after(idx, why, false);
+    }
+
+    /// [`App::tell_connect_failure`]; `logged_in`: the login had gone through.
+    pub(super) fn tell_connect_failure_after(&mut self, idx: usize, why: &str, logged_in: bool) {
         if why == session::cancelled_msg() {
             return;
         }
@@ -245,6 +251,7 @@ impl App {
         let title = crate::i18n::t("서버 연결 실패", "Connection failed");
         let mut failure = item_failure(title, &host, why).on(Some(host.clone()));
         failure.check = target;
+        failure.logged_in = logged_in;
         self.tell_failure(failure);
     }
 
@@ -891,6 +898,52 @@ mod tests {
     }
 
     // ---- where it is stuck (HDIR-396) ----
+
+    #[test]
+    fn sftp_off_after_a_login_is_not_checked_as_a_login_failure() {
+        let (tmp, cfg, mut app) = recording();
+        let cmd = crate::testutil::FakeCmd::new(|a| {
+            let settings = a.iter().any(|s| s == "-G");
+            // the login works, and there is no shell behind it
+            crate::session::CmdOutput {
+                code: Some(if settings || a.iter().any(|s| s == "-fN") {
+                    0
+                } else {
+                    1
+                }),
+                stdout: if settings {
+                    b"hostname 192.0.2.9\nport 2222\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+                stderr: Vec::new(),
+            }
+        });
+        app.cmd = cmd;
+        app.net = crate::netcheck::tests::fake(&[], vec![Ok("SSH-2.0-OpenSSH_9.6\r\n")]);
+        app.log_in_without_a_terminal();
+        app.control_path = cfg.path().join("cm-%C");
+        let server = Server {
+            name: "box".into(),
+            host: "box.example".into(),
+            port: Some(2222),
+            start_path: None,
+            theme: None,
+            from_ssh_config: false,
+        };
+        app.connect_server(0, server, None);
+        wait(&mut app, |a| !a.fail_box.is_empty());
+        let first = app.fail_box.waiting().next().unwrap();
+        assert!(
+            format!("{first:?}").contains("SFTP도 꺼져 있음"),
+            "{first:?}"
+        );
+        check_to_the_end(&mut app);
+        let all = text_of(&mut app, 80).join("\n");
+        assert!(all.contains("로그인은 됨"), "{all}");
+        assert!(!all.contains("로그인 단계에서 막힘"), "{all}");
+        drop(tmp);
+    }
 
     fn server(host: &str) -> SshTarget {
         SshTarget {

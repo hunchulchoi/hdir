@@ -445,6 +445,7 @@ impl App {
     fn open_shell_pane(&mut self, server: Option<Arc<RemoteSession>>) {
         let folder = self.active_panel().cwd.clone();
         let refused = match &server {
+            Some(s) if s.is_sftp() => Err(crate::session::no_sh_msg().into()),
             Some(s) if !s.is_alive() => Err(crate::session::disconnected_msg().into()),
             Some(_) => Ok(()),
             None => crate::platform::plain_only(&folder),

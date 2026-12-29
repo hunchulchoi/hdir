@@ -595,6 +595,8 @@ enum ConnectMsg {
         result: Result<ConnectDone, String>,
         /// Said with the connection: it shares nothing, and why.
         note: Option<String>,
+        /// A failure came after the login had gone through.
+        logged_in: bool,
     },
 }
 

@@ -153,6 +153,7 @@ impl App {
                         attempt,
                         result,
                         note: None,
+                        logged_in: false,
                     });
                     return;
                 }
@@ -166,6 +167,7 @@ impl App {
                         attempt,
                         result: Err(session::cancelled_msg().to_string()),
                         note: None,
+                        logged_in: false,
                     });
                     return;
                 }
@@ -181,6 +183,7 @@ impl App {
                         attempt,
                         result,
                         note: None,
+                        logged_in: false,
                     });
                     return;
                 }
@@ -209,15 +212,22 @@ impl App {
                             attempt,
                             result,
                             note: None,
+                            logged_in: false,
                         });
                         return;
                     }
                 }
             }
+            // whether a failure came after the login had gone through
+            let mut logged_in = false;
             let result = match &job.kind {
                 ConnectKind::New { server, path } => {
-                    session::establish(&cmd, &server.name, job.target.clone(), path.as_deref())
+                    session::establish_told(&cmd, &server.name, job.target.clone(), path.as_deref())
                         .map(ConnectDone::Established)
+                        .map_err(|no| {
+                            logged_in = no.logged_in;
+                            no.why
+                        })
                 }
                 ConnectKind::Reconnect(s) => {
                     if s.revive() {
@@ -235,7 +245,7 @@ impl App {
                         "{e} · 연결 공유를 쓸 수 없어 키 인증(ssh-agent)이 필요함: {why}. 그 파일을 지우고 다시 연결하세요",
                         "{e} · key auth (ssh-agent) is required without connection sharing: {why}. To share again, remove that file and reconnect"
                     )
-                } else if !job.target.control_path.as_os_str().is_empty() {
+                } else if logged_in || !job.target.control_path.as_os_str().is_empty() {
                     e
                 } else {
                     crate::tr!(
@@ -249,6 +259,7 @@ impl App {
                 attempt,
                 result,
                 note,
+                logged_in,
             });
         });
     }
@@ -357,6 +368,7 @@ impl App {
                     attempt,
                     result,
                     note,
+                    logged_in,
                 } => {
                     if self.connecting[idx] != Some(attempt) {
                         continue;
@@ -370,7 +382,7 @@ impl App {
                             self.reload_remote_panels();
                         }
                         Err(e) => {
-                            self.tell_connect_failure(idx, &e);
+                            self.tell_connect_failure_after(idx, &e, logged_in);
                             let e = session::in_one_line(&e);
                             self.status =
                                 Some(crate::tr!("연결 실패: {e}", "Connection failed: {e}"))
@@ -397,7 +409,15 @@ impl App {
         self.trash_views[idx] = None;
         self.prev_dirs[idx] = None;
         self.invalidate_probe();
-        self.status = Some(crate::tr!("{} 연결됨", "{} connected", est.session.name));
+        let name = &est.session.name;
+        self.status = Some(if est.session.is_sftp() {
+            crate::tr!(
+                "{name} 연결됨 (SFTP: 파일만)",
+                "{name} connected (SFTP: files only)"
+            )
+        } else {
+            crate::tr!("{name} 연결됨", "{name} connected")
+        });
         self.panels[idx].set_location(Location::Remote(est.session), est.start);
         self.active = idx;
         self.reload_panel(idx, None);

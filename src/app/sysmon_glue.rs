@@ -28,6 +28,10 @@ impl App {
         }
         let cfg = &self.settings.monitor;
         if let Some(session) = self.active_panel().location.session().cloned() {
+            if session.is_sftp() {
+                self.status = Some(crate::session::no_sh_msg().into());
+                return;
+            }
             let cwd = self.active_panel().cwd.clone();
             let argv = remote::remote_tty_argv(
                 &session.target,

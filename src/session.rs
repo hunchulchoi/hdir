@@ -23,8 +23,10 @@ use crate::panel::finish_listing;
 use crate::platform::{os_from_bytes, remote_bytes};
 use crate::remote::{
     RemoteEntry, RemoteOs, ScpMode, SshTarget, check_argv, exec_argv, list_cmd, master_argv,
-    parse_listing, parse_uname, scp_mode_from_version, sh_quote,
+    parse_listing, parse_uname, scp_mode_from_version, sftp_argv, sh_quote,
 };
+use crate::sftp::{Sftp, SftpError};
+use crate::sftp_panel;
 use crate::vfs::Vfs;
 
 /// Status text of a panel whose connection died.
@@ -97,6 +99,13 @@ pub trait Cmd: Send + Sync {
     /// [`StreamHandle::kill`]) is the stop signal.
     fn spawn_stream(&self, _argv: &[OsString]) -> Result<Stream, String> {
         Err(crate::i18n::t("지원하지 않음", "Not supported").into())
+    }
+    /// Open an SFTP connection (see [`crate::remote::sftp_argv`]). Only the
+    /// real runner starts anything.
+    fn open_sftp(&self, _argv: &[OsString], _limit: Duration) -> Result<Sftp, SftpError> {
+        Err(SftpError::Disconnected(
+            crate::i18n::t("지원하지 않음", "Not supported").into(),
+        ))
     }
     /// `from | to`, stopped when `cancel` is set (see [`run_pipe_cancellable`]).
     fn run_pipe(
@@ -700,6 +709,9 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
 }
 
 impl Cmd for SystemCmd {
+    fn open_sftp(&self, argv: &[OsString], limit: Duration) -> Result<Sftp, SftpError> {
+        Sftp::start(argv, limit)
+    }
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, CMD_TIMEOUT)
     }
@@ -904,6 +916,24 @@ pub struct RemoteSession {
     mac: std::sync::OnceLock<bool>,
     /// This boot of the server ([`crate::transfer::HOST_ID_CMD`]), once asked.
     host_id: std::sync::OnceLock<Option<String>>,
+    /// The connection of a server without `sh`; `None` for every other.
+    sftp: Option<SftpSide>,
+}
+
+struct SftpSide {
+    /// The panel's connection, replaced by a reconnect.
+    conn: std::sync::Mutex<Arc<Sftp>>,
+    windows: bool,
+    /// `realpath .` at the login.
+    home: Vec<u8>,
+}
+
+/// Why nothing of a shell can be done on an SFTP session.
+pub fn no_sh_msg() -> &'static str {
+    crate::i18n::t(
+        "이 서버에는 sh가 없어 쓸 수 없음",
+        "This server has no sh: not available",
+    )
 }
 
 impl std::fmt::Debug for RemoteSession {
@@ -946,6 +976,88 @@ impl RemoteSession {
             acl_tidy: std::sync::OnceLock::new(),
             mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
+            sftp: None,
+        }
+    }
+
+    /// A session of a server without `sh`, over `conn`.
+    pub fn new_sftp(
+        name: String,
+        target: SshTarget,
+        cmd: Arc<dyn Cmd>,
+        conn: Sftp,
+        windows: bool,
+        home: Vec<u8>,
+    ) -> Self {
+        let os = RemoteOs::Other(if windows { "Windows" } else { "SFTP" }.into());
+        let mut s = Self::new(name, target, os, ScpMode::Sftp, cmd);
+        s.sftp = Some(SftpSide {
+            conn: std::sync::Mutex::new(Arc::new(conn)),
+            windows,
+            home,
+        });
+        s
+    }
+
+    /// The panel's connection, on a server without `sh`.
+    pub fn sftp(&self) -> Option<Arc<Sftp>> {
+        let side = self.sftp.as_ref()?;
+        Some(Arc::clone(
+            &side.conn.lock().unwrap_or_else(|e| e.into_inner()),
+        ))
+    }
+
+    pub fn is_sftp(&self) -> bool {
+        self.sftp.is_some()
+    }
+
+    /// An SFTP session on a Windows server.
+    pub fn sftp_windows(&self) -> bool {
+        self.sftp.as_ref().is_some_and(|s| s.windows)
+    }
+
+    pub fn sftp_home(&self) -> &[u8] {
+        self.sftp.as_ref().map_or(&[], |s| &s.home)
+    }
+
+    /// Nothing of a shell or of scp is started for a server without `sh`.
+    fn needs_sh(&self) -> Result<(), SessionError> {
+        match self.sftp {
+            Some(_) => Err(SessionError::Spawn(no_sh_msg().into())),
+            None => Ok(()),
+        }
+    }
+
+    /// Run `f` on the panel's SFTP connection (it blocks: workers only). A
+    /// connection that is lost marks the session dead.
+    pub fn with_sftp<T>(
+        &self,
+        f: impl FnOnce(&Sftp) -> Result<T, SftpError>,
+    ) -> Result<T, SftpError> {
+        let lost = || SftpError::Disconnected(disconnected_msg().into());
+        if !self.is_alive() {
+            return Err(lost());
+        }
+        let Some(conn) = self.sftp() else {
+            return Err(SftpError::Unsupported);
+        };
+        let out = f(&conn);
+        // (a reconnect may have put another in its place meanwhile)
+        if out.is_err()
+            && !conn.is_alive()
+            && self.sftp().is_some_and(|now| Arc::ptr_eq(&now, &conn))
+        {
+            self.set_alive(false);
+        }
+        out
+    }
+
+    /// The text of an error of [`with_sftp`](Self::with_sftp).
+    pub fn sftp_why(&self, e: &SftpError) -> String {
+        if self.is_alive() {
+            e.message()
+        } else {
+            disconnected_msg().into()
         }
     }
 
@@ -992,6 +1104,7 @@ impl RemoteSession {
 
     /// Run one remote command. Exit 255 (ssh failure) marks the session dead.
     pub fn exec(&self, remote_cmd: &[u8]) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1003,6 +1116,7 @@ impl RemoteSession {
     /// A dead session refuses; ssh's own failure (exit 255) does not mark it
     /// dead, since the child may have had a connection of its own.
     pub fn follow_stream(&self, remote_cmd: &[u8]) -> Result<Stream, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1015,6 +1129,7 @@ impl RemoteSession {
     /// file (checksum, in-place copy): limited like a transfer, not by
     /// [`CMD_TIMEOUT`].
     pub fn exec_long(&self, remote_cmd: &[u8]) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1047,6 +1162,7 @@ impl RemoteSession {
     /// Run an `scp` argv (see [`crate::remote::scp_argv`]) through the same
     /// liveness rules as [`exec`](Self::exec).
     pub fn scp(&self, argv: &[OsString]) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1070,6 +1186,7 @@ impl RemoteSession {
         remote_cmd: &[u8],
         cancel: &AtomicBool,
     ) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1087,6 +1204,7 @@ impl RemoteSession {
         remote_cmd: &[u8],
         cancel: &AtomicBool,
     ) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1107,6 +1225,7 @@ impl RemoteSession {
         limit: Duration,
         cancel: &AtomicBool,
     ) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1122,6 +1241,7 @@ impl RemoteSession {
         argv: &[OsString],
         cancel: &AtomicBool,
     ) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1148,6 +1268,7 @@ impl RemoteSession {
         to: &[OsString],
         cancel: &AtomicBool,
     ) -> Result<(CmdOutput, CmdOutput), SessionError> {
+        self.needs_sh()?;
         if !self.is_alive() {
             return Err(SessionError::Disconnected);
         }
@@ -1162,6 +1283,17 @@ impl RemoteSession {
 
     /// Reconnect check: is the master alive again? Flips `alive` accordingly.
     pub fn revive(&self) -> bool {
+        if let Some(side) = &self.sftp {
+            // over the master when there is one, else a login of its own:
+            // opening it is the check
+            let opened = self.cmd.open_sftp(&sftp_argv(&self.target), CMD_TIMEOUT);
+            let up = opened.is_ok();
+            if let Ok(conn) = opened {
+                *side.conn.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(conn);
+            }
+            self.set_alive(up);
+            return up;
+        }
         let up = master_alive(&*self.cmd, &self.target);
         self.set_alive(up);
         up
@@ -1169,6 +1301,11 @@ impl RemoteSession {
 
     /// List `dir` on the remote host (blocking; run on a worker).
     pub fn list(&self, dir: &Path, show_hidden: bool) -> Listing {
+        if self.is_sftp() {
+            let (entries, skipped) = sftp_panel::list(self, dir, show_hidden)?;
+            let items = entries.iter().map(RemoteEntry::to_entry).collect();
+            return Ok((finish_listing(dir, items), skipped));
+        }
         let bytes = remote_bytes(dir.as_os_str());
         let out = self
             .exec(&list_cmd(&self.os, &bytes, show_hidden))
@@ -1690,37 +1827,126 @@ pub struct Established {
     pub start: PathBuf,
 }
 
+/// Why there is no panel, and whether the login had gone through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoPanel {
+    pub why: String,
+    pub logged_in: bool,
+}
+
 /// With the master up: detect the remote OS and local scp mode, resolve the
-/// start directory. Blocking; run on a worker.
+/// start directory; a server without `sh` is opened over SFTP. Blocking;
+/// run on a worker.
 pub fn establish(
     cmd: &Arc<dyn Cmd>,
     name: &str,
     target: SshTarget,
     start_path: Option<&str>,
 ) -> Result<Established, String> {
+    establish_told(cmd, name, target, start_path).map_err(|no| no.why)
+}
+
+/// [`establish`], telling how far it came.
+pub fn establish_told(
+    cmd: &Arc<dyn Cmd>,
+    name: &str,
+    target: SshTarget,
+    start_path: Option<&str>,
+) -> Result<Established, NoPanel> {
     let uname = cmd.run(&exec_argv(&target, b"uname -s"));
+    let not_in = |why| NoPanel {
+        why,
+        logged_in: false,
+    };
+    let later = |why| NoPanel {
+        why,
+        logged_in: true,
+    };
     match uname.code {
-        Some(0) => {}
         Some(255) => {
-            return Err(first_line(
+            return Err(not_in(first_line(
                 &uname.stderr,
                 &crate::tr!("ssh 연결 실패", "ssh connection failed"),
-            ));
-        }
-        Some(c) => {
-            return Err(first_line(
-                &uname.stderr,
-                &crate::tr!("uname 실패 (종료 코드 {c})", "uname failed (exit code {c})"),
-            ));
+            )));
         }
         None => {
-            return Err(first_line(
+            return Err(not_in(first_line(
                 &uname.stderr,
                 &crate::tr!("ssh 실행 실패", "Failed to run ssh"),
-            ));
+            )));
         }
+        Some(_) => {}
     }
-    let os = parse_uname(&String::from_utf8_lossy(&uname.stdout));
+    if !sftp_panel::speaks_shell(uname.code, &uname.stdout) {
+        return establish_sftp(cmd, name, target, start_path).map_err(later);
+    }
+    establish_sh(cmd, name, target, start_path, &uname.stdout).map_err(later)
+}
+
+/// The same for a server without `sh`.
+fn establish_sftp(
+    cmd: &Arc<dyn Cmd>,
+    name: &str,
+    target: SshTarget,
+    start_path: Option<&str>,
+) -> Result<Established, String> {
+    let off = |e: SftpError| {
+        let said = crate::i18n::t(
+            "이 서버에는 sh가 없고 SFTP도 꺼져 있음",
+            "This server has no sh, and SFTP is off",
+        );
+        match e {
+            // ssh's own words (only what is UTF-8 is kept)
+            SftpError::Disconnected(why) => format!("{said} · {why}"),
+            e => format!("{said} · {}", e.message()),
+        }
+    };
+    let never = AtomicBool::new(false);
+    let conn = cmd
+        .open_sftp(&sftp_argv(&target), CMD_TIMEOUT)
+        .map_err(off)?;
+    let home = conn.realpath(b".", &never).map_err(off)?;
+    let windows = sftp_panel::is_windows_home(&home);
+    let session = Arc::new(RemoteSession::new_sftp(
+        name.to_string(),
+        target,
+        Arc::clone(cmd),
+        conn,
+        windows,
+        home.clone(),
+    ));
+    let home = PathBuf::from(os_from_bytes(home));
+    let typed = match start_path.unwrap_or("") {
+        "" => "~",
+        p => p,
+    };
+    let at = sftp_panel::resolve(&session, &home, typed, false).map_err(|e| {
+        crate::tr!(
+            "시작 경로를 열 수 없음: {e}",
+            "Cannot open the start path: {e}"
+        )
+    })?;
+    if at.focus.is_some() {
+        return Err(crate::tr!(
+            "시작 경로를 열 수 없음",
+            "Cannot open the start path"
+        ));
+    }
+    Ok(Established {
+        session,
+        start: at.dir,
+    })
+}
+
+/// The same for a server with `sh`, whose `uname -s` said `uname`.
+fn establish_sh(
+    cmd: &Arc<dyn Cmd>,
+    name: &str,
+    target: SshTarget,
+    start_path: Option<&str>,
+    uname: &[u8],
+) -> Result<Established, String> {
+    let os = parse_uname(&String::from_utf8_lossy(uname));
     // `ssh -V` prints to stderr; failing to run it is not fatal (assume sftp).
     let v = cmd.run(&[OsString::from("ssh"), OsString::from("-V")]);
     let version = format!(

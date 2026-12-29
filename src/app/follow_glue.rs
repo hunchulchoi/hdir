@@ -42,6 +42,9 @@ impl App {
             ))
         } else {
             let session = loc.session().cloned();
+            if session.as_ref().is_some_and(|s| s.is_sftp()) {
+                return Err(crate::session::no_sh_msg());
+            }
             self.current_file()
                 .map(|p| (session, p))
                 .ok_or(crate::i18n::t(

@@ -119,6 +119,9 @@ impl App {
         }
         // "~" stands for the remote home; `~/x` becomes `~/x` again.
         match cmdline::parse_cd(cmd, Some(Path::new("~"))) {
+            None if session.is_sftp() => {
+                self.status = Some(crate::session::no_sh_msg().into());
+            }
             None => {
                 self.pending_shell = Some(ShellJob {
                     cmd: Some(cmd.to_string()),
