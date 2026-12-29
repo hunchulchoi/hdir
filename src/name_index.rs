@@ -626,6 +626,8 @@ mod tests {
         for (all, some) in [("*'*", "*'a*"), ("*_%*", "*_1*"), ("^", "가")] {
             assert!(asks_for_all(all) && !asks_for_all(some), "{all} {some}");
         }
+        // (the others have no wildcard for it)
+        assert_eq!(names_something(&Matcher::new("'")), !cfg!(windows));
     }
 
     /// The questions in what Windows PowerShell is given.
