@@ -83,6 +83,7 @@ impl App {
             | self.tick_cleanup()
             | self.tick_purge_offer()
             | self.tick_update()
+            | self.tick_offline_offer()
             | self.tick_hints()
             | self.tick_shell()
             | self.tick_drop()
@@ -727,6 +728,7 @@ impl App {
                 let mask_changed = self.settings.mask_env != settings.mask_env;
                 let pictures_changed = self.settings.image_preview != settings.image_preview;
                 self.settings = *settings;
+                self.keep_offline_over_reload();
                 if mask_changed || pictures_changed {
                     self.preview.cache.clear();
                     self.preview.shown = None;

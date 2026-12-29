@@ -138,7 +138,10 @@ impl App {
                 self.press_key(KeyEvent::from(KeyCode::Enter));
                 match &mut self.dialog {
                     // passed over: none of its buttons stays chosen for Enter
-                    Some((dialog, PendingAction::NewVersion(_))) => {
+                    Some((
+                        dialog,
+                        PendingAction::NewVersion(_) | PendingAction::OfflineMode(_),
+                    )) => {
                         dialog.choose(before, of);
                     }
                     Some((dialog, _)) => dialog.refused(before, of),

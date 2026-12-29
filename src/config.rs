@@ -1449,6 +1449,14 @@ pub fn warning_summary(warnings: &[String]) -> Option<String> {
     })
 }
 
+/// Put `new` in the place of `old`, with the comment and the spaces beside it.
+/// Not with `insert`: that also writes the key anew, and the comment above it
+/// is gone.
+fn replace_value(old: &mut toml_edit::Value, mut new: toml_edit::Value) {
+    *new.decor_mut() = old.decor().clone();
+    *old = new;
+}
+
 /// Set `theme.<key> = "<name>"` in `text` with `toml_edit`, so comments,
 /// formatting, multiline strings and every other key are left as they are.
 /// Works for a `[theme]` table, dotted keys and an inline table; a missing
@@ -1484,15 +1492,13 @@ pub fn set_theme_in_text(text: &str, key: &str, name: &str) -> Result<String, St
         doc.insert("theme", Item::Table(table));
     }
     let item = doc.entry("theme").or_insert(Item::None);
-    // Keep the existing value's trailing comment/whitespace when replacing.
     fn set(t: &mut dyn toml_edit::TableLike, key: &str, name: &str) {
-        let mut v = value(name);
-        if let Some(old) = t.get(key).and_then(Item::as_value)
-            && let Some(nv) = v.as_value_mut()
-        {
-            *nv.decor_mut() = old.decor().clone();
+        match t.get_mut(key).and_then(Item::as_value_mut) {
+            Some(old) => replace_value(old, name.into()),
+            None => {
+                t.insert(key, value(name));
+            }
         }
-        t.insert(key, v);
     }
     match item.as_table_like_mut() {
         Some(t) => set(t, key, name),
@@ -1951,30 +1957,91 @@ fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<
 /// Persist `theme.<mode> = name` into `<dir>/config.toml` (created if missing;
 /// a symlinked file is edited in place at its target).
 pub fn save_theme(dir: &Path, mode: Mode, name: &str) -> Result<(), String> {
-    let path = config_file(dir);
-    let real = real_config_path(&path)?;
-    let existing = match std::fs::read_to_string(&real) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(crate::tr!(
-                "{} 읽기 실패: {e}",
-                "could not read {}: {e}",
-                real.display()
-            ));
-        }
+    save_setting(dir, |text| set_theme_in_text(text, mode.key(), name))
+}
+
+/// Persist `offline_mode = true` as [`save_theme`] does a theme.
+pub fn save_offline(dir: &Path) -> Result<(), String> {
+    save_setting(dir, set_offline_in_text)
+}
+
+/// `text` of a config.toml with the offline mode on, everything else in it as
+/// it was.
+fn set_offline_in_text(text: &str) -> Result<String, String> {
+    let bare = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let doc = toml_edit::Document::parse(bare).map_err(|e| {
+        crate::tr!(
+            "config.toml을 해석할 수 없음: {}",
+            "config.toml cannot be parsed: {}",
+            e.message()
+        )
+    })?;
+    let bom = &text[..text.len() - bare.len()];
+    let Some(old) = doc.get("offline_mode") else {
+        // above everything, so that it is in no table
+        let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let gap = if bare.is_empty() { "" } else { end };
+        return Ok(format!("{bom}offline_mode = true{end}{gap}{bare}"));
     };
-    let updated = set_theme_in_text(&existing, mode.key(), name)?;
-    if let Some(parent) = real.parent() {
-        make_dir(parent).map_err(|e| {
-            crate::tr!(
-                "{} 생성 실패: {e}",
-                "could not create {}: {e}",
-                parent.display()
-            )
-        })?;
+    if old.as_bool() == Some(true) {
+        return Ok(text.into());
     }
-    write_atomic(&real, &updated)
+    let Some(at) = old.as_value().and_then(|v| v.span()) else {
+        return Err(crate::i18n::t(
+            "config.toml의 offline_mode가 값이 아님",
+            "offline_mode in config.toml is not a value",
+        )
+        .into());
+    };
+    Ok(format!("{bom}{}true{}", &bare[..at.start], &bare[at.end..]))
+}
+
+/// One write of config.toml by this program at a time: each reads the file,
+/// changes its own line and writes all of it.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// So often is a config.toml read anew that another program wrote meanwhile.
+const SAVE_TRIES: usize = 5;
+
+/// Write what `change` makes of the text of `<dir>/config.toml`. What an
+/// editor or another hdir saves in between is not overwritten: `change` is
+/// asked again with that.
+fn save_setting(dir: &Path, change: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
+    let _alone = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = config_file(dir);
+    // `None`: there is no file
+    let read = |real: &Path| match std::fs::read_to_string(real) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::tr!(
+            "{} 읽기 실패: {e}",
+            "could not read {}: {e}",
+            real.display()
+        )),
+    };
+    for _ in 0..SAVE_TRIES {
+        let real = real_config_path(&path)?;
+        let existing = read(&real)?;
+        let updated = change(existing.as_deref().unwrap_or_default())?;
+        if let Some(parent) = real.parent() {
+            make_dir(parent).map_err(|e| {
+                crate::tr!(
+                    "{} 생성 실패: {e}",
+                    "could not create {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let still = || read(&real).is_ok_and(|now| now == existing);
+        if write_atomic_bytes_if(&real, updated.as_bytes(), still)? {
+            return Ok(());
+        }
+    }
+    Err(crate::tr!(
+        "{}: 다른 프로그램이 계속 고치고 있어 저장하지 못함",
+        "{} was not saved: another program keeps changing it",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -2567,6 +2634,136 @@ cmd = "x {}"
             assert!(!s.warnings.is_empty(), "{text}");
             assert_eq!(s.failure_log, on, "{text}");
         }
+    }
+
+    #[test]
+    fn a_new_theme_leaves_the_comment_above_it() {
+        for (before, after) in [
+            (
+                "[theme]\n# 밝은 곳\nclassic  = \"dark\" # 밤\n# 개발\ndev = \"dark\"\n",
+                "[theme]\n# 밝은 곳\nclassic  = \"light\" # 밤\n# 개발\ndev = \"dark\"\n",
+            ),
+            (
+                "# 테마\ntheme.classic = \"dark\"\n",
+                "# 테마\ntheme.classic = \"light\"\n",
+            ),
+        ] {
+            assert_eq!(
+                set_theme_in_text(before, "classic", "light").unwrap(),
+                after
+            );
+        }
+    }
+
+    #[test]
+    fn turning_the_offline_mode_on_leaves_the_rest_of_the_file() {
+        for (before, after) in [
+            ("", "offline_mode = true\n"),
+            (
+                "# mine\n[theme]\ndev = \"dark\" # so\n",
+                "offline_mode = true\n\n# mine\n[theme]\ndev = \"dark\" # so\n",
+            ),
+            (
+                "lang = \"ko\"\n# offline_mode = false\n",
+                "offline_mode = true\n\nlang = \"ko\"\n# offline_mode = false\n",
+            ),
+            (
+                "# 폐쇄망\nlang = \"ko\"\noffline_mode   =  false  # 집\n\n[ui]\n",
+                "# 폐쇄망\nlang = \"ko\"\noffline_mode   =  true  # 집\n\n[ui]\n",
+            ),
+            (
+                "lang = \"ko\"\n\n# 폐쇄망: true\noffline_mode = false\n",
+                "lang = \"ko\"\n\n# 폐쇄망: true\noffline_mode = true\n",
+            ),
+            ("offline_mode = \"no\"\n", "offline_mode = true\n"),
+            ("offline_mode = true", "offline_mode = true"),
+            // the one of a table is another
+            (
+                "[x]\r\noffline_mode = false\r\n",
+                "offline_mode = true\r\n\r\n[x]\r\noffline_mode = false\r\n",
+            ),
+            (
+                "\u{FEFF}lang = \"ko\"\r\noffline_mode = false\r\n",
+                "\u{FEFF}lang = \"ko\"\r\noffline_mode = true\r\n",
+            ),
+            // two kinds of line ends
+            (
+                "a = 1\r\noffline_mode = false\nb = 2\n",
+                "a = 1\r\noffline_mode = true\nb = 2\n",
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            write_cfg(d.path(), before);
+            save_offline(d.path()).unwrap();
+            let text = fs::read_to_string(config_file(d.path())).unwrap();
+            assert_eq!(text, after);
+            assert!(load_settings(Some(d.path())).offline, "{before:?}");
+        }
+        // no file yet, nor the folder
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("새 폴더");
+        save_offline(&dir).unwrap();
+        assert!(load_settings(Some(&dir)).offline);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_edited_is_left_alone() {
+        let utf16: Vec<u8> = ("\u{FEFF}lang = \"ko\"\r\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for before in [&b"[ui\n"[..], &b"[offline_mode]\nx = 1\n"[..], &utf16[..]] {
+            let d = tempfile::tempdir().unwrap();
+            fs::write(config_file(d.path()), before).unwrap();
+            assert!(save_offline(d.path()).is_err());
+            assert_eq!(fs::read(config_file(d.path())).unwrap(), before);
+        }
+    }
+
+    /// An editor that saves between our reading and our writing.
+    #[test]
+    fn what_another_program_saves_meanwhile_is_kept() {
+        for (before, meanwhile) in [
+            (Some("lang = \"ko\"\n"), "lang = \"en\"\n# 새 줄\n"),
+            (None, "# 새 파일\n"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            if let Some(before) = before {
+                write_cfg(d.path(), before);
+            }
+            let asked = std::cell::Cell::new(0);
+            save_setting(d.path(), |text| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 {
+                    write_cfg(d.path(), meanwhile);
+                }
+                set_offline_in_text(text)
+            })
+            .unwrap();
+            assert_eq!(asked.get(), 2);
+            assert_eq!(
+                fs::read_to_string(config_file(d.path())).unwrap(),
+                format!("offline_mode = true\n\n{meanwhile}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_that_keeps_changing_is_given_up_and_left_as_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let asked = std::cell::Cell::new(0);
+        let saved = save_setting(d.path(), |text| {
+            asked.set(asked.get() + 1);
+            write_cfg(d.path(), &format!("# {}\n", asked.get()));
+            set_offline_in_text(text)
+        });
+        assert!(saved.is_err());
+        assert_eq!(asked.get(), SAVE_TRIES);
+        let left: Vec<_> = fs::read_dir(d.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file stays: {left:?}");
+        assert_eq!(
+            fs::read_to_string(config_file(d.path())).unwrap(),
+            format!("# {SAVE_TRIES}\n")
+        );
     }
 
     /// Read wrongly, it must not send anything out of a closed network.

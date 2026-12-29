@@ -264,6 +264,8 @@ pub enum PendingAction {
     /// The window that tells of a new version by itself: the commands (none
     /// where they cannot run from here), later, or never.
     NewVersion(update_glue::NewVersion),
+    /// Whether this computer is to be in the offline mode (HDIR-491).
+    OfflineMode(update_glue::Unasked),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// The folder to unpack `archives` into (one), or below (several).
@@ -2294,6 +2296,7 @@ pub struct App {
     /// The new version check (HDIR-268); `None` until real start-up turns
     /// it on ([`App::enable_update_check`]), so tests never have one.
     update: Option<Box<update_glue::Updates>>,
+    offline_offer: offline_offer_glue::OfflineOffer,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
     /// Commands on packages for the terminal (HDIR-340).
@@ -3001,6 +3004,7 @@ impl App {
             clipboard_read: crate::clipboard::read_text,
             pending_run: None,
             update: None,
+            offline_offer: Default::default(),
             pending_update: None,
             pending_packages: None,
             packages_pasted: None,
@@ -3629,6 +3633,7 @@ mod menu_glue;
 mod monitor_glue;
 mod mouse_glue;
 mod new_name_glue;
+mod offline_offer_glue;
 mod open_glue;
 mod open_in_glue;
 mod pack_glue;
