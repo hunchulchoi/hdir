@@ -1664,6 +1664,8 @@ User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.js
 
 인터넷이 없거나 나가면 안 되는 곳에서는 `config.toml`의 맨 위(표 `[...]`보다 앞)에 `offline_mode = true`를 적으세요. 상태 줄의 버전 옆에 `오프라인`이 나옵니다.
 
+hdir이 스스로 하는 새 버전 확인이 연달아 2번 아무 데도 연결되지 못하면(1분 안의 실패는 한 번으로 셉니다) 오프라인 모드를 켤지 묻습니다. 기본은 아니오입니다. 예를 고르면 바로 켜지고 `config.toml`에 이 줄을 써 줍니다(다른 줄과 주석은 그대로). 아니오를 고르면 인터넷에 다시 연결되고 30일이 지날 때까지 묻지 않습니다. 서버가 답한 오류와 인증서 오류는 세지 않습니다. `[update]`의 `notify = "status"`이면 창 대신 상태 줄에 켜는 방법만 알립니다.
+
 - **하지 않는 일**: 새 버전 확인(시작할 때, 6시간마다, 직접 고를 때)과 업데이트, brew의 취약점 확인(`A`, OSV.dev에 물음. 전에 허락했어도 보내지 않음), Windows의 winget(Microsoft 서버에만 물음. npm이 있으면 패키지 창은 npm으로 열림), npm의 공개 저장소(`npmjs.org`, `yarnpkg.com`, GitHub·GitLab Packages처럼 알려진 곳)나 알 수 없는 저장소에 가는 새 버전 확인·검색·설치·업그레이드(목록은 그대로 보임. 그 밖의 주소는 사내 저장소로 보고 그대로 씀), pipx와 uv의 설치·업그레이드(1.5보다 오래된 pipx는 목록과 삭제도), 도움말의 F3(GitHub의 README. 내장 README는 F2로 볼 수 있음). 고르면 이유를 말합니다.
 - **그대로 하는 일**: SSH 서버 패널과 연결 점검, git의 fetch·pull·push, 네트워크 드라이브, Docker, apt와 dnf(설정된 저장소에 묻습니다. 사내 미러를 쓰면 그 미러). brew의 목록은 이 컴퓨터에 있는 자료로 읽습니다. 그 자료가 아직 없으면 brew가 받으러 가니, 사내 미러를 환경 변수 `HOMEBREW_API_DOMAIN`에 적어 두세요.
 - hdir이 직접 묻는 일만 막습니다. `:`나 셸에서 실행한 명령, 확장자에 연결한 프로그램, 외부 미리보기(`[[preview]]`), 패키지 창에서 확인한 뒤 실행하는 `brew upgrade` 같은 명령은 각자의 설정대로 나갑니다.
@@ -1673,6 +1675,8 @@ User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.js
 ### Offline mode (closed networks)
 
 Where there is no internet, or nothing may go out, write `offline_mode = true` at the top of `config.toml`, before any `[table]`. The status row then says `offline` beside the version.
+
+When the check for a new version that hdir makes by itself reaches nobody twice in a row (failures within a minute are one), it asks whether to turn the offline mode on. No is the default. Yes turns it on at once and writes this line into `config.toml`, leaving your other lines and comments as they are. After a no it does not ask again until the internet was reached and 30 days have passed. An error the server answers with and a refused certificate do not count. With `notify = "status"` in `[update]` there is no window: the status line says how to turn it on.
 
 - **Not done**: looking for a new version (at the start, every 6 hours, or by hand) and updating; brew's vulnerability check (`A` asks OSV.dev; nothing is sent even if it was allowed before); winget on Windows (it only asks Microsoft's servers; with npm there the packages window opens on that); checks for newer versions, searches, installs and upgrades of npm at a known public registry (`npmjs.org`, `yarnpkg.com`, GitHub and GitLab packages and the like) or one that is not known (the list still shows; any other address counts as a registry of your own and is used as ever); installs and upgrades of pipx and uv (of a pipx older than 1.5 also the list and removing); F3 in the help (the README on GitHub; F2 shows the built-in one). Choosing one of them says why.
 - **Done as ever**: server panels over SSH and the check of a connection, git fetch, pull and push, network drives, Docker, apt and dnf (they ask the repositories they are set up with, such as a mirror of your own). brew reads its list from the data on this computer; without any yet brew goes to fetch it, so set the environment variable `HOMEBREW_API_DOMAIN` to a mirror of your own.

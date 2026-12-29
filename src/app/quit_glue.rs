@@ -121,7 +121,7 @@ fn task_name(kind: &BgKind) -> &'static str {
             t("이름 일괄 변경", "Batch rename")
         }
         BgKind::RemoteDelete { .. } => t("원격 삭제", "Delete on the server"),
-        BgKind::ThemeSave { .. } => t("설정 저장", "Saving the settings"),
+        BgKind::ThemeSave { .. } | BgKind::OfflineSave => t("설정 저장", "Saving the settings"),
         BgKind::ThemeImport { .. } => t("테마 가져오기", "Importing theme"),
         BgKind::TrashRestore { .. } => t("휴지통 복원", "Restore from trash"),
         BgKind::TrashPurge { .. } => t("휴지통 비우기", "Emptying the trash"),

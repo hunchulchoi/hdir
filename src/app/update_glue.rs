@@ -22,34 +22,50 @@ pub struct NewVersion {
     version: Version,
     /// The first button, where the commands can run from here.
     job: Option<UpdateJob>,
-    /// No key but Esc is an answer before this ([`App::mono_ms`]).
-    ready: u64,
+    pub(super) guard: Unasked,
 }
 
 impl NewVersion {
     pub(super) fn runs(&self) -> bool {
         self.job.is_some()
     }
+}
+
+/// The letters of the buttons about a new version.
+pub(super) const LETTERS: &str = "uls";
+
+/// When a window that comes by itself takes an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unasked {
+    /// No key but Esc is an answer before this ([`App::mono_ms`]).
+    ready: u64,
+}
+
+impl Unasked {
+    pub(super) fn new(now: u64) -> Unasked {
+        let ready = now.saturating_add(dialog::ALIAS_SETTLE_MS);
+        Unasked { ready }
+    }
 
     /// Whether `key` may answer. Nobody asked for this window, so what is
     /// being typed, pasted or held when it comes was meant for something
     /// else: it is passed over until the keys stop.
-    pub(super) fn takes(&mut self, key: &KeyEvent, now: u64, burst: bool) -> bool {
+    pub(super) fn takes(&mut self, key: &KeyEvent, now: u64, burst: bool, letters: &str) -> bool {
         if key.code == KeyCode::Esc || key.kind == KeyEventKind::Release {
             return true;
         }
         let taken = !burst && key.kind == KeyEventKind::Press && now >= self.ready;
-        let typed = matches!(key.code, KeyCode::Char(_)) && !Self::answers(key);
+        let typed = matches!(key.code, KeyCode::Char(_)) && !Self::answers(key, letters);
         if !taken || typed {
             self.ready = self.ready.max(now.saturating_add(dialog::SETTLE_MS));
         }
         taken
     }
 
-    pub(super) fn answers(key: &KeyEvent) -> bool {
+    pub(super) fn answers(key: &KeyEvent, letters: &str) -> bool {
         match key.code {
             KeyCode::Enter => true,
-            KeyCode::Char(c) => "uls".contains(c.to_ascii_lowercase()),
+            KeyCode::Char(c) => letters.contains(c.to_ascii_lowercase()),
             _ => false,
         }
     }
@@ -81,7 +97,7 @@ struct Offer {
 const IDLE: Duration = Duration::from_secs(2);
 
 pub(super) struct Updates {
-    env: Arc<Env>,
+    pub(super) env: Arc<Env>,
     /// The check under way.
     rx: Option<mpsc::Receiver<Report>>,
     /// Unix seconds of the next check; `None`: now, `u64::MAX`: never.
@@ -174,7 +190,7 @@ impl App {
         tx
     }
 
-    fn unix_now(&self) -> u64 {
+    pub(super) fn unix_now(&self) -> u64 {
         u64::try_from(crate::clock::unix_secs((self.clock)())).unwrap_or(0)
     }
 
@@ -303,6 +319,15 @@ impl App {
         } else if report.ok && !report.skipped {
             u.known = None;
         }
+        let by_hand = u.asked.is_some();
+        if report.ok {
+            self.withdraw_offline_offer();
+        } else if !by_hand {
+            self.offer_offline_mode(report.offer_offline);
+        }
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
         let Some(keys) = u.asked.take() else {
             return;
         };
@@ -411,7 +436,7 @@ impl App {
         let new = NewVersion {
             version,
             job: offer.job,
-            ready: self.mono_ms().saturating_add(dialog::ALIAS_SETTLE_MS),
+            guard: Unasked::new(self.mono_ms()),
         };
         self.dialog = Some((dialog, PendingAction::NewVersion(new)));
         true

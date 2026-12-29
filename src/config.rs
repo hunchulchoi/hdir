@@ -1449,6 +1449,14 @@ pub fn warning_summary(warnings: &[String]) -> Option<String> {
     })
 }
 
+/// Put `new` in the place of `old`, with the comment and the spaces beside it.
+/// Not with `insert`: that also writes the key anew, and the comment above it
+/// is gone.
+fn replace_value(old: &mut toml_edit::Value, mut new: toml_edit::Value) {
+    *new.decor_mut() = old.decor().clone();
+    *old = new;
+}
+
 /// Set `theme.<key> = "<name>"` in `text` with `toml_edit`, so comments,
 /// formatting, multiline strings and every other key are left as they are.
 /// Works for a `[theme]` table, dotted keys and an inline table; a missing
@@ -1484,15 +1492,13 @@ pub fn set_theme_in_text(text: &str, key: &str, name: &str) -> Result<String, St
         doc.insert("theme", Item::Table(table));
     }
     let item = doc.entry("theme").or_insert(Item::None);
-    // Keep the existing value's trailing comment/whitespace when replacing.
     fn set(t: &mut dyn toml_edit::TableLike, key: &str, name: &str) {
-        let mut v = value(name);
-        if let Some(old) = t.get(key).and_then(Item::as_value)
-            && let Some(nv) = v.as_value_mut()
-        {
-            *nv.decor_mut() = old.decor().clone();
+        match t.get_mut(key).and_then(Item::as_value_mut) {
+            Some(old) => replace_value(old, name.into()),
+            None => {
+                t.insert(key, value(name));
+            }
         }
-        t.insert(key, v);
     }
     match item.as_table_like_mut() {
         Some(t) => set(t, key, name),
@@ -1951,6 +1957,55 @@ fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<
 /// Persist `theme.<mode> = name` into `<dir>/config.toml` (created if missing;
 /// a symlinked file is edited in place at its target).
 pub fn save_theme(dir: &Path, mode: Mode, name: &str) -> Result<(), String> {
+    save_setting(dir, |text| set_theme_in_text(text, mode.key(), name))
+}
+
+/// Persist `offline_mode = true` as [`save_theme`] does a theme.
+pub fn save_offline(dir: &Path) -> Result<(), String> {
+    save_setting(dir, set_offline_in_text)
+}
+
+/// `text` of a config.toml with the offline mode on, everything else in it as
+/// it was.
+fn set_offline_in_text(text: &str) -> Result<String, String> {
+    let bare = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut doc: toml_edit::DocumentMut = bare.parse().map_err(|e: toml_edit::TomlError| {
+        crate::tr!(
+            "config.toml을 해석할 수 없음: {}",
+            "config.toml cannot be parsed: {}",
+            e.message()
+        )
+    })?;
+    let bom = &text[..text.len() - bare.len()];
+    let crlf = text.contains("\r\n");
+    let Some(old) = doc.get_mut("offline_mode") else {
+        // above everything, so that it is in no table
+        let end = if crlf { "\r\n" } else { "\n" };
+        let gap = if bare.is_empty() { "" } else { end };
+        return Ok(format!("{bom}offline_mode = true{end}{gap}{bare}"));
+    };
+    if old.as_bool() == Some(true) {
+        return Ok(text.into());
+    }
+    let Some(old) = old.as_value_mut() else {
+        return Err(crate::i18n::t(
+            "config.toml의 offline_mode가 값이 아님",
+            "offline_mode in config.toml is not a value",
+        )
+        .into());
+    };
+    replace_value(old, true.into());
+    let mut out = doc.to_string();
+    if crlf {
+        out = out.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok(format!("{bom}{out}"))
+}
+
+fn save_setting(
+    dir: &Path,
+    change: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
     let path = config_file(dir);
     let real = real_config_path(&path)?;
     let existing = match std::fs::read_to_string(&real) {
@@ -1964,7 +2019,7 @@ pub fn save_theme(dir: &Path, mode: Mode, name: &str) -> Result<(), String> {
             ));
         }
     };
-    let updated = set_theme_in_text(&existing, mode.key(), name)?;
+    let updated = change(&existing)?;
     if let Some(parent) = real.parent() {
         make_dir(parent).map_err(|e| {
             crate::tr!(
@@ -2570,6 +2625,84 @@ cmd = "x {}"
     }
 
     /// Read wrongly, it must not send anything out of a closed network.
+    #[test]
+    fn a_new_theme_leaves_the_comment_above_it() {
+        for (before, after) in [
+            (
+                "[theme]\n# 밝은 곳\nclassic  = \"dark\" # 밤\n# 개발\ndev = \"dark\"\n",
+                "[theme]\n# 밝은 곳\nclassic  = \"light\" # 밤\n# 개발\ndev = \"dark\"\n",
+            ),
+            (
+                "# 테마\ntheme.classic = \"dark\"\n",
+                "# 테마\ntheme.classic = \"light\"\n",
+            ),
+        ] {
+            assert_eq!(
+                set_theme_in_text(before, "classic", "light").unwrap(),
+                after
+            );
+        }
+    }
+
+    #[test]
+    fn turning_the_offline_mode_on_leaves_the_rest_of_the_file() {
+        for (before, after) in [
+            ("", "offline_mode = true\n"),
+            (
+                "# mine\n[theme]\ndev = \"dark\" # so\n",
+                "offline_mode = true\n\n# mine\n[theme]\ndev = \"dark\" # so\n",
+            ),
+            (
+                "lang = \"ko\"\n# offline_mode = false\n",
+                "offline_mode = true\n\nlang = \"ko\"\n# offline_mode = false\n",
+            ),
+            (
+                "# 폐쇄망\nlang = \"ko\"\noffline_mode   =  false  # 집\n\n[ui]\n",
+                "# 폐쇄망\nlang = \"ko\"\noffline_mode   =  true  # 집\n\n[ui]\n",
+            ),
+            (
+                "lang = \"ko\"\n\n# 폐쇄망: true\noffline_mode = false\n",
+                "lang = \"ko\"\n\n# 폐쇄망: true\noffline_mode = true\n",
+            ),
+            ("offline_mode = \"no\"\n", "offline_mode = true\n"),
+            ("offline_mode = true", "offline_mode = true"),
+            // the one of a table is another
+            (
+                "[x]\r\noffline_mode = false\r\n",
+                "offline_mode = true\r\n\r\n[x]\r\noffline_mode = false\r\n",
+            ),
+            (
+                "\u{FEFF}lang = \"ko\"\r\noffline_mode = false\r\n",
+                "\u{FEFF}lang = \"ko\"\r\noffline_mode = true\r\n",
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            write_cfg(d.path(), before);
+            save_offline(d.path()).unwrap();
+            let text = fs::read_to_string(config_file(d.path())).unwrap();
+            assert_eq!(text, after);
+            assert!(load_settings(Some(d.path())).offline, "{before:?}");
+        }
+        // no file yet, nor the folder
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("새 폴더");
+        save_offline(&dir).unwrap();
+        assert!(load_settings(Some(&dir)).offline);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_edited_is_left_alone() {
+        let utf16: Vec<u8> = ("\u{FEFF}lang = \"ko\"\r\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for before in [&b"[ui\n"[..], &b"[offline_mode]\nx = 1\n"[..], &utf16[..]] {
+            let d = tempfile::tempdir().unwrap();
+            fs::write(config_file(d.path()), before).unwrap();
+            assert!(save_offline(d.path()).is_err());
+            assert_eq!(fs::read(config_file(d.path())).unwrap(), before);
+        }
+    }
+
     #[test]
     fn offline_mode_is_off_until_set_and_a_doubtful_one_is_on() {
         let tmp = tempfile::tempdir().unwrap();

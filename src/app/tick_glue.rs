@@ -83,6 +83,7 @@ impl App {
             | self.tick_cleanup()
             | self.tick_purge_offer()
             | self.tick_update()
+            | self.tick_offline_offer()
             | self.tick_hints()
             | self.tick_shell()
             | self.tick_drop()
@@ -808,6 +809,9 @@ impl App {
                     ),
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
+            }
+            (BgKind::OfflineSave, Some(BgResult::OfflineSaved(res))) => {
+                self.offline_mode_saved(res);
             }
             (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
                 Ok((imported, first_name)) => {
