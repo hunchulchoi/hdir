@@ -539,6 +539,11 @@ impl WikiWriteError {
     }
 }
 
+/// Quote a path as POSIX shell single-quoted bytes for remote `sh` commands.
+pub fn sh_quote_path(path: &Path) -> Vec<u8> {
+    quote_remote_wiki_dir(&remote_bytes(path.as_os_str()))
+}
+
 /// Administrator setup command shown when a server's `wiki_dir` does not exist
 /// yet (servers never auto-create `wiki_dir`).
 pub fn admin_mkdir_hint(wiki_dir: &Path) -> String {
@@ -594,11 +599,15 @@ pub fn create_wiki_draft(slug: &str, bytes: &[u8]) -> Result<(PathBuf, PathBuf),
 
 /// Same as [`create_wiki_draft`] rooted in `base_dir` (used by tests so they
 /// never write into the real system temp folder).
+/// When run as root in a user-owned folder (e.g. under user's `$HOME` or
+/// `$TMPDIR`), hands ownership of both the draft directory and file to the
+/// folder's owner via [`crate::platform::Heir`].
 pub fn create_wiki_draft_in(
     base_dir: &Path,
     slug: &str,
     bytes: &[u8],
 ) -> Result<(PathBuf, PathBuf), WikiWriteError> {
+    let heir = crate::platform::Heir::of(base_dir);
     let dir = tempfile::Builder::new()
         .prefix("hdir-wiki-")
         .tempdir_in(base_dir)
@@ -610,6 +619,8 @@ pub fn create_wiki_draft_in(
             .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
     }
     let dir_path = dir.keep();
+    #[cfg(unix)]
+    give_dir_to_heir(&dir_path, &heir);
     let safe_slug: String = slug
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -631,9 +642,30 @@ pub fn create_wiki_draft_in(
     let mut f = opts
         .open(&file_path)
         .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
+    heir.give(&f);
     f.write_all(bytes)
         .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
     Ok((dir_path, file_path))
+}
+
+#[cfg(unix)]
+fn give_dir_to_heir(dir: &Path, heir: &crate::platform::Heir) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(opened) = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    {
+        heir.give(&opened);
+    }
+}
+
+/// Pure ownership-inheritance rule for local wiki directories, pages, and
+/// drafts: when `euid == 0` inside a folder owned by a non-root user, hand
+/// created items to `(folder_uid, folder_gid)`.
+#[cfg(all(unix, test))]
+pub(crate) fn wiki_heir_for(euid: u32, folder_uid: u32, folder_gid: u32) -> Option<(u32, u32)> {
+    (euid == 0 && folder_uid != 0).then_some((folder_uid, folder_gid))
 }
 
 /// True when `part` is a reserved Windows device name (with or without an
@@ -1466,15 +1498,8 @@ pub fn ensure_default_local_wiki_dir(dir: &Path) -> Result<(), WikiWriteError> {
             .to_string(),
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
+            crate::platform::make_dirs(dir, true)
                 .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                    WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
-                })?;
-            }
             Ok(())
         }
         Err(e) => Err(WikiWriteError::Permission(crate::dialog::clean(
@@ -1685,9 +1710,12 @@ pub fn local_wiki_write(
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let heir = crate::platform::Heir::of(cur.parent().unwrap_or(&canon_root));
                 fs::create_dir(&cur).map_err(|e| {
                     WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
                 })?;
+                #[cfg(unix)]
+                give_dir_to_heir(&cur, &heir);
             }
             Err(e) => {
                 return Err(WikiWriteError::Permission(crate::dialog::clean(
@@ -1765,6 +1793,7 @@ pub fn local_wiki_write(
     }
 
     // Create private temp file in the same directory using `create_new(true)`.
+    let dir_heir = crate::platform::Heir::of(&actual_dir);
     let mut tmp_path = None;
     let pid = std::process::id();
     for attempt in 0..64u32 {
@@ -1778,6 +1807,7 @@ pub fn local_wiki_write(
         }
         match opts.open(&candidate) {
             Ok(mut f) => {
+                dir_heir.give(&f);
                 if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                     let _ = fs::remove_file(&candidate);
                     return Err(WikiWriteError::Other(crate::dialog::clean(&e.to_string())));

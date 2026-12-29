@@ -346,6 +346,27 @@ impl WikiIndex {
         self.entries.values()
     }
 
+    /// Insert or replace one entry in the in-memory index (after a successful save).
+    pub fn upsert(&mut self, entry: WikiEntry) {
+        if let Some(segments) = split_folder_segments(&entry.folder, self.windows) {
+            let key = folded_segments_key(&segments, self.names);
+            self.entries.insert(key, entry);
+        }
+    }
+
+    /// Remove the entry matching `rel_file` from the in-memory index (after a delete).
+    pub fn remove_rel(&mut self, rel_file: &Path) -> bool {
+        let key = self
+            .entries
+            .iter()
+            .find(|(_, e)| e.rel_file == rel_file)
+            .map(|(k, _)| k.clone());
+        match key {
+            Some(k) => self.entries.remove(&k).is_some(),
+            None => false,
+        }
+    }
+
     /// Resolve `cwd` to its exact wiki page, or else the nearest documented
     /// ancestor folder (including root `index.md`). O(depth), zero I/O.
     pub fn resolve(&self, cwd: &Path) -> Option<ResolvedWiki> {
