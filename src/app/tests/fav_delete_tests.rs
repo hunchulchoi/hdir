@@ -726,6 +726,8 @@ fn a_sudo_delete_warns_and_takes_out_only_what_it_deleted() {
     assert_eq!(e.on_disk(), left);
 }
 
+// (the fake ssh of these tests is Unix only)
+#[cfg(unix)]
 #[test]
 fn a_delete_on_a_server_leaves_the_local_favorites_alone() {
     let (_t, mut app, _f) = ssh_panels::env();
