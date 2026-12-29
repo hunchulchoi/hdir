@@ -5,19 +5,22 @@
 //! - UI thread never touches local disk or SSH; TOC scans and page reads run on
 //!   background workers and report via `mpsc`.
 //! - Every request/response carries [`WikiScopeKey`] (which includes the
-//!   monotonic `RemoteSession::id`) and `rel_file` (plus `generation`), so late
-//!   answers after switching servers, disconnecting, changing folders, or
-//!   reloading config can never attach to the wrong server or folder.
+//!   monotonic `RemoteSession::id`), `rel_file`, `generation`, and a per-read
+//!   `read_id`, so late answers after switching servers, disconnecting,
+//!   changing folders, reloading config, or superseding a read can never attach
+//!   to the wrong server/folder or clear a newer in-flight read.
+//! - Live scanner and reader OS threads are counted with `AtomicUsize` RAII
+//!   slots so stuck threads on a dead local network drive can never accumulate.
 //! - Remote reads are cancelled as soon as the active panel no longer wants
 //!   that page, and use a short per-command timeout (`WIKI_REMOTE_TIMEOUT`).
-//! - Cached pages refresh when re-entered after `DOC_TTL` (showing the old copy
-//!   until the new one arrives); TOCs refresh on Ctrl+R (`Action::Reload`) and
-//!   after `TOC_TTL`; failed reads are never cached permanently.
+//! - Failed TOC refreshes keep the last good index visible; failed/missing page
+//!   reads back off exponentially (10s -> 60s -> 300s) and reset on Ctrl+R or
+//!   when a TOC refresh changes the index.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -29,17 +32,42 @@ use crate::wiki_io::{ReadOutcome, ScanOutcome};
 
 /// Maximum cached wiki documents across scopes (LRU).
 const DOC_CACHE_CAP: usize = 32;
-/// Maximum concurrent wiki page-read workers in flight.
-const MAX_DOC_READERS: usize = 2;
+/// Maximum concurrent wiki TOC-scan worker threads alive at once.
+pub(crate) const MAX_SCAN_WORKERS: usize = 2;
+/// Maximum concurrent wiki page-read worker threads alive at once.
+pub(crate) const MAX_DOC_READERS: usize = 2;
 /// Re-read a cached page when its folder is entered and the copy is older than this.
 pub(crate) const DOC_TTL: Duration = Duration::from_secs(60);
-/// Re-scan a scope's TOC when it is older than this.
+/// Re-scan a scope's TOC when it is older than this (12 lists/hour while open).
 pub(crate) const TOC_TTL: Duration = Duration::from_secs(300);
-/// Short backoff after a failed page read while staying in the same folder.
-const FAIL_BACKOFF: Duration = Duration::from_secs(10);
 
 pub(crate) type LocalWikiScanner = Arc<dyn Fn(&Path) -> ScanOutcome + Send + Sync>;
 pub(crate) type LocalWikiReader = Arc<dyn Fn(&Path, &Path) -> ReadOutcome + Send + Sync>;
+
+/// RAII guard for one live background wiki worker thread. Lowered only when
+/// the worker thread itself exits (even if a local mount hangs).
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl WorkerSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Uniquely identifies a wiki backing directory and live session instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,6 +89,7 @@ pub(crate) enum ScopeState {
         index: WikiIndex,
         at: Instant,
         refreshing: Option<Arc<AtomicBool>>,
+        refresh_failed: Option<String>,
     },
     /// Kept for HDIR-497's wiki tool window to display why the TOC could not be
     /// read (e.g. Permission denied).
@@ -78,6 +107,32 @@ impl ScopeState {
             ScopeState::Ready { index, .. } => Some(index),
             _ => None,
         }
+    }
+
+    fn is_scanning(&self) -> bool {
+        matches!(
+            self,
+            ScopeState::Scanning { .. }
+                | ScopeState::Ready {
+                    refreshing: Some(_),
+                    ..
+                }
+                | ScopeState::Denied {
+                    refreshing: Some(_),
+                    ..
+                }
+        )
+    }
+
+    fn is_partial(&self) -> bool {
+        matches!(
+            self,
+            ScopeState::Ready {
+                index,
+                refresh_failed,
+                ..
+            } if index.truncated || index.scan_errors > 0 || refresh_failed.is_some()
+        )
     }
 
     fn cancel_in_flight(&self) {
@@ -102,6 +157,22 @@ struct CachedDoc {
     at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FailedRead {
+    at: Instant,
+    attempts: u32,
+}
+
+impl FailedRead {
+    fn backoff(&self) -> Duration {
+        match self.attempts {
+            0 | 1 => Duration::from_secs(10),
+            2 => Duration::from_secs(60),
+            _ => Duration::from_secs(300),
+        }
+    }
+}
+
 enum WikiMsg {
     Scanned {
         generation: u64,
@@ -110,6 +181,7 @@ enum WikiMsg {
     },
     Read {
         generation: u64,
+        read_id: u64,
         scope: WikiScopeKey,
         rel_file: PathBuf,
         outcome: ReadOutcome,
@@ -123,13 +195,16 @@ pub(crate) struct WikiState {
     /// tests via [`App::enable_wiki`].
     pub(crate) enabled: bool,
     generation: u64,
+    next_read_id: u64,
     tx: Sender<WikiMsg>,
     rx: Receiver<WikiMsg>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
-    pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), Arc<AtomicBool>>,
+    pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>)>,
+    pub(crate) live_scanners: Arc<AtomicUsize>,
+    pub(crate) live_readers: Arc<AtomicUsize>,
     docs: VecDeque<((WikiScopeKey, PathBuf), CachedDoc)>,
-    /// Short backoff timestamps for failed reads (never cached permanently).
-    failed_at: HashMap<(WikiScopeKey, PathBuf), Instant>,
+    /// Exponential backoff state for failed/missing reads (never cached forever).
+    failed: HashMap<(WikiScopeKey, PathBuf), FailedRead>,
     /// Last active `(scope, cwd)` seen by `tick_wiki`, to detect folder re-entry.
     last_active: Option<(WikiScopeKey, PathBuf)>,
     pub(crate) local_scanner: LocalWikiScanner,
@@ -142,12 +217,15 @@ impl Default for WikiState {
         Self {
             enabled: !cfg!(test),
             generation: 0,
+            next_read_id: 1,
             tx,
             rx,
             scopes: HashMap::new(),
             in_flight: HashMap::new(),
+            live_scanners: Arc::new(AtomicUsize::new(0)),
+            live_readers: Arc::new(AtomicUsize::new(0)),
             docs: VecDeque::new(),
-            failed_at: HashMap::new(),
+            failed: HashMap::new(),
             last_active: None,
             local_scanner: Arc::new(crate::wiki_io::scan_local),
             local_reader: Arc::new(crate::wiki_io::read_local),
@@ -162,13 +240,13 @@ impl WikiState {
         for state in self.scopes.values() {
             state.cancel_in_flight();
         }
-        for cancel in self.in_flight.values() {
+        for (_, cancel) in self.in_flight.values() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.scopes.clear();
         self.in_flight.clear();
         self.docs.clear();
-        self.failed_at.clear();
+        self.failed.clear();
         self.last_active = None;
     }
 
@@ -207,6 +285,15 @@ impl WikiState {
         {
             self.docs.remove(pos);
         }
+    }
+
+    fn record_failure(&mut self, key: (WikiScopeKey, PathBuf), now: Instant) {
+        let attempts = self
+            .failed
+            .get(&key)
+            .map(|f| f.attempts.saturating_add(1))
+            .unwrap_or(1);
+        self.failed.insert(key, FailedRead { at: now, attempts });
     }
 }
 
@@ -280,7 +367,7 @@ impl App {
             }
             keep
         });
-        self.wiki.in_flight.retain(|(k, _), cancel| {
+        self.wiki.in_flight.retain(|(k, _), (_, cancel)| {
             let keep = matches!(k, WikiScopeKey::Local(_)) || active.contains(k);
             if !keep {
                 cancel.store(true, Ordering::Relaxed);
@@ -291,7 +378,7 @@ impl App {
             .docs
             .retain(|((k, _), _)| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
         self.wiki
-            .failed_at
+            .failed
             .retain(|(k, _), _| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
     }
 
@@ -302,13 +389,22 @@ impl App {
     }
 
     /// Refresh the active panel's wiki TOC and current page (e.g. on Ctrl+R).
-    /// Keeps any currently shown index/doc visible until the fresh result arrives.
+    /// Keeps any currently shown index/doc visible until the fresh result
+    /// arrives, and never starts a second scan or read while one is already
+    /// under way for that scope/page.
     pub(super) fn refresh_active_wiki(&mut self) {
         let Some((scope, session)) = self.panel_wiki_scope(self.active) else {
             return;
         };
-        self.wiki.failed_at.retain(|(s, _), _| s != &scope);
-        self.start_wiki_scan(scope.clone(), session.clone());
+        self.wiki.failed.retain(|(s, _), _| s != &scope);
+        if !self
+            .wiki
+            .scopes
+            .get(&scope)
+            .is_some_and(ScopeState::is_scanning)
+        {
+            self.start_wiki_scan(scope.clone(), session.clone());
+        }
         if let Some((_, resolved)) = self.resolved_panel_wiki(self.active) {
             let key = (scope.clone(), resolved.entry.rel_file.clone());
             if !self.wiki.in_flight.contains_key(&key) {
@@ -339,7 +435,7 @@ impl App {
     pub(super) fn active_third_wiki(&self) -> Option<PreparedThirdWiki> {
         let (scope, resolved) = self.resolved_panel_wiki(self.active)?;
         let cached = self.wiki.cached_doc(&scope, &resolved.entry.rel_file)?;
-        let index = self.wiki.scopes.get(&scope)?.index()?;
+        let state = self.wiki.scopes.get(&scope)?;
         let is_remote = matches!(scope, WikiScopeKey::Remote { .. });
         let title = match resolved.kind {
             MatchKind::Exact => crate::i18n::t(" 위키 ", " Wiki ").to_string(),
@@ -351,7 +447,7 @@ impl App {
                 crate::tr!(" 위키 (상위: {from}) ", " Wiki (from {from}) ")
             }
         };
-        let partial_note = (index.truncated || index.scan_errors > 0).then(|| {
+        let partial_note = state.is_partial().then(|| {
             crate::i18n::t("목차 일부만 읽음", "some of the index could not be read").to_string()
         });
         Some(PreparedThirdWiki {
@@ -394,23 +490,55 @@ impl App {
                         self.wiki.scopes.remove(&scope);
                         continue;
                     }
-                    let next = match outcome {
-                        ScanOutcome::Ready(index) => ScopeState::Ready {
-                            index,
-                            at: now,
-                            refreshing: None,
+                    match outcome {
+                        ScanOutcome::Ready(index) => {
+                            let list_changed = match self.wiki.scopes.get(&scope) {
+                                Some(ScopeState::Ready { index: prev, .. }) => prev != &index,
+                                _ => true,
+                            };
+                            if list_changed {
+                                self.wiki.failed.retain(|(s, _), _| s != &scope);
+                            }
+                            self.wiki.scopes.insert(
+                                scope,
+                                ScopeState::Ready {
+                                    index,
+                                    at: now,
+                                    refreshing: None,
+                                    refresh_failed: None,
+                                },
+                            );
+                        }
+                        ScanOutcome::Denied(reason) => match self.wiki.scopes.get_mut(&scope) {
+                            Some(ScopeState::Ready {
+                                at,
+                                refreshing,
+                                refresh_failed,
+                                ..
+                            }) => {
+                                // Keep the last good index visible; record the
+                                // refresh failure and retry after `TOC_TTL`.
+                                *at = now;
+                                *refreshing = None;
+                                *refresh_failed = Some(reason);
+                            }
+                            _ => {
+                                self.wiki.scopes.insert(
+                                    scope,
+                                    ScopeState::Denied {
+                                        reason,
+                                        at: now,
+                                        refreshing: None,
+                                    },
+                                );
+                            }
                         },
-                        ScanOutcome::Denied(reason) => ScopeState::Denied {
-                            reason,
-                            at: now,
-                            refreshing: None,
-                        },
-                    };
-                    self.wiki.scopes.insert(scope, next);
+                    }
                     changed = true;
                 }
                 WikiMsg::Read {
                     generation,
+                    read_id,
                     scope,
                     rel_file,
                     outcome,
@@ -418,30 +546,35 @@ impl App {
                     if generation != self.wiki.generation {
                         continue;
                     }
-                    self.wiki
-                        .in_flight
-                        .remove(&(scope.clone(), rel_file.clone()));
+                    let key = (scope.clone(), rel_file.clone());
+                    match self.wiki.in_flight.get(&key) {
+                        Some((id, _)) if *id == read_id => {
+                            self.wiki.in_flight.remove(&key);
+                        }
+                        Some(_) => {
+                            // A newer read for the same page is already running;
+                            // ignore this late answer and keep the newer entry.
+                            continue;
+                        }
+                        None => {}
+                    }
                     let is_local = matches!(scope, WikiScopeKey::Local(_));
                     if !is_local && !self.scope_is_active(&scope) {
                         continue;
                     }
                     match outcome {
                         ReadOutcome::Doc(doc) => {
-                            self.wiki
-                                .failed_at
-                                .remove(&(scope.clone(), rel_file.clone()));
+                            self.wiki.failed.remove(&key);
                             self.wiki.store_doc(scope, rel_file, doc, now);
                             changed = true;
                         }
                         ReadOutcome::Missing => {
                             self.wiki.remove_doc(&scope, &rel_file);
-                            self.wiki.failed_at.insert((scope, rel_file), now);
+                            self.wiki.record_failure(key, now);
                             changed = true;
                         }
                         ReadOutcome::Error(_) => {
-                            // Never cache a failed read permanently: only apply
-                            // a short backoff while staying in the same folder.
-                            self.wiki.failed_at.insert((scope, rel_file), now);
+                            self.wiki.record_failure(key, now);
                         }
                     }
                 }
@@ -484,7 +617,7 @@ impl App {
             Some((scope.clone(), resolved.entry.rel_file))
         });
 
-        self.wiki.in_flight.retain(|key, cancel| {
+        self.wiki.in_flight.retain(|key, (_, cancel)| {
             let keep = wanted.as_ref().is_some_and(|w| w == key);
             if !keep {
                 cancel.store(true, Ordering::Relaxed);
@@ -492,21 +625,23 @@ impl App {
             keep
         });
 
-        // 3. Start a page read when uncached (and not in fail backoff), or when
-        // the folder was just entered and the cached copy is older than `DOC_TTL`.
-        if self.wiki.in_flight.len() < MAX_DOC_READERS
+        // 3. Start a page read when uncached (and past exponential backoff), or
+        // when the folder was just entered and the cached copy is older than `DOC_TTL`.
+        if self.wiki.live_readers.load(Ordering::Acquire) < MAX_DOC_READERS
             && let Some((scope, session, _)) = active_ctx
             && let Some((_, rel_file)) = wanted
         {
             let key = (scope.clone(), rel_file.clone());
-            if folder_entered {
-                self.wiki.failed_at.remove(&key);
-            }
-            let in_backoff = self
-                .wiki
-                .failed_at
-                .get(&key)
-                .is_some_and(|at| now.saturating_duration_since(*at) < FAIL_BACKOFF);
+            let in_backoff = self.wiki.failed.get(&key).is_some_and(|f| {
+                // Re-entering a folder caps the wait at `DOC_TTL` (60s) so it
+                // never retries more often than once a minute on entry alone.
+                let wait = if folder_entered {
+                    f.backoff().min(DOC_TTL)
+                } else {
+                    f.backoff()
+                };
+                now.saturating_duration_since(f.at) < wait
+            });
             let needs_read = match self.wiki.cached_doc(&scope, &rel_file) {
                 None => !in_backoff,
                 Some(cached) => {
@@ -524,6 +659,17 @@ impl App {
     }
 
     fn start_wiki_scan(&mut self, scope: WikiScopeKey, session: Option<Arc<RemoteSession>>) {
+        if self
+            .wiki
+            .scopes
+            .get(&scope)
+            .is_some_and(ScopeState::is_scanning)
+        {
+            return;
+        }
+        let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_scanners, MAX_SCAN_WORKERS) else {
+            return;
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
@@ -533,6 +679,7 @@ impl App {
         let started = std::thread::Builder::new()
             .name("hdir-wiki-toc".into())
             .spawn(move || {
+                let _slot = slot;
                 let outcome = match (&scope_worker, session) {
                     (WikiScopeKey::Local(dir), _) => local_scanner(dir),
                     (WikiScopeKey::Remote { wiki_dir, .. }, Some(sess)) => {
@@ -554,9 +701,7 @@ impl App {
             Ok(_) => match self.wiki.scopes.get_mut(&scope) {
                 Some(ScopeState::Ready { refreshing, .. })
                 | Some(ScopeState::Denied { refreshing, .. }) => {
-                    if let Some(prev) = refreshing.replace(cancel) {
-                        prev.store(true, Ordering::Relaxed);
-                    }
+                    *refreshing = Some(cancel);
                 }
                 _ => {
                     self.wiki
@@ -566,14 +711,28 @@ impl App {
             },
             Err(e) => {
                 let now = (self.mono)();
-                self.wiki.scopes.insert(
-                    scope,
-                    ScopeState::Denied {
-                        reason: e.to_string(),
-                        at: now,
-                        refreshing: None,
-                    },
-                );
+                match self.wiki.scopes.get_mut(&scope) {
+                    Some(ScopeState::Ready {
+                        at,
+                        refreshing,
+                        refresh_failed,
+                        ..
+                    }) => {
+                        *at = now;
+                        *refreshing = None;
+                        *refresh_failed = Some(e.to_string());
+                    }
+                    _ => {
+                        self.wiki.scopes.insert(
+                            scope,
+                            ScopeState::Denied {
+                                reason: e.to_string(),
+                                at: now,
+                                refreshing: None,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -584,6 +743,11 @@ impl App {
         session: Option<Arc<RemoteSession>>,
         rel_file: PathBuf,
     ) {
+        let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_readers, MAX_DOC_READERS) else {
+            return;
+        };
+        let read_id = self.wiki.next_read_id;
+        self.wiki.next_read_id = self.wiki.next_read_id.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
@@ -594,6 +758,7 @@ impl App {
         let started = std::thread::Builder::new()
             .name("hdir-wiki-read".into())
             .spawn(move || {
+                let _slot = slot;
                 let outcome = match (&scope_worker, session) {
                     (WikiScopeKey::Local(dir), _) => local_reader(dir, &rel_worker),
                     (WikiScopeKey::Remote { wiki_dir, .. }, Some(sess)) => {
@@ -606,6 +771,7 @@ impl App {
                 if !cancel_worker.load(Ordering::Relaxed) {
                     let _ = tx.send(WikiMsg::Read {
                         generation,
+                        read_id,
                         scope: scope_worker,
                         rel_file: rel_worker,
                         outcome,
@@ -614,11 +780,13 @@ impl App {
             });
         match started {
             Ok(_) => {
-                self.wiki.in_flight.insert((scope, rel_file), cancel);
+                self.wiki
+                    .in_flight
+                    .insert((scope, rel_file), (read_id, cancel));
             }
             Err(_) => {
                 let now = (self.mono)();
-                self.wiki.failed_at.insert((scope, rel_file), now);
+                self.wiki.record_failure((scope, rel_file), now);
             }
         }
     }

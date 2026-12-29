@@ -268,7 +268,7 @@ fn folded_segments_key(segments: &[String], names: NameRule) -> String {
 }
 
 /// In-memory table of contents for one `wiki_dir` scope.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WikiIndex {
     entries: BTreeMap<String, WikiEntry>,
     windows: bool,
@@ -649,8 +649,13 @@ impl WikiDoc {
             if !rendered.is_empty() {
                 rendered.push(Vec::new());
             }
+            let notice = if self.truncated {
+                crate::i18n::t("… (문서가 길어 잘림)", "… (truncated)")
+            } else {
+                crate::i18n::t("… (이어짐)", "… (continues)")
+            };
             rendered.push(vec![(
-                crate::i18n::t("… (문서가 길어 잘림)", "… (truncated)").to_string(),
+                notice.to_string(),
                 markdown::Style {
                     kind: markdown::Kind::Url,
                     bold: false,
@@ -995,6 +1000,20 @@ mod tests {
             "info-column layout must be bounded to the prefix, got {} lines",
             md.len()
         );
+        // File itself was not >256 KiB (`truncated = false`), so the column says
+        // "continues", NOT "truncated".
+        let last_line = markdown::plain(md.last().unwrap());
+        assert!(
+            last_line.contains("이어짐") || last_line.contains("continues"),
+            "non-truncated prefix cut should say continues, got {last_line:?}"
+        );
+        let trunc_doc = WikiDoc::parse(raw, true);
+        let trunc_last = markdown::plain(trunc_doc.md_lines(48).last().unwrap());
+        assert!(
+            trunc_last.contains("길어 잘림") || trunc_last.contains("truncated"),
+            "over-256KiB doc should keep truncated wording, got {trunc_last:?}"
+        );
+
         let theme = crate::theme::builtin("mdir").unwrap();
         let styled = doc.styled_lines_take(48, 15, &theme);
         assert_eq!(styled.len(), 15);

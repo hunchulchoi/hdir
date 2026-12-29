@@ -152,6 +152,7 @@ fn first_stderr_line(stderr: &[u8], fallback: &str) -> String {
 
 /// Parse the output of [`remote_scan_cmd`] into a [`ScanOutcome`].
 pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> ScanOutcome {
+    let hit_byte_cap = stdout.len() >= REMOTE_SCAN_MAX_BYTES;
     match code {
         Some(EXIT_NOT_DIR) => {
             return ScanOutcome::Denied(first_stderr_line(
@@ -168,7 +169,10 @@ pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Sca
                 ),
             ));
         }
-        None => {
+        Some(0) => {}
+        Some(141) if hit_byte_cap => {}
+        Some(1) if !stdout.is_empty() => {}
+        _ => {
             return ScanOutcome::Denied(first_stderr_line(
                 stderr,
                 t(
@@ -177,10 +181,7 @@ pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Sca
                 ),
             ));
         }
-        Some(_) => {}
     }
-
-    let hit_byte_cap = stdout.len() >= REMOTE_SCAN_MAX_BYTES;
     // If capped mid-record by `head -c`, drop the trailing partial record
     // without a NUL terminator so a half-path is never indexed.
     let slice = if hit_byte_cap && stdout.last() != Some(&0) {
@@ -778,5 +779,27 @@ head -c {} -- \"$f\"",
             MAX_WIKI_BYTES + 1
         );
         assert_eq!(cmd, expected.as_bytes());
+    }
+
+    #[test]
+    fn parse_remote_scan_treats_nonzero_empty_stdout_as_denied() {
+        for code in [Some(1), Some(2), Some(127), Some(255), None] {
+            assert!(
+                matches!(
+                    parse_remote_scan(code, b"", b"ssh failed\n"),
+                    ScanOutcome::Denied(_)
+                ),
+                "exit {code:?} with empty stdout must be Denied, not empty Ready"
+            );
+        }
+        assert!(matches!(
+            parse_remote_scan(Some(0), b"", b""),
+            ScanOutcome::Ready(ref idx) if idx.is_empty()
+        ));
+        let capped = vec![b'a'; REMOTE_SCAN_MAX_BYTES];
+        assert!(matches!(
+            parse_remote_scan(Some(141), &capped, b""),
+            ScanOutcome::Ready(ref idx) if idx.truncated
+        ));
     }
 }

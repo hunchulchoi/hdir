@@ -917,9 +917,9 @@ impl SessionError {
     }
 }
 
-/// One server connection (shared by panels).
 static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// One server connection (shared by panels).
 pub struct RemoteSession {
     /// Monotonic identity unique per session instance (never reused across
     /// reconnects or reallocations).

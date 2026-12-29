@@ -82,23 +82,30 @@ fn settle_wiki(app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let _ = app.tick();
-        let scanning = app
-            .wiki
-            .scopes
-            .values()
-            .any(|s| matches!(s, crate::app::wiki_glue::ScopeState::Scanning { .. }));
-        // Run one more tick after scan finishes so any newly queued doc read
-        // also starts and finishes.
-        if !scanning {
+        let busy = app.wiki.live_scanners.load(Ordering::Acquire) > 0
+            || app.wiki.live_readers.load(Ordering::Acquire) > 0
+            || !app.wiki.in_flight.is_empty()
+            || app.wiki.scopes.values().any(|s| {
+                matches!(
+                    s,
+                    crate::app::wiki_glue::ScopeState::Scanning { .. }
+                        | crate::app::wiki_glue::ScopeState::Ready {
+                            refreshing: Some(_),
+                            ..
+                        }
+                        | crate::app::wiki_glue::ScopeState::Denied {
+                            refreshing: Some(_),
+                            ..
+                        }
+                )
+            });
+        if !busy {
+            // One more tick in case a scan just finished and needs to kick off a read.
             let _ = app.tick();
-            // Wait briefly if a doc read is in flight for the active panel.
-            if let Some((scope, resolved)) = app.resolved_panel_wiki(app.active) {
-                let ready = app.active_third_wiki().is_some();
-                if ready {
-                    break;
-                }
-                let _ = (scope, resolved);
-            } else {
+            let still_busy = app.wiki.live_scanners.load(Ordering::Acquire) > 0
+                || app.wiki.live_readers.load(Ordering::Acquire) > 0
+                || !app.wiki.in_flight.is_empty();
+            if !still_busy {
                 break;
             }
         }
@@ -747,6 +754,7 @@ fn partial_index_notice_refresh_ttl_ctrl_r_and_failed_read_retry() {
     app.go_local_dir(0, other.clone());
     settle(&mut app);
     let _ = app.tick();
+    WIKI_SECS.with(|c| c.set(c.get() + 11));
     app.go_local_dir(0, proj.clone());
     settle(&mut app);
     settle_wiki(&mut app);
@@ -866,5 +874,497 @@ fn narrow_width_one_panel_and_commands_only_with_inherited_page() {
     assert!(
         col.contains("InheritedGuide") && col.contains("상속본문"),
         "commands_only (Quick View) should show inherited wiki in 3rd column: {col}"
+    );
+}
+
+#[test]
+fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# KeepMe\n\nStill visible.\n").unwrap();
+
+    static ORIGIN1: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLOCK1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN1.get_or_init(Instant::now);
+    CLOCK1.with(|c| c.set(0));
+
+    let fail_scan = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_worker = Arc::clone(&fail_scan);
+    let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scans_worker = Arc::clone(&scans);
+
+    let mut app = App::new(proj.clone(), proj.clone());
+    app.enable_wiki();
+    app.mono = || *ORIGIN1.get().unwrap() + Duration::from_secs(CLOCK1.with(|c| c.get()));
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        scans_worker.fetch_add(1, Ordering::SeqCst);
+        if fail_worker.load(Ordering::SeqCst) {
+            return crate::wiki_io::ScanOutcome::Denied("timed out".into());
+        }
+        crate::wiki_io::scan_local(dir)
+    });
+    settle_wiki(&mut app);
+    assert_eq!(
+        app.panel_wiki_marks()[0],
+        Some(crate::wiki::MatchKind::Exact)
+    );
+    assert_eq!(
+        app.active_third_wiki()
+            .and_then(|w| w.doc.title.clone())
+            .as_deref(),
+        Some("KeepMe")
+    );
+    assert!(app.active_third_wiki().unwrap().partial_note.is_none());
+
+    // Advance past TOC_TTL (300s) and fail the refresh: badge & page MUST stay,
+    // and partial_note indicates the refresh failure.
+    fail_scan.store(true, Ordering::SeqCst);
+    CLOCK1.with(|c| c.set(305));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scans.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "refresh scan never ran");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle_wiki(&mut app);
+    assert_eq!(
+        app.panel_wiki_marks()[0],
+        Some(crate::wiki::MatchKind::Exact)
+    );
+    let third = app.active_third_wiki().expect("page must remain visible");
+    assert_eq!(third.doc.title.as_deref(), Some("KeepMe"));
+    assert!(third.partial_note.is_some());
+
+    // Next refresh succeeds -> partial_note clears!
+    fail_scan.store(false, Ordering::SeqCst);
+    CLOCK1.with(|c| c.set(610));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scans.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < deadline, "recovery scan never ran");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle_wiki(&mut app);
+    assert!(app.active_third_wiki().unwrap().partial_note.is_none());
+}
+
+#[test]
+fn hourly_command_counts_for_healthy_failed_missing_and_denied() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Healthy,
+        FailedRead,
+        MissingRead,
+        DeniedScan,
+    }
+
+    fn simulate_hour(mode: Mode) -> (usize, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let wiki_dir = root.join("wiki");
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+        fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+        fs::write(wiki_dir.join(&rel), "# Hourly\n").unwrap();
+
+        static ORIGIN_HR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        thread_local! {
+            static CLK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let _ = ORIGIN_HR.get_or_init(Instant::now);
+        CLK.with(|c| c.set(0));
+
+        let scan_count = Arc::new(AtomicUsize::new(0));
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&scan_count);
+        let rc = Arc::clone(&read_count);
+
+        let mut app = App::new(proj.clone(), proj.clone());
+        app.enable_wiki();
+        app.mono = || *ORIGIN_HR.get().unwrap() + Duration::from_secs(CLK.with(|c| c.get()));
+        app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+        app.wiki.local_scanner = Arc::new(move |dir| {
+            sc.fetch_add(1, Ordering::SeqCst);
+            match mode {
+                Mode::DeniedScan => crate::wiki_io::ScanOutcome::Denied("denied".into()),
+                _ => crate::wiki_io::scan_local(dir),
+            }
+        });
+        app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+            rc.fetch_add(1, Ordering::SeqCst);
+            match mode {
+                Mode::Healthy => crate::wiki_io::read_local(dir, rel_f),
+                Mode::FailedRead => crate::wiki_io::ReadOutcome::Error("chmod 000".into()),
+                Mode::MissingRead => crate::wiki_io::ReadOutcome::Missing,
+                Mode::DeniedScan => crate::wiki_io::ReadOutcome::Missing,
+            }
+        });
+
+        // Simulate 1 full hour: 0..3600s in 5s steps (open folder, no user action).
+        for secs in (0..3600).step_by(5) {
+            CLK.with(|c| c.set(secs));
+            settle_wiki(&mut app);
+        }
+        (
+            scan_count.load(Ordering::SeqCst),
+            read_count.load(Ordering::SeqCst),
+        )
+    }
+
+    let (healthy_scans, healthy_reads) = simulate_hour(Mode::Healthy);
+    assert_eq!(healthy_scans, 12, "healthy folder: 12 TOC scans/hour");
+    assert_eq!(
+        healthy_reads, 1,
+        "healthy folder staying open: 1 initial read, 0 re-reads"
+    );
+
+    let (failed_scans, failed_reads) = simulate_hour(Mode::FailedRead);
+    assert_eq!(failed_scans, 12);
+    // t=0 (#1, +10s), t=10 (#2, +60s), t=70 (#3, +300s), t=370..3370 (#4..#14) = 14 reads/hour!
+    assert_eq!(
+        failed_reads, 14,
+        "failed read must back off 10s -> 60s -> 300s (14/hr, not 360/hr)"
+    );
+
+    let (missing_scans, missing_reads) = simulate_hour(Mode::MissingRead);
+    assert_eq!(missing_scans, 12);
+    assert_eq!(
+        missing_reads, 14,
+        "missing read must back off 10s -> 60s -> 300s (14/hr)"
+    );
+
+    let (denied_scans, denied_reads) = simulate_hour(Mode::DeniedScan);
+    assert_eq!(denied_scans, 12);
+    assert_eq!(denied_reads, 0, "denied scan must issue 0 page reads");
+}
+
+#[test]
+fn folder_reentry_does_not_reset_backoff_under_60s_and_ctrl_r_30_presses_runs_once() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    let other = root.join("other");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# Doc\n").unwrap();
+
+    static ORIGIN2: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLK2: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN2.get_or_init(Instant::now);
+    CLK2.with(|c| c.set(0));
+
+    let scan_gate = Arc::new(Mutex::new(()));
+    let read_gate = Arc::new(Mutex::new(()));
+    let sg = Arc::clone(&scan_gate);
+    let rg = Arc::clone(&read_gate);
+    let scans = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&scans);
+    let rc = Arc::clone(&reads);
+    let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fr = Arc::clone(&fail_reads);
+
+    let mut app = App::new(proj.clone(), other.clone());
+    app.enable_wiki();
+    app.mono = || *ORIGIN2.get().unwrap() + Duration::from_secs(CLK2.with(|c| c.get()));
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        let _g = sg.lock().unwrap();
+        sc.fetch_add(1, Ordering::SeqCst);
+        crate::wiki_io::scan_local(dir)
+    });
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        let _g = rg.lock().unwrap();
+        rc.fetch_add(1, Ordering::SeqCst);
+        if fr.load(Ordering::SeqCst) {
+            crate::wiki_io::ReadOutcome::Error("chmod 000".into())
+        } else {
+            crate::wiki_io::read_local(dir, rel_f)
+        }
+    });
+
+    // Fail 3 times so backoff reaches 300s (t=0, t=10, t=70).
+    settle_wiki(&mut app);
+    CLK2.with(|c| c.set(10));
+    settle_wiki(&mut app);
+    CLK2.with(|c| c.set(70));
+    settle_wiki(&mut app);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+    // Re-entering the folder after 20s (< 60s) must NOT retry!
+    app.go_local_dir(0, other.clone());
+    settle(&mut app);
+    let _ = app.tick();
+    CLK2.with(|c| c.set(90));
+    app.go_local_dir(0, proj.clone());
+    settle(&mut app);
+    settle_wiki(&mut app);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        3,
+        "re-entering within 60s must not bypass backoff"
+    );
+
+    // Re-entering after >= 60s (t=135, elapsed=65s) retries once!
+    app.go_local_dir(0, other.clone());
+    settle(&mut app);
+    let _ = app.tick();
+    CLK2.with(|c| c.set(135));
+    app.go_local_dir(0, proj.clone());
+    settle(&mut app);
+    settle_wiki(&mut app);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+
+    // Now hold both scan & read gates and press Ctrl+R 30 times:
+    // at most 1 scan and at most 1 read start!
+    let prev_scans = scans.load(Ordering::SeqCst);
+    let prev_reads = reads.load(Ordering::SeqCst);
+    fail_reads.store(false, Ordering::SeqCst);
+    let held_s = scan_gate.lock().unwrap();
+    let held_r = read_gate.lock().unwrap();
+    for _ in 0..30 {
+        app.refresh_active_wiki();
+        let _ = app.tick();
+    }
+    drop(held_s);
+    drop(held_r);
+    settle_wiki(&mut app);
+    assert_eq!(
+        scans.load(Ordering::SeqCst) - prev_scans,
+        1,
+        "30 Ctrl+R presses must start only 1 scan"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst) - prev_reads,
+        1,
+        "30 Ctrl+R presses must start at most 1 read"
+    );
+}
+
+#[test]
+fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let mut folders = Vec::new();
+    for i in 0..50 {
+        let f = root.join(format!("dir_{i:02}"));
+        fs::create_dir_all(&f).unwrap();
+        let rel = folder_to_rel(&f, cfg!(windows)).unwrap();
+        fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+        fs::write(wiki_dir.join(&rel), format!("# Page {i}\n")).unwrap();
+        folders.push(f);
+    }
+
+    // Part A: walking 50 folders while local_reader hangs must never spawn more
+    // than MAX_DOC_READERS live threads!
+    let reader_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let rr = Arc::clone(&reader_release);
+    let spawned_readers = Arc::new(AtomicUsize::new(0));
+    let sr = Arc::clone(&spawned_readers);
+
+    let mut app = App::new(folders[0].clone(), folders[0].clone());
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir.clone());
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        sr.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*rr;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        crate::wiki_io::read_local(dir, rel_f)
+    });
+
+    // Wait for TOC scan to complete first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app
+        .wiki
+        .scopes
+        .values()
+        .all(|s| !matches!(s, crate::app::wiki_glue::ScopeState::Ready { .. }))
+    {
+        assert!(Instant::now() < deadline, "TOC scan never finished");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    for f in &folders {
+        app.panels[0].cwd = f.clone();
+        let _ = app.tick();
+    }
+    assert!(
+        spawned_readers.load(Ordering::SeqCst) <= crate::app::wiki_glue::MAX_DOC_READERS,
+        "dead drive must cap live reader threads at MAX_DOC_READERS ({}), got {}",
+        crate::app::wiki_glue::MAX_DOC_READERS,
+        spawned_readers.load(Ordering::SeqCst)
+    );
+    {
+        let (lock, cv) = &*reader_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    // Wait for worker threads to drop their WorkerSlot cleanly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.wiki.live_readers.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "live_readers did not return to 0"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Part B: a stuck first local scan must NEVER start another one every 5 minutes!
+    static ORIGIN3: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLK3: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN3.get_or_init(Instant::now);
+    CLK3.with(|c| c.set(0));
+    let scan_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let sc_rel = Arc::clone(&scan_release);
+    let spawned_scans = Arc::new(AtomicUsize::new(0));
+    let ss = Arc::clone(&spawned_scans);
+
+    let mut app2 = App::new(folders[0].clone(), folders[0].clone());
+    app2.enable_wiki();
+    app2.mono = || *ORIGIN3.get().unwrap() + Duration::from_secs(CLK3.with(|c| c.get()));
+    app2.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app2.wiki.local_scanner = Arc::new(move |dir| {
+        ss.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*sc_rel;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        crate::wiki_io::scan_local(dir)
+    });
+
+    for secs in (0..=3600).step_by(300) {
+        CLK3.with(|c| c.set(secs));
+        let _ = app2.tick();
+        app2.refresh_active_wiki();
+    }
+    assert_eq!(
+        spawned_scans.load(Ordering::SeqCst),
+        1,
+        "stuck first local scan must never stack additional scans"
+    );
+    {
+        let (lock, cv) = &*scan_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app2.wiki.live_scanners.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "live_scanners did not return to 0"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn late_read_answer_does_not_clear_newer_in_flight_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    let other = root.join("other");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# Fresh\n").unwrap();
+
+    // First read finishes and sends its message just before being cancelled,
+    // then a second read starts for the same page while still held: draining
+    // the first read's late message must NOT remove the second read's in_flight!
+    let first_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fe = Arc::clone(&first_entered);
+    let second_gate = Arc::new(Mutex::new(()));
+    let sg = Arc::clone(&second_gate);
+    let call_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cn = Arc::clone(&call_num);
+
+    let mut app = App::new(proj.clone(), other.clone());
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        let n = cn.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            fe.store(true, Ordering::SeqCst);
+            // Return immediately so the message sits in `rx` before `tick()` runs!
+            crate::wiki_io::ReadOutcome::Doc(Arc::new(crate::wiki::WikiDoc::parse(
+                "# StaleFirst\n",
+                false,
+            )))
+        } else {
+            let _g = sg.lock().unwrap();
+            crate::wiki_io::read_local(dir, rel_f)
+        }
+    });
+
+    // Wait for TOC scan to finish, then trigger read #1 (do NOT drain its reply yet).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !first_entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "first read never ran");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give read #1 a moment to send its WikiMsg::Read into `rx`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.wiki.live_readers.load(Ordering::Acquire) > 0 {
+        assert!(Instant::now() < deadline, "first read never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Hold read #2 behind `second_gate`, drop read #1's in_flight entry by
+    // clearing and starting read #2 via `refresh_active_wiki` after moving out/in:
+    let held = second_gate.lock().unwrap();
+    app.wiki.in_flight.clear();
+    app.refresh_active_wiki();
+    assert_eq!(app.wiki.in_flight.len(), 1);
+    // Now tick drains read #1's stale message from `rx`: it MUST NOT clear
+    // read #2's in_flight entry or store `# StaleFirst`!
+    let _ = app.tick();
+    assert_eq!(
+        app.wiki.in_flight.len(),
+        1,
+        "stale read #1 reply must not remove newer read #2 from in_flight"
+    );
+    assert!(
+        app.active_third_wiki().is_none(),
+        "stale read #1 reply must not overwrite while newer read #2 is in flight"
+    );
+
+    drop(held);
+    settle_wiki(&mut app);
+    assert_eq!(
+        app.active_third_wiki()
+            .and_then(|w| w.doc.title.clone())
+            .as_deref(),
+        Some("Fresh")
     );
 }
