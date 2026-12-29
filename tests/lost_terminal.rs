@@ -1689,10 +1689,12 @@ fn an_editor_and_the_shell_after_hdir_have_the_mouse_to_themselves() {
     let (before, _) = text.split_once("editor-is-on").unwrap();
     assert!(!mouse_is_on(before));
     create(&home, "go");
-    p.wait_for("mouse after the editor", |p| {
+    // (a key that comes before the screen is drawn is taken for a paste, and
+    // a paste does not quit)
+    p.wait_for("mouse and screen after the editor", |p| {
         let text = String::from_utf8_lossy(&p.seen);
         let after = text.split_once("editor-is-off");
-        after.is_some_and(|(_, after)| after.contains(MOUSE_ASK))
+        after.is_some_and(|(_, after)| after.contains(MOUSE_ASK) && after.contains(DRAWN))
     });
     p.send(b"q");
     p.ended_cleanly(&home);
