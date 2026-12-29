@@ -260,6 +260,22 @@ fn the_row_in_the_question_is_one_clean_line() {
     assert!(text.contains("delete"), "{text}");
 }
 
+/// Wide letters take two columns: the row leaves the command its room.
+#[test]
+fn a_row_of_wide_letters_does_not_keep_one_from_answering() {
+    let id = "가".repeat(200);
+    for key in ['s', 'd'] {
+        let mut s = table_of(PODS, &format!("{id}\t{}\n", "나".repeat(200)));
+        key_(&mut s.app, key);
+        let text = screen(&mut s.app);
+        assert!(asked(&s.app)[2].starts_with("고른 줄: 가"), "{text}");
+        yes(&mut s.app);
+        let said = s.app.status.clone();
+        assert!(s.app.dialog.is_none(), "{key}: {said:?}\n{text}");
+        assert_eq!(ran(&s.fake)[1][2], id, "{key}");
+    }
+}
+
 /// What does not work on a row does not speak of one.
 #[test]
 fn an_action_that_takes_no_row_shows_none() {
