@@ -201,7 +201,7 @@ pub fn forget_gone(config_dir: &Path) -> Result<Vec<String>, String> {
     if records(config_dir)?.is_empty() {
         return Ok(Vec::new());
     }
-    let _lock = prepare(config_dir)?;
+    let (_lock, _) = prepare(config_dir)?;
     // (a `plugins` that leads nowhere just now says nothing of what is in it)
     if !config_dir.join("plugins").is_dir() {
         return Ok(Vec::new());
@@ -317,7 +317,7 @@ fn own_staging(staging: &Path) -> Result<(), String> {
 }
 
 /// The folders there are to be, and this hdir alone in them.
-fn prepare(config_dir: &Path) -> Result<FileLock, String> {
+fn prepare(config_dir: &Path) -> Result<(FileLock, Vec<String>), String> {
     crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, why))?;
     let staging = staging_dir(config_dir);
     own_staging(&staging)?;
@@ -343,8 +343,8 @@ fn prepare(config_dir: &Path) -> Result<FileLock, String> {
         .to_string()
     })?;
     let lock = FileLock::new(file);
-    clean_staging(config_dir);
-    Ok(lock)
+    let warnings = clean_staging(config_dir);
+    Ok((lock, warnings))
 }
 
 fn usable(entry: &Entry, hdir: Version) -> Result<(), String> {
@@ -436,8 +436,7 @@ fn save_record(config_dir: &Path, records: &[Record], record: Record) -> Result<
 
 /// What is to be said of the plugin where it now is: a `plugins` folder that
 /// others can write, for one.
-fn after(config_dir: &Path, bundle: &Bundle, name: &str) -> Done {
-    let mut warnings = Vec::new();
+fn after(config_dir: &Path, bundle: &Bundle, name: &str, mut warnings: Vec<String>) -> Done {
     let report = check::check(&plugin_dir(config_dir, name));
     if !report.ok {
         warnings.push(report.text.trim_end().to_string());
@@ -473,7 +472,7 @@ fn install_with(
     save: Save,
 ) -> Result<Done, String> {
     usable(entry, hdir)?;
-    let _lock = prepare(config_dir)?;
+    let (_lock, cleared) = prepare(config_dir)?;
     let records = records(config_dir)?;
     seen_serial(config_dir, SOURCE)?;
     let dest = plugin_dir(config_dir, &entry.name);
@@ -490,7 +489,7 @@ fn install_with(
     let staged = stage(config_dir, bundle, entry)?;
     approval::forget(config_dir, &dest)?;
     set_mode(staged.path(), true)?;
-    rename_noreplace(staged.path(), &dest).map_err(|e| match e.kind() {
+    retried(TRIES, || rename_noreplace(staged.path(), &dest)).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => there(),
         _ => cannot(&dest, e),
     })?;
@@ -500,7 +499,7 @@ fn install_with(
         let _ = rename_noreplace(&dest, staged.path());
         return Err(why);
     }
-    Ok(after(config_dir, bundle, &entry.name))
+    Ok(after(config_dir, bundle, &entry.name, cleared))
 }
 
 #[derive(Debug)]
@@ -529,7 +528,7 @@ fn update_with(
     overwrite: bool,
     save: Save,
 ) -> Result<Updated, String> {
-    let _lock = prepare(config_dir)?;
+    let (_lock, cleared) = prepare(config_dir)?;
     let records = records(config_dir)?;
     seen_serial(config_dir, SOURCE)?;
     let name = &entry.name;
@@ -589,7 +588,21 @@ fn update_with(
         return Err(why);
     }
     discard(config_dir, &old);
-    Ok(Updated::Updated(after(config_dir, bundle, name)))
+    Ok(Updated::Updated(after(config_dir, bundle, name, cleared)))
+}
+
+/// `rename` up to `tries` times, 100 ms apart. A name that is taken stays so.
+fn retried(tries: u32, mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut moved = rename();
+    for _ in 1..tries {
+        match &moved {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {}
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        moved = rename();
+    }
+    moved
 }
 
 /// `dest` goes to `old` and `new` to `dest`; when that fails `old` goes back.
@@ -601,16 +614,9 @@ fn swap(
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     rename(dest, old)?;
-    let mut moved = rename(new, dest);
-    for _ in 1..tries {
-        if moved.is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        moved = rename(new, dest);
-    }
-    moved.inspect_err(|_| {
-        // (where this fails too, `clean_staging` brings it back)
+    retried(tries, || rename(new, dest)).inspect_err(|_| {
+        // (where this fails too, `clean_staging` brings it back when it is
+        // as installed)
         let _ = rename(old, dest);
     })
 }
@@ -631,10 +637,14 @@ fn discard(config_dir: &Path, aside: &Path) {
 }
 
 /// Staging folders of hdir that are left over. A plugin that was moved aside
-/// and has no new one in its place goes back.
-fn clean_staging(config_dir: &Path) {
+/// and has no new one in its place goes back, when it is whole: as its record
+/// has it. What is to be told of those that were not.
+fn clean_staging(config_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // (not readable: nothing is put back and nothing of a plugin deleted)
+    let records = records(config_dir).ok();
     let Ok(entries) = fs::read_dir(staging_dir(config_dir)) else {
-        return;
+        return warnings;
     };
     for entry in entries.flatten() {
         // (the type of the entry itself: a link is left alone)
@@ -652,8 +662,27 @@ fn clean_staging(config_dir: &Path) {
         if let Some(plugin) = aside {
             let dest = plugin_dir(config_dir, plugin);
             if fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                let _ = rename_noreplace(&path, &dest);
-                continue;
+                let Some(records) = &records else {
+                    continue;
+                };
+                let record = records.iter().find(|r| r.name == plugin);
+                match record.map(|r| edited(&path, r)) {
+                    Some(Ok(changed)) if changed.is_empty() => {
+                        let _ = rename_noreplace(&path, &dest);
+                        continue;
+                    }
+                    // (it cannot be looked at just now: left for later)
+                    Some(Err(why)) => {
+                        warnings.push(why);
+                        continue;
+                    }
+                    _ => {
+                        warnings.push(crate::tr!(
+                            "{plugin}: 업데이트가 끊겨 남은 폴더가 설치 기록과 달라 되돌리지 않고 지움 (다시 install 할 것)",
+                            "{plugin}: what an interrupted update left is not as installed, deleted rather than put back (install it again)"
+                        ));
+                    }
+                }
             }
         }
         if aside.is_some() {
@@ -662,6 +691,16 @@ fn clean_staging(config_dir: &Path) {
             let _ = fs::remove_dir_all(&path);
         }
     }
+    warnings
+}
+
+/// Clear what an earlier run left in `plugin-staging`; what is to be told.
+/// Nothing is made where there is no such folder.
+pub fn tidy(config_dir: &Path) -> Result<Vec<String>, String> {
+    if fs::symlink_metadata(staging_dir(config_dir)).is_err() {
+        return Ok(Vec::new());
+    }
+    Ok(prepare(config_dir)?.1)
 }
 
 #[cfg(test)]

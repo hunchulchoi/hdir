@@ -293,6 +293,16 @@ fn left_over_staging_is_cleared_and_a_plugin_moved_aside_comes_back() {
         fs::write(staging.join(name).join("f"), name).unwrap();
     }
     fs::create_dir_all(e.config.join("plugins").join("b")).unwrap();
+    let mut sha = crate::checksum::Sha256::new();
+    sha.update(b"a.old");
+    let record = Record {
+        name: "a".into(),
+        source: SOURCE.into(),
+        version: "1.0.0".into(),
+        serial: 5,
+        files: BTreeMap::from([("f".into(), sha.finalize_hex())]),
+    };
+    save_record(&e.config, &[], record).unwrap();
     #[cfg(unix)]
     {
         let away = e.tmp.path().join("away");
@@ -596,4 +606,48 @@ fn an_older_plugin_format_is_named_as_such() {
     assert_eq!(status(entry, 5, HDIR, Here::Absent), Status::OldFormat);
     let why = install(&e.config, &b, entry, HDIR).unwrap_err();
     assert!(why.contains("옛 플러그인 형식"), "{why}");
+}
+
+/// A delete that failed half way leaves a `.old` that is no plugin any more.
+#[test]
+fn a_folder_moved_aside_that_lacks_a_file_is_not_put_back() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let aside = staging_dir(&e.config).join("a.old");
+    fs::rename(e.dir(), &aside).unwrap();
+    fs::remove_file(aside.join("list.sh")).unwrap();
+    let warnings = clean_staging(&e.config);
+    assert!(!e.dir().exists() && !aside.exists());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("a: "), "{warnings:?}");
+}
+
+/// Without the records nothing says whether it is whole: left where it is.
+#[test]
+fn a_folder_moved_aside_is_left_while_the_records_cannot_be_read() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let aside = staging_dir(&e.config).join("a.old");
+    fs::rename(e.dir(), &aside).unwrap();
+    fs::write(records_file(&e.config), "[[plugin]\n").unwrap();
+    clean_staging(&e.config);
+    assert!(!e.dir().exists() && aside.join("list.sh").is_file());
+}
+
+#[test]
+fn a_name_that_is_taken_is_not_tried_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [new, dest, old] = ["new", "dest", "old"].map(|n| tmp.path().join(n));
+    fs::create_dir(&dest).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let taken = |from: &Path, to: &Path| {
+        if from == new {
+            calls.set(calls.get() + 1);
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        fs::rename(from, to)
+    };
+    assert!(swap(&new, &dest, &old, 5, taken).is_err());
+    assert_eq!(calls.get(), 1);
+    assert!(dest.is_dir() && !old.exists());
 }

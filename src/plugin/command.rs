@@ -121,6 +121,11 @@ fn attempt(
         ));
     }
     install::remember_serial(config, SOURCE, serial)?;
+    if !matches!(command, Repo::Search { .. }) {
+        for warning in install::tidy(config)? {
+            o.warn(&warning);
+        }
+    }
     let (entries, twice) = bundle.index.for_os(os);
     for warning in bundle.index.warnings.iter().chain(&twice) {
         o.warn(warning);

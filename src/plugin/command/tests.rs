@@ -218,3 +218,30 @@ fn a_plugin_whose_folder_is_gone_is_told_once_and_forgotten() {
     assert!(!o.err.contains("기록에서 지움"), "{}", o.err);
     assert_eq!(e.update(&from, Some("a"), false).code, 1);
 }
+
+#[test]
+fn a_folder_that_cannot_be_put_back_is_told_of_once() {
+    let e = env();
+    let from = e.bundle(5, &[plugin("a", "1")]);
+    assert_eq!(e.install(&from, "a").code, 0);
+    let aside = e.config.join("plugin-staging/a.old");
+    fs::rename(e.config.join("plugins/a"), &aside).unwrap();
+    fs::remove_file(aside.join("list.sh")).unwrap();
+    let o = e.update(&from, None, false);
+    said(&o, &["a: ", "되돌리지 않고 지움", "다시 install"]);
+    assert!(!e.config.join("plugins/a").exists());
+    let o = e.update(&from, None, false);
+    assert!(!o.err.contains("되돌리지 않고 지움"), "{}", o.err);
+}
+
+#[test]
+fn install_records_that_cannot_be_read_stop_the_command_and_are_named() {
+    let e = env();
+    let from = e.bundle(5, &[plugin("a", "1")]);
+    fs::create_dir_all(&e.config).unwrap();
+    fs::write(e.config.join("plugin-installs.toml"), "[[plugin]\n").unwrap();
+    for o in [e.install(&from, "a"), e.update(&from, None, false)] {
+        assert_eq!(o.code, 1);
+        said(&o, &["plugin-installs.toml"]);
+    }
+}
