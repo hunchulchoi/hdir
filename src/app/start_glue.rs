@@ -82,6 +82,8 @@ impl App {
             ssh_config: self.ssh_config_path.clone(),
             report: self.restore.report.clone(),
             lang: self.base_lang,
+            icons_resolve: self.icons_resolve,
+            icons_auto: self.icons_auto,
         }
     }
 
@@ -188,7 +190,7 @@ impl App {
             ..Start::default()
         };
         // (the parts come in order: without the last one, some are missing)
-        self.start.config = self.start.visits.then_some(reads.config);
+        self.start.config = (self.start.visits || files.icons.is_none()).then_some(reads.config);
         self.start.home = files.report.is_none().then_some(reads.home);
         let settings = files.settings.take();
         self.settings = settings.map_or_else(|| config::load_settings(None), |s| *s);
@@ -198,7 +200,11 @@ impl App {
         }
         self.apply_theme();
         self.apply_lang();
-        self.apply_icons();
+        self.icons_on = match self.settings.icons {
+            crate::icons::IconMode::Nerd => true,
+            crate::icons::IconMode::None => false,
+            crate::icons::IconMode::Auto => self.icons_auto.or(files.icons).unwrap_or(false),
+        };
         self.apply_owner_lookup();
         if self.start.settings {
             let note = crate::i18n::t(": 기본 설정으로 시작", ": started with the defaults");
@@ -396,6 +402,12 @@ impl App {
                     if !changes.is_empty() {
                         self.send_visit_changes(changes);
                     }
+                }
+            }
+            Part::Icons(on) => {
+                if self.settings.icons == crate::icons::IconMode::Auto && self.icons_auto.is_none()
+                {
+                    self.icons_on = on;
                 }
             }
             Part::Hosts(hosts, warnings) => {

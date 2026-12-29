@@ -555,6 +555,53 @@ fn the_reload_result_carries_icons_resolved_off_the_ui_thread() {
 }
 
 #[test]
+fn startup_configure_within_resolves_auto_icons_off_the_ui_thread() {
+    static STARTUP_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+        std::sync::Mutex::new(None);
+    static STARTUP_GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let gate = STARTUP_GATE.get_or_init(|| std::sync::Mutex::new(()));
+    *STARTUP_THREAD.lock().unwrap() = None;
+
+    let cfg = config_with("icons = \"auto\"\n");
+    let (_t, mut app) = fixture();
+    app.icons_resolve = |_| {
+        let _g = STARTUP_GATE.get().unwrap().lock().unwrap();
+        *STARTUP_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        true
+    };
+
+    // Hold the resolver behind a gate (like a slow/dead PrefsCustomFolder):
+    // configure_within must not block and starts with icons OFF.
+    let held = gate.lock().unwrap();
+    app.configure_within(
+        Some(cfg.path().to_path_buf()),
+        None,
+        std::time::Duration::from_millis(30),
+    );
+    assert!(
+        !app.icons_on,
+        "auto icons must stay off while the startup worker is still reading"
+    );
+    drop(held);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.icons_on {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late Part::Icons never arrived"
+        );
+        let _ = app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let on = STARTUP_THREAD.lock().unwrap().expect("resolver ran");
+    assert_ne!(
+        on,
+        std::thread::current().id(),
+        "startup auto icons must resolve off the UI thread"
+    );
+}
+
+#[test]
 fn reload_config_runs_on_the_background_runner() {
     let (_t, cfg, mut app) = app_with_dir("");
     fs::write(

@@ -164,6 +164,12 @@ pub fn prepare_with(
             ssh_config: ssh_config.clone(),
             report: report.clone(),
             lang,
+            icons_resolve: if cfg!(test) {
+                |m| m == crate::icons::IconMode::Nerd
+            } else {
+                crate::nerdfont::system_resolve
+            },
+            icons_auto: (restore == Some(Program::Gui)).then_some(true),
         };
         (dir, Reads::on_workers(&job))
     });
@@ -774,6 +780,8 @@ mod tests {
             ssh_config: None,
             report: None,
             lang: i18n::lang(),
+            icons_resolve: |m| m == crate::icons::IconMode::Nerd,
+            icons_auto: None,
         }
     }
 

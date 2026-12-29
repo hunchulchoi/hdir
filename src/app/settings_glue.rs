@@ -536,15 +536,6 @@ impl App {
         any
     }
 
-    /// Decide whether the lists show icons for the current `icons` setting.
-    /// `auto` reads the terminal's settings file, so this is only for
-    /// startup (before the first draw); a reload resolves it on the
-    /// background runner and carries the result.
-    pub(super) fn apply_icons(&mut self) {
-        self.icons_on =
-            resolve_icons_with(self.icons_resolve, self.icons_auto, self.settings.icons);
-    }
-
     /// The config's `lang`, or the startup language when it has none.
     pub(super) fn apply_lang(&self) {
         crate::i18n::set_lang(self.settings.lang.unwrap_or(self.base_lang));

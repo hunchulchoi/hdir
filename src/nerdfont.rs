@@ -167,10 +167,20 @@ pub fn is_nerd_font(face: &str) -> bool {
 
 /// Whether the file lists show icons for `mode`. `env` reads an environment
 /// variable, `read` reads a small settings file (`None` when missing or
-/// unreadable). `Auto` is on inside Windows Terminal or iTerm2 when the active
-/// profile uses a Nerd Font.
+/// unreadable). `Auto` is on inside Windows Terminal, or inside macOS iTerm2
+/// (`TERM_PROGRAM=iTerm.app`) when the active profile uses a Nerd Font.
 pub fn resolve(
     mode: IconMode,
+    env: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&Path) -> Option<Vec<u8>>,
+) -> bool {
+    resolve_for(mode, cfg!(target_os = "macos"), env, read)
+}
+
+/// [`resolve`] with `is_macos` injected so iTerm2 behavior is testable on every OS.
+pub fn resolve_for(
+    mode: IconMode,
+    is_macos: bool,
     env: &dyn Fn(&str) -> Option<String>,
     read: &dyn Fn(&Path) -> Option<Vec<u8>>,
 ) -> bool {
@@ -186,15 +196,12 @@ pub fn resolve(
                 let profile = set("WT_PROFILE_ID");
                 return wt_settings_paths(Path::new(&local))
                     .iter()
-                    .find_map(|p| read(p))
-                    .filter(|bytes| bytes.len() <= MAX_SETTINGS_BYTES)
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .find_map(|p| read(p).and_then(|b| String::from_utf8(b).ok()))
+                    .filter(|text| text.len() <= MAX_SETTINGS_BYTES)
                     .and_then(|text| wt_font_faces(&text, profile.as_deref()))
                     .is_some_and(|faces| faces.iter().any(|f| is_nerd_font(f)));
             }
-            if set("TERM_PROGRAM").as_deref() == Some("iTerm.app")
-                || set("ITERM_SESSION_ID").is_some()
-            {
+            if is_macos && set("TERM_PROGRAM").as_deref() == Some("iTerm.app") {
                 return resolve_iterm2(&set, read);
             }
             false
@@ -235,19 +242,21 @@ fn resolve_iterm2(
         .is_some_and(|faces| faces.iter().any(|f| is_nerd_font(f)))
 }
 
-/// [`resolve`] against the real environment and file system. A file is read
-/// only up to one byte past the limit, so a huge one costs no more than that.
+/// [`resolve`] against the real environment and file system. Uses
+/// `Asks::UNBIDDEN` so FIFOs/special files are refused and cloud placeholders
+/// are never downloaded, and reads at most one byte past the limit.
 pub fn system_resolve(mode: IconMode) -> bool {
+    resolve(mode, &|k| std::env::var(k).ok(), &read_settings_file)
+}
+
+fn read_settings_file(p: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    resolve(mode, &|k| std::env::var(k).ok(), &|p| {
-        let mut bytes = Vec::new();
-        std::fs::File::open(p)
-            .ok()?
-            .take(MAX_SETTINGS_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        Some(bytes)
-    })
+    let (file, _) = crate::cloud::open_here(p, &crate::cloud::Asks::UNBIDDEN).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 /// Where iTerm2 keeps its preferences plist under `home`.
@@ -295,8 +304,10 @@ fn custom_prefs_path(prefs: &ItermPrefs, home: &Path) -> Option<PathBuf> {
         home.to_path_buf()
     } else if let Some(rest) = raw.strip_prefix("~/") {
         home.join(rest)
-    } else {
+    } else if raw.starts_with('/') {
         PathBuf::from(raw)
+    } else {
+        return None;
     };
     if path
         .extension()
@@ -337,40 +348,54 @@ fn is_font_size(s: &str) -> bool {
     seen_digit
 }
 
-fn select_iterm2_faces(prefs: &ItermPrefs, profile_name: Option<&str>) -> Option<Vec<String>> {
-    let bookmark = match profile_name {
-        Some(name) => prefs
-            .bookmarks
-            .iter()
-            .find(|b| b.name.as_deref() == Some(name))?,
-        None => prefs
-            .default_guid
-            .as_deref()
-            .and_then(|guid| {
-                prefs.bookmarks.iter().find(|b| {
-                    b.guid
-                        .as_deref()
-                        .is_some_and(|g| g.eq_ignore_ascii_case(guid))
-                })
-            })
-            .or_else(|| prefs.bookmarks.first())?,
+fn bookmark_icon_faces(bookmark: &ItermBookmark) -> Vec<String> {
+    // Nerd Font icons are Private Use Area (non-ASCII) glyphs. When "Use a
+    // different font for non-ASCII text" is on, iTerm2 renders them with
+    // `Non Ascii Font` only; when off, with `Normal Font` only.
+    let raw = if bookmark.use_non_ascii {
+        bookmark.non_ascii_font.as_deref()
+    } else {
+        bookmark.normal_font.as_deref()
     };
-    let mut faces = Vec::new();
-    if bookmark.use_non_ascii
-        && let Some(font) = bookmark.non_ascii_font.as_deref()
-    {
-        let name = strip_iterm_font_size(font);
-        if !name.is_empty() {
-            faces.push(name.to_string());
+    let Some(font) = raw else {
+        return Vec::new();
+    };
+    let name = strip_iterm_font_size(font);
+    if name.is_empty() {
+        Vec::new()
+    } else {
+        vec![name.to_string()]
+    }
+}
+
+fn select_iterm2_faces(prefs: &ItermPrefs, profile_name: Option<&str>) -> Option<Vec<String>> {
+    match profile_name {
+        Some(name) => {
+            let mut matches = prefs
+                .bookmarks
+                .iter()
+                .filter(|b| b.name.as_deref() == Some(name));
+            let first = matches.next()?;
+            let first_faces = bookmark_icon_faces(first);
+            let first_nerd = first_faces.iter().any(|f| is_nerd_font(f));
+            for other in matches {
+                let other_nerd = bookmark_icon_faces(other).iter().any(|f| is_nerd_font(f));
+                if other_nerd != first_nerd {
+                    return None;
+                }
+            }
+            Some(first_faces)
+        }
+        None => {
+            let guid = prefs.default_guid.as_deref()?;
+            let bookmark = prefs.bookmarks.iter().find(|b| {
+                b.guid
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(guid))
+            })?;
+            Some(bookmark_icon_faces(bookmark))
         }
     }
-    if let Some(font) = bookmark.normal_font.as_deref() {
-        let name = strip_iterm_font_size(font);
-        if !name.is_empty() {
-            faces.push(name.to_string());
-        }
-    }
-    Some(faces)
 }
 
 const MAX_PLIST_DEPTH: usize = 32;
@@ -850,7 +875,7 @@ fn unescape_xml(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest.find(';') {
+        if let Some(semi) = rest.bytes().take(12).position(|b| b == b';') {
             let entity = &rest[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -1415,18 +1440,78 @@ mod tests {
             iterm2_font_faces(&xml, Some("Plain & Clean")).as_deref(),
             Some(&["Menlo-Regular".to_string()][..])
         );
-        // Named profile with Use Non-ASCII Font = true includes Non Ascii Font and Normal Font
+        // Named profile with Use Non-ASCII Font = true uses ONLY Non Ascii Font
         assert_eq!(
             iterm2_font_faces(&xml, Some("Split")).as_deref(),
-            Some(
-                &[
-                    "SymbolsNerdFontMono-Regular".to_string(),
-                    "Menlo-Regular".to_string(),
-                ][..]
-            )
+            Some(&["SymbolsNerdFontMono-Regular".to_string()][..])
         );
         // Unknown profile name returns None (does not guess Default)
         assert_eq!(iterm2_font_faces(&xml, Some("Missing")), None);
+    }
+
+    #[test]
+    fn iterm2_non_ascii_on_with_plain_non_ascii_font_stays_off_and_unknown_or_ambiguous_profile_is_none()
+     {
+        // MUST 1: Normal = HackNFM, Use Non-ASCII Font = true, Non Ascii Font = Monaco -> ONLY Monaco (off!)
+        let plist = encode_bplist(&Bp::Dict(vec![
+            (
+                "Default Bookmark Guid".into(),
+                Bp::Str("MISSING-GUID".into()),
+            ),
+            (
+                "New Bookmarks".into(),
+                Bp::Arr(vec![
+                    Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("AAA".into())),
+                        ("Name".into(), Bp::Str("Mixed".into())),
+                        ("Normal Font".into(), Bp::Str("HackNFM-Regular 13".into())),
+                        ("Use Non-ASCII Font".into(), Bp::Bool(true)),
+                        ("Non Ascii Font".into(), Bp::Str("Monaco 12".into())),
+                    ]),
+                    Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("BBB".into())),
+                        ("Name".into(), Bp::Str("DupDisagree".into())),
+                        ("Normal Font".into(), Bp::Str("HackNFM-Regular 13".into())),
+                    ]),
+                    Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("CCC".into())),
+                        ("Name".into(), Bp::Str("DupDisagree".into())),
+                        ("Normal Font".into(), Bp::Str("Monaco 12".into())),
+                    ]),
+                    Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("DDD".into())),
+                        ("Name".into(), Bp::Str("DupAgree".into())),
+                        ("Normal Font".into(), Bp::Str("HackNFM-Regular 13".into())),
+                    ]),
+                    Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("EEE".into())),
+                        ("Name".into(), Bp::Str("DupAgree".into())),
+                        (
+                            "Normal Font".into(),
+                            Bp::Str("MesloLGS-NF-Regular 13".into()),
+                        ),
+                    ]),
+                ]),
+            ),
+        ]));
+        assert_eq!(
+            iterm2_font_faces(&plist, Some("Mixed")).as_deref(),
+            Some(&["Monaco".to_string()][..])
+        );
+        let env_mixed = env_of(&[
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("HOME", "/Users/me"),
+            ("ITERM_PROFILE", "Mixed"),
+        ]);
+        assert!(!resolve_for(IconMode::Auto, true, &env_mixed, &|_| Some(
+            plist.clone()
+        )));
+
+        // MUST 2: Default Bookmark Guid not in plist (dynamic profile) -> None (never falls back to first bookmark)
+        assert_eq!(iterm2_font_faces(&plist, None), None);
+        // MUST 2: Duplicate profile names that disagree -> None; duplicate names that agree -> Some
+        assert_eq!(iterm2_font_faces(&plist, Some("DupDisagree")), None);
+        assert!(iterm2_font_faces(&plist, Some("DupAgree")).is_some());
     }
 
     #[test]
@@ -1461,15 +1546,10 @@ mod tests {
             iterm2_font_faces(&plist, None).as_deref(),
             Some(&["HackNFM-Regular".to_string()][..])
         );
-        // UTF-16BE Korean profile name + integer boolean 1
+        // UTF-16BE Korean profile name + integer boolean 1 -> ONLY Non Ascii Font
         assert_eq!(
             iterm2_font_faces(&plist, Some("개발")).as_deref(),
-            Some(
-                &[
-                    "D2CodingLigatureNerdFontMono-Regular".to_string(),
-                    "Menlo-Regular".to_string(),
-                ][..]
-            )
+            Some(&["D2CodingLigatureNerdFontMono-Regular".to_string()][..])
         );
     }
 
@@ -1478,16 +1558,36 @@ mod tests {
         assert_eq!(iterm2_font_faces(b"", None), None);
         assert_eq!(iterm2_font_faces(b"not a plist", None), None);
         assert_eq!(iterm2_font_faces(b"bplist00truncated", None), None);
-        // Cyclic bplist00: object 0 is an array referencing object 0 itself
+        // SMALL 9: Real cycle inside "New Bookmarks":
+        // obj 0: root dict { obj 1 ("New Bookmarks") => obj 2 (array) }
+        // obj 2: array [ obj 3 (dict) ]
+        // obj 3: dict { obj 4 ("Name") => obj 3 (self cycle!) }
         let mut cyc = b"bplist00".to_vec();
-        cyc.push(0xA1); // array of length 1
-        cyc.push(0x00); // ref 0 (self)
+        let mut offs = Vec::new();
+        // obj 0: dict (1 entry: key=1, val=2)
+        offs.push(cyc.len() as u8);
+        cyc.extend_from_slice(&[0xD1, 0x01, 0x02]);
+        // obj 1: ASCII string "New Bookmarks" (13 bytes)
+        offs.push(cyc.len() as u8);
+        cyc.push(0x5D);
+        cyc.extend_from_slice(b"New Bookmarks");
+        // obj 2: array (1 item: ref 3)
+        offs.push(cyc.len() as u8);
+        cyc.extend_from_slice(&[0xA1, 0x03]);
+        // obj 3: dict (1 entry: key=4, val=3 -> cycle inside bookmark!)
+        offs.push(cyc.len() as u8);
+        cyc.extend_from_slice(&[0xD1, 0x04, 0x03]);
+        // obj 4: ASCII string "Name" (4 bytes)
+        offs.push(cyc.len() as u8);
+        cyc.push(0x54);
+        cyc.extend_from_slice(b"Name");
+
         let off_table = cyc.len() as u64;
-        cyc.push(8); // offset of obj 0
+        cyc.extend_from_slice(&offs);
         cyc.extend_from_slice(&[0u8; 6]);
         cyc.push(1); // offset_int_size
         cyc.push(1); // object_ref_size
-        cyc.extend_from_slice(&1u64.to_be_bytes()); // num_objects
+        cyc.extend_from_slice(&(offs.len() as u64).to_be_bytes());
         cyc.extend_from_slice(&0u64.to_be_bytes()); // top_object
         cyc.extend_from_slice(&off_table.to_be_bytes());
         assert_eq!(iterm2_font_faces(&cyc, None), None);
@@ -1504,13 +1604,15 @@ mod tests {
                 None
             }
         };
-        // Default profile (MesloLGS-NF-Regular) -> on
+        // Default profile (MesloLGS-NF-Regular) -> on (macOS)
         let on = env_of(&[
             ("TERM_PROGRAM", "iTerm.app"),
             ("HOME", "/Users/me"),
             ("ITERM_PROFILE", "Default"),
         ]);
-        assert!(resolve(IconMode::Auto, &on, &read));
+        assert!(resolve_for(IconMode::Auto, true, &on, &read));
+        // SMALL 7: non-macOS stays off even with iTerm2 env vars
+        assert!(!resolve_for(IconMode::Auto, false, &on, &read));
 
         // Plain profile (Menlo, Use Non-ASCII Font = false even though Non Ascii Font is HackNFM) -> off
         let plain = env_of(&[
@@ -1518,7 +1620,7 @@ mod tests {
             ("HOME", "/Users/me"),
             ("ITERM_PROFILE", "Plain & Clean"),
         ]);
-        assert!(!resolve(IconMode::Auto, &plain, &read));
+        assert!(!resolve_for(IconMode::Auto, true, &plain, &read));
 
         // Split profile (Menlo + Use Non-ASCII Font = true + SymbolsNerdFontMono) -> on
         let split = env_of(&[
@@ -1526,24 +1628,27 @@ mod tests {
             ("HOME", "/Users/me"),
             ("ITERM_PROFILE", "Split"),
         ]);
-        assert!(resolve(IconMode::Auto, &split, &read));
+        assert!(resolve_for(IconMode::Auto, true, &split, &read));
 
-        // Inside tmux under iTerm2: TERM_PROGRAM is "tmux" but ITERM_SESSION_ID is set -> still detects
-        let tmux = env_of(&[
-            ("TERM_PROGRAM", "tmux"),
-            ("ITERM_SESSION_ID", "w0t0p0:1234"),
-            ("HOME", "/Users/me"),
-        ]);
-        assert!(resolve(IconMode::Auto, &tmux, &read));
+        // MUST 3: inherited ITERM_SESSION_ID in tmux / VS Code / WezTerm stays off
+        let boom = |_: &Path| -> Option<Vec<u8>> { panic!("must not read") };
+        for prog in ["tmux", "vscode", "WezTerm"] {
+            let pairs = [
+                ("TERM_PROGRAM", prog),
+                ("ITERM_SESSION_ID", "w0t0p0:1234"),
+                ("HOME", "/Users/me"),
+            ];
+            let inherited = env_of(&pairs);
+            assert!(!resolve_for(IconMode::Auto, true, &inherited, &boom));
+        }
 
         // Apple Terminal -> off, and does not even read plist
         let apple_term = env_of(&[("TERM_PROGRAM", "Apple_Terminal"), ("HOME", "/Users/me")]);
-        let boom = |_: &Path| -> Option<Vec<u8>> { panic!("must not read") };
-        assert!(!resolve(IconMode::Auto, &apple_term, &boom));
+        assert!(!resolve_for(IconMode::Auto, true, &apple_term, &boom));
 
         // Missing HOME -> off
         let no_home = env_of(&[("TERM_PROGRAM", "iTerm.app")]);
-        assert!(!resolve(IconMode::Auto, &no_home, &boom));
+        assert!(!resolve_for(IconMode::Auto, true, &no_home, &boom));
     }
 
     #[test]
@@ -1589,38 +1694,33 @@ mod tests {
                 None
             }
         };
-        assert!(resolve(IconMode::Auto, &env, &read));
+        assert!(resolve_for(IconMode::Auto, true, &env, &read));
 
-        // URL custom prefs must never be read as a path
-        let main_url = encode_bplist(&Bp::Dict(vec![
-            ("LoadPrefsFromCustomFolder".into(), Bp::Bool(true)),
-            (
-                "PrefsCustomFolder".into(),
-                Bp::Str("https://example.com/iterm".into()),
-            ),
-            ("Default Bookmark Guid".into(), Bp::Str("AAA".into())),
-            (
-                "New Bookmarks".into(),
-                Bp::Arr(vec![Bp::Dict(vec![
-                    ("Guid".into(), Bp::Str("AAA".into())),
-                    ("Name".into(), Bp::Str("Default".into())),
-                    ("Normal Font".into(), Bp::Str("Monaco 12".into())),
-                ])]),
-            ),
-        ]));
-        let read_url = |p: &Path| {
-            let s = p.to_string_lossy().replace('\\', "/");
-            assert!(
-                !s.contains("https:"),
-                "must not try to read a URL custom prefs path: {s}"
-            );
-            if s == "/Users/me/Library/Preferences/com.googlecode.iterm2.plist" {
-                Some(main_url.clone())
-            } else {
-                None
-            }
-        };
-        assert!(!resolve(IconMode::Auto, &env, &read_url));
+        // URL and relative custom prefs must never be read as a path
+        for bad_custom in ["https://example.com/iterm", "relative/iterm", "./iterm"] {
+            let main_bad = encode_bplist(&Bp::Dict(vec![
+                ("LoadPrefsFromCustomFolder".into(), Bp::Bool(true)),
+                ("PrefsCustomFolder".into(), Bp::Str(bad_custom.into())),
+                ("Default Bookmark Guid".into(), Bp::Str("AAA".into())),
+                (
+                    "New Bookmarks".into(),
+                    Bp::Arr(vec![Bp::Dict(vec![
+                        ("Guid".into(), Bp::Str("AAA".into())),
+                        ("Name".into(), Bp::Str("Default".into())),
+                        ("Normal Font".into(), Bp::Str("Monaco 12".into())),
+                    ])]),
+                ),
+            ]));
+            let read_bad = |p: &Path| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                assert!(
+                    s == "/Users/me/Library/Preferences/com.googlecode.iterm2.plist",
+                    "must not read URL or relative custom prefs path: {s}"
+                );
+                Some(main_bad.clone())
+            };
+            assert!(!resolve_for(IconMode::Auto, true, &env, &read_bad));
+        }
     }
 
     #[test]
@@ -1628,7 +1728,7 @@ mod tests {
         let env = env_of(&[("TERM_PROGRAM", "iTerm.app"), ("HOME", "/Users/me")]);
         let mut big = iterm2_xml_plist();
         big.resize(MAX_SETTINGS_BYTES + 1, b' ');
-        assert!(!resolve(IconMode::Auto, &env, &|_: &Path| Some(
+        assert!(!resolve_for(IconMode::Auto, true, &env, &|_: &Path| Some(
             big.clone()
         )));
     }
@@ -1665,7 +1765,7 @@ mod tests {
                 None
             }
         };
-        assert!(resolve(IconMode::Auto, &env, &read_missing));
+        assert!(resolve_for(IconMode::Auto, true, &env, &read_missing));
 
         // Oversized custom plist fails closed (does not fall back)
         let read_oversized = |p: &Path| {
@@ -1678,6 +1778,47 @@ mod tests {
                 None
             }
         };
-        assert!(!resolve(IconMode::Auto, &env, &read_oversized));
+        assert!(!resolve_for(IconMode::Auto, true, &env, &read_oversized));
+    }
+
+    #[test]
+    fn wt_non_utf8_first_settings_falls_through_to_next_path() {
+        let paths = wt_settings_paths(Path::new("/local"));
+        let env = env_of(&[("WT_SESSION", "1"), ("LOCALAPPDATA", "/local")]);
+        let good = br#"{"profiles":{"defaults":{"font":{"face":"CaskaydiaCove NF"}}}}"#.to_vec();
+        let read = |p: &Path| {
+            if p == paths[0] {
+                Some(vec![0xFF, 0xFE, 0x00, 0x80])
+            } else if p == paths[1] {
+                Some(good.clone())
+            } else {
+                None
+            }
+        };
+        assert!(resolve_for(IconMode::Auto, false, &env, &read));
+    }
+
+    #[test]
+    fn unescape_xml_is_linear_on_damaged_1mib_ampersands() {
+        let damaged = "&".repeat(MAX_SETTINGS_BYTES);
+        let t0 = std::time::Instant::now();
+        let out = unescape_xml(&damaged);
+        assert_eq!(out.len(), damaged.len());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "unescape_xml must not be quadratic on damaged '&' input"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_settings_file_refuses_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("com.googlecode.iterm2.plist");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_settings_file(&fifo).is_none());
     }
 }
