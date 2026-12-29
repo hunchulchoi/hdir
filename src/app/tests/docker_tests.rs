@@ -1170,3 +1170,129 @@ fn why_not_the_docker_menu_on_a_stack_line() {
         assert_eq!(got.as_deref(), want, "{cmd:?}");
     }
 }
+
+// ---- the details (HDIR-515)
+
+const INSPECT: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["API_KEY=1"]},"State":{"Status":"running","Pid":7,"Running":true}}]"#;
+
+fn details_env(out: crate::session::CmdOutput) -> (Arc<FakeDocker>, TempDir, App) {
+    let list = sample();
+    let fake = FakeDocker::new(move |a| if a[0] == "ps" { ok(&list) } else { out.clone() });
+    let (t, app) = open_with(&fake);
+    (fake, t, app)
+}
+
+fn details_read(app: &App) -> bool {
+    app.docker
+        .as_ref()
+        .and_then(|p| p.inspect.as_ref())
+        .is_some_and(|i| i.view.is_some())
+}
+
+#[test]
+fn f3_and_i_open_the_details_and_esc_goes_back() {
+    for open in [KeyCode::F(3), KeyCode::Char('i')] {
+        let (_f, _t, mut app) = details_env(ok(INSPECT));
+        press(&mut app, open);
+        wait_for(&mut app, "the details", |a| details_read(a));
+        let s = screen(&mut app, 120, 30);
+        assert!(
+            s.contains("Full details:") && s.contains("Name: web"),
+            "{s}"
+        );
+        // no menu of the list's actions over the details
+        press(&mut app, KeyCode::Char('\\'));
+        assert!(app.leader.is_none());
+        press(&mut app, KeyCode::Right);
+        assert!(app.docker_takes_keys(), "Right unfolds, the keys stay");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.docker.as_ref().is_some_and(|p| p.inspect.is_none()));
+    }
+}
+
+fn details_line(app: &App) -> String {
+    let pane = app.docker.as_ref().and_then(|p| p.inspect.as_ref());
+    let view = pane.and_then(|i| i.view.as_ref()).expect("details");
+    view.lines()[view.cursor()].trim().to_string()
+}
+
+fn down_to_state(app: &mut App) {
+    for _ in 0..40 {
+        if details_line(app).contains("State:") {
+            return;
+        }
+        press(app, KeyCode::Down);
+    }
+    panic!("no State line");
+}
+
+#[test]
+fn left_folds_in_the_details_beside_the_files_and_does_not_leave_them() {
+    let (_f, _t, mut app) = details_env(ok(INSPECT));
+    app.active = 0;
+    screen(&mut app, 120, 30);
+    press(&mut app, KeyCode::Char('i'));
+    wait_for(&mut app, "the details", |a| details_read(a));
+    down_to_state(&mut app);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(details_line(&app), "[-] State:");
+    press(&mut app, KeyCode::Left);
+    assert_eq!(details_line(&app), "[+] State: {3}");
+    assert!(app.docker_takes_keys(), "Left folds, the keys stay");
+}
+
+#[test]
+fn the_wheel_turns_the_details_while_the_files_have_the_keys() {
+    let (_f, _t, mut app) = details_env(ok(INSPECT));
+    app.active = 0;
+    screen(&mut app, 120, 30);
+    press(&mut app, KeyCode::Char('i'));
+    wait_for(&mut app, "the details", |a| details_read(a));
+    press(&mut app, KeyCode::Tab);
+    assert!(!app.docker_takes_keys(), "the files have them");
+    screen(&mut app, 120, 30);
+    let before = details_line(&app);
+    super::mouse::wheel(&mut app, 90, 8, true);
+    assert_ne!(details_line(&app), before);
+}
+
+#[test]
+fn y_in_the_details_puts_the_json_on_the_clipboard() {
+    let (_f, _t, mut app) = details_env(ok(INSPECT));
+    app.settings.clipboard = crate::clipboard::Mode::Osc52;
+    press(&mut app, KeyCode::Char('i'));
+    wait_for(&mut app, "the details", |a| details_read(a));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.take_osc52().is_some(), "{:?}", app.status);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.contains("가린"), "{status}");
+}
+
+#[test]
+fn details_that_cannot_be_had_are_said_on_the_status_line() {
+    let (_f, _t, mut app) = details_env(fail(1, "Error: No such container"));
+    press(&mut app, KeyCode::F(3));
+    wait_for(&mut app, "the reason", |a| {
+        a.status
+            .as_deref()
+            .is_some_and(|s| s.contains("No such container"))
+    });
+    assert!(app.docker.as_ref().is_some_and(|p| p.inspect.is_none()));
+}
+
+#[test]
+fn on_a_server_the_details_are_asked_over_its_session_quoted() {
+    let cmd = server_cmd();
+    let (_t, mut app) = remote_app(&cmd);
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::F(3));
+    wait_for(&mut app, "asked", |_| {
+        cmd.remote_cmds().iter().any(|c| c.contains("inspect"))
+    });
+    let sent = cmd.remote_cmds();
+    let want = format!("'inspect' '--type' 'container' '--' '{}'", id('a'));
+    assert!(sent.iter().any(|c| c.contains(&want)), "{sent:?}");
+}

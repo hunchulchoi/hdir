@@ -1933,6 +1933,23 @@ fn remote_f3_views_the_head_with_the_4_mib_cap() {
 }
 
 #[test]
+fn remote_f3_on_a_json_file_shows_the_tree() {
+    let (_t, mut app, f) = env();
+    serve_files(&f, "{\"a\": {\"b\": 12345678901234567890123}}\n");
+    connect_prod(&mut app);
+    let session = app.active_panel().location.session().cloned().unwrap();
+    app.view_remote(session, PathBuf::from("/srv/data/a.json"));
+    wait_viewer(&mut app);
+    let tree = app.viewer.as_ref().unwrap().fold_view().expect("a tree");
+    let want = [
+        "[-] a.json:",
+        "  [-] a:",
+        "        b: 12345678901234567890123",
+    ];
+    assert_eq!(tree.lines(), want);
+}
+
+#[test]
 fn remote_f3_on_a_special_file_says_so_and_on_a_dir_does_nothing() {
     let (_t, mut app, f) = env();
     script(&f, |a| {
@@ -4189,19 +4206,6 @@ fn a_choice_is_void_once_the_panel_moved_on() {
         app.status.as_deref(),
         Some("copy failed"),
         "not ours to clear"
-    );
-}
-
-#[test]
-fn the_tree_is_for_local_panels_for_now() {
-    let (_t, mut app, _f) = env();
-    connect_prod(&mut app);
-    press_mods(&mut app, KeyCode::F(10), KeyModifiers::ALT);
-    assert!(app.tree.is_none());
-    assert!(
-        app.status.as_deref().unwrap().contains("원격"),
-        "{:?}",
-        app.status
     );
 }
 

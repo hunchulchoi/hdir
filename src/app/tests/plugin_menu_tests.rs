@@ -175,7 +175,9 @@ fn what_does_nothing_now_says_why() {
     // the list of the plugins has no rows of a plugin
     hit(&mut s.app, KeyCode::Esc);
     hit(&mut s.app, KeyCode::Esc);
-    for c in ['a', '/', '<', '>', '=', 'y', 'o'] {
+    // (`/` searches the list itself)
+    assert_eq!(why(&s, '/'), None);
+    for c in ['a', '<', '>', '=', 'y', 'o'] {
         let got = why(&s, c).unwrap_or_default();
         assert!(got.contains("플러그인을 먼저"), "{c}: {got}");
     }

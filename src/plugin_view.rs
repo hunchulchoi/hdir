@@ -4,6 +4,7 @@
 //! [`Question`]) and draws.
 
 mod draw;
+mod registry;
 mod table;
 
 use std::path::{Path, PathBuf};
@@ -16,11 +17,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::leader::Cmd;
-use crate::plugin::find::{self, Found, Plugin};
+use crate::plugin::catalog::{self, Listing, Row, Source};
+use crate::plugin::find::{self, Found};
 use crate::plugin::run::{Env, Order, Runner};
 use crate::ports_view::is_cursor_action;
 
 pub use draw::render;
+pub use registry::Told;
 use table::Table;
 
 /// What a key asks of the app.
@@ -40,6 +43,12 @@ pub enum Outcome {
     WentIn,
     /// Where a row's `path` is, for the panel.
     GoTo(PathBuf),
+    /// `r` on the list: look at the registry now.
+    Lookup,
+    /// Ask, then install this one of the registry.
+    Install(Box<Row>),
+    /// Update the installed plugin of this name.
+    Update(String),
 }
 
 /// What the user has to allow before a plugin runs.
@@ -75,8 +84,15 @@ pub struct PluginPane {
     readers: Arc<()>,
     env: Env,
     found: Found,
-    finding: Option<Receiver<Found>>,
-    /// The list's.
+    finding: Option<Receiver<(Found, Listing)>>,
+    /// The registry; `None`: the window shows the installed plugins alone.
+    source: Option<Source>,
+    listing: Listing,
+    registry: registry::Told,
+    /// What `/` narrows the list to.
+    list_filter: String,
+    list_typing: bool,
+    /// The list's: among the rows that the filter leaves.
     cursor: usize,
     top: usize,
     page: usize,
@@ -101,6 +117,7 @@ impl PluginPane {
         config_dir: Option<PathBuf>,
         runner: Arc<dyn Runner>,
         readers: &Arc<()>,
+        source: Option<Source>,
     ) -> Self {
         let mut pane = Self {
             full: false,
@@ -111,6 +128,11 @@ impl PluginPane {
             env: Env::default(),
             found: Found::default(),
             finding: None,
+            source,
+            listing: Listing::default(),
+            registry: registry::Told::default(),
+            list_filter: String::new(),
+            list_typing: false,
             cursor: 0,
             top: 0,
             page: 10,
@@ -128,9 +150,19 @@ impl PluginPane {
         };
         let (tx, rx) = mpsc::channel();
         let alive = Arc::clone(&self.readers);
+        let source = self.source.clone();
         std::thread::spawn(move || {
             let _alive = alive;
-            let _ = tx.send(find::find(&dir));
+            let found = find::find(&dir);
+            // (it hashes what is installed: not for the UI thread)
+            let listing = match source {
+                Some(source) => catalog::listing(&source, &dir, &found),
+                None => Listing {
+                    rows: catalog::plain(&found),
+                    ..Listing::default()
+                },
+            };
+            let _ = tx.send((found, listing));
         });
         self.finding = Some(rx);
     }
@@ -194,18 +226,24 @@ impl PluginPane {
         let mut tick = Tick::default();
         if let Some(rx) = &self.finding {
             match rx.try_recv() {
-                Ok(found) => {
-                    let on = self.found.plugins.get(self.cursor).map(|p| p.dir.clone());
-                    let at = on.and_then(|d| found.plugins.iter().position(|p| p.dir == d));
+                Ok((found, listing)) => {
+                    let on = self.current().map(|r| r.name.clone());
+                    self.found = found;
+                    self.listing = listing;
+                    let visible = self.visible();
+                    let named = |i: &usize| Some(&self.listing.rows[*i].name) == on.as_ref();
+                    let at = visible.iter().position(named);
                     self.cursor = at
                         .unwrap_or(self.cursor)
-                        .min(found.plugins.len().saturating_sub(1));
-                    self.found = found;
+                        .min(visible.len().saturating_sub(1));
                     self.finding = None;
                     tick.changed = true;
                     tick.titles = Some(titles(&self.found));
                     if let Some(dir) = self.wanted.take() {
-                        let at = self.found.plugins.iter().position(|p| p.dir == dir);
+                        self.list_filter.clear();
+                        self.list_typing = false;
+                        let at =
+                            (self.listing.rows.iter()).position(|r| r.dir.as_ref() == Some(&dir));
                         self.cursor = at.unwrap_or(self.cursor);
                         if at.is_some()
                             && let Outcome::Notice(why) = self.enter()
@@ -258,6 +296,11 @@ impl PluginPane {
         }
     }
 
+    /// The table of the plugin in `dir` is open.
+    pub fn opened(&self, dir: &Path) -> bool {
+        self.open.as_ref().is_some_and(|t| t.dir == dir)
+    }
+
     /// The open plugin's title.
     pub fn title(&self) -> Option<&str> {
         self.open.as_ref().map(|t| t.title.as_str())
@@ -265,7 +308,10 @@ impl PluginPane {
 
     /// Keys go into the filter.
     pub fn typing(&self) -> bool {
-        self.open.as_ref().is_some_and(|t| t.typing)
+        match &self.open {
+            Some(table) => table.typing,
+            None => self.list_typing,
+        }
     }
 
     /// A worker is awaited.
@@ -290,6 +336,9 @@ impl PluginPane {
         }
         if self.choosing() {
             return self.menu_key(&key, plain, km);
+        }
+        if self.open.is_none() && self.list_typing && self.list_typing_key(&key, plain) {
+            return Outcome::None;
         }
         if plain && let Some(out) = self.command_key(key.code) {
             return out;
@@ -365,9 +414,16 @@ impl PluginPane {
 
     /// Why an entry of the leader menu does nothing now.
     pub fn why_not(&self, cmd: Cmd) -> Option<String> {
-        let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o')) = cmd else {
+        let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'i' | 'u')) = cmd else {
             return None;
         };
+        if matches!(c, 'i' | 'u') {
+            let inside = t("플러그인 목록에서만 됨", "Only on the list of plugins");
+            return self.open.is_some().then(|| inside.into());
+        }
+        if c == '/' && self.open.is_none() {
+            return None;
+        }
         let Some(table) = &self.open else {
             return Some(t("플러그인을 먼저 열어야 함", "Open a plugin first").into());
         };
@@ -411,8 +467,12 @@ impl PluginPane {
             KeyCode::Char('q') => return Some(Outcome::Close),
             KeyCode::Esc => return Some(self.back()),
             KeyCode::Char('r') => return Some(self.reload()),
+            KeyCode::Char('/') if self.open.is_none() => self.list_typing = true,
+            // (in a table these are the plugin's own keys)
+            KeyCode::Char('i') if self.open.is_none() => return Some(self.install_row()),
+            KeyCode::Char('u') if self.open.is_none() => return Some(self.update_row()),
             KeyCode::Char(c @ ('/' | '<' | '>' | '=')) => {
-                // the list of plugins has nothing to filter or sort
+                // the list of plugins has nothing to sort
                 self.open.as_mut()?.command(c);
             }
             KeyCode::Char('y') => {
@@ -438,7 +498,12 @@ impl PluginPane {
 
     fn reload(&mut self) -> Outcome {
         match self.open.as_mut() {
-            None => self.scan(),
+            None => {
+                self.scan();
+                if self.source.is_some() {
+                    return Outcome::Lookup;
+                }
+            }
             Some(table) if table.reading() => {
                 return Outcome::Notice(t("아직 읽는 중", "Still reading").into());
             }
@@ -489,7 +554,7 @@ impl PluginPane {
         match self.open.as_mut() {
             Some(table) => table.move_by(delta),
             None => {
-                let last = self.found.plugins.len().saturating_sub(1);
+                let last = self.visible().len().saturating_sub(1);
                 self.cursor = self.cursor.saturating_add_signed(delta).min(last);
             }
         }
@@ -497,8 +562,18 @@ impl PluginPane {
     }
 
     fn enter(&mut self) -> Outcome {
-        let Some(plugin) = self.found.plugins.get(self.cursor) else {
+        let Some(row) = self.current() else {
             return Outcome::None;
+        };
+        if let Some(why) = self.locked(&row.name) {
+            return Outcome::Notice(why);
+        }
+        let found = row.dir.as_ref();
+        let found = found.and_then(|d| self.found.plugins.iter().find(|p| p.dir == *d));
+        let Some(plugin) = found else {
+            return Outcome::Notice(
+                t("설치되지 않음 (i로 설치)", "Not installed (i installs)").into(),
+            );
         };
         match &plugin.manifest {
             Err(why) => Outcome::Notice(why.clone()),
@@ -544,6 +619,7 @@ impl PluginPane {
             }
             // (dropping the table cancels its run)
             Some(_) => self.open = None,
+            None if !self.list_filter.is_empty() => self.set_list_filter(String::new()),
             None => return Outcome::Close,
         }
         Outcome::None
@@ -588,6 +664,11 @@ impl PluginPane {
             );
         } else {
             items.insert(0, (1, "Enter".into(), t("열기", "open")));
+            items.insert(1, (3, "/".into(), t("찾기", "search")));
+            if self.source.is_some() {
+                items.insert(1, (1, "i".into(), t("설치", "install")));
+                items.insert(2, (1, "u".into(), t("업데이트", "update")));
+            }
             let close = if self.stoppable() {
                 t("중지", "stop")
             } else {
@@ -606,15 +687,14 @@ impl PluginPane {
                 None,
             ),
             Some(_) if self.finding.is_some() => (t("읽는 중…", "Loading…").into(), None),
+            Some(_) if !self.list_filter.is_empty() => {
+                (t("맞는 플러그인이 없음", "No plugin matches").into(), None)
+            }
             Some(dir) => (
                 t("플러그인이 없음", "No plugins").into(),
                 Some(dir.join("plugins")),
             ),
         }
-    }
-
-    fn plugins(&self) -> &[Plugin] {
-        &self.found.plugins
     }
 }
 

@@ -7,6 +7,11 @@ use crate::tree::Part;
 /// threads).
 pub(super) const TREE_READERS: usize = 4;
 
+/// The same for the tree of a server (an expand-all reads beside them, one
+/// folder at a time): a silent one leaves readers for the trees of this
+/// computer, and sessions for its panel.
+const TREE_READERS_SERVER: usize = 2;
+
 /// How long the cursor must rest on a Favorite/Recent place before passive
 /// tree sync reads folders (avoids disk/network reads while scrolling).
 pub(super) const TREE_SYNC_DELAY: Duration = Duration::from_millis(200);
@@ -44,16 +49,52 @@ impl App {
         self.cancel_tree_sync();
         self.places.tree_wanted = false;
         self.tree_note = None;
-        let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
         self.track_history();
-        let recent = self.tree_recent();
-        let [favorites, history] = self.tree_place_keys();
-        tree.set_place_keys(favorites, history);
-        tree.set_places(&self.favorites.places(), &recent);
+        self.tree_server = self.active_panel().location.session().cloned();
+        let cwd = &self.active_panel().cwd;
+        let mut tree = match &self.tree_server {
+            Some(s) => crate::tree::TreeView::on_server(cwd, &s.name),
+            None => crate::tree::TreeView::new(cwd),
+        };
+        if self.tree_server.is_none() {
+            let recent = self.tree_recent();
+            let [favorites, history] = self.tree_place_keys();
+            tree.set_place_keys(favorites, history);
+            tree.set_places(&self.favorites.places(), &recent);
+        }
         let wanted = tree.wanted();
         self.tree = Some(tree);
         self.read_tree(wanted);
-        self.check_favorites();
+        if self.tree_server.is_none() {
+            self.check_favorites();
+        }
+    }
+
+    /// What reads one folder of the open tree: here, or on its server.
+    fn tree_read(&self) -> TreeReader {
+        match &self.tree_server {
+            Some(s) => {
+                let s = Arc::clone(s);
+                Arc::new(move |dir, hidden| crate::tree::read_server_subdirs(&s, dir, hidden))
+            }
+            None => Arc::clone(&self.tree_reader),
+        }
+    }
+
+    /// Most folders `*` opens in the open tree.
+    fn walk_cap(&self) -> usize {
+        match self.tree_server {
+            Some(_) => self.tree_walk_cap.min(crate::tree::WALK_CAP_SERVER),
+            None => self.tree_walk_cap,
+        }
+    }
+
+    pub(super) fn none_on_a_server() -> String {
+        crate::i18n::t(
+            "서버의 트리에는 즐겨찾기·최근 방문·드라이브 목록이 없음",
+            "The tree of a server has no favorites, recent folders or drives",
+        )
+        .into()
     }
 
     /// The recent folders above the tree: not the one the panel is in, which
@@ -69,7 +110,7 @@ impl App {
 
     /// The favorites changed under an open tree: list them again.
     pub(super) fn refresh_tree_places(&mut self) {
-        if self.tree.is_none() {
+        if self.tree.is_none() || self.tree_server.is_some() {
             return;
         }
         let recent = self.tree_recent();
@@ -87,12 +128,16 @@ impl App {
 
     fn pump_tree(&mut self) {
         let hidden = self.active_panel().show_hidden;
-        while self.tree_running < TREE_READERS {
+        let most = match self.tree_server {
+            Some(_) => TREE_READERS_SERVER,
+            None => TREE_READERS,
+        };
+        while self.tree_running < most {
             let Some(dir) = self.tree_queue.pop_front() else {
                 return;
             };
             let (tx, generation) = (self.tree_tx.clone(), self.tree_gen);
-            let read = Arc::clone(&self.tree_reader);
+            let read = self.tree_read();
             let at = dir.clone();
             let started = std::thread::Builder::new()
                 .name("hdir-tree".into())
@@ -442,6 +487,7 @@ impl App {
         self.stop_walk();
         self.stop_find();
         self.tree = None;
+        self.tree_server = None;
         self.tree_gen += 1;
         self.tree_queue.clear();
         self.cancel_tree_sync();
@@ -456,7 +502,12 @@ impl App {
     fn start_walk(&mut self, root: PathBuf) {
         use std::sync::atomic::Ordering::SeqCst;
         // checked first: a refused `*` leaves a running walk alone
-        if self.walkers_live.load(SeqCst) >= TREE_WALKERS {
+        let live = match self.tree_server {
+            Some(_) => &self.server_walkers_live,
+            None => &self.walkers_live,
+        };
+        let live = Arc::clone(live);
+        if live.load(SeqCst) >= TREE_WALKERS {
             self.tree_note = Some(
                 crate::i18n::t(
                     "이전 펼치기가 아직 끝나지 않음 (읽는 중인 폴더가 응답하지 않을 수 있음)",
@@ -472,14 +523,20 @@ impl App {
         // bounded: a worker ahead of the UI waits, and a dropped receiver frees it
         let (tx, rx) = mpsc::sync_channel(TREE_WALK_QUEUE);
         let cancel = Arc::new(AtomicBool::new(false));
-        let guard = WalkerGuard(Arc::clone(&self.walkers_live));
-        self.walkers_live.fetch_add(1, SeqCst);
+        live.fetch_add(1, SeqCst);
+        let guard = WalkerGuard(live);
+        let server = self.tree_server.is_some();
+        let device: TreeDevice = match server {
+            // (not known there: nothing is asked of the disk of that name here)
+            true => Arc::new(|_| None),
+            false => Arc::clone(&self.tree_device),
+        };
         let env = (
-            Arc::clone(&self.tree_reader),
-            Arc::clone(&self.tree_device),
+            self.tree_read(),
+            device,
             Arc::clone(&cancel),
             self.active_panel().show_hidden,
-            self.tree_walk_cap,
+            self.walk_cap(),
             self.tree
                 .as_ref()
                 .map(|t| t.start.clone())
@@ -492,6 +549,10 @@ impl App {
             .spawn(move || {
                 let _guard = guard;
                 let (reader, device, cancel, hidden, cap, home, listed) = env;
+                let alias = match server {
+                    true => crate::tree::no_disk_on_server,
+                    false => crate::tree::volume_alias,
+                };
                 let env = crate::tree::WalkEnv {
                     hidden,
                     reader: &*reader,
@@ -499,7 +560,7 @@ impl App {
                     cancel: &cancel,
                     cap,
                     home: &home,
-                    alias: &crate::tree::volume_alias,
+                    alias: &alias,
                     max_listed: listed,
                 };
                 let sum = crate::tree::walk(&at, &env, &mut |batch| {
@@ -540,6 +601,7 @@ impl App {
 
     /// Apply what the walk found, a bounded amount per tick.
     fn tick_walk(&mut self) -> bool {
+        let cap = self.walk_cap();
         let Some(walk) = self.tree_walk.as_mut() else {
             return false;
         };
@@ -575,7 +637,6 @@ impl App {
         }
         if let Some(sum) = finished {
             let n = walk.folders;
-            let cap = self.tree_walk_cap;
             tree.walk_end();
             self.tree_walk = None;
             self.tree_note = Some(if failed {
@@ -684,6 +745,7 @@ impl App {
         let Some(tree) = self.tree.as_mut() else {
             return;
         };
+        let server = tree.is_on_server();
         let mut again = false;
         let mut start_now = false;
         match key.code {
@@ -725,6 +787,15 @@ impl App {
             }
             KeyCode::Up => tree.search_step(-1),
             KeyCode::Down => tree.search_step(1),
+            KeyCode::Tab if server => {
+                self.tree_note = Some(
+                    crate::i18n::t(
+                        "서버에서는 펼친 폴더에서만 찾음",
+                        "On a server only the opened folders are searched",
+                    )
+                    .into(),
+                );
+            }
             KeyCode::Tab => {
                 tree.search_toggle_scope();
                 again = true;
@@ -780,6 +851,9 @@ impl App {
             // the keys the headings of the two lists name, plus the panel's
             // drive/location keys as a second way into the drive picker
             match self.settings.keymap.lookup(Context::Panel, &key) {
+                Some(Action::Favorites | Action::History) if self.tree_server.is_some() => {
+                    self.tree_note = Some(Self::none_on_a_server());
+                }
                 Some(Action::Favorites) => {
                     let there = self
                         .tree
@@ -827,6 +901,9 @@ impl App {
                 if tree.part() == Part::Tree {
                     self.finish_tree_sync_into_tree();
                 }
+            }
+            Action::SwitchPanel if tree.is_on_server() => {
+                self.tree_note = Some(Self::none_on_a_server());
             }
             Action::SwitchPanel => {
                 self.tree_note = Some(
@@ -886,7 +963,12 @@ impl App {
             },
             Action::Enter => {
                 let dir = tree.shown();
+                let server = self.tree_server.clone();
                 self.close_tree();
+                if let Some(session) = server {
+                    self.go_server_dir(&session, dir);
+                    return;
+                }
                 // the loader reads it; a folder that is gone or locked
                 // leaves the panel where it was, with the reason
                 self.go_local_dir(self.active, dir);

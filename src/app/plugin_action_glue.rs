@@ -103,6 +103,14 @@ impl State {
         self.running.is_some() || self.held.is_some() || self.screen.is_some()
     }
 
+    /// An action of the plugin in `dir` runs, or waits to.
+    pub(super) fn holds(&self, dir: &Path) -> bool {
+        let of = |p: &Pending| p.job.plugin_dir == dir;
+        self.running.as_ref().is_some_and(|r| of(&r.pending))
+            || self.held.as_ref().is_some_and(|h| of(h.pending()))
+            || self.screen.as_ref().is_some_and(|s| s.dir == dir)
+    }
+
     /// A worker is awaited.
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {

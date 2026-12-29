@@ -321,6 +321,8 @@ pub enum PendingAction {
     },
     /// Alt+F7, first question: the name pattern.
     FindName,
+    /// The name to find on the whole computer.
+    FindComputer,
     /// Ctrl+G: the path to go to.
     GoToPath,
     /// A number or a colour for the settings window.
@@ -416,6 +418,10 @@ pub enum PendingAction {
     },
     /// Run an action of a plugin.
     PluginAct(Box<plugin_action_glue::Pending>),
+    /// Install this plugin of the registry.
+    PluginInstall(Box<crate::plugin::catalog::Row>),
+    /// Update this plugin though files of it were changed.
+    PluginOverwrite(Box<crate::plugin::catalog::Confirmed>),
     /// Stop the running action of a plugin with this number.
     PluginStop(u64),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -1725,10 +1731,18 @@ enum BgResult {
     LocalGoto(Result<crate::goto::Landing, String>),
 }
 
-/// Result produced by a viewer-loading worker thread (content, skipped lines,
-/// whether the target or its resolved local symlink is a secret `.env` file,
-/// and any precomputed masked lines built off the UI thread).
-pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::MaskedEnv>);
+/// What a viewer-loading worker thread read and made of it, so that the UI
+/// thread has only to show it.
+struct ViewerLoaded {
+    preview: Preview,
+    /// Lines of the file before the first one here.
+    skipped: usize,
+    /// The file, or what its link leads to, is a secret `.env` file.
+    env_secret: bool,
+    masked: Option<crate::viewer::MaskedEnv>,
+    /// A JSON or YAML file as a tree, or why it is none.
+    fold: Option<Result<crate::fold_view::FoldView, String>>,
+}
 
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
 /// Closing the viewer or starting another load drops the receiver, so a late
@@ -1802,8 +1816,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if here {
         return match action {
             Move | Mkdir | NewFile | Rename | Delete | DeletePermanent | Edit | MultiRename
-            | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
-            | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
+            | CompareDirs | CompareFiles | FindFiles | FindComputer | Undo | TrashView | Pack
+            | ToggleExec | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
@@ -2328,6 +2342,7 @@ pub struct App {
     pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
     plugin_serial: u64,
     plugin_acts: plugin_action_glue::State,
+    plugin_repo: plugin_repo_glue::State,
     /// Runner for companion tool probing/installs; tests may inject a fake.
     pub companion_local: Option<Arc<dyn crate::packages_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
@@ -2473,6 +2488,8 @@ pub struct App {
     pub(crate) history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
+    /// The server whose folders it shows; `None`: this computer's.
+    tree_server: Option<Arc<RemoteSession>>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
     /// Regex and case for the next search (Alt+R / Alt+C on the results).
@@ -2604,9 +2621,14 @@ pub struct App {
     tree_walk: Option<TreeWalk>,
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
+    /// The same for servers: one that is silent takes no place of a walk or
+    /// a search on this computer.
+    server_walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
     /// The properties popup (Alt+I) and its reader.
     pub props: crate::props::Props,
+    /// The index of names the system keeps.
+    index_env: crate::name_index::Env,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -3072,6 +3094,7 @@ impl App {
             wiki_win: None,
             plugin_serial: 0,
             plugin_acts: Default::default(),
+            plugin_repo: Default::default(),
             companion_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
@@ -3171,6 +3194,7 @@ impl App {
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
+            tree_server: None,
             search: None,
             search_flags: crate::search::Flags::default(),
             jump: None,
@@ -3244,8 +3268,10 @@ impl App {
             tree_walk: None,
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            server_walkers_live: Arc::default(),
             tree_device: Arc::new(crate::search::device_of),
             props: crate::props::Props::new(),
+            index_env: crate::name_index::Env::system(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,
@@ -3735,6 +3761,7 @@ mod perm_glue;
 mod place_glue;
 mod plugin_action_glue;
 mod plugin_glue;
+mod plugin_repo_glue;
 mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;

@@ -194,7 +194,7 @@ impl TreeView {
             self.preview_ways.push(path.clone());
         }
         let mut reads = Vec::new();
-        for dir in chain(&path) {
+        for dir in chain(&path, false) {
             if let Some(skip) = self.walk_skip.as_mut() {
                 skip.remove(&dir);
             }
@@ -270,7 +270,7 @@ impl TreeView {
             self.ways.push(path.clone());
         }
         let mut reads = Vec::new();
-        for dir in chain(&path) {
+        for dir in chain(&path, false) {
             if let Some(skip) = self.walk_skip.as_mut() {
                 skip.remove(&dir);
             }
@@ -306,7 +306,7 @@ impl TreeView {
                 self.ways.push(drive_root.clone());
             }
             let mut reads = Vec::new();
-            for dir in chain(&drive_root) {
+            for dir in chain(&drive_root, false) {
                 if let Some(skip) = self.walk_skip.as_mut() {
                     skip.remove(&dir);
                 }
@@ -326,7 +326,7 @@ impl TreeView {
             self.changed();
             reads
         } else {
-            let ch: Vec<PathBuf> = chain(&drive_root)
+            let ch: Vec<PathBuf> = chain(&drive_root, false)
                 .into_iter()
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
@@ -444,8 +444,7 @@ pub(super) fn render(
         frame.render_widget(block, area);
         render_places(frame, inner, tree, k, part, home.as_deref(), theme);
     }
-    let title = crate::i18n::t("디렉터리 트리", "Directory tree").to_string();
-    let block = frame_of(title, here == Part::Tree, theme);
+    let block = frame_of(tree.title(), here == Part::Tree, theme);
     let inner = block.inner(boxes.tree);
     frame.render_widget(block, boxes.tree);
     render_inside(frame, inner, tree, theme, icons, footer);

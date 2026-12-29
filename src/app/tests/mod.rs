@@ -85,6 +85,9 @@ mod dir_jump;
 
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
+#[cfg(unix)]
+#[path = "tree_server_tests.rs"]
+mod tree_server;
 
 #[path = "tree_boxes_tests.rs"]
 mod tree_boxes;
@@ -149,6 +152,7 @@ mod plugin_action_tests;
 mod plugin_menu_tests;
 #[path = "plugin_place_tests.rs"]
 mod plugin_place_tests;
+mod plugin_registry_tests;
 #[path = "plugin_tests.rs"]
 mod plugin_tests;
 
@@ -178,11 +182,18 @@ mod file_ops;
 #[path = "filter_and_pattern_tests.rs"]
 mod filter_and_pattern;
 
+#[cfg(unix)]
+#[path = "find_computer_tests.rs"]
+mod find_computer;
+
 #[path = "find_files_tests.rs"]
 mod find_files;
 
 #[path = "finder_tests.rs"]
 mod finder_tests;
+
+#[path = "fold_files_tests.rs"]
+mod fold_files;
 
 #[path = "follow_log_tests.rs"]
 mod follow_log;

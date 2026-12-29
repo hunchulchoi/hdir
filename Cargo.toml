@@ -1,6 +1,6 @@
 [package]
 name = "hdir"
-version = "0.1.53"
+version = "0.1.55"
 edition = "2024"
 rust-version = "1.95"
 description = "Mdir-style dual-panel TUI file manager"
@@ -52,6 +52,8 @@ sevenz-rust2 = { version = "0.30", default-features = false, features = ["compre
 unegg = "0.3"
 # the signature of the plugin registry's index (plugin/registry_key.rs): pure Rust
 minisign-verify = "0.2"
+# YAML files in the fold view (fold_doc.rs): the parser alone, pure Rust
+saphyr-parser = "0.4.1"
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]

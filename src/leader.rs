@@ -349,7 +349,7 @@ impl Cmd {
                             | A::QuitNoCd
                     )
             }
-            (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
+            (Context::Docker, Cmd::Key(n)) => matches!(n, 2..=6 | 8),
             (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
             (Context::Packages, Cmd::Letter(c)) => {
@@ -426,7 +426,7 @@ impl Cmd {
                     )
             }
             (Context::Plugin, Cmd::Letter(c)) => {
-                matches!(c, 'a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'r')
+                matches!(c, 'a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'r' | 'i' | 'u')
             }
             (Context::Plugin, Cmd::Action(a)) => {
                 moves(a)
@@ -722,6 +722,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
     use Action as A;
     Some(match a {
         A::FindFiles => ("찾기", "Find"),
+        A::FindComputer => ("전체 찾기", "Find all"),
         A::Filter => ("필터", "Filter"),
         A::FileJump => ("파일 점프", "Jump to file"),
         A::CommandPalette => ("명령 팔레트", "Commands"),
@@ -891,6 +892,7 @@ fn panel_menu() -> Group {
         named('e', A::Edit, "편집", "Edit"),
         named('v', A::View, "보기", "View"),
         act('/', A::FindFiles),
+        act('F', A::FindComputer),
         act('f', A::Filter),
         act('j', A::FileJump),
         act('p', A::CommandPalette),
@@ -1130,6 +1132,7 @@ fn docker_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "시작", "Start"),
+        fk(3, "자세히", "Details"),
         fk(4, "중지", "Stop"),
         fk(5, "재시작", "Restart"),
         fk(6, "셸", "Shell"),
@@ -1140,6 +1143,7 @@ fn docker_menu() -> Group {
         kk('R', 5, "재시작", "Restart"),
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
+        kk('i', 3, "자세히", "Details"),
         named('l', A::Enter, "로그", "Logs"),
         letter('o', "폴더·설정 파일", "Go to its folder"),
         named('x', A::Quit, "닫기", "Close"),
@@ -1304,6 +1308,8 @@ fn plugin_menu() -> Group {
         letter('y', "복사", "Copy"),
         letter('o', "패널에서 보기", "Show in the panel"),
         letter('r', "새로고침", "Reload"),
+        letter('i', "저장소에서 설치", "Install"),
+        letter('u', "업데이트", "Update"),
         named('h', A::FailureLog, "실패 기록", "Failures"),
         named('x', A::Quit, "닫기", "Close"),
     ])
@@ -2527,6 +2533,7 @@ mod tests {
             act("e", A::Edit),
             act("v", A::View),
             act("/", A::FindFiles),
+            act("F", A::FindComputer),
             act("f", A::Filter),
             act("j", A::FileJump),
             act("p", A::CommandPalette),
@@ -2652,6 +2659,7 @@ mod tests {
             "e 편집|Edit",
             "v 보기|View",
             "/ 찾기|Find",
+            "F 전체 찾기|Find all",
             "f 필터|Filter",
             "j 파일 점프|Jump to file",
             "p 명령 팔레트|Commands",
@@ -4132,8 +4140,8 @@ mod tests {
             };
             assert!(at("\u{251c}\u{2500} F키 ") < at("\u{251c}\u{2500} 명령 "));
             assert!(at("\u{251c}\u{2500} 명령 ") < at("\u{251c}\u{2500} 하위 메뉴 "));
-            // 15 rows of entries, 3 band names, the top and the bottom
-            assert_eq!(box_lines(&text), 20, "{text}");
+            // 16 rows of entries, 3 band names, the top and the bottom
+            assert_eq!(box_lines(&text), 21, "{text}");
             // 100x30: 12 rows, with a line between each two
             let text = screen(&l, Context::Panel, "", 100, 30);
             assert_eq!(box_lines(&text), 26, "{text}");
@@ -4331,8 +4339,7 @@ mod tests {
                 (A::ItemDown, "favorites only: in their menu"),
                 (A::Edit, "the drives and servers list only: in its menu"),
             ],
-            Context::Docker
-            | Context::Services
+            Context::Services
             | Context::Packages
             | Context::Cron
             | Context::Env
@@ -4350,6 +4357,9 @@ mod tests {
         let mut found = false;
         walk(menu, &mut |_, it| match it.node {
             Node::Cmd(Cmd::Action(b)) => found |= a == b,
+            Node::Cmd(Cmd::Key(3)) => {
+                found |= ctx == Context::Docker && a == Action::View;
+            }
             Node::Cmd(Cmd::Key(8)) => {
                 found |= ctx == Context::Docker && a == Action::Delete;
             }
@@ -4589,6 +4599,8 @@ mod tests {
             "search_view.rs",
             // no keys of its own beside the pager's
             "props_view.rs",
+            // letters, Esc and the panel table's cursor keys: no F key
+            "fold_view.rs",
         ];
         let scanned: Vec<_> = fixed_screens().iter().map(|s| s.file).collect();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -4649,7 +4661,7 @@ mod tests {
             (Context::Cleanup, "8", act(A::Delete)),
             (Context::Cleanup, "0", act(A::Quit)),
             (Context::Docker, "2", Some(Cmd::Key(2))),
-            (Context::Docker, "3", None),
+            (Context::Docker, "3", Some(Cmd::Key(3))),
             (Context::Docker, "f", None),
             (Context::Docker, "4", Some(Cmd::Key(4))),
             (Context::Docker, "5", Some(Cmd::Key(5))),

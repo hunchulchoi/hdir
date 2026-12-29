@@ -176,19 +176,22 @@ pub struct TreeView {
     cache: std::cell::RefCell<Option<std::sync::Arc<Vec<Row>>>>,
     /// Test seam: how many times the rows were built.
     builds: std::cell::Cell<usize>,
+    /// The server the folders are on; `None`: this computer. Its paths are
+    /// none of Win32, whatever a name in them is.
+    server: Option<String>,
 }
 
 /// A listing a walk read: the folder and its subfolders (or why not).
 pub type Listing = (PathBuf, Result<Vec<Sub>, String>);
 
 /// The row of the folder `path`, or of the deepest shown folder above it.
-fn folder_index(rows: &[Row], path: &Path) -> Option<usize> {
+fn folder_index(rows: &[Row], path: &Path, server: bool) -> Option<usize> {
     let folder = |r: &Row| matches!(r.kind, RowKind::Folder { .. });
     rows.iter()
         .position(|r| r.path == path && folder(r))
         .or_else(|| {
             // one pass: each row's depth among the cursor's ancestors
-            let depth: HashMap<PathBuf, usize> = chain(path)
+            let depth: HashMap<PathBuf, usize> = chain(path, server)
                 .into_iter()
                 .enumerate()
                 .map(|(d, p)| (p, d))
@@ -203,14 +206,19 @@ fn folder_index(rows: &[Row], path: &Path) -> Option<usize> {
 }
 
 /// `path` and its ancestors, each as the tree keys its folders (the spelling
-/// of [`crate::platform::exact`]: `\\?\` only where a name needs it).
-fn ancestors_exact(path: &Path) -> Vec<PathBuf> {
-    path.ancestors().map(crate::platform::exact).collect()
+/// of [`crate::platform::exact`]: `\\?\` only where a name needs it; a path
+/// of a server as it is).
+fn ancestors_exact(path: &Path, server: bool) -> Vec<PathBuf> {
+    let spelled = |p: &Path| match server {
+        true => p.to_path_buf(),
+        false => crate::platform::exact(p),
+    };
+    path.ancestors().map(spelled).collect()
 }
 
 /// `path` and its ancestors, root first.
-fn chain(path: &Path) -> Vec<PathBuf> {
-    let mut v = ancestors_exact(path);
+fn chain(path: &Path, server: bool) -> Vec<PathBuf> {
+    let mut v = ancestors_exact(path, server);
     v.reverse();
     v
 }
@@ -219,7 +227,16 @@ impl TreeView {
     /// A tree whose root is `start`'s filesystem root, expanded down to
     /// `start`. [`TreeView::wanted`] lists the folders to read.
     pub fn new(start: &Path) -> Self {
-        let ch = chain(start);
+        Self::of(start, None)
+    }
+
+    /// [`TreeView::new`] for the folder `start` of the server `name`.
+    pub fn on_server(start: &Path, name: &str) -> Self {
+        Self::of(start, Some(crate::search_view::clean(name)))
+    }
+
+    fn of(start: &Path, server: Option<String>) -> Self {
+        let ch = chain(start, server.is_some());
         let root = ch.first().cloned().unwrap_or_else(|| start.to_path_buf());
         Self {
             root,
@@ -249,6 +266,29 @@ impl TreeView {
             reads: Vec::new(),
             cache: Default::default(),
             builds: Default::default(),
+            server,
+        }
+    }
+
+    /// Are the folders those of a server?
+    pub fn is_on_server(&self) -> bool {
+        self.server.is_some()
+    }
+
+    /// The folder above `path`, as the tree keys its folders.
+    fn parent_of(&self, path: &Path) -> Option<PathBuf> {
+        match self.is_on_server() {
+            true => path.parent().map(Path::to_path_buf),
+            false => crate::platform::parent_exact(path),
+        }
+    }
+
+    /// The heading of the tree's box: whose folders they are.
+    fn title(&self) -> String {
+        let title = crate::i18n::t("디렉터리 트리", "Directory tree");
+        match &self.server {
+            Some(name) => format!("{title} · {name}"),
+            None => title.to_string(),
         }
     }
 
@@ -367,9 +407,9 @@ impl TreeView {
                 // a hidden folder on the way to the start (or to a place that
                 // was shown) is always shown
                 for end in std::iter::once(&self.start).chain(&self.ways) {
-                    let Some(next) = ancestors_exact(end)
+                    let Some(next) = ancestors_exact(end, self.is_on_server())
                         .into_iter()
-                        .find(|a| crate::platform::parent_exact(a).is_some_and(|p| p == dir))
+                        .find(|a| self.parent_of(a).is_some_and(|p| p == dir))
                         .filter(|n| !subs.iter().any(|s| s.path == *n))
                     else {
                         continue;
@@ -468,7 +508,7 @@ impl TreeView {
         if let Some(i) = self.on_place {
             return i;
         }
-        folder_index(rows, &self.cursor).unwrap_or(self.places.len())
+        folder_index(rows, &self.cursor, self.is_on_server()).unwrap_or(self.places.len())
     }
 
     /// The folder under the cursor (a place's folder when on one).
@@ -782,7 +822,9 @@ impl TreeView {
     fn origin_index(&self, rows: &[Row], origin: &Origin) -> usize {
         match origin {
             Origin::Place(i) => *i,
-            Origin::Folder(p) => folder_index(rows, p).unwrap_or(self.places.len()),
+            Origin::Folder(p) => {
+                folder_index(rows, p, self.is_on_server()).unwrap_or(self.places.len())
+            }
         }
     }
 
@@ -1217,7 +1259,7 @@ impl TreeView {
     fn land(&mut self, path: PathBuf) {
         let mut rows_changed = false;
         let mut opened = Vec::new();
-        for dir in ancestors_exact(&path).iter().skip(1) {
+        for dir in ancestors_exact(&path, self.is_on_server()).iter().skip(1) {
             if self.expanded.insert(dir.to_path_buf()) {
                 opened.push(dir.to_path_buf());
                 rows_changed = true;
@@ -1231,8 +1273,8 @@ impl TreeView {
         // a listing read before the match, or a folder on the way to it,
         // existed: read it again, once (what it held stays until then: the
         // tree below must not go away meanwhile)
-        for step in chain(&path) {
-            if let Some(parent) = crate::platform::parent_exact(&step)
+        for step in chain(&path, self.is_on_server()) {
+            if let Some(parent) = self.parent_of(&step)
                 && let Some(Children::Ready(subs)) = self.children.get(&parent)
                 && !subs.iter().any(|s| s.path == step)
                 && self
@@ -1286,7 +1328,7 @@ impl TreeView {
                 self.changed();
             }
             _ => {
-                if let Some(parent) = crate::platform::parent_exact(&p).filter(|_| p != self.root) {
+                if let Some(parent) = self.parent_of(&p).filter(|_| p != self.root) {
                     self.cursor = parent;
                 }
             }
@@ -1477,7 +1519,7 @@ impl TreeView {
         else {
             return;
         };
-        if let Some(parent) = crate::platform::parent_exact(&row.path) {
+        if let Some(parent) = self.parent_of(&row.path) {
             self.cursor = parent;
         }
     }
@@ -1533,8 +1575,42 @@ pub fn read_subdirs(dir: &Path, hidden: bool) -> Result<Vec<Sub>, String> {
     Ok(out)
 }
 
+/// [`read_subdirs`] on a server, as the panel reads it.
+pub fn read_server_subdirs(
+    session: &crate::session::RemoteSession,
+    dir: &Path,
+    hidden: bool,
+) -> Result<Vec<Sub>, String> {
+    use crate::panel::EntryKind;
+    let (entries, _) = session.list(dir, hidden)?;
+    let mut out: Vec<Sub> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let link = match e.kind {
+                EntryKind::Dir => false,
+                EntryKind::Symlink {
+                    target_is_dir: true,
+                } => true,
+                _ => return None,
+            };
+            Some(Sub {
+                // (with the server's `/`, on Windows too)
+                path: crate::sftp_panel::join(dir, &e.os_name),
+                name: e.name,
+                link,
+            })
+        })
+        .collect();
+    sort_subs(&mut out);
+    Ok(out)
+}
+
 /// Most folders an expand-all reads.
 pub const WALK_CAP: usize = 10_000;
+
+/// Most folders an expand-all reads on a server, where each is a question
+/// over the network.
+pub const WALK_CAP_SERVER: usize = 500;
 
 /// Most subfolders an expand-all lets itself list in all.
 pub const WALK_LISTED_CAP: usize = 100_000;
@@ -1574,6 +1650,12 @@ pub fn is_data_volume_alias(path: &Path) -> bool {
 /// [`is_data_volume_alias`] where it applies (macOS only).
 pub fn volume_alias(path: &Path) -> bool {
     cfg!(target_os = "macos") && is_data_volume_alias(path)
+}
+
+/// A folder of a server that is no disk (`/proc`), or [`volume_alias`] there.
+pub fn no_disk_on_server(path: &Path) -> bool {
+    let kernel = ["/proc", "/sys", "/dev"];
+    kernel.iter().any(|k| path == Path::new(k)) || is_data_volume_alias(path)
 }
 
 /// No folder is an alias of another.
@@ -2459,6 +2541,11 @@ pub enum HintMode {
     Search(Scope),
     /// The search line is open, fuzzy.
     Fuzzy(Scope),
+    /// The tree of a server: no drives and no lists.
+    Server,
+    /// The search line of such a tree is open: only what was opened is
+    /// searched. Is it fuzzy?
+    ServerSearch(bool),
 }
 
 /// The first key bound to `action` in the tree, as text.
@@ -2494,6 +2581,19 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
         }
         .to_string();
     }
+    if let HintMode::ServerSearch(fuzzy) = mode {
+        return match fuzzy {
+            false => crate::i18n::t(
+                "↑↓ 이전·다음 · ⇧Tab 퍼지 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · ⇧Tab fuzzy · Enter keep · Esc cancel",
+            ),
+            true => crate::i18n::t(
+                "↑↓ 이전·다음 · ⇧Tab 퍼지 끄기 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · ⇧Tab fuzzy off · Enter keep · Esc cancel",
+            ),
+        }
+        .to_string();
+    }
     if let HintMode::Walking(n) = mode {
         return crate::tr!(
             "펼치는 중… {n}개 · Esc 중단",
@@ -2520,7 +2620,8 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
         (None, None) => None,
     };
     let (all, all_short) = all.unzip();
-    let next = key_text(km, Action::SwitchPanel).filter(|_| mode != HintMode::Idle);
+    let next = key_text(km, Action::SwitchPanel)
+        .filter(|_| !matches!(mode, HintMode::Idle | HintMode::Server));
     if mode == HintMode::Place {
         let open = key_text(km, Action::Expand)
             .map(|k| if k == "Right" { "→".to_string() } else { k })
@@ -2541,7 +2642,8 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     let arrows = Some(crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string());
     let up = key_text(km, Action::Parent).map(|k| crate::tr!("{k} 위로", "{k} up"));
     let top = key_text(km, Action::Home).map(|k| crate::tr!("{k} 최상위", "{k} top"));
-    let drives = key_text(km, Action::Locations).map(|k| crate::tr!("{k} 드라이브", "{k} drives"));
+    let drives = key_text(km, Action::Locations).filter(|_| mode != HintMode::Server);
+    let drives = drives.map(|k| crate::tr!("{k} 드라이브", "{k} drives"));
     let search = key_text(km, Action::Search).map(|k| crate::tr!("{k} 검색", "{k} search"));
     let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
     let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
@@ -2587,9 +2689,21 @@ fn longest<const N: usize, const M: usize>(forms: [[&Option<String>; N]; M], col
 }
 
 /// The note under the search when nothing matches in the opened folders:
-/// the scope key, and the key that opens them all, if there is one.
-pub fn no_match_note(km: &crate::keymap::Keymap) -> String {
-    match key_text(km, crate::keymap::Action::ExpandAll) {
+/// the scope key (not on a server), and the key that opens them all, if
+/// there is one.
+pub fn no_match_note(km: &crate::keymap::Keymap, server: bool) -> String {
+    let all = key_text(km, crate::keymap::Action::ExpandAll);
+    if server {
+        let only = crate::i18n::t(
+            "일치 없음. 펼친 폴더만 검색 중",
+            "No match; only opened folders are searched",
+        );
+        return match all {
+            Some(k) => crate::tr!("{only} · `{k}`: 모두 펼침", "{only}. `{k}`: open all"),
+            None => only.to_string(),
+        };
+    }
+    match all {
         Some(k) => crate::tr!(
             "일치 없음. 열린 폴더만 검색 중 · Tab: 전체 폴더, `{k}`: 모두 펼침",
             "No match; only opened folders are searched. Tab: all folders, `{k}`: open all"
@@ -2730,7 +2844,8 @@ fn render_hits(
         };
         lines.push(Line::styled(note, base.fg(theme.hidden)));
     }
-    let home = dirs::home_dir();
+    // (the home of this computer is no folder of a server)
+    let home = dirs::home_dir().filter(|_| !tree.is_on_server());
     for (k, path) in win.paths.iter().enumerate() {
         if path.as_os_str().is_empty() {
             lines.push(Line::raw(""));
@@ -2778,7 +2893,7 @@ pub fn render(
     }
     let area = frame.area();
     let base = Style::default().fg(theme.fg).bg(theme.bg);
-    let title = crate::i18n::t("디렉터리 트리", "Directory tree");
+    let title = tree.title();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))
@@ -2864,7 +2979,7 @@ fn render_inside(
     let cur = match here {
         true => tree.cursor_index(&rows),
         // (where the cursor comes back to)
-        false => folder_index(&rows, &tree.cursor).unwrap_or(first),
+        false => folder_index(&rows, &tree.cursor, tree.is_on_server()).unwrap_or(first),
     };
     let above = tree.scroll.saturating_sub(first);
     tree.scroll = first + crate::ui::visible_offset(cur - first, above, h);
@@ -5200,7 +5315,7 @@ mod tests {
                     assert!(row.contains("/abc"), "{row}");
                 }
                 let km = crate::keymap::Keymap::preset("mdir").unwrap();
-                let note = no_match_note(&km);
+                let note = no_match_note(&km, false);
                 assert!(
                     UnicodeWidthStr::width(note.as_str()) <= 78,
                     "{lang:?} {note}"

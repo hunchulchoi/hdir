@@ -715,6 +715,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::History => ("최근 경로", "History"),
         Action::Tree => ("디렉터리 트리", "Directory tree"),
         Action::FindFiles => ("파일 찾기", "Find files"),
+        Action::FindComputer => (
+            "컴퓨터 전체에서 이름으로 찾기 (색인)",
+            "Find by name on the whole computer (index)",
+        ),
         Action::FileJump => (
             "하위 파일로 바로 이동 (퍼지)",
             "Jump to a file below (fuzzy)",
@@ -1014,8 +1018,8 @@ fn panel_group(a: Action) -> usize {
         | SelectSameExt | UnselectSameExt | ToggleHidden | Reload | Sort | Filter
         | CycleColumns | ThirdColumn | PanelCount | ToggleMode | ToggleMouse => 2,
         // find and look
-        OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
-        | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
+        OpenWith | FindFiles | FindComputer | FileJump | FeedPanel | ShowFolder | CompareFiles
+        | CompareDirs | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
         | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools | Wiki
@@ -1105,6 +1109,7 @@ pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section>
         env_compare_section(),
         common_section(),
         pane_section(leader),
+        fold_section(),
         log_filter_section(),
     ]);
     out
@@ -1130,9 +1135,46 @@ pub fn explain_dim(sections: &mut [Section]) {
 /// The viewer's help: its own keys and the log filter.
 pub fn viewer_help_sections(km: &Keymap, off: Off) -> Vec<Section> {
     let mut out = keymap_sections(km, &[Context::Viewer], off);
+    out.push(fold_section());
     out.push(log_filter_section());
     out.push(readme_section());
     out
+}
+
+/// The keys of a JSON or YAML file in the viewer (HDIR-516).
+pub(crate) fn fold_section() -> Section {
+    pairs(
+        t(
+            "JSON·YAML 접어 보기 (뷰어)",
+            "JSON and YAML folded (viewer)",
+        ),
+        &[
+            ("Enter", t("접기 / 펴기", "Fold / unfold")),
+            (
+                "← / →",
+                t(
+                    "접기(또는 위 단계로) / 펴기",
+                    "Fold (or up a level) / unfold",
+                ),
+            ),
+            ("+ / -", t("모두 펴기 / 모두 접기", "Unfold all / fold all")),
+            (
+                "/, n, N",
+                t(
+                    "검색(접힌 곳도), 다음, 이전",
+                    "Find (in folds too), next, previous",
+                ),
+            ),
+            (
+                "y",
+                t(
+                    "커서의 항목을 JSON 복사",
+                    "Copy the item under the cursor as JSON",
+                ),
+            ),
+            ("J", t("원문 / 접어 보기", "Source / folding view")),
+        ],
+    )
 }
 
 /// How to open the full README from the help modal (built-in viewer or browser).

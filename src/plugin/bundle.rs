@@ -1,21 +1,26 @@
-//! A registry bundle on this computer: a folder, a `.zip` or a `.tar.gz`.
-//! It is not trusted: only what the signed index lists is read, nothing is
-//! unpacked, and links are not followed. Blocking, for a worker.
+//! A registry bundle: a folder, a `.zip` or a `.tar.gz` on this computer, or
+//! the registry on the internet (`online`). It is not trusted: only what the
+//! signed index lists is read, nothing is unpacked, and links are not
+//! followed. Blocking, for a worker.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use super::online::{self, Fetch};
 use super::registry::{self, Entry, Index};
 use crate::archive_io::{open_regular, zip_eocd_info};
 use crate::checksum::Sha256;
 use crate::i18n::t;
+use crate::net_fails::Failure;
 use crate::search_view::escaped;
+use crate::update::Ended;
 
-const INDEX: &str = "index.json";
-const SIGNATURE: &str = "index.json.minisig";
-const MAX_SIGNATURE_BYTES: u64 = 4096;
+pub(super) const INDEX: &str = "index.json";
+pub(super) const SIGNATURE: &str = "index.json.minisig";
+pub(super) const MAX_SIGNATURE_BYTES: u64 = 4096;
 /// A zip's list of members that is longer is not read.
 const MAX_ZIP_LIST_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -53,6 +58,40 @@ pub struct Bundle {
     /// Where the index is in it: empty, or one folder with its `/`.
     prefix: String,
     limits: Limits,
+    /// Where the files come from when the bundle is not on this computer.
+    web: Option<Arc<dyn Fetch>>,
+    /// What the last fetch of a file that failed says of the internet.
+    failure: Arc<Mutex<Option<Failure>>>,
+}
+
+/// Why the head of a bundle is not taken.
+pub(super) enum HeadError {
+    /// The signature is not one over these bytes.
+    Unsigned(String),
+    /// Signed, and not an index this hdir reads.
+    Unreadable(String),
+}
+
+/// The index, when the signature is over exactly its bytes and names its
+/// serial.
+pub(super) fn signed_index(
+    index: &[u8],
+    signature: &[u8],
+    verify: Verify,
+) -> Result<Index, HeadError> {
+    // the signature over the bytes as they are, before they are read as JSON
+    let signature = std::str::from_utf8(signature)
+        .map_err(|_| HeadError::Unsigned(t("서명 파일이 아님", "not a signature file").into()))?;
+    let serial = verify(index, signature).map_err(HeadError::Unsigned)?;
+    let index = registry::parse(index).map_err(HeadError::Unreadable)?;
+    if index.serial != serial {
+        let body = index.serial;
+        return Err(HeadError::Unsigned(crate::tr!(
+            "serial이 서로 다름: 서명 {serial}, 목록 {body}",
+            "the serials differ: {serial} signed, {body} in the index"
+        )));
+    }
+    Ok(index)
 }
 
 pub fn open(path: &Path) -> Result<Bundle, String> {
@@ -74,24 +113,18 @@ fn open_bundle(path: &Path, verify: Verify, limits: Limits) -> Result<Bundle, St
         Kind::Folder => folder_head(path)?,
         _ => archive_head(path, kind, limits)?,
     };
-    // the signature over the bytes as they are, before they are read as JSON
-    let signature = std::str::from_utf8(&signature)
-        .map_err(|_| t("서명 파일이 아님", "not a signature file").to_string())?;
-    let serial = verify(&index, signature)?;
-    let index = registry::parse(&index)?;
-    if index.serial != serial {
-        let body = index.serial;
-        return Err(crate::tr!(
-            "serial이 서로 다름: 서명 {serial}, 목록 {body}",
-            "the serials differ: {serial} signed, {body} in the index"
-        ));
-    }
+    let index = signed_index(&index, &signature, verify).map_err(|e| {
+        let (HeadError::Unsigned(why) | HeadError::Unreadable(why)) = e;
+        why
+    })?;
     Ok(Bundle {
         path: path.to_path_buf(),
         index,
         kind,
         prefix,
         limits,
+        web: None,
+        failure: Arc::default(),
     })
 }
 
@@ -388,6 +421,49 @@ impl<R: Read> Read for Capped<R> {
 }
 
 impl Bundle {
+    /// The registry itself, `index` of it checked already.
+    pub(super) fn online(web: Arc<dyn Fetch>, index: Index) -> Bundle {
+        Bundle {
+            path: PathBuf::new(),
+            index,
+            kind: Kind::Folder,
+            prefix: String::new(),
+            limits: Limits::default(),
+            web: Some(web),
+            failure: Arc::default(),
+        }
+    }
+
+    /// Why the files of the registry last did not come, for `net_fails`.
+    pub(super) fn failure(&self) -> Option<Failure> {
+        self.failure.lock().ok().and_then(|f| *f)
+    }
+
+    fn failed(&self, why: Failure) {
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = Some(why);
+        }
+    }
+
+    /// This bundle with the files of `entry` in memory, fetched and checked,
+    /// so that nobody who holds a lock waits for the internet. A bundle on
+    /// this computer is as it is.
+    pub(super) fn prefetched(&self, entry: &Entry) -> Result<Bundle, String> {
+        if self.web.is_none() {
+            return Ok(self.clone());
+        }
+        let files = self.read(entry)?;
+        let names = entry.files.iter().map(|f| {
+            let name = format!("{}{}/{}", self.prefix, entry.dir, f.path);
+            (name, f.size)
+        });
+        let held = names.map(|(name, _)| name).zip(files).collect();
+        Ok(Bundle {
+            web: Some(Arc::new(Held(held))),
+            ..self.clone()
+        })
+    }
+
     /// The bytes of the entry's files, in its order, each with the size and
     /// the SHA-256 the index gives. All of them, or an error.
     pub fn read(&self, entry: &Entry) -> Result<Vec<Vec<u8>>, String> {
@@ -400,13 +476,23 @@ impl Bundle {
             let at = names.iter().position(|n| n == name)?;
             Some(entry.files[at].size)
         };
-        let files: Vec<Vec<u8>> = match self.kind {
-            Kind::Folder => names
+        let files: Vec<Vec<u8>> = match (&self.web, self.kind) {
+            (Some(web), _) => names
+                .iter()
+                .zip(&entry.files)
+                .map(|(name, f)| {
+                    web.get(name, f.size).map_err(|ended| {
+                        self.failed(Failure::of_curl(ended));
+                        online::file_not_fetched(name, ended)
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            (None, Kind::Folder) => names
                 .iter()
                 .zip(&entry.files)
                 .map(|(name, f)| folder_file(&self.path, name, f.size))
                 .collect::<Result<_, _>>()?,
-            kind => {
+            (None, kind) => {
                 let mut found = BTreeMap::new();
                 walk(
                     &self.path,
@@ -428,10 +514,27 @@ impl Bundle {
             let mut sha = Sha256::new();
             sha.update(bytes);
             if bytes.len() as u64 != f.size || sha.finalize_hex() != f.sha256 {
-                return Err(damaged(name));
+                return Err(match self.web {
+                    Some(_) => {
+                        self.failed(Failure::Answered);
+                        online::changing(name)
+                    }
+                    None => damaged(name),
+                });
             }
         }
         Ok(files)
+    }
+}
+
+/// Files that have come already.
+#[derive(Debug)]
+struct Held(BTreeMap<String, Vec<u8>>);
+
+impl Fetch for Held {
+    fn get(&self, path: &str, _: u64) -> Result<Vec<u8>, Ended> {
+        // (none is missing: they are those of the entry that was read)
+        self.0.get(path).cloned().ok_or(Ended::Unread)
     }
 }
 

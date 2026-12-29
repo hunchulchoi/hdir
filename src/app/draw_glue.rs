@@ -213,13 +213,17 @@ impl App {
             "{} · /: search · n: next",
             self.close_hint()
         );
-        let viewer_hint = match &notice {
+        // (there is no status line under it)
+        let viewer_hint = match notice.as_ref().or(self.status.as_ref()) {
             Some(n) => format!("{n} · {viewer_hint}"),
             None => viewer_hint,
         };
         if let Some(tree) = self.tree.as_mut() {
             let walking = self.tree_walk.as_ref().map(|w| w.folders);
+            let server = tree.is_on_server();
             let mode = match (tree.search_active(), walking) {
+                (true, _) if server => crate::tree::HintMode::ServerSearch(tree.search_fuzzy()),
+                (false, None) if server => crate::tree::HintMode::Server,
                 (true, _) if tree.search_fuzzy() => {
                     crate::tree::HintMode::Fuzzy(tree.search_scope())
                 }
@@ -285,7 +289,7 @@ impl App {
                         .to_string(),
                     );
                 } else if scope == crate::tree::Scope::Opened && queried && total == 0 {
-                    footer.note = Some(crate::tree::no_match_note(&self.settings.keymap));
+                    footer.note = Some(crate::tree::no_match_note(&self.settings.keymap, server));
                 } else if scope == crate::tree::Scope::All
                     && queried
                     && total == 0
@@ -302,7 +306,11 @@ impl App {
                     searching: find.searching,
                 });
             }
-            tree.favorites = favorites.clone();
+            // (folders of this computer: not those of a server)
+            tree.favorites = match server {
+                true => Default::default(),
+                false => favorites.clone(),
+            };
             crate::tree::render(frame, tree, &self.theme, &hint, self.icons_on, &footer);
         } else if let Some(scr) = self.screen.as_mut().filter(|s| !s.is_modal()) {
             screen::render(frame, scr, &self.theme);
@@ -310,6 +318,7 @@ impl App {
             let hint = &viewer_hint;
             v.log_colours = self.settings.log_colors;
             v.truecolor = self.truecolor;
+            v.icons = self.icons_on;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let menu = leader_key

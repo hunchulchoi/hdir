@@ -562,6 +562,9 @@ impl App {
                     PendingAction::FindText { pattern },
                 ));
             }
+            (PendingAction::FindComputer, DialogResult::Submitted(name)) => {
+                self.start_find_computer(name);
+            }
             (PendingAction::FindText { pattern }, DialogResult::Submitted(text)) => {
                 self.start_search(pattern, text);
             }
@@ -943,6 +946,12 @@ impl App {
             (PendingAction::FailLogRemove(_), _) => {}
             (PendingAction::PluginStop(id), answer) => {
                 self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
+            }
+            (PendingAction::PluginInstall(row), answer) => {
+                self.answer_plugin_install(*row, answer == DialogResult::Chosen(0))
+            }
+            (PendingAction::PluginOverwrite(name), answer) => {
+                self.answer_plugin_overwrite(name, answer == DialogResult::Chosen(0))
             }
             (PendingAction::PluginAct(pending), answer) => {
                 self.answer_plugin_action(*pending, answer == DialogResult::Chosen(0))
