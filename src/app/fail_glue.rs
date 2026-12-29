@@ -935,7 +935,7 @@ mod tests {
         wait(&mut app, |a| !a.fail_box.is_empty());
         let first = app.fail_box.waiting().next().unwrap();
         assert!(
-            format!("{first:?}").contains("SFTP도 꺼져 있음"),
+            format!("{first:?}").contains("SFTP도 열리지 않음"),
             "{first:?}"
         );
         check_to_the_end(&mut app);

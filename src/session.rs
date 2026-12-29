@@ -1303,7 +1303,11 @@ impl RemoteSession {
     pub fn list(&self, dir: &Path, show_hidden: bool) -> Listing {
         if self.is_sftp() {
             let (entries, skipped) = sftp_panel::list(self, dir, show_hidden)?;
-            let items = entries.iter().map(RemoteEntry::to_entry).collect();
+            let mut items: Vec<_> = entries.iter().map(RemoteEntry::to_entry).collect();
+            // (a Windows server makes up the same mode for everything)
+            for e in items.iter_mut().filter(|_| self.sftp_windows()) {
+                e.extra.no_mode = true;
+            }
             return Ok((finish_listing(dir, items), skipped));
         }
         let bytes = remote_bytes(dir.as_os_str());
@@ -1892,8 +1896,8 @@ fn establish_sftp(
 ) -> Result<Established, String> {
     let off = |e: SftpError| {
         let said = crate::i18n::t(
-            "이 서버에는 sh가 없고 SFTP도 꺼져 있음",
-            "This server has no sh, and SFTP is off",
+            "이 서버에는 sh가 없고 SFTP도 열리지 않음",
+            "This server has no sh, and SFTP does not open",
         );
         match e {
             // ssh's own words (only what is UTF-8 is kept)

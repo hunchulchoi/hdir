@@ -118,7 +118,15 @@ impl App {
             return;
         }
         // "~" stands for the remote home; `~/x` becomes `~/x` again.
-        match cmdline::parse_cd(cmd, Some(Path::new("~"))) {
+        let windows = session.sftp_windows();
+        let written = |c| if windows && c == '\\' { '/' } else { c };
+        let cmd: &str = &cmd.chars().map(written).collect::<String>();
+        let literal = || {
+            // no shell takes the line: what stands behind `cd` is the folder
+            let path = cmd.trim().strip_prefix("cd ")?.trim();
+            (session.is_sftp() && !path.is_empty()).then(|| CdTarget::Path(path.into()))
+        };
+        match cmdline::parse_cd(cmd, Some(Path::new("~"))).or_else(literal) {
             None if session.is_sftp() => {
                 self.status = Some(crate::session::no_sh_msg().into());
             }

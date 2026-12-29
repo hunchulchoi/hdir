@@ -187,6 +187,42 @@ fn sftp_command_line_moves_and_runs_nothing() {
     assert!(started(&cmd).is_empty());
 }
 
+/// A path as Windows writes it, also one that a shell would not take.
+#[test]
+fn sftp_cd_takes_a_windows_path_as_it_is_written() {
+    let (_t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs = FakeFs::new(
+        "/C:/Users/me",
+        &[
+            ("/C:/Users/me/docs/f.txt", Node::File(Vec::new())),
+            ("/C:/Program Files (x86)/$app/f.txt", Node::File(Vec::new())),
+        ],
+    );
+    app.panels[0].location = Location::Remote(sftp_session(cmd.clone(), &fs));
+    app.panels[0].cwd = "/C:/Users/me".into();
+    for (line, want) in [
+        ("cd C:\\Users\\me\\docs", "/C:/Users/me/docs"),
+        ("cd ..", "/C:/Users/me"),
+        ("cd docs\\", "/C:/Users/me/docs"),
+        ("cd \"C:\\Program Files (x86)\"", "/C:/Program Files (x86)"),
+        ("cd C:\\", "/C:"),
+        (
+            "cd C:\\Program Files (x86)\\$app",
+            "/C:/Program Files (x86)/$app",
+        ),
+        ("cd ~\\docs", "/C:/Users/me/docs"),
+        ("cd", "/C:/Users/me"),
+    ] {
+        app.run_command_line(line);
+        settle_loads(&mut app);
+        assert_eq!(app.panels[0].cwd, PathBuf::from(want), "{line}");
+    }
+    app.run_command_line("cdx");
+    assert_eq!(app.status.as_deref(), Some(NO_SH));
+    assert!(started(&cmd).is_empty() && app.pending_shell.is_none());
+}
+
 #[test]
 fn sftp_takes_no_copy_from_elsewhere() {
     let (t, mut app, cmd) = on_sftp(1);

@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::platform::{os_bytes, os_from_bytes, remote_bytes};
 use crate::preview::{self, Limits, Preview};
@@ -200,7 +200,9 @@ pub fn list(
                 target_is_dir: false,
             });
         }
-        // all asked at once: one round trip, not one for each link
+        // all asked at once: one round trip, not one for each link, and one
+        // limit for all of them
+        let until = Instant::now() + CMD_TIMEOUT;
         let asked = links
             .into_iter()
             .map(|i| {
@@ -210,7 +212,7 @@ pub fn list(
             })
             .collect::<Result<Vec<_>, SftpError>>()?;
         for (i, pending) in asked {
-            match pending.wait(CMD_TIMEOUT, &never) {
+            match pending.wait(until.saturating_duration_since(Instant::now()), &never) {
                 Ok(Answer::Attrs(a)) => entries[i].target_is_dir = kind_of(&a) == DIR,
                 Err(e) if !sftp.is_alive() => return Err(e),
                 // a broken link, or one that may not be followed
@@ -400,14 +402,15 @@ fn open_file<'a>(sftp: &'a Sftp, at: &[u8], cancel: &AtomicBool) -> Result<Readi
 
 impl Reading<'_> {
     /// Write the file into `to`, `max` bytes at most however long it is,
-    /// with several requests in flight.
-    fn copy(&self, max: u64, to: &mut dyn Write, cancel: &AtomicBool) -> Result<(), NotRead> {
+    /// with several requests in flight. How many bytes that were.
+    fn copy(&self, max: u64, to: &mut dyn Write, cancel: &AtomicBool) -> Result<u64, NotRead> {
         let Some(handle) = &self.handle else {
             return Err(NotRead::Sftp(SftpError::BadAnswer));
         };
         let chunk = self.sftp.max_read() as u64;
         let mut flying = VecDeque::new();
         let mut next = 0;
+        let mut written = 0;
         loop {
             while flying.len() < READS_AHEAD && next < max {
                 let len = chunk.min(max - next) as u32;
@@ -420,14 +423,14 @@ impl Reading<'_> {
                 next += u64::from(len);
             }
             let Some((offset, len, pending)) = flying.pop_front() else {
-                return Ok(());
+                return Ok(written);
             };
             let mut got = match pending.wait(CMD_TIMEOUT, cancel)? {
                 Answer::Data(d) => d,
                 Answer::Status {
                     code: crate::sftp::proto::EOF,
                     ..
-                } => return Ok(()),
+                } => return Ok(written),
                 _ => return Err(NotRead::Sftp(SftpError::BadAnswer)),
             };
             // a short read is not the end: the rest is asked for again
@@ -445,8 +448,9 @@ impl Reading<'_> {
                 got.extend(more);
             }
             to.write_all(&got).map_err(NotRead::Here)?;
+            written += got.len() as u64;
             if got.len() < len {
-                return Ok(());
+                return Ok(written);
             }
         }
     }
@@ -503,15 +507,20 @@ pub fn read_whole(s: &RemoteSession, path: &Path, limit: u64) -> Result<Option<V
         return Ok(None);
     }
     if (bytes.len() as u64) < size {
-        return Err(crate::tr!(
-            "읽는 동안 파일이 바뀜",
-            "The file changed while it was read"
-        ));
+        return Err(changed_msg().into());
     }
     Ok(Some(bytes))
 }
 
-/// Write all of the regular file `path` into `to`.
+fn changed_msg() -> &'static str {
+    crate::i18n::t(
+        "읽는 동안 파일이 바뀜",
+        "The file changed while it was read",
+    )
+}
+
+/// Write the regular file `path` into `to`: what it has as it is opened, so
+/// that one which grows for ever comes to an end.
 pub fn download(
     s: &RemoteSession,
     path: &Path,
@@ -519,10 +528,16 @@ pub fn download(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let at = wire(&remote_bytes(path.as_os_str()), s.sftp_windows());
-    on_conn(s, |sftp| {
-        open_file(sftp, &at, cancel)?.copy(u64::MAX, to, cancel)
+    let (size, written) = on_conn(s, |sftp| {
+        let file = open_file(sftp, &at, cancel)?;
+        let size = file.size.ok_or(NotRead::Sftp(SftpError::BadAnswer))?;
+        Ok((size, file.copy(size, to, cancel)?))
     })
-    .map_err(|e| e.message(s))
+    .map_err(|e| e.message(s))?;
+    match written == size {
+        true => Ok(()),
+        false => Err(changed_msg().into()),
+    }
 }
 
 /// Whether the link at `path` leads to a secret `.env` file, or cannot be
@@ -543,6 +558,10 @@ pub fn leads_to_secret(s: &RemoteSession, path: &Path) -> bool {
                 to.iter_mut()
                     .filter(|b| **b == b'\\')
                     .for_each(|b| *b = b'/');
+                // (Windows opens `.env. ` as `.env`)
+                while to.ends_with(b".") || to.ends_with(b" ") {
+                    to.pop();
+                }
             }
             if crate::env_guard::is_secret_env_path(Path::new(&os_from_bytes(to.clone()))) {
                 return Ok(true);
@@ -565,7 +584,8 @@ pub fn leads_to_secret(s: &RemoteSession, path: &Path) -> bool {
 pub fn facts(s: &RemoteSession, path: &Path) -> Result<Facts, String> {
     let never = AtomicBool::new(false);
     let bytes = remote_bytes(path.as_os_str()).into_owned();
-    let at = wire(&bytes, s.sftp_windows());
+    let windows = s.sftp_windows();
+    let at = wire(&bytes, windows);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     s.with_sftp(|sftp| {
         let a = sftp.lstat(&at, &never)?;
@@ -593,6 +613,9 @@ pub fn facts(s: &RemoteSession, path: &Path) -> Result<Facts, String> {
             None
         };
         let id = |id| Ident { name: None, id };
+        // (made up by a Windows server: `rw-------` and owner 0 for all)
+        let unix = |_: &u32| !windows;
+        let owner = a.uid_gid.filter(|u| unix(&u.0));
         Ok(Facts {
             name: crate::props_remote::base_name(&text(&bytes)),
             path: Some(text(&bytes)),
@@ -600,9 +623,9 @@ pub fn facts(s: &RemoteSession, path: &Path) -> Result<Facts, String> {
             size: a.size.filter(|_| kind != Kind::Dir),
             accessed: a.times.and_then(|t| time(t.0)),
             modified: a.times.and_then(|t| time(t.1)),
-            mode: a.mode.map(|m| m & 0o7777),
-            owner: a.uid_gid.map(|u| id(Some(u.0))),
-            group: a.uid_gid.map(|u| id(Some(u.1))),
+            mode: a.mode.filter(unix).map(|m| m & 0o7777),
+            owner: owner.map(|u| id(Some(u.0))),
+            group: owner.map(|u| id(Some(u.1))),
             link,
             ..Facts::default()
         })

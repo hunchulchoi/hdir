@@ -50,6 +50,8 @@ const TEXT_CHARS: usize = 300;
 const EMPTY_BATCHES: usize = 1000;
 /// Names of one listing kept at most, in bytes.
 const LIST_BYTES: usize = 64 * 1024 * 1024;
+/// How long one listing goes on at most: what has come by then is shown.
+const LIST_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SftpError {
@@ -831,7 +833,7 @@ impl Sftp {
         cap: usize,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool), SftpError> {
-        self.read_dir_within(path, cap, LIST_BYTES, cancel)
+        self.read_dir_within(path, cap, LIST_BYTES, LIST_TIME, cancel)
     }
 
     fn read_dir_within(
@@ -839,8 +841,10 @@ impl Sftp {
         path: &[u8],
         cap: usize,
         mut bytes: usize,
+        time: Duration,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool), SftpError> {
+        let begun = Instant::now();
         let folder = CloseOnDrop(self, self.handle(Request::Opendir { path }, cancel)?);
         let mut list = Vec::new();
         let mut empty = 0;
@@ -853,6 +857,9 @@ impl Sftp {
                 } => return Ok((list, false)),
                 other => return Err(unexpected(other)),
             };
+            if begun.elapsed() > time {
+                return Ok((list, true));
+            }
             let before = list.len();
             for entry in batch {
                 if entry.name == b"." || entry.name == b".." {

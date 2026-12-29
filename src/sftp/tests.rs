@@ -1352,7 +1352,27 @@ fn sftp_read_dir_stops_at_its_bytes_too() {
         }
     });
     let (list, more) = sftp
-        .read_dir_within(b"/d", usize::MAX, 10_000, &no())
+        .read_dir_within(b"/d", usize::MAX, 10_000, LIST_TIME, &no())
         .unwrap();
     assert_eq!((list.len(), more), (10, true));
+}
+
+/// Each answer comes in time, but there is no end to them.
+#[test]
+fn sftp_read_dir_stops_at_its_time_with_what_has_come() {
+    let sftp = fake(|mut p| {
+        p.hello(&[]);
+        let open = p.read().unwrap();
+        p.send(&handle(open.id, b"d"));
+        while let Some(g) = p.read() {
+            std::thread::sleep(Duration::from_millis(5));
+            p.send(&names(g.id, &[b"n"]));
+        }
+    });
+    let time = Duration::from_millis(60);
+    let (list, more) = sftp
+        .read_dir_within(b"/d", usize::MAX, LIST_BYTES, time, &no())
+        .unwrap();
+    assert!(more && list.len() <= 12, "{}", list.len());
+    assert!(sftp.is_alive());
 }

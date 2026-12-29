@@ -153,7 +153,7 @@ fn sftp_off_too_says_both_and_never_the_shells_text() {
     let err = establish(&arc, "w", target(), None).unwrap_err();
     assert_eq!(
         err,
-        "이 서버에는 sh가 없고 SFTP도 꺼져 있음 · subsystem request failed"
+        "이 서버에는 sh가 없고 SFTP도 열리지 않음 · subsystem request failed"
     );
 }
 
@@ -504,6 +504,44 @@ fn sftp_fetch_copies_a_file_to_open_and_not_to_edit() {
     assert_eq!(err, "SFTP 서버에서는 아직 안 됨");
     assert!(remote_ops::fetch(&s, Path::new("/srv/pipe"), false).is_err());
     no_sh(&cmd);
+}
+
+/// A log that grows for ever comes to an end; one that got shorter is not
+/// handed on as if it were whole.
+#[test]
+fn sftp_download_takes_what_the_file_had_at_first() {
+    let (fs, s) = files();
+    let never = AtomicBool::new(false);
+    for (claimed, want) in [
+        (300_000, Ok(300_000)),
+        (400_000, Ok(400_000)),
+        (400_001, Err("읽는 동안 파일이 바뀜".to_string())),
+        (0, Ok(0)),
+    ] {
+        let mut tree = fs.tree.lock().unwrap();
+        tree.claimed.insert("/srv/big".into(), claimed);
+        drop(tree);
+        let mut out = Vec::new();
+        let r = super::download(&s, Path::new("/srv/big"), &mut out, &never);
+        assert_eq!(r.map(|()| out.len()), want, "{claimed}");
+    }
+}
+
+/// `rw-------` and the owner 0 say nothing: Windows has neither.
+#[test]
+fn sftp_windows_shows_no_unix_rights() {
+    let cmd = FakeCmd::new(|_| ok(""));
+    let s = sftp_session(cmd, &windows_fs());
+    let at = Path::new("/C:/Users/me/문서/a b.txt");
+    let f = crate::props_remote::collect_remote(&s, at).unwrap();
+    assert_eq!(f.size, Some(5));
+    assert_eq!(f.mode, None);
+    assert!(f.owner.is_none() && f.group.is_none());
+    let listing = s.list(Path::new(HOME), true);
+    let (entries, _) = listing.as_ref().unwrap();
+    for e in entries.iter().filter(|e| e.name != "..") {
+        assert_eq!(crate::classic::perm_text(e), "", "{}", e.name);
+    }
 }
 
 #[test]
