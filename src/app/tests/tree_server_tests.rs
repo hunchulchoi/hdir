@@ -1,12 +1,11 @@
-//! HDIR-495: the directory tree of a server.
+//! HDIR-495: the directory tree of a server (of one without `sh`: see
+//! `sftp_tests.rs`).
 
 use super::ssh_panels::{FakeSsh, connect_prod, env, out, script};
 use super::*;
 use crate::session::CmdOutput;
-use crate::sftp_fake::{FakeFs, Node};
-use crate::testutil::{FakeCmd, ok, remote_cmd, sftp_session};
+use crate::testutil::remote_cmd;
 use crate::tree::{Part, RowKind};
-use crate::vfs::Location;
 
 /// What the server lists: a folder and the records of its entries.
 type Disk = &'static [(&'static str, &'static [(&'static str, &'static str)])];
@@ -309,44 +308,4 @@ fn tree_of_a_server_that_is_gone_is_refused_with_the_reason() {
     assert!(app.tree.is_none());
     let told = crate::session::disconnected_msg();
     assert_eq!(app.status.as_deref(), Some(told));
-}
-
-/// A Windows server, which has its drives below `/`.
-#[test]
-fn tree_of_an_sftp_server_shows_its_drives_and_goes_into_them() {
-    let (_t, mut app) = fixture();
-    let cmd = FakeCmd::new(|_| ok(""));
-    let fs = FakeFs::new(
-        "/C:/Users/me",
-        &[
-            ("/C:/Users/me/doc", Node::Dir),
-            ("/C:/Users/me/a.txt", Node::File(Vec::new())),
-            ("/D:/data", Node::Dir),
-        ],
-    );
-    app.cmd = cmd.clone();
-    app.panels[0].location = Location::Remote(sftp_session(cmd, &fs));
-    app.panels[0].cwd = "/C:/Users/me".into();
-    app.tree_reader = Arc::new(|p: &Path, _| panic!("read here: {}", p.display()));
-    app.reload_panel(0, None);
-    super::ssh_panels::wait_remote(&mut app);
-    open(&mut app);
-    let want = [
-        "/",
-        "/C:",
-        "/C:/Users",
-        "/C:/Users/me",
-        "/C:/Users/me/doc",
-        "/D:",
-    ];
-    assert_eq!(folders(&app), paths(&want), "{:?}", lines(&app));
-    go(&mut app, "/D:");
-    press(&mut app, KeyCode::Right);
-    settle_tree(&mut app);
-    go(&mut app, "/D:/data");
-    go(&mut app, "/D:");
-    press(&mut app, KeyCode::Enter);
-    super::ssh_panels::wait_remote(&mut app);
-    assert_eq!(app.active_panel().cwd, Path::new("/D:"));
-    assert!(app.active_panel().entries.iter().any(|e| e.name == "data"));
 }
