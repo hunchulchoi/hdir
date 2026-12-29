@@ -35,8 +35,8 @@ pub struct ListSession {
     pub capped: bool,
     /// The entry the cursor was on in the folder before, to go back to.
     pub back_focus: Option<OsString>,
-    /// The whole computer was searched: an entry outside `root` (the
-    /// folder the panel was in) has its full path for a name.
+    /// The whole computer was searched: an entry has its full path for a
+    /// name, and `root` is only the folder the panel is in.
     pub whole: bool,
 }
 

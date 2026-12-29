@@ -114,6 +114,8 @@ fn listed(far: &Path) -> (TempDir, App, Fake) {
     settle(&mut app);
     assert!(app.search.is_none(), "{:?}", app.status);
     assert!(app.active_panel().is_list());
+    // (the keys of a test come as quickly as those of a paste)
+    app.palette_paste_gap = std::time::Duration::ZERO;
     (t, app, fake)
 }
 
@@ -170,7 +172,6 @@ fn a_far_entry_of_the_list_is_the_one_that_is_renamed_and_deleted() {
     let panel = app.active_panel();
     assert_eq!(panel.entries.len(), 3);
     assert_eq!(panel.current().unwrap().os_name, deep.join("new.txt"));
-    // both kinds of names in one selection
     app.active_panel_mut().selected.clear();
     for name in ["near report.txt", "new.txt"] {
         cursor_to(&mut app, name);
@@ -178,6 +179,7 @@ fn a_far_entry_of_the_list_is_the_one_that_is_renamed_and_deleted() {
     }
     let near = app.panels[1].cwd.join("adir/near report.txt");
     press(&mut app, KeyCode::F(8));
+    assert!(app.dialog.is_some(), "{:?}", app.status);
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
     let mut trashed = fake.trashed.lock().unwrap().clone();
@@ -211,4 +213,51 @@ fn it_is_refused_on_a_server_panel() {
     assert!(app.dialog.is_none() && app.search.is_none());
     let told = app.status.as_deref().unwrap();
     assert!(told.contains("이 컴퓨터의 색인"), "{told}");
+}
+
+#[test]
+fn the_folder_of_the_panel_can_be_renamed_in_the_list() {
+    let far = far_away();
+    let (_t, mut app, _) = listed(far.path());
+    let home = app.panels[1].cwd.clone();
+    let adir = home.join("adir");
+    press(&mut app, KeyCode::Backspace);
+    settle(&mut app);
+    // the panel stands in the folder that is found, with a file of its own
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let said = format!(
+        "{}\0{}\0",
+        adir.display(),
+        adir.join("near report.txt").display()
+    );
+    app.index_env.cmd = FakeCmd::new(move |_| ok(&said));
+    find(&mut app, "adir;near");
+    press(&mut app, KeyCode::Tab);
+    settle(&mut app);
+    cursor_to(&mut app, "adir");
+    press(&mut app, KeyCode::F(2));
+    type_text(&mut app, "2");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    settle(&mut app);
+    let moved = home.join("adir2");
+    assert!(moved.join("near report.txt").is_file() && !adir.exists());
+    let names: Vec<_> = app.panels[0]
+        .entries
+        .iter()
+        .map(|e| e.os_name.clone())
+        .collect();
+    assert_eq!(names, [moved.clone(), moved.join("near report.txt")]);
+    // the folder is gone: the way back leads to the one above it
+    press(&mut app, KeyCode::Backspace);
+    settle(&mut app);
+    assert!(!app.active_panel().is_list());
+    assert_eq!(
+        app.active_panel().cwd,
+        home,
+        "{:?}",
+        app.active_panel().error
+    );
 }

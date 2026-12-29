@@ -342,18 +342,7 @@ impl App {
             true => panel.cwd.clone(),
             false => view.root.clone(),
         };
-        let entries = match view.whole {
-            false => crate::feed::entries_from_hits(&view.hits),
-            true => {
-                let named = |h: &crate::search::Hit| {
-                    let by = crate::panel::Names::Anywhere;
-                    let rel = crate::panel::selection_key(by, &root, &h.rel)?.into();
-                    Some(crate::search::Hit { rel, ..h.clone() })
-                };
-                let hits: Vec<_> = view.hits.iter().filter_map(named).collect();
-                crate::feed::entries_from_hits(&hits)
-            }
-        };
+        let entries = crate::feed::entries_from_hits(&view.hits);
         let session = Arc::new(crate::feed::ListSession {
             whole: view.whole,
             ..crate::feed::ListSession::new(root, query, capped, back_focus)

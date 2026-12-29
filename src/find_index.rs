@@ -332,11 +332,12 @@ fn wanted(job: &Job, path: PathBuf, seen: &mut HashSet<PathBuf>, sum: &mut Summa
     if !job.name.filters(&name, true) || !seen.insert(path.clone()) {
         return None;
     }
+    let hit = look(&path).filter(|h| job.name.filters(&name, h.is_dir))?;
     if !job.hidden && is_hidden(&path) {
         sum.hidden += 1;
         return None;
     }
-    look(&path).filter(|h| job.name.filters(&name, h.is_dir))
+    Some(hit)
 }
 
 /// The first line of what a command complained about.
@@ -508,6 +509,7 @@ mod tests {
             at.join("a 보고서's.txt"),
             at.join("a 보고서's.txt"),
             at.join("없는 보고서.txt"),
+            at.join(".cache/없는 보고서.txt"),
             at.join("other.txt/보고서"),
             at.join(".cache/보고서.txt"),
             at.join("other.txt"),

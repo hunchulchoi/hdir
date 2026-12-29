@@ -112,34 +112,28 @@ pub enum Names {
     Folder,
     /// A list: by their path below the folder.
     Below,
-    /// A list from the whole computer: so too, and by the full path where
-    /// they are elsewhere.
+    /// A list from the whole computer: by their full path.
     Anywhere,
 }
 
 /// [`Panel::key_of`] for a panel in folder `cwd`.
 pub fn selection_key(names: Names, cwd: &Path, path: &Path) -> Option<OsString> {
-    if names != Names::Folder {
-        // (on Windows the path may be spelled `\\?\`, the folder not)
-        let shown = crate::platform::shown_path;
-        let rel = match path.strip_prefix(cwd) {
-            Ok(rel) => rel.to_path_buf(),
-            Err(_) => match shown(path).strip_prefix(shown(cwd)) {
+    // (on Windows the path may be spelled `\\?\`, the folder not)
+    let shown = crate::platform::shown_path;
+    match names {
+        Names::Folder => {
+            let here = crate::platform::is_in(path, cwd);
+            path.file_name().filter(|_| here).map(OsString::from)
+        }
+        Names::Below => {
+            let rel = match path.strip_prefix(cwd) {
                 Ok(rel) => rel.to_path_buf(),
-                Err(_) if names == Names::Anywhere => path.to_path_buf(),
-                Err(_) => return None,
-            },
-        };
-        return match rel.as_os_str().is_empty() {
-            false => Some(rel.into_os_string()),
-            // the folder of the panel itself
-            true => (names == Names::Anywhere).then(|| path.into()),
-        };
+                Err(_) => shown(path).strip_prefix(shown(cwd)).ok()?.to_path_buf(),
+            };
+            (!rel.as_os_str().is_empty()).then(|| rel.into_os_string())
+        }
+        Names::Anywhere => Some(shown(path).into_os_string()),
     }
-    if !crate::platform::is_in(path, cwd) {
-        return None;
-    }
-    path.file_name().map(OsString::from)
 }
 
 /// What a selection rule sees of an entry: a folder has no usable size.
