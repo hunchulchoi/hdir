@@ -136,6 +136,7 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
             "mdir",
             "mdir-red",
             "mdir-green",
+            "mdir-blue",
             "dark",
             "light",
             "dracula",
@@ -148,7 +149,7 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
         ],
         "built-ins first, user themes after; same name is listed once"
     );
-    assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 3, "current theme");
+    assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 4, "current theme");
 }
 
 #[test]
@@ -214,13 +215,13 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status
-            .as_deref()
-            .is_some_and(|s| s.contains("비어") || s.contains("empty")),
-        "{:?}",
-        app.status
-    );
+    let why = |app: &mut App| {
+        let text = draw_text(app, 100, 30);
+        press(app, KeyCode::Esc);
+        text
+    };
+    let text = why(&mut app);
+    assert!(text.contains("비어"), "{text}");
 
     // 2. Plain text that is not a theme JSON
     app.clipboard_read = |_| Ok("not a theme at all".into());
@@ -228,13 +229,8 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status
-            .as_deref()
-            .is_some_and(|s| s.contains("JSON") || s.contains("실패")),
-        "{:?}",
-        app.status
-    );
+    let text = why(&mut app);
+    assert!(text.contains("테마 JSON이 아님"), "{text}");
 
     // 3. Oversized (> 1 MiB) payload
     app.clipboard_read = |_| Ok("x".repeat(crate::clipboard::MAX_READ + 1));
@@ -242,11 +238,8 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status.as_deref().is_some_and(|s| s.contains("1 MiB")),
-        "{:?}",
-        app.status
-    );
+    let text = why(&mut app);
+    assert!(text.contains("1 MiB"), "{text}");
     assert!(
         !cfg.path().join("themes").exists()
             || fs::read_dir(cfg.path().join("themes")).unwrap().count() == 0
@@ -418,9 +411,9 @@ fn theme_cursor_move_previews_and_esc_restores() {
 fn theme_enter_saves_for_the_current_mode_preserving_the_file() {
     let (_t, cfg, mut app) = app_with_dir("# mine\n[keys]\npreset = \"mdir\"\n");
     open_theme_menu(&mut app);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down); // dark
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down); // the last one: dark
+    }
     press(&mut app, KeyCode::Enter);
     settle_task(&mut app);
     assert!(app.menu.is_none());

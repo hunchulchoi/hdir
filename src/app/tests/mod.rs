@@ -350,6 +350,7 @@ mod update_tests;
 
 #[path = "sevenz_egg_tests.rs"]
 mod sevenz_egg_tests;
+mod theme_paste_tests;
 #[path = "unpack_tests.rs"]
 mod unpack_app;
 

@@ -16,6 +16,9 @@ pub struct UpdateJob {
     commands: Vec<Vec<OsString>>,
 }
 
+/// The version there after the commands, and what keeps hdir from a restart.
+type Installation = (Option<Version>, Option<&'static str>);
+
 /// What the window about a new version was made for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewVersion {
@@ -116,8 +119,8 @@ pub(super) struct Updates {
     pub(super) idle_wait: Duration,
     /// The person asked for an update, after this many key presses.
     pub(super) asked: Option<u64>,
-    /// The commands ran: the new version waits for a restart.
-    upgraded: bool,
+    /// The commands ran: this one waits for a restart.
+    pub(super) installed: Option<go_on_glue::NewProgram>,
 }
 
 fn check_failed_msg() -> String {
@@ -164,7 +167,7 @@ impl App {
             claim: Claim::No,
             idle_wait: IDLE,
             asked: None,
-            upgraded: false,
+            installed: None,
         }));
     }
 
@@ -194,13 +197,17 @@ impl App {
         u64::try_from(crate::clock::unix_secs((self.clock)())).unwrap_or(0)
     }
 
-    /// `↑0.1.3` while a newer version is not installed yet; in the offline
-    /// mode that it is on.
+    /// `↑0.1.3` while a newer version is not installed yet, and that a restart
+    /// is due once it is; in the offline mode that it is on.
     pub(super) fn update_mark(&self) -> Option<String> {
         if self.settings.offline {
             return Some(crate::i18n::t("오프라인", "offline").into());
         }
-        let u = self.update.as_ref().filter(|u| !u.upgraded)?;
+        let u = self.update.as_ref()?;
+        if let Some(new) = &u.installed {
+            let v = new.version;
+            return Some(crate::tr!("재시작하면 {v}", "{v} after a restart"));
+        }
         u.known.map(|(v, _)| format!("↑{v}"))
     }
 
@@ -388,7 +395,7 @@ impl App {
         let last = self.last_input.unwrap_or(self.mono_epoch);
         let idle = (self.mono)().saturating_duration_since(last);
         let wanted = self.settings.update.check;
-        let Some(u) = (self.update.as_ref()).filter(|u| !u.upgraded && !u.env.off) else {
+        let Some(u) = (self.update.as_ref()).filter(|u| u.installed.is_none() && !u.env.off) else {
             return false;
         };
         let Some((version, how)) = u.known.filter(|(_, how)| wanted && *how != Installed::Dev)
@@ -567,7 +574,7 @@ impl App {
         let Some((v, how)) = self
             .update
             .as_ref()
-            .filter(|u| !u.upgraded)
+            .filter(|u| u.installed.is_none())
             .and_then(|u| u.known.filter(|(v, _)| u.noticed != Some(*v)))
         else {
             return false;
@@ -596,26 +603,27 @@ impl App {
     /// The `Update` action.
     /// Why an update cannot be asked for in this run.
     pub(super) fn why_no_update(&self) -> Option<String> {
+        // (what is left is the restart)
+        if self.update.as_ref().is_some_and(|u| u.installed.is_some()) {
+            return None;
+        }
         if self.settings.offline {
             return Some(config::offline_msg(crate::i18n::t(
                 "새 버전을 확인하지 않음",
                 "new versions are not looked for",
             )));
         }
-        let Some(u) = &self.update else {
-            return Some(
-                crate::i18n::t(
-                    "이 실행에서는 업데이트를 쓸 수 없음",
-                    "Update is not available in this run",
-                )
-                .into(),
-            );
-        };
-        u.upgraded.then(|| self.restart_msg())
+        self.update.is_none().then(|| {
+            crate::i18n::t(
+                "이 실행에서는 업데이트를 쓸 수 없음",
+                "Update is not available in this run",
+            )
+            .into()
+        })
     }
 
     /// `message`, and the key that restarts where there is one.
-    fn with_restart_key(&self, message: String) -> String {
+    pub(super) fn with_restart_key(&self, message: String) -> String {
         let keys =
             self.settings
                 .leader
@@ -623,17 +631,10 @@ impl App {
         crate::leader::with_keys(&message, keys)
     }
 
-    pub(super) fn restart_msg(&self) -> String {
-        self.with_restart_key(
-            crate::i18n::t(
-                "업데이트를 설치함: hdir를 다시 시작하세요",
-                "Update installed: restart hdir",
-            )
-            .into(),
-        )
-    }
-
     pub(super) fn open_update(&mut self) {
+        if self.new_program().is_some() {
+            return self.go_on_now();
+        }
         if self.settings.offline {
             self.status = self.why_no_update();
             return;
@@ -762,7 +763,8 @@ impl App {
     }
 
     /// The confirmed commands on the terminal, one after the other; the
-    /// first that fails ends it. Their output stays until a key.
+    /// first that fails ends it. Their output stays until a key, unless hdir
+    /// comes back at once as the new version.
     ///
     /// A package manager that does not have the new version yet (a stale
     /// index or cache) also ends well, so the installed program is asked for
@@ -785,6 +787,7 @@ impl App {
         // there must not choose what runs
         let home = u.env.home.clone();
         let system = Arc::clone(&u.env.system);
+        let stay = self.restart_loses();
         let work = Work::new(
             job,
             move |job, hands| {
@@ -808,8 +811,19 @@ impl App {
                 let installed = system
                     .output(&ask, 200)
                     .and_then(|out| crate::update::printed_version(&out));
-                launcher.wait_key();
-                Ok(installed)
+                let stay = stay.or_else(|| {
+                    let gone = !crate::restart::executable(&job.program);
+                    gone.then(|| {
+                        crate::i18n::t(
+                            "새 프로그램을 찾을 수 없어",
+                            "the new program was not found",
+                        )
+                    })
+                });
+                if stay.is_some() || installed.is_none_or(|v| v < job.version) {
+                    launcher.wait_key();
+                }
+                Ok((installed, stay))
             },
             |app, job, came, left| app.updated(&job, left.map(|()| or_not_run(came))),
         );
@@ -817,22 +831,15 @@ impl App {
         Some(work.titled(title.into()).alone())
     }
 
-    /// The commands of the update are done; it gives the version there now.
-    fn updated(
-        &mut self,
-        job: &UpdateJob,
-        outcome: std::io::Result<Result<Option<Version>, String>>,
-    ) {
+    /// The commands of the update are done; they give the version there now,
+    /// and what keeps hdir from going on with it at once.
+    fn updated(&mut self, job: &UpdateJob, outcome: std::io::Result<Result<Installation, String>>) {
         self.status = Some(match outcome {
-            Ok(Ok(installed)) => match installed {
+            Ok(Ok((installed, stay))) => match installed {
                 Some(v) if v >= job.version => {
-                    if let Some(u) = self.update.as_mut() {
-                        u.upgraded = true;
-                    }
-                    self.with_restart_key(crate::tr!(
-                        "{v} 설치함: hdir를 다시 시작하세요",
-                        "{v} installed: restart hdir"
-                    ))
+                    let path = job.program.clone();
+                    let new = go_on_glue::NewProgram { version: v, path };
+                    return self.go_on_with(new, stay);
                 }
                 Some(_) => crate::tr!(
                     "패키지 관리자에 아직 새 버전이 없음: 나중에 다시 시도하세요",

@@ -155,6 +155,10 @@ impl App {
 
     /// A paste that came in one piece.
     pub(super) fn take_paste(&mut self, text: &str) -> bool {
+        if self.takes_theme() {
+            self.paste_theme(text);
+            return true;
+        }
         if self.wants_paste() {
             return self.shell_paste(text);
         }

@@ -12,10 +12,13 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::restore::{self, Saved};
+use crate::update::Version;
 use crate::{startup, term};
 
 /// Hands the place of the panels to the new process.
 pub const PLACE_VAR: &str = "HDIR_RESTART_PLACE";
+/// Tells the new process which version was updated (HDIR-508).
+pub const FROM_VAR: &str = "HDIR_UPDATED_FROM";
 /// A longer value is not ours.
 const PLACE_MAX: usize = 64 * 1024;
 /// How long the folder of the new process may take to answer.
@@ -35,6 +38,41 @@ pub fn handed_place(var: Option<OsString>) -> Option<Saved> {
         return None;
     }
     restore::decode(&text)
+}
+
+/// The version in the value of [`FROM_VAR`]; it chooses only what is said.
+pub fn handed_version(var: Option<OsString>) -> Option<Version> {
+    Version::parse(var?.to_str()?)
+}
+
+/// What to start: the `called` program where that is the new version, else the
+/// new one (`PATH`, or a link of the user, may still lead to the old).
+fn newest(
+    called: Option<PathBuf>,
+    new: Option<&Path>,
+    is_exec: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let Some(new) = new.filter(|new| is_exec(new)) else {
+        return called;
+    };
+    let real = |p: &Path| crate::platform::canonicalize(p).unwrap_or_else(|_| p.into());
+    let there = real(new);
+    let is_new = |called: &Path| {
+        let called = real(called);
+        // (`hdir.app` of the formula has a program of its own)
+        called == there || brew_version(&there).is_some_and(|v| called.starts_with(v))
+    };
+    called.filter(|c| is_new(c)).or_else(|| Some(new.into()))
+}
+
+/// The folder of one version of a formula, `Cellar/<formula>/<version>`, that
+/// holds `path`; the `Cellar` may have another name (see
+/// [`crate::update::installed_by_path`]).
+fn brew_version(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).find(|dir| {
+        let cellar = dir.ancestors().nth(2).and_then(Path::file_name);
+        cellar.is_some_and(|n| n == "Cellar") || dir.join("INSTALL_RECEIPT.json").is_file()
+    })
 }
 
 /// The file of this program to start again: the one it was called by (with
@@ -126,6 +164,7 @@ pub struct Again {
     pub args: Vec<OsString>,
     pub dir: PathBuf,
     pub place: Option<String>,
+    pub from: Option<Version>,
 }
 
 impl Again {
@@ -134,6 +173,9 @@ impl Again {
         command.args(&self.args).current_dir(&self.dir);
         if let Some(place) = &self.place {
             command.env(PLACE_VAR, place);
+        }
+        if let Some(from) = self.from {
+            command.env(FROM_VAR, from.to_string());
         }
         command
     }
@@ -148,23 +190,28 @@ pub struct Began {
     path: Option<OsString>,
     exe: Option<PathBuf>,
     place: Option<Saved>,
+    from: Option<Version>,
 }
 
 /// The first thing `main` does: note how hdir was started, and take the
-/// handed place out of the environment, so that no program hdir starts gets
-/// it. To be called before any thread.
+/// handed things out of the environment, so that no program hdir starts gets
+/// them. To be called before any thread.
 pub fn begin() -> Began {
-    let var = std::env::var_os(PLACE_VAR);
-    if var.is_some() {
-        // SAFETY: no other thread is running yet (see above).
-        unsafe { std::env::remove_var(PLACE_VAR) };
-    }
+    let take = |name| {
+        let var = std::env::var_os(name);
+        if var.is_some() {
+            // SAFETY: no other thread is running yet (see above).
+            unsafe { std::env::remove_var(name) };
+        }
+        var
+    };
     Began {
         argv0: std::env::args_os().next().unwrap_or_default(),
         dir: std::env::current_dir().unwrap_or_default(),
         path: std::env::var_os("PATH"),
         exe: std::env::current_exe().ok(),
-        place: handed_place(var),
+        place: handed_place(take(PLACE_VAR)),
+        from: handed_version(take(FROM_VAR)),
     }
 }
 
@@ -172,6 +219,9 @@ impl Began {
     /// Give the app the place of the process before. To be done before it is
     /// configured. The start screen was seen then.
     pub fn hand_to(&mut self, app: &mut App) {
+        if let Some(from) = self.from.take() {
+            app.came_from(from);
+        }
         app.restore.handed = self.place.take();
         if app.restore.handed.is_some() {
             app.skip_splash();
@@ -180,16 +230,16 @@ impl Began {
 
     /// Choose what to start, from the disk as it is now.
     fn again(&self, wanted: &Wanted) -> Option<Again> {
-        let program = program(
+        let called = program(
             &self.argv0,
             &self.dir,
             self.path.as_deref(),
             self.exe.as_deref(),
             std::env::consts::EXE_SUFFIX,
             &executable,
-        )?;
+        );
         Some(Again {
-            program,
+            program: newest(called, wanted.program.as_deref(), &executable)?,
             args: args(wanted.cwd_file.as_deref(), &self.dir),
             // (the disk may not answer)
             dir: folder(
@@ -205,11 +255,13 @@ impl Began {
                 },
             ),
             place: wanted.place.clone(),
+            from: wanted.from,
         })
     }
 }
 
-fn executable(path: &Path) -> bool {
+/// Is there a program at `path`? Asks the disk.
+pub(crate) fn executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -231,14 +283,22 @@ pub struct Wanted {
     pub active_dir: Option<PathBuf>,
     /// `--cwd-file`: written by the new process, or now if it cannot start.
     pub cwd_file: Option<PathBuf>,
+    /// The new version, where one was installed, and the one it follows.
+    pub program: Option<PathBuf>,
+    pub from: Option<Version>,
 }
 
 /// `None` unless `app` ended to restart.
 pub fn wanted(app: &App, cwd_file: Option<&Path>) -> Option<Wanted> {
-    app.restart_wanted().then(|| Wanted {
-        place: place_var(&app.place_now()),
-        active_dir: app.exit_cwd().map(Path::to_path_buf),
-        cwd_file: cwd_file.map(Path::to_path_buf),
+    app.restart_wanted().then(|| {
+        let (program, from) = app.new_program().unzip();
+        Wanted {
+            place: place_var(&app.place_now()),
+            active_dir: app.exit_cwd().map(Path::to_path_buf),
+            cwd_file: cwd_file.map(Path::to_path_buf),
+            program,
+            from,
+        }
     })
 }
 
@@ -586,12 +646,99 @@ mod tests {
     }
 
     #[test]
+    fn a_version_from_outside_is_a_version_or_nothing() {
+        assert_eq!(handed_version(None), None);
+        let get = |s: &str| handed_version(Some(s.into()));
+        assert_eq!(get("0.1.50"), Some(Version(0, 1, 50)));
+        for bad in ["", "v0.1.50", "0.1.50\n", "\u{1b}[31m", "0.1"] {
+            assert_eq!(get(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_new_version_is_started_wherever_it_is() {
+        let (old, new) = (root().join("old/hdir"), root().join("new/hdir"));
+        let both = found(&[old.clone(), new.clone()]);
+        let get = |called: Option<&PathBuf>, new: Option<&PathBuf>, is: &dyn Fn(&Path) -> bool| {
+            newest(called.cloned(), new.map(PathBuf::as_path), is)
+        };
+        assert_eq!(get(Some(&old), Some(&new), &both), Some(new.clone()));
+        assert_eq!(get(None, Some(&new), &both), Some(new.clone()));
+        assert_eq!(get(Some(&old), None, &both), Some(old.clone()));
+        // gone meanwhile
+        let one = found(std::slice::from_ref(&old));
+        assert_eq!(get(Some(&old), Some(&new), &one), Some(old));
+    }
+
+    /// The path hdir was called by is kept.
+    #[cfg(unix)]
+    #[test]
+    fn another_name_of_the_new_version_stays_the_one_used() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, link) = (t.path().join("hdir 0.1.3"), t.path().join("my hdir"));
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let got = newest(Some(link.clone()), Some(&file), &|_| true);
+        assert_eq!(got, Some(link));
+    }
+
+    /// The formula has the window twice: `bin/hdir-gui`, and a copy in the app
+    /// that was opened.
+    #[test]
+    fn the_app_of_the_new_version_is_opened_again_and_not_its_bare_program() {
+        let t = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(t.path()).unwrap();
+        for cellar in ["Cellar", "다른 이름"] {
+            let version = |v: &str| root.join(cellar).join("hdir-gui").join(v);
+            let file = |path: PathBuf| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "").unwrap();
+                path
+            };
+            let app = |v: &str| file(version(v).join("hdir.app/Contents/MacOS/hdir-gui"));
+            for v in ["0.1.1", "0.1.3"] {
+                file(version(v).join("INSTALL_RECEIPT.json"));
+            }
+            let new = file(version("0.1.3").join("bin/hdir-gui"));
+            let get = |called: PathBuf| newest(Some(called), Some(&new), &|_| true);
+            assert_eq!(get(app("0.1.3")), Some(app("0.1.3")), "{cellar}");
+            assert_eq!(get(app("0.1.1")), Some(new.clone()), "{cellar}");
+        }
+    }
+
+    /// From the variable to the app, and from the app to the next process.
+    #[test]
+    fn the_version_and_the_new_program_go_through() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        let mut began = Began {
+            from: handed_version(Some("0.0.1".into())),
+            ..Began::default()
+        };
+        began.hand_to(&mut app);
+        app.tick();
+        assert!(app.status.unwrap().contains(crate::VERSION));
+
+        let new = std::env::current_exe().unwrap();
+        let wanted = Wanted {
+            place: None,
+            active_dir: None,
+            cwd_file: None,
+            program: Some(new.clone()),
+            from: Some(Version(0, 1, 1)),
+        };
+        let again = began.again(&wanted).unwrap();
+        assert_eq!((again.program, again.from), (new, wanted.from));
+    }
+
+    #[test]
     fn the_command_carries_the_folder_the_arguments_and_the_place() {
         let again = Again {
             program: root().join("hdir"),
             args: vec!["--cwd-file".into(), "a b".into()],
             dir: root().join("한글"),
             place: Some("text".into()),
+            from: Some(Version(0, 1, 50)),
         };
         let command = again.command();
         assert_eq!(command.get_program(), again.program.as_os_str());
@@ -600,10 +747,16 @@ mod tests {
             ["--cwd-file", "a b"]
         );
         assert_eq!(command.get_current_dir(), Some(again.dir.as_path()));
-        let envs: Vec<_> = command.get_envs().collect();
-        assert_eq!(envs, [(OsStr::new(PLACE_VAR), Some(OsStr::new("text")))]);
+        let mut envs: Vec<_> = command.get_envs().collect();
+        envs.sort();
+        let want = [(PLACE_VAR, "text"), (FROM_VAR, "0.1.50")];
+        assert_eq!(
+            envs,
+            want.map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        );
         let bare = Again {
             place: None,
+            from: None,
             ..again
         };
         assert_eq!(bare.command().get_envs().count(), 0);

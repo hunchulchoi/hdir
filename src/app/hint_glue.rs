@@ -161,6 +161,7 @@ impl App {
     /// Keys go into a text field, so a character is text (AltGr).
     pub(super) fn typing_text(&self) -> bool {
         self.cmdline.is_some()
+            || self.theme_paste_is_open()
             || self.filter_input.is_some()
             || self.env_compare.as_ref().is_some_and(|v| v.typing())
             || self.palette.is_some()
