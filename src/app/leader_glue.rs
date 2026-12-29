@@ -405,28 +405,24 @@ impl App {
         ))
     }
 
-    /// The leader keys section of the help page.
-    pub(super) fn add_leader_help(&self, sections: &mut Vec<Section>, ctx: Context) {
+    /// The leader key's part of the help page.
+    pub(super) fn leader_help(&self, ctx: Context) -> Vec<Section> {
         let off = |cmd| self.why_not_cmd(ctx, cmd).is_some();
-        sections.extend(crate::leader::help_section(
-            &self.settings.leader,
-            ctx,
-            &off,
-        ));
-        if self.settings.hangul_notice {
-            let note = Row::Note(
+        crate::leader::help_sections(&self.settings.leader, ctx, &off)
+    }
+
+    /// What the help page says about Hangul typed for a command.
+    pub(super) fn hangul_help(&self) -> Option<Section> {
+        self.settings.hangul_notice.then(|| Section {
+            title: crate::i18n::t("한글 입력", "Hangul typed").into(),
+            whole_by: None,
+            rows: vec![Row::Note(
                 crate::i18n::t(
                     "명령 자리에 한글이 들어오면 안내 창이 뜸 (hangul_notice = false로 끔)",
                     "Hangul typed for a command opens a notice (hangul_notice = false: off)",
                 )
                 .into(),
-            );
-            // of its own: it is not about the section before it
-            sections.push(Section {
-                title: String::new(),
-                whole_by: None,
-                rows: vec![note],
-            });
-        }
+            )],
+        })
     }
 }

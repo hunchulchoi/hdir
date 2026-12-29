@@ -203,6 +203,9 @@ mod help_and_reload;
 #[path = "help_reload_tests.rs"]
 mod help_reload_tests;
 
+#[path = "help_topics_tests.rs"]
+mod help_topics;
+
 #[cfg(unix)]
 #[path = "hooks_tests.rs"]
 mod hooks;
@@ -463,8 +466,9 @@ fn draw_text(app: &mut App, w: u16, h: u16) -> String {
         .join("\n")
 }
 
+/// All of the open page; of the help box, what is under its tabs.
 fn page_text(app: &App) -> String {
-    app.screen.as_ref().unwrap().lines.join("\n")
+    app.screen.as_ref().unwrap().every_line().join("\n")
 }
 
 fn type_text(app: &mut App, text: &str) {

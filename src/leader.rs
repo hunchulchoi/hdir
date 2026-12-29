@@ -585,14 +585,17 @@ impl Item {
     /// The label as the popup shows it (a group's ends in `▸`).
     pub fn text(&self) -> String {
         match &self.node {
-            Node::Cmd(c) => self.label.text(Some(c)),
-            Node::Group(g) => {
-                let l = match self.label {
-                    Label::Auto => &g.title,
-                    _ => &self.label,
-                };
-                format!("{} {GROUP_MARK}", l.text(None))
-            }
+            Node::Cmd(_) => self.name(),
+            Node::Group(_) => format!("{} {GROUP_MARK}", self.name()),
+        }
+    }
+
+    /// The label alone.
+    fn name(&self) -> String {
+        match (&self.node, &self.label) {
+            (Node::Cmd(c), label) => label.text(Some(c)),
+            (Node::Group(g), Label::Auto) => g.title.text(None),
+            (Node::Group(_), label) => label.text(None),
         }
     }
 }
@@ -2222,12 +2225,12 @@ fn help_row(key: String, it: &Item, off: &dyn Fn(Cmd) -> bool) -> Row {
     }
 }
 
-/// The help page section of one context's menu: what a note says about the
-/// keys, then every entry, sub-menus included. `off`: the command does
-/// nothing now.
-pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Option<Section> {
+/// The help page's sections of one context's menu: what a note says about the
+/// keys and the entries of the menu, then a section for each of its sub-menus
+/// with all that is in it. `off`: the command does nothing now.
+pub fn help_sections(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Vec<Section> {
     let (Some(lead), Some(menu)) = (l.keys.first(), l.menu_for(ctx)) else {
-        return None;
+        return Vec::new();
     };
     let mut rows = vec![
         Row::Note(
@@ -2263,12 +2266,24 @@ pub fn help_section(l: &Leader, ctx: Context, off: &dyn Fn(Cmd) -> bool) -> Opti
             }
         }
     }
-    entries(menu, &lead.to_string(), off, &mut rows);
-    Some(Section {
-        title: crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})"),
+    let keys = |it: &Item| format!("{lead} {}", it.key);
+    rows.extend(menu.items.iter().map(|it| help_row(keys(it), it, off)));
+    let section = |title, rows| Section {
+        title,
         whole_by: None,
         rows,
-    })
+    };
+    let mut out = vec![section(crate::tr!("{lead} 메뉴", "{lead} menu"), rows)];
+    for it in &menu.items {
+        if let Node::Group(sub) = &it.node {
+            let mut rows = Vec::new();
+            entries(sub, &keys(it), off, &mut rows);
+            if !rows.is_empty() {
+                out.push(section(format!("{} {}", keys(it), it.name()), rows));
+            }
+        }
+    }
+    out
 }
 
 /// The help page's short list of the other screens' menus: a section each,
@@ -2279,6 +2294,8 @@ pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Ve
         return Vec::new();
     };
     let views = [
+        (Context::Viewer, t("뷰어", "Viewer")),
+        (Context::Trash, t("휴지통", "Trash")),
         (Context::Search, t("검색 결과", "Find results")),
         (Context::Cleanup, t("다운로드 정리", "Cleanup")),
         (Context::Docker, "Docker"),
@@ -2299,12 +2316,12 @@ pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Ve
         .filter_map(|(ctx, name)| {
             let menu = l.menu_for(ctx).filter(|m| !m.items.is_empty())?;
             Some(Section {
-                title: format!("{}: {name} ({lead})", t("리더 키 메뉴", "Leader key menu")),
+                title: name.to_string(),
                 whole_by: None,
                 rows: menu
                     .items
                     .iter()
-                    .map(|it| help_row(it.key.to_string(), it, &|cmd| off(ctx, cmd)))
+                    .map(|it| help_row(format!("{lead} {}", it.key), it, &|cmd| off(ctx, cmd)))
                     .collect(),
             })
         })
@@ -3885,13 +3902,13 @@ mod tests {
 
     #[test]
     fn help_lists_the_menu_and_is_empty_when_off() {
-        let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
-        let text = crate::help_table::to_lines(&[section]).join("\n");
+        let sections = help_sections(&Leader::default(), Context::Panel, &|_| false);
+        let text = crate::help_table::to_lines(&sections).join("\n");
         assert!(text.contains("\u{2191}\u{2193}\u{2190}\u{2192}"), "{text}");
         assert!(text.contains("\\ m"), "{text}");
         assert!(text.contains("\\ s n"), "{text}");
         let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
-        assert_eq!(help_section(&off, Context::Panel, &|_| false), None);
+        assert!(help_sections(&off, Context::Panel, &|_| false).is_empty());
         assert!(help_other_sections(&off, &|_, _| false).is_empty());
     }
 
@@ -4744,8 +4761,8 @@ d = "none"
         use crate::i18n::{Lang, with_lang};
         for lang in [Lang::Ko, Lang::En] {
             with_lang(lang, || {
-                let section = help_section(&Leader::default(), Context::Panel, &|_| false).unwrap();
-                let lines = crate::help_table::to_lines(&[section]);
+                let sections = help_sections(&Leader::default(), Context::Panel, &|_| false);
+                let lines = crate::help_table::to_lines(&sections);
                 assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
             });
         }
