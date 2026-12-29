@@ -354,6 +354,93 @@ fn the_f9_menu_and_the_palette_open_the_window() {
 }
 
 #[test]
+fn the_palette_opens_the_window() {
+    let mut s = setup(&[plugin("a", "1")]);
+    let _ = screen(&mut s.app);
+    let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    s.app.handle_key(ctrl_e);
+    assert!(s.app.palette.is_some());
+    for c in "플러그인".chars() {
+        press(&mut s.app, KeyCode::Char(c));
+    }
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.palette.is_none());
+    let text = screen(&mut s.app);
+    assert!(s.app.plugin.is_some() && text.contains("Title a"), "{text}");
+}
+
+/// Until the fetch has been let go and its worker has ended.
+fn ended(s: &mut Setup, readers: usize) {
+    let web = s.web.clone();
+    tick_until(&mut s.app, "the fetch's end", |a| {
+        web.waiting() == 0 && Arc::strong_count(&a.list_readers) <= readers
+    });
+}
+
+fn held_look(s: &mut Setup) -> usize {
+    let readers = Arc::strong_count(&s.app.list_readers);
+    s.web.hold_at("index.json");
+    s.app.tick();
+    let web = s.web.clone();
+    tick_until(&mut s.app, "the fetch", |_| web.waiting() == 1);
+    readers
+}
+
+fn no_failed_look(s: &Setup) {
+    let state = crate::plugin::catalog::read_state(s.cfg.path());
+    assert_eq!(state, crate::plugin::catalog::State::default());
+}
+
+#[test]
+fn offline_turned_on_during_a_fetch_stops_it_and_counts_nothing() {
+    let mut s = setup(&[plugin("a", "1")]);
+    let readers = held_look(&mut s);
+    s.app.settings.offline = true;
+    s.app.settle_offline();
+    ended(&mut s, readers);
+    no_failed_look(&s);
+    assert_eq!(s.web.asked().len(), 1);
+    // and off again: it looks
+    s.web.release();
+    s.app.settings.offline = false;
+    s.app.settle_offline();
+    s.app.tick();
+    settle(&mut s.app);
+    assert_eq!(s.web.asked().len(), 3);
+}
+
+#[test]
+fn quitting_during_a_fetch_stops_it_and_counts_nothing() {
+    let mut s = setup(&[plugin("a", "1")]);
+    s.app.settings.confirm_quit = false;
+    let readers = held_look(&mut s);
+    press(&mut s.app, KeyCode::F(10));
+    assert!(!s.app.running && s.web.stopped());
+    ended(&mut s, readers);
+    no_failed_look(&s);
+}
+
+#[test]
+fn offline_turned_on_during_an_install_installs_nothing() {
+    let mut s = setup(&[plugin("a", "1")]);
+    open(&mut s.app);
+    s.web.hold_at("plugins/");
+    press(&mut s.app, KeyCode::Char('i'));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Char('y'));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    let web = s.web.clone();
+    tick_until(&mut s.app, "the files", |_| web.waiting() == 1);
+    s.app.settings.offline = true;
+    s.app.settle_offline();
+    settle(&mut s.app);
+    assert!(!script(&s).exists());
+    assert_eq!(s.web.waiting(), 0);
+}
+
+#[test]
 fn a_hdir_that_does_not_look_by_itself_asks_only_for_r() {
     let mut s = setup(&[plugin("a", "1")]);
     let mut quiet = source(&s.web);
@@ -377,7 +464,11 @@ fn an_open_plugin_is_not_written_over_by_a_late_yes() {
     yes(&mut s.app);
     fs::write(script(&s), "mine").unwrap();
     let asked = s.web.asked().len();
-    s.app.answer_plugin_overwrite("a".into(), true);
+    let shown = crate::plugin::catalog::Confirmed {
+        name: "a".into(),
+        ..Default::default()
+    };
+    s.app.answer_plugin_overwrite(Box::new(shown), true);
     settle(&mut s.app);
     let said = s.app.status.clone().unwrap_or_default();
     assert!(said.contains("열려 있어"), "{said}");

@@ -91,7 +91,13 @@ impl Fetch for Web {
         // the two names of this module)
         let url = format!("{}{path}", self.base);
         let limit = usize::try_from(cap).unwrap_or(usize::MAX);
-        self.system.run(&curl_argv(&url, cap), limit)
+        let got = self.system.run(&curl_argv(&url, cap), limit);
+        got.map_err(|ended| match ended {
+            // no length was sent and the pipe was closed at the size: curl
+            // says that it could not write
+            Ended::Code(Some(23)) => Ended::TooLong,
+            ended => ended,
+        })
     }
 
     fn stop(&self) {
@@ -108,6 +114,8 @@ impl Fetch for Web {
 pub struct OpenError {
     pub why: String,
     pub failure: Failure,
+    /// Killed by quitting or by the offline mode: no look was made.
+    pub stopped: bool,
 }
 
 /// What a signature or a file that does not fit may well be: the server of
@@ -175,7 +183,11 @@ pub(super) fn open(
     offline: bool,
     verify: Verify,
 ) -> Result<Opened, OpenError> {
-    let failed = |why, failure| OpenError { why, failure };
+    let failed = |why, failure| OpenError {
+        why,
+        failure,
+        stopped: false,
+    };
     if offline {
         let why = t(
             "오프라인 모드: 저장소를 보지 않음 (내려받은 묶음은 --from <묶음>으로)",
@@ -184,8 +196,16 @@ pub(super) fn open(
         return Err(failed(why.into(), Failure::Unknown));
     }
     let get = |path: &str, cap: u64| {
-        web.get(path, cap)
-            .map_err(|ended| failed(not_fetched(path, ended), Failure::of_curl(ended)))
+        web.get(path, cap).map_err(|ended| {
+            let why = match ended {
+                Ended::TooLong => format!("{}. {}", not_fetched(path, ended), changing_hint()),
+                _ => not_fetched(path, ended),
+            };
+            OpenError {
+                stopped: ended == Ended::Stopped,
+                ..failed(why, Failure::of_curl(ended))
+            }
+        })
     };
     let raw = get(INDEX, registry::MAX_INDEX_BYTES)?;
     let signature = get(SIGNATURE, MAX_SIGNATURE_BYTES)?;

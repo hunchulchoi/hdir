@@ -430,7 +430,7 @@ fn own_staging(staging: &Path) -> Result<(), String> {
 }
 
 /// This hdir alone in `plugin-staging`, which is made where it is not there.
-fn lock(config_dir: &Path) -> Result<FileLock, String> {
+pub(super) fn lock(config_dir: &Path) -> Result<FileLock, String> {
     crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, why))?;
     let staging = staging_dir(config_dir);
     own_staging(&staging)?;
@@ -574,6 +574,7 @@ pub fn install(
     entry: &Entry,
     hdir: Version,
 ) -> Result<Done, String> {
+    let bundle = &fetched(config_dir, bundle, entry, hdir, None)?;
     install_with(config_dir, bundle, entry, hdir, save_record)
 }
 
@@ -625,14 +626,106 @@ pub enum Updated {
     Current,
 }
 
+/// Changed, added and gone files to what is in them now.
+pub type Edits = BTreeMap<String, String>;
+
+/// [`edited`], each with what it has now: the SHA-256, `-` for one that is
+/// gone, and size and time for what is no small file.
+pub fn edits(dir: &Path, record: &Record) -> Result<Edits, String> {
+    let names = edited(dir, record)?.into_iter();
+    names
+        .map(|name| {
+            let path = dir.join(&name);
+            let now = content(&path).map_err(|e| cannot(&path, e))?;
+            Ok((name, now))
+        })
+        .collect()
+}
+
+fn content(path: &Path) -> io::Result<String> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("-".into()),
+        meta => meta?,
+    };
+    if !meta.is_file() || meta.len() > registry::MAX_FILE_BYTES {
+        let kind = meta.file_type();
+        return Ok(format!(
+            "{kind:?} {} {:?}",
+            meta.len(),
+            meta.modified().ok()
+        ));
+    }
+    let mut sha = Sha256::new();
+    sha.update(&fs::read(path)?);
+    Ok(sha.finalize_hex())
+}
+
+/// Which of the user's changes to a plugin may be lost.
+#[derive(Debug, Clone)]
+pub enum Overwrite {
+    No,
+    All,
+    /// Those that the user was shown, as they were then.
+    Only(Edits),
+}
+
+impl From<bool> for Overwrite {
+    fn from(all: bool) -> Overwrite {
+        if all { Overwrite::All } else { Overwrite::No }
+    }
+}
+
+impl Overwrite {
+    /// Whether all that was changed in `dir` may be lost.
+    pub fn covers(&self, dir: &Path, record: &Record) -> Result<bool, String> {
+        Ok(match self {
+            Overwrite::All => true,
+            Overwrite::No => edited(dir, record)?.is_empty(),
+            Overwrite::Only(shown) => edits(dir, record)?
+                .iter()
+                .all(|(name, now)| shown.get(name) == Some(now)),
+        })
+    }
+}
+
+/// `bundle` with the files of `entry` fetched, before the lock is taken.
+/// Nothing is fetched for what is refused or changes nothing anyway.
+pub(super) fn fetched(
+    config_dir: &Path,
+    bundle: &Bundle,
+    entry: &Entry,
+    hdir: Version,
+    // `None`: an install
+    update: Option<&Overwrite>,
+) -> Result<Bundle, String> {
+    let dest = plugin_dir(config_dir, &entry.name);
+    let pointless = match update {
+        // (records that cannot be read are told of under the lock)
+        Some(overwrite) => records(config_dir).is_ok_and(|records| {
+            let record = records.iter().find(|r| r.name == entry.name);
+            record.is_none_or(|r| {
+                let refused = || !overwrite.covers(&dest, r).unwrap_or(false);
+                r.files == entry.hashes() || refused()
+            }) || !dest.is_dir()
+        }),
+        None => fs::symlink_metadata(&dest).is_ok(),
+    };
+    if pointless || usable(entry, hdir).is_err() {
+        return Ok(bundle.clone());
+    }
+    bundle.prefetched(entry)
+}
+
 /// `overwrite`: the user's changes to the plugin may be lost.
 pub fn update(
     config_dir: &Path,
     bundle: &Bundle,
     entry: &Entry,
     hdir: Version,
-    overwrite: bool,
+    overwrite: impl Into<Overwrite>,
 ) -> Result<Updated, String> {
+    let overwrite: Overwrite = overwrite.into();
+    let bundle = &fetched(config_dir, bundle, entry, hdir, Some(&overwrite))?;
     update_with(
         config_dir,
         bundle,
@@ -649,11 +742,12 @@ fn update_with(
     bundle: &Bundle,
     entry: &Entry,
     hdir: Version,
-    overwrite: bool,
+    overwrite: impl Into<Overwrite>,
     save: Save,
     // between the check of the folder and its swap: tests edit it here
     before_swap: fn(&Path),
 ) -> Result<Updated, String> {
+    let overwrite = overwrite.into();
     let (_lock, mut cleared) = prepare(config_dir)?;
     let records = records(config_dir)?;
     still_listed(config_dir, bundle, entry)?;
@@ -693,7 +787,7 @@ fn update_with(
     }
     usable(entry, hdir)?;
     let changed = edited(&dest, record)?;
-    if !changed.is_empty() && !overwrite {
+    if !changed.is_empty() && !overwrite.covers(&dest, record)? {
         let changed: Vec<String> = changed.iter().map(|f| drawable(f)).collect();
         let changed = changed.join(", ");
         return Err(crate::tr!(
@@ -713,7 +807,7 @@ fn update_with(
         }
     };
     // a file may have been changed since the folder was looked at
-    let changed = !overwrite && !edited(&old, record).is_ok_and(|c| c.is_empty());
+    let changed = !overwrite.covers(&old, record).unwrap_or(false);
     if changed {
         match keep_edited(config_dir, name, &old) {
             Ok(kept) => old = kept,

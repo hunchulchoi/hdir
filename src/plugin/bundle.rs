@@ -16,6 +16,7 @@ use crate::checksum::Sha256;
 use crate::i18n::t;
 use crate::net_fails::Failure;
 use crate::search_view::escaped;
+use crate::update::Ended;
 
 pub(super) const INDEX: &str = "index.json";
 pub(super) const SIGNATURE: &str = "index.json.minisig";
@@ -444,6 +445,25 @@ impl Bundle {
         }
     }
 
+    /// This bundle with the files of `entry` in memory, fetched and checked,
+    /// so that nobody who holds a lock waits for the internet. A bundle on
+    /// this computer is as it is.
+    pub(super) fn prefetched(&self, entry: &Entry) -> Result<Bundle, String> {
+        if self.web.is_none() {
+            return Ok(self.clone());
+        }
+        let files = self.read(entry)?;
+        let names = entry.files.iter().map(|f| {
+            let name = format!("{}{}/{}", self.prefix, entry.dir, f.path);
+            (name, f.size)
+        });
+        let held = names.map(|(name, _)| name).zip(files).collect();
+        Ok(Bundle {
+            web: Some(Arc::new(Held(held))),
+            ..self.clone()
+        })
+    }
+
     /// The bytes of the entry's files, in its order, each with the size and
     /// the SHA-256 the index gives. All of them, or an error.
     pub fn read(&self, entry: &Entry) -> Result<Vec<Vec<u8>>, String> {
@@ -504,6 +524,17 @@ impl Bundle {
             }
         }
         Ok(files)
+    }
+}
+
+/// Files that have come already.
+#[derive(Debug)]
+struct Held(BTreeMap<String, Vec<u8>>);
+
+impl Fetch for Held {
+    fn get(&self, path: &str, _: u64) -> Result<Vec<u8>, Ended> {
+        // (none is missing: they are those of the entry that was read)
+        self.0.get(path).cloned().ok_or(Ended::Unread)
     }
 }
 

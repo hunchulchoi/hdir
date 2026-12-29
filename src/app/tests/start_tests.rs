@@ -626,6 +626,44 @@ fn no_plugin_registry_request_while_the_settings_are_unknown() {
     assert!(web.asked().is_empty());
 }
 
+/// As the version check, which a slow start never turns on: hdir's own looks
+/// stay off for the whole session.
+#[test]
+fn a_slow_start_never_looks_at_the_plugin_registry_by_itself() {
+    use crate::plugin::catalog::Trigger;
+    for off in ["[plugins]\ncheck_updates = false\n", ""] {
+        let mut l = late();
+        let web = Arc::new(crate::plugin::testkit::FakeWeb::default());
+        l.app.enable_update_check();
+        l.app
+            .enable_plugin_registry(crate::plugin::testkit::source(&web));
+        l.app.config_dir = Some(l.cfg.clone());
+        fs::write(l.cfg.join("config.toml"), format!("{SETTINGS}{off}")).unwrap();
+        l.arrive(&[settings]);
+        assert!(!l.app.starts_blind(), "the settings have come");
+        for _ in 0..5 {
+            l.app.tick();
+        }
+        l.app.look_at_registry(Trigger::Open);
+        l.app.look_at_registry(Trigger::Daily);
+        assert!(!l.app.plugin_repo_busy(), "{off:?}");
+        assert!(web.asked().is_empty(), "{off:?}");
+        // asked for by the user it is; a failure is recorded nowhere
+        assert!(l.app.net_fails_file().is_none());
+        web.fail(Some(crate::update::Ended::Code(Some(6))));
+        l.app.look_at_registry(Trigger::Press);
+        for _ in 0..2000 {
+            l.app.tick();
+            if !l.app.plugin_repo_busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(web.asked().len(), 1, "{off:?}");
+        assert!(l.app.dialog.is_none());
+    }
+}
+
 #[test]
 fn the_real_program_has_the_plugin_registry_after_any_start() {
     let mut l = late();

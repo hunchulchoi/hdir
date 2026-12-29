@@ -222,3 +222,27 @@ fn a_file_that_is_not_the_indexes_leaves_the_installed_plugin_alone() {
         Status::Installed
     );
 }
+
+/// What curl says when hdir closes the pipe at the size: it sent no length.
+struct Closed;
+
+impl System for Closed {
+    fn run(&self, _: &[OsString], _: usize) -> Result<Vec<u8>, Ended> {
+        Err(Ended::Code(Some(23)))
+    }
+
+    fn stream(
+        &self,
+        _: &[OsString],
+        _: std::time::Duration,
+        _: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), Ended> {
+        Err(Ended::NotStarted)
+    }
+}
+
+#[test]
+fn a_file_cut_at_its_size_without_a_length_is_too_long() {
+    let web = Web::new(Arc::new(Closed));
+    assert_eq!(web.get("index.json", 77), Err(Ended::TooLong));
+}
