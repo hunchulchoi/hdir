@@ -97,8 +97,13 @@ impl App {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
         }
-        let (r, sess) = (remote.clone(), Arc::clone(&session));
         let for_edit = matches!(purpose, FetchPurpose::Edit | FetchPurpose::ViewerEdit);
+        // (what came would be half of it, or the text of before)
+        if for_edit && let Some(why) = self.saving_in(&session, std::slice::from_ref(&remote)) {
+            self.status = Some(why);
+            return;
+        }
+        let (r, sess) = (remote.clone(), Arc::clone(&session));
         self.task = Some(BgTask::spawn(
             BgKind::RemoteFetch {
                 panel: self.active,
@@ -383,7 +388,13 @@ impl App {
                 &mut status,
                 crate::tr!("변경 확인 중…: {name}", "Checking changes…: {name}"),
             );
-            self.start_upload(ctx, name, edited, editor_status);
+            self.start_upload(ctx, name.clone(), edited, editor_status);
+            if self.uploads.last().is_some_and(|u| u.hold.is_some()) {
+                status = crate::tr!(
+                    "저장 기다림: {name} (도는 작업이 끝나면 올림)",
+                    "Save waits: {name} (uploaded once the running job is over)"
+                );
+            }
         }
         self.status = Some(status);
     }

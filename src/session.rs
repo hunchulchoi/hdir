@@ -77,6 +77,16 @@ pub trait Cmd: Send + Sync {
     fn run_cancellable(&self, argv: &[OsString], _cancel: &AtomicBool) -> CmdOutput {
         self.run_transfer(argv)
     }
+    /// Like [`run_cancellable`](Self::run_cancellable), with its own timeout
+    /// `limit` (shorter than [`TRANSFER_TIMEOUT`]).
+    fn run_cancellable_within(
+        &self,
+        argv: &[OsString],
+        _limit: Duration,
+        cancel: &AtomicBool,
+    ) -> CmdOutput {
+        self.run_cancellable(argv, cancel)
+    }
     /// How long a cancelled [`crate::monitor_remote::run_bounded`] waits for
     /// [`run_cancellable`](Self::run_cancellable) to have killed its command.
     /// A test sets its own, so that it does not race a loaded machine.
@@ -732,6 +742,14 @@ impl Cmd for SystemCmd {
     fn run_cancellable(&self, argv: &[OsString], cancel: &AtomicBool) -> CmdOutput {
         run_cancellable(argv, TRANSFER_TIMEOUT, cancel)
     }
+    fn run_cancellable_within(
+        &self,
+        argv: &[OsString],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> CmdOutput {
+        run_cancellable(argv, limit, cancel)
+    }
     fn run_with_stdin(
         &self,
         argv: &[OsString],
@@ -899,8 +917,13 @@ impl SessionError {
     }
 }
 
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One server connection (shared by panels).
 pub struct RemoteSession {
+    /// Monotonic identity unique per session instance (never reused across
+    /// reconnects or reallocations).
+    pub id: u64,
     pub name: String,
     pub target: SshTarget,
     pub os: RemoteOs,
@@ -969,6 +992,7 @@ impl RemoteSession {
         cmd: Arc<dyn Cmd>,
     ) -> Self {
         Self {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             name,
             target,
             os,
@@ -1246,6 +1270,24 @@ impl RemoteSession {
         let out = self
             .cmd
             .run_cancellable(&exec_argv(&self.target, remote_cmd), cancel);
+        self.exec_result_with(out, false)
+    }
+
+    /// Like [`exec_cancellable_quiet`](Self::exec_cancellable_quiet), with its
+    /// own timeout `limit` instead of [`TRANSFER_TIMEOUT`].
+    pub fn exec_cancellable_within_quiet(
+        &self,
+        remote_cmd: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<CmdOutput, SessionError> {
+        self.needs_sh()?;
+        if !self.is_alive() {
+            return Err(SessionError::Disconnected);
+        }
+        let out =
+            self.cmd
+                .run_cancellable_within(&exec_argv(&self.target, remote_cmd), limit, cancel);
         self.exec_result_with(out, false)
     }
 

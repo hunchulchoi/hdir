@@ -715,6 +715,26 @@ fn sftp_down_move_leaves_the_system_folders_of_windows() {
     assert!(fs_.file("/C:/Windows/Temp/t.txt").is_none());
 }
 
+/// Windows takes `Windows.` for `Windows`: what is spelled in a way that
+/// Windows cannot hold is not surely what it says.
+#[test]
+fn sftp_down_move_refuses_a_way_that_windows_reads_as_another() {
+    let fs_ = windows(&[
+        ("/C:/Windows./System32/x.dll", file("dll")),
+        ("/C:/srv /f", file("f")),
+    ]);
+    let e = env(&fs_);
+    let here = e.here.to_str().unwrap();
+    for (dir, name) in [("/C:/Windows./System32", "x.dll"), ("/C:/srv ", "f")] {
+        let spec = e.spec(JobKind::Move, false, dir, &[name], here);
+        let r = run(&spec, &mut Ctl::new());
+        assert!(said(&r, "확실하지 않음"), "{dir}: {r:?}");
+        assert_eq!(e.listing(), Vec::<String>::new());
+    }
+    assert_eq!(fs_.file("/C:/Windows./System32/x.dll").unwrap(), b"dll");
+    assert_eq!(fs_.file("/C:/srv /f").unwrap(), b"f");
+}
+
 /// The folder may be the home, seen through a junction.
 #[test]
 fn sftp_down_move_of_a_folder_on_windows_needs_a_surely_plain_way() {

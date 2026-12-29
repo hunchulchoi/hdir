@@ -238,6 +238,8 @@ pub struct Order {
     pub action: Action,
     /// The row's, if there was one.
     pub id: Option<String>,
+    /// The cells of that row, for the question: they go into no command.
+    pub cells: Vec<String>,
     /// The place one was in.
     pub at: String,
     pub path: Option<PathBuf>,
@@ -359,6 +361,25 @@ pub fn drawn_command(argv: &[OsString], action: &Action, files: &[PathBuf]) -> S
             words.join(" ").trim_end().to_string()
         }
     }
+}
+
+/// Characters of a row in a question.
+const DRAWN_ROW: usize = 160;
+
+/// The row that an action works on, as the question names it: the id in the
+/// command may be a mere number.
+pub fn drawn_row(order: &Order) -> Option<String> {
+    let cells = order.cells.iter().filter(|c| !c.trim().is_empty());
+    let cells = cells.map(|c| crate::search_view::escaped(c));
+    let row = cells.collect::<Vec<_>>().join(" · ");
+    if row.is_empty() || !order.action.needs_row() {
+        return None;
+    }
+    let mut short: String = row.chars().take(DRAWN_ROW).collect();
+    if short.len() < row.len() {
+        short.push('…');
+    }
+    Some(short)
 }
 
 /// The first names of the files that [`drawn_command`] only counts, and the

@@ -430,7 +430,7 @@ impl App {
             if let Some(down) = turns {
                 let ctx = if log { Context::Follow } else { Context::Panel };
                 let key = self.key_of(ctx, down);
-                let list = line.is_some() || log;
+                let list = line.is_some() || log || self.open_tool_details();
                 let Some(key) = key.filter(|_| list && !self.tool_typing(kind)) else {
                     return false;
                 };
@@ -580,7 +580,7 @@ impl App {
         self.mouse_is_on() && !self.theme_paste_is_open()
     }
 
-    fn mouse_is_on(&self) -> bool {
+    pub(super) fn mouse_is_on(&self) -> bool {
         self.mouse.here.unwrap_or(self.settings.mouse)
     }
 
@@ -610,6 +610,11 @@ impl App {
         if self.settings.mouse != now {
             self.mouse.here = None;
         }
+    }
+
+    /// It is as the settings say, whatever was done by hand.
+    pub(super) fn mouse_as_set(&mut self) {
+        self.mouse.here = None;
     }
 
     /// What was chosen in a terminal is still to be copied.

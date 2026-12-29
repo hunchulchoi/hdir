@@ -35,6 +35,9 @@ pub struct ListSession {
     pub capped: bool,
     /// The entry the cursor was on in the folder before, to go back to.
     pub back_focus: Option<OsString>,
+    /// The whole computer was searched: an entry has its full path for a
+    /// name, and `root` is only the folder the panel is in.
+    pub whole: bool,
 }
 
 static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -47,6 +50,7 @@ impl ListSession {
             query,
             capped,
             back_focus,
+            whole: false,
         }
     }
 }
@@ -210,7 +214,10 @@ pub fn title(session: &ListSession, shown: usize, width: usize) -> String {
         head.push_str(crate::i18n::t(" · 일부만", " · partial"));
     }
     let head = crate::ui::fit_width(&head, width).trim_end().to_string();
-    let root = crate::ui::tilde_path(&session.root);
+    let root = match session.whole {
+        true => crate::i18n::t("컴퓨터 전체", "the whole computer").to_string(),
+        false => crate::ui::tilde_path(&session.root),
+    };
     let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(head.as_str()) + 3);
     if room >= 8 {
         format!("{head} · {}", crate::ui::tail_width(&root, room))
@@ -269,8 +276,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
         Monitor | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools
-        | Git | FailureLog | Plugins | Readme | GoToPath | CleanDownloads | Update | EditConfig
-        | Reload => None,
+        | Git | FailureLog | Settings | Plugins | Readme | GoToPath | CleanDownloads | Update
+        | EditConfig | Reload => None,
         // only the trash view has it
         EmptyTrash | SelectOlder => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -279,8 +286,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename
         | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Restart | Undo | CommandLine
         | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith | Favorites | History
-        | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases | FeedPanel
-        | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
+        | Tree | FindFiles | FindComputer | FileJump | DirJump | CommandPalette | Aliases
+        | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
         | Properties | CompareFiles | QuickView | PreviewFull | ThirdColumn | PanelCount
         | ToggleMouse | FollowLog | FollowPause | FollowFilter | FollowFull | CycleColumns
@@ -306,23 +313,23 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | ToggleSelect | ToggleHidden | View | Edit | Mkdir | NewFile | Rename | Delete
         | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd | Restart | Undo
         | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | Favorites | History | Tree | FindFiles | FindComputer | FileJump | DirJump | Aliases
         | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
         | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | PreviewFull
         | ThirdColumn | PanelCount | ToggleMouse | FollowLog | DiskUsage | Monitor
         | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools | Git
-        | FailureLog | Plugins | Readme | GoToPath | FollowPause | FollowFilter | FollowFull
-        | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
-        | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
-        | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk
-        | OpenIde | OpenTerminal | Subshell | PanelShell | CopyPathMenu | ContextMenu
-        | ToggleEqual | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse
-        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
-        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | Pack | Unpack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm
-        | Cancel | EmptyTrash | SelectOlder | EditConfig | Reload => None,
+        | FailureLog | Settings | Plugins | Readme | GoToPath | FollowPause | FollowFilter
+        | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight
+        | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
+        | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
+        | PrevHunk | OpenIde | OpenTerminal | Subshell | PanelShell | CopyPathMenu
+        | ContextMenu | ToggleEqual | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | Pack | Unpack | ToggleExec | Chmod | Chown
+        | MakeSymlink | Confirm | Cancel | EmptyTrash | SelectOlder | EditConfig | Reload => None,
     }
 }
 

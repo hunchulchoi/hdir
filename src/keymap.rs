@@ -84,6 +84,8 @@ pub enum Action {
     Tree,
     /// Find files by name / content under the panel's folder (Alt+F7).
     FindFiles,
+    /// A name anywhere on this computer, by the system's index.
+    FindComputer,
     /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
@@ -184,6 +186,9 @@ pub enum Action {
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
+    /// The settings window (again: close it). No default key: the leader menu
+    /// `\ z o` or the palette.
+    Settings,
     /// The plugins of the config folder in a tool window (again: close it):
     /// a list, then the table of one. Local folder only. No default key: the
     /// leader menu `\ x +` or the palette.
