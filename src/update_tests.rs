@@ -19,6 +19,18 @@ pub struct Fake {
     pub stopped: std::sync::atomic::AtomicBool,
     /// curl waits until `stop`, or this long.
     pub hang: Option<Duration>,
+    /// What [`System::stream`] gives for an address; any other is not there.
+    pub files: Mutex<std::collections::HashMap<String, Served>>,
+}
+
+/// How a download goes.
+#[derive(Clone)]
+pub enum Served {
+    Whole(Vec<u8>),
+    /// These bytes, and then nothing for as long as anybody waits.
+    Stalls(Vec<u8>),
+    /// These bytes, and then the connection ends.
+    Cut(Vec<u8>),
 }
 
 impl Fake {
@@ -68,6 +80,39 @@ impl System for Fake {
         }
     }
 
+    fn stream(
+        &self,
+        argv: &[OsString],
+        _: Duration,
+        take: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), Ended> {
+        self.calls.lock().unwrap().push(argv.to_vec());
+        let url = argv.last().unwrap().to_str().unwrap();
+        let served = self.files.lock().unwrap().get(url).cloned();
+        let (Served::Whole(bytes) | Served::Stalls(bytes) | Served::Cut(bytes)) =
+            served.as_ref().ok_or(Ended::Code(Some(22)))?;
+        let stopped = || self.stopped.load(std::sync::atomic::Ordering::SeqCst);
+        for piece in bytes.chunks(500) {
+            if stopped() || !take(piece) {
+                return Err(Ended::Stopped);
+            }
+        }
+        if let Some(Served::Cut(_)) = served {
+            return Err(Ended::Code(Some(18)));
+        }
+        if let Some(Served::Stalls(_)) = served {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(60) {
+                if stopped() || !take(&[]) {
+                    return Err(Ended::Stopped);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return Err(Ended::Late);
+        }
+        Ok(())
+    }
+
     fn stop(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -93,6 +138,7 @@ pub fn env(dir: &Path, fake: Arc<Fake>, exe: &str) -> Env {
         root: false,
         off: false,
         home: dir.to_path_buf(),
+        downloads: None,
     }
 }
 
@@ -337,6 +383,7 @@ fn lines(p: Plan) -> Vec<String> {
         Plan::Recopy => panic!("no commands"),
         Plan::Run(c) | Plan::AfterQuit(c) => c.iter().map(|a| shown(a)).collect(),
         Plan::Page => Vec::new(),
+        Plan::Download(copy) => panic!("no commands: {copy:?}"),
     }
 }
 
@@ -645,6 +692,106 @@ fn stop_kills_the_running_program_and_starts_no_other() {
     assert!(start.elapsed() < Duration::from_secs(5));
     let echo = ["/bin/sh", "-c", "echo x"].map(OsString::from);
     assert_eq!(p.run(&echo, 10), Err(Ended::Stopped));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_gives_what_comes_until_it_is_told_to_end() {
+    let p = Processes::default();
+    let sh = |s: &str| ["/bin/sh", "-c", s].map(OsString::from);
+    let long = Duration::from_secs(60);
+    let read = |s: &str| {
+        let mut got = Vec::new();
+        let ended = p.stream(&sh(s), long, &mut |piece| {
+            got.extend_from_slice(piece);
+            true
+        });
+        (ended, got)
+    };
+    assert_eq!(read("printf abc"), (Ok(()), b"abc".to_vec()));
+    let more = read("head -c 300000 /dev/zero");
+    assert_eq!((more.0, more.1.len()), (Ok(()), 300_000));
+    let failed = read("printf ab; exit 22");
+    assert_eq!(failed, (Err(Ended::Code(Some(22))), b"ab".to_vec()));
+    let none = p.stream(&[OsString::from("/no/such curl")], long, &mut |_| true);
+    assert_eq!(none, Err(Ended::NotStarted));
+    // one that says nothing is asked about all the same, and is killed
+    let mut asked = 0;
+    let ended = p.stream(&sh("exec sleep 300"), long, &mut |piece| {
+        assert!(piece.is_empty());
+        asked += 1;
+        asked < 3
+    });
+    assert_eq!((ended, asked), (Err(Ended::Stopped), 3));
+    let late = p.stream(&sh("exec sleep 300"), Duration::ZERO, &mut |_| true);
+    assert_eq!(late, Err(Ended::Late));
+    assert!(p.lock().live.is_empty());
+}
+
+/// The same where it is used.
+#[cfg(windows)]
+#[test]
+fn a_stream_on_windows_is_read_and_ended() {
+    let p = Processes::default();
+    let long = Duration::from_secs(120);
+    let cmd = |s: &str| ["cmd.exe", "/d", "/c", s].map(OsString::from);
+    let mut got = Vec::new();
+    let ended = p.stream(&cmd("echo abc& exit 22"), long, &mut |piece| {
+        got.extend_from_slice(piece);
+        true
+    });
+    assert_eq!(ended, Err(Ended::Code(Some(22))));
+    assert_eq!(got, b"abc\r\n");
+    // it writes for five minutes, unless it is told to end
+    let ping = ["ping.exe", "-n", "300", "127.0.0.1"].map(OsString::from);
+    let start = Instant::now();
+    let ended = p.stream(&ping, long, &mut |piece| piece.is_empty());
+    assert_eq!(ended, Err(Ended::Stopped));
+    assert!(start.elapsed() < long && p.lock().live.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_a_stream() {
+    let p = Processes::default();
+    let argv = ["/bin/sh", "-c", "exec sleep 300"].map(OsString::from);
+    let ended = std::thread::scope(|s| {
+        let worker = s.spawn(|| p.stream(&argv, Duration::from_secs(120), &mut |_| true));
+        while p.lock().live.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        p.stop();
+        worker.join().unwrap()
+    });
+    assert_eq!(ended, Err(Ended::Stopped));
+}
+
+/// Only an hdir of a zip, and only where there is such a zip.
+#[test]
+fn the_downloads_folder_is_for_an_unknown_installation_alone() {
+    let t = tempfile::tempdir().unwrap();
+    let folder = t.path().join("Downloads 한글");
+    let newer = |exe: &str, found: Option<PathBuf>| {
+        let mut e = env(t.path(), Fake::answering("0.1.2"), exe);
+        (e.linux, e.state) = (false, None);
+        e.downloads = Some(Arc::new(move || found.clone()));
+        let report = check(&e, 1000, true);
+        let (version, how) = report.newer.unwrap();
+        let plan = e.plan(how, version, report.downloads.as_deref());
+        (report.downloads, plan)
+    };
+    let (found, plan) = newer("/opt/hdir/hdir.exe", Some(folder.clone()));
+    assert_eq!(found, Some(folder.clone()));
+    let Plan::Download(copy) = plan else {
+        panic!("{plan:?}");
+    };
+    assert_eq!((copy.version, &copy.downloads), (v("0.1.2"), &folder));
+    assert_eq!(newer("/opt/hdir/hdir.exe", None), (None, Plan::Page));
+    // a build of one's own keeps the page
+    let dev = newer("/src/target/release/hdir.exe", Some(folder.clone()));
+    assert_eq!(dev, (None, Plan::Page));
+    let cargo = newer("/home/me/.cargo/bin/hdir", Some(folder));
+    assert!(matches!(cargo, (None, Plan::Run(_))), "{cargo:?}");
 }
 
 const GUI_CELLAR: &str = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";

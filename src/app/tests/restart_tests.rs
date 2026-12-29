@@ -268,11 +268,8 @@ fn a_hurried_end_or_an_error_writes_the_cwd_file_as_ever() {
 #[test]
 fn the_update_messages_name_the_key() {
     let (_t, mut app) = app();
-    assert!(
-        app.restart_msg().ends_with("다시 시작하세요 (\\ W)"),
-        "{}",
-        app.restart_msg()
-    );
+    let told = |app: &App| app.with_restart_key("다시 시작하세요".into());
+    assert_eq!(told(&app), "다시 시작하세요 (\\ W)");
     // no menu, no key named
     let off = crate::keymap::KeysConfig {
         leader_key: Some(toml::Value::Array(Vec::new())),
@@ -280,7 +277,7 @@ fn the_update_messages_name_the_key() {
     };
     app.settings.leader = crate::leader::build(&off, &app.settings.keymap).0;
     assert!(!app.settings.leader.enabled());
-    assert!(app.restart_msg().ends_with("다시 시작하세요"));
+    assert_eq!(told(&app), "다시 시작하세요");
 }
 
 #[test]

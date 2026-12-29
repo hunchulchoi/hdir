@@ -820,6 +820,8 @@ impl Panel {
             Location::Local => crate::platform::join_exact(&self.cwd, name),
             // `name` is a path below the folder: any part may need it
             Location::List(_) => crate::platform::exact(&self.cwd.join(name)),
+            // (`C:` below `/` of a server is no drive of this computer)
+            Location::Remote(ref s) if s.is_sftp() => crate::sftp_panel::join(&self.cwd, name),
             // a remote or archive path is not read by Win32
             _ => self.cwd.join(name),
         }

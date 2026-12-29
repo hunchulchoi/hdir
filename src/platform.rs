@@ -465,7 +465,7 @@ fn in_use(e: &io::Error, to: &Path) -> bool {
 
 /// `job`, again and again while it fails in a way that `passes`, for `max` at
 /// most. What it said last is the result.
-fn try_again<T>(
+pub(crate) fn try_again<T>(
     max: std::time::Duration,
     passes: impl Fn(&io::Error) -> bool,
     mut job: impl FnMut() -> io::Result<T>,
@@ -3504,6 +3504,40 @@ pub fn within(path: &Path, dir: &Path) -> bool {
 /// Whether `path` is directly inside the folder `dir`, however each is spelled.
 pub fn is_in(path: &Path, dir: &Path) -> bool {
     path.parent() == Some(dir) || parent_exact(path).is_some_and(|d| same_dir(&d, dir))
+}
+
+/// Does this process have more rights than the other programs of its user
+/// ("Run as administrator")? Not where the user has them all the time.
+pub fn with_raised_rights() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: a valid out pointer; the token is closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return true;
+        }
+        let (mut kind, mut len) = (0i32, 0u32);
+        // SAFETY: `kind` is writable for the size given.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevationType,
+                (&raw mut kind).cast(),
+                std::mem::size_of_val(&kind) as u32,
+                &mut len,
+            )
+        };
+        // SAFETY: opened above.
+        unsafe { CloseHandle(token) };
+        ok == 0 || kind == TokenElevationTypeFull
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// Whether `a` and `b` are the same folder, however each is spelled.

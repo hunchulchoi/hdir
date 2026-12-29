@@ -30,6 +30,61 @@ pub(super) fn busy_now() -> String {
     t("작업 진행 중", "Operation in progress").into()
 }
 
+/// What an action is worth on a panel of a server without `sh` (SFTP).
+enum OnSftp {
+    Works,
+    /// Changes something there: steps 3 and 4 of docs/sftp.md.
+    NotYet,
+    /// Copy and move: from there and into there.
+    Transfer,
+    /// Writes into the other panel only.
+    Into,
+    /// Needs a shell on the server, for good.
+    NoSh,
+    /// A window that needs one; its key still closes it.
+    Window(Kind),
+}
+
+/// No wildcard: a new `Action` does not compile until it is decided here.
+fn on_sftp(action: Action) -> OnSftp {
+    use Action::*;
+    match action {
+        Copy | Move => OnSftp::Transfer,
+        Unpack => OnSftp::Into,
+        Delete | DeletePermanent | Rename | Mkdir | NewFile | Edit => OnSftp::Works,
+        Chmod | Chown | ToggleExec | MultiRename | MakeSymlink | Pack => OnSftp::NotYet,
+        Subshell | PanelShell | FollowLog | FindFiles | SystemMonitor | Checksum
+        | CompareChecksum | OpenTerminal | OpenIde => OnSftp::NoSh,
+        DiskUsage => OnSftp::Window(Kind::DiskUsage),
+        Monitor => OnSftp::Window(Kind::Monitor),
+        Docker => OnSftp::Window(Kind::Docker),
+        Services => OnSftp::Window(Kind::Services),
+        Packages => OnSftp::Window(Kind::Packages),
+        Cron => OnSftp::Window(Kind::Cron),
+        Plugins => OnSftp::Window(Kind::Plugin),
+
+        // reading and moving about, and what has its own reason already
+        CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
+        | FocusLeft | FocusRight | ToggleSelect | SelectSameExt | UnselectSameExt | SelectAll
+        | SelectPattern | UnselectPattern | InvertSelect | Menu | Help | Quit | QuitNoCd
+        | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
+        | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter | PanelCount
+        | ContextMenu | FailureLog | Readme | GoToPath | CleanDownloads | CancelJob | JobList
+        | Confirm | Cancel | EditConfig | Reload | Properties | View | OpenWith | ShowFolder
+        | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath | CopyPathMenu
+        | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools | QuickView
+        | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo | Update | Hotlist1
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase | FollowPause
+        | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
+        | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
+        | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
+        | AddPair | AddPairLabeled => OnSftp::Works,
+    }
+}
+
 fn needs_a_file() -> String {
     t(
         "파일에 커서를 두고 누르세요 (폴더는 해당 없음)",
@@ -86,6 +141,9 @@ impl App {
     fn why_not_panel(&self, action: Action) -> Option<String> {
         use Action::*;
         let (here, other) = (self.active_panel(), self.other_panel());
+        if let Some(why) = self.why_not_over_sftp(action) {
+            return Some(why);
+        }
         if let Some(block) = archive_block(
             action,
             here.location.is_archive(),
@@ -375,6 +433,48 @@ impl App {
             | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
             | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
             | AddPair | AddPairLabeled => Some(not_here()),
+        }
+    }
+
+    fn why_not_over_sftp(&self, action: Action) -> Option<String> {
+        let sftp = |p: &Panel| p.location.session().is_some_and(|s| s.is_sftp());
+        let here = sftp(self.active_panel());
+        let there = sftp(self.other_panel());
+        let not_yet = || crate::sftp_panel::not_yet_msg().to_string();
+        let no_sh = || crate::session::no_sh_msg().to_string();
+        match on_sftp(action) {
+            OnSftp::Works => None,
+            OnSftp::NotYet => here.then(not_yet),
+            // between an SFTP server and this computer
+            OnSftp::Transfer => {
+                use crate::vfs::Location::{List, Local};
+                if !(here || there) {
+                    return None;
+                }
+                let from = &self.active_panel().location;
+                let to = &self.other_panel().location;
+                if from.is_remote() && to.is_remote() {
+                    return Some(crate::sftp_copy::server_to_server_msg().into());
+                }
+                let works = match here {
+                    true => matches!(to, Local),
+                    false => matches!(from, Local | List(_)),
+                };
+                (!works).then(not_yet)
+            }
+            OnSftp::Into => (here || there).then(not_yet),
+            OnSftp::NoSh => {
+                // the key answers a waiting question, or goes to a shell that
+                // is open already
+                let elsewhere = match action {
+                    Action::Subshell => self.question_for_the_shell_key(),
+                    Action::PanelShell => self.shell_pane.is_some(),
+                    Action::FollowLog => self.follow.is_some(),
+                    _ => false,
+                };
+                (here && !elsewhere).then(no_sh)
+            }
+            OnSftp::Window(kind) => (here && !self.tool_only_toggles(kind)).then(no_sh),
         }
     }
 

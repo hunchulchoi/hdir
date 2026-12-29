@@ -24,10 +24,12 @@ impl App {
         let pack = self.pack.as_ref();
         let perm = self.perm.as_ref();
         let sum = self.checksum.as_ref();
+        let new = self.new_copy.as_ref();
         [
             pack.map(|j| job(&j.row, &j.cancel, Kind::Archive)),
             perm.map(|j| job(&j.row, &j.cancel, Kind::Perm)),
             sum.map(|j| job(&j.row, &j.cancel, Kind::Checksum)),
+            new.map(|j| job(&j.row, &j.reins.cancel, Kind::Update)),
         ]
         .into_iter()
         .flatten()
@@ -60,6 +62,9 @@ impl App {
             (&j.cancel, told)
         } else if let Some(j) = self.checksum.as_ref().filter(|j| j.row.id == id) {
             (&j.cancel, t("체크섬 계산 취소 중…", "Cancelling checksum…"))
+        } else if let Some(j) = self.new_copy.as_ref().filter(|j| j.row.id == id) {
+            let told = t("새 버전 받기 취소 중…", "Cancelling the download…");
+            (&j.reins.cancel, told)
         } else {
             return false;
         };

@@ -192,6 +192,7 @@ pub fn prepare_with(
     app.ask_idle = Some(Duration::from_secs(1));
     // a job that takes longer opens its window
     app.job_window_after = Some(Duration::from_millis(500));
+    app.reads_server_home = true;
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
     app.control_path = user.ssh_sockets.unwrap_or_default();

@@ -106,7 +106,7 @@ fn ident(name: &[u8], id: &[u8]) -> Ident {
     }
 }
 
-fn kind_of_mode(mode: u32) -> Kind {
+pub(crate) fn kind_of_mode(mode: u32) -> Kind {
     match mode & 0o170000 {
         0o100000 => Kind::File,
         0o040000 => Kind::Dir,
@@ -120,7 +120,7 @@ fn kind_of_mode(mode: u32) -> Kind {
 }
 
 /// The last part of a server path (`/` for the root).
-fn base_name(path: &str) -> String {
+pub(crate) fn base_name(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
         return "/".to_string();
@@ -187,6 +187,9 @@ pub fn parse_stat(path: &[u8], out: &[u8]) -> Result<Facts, String> {
 
 /// Ask the server for the properties of `path` (blocking).
 pub fn collect_remote(s: &RemoteSession, path: &Path) -> Result<Facts, String> {
+    if s.is_sftp() {
+        return crate::sftp_panel::facts(s, path);
+    }
     let bytes = crate::platform::remote_bytes(path.as_os_str());
     let out = s.exec(&stat_cmd(&s.os, &bytes)).map_err(|e| e.message())?;
     if out.code != Some(0) {

@@ -253,6 +253,8 @@ pub enum PendingAction {
     },
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// The window a theme is pasted into, with what has come so far.
+    ThemePaste(Box<theme_paste_glue::ThemePaste>),
     /// The panel shell and what runs in it are ended.
     EndShell,
     /// The cleanup view: these go to the trash, each checked again first.
@@ -260,7 +262,7 @@ pub enum PendingAction {
         items: Vec<crate::cleanup::Candidate>,
     },
     /// Run the commands that install a newer hdir.
-    Update(update_glue::UpdateJob),
+    Update(update_glue::Way),
     /// The window that tells of a new version by itself: the commands (none
     /// where they cannot run from here), later, or never.
     NewVersion(update_glue::NewVersion),
@@ -595,6 +597,8 @@ enum ConnectMsg {
         result: Result<ConnectDone, String>,
         /// Said with the connection: it shares nothing, and why.
         note: Option<String>,
+        /// A failure came after the login had gone through.
+        logged_in: bool,
     },
 }
 
@@ -619,6 +623,8 @@ enum MenuKind {
     /// Where a container comes from (`o` in the Docker window), parallel to
     /// the menu items.
     DockerPlaces(Vec<crate::docker_places::Place>),
+    /// Favorites or recent folders that hdir has on the server of the panel.
+    ServerPlaces(server_home_glue::ServerPlaces),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -1586,6 +1592,8 @@ enum BgKind {
         panel: usize,
         cwd: PathBuf,
         paths: Vec<PathBuf>,
+        /// Set by Esc: only a delete over SFTP can be stopped.
+        stop: Option<Arc<AtomicBool>>,
     },
     /// Download a remote file to a private temp dir for `purpose`.
     RemoteFetch {
@@ -1622,9 +1630,10 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
-    /// Import a Windows Terminal JSON theme from the clipboard and apply it.
+    /// Import a Windows Terminal JSON theme and apply it.
     ThemeImport {
         mode: Mode,
+        pasted: bool,
     },
     TrashList {
         panel: usize,
@@ -1678,7 +1687,7 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
-    ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
+    ThemeImported(Result<(Vec<crate::theme::Theme>, String), theme_paste_glue::NoTheme>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
     TrashRestore(RestoreResult, usize, TrashListing),
@@ -1941,6 +1950,9 @@ pub struct App {
     side_closer: Option<HeldAnswer>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
+    /// When an Enter chose a theme of the list, until the next key (see
+    /// `app/theme_paste_glue.rs`).
+    theme_chosen: Option<Instant>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
     /// Workers on the failure log alive, also of closed windows.
@@ -2192,6 +2204,11 @@ pub struct App {
     picture_budget: usize,
     /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
     in_window: bool,
+    /// What hdir has on a server is read after connecting: not in tests,
+    /// which count what is asked of their server.
+    pub(crate) reads_server_home: bool,
+    /// It was there at the last tick, for each panel.
+    server_home_seen: [bool; 2],
     cell: (u32, u32),
     picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
@@ -2317,6 +2334,8 @@ pub struct App {
     offline_offer: offline_offer_glue::OfflineOffer,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
+    /// The version whose update started this process, until it was said.
+    updated_from: Option<crate::update::Version>,
     /// Commands on packages for the terminal (HDIR-340).
     pending_packages: Option<packages_glue::PackagesJob>,
     /// The last dropped key of a paste into the package search.
@@ -2384,6 +2403,8 @@ pub struct App {
     /// being opened there is in (reading at once would cancel that).
     perm_reload: [bool; 2],
     checksum: Option<ChecksumJob>,
+    /// A new version of hdir is fetched.
+    new_copy: Option<new_copy_glue::NewCopyJob>,
     /// Finished checksums waiting for the panels to be free, oldest first.
     pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
@@ -2608,6 +2629,13 @@ pub struct App {
     /// The favorites list on screen is of this one: redrawn once no dialog is
     /// over it.
     fav_stale: Option<crate::places::Hotlist>,
+    /// Looks on worker threads for the favorites a delete took away.
+    fav_gone: Vec<mpsc::Receiver<Vec<PathBuf>>>,
+    /// What the `sudo` delete on the terminal was asked to delete.
+    sudo_deleting: Vec<PathBuf>,
+    /// The device of each folder around a delete's targets, as it was when
+    /// the question came.
+    fav_devices: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     /// A look at the file was asked for before its first read was in.
     fav_check_wanted: bool,
     /// `favorites.toml` was not there: one that is there at a save and
@@ -2840,6 +2868,7 @@ impl App {
             held_no: None,
             side_closer: None,
             hangul_notice: None,
+            theme_chosen: None,
             fail_box: Default::default(),
             esc_spares_filter: false,
             key_down: None,
@@ -2967,6 +2996,8 @@ impl App {
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
             in_window: false,
+            reads_server_home: false,
+            server_home_seen: [false; 2],
             picture_budget: crate::picture::SEQUENCE_MAX,
             cell: (1, 2),
             picture_shown: None,
@@ -3028,6 +3059,7 @@ impl App {
             update: None,
             offline_offer: Default::default(),
             pending_update: None,
+            updated_from: None,
             pending_packages: None,
             packages_pasted: None,
             packages_last_key: None,
@@ -3080,6 +3112,7 @@ impl App {
             finish_by: None,
             perm_reload: [false; 2],
             checksum: None,
+            new_copy: None,
             pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
             // the caller gives it (`startup::UserDirs`): a test never makes
@@ -3205,6 +3238,9 @@ impl App {
             fav_locked_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fav_retried: false,
             fav_stale: None,
+            fav_gone: Vec::new(),
+            sudo_deleting: Vec::new(),
+            fav_devices: Default::default(),
             fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
@@ -3639,6 +3675,7 @@ mod follow_glue;
 mod gather_glue;
 mod git_glue;
 mod git_write_glue;
+mod go_on_glue;
 mod goto_glue;
 mod hangul_glue;
 mod hint_glue;
@@ -3654,6 +3691,7 @@ mod location_glue;
 mod menu_glue;
 mod monitor_glue;
 mod mouse_glue;
+mod new_copy_glue;
 mod new_name_glue;
 mod offline_offer_glue;
 mod open_glue;
@@ -3675,6 +3713,7 @@ mod quit_glue;
 mod quit_jobs_glue;
 mod rename_glue;
 mod server_glue;
+mod server_home_glue;
 mod services_glue;
 mod settings_glue;
 mod shell_glue;
@@ -3684,6 +3723,7 @@ mod subshell_glue;
 mod sudo_delete_glue;
 mod sudoedit_glue;
 mod sysmon_glue;
+mod theme_paste_glue;
 mod tick_glue;
 mod toolwin_glue;
 mod trash_view_glue;

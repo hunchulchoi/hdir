@@ -4,10 +4,13 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::remote::{RemoteOs, ScpMode, SshTarget};
 use crate::session::{Cmd, CmdOutput, RemoteSession};
+use crate::sftp::{Sftp, SftpError};
 
+type SftpOpener = Box<dyn Fn() -> Result<Sftp, SftpError> + Send + Sync>;
 type Responder = Box<dyn Fn(&[String]) -> CmdOutput + Send + Sync>;
 
 /// Records every argv and answers through a closure.
@@ -20,6 +23,10 @@ pub struct FakeCmd {
     /// What came on stdin through `run_with_stdin` (the argv is in `log`).
     pub stdins: Mutex<Vec<Vec<u8>>>,
     respond: Responder,
+    /// Gives the SFTP connections; without it none can be had.
+    sftp: Mutex<Option<SftpOpener>>,
+    /// The argvs of `open_sftp`.
+    pub sftp_opens: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeCmd {
@@ -30,7 +37,14 @@ impl FakeCmd {
             cancellable: Mutex::new(Vec::new()),
             stdins: Mutex::new(Vec::new()),
             respond: Box::new(respond),
+            sftp: Mutex::new(None),
+            sftp_opens: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Answer `open_sftp` with connections from `open`.
+    pub fn serve_sftp(&self, open: impl Fn() -> Result<Sftp, SftpError> + Send + Sync + 'static) {
+        *self.sftp.lock().unwrap() = Some(Box::new(open));
     }
 
     /// The remote shell commands run through `ssh ... -- host CMD`, in order.
@@ -118,6 +132,13 @@ pub fn strs(argv: &[OsString]) -> Vec<String> {
 }
 
 impl Cmd for FakeCmd {
+    fn open_sftp(&self, argv: &[OsString], _limit: Duration) -> Result<Sftp, SftpError> {
+        self.sftp_opens.lock().unwrap().push(strs(argv));
+        match &*self.sftp.lock().unwrap() {
+            Some(open) => open(),
+            None => Err(SftpError::Disconnected("no sftp".into())),
+        }
+    }
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         let a = strs(argv);
         self.log.lock().unwrap().push(a.clone());
@@ -160,12 +181,7 @@ impl Cmd for FakeCmd {
     /// A stream is answered as a run that has already ended: what `run`
     /// answers, then its exit code (an action that ends by itself).
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
-        let out = self.run(argv);
-        Ok(Stream {
-            stdout: Box::new(std::io::Cursor::new(out.stdout)),
-            stderr: Box::new(std::io::Cursor::new(out.stderr)),
-            handle: Arc::new(Ended(out.code)),
-        })
+        Ok(ended_stream(self.run(argv)))
     }
     /// A pipe is answered as one argv: `["pipe", <from...>, "|", <to...>]`;
     /// the reply is the `to` side's (the `from` side succeeds), unless its
@@ -191,6 +207,15 @@ impl Cmd for FakeCmd {
 
 /// The handle of a [`FakeCmd`] stream: it has ended with this code.
 struct Ended(Option<i32>);
+
+/// A run that has already ended, as a stream.
+pub fn ended_stream(out: CmdOutput) -> Stream {
+    Stream {
+        stdout: Box::new(std::io::Cursor::new(out.stdout)),
+        stderr: Box::new(std::io::Cursor::new(out.stderr)),
+        handle: Arc::new(Ended(out.code)),
+    }
+}
 
 impl StreamHandle for Ended {
     fn kill(&self) {}
@@ -964,4 +989,36 @@ impl Cmd for FakeStreamCmd {
             .pop_front()
             .ok_or_else(|| "no child was queued".to_string())
     }
+}
+
+/// OpenSSH's `sftp-server` where this system keeps it; it speaks on its
+/// stdin and stdout, so it needs no network.
+pub fn sftp_server() -> Option<PathBuf> {
+    [
+        "/usr/libexec/sftp-server",
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        r"C:\Windows\System32\OpenSSH\sftp-server.exe",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+/// A session of the server `fs`, as `establish` would make it.
+pub fn sftp_session(cmd: Arc<FakeCmd>, fs: &crate::sftp_fake::FakeFs) -> Arc<RemoteSession> {
+    let again = fs.clone();
+    cmd.serve_sftp(move || again.connect());
+    let home = fs.home.as_bytes().to_vec();
+    let windows = fs.home.as_bytes().get(2) == Some(&b':');
+    let target = session(FakeCmd::new(|_| ok(""))).target.clone();
+    let conn = fs.connect().unwrap();
+    Arc::new(RemoteSession::new_sftp(
+        "win".into(),
+        target,
+        cmd,
+        conn,
+        windows,
+        home,
+    ))
 }

@@ -346,11 +346,17 @@ impl App {
             return;
         }
         self.status = None;
-        let lines = crate::cleanup_view::confirm_lines(&items);
-        self.dialog = Some((
-            Dialog::confirm(t("휴지통으로 이동", "Move to trash"), lines).wrapped(),
-            PendingAction::CleanupTrash { items },
-        ));
+        let mut lines = crate::cleanup_view::confirm_lines(&items);
+        let title = t("휴지통으로 이동", "Move to trash");
+        let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
+        let ask = match self.favorite_warning(&paths) {
+            Some(warning) => {
+                lines.splice(1..1, [warning, Self::favorites_stay_out()]);
+                Self::favorite_delete_dialog(title, lines).reflow()
+            }
+            None => Dialog::confirm(title, lines).wrapped(),
+        };
+        self.dialog = Some((ask, PendingAction::CleanupTrash { items }));
     }
 
     /// Shift+F8: the red question and the job of the panel's Shift+F8, with

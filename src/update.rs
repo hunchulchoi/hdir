@@ -7,6 +7,7 @@
 //! `N.N.N` ([`Version`]) ever leave the parsers.
 
 use crate::net_fails::{Failure, NetFails};
+use crate::portable::NewCopy;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
@@ -310,6 +311,8 @@ pub enum Plan {
     Page,
     /// The app is not on the release page: [`recopy_lines`].
     Recopy,
+    /// The zip of the release, unpacked in the Downloads folder.
+    Download(NewCopy),
 }
 
 /// How to renew an `hdir.app` that is not Homebrew's own.
@@ -449,6 +452,15 @@ pub trait System: Send + Sync {
     fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>> {
         self.run(argv, limit).ok()
     }
+    /// Give the stdout of a program to `take` as it comes, for `most` at the
+    /// longest. An empty piece comes now and then while there is nothing;
+    /// `false` ends the program, which is then [`Ended::Stopped`]. Blocks.
+    fn stream(
+        &self,
+        argv: &[OsString],
+        most: Duration,
+        take: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), Ended>;
     /// Kill what runs and start nothing any more (hdir is quitting).
     fn stop(&self) {}
     /// Start programs again after a `stop`.
@@ -487,10 +499,9 @@ impl Processes {
     fn lock(&self) -> std::sync::MutexGuard<'_, Children> {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
 
-impl System for Processes {
-    fn run(&self, argv: &[OsString], limit: usize) -> Result<Vec<u8>, Ended> {
+    /// Its number in the list, and what it writes.
+    fn start(&self, argv: &[OsString]) -> Result<(u64, std::process::ChildStdout), Ended> {
         use std::process::{Command, Stdio};
         let (program, args) = argv.split_first().ok_or(Ended::NotStarted)?;
         let mut command = Command::new(program);
@@ -505,32 +516,21 @@ impl System for Processes {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        let (id, stdout) = {
-            // spawned under the lock: `stop` cannot miss it
-            let mut c = self.lock();
-            if c.stopped {
-                return Err(Ended::Stopped);
-            }
-            let mut child = command.spawn().map_err(|_| Ended::NotStarted)?;
-            let stdout = child.stdout.take().ok_or(Ended::NotStarted)?;
-            c.next += 1;
-            let id = c.next;
-            c.live.push((id, child));
-            (id, stdout)
-        };
-        // read on a thread, so a program that never closes its output cannot
-        // hold the caller past the deadline
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("hdir-read".into())
-            .spawn(move || {
-                let mut out = Vec::new();
-                // the pipe is closed after `limit`: a longer answer cannot go on
-                let read = stdout.take(limit as u64 + 1).read_to_end(&mut out);
-                let _ = tx.send(read.map(|_| out));
-            })
-            .ok();
-        let end = Instant::now() + self.deadline;
+        // spawned under the lock: `stop` cannot miss it
+        let mut c = self.lock();
+        if c.stopped {
+            return Err(Ended::Stopped);
+        }
+        let mut child = command.spawn().map_err(|_| Ended::NotStarted)?;
+        let stdout = child.stdout.take().ok_or(Ended::NotStarted)?;
+        c.next += 1;
+        let id = c.next;
+        c.live.push((id, child));
+        Ok((id, stdout))
+    }
+
+    /// Until it has ended, or is killed at `end`.
+    fn wait(&self, id: u64, end: Instant) -> Result<(), Ended> {
         let mut late = false;
         loop {
             {
@@ -545,17 +545,45 @@ impl System for Processes {
                     Ok(None) => {}
                     done => {
                         c.live.swap_remove(at);
-                        match done {
-                            Ok(Some(s)) if s.success() => break,
-                            _ if late => return Err(Ended::Late),
-                            Ok(Some(s)) => return Err(Ended::Code(s.code())),
-                            _ => return Err(Ended::Unread),
-                        }
+                        return match done {
+                            Ok(Some(s)) if s.success() => Ok(()),
+                            _ if late => Err(Ended::Late),
+                            Ok(Some(s)) => Err(Ended::Code(s.code())),
+                            _ => Err(Ended::Unread),
+                        };
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn kill(&self, id: u64) {
+        let mut c = self.lock();
+        if let Some(at) = c.live.iter().position(|(i, _)| *i == id) {
+            let (_, mut child) = c.live.swap_remove(at);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl System for Processes {
+    fn run(&self, argv: &[OsString], limit: usize) -> Result<Vec<u8>, Ended> {
+        let (id, stdout) = self.start(argv)?;
+        // read on a thread, so a program that never closes its output cannot
+        // hold the caller past the deadline
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("hdir-read".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                // the pipe is closed after `limit`: a longer answer cannot go on
+                let read = stdout.take(limit as u64 + 1).read_to_end(&mut out);
+                let _ = tx.send(read.map(|_| out));
+            })
+            .ok();
+        self.wait(id, Instant::now() + self.deadline)?;
         let out = (rx.recv_timeout(Duration::from_secs(1)).ok())
             .and_then(Result::ok)
             .ok_or(Ended::Unread)?;
@@ -563,6 +591,62 @@ impl System for Processes {
             return Err(Ended::TooLong);
         }
         Ok(out)
+    }
+
+    fn stream(
+        &self,
+        argv: &[OsString],
+        most: Duration,
+        take: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), Ended> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let (id, mut stdout) = self.start(argv)?;
+        let end = Instant::now() + most;
+        // (a few pieces: a slow disk holds the program back, not the memory)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+        // without a thread the pipe closes, and the program fails
+        std::thread::Builder::new()
+            .name("hdir-read".into())
+            .spawn(move || {
+                loop {
+                    let mut piece = vec![0; 64 * 1024];
+                    let read = match stdout.read(&mut piece) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            piece.truncate(n);
+                            Ok(piece)
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => Err(e),
+                    };
+                    let over = read.is_err();
+                    if tx.send(read).is_err() || over {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        let broke = loop {
+            let piece = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(piece)) => piece,
+                Ok(Err(_)) => break Some(Ended::Unread),
+                Err(RecvTimeoutError::Timeout) => Vec::new(),
+                Err(RecvTimeoutError::Disconnected) => break None,
+            };
+            if !take(&piece) {
+                break Some(Ended::Stopped);
+            }
+            if Instant::now() >= end {
+                break Some(Ended::Late);
+            }
+        };
+        match broke {
+            Some(ended) => {
+                self.kill(id);
+                Err(ended)
+            }
+            None => self.wait(id, end),
+        }
     }
 
     fn stop(&self) {
@@ -596,7 +680,12 @@ pub struct Env {
     pub off: bool,
     /// Where the update commands run.
     pub home: PathBuf,
+    /// The Downloads folder, where a new version can be unpacked: on a
+    /// Windows that a release has a zip for. Blocking.
+    pub downloads: Option<FindFolder>,
 }
+
+pub type FindFolder = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 /// The value of `HDIR_NO_UPDATE_CHECK` turns the automatic check off.
 pub fn env_off(value: Option<&std::ffi::OsStr>) -> bool {
@@ -633,6 +722,23 @@ impl Env {
             root,
             off: env_off(std::env::var_os("HDIR_NO_UPDATE_CHECK").as_deref()),
             home: home.unwrap_or_else(std::env::temp_dir),
+            // (a program with more rights starts none from there)
+            downloads: (cfg!(all(windows, target_arch = "x86_64"))
+                && !crate::platform::with_raised_rights())
+            .then(|| Arc::new(crate::cleanup::downloads_dir) as FindFolder),
+        }
+    }
+
+    /// What updating means for the running program. `downloads` is what
+    /// [`check`] found.
+    pub fn plan(&self, how: Installed, version: Version, downloads: Option<&Path>) -> Plan {
+        match (plan(how, version, self.windows, self.root), downloads) {
+            (Plan::Page, Some(downloads)) if how == Installed::Other => Plan::Download(NewCopy {
+                version,
+                downloads: downloads.to_path_buf(),
+                record: self.state.as_deref().map(crate::portable::record_beside),
+            }),
+            (plan, _) => plan,
         }
     }
 }
@@ -826,6 +932,8 @@ pub struct Report {
     /// or another hdir of the same installation, and the file that keeps it.
     pub quiet: Option<Quiet>,
     pub quiet_file: Option<PathBuf>,
+    /// Where the newer version can be unpacked ([`Env::downloads`]).
+    pub downloads: Option<PathBuf>,
     /// The internet was not reached again: see [`NetFails::should_offer`].
     pub offer_offline: bool,
 }
@@ -847,6 +955,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             program: None,
             quiet: None,
             quiet_file: None,
+            downloads: None,
             offer_offline: false,
         };
     }
@@ -911,6 +1020,9 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         link.unwrap_or_else(|| installed_program(e, how))
     });
     let quiet_file = env.state.as_deref().map(|p| quiet_path(p, source));
+    let downloads = (env.downloads.as_ref())
+        .filter(|_| newer.is_some_and(|(_, how)| how == Installed::Other))
+        .and_then(|find| find());
     Report {
         newer,
         ok,
@@ -919,6 +1031,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         program,
         quiet: quiet_file.as_deref().and_then(read_quiet),
         quiet_file,
+        downloads,
         offer_offline,
     }
 }

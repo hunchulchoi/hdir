@@ -152,6 +152,9 @@ mod plugin_tests;
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
 
+#[path = "fav_delete_tests.rs"]
+mod fav_delete;
+
 #[path = "fav_follow_tests.rs"]
 mod fav_follow;
 
@@ -310,6 +313,10 @@ mod shell_tests;
 mod single_panel;
 
 #[cfg(unix)]
+#[path = "server_home_tests.rs"]
+mod server_home;
+
+#[cfg(unix)]
 #[path = "ssh_panels_tests.rs"]
 mod ssh_panels;
 
@@ -350,6 +357,7 @@ mod update_tests;
 
 #[path = "sevenz_egg_tests.rs"]
 mod sevenz_egg_tests;
+mod theme_paste_tests;
 #[path = "unpack_tests.rs"]
 mod unpack_app;
 
@@ -1291,3 +1299,6 @@ fn counting_runner(app: &mut App) -> Log2 {
 }
 
 type Log2 = Arc<Mutex<Vec<String>>>;
+
+#[path = "sftp_tests.rs"]
+mod sftp_panels;

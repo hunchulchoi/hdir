@@ -1,5 +1,6 @@
 //! What is looked at between two events: finished work, splash, watched folders.
 
+use super::theme_paste_glue::NoTheme;
 use super::*;
 
 impl App {
@@ -56,6 +57,7 @@ impl App {
             | self.tick_locations()
             | self.tick_owner()
             | self.tick_servers()
+            | self.tick_server_home()
             | self.tick_compare()
             | self.tick_env_compare()
             | self.tick_dircmp()
@@ -83,11 +85,14 @@ impl App {
             | self.tick_git_write()
             | self.tick_cleanup()
             | self.tick_purge_offer()
+            | self.follow_new_copy()
             | self.tick_update()
+            | self.tell_arrival()
             | self.tick_offline_offer()
             | self.tick_hints()
             | self.tick_shell()
             | self.tick_drop()
+            | self.tick_theme_paste()
             | self.tick_box()
             | self.tick_complete()
             | self.sync_leader();
@@ -257,6 +262,7 @@ impl App {
                     .collect();
                 let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
                 self.follow_removed(None, &asked);
+                self.look_for_gone_favorites(&done);
                 let to_ask = self.note_no_trash(&results, queued);
                 let ok = done.len();
                 let first = failed
@@ -583,7 +589,16 @@ impl App {
                     self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
                 }
             },
-            (BgKind::RemoteDelete { panel, cwd, paths }, Some(BgResult::RemoteDelete(res))) => {
+            (
+                BgKind::RemoteDelete {
+                    panel,
+                    cwd,
+                    paths,
+                    stop,
+                },
+                Some(BgResult::RemoteDelete(res)),
+            ) => {
+                let cancelled = stop.is_some_and(|s| s.load(Ordering::SeqCst));
                 self.disk_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
@@ -599,7 +614,9 @@ impl App {
                         "원격 영구 삭제 실패: {e} · 일부는 이미 지워졌을 수 있음",
                         "Remote delete failed: {e} · part of it may already be deleted"
                     ));
-                } else if let Err(e) = &res {
+                } else if let Err(e) = &res
+                    && !cancelled
+                {
                     let n = paths.len();
                     let mut details = vec![e.clone()];
                     details.extend(paths.iter().map(|p| p.display().to_string()));
@@ -628,6 +645,8 @@ impl App {
                         "Permanently deleted: {} items (remote delete cannot be undone)",
                         paths.len()
                     ),
+                    // (what was asked for is no error)
+                    Err(e) if cancelled => e,
                     Err(e) => crate::tr!("오류: {e}", "Error: {e}"),
                 });
             }
@@ -814,7 +833,8 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
-            (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
+            (BgKind::ThemeImport { mode, pasted }, Some(BgResult::ThemeImported(res))) => match res
+            {
                 Ok((imported, first_name)) => {
                     let count = imported.len();
                     for t in imported {
@@ -840,6 +860,7 @@ impl App {
                             self.settings.dev = t;
                         }
                     }
+                    self.theme_came();
                     self.apply_theme();
                     let safe = crate::compare_view::sanitize(&first_name);
                     self.status = Some(if count > 1 {
@@ -857,7 +878,8 @@ impl App {
                         )
                     });
                 }
-                Err(e) => {
+                Err(e) if self.no_theme_came(&e, pasted) => self.status = None,
+                Err(NoTheme::Text(e) | NoTheme::Disk(e)) => {
                     let safe = crate::compare_view::sanitize(&e);
                     self.status = Some(crate::tr!(
                         "테마 가져오기 실패: {safe}",

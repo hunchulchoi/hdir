@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::favsync::{Change, FavSync, Kept, Moves, Synced};
-use crate::places::{Follow, Hotlist};
+use crate::places::{Follow, Hotlist, Under};
 
 /// Work for the one thread that reads and writes the favorites file.
 pub(super) enum FavJob {
@@ -61,6 +61,25 @@ fn kept_note(kept: Kept) -> String {
             )
         }
     }
+}
+
+/// How many favorites a delete question names, and how wide each name is.
+const WARNED_NAMES: usize = 3;
+const WARNED_NAME_W: usize = 24;
+
+/// The device `dir` is on; `None` when it cannot be looked at. A disk that
+/// is taken out on Linux can leave the folder it was mounted on, which is then
+/// of another device. Reads the disk: for worker threads.
+fn device_of(dir: &Path) -> Option<u64> {
+    let seen = std::fs::metadata(crate::platform::exact(dir)).ok()?;
+    #[cfg(unix)]
+    let device = std::os::unix::fs::MetadataExt::dev(&seen);
+    #[cfg(not(unix))]
+    let device = {
+        let _ = seen;
+        0
+    };
+    Some(device)
 }
 
 /// A favorites dialog holds the paths it was asked about: they follow too.
@@ -271,6 +290,145 @@ impl App {
         }
     }
 
+    /// The line a delete question gets when some of the local `targets` are
+    /// favorites or hold some. Then the devices of the folders around the
+    /// targets are noted too, for the look after the delete.
+    pub(super) fn favorite_warning(&self, targets: &[PathBuf]) -> Option<String> {
+        let within = self.favorites.entries_within(&Under::new(targets));
+        let n = within.len();
+        if n == 0 {
+            return None;
+        }
+        self.note_devices(targets);
+        let mut names: Vec<String> = within
+            .iter()
+            .take(WARNED_NAMES)
+            .map(|(e, path)| {
+                let folder = path.file_name().unwrap_or(path.as_os_str());
+                let folder = folder.to_string_lossy();
+                crate::dialog::middle(e.label().unwrap_or(&folder), WARNED_NAME_W)
+            })
+            .collect();
+        if n > WARNED_NAMES {
+            names.push("…".into());
+        }
+        let names = names.join(", ");
+        Some(match n {
+            1 => crate::tr!(
+                "즐겨찾기 {n}개가 이 안에 있음: {names} — 지우면 즐겨찾기에서도 뺌",
+                "{n} favorite is in it: {names} — it is removed from the favorites too"
+            ),
+            _ => crate::tr!(
+                "즐겨찾기 {n}개가 이 안에 있음: {names} — 지우면 즐겨찾기에서도 뺌",
+                "{n} favorites are in it: {names} — they are removed from the favorites too"
+            ),
+        })
+    }
+
+    /// Keep the device of each folder around `targets`, on a worker.
+    fn note_devices(&self, targets: &[PathBuf]) {
+        let around = targets.iter().filter_map(|t| t.parent());
+        let around: Vec<PathBuf> = around.map(Path::to_path_buf).collect();
+        let devices = Arc::clone(&self.fav_devices);
+        std::thread::spawn(move || {
+            for dir in around {
+                if let Some(device) = device_of(&dir)
+                    && let Ok(mut devices) = devices.lock()
+                {
+                    devices.insert(dir, device);
+                }
+            }
+        });
+    }
+
+    /// What a question about a move to the trash says after the warning: the
+    /// trash gives the folder back, not the favorites.
+    pub(super) fn favorites_stay_out() -> String {
+        crate::i18n::t(
+            "휴지통에서 되살려도 즐겨찾기는 돌아오지 않음",
+            "restoring from the trash does not bring them back",
+        )
+        .into()
+    }
+
+    /// The question before a move to the trash that takes favorites along:
+    /// red, with Cancel highlighted and the wait of a permanent delete.
+    pub(super) fn favorite_delete_dialog(title: &str, message: Vec<String>) -> Dialog {
+        Dialog::danger_choice(
+            title,
+            message,
+            crate::i18n::t("휴지통으로", "To trash"),
+            crate::i18n::t("취소", "Cancel"),
+        )
+    }
+
+    /// A delete of the local `targets` is over: have a worker look which
+    /// favorites in them are gone. One counts as gone when it is not found
+    /// while the folder around its target still is, on the device it was on
+    /// when asked: a disk or share that went away takes nothing out.
+    pub(super) fn look_for_gone_favorites(&mut self, targets: &[PathBuf]) {
+        let under = Under::new(targets);
+        let looks: Vec<(PathBuf, Vec<PathBuf>)> = self
+            .favorites
+            .paths_within(&under)
+            .into_iter()
+            .map(|path| {
+                let over = under.over(&path);
+                let around = over.iter().filter_map(|t| t.parent());
+                let around = around.map(Path::to_path_buf).collect();
+                (path, around)
+            })
+            .collect();
+        if looks.is_empty() {
+            return;
+        }
+        let devices = Arc::clone(&self.fav_devices);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let noted = devices.lock().map(|d| d.clone()).unwrap_or_default();
+            let there = |dir: &PathBuf| {
+                device_of(dir).is_some_and(|now| noted.get(dir).is_none_or(|was| *was == now))
+            };
+            let gone = |(path, around): &(PathBuf, Vec<PathBuf>)| {
+                let seen = std::fs::symlink_metadata(crate::platform::exact(path));
+                seen.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && around.iter().any(there)
+            };
+            let gone = looks.into_iter().filter(|l| gone(l));
+            let _ = tx.send(gone.map(|(path, _)| path).collect());
+        });
+        self.fav_gone.push(rx);
+    }
+
+    /// Take in what those workers found.
+    fn tick_gone_favorites(&mut self) -> bool {
+        let mut changed = false;
+        for rx in std::mem::take(&mut self.fav_gone) {
+            match rx.try_recv() {
+                Ok(gone) => changed |= self.forget_favorites(&gone),
+                Err(TryRecvError::Empty) => self.fav_gone.push(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        changed
+    }
+
+    /// Take out the favorites on the folders `gone`, and save.
+    fn forget_favorites(&mut self, gone: &[PathBuf]) -> bool {
+        let old = self.favorites.clone();
+        if !self.favorites.remove_paths(gone) {
+            return false;
+        }
+        if self.dialog.is_none() {
+            self.refresh_favorites_menu(&old);
+        } else {
+            self.fav_stale.get_or_insert(old);
+        }
+        self.refresh_tree_places();
+        self.save_favorites();
+        true
+    }
+
     /// Another hdir may have changed the file: have it looked at.
     pub(super) fn check_favorites(&mut self) {
         if self.favorites_unread() {
@@ -291,7 +449,7 @@ impl App {
     /// entries, except the list itself, which is drawn again.
     pub(super) fn tick_favorites(&mut self) -> bool {
         // a list that was left as it was under a dialog
-        let mut redrawn = false;
+        let mut redrawn = self.tick_gone_favorites();
         if self.dialog.is_none()
             && let Some(old) = self.fav_stale.take()
         {
@@ -358,6 +516,12 @@ impl App {
         let start = std::time::Instant::now();
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
             return false;
+        }
+        // a delete that has only just ended
+        for rx in std::mem::take(&mut self.fav_gone) {
+            if let Ok(gone) = rx.recv_timeout(max.saturating_sub(start.elapsed())) {
+                self.forget_favorites(&gone);
+            }
         }
         loop {
             while self.fav_pending.load(Ordering::SeqCst) > 0 {

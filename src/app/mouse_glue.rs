@@ -143,7 +143,12 @@ impl App {
                 let Some(before) = before else {
                     return false;
                 };
-                self.press_key(KeyEvent::from(KeyCode::Enter));
+                // (Enter is a part of the text there)
+                let closes = self.theme_paste_is_open();
+                self.press_key(KeyEvent::from(match closes {
+                    true => KeyCode::Esc,
+                    false => KeyCode::Enter,
+                }));
                 match &mut self.dialog {
                     // passed over: none of its buttons stays chosen for Enter
                     Some((
@@ -569,14 +574,19 @@ impl App {
         self.copy_raw_text(text, done);
     }
 
-    /// The terminal is to tell of its mouse.
+    /// The terminal is to tell of its mouse. (Not while something is to be
+    /// pasted: its right button does that.)
     pub fn wants_mouse(&self) -> bool {
+        self.mouse_is_on() && !self.theme_paste_is_open()
+    }
+
+    fn mouse_is_on(&self) -> bool {
         self.mouse.here.unwrap_or(self.settings.mouse)
     }
 
     /// The mouse on or off, for this run.
     pub(super) fn toggle_mouse(&mut self) {
-        let on = !self.wants_mouse();
+        let on = !self.mouse_is_on();
         self.mouse.here = Some(on);
         let t = crate::i18n::t;
         let key = crate::term_mouse::own_key(&crate::term::TermEnv::from_env());

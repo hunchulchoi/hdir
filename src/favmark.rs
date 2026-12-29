@@ -36,7 +36,7 @@ pub fn normalize(text: &str, windows: bool) -> String {
 
 /// The key of a local `path`; `None` for a name that is not UTF-8 (the
 /// favorites file cannot hold one).
-fn key(path: &Path, windows: bool, names: NameRule) -> Option<String> {
+pub(crate) fn key(path: &Path, windows: bool, names: NameRule) -> Option<String> {
     // Windows: a panel may spell a folder `\\?\C:\...`
     let path = crate::platform::shown_path(path);
     Some(names.fold(&normalize(path.to_str()?, windows)))

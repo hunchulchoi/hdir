@@ -400,6 +400,13 @@ impl ClipEnv {
     }
 }
 
+/// Whether the clipboard hdir can read here is not the user's: over ssh it
+/// is the server's own. (On Linux a tool counts only with a display, and in
+/// an ssh session that is the user's, forwarded.)
+pub fn is_the_servers(env: &ClipEnv, platform: Platform) -> bool {
+    env.ssh && !(platform == Platform::Linux && env.os.is_some())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     Osc52(Wrap),

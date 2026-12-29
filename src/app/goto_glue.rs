@@ -45,6 +45,13 @@ pub(super) struct Spot {
     session: usize,
 }
 
+/// What another computer said, for the status line. (Its shell repeats the
+/// path, whatever is in that.)
+pub(super) fn one_line(said: &str) -> String {
+    let line = said.lines().collect::<Vec<_>>().join(" ");
+    crate::compare_view::sanitize(&line)
+}
+
 impl App {
     pub(super) fn spot(&self, idx: usize) -> Spot {
         let p = &self.panels[idx];
@@ -619,11 +626,7 @@ impl App {
                 return;
             }
             Err(e) => {
-                self.status = Some(if docker {
-                    crate::compare_view::sanitize(&e)
-                } else {
-                    e
-                });
+                self.status = Some(one_line(&e));
                 return;
             }
         };
