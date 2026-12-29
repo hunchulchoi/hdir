@@ -17,13 +17,16 @@
 //!   reads back off exponentially (10s -> 60s -> 300s) and reset on Ctrl+R or
 //!   when a TOC refresh changes the index.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+pub(super) use super::wiki_write_glue::{
+    ActiveWikiDraft, WaitingWikiEdit, WikiDeleteTarget, WikiPrepMsg, WikiTargetId, WikiWriteOp,
+};
 use super::*;
 use crate::session::RemoteSession;
 use crate::vfs::Location;
@@ -110,7 +113,7 @@ pub(crate) enum ScopeState {
 }
 
 impl ScopeState {
-    fn index(&self) -> Option<&WikiIndex> {
+    pub(super) fn index(&self) -> Option<&WikiIndex> {
         match self {
             ScopeState::Ready { index, .. } => Some(index),
             _ => None,
@@ -180,7 +183,7 @@ struct CachedDoc {
 }
 
 #[derive(Debug, Clone)]
-struct FailedRead {
+pub(super) struct FailedRead {
     at: Instant,
     attempts: u32,
     last_error: Option<String>,
@@ -257,15 +260,26 @@ impl Drop for RenderDropGuard {
 
 /// Scope and server identity of a pinned TOC page in `wiki_win` (High 1 / Medium C).
 #[derive(Debug, Clone)]
-struct PinnedScope {
-    scope: WikiScopeKey,
-    label: String,
+pub(super) struct PinnedScope {
+    pub(super) scope: WikiScopeKey,
+    pub(super) label: String,
     /// `(server_name, host, port)` when `scope` is Remote, so reconnecting to
     /// the same server rebinds the pin cleanly.
     remote_id: Option<(String, String, Option<u16>)>,
 }
 
-enum PinRemoteState {
+#[cfg(test)]
+impl PinnedScope {
+    pub(crate) fn new_for_test(scope: WikiScopeKey, label: String) -> Self {
+        Self {
+            scope,
+            label,
+            remote_id: None,
+        }
+    }
+}
+
+pub(super) enum PinRemoteState {
     Live(WikiScopeKey, Arc<RemoteSession>),
     Disconnected,
     NotOpen,
@@ -275,7 +289,7 @@ enum PinRemoteState {
 
 impl PinRemoteState {
     /// Why the pinned page cannot be read now.
-    fn why_not(&self) -> Option<&'static str> {
+    pub(super) fn why_not(&self) -> Option<&'static str> {
         use crate::i18n::t;
         match self {
             PinRemoteState::Live(..) => None,
@@ -305,9 +319,19 @@ pub(crate) struct WikiState {
     pub(crate) enabled: bool,
     pub(crate) generation: u64,
     next_read_id: u64,
-    next_toc_rev: u64,
+    pub(super) next_toc_rev: u64,
     pub(crate) tx: Sender<WikiMsg>,
     rx: Receiver<WikiMsg>,
+    pub(super) prep_tx: Sender<WikiPrepMsg>,
+    pub(super) prep_rx: Receiver<WikiPrepMsg>,
+    pub(super) preparing: HashMap<WikiTargetId, Arc<AtomicBool>>,
+    pub(super) active_edit: Option<WikiTargetId>,
+    pub(super) active_edit_draft: Option<ActiveWikiDraft>,
+    pub(super) writes: Vec<WikiWriteOp>,
+    pub(super) next_write_id: u64,
+    /// Scopes to be scanned anew: a page was saved or deleted while a scan was
+    /// under way (or no list was there). Taken out when a scan really starts.
+    pub(super) rescan: HashSet<WikiScopeKey>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
     pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>, Instant)>,
     pub(crate) live_local_scanners: Arc<AtomicUsize>,
@@ -317,7 +341,7 @@ pub(crate) struct WikiState {
     pub(crate) live_renderers: Arc<AtomicUsize>,
     pub(crate) render_in_flight: Option<(u64, RenderTarget, Arc<AtomicBool>)>,
     /// Scope + display label + server identity of the pinned page in `wiki_win`.
-    pinned_scope: Option<PinnedScope>,
+    pub(super) pinned_scope: Option<PinnedScope>,
     /// When the current uncached page started waiting to be read (Medium 7).
     read_wait: Option<((WikiScopeKey, PathBuf), Instant)>,
     /// Last TOC snapshot pushed to `wiki_win`, to avoid cloning 2000 entries
@@ -325,18 +349,23 @@ pub(crate) struct WikiState {
     last_toc_sync: Option<TocSyncKey>,
     docs: VecDeque<((WikiScopeKey, PathBuf), CachedDoc)>,
     /// Exponential backoff state for failed/missing reads (never cached forever).
-    failed: HashMap<(WikiScopeKey, PathBuf), FailedRead>,
+    pub(super) failed: HashMap<(WikiScopeKey, PathBuf), FailedRead>,
     /// Timestamp of the last manual Ctrl+R refresh per scope (2s throttle).
     last_refresh_at: HashMap<WikiScopeKey, Instant>,
     /// Last active `(scope, cwd)` seen by `tick_wiki`, to detect folder re-entry.
     last_active: Option<(WikiScopeKey, PathBuf)>,
     pub(crate) local_scanner: LocalWikiScanner,
     pub(crate) local_reader: LocalWikiReader,
+    /// Optional base dir for persistent wiki drafts (set in tests so system temp
+    /// is never touched).
+    #[cfg(test)]
+    pub(crate) draft_base_dir: Option<PathBuf>,
 }
 
 impl Default for WikiState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
+        let (prep_tx, prep_rx) = mpsc::channel();
         Self {
             enabled: !cfg!(test),
             generation: 0,
@@ -344,6 +373,14 @@ impl Default for WikiState {
             next_toc_rev: 1,
             tx,
             rx,
+            prep_tx,
+            prep_rx,
+            preparing: HashMap::new(),
+            active_edit: None,
+            active_edit_draft: None,
+            writes: Vec::new(),
+            next_write_id: 1,
+            rescan: HashSet::new(),
             scopes: HashMap::new(),
             in_flight: HashMap::new(),
             live_local_scanners: Arc::new(AtomicUsize::new(0)),
@@ -361,6 +398,8 @@ impl Default for WikiState {
             last_active: None,
             local_scanner: Arc::new(crate::wiki_io::scan_local),
             local_reader: Arc::new(crate::wiki_io::read_local),
+            #[cfg(test)]
+            draft_base_dir: None,
         }
     }
 }
@@ -375,11 +414,16 @@ impl WikiState {
         for (_, cancel, _) in self.in_flight.values() {
             cancel.store(true, Ordering::Relaxed);
         }
+        for cancel in self.preparing.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if let Some((_, _, cancel)) = self.render_in_flight.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.scopes.clear();
+        self.rescan.clear();
         self.in_flight.clear();
+        self.preparing.clear();
         self.pinned_scope = None;
         self.read_wait = None;
         self.last_toc_sync = None;
@@ -410,7 +454,7 @@ impl WikiState {
             .map(|(_, entry)| entry)
     }
 
-    fn store_doc(
+    pub(super) fn store_doc(
         &mut self,
         scope: WikiScopeKey,
         rel_file: PathBuf,
@@ -430,7 +474,7 @@ impl WikiState {
             .push_back(((scope, rel_file), CachedDoc { doc, at }));
     }
 
-    fn remove_doc(&mut self, scope: &WikiScopeKey, rel_file: &Path) {
+    pub(super) fn remove_doc(&mut self, scope: &WikiScopeKey, rel_file: &Path) {
         if let Some(pos) = self
             .docs
             .iter()
@@ -514,7 +558,7 @@ impl App {
     /// Resolve a pinned remote scope against currently open panels.
     /// Matches exact `session_id` first, then falls back to a live session of
     /// the same server `(name, host, port)` (e.g. after a reconnect).
-    fn resolve_pinned_remote(&self, pin: &PinnedScope) -> PinRemoteState {
+    pub(super) fn resolve_pinned_remote(&self, pin: &PinnedScope) -> PinRemoteState {
         let WikiScopeKey::Remote { session_id, .. } = &pin.scope else {
             return PinRemoteState::NotOpen;
         };
@@ -577,7 +621,7 @@ impl App {
         PinRemoteState::NotOpen
     }
 
-    fn active_scope_label(&self) -> String {
+    pub(super) fn active_scope_label(&self) -> String {
         if self
             .trash_views
             .get(self.active)
@@ -614,6 +658,9 @@ impl App {
             }
             keep
         });
+        self.wiki
+            .rescan
+            .retain(|k| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
         self.wiki.in_flight.retain(|(k, _), (_, cancel, _)| {
             let keep = matches!(k, WikiScopeKey::Local(_)) || active.contains(k);
             if !keep {
@@ -731,7 +778,7 @@ impl App {
 
         self.prune_inactive_remote_scopes();
         let now = (self.mono)();
-        let mut changed = false;
+        let mut changed = self.tick_wiki_writes();
 
         while let Ok(msg) = self.wiki.rx.try_recv() {
             match msg {
@@ -746,6 +793,16 @@ impl App {
                     let is_local = matches!(scope, WikiScopeKey::Local(_));
                     if !is_local && !self.scope_is_active(&scope) {
                         self.wiki.scopes.remove(&scope);
+                        continue;
+                    }
+                    // Older than a save or delete: the list that knows of it
+                    // stays, and the scopes below are scanned again.
+                    if self.wiki.rescan.contains(&scope)
+                        && let Some(ScopeState::Ready { refreshing, .. }) =
+                            self.wiki.scopes.get_mut(&scope)
+                    {
+                        *refreshing = None;
+                        changed = true;
                         continue;
                     }
                     match outcome {
@@ -958,7 +1015,9 @@ impl App {
                 Some(ScopeState::Scanning { .. }) => false,
                 Some(ScopeState::Ready { at, refreshing, .. })
                 | Some(ScopeState::Denied { at, refreshing, .. }) => {
-                    refreshing.is_none() && now.saturating_duration_since(*at) >= TOC_TTL
+                    refreshing.is_none()
+                        && (now.saturating_duration_since(*at) >= TOC_TTL
+                            || self.wiki.rescan.contains(&scope))
                 }
             };
             if needs_scan {
@@ -1108,7 +1167,26 @@ impl App {
         changed
     }
 
-    fn start_wiki_scan(&mut self, scope: WikiScopeKey, session: Option<Arc<RemoteSession>>) {
+    pub(super) fn session_for_wiki_scope(
+        &self,
+        scope: &WikiScopeKey,
+    ) -> Option<Arc<RemoteSession>> {
+        let WikiScopeKey::Remote { session_id, .. } = scope else {
+            return None;
+        };
+        self.panels.iter().find_map(|p| {
+            p.location
+                .session()
+                .filter(|s| s.id == *session_id && s.is_alive())
+                .cloned()
+        })
+    }
+
+    pub(super) fn start_wiki_scan(
+        &mut self,
+        scope: WikiScopeKey,
+        session: Option<Arc<RemoteSession>>,
+    ) {
         if self
             .wiki
             .scopes
@@ -1121,6 +1199,7 @@ impl App {
         let Some(slot) = WorkerSlot::try_acquire(counter, limit) else {
             return;
         };
+        self.wiki.rescan.remove(&scope);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
@@ -1193,7 +1272,7 @@ impl App {
         }
     }
 
-    fn start_wiki_read(
+    pub(super) fn start_wiki_read(
         &mut self,
         scope: WikiScopeKey,
         session: Option<Arc<RemoteSession>>,
@@ -1673,7 +1752,10 @@ impl App {
                 return;
             }
             Cmd::Action(Action::Enter) => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Cmd::Key(4) => KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
             Cmd::Key(5) | Cmd::Letter('r') => KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+            Cmd::Key(7) => KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+            Cmd::Key(8) => KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE),
             Cmd::Letter(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
             _ => return,
         };
@@ -1808,6 +1890,11 @@ impl App {
                     Location::Archive(_) | Location::List(_) => {}
                 }
             }
+            WikiOutcome::AddPage => self.start_wiki_add(),
+            WikiOutcome::EditCurrent => self.start_wiki_edit_current(),
+            WikiOutcome::EditEntry(entry) => self.start_wiki_edit_entry(entry),
+            WikiOutcome::DeleteCurrent => self.start_wiki_delete_current(),
+            WikiOutcome::DeleteEntry(entry) => self.start_wiki_delete_entry(entry),
         }
     }
 }

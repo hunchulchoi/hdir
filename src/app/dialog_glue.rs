@@ -928,6 +928,10 @@ impl App {
             (PendingAction::EnvSwitch(_), _) => {}
             (PendingAction::EnvMove(change), DialogResult::Chosen(0)) => self.run_env_move(*change),
             (PendingAction::EnvMove(_), _) => {}
+            (PendingAction::WikiDelete(target), DialogResult::Chosen(0)) => {
+                self.run_wiki_delete(*target)
+            }
+            (PendingAction::WikiDelete(_), _) => {}
             (PendingAction::EnvGitignore { repo_top, rel }, DialogResult::Chosen(0)) => {
                 self.run_env_gitignore(repo_top, rel)
             }

@@ -416,7 +416,7 @@ impl Cmd {
                             | A::SwitchPanel
                     )
             }
-            (Context::Wiki, Cmd::Key(n)) => *n == 5,
+            (Context::Wiki, Cmd::Key(n)) => matches!(n, 4 | 5 | 7 | 8),
             (Context::Wiki, Cmd::Letter(c)) => matches!(c, 'm' | 'o' | 'r'),
             (Context::Wiki, Cmd::Action(a)) => {
                 moves(a)
@@ -1288,9 +1288,15 @@ fn companion_menu() -> Group {
 fn wiki_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(4, "편집", "Edit"),
         fk(5, "새로고침", "Reload"),
+        fk(7, "추가", "Add"),
+        fk(8, "삭제", "Delete"),
         f('0', A::Quit, "닫기", "Close"),
-        named('e', A::Enter, "열기", "Open"),
+        named('v', A::Enter, "열기", "Open"),
+        kk('a', 7, "추가", "Add"),
+        kk('e', 4, "편집", "Edit"),
+        kk('d', 8, "삭제", "Delete"),
         letter('m', "원문/서식", "Raw/formatted"),
         letter('o', "폴더로", "Jump to folder"),
         kk('r', 5, "새로고침", "Reload"),

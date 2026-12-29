@@ -132,6 +132,18 @@ impl App {
                 crate::tr!("{name} 편집기가 기다림", "The editor for {name} waits"),
             ));
         }
+        if let Some(w) = &self.waiting_wiki_edit
+            && self.windows_in_the_way() != 0
+        {
+            let name = crate::search_view::clean(&w.folder.display().to_string());
+            return Some((
+                Ticket::Edit(w.ticket),
+                crate::tr!(
+                    "위키 편집기가 기다림: {name}",
+                    "The wiki editor waits: {name}"
+                ),
+            ));
+        }
         let (ticket, job) = self.waiting_run.as_ref()?;
         let name = clean(&job.name);
         Some((

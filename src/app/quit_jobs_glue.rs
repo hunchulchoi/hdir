@@ -474,7 +474,10 @@ impl App {
         [
             (self.server_ui.saving(), crate::startup::SERVER_SAVE_WAIT),
             (jobs, crate::startup::JOBS_WAIT),
-            (self.has_uploads(), FORCED_UPLOAD_WAIT),
+            (
+                self.has_uploads() || self.has_wiki_writes(),
+                FORCED_UPLOAD_WAIT,
+            ),
         ]
         .into_iter()
         .filter_map(|(waits, wait)| waits.then_some(wait))
@@ -631,6 +634,15 @@ impl App {
                 crate::i18n::t(
                     "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 10초 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
                     "Edited remote files are uploading. Quitting waits up to 10 seconds and keeps the edited copy of any that did not arrive.",
+                )
+                .into(),
+            );
+        }
+        if self.has_wiki_writes() {
+            lines.push(
+                crate::i18n::t(
+                    "위키 문서를 저장하거나 삭제하는 중입니다. 끝내면 최대 10초 기다리고, 저장하지 못한 문서는 초안을 남깁니다.",
+                    "Wiki pages are being saved or deleted. Quitting waits up to 10 seconds and keeps the draft of any page that was not saved.",
                 )
                 .into(),
             );

@@ -253,6 +253,8 @@ pub enum PendingAction {
     },
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// Delete a wiki page (exact target captured when the confirmation opened).
+    WikiDelete(Box<wiki_glue::WikiDeleteTarget>),
     /// The window a theme is pasted into, with what has come so far.
     ThemePaste(Box<theme_paste_glue::ThemePaste>),
     /// The panel shell and what runs in it are ended.
@@ -2218,6 +2220,7 @@ pub struct App {
     undone_gone: (Option<String>, Vec<PathBuf>),
     /// The downloaded copy behind `pending_edit` when the file is remote.
     waiting_edit: Option<WaitingEdit>,
+    waiting_wiki_edit: Option<wiki_glue::WaitingWikiEdit>,
     /// A program on a downloaded copy, waiting the same way, with its ticket.
     waiting_run: Option<(u64, RunJob)>,
     waiting_ask: Option<WaitingAsk>,
@@ -3037,6 +3040,7 @@ impl App {
             undone_rename: None,
             undo_older: None,
             waiting_edit: None,
+            waiting_wiki_edit: None,
             waiting_run: None,
             waiting_ask: None,
             sudo_gate: sudo_delete_glue::SudoGate::system(),
@@ -3797,6 +3801,7 @@ mod viewer_glue;
 mod visits_glue;
 mod why_not_glue;
 mod wiki_glue;
+mod wiki_write_glue;
 mod windows_glue;
 mod work;
 

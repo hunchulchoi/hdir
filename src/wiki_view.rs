@@ -126,6 +126,11 @@ pub enum WikiOutcome {
     OpenPage(WikiEntry),
     Unpin,
     JumpFolder(PathBuf),
+    AddPage,
+    EditCurrent,
+    EditEntry(WikiEntry),
+    DeleteCurrent,
+    DeleteEntry(WikiEntry),
 }
 
 /// Clickable areas recorded on the last draw for mouse interaction.
@@ -312,19 +317,25 @@ impl WikiPane {
         let items: Vec<HintKey<'_>> = match self.tab {
             WikiTab::Body => vec![
                 (1, "[/]".into(), t("목차", "Index")),
-                (2, "/".into(), t("찾기", "Find")),
-                (3, "n".into(), t("다음", "Next")),
-                (4, "m".into(), t("원문", "Raw")),
-                (5, "r".into(), t("새로고침", "Refresh")),
-                (6, "f".into(), t("전체", "Full")),
+                (2, "a".into(), t("추가", "Add")),
+                (3, "e".into(), t("편집", "Edit")),
+                (4, "d".into(), t("삭제", "Delete")),
+                (5, "/".into(), t("찾기", "Find")),
+                (6, "n".into(), t("다음", "Next")),
+                (7, "m".into(), t("원문", "Raw")),
+                (8, "r".into(), t("새로고침", "Refresh")),
+                (9, "f".into(), t("전체", "Full")),
                 (0, "Esc".into(), t("닫기", "close")),
             ],
             WikiTab::Toc => vec![
                 (1, "Enter".into(), t("열기", "Open")),
-                (2, "o".into(), t("폴더로", "Go dir")),
-                (3, "/".into(), t("필터", "Filter")),
-                (4, "r".into(), t("새로고침", "Refresh")),
-                (5, "f".into(), t("전체", "Full")),
+                (2, "a".into(), t("추가", "Add")),
+                (3, "e".into(), t("편집", "Edit")),
+                (4, "d".into(), t("삭제", "Delete")),
+                (5, "o".into(), t("폴더로", "Go dir")),
+                (6, "/".into(), t("필터", "Filter")),
+                (7, "r".into(), t("새로고침", "Refresh")),
+                (8, "f".into(), t("전체", "Full")),
                 (0, "Esc".into(), t("닫기", "close")),
             ],
         };
@@ -392,7 +403,7 @@ impl WikiPane {
         &self.filtered_toc
     }
 
-    fn selected_toc_item(&self) -> Option<&TocItem> {
+    pub fn selected_toc_item(&self) -> Option<&TocItem> {
         let idx = *self.filtered_toc.get(self.toc_cursor)?;
         self.toc.get(idx)
     }
@@ -499,6 +510,36 @@ impl WikiPane {
             KeyCode::Char('f') if key.modifiers.is_empty() => WikiOutcome::ToggleFullscreen,
             KeyCode::Char('r') if key.modifiers.is_empty() => WikiOutcome::Refresh,
             KeyCode::F(5) => WikiOutcome::Refresh,
+            KeyCode::Char('a') if key.modifiers.is_empty() => WikiOutcome::AddPage,
+            KeyCode::F(7) => WikiOutcome::AddPage,
+            KeyCode::Char('e') if key.modifiers.is_empty() => match self.tab {
+                WikiTab::Body => WikiOutcome::EditCurrent,
+                WikiTab::Toc => match self.selected_toc_item() {
+                    Some(item) => WikiOutcome::EditEntry(item.entry.clone()),
+                    None => WikiOutcome::None,
+                },
+            },
+            KeyCode::F(4) => match self.tab {
+                WikiTab::Body => WikiOutcome::EditCurrent,
+                WikiTab::Toc => match self.selected_toc_item() {
+                    Some(item) => WikiOutcome::EditEntry(item.entry.clone()),
+                    None => WikiOutcome::None,
+                },
+            },
+            KeyCode::Char('d') if key.modifiers.is_empty() => match self.tab {
+                WikiTab::Body => WikiOutcome::DeleteCurrent,
+                WikiTab::Toc => match self.selected_toc_item() {
+                    Some(item) => WikiOutcome::DeleteEntry(item.entry.clone()),
+                    None => WikiOutcome::None,
+                },
+            },
+            KeyCode::F(8) | KeyCode::Delete => match self.tab {
+                WikiTab::Body => WikiOutcome::DeleteCurrent,
+                WikiTab::Toc => match self.selected_toc_item() {
+                    Some(item) => WikiOutcome::DeleteEntry(item.entry.clone()),
+                    None => WikiOutcome::None,
+                },
+            },
             KeyCode::Char('[') | KeyCode::Char(']') => {
                 self.tab = match self.tab {
                     WikiTab::Body => WikiTab::Toc,
