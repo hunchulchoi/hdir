@@ -1,7 +1,8 @@
-//! `hdir plugin search`, `install` and `update`: what they print and the exit
-//! code. With `--from` the bundle is on this computer and nothing asks the
+//! `hdir plugin search`, `install`, `update` and `remove`: what they print and
+//! the exit code. With `--from` the bundle is on this computer and nothing asks the
 //! network; without it the registry is read from the internet.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -50,6 +51,62 @@ impl With {
 
 pub fn run(command: &Repo, config_dir: Option<&Path>) -> Output {
     run_with(command, config_dir, &With::real(config_dir))
+}
+
+/// `plugin remove`: from this computer alone, nothing is asked of a registry.
+pub fn remove(name: &OsStr, with_data: bool, config_dir: Option<&Path>) -> Output {
+    let mut o = Output::default();
+    let name = name.to_string_lossy();
+    let done = config_dir
+        .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())
+        .and_then(|config| install::remove(config, &name, with_data));
+    match done {
+        Ok(done) => {
+            removed(&mut o, &name, &done);
+            // (asked for, and not done)
+            if with_data && matches!(done.data, install::DataFolder::Left(_)) {
+                o.code = 1;
+            }
+        }
+        Err(why) => o.fail(&why),
+    }
+    o
+}
+
+fn removed(o: &mut Output, name: &str, done: &install::Removed) {
+    let path = |p: &Path| escaped(&p.to_string_lossy());
+    if let Some(dir) = &done.dir {
+        let dir = path(dir);
+        o.say(&crate::tr!(
+            "제거함: {name}\n{dir}",
+            "removed: {name}\n{dir}"
+        ));
+    }
+    if let Some(kept) = &done.kept {
+        let kept = path(kept);
+        o.say(&crate::tr!(
+            "설치한 그대로가 아니라(직접 고쳤거나 직접 넣음) 지우지 않고 남긴 곳: {kept}",
+            "not as installed from the registry (edited, or your own): not deleted, kept in: {kept}"
+        ));
+    }
+    match &done.data {
+        install::DataFolder::None => {}
+        install::DataFolder::Left(at) => {
+            let at = path(at);
+            o.say(&crate::tr!(
+                "자료 폴더는 남아 있음: {at}",
+                "its data folder is still there: {at}"
+            ));
+        }
+        install::DataFolder::Deleted(at) => {
+            let at = path(at);
+            o.say(&crate::tr!(
+                "자료 폴더를 지움: {at}",
+                "its data folder was deleted: {at}"
+            ));
+        }
+    }
+    done.warnings.iter().for_each(|w| o.warn(w));
 }
 
 fn run_with(command: &Repo, config_dir: Option<&Path>, with: &With) -> Output {

@@ -189,6 +189,7 @@ impl App {
             Outcome::Lookup => self.look_at_registry(Trigger::Press),
             Outcome::Install(row) => self.ask_plugin_install(*row),
             Outcome::Update(name) => self.update_plugin(name),
+            Outcome::Remove(name) => self.plan_plugin_removal(name),
         }
     }
 

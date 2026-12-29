@@ -13,21 +13,25 @@ pub fn usage() -> &'static str {
        hdir plugin add [이름]\n\
        hdir plugin search [--from <묶음>] [낱말]\n\
        hdir plugin install [--from <묶음>] <이름>\n\
-       hdir plugin update [이름] [--from <묶음>] [--overwrite-edited]\n\n\
+       hdir plugin update [이름] [--from <묶음>] [--overwrite-edited]\n\
+       hdir plugin remove <이름> [--with-data]\n\n\
 옵션:\n  --cwd-file PATH  종료 시 활성 패널의 디렉터리를 PATH에 기록 (셸 통합용)\n  -h, --help       도움말\n  -V, --version    버전\n\n\
 plugin check: 플러그인의 오류와 경고, 파일, 명령을 보임 (아무것도 실행하지 않음)\n\
 plugin add: hdir에 든 예제 플러그인을 설정 폴더에 넣음, 이름이 없으면 목록\n\
-plugin search, install, update: 플러그인 저장소에서 찾기, 설치, 업데이트 (--from: 내려받은 묶음인 폴더, zip, tar.gz에서)\n",
+plugin search, install, update: 플러그인 저장소에서 찾기, 설치, 업데이트 (--from: 내려받은 묶음인 폴더, zip, tar.gz에서)\n\
+plugin remove: 플러그인 제거. 직접 고치거나 넣은 것은 지우지 않고 옮겨 둠. --with-data: 자료 폴더도 지움\n",
         "Usage: hdir [--cwd-file PATH] [START_DIR]\n\
        hdir plugin check <folder>\n\
        hdir plugin add [name]\n\
        hdir plugin search [--from <bundle>] [word]\n\
        hdir plugin install [--from <bundle>] <name>\n\
-       hdir plugin update [name] [--from <bundle>] [--overwrite-edited]\n\n\
+       hdir plugin update [name] [--from <bundle>] [--overwrite-edited]\n\
+       hdir plugin remove <name> [--with-data]\n\n\
 Options:\n  --cwd-file PATH  on exit, write the active panel's folder to PATH (shell integration)\n  -h, --help       help\n  -V, --version    version\n\n\
 plugin check: the errors, warnings, files and commands of a plugin (nothing is run)\n\
 plugin add: put an example plugin of hdir into the config folder; without a name, list them\n\
-plugin search, install, update: from the plugin registry (--from: from a downloaded folder, zip or tar.gz of it)\n",
+plugin search, install, update: from the plugin registry (--from: from a downloaded folder, zip or tar.gz of it)\n\
+plugin remove: remove a plugin; one you edited or made is moved aside, not deleted. --with-data: its data folder too\n",
     )
 }
 
@@ -67,6 +71,11 @@ pub enum Cli {
     PluginAdd(Option<OsString>),
     /// `plugin search`, `install` and `update`.
     PluginRepo(Repo),
+    /// `plugin remove <name> [--with-data]`.
+    PluginRemove {
+        name: OsString,
+        with_data: bool,
+    },
 }
 
 /// What `--version` of `hdir` and `hdir-gui` prints; an update reads it back
@@ -98,6 +107,9 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, Stri
         }
         if second == "add" {
             return plugin_add(rest);
+        }
+        if second == "remove" {
+            return plugin_remove(rest);
         }
         if let Some(what @ ("search" | "install" | "update")) = second.to_str() {
             return plugin_repo(what, rest);
@@ -150,6 +162,36 @@ fn plugin_add(rest: &[OsString]) -> Result<Cli, String> {
         _ => Err(crate::tr!(
             "plugin add: 이름은 하나만 받음",
             "plugin add: one name at a time"
+        )),
+    }
+}
+
+fn plugin_remove(rest: &[OsString]) -> Result<Cli, String> {
+    let mut with_data = false;
+    let mut names = Vec::new();
+    for arg in rest {
+        let text = arg.to_string_lossy();
+        if text == "-h" || text == "--help" {
+            return Ok(Cli::Help);
+        } else if text == "--with-data" {
+            with_data = true;
+        } else if text.starts_with('-') {
+            return Err(crate::tr!(
+                "알 수 없는 옵션: {text}",
+                "Unknown option: {text}"
+            ));
+        } else {
+            names.push(arg);
+        }
+    }
+    match names.as_slice() {
+        [name] => Ok(Cli::PluginRemove {
+            name: (*name).clone(),
+            with_data,
+        }),
+        _ => Err(crate::tr!(
+            "plugin remove: 플러그인 이름 하나가 필요함",
+            "plugin remove: one plugin name is required"
         )),
     }
 }
@@ -450,6 +492,31 @@ mod tests {
         for word in ["plugin search", "plugin install", "plugin update"] {
             assert!(usage().contains(word), "{word}");
         }
+    }
+
+    #[test]
+    fn plugin_remove_takes_one_name_and_maybe_the_data() {
+        let remove = |name: &str, with_data| {
+            Ok(Cli::PluginRemove {
+                name: name.into(),
+                with_data,
+            })
+        };
+        assert_eq!(run(&["plugin", "remove", "s3"]), remove("s3", false));
+        for words in [["--with-data", "a b's"], ["a b's", "--with-data"]] {
+            let got = run(&["plugin", "remove", words[0], words[1]]);
+            assert_eq!(got, remove("a b's", true));
+        }
+        for bad in [
+            &["plugin", "remove"][..],
+            &["plugin", "remove", "--with-data"],
+            &["plugin", "remove", "a", "b"],
+            &["plugin", "remove", "a", "--force"],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(run(&["plugin", "remove", "--help"]), Ok(Cli::Help));
+        assert!(usage().contains("plugin remove"));
     }
 
     #[test]

@@ -1405,9 +1405,10 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 hdir plugin search
 hdir plugin install s3
 hdir plugin update
+hdir plugin remove s3
 ```
 
-hdir 안에서는 플러그인 창(`\` `x` `+`, F9 메뉴, 명령 팔레트)의 목록에 저장소의 플러그인도 보입니다. `i` 설치, `u` 업데이트, `r` 지금 확인, `/` 찾기. 직접 고친 플러그인을 업데이트할 때는 빨간 창으로 묻습니다. 저장소는 창을 열 때와 하루 한 번 확인하며, `config.toml`의 `[plugins] check_updates = false`로 끄면 `r`을 누를 때만 확인합니다.
+hdir 안에서는 플러그인 창(`\` `x` `+`, F9 메뉴, 명령 팔레트)의 목록에 저장소의 플러그인도 보입니다. `i` 설치, `u` 업데이트, `d` 제거, `r` 지금 확인, `/` 찾기. 직접 고친 플러그인을 업데이트할 때는 빨간 창으로 묻습니다. 저장소는 창을 열 때와 하루 한 번 확인하며, `config.toml`의 `[plugins] check_updates = false`로 끄면 `r`을 누를 때만 확인합니다.
 
 인터넷이 없는 곳에서는 [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 옮긴 다음 `--from`에 그대로 줍니다(폴더와 tar.gz도 됩니다). 오프라인 모드(`offline_mode = true`)에서는 저장소에 아무것도 묻지 않고 `--from`만 됩니다.
 
@@ -1421,6 +1422,7 @@ hdir plugin update --from signed.zip
 - 저장소에서 바로 받을 때 해시가 다르면 저장소가 바뀌는 중일 수 있습니다. 몇 분 뒤에 다시 하세요. 설치된 플러그인은 그대로입니다.
 - 설치와 업데이트는 아무것도 실행하지 않습니다. 처음 열 때(업데이트한 뒤에도) 명령을 보이고 묻습니다.
 - 직접 고친(파일을 더한 것도) 플러그인은 `--overwrite-edited` 없이는 업데이트하지 않습니다. 이 옵션은 고친 것을 버립니다.
+- **제거**: `hdir plugin remove <이름>`이나 플러그인 목록의 `d`(묻습니다, 취소가 기본). 저장소에서 넣은 그대로면 폴더를 지웁니다. 직접 고쳤거나 직접 넣은 것은 지우지 않고 `<설정 폴더>/plugin-staging/removed-<이름>-…`로 옮기고 그 자리를 알립니다. 설치 기록과 허락은 지워집니다. 자료 폴더(`plugin-data/<이름>`)는 남고, `--with-data`(창에서는 "자료까지 제거")면 함께 지웁니다. 링크는 지우지 않습니다. 저장소도 네트워크도 필요 없습니다.
 - 서명은 저장소가 냈다는 것만 보증합니다. 플러그인이 안전하다는 보증은 아닙니다. 자세한 것은 [docs/plugin-registry.md](docs/plugin-registry.md).
 
 ### S3 버킷 (플러그인)
@@ -1482,9 +1484,10 @@ Search, install and update the plugins of [hdir_plugins](https://github.com/hunc
 hdir plugin search
 hdir plugin install s3
 hdir plugin update
+hdir plugin remove s3
 ```
 
-Inside hdir the plugin window (`\` `x` `+`, the F9 menu, the command palette) lists the registry's plugins too: `i` installs, `u` updates, `r` looks now, `/` searches. Updating a plugin you changed asks in red first. The registry is looked at when the window opens and once a day; with `[plugins] check_updates = false` in `config.toml` only `r` does.
+Inside hdir the plugin window (`\` `x` `+`, the F9 menu, the command palette) lists the registry's plugins too: `i` installs, `u` updates, `d` removes, `r` looks now, `/` searches. Updating a plugin you changed asks in red first. The registry is looked at when the window opens and once a day; with `[plugins] check_updates = false` in `config.toml` only `r` does.
 
 Without internet, take the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) there and give it to `--from` as it is (a folder or a tar.gz works too). In the offline mode (`offline_mode = true`) the registry is never asked and only `--from` works.
 
@@ -1494,6 +1497,7 @@ hdir plugin install --from signed.zip s3
 hdir plugin update --from signed.zip
 ```
 
+- **Removing**: `hdir plugin remove <name>`, or `d` on the list of the plugin window (it asks, Cancel is selected). A folder that is as installed from the registry is deleted. One you edited or made yourself is not deleted: it moves to `<config folder>/plugin-staging/removed-<name>-…` and you are told where. The install record and your yes are dropped. The data folder (`plugin-data/<name>`) stays; `--with-data` (in the window "Remove with data") deletes it too. A link is not removed. Neither the registry nor the network is needed.
 - The list of plugins must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
 - When a hash differs on a fetch from the registry, it may be changing: try again in a few minutes. What is installed stays as it is.
 - Install and update run nothing. hdir shows the commands and asks before the first run, and again after an update.

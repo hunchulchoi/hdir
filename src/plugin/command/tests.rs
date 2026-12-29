@@ -409,3 +409,41 @@ fn a_search_online_keeps_the_list_for_the_window() {
     assert_eq!(e.run(search_online(None)).code, 0);
     assert!(e.config.join("plugin-cache/signed-index").is_file());
 }
+
+#[test]
+fn remove_says_where_things_are_and_needs_no_network() {
+    let mut e = env();
+    let from = e.bundle(5, &[plugin("a", "1"), plugin("b", "1")]);
+    assert_eq!(e.install(&from, "a").code, 0);
+    assert_eq!(e.install(&from, "b").code, 0);
+    e.offline = true;
+    let data = e.config.join("plugin-data/a");
+    fs::create_dir_all(&data).unwrap();
+    let remove_it =
+        |name: &str, with_data| super::remove(name.as_ref(), with_data, Some(&e.config));
+    let o = remove_it("a", false);
+    assert_eq!((o.code, o.err.as_str()), (0, ""));
+    said(&o, &["제거함: a", "자료 폴더는 남아", "plugin-data"]);
+    assert!(!e.config.join("plugins/a").exists() && data.is_dir());
+    fs::write(e.config.join("plugins/b/list.sh"), "mine").unwrap();
+    let o = remove_it("b", true);
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(&o, &["지우지 않고", "removed-b-"]);
+    let o = remove_it("a", true);
+    assert_eq!((o.code, o.err.as_str()), (0, ""));
+    said(&o, &["자료 폴더를 지움", "plugin-data"]);
+    assert!(!o.out.contains("제거함") && !data.exists(), "{}", o.out);
+    // (a file in its place is not deleted: it was asked for and not done)
+    fs::write(&data, "mine").unwrap();
+    let o = remove_it("a", true);
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(data.is_file());
+    fs::remove_file(&data).unwrap();
+    for name in ["a", "..", "a/b", ""] {
+        let o = remove_it(name, true);
+        assert_eq!(o.code, 1, "{name:?}");
+        assert!(o.out.is_empty() && !o.err.is_empty(), "{name:?}");
+    }
+    assert_eq!(super::remove("a".as_ref(), false, None).code, 1);
+    assert!(e.web.asked().is_empty());
+}
