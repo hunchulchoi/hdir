@@ -10,17 +10,18 @@
 //!   so cloud placeholders are never downloaded and FIFOs never block.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::checksum::Sha256;
 use crate::cloud::{Asks, Refused, open_here};
 use crate::dircmp::NameRule;
 use crate::i18n::t;
 use crate::platform::remote_bytes;
-use crate::remote::sh_quote;
+use crate::remote::{RemoteOs, sh_quote};
 use crate::session::RemoteSession;
 use crate::wiki::{
     MAX_SCAN_DEPTH, MAX_WIKI_BYTES, MAX_WIKI_PAGES, WikiDoc, WikiIndex, rel_to_folder,
@@ -31,12 +32,26 @@ const REMOTE_SCAN_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Short timeout for remote wiki TOC scans and page reads (never holds slots
 /// for `TRANSFER_TIMEOUT = 6h`).
 pub const WIKI_REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for remote wiki page writes and deletes (HDIR-498).
+pub const WIKI_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_NOT_DIR: i32 = 21;
 const EXIT_DENIED: i32 = 22;
 const EXIT_FILE_MISSING: i32 = 23;
 const EXIT_BROKEN_LINK: i32 = 24;
 const EXIT_NOT_REGULAR: i32 = 25;
 const EXIT_SYMLINK: i32 = 26;
+pub const EXIT_TOO_LARGE: i32 = 27;
+pub const EXIT_WORLD_WRITABLE: i32 = 28;
+pub const EXIT_UNSAFE_PARENT: i32 = 29;
+pub const EXIT_DIR_NOT_ALLOWED: i32 = 30;
+pub const EXIT_WIKI_DIR_MISSING: i32 = 31;
+pub const EXIT_HAS_ACL: i32 = 32;
+pub const EXIT_STICKY_OTHER_OWNER: i32 = 33;
+pub const EXIT_GROUP: i32 = 34;
+pub const EXIT_CHANGED: i32 = 35;
+pub const EXIT_EXISTS: i32 = 36;
+pub const EXIT_SIZE: i32 = 37;
+pub const EXIT_IS_DIR: i32 = 38;
 
 /// Result of scanning `wiki_dir` for `.md` pages.
 #[derive(Debug, Clone)]
@@ -471,6 +486,1223 @@ pub fn read_local(wiki_dir: &Path, rel_file: &Path) -> ReadOutcome {
     decode_doc_bytes(&bytes)
 }
 
+// --- HDIR-498: wiki write, read-for-edit, and delete helpers ---
+
+/// Optimistic concurrency stamp for a wiki page (HDIR-498).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WikiStamp {
+    /// Target page must not exist yet (create-only).
+    MustNotExist,
+    /// Target page must still match this stamp (remote `stat + cksum` without
+    /// `-L`, or local `len:sha256`).
+    Existing(Vec<u8>),
+}
+
+/// Raw UTF-8 wiki page bytes and stamp fetched for external editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WikiEditPayload {
+    pub bytes: Vec<u8>,
+    pub stamp: WikiStamp,
+}
+
+/// Structured error from wiki write, read-for-edit, or delete operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WikiWriteError {
+    Conflict(String),
+    MissingWikiDir(String),
+    Permission(String),
+    Unsafe(String),
+    TooLarge(String),
+    InvalidUtf8(String),
+    HasAcl(String),
+    StickyOtherOwner(String),
+    MissingPage(String),
+    Other(String),
+}
+
+impl WikiWriteError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Conflict(s)
+            | Self::MissingWikiDir(s)
+            | Self::Permission(s)
+            | Self::Unsafe(s)
+            | Self::TooLarge(s)
+            | Self::InvalidUtf8(s)
+            | Self::HasAcl(s)
+            | Self::StickyOtherOwner(s)
+            | Self::MissingPage(s)
+            | Self::Other(s) => s,
+        }
+    }
+}
+
+/// Administrator setup command shown when a server's `wiki_dir` does not exist
+/// yet (servers never auto-create `wiki_dir`).
+pub fn admin_mkdir_hint(wiki_dir: &Path) -> String {
+    let quoted =
+        String::from_utf8_lossy(&sh_quote(&remote_bytes(wiki_dir.as_os_str()))).into_owned();
+    format!("sudo install -d -m 2775 -g <group> {quoted}")
+}
+
+/// Validate that candidate wiki page bytes are valid UTF-8 without NULs and
+/// within `MAX_WIKI_BYTES` (256 KiB).
+pub fn validate_wiki_write_bytes(bytes: &[u8]) -> Result<(), WikiWriteError> {
+    if bytes.len() > MAX_WIKI_BYTES {
+        return Err(WikiWriteError::TooLarge(
+            t(
+                "위키 문서는 256 KiB를 넘을 수 없습니다.",
+                "Wiki page cannot exceed 256 KiB.",
+            )
+            .to_string(),
+        ));
+    }
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return Err(WikiWriteError::InvalidUtf8(
+            t(
+                "위키 문서는 올바른 UTF-8 텍스트여야 합니다.",
+                "Wiki page must be valid UTF-8 text.",
+            )
+            .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compute the local optimistic concurrency stamp (`<len>:<sha256-hex>`) for
+/// raw wiki page bytes.
+pub fn local_wiki_stamp(bytes: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = format!("{}:", bytes.len());
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out.into_bytes()
+}
+
+/// Create a persistent private (`0700` dir, `0600` file) local draft copy in
+/// `std::env::temp_dir()` that survives crashes and hdir exit (no `TempDir`
+/// dropped on unwind). Returns `(draft_dir, draft_file)`.
+pub fn create_wiki_draft(slug: &str, bytes: &[u8]) -> Result<(PathBuf, PathBuf), WikiWriteError> {
+    let dir = tempfile::Builder::new()
+        .prefix("hdir-wiki-")
+        .tempdir()
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+    }
+    let dir_path = dir.keep();
+    let safe_slug: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    let file_name = if safe_slug.is_empty() {
+        "wiki.md".to_string()
+    } else {
+        format!("{safe_slug}.md")
+    };
+    let file_path = dir_path.join(file_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&file_path)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
+    f.write_all(bytes)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
+    Ok((dir_path, file_path))
+}
+
+/// Validate and split a relative wiki file path (`index.md` or
+/// `pages/a/b.md`) into `(dir_segments, file_name)`.
+fn split_rel_file(rel_file: &Path) -> Result<(Vec<String>, String), WikiWriteError> {
+    let mut parts = Vec::new();
+    for comp in rel_file.components() {
+        let std::path::Component::Normal(os) = comp else {
+            return Err(WikiWriteError::Unsafe(
+                t("잘못된 위키 경로", "Invalid wiki path").to_string(),
+            ));
+        };
+        let Some(s) = os.to_str() else {
+            return Err(WikiWriteError::Unsafe(
+                t("잘못된 위키 경로", "Invalid wiki path").to_string(),
+            ));
+        };
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || s.chars().any(char::is_control)
+        {
+            return Err(WikiWriteError::Unsafe(
+                t("잘못된 위키 경로", "Invalid wiki path").to_string(),
+            ));
+        }
+        parts.push(s.to_string());
+    }
+    let Some(base) = parts.pop() else {
+        return Err(WikiWriteError::Unsafe(
+            t("잘못된 위키 경로", "Invalid wiki path").to_string(),
+        ));
+    };
+    if !base.ends_with(".md") {
+        return Err(WikiWriteError::Unsafe(
+            t("잘못된 위키 경로", "Invalid wiki path").to_string(),
+        ));
+    }
+    Ok((parts, base))
+}
+
+fn stat_meta_no_follow(os: &RemoteOs) -> &'static str {
+    match os {
+        RemoteOs::Bsd => "stat -f '%Mp%Lp %u %g' --",
+        RemoteOs::Linux | RemoteOs::Other(_) => "stat -c '%a %u %g' --",
+    }
+}
+
+fn stat_size_no_follow(os: &RemoteOs) -> &'static str {
+    match os {
+        RemoteOs::Bsd => "stat -f %z --",
+        RemoteOs::Linux | RemoteOs::Other(_) => "stat -c %s --",
+    }
+}
+
+/// `stat` stamp without `-L` (never follows symlinks):
+/// `inode mtime ctime size mode uid gid`.
+fn stat_stamp_no_follow(os: &RemoteOs, target_expr: &str) -> String {
+    let (flag, fine, coarse) = match os {
+        RemoteOs::Bsd => (
+            "-f",
+            "%i %Fm %Fc %z %Mp%Lp %u %g",
+            "%i %m %c %z %Mp%Lp %u %g",
+        ),
+        RemoteOs::Linux | RemoteOs::Other(_) => {
+            ("-c", "%i %.9Y %.9Z %s %a %u %g", "%i %Y %Z %s %a %u %g")
+        }
+    };
+    format!(
+        "stat {flag} '{fine}' -- {target_expr} 2>/dev/null || stat {flag} '{coarse}' -- {target_expr}"
+    )
+}
+
+/// Check whether `target_expr` carries an ACL beyond POSIX mode bits (`+`).
+fn acl_check_snippet(os: &RemoteOs, target_expr: &str, exit_code: i32) -> String {
+    match os {
+        RemoteOs::Bsd => format!(
+            "if a=$(ls -lde -- {target_expr} 2>/dev/null); then \
+             l=$(printf '%s\\n' \"$a\" | sed 1d) || exit 1; \
+             [ -z \"$l\" ] || exit {exit_code}; \
+             else a=$(ls -ld -- {target_expr}) || exit 1; \
+             case $a in ??????????+*) exit {exit_code};; esac; fi"
+        ),
+        RemoteOs::Linux | RemoteOs::Other(_) => format!(
+            "a=$(ls -ld -- {target_expr}) || exit 1; \
+             case $a in ??????????+*) exit {exit_code};; esac"
+        ),
+    }
+}
+
+/// Strict OpenSSH-style check for every ancestor ABOVE `root` (from `root`'s
+/// parent up to `/`) so users outside the wiki group cannot swap `wiki_dir`.
+fn parent_dirs_check_snippet(os: &RemoteOs) -> String {
+    let meta = stat_meta_no_follow(os);
+    // Match `remote::safe_dirs_check`: on macOS/BSD, only `allow` ACLs that
+    // grant writes count on ancestor dirs (so `/Users`'s `deny delete` passes).
+    let acl = match os {
+        RemoteOs::Bsd => format!(
+            "if a=$(ls -lde -- \"$p_dir\" 2>/dev/null); then \
+             l=$(printf '%s\\n' \"$a\" | sed 1d) || exit 1; \
+             m=$(printf '%s\\n' \"$l\" | grep -E ' allow .*(add_file|add_subdirectory|delete_child|write)'); \
+             [ $? -le 1 ] || exit 1; [ -z \"$m\" ] || exit {EXIT_UNSAFE_PARENT}; \
+             else a=$(ls -ld -- \"$p_dir\") || exit 1; \
+             case $a in ??????????+*) exit {EXIT_UNSAFE_PARENT};; esac; fi"
+        ),
+        RemoteOs::Linux | RemoteOs::Other(_) => format!(
+            "a=$(ls -ld -- \"$p_dir\") || exit 1; \
+             case $a in ??????????+*) exit {EXIT_UNSAFE_PARENT};; esac"
+        ),
+    };
+    format!(
+        "chk_parent() {{ \
+         p_dir=\"$1\"; \
+         pm=$({meta} \"$p_dir\") || exit {EXIT_UNSAFE_PARENT}; set -- $pm; \
+         p_mode=$1; p_uid=$2; p_gid=$3; \
+         [ \"$p_uid\" = 0 ] || [ \"$p_uid\" = \"$me\" ] || exit {EXIT_UNSAFE_PARENT}; \
+         {acl}; \
+         [ $(( 0$p_mode & 512 )) -ne 0 ] && return 0; \
+         [ $(( 0$p_mode & 2 )) -eq 0 ] || exit {EXIT_UNSAFE_PARENT}; \
+         [ $(( 0$p_mode & 16 )) -eq 0 ] && return 0; \
+         u=$(id -un) && [ -n \"$u\" ] && [ \"$p_gid\" = \"$(id -g)\" ] && [ \"$(id -gn)\" = \"$u\" ] || exit {EXIT_UNSAFE_PARENT}; \
+         e=$(getent group \"$p_gid\" 2>/dev/null) || exit {EXIT_UNSAFE_PARENT}; \
+         case $e in *:) ;; *) exit {EXIT_UNSAFE_PARENT};; esac; \
+         pw=$(getent passwd 2>/dev/null) && [ -n \"$pw\" ] || exit {EXIT_UNSAFE_PARENT}; \
+         other=$(printf '%s\\n' \"$pw\" | awk -F: -v g=\"$p_gid\" -v u=\"$u\" '$4 == g && $1 != u') || exit {EXIT_UNSAFE_PARENT}; \
+         [ -z \"$other\" ] || exit {EXIT_UNSAFE_PARENT}; }}; \
+         if [ \"$root\" != / ]; then \
+         pc=${{root%/*}}; [ -n \"$pc\" ] || pc=/; \
+         while :; do chk_parent \"$pc\"; [ \"$pc\" = / ] && break; pc=${{pc%/*}}; [ -n \"$pc\" ] || pc=/; done; \
+         fi"
+    )
+}
+
+/// Shared wiki directory trust check for `wiki_dir` itself and subdirs below
+/// it (called as `chk_wiki_dir .`): refuses `o+w` (even sticky `1777`), and
+/// allows owner (`me` or `0`) or `g+w` when user belongs to the dir's group.
+fn wiki_dir_check_snippet(os: &RemoteOs) -> String {
+    let meta = stat_meta_no_follow(os);
+    format!(
+        "chk_wiki_dir() {{ \
+         wm=$({meta} \"$1\") || exit {EXIT_DENIED}; set -- $wm; \
+         wd_mode=$1; wd_uid=$2; wd_gid=$3; \
+         [ $(( 0$wd_mode & 2 )) -eq 0 ] || exit {EXIT_WORLD_WRITABLE}; \
+         if [ \"$me\" = 0 ] || [ \"$wd_uid\" = \"$me\" ]; then return 0; fi; \
+         [ $(( 0$wd_mode & 16 )) -ne 0 ] || exit {EXIT_DIR_NOT_ALLOWED}; \
+         case \" $my_groups \" in *\" $wd_gid \"*) return 0;; *) exit {EXIT_DIR_NOT_ALLOWED};; esac; }}"
+    )
+}
+
+/// Build the POSIX `sh` script that reads a remote wiki page for editing,
+/// returning `<stamp>\0<raw-bytes>` on stdout. Never follows symlinks below
+/// `wiki_dir`, refuses files > `MAX_WIKI_BYTES` or with ACLs (`+`).
+pub fn remote_wiki_read_for_edit_cmd(
+    os: &RemoteOs,
+    wiki_dir: &[u8],
+    rel_file: &Path,
+) -> Result<Vec<u8>, WikiWriteError> {
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    let quoted_dir = quote_remote_wiki_dir(wiki_dir);
+    let q_base = String::from_utf8_lossy(&sh_quote(base.as_bytes())).into_owned();
+    let size_cmd = stat_size_no_follow(os);
+    let stamp_cmd = stat_stamp_no_follow(os, "\"./$base\"");
+    let acl_cmd = acl_check_snippet(os, "\"./$base\"", EXIT_HAS_ACL);
+
+    let mut script = String::new();
+    script.push_str("LC_ALL=C; d=");
+    script.push_str(&String::from_utf8_lossy(&quoted_dir));
+    script.push_str(&format!(
+        "; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then exit {EXIT_WIKI_DIR_MISSING}; fi\
+         ; if [ ! -d \"$d\" ]; then exit {EXIT_NOT_DIR}; fi\
+         ; cd -P -- \"$d\" || exit {EXIT_DENIED}\
+         ; root=$(pwd -P) || exit 1\
+         ; expect_dir=\"$root\""
+    ));
+    for seg in &dir_segs {
+        let q_seg = String::from_utf8_lossy(&sh_quote(seg.as_bytes())).into_owned();
+        script.push_str(&format!(
+            "; if [ -L \"./\"{q_seg} ]; then exit {EXIT_SYMLINK}; fi\
+             ; if [ ! -e \"./\"{q_seg} ]; then exit {EXIT_FILE_MISSING}; fi\
+             ; if [ ! -d \"./\"{q_seg} ]; then exit {EXIT_NOT_DIR}; fi\
+             ; cd -P -- \"./\"{q_seg} || exit {EXIT_DENIED}\
+             ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/\"{q_seg}; else expect_dir=\"$expect_dir/\"{q_seg}; fi"
+        ));
+    }
+    script.push_str(&format!(
+        "; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}\
+         ; base={q_base}\
+         ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+         ; if [ ! -e \"./$base\" ]; then exit {EXIT_FILE_MISSING}; fi\
+         ; if [ ! -f \"./$base\" ]; then exit {EXIT_NOT_REGULAR}; fi\
+         ; sz=$({size_cmd} \"./$base\") || exit {EXIT_DENIED}\
+         ; [ \"$sz\" -le {MAX_WIKI_BYTES} ] || exit {EXIT_TOO_LARGE}\
+         ; {acl_cmd}\
+         ; s=$({stamp_cmd}) || exit {EXIT_DENIED}\
+         ; k=$(cksum < \"./$base\") || exit {EXIT_DENIED}\
+         ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
+         ; printf '%s %s\\0' \"$s\" \"$k\"\
+         ; cat -- \"./$base\""
+    ));
+    Ok(script.into_bytes())
+}
+
+/// Parse stdout/stderr/exit code of [`remote_wiki_read_for_edit_cmd`].
+pub fn parse_remote_read_for_edit(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    wiki_dir: &Path,
+) -> Result<WikiEditPayload, WikiWriteError> {
+    match code {
+        Some(0) => {
+            let Some(nul) = stdout.iter().position(|&b| b == 0) else {
+                return Err(WikiWriteError::Other(
+                    t(
+                        "원격 위키 응답 형식이 잘못됨",
+                        "Malformed remote wiki response",
+                    )
+                    .to_string(),
+                ));
+            };
+            let stamp = stdout[..nul].to_vec();
+            let bytes = stdout[nul + 1..].to_vec();
+            validate_wiki_write_bytes(&bytes)?;
+            Ok(WikiEditPayload {
+                bytes,
+                stamp: WikiStamp::Existing(stamp),
+            })
+        }
+        Some(EXIT_WIKI_DIR_MISSING) => Err(WikiWriteError::MissingWikiDir(crate::tr!(
+            "위키 폴더가 없습니다. 생성 명령: {}",
+            "Wiki folder does not exist. Create it with: {}",
+            admin_mkdir_hint(wiki_dir)
+        ))),
+        Some(EXIT_FILE_MISSING) => Err(WikiWriteError::MissingPage(
+            t("위키 문서가 없습니다.", "Wiki page does not exist.").to_string(),
+        )),
+        Some(EXIT_SYMLINK) => Err(WikiWriteError::Unsafe(
+            t(
+                "위키 안의 심볼릭 링크는 편집할 수 없습니다.",
+                "Symlinks inside wiki cannot be edited.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_NOT_REGULAR) | Some(EXIT_NOT_DIR) => Err(WikiWriteError::Unsafe(
+            t("일반 파일이 아닙니다.", "Not a regular file.").to_string(),
+        )),
+        Some(EXIT_TOO_LARGE) => Err(WikiWriteError::TooLarge(
+            t(
+                "256 KiB를 넘는 위키 문서는 편집할 수 없습니다.",
+                "Wiki pages larger than 256 KiB cannot be edited.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_HAS_ACL) => Err(WikiWriteError::HasAcl(
+            t(
+                "확장 권한(ACL)이 설정된 문서는 덮어쓸 수 없습니다.",
+                "Cannot edit a page that has an extended ACL.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_CHANGED) => Err(WikiWriteError::Conflict(
+            t(
+                "읽는 도중 문서가 바뀌었습니다. 다시 시도하세요.",
+                "Page changed while reading. Please try again.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_DENIED) => Err(WikiWriteError::Permission(first_stderr_line(
+            stderr,
+            t(
+                "위키 문서를 읽을 권한이 없습니다.",
+                "Permission denied reading wiki page.",
+            ),
+        ))),
+        c => Err(WikiWriteError::Other(first_stderr_line(
+            stderr,
+            &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+        ))),
+    }
+}
+
+/// Build the POSIX `sh` script that writes `size` bytes from `stdin` into
+/// `<wiki_dir>/<rel_file>` using `cd -P` + `pwd -P` and relative paths only.
+pub fn remote_wiki_write_cmd(
+    os: &RemoteOs,
+    wiki_dir: &[u8],
+    rel_file: &Path,
+    size: usize,
+    expect: &WikiStamp,
+) -> Result<Vec<u8>, WikiWriteError> {
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    let quoted_dir = quote_remote_wiki_dir(wiki_dir);
+    let q_base = String::from_utf8_lossy(&sh_quote(base.as_bytes())).into_owned();
+    let meta_cmd = stat_meta_no_follow(os);
+    let stamp_cmd = stat_stamp_no_follow(os, "\"./$base\"");
+    let acl_cmd = acl_check_snippet(os, "\"./$base\"", EXIT_HAS_ACL);
+    let parent_chk = parent_dirs_check_snippet(os);
+    let wiki_chk = wiki_dir_check_snippet(os);
+
+    let mut script = String::new();
+    script.push_str(
+        "LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; d=",
+    );
+    script.push_str(&String::from_utf8_lossy(&quoted_dir));
+    script.push_str(&format!(
+        "; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then exit {EXIT_WIKI_DIR_MISSING}; fi\
+         ; if [ ! -d \"$d\" ]; then exit {EXIT_NOT_DIR}; fi\
+         ; cd -P -- \"$d\" || exit {EXIT_DENIED}\
+         ; root=$(pwd -P) || exit 1\
+         ; {parent_chk}\
+         ; {wiki_chk}\
+         ; chk_wiki_dir .\
+         ; if [ $(( 0$wd_mode & 16 )) -ne 0 ]; then \
+             if [ $(( 0$wd_mode & 4 )) -ne 0 ]; then new_dir_mode=0775; new_file_mode=0664; \
+             else new_dir_mode=0770; new_file_mode=0660; fi; \
+             if [ $(( 0$wd_mode & 1024 )) -ne 0 ]; then new_dir_mode=$(printf '%04o' $(( 0$new_dir_mode | 1024 ))); fi; \
+           else new_dir_mode=0700; new_file_mode=0600; fi\
+         ; expect_dir=\"$root\""
+    ));
+    for seg in &dir_segs {
+        let q_seg = String::from_utf8_lossy(&sh_quote(seg.as_bytes())).into_owned();
+        script.push_str(&format!(
+            "; parent_gid=\"$wd_gid\"\
+             ; if [ -L \"./\"{q_seg} ]; then exit {EXIT_SYMLINK}; fi\
+             ; if [ ! -e \"./\"{q_seg} ]; then \
+                 mkdir -- \"./\"{q_seg} || exit {EXIT_DENIED}; \
+                 if [ \"$me\" = 0 ] || [ $(( 0$wd_mode & 16 )) -ne 0 ]; then chgrp \"$parent_gid\" \"./\"{q_seg} || exit {EXIT_GROUP}; fi; \
+                 chmod \"$new_dir_mode\" \"./\"{q_seg} || exit {EXIT_DENIED}; \
+               fi\
+             ; if [ -L \"./\"{q_seg} ]; then exit {EXIT_SYMLINK}; fi\
+             ; if [ ! -d \"./\"{q_seg} ]; then exit {EXIT_NOT_DIR}; fi\
+             ; cd -P -- \"./\"{q_seg} || exit {EXIT_DENIED}\
+             ; chk_wiki_dir .\
+             ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/\"{q_seg}; else expect_dir=\"$expect_dir/\"{q_seg}; fi"
+        ));
+    }
+    script.push_str(&format!(
+        "; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}\
+         ; base={q_base}\
+         ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+         ; if [ -d \"./$base\" ]; then exit {EXIT_IS_DIR}; fi"
+    ));
+
+    match expect {
+        WikiStamp::MustNotExist => {
+            script.push_str(&format!(
+                "; if [ -e \"./$base\" ]; then exit {EXIT_EXISTS}; fi\
+                 ; t=$(mktemp ./.hdir-wiki.XXXXXX) || exit {EXIT_DENIED}\
+                 ; trap 'rm -f -- \"$t\"' EXIT INT TERM\
+                 ; cat > \"$t\" || exit 1\
+                 ; [ \"$(wc -c < \"$t\" | tr -d ' ')\" = {size} ] || exit {EXIT_SIZE}\
+                 ; tm=$({meta_cmd} \"$t\") || exit 1; set -- $tm; t_gid=$3\
+                 ; if [ \"$t_gid\" != \"$wd_gid\" ] && {{ [ \"$me\" = 0 ] || [ $(( 0$wd_mode & 16 )) -ne 0 ]; }}; then \
+                     chgrp \"$wd_gid\" \"$t\" || exit {EXIT_GROUP}; \
+                   fi\
+                 ; chmod \"$new_file_mode\" \"$t\" || exit 1\
+                 ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+                 ; if [ -d \"./$base\" ]; then exit {EXIT_IS_DIR}; fi\
+                 ; if ln -- \"$t\" \"./$base\" 2>/dev/null; then rm -f -- \"$t\"; trap - EXIT INT TERM; exit 0; fi\
+                 ; if [ -e \"./$base\" ] || [ -L \"./$base\" ]; then exit {EXIT_EXISTS}; fi\
+                 ; mv -n -- \"$t\" \"./$base\" && [ ! -e \"$t\" ] && {{ trap - EXIT INT TERM; exit 0; }}\
+                 ; exit {EXIT_EXISTS}"
+            ));
+        }
+        WikiStamp::Existing(stamp) => {
+            let q_expect = String::from_utf8_lossy(&sh_quote(stamp)).into_owned();
+            script.push_str(&format!(
+                "; if [ ! -e \"./$base\" ]; then exit {EXIT_CHANGED}; fi\
+                 ; if [ ! -f \"./$base\" ]; then exit {EXIT_NOT_REGULAR}; fi\
+                 ; {acl_cmd}\
+                 ; om=$({meta_cmd} \"./$base\") || exit {EXIT_DENIED}; set -- $om; orig_mode=$1; orig_uid=$2; orig_gid=$3\
+                 ; if [ \"$me\" != 0 ] && [ $(( 0$wd_mode & 512 )) -ne 0 ] && [ \"$orig_uid\" != \"$me\" ]; then exit {EXIT_STICKY_OTHER_OWNER}; fi\
+                 ; t=$(mktemp ./.hdir-wiki.XXXXXX) || exit {EXIT_DENIED}\
+                 ; trap 'rm -f -- \"$t\"' EXIT INT TERM\
+                 ; cat > \"$t\" || exit 1\
+                 ; [ \"$(wc -c < \"$t\" | tr -d ' ')\" = {size} ] || exit {EXIT_SIZE}\
+                 ; {acl_cmd}\
+                 ; om=$({meta_cmd} \"./$base\") || exit {EXIT_CHANGED}; set -- $om; orig_mode=$1; orig_uid=$2; orig_gid=$3\
+                 ; if [ \"$me\" = 0 ]; then \
+                     chown \"$orig_uid:$orig_gid\" \"$t\" || exit 1; \
+                   else \
+                     tm=$({meta_cmd} \"$t\") || exit 1; set -- $tm; t_gid=$3; \
+                     if [ \"$t_gid\" != \"$orig_gid\" ]; then chgrp \"$orig_gid\" \"$t\" || exit {EXIT_GROUP}; fi; \
+                   fi\
+                 ; clean_mode=$(printf '%04o' $(( 0$orig_mode & 438 )))\
+                 ; chmod \"$clean_mode\" \"$t\" || exit 1\
+                 ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+                 ; if [ ! -f \"./$base\" ]; then exit {EXIT_CHANGED}; fi\
+                 ; s=$({stamp_cmd}) || exit {EXIT_CHANGED}\
+                 ; k=$(cksum < \"./$base\") || exit {EXIT_CHANGED}\
+                 ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
+                 ; [ \"$s $k\" = {q_expect} ] || exit {EXIT_CHANGED}\
+                 ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+                 ; if [ -d \"./$base\" ]; then exit {EXIT_IS_DIR}; fi\
+                 ; mv -f -- \"$t\" \"./$base\" || exit 1\
+                 ; trap - EXIT INT TERM"
+            ));
+        }
+    }
+    Ok(script.into_bytes())
+}
+
+/// Parse the exit code and stderr of [`remote_wiki_write_cmd`].
+pub fn parse_remote_write(
+    code: Option<i32>,
+    stderr: &[u8],
+    wiki_dir: &Path,
+) -> Result<(), WikiWriteError> {
+    match code {
+        Some(0) => Ok(()),
+        Some(EXIT_WIKI_DIR_MISSING) => Err(WikiWriteError::MissingWikiDir(crate::tr!(
+            "위키 폴더가 없습니다. 생성 명령: {}",
+            "Wiki folder does not exist. Create it with: {}",
+            admin_mkdir_hint(wiki_dir)
+        ))),
+        Some(EXIT_WORLD_WRITABLE) => Err(WikiWriteError::Unsafe(
+            t(
+                "남에게 쓰기가 열린 폴더(o+w)에는 위키를 저장하지 않습니다.",
+                "Refused to write wiki in a world-writable (o+w) directory.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_UNSAFE_PARENT) => Err(WikiWriteError::Unsafe(
+            t(
+                "위키 상위 경로의 권한이 안전하지 않아 저장하지 않습니다.",
+                "Refused to write: an ancestor directory above wiki_dir is unsafe.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_DIR_NOT_ALLOWED) => Err(WikiWriteError::Permission(
+            t(
+                "이 위키 폴더에 쓸 권한이 없습니다(소유자 또는 그룹 쓰기 권한 필요).",
+                "No write permission on this wiki folder (must own it or belong to its writable group).",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_SYMLINK) => Err(WikiWriteError::Unsafe(
+            t(
+                "위키 안의 심볼릭 링크에는 저장하지 않습니다.",
+                "Refused to write through a symlink inside wiki_dir.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_IS_DIR) => Err(WikiWriteError::Unsafe(
+            t(
+                "같은 이름의 폴더가 있어 저장할 수 없습니다.",
+                "Cannot save: a directory exists at the target path.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_NOT_REGULAR) | Some(EXIT_NOT_DIR) => Err(WikiWriteError::Unsafe(
+            t("일반 파일이 아닙니다.", "Target is not a regular file.").to_string(),
+        )),
+        Some(EXIT_HAS_ACL) => Err(WikiWriteError::HasAcl(
+            t(
+                "확장 권한(ACL)이 설정된 문서는 덮어쓰지 않습니다.",
+                "Not saved: the existing page has an extended ACL.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_STICKY_OTHER_OWNER) => Err(WikiWriteError::StickyOtherOwner(
+            t(
+                "스티키 디렉터리에서는 다른 소유자의 문서를 교체할 수 없습니다(공용 위키는 2775 권장).",
+                "Cannot replace another owner's page in a sticky directory (2775 is recommended for shared wikis).",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_GROUP) => Err(WikiWriteError::Permission(
+            t(
+                "원본 문서의 그룹을 유지할 수 없어 저장하지 않습니다.",
+                "Not saved: could not preserve the wiki page's group.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_CHANGED) => Err(WikiWriteError::Conflict(
+            t(
+                "편집하는 동안 다른 사람이 이 문서를 수정했습니다.",
+                "Someone else changed this page while you were editing.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_EXISTS) => Err(WikiWriteError::Conflict(
+            t(
+                "같은 폴더의 위키 문서가 이미 생성되었습니다.",
+                "A wiki page for this folder was already created.",
+            )
+            .to_string(),
+        )),
+        Some(EXIT_SIZE) => Err(WikiWriteError::Other(
+            t("저장된 파일 크기가 맞지 않습니다.", "Written file size does not match.").to_string(),
+        )),
+        Some(EXIT_DENIED) => Err(WikiWriteError::Permission(first_stderr_line(
+            stderr,
+            t("위키 폴더에 쓸 권한이 없습니다.", "Permission denied writing wiki page."),
+        ))),
+        c => Err(WikiWriteError::Other(first_stderr_line(
+            stderr,
+            &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+        ))),
+    }
+}
+
+/// Build the POSIX `sh` script that deletes `<wiki_dir>/<rel_file>` after
+/// verifying `cd -P` + `pwd -P`, directory trust, sticky-other-owner, and the
+/// optimistic concurrency stamp. Never cleans up empty parent directories.
+pub fn remote_wiki_delete_cmd(
+    os: &RemoteOs,
+    wiki_dir: &[u8],
+    rel_file: &Path,
+    expect: &[u8],
+) -> Result<Vec<u8>, WikiWriteError> {
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    let quoted_dir = quote_remote_wiki_dir(wiki_dir);
+    let q_base = String::from_utf8_lossy(&sh_quote(base.as_bytes())).into_owned();
+    let q_expect = String::from_utf8_lossy(&sh_quote(expect)).into_owned();
+    let meta_cmd = stat_meta_no_follow(os);
+    let stamp_cmd = stat_stamp_no_follow(os, "\"./$base\"");
+    let parent_chk = parent_dirs_check_snippet(os);
+    let wiki_chk = wiki_dir_check_snippet(os);
+
+    let mut script = String::new();
+    script.push_str(
+        "LC_ALL=C; me=$(id -u) && [ -n \"$me\" ] || exit 1; my_groups=$(id -G) || exit 1; d=",
+    );
+    script.push_str(&String::from_utf8_lossy(&quoted_dir));
+    script.push_str(&format!(
+        "; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then exit {EXIT_WIKI_DIR_MISSING}; fi\
+         ; if [ ! -d \"$d\" ]; then exit {EXIT_NOT_DIR}; fi\
+         ; cd -P -- \"$d\" || exit {EXIT_DENIED}\
+         ; root=$(pwd -P) || exit 1\
+         ; {parent_chk}\
+         ; {wiki_chk}\
+         ; chk_wiki_dir .\
+         ; expect_dir=\"$root\""
+    ));
+    for seg in &dir_segs {
+        let q_seg = String::from_utf8_lossy(&sh_quote(seg.as_bytes())).into_owned();
+        script.push_str(&format!(
+            "; if [ -L \"./\"{q_seg} ]; then exit {EXIT_SYMLINK}; fi\
+             ; if [ ! -e \"./\"{q_seg} ]; then exit {EXIT_FILE_MISSING}; fi\
+             ; if [ ! -d \"./\"{q_seg} ]; then exit {EXIT_NOT_DIR}; fi\
+             ; cd -P -- \"./\"{q_seg} || exit {EXIT_DENIED}\
+             ; chk_wiki_dir .\
+             ; if [ \"$expect_dir\" = / ]; then expect_dir=\"/\"{q_seg}; else expect_dir=\"$expect_dir/\"{q_seg}; fi"
+        ));
+    }
+    script.push_str(&format!(
+        "; [ \"$(pwd -P)\" = \"$expect_dir\" ] || exit {EXIT_SYMLINK}\
+         ; base={q_base}\
+         ; if [ -L \"./$base\" ]; then exit {EXIT_SYMLINK}; fi\
+         ; if [ ! -e \"./$base\" ]; then exit {EXIT_FILE_MISSING}; fi\
+         ; if [ ! -f \"./$base\" ]; then exit {EXIT_NOT_REGULAR}; fi\
+         ; om=$({meta_cmd} \"./$base\") || exit {EXIT_DENIED}; set -- $om; orig_uid=$2\
+         ; if [ \"$me\" != 0 ] && [ $(( 0$wd_mode & 512 )) -ne 0 ] && [ \"$orig_uid\" != \"$me\" ]; then exit {EXIT_STICKY_OTHER_OWNER}; fi\
+         ; s=$({stamp_cmd}) || exit {EXIT_CHANGED}\
+         ; k=$(cksum < \"./$base\") || exit {EXIT_CHANGED}\
+         ; [ \"$({stamp_cmd})\" = \"$s\" ] || exit {EXIT_CHANGED}\
+         ; [ \"$s $k\" = {q_expect} ] || exit {EXIT_CHANGED}\
+         ; rm -- \"./$base\""
+    ));
+    Ok(script.into_bytes())
+}
+
+/// Parse the exit code and stderr of [`remote_wiki_delete_cmd`].
+pub fn parse_remote_delete(
+    code: Option<i32>,
+    stderr: &[u8],
+    wiki_dir: &Path,
+) -> Result<(), WikiWriteError> {
+    match code {
+        Some(0) => Ok(()),
+        Some(EXIT_FILE_MISSING) => Err(WikiWriteError::MissingPage(
+            t("이미 삭제된 문서입니다.", "Page was already deleted.").to_string(),
+        )),
+        Some(EXIT_STICKY_OTHER_OWNER) => Err(WikiWriteError::StickyOtherOwner(
+            t(
+                "스티키 디렉터리에서는 다른 소유자의 문서를 삭제할 수 없습니다(공용 위키는 2775 권장).",
+                "Cannot delete another owner's page in a sticky directory (2775 is recommended for shared wikis).",
+            )
+            .to_string(),
+        )),
+        _ => parse_remote_write(code, stderr, wiki_dir),
+    }
+}
+
+/// Read a remote wiki page for editing over `session`.
+pub fn read_remote_for_edit(
+    session: &RemoteSession,
+    wiki_dir: &Path,
+    rel_file: &Path,
+    cancel: &AtomicBool,
+) -> Result<WikiEditPayload, WikiWriteError> {
+    let cmd =
+        remote_wiki_read_for_edit_cmd(&session.os, &remote_bytes(wiki_dir.as_os_str()), rel_file)?;
+    let out = session
+        .exec_cancellable_within_quiet(&cmd, WIKI_REMOTE_TIMEOUT, cancel)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.message())))?;
+    parse_remote_read_for_edit(out.code, &out.stdout, &out.stderr, wiki_dir)
+}
+
+/// Write a remote wiki page over `session` via SSH `stdin` (no `scp`).
+pub fn write_remote(
+    session: &RemoteSession,
+    wiki_dir: &Path,
+    rel_file: &Path,
+    bytes: &[u8],
+    expect: &WikiStamp,
+    cancel: &AtomicBool,
+) -> Result<(), WikiWriteError> {
+    validate_wiki_write_bytes(bytes)?;
+    let cmd = remote_wiki_write_cmd(
+        &session.os,
+        &remote_bytes(wiki_dir.as_os_str()),
+        rel_file,
+        bytes.len(),
+        expect,
+    )?;
+    let out = session
+        .exec_with_stdin(&cmd, bytes, WIKI_WRITE_TIMEOUT, cancel)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.message())))?;
+    parse_remote_write(out.code, &out.stderr, wiki_dir)
+}
+
+/// Delete a remote wiki page over `session` after verifying its stamp.
+pub fn delete_remote(
+    session: &RemoteSession,
+    wiki_dir: &Path,
+    rel_file: &Path,
+    expect: &[u8],
+    cancel: &AtomicBool,
+) -> Result<(), WikiWriteError> {
+    let cmd = remote_wiki_delete_cmd(
+        &session.os,
+        &remote_bytes(wiki_dir.as_os_str()),
+        rel_file,
+        expect,
+    )?;
+    let out = session
+        .exec_cancellable_within_quiet(&cmd, WIKI_WRITE_TIMEOUT, cancel)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.message())))?;
+    parse_remote_delete(out.code, &out.stderr, wiki_dir)
+}
+
+/// Ensure the default local `<config>/wiki` directory exists with mode `0700`.
+pub fn ensure_default_local_wiki_dir(dir: &Path) -> Result<(), WikiWriteError> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(WikiWriteError::Unsafe(
+            t(
+                "위키 경로가 폴더가 아닙니다.",
+                "Wiki path is not a directory.",
+            )
+            .to_string(),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Err(e) => Err(WikiWriteError::Permission(crate::dialog::clean(
+            &e.to_string(),
+        ))),
+    }
+}
+
+fn check_local_dir_not_world_writable(dir: &Path) -> Result<(), WikiWriteError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir)
+            .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?
+            .permissions()
+            .mode();
+        if (mode & 0o002) != 0 {
+            return Err(WikiWriteError::Unsafe(
+                t(
+                    "남에게 쓰기가 열린 폴더(o+w)에는 위키를 저장하지 않습니다.",
+                    "Refused to write wiki in a world-writable (o+w) directory.",
+                )
+                .to_string(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Read a local wiki page for editing (raw UTF-8 bytes + `len:sha256` stamp).
+pub fn local_wiki_read_for_edit(
+    wiki_dir: &Path,
+    rel_file: &Path,
+) -> Result<WikiEditPayload, WikiWriteError> {
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    let canon_root = fs::canonicalize(wiki_dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            WikiWriteError::MissingWikiDir(
+                t("위키 폴더가 없습니다.", "Wiki folder does not exist.").to_string(),
+            )
+        } else {
+            WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
+        }
+    })?;
+    let mut cur = canon_root.clone();
+    for seg in &dir_segs {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(WikiWriteError::Unsafe(
+                    t(
+                        "위키 안의 심볼릭 링크는 편집할 수 없습니다.",
+                        "Symlinks inside wiki cannot be edited.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Ok(m) if !m.file_type().is_dir() => {
+                return Err(WikiWriteError::Unsafe(
+                    t(
+                        "위키 경로가 폴더가 아닙니다.",
+                        "Wiki path is not a directory.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(WikiWriteError::MissingPage(
+                    t("위키 문서가 없습니다.", "Wiki page does not exist.").to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(WikiWriteError::Permission(crate::dialog::clean(
+                    &e.to_string(),
+                )));
+            }
+        }
+    }
+    let full = cur.join(&base);
+    match fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(WikiWriteError::Unsafe(
+                t(
+                    "위키 안의 심볼릭 링크는 편집할 수 없습니다.",
+                    "Symlinks inside wiki cannot be edited.",
+                )
+                .to_string(),
+            ));
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(WikiWriteError::Unsafe(
+                t("일반 파일이 아닙니다.", "Not a regular file.").to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WikiWriteError::MissingPage(
+                t("위키 문서가 없습니다.", "Wiki page does not exist.").to_string(),
+            ));
+        }
+        Err(e) => {
+            return Err(WikiWriteError::Permission(crate::dialog::clean(
+                &e.to_string(),
+            )));
+        }
+    }
+    let (file, _) = match open_here(&full, &Asks::UNBIDDEN) {
+        Ok(opened) => opened,
+        Err(Refused::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WikiWriteError::MissingPage(
+                t("위키 문서가 없습니다.", "Wiki page does not exist.").to_string(),
+            ));
+        }
+        Err(Refused::Io(e)) => {
+            return Err(WikiWriteError::Permission(crate::dialog::clean(
+                &e.to_string(),
+            )));
+        }
+        Err(Refused::NotRegular) => {
+            return Err(WikiWriteError::Unsafe(
+                t("일반 파일이 아닙니다.", "Not a regular file.").to_string(),
+            ));
+        }
+        Err(Refused::NotDownloaded) => {
+            return Err(WikiWriteError::Other(crate::cloud::not_downloaded_note(
+                false,
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_WIKI_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
+    validate_wiki_write_bytes(&bytes)?;
+    let stamp = local_wiki_stamp(&bytes);
+    Ok(WikiEditPayload {
+        bytes,
+        stamp: WikiStamp::Existing(stamp),
+    })
+}
+
+/// Write a local wiki page atomically with optimistic concurrency checking.
+/// When `create_root_0700` is true (default `<config>/wiki`), creates `wiki_dir`
+/// with mode `0700` if missing; otherwise returns `MissingWikiDir`.
+pub fn local_wiki_write(
+    wiki_dir: &Path,
+    rel_file: &Path,
+    bytes: &[u8],
+    expect: &WikiStamp,
+    create_root_0700: bool,
+) -> Result<(), WikiWriteError> {
+    validate_wiki_write_bytes(bytes)?;
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    if create_root_0700
+        && matches!(fs::symlink_metadata(wiki_dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        ensure_default_local_wiki_dir(wiki_dir)?;
+    }
+    let canon_root = fs::canonicalize(wiki_dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            WikiWriteError::MissingWikiDir(
+                t("위키 폴더가 없습니다.", "Wiki folder does not exist.").to_string(),
+            )
+        } else {
+            WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
+        }
+    })?;
+    check_local_dir_not_world_writable(&canon_root)?;
+
+    let mut cur = canon_root.clone();
+    for seg in &dir_segs {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(WikiWriteError::Unsafe(
+                    t(
+                        "위키 안의 심볼릭 링크에는 저장하지 않습니다.",
+                        "Refused to write through a symlink inside wiki_dir.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Ok(m) if !m.file_type().is_dir() => {
+                return Err(WikiWriteError::Unsafe(
+                    t(
+                        "위키 경로가 폴더가 아닙니다.",
+                        "Wiki path is not a directory.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|e| {
+                    WikiWriteError::Permission(crate::dialog::clean(&e.to_string()))
+                })?;
+            }
+            Err(e) => {
+                return Err(WikiWriteError::Permission(crate::dialog::clean(
+                    &e.to_string(),
+                )));
+            }
+        }
+        check_local_dir_not_world_writable(&cur)?;
+    }
+    let expected_dir = dir_segs.iter().fold(canon_root, |acc, s| acc.join(s));
+    let actual_dir = fs::canonicalize(&cur)
+        .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
+    if actual_dir != expected_dir {
+        return Err(WikiWriteError::Unsafe(
+            t(
+                "위키 안의 심볼릭 링크에는 저장하지 않습니다.",
+                "Refused to write through a symlink inside wiki_dir.",
+            )
+            .to_string(),
+        ));
+    }
+
+    let target = actual_dir.join(&base);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(WikiWriteError::Unsafe(
+                t(
+                    "위키 안의 심볼릭 링크에는 저장하지 않습니다.",
+                    "Refused to write through a symlink inside wiki_dir.",
+                )
+                .to_string(),
+            ));
+        }
+        Ok(m) if m.file_type().is_dir() => {
+            return Err(WikiWriteError::Unsafe(
+                t(
+                    "같은 이름의 폴더가 있어 저장할 수 없습니다.",
+                    "Cannot save: a directory exists at the target path.",
+                )
+                .to_string(),
+            ));
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(WikiWriteError::Unsafe(
+                t("일반 파일이 아닙니다.", "Target is not a regular file.").to_string(),
+            ));
+        }
+        Ok(_) => {
+            if matches!(expect, WikiStamp::MustNotExist) {
+                return Err(WikiWriteError::Conflict(
+                    t(
+                        "같은 폴더의 위키 문서가 이미 생성되었습니다.",
+                        "A wiki page for this folder was already created.",
+                    )
+                    .to_string(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if matches!(expect, WikiStamp::Existing(_)) {
+                return Err(WikiWriteError::Conflict(
+                    t(
+                        "편집하는 동안 다른 사람이 이 문서를 수정하거나 삭제했습니다.",
+                        "Someone else changed or deleted this page while you were editing.",
+                    )
+                    .to_string(),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(WikiWriteError::Permission(crate::dialog::clean(
+                &e.to_string(),
+            )));
+        }
+    }
+
+    // Create private temp file in the same directory using `create_new(true)`.
+    let mut tmp_path = None;
+    let pid = std::process::id();
+    for attempt in 0..64u32 {
+        let candidate = actual_dir.join(format!(".hdir-wiki.{pid}.{attempt}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(WikiWriteError::Other(crate::dialog::clean(&e.to_string())));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(WikiWriteError::Permission(crate::dialog::clean(
+                    &e.to_string(),
+                )));
+            }
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| {
+        WikiWriteError::Other(
+            t(
+                "임시 파일을 만들지 못했습니다.",
+                "Could not create temp file.",
+            )
+            .to_string(),
+        )
+    })?;
+
+    struct RemoveGuard(Option<PathBuf>);
+    impl Drop for RemoveGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut guard = RemoveGuard(Some(tmp.clone()));
+
+    match expect {
+        WikiStamp::MustNotExist => {
+            #[cfg(unix)]
+            {
+                match fs::hard_link(&tmp, &target) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&tmp);
+                        guard.0 = None;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(WikiWriteError::Conflict(
+                            t(
+                                "같은 폴더의 위키 문서가 이미 생성되었습니다.",
+                                "A wiki page for this folder was already created.",
+                            )
+                            .to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        // Filesystem without hard links: fall back to check + rename.
+                    }
+                }
+            }
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(WikiWriteError::Conflict(
+                    t(
+                        "같은 폴더의 위키 문서가 이미 생성되었습니다.",
+                        "A wiki page for this folder was already created.",
+                    )
+                    .to_string(),
+                ));
+            }
+            fs::rename(&tmp, &target)
+                .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
+            guard.0 = None;
+            Ok(())
+        }
+        WikiStamp::Existing(expected_stamp) => {
+            let current = local_wiki_read_for_edit(wiki_dir, rel_file)?;
+            if current.stamp != WikiStamp::Existing(expected_stamp.clone()) {
+                return Err(WikiWriteError::Conflict(
+                    t(
+                        "편집하는 동안 다른 사람이 이 문서를 수정했습니다.",
+                        "Someone else changed this page while you were editing.",
+                    )
+                    .to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    let clean_mode = m.permissions().mode() & 0o666;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(clean_mode));
+                }
+            }
+            fs::rename(&tmp, &target)
+                .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
+            guard.0 = None;
+            Ok(())
+        }
+    }
+}
+
+/// Delete a local wiki page by moving it to the trash via `trash_fn` (so tests
+/// never touch the real system trash), after verifying symlinks and optimistic
+/// concurrency stamp. Never cleans up empty parent directories.
+pub fn local_wiki_delete(
+    wiki_dir: &Path,
+    rel_file: &Path,
+    expect: &[u8],
+    trash_fn: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), WikiWriteError> {
+    let current = local_wiki_read_for_edit(wiki_dir, rel_file)?;
+    if current.stamp != WikiStamp::Existing(expect.to_vec()) {
+        return Err(WikiWriteError::Conflict(
+            t(
+                "삭제 확인 중 다른 사람이 이 문서를 수정했습니다.",
+                "Someone else changed this page before deletion.",
+            )
+            .to_string(),
+        ));
+    }
+    let (dir_segs, base) = split_rel_file(rel_file)?;
+    let canon_root = fs::canonicalize(wiki_dir)
+        .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
+    let full = dir_segs
+        .iter()
+        .fold(canon_root, |acc, s| acc.join(s))
+        .join(base);
+    trash_fn(&full).map_err(WikiWriteError::Other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +2036,759 @@ head -c {} -- \"$f\"",
             parse_remote_scan(Some(141), &capped, b""),
             ScanOutcome::Ready(ref idx) if idx.truncated
         ));
+    }
+
+    #[test]
+    fn local_wiki_write_edit_delete_conflicts_hardlinks_symlinks_and_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        // 1. Custom missing wiki_dir (create_root_0700 = false) -> MissingWikiDir
+        let custom_missing = root.join("custom_missing");
+        let err = local_wiki_write(
+            &custom_missing,
+            Path::new("pages/etc/nginx.md"),
+            b"# Nginx\n",
+            &WikiStamp::MustNotExist,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WikiWriteError::MissingWikiDir(_)));
+        assert!(!custom_missing.exists());
+
+        // 2. Default local wiki_dir (create_root_0700 = true) creates dir with 0700
+        let wiki = root.join("default_wiki");
+        local_wiki_write(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            b"# Nginx v1\n",
+            &WikiStamp::MustNotExist,
+            true,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&wiki).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "default local wiki_dir must be 0700");
+        }
+
+        // 3. Second MustNotExist create -> Conflict (never overwrites!)
+        let dup = local_wiki_write(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            b"# Overwrite\n",
+            &WikiStamp::MustNotExist,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(dup, WikiWriteError::Conflict(_)));
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Nginx v1\n"
+        );
+
+        // 4. Read-for-edit, edit with valid stamp, then stale stamp -> Conflict
+        let payload = local_wiki_read_for_edit(&wiki, Path::new("pages/etc/nginx.md")).unwrap();
+        assert_eq!(payload.bytes, b"# Nginx v1\n");
+        let stale_stamp = payload.stamp.clone();
+
+        local_wiki_write(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            b"# Nginx v2\n",
+            &payload.stamp,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Nginx v2\n"
+        );
+
+        let conflict = local_wiki_write(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            b"# Stale\n",
+            &stale_stamp,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, WikiWriteError::Conflict(_)));
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Nginx v2\n"
+        );
+
+        // 5. Hard link (nlink == 2) MUST be editable via atomic rename; other link keeps old content
+        let snapshot = root.join("snapshot_copy.md");
+        fs::hard_link(wiki.join("pages/etc/nginx.md"), &snapshot).unwrap();
+        let payload2 = local_wiki_read_for_edit(&wiki, Path::new("pages/etc/nginx.md")).unwrap();
+        local_wiki_write(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            b"# Nginx v3\n",
+            &payload2.stamp,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Nginx v3\n"
+        );
+        assert_eq!(
+            fs::read(&snapshot).unwrap(),
+            b"# Nginx v2\n",
+            "other hard link must retain old content after atomic replace"
+        );
+
+        // 6. Validation: >256 KiB and invalid UTF-8 rejected
+        let big = vec![b'a'; MAX_WIKI_BYTES + 1];
+        assert!(matches!(
+            validate_wiki_write_bytes(&big),
+            Err(WikiWriteError::TooLarge(_))
+        ));
+        assert!(matches!(
+            validate_wiki_write_bytes(&[0xff, 0xfe]),
+            Err(WikiWriteError::InvalidUtf8(_))
+        ));
+
+        // 7. Delete: stale stamp refused; valid stamp calls injected trash_fn and keeps empty parent dirs
+        let trashed: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let trash_shim = |p: &Path| {
+            trashed.lock().unwrap().push(p.to_path_buf());
+            fs::remove_file(p).map_err(|e| e.to_string())
+        };
+        let WikiStamp::Existing(stale_bytes) = stale_stamp else {
+            unreachable!()
+        };
+        assert!(matches!(
+            local_wiki_delete(
+                &wiki,
+                Path::new("pages/etc/nginx.md"),
+                &stale_bytes,
+                &trash_shim
+            ),
+            Err(WikiWriteError::Conflict(_))
+        ));
+        assert!(trashed.lock().unwrap().is_empty());
+
+        let payload3 = local_wiki_read_for_edit(&wiki, Path::new("pages/etc/nginx.md")).unwrap();
+        let WikiStamp::Existing(good_stamp) = payload3.stamp else {
+            unreachable!()
+        };
+        local_wiki_delete(
+            &wiki,
+            Path::new("pages/etc/nginx.md"),
+            &good_stamp,
+            &trash_shim,
+        )
+        .unwrap();
+        assert_eq!(trashed.lock().unwrap().len(), 1);
+        assert!(!wiki.join("pages/etc/nginx.md").exists());
+        assert!(
+            wiki.join("pages/etc").is_dir(),
+            "delete must NOT clean up empty parent folders"
+        );
+
+        // 8. Persistent draft survives without any TempDir drop
+        let (draft_dir, draft_file) = create_wiki_draft("etc-nginx", b"# Unsaved\n").unwrap();
+        assert!(draft_file.exists());
+        assert_eq!(fs::read(&draft_file).unwrap(), b"# Unsaved\n");
+        let _ = fs::remove_dir_all(&draft_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_wiki_shell_scripts_create_edit_delete_conflicts_and_guards() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::{Command, Stdio};
+
+        let host_os = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+            RemoteOs::Bsd
+        } else {
+            RemoteOs::Linux
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let wiki = root.join("wiki");
+
+        let run_sh = |script: Vec<u8>, stdin_bytes: Option<&[u8]>| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(String::from_utf8(script).unwrap())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if stdin_bytes.is_some() {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+            let mut child = cmd.spawn().unwrap();
+            if let Some(data) = stdin_bytes {
+                child.stdin.take().unwrap().write_all(data).unwrap();
+            }
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. Missing wiki_dir on server -> EXIT_WIKI_DIR_MISSING with admin install hint
+        let missing_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            5,
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        let out = run_sh(missing_cmd, Some(b"# Hi\n"));
+        assert_eq!(out.status.code(), Some(EXIT_WIKI_DIR_MISSING));
+        let err = parse_remote_write(out.status.code(), &out.stderr, &wiki).unwrap_err();
+        assert!(matches!(err, WikiWriteError::MissingWikiDir(_)));
+        assert!(err.message().contains("sudo install -d -m 2775 -g <group>"));
+
+        // 2. Create 0700 wiki_dir, write new page via stdin
+        fs::create_dir(&wiki).unwrap();
+        fs::set_permissions(&wiki, fs::Permissions::from_mode(0o700)).unwrap();
+        let create_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            b"# Remote v1\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        let out = run_sh(create_cmd, Some(b"# Remote v1\n"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "create failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Remote v1\n"
+        );
+
+        // 3. Second MustNotExist create -> EXIT_EXISTS
+        let dup_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            b"# Dup\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        let out = run_sh(dup_cmd, Some(b"# Dup\n"));
+        assert_eq!(out.status.code(), Some(EXIT_EXISTS));
+
+        // 4. Read for edit -> stamp + raw bytes, update with valid stamp, reject stale stamp
+        let read_cmd = remote_wiki_read_for_edit_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+        )
+        .unwrap();
+        let out = run_sh(read_cmd, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "read_for_edit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload =
+            parse_remote_read_for_edit(out.status.code(), &out.stdout, &out.stderr, &wiki).unwrap();
+        assert_eq!(payload.bytes, b"# Remote v1\n");
+
+        let edit_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            b"# Remote v2\n".len(),
+            &payload.stamp,
+        )
+        .unwrap();
+        let out = run_sh(edit_cmd, Some(b"# Remote v2\n"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "edit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Remote v2\n"
+        );
+
+        // Stale stamp -> EXIT_CHANGED
+        let stale_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            b"# Stale\n".len(),
+            &payload.stamp,
+        )
+        .unwrap();
+        let out = run_sh(stale_cmd, Some(b"# Stale\n"));
+        assert_eq!(out.status.code(), Some(EXIT_CHANGED));
+        assert_eq!(
+            fs::read(wiki.join("pages/etc/nginx.md")).unwrap(),
+            b"# Remote v2\n"
+        );
+
+        // 5. Hard link (nlink == 2) allowed via atomic mv; other link keeps old content
+        let hard = root.join("snap.md");
+        fs::hard_link(wiki.join("pages/etc/nginx.md"), &hard).unwrap();
+        let read2 = remote_wiki_read_for_edit_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+        )
+        .unwrap();
+        let out = run_sh(read2, None);
+        let payload2 =
+            parse_remote_read_for_edit(out.status.code(), &out.stdout, &out.stderr, &wiki).unwrap();
+        let edit2 = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            b"# Remote v3\n".len(),
+            &payload2.stamp,
+        )
+        .unwrap();
+        let out = run_sh(edit2, Some(b"# Remote v3\n"));
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(fs::read(&hard).unwrap(), b"# Remote v2\n");
+
+        // 6. Symlink below wiki_dir -> EXIT_SYMLINK
+        let outside = root.join("outside.md");
+        fs::write(&outside, "# Outside\n").unwrap();
+        symlink(&outside, wiki.join("pages/etc/link.md")).unwrap();
+        let sym_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/link.md"),
+            b"# Nope\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        assert_eq!(
+            run_sh(sym_cmd, Some(b"# Nope\n")).status.code(),
+            Some(EXIT_SYMLINK)
+        );
+
+        // 7. Target is a directory -> EXIT_IS_DIR (never mv into it!)
+        fs::create_dir(wiki.join("pages/etc/dirpage.md")).unwrap();
+        let dir_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/dirpage.md"),
+            b"# Nope\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        assert_eq!(
+            run_sh(dir_cmd, Some(b"# Nope\n")).status.code(),
+            Some(EXIT_IS_DIR)
+        );
+
+        // 8. World-writable wiki_dir (0777 / 1777) -> EXIT_WORLD_WRITABLE
+        let world_wiki = root.join("world_wiki");
+        fs::create_dir(&world_wiki).unwrap();
+        fs::set_permissions(&world_wiki, fs::Permissions::from_mode(0o1777)).unwrap();
+        let world_cmd = remote_wiki_write_cmd(
+            &host_os,
+            &remote_bytes(world_wiki.as_os_str()),
+            Path::new("index.md"),
+            b"# Nope\n".len(),
+            &WikiStamp::MustNotExist,
+        )
+        .unwrap();
+        assert_eq!(
+            run_sh(world_cmd, Some(b"# Nope\n")).status.code(),
+            Some(EXIT_WORLD_WRITABLE)
+        );
+
+        // 9. Delete: stale stamp -> EXIT_CHANGED; valid stamp -> deletes file, keeps empty parent dir
+        let WikiStamp::Existing(stale_s) = payload.stamp else {
+            unreachable!()
+        };
+        let del_stale = remote_wiki_delete_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            &stale_s,
+        )
+        .unwrap();
+        assert_eq!(run_sh(del_stale, None).status.code(), Some(EXIT_CHANGED));
+
+        let read3 = remote_wiki_read_for_edit_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+        )
+        .unwrap();
+        let out = run_sh(read3, None);
+        let payload3 =
+            parse_remote_read_for_edit(out.status.code(), &out.stdout, &out.stderr, &wiki).unwrap();
+        let WikiStamp::Existing(good_s) = payload3.stamp else {
+            unreachable!()
+        };
+        let del_ok = remote_wiki_delete_cmd(
+            &host_os,
+            &remote_bytes(wiki.as_os_str()),
+            Path::new("pages/etc/nginx.md"),
+            &good_s,
+        )
+        .unwrap();
+        assert_eq!(run_sh(del_ok, None).status.code(), Some(0));
+        assert!(!wiki.join("pages/etc/nginx.md").exists());
+        assert!(wiki.join("pages/etc").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs throwaway docker containers with real users on dash and busybox sh"]
+    fn docker_two_real_users_dash_and_busybox_sh() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let cases = [
+            (
+                "debian:bookworm-slim",
+                "/bin/dash",
+                "groupadd ops && useradd -m -G ops alice && useradd -m -G ops bob && useradd -m mallory",
+            ),
+            (
+                "alpine:3.21",
+                "/bin/sh",
+                "addgroup ops && adduser -D alice && addgroup alice ops && adduser -D bob && addgroup bob ops && adduser -D mallory",
+            ),
+        ];
+
+        for (image, shell, user_setup) in cases {
+            // Start one throwaway container per shell and run all commands inside it.
+            let cid_out = Command::new("docker")
+                .args(["run", "-d", "--rm", image, "sleep", "120"])
+                .output()
+                .expect("docker run failed");
+            assert!(
+                cid_out.status.success(),
+                "docker run {image} failed: {}",
+                String::from_utf8_lossy(&cid_out.stderr)
+            );
+            let cid = String::from_utf8(cid_out.stdout)
+                .unwrap()
+                .trim()
+                .to_string();
+
+            struct KillContainer(String);
+            impl Drop for KillContainer {
+                fn drop(&mut self) {
+                    let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+                }
+            }
+            let _cleanup = KillContainer(cid.clone());
+
+            let exec_root = |cmd_str: &str| {
+                let out = Command::new("docker")
+                    .args(["exec", &cid, shell, "-c", cmd_str])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "[{image}] setup failed: {}\nstderr={}",
+                    cmd_str,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out
+            };
+
+            exec_root(user_setup);
+            exec_root(
+                "mkdir -p /srv/w2775 /srv/w2770 /srv/w1775 /srv/w1777 && \
+                 chown root:ops /srv/w2775 /srv/w2770 /srv/w1775 /srv/w1777 && \
+                 chmod 2775 /srv/w2775 && chmod 2770 /srv/w2770 && \
+                 chmod 1775 /srv/w1775 && chmod 1777 /srv/w1777",
+            );
+
+            let exec_as = |user: &str, script: Vec<u8>, stdin_bytes: Option<&[u8]>| {
+                let mut cmd = Command::new("docker");
+                cmd.args([
+                    "exec",
+                    "-i",
+                    "-u",
+                    user,
+                    &cid,
+                    shell,
+                    "-c",
+                    &String::from_utf8(script).unwrap(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                if stdin_bytes.is_some() {
+                    cmd.stdin(Stdio::piped());
+                } else {
+                    cmd.stdin(Stdio::null());
+                }
+                let mut child = cmd.spawn().unwrap();
+                if let Some(data) = stdin_bytes {
+                    child.stdin.take().unwrap().write_all(data).unwrap();
+                }
+                child.wait_with_output().unwrap()
+            };
+
+            // --- 1. 2775 shared dir ---
+            let w2775 = b"/srv/w2775";
+            let p_nginx = Path::new("pages/etc/nginx.md");
+            let c1 = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2775,
+                p_nginx,
+                b"# Alice v1\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("alice", c1, Some(b"# Alice v1\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 2775 alice create failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let st = exec_root("stat -c '%a %G' /srv/w2775/pages/etc/nginx.md");
+            assert_eq!(
+                String::from_utf8_lossy(&st.stdout).trim(),
+                "664 ops",
+                "[{image}] 2775 new file must be 664 ops"
+            );
+
+            // bob reads and edits alice's page -> succeeds, preserves 664 ops
+            let r_bob = remote_wiki_read_for_edit_cmd(&RemoteOs::Linux, w2775, p_nginx).unwrap();
+            let o = exec_as("bob", r_bob, None);
+            assert_eq!(o.status.code(), Some(0), "[{image}] 2775 bob read failed");
+            let payload = parse_remote_read_for_edit(
+                o.status.code(),
+                &o.stdout,
+                &o.stderr,
+                Path::new("/srv/w2775"),
+            )
+            .unwrap();
+            let e_bob = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2775,
+                p_nginx,
+                b"# Bob v2\n".len(),
+                &payload.stamp,
+            )
+            .unwrap();
+            let o = exec_as("bob", e_bob, Some(b"# Bob v2\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 2775 bob edit failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let st = exec_root("stat -c '%a %U:%G' /srv/w2775/pages/etc/nginx.md");
+            assert_eq!(String::from_utf8_lossy(&st.stdout).trim(), "664 bob:ops");
+
+            // mallory (outside ops) refused with EXIT_DIR_NOT_ALLOWED (30)
+            let c_mal = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2775,
+                Path::new("pages/etc/mal.md"),
+                b"# Mal\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("mallory", c_mal, Some(b"# Mal\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(EXIT_DIR_NOT_ALLOWED),
+                "[{image}] 2775 mallory must get EXIT_DIR_NOT_ALLOWED"
+            );
+
+            // root edits bob's page -> preserves bob:ops ownership!
+            let r_root = remote_wiki_read_for_edit_cmd(&RemoteOs::Linux, w2775, p_nginx).unwrap();
+            let o = exec_as("root", r_root, None);
+            let p_root = parse_remote_read_for_edit(
+                o.status.code(),
+                &o.stdout,
+                &o.stderr,
+                Path::new("/srv/w2775"),
+            )
+            .unwrap();
+            let e_root = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2775,
+                p_nginx,
+                b"# Root v3\n".len(),
+                &p_root.stamp,
+            )
+            .unwrap();
+            let o = exec_as("root", e_root, Some(b"# Root v3\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 2775 root edit failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let st = exec_root("stat -c '%a %U:%G' /srv/w2775/pages/etc/nginx.md");
+            assert_eq!(
+                String::from_utf8_lossy(&st.stdout).trim(),
+                "664 bob:ops",
+                "[{image}] root edit must keep bob:ops owner & group"
+            );
+
+            // root creates a new page -> gets folder group ops
+            let c_root = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2775,
+                Path::new("pages/etc/rootnew.md"),
+                b"# RootNew\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("root", c_root, Some(b"# RootNew\n"));
+            assert_eq!(o.status.code(), Some(0));
+            let st = exec_root("stat -c '%a %G' /srv/w2775/pages/etc/rootnew.md");
+            assert_eq!(String::from_utf8_lossy(&st.stdout).trim(), "664 ops");
+
+            // alice deletes bob's page with fresh stamp -> succeeds
+            let r_al = remote_wiki_read_for_edit_cmd(&RemoteOs::Linux, w2775, p_nginx).unwrap();
+            let o = exec_as("alice", r_al, None);
+            let p_al = parse_remote_read_for_edit(
+                o.status.code(),
+                &o.stdout,
+                &o.stderr,
+                Path::new("/srv/w2775"),
+            )
+            .unwrap();
+            let WikiStamp::Existing(st_al) = p_al.stamp else {
+                unreachable!()
+            };
+            let d_al = remote_wiki_delete_cmd(&RemoteOs::Linux, w2775, p_nginx, &st_al).unwrap();
+            let o = exec_as("alice", d_al, None);
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 2775 alice delete failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+
+            // --- 2. 2770 group-only dir ---
+            let w2770 = b"/srv/w2770";
+            let p_cfg = Path::new("pages/app/cfg.md");
+            let c2 = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2770,
+                p_cfg,
+                b"# Private\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("alice", c2, Some(b"# Private\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 2770 alice create failed"
+            );
+            let st = exec_root("stat -c '%a %G' /srv/w2770/pages/app/cfg.md");
+            assert_eq!(
+                String::from_utf8_lossy(&st.stdout).trim(),
+                "660 ops",
+                "[{image}] 2770 new file must be 660 ops"
+            );
+            let c_mal2 = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w2770,
+                Path::new("pages/app/mal.md"),
+                b"# Mal\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("mallory", c_mal2, Some(b"# Mal\n"));
+            assert!(
+                matches!(
+                    o.status.code(),
+                    Some(EXIT_DENIED) | Some(EXIT_DIR_NOT_ALLOWED)
+                ),
+                "[{image}] 2770 mallory must be denied, got {:?}",
+                o.status.code()
+            );
+
+            // --- 3. 1775 sticky dir ---
+            let w1775 = b"/srv/w1775";
+            let c_al_st = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w1775,
+                Path::new("index.md"),
+                b"# StickyAlice\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("alice", c_al_st, Some(b"# StickyAlice\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "[{image}] 1775 alice create failed"
+            );
+
+            let r_st =
+                remote_wiki_read_for_edit_cmd(&RemoteOs::Linux, w1775, Path::new("index.md"))
+                    .unwrap();
+            let o = exec_as("bob", r_st, None);
+            let p_st = parse_remote_read_for_edit(
+                o.status.code(),
+                &o.stdout,
+                &o.stderr,
+                Path::new("/srv/w1775"),
+            )
+            .unwrap();
+            let e_bob_st = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w1775,
+                Path::new("index.md"),
+                b"# BobTry\n".len(),
+                &p_st.stamp,
+            )
+            .unwrap();
+            let o = exec_as("bob", e_bob_st, Some(b"# BobTry\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(EXIT_STICKY_OTHER_OWNER),
+                "[{image}] 1775 bob edit of alice's page must return EXIT_STICKY_OTHER_OWNER"
+            );
+            let WikiStamp::Existing(st_bytes) = p_st.stamp else {
+                unreachable!()
+            };
+            let d_bob_st =
+                remote_wiki_delete_cmd(&RemoteOs::Linux, w1775, Path::new("index.md"), &st_bytes)
+                    .unwrap();
+            let o = exec_as("bob", d_bob_st, None);
+            assert_eq!(
+                o.status.code(),
+                Some(EXIT_STICKY_OTHER_OWNER),
+                "[{image}] 1775 bob delete of alice's page must return EXIT_STICKY_OTHER_OWNER"
+            );
+
+            // --- 4. 1777 world-writable dir ---
+            let w1777 = b"/srv/w1777";
+            let c_world = remote_wiki_write_cmd(
+                &RemoteOs::Linux,
+                w1777,
+                Path::new("index.md"),
+                b"# World\n".len(),
+                &WikiStamp::MustNotExist,
+            )
+            .unwrap();
+            let o = exec_as("alice", c_world, Some(b"# World\n"));
+            assert_eq!(
+                o.status.code(),
+                Some(EXIT_WORLD_WRITABLE),
+                "[{image}] 1777 must return EXIT_WORLD_WRITABLE"
+            );
+            eprintln!("Docker two-user test PASSED on {image} ({shell})!");
+        }
     }
 }
