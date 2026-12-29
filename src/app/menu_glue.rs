@@ -266,6 +266,9 @@ impl App {
     }
 
     pub(super) fn handle_menu_key(&mut self, key: KeyEvent) {
+        if self.theme_list_key(key) {
+            return;
+        }
         if self.sort_menu_letter(&key) {
             return;
         }
@@ -512,6 +515,7 @@ impl App {
                 self.menu = None;
                 if let Some(n) = names.get(i) {
                     self.commit_theme(n);
+                    self.theme_chosen = Some((self.mono)());
                 } else if i == names.len() {
                     self.import_theme_from_clipboard();
                 }

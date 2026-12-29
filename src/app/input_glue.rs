@@ -301,6 +301,9 @@ impl App {
     }
 
     pub(super) fn handle_key_inner(&mut self, key: KeyEvent) {
+        if self.rest_of_theme(key) {
+            return;
+        }
         if key.kind == KeyEventKind::Release {
             return;
         }

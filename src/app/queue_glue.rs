@@ -142,6 +142,12 @@ impl App {
                 Some(crate::i18n::t("오류: 대상 폴더 없음", "Error: target folder missing").into());
             return;
         }
+        // asked again here: the dialog's answer comes later than the menu
+        let sftp = |p: &Panel| p.location.session().is_some_and(|s| s.is_sftp());
+        if self.panels.iter().any(sftp) {
+            self.status = Some(crate::sftp_panel::not_yet_msg().into());
+            return;
+        }
         if let Location::Archive(sess) = self.active_panel().location.clone() {
             self.start_extract(sess, &sources, input);
             return;

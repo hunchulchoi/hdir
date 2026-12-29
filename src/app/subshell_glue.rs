@@ -215,6 +215,10 @@ impl App {
         }
         let cwd = panel.cwd.clone();
         match &remote {
+            Some(s) if s.is_sftp() => {
+                self.status = Some(crate::session::no_sh_msg().into());
+                return;
+            }
             Some(_) => {}
             None => {
                 if let Err(why) = crate::platform::plain_only(&cwd) {

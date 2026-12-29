@@ -457,8 +457,10 @@ fn packages_no_change_starts_without_the_answer() {
 fn packages_u_asks_with_the_command_and_yes_runs_it_on_the_terminal() {
     with_lang(Lang::Ko, || {
         let (fake, shell, t, mut app) = changing();
+        assert_eq!(app.restart_loses(), None);
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.packages.as_ref().unwrap().selected_count(), 1);
+        assert_eq!(app.restart_loses(), Some("고른 패키지가 있어"));
         ask(&mut app, 'u');
         let text = draw_text(&mut app, 80, 24);
         for part in [

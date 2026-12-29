@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::preview::Preview;
 
 #[cfg(windows)]
-mod job;
+pub(crate) mod job;
 #[cfg(all(test, windows))]
 mod job_tests;
 

@@ -253,6 +253,8 @@ pub enum PendingAction {
     },
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// The window a theme is pasted into, with what has come so far.
+    ThemePaste(Box<theme_paste_glue::ThemePaste>),
     /// The panel shell and what runs in it are ended.
     EndShell,
     /// The cleanup view: these go to the trash, each checked again first.
@@ -595,6 +597,8 @@ enum ConnectMsg {
         result: Result<ConnectDone, String>,
         /// Said with the connection: it shares nothing, and why.
         note: Option<String>,
+        /// A failure came after the login had gone through.
+        logged_in: bool,
     },
 }
 
@@ -1624,9 +1628,10 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
-    /// Import a Windows Terminal JSON theme from the clipboard and apply it.
+    /// Import a Windows Terminal JSON theme and apply it.
     ThemeImport {
         mode: Mode,
+        pasted: bool,
     },
     TrashList {
         panel: usize,
@@ -1680,7 +1685,7 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
-    ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
+    ThemeImported(Result<(Vec<crate::theme::Theme>, String), theme_paste_glue::NoTheme>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
     TrashRestore(RestoreResult, usize, TrashListing),
@@ -1943,6 +1948,9 @@ pub struct App {
     side_closer: Option<HeldAnswer>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
+    /// When an Enter chose a theme of the list, until the next key (see
+    /// `app/theme_paste_glue.rs`).
+    theme_chosen: Option<Instant>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
     /// Workers on the failure log alive, also of closed windows.
@@ -2324,6 +2332,8 @@ pub struct App {
     offline_offer: offline_offer_glue::OfflineOffer,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
+    /// The version whose update started this process, until it was said.
+    updated_from: Option<crate::update::Version>,
     /// Commands on packages for the terminal (HDIR-340).
     pending_packages: Option<packages_glue::PackagesJob>,
     /// The last dropped key of a paste into the package search.
@@ -2847,6 +2857,7 @@ impl App {
             held_no: None,
             side_closer: None,
             hangul_notice: None,
+            theme_chosen: None,
             fail_box: Default::default(),
             esc_spares_filter: false,
             key_down: None,
@@ -3037,6 +3048,7 @@ impl App {
             update: None,
             offline_offer: Default::default(),
             pending_update: None,
+            updated_from: None,
             pending_packages: None,
             packages_pasted: None,
             packages_last_key: None,
@@ -3648,6 +3660,7 @@ mod follow_glue;
 mod gather_glue;
 mod git_glue;
 mod git_write_glue;
+mod go_on_glue;
 mod goto_glue;
 mod hangul_glue;
 mod hint_glue;
@@ -3694,6 +3707,7 @@ mod subshell_glue;
 mod sudo_delete_glue;
 mod sudoedit_glue;
 mod sysmon_glue;
+mod theme_paste_glue;
 mod tick_glue;
 mod toolwin_glue;
 mod trash_view_glue;

@@ -354,6 +354,7 @@ mod update_tests;
 
 #[path = "sevenz_egg_tests.rs"]
 mod sevenz_egg_tests;
+mod theme_paste_tests;
 #[path = "unpack_tests.rs"]
 mod unpack_app;
 
@@ -1295,3 +1296,6 @@ fn counting_runner(app: &mut App) -> Log2 {
 }
 
 type Log2 = Arc<Mutex<Vec<String>>>;
+
+#[path = "sftp_tests.rs"]
+mod sftp_panels;

@@ -424,6 +424,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "mdir",
         "mdir-red",
         "mdir-green",
+        "mdir-blue",
         "dark",
         "light",
         "dracula",
@@ -1161,6 +1162,14 @@ mod tests {
             (m.fg, m.bg, m.border),
             (Color::Red, Color::Indexed(17), Color::Reset)
         );
+    }
+
+    #[test]
+    fn every_builtin_can_be_chosen_in_the_list() {
+        let names = BUILTINS.iter().chain(BUILTINS_WT.iter()).map(|b| b.0);
+        for name in names {
+            assert!(builtin_names().contains(&name), "{name}");
+        }
     }
 
     #[test]

@@ -164,7 +164,7 @@ pub(super) fn or_not_run<T>(came: Option<Result<T, String>>) -> Result<T, String
 
 impl App {
     /// The programs run on the terminal hdir itself has.
-    fn hands(&self) -> Hands {
+    pub(super) fn hands(&self) -> Hands {
         Hands {
             launcher: Arc::clone(&self.launcher),
             cmd: Arc::clone(&self.cmd),

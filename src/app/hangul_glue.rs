@@ -167,7 +167,7 @@ impl App {
             return false;
         }
         if let Some((dlg, _)) = &self.dialog {
-            return !matches!(dlg, Dialog::Input { .. });
+            return !matches!(dlg, Dialog::Input { .. }) && !self.theme_paste_is_open();
         }
         // the job window reads its own letters as typed
         if (self.jobwin.is_open() || self.quit_block.is_open())
