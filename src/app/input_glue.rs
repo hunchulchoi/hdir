@@ -45,6 +45,10 @@ impl App {
     }
 
     fn take_event(&mut self, event: Event) -> bool {
+        // (also a key for the program in the box, or one that is let go)
+        if let Event::Key(key) = &event {
+            self.note_key_down(key);
+        }
         if let Some(changed) = self.box_event(&event) {
             return changed;
         }
@@ -62,7 +66,7 @@ impl App {
                 if self.dialog.is_some() && !moves {
                     self.forget_places();
                 }
-                self.handle_key(key);
+                self.handle_noted_key(key);
                 true
             }
             // (nothing else is done with these, but they are the user's)
@@ -87,7 +91,6 @@ impl App {
             }
             // a key let go is activity too: a red question counts it
             Event::Key(key) => {
-                self.note_key_down(&key);
                 self.window_key_released(key.code);
                 self.plugin_key_released(key.code);
                 self.note_release();
@@ -107,9 +110,14 @@ impl App {
         }
     }
 
+    /// A key that did not come as an event: a button stands for it.
     pub fn handle_key(&mut self, key: KeyEvent) {
-        let mut let_go = false;
         self.note_key_down(&key);
+        self.handle_noted_key(key);
+    }
+
+    fn handle_noted_key(&mut self, key: KeyEvent) {
+        let mut let_go = false;
         if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
             self.last_input = Some((self.mono)());
             if key.code != KeyCode::Esc {

@@ -206,6 +206,47 @@ fn a_key_from_before_or_after_is_not_the_others() {
     until(&mut app, |a| a.panels[0].cwd != cwd);
 }
 
+/// Where a repeat comes as a press (iTerm): the Esc that ended a program in
+/// the box, still held, is not for the files too (HDIR-493).
+#[test]
+fn an_esc_for_the_program_in_the_box_is_not_for_the_files_too() {
+    use super::job_window::advance;
+    let (_tmp, mut app, starts) = app_of(80, 24);
+    app.ask_guard = Duration::from_millis(400);
+    app.panels[0].set_filter("a");
+    // the last key of the box, and whether the next Esc may be that one
+    for (last, spares) in [(KeyCode::Esc, true), (KeyCode::Char(' '), false)] {
+        advance(5_000);
+        let n = starts.lock().unwrap().len();
+        let seen = command(&mut app, &starts, "less x");
+        assert_eq!(starts.lock().unwrap().len(), n + 1);
+        hit(&mut app, KeyCode::Esc);
+        assert_eq!(seen.take_sent(), "\x1b");
+        seen.exits(0);
+        until(&mut app, |a| a.box_waits_for_a_key());
+        draw_text(&mut app, 80, 24);
+        advance(100);
+        hit(&mut app, last);
+        until(&mut app, |a| {
+            !a.box_is_open() && a.panels.iter().all(|p| p.loading.is_none())
+        });
+        assert!(app.panels[0].filter().is_some());
+        assert_eq!(app.key_cleared, spares, "a list is left by a new Esc only");
+        advance(100);
+        hit(&mut app, KeyCode::Esc);
+        assert_eq!(app.panels[0].filter().is_some(), spares, "{last:?}");
+    }
+    // let go in between, it is a new one
+    app.panels[0].set_filter("a");
+    advance(100);
+    hit(&mut app, KeyCode::Esc);
+    let none = KeyModifiers::NONE;
+    assert!(app.panels[0].filter().is_some());
+    hit_as(&mut app, KeyCode::Esc, none, KeyEventKind::Release);
+    hit(&mut app, KeyCode::Esc);
+    assert_eq!(app.panels[0].filter(), None);
+}
+
 #[test]
 fn there_is_one_box_and_what_is_queued_waits_for_it() {
     let (_tmp, mut app, starts) = app_of(80, 24);

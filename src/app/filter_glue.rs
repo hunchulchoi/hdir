@@ -323,6 +323,11 @@ impl App {
         let plain = panel.filter().is_none() && panel.sort == Default::default();
         if plain
             || self.over_the_files()
+            || self.jobwin.is_open()
+            || self.quit_block.is_open()
+            || self.fail_box_visible()
+            || self.work_box.is_some()
+            || self.hangul_notice.is_some()
             || self.drop_is_checked()
             || self.follow_takes_keys()
             || self.tool_window().is_some()

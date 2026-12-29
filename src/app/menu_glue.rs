@@ -257,7 +257,8 @@ impl App {
                 self.apply_sort(crate::panel::Sort { key, reverse: true });
             }
             Some(&(_, key)) => self.sort_by(key),
-            None if c == 'x' => self.apply_sort(Default::default()),
+            // (Caps Lock may be on)
+            None if c.eq_ignore_ascii_case(&'x') => self.apply_sort(Default::default()),
             None => return false,
         }
         self.menu = None;

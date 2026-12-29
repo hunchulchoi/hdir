@@ -70,6 +70,8 @@ fn a_capital_in_the_sort_menu_is_the_other_way_round() {
             (small, (key, small == 'n')),
             (c, (key, true)),
             ('x', (Name, false)),
+            (c, (key, true)),
+            ('X', (Name, false)),
         ] {
             press_mods(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
             press(&mut app, KeyCode::Char(letter));
@@ -430,4 +432,16 @@ fn no_key_is_named_while_the_keys_are_for_something_else() {
     app.panel_action(Action::FailureLog);
     assert!(app.faillog_takes_keys());
     assert_eq!(named(&app), (false, false), "the failure log");
+    app.faillog = None;
+    assert_eq!(named(&app), (true, true));
+    // the boxes over the panels, which Esc closes first
+    app.tell_failure(crate::fail_box::Failure::new("a", "b", Vec::new()));
+    assert!(app.fail_box_visible());
+    assert_eq!(named(&app), (false, false), "a failure is told");
+    app.fail_box.clear();
+    assert_eq!(named(&app), (true, true));
+    app.refuse_update();
+    assert_eq!(named(&app), (false, false), "what the update waits for");
+    app.quit_block = Default::default();
+    assert_eq!(named(&app), (true, true));
 }
