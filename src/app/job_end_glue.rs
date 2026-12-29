@@ -309,6 +309,9 @@ impl App {
         if matches!(job.kind, JobKind::Delete | JobKind::Move) {
             self.follow_removed(host.as_deref(), &paths);
         }
+        if job.kind == JobKind::Delete && host.is_none() {
+            self.look_for_gone_favorites(&paths, false);
+        }
         // only what did arrive, and only on this computer
         if job.kind == JobKind::Move && host.is_none() {
             self.follow_favorites(report.moved.clone());

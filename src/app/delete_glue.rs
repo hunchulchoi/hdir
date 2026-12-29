@@ -171,12 +171,18 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let msg = dialog::name_list(names);
+        let mut msg = dialog::name_list(names);
         self.status = None;
-        self.dialog = Some((
-            Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg).reflow(),
-            PendingAction::Trash { paths },
-        ));
+        let title = crate::i18n::t("휴지통으로 이동", "Move to trash");
+        let ask = match self.favorite_warning(&paths) {
+            // red; the keys are those of the usual question
+            Some(warning) => {
+                msg.insert(0, warning);
+                Dialog::danger(title, msg)
+            }
+            None => Dialog::confirm(title, msg),
+        };
+        self.dialog = Some((ask.reflow(), PendingAction::Trash { paths }));
     }
 
     /// Shift+F8: ask, in red, before deleting the selection (or the cursor
@@ -241,6 +247,11 @@ impl App {
             message[0] = unasked.first;
             // (last: the first to go where the screen is low)
             message.extend(unasked.cause);
+        }
+        let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+        // (after the total: a low screen drops lines from the end)
+        if let Some(warning) = self.favorite_warning(&paths) {
+            message.insert(1, warning);
         }
         self.start_perm_records(&targets, listed);
         self.status = Some(perm_checking_msg());

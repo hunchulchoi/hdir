@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::favsync::{Change, FavSync, Kept, Moves, Synced};
-use crate::places::{Follow, Hotlist};
+use crate::places::{Follow, Hotlist, Under};
 
 /// Work for the one thread that reads and writes the favorites file.
 pub(super) enum FavJob {
@@ -62,6 +62,10 @@ fn kept_note(kept: Kept) -> String {
         }
     }
 }
+
+/// How many favorites a delete question names, and how wide each name is.
+const WARNED_NAMES: usize = 3;
+const WARNED_NAME_W: usize = 24;
 
 /// A favorites dialog holds the paths it was asked about: they follow too.
 fn follow_asked(action: &mut PendingAction, follow: &Follow) {
@@ -271,6 +275,96 @@ impl App {
         }
     }
 
+    /// The line a delete question gets when some of the local `targets` are
+    /// favorites or hold some.
+    pub(super) fn favorite_warning(&self, targets: &[PathBuf]) -> Option<String> {
+        let within = self.favorites.entries_within(&Under::new(targets));
+        let n = within.len();
+        if n == 0 {
+            return None;
+        }
+        let mut names: Vec<String> = within
+            .iter()
+            .take(WARNED_NAMES)
+            .map(|(e, path)| {
+                let folder = path.file_name().unwrap_or(path.as_os_str());
+                let folder = folder.to_string_lossy();
+                crate::dialog::middle(e.label().unwrap_or(&folder), WARNED_NAME_W)
+            })
+            .collect();
+        if n > WARNED_NAMES {
+            names.push("…".into());
+        }
+        let names = names.join(", ");
+        Some(match n {
+            1 => crate::tr!(
+                "즐겨찾기 {n}개가 이 안에 있음: {names} — 지우면 즐겨찾기에서도 뺌",
+                "{n} favorite is in it: {names} — it is removed from the favorites too"
+            ),
+            _ => crate::tr!(
+                "즐겨찾기 {n}개가 이 안에 있음: {names} — 지우면 즐겨찾기에서도 뺌",
+                "{n} favorites are in it: {names} — they are removed from the favorites too"
+            ),
+        })
+    }
+
+    /// A delete of the local `targets` is over (`trash`: a move to the
+    /// trash): have a worker look which favorites in them are gone.
+    pub(super) fn look_for_gone_favorites(&mut self, targets: &[PathBuf], trash: bool) {
+        let paths = self.favorites.paths_within(&Under::new(targets));
+        if paths.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let gone = |p: &PathBuf| {
+                let seen = std::fs::symlink_metadata(crate::platform::exact(p));
+                seen.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            };
+            let _ = tx.send(paths.into_iter().filter(gone).collect());
+        });
+        self.fav_gone.push((rx, trash));
+    }
+
+    /// Take in what those workers found.
+    fn tick_gone_favorites(&mut self) -> bool {
+        let mut changed = false;
+        for (rx, trash) in std::mem::take(&mut self.fav_gone) {
+            match rx.try_recv() {
+                Ok(gone) => changed |= self.forget_favorites(&gone, trash),
+                Err(TryRecvError::Empty) => self.fav_gone.push((rx, trash)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        changed
+    }
+
+    /// Take out the favorites on the folders `gone`, and save.
+    fn forget_favorites(&mut self, gone: &[PathBuf], trash: bool) -> bool {
+        let old = self.favorites.clone();
+        if !self.favorites.remove_within(&Under::new(gone)) {
+            return false;
+        }
+        if self.dialog.is_none() {
+            self.refresh_favorites_menu(&old);
+        } else {
+            self.fav_stale.get_or_insert(old);
+        }
+        self.refresh_tree_places();
+        self.save_favorites();
+        if trash {
+            let note = crate::i18n::t(
+                "휴지통에서 되살려도 즐겨찾기는 돌아오지 않음",
+                "restoring from the trash does not bring the favorites back",
+            );
+            self.status = Some(match self.status.take() {
+                Some(status) => format!("{status} · {note}"),
+                None => note.to_string(),
+            });
+        }
+        true
+    }
+
     /// Another hdir may have changed the file: have it looked at.
     pub(super) fn check_favorites(&mut self) {
         if self.favorites_unread() {
@@ -291,7 +385,7 @@ impl App {
     /// entries, except the list itself, which is drawn again.
     pub(super) fn tick_favorites(&mut self) -> bool {
         // a list that was left as it was under a dialog
-        let mut redrawn = false;
+        let mut redrawn = self.tick_gone_favorites();
         if self.dialog.is_none()
             && let Some(old) = self.fav_stale.take()
         {
@@ -358,6 +452,12 @@ impl App {
         let start = std::time::Instant::now();
         if !self.wait_for_file(start + max, start_glue::Start::favorites_held) {
             return false;
+        }
+        // a delete that has only just ended
+        for (rx, trash) in std::mem::take(&mut self.fav_gone) {
+            if let Ok(gone) = rx.recv_timeout(max.saturating_sub(start.elapsed())) {
+                self.forget_favorites(&gone, trash);
+            }
         }
         loop {
             while self.fav_pending.load(Ordering::SeqCst) > 0 {

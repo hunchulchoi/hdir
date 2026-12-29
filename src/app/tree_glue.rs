@@ -46,15 +46,7 @@ impl App {
         self.tree_note = None;
         let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
         self.track_history();
-        // the folder it opens on is already highlighted in the tree
-        let here = self.active_panel().cwd.clone();
-        let recent: Vec<PathBuf> = self
-            .history
-            .paths()
-            .into_iter()
-            .filter(|p| !crate::platform::same_dir(p, &here))
-            .take(TREE_RECENT)
-            .collect();
+        let recent = self.tree_recent();
         let [favorites, history] = self.tree_place_keys();
         tree.set_place_keys(favorites, history);
         tree.set_places(&self.favorites.places(), &recent);
@@ -62,6 +54,25 @@ impl App {
         self.tree = Some(tree);
         self.read_tree(wanted);
         self.check_favorites();
+    }
+
+    /// The recent folders above the tree: not the one the panel is in, which
+    /// is already highlighted in the tree.
+    fn tree_recent(&self) -> Vec<PathBuf> {
+        let here = &self.panels[self.active].cwd;
+        let paths = self.history.paths().into_iter();
+        paths
+            .filter(|p| !crate::platform::same_dir(p, here))
+            .take(TREE_RECENT)
+            .collect()
+    }
+
+    /// The favorites changed under an open tree: list them again.
+    pub(super) fn refresh_tree_places(&mut self) {
+        let recent = self.tree_recent();
+        if let Some(tree) = self.tree.as_mut() {
+            tree.set_places(&self.favorites.places(), &recent);
+        }
     }
 
     /// Queue these tree folders; at most [`TREE_READERS`] are read at

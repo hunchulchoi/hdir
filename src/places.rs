@@ -1,7 +1,7 @@
 //! Favorite folders (kept in `favorites.toml`) and the folders visited in
 //! this run (most recent first).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -49,6 +49,21 @@ impl Follow {
             }
             HotEntry::Separator => {}
         }
+    }
+}
+
+/// Folders that are being (or have been) deleted, matched as [`Follow`]
+/// matches moved ones: a path is under them when it is one of them or lies
+/// below one (whole path components).
+pub struct Under(HashSet<PathBuf>);
+
+impl Under {
+    pub fn new(folders: &[PathBuf]) -> Self {
+        Self(folders.iter().map(|p| shown_path(p)).collect())
+    }
+
+    pub fn holds(&self, path: &Path) -> bool {
+        shown_path(path).ancestors().any(|a| self.0.contains(a))
     }
 }
 
@@ -135,6 +150,13 @@ impl HotEntry {
             HotEntry::Pair { left, right, .. } => Some((left, right)),
             _ => None,
         }
+    }
+
+    /// The folder, or both of a pair.
+    fn sides(&self) -> impl Iterator<Item = &Path> {
+        let pair = self.pair_paths();
+        let sides = [self.path(), pair.map(|p| p.0), pair.map(|p| p.1)];
+        sides.into_iter().flatten()
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -393,6 +415,33 @@ impl Hotlist {
             return false;
         }
         *self = Self::from_entries(entries);
+        true
+    }
+
+    /// The entries with a folder in `under`, each with the first such side.
+    pub fn entries_within(&self, under: &Under) -> Vec<(&HotEntry, &Path)> {
+        self.entries
+            .iter()
+            .filter_map(|e| Some((e, e.sides().find(|p| under.holds(p))?)))
+            .collect()
+    }
+
+    /// Every folder of an entry that is in `under`.
+    pub fn paths_within(&self, under: &Under) -> Vec<PathBuf> {
+        let sides = self.entries.iter().flat_map(HotEntry::sides);
+        let within = sides.filter(|p| under.holds(p));
+        within.map(Path::to_path_buf).collect()
+    }
+
+    /// Remove the entries with a folder in `under`; `true` when there were.
+    pub fn remove_within(&mut self, under: &Under) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| !e.sides().any(|p| under.holds(p)));
+        if self.entries.len() == before {
+            return false;
+        }
+        self.marks = Default::default();
+        self.normalize(0);
         true
     }
 
@@ -870,6 +919,60 @@ mod tests {
             follow.path(&mut p);
             assert_eq!(p, Path::new(to), "{from}");
         }
+    }
+
+    fn under(folders: &[&str]) -> Under {
+        Under::new(&folders.iter().map(PathBuf::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_favorite_is_in_a_deleted_folder_by_whole_names_only() {
+        let u = under(&["/a/b", "/x/새 '곳'"]);
+        for p in [
+            "/a/b",
+            "/a/b/",
+            "/a/b/c",
+            "/a/b/c/한 글",
+            "/x/새 '곳'/\"q\"",
+        ] {
+            assert!(u.holds(Path::new(p)), "{p}");
+        }
+        for p in ["/a/bc", "/a/b-2/c", "/a", "/", "/a/B", "/z/a/b"] {
+            assert!(!u.holds(Path::new(p)), "{p}");
+        }
+        assert!(under(&["/a/b/"]).holds(Path::new("/a/b")));
+        assert!(!under(&[]).holds(Path::new("/a")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_spelling_is_the_same_folder() {
+        assert!(under(&[r"\\?\C:\a"]).holds(Path::new(r"C:\a\b")));
+        assert!(under(&[r"C:\a"]).holds(Path::new(r"\\?\C:\a\b")));
+    }
+
+    #[test]
+    fn removing_what_is_in_a_folder_takes_pairs_with_one_side_in_it() {
+        let mut l = list(vec![
+            dir("/a/b"),
+            HotEntry::Separator,
+            HotEntry::pair("/q", "/a/b/c", None),
+            HotEntry::Separator,
+            dir("/a/bc"),
+            HotEntry::pair("/q", "/r", None),
+        ]);
+        let u = under(&["/a/b"]);
+        assert_eq!(
+            l.paths_within(&u),
+            ["/a/b", "/a/b/c"].map(PathBuf::from).to_vec()
+        );
+        let sides: Vec<&Path> = l.entries_within(&u).iter().map(|x| x.1).collect();
+        assert_eq!(sides, [Path::new("/a/b"), Path::new("/a/b/c")]);
+        assert!(l.marks().contains(Path::new("/a/b")));
+        assert!(l.remove_within(&u));
+        assert_eq!(paths(&l), ["/a/bc", "/q+/r"]);
+        assert!(!l.marks().contains(Path::new("/a/b")), "the marks follow");
+        assert!(!l.remove_within(&u), "nothing left there");
     }
 
     fn labeled(p: &str, l: &str) -> HotEntry {

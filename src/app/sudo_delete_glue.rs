@@ -158,6 +158,8 @@ impl App {
                 .to_string(),
             );
         }
+        let paths: Vec<PathBuf> = targets.iter().map(|x| x.path.clone()).collect();
+        lines.extend(self.favorite_warning(&paths));
         let first = lines.len();
         lines.extend(
             targets
@@ -202,6 +204,7 @@ impl App {
         let Some(argv) = crate::sudo_delete::argv(&exe, &targets) else {
             return;
         };
+        self.sudo_deleting = targets.iter().map(|x| x.path.clone()).collect();
         self.pending_monitor = Some(MonitorJob {
             argv,
             cwd: PathBuf::from("/"),
@@ -218,12 +221,14 @@ impl App {
     /// a delete for good. False when it deleted nothing: sudo did not run it
     /// (its own code is 1: no password, no right), or it refused as a whole.
     pub(super) fn sudo_delete_ran(&mut self, items: usize, code: i32) -> bool {
+        let targets = std::mem::take(&mut self.sudo_deleting);
         // (2: an hdir that does not know the option)
         if matches!(code, 1 | 2) || code == i32::from(crate::sudo_delete::REFUSED) {
             return false;
         }
         let all = code == 0;
         self.disk_changed();
+        self.look_for_gone_favorites(&targets, false);
         if !matches!(self.undo.last(), Some(UndoOp::PermanentDelete { .. })) {
             // not known from outside when some stayed: no number then
             self.undo.push(UndoOp::PermanentDelete {
