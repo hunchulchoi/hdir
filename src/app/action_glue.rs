@@ -234,6 +234,7 @@ impl App {
             Action::Cron => self.toggle_cron(),
             Action::Env => self.toggle_env(),
             Action::CompanionTools => self.toggle_companion(),
+            Action::Wiki => self.toggle_wiki(),
             Action::FailureLog => self.toggle_faillog(),
             Action::Settings => self.toggle_settings(),
             Action::Plugins => self.toggle_plugins(),

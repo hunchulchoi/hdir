@@ -183,6 +183,8 @@ pub enum Action {
     Env,
     /// Companion TUI/CLI tools helper (`lazygit`, `lazydocker`, `rg`, `fd`, `zoxide`) in a tool window (again: close it). Local only in Phase 1. No default key: `\ x z` or the palette.
     CompanionTools,
+    /// Shared server/folder wiki window (read-only Body & TOC tabs) in a tool window (again: close it). No default key: `\ x W` or the palette.
+    Wiki,
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
@@ -380,6 +382,8 @@ pub enum Context {
     Env,
     /// The companion tools pane.
     Companion,
+    /// The shared wiki pane.
+    Wiki,
     /// The window of the plugins.
     Plugin,
     /// The Git pane.
@@ -1071,6 +1075,7 @@ pub struct KeysConfig {
     pub leader_cron: Option<toml::Value>,
     pub leader_env: Option<toml::Value>,
     pub leader_companion: Option<toml::Value>,
+    pub leader_wiki: Option<toml::Value>,
     pub leader_plugin: Option<toml::Value>,
     pub leader_git: Option<toml::Value>,
     pub leader_shell: Option<toml::Value>,

@@ -420,6 +420,11 @@ pub enum PendingAction {
     PluginAct(Box<plugin_action_glue::Pending>),
     /// Install this plugin of the registry.
     PluginInstall(Box<crate::plugin::catalog::Row>),
+    /// Remove this plugin.
+    PluginRemove(Box<crate::plugin::install::Removal>),
+    /// The same with the data of the plugin of this name, which was chosen in
+    /// that question.
+    PluginRemoveData(String),
     /// Update this plugin though files of it were changed.
     PluginOverwrite(Box<crate::plugin::catalog::Confirmed>),
     /// Stop the running action of a plugin with this number.
@@ -2336,6 +2341,8 @@ pub struct App {
     companion_serial: u64,
     /// The window of the plugins (`app/plugin_glue.rs`).
     pub(crate) plugin: Option<crate::plugin_view::PluginPane>,
+    /// The read-only shared wiki tool window (`HDIR-497`).
+    pub(crate) wiki_win: Option<crate::wiki_view::WikiPane>,
     /// What runs a plugin's command; tests give one that starts nothing.
     pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
     plugin_serial: u64,
@@ -3089,6 +3096,7 @@ impl App {
             companion_serial: 0,
             plugin: None,
             plugin_runner: None,
+            wiki_win: None,
             plugin_serial: 0,
             plugin_acts: Default::default(),
             plugin_repo: Default::default(),

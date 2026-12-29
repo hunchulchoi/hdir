@@ -1,5 +1,5 @@
-//! What the list of the window has of the registry: its filter, `i` and `u`,
-//! and what stands above it.
+//! What the list of the window has of the registry: its filter, `i`, `u` and
+//! `d`, and what stands above it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -18,6 +18,8 @@ pub struct Told {
     pub others: Vec<String>,
     /// The plugin that is being installed or updated.
     pub writing: Option<String>,
+    /// The one that is being removed.
+    pub removing: Option<String>,
 }
 
 impl PluginPane {
@@ -82,6 +84,9 @@ impl PluginPane {
 
     /// Why the plugin of this name cannot be opened or written now.
     pub(super) fn locked(&self, name: &str) -> Option<String> {
+        if self.registry.removing.as_deref() == Some(name) {
+            return Some(crate::tr!("{name}: 제거하는 중", "{name}: being removed"));
+        }
         let writing = self.registry.writing.as_deref() == Some(name);
         writing.then(|| {
             crate::tr!(
@@ -160,6 +165,28 @@ impl PluginPane {
                 "{name}: not installed (i installs)"
             ),
         })
+    }
+
+    /// `d`: of this computer alone, so also in the offline mode.
+    pub(super) fn remove_row(&self) -> Outcome {
+        let Some(row) = self.current() else {
+            return Outcome::None;
+        };
+        let absent = matches!(
+            row.mark,
+            Some(Mark::Is(Status::NotInstalled) | Mark::NotForOs)
+        );
+        if row.dir.is_none() && absent {
+            let name = &row.name;
+            return Outcome::Notice(crate::tr!(
+                "{name}: 설치되어 있지 않음",
+                "{name}: not installed"
+            ));
+        }
+        // (the name that is drawn may be another folder's)
+        let folder = row.dir.as_ref().and_then(|d| d.file_name());
+        let name = folder.map(|n| n.to_string_lossy().into_owned());
+        Outcome::Remove(name.unwrap_or_else(|| row.name.clone()))
     }
 
     /// What is said of the registry above the list, and whether it is a

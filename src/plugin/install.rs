@@ -982,5 +982,8 @@ pub fn tidy(config_dir: &Path) -> Result<Vec<String>, String> {
     Ok(prepare(config_dir)?.1)
 }
 
+mod remove;
+pub use remove::{DataFolder, Removal, Removed, plan_remove, remove};
+
 #[cfg(test)]
 mod tests;
