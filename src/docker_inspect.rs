@@ -56,9 +56,9 @@ pub fn parse(out: &[u8]) -> Result<Node, String> {
     })
 }
 
-/// The object with its secrets behind [`Node::Hidden`]: every value of the
-/// environment, as the `.env` views hide every value, and the values of the
-/// words of a command that name a password or the like.
+/// The object with its secrets behind [`Node::Hidden`]: the values of the
+/// environment and of the words of a command whose name looks secret, and
+/// those that are a URL with a login in it.
 pub fn mask(c: Node) -> Node {
     match c {
         Node::Map(m) => Node::Map(
@@ -85,11 +85,16 @@ fn hidden(masked: String, real: Node) -> Node {
     }
 }
 
-/// `NAME=value` of the environment: the name stays, an empty value too.
+/// `NAME=value` of the environment: the name stays, an empty value too. The
+/// value is hidden by its name, or by what a command line would hide in it.
 fn entry(n: Node) -> Node {
     match n {
         Node::Str(s) => match s.split_once('=') {
-            Some((name, value)) if !value.is_empty() => {
+            Some((name, value))
+                if !value.is_empty()
+                    && (secret_name(name)
+                        || masked_word(value, &mut Before::Nothing).is_some()) =>
+            {
                 hidden(format!("{name}={MASK}"), Node::Str(s))
             }
             _ => Node::Str(s),
@@ -123,24 +128,43 @@ enum Before {
     Nothing,
     /// `--password`: the next is its value.
     Secret,
-    /// `-e`: the next is an entry of the environment.
-    Env,
 }
 
-/// Whether a flag or a variable of this name holds something to hide.
+/// A name with one of these in it holds something to hide: of a variable of
+/// the environment as of a flag.
+const SECRET_NAMES: [&str; 12] = [
+    "PASS",
+    "PWD",
+    "TOKEN",
+    "SECRET",
+    "KEY",
+    "CREDENTIAL",
+    "AUTH",
+    "PRIVATE",
+    "CERT",
+    "SESSION",
+    "COOKIE",
+    "DSN",
+];
+
 fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "pass",
-        "pwd",
-        "token",
-        "secret",
-        "key",
-        "credential",
-        "auth",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
+    let name = name.to_ascii_uppercase();
+    SECRET_NAMES.iter().any(|part| name.contains(part))
+}
+
+/// Whether a URL in `s` has a login before its host: `scheme://user:pass@`.
+fn has_login(s: &str) -> bool {
+    s.match_indices("://").any(|(at, sign)| {
+        let rest = &s[at + sign.len()..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host = &rest[..end];
+        // (a `/` in the password cuts it short: what looks like a port is
+        // none, and the `@` comes later)
+        host.contains('@')
+            || host.rsplit_once(':').is_some_and(|(_, port)| {
+                !port.bytes().all(|b| b.is_ascii_digit()) && rest.contains('@')
+            })
+    })
 }
 
 /// `word` with its secrets masked (`None`: it has none). It may be a whole
@@ -156,22 +180,24 @@ fn masked_word(word: &str, before: &mut Before) -> Option<String> {
             continue;
         }
         let was = std::mem::replace(before, Before::Nothing);
-        // (where the name's `=` is: `--env=NAME=value` has two)
-        let skip = if part.starts_with("--env=") { 6 } else { 0 };
-        let split = part[skip..].find('=').map(|i| skip + i);
+        // the `=` after a secret name (`--env=NAME=value` has two), or the
+        // one before a URL with a login
+        let split = part
+            .match_indices('=')
+            .map(|(i, _)| i)
+            .find(|&i| secret_name(&part[..i]))
+            .or_else(|| part.find('=').filter(|&i| has_login(&part[i + 1..])));
         // (what a secret flag is followed by, a `=` in it or not)
         let value_of_flag = was == Before::Secret && !part.starts_with('-');
         let masked = match split {
             _ if value_of_flag => Some((MASK.to_string(), part)),
             Some(i) => {
-                let (name, value) = (&part[..i], &part[i + 1..]);
-                let secret = was == Before::Env || skip > 0 || secret_name(name);
-                (secret && !value.is_empty()).then(|| (format!("{name}={MASK}"), value))
+                let value = &part[i + 1..];
+                (!value.is_empty()).then(|| (format!("{}={MASK}", &part[..i]), value))
             }
+            None if has_login(part) => Some((MASK.to_string(), part)),
             None => {
-                if matches!(part, "-e" | "--env") {
-                    *before = Before::Env;
-                } else if part.starts_with('-') && secret_name(part) {
+                if part.starts_with('-') && secret_name(part) {
                     *before = Before::Secret;
                 }
                 None
@@ -472,35 +498,53 @@ mod tests {
       "Path": "redis-server",
       "Args": ["--requirepass", "hunter2", "--port", "6379"],
       "Config": {
-        "Env": ["PASSWORD=hunter2", "PATH=/bin", "EMPTY=", "BARE"],
+        "Env": ["PASSWORD=hunter2", "PATH=/bin", "EMPTY=", "BARE", "LANG=C.UTF-8", "TZ=Asia/Seoul",
+          "DB_PASSWORD=dbpw1", "api_key=apik1", "GITHUB_TOKEN=ghp1", "SENTRY_DSN=dsn1",
+          "DATABASE_URL=postgres://app:urlpw1@db:5432/x", "CACHE=redis://:urlpw2@cache",
+          "SLASHED=postgres://u:url/pw3@db", "SITE=http://web:8080/a@b",
+          "JAVA_OPTS=-Xmx1g -Ddb.password=javapw"],
         "Entrypoint": "run --token=tok123",
         "Cmd": ["--password=hunter2", "sh -c 'DB_SECRET=s3 app'", "--name=web",
-          "--requirepass", "dGVzdA==", "--token", "abc=def"],
-        "CreateCommand": ["podman", "run", "-e", "K=v4lue", "--env=L=other", "img"],
+          "--requirepass", "dGVzdA==", "--token", "abc=def", "amqp://u:urlpw4@mq",
+          "--broker=amqp://u:urlpw5@mq"],
+        "CreateCommand": ["podman", "run", "-e", "API_KEY=v4lue", "--env=L_TOKEN=other",
+          "-e", "MODE=fast", "--env=REGION=kr", "img"],
         "Healthcheck": {"Test": ["CMD", "ping", "--pass=pingpw"]}
       }
     }]"#;
 
     #[test]
-    fn env_values_and_secret_words_are_hidden_and_names_stay() {
+    fn secret_names_and_url_logins_are_hidden_and_the_rest_stays() {
         let c = mask(parse(SECRETS.as_bytes()).unwrap());
         let json = c.to_json();
-        for secret in [
-            "hunter2", "/bin", "tok123", "s3 app", "v4lue", "other", "pingpw", "dGVzdA", "abc",
-            "def",
-        ] {
+        let secrets = [
+            "hunter2", "tok123", "s3 app", "v4lue", "other", "pingpw", "dGVzdA", "abc", "def",
+            "dbpw1", "apik1", "ghp1", "dsn1", "urlpw1", "urlpw2", "url/pw3", "urlpw4", "urlpw5",
+            "javapw",
+        ];
+        for secret in secrets {
             assert!(!json.contains(secret), "{secret}: {json}");
         }
         for kept in [
             "PASSWORD=••••••••",
-            "PATH=••••••••",
+            "DB_PASSWORD=••••••••",
+            "api_key=••••••••",
+            "GITHUB_TOKEN=••••••••",
+            "DATABASE_URL=••••••••",
+            "PATH=/bin",
+            "LANG=C.UTF-8",
+            "TZ=Asia/Seoul",
+            "SITE=http://web:8080/a@b",
             "\"EMPTY=\"",
             "\"BARE\"",
             "--password=••••••••",
             "--token=••••••••",
             "DB_SECRET=••••••••",
-            "K=••••••••",
-            "--env=L=••••••••",
+            "API_KEY=••••••••",
+            "--env=L_TOKEN=••••••••",
+            "MODE=fast",
+            "--env=REGION=kr",
+            "--broker=••••••••",
             "--requirepass",
             "--name=web",
             "6379",
@@ -512,7 +556,7 @@ mod tests {
             .find(|l| l.starts_with("Command:"))
             .unwrap();
         assert!(command.contains("--password=••••••••"), "{command}");
-        for secret in ["hunter2", "tok123", "dGVzdA", "abc", "def"] {
+        for secret in secrets {
             assert!(!command.contains(secret), "{secret}: {command}");
         }
     }

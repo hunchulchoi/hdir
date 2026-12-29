@@ -1,6 +1,6 @@
 use super::*;
 
-const DOC: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["A=1"]},
+const DOC: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["API_KEY=1"]},
     "State":{"Status":"running","Pid":7,"Running":true}}]"#;
 
 fn answering(out: crate::session::CmdOutput) -> (Arc<Fake>, DockerPane) {
@@ -82,9 +82,11 @@ fn the_details_come_from_a_worker_and_esc_goes_back_to_the_list() {
     for c in ['t', 'd', 's', 'R', 'r', 'o'] {
         assert_eq!(press(&mut p, ch(c)), Outcome::None, "{c}");
     }
-    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t, true) if !t.contains("A=1")));
+    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t, true) if !t.contains("API_KEY=1")));
     press(&mut p, ch('V'));
-    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t, false) if t.contains("\"A=1\"")));
+    assert!(
+        matches!(press(&mut p, ch('y')), Outcome::Copy(t, false) if t.contains("\"API_KEY=1\""))
+    );
     press(&mut p, ch('/'));
     assert!(p.typing(), "the search is typed text");
     press(&mut p, key(KeyCode::Esc));
