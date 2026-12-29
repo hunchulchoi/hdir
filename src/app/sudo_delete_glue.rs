@@ -228,7 +228,7 @@ impl App {
         }
         let all = code == 0;
         self.disk_changed();
-        self.look_for_gone_favorites(&targets, false);
+        self.look_for_gone_favorites(&targets);
         if !matches!(self.undo.last(), Some(UndoOp::PermanentDelete { .. })) {
             // not known from outside when some stayed: no number then
             self.undo.push(UndoOp::PermanentDelete {

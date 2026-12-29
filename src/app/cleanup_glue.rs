@@ -351,7 +351,7 @@ impl App {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         let ask = match self.favorite_warning(&paths) {
             Some(warning) => {
-                lines.insert(1, warning);
+                lines.splice(1..1, [warning, Self::favorites_stay_out()]);
                 Self::favorite_delete_dialog(title, lines).reflow()
             }
             None => Dialog::confirm(title, lines).wrapped(),

@@ -177,7 +177,7 @@ impl App {
         let ask = match self.favorite_warning(&paths) {
             // the red two-button question: a bare Enter cancels
             Some(warning) => {
-                msg.insert(0, warning);
+                msg.splice(0..0, [warning, Self::favorites_stay_out()]);
                 Self::favorite_delete_dialog(title, msg)
             }
             None => Dialog::confirm(title, msg),

@@ -314,7 +314,7 @@ impl App {
             // that failed part way is not among those, though some is gone.
             let part = report.outcome == OpOutcome::Done && report.partial > 0;
             let targets = if part { &paths } else { &report.done_sources };
-            self.look_for_gone_favorites(targets, false);
+            self.look_for_gone_favorites(targets);
         }
         // only what did arrive, and only on this computer
         if job.kind == JobKind::Move && host.is_none() {

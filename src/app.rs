@@ -2608,11 +2608,13 @@ pub struct App {
     /// The favorites list on screen is of this one: redrawn once no dialog is
     /// over it.
     fav_stale: Option<crate::places::Hotlist>,
-    /// Looks on worker threads for the favorites a delete took away: those
-    /// that are gone, and whether the delete was a move to the trash.
-    fav_gone: Vec<(mpsc::Receiver<Vec<PathBuf>>, bool)>,
+    /// Looks on worker threads for the favorites a delete took away.
+    fav_gone: Vec<mpsc::Receiver<Vec<PathBuf>>>,
     /// What the `sudo` delete on the terminal was asked to delete.
     sudo_deleting: Vec<PathBuf>,
+    /// The device of each folder around a delete's targets, as it was when
+    /// the question came.
+    fav_devices: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     /// A look at the file was asked for before its first read was in.
     fav_check_wanted: bool,
     /// `favorites.toml` was not there: one that is there at a save and
@@ -3212,6 +3214,7 @@ impl App {
             fav_stale: None,
             fav_gone: Vec::new(),
             sudo_deleting: Vec::new(),
+            fav_devices: Default::default(),
             fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,

@@ -5,7 +5,8 @@ use super::*;
 use crate::places::HotEntry;
 
 const LONG: Duration = Duration::from_secs(30);
-const NOTE: &str = "휴지통에서 되살려도 즐겨찾기는 돌아오지 않음";
+/// What the trash question says about the way back.
+const NO_WAY_BACK: &str = "휴지통에서 되살려도 즐겨찾기는 돌아오지 않음";
 
 struct Env {
     app: App,
@@ -106,6 +107,23 @@ fn message(app: &App) -> Vec<String> {
     }
 }
 
+/// The highlighted button, the message and the buttons of the red question.
+fn asked(app: &App) -> (usize, Vec<String>, Vec<String>) {
+    match &app.dialog {
+        Some((
+            Dialog::Choice {
+                danger: true,
+                selected,
+                message,
+                options,
+                ..
+            },
+            _,
+        )) => (*selected, message.clone(), options.clone()),
+        other => panic!("no red question: {other:?}"),
+    }
+}
+
 /// Yes to a question about a delete, red or not.
 fn agree(app: &mut App) {
     if matches!(app.dialog, Some((Dialog::Choice { .. }, _))) {
@@ -124,9 +142,10 @@ fn f8_warns_in_red_and_yes_takes_the_favorites_out_and_saves_once() {
     let mut e = env().with_favorites();
     cursor_to(&mut e.app, "adir");
     press(&mut e.app, KeyCode::F(8));
-    let (selected, message) = red_question(&e.app);
+    let (selected, message, buttons) = asked(&e.app);
     assert_eq!(selected, 1, "Cancel is highlighted");
-    assert_eq!(message, [WARNING, "adir"]);
+    assert_eq!(message, [WARNING, NO_WAY_BACK, "adir"]);
+    assert_eq!(buttons, ["휴지통으로", "취소"]);
     let seq = e.app.fav_seq;
     agree(&mut e.app);
     let left = e.at(&["adir-2", "bdir"]);
@@ -134,8 +153,7 @@ fn f8_warns_in_red_and_yes_takes_the_favorites_out_and_saves_once() {
     done(&mut e.app);
     assert_eq!(e.app.fav_seq, seq + 1, "one save");
     assert_eq!(e.on_disk(), left);
-    let status = e.app.status.clone().unwrap();
-    assert_eq!(status, NOTE, "a message of its own");
+    assert_eq!(e.app.status.as_deref(), Some("휴지통: 1개"), "the report");
 }
 
 #[test]
@@ -163,6 +181,7 @@ fn shift_f8_warns_keeps_cancel_as_default_and_yes_takes_them_out() {
     assert_eq!(selected, 1, "Cancel is highlighted");
     assert_eq!(message[1], WARNING);
     assert_eq!(message[2], "adir/");
+    assert!(!message.iter().any(|l| l == NO_WAY_BACK));
     press(&mut e.app, KeyCode::Enter);
     assert!(e.app.dialog.is_none());
     done(&mut e.app);
@@ -181,7 +200,7 @@ fn shift_f8_warns_keeps_cancel_as_default_and_yes_takes_them_out() {
     assert!(!e.root.join("adir").exists());
     assert_eq!(e.on_disk(), left);
     let status = e.app.status.clone().unwrap();
-    assert!(!status.contains(NOTE), "nothing comes back: {status}");
+    assert!(status.contains("삭제"), "{status}");
 }
 
 #[test]
@@ -207,6 +226,8 @@ fn what_the_trash_refused_keeps_its_favorites() {
     done(&mut e.app);
     assert!(e.root.join("bdir").is_dir());
     assert_eq!(e.on_disk(), left);
+    let status = e.app.status.clone().unwrap();
+    assert!(status.starts_with("휴지통: 1개, 실패 1개"), "{status}");
 }
 
 #[cfg(unix)]
@@ -307,12 +328,13 @@ fn the_question_is_in_english_too() {
             message(&e.app)[0],
             "1 favorite is in it: sub — it is removed from the favorites too"
         );
+        let sentence = "restoring from the trash does not bring them back";
+        assert_eq!(message(&e.app)[1], sentence);
+        assert_eq!(asked(&e.app).2, ["To trash", "Cancel"]);
         agree(&mut e.app);
         until(&mut e.app, &[]);
         done(&mut e.app);
-        let status = e.app.status.clone().unwrap();
-        let note = "restoring from the trash does not bring the favorites back";
-        assert!(status.contains(note), "{status}");
+        assert_eq!(e.app.status.as_deref(), Some("Trash: 1 items"));
     });
 }
 
@@ -364,15 +386,30 @@ fn open_cleanup(app: &mut App, downloads: &TempDir) {
 
 #[test]
 fn the_cleanup_window_warns_and_takes_them_out() {
+    // what the window says after a delete with no favorite in it
+    let usual = {
+        let (downloads, _part) = downloads();
+        let mut e = env();
+        open_cleanup(&mut e.app, &downloads);
+        press(&mut e.app, KeyCode::F(8));
+        agree(&mut e.app);
+        wait_until("the cleanup is told", || {
+            e.app.tick();
+            !e.app.cleanup_deleting()
+        });
+        e.app.status.clone()
+    };
     let (downloads, part) = downloads();
     let mut e = env();
     assert!(e.app.favorites.add(&part.join("keep"), None));
     e.save();
     open_cleanup(&mut e.app, &downloads);
     press(&mut e.app, KeyCode::F(8));
-    let (selected, message) = red_question(&e.app);
+    let (selected, message, buttons) = asked(&e.app);
     assert_eq!(selected, 1);
     assert!(message[1].contains("keep"), "{message:?}");
+    assert_eq!(message[2], NO_WAY_BACK);
+    assert_eq!(buttons, ["휴지통으로", "취소"]);
     let seq = e.app.fav_seq;
     agree(&mut e.app);
     until(&mut e.app, &[]);
@@ -383,7 +420,7 @@ fn the_cleanup_window_warns_and_takes_them_out() {
     assert!(!part.exists());
     assert_eq!(e.app.fav_seq, seq + 1, "one save");
     assert_eq!(e.on_disk(), Vec::<PathBuf>::new());
-    assert_eq!(e.app.status.as_deref(), Some(NOTE));
+    assert_eq!(e.app.status, usual, "the report");
 }
 
 #[test]
@@ -462,8 +499,32 @@ fn a_disk_that_is_gone_keeps_its_favorites() {
     // the volume left while the delete ran
     fs::remove_dir_all(e.root.join("vol")).unwrap();
     let target = e.at(&["vol/adir"]);
-    e.app.look_for_gone_favorites(&target, false);
+    e.app.look_for_gone_favorites(&target);
     done(&mut e.app);
+    assert_eq!(fav_paths(&e.app), all);
+}
+
+/// Linux keeps the folder of a mount when the disk goes: it is then of
+/// another device.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_now_of_another_disk_takes_nothing_out() {
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.save();
+    let all = fav_paths(&e.app);
+    cursor_to(&mut e.app, "adir");
+    press(&mut e.app, KeyCode::F(8));
+    // (the panel's spelling of the folder around the target)
+    let around = e.app.panels[0].cwd.clone();
+    let devices = e.app.fav_devices.clone();
+    wait_until("the device is noted", || {
+        devices.lock().unwrap().contains_key(&around)
+    });
+    *devices.lock().unwrap().get_mut(&around).unwrap() += 1;
+    agree(&mut e.app);
+    done(&mut e.app);
+    assert!(!e.root.join("adir").exists());
     assert_eq!(fav_paths(&e.app), all);
 }
 
@@ -558,7 +619,7 @@ fn the_end_of_the_run_waits_for_a_look_that_is_under_way() {
     e.save();
     fs::remove_dir_all(e.root.join("adir")).unwrap();
     let target = e.at(&["adir"]);
-    e.app.look_for_gone_favorites(&target, false);
+    e.app.look_for_gone_favorites(&target);
     // no tick: hdir ends
     assert!(e.app.flush_favorites(LONG));
     let list = crate::places::load_favorites(Some(e.cfg.path())).0;
@@ -579,7 +640,7 @@ fn an_answer_under_a_dialog_redraws_the_list_afterwards() {
     };
     fs::remove_dir_all(e.root.join("adir")).unwrap();
     let target = e.at(&["adir"]);
-    e.app.look_for_gone_favorites(&target, false);
+    e.app.look_for_gone_favorites(&target);
     until(&mut e.app, &[]);
     assert!(e.app.fav_stale.is_some() && listed(&e.app));
     e.app.dialog = None;
