@@ -1,7 +1,7 @@
 //! The start of the app: taking in the config folder and `~/.ssh/config`,
 //! which may be on a drive that does not answer (HDIR-290).
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 
 use super::*;
 use crate::start_files::{Files, Job, Part, Reads};
@@ -13,6 +13,9 @@ pub(super) struct Start {
     /// Where the late parts come from, as long as some are missing.
     pub(super) config: Option<Receiver<Part>>,
     pub(super) home: Option<Receiver<Part>>,
+    /// Separate channel for startup `icons = "auto"` detection (reads terminal
+    /// settings off the UI thread; never treated as "the config folder hangs").
+    pub(super) icons: Option<Receiver<bool>>,
     /// Not read yet.
     pub(super) settings: bool,
     favorites: bool,
@@ -82,8 +85,6 @@ impl App {
             ssh_config: self.ssh_config_path.clone(),
             report: self.restore.report.clone(),
             lang: self.base_lang,
-            icons_resolve: self.icons_resolve,
-            icons_auto: self.icons_auto,
         }
     }
 
@@ -146,7 +147,7 @@ impl App {
     /// (first one plus a count).
     pub fn configure(&mut self, config_dir: Option<PathBuf>, colorterm: Option<&str>) {
         let reads = Reads::here(&self.read_job(config_dir.clone()));
-        self.configure_from(config_dir, colorterm, reads, Duration::ZERO);
+        self.configure_from_mode(config_dir, colorterm, reads, Duration::ZERO, true);
     }
 
     /// [`configure`](Self::configure) for the programs: a folder that does not
@@ -172,6 +173,17 @@ impl App {
         reads: Reads,
         wait: Duration,
     ) {
+        self.configure_from_mode(config_dir, colorterm, reads, wait, false);
+    }
+
+    fn configure_from_mode(
+        &mut self,
+        config_dir: Option<PathBuf>,
+        colorterm: Option<&str>,
+        reads: Reads,
+        wait: Duration,
+        sync: bool,
+    ) {
         self.config_dir = config_dir;
         self.truecolor = theme::supports_truecolor(colorterm);
         let until = Instant::now() + wait;
@@ -190,7 +202,7 @@ impl App {
             ..Start::default()
         };
         // (the parts come in order: without the last one, some are missing)
-        self.start.config = (self.start.visits || files.icons.is_none()).then_some(reads.config);
+        self.start.config = self.start.visits.then_some(reads.config);
         self.start.home = files.report.is_none().then_some(reads.home);
         let settings = files.settings.take();
         self.settings = settings.map_or_else(|| config::load_settings(None), |s| *s);
@@ -200,11 +212,7 @@ impl App {
         }
         self.apply_theme();
         self.apply_lang();
-        self.icons_on = match self.settings.icons {
-            crate::icons::IconMode::Nerd => true,
-            crate::icons::IconMode::None => false,
-            crate::icons::IconMode::Auto => self.icons_auto.or(files.icons).unwrap_or(false),
-        };
+        self.resolve_start_icons(until, sync);
         self.apply_owner_lookup();
         if self.start.settings {
             let note = crate::i18n::t(": 기본 설정으로 시작", ": started with the defaults");
@@ -279,10 +287,54 @@ impl App {
         });
     }
 
+    /// Decide startup `icons_on`. For `Auto` without a front-end override,
+    /// spawns one worker thread and waits only within what is left of `until`
+    /// (unless `sync` is true for synchronous tests); a late answer arrives on
+    /// `self.start.icons` without touching `self.start.config`.
+    fn resolve_start_icons(&mut self, until: Instant, sync: bool) {
+        self.start.icons = None;
+        match self.settings.icons {
+            crate::icons::IconMode::Nerd => self.icons_on = true,
+            crate::icons::IconMode::None => self.icons_on = false,
+            crate::icons::IconMode::Auto => {
+                if let Some(on) = self.icons_auto {
+                    self.icons_on = on;
+                    return;
+                }
+                let resolve = self.icons_resolve;
+                if sync {
+                    self.icons_on = resolve(crate::icons::IconMode::Auto);
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("hdir-icons".into())
+                        .spawn(move || {
+                            let _ = tx.send(resolve(crate::icons::IconMode::Auto));
+                        });
+                if spawned.is_err() {
+                    self.icons_on = false;
+                    return;
+                }
+                let rem = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(rem) {
+                    Ok(on) => self.icons_on = on,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.icons_on = false;
+                        self.start.icons = Some(rx);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => self.icons_on = false,
+                }
+            }
+        }
+    }
+
     /// Take in what came late, but not under a window: a list open in it would
     /// change its rows.
     pub(super) fn tick_start_files(&mut self) -> bool {
-        let waits = self.start.config.is_some() || self.start.home.is_some();
+        let waits =
+            self.start.config.is_some() || self.start.home.is_some() || self.start.icons.is_some();
         waits && self.calm() && self.take_late_files()
     }
 
@@ -304,6 +356,21 @@ impl App {
         let mut came = !parts.is_empty();
         for part in parts {
             self.take_late(part);
+        }
+        if let Some(rx) = &self.start.icons {
+            match rx.try_recv() {
+                Ok(on) => {
+                    self.start.icons = None;
+                    if self.settings.icons == crate::icons::IconMode::Auto
+                        && self.icons_auto.is_none()
+                    {
+                        self.icons_on = on;
+                        came = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.start.icons = None,
+            }
         }
         if reading && self.start.config.is_none() && self.config_hangs() {
             self.drop_notes();
@@ -402,12 +469,6 @@ impl App {
                     if !changes.is_empty() {
                         self.send_visit_changes(changes);
                     }
-                }
-            }
-            Part::Icons(on) => {
-                if self.settings.icons == crate::icons::IconMode::Auto && self.icons_auto.is_none()
-                {
-                    self.icons_on = on;
                 }
             }
             Part::Hosts(hosts, warnings) => {

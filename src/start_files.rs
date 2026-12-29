@@ -19,7 +19,7 @@ use crate::{aliases, i18n, places};
 pub const START_WAIT: Duration = Duration::from_secs(2);
 
 /// What to read.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Job {
     pub config_dir: Option<PathBuf>,
     /// Asks for the last place, when the `restore` setting has it.
@@ -29,23 +29,6 @@ pub struct Job {
     pub report: Option<PathBuf>,
     /// The language of the warnings, unless the config sets one.
     pub lang: i18n::Lang,
-    /// Resolves `icons = "auto"` off the UI thread (reads terminal settings).
-    pub icons_resolve: fn(crate::icons::IconMode) -> bool,
-    /// Front end's own `auto` answer (e.g. `Some(true)` in `hdir-gui`), when set.
-    pub icons_auto: Option<bool>,
-}
-
-impl std::fmt::Debug for Job {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Job")
-            .field("config_dir", &self.config_dir)
-            .field("program", &self.program)
-            .field("ssh_config", &self.ssh_config)
-            .field("report", &self.report)
-            .field("lang", &self.lang)
-            .field("icons_auto", &self.icons_auto)
-            .finish()
-    }
 }
 
 /// One file (or set of files) that was read. From the config folder they
@@ -56,9 +39,6 @@ pub enum Part {
     Favorites(places::Loaded),
     Aliases(aliases::Loaded),
     Visits(Frecency),
-    /// Resolved `icons` answer (decided off the UI thread, after the config
-    /// folder's own files so a dead terminal prefs mount never delays them).
-    Icons(bool),
     // the home folder
     Hosts(Vec<SshHost>, Vec<String>),
     Report(Option<String>),
@@ -287,7 +267,6 @@ impl Job {
         let lang = settings.lang.unwrap_or(self.lang);
         let restores = self.program.is_some_and(|p| settings.restore.applies(p));
         let history = settings.dir_jump.history;
-        let icons_mode = settings.icons;
         send(Part::Settings(Box::new(settings)));
         i18n::with_lang(lang, || {
             send(Part::Place(match dir {
@@ -313,13 +292,6 @@ impl Job {
                 _ => Frecency::default(),
             }));
         });
-        // If the config folder does not answer, auto icons stay off until it
-        // does, because hdir does not know yet whether the user turned them off.
-        let icons_on = match (icons_mode, self.icons_auto) {
-            (crate::icons::IconMode::Auto, Some(on)) => on,
-            _ => (self.icons_resolve)(icons_mode),
-        };
-        send(Part::Icons(icons_on));
     }
 
     /// Send what is in the home folder. Blocking.
@@ -400,7 +372,6 @@ pub struct Files {
     pub favorites: Option<places::Loaded>,
     pub aliases: Option<aliases::Loaded>,
     pub visits: Option<Frecency>,
-    pub icons: Option<bool>,
     pub hosts: Option<(Vec<SshHost>, Vec<String>)>,
     pub report: Option<Option<String>>,
 }
@@ -413,7 +384,6 @@ impl Files {
             Part::Favorites(l) => self.favorites = Some(l),
             Part::Aliases(l) => self.aliases = Some(l),
             Part::Visits(v) => self.visits = Some(v),
-            Part::Icons(on) => self.icons = Some(on),
             Part::Hosts(h, w) => self.hosts = Some((h, w)),
             Part::Report(r) => self.report = Some(r),
         }
@@ -442,8 +412,6 @@ mod tests {
             ssh_config: None,
             report: None,
             lang: i18n::Lang::Ko,
-            icons_resolve: |m| m == crate::icons::IconMode::Nerd,
-            icons_auto: Some(true),
         }
     }
 
