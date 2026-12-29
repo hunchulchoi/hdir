@@ -1,13 +1,17 @@
 //! Bundles for tests: an index of one's own, with a signature that is only
 //! its serial. The real signature is tried with the registry's own index.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use super::bundle::{self, Bundle, Limits};
+use super::online::Fetch;
 use crate::checksum::Sha256;
+use crate::update::Ended;
 
 pub(super) fn fake_verify(_: &[u8], signature: &str) -> Result<u64, String> {
     signature.trim().parse().map_err(|_| "bad signature".into())
@@ -88,6 +92,53 @@ pub(super) fn write_folder(dir: &Path, members: &[(String, Vec<u8>)]) {
         let path = dir.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+}
+
+/// A registry in memory: it counts what was asked and reaches nothing.
+#[derive(Debug, Default)]
+pub(super) struct FakeWeb {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    asked: Mutex<Vec<String>>,
+    fail: Mutex<Option<Ended>>,
+}
+
+impl FakeWeb {
+    /// The files of a bundle, in the place of what was there.
+    pub fn serve(&self, members: Vec<(String, Vec<u8>)>) {
+        *self.files.lock().unwrap() = members.into_iter().collect();
+    }
+
+    pub fn put(&self, name: &str, bytes: &[u8]) {
+        let mut files = self.files.lock().unwrap();
+        files.insert(name.into(), bytes.to_vec());
+    }
+
+    pub fn remove(&self, name: &str) {
+        self.files.lock().unwrap().remove(name);
+    }
+
+    /// Every request ends so from now on.
+    pub fn fail(&self, ended: Option<Ended>) {
+        *self.fail.lock().unwrap() = ended;
+    }
+
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Fetch for FakeWeb {
+    fn get(&self, path: &str, cap: u64) -> Result<Vec<u8>, Ended> {
+        self.asked.lock().unwrap().push(path.into());
+        if let Some(ended) = *self.fail.lock().unwrap() {
+            return Err(ended);
+        }
+        match self.files.lock().unwrap().get(path) {
+            None => Err(Ended::Code(Some(22))),
+            Some(bytes) if bytes.len() as u64 > cap => Err(Ended::TooLong),
+            Some(bytes) => Ok(bytes.clone()),
+        }
     }
 }
 

@@ -129,12 +129,12 @@ timeout_ms = 120000         # quiet만. 적지 않으면 10분, 최대 1시간
 - `hdir plugin check <폴더>`: manifest의 오류와 경고, 권한 검사 결과, 지문에 들어가는 파일, 명령의 틀을 보인다. 아무것도 실행하지 않고 허락도 만들지 않는다. 쓸 수 없는 플러그인이면 exit 1.
 - 예제: `examples/plugins/k8s-pods`(`sh`: 목록, 로그, describe, 셸, 삭제), `examples/plugins/s3`(`sh`와 `aws` CLI: 버킷 안을 다니며 보기, 내려받기, 올리기, 삭제), `examples/plugins/windows-s3`(같은 것, PowerShell), `examples/plugins/windows-services`(PowerShell: 보기만).
 - `hdir plugin add <이름>`: hdir에 든 예제(`hdir plugin add`만 쓰면 목록)를 `<설정 폴더>/plugins/<이름>`에 만든다. 이미 있으면 쓰지 않는다. 실행하지 않고 허락도 만들지 않는다.
-- 플러그인 저장소([`plugin-registry.md`](plugin-registry.md))의 묶음(폴더, zip, tar.gz)에서 찾고, 넣고, 업데이트한다. 아무것도 실행하지 않고 허락도 만들지 않으며, 업데이트한 플러그인은 처음 열 때 다시 묻는다.
-  - `hdir plugin search --from <묶음> [낱말]`
-  - `hdir plugin install --from <묶음> <이름>`
-  - `hdir plugin update [<이름>] --from <묶음> [--overwrite-edited]`: 직접 고친 플러그인은 `--overwrite-edited` 없이는 그대로 둔다.
+- 플러그인 저장소([`plugin-registry.md`](plugin-registry.md))에서 찾고, 넣고, 업데이트한다. `--from <묶음>`이 있으면 내려받은 폴더, zip, tar.gz에서, 없으면 저장소에서 바로 받는다(오프라인 모드에서는 받지 않는다). 아무것도 실행하지 않고 허락도 만들지 않으며, 업데이트한 플러그인은 처음 열 때 다시 묻는다.
+  - `hdir plugin search [--from <묶음>] [낱말]`
+  - `hdir plugin install [--from <묶음>] <이름>`
+  - `hdir plugin update [<이름>] [--from <묶음>] [--overwrite-edited]`: 직접 고친 플러그인은 `--overwrite-edited` 없이는 그대로 둔다.
 - 행의 `id`는 밖에서 온 글자다. 예제의 `pod.sh`처럼 받는 프로그램에서 형식을 확인하고, 옵션으로 읽힐 수 있는 자리에는 `--`를 둔다.
 
 ## 7. 없는 것
 
-실시간 갱신(떠 있는 프로세스), 서버에서 실행, 파일 패널의 열이나 미리보기를 더하는 플러그인, 여러 행을 표시해 한꺼번에 하는 동작. 플러그인 저장소에서 **온라인으로** 받아 넣기와 창 안의 목록은 다음 부분이다([`plugin-registry.md`](plugin-registry.md), 지금은 `--from <묶음>`만).
+실시간 갱신(떠 있는 프로세스), 서버에서 실행, 파일 패널의 열이나 미리보기를 더하는 플러그인, 여러 행을 표시해 한꺼번에 하는 동작. 플러그인 창 안에서 저장소의 목록을 보고 넣는 것과 하루 한 번의 업데이트 조회는 다음 부분이다([`plugin-registry.md`](plugin-registry.md)).

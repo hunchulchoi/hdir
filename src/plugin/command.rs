@@ -1,15 +1,18 @@
 //! `hdir plugin search`, `install` and `update`: what they print and the exit
-//! code. The bundle is on this computer; nothing asks the network.
+//! code. With `--from` the bundle is on this computer and nothing asks the
+//! network; without it the registry is read from the internet.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use super::bundle::Bundle;
+use super::bundle::{Bundle, Verify};
 use super::install::{self, Updated};
+use super::online::{self, Fetch, SIGNED_URL, Web};
 use super::registry::{Entry, SOURCE, Status, status};
 use crate::cli::Repo;
 use crate::i18n::{Lang, lang, t};
 use crate::search_view::escaped;
-use crate::update::Version;
+use crate::update::{Processes, Version};
 
 #[derive(Debug, Default)]
 pub struct Output {
@@ -20,21 +23,37 @@ pub struct Output {
 
 pub(super) type Open = fn(&Path) -> Result<Bundle, String>;
 
-pub fn run(command: &Repo, config_dir: Option<&Path>) -> Output {
-    let hdir = Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version(0, 0, 0));
-    let os = std::env::consts::OS;
-    run_with(command, config_dir, os, hdir, super::bundle::open)
-}
-
-fn run_with(
-    command: &Repo,
-    config_dir: Option<&Path>,
-    os: &str,
+/// What the command works with; tests put a fake in each place.
+pub(super) struct With {
+    os: &'static str,
     hdir: Version,
     open: Open,
-) -> Output {
+    verify: Verify,
+    offline: bool,
+    web: Arc<dyn Fetch>,
+}
+
+impl With {
+    fn real(config_dir: Option<&Path>) -> With {
+        With {
+            os: std::env::consts::OS,
+            hdir: Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version(0, 0, 0)),
+            open: super::bundle::open,
+            verify: super::registry_key::verify,
+            // (a doubtful setting counts as offline)
+            offline: crate::config::load_settings(config_dir).offline,
+            web: Arc::new(Web::new(Arc::new(Processes::lasting(online::DEADLINE)))),
+        }
+    }
+}
+
+pub fn run(command: &Repo, config_dir: Option<&Path>) -> Output {
+    run_with(command, config_dir, &With::real(config_dir))
+}
+
+fn run_with(command: &Repo, config_dir: Option<&Path>, with: &With) -> Output {
     let mut o = Output::default();
-    if let Err(why) = attempt(&mut o, command, config_dir, os, hdir, open) {
+    if let Err(why) = attempt(&mut o, command, config_dir, with) {
         o.fail(&why);
     }
     o
@@ -58,15 +77,6 @@ impl Output {
         self.err.push('\n');
         self.code = 1;
     }
-}
-
-/// Where there is no `--from`. (The next part gets it from the registry.)
-fn online_not_yet() -> String {
-    t(
-        "온라인에서 받아 넣는 것은 다음 판에서 됩니다. 지금은 --from <묶음>으로 폴더, zip, tar.gz를 주세요.",
-        "Installing from the internet comes with the next part. For now give a folder, zip or tar.gz with --from <bundle>.",
-    )
-    .into()
 }
 
 /// `2026122901` is the first of 2026-12-29.
@@ -96,22 +106,32 @@ fn attempt(
     o: &mut Output,
     command: &Repo,
     config_dir: Option<&Path>,
-    os: &str,
-    hdir: Version,
-    open: Open,
+    with: &With,
 ) -> Result<(), String> {
+    let (os, hdir) = (with.os, with.hdir);
     let (Repo::Search { from, .. } | Repo::Install { from, .. } | Repo::Update { from, .. }) =
         command;
-    let from = from.as_deref().ok_or_else(online_not_yet)?;
     let config = config_dir
         .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())?;
-    let bundle = open(from)?;
+    let bundle = match from {
+        Some(from) => (with.open)(from)?,
+        None => online::open(&with.web, config, with.offline, with.verify).map_err(|e| e.why)?,
+    };
     let serial = bundle.index.serial;
-    let path = escaped(&from.to_string_lossy());
     o.say(&crate::tr!(
-        "저장소: {SOURCE} · serial {serial}\n묶음: {path}",
-        "registry: {SOURCE} · serial {serial}\nbundle: {path}"
+        "저장소: {SOURCE} · serial {serial}",
+        "registry: {SOURCE} · serial {serial}"
     ));
+    match from {
+        Some(from) => {
+            let path = escaped(&from.to_string_lossy());
+            o.say(&crate::tr!("묶음: {path}", "bundle: {path}"));
+        }
+        None => o.say(&crate::tr!(
+            "받은 곳: {SIGNED_URL}",
+            "fetched from: {SIGNED_URL}"
+        )),
+    }
     let seen = install::seen_serial(config, SOURCE)?;
     if seen.is_some_and(|seen| serial < seen) {
         let date = date_of(serial);
@@ -233,8 +253,8 @@ fn find<'a>(entries: &[&'a Entry], name: &str) -> Result<&'a Entry, String> {
         .ok_or_else(|| {
             let name = escaped(name);
             crate::tr!(
-                "이 컴퓨터에 맞는 그런 플러그인이 묶음에 없음: {name}",
-                "the bundle has no such plugin for this computer: {name}"
+                "이 컴퓨터에 맞는 그런 플러그인이 저장소 목록에 없음: {name}",
+                "the list has no such plugin for this computer: {name}"
             )
         })
 }

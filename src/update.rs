@@ -496,6 +496,14 @@ impl Default for Processes {
 }
 
 impl Processes {
+    /// One whose programs may take `deadline` instead.
+    pub fn lasting(deadline: Duration) -> Self {
+        Processes {
+            deadline,
+            ..Processes::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Children> {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }

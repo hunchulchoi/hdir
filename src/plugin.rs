@@ -13,6 +13,7 @@ mod examples_tests;
 pub mod find;
 pub mod install;
 pub mod manifest;
+pub mod online;
 pub mod output;
 pub mod registry;
 pub mod registry_key;
