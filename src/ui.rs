@@ -94,6 +94,14 @@ pub struct ClearKeys<'a> {
     pub sort: Option<&'a str>,
 }
 
+/// Folder wiki shown in the info column (`HDIR-496`).
+#[derive(Debug, Clone, Copy)]
+pub struct ThirdWiki<'a> {
+    pub title: &'a str,
+    pub kind: crate::wiki::MatchKind,
+    pub doc: &'a crate::wiki::WikiDoc,
+}
+
 /// The third column: its width and the commands for the situation. The
 /// preview on top is the view's own `preview` (unless Quick View shows it).
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +112,8 @@ pub struct ThirdView<'a> {
     /// No preview part: the commands take the whole height (Quick View
     /// shows it already, or the target is remote and not read).
     pub commands_only: bool,
+    /// Folder wiki note for the active panel, if any.
+    pub wiki: Option<ThirdWiki<'a>>,
 }
 
 /// `third_column = true` shows the column from this width.
@@ -668,6 +678,14 @@ fn path_mark(favorite: bool) -> String {
     }
 }
 
+fn wiki_path_mark(kind: Option<crate::wiki::MatchKind>) -> &'static str {
+    match kind {
+        Some(crate::wiki::MatchKind::Exact) => "[W] ",
+        Some(crate::wiki::MatchKind::Inherited) => "[w] ",
+        None => "",
+    }
+}
+
 fn entry_style(e: &Entry, selected: bool, favorite: bool, has_rule: bool, theme: &Theme) -> Style {
     let base = Style::default().bg(theme.bg);
     if selected {
@@ -754,7 +772,14 @@ fn note_panel(area: Rect, list: Rect, side: usize, first: usize) {
 }
 
 /// The Dev box of panel `i`; `side` numbers it when it is shown alone.
-fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option<&str>) {
+fn draw_panel(
+    frame: &mut Frame,
+    area: Rect,
+    view: &View,
+    i: usize,
+    side: Option<&str>,
+    wiki_mark: Option<crate::wiki::MatchKind>,
+) {
     let (panel, theme) = (view.panels[i], view.panel_themes[i]);
     let (active, assoc, icons) = (view.active == i, view.assoc, view.icons);
     let border = if active {
@@ -763,9 +788,10 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
         theme.border
     };
     let mark = side.map_or_else(String::new, |s| format!(" {s} "));
-    // the star is in front of the path, which is cut from the left
+    // the star and wiki badge are in front of the path, which is cut from the left
     let star = path_mark(in_favorite(panel, view.favorites));
-    let room = (area.width as usize).saturating_sub(4 + mark.width() + star.width());
+    let wiki = wiki_path_mark(wiki_mark);
+    let room = (area.width as usize).saturating_sub(4 + mark.width() + star.width() + wiki.width());
     let keys = if active {
         view.clear
     } else {
@@ -773,7 +799,7 @@ fn draw_panel(frame: &mut Frame, area: Rect, view: &View, i: usize, side: Option
     };
     let (title, marks) = title_with(panel, room, keys);
     let title = highlighted(
-        &format!("{mark}{star}{title}"),
+        &format!("{mark}{star}{wiki}{title}"),
         &marks,
         mark_style(theme, theme.bg),
     );
@@ -1351,8 +1377,18 @@ fn side_mark(side: Option<&str>) -> String {
 }
 
 pub fn draw(frame: &mut Frame, view: &View) {
+    draw_with_wiki(frame, view, [None, None]);
+}
+
+fn draw_with_wiki(frame: &mut Frame, view: &View, wiki_marks: [Option<crate::wiki::MatchKind>; 2]) {
     if view.mode == Mode::Classic {
-        return draw_classic(frame, view, &Top::default(), &Default::default());
+        return draw_classic(
+            frame,
+            view,
+            &Top::default(),
+            &Default::default(),
+            wiki_marks,
+        );
     }
     let area = frame.area();
     let theme = view.theme;
@@ -1392,7 +1428,7 @@ pub fn draw(frame: &mut Frame, view: &View) {
                 let inner = Block::default().borders(Borders::ALL).inner(r);
                 note_panel(r, inner, i, tv.scroll);
             }
-            None => draw_panel(frame, r, view, i, side),
+            None => draw_panel(frame, r, view, i, side, wiki_marks[i]),
         }
     }
 
@@ -2055,14 +2091,31 @@ fn status_with_version(status: &str, version: &str, update: Option<&str>, width:
 /// [`draw`] with the computer named in front of the Classic F-key bar, and
 /// owners in the bottom bar.
 pub fn draw_hosted(frame: &mut Frame, view: &View, top: &Top, owners: &Owners) {
+    draw_hosted_with_wiki(frame, view, top, owners, [None, None]);
+}
+
+/// [`draw_hosted`] with per-panel folder wiki marks (`[W]` / `[w]`).
+pub fn draw_hosted_with_wiki(
+    frame: &mut Frame,
+    view: &View,
+    top: &Top,
+    owners: &Owners,
+    wiki_marks: [Option<crate::wiki::MatchKind>; 2],
+) {
     if view.mode != Mode::Classic {
-        return draw(frame, view);
+        return draw_with_wiki(frame, view, wiki_marks);
     }
-    draw_classic(frame, view, top, owners)
+    draw_classic(frame, view, top, owners, wiki_marks)
 }
 
 /// The Classic (Mdir) screen.
-fn draw_classic(frame: &mut Frame, view: &View, ahead: &Top, owners: &Owners) {
+fn draw_classic(
+    frame: &mut Frame,
+    view: &View,
+    ahead: &Top,
+    owners: &Owners,
+    wiki_marks: [Option<crate::wiki::MatchKind>; 2],
+) {
     let area = frame.area();
     let theme = view.theme;
     let a = classic_areas_with(area, view.third.map_or(0, |t| t.width));
@@ -2111,8 +2164,12 @@ fn draw_classic(frame: &mut Frame, view: &View, ahead: &Top, owners: &Owners) {
         let star = path_mark(
             !covered && view.trash[i].is_none() && in_favorite(view.panels[i], view.favorites),
         );
-        let room =
-            (r.width as usize).saturating_sub(side.width() + label.width() + star.width() + 1);
+        let wiki_kind = (!covered && view.trash[i].is_none())
+            .then_some(wiki_marks[i])
+            .flatten();
+        let wiki = wiki_path_mark(wiki_kind);
+        let room = (r.width as usize)
+            .saturating_sub(side.width() + label.width() + star.width() + wiki.width() + 1);
         let mut marks = Vec::new();
         let place = match view.trash[i] {
             // the half the preview covers has no path to show
@@ -2141,20 +2198,47 @@ fn draw_classic(frame: &mut Frame, view: &View, ahead: &Top, owners: &Owners) {
         if i == view.active {
             style = style.add_modifier(Modifier::BOLD);
         }
-        frame.render_widget(
-            Paragraph::new(highlighted(
-                &fit_width(&format!(" {side}{label}{star}{place}"), r.width as usize),
+        let line = if wiki_kind == Some(crate::wiki::MatchKind::Inherited) {
+            let lead = format!(" {side}{label}{star}");
+            let used = lead.width() + wiki.width();
+            if used <= r.width as usize {
+                let tail = highlighted(
+                    &fit_width(&place, (r.width as usize).saturating_sub(used)),
+                    &marks,
+                    mark_style(theme, theme.status_bg),
+                );
+                let mut spans = vec![
+                    Span::styled(lead, style),
+                    Span::styled(wiki, path_style.add_modifier(Modifier::DIM)),
+                ];
+                spans.extend(tail.spans);
+                Line::from(spans)
+            } else {
+                highlighted(
+                    &fit_width(
+                        &format!(" {side}{label}{star}{wiki}{place}"),
+                        r.width as usize,
+                    ),
+                    &marks,
+                    mark_style(theme, theme.status_bg),
+                )
+            }
+        } else {
+            highlighted(
+                &fit_width(
+                    &format!(" {side}{label}{star}{wiki}{place}"),
+                    r.width as usize,
+                ),
                 &marks,
                 mark_style(theme, theme.status_bg),
-            ))
-            .style(style),
-            r,
-        );
+            )
+        };
+        frame.render_widget(Paragraph::new(line).style(style), r);
     }
     frame.render_widget(hline(a.top_line.width, theme), a.top_line);
     frame.render_widget(hline(a.bottom_line.width, theme), a.bottom_line);
     if let (Some(r), Some(third)) = (a.third, view.third) {
-        draw_third(frame, r, view, third.commands, third.commands_only);
+        draw_third(frame, r, view, &third);
     }
 
     let rows = a.body.height as usize;
@@ -2268,36 +2352,148 @@ fn draw_classic(frame: &mut Frame, view: &View, ahead: &Top, owners: &Owners) {
     }
 }
 
-/// The info column: the preview on top (Quick View already shows it in the
-/// other panel: then none) and the commands below, which take the rest.
-fn draw_third(
-    frame: &mut Frame,
-    area: Rect,
-    view: &View,
-    commands: &[(String, String)],
-    commands_only: bool,
-) {
+fn third_preview_empty(view: &View, commands_only: bool) -> bool {
+    if view.quick || commands_only {
+        return true;
+    }
+    match view.preview.as_ref().map(|pv| &pv.body) {
+        None | Some(PreviewBody::Idle) | Some(PreviewBody::Ready(Preview::Empty)) => true,
+        Some(_) => false,
+    }
+}
+
+fn draw_wiki_box(frame: &mut Frame, area: Rect, wiki: &ThirdWiki, theme: &Theme) -> usize {
+    if area.height == 0 || area.width == 0 {
+        return 0;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.bg);
+    let title = fit_width(wiki.title, (area.width as usize).saturating_sub(2));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border).bg(theme.bg))
+        .title(title)
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return 0;
+    }
+    let lines = wiki.doc.styled_lines(inner.width as usize, theme);
+    let total = lines.len();
+    let shown: Vec<Line<'static>> = lines
+        .into_iter()
+        .take(inner.height as usize)
+        .map(|l| crate::ansi::clip_line(&l, inner.width as usize))
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+    total
+}
+
+/// The info column: optional folder wiki on top (exact match always above
+/// preview when room allows while keeping cursor preview priority; inherited
+/// match only when the preview is empty), the preview, and the commands below.
+fn draw_third(frame: &mut Frame, area: Rect, view: &View, third: &ThirdView) {
     let theme = view.theme;
+    let commands = third.commands;
+    let preview_empty = third_preview_empty(view, third.commands_only);
+    let show_preview = !(view.quick || third.commands_only) && !preview_empty;
+    let show_wiki = match third.wiki {
+        Some(w) if w.kind == crate::wiki::MatchKind::Exact => true,
+        Some(_) => preview_empty,
+        None => false,
+    };
+
+    let cmd_rows = commands.len() as u16 + 2;
     let mut rest = area;
-    if !(view.quick || commands_only) {
-        let cmd_rows = commands.len() as u16 + 2;
-        // the commands keep what they need; the preview gets the rest
-        // (but at least a third of the height)
-        let top_h = area
-            .height
-            .saturating_sub(cmd_rows)
-            .max(area.height / 3)
-            .min(area.height);
-        let top = Rect {
-            height: top_h,
-            ..area
-        };
-        draw_preview(frame, top, view.preview.as_ref(), theme);
-        rest = Rect {
-            y: area.y + top_h,
-            height: area.height - top_h,
-            ..area
-        };
+    match (show_wiki, third.wiki, show_preview) {
+        (true, Some(wiki), false) => {
+            // Only wiki + commands (remote panel, Quick View, or `..` / empty preview).
+            let top_h = area
+                .height
+                .saturating_sub(cmd_rows)
+                .max(area.height / 3)
+                .min(area.height);
+            let top = Rect {
+                height: top_h,
+                ..area
+            };
+            draw_wiki_box(frame, top, &wiki, theme);
+            rest = Rect {
+                y: area.y + top_h,
+                height: area.height - top_h,
+                ..area
+            };
+        }
+        (true, Some(wiki), true) => {
+            // Exact folder wiki on top, cursor item preview in the middle (with
+            // priority so file preview is never squeezed out), commands at bottom.
+            let top_total = area
+                .height
+                .saturating_sub(cmd_rows)
+                .max(area.height * 3 / 5)
+                .min(area.height);
+            if top_total >= 9 {
+                let inner_w = area.width.saturating_sub(2).max(1) as usize;
+                let doc_lines = wiki.doc.md_lines(inner_w).len() as u16;
+                let wiki_h = doc_lines
+                    .saturating_add(2)
+                    .clamp(4, (top_total / 2).max(4))
+                    .min(top_total.saturating_sub(5));
+                let prev_h = top_total - wiki_h;
+                let wiki_rect = Rect {
+                    height: wiki_h,
+                    ..area
+                };
+                let prev_rect = Rect {
+                    y: area.y + wiki_h,
+                    height: prev_h,
+                    ..area
+                };
+                draw_wiki_box(frame, wiki_rect, &wiki, theme);
+                draw_preview(frame, prev_rect, view.preview.as_ref(), theme);
+                rest = Rect {
+                    y: area.y + top_total,
+                    height: area.height - top_total,
+                    ..area
+                };
+            } else {
+                // Screen too short for 3 boxes: cursor preview takes priority.
+                let top_h = area
+                    .height
+                    .saturating_sub(cmd_rows)
+                    .max(area.height / 3)
+                    .min(area.height);
+                let top = Rect {
+                    height: top_h,
+                    ..area
+                };
+                draw_preview(frame, top, view.preview.as_ref(), theme);
+                rest = Rect {
+                    y: area.y + top_h,
+                    height: area.height - top_h,
+                    ..area
+                };
+            }
+        }
+        _ => {
+            if !(view.quick || third.commands_only) {
+                let top_h = area
+                    .height
+                    .saturating_sub(cmd_rows)
+                    .max(area.height / 3)
+                    .min(area.height);
+                let top = Rect {
+                    height: top_h,
+                    ..area
+                };
+                draw_preview(frame, top, view.preview.as_ref(), theme);
+                rest = Rect {
+                    y: area.y + top_h,
+                    height: area.height - top_h,
+                    ..area
+                };
+            }
+        }
     }
     if rest.height == 0 {
         return;
@@ -5543,6 +5739,7 @@ mod third_tests {
                 width: 50,
                 commands_only: false,
                 commands: &c,
+                wiki: None,
             }),
             &p,
             false,
@@ -5584,6 +5781,7 @@ mod third_tests {
                 width: 50,
                 commands_only: false,
                 commands: &c,
+                wiki: None,
             }),
             &p,
             false,
@@ -5606,6 +5804,7 @@ mod third_tests {
                 width: 50,
                 commands_only: false,
                 commands: &c,
+                wiki: None,
             }),
             &p,
             true,

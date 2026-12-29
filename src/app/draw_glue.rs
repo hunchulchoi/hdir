@@ -125,6 +125,8 @@ impl App {
         let update_mark = self.update_mark();
         let favorites = self.favorites.marks();
         let (clear_filter, clear_sort) = self.clear_keys();
+        let wiki_marks = self.panel_wiki_marks();
+        let third_wiki = (third_w > 0).then(|| self.active_third_wiki()).flatten();
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -177,6 +179,11 @@ impl App {
                 width: third_w,
                 commands_only: quick || self.third_remote(),
                 commands: &third_rows,
+                wiki: third_wiki.as_ref().map(|w| ui::ThirdWiki {
+                    title: &w.title,
+                    kind: w.kind,
+                    doc: &w.doc,
+                }),
             }),
         };
         let feed = self.search_feed_keys();
@@ -394,7 +401,7 @@ impl App {
                 load: (self.top_load.runs()).then_some((&self.top_load, set.show_load)),
                 colors: (own(set.host_fg), own(set.host_bg)),
             };
-            ui::draw_hosted(frame, &view, &top, &self.owners);
+            ui::draw_hosted_with_wiki(frame, &view, &top, &self.owners, wiki_marks);
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
                 pane.colours = self.settings.log_colors;
                 ui::cover_side(self.mode, frame.area(), self.active);

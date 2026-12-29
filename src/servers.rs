@@ -27,6 +27,7 @@ pub struct ServerConfig {
     pub port: Option<u16>,
     pub path: Option<String>,
     pub theme: Option<String>,
+    pub wiki_dir: Option<String>,
     #[serde(rename = "match")]
     pub match_glob: Option<String>,
     /// Line of the entry in `config.toml` (from 1; 0 = unknown).
@@ -362,6 +363,15 @@ pub fn merge(ssh: &[SshHost], cfg: &[ServerConfig]) -> (Vec<Server>, Vec<String>
     let mut servers = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
     for (i, c) in cfg.iter().enumerate() {
+        if let Some(w) = c.wiki_dir.as_deref()
+            && !w.is_empty()
+            && !valid_remote_wiki_dir(w)
+        {
+            warnings.push(format!(
+                "[[servers]] #{}: wiki_dir must start with '/' or '~/' (or \"\" to disable), ignored",
+                i + 1
+            ));
+        }
         let Some(host) = c.host.clone() else {
             if c.match_glob.is_none() {
                 warnings.push(format!("[[servers]] #{}: needs host or match", i + 1));
@@ -417,6 +427,43 @@ pub fn own_theme_for(server: &Server, cfg: &[ServerConfig]) -> Option<String> {
         .filter_map(|c| Some((c.match_glob.as_deref()?, c.theme.as_ref()?)))
         .find(|(g, _)| glob_match(g, &server.name) || glob_match(g, &server.host))
         .map(|(_, t)| t.clone())
+}
+
+/// Default shared wiki folder on a remote Unix server when `wiki_dir` is unset.
+pub const DEFAULT_REMOTE_WIKI_DIR: &str = "/var/lib/hdir/wiki";
+
+fn valid_remote_wiki_dir(s: &str) -> bool {
+    !s.chars().any(char::is_control) && (s.starts_with('/') || s == "~" || s.starts_with("~/"))
+}
+
+/// Remote `wiki_dir` resolution: exact `[[servers]]` entry -> first `match`
+/// glob -> [`DEFAULT_REMOTE_WIKI_DIR`]. An empty string (`wiki_dir = ""`)
+/// disables the wiki for that server (`None`).
+pub fn wiki_dir_for(server_name: &str, server_host: &str, cfg: &[ServerConfig]) -> Option<PathBuf> {
+    let usable = |w: &str| w.is_empty() || valid_remote_wiki_dir(w);
+    let exact = cfg
+        .iter()
+        .find(|c| {
+            c.host.is_some()
+                && c.name.as_deref().or(c.host.as_deref()) == Some(server_name)
+                && c.wiki_dir.as_deref().is_some_and(usable)
+        })
+        .and_then(|c| c.wiki_dir.as_deref());
+    let chosen = exact.or_else(|| {
+        cfg.iter()
+            .filter_map(|c| {
+                let g = c.match_glob.as_deref()?;
+                let w = c.wiki_dir.as_deref().filter(|w| usable(w))?;
+                Some((g, w))
+            })
+            .find(|(g, _)| glob_match(g, server_name) || glob_match(g, server_host))
+            .map(|(_, w)| w)
+    });
+    match chosen {
+        Some("") => None,
+        Some(w) => Some(PathBuf::from(w)),
+        None => Some(PathBuf::from(DEFAULT_REMOTE_WIKI_DIR)),
+    }
 }
 
 #[cfg(test)]

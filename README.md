@@ -1209,7 +1209,8 @@ A file in OneDrive, iCloud Drive and the like whose content is not on this compu
 - **필터·패턴 선택 안내와 `Tab` 자동완성**: 빠른 필터(`Ctrl+F` / `\ f`)나 패턴 선택(`+` / `-`)을 입력하는 동안에는 정보 열(명령 패널)이 평소 명령 대신 필터 문법(`ext:`, `kind:`, `>10M`, `newer:`, `;`)과 자동완성 후보를 보여 줍니다. `Tab` / `Shift+Tab`으로 조건 키워드·현재 폴더의 확장자(`ext:`)·파일/폴더 이름을 완성할 수 있고, 정보 열이 없는 좁은 화면에서는 상태줄에 후보가 표시됩니다(후보가 열린 상태에서 첫 `Esc`는 후보만 닫고 원래 입력을 복원하며, `Enter`는 후보를 확정한 뒤 다음 `Enter`로 적용합니다).
 - 이번 실행에서만 켜고 끄기: 동작 `third_column`(리더 메뉴 `\ z t`, 명령 팔레트, 기본 키 없음; `[keys.bind]`의 `third_column`으로 키를 줄 수 있음). 끄면 `false`, 켜면 `true`처럼 동작합니다(좁은 창에서 켜면 넓힐 때까지 보이지 않는다고 알림).
 - 정보 열은 두 패널 화면(클래식)에서만 나옵니다. 뷰어·트리·도움말 화면·검색 결과·파일 점프·파일/폴더 비교·이름 일괄 변경 같은 전체 화면이 덮는 동안, 로그 따라가기나 도구 창이 패널 자리를 쓰는 동안, 개발 모드에서는 보이지 않고 미리보기도 읽지 않습니다(뷰어는 닫으면 같은 파일을 다시 읽지 않도록 읽은 결과만 들고 있습니다). 휴지통 보기(패널 안)에서는 보이며 복원·영구 삭제 명령을 보여 줍니다.
-- 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다. 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
+- 활성 패널이 원격(ssh)이면 정보 열은 파일을 읽지 않고(커서를 멈출 때마다 서버를 부르지 않도록) 명령만 열 전체 높이로 보여 줍니다(폴더 위키가 있는 경우에는 위쪽에 위키를 보여 줌). 원격 미리보기는 Ctrl+Q(빠른 보기)로 켭니다.
+- **서버·폴더별 공용 위키**: 서버의 공용 위키 폴더(기본 `/var/lib/hdir/wiki`, `[[servers]]`의 `wiki_dir`로 서버별 지정 가능; 이 컴퓨터는 기본 `<설정 폴더>/wiki`, 전역 `wiki_dir`로 변경 가능)에 마크다운 문서를 두면 해당 폴더에 들어갔을 때 자동으로 읽혀 보입니다. 매핑은 1:1로 `/`는 `index.md`, `/etc/nginx`는 `pages/etc/nginx.md`(Windows 로컬 `C:\Work`는 `pages/C/Work.md`)입니다. 그 폴더 자체의 문서가 있으면 경로 줄에 `[W]`가 붙고 정보 열 맨 위에 위키 상자가 나오며(커서가 있는 파일의 미리보기는 그 아래에 그대로 유지됨), 직접 문서가 없고 상위 폴더나 루트 `index.md` 문서만 있으면 경로 줄에 흐린 `[w]`만 붙고 미리보기가 비어 있을 때(원격 패널, 빠른 보기 중, 커서가 `..`일 때 등)만 본문을 보여 주어 파일 미리보기 자리를 뺏지 않습니다. 문서 본문은 다른 사용자가 작성한 글일 수 있으므로 ANSI·제어문자·방향 바꿈 문자를 걸러 표시하며, 외부 링크·그림을 자동으로 열거나 내려받지 않고 `[[경로|이름]]` 링크는 실제 경로를 함께 드러냅니다. 서버에 연결할 때마다 위키 목차를 확인하는 명령(`find ... -print0`)이 한 번 더 실행되므로, 쓰지 않으려면 전역 `wiki = false`(로컬·원격 모두 끔), 전역 `wiki_dir = ""`(로컬만 끔), 또는 `[[servers]]`에 `wiki_dir = ""`(그 서버 또는 `match` 규칙에 맞는 서버만 끔)를 적으면 명령을 보내지 않습니다. (In English: shared folder/server Markdown wiki pages live under `/var/lib/hdir/wiki` on remote servers by default — overridable via `wiki_dir` in `[[servers]]` — and `<config_dir>/wiki` locally (`wiki_dir` at top level): `index.md` maps to `/` and `pages/<rel>.md` maps 1:1 to `/<rel>`. An exact folder match adds `[W]` to the path bar and shows a `Wiki` box above the preview while keeping the cursor file's preview; an inherited ancestor/root match adds `[w]` and shows its body in the info column only when the preview is empty. Connecting to a server runs one background TOC scan; set `wiki = false` globally or `wiki_dir = ""` globally/per-server to disable it.)
 - 압축 파일 안이나 찾기 목록처럼 그 자리에서 거절되는 명령(압축·새 폴더·이름 변경 등)은 상황 줄과 `\` 항목에서 빠지고, 안의 명령이 모두 거절되는 묶음도 빠집니다. 커서가 `..`이면 복사·이동·삭제 같은 줄을 보이지 않고, `다른 패널로 풀기`는 반대편이 로컬 폴더일 때만 나옵니다.
 - 빠른 보기(Ctrl+Q)가 켜져 있으면 같은 미리보기가 반대편 패널에 이미 있으므로 정보 열은 명령만 보여 주고 열 전체 높이를 씁니다.
 - 마우스를 쓸 수 있습니다. 터미널에서 다른 점(글자 고르기, iTerm2 설정, 끄기)은 [마우스 쓰기](#마우스-쓰기)에 있습니다.
@@ -1668,6 +1669,7 @@ host = "deploy@prod.example.com"   # ssh 대상 (별칭 또는 user@host)
 port = 22
 path = "/srv/app"                  # 연결 직후 열 폴더 (없으면 홈)
 theme = "mdir-red"                 # 이 서버를 보는 패널의 테마
+wiki_dir = "/srv/hdir-wiki"        # 공용 위키 폴더 (기본 /var/lib/hdir/wiki, ""이면 끔)
 
 [[servers]]
 match = "stg-*"                    # host 없이 match만: ssh 별칭에 테마만 지정

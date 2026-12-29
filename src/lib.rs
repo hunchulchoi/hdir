@@ -233,6 +233,8 @@ pub mod update;
 pub mod vfs;
 pub mod viewer;
 pub mod watch;
+pub mod wiki;
+pub mod wiki_io;
 pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";

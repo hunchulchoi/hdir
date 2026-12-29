@@ -2131,6 +2131,8 @@ pub struct App {
     pub mode: Mode,
     /// Directory holding `config.toml` and `themes/`; `None` = defaults only.
     pub config_dir: Option<PathBuf>,
+    /// Shared server/folder wiki index and page cache (`HDIR-496`).
+    pub(crate) wiki: wiki_glue::WikiState,
     /// What of the start's files has not been read yet.
     start: start_glue::Start,
     /// Config-derived state (keymap, themes, assoc, warnings).
@@ -2955,6 +2957,7 @@ impl App {
             theme: theme::builtin("mdir").expect("mdir is built in"),
             mode: Mode::Classic,
             config_dir: None,
+            wiki: Default::default(),
             start: Default::default(),
             settings: config::load_settings(None),
             icons_on: false,
@@ -3732,6 +3735,7 @@ mod upload_glue;
 mod viewer_glue;
 mod visits_glue;
 mod why_not_glue;
+mod wiki_glue;
 mod windows_glue;
 mod work;
 
