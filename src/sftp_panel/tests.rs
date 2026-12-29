@@ -315,8 +315,11 @@ fn sftp_goes_to_typed_paths() {
 #[test]
 fn sftp_panel_enters_drives_and_comes_back() {
     let s = sftp_session(FakeCmd::new(|_| ok("")), &windows_fs());
-    let mut panel = crate::panel::Panel::new(PathBuf::from("/"));
+    let here = tempfile::tempdir().unwrap();
+    let mut panel = crate::panel::Panel::new(here.path());
     panel.location = crate::vfs::Location::Remote(s);
+    // (`Panel::new` reads its path as one of this computer: `C:/` on Windows)
+    panel.cwd = PathBuf::from("/");
     assert_eq!(panel.path_of(OsStr::new("C:")).as_os_str(), "/C:");
     panel.cwd = PathBuf::from("/C:");
     assert_eq!(panel.path_of(OsStr::new("x")).as_os_str(), "/C:/x");

@@ -527,6 +527,13 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
+/// `sshd` on Windows tells a program without a terminal what its handles are
+/// (asynchronous pipes) in this variable, and everything below that program
+/// inherits it. `ssh.exe` would take our pipes for such ones and never answer
+/// when hdir itself was started over ssh without a terminal.
+#[cfg(windows)]
+const FD_STATE: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
+
 impl Sftp {
     /// Start `argv` (see [`crate::remote::sftp_argv`]) and greet the server
     /// within `limit`, which is also the limit of every later call. An error
@@ -552,6 +559,8 @@ impl Sftp {
         }
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| failed(e.to_string()))?;
+        #[cfg(windows)]
+        command.env_remove(FD_STATE);
         // on Windows a job takes the place of the process group
         #[cfg(windows)]
         let (mut child, job) =
