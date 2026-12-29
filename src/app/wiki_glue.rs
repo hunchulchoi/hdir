@@ -32,14 +32,19 @@ use crate::wiki_io::{ReadOutcome, ScanOutcome};
 
 /// Maximum cached wiki documents across scopes (LRU).
 const DOC_CACHE_CAP: usize = 32;
-/// Maximum concurrent wiki TOC-scan worker threads alive at once.
-pub(crate) const MAX_SCAN_WORKERS: usize = 2;
-/// Maximum concurrent wiki page-read worker threads alive at once.
-pub(crate) const MAX_DOC_READERS: usize = 2;
+/// Maximum concurrent wiki TOC-scan worker threads alive at once (counted
+/// separately for local vs remote so a dead local drive never starves servers).
+pub(crate) const MAX_LOCAL_SCANNERS: usize = 1;
+pub(crate) const MAX_REMOTE_SCANNERS: usize = 2;
+/// Maximum concurrent wiki page-read worker threads alive at once (local vs remote).
+pub(crate) const MAX_LOCAL_READERS: usize = 2;
+pub(crate) const MAX_REMOTE_READERS: usize = 2;
 /// Re-read a cached page when its folder is entered and the copy is older than this.
 pub(crate) const DOC_TTL: Duration = Duration::from_secs(60);
 /// Re-scan a scope's TOC when it is older than this (12 lists/hour while open).
 pub(crate) const TOC_TTL: Duration = Duration::from_secs(300);
+/// Minimum interval between manual Ctrl+R wiki refreshes for the same scope.
+pub(crate) const MANUAL_REFRESH_MIN_GAP: Duration = Duration::from_secs(2);
 
 pub(crate) type LocalWikiScanner = Arc<dyn Fn(&Path) -> ScanOutcome + Send + Sync>;
 pub(crate) type LocalWikiReader = Arc<dyn Fn(&Path, &Path) -> ReadOutcome + Send + Sync>;
@@ -124,15 +129,29 @@ impl ScopeState {
         )
     }
 
-    fn is_partial(&self) -> bool {
-        matches!(
-            self,
+    fn status_note(&self) -> Option<&'static str> {
+        match self {
             ScopeState::Ready {
                 index,
                 refresh_failed,
                 ..
-            } if index.truncated || index.scan_errors > 0 || refresh_failed.is_some()
-        )
+            } => {
+                if index.truncated || index.scan_errors > 0 {
+                    Some(crate::i18n::t(
+                        "목차 일부만 읽음",
+                        "some of the index could not be read",
+                    ))
+                } else if refresh_failed.is_some() {
+                    Some(crate::i18n::t(
+                        "목차를 다시 읽지 못함",
+                        "the index could not be read again",
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn cancel_in_flight(&self) {
@@ -200,11 +219,15 @@ pub(crate) struct WikiState {
     rx: Receiver<WikiMsg>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
     pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>)>,
-    pub(crate) live_scanners: Arc<AtomicUsize>,
-    pub(crate) live_readers: Arc<AtomicUsize>,
+    pub(crate) live_local_scanners: Arc<AtomicUsize>,
+    pub(crate) live_remote_scanners: Arc<AtomicUsize>,
+    pub(crate) live_local_readers: Arc<AtomicUsize>,
+    pub(crate) live_remote_readers: Arc<AtomicUsize>,
     docs: VecDeque<((WikiScopeKey, PathBuf), CachedDoc)>,
     /// Exponential backoff state for failed/missing reads (never cached forever).
     failed: HashMap<(WikiScopeKey, PathBuf), FailedRead>,
+    /// Timestamp of the last manual Ctrl+R refresh per scope (2s throttle).
+    last_refresh_at: HashMap<WikiScopeKey, Instant>,
     /// Last active `(scope, cwd)` seen by `tick_wiki`, to detect folder re-entry.
     last_active: Option<(WikiScopeKey, PathBuf)>,
     pub(crate) local_scanner: LocalWikiScanner,
@@ -222,10 +245,13 @@ impl Default for WikiState {
             rx,
             scopes: HashMap::new(),
             in_flight: HashMap::new(),
-            live_scanners: Arc::new(AtomicUsize::new(0)),
-            live_readers: Arc::new(AtomicUsize::new(0)),
+            live_local_scanners: Arc::new(AtomicUsize::new(0)),
+            live_remote_scanners: Arc::new(AtomicUsize::new(0)),
+            live_local_readers: Arc::new(AtomicUsize::new(0)),
+            live_remote_readers: Arc::new(AtomicUsize::new(0)),
             docs: VecDeque::new(),
             failed: HashMap::new(),
+            last_refresh_at: HashMap::new(),
             last_active: None,
             local_scanner: Arc::new(crate::wiki_io::scan_local),
             local_reader: Arc::new(crate::wiki_io::read_local),
@@ -247,7 +273,22 @@ impl WikiState {
         self.in_flight.clear();
         self.docs.clear();
         self.failed.clear();
+        self.last_refresh_at.clear();
         self.last_active = None;
+    }
+
+    fn scanner_pool(&self, scope: &WikiScopeKey) -> (&Arc<AtomicUsize>, usize) {
+        match scope {
+            WikiScopeKey::Local(_) => (&self.live_local_scanners, MAX_LOCAL_SCANNERS),
+            WikiScopeKey::Remote { .. } => (&self.live_remote_scanners, MAX_REMOTE_SCANNERS),
+        }
+    }
+
+    fn reader_pool(&self, scope: &WikiScopeKey) -> (&Arc<AtomicUsize>, usize) {
+        match scope {
+            WikiScopeKey::Local(_) => (&self.live_local_readers, MAX_LOCAL_READERS),
+            WikiScopeKey::Remote { .. } => (&self.live_remote_readers, MAX_REMOTE_READERS),
+        }
     }
 
     fn cached_doc(&self, scope: &WikiScopeKey, rel_file: &Path) -> Option<&CachedDoc> {
@@ -380,6 +421,9 @@ impl App {
         self.wiki
             .failed
             .retain(|(k, _), _| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
+        self.wiki
+            .last_refresh_at
+            .retain(|k, _| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
     }
 
     /// Reset all wiki state (e.g. after `config.toml` reload changes `wiki` or
@@ -396,6 +440,16 @@ impl App {
         let Some((scope, session)) = self.panel_wiki_scope(self.active) else {
             return;
         };
+        let now = (self.mono)();
+        if self
+            .wiki
+            .last_refresh_at
+            .get(&scope)
+            .is_some_and(|at| now.saturating_duration_since(*at) < MANUAL_REFRESH_MIN_GAP)
+        {
+            return;
+        }
+        self.wiki.last_refresh_at.insert(scope.clone(), now);
         self.wiki.failed.retain(|(s, _), _| s != &scope);
         if !self
             .wiki
@@ -447,9 +501,7 @@ impl App {
                 crate::tr!(" 위키 (상위: {from}) ", " Wiki (from {from}) ")
             }
         };
-        let partial_note = state.is_partial().then(|| {
-            crate::i18n::t("목차 일부만 읽음", "some of the index could not be read").to_string()
-        });
+        let partial_note = state.status_note().map(str::to_string);
         Some(PreparedThirdWiki {
             title,
             kind: resolved.kind,
@@ -627,9 +679,12 @@ impl App {
 
         // 3. Start a page read when uncached (and past exponential backoff), or
         // when the folder was just entered and the cached copy is older than `DOC_TTL`.
-        if self.wiki.live_readers.load(Ordering::Acquire) < MAX_DOC_READERS
-            && let Some((scope, session, _)) = active_ctx
+        if let Some((scope, session, _)) = active_ctx
             && let Some((_, rel_file)) = wanted
+            && {
+                let (counter, limit) = self.wiki.reader_pool(&scope);
+                counter.load(Ordering::Acquire) < limit
+            }
         {
             let key = (scope.clone(), rel_file.clone());
             let in_backoff = self.wiki.failed.get(&key).is_some_and(|f| {
@@ -667,7 +722,8 @@ impl App {
         {
             return;
         }
-        let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_scanners, MAX_SCAN_WORKERS) else {
+        let (counter, limit) = self.wiki.scanner_pool(&scope);
+        let Some(slot) = WorkerSlot::try_acquire(counter, limit) else {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -743,7 +799,8 @@ impl App {
         session: Option<Arc<RemoteSession>>,
         rel_file: PathBuf,
     ) {
-        let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_readers, MAX_DOC_READERS) else {
+        let (counter, limit) = self.wiki.reader_pool(&scope);
+        let Some(slot) = WorkerSlot::try_acquire(counter, limit) else {
             return;
         };
         let read_id = self.wiki.next_read_id;

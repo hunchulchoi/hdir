@@ -170,6 +170,9 @@ pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Sca
             ));
         }
         Some(0) => {}
+        // POSIX `sh` returns `head`'s exit status (0) for `find ... | head -c`,
+        // so 141 and 1 do not come from `remote_scan_cmd` itself; kept for
+        // `pipefail` shells or callers invoking `find` directly.
         Some(141) if hit_byte_cap => {}
         Some(1) if !stdout.is_empty() => {}
         _ => {

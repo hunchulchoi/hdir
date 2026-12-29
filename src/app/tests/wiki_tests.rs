@@ -82,8 +82,10 @@ fn settle_wiki(app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let _ = app.tick();
-        let busy = app.wiki.live_scanners.load(Ordering::Acquire) > 0
-            || app.wiki.live_readers.load(Ordering::Acquire) > 0
+        let busy = app.wiki.live_local_scanners.load(Ordering::Acquire) > 0
+            || app.wiki.live_remote_scanners.load(Ordering::Acquire) > 0
+            || app.wiki.live_local_readers.load(Ordering::Acquire) > 0
+            || app.wiki.live_remote_readers.load(Ordering::Acquire) > 0
             || !app.wiki.in_flight.is_empty()
             || app.wiki.scopes.values().any(|s| {
                 matches!(
@@ -102,8 +104,10 @@ fn settle_wiki(app: &mut App) {
         if !busy {
             // One more tick in case a scan just finished and needs to kick off a read.
             let _ = app.tick();
-            let still_busy = app.wiki.live_scanners.load(Ordering::Acquire) > 0
-                || app.wiki.live_readers.load(Ordering::Acquire) > 0
+            let still_busy = app.wiki.live_local_scanners.load(Ordering::Acquire) > 0
+                || app.wiki.live_remote_scanners.load(Ordering::Acquire) > 0
+                || app.wiki.live_local_readers.load(Ordering::Acquire) > 0
+                || app.wiki.live_remote_readers.load(Ordering::Acquire) > 0
                 || !app.wiki.in_flight.is_empty();
             if !still_busy {
                 break;
@@ -941,7 +945,14 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
     );
     let third = app.active_third_wiki().expect("page must remain visible");
     assert_eq!(third.doc.title.as_deref(), Some("KeepMe"));
-    assert!(third.partial_note.is_some());
+    let note = third
+        .partial_note
+        .as_deref()
+        .expect("failed refresh must set status note");
+    assert!(
+        note.contains("다시 읽지 못함") || note.contains("could not be read again"),
+        "failed refresh must use its own wording, got {note:?}"
+    );
 
     // Next refresh succeeds -> partial_note clears!
     fail_scan.store(false, Ordering::SeqCst);
@@ -1214,9 +1225,9 @@ fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
         let _ = app.tick();
     }
     assert!(
-        spawned_readers.load(Ordering::SeqCst) <= crate::app::wiki_glue::MAX_DOC_READERS,
-        "dead drive must cap live reader threads at MAX_DOC_READERS ({}), got {}",
-        crate::app::wiki_glue::MAX_DOC_READERS,
+        spawned_readers.load(Ordering::SeqCst) <= crate::app::wiki_glue::MAX_LOCAL_READERS,
+        "dead drive must cap live local reader threads at MAX_LOCAL_READERS ({}), got {}",
+        crate::app::wiki_glue::MAX_LOCAL_READERS,
         spawned_readers.load(Ordering::SeqCst)
     );
     {
@@ -1226,7 +1237,7 @@ fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
     }
     // Wait for worker threads to drop their WorkerSlot cleanly.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while app.wiki.live_readers.load(Ordering::Acquire) > 0 {
+    while app.wiki.live_local_readers.load(Ordering::Acquire) > 0 {
         assert!(
             Instant::now() < deadline,
             "live_readers did not return to 0"
@@ -1276,7 +1287,7 @@ fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
         cv.notify_all();
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while app2.wiki.live_scanners.load(Ordering::Acquire) > 0 {
+    while app2.wiki.live_local_scanners.load(Ordering::Acquire) > 0 {
         assert!(
             Instant::now() < deadline,
             "live_scanners did not return to 0"
@@ -1335,7 +1346,7 @@ fn late_read_answer_does_not_clear_newer_in_flight_read() {
     }
     // Give read #1 a moment to send its WikiMsg::Read into `rx`.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.wiki.live_readers.load(Ordering::Acquire) > 0 {
+    while app.wiki.live_local_readers.load(Ordering::Acquire) > 0 {
         assert!(Instant::now() < deadline, "first read never finished");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1367,4 +1378,161 @@ fn late_read_answer_does_not_clear_newer_in_flight_read() {
             .as_deref(),
         Some("Fresh")
     );
+}
+
+#[test]
+fn stuck_local_wiki_slots_do_not_starve_remote_wiki_scan_or_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let d1 = root.join("d1");
+    let d2 = root.join("d2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    for (f, title) in [(&d1, "Local1"), (&d2, "Local2")] {
+        let rel = folder_to_rel(f, cfg!(windows)).unwrap();
+        fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+        fs::write(wiki_dir.join(&rel), format!("# {title}\n")).unwrap();
+    }
+
+    // Hold BOTH local read slots forever on a dead local mount.
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let rel_r = Arc::clone(&release);
+
+    let mut app = App::new(d1.clone(), d2.clone());
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        let (lock, cv) = &*rel_r;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        crate::wiki_io::read_local(dir, rel_f)
+    });
+
+    // Wait for local TOC scan to complete, then occupy BOTH local read slots!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app
+        .wiki
+        .scopes
+        .values()
+        .all(|s| !matches!(s, crate::app::wiki_glue::ScopeState::Ready { .. }))
+    {
+        assert!(Instant::now() < deadline, "local TOC scan never finished");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.panels[0].cwd = d1.clone();
+    let _ = app.tick();
+    app.panels[0].cwd = d2.clone();
+    let _ = app.tick();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.wiki.live_local_readers.load(Ordering::Acquire)
+        < crate::app::wiki_glue::MAX_LOCAL_READERS
+    {
+        assert!(Instant::now() < deadline, "local read slots never filled");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Now switch active panel to a healthy remote server: BOTH local read slots
+    // are still stuck, yet the remote server MUST still scan its TOC and read its page!
+    let mut pages = std::collections::HashMap::new();
+    pages.insert("pages/srv/api.md".into(), b"# RemoteStillWorks\n".to_vec());
+    let cmd = Arc::new(GatedRemote {
+        calls: Mutex::new(Vec::new()),
+        toc: b"./pages/srv/api.md\0".to_vec(),
+        pages,
+        read_gate: None,
+    });
+    let sess = make_remote_session("prod", "ops@192.0.2.88", cmd);
+    app.panels[0].location = Location::Remote(sess);
+    app.panels[0].cwd = PathBuf::from("/srv/api");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app
+        .active_third_wiki()
+        .and_then(|w| w.doc.title.clone())
+        .as_deref()
+        != Some("RemoteStillWorks")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "stuck local read slots starved healthy remote wiki"
+        );
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Release stuck local reader threads cleanly.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.wiki.live_local_readers.load(Ordering::Acquire) > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ctrl_r_throttles_fast_repeated_refreshes_within_2_seconds() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# Fast\n").unwrap();
+
+    static ORIGIN_THR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    thread_local! {
+        static CLK_THR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let _ = ORIGIN_THR.get_or_init(Instant::now);
+    CLK_THR.with(|c| c.set(10));
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&scans);
+    let rc = Arc::clone(&reads);
+
+    let mut app = App::new(proj.clone(), proj.clone());
+    app.enable_wiki();
+    app.mono = || *ORIGIN_THR.get().unwrap() + Duration::from_secs(CLK_THR.with(|c| c.get()));
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        sc.fetch_add(1, Ordering::SeqCst);
+        crate::wiki_io::scan_local(dir)
+    });
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        rc.fetch_add(1, Ordering::SeqCst);
+        crate::wiki_io::read_local(dir, rel_f)
+    });
+    settle_wiki(&mut app);
+    let base_scans = scans.load(Ordering::SeqCst);
+    let base_reads = reads.load(Ordering::SeqCst);
+
+    // 10 rapid Ctrl+R presses with gates OPEN within 1 second -> only 1 scan & 1 read!
+    for i in 0..10 {
+        if i == 5 {
+            CLK_THR.with(|c| c.set(11));
+        }
+        app.refresh_active_wiki();
+        settle_wiki(&mut app);
+    }
+    assert_eq!(scans.load(Ordering::SeqCst) - base_scans, 1);
+    assert_eq!(reads.load(Ordering::SeqCst) - base_reads, 1);
+
+    // Advance 2s (t=12): next Ctrl+R is allowed!
+    CLK_THR.with(|c| c.set(12));
+    app.refresh_active_wiki();
+    settle_wiki(&mut app);
+    assert_eq!(scans.load(Ordering::SeqCst) - base_scans, 2);
+    assert_eq!(reads.load(Ordering::SeqCst) - base_reads, 2);
 }
