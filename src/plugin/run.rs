@@ -85,6 +85,9 @@ pub struct Job {
     pub session: Option<String>,
     /// The `PATH` a bare name is looked up in.
     pub search: Option<OsString>,
+    /// Held by every copy of the job: the plugin is not updated or removed
+    /// while one is there.
+    pub held: Option<install::InUse>,
 }
 
 #[derive(Debug, Clone)]

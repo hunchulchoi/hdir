@@ -713,3 +713,83 @@ fn a_data_folder_that_cannot_be_made_is_told_once() {
     assert_eq!(s.fake.count(), 3);
     assert!(screen(&mut s.app).contains("web-1"));
 }
+
+fn taken_alone(cfg: &Path) -> bool {
+    crate::plugin::install::alone(cfg, "pods").is_ok()
+}
+
+#[test]
+fn a_plugin_that_is_being_updated_is_not_opened() {
+    let mut s = pods();
+    let updating = crate::plugin::install::alone(s.cfg.path(), "pods").unwrap();
+    open(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("pods: 지금 업데이트하는 중"), "{said}");
+    assert!(s.app.dialog.is_none(), "nothing of it is asked");
+    assert_eq!(s.fake.count(), 0);
+    drop(updating);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_some(), "not asked");
+}
+
+#[test]
+fn an_open_plugin_is_held_until_its_table_is_closed() {
+    let mut s = pods();
+    open(&mut s.app);
+    assert!(taken_alone(s.cfg.path()), "the list holds nothing");
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(!taken_alone(s.cfg.path()), "asked, not yet run");
+    yes(&mut s.app);
+    assert!(!taken_alone(s.cfg.path()));
+    press(&mut s.app, KeyCode::Esc);
+    s.app.tick();
+    assert!(taken_alone(s.cfg.path()), "back on the list");
+}
+
+/// Stays until it is let go, cancelled or not.
+struct Stubborn(mpsc::Sender<()>, Arc<AtomicBool>);
+
+impl Runner for Stubborn {
+    fn run(&self, _: &Command, _: &AtomicBool) -> Result<Captured, Failed> {
+        let _ = self.0.send(());
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.1.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err(Failed {
+            error: RunError::Cancelled,
+            stderr: None,
+        })
+    }
+}
+
+#[test]
+fn a_list_that_is_still_read_holds_the_plugin_after_the_window_closed() {
+    let mut s = pods();
+    let (started, rx) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    s.app.plugin_runner = Some(Arc::new(Stubborn(started, release.clone())));
+    open(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Char('y'));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("not started");
+    press(&mut s.app, KeyCode::Char('q'));
+    s.app.tick();
+    assert!(s.app.plugin.is_none());
+    assert!(!taken_alone(s.cfg.path()), "the command still runs");
+    release.store(true, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !taken_alone(s.cfg.path()) {
+        assert!(Instant::now() < end, "not let go");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

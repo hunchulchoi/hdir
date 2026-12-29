@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,7 @@ use super::find::Found;
 use super::install::{self, Overwrite, Updated};
 use super::online::{self, Fetch, Web};
 use super::registry::{self, Entry, Here, Index, Record, SOURCE, Status, status};
-use super::{drawable, registry_key};
+use super::{drawable, registry_key, root};
 use crate::i18n::t;
 use crate::net_fails::NetFails;
 use crate::update::{Installed, Processes, Version, env_off, installed_by_path};
@@ -134,7 +134,19 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= cap).then_some(bytes)
 }
 
+/// What root would have kept in a user's folder stays in memory: the list of
+/// the registry is shown all the same.
+static UNKEPT: Mutex<Option<(PathBuf, Vec<u8>)>> = Mutex::new(None);
+
 fn write(config: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if root::in_users_folder(config) {
+        if let Ok(mut unkept) = UNKEPT.lock()
+            && name == KEPT
+        {
+            *unkept = Some((config.to_path_buf(), bytes.to_vec()));
+        }
+        return Ok(());
+    }
     crate::config::make_dir(config).map_err(io::Error::other)?;
     let dir = cache_dir(config);
     crate::config::make_dir(&dir).map_err(io::Error::other)?;
@@ -164,7 +176,7 @@ fn save_state(config: &Path, state: &State) {
 const KEPT: &str = "signed-index";
 
 /// Best effort, as the state.
-pub(super) fn keep(config: &Path, index: &[u8], signature: &[u8]) {
+pub(crate) fn keep(config: &Path, index: &[u8], signature: &[u8]) {
     let mut bytes = format!("{}\n", signature.len()).into_bytes();
     bytes.extend_from_slice(signature);
     bytes.extend_from_slice(index);
@@ -174,7 +186,11 @@ pub(super) fn keep(config: &Path, index: &[u8], signature: &[u8]) {
 /// The last index taken, checked again as when it came.
 fn kept_index(config: &Path, verify: Verify) -> Option<Index> {
     let cap = registry::MAX_INDEX_BYTES + MAX_SIGNATURE_BYTES + 32;
-    let bytes = read_capped(&cache_dir(config).join(KEPT), cap)?;
+    let unkept = UNKEPT.lock().ok().and_then(|unkept| {
+        let of_this = unkept.as_ref().filter(|(of, _)| of == config);
+        of_this.map(|(_, bytes)| bytes.clone())
+    });
+    let bytes = unkept.or_else(|| read_capped(&cache_dir(config).join(KEPT), cap))?;
     let at = bytes.iter().take(16).position(|b| *b == b'\n')?;
     let length: usize = std::str::from_utf8(&bytes[..at]).ok()?.parse().ok()?;
     let (signature, index) = bytes[at + 1..].split_at_checked(length)?;
@@ -464,6 +480,8 @@ pub struct Confirmed {
     /// Of what the index had: path to SHA-256.
     pub hashes: BTreeMap<String, String>,
     pub files: install::Edits,
+    /// The folder has more than was looked at.
+    pub more: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -494,6 +512,10 @@ pub fn apply(
     fails: &NetFails,
     now: u64,
 ) -> Applied {
+    // before anything is fetched
+    if let Err(why) = root::refusal(config) {
+        return Applied::Failed(why);
+    }
     let bundle = match fetch(source, config, offline, fails, now).0 {
         Ok(bundle) => bundle,
         Err(gone) => return Applied::Failed(gone.why),
@@ -568,7 +590,11 @@ fn write_to(
         if let Ok(false) = overwrite.covers(&dir, record)
             && let Ok(files) = install::edits(&dir, record)
         {
+            // (said before the question; taken again to update)
+            install::alone(config, &name)?;
+            let more = install::cut(&dir);
             return Ok(Applied::Edited(Box::new(Confirmed {
+                more,
                 name,
                 version,
                 hashes,

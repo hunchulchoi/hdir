@@ -16,6 +16,7 @@ use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::t;
 use crate::plugin::args;
+use crate::plugin::install::InUse;
 use crate::plugin::manifest::Show;
 use crate::plugin::output::MAX_ROWS;
 use crate::plugin::run::{self, Acted, Command, Job, Order, System};
@@ -77,6 +78,8 @@ pub(super) struct ScreenRun {
     name: String,
     dir: PathBuf,
     command: Command,
+    /// Until the command has had the terminal.
+    _held: Option<InUse>,
 }
 
 #[derive(Default)]
@@ -185,6 +188,7 @@ impl App {
             approve: None,
             session: pane.session(),
             search: std::env::var_os("PATH"),
+            held: pane.held(),
         };
         let pending = Pending {
             serial: pane.serial,
@@ -231,7 +235,10 @@ impl App {
         let (job, order) = (pending.job.clone(), pending.order.clone());
         std::thread::spawn(move || {
             let _alive = alive;
-            let _ = tx.send(run::act(&job, &order, &*runner, &stop));
+            let acted = run::act(&job, &order, &*runner, &stop);
+            // (let go before the end of it is seen)
+            drop(job);
+            let _ = tx.send(acted);
         });
         self.plugin_acts.last_id += 1;
         self.plugin_acts.running = Some(Running {
@@ -426,6 +433,7 @@ impl App {
                     name: pending.name(),
                     dir: pending.job.plugin_dir,
                     command,
+                    _held: pending.job.held,
                 });
             }
             Some(Held::View(pending, out)) => self.show_plugin_output(&pending, &out),

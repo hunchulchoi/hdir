@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::plugin::registry::{SOURCE, Status, status};
 use crate::plugin::testkit::{Fake, folder, plugin};
-use crate::plugin::{approval, find, run, trust};
+use crate::plugin::{approval, find, root, run, trust};
 
 const HDIR: Version = Version(0, 1, 48);
 
@@ -49,7 +49,7 @@ impl Env {
             return Vec::new();
         };
         dir.map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n != ".lock")
+            .filter(|n| n != ".lock" && !n.starts_with(".use-"))
             .collect()
     }
 
@@ -1067,4 +1067,347 @@ fn an_edit_that_the_yes_did_not_cover_is_kept_aside() {
         .find(|p| p.to_string_lossy().contains("edited-a-"))
         .expect("kept");
     assert_eq!(fs::read_to_string(kept.join("a/list.sh")).unwrap(), "later");
+}
+
+/// The new one is put in, or not at all: nothing is left of it otherwise.
+#[test]
+fn what_another_hdir_uses_is_not_updated() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    approval::remember(&e.config, &e.dir(), "print").unwrap();
+    let held = using(&e.config, "a").unwrap();
+    let why = e.up(6, "2", false).unwrap_err();
+    assert!(why.starts_with("a: 다른 hdir에서 쓰는 중"), "{why}");
+    assert!(e.script().contains("echo 1"));
+    assert_eq!(records(&e.config).unwrap()[0].serial, 5);
+    assert!(approval::approved(&e.config, &e.dir(), "print"));
+    assert_eq!(e.staged(), Vec::<String>::new());
+    drop(held);
+    assert!(matches!(e.up(6, "2", false), Ok(Updated::Updated(_))));
+    // held to the end only
+    assert!(using(&e.config, "a").unwrap().is_some());
+}
+
+/// What a kill at this point leaves: `stop` panics where it is called.
+fn killed(run: impl FnOnce() -> Result<(), String>) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    assert!(ran.is_err(), "not stopped: {ran:?}");
+}
+
+fn note(e: &Env) -> PathBuf {
+    staging_dir(&e.config).join("a.new.toml")
+}
+
+fn killed_install(e: &Env, save: Save) {
+    let b = e.bundle(5, &[plugin("a", "1")]);
+    killed(|| install_with(&e.config, &b, &b.index.entries[0], HDIR, save).map(drop));
+}
+
+fn killed_update(e: &Env, save: Save, before_swap: fn(&Path)) {
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    killed(|| update_with(&e.config, &b, entry, HDIR, false, save, before_swap).map(drop));
+}
+
+/// The plugin is as its record has it, with the text and serial given.
+fn whole(e: &Env, serial: u64, text: &str) {
+    let records = records(&e.config).unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].serial, serial);
+    assert!(e.script().contains(&format!("echo {text}")));
+    assert_eq!(edited(&e.dir(), &records[0]), Ok(vec![]));
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+#[test]
+fn a_first_install_killed_before_its_record_gets_it() {
+    let e = env();
+    killed_install(&e, |_, _, _| panic!("killed"));
+    assert!(e.dir().is_dir() && records(&e.config).unwrap().is_empty());
+    assert_eq!(tidy(&e.config).unwrap(), Vec::<String>::new());
+    whole(&e, 5, "1");
+}
+
+#[test]
+fn an_update_killed_after_the_swap_gets_its_record() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    killed_update(&e, |_, _, _| panic!("killed"), |_| {});
+    assert_eq!(records(&e.config).unwrap()[0].serial, 5);
+    tidy(&e.config).unwrap();
+    whole(&e, 6, "2");
+}
+
+#[test]
+fn an_update_killed_after_its_record_leaves_no_note() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let save: Save = |config, records, record| {
+        save_record(config, records, record).unwrap();
+        panic!("killed")
+    };
+    killed_update(&e, save, |_| {});
+    assert!(note(&e).is_file());
+    tidy(&e.config).unwrap();
+    assert!(!note(&e).exists());
+    assert_eq!(records(&e.config).unwrap()[0].serial, 6);
+}
+
+#[test]
+fn an_update_killed_before_or_in_the_swap_keeps_the_old_one() {
+    let before: fn(&Path) = |_| panic!("killed");
+    // between the two renames
+    let between: fn(&Path) = |dest| {
+        let config = dest.parent().unwrap().parent().unwrap();
+        fs::rename(dest, staging_dir(config).join("a.old")).unwrap();
+        panic!("killed")
+    };
+    for stop in [before, between] {
+        let e = env();
+        e.put(5, "1").unwrap();
+        killed_update(&e, save_record, stop);
+        assert!(note(&e).is_file());
+        tidy(&e.config).unwrap();
+        whole(&e, 5, "1");
+    }
+}
+
+#[test]
+fn an_edit_made_after_a_kill_is_still_an_edit() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    killed_update(&e, |_, _, _| panic!("killed"), |_| {});
+    fs::write(e.dir().join("list.sh"), "my edit").unwrap();
+    tidy(&e.config).unwrap();
+    assert_eq!(
+        e.staged()
+            .iter()
+            .filter(|n| n.ends_with(".new.toml"))
+            .count(),
+        0
+    );
+    let why = e.up(7, "3", false).unwrap_err();
+    assert!(why.contains("list.sh"), "{why}");
+    assert_eq!(e.script(), "my edit");
+
+    // a first install: without a record it is the user's own
+    let e = env();
+    killed_install(&e, |_, _, _| panic!("killed"));
+    fs::write(e.dir().join("list.sh"), "my edit").unwrap();
+    tidy(&e.config).unwrap();
+    assert!(records(&e.config).unwrap().is_empty() && !note(&e).exists());
+    assert_eq!(e.script(), "my edit");
+}
+
+#[test]
+fn a_note_that_is_not_of_the_folder_is_dropped() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let as_installed = records(&e.config).unwrap().remove(0);
+    let file = note(&e);
+    let write = |record: Record| {
+        let plugin = vec![record];
+        save_state(&e.config, &file, &Installs { plugin }).unwrap();
+    };
+    // an older one, and one of another name
+    for (serial, name) in [(4, "a"), (9, "b")] {
+        let mut record = as_installed.clone();
+        (record.serial, record.name) = (serial, name.into());
+        write(record);
+        tidy(&e.config).unwrap();
+        assert_eq!(
+            records(&e.config).unwrap(),
+            std::slice::from_ref(&as_installed)
+        );
+        assert!(!file.exists(), "{serial} {name}");
+    }
+    fs::write(&file, "not [toml").unwrap();
+    tidy(&e.config).unwrap();
+    assert!(!file.exists());
+    // the same serial is taken: the record that was not written yet
+    let mut record = as_installed.clone();
+    record.version = "9.9.9".into();
+    write(record.clone());
+    tidy(&e.config).unwrap();
+    assert_eq!(records(&e.config).unwrap(), [record]);
+}
+
+#[test]
+fn a_note_waits_for_records_that_cannot_be_read() {
+    let e = env();
+    killed_install(&e, |_, _, _| panic!("killed"));
+    fs::write(records_file(&e.config), "not [toml").unwrap();
+    tidy(&e.config).unwrap();
+    assert!(note(&e).is_file());
+    fs::remove_file(records_file(&e.config)).unwrap();
+    tidy(&e.config).unwrap();
+    whole(&e, 5, "1");
+}
+
+#[test]
+fn a_record_that_was_not_written_and_put_back_leaves_no_note() {
+    let e = env();
+    let fail: Save = |_, _, _| Err("full".into());
+    let b = e.bundle(5, &[plugin("a", "1")]);
+    install_with(&e.config, &b, &b.index.entries[0], HDIR, fail).unwrap_err();
+    assert!(!e.dir().exists());
+    assert_eq!(e.staged(), Vec::<String>::new());
+    e.put(5, "1").unwrap();
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    update_with(&e.config, &b, entry, HDIR, false, fail, |_| {}).unwrap_err();
+    whole(&e, 5, "1");
+}
+
+/// A folder with more in it than is looked at.
+fn crowd(dir: &Path) {
+    for i in 0..MAX_WALKED + 5 {
+        fs::write(dir.join(format!("x{i:03}")), "x").unwrap();
+    }
+}
+
+#[test]
+fn a_list_that_is_cut_is_said_to_have_more() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    assert!(!cut(&e.dir()));
+    let why = e.up(6, "2", false);
+    assert!(why.is_ok());
+    crowd(&e.dir());
+    assert!(cut(&e.dir()));
+    let why = e.up(7, "3", false).unwrap_err();
+    assert!(why.contains("더 있음"), "{why}");
+}
+
+/// What was not looked at is not called gone.
+#[test]
+fn a_file_that_the_cut_list_did_not_reach_is_not_gone() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let mut record = records(&e.config).unwrap().remove(0);
+    crowd(&e.dir());
+    // (whatever order the folder is read in, most of these are not reached)
+    let hash = record.files["list.sh"].clone();
+    for i in 0..30 {
+        let name = format!("r{i:02}");
+        fs::copy(e.dir().join("list.sh"), e.dir().join(&name)).unwrap();
+        record.files.insert(name, hash.clone());
+    }
+    let changed = edited(&e.dir(), &record).unwrap();
+    let wrong: Vec<_> = changed.iter().filter(|n| !n.starts_with('x')).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_record_key_that_is_no_path_is_not_opened() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let mut record = records(&e.config).unwrap().remove(0);
+    fs::write(e.config.join("plugins/secret"), "secret").unwrap();
+    // one that leads out, and one that is there with the very same bytes
+    fs::write(e.dir().join("my file"), "note").unwrap();
+    let mut sha = Sha256::new();
+    sha.update(b"note");
+    record.files.insert("../secret".into(), "0".repeat(64));
+    record.files.insert("my file".into(), sha.finalize_hex());
+    let changed = edited(&e.dir(), &record).unwrap();
+    assert_eq!(changed, ["../secret", "my file"]);
+    let now = edits(&e.dir(), &record).unwrap();
+    assert_eq!(now["../secret"], "?");
+    assert_eq!(now["my file"], "?");
+    assert!(!Overwrite::No.covers(&e.dir(), &record).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_waits_for_a_folder_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    killed_install(&e, |_, _, _| panic!("killed"));
+    let script = e.dir().join("list.sh");
+    let mode = |m| fs::set_permissions(&script, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // (root reads it all the same)
+    if fs::read(&script).is_ok() {
+        return;
+    }
+    let warnings = tidy(&e.config).unwrap();
+    assert!(note(&e).is_file(), "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("list.sh")),
+        "{warnings:?}"
+    );
+    mode(0o755);
+    tidy(&e.config).unwrap();
+    whole(&e, 5, "1");
+}
+
+/// Every file and folder under `dir`, with what is in the files.
+fn everything(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.extend(everything(&path));
+            all.insert(path, Vec::new());
+        } else {
+            all.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    all
+}
+
+#[test]
+fn root_in_a_users_folder_makes_nothing_there() {
+    let e = env();
+    let _root = root::pretend(&e.config);
+    let why = e.put(5, "1").unwrap_err();
+    assert!(why.contains("sudo 없이"), "{why}");
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    assert_eq!(remember(&e.config, SOURCE, &b.index), Ok(()));
+    assert_eq!(using(&e.config, "a"), Ok(None));
+    assert!(alone(&e.config, "a").unwrap().is_none());
+    assert_eq!(mend(&e.config), Vec::<String>::new());
+    assert!(!e.config.exists(), "{:?}", everything(&e.config));
+}
+
+#[test]
+fn root_in_a_users_folder_changes_nothing_that_is_there() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    killed_update(&e, |_, _, _| panic!("killed"), |_| {});
+    let before = everything(&e.config);
+    let _root = root::pretend(&e.config);
+    for why in [
+        e.up(7, "3", false).map(drop),
+        remove(&e.config, "a", false).map(drop),
+        remove(&e.config, "a", true).map(drop),
+        remove(&e.config, "none", false).map(drop),
+        plan_remove(&e.config, "a").map(drop),
+        tidy(&e.config).map(drop),
+    ] {
+        let why = why.unwrap_err();
+        assert!(why.contains("sudo 없이"), "{why}");
+    }
+    let b = e.bundle(9, &[plugin("a", "3")]);
+    remember(&e.config, SOURCE, &b.index).unwrap();
+    assert_eq!(mend(&e.config), Vec::<String>::new());
+    assert_eq!(everything(&e.config), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staging_folder_of_another_says_how_to_mend_it() {
+    use std::os::unix::fs::MetadataExt;
+    let e = env();
+    e.put(5, "1").unwrap();
+    let staging = staging_dir(&e.config);
+    let other = fs::metadata(&staging).unwrap().uid() + 1;
+    let before = everything(&e.config);
+    let why = own_staging_as(&staging, other).unwrap_err();
+    let folder = e.tmp.path().join("설정 folder'\\''s/plugin-staging");
+    let command = format!("sudo chown -R {other} '{}'", folder.display());
+    assert!(why.contains(&command), "{why}\n{command}");
+    assert!(why.starts_with(&shown(&staging)), "{why}");
+    assert_eq!(everything(&e.config), before);
 }

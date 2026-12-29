@@ -681,3 +681,213 @@ fn the_hint_and_f1_name_the_key() {
     }
     assert!(all.contains("플러그인 제거"), "{all}");
 }
+
+#[test]
+fn u_and_d_leave_a_plugin_that_another_hdir_uses() {
+    let mut s = installed();
+    s.web.serve(members(6, &[plugin("a", "2")]));
+    key(&mut s.app, 'r');
+    let elsewhere = crate::plugin::install::using(s.cfg.path(), "a").unwrap();
+    let before = fs::read_to_string(script(&s)).unwrap();
+    for letter in ['u', 'd'] {
+        s.app.status = None;
+        s.app.fail_box.clear();
+        key(&mut s.app, letter);
+        let said = s.app.status.clone().unwrap_or_default();
+        assert!(said.contains("다른 hdir에서 쓰는 중"), "{letter}: {said}");
+        assert!(s.app.dialog.is_none(), "{letter}: asked all the same");
+    }
+    assert_eq!(fs::read_to_string(script(&s)).unwrap(), before);
+    drop(elsewhere);
+}
+
+#[test]
+fn an_edited_plugin_that_another_hdir_uses_is_not_asked_about() {
+    let mut s = installed();
+    s.web.serve(members(6, &[plugin("a", "2")]));
+    key(&mut s.app, 'r');
+    fs::write(script(&s), "mine").unwrap();
+    let elsewhere = crate::plugin::install::using(s.cfg.path(), "a").unwrap();
+    key(&mut s.app, 'u');
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("다른 hdir에서 쓰는 중"), "{said}");
+    assert!(s.app.dialog.is_none(), "asked all the same");
+    drop(elsewhere);
+    s.app.fail_box.clear();
+    key(&mut s.app, 'u');
+    assert!(s.app.dialog.is_some(), "not asked");
+}
+
+fn records_file(s: &Setup) -> PathBuf {
+    s.cfg.path().join("plugin-installs.toml")
+}
+
+fn note_file(s: &Setup) -> PathBuf {
+    s.cfg.path().join("plugin-staging/a.new.toml")
+}
+
+/// What a kill between the first install and its record leaves.
+fn killed_first_install(s: &Setup) {
+    fs::rename(records_file(s), note_file(s)).unwrap();
+}
+
+/// What a kill between the swap of an update and its record leaves.
+fn killed_update(s: &mut Setup) {
+    let old = fs::read(records_file(s)).unwrap();
+    s.web.serve(members(6, &[plugin("a", "2")]));
+    key(&mut s.app, 'r');
+    key(&mut s.app, 'u');
+    fs::rename(records_file(s), note_file(s)).unwrap();
+    fs::write(records_file(s), old).unwrap();
+}
+
+fn reopen(s: &mut Setup) {
+    key(&mut s.app, 'q');
+    assert!(s.app.plugin.is_none());
+    open(&mut s.app);
+}
+
+fn deleted_by_d(s: &mut Setup) {
+    ask_remove(s);
+    let text = screen(&mut s.app);
+    assert!(text.contains("지웁니다"), "{text}");
+    yes(&mut s.app);
+    assert!(!plugin_folder(s).exists(), "{}", screen(&mut s.app));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(!said.contains("removed-a-"), "{said}");
+}
+
+#[test]
+fn the_window_mends_what_a_kill_left_before_it_compares() {
+    for update in [false, true] {
+        let mut s = installed();
+        match update {
+            true => killed_update(&mut s),
+            false => killed_first_install(&s),
+        }
+        reopen(&mut s);
+        let text = screen(&mut s.app);
+        let row = line(&text, "│ a ");
+        assert!(row.contains("설치됨"), "{update}: {row}");
+        assert!(!note_file(&s).exists());
+        deleted_by_d(&mut s);
+    }
+}
+
+/// The kill came while the window was open: the list is not read again first.
+#[test]
+fn d_and_u_mend_before_they_look() {
+    let mut s = installed();
+    killed_update(&mut s);
+    key(&mut s.app, 'u');
+    assert!(s.app.dialog.is_none(), "{}", screen(&mut s.app));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("이미 최신"), "{said}");
+
+    let mut s = installed();
+    killed_first_install(&s);
+    deleted_by_d(&mut s);
+}
+
+#[test]
+fn a_removal_mends_after_the_yes_too() {
+    let mut s = installed();
+    ask_remove(&mut s);
+    killed_first_install(&s);
+    yes(&mut s.app);
+    assert!(!plugin_folder(&s).exists(), "{}", screen(&mut s.app));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(!said.contains("removed-a-"), "{said}");
+    assert!(!note_file(&s).exists());
+}
+
+#[test]
+fn what_mending_has_to_say_is_shown() {
+    let mut s = installed();
+    let old = s.cfg.path().join("plugin-staging/a.old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("list.sh"), "my edit").unwrap();
+    reopen(&mut s);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("edited-a-"), "{said}");
+}
+
+#[test]
+fn a_lock_that_another_hdir_holds_does_not_keep_the_list_away() {
+    let mut s = installed();
+    killed_first_install(&s);
+    let lock = fs::File::open(s.cfg.path().join("plugin-staging/.lock")).unwrap();
+    lock.try_lock().unwrap();
+    reopen(&mut s);
+    let text = screen(&mut s.app);
+    assert!(line(&text, "│ a ").contains("직접 넣음"), "{text}");
+    assert!(note_file(&s).is_file());
+}
+
+#[test]
+fn the_red_question_says_when_not_every_file_was_looked_at() {
+    let mut s = installed();
+    for i in 0..210 {
+        fs::write(plugin_folder(&s).join(format!("x{i:03}")), "x").unwrap();
+    }
+    s.web.serve(members(6, &[plugin("a", "2")]));
+    key(&mut s.app, 'r');
+    key(&mut s.app, 'u');
+    let text = screen(&mut s.app);
+    assert!(text.contains("더 있음"), "{text}");
+}
+
+#[test]
+fn root_in_a_users_folder_sees_the_list_and_is_told_at_i() {
+    let mut s = setup(&[plugin("a", "1")]);
+    let _root = crate::plugin::root::pretend(s.cfg.path());
+    open(&mut s.app);
+    assert!(line(&screen(&mut s.app), "Title a").contains("설치 안 됨"));
+    let asked = s.web.asked().len();
+    key(&mut s.app, 'i');
+    assert!(s.app.dialog.is_none(), "asked all the same");
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("sudo 없이"), "{said}");
+    assert_eq!(s.web.asked().len(), asked);
+    assert!(!s.cfg.path().join("plugin-cache").exists());
+    assert!(!s.cfg.path().join("plugin-staging").exists());
+}
+
+#[test]
+fn root_in_a_users_folder_opens_a_plugin_and_updates_or_removes_none() {
+    let mut s = installed();
+    s.web.serve(members(6, &[plugin("a", "2")]));
+    key(&mut s.app, 'r');
+    fs::remove_dir_all(s.cfg.path().join("plugin-staging")).unwrap();
+    let before = fs::read(records_file(&s)).unwrap();
+    let _root = crate::plugin::root::pretend(s.cfg.path());
+    let asked = s.web.asked().len();
+    for letter in ['u', 'd'] {
+        s.app.status = None;
+        s.app.fail_box.clear();
+        key(&mut s.app, letter);
+        assert!(s.app.dialog.is_none(), "{letter}");
+        let said = s.app.status.clone().unwrap_or_default();
+        assert!(said.contains("sudo 없이"), "{letter}: {said}");
+    }
+    assert_eq!(s.web.asked().len(), asked);
+    assert_eq!(fs::read(records_file(&s)).unwrap(), before);
+    // as ever, asked first
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert!(s.app.dialog.is_some(), "not opened");
+    yes(&mut s.app);
+    assert_eq!(s.runs.count(), 1);
+    assert!(!s.cfg.path().join("plugin-staging").exists());
+}
+
+#[test]
+fn root_in_a_users_folder_does_not_look_every_day() {
+    for root in [false, true] {
+        let mut s = setup(&[plugin("a", "1")]);
+        let _root = root.then(|| crate::plugin::root::pretend(s.cfg.path()));
+        s.app.tick();
+        settle(&mut s.app);
+        assert_eq!(s.web.asked().is_empty(), root, "{:?}", s.web.asked());
+    }
+}
