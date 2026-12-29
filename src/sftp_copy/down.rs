@@ -12,15 +12,29 @@ pub(super) type Id = (u64, u64);
 #[cfg(windows)]
 pub(super) type Id = crate::platform::ItemId;
 
-#[cfg(unix)]
+#[cfg(test)]
+thread_local! {
+    /// A file system that has no numbers for its files.
+    pub(super) static NO_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn id_of(path: &Path) -> Option<Id> {
+    #[cfg(test)]
+    if NO_ID.get() {
+        return None;
+    }
+    number_of(path)
+}
+
+#[cfg(unix)]
+fn number_of(path: &Path) -> Option<Id> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(path).ok()?;
     Some((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn id_of(path: &Path) -> Option<Id> {
+fn number_of(path: &Path) -> Option<Id> {
     crate::platform::ItemId::of_path(path).ok()
 }
 
@@ -337,7 +351,11 @@ impl Job<'_> {
             Ok(there) => {
                 // not asked about: overwriting would destroy what this job
                 // has just received
-                if id_of(&dest).is_some_and(|id| self.placed.contains(&id)) {
+                let ours = match id_of(&dest) {
+                    Some(id) => self.placed.contains(&id),
+                    None => self.placed_names.contains(&fold(&remote_bytes(&node.name))),
+                };
+                if ours {
                     return Err(Halt::Entry(same_name_msg()));
                 }
                 if there.is_dir() || matches!(node.what, What::Folder { .. }) {
@@ -395,6 +413,7 @@ impl Job<'_> {
         }
         self.r.overwritten += usize::from(replace);
         self.placed.extend(id_of(&dest));
+        self.placed_names.insert(fold(&remote_bytes(&name)));
         incoming.take_in(&dest, self.ctl);
         if self.spec.kind == JobKind::Move && item.failed.is_empty() {
             // the sources go only once the copy is on the disk

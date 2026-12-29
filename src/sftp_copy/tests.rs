@@ -897,6 +897,55 @@ fn sftp_down_never_replaces_what_the_job_has_put_there() {
     }
 }
 
+/// One name asked for twice stands for two that are one here, on any disk.
+#[test]
+fn sftp_down_never_replaces_its_own_file_even_without_file_numbers() {
+    for told in [true, false] {
+        let fs_ = unix(&[("/srv/f", file("first"))]);
+        let e = env(&fs_);
+        let mut ctl = Ctl::answering(&[ConflictAction::Overwrite]);
+        down::NO_ID.set(!told);
+        let r = e.down(JobKind::Copy, &["f", "f"], &mut ctl);
+        down::NO_ID.set(false);
+        assert!(ctl.asked.is_empty(), "{told} {r:?}");
+        assert!(said(&r, SAME_DOWN), "{told} {r:?}");
+        assert_eq!((r.copied, r.overwritten), (1, 0), "{told} {r:?}");
+    }
+}
+
+/// A name of the user, which the job did not make, is still asked about.
+#[test]
+fn sftp_down_without_file_numbers_asks_about_what_was_there() {
+    let fs_ = unix(&[("/srv/f", file("new")), ("/srv/g", file("g"))]);
+    let e = env(&fs_);
+    e.put("f", b"old");
+    let mut ctl = Ctl::answering(&[ConflictAction::Overwrite]);
+    down::NO_ID.set(true);
+    let r = e.down(JobKind::Copy, &["g", "f"], &mut ctl);
+    down::NO_ID.set(false);
+    done(&r);
+    assert_eq!(ctl.asked.len(), 1, "{r:?}");
+    assert_eq!(e.read("f").unwrap(), b"new");
+}
+
+/// Disks compare names by their capital letters; what only one of them takes
+/// for the same is found to be another file by looking.
+#[test]
+fn sftp_names_that_some_disk_takes_for_one_are_known() {
+    for (a, b) in [
+        ("Readme", "README"),
+        ("\u{e9}", "E\u{301}"),
+        ("\u{3c2}", "\u{3c3}"),
+        ("\u{17f}", "s"),
+        ("\u{df}", "SS"),
+        ("\u{131}", "I"),
+        ("\u{212a}", "k"),
+    ] {
+        assert_eq!(fold(a.as_bytes()), fold(b.as_bytes()), "{a} {b}");
+    }
+    assert_ne!(fold(b"a"), fold(b"b"));
+}
+
 #[test]
 fn sftp_down_of_two_names_in_a_folder_that_are_one_here_says_so() {
     let fs_ = unix(&[("/srv/d/A", file("1")), ("/srv/d/a", file("2"))]);
@@ -1133,7 +1182,7 @@ fn sftp_planning_counts_for_the_whole_job() {
     e.put("e/1", b"1");
     e.put("e/2", b"2");
     let r = e.up(JobKind::Copy, &["c", "e"], &mut Ctl::new());
-    LIMIT.set(200_000);
+    LIMIT.set(ENTRIES);
     assert!(said(&r, "항목이 너무 많음"), "{r:?}");
     assert!(fs_.node("/srv/e").is_none());
 }
@@ -1321,7 +1370,7 @@ fn sftp_cancelled_upload_names_the_item_that_could_not_be_planned() {
     ctl.hook = Some(Box::new(|_| true));
     LIMIT.set(2);
     let r = e.up(JobKind::Copy, &["a", "b"], &mut ctl);
-    LIMIT.set(200_000);
+    LIMIT.set(ENTRIES);
     assert_eq!(r.outcome, OpOutcome::Cancelled);
     let want = format!(
         "{}: 항목이 너무 많음",

@@ -171,6 +171,8 @@ struct Job<'a> {
     written: HashSet<(Vec<u8>, String)>,
     /// From the server: which files this job has put into the destination.
     placed: Vec<down::Id>,
+    /// Their names ([`fold`]), for a disk that has no numbers for its files.
+    placed_names: HashSet<String>,
 }
 
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
@@ -196,6 +198,7 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         count: 0,
         written: HashSet::new(),
         placed: Vec::new(),
+        placed_names: HashSet::new(),
     };
     if up {
         job.up()
@@ -252,11 +255,14 @@ fn same_folder_msg() -> String {
     )
 }
 
-/// A name as a server that does not tell case or composition apart has it.
+/// A name as a disk that does not tell case or composition apart has it. No
+/// two disks have the same table: this takes more for the same than any of
+/// them (`ς` and `σ`, `ß` and `SS`), and who asks looks at the disk as well.
 fn fold(name: &[u8]) -> String {
     use unicode_normalization::UnicodeNormalization;
     let name: String = String::from_utf8_lossy(name).nfc().collect();
-    name.to_lowercase().nfc().collect()
+    let name = name.to_lowercase().to_uppercase().to_lowercase();
+    name.nfc().collect()
 }
 
 /// A path of the server, for a text.
@@ -414,8 +420,7 @@ impl Job<'_> {
         let mut plans = Vec::new();
         for (name, src) in spec.names.iter().zip(&sources) {
             let mut item = Item::default();
-            let planned = if is_move && dirs::home_dir().is_some_and(|h| local_takes_home(src, &h))
-            {
+            let planned = if is_move && dirs::home_dir().is_none_or(|h| local_takes_home(src, &h)) {
                 Err(Halt::Entry(home_msg()))
             } else {
                 self.plan_local(src, name.clone(), 0, &mut item)
@@ -958,7 +963,7 @@ fn open_plain(path: &Path) -> std::io::Result<fs::File> {
         FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     };
-    let refused = || std::io::Error::other(linked_msg());
+    let refused = || std::io::Error::other(changed_msg());
     let same = |f: &fs::File| -> std::io::Result<(u32, u32, u32)> {
         // SAFETY: plain data, filled in by the call; a live handle.
         unsafe {
