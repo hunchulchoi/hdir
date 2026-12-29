@@ -214,13 +214,13 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status
-            .as_deref()
-            .is_some_and(|s| s.contains("비어") || s.contains("empty")),
-        "{:?}",
-        app.status
-    );
+    let why = |app: &mut App| {
+        let text = draw_text(app, 100, 30);
+        press(app, KeyCode::Esc);
+        text
+    };
+    let text = why(&mut app);
+    assert!(text.contains("비어"), "{text}");
 
     // 2. Plain text that is not a theme JSON
     app.clipboard_read = |_| Ok("not a theme at all".into());
@@ -228,13 +228,8 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status
-            .as_deref()
-            .is_some_and(|s| s.contains("JSON") || s.contains("실패")),
-        "{:?}",
-        app.status
-    );
+    let text = why(&mut app);
+    assert!(text.contains("테마 JSON이 아님"), "{text}");
 
     // 3. Oversized (> 1 MiB) payload
     app.clipboard_read = |_| Ok("x".repeat(crate::clipboard::MAX_READ + 1));
@@ -242,11 +237,8 @@ fn clipboard_theme_import_rejects_empty_invalid_and_oversized_without_changing_t
     pick(&mut app, "+ 클립보드에서 테마 가져오기");
     settle_task(&mut app);
     assert_eq!(app.theme.name, "mdir");
-    assert!(
-        app.status.as_deref().is_some_and(|s| s.contains("1 MiB")),
-        "{:?}",
-        app.status
-    );
+    let text = why(&mut app);
+    assert!(text.contains("1 MiB"), "{text}");
     assert!(
         !cfg.path().join("themes").exists()
             || fs::read_dir(cfg.path().join("themes")).unwrap().count() == 0

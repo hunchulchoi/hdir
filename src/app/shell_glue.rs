@@ -677,8 +677,13 @@ impl App {
     }
 
     /// The terminal is to hand a paste over in one piece: only while the
-    /// shell is typed into. Elsewhere hdir reads it as keys, as ever.
+    /// shell is typed into, or a theme is waited for. Elsewhere hdir reads it
+    /// as keys, as ever.
     pub fn wants_paste(&self) -> bool {
+        self.takes_theme() || self.shell_wants_paste()
+    }
+
+    fn shell_wants_paste(&self) -> bool {
         match self.box_is_open() {
             true => self.box_takes_text(),
             false => self.shell_is_typed_into(),
@@ -707,7 +712,14 @@ impl App {
     /// The window's paste key: the clipboard's text for the shell, read on a
     /// worker. True when it was asked for.
     pub fn paste_from_clipboard(&mut self) -> bool {
-        let Some(began) = self.typed_into_since().filter(|_| self.wants_paste()) else {
+        if self.takes_theme() {
+            if self.menu.take().is_some() {
+                self.apply_theme();
+            }
+            self.read_theme_from_clipboard();
+            return true;
+        }
+        let Some(began) = self.typed_into_since().filter(|_| self.shell_wants_paste()) else {
             return false;
         };
         if self.clip_read.is_some() {

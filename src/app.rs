@@ -253,6 +253,8 @@ pub enum PendingAction {
     },
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// The window a theme is pasted into, with what has come so far.
+    ThemePaste(Box<theme_paste_glue::ThemePaste>),
     /// The panel shell and what runs in it are ended.
     EndShell,
     /// The cleanup view: these go to the trash, each checked again first.
@@ -1622,7 +1624,7 @@ enum BgKind {
         mode: Mode,
         name: String,
     },
-    /// Import a Windows Terminal JSON theme from the clipboard and apply it.
+    /// Import a Windows Terminal JSON theme and apply it.
     ThemeImport {
         mode: Mode,
     },
@@ -1678,7 +1680,7 @@ enum BgResult {
     /// may turn the offline mode on.
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
-    ThemeImported(Result<(Vec<crate::theme::Theme>, String), String>),
+    ThemeImported(Result<(Vec<crate::theme::Theme>, String), theme_paste_glue::NoTheme>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
     TrashRestore(RestoreResult, usize, TrashListing),
@@ -3684,6 +3686,7 @@ mod subshell_glue;
 mod sudo_delete_glue;
 mod sudoedit_glue;
 mod sysmon_glue;
+mod theme_paste_glue;
 mod tick_glue;
 mod toolwin_glue;
 mod trash_view_glue;
