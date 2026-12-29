@@ -131,41 +131,80 @@ pub fn seen_serial(config_dir: &Path, source: &str) -> Result<Option<u64>, Strin
     Ok(seen_row(config_dir, source)?.map(|r| r.serial))
 }
 
+/// The row there is to be for `source` once `index` is taken after `before`;
+/// none when there is nothing to write.
+fn taken(before: Option<SeenRow>, source: &str, index: &Index) -> Option<SeenRow> {
+    if before.as_ref().is_some_and(|r| r.serial > index.serial) {
+        return None;
+    }
+    // (the serial grows with every change: the same one again ends nothing)
+    let newer = before.as_ref().is_none_or(|r| r.serial < index.serial);
+    let mut withdrawn = before
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.withdrawn.clone());
+    let here = |os: &[String]| os.iter().any(|o| o == std::env::consts::OS);
+    let entries: Vec<&Entry> = index.entries.iter().filter(|e| here(&e.os)).collect();
+    if newer {
+        withdrawn.retain(|w| !entries.iter().any(|e| e.name == w.name));
+    }
+    let read = entries
+        .iter()
+        .filter_map(|e| Some((&e.name, e.withdrawn.as_ref()?)));
+    let unread = index
+        .unread
+        .iter()
+        .filter(|u| u.os.as_deref().is_none_or(here))
+        .map(|u| (&u.name, &u.why));
+    for (name, why) in read.chain(unread) {
+        withdrawn.retain(|w| w.name != *name);
+        withdrawn.push(Withdrawn {
+            name: name.clone(),
+            why: why.chars().take(MAX_WHY).collect(),
+        });
+    }
+    withdrawn.sort_by(|a, b| a.name.cmp(&b.name));
+    if before.is_some_and(|r| r.serial == index.serial && r.withdrawn == withdrawn) {
+        return None;
+    }
+    Some(SeenRow {
+        source: source.into(),
+        serial: index.serial,
+        withdrawn,
+    })
+}
+
 /// Remember the serial of an index that was taken, and what it withdraws. One
 /// older than what was seen changes nothing. A withdrawal ends only where a
 /// newer index has the plugin and does not withdraw it.
 pub fn remember(config_dir: &Path, source: &str, index: &Index) -> Result<(), String> {
-    let before = seen_row(config_dir, source)?;
-    if before.as_ref().is_some_and(|r| r.serial > index.serial) {
+    remember_with(config_dir, source, index, || {})
+}
+
+fn remember_with(
+    config_dir: &Path,
+    source: &str,
+    index: &Index,
+    // between the first look and the lock: tests remember another index here
+    before_lock: impl FnOnce(),
+) -> Result<(), String> {
+    // with nothing to write no folder is made, and nobody is waited for
+    if taken(seen_row(config_dir, source)?, source, index).is_none() {
         return Ok(());
     }
-    let mut withdrawn = before
-        .as_ref()
-        .map_or_else(Vec::new, |r| r.withdrawn.clone());
-    let this_os = |e: &&Entry| e.os.iter().any(|o| o == std::env::consts::OS);
-    let entries: Vec<&Entry> = index.entries.iter().filter(this_os).collect();
-    withdrawn.retain(|w| !entries.iter().any(|e| e.name == w.name));
-    for entry in entries {
-        if let Some(why) = &entry.withdrawn {
-            withdrawn.retain(|w| w.name != entry.name);
-            withdrawn.push(Withdrawn {
-                name: entry.name.clone(),
-                why: why.chars().take(MAX_WHY).collect(),
-            });
-        }
-    }
-    withdrawn.sort_by(|a, b| a.name.cmp(&b.name));
-    if before.is_some_and(|r| r.serial == index.serial && r.withdrawn == withdrawn) {
+    before_lock();
+    let _lock = lock(config_dir)?;
+    write_seen(config_dir, source, index)
+}
+
+/// [`remember`] for who holds the lock: what is there is read under it.
+fn write_seen(config_dir: &Path, source: &str, index: &Index) -> Result<(), String> {
+    let Some(row) = taken(seen_row(config_dir, source)?, source, index) else {
         return Ok(());
-    }
+    };
     let file = seen_file(config_dir);
     let mut seen: Seen = state(&file)?;
     seen.registry.retain(|r| r.source != source);
-    seen.registry.push(SeenRow {
-        source: source.into(),
-        serial: index.serial,
-        withdrawn,
-    });
+    seen.registry.push(row);
     save_state(config_dir, &file, &seen)
 }
 
@@ -186,7 +225,7 @@ pub fn withdrawn_since(
 /// Takes the index of `bundle` into account, then refuses `entry` when a newer
 /// one has withdrawn it.
 fn still_listed(config_dir: &Path, bundle: &Bundle, entry: &Entry) -> Result<(), String> {
-    remember(config_dir, SOURCE, &bundle.index)?;
+    write_seen(config_dir, SOURCE, &bundle.index)?;
     let since = withdrawn_since(config_dir, SOURCE, bundle.index.serial)?;
     let name = &entry.name;
     match since.get(name) {
@@ -390,17 +429,11 @@ fn own_staging(staging: &Path) -> Result<(), String> {
     chmod(staging, 0o700)
 }
 
-/// The folders there are to be, and this hdir alone in them.
-fn prepare(config_dir: &Path) -> Result<(FileLock, Vec<String>), String> {
+/// This hdir alone in `plugin-staging`, which is made where it is not there.
+fn lock(config_dir: &Path) -> Result<FileLock, String> {
     crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, why))?;
     let staging = staging_dir(config_dir);
     own_staging(&staging)?;
-    let plugins = config_dir.join("plugins");
-    match folder_builder().create(&plugins) {
-        Ok(()) => set_mode(&plugins, true)?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(cannot(&plugins, e)),
-    }
     let path = staging.join(".lock");
     let file = fs::OpenOptions::new()
         .read(true)
@@ -416,7 +449,18 @@ fn prepare(config_dir: &Path) -> Result<(FileLock, Vec<String>), String> {
         )
         .to_string()
     })?;
-    let lock = FileLock::new(file);
+    Ok(FileLock::new(file))
+}
+
+/// The folders there are to be, and this hdir alone in them.
+fn prepare(config_dir: &Path) -> Result<(FileLock, Vec<String>), String> {
+    let lock = lock(config_dir)?;
+    let plugins = config_dir.join("plugins");
+    match folder_builder().create(&plugins) {
+        Ok(()) => set_mode(&plugins, true)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(cannot(&plugins, e)),
+    }
     let warnings = clean_staging(config_dir);
     Ok((lock, warnings))
 }
@@ -681,6 +725,10 @@ fn update_with(
     }
     if let Err(why) = save(config_dir, &records, record_of(entry, serial)) {
         back(&old);
+        // the folder `keep_edited` made, when the old one has left it
+        if changed && let Some(holder) = old.parent() {
+            let _ = fs::remove_dir(holder);
+        }
         return Err(why);
     }
     if changed {
@@ -757,7 +805,8 @@ fn discard(config_dir: &Path, aside: &Path) {
 
 /// Staging folders of hdir that are left over. A plugin that was moved aside
 /// and has no new one in its place goes back, when it is whole: as its record
-/// has it. What is to be told of those that were not.
+/// has it. Where a new one is in its place, one that differs from the record
+/// is kept: it may have the user's edit. What is to be told of both.
 fn clean_staging(config_dir: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     // (not readable: nothing is put back and nothing of a plugin deleted)
@@ -779,29 +828,46 @@ fn clean_staging(config_dir: &Path) -> Vec<String> {
             .strip_suffix(".old")
             .filter(|n| registry::valid_name(n));
         if let Some(plugin) = aside {
+            // (the records cannot be read: left as it is)
+            let Some(records) = &records else {
+                continue;
+            };
             let dest = plugin_dir(config_dir, plugin);
-            if fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                let Some(records) = &records else {
-                    continue;
-                };
-                let record = records.iter().find(|r| r.name == plugin);
-                match record.map(|r| edited(&path, r)) {
-                    Some(Ok(changed)) if changed.is_empty() => {
+            let absent =
+                fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            let record = records.iter().find(|r| r.name == plugin);
+            match record.map(|r| edited(&path, r)) {
+                Some(Ok(changed)) if changed.is_empty() => {
+                    if absent {
                         let _ = rename_noreplace(&path, &dest);
                         continue;
                     }
-                    // (it cannot be looked at just now: left for later)
-                    Some(Err(why)) => {
-                        warnings.push(why);
-                        continue;
-                    }
-                    _ => {
-                        warnings.push(crate::tr!(
-                            "{plugin}: 업데이트가 끊겨 남은 폴더가 설치 기록과 달라 되돌리지 않고 지움 (다시 install 할 것)",
-                            "{plugin}: what an interrupted update left is not as installed, deleted rather than put back (install it again)"
-                        ));
-                    }
                 }
+                // (it cannot be looked at just now: left for later)
+                Some(Err(why)) => {
+                    warnings.push(why);
+                    continue;
+                }
+                Some(Ok(_)) if !absent => {
+                    warnings.push(match keep_edited(config_dir, plugin, &path) {
+                        Ok(kept) => {
+                            let at = shown(&kept);
+                            crate::tr!(
+                                "{plugin}: 업데이트가 끊겨 남은 폴더가 설치 기록과 달라 지우지 않고 남김: {at}",
+                                "{plugin}: what an interrupted update left is not as installed, kept: {at}"
+                            )
+                        }
+                        Err(why) => why,
+                    });
+                    continue;
+                }
+                _ if absent => {
+                    warnings.push(crate::tr!(
+                        "{plugin}: 업데이트가 끊겨 남은 폴더가 설치 기록과 달라 되돌리지 않고 지움 (다시 install 할 것)",
+                        "{plugin}: what an interrupted update left is not as installed, deleted rather than put back (install it again)"
+                    ));
+                }
+                _ => {}
             }
         }
         if aside.is_some() {

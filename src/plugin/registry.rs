@@ -67,6 +67,17 @@ pub struct Index {
     pub entries: Vec<Entry>,
     /// What was left out, and why.
     pub warnings: Vec<String>,
+    /// What the entries that were left out still withdraw.
+    pub unread: Vec<Unread>,
+}
+
+/// The withdrawal in an entry this hdir cannot use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    pub name: String,
+    /// `None` where it cannot be told.
+    pub os: Option<Vec<String>>,
+    pub why: String,
 }
 
 impl Index {
@@ -193,13 +204,44 @@ fn valid_part(part: &str) -> bool {
         && !lower.ends_with(".cmd")
 }
 
+fn systems(v: &Value) -> Option<Vec<String>> {
+    let os: Option<Vec<String>> = v
+        .as_array()
+        .and_then(|a| a.iter().map(|o| o.as_str().map(str::to_string)).collect());
+    os.filter(|o| !o.is_empty())
+}
+
+/// What is read of an entry that is left out: that its name is withdrawn.
+/// Whatever stands in `withdrawn` besides `null` and `false` counts.
+fn withdrawal(v: &Value) -> Option<Unread> {
+    let name = v["name"].as_str().filter(|n| valid_name(n))?;
+    let why = match &v["withdrawn"] {
+        Value::Null | Value::Bool(false) => return None,
+        Value::String(why) => drawable(why),
+        _ => t("까닭을 읽을 수 없음", "the reason cannot be read").into(),
+    };
+    Some(Unread {
+        name: name.to_string(),
+        os: systems(&v["os"]),
+        why,
+    })
+}
+
+/// A name that an entry left out withdraws for this system is withdrawn also
+/// where the same index has an entry for it that can be used.
+fn withdraw_listed(entries: &mut [Entry], unread: &[Unread]) {
+    let here = |os: &Vec<String>| os.iter().any(|o| o == std::env::consts::OS);
+    for gone in unread.iter().filter(|u| u.os.as_ref().is_none_or(here)) {
+        for entry in entries.iter_mut().filter(|e| e.name == gone.name) {
+            entry.withdrawn.get_or_insert_with(|| gone.why.clone());
+        }
+    }
+}
+
 /// One entry, or the key that is wrong.
 fn entry(v: &Value) -> Result<Entry, &'static str> {
     let name = v["name"].as_str().filter(|n| valid_name(n)).ok_or("name")?;
-    let os: Option<Vec<String>> = v["os"]
-        .as_array()
-        .and_then(|a| a.iter().map(|o| o.as_str().map(str::to_string)).collect());
-    let os = os.filter(|o| !o.is_empty()).ok_or("os")?;
+    let os = systems(&v["os"]).ok_or("os")?;
     let version = |v: &Value| v.as_str().and_then(Version::parse);
     let text = |v: &Value| v.as_str().map(drawable).unwrap_or_default();
     let title = Some(text(&v["title"]))
@@ -269,7 +311,7 @@ fn files(v: &Value) -> Option<Vec<FileEntry>> {
 }
 
 /// The index, or why none of it is taken. A bad entry is left out with a
-/// warning. Its signature is for the caller to check first.
+/// warning; what it withdraws is still taken. Its signature is for the caller to check first.
 pub fn parse(bytes: &[u8]) -> Result<Index, String> {
     let wrong = || {
         t(
@@ -297,10 +339,12 @@ pub fn parse(bytes: &[u8]) -> Result<Index, String> {
         .ok_or_else(wrong)?;
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
+    let mut unread = Vec::new();
     for v in v["plugins"].as_array().ok_or_else(wrong)? {
         match entry(v) {
             Ok(e) => entries.push(e),
             Err(key) => {
+                unread.extend(withdrawal(v));
                 let name = drawable(v["name"].as_str().unwrap_or("?"));
                 warnings.push(crate::tr!(
                     "{name}: {key}이(가) 틀려 뺌",
@@ -309,10 +353,12 @@ pub fn parse(bytes: &[u8]) -> Result<Index, String> {
             }
         }
     }
+    withdraw_listed(&mut entries, &unread);
     Ok(Index {
         serial,
         entries,
         warnings,
+        unread,
     })
 }
 
