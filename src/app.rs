@@ -1008,6 +1008,9 @@ struct Upload {
     edited: bool,
     /// What to show when the content turns out unchanged after an editor error.
     editor_status: String,
+    /// The worker writes nothing until this is dropped: the job that runs
+    /// still reads the file.
+    hold: Option<mpsc::Sender<()>>,
 }
 
 struct UploadDone {

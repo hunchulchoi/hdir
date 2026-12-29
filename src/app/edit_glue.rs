@@ -388,7 +388,13 @@ impl App {
                 &mut status,
                 crate::tr!("변경 확인 중…: {name}", "Checking changes…: {name}"),
             );
-            self.start_upload(ctx, name, edited, editor_status);
+            self.start_upload(ctx, name.clone(), edited, editor_status);
+            if self.save_waits() {
+                status = crate::tr!(
+                    "저장 기다림: {name} (도는 작업이 끝나면 올림)",
+                    "Save waits: {name} (uploaded once the running job is over)"
+                );
+            }
         }
         self.status = Some(status);
     }

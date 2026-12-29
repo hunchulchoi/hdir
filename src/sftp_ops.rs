@@ -982,7 +982,8 @@ fn said(why: Why) -> String {
 /// What there is to say about a save beside its result.
 struct Note {
     id: u64,
-    session: usize,
+    /// [`RemoteSession::id`].
+    session: u64,
     remote: PathBuf,
     /// Where both contents are while the file itself is being written; else
     /// what could not be cleaned up after a good save.
@@ -1001,7 +1002,7 @@ fn add_note(s: &RemoteSession, remote: &Path, half: bool, text: String) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     notes().push(Note {
         id,
-        session: std::ptr::from_ref(s) as usize,
+        session: s.id,
         remote: remote.to_path_buf(),
         half,
         text,
@@ -1011,8 +1012,7 @@ fn add_note(s: &RemoteSession, remote: &Path, half: bool, text: String) -> u64 {
 
 impl Note {
     fn is(&self, s: &RemoteSession, remote: &Path, half: bool) -> bool {
-        let session = std::ptr::from_ref(s) as usize;
-        self.half == half && self.session == session && self.remote == remote
+        self.half == half && self.session == s.id && self.remote == remote
     }
 }
 
