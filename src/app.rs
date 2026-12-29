@@ -2323,6 +2323,8 @@ pub struct App {
     offline_offer: offline_offer_glue::OfflineOffer,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
+    /// The version whose update started this process, until it was said.
+    updated_from: Option<crate::update::Version>,
     /// Commands on packages for the terminal (HDIR-340).
     pending_packages: Option<packages_glue::PackagesJob>,
     /// The last dropped key of a paste into the package search.
@@ -3035,6 +3037,7 @@ impl App {
             update: None,
             offline_offer: Default::default(),
             pending_update: None,
+            updated_from: None,
             pending_packages: None,
             packages_pasted: None,
             packages_last_key: None,
@@ -3646,6 +3649,7 @@ mod follow_glue;
 mod gather_glue;
 mod git_glue;
 mod git_write_glue;
+mod go_on_glue;
 mod goto_glue;
 mod hangul_glue;
 mod hint_glue;

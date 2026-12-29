@@ -85,6 +85,7 @@ impl App {
             | self.tick_cleanup()
             | self.tick_purge_offer()
             | self.tick_update()
+            | self.tell_arrival()
             | self.tick_offline_offer()
             | self.tick_hints()
             | self.tick_shell()

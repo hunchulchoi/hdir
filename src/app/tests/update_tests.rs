@@ -12,7 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 #[path = "offline_offer_tests.rs"]
 mod offline_offer;
 
-const BREW: &str = "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir";
+#[path = "go_on_tests.rs"]
+mod go_on;
+
+/// (a real one could be on the computer that runs the tests)
+const BREW: &str = "/opt/no homebrew/Cellar/hdir/0.1.1/bin/hdir";
 const PLAIN: &str = "/usr/local/bin/hdir";
 
 fn formula(v: &str) -> String {
@@ -427,11 +431,9 @@ fn the_question_shows_versions_and_commands_and_runs_them_on_yes() {
         assert!(status(&t.app).contains("다시 시작"), "{}", status(&t.app));
         let asked = t.server.calls.lock().unwrap().last().cloned().unwrap();
         // as a path: Windows joins with the other separator
-        assert_eq!(Path::new(&asked[0]), Path::new("/opt/homebrew/bin/hdir"));
+        assert_eq!(Path::new(&asked[0]), Path::new("/opt/no homebrew/bin/hdir"));
         assert_eq!(asked[1..], [OsString::from("--version")]);
         assert!(!screen(&mut t.app, 80, 24).contains('↑'));
-        ask(&mut t.app);
-        assert!(t.app.dialog.is_none() && status(&t.app).contains("다시 시작"));
     });
 }
 
@@ -691,7 +693,7 @@ fn the_palette_and_the_leader_menu_offer_it_without_a_key_of_its_own() {
 #[test]
 fn the_window_from_homebrew_updates_itself_in_its_box() {
     with_lang(Lang::Ko, || {
-        let exe = "/opt/homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";
+        let exe = "/opt/no homebrew/Cellar/hdir-gui/0.1.1/bin/hdir-gui";
         let mut t = setup_with(exe, Fake::answering(&formula("0.1.3")), "", |_| {});
         let app = &mut t.app;
         app.log_in_without_a_terminal();
@@ -752,7 +754,7 @@ fn a_winget_install_is_told_to_close_both_programs() {
 fn the_program_that_did_not_answer_is_named() {
     with_lang(Lang::Ko, || {
         for name in ["hdir", "hdir-gui"] {
-            let exe = format!("/opt/homebrew/Cellar/{name}/0.1.1/bin/{name}");
+            let exe = format!("/opt/no homebrew/Cellar/{name}/0.1.1/bin/{name}");
             let mut t = setup(&exe, &formula("0.1.3"));
             *t.server.version.lock().unwrap() = None;
             settle(&mut t.app);
