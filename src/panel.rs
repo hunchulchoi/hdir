@@ -105,21 +105,35 @@ impl Sort {
     }
 }
 
-/// [`Panel::key_of`] for a panel in folder `cwd` (`list`: showing a list).
-pub fn selection_key(list: bool, cwd: &Path, path: &Path) -> Option<OsString> {
-    if list {
-        // (on Windows the path may be spelled `\\?\`, the folder not)
-        let shown = crate::platform::shown_path;
-        let rel = match path.strip_prefix(cwd) {
-            Ok(rel) => rel.to_path_buf(),
-            Err(_) => shown(path).strip_prefix(shown(cwd)).ok()?.to_path_buf(),
-        };
-        return (!rel.as_os_str().is_empty()).then(|| rel.into_os_string());
+/// How the entries of a panel are named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// By their name in the folder.
+    Folder,
+    /// A list: by their path below the folder.
+    Below,
+    /// A list from the whole computer: by their full path.
+    Anywhere,
+}
+
+/// [`Panel::key_of`] for a panel in folder `cwd`.
+pub fn selection_key(names: Names, cwd: &Path, path: &Path) -> Option<OsString> {
+    // (on Windows the path may be spelled `\\?\`, the folder not)
+    let shown = crate::platform::shown_path;
+    match names {
+        Names::Folder => {
+            let here = crate::platform::is_in(path, cwd);
+            path.file_name().filter(|_| here).map(OsString::from)
+        }
+        Names::Below => {
+            let rel = match path.strip_prefix(cwd) {
+                Ok(rel) => rel.to_path_buf(),
+                Err(_) => shown(path).strip_prefix(shown(cwd)).ok()?.to_path_buf(),
+            };
+            (!rel.as_os_str().is_empty()).then(|| rel.into_os_string())
+        }
+        Names::Anywhere => Some(shown(path).into_os_string()),
     }
-    if !crate::platform::is_in(path, cwd) {
-        return None;
-    }
-    path.file_name().map(OsString::from)
 }
 
 /// What a selection rule sees of an entry: a folder has no usable size.
@@ -972,7 +986,15 @@ impl Panel {
     /// The selection key of `path` in this panel: its name in a folder, its
     /// path below `cwd` in a list; `None` when it is not one of its entries.
     pub fn key_of(&self, path: &Path) -> Option<OsString> {
-        selection_key(self.is_list(), &self.cwd, path)
+        selection_key(self.names(), &self.cwd, path)
+    }
+
+    pub fn names(&self) -> Names {
+        match &self.location {
+            Location::List(s) if s.whole => Names::Anywhere,
+            Location::List(_) => Names::Below,
+            _ => Names::Folder,
+        }
     }
 
     /// A file of a list was renamed from `from` to `to`: its entry takes the

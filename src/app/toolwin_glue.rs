@@ -202,7 +202,7 @@ impl App {
     /// Tab, and the arrow towards the files, where the window has no use for
     /// it (a log goes sideways with it).
     fn tool_leave_key(&self, key: &KeyEvent) -> bool {
-        let still = !self.pane_typing() && self.tool_log().is_none();
+        let still = !self.pane_typing() && self.tool_log().is_none() && !self.tool_details();
         match self.settings.keymap.lookup(Context::Panel, key) {
             Some(Action::SwitchPanel) => true,
             Some(Action::FocusLeft) => self.active == 0 && still,
@@ -275,6 +275,17 @@ impl App {
             Kind::Services => self.services.as_ref()?.log.as_ref(),
             _ => None,
         }
+    }
+
+    /// The details of a container are up in the window that has the keys.
+    pub(super) fn tool_details(&self) -> bool {
+        self.docker_takes_keys() && self.open_tool_details()
+    }
+
+    /// The same, whoever has the keys.
+    pub(super) fn open_tool_details(&self) -> bool {
+        self.tool_open() == Some(Kind::Docker)
+            && (self.docker.as_ref()).is_some_and(|p| p.inspect.is_some())
     }
 
     /// Back from the log to the list of its window; its process ends.
@@ -635,6 +646,9 @@ impl App {
                 let tab = tab.unwrap_or(self.monitor_tab);
                 monitor_view::hint(width, tab, None)
             }
+            Kind::Docker if self.docker.as_ref().is_some_and(|p| p.inspect.is_some()) => {
+                crate::fold_view::hint(width)
+            }
             Kind::Docker => crate::docker_view::hint(width, Some(leader)),
             Kind::Services => crate::services_view::hint(width, Some(leader)),
             Kind::Packages => {
@@ -774,7 +788,10 @@ impl App {
                             log.colours = self.settings.log_colors;
                             follow_view::render(frame, area, log, theme, hint);
                         }
-                        None => crate::docker_view::render(frame, area, p, theme, hint),
+                        None => {
+                            p.icons = self.icons_on;
+                            crate::docker_view::render(frame, area, p, theme, hint);
+                        }
                     }
                 }
             }

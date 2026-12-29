@@ -4193,19 +4193,6 @@ fn a_choice_is_void_once_the_panel_moved_on() {
 }
 
 #[test]
-fn the_tree_is_for_local_panels_for_now() {
-    let (_t, mut app, _f) = env();
-    connect_prod(&mut app);
-    press_mods(&mut app, KeyCode::F(10), KeyModifiers::ALT);
-    assert!(app.tree.is_none());
-    assert!(
-        app.status.as_deref().unwrap().contains("원격"),
-        "{:?}",
-        app.status
-    );
-}
-
-#[test]
 fn finding_files_on_a_remote_panel_asks_as_on_a_local_one() {
     let (_t, mut app, _f) = env();
     connect_prod(&mut app);

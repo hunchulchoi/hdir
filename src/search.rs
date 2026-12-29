@@ -206,6 +206,10 @@ pub struct Summary {
     /// Files whose text was not searched and folders not looked into: not
     /// downloaded.
     pub not_downloaded: usize,
+    /// Hidden ones an index knew and that are not shown.
+    pub hidden: usize,
+    /// The age in days of the index that was asked, when it is known.
+    pub index_days: u64,
 }
 
 /// Longest stretch of a line read at once; a longer line is read in parts
@@ -676,6 +680,7 @@ pub fn run_with(
         skipped: finder.skipped.load(Ordering::SeqCst),
         trimmed: finder.trimmed.load(Ordering::SeqCst),
         not_downloaded: finder.not_downloaded.load(Ordering::SeqCst),
+        ..Summary::default()
     }
 }
 

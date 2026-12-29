@@ -715,3 +715,48 @@ fn sftp_quitting_does_not_lose_a_save_that_waits() {
     assert!(app.quit_uploads(Duration::from_secs(30), &mut || None, &mut out));
     assert_eq!(fs.file("/srv/only.txt"), Some(b"mine".to_vec()));
 }
+
+/// A Windows server, which has its drives below `/`.
+#[test]
+fn tree_of_an_sftp_server_shows_its_drives_and_goes_into_them() {
+    let (_t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs = FakeFs::new(
+        "/C:/Users/me",
+        &[
+            ("/C:/Users/me/doc", Node::Dir),
+            ("/C:/Users/me/a.txt", Node::File(Vec::new())),
+            ("/D:/data", Node::Dir),
+        ],
+    );
+    app.cmd = cmd.clone();
+    app.panels[0].location = Location::Remote(sftp_session(cmd, &fs));
+    app.panels[0].cwd = "/C:/Users/me".into();
+    app.tree_reader = Arc::new(|p: &Path, _| panic!("read here: {}", p.display()));
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    let want = [
+        "/",
+        "/C:",
+        "/C:/Users",
+        "/C:/Users/me",
+        "/C:/Users/me/doc",
+        "/D:",
+    ];
+    let shown = |app: &App| -> Vec<PathBuf> {
+        let rows = app.tree.as_ref().unwrap().rows();
+        rows.iter().map(|r| r.path.clone()).collect()
+    };
+    assert_eq!(shown(&app), want.map(PathBuf::from));
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.tree.as_ref().unwrap().cursor(), Path::new("/D:"));
+    press(&mut app, KeyCode::Right);
+    settle_tree(&mut app);
+    assert!(shown(&app).contains(&PathBuf::from("/D:/data")));
+    press(&mut app, KeyCode::Enter);
+    settle_loads(&mut app);
+    assert_eq!(app.active_panel().cwd, Path::new("/D:"));
+    assert!(app.active_panel().entries.iter().any(|e| e.name == "data"));
+}

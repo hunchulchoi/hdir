@@ -34,7 +34,19 @@ impl App {
     /// The active panel goes to `path` on the server of `session`: its
     /// folder, with the cursor on it. Only when the panel is on that server.
     pub(super) fn go_remote_found(&mut self, session: &Arc<RemoteSession>, path: &Path) {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            self.go_there(session, dir.to_path_buf(), Some(name.to_os_string()));
+        }
+    }
+
+    /// The active panel goes to the folder `dir` of the server of `session`.
+    pub(super) fn go_server_dir(&mut self, session: &Arc<RemoteSession>, dir: PathBuf) {
+        self.go_there(session, dir, None);
+    }
+
+    fn go_there(&mut self, session: &Arc<RemoteSession>, dir: PathBuf, focus: Option<OsString>) {
         let idx = self.active;
+        let on = focus.is_some();
         let same = self.panels[idx].location.session().is_some_and(|s| {
             s.target.host == session.target.host && s.target.port == session.target.port
         });
@@ -48,16 +60,11 @@ impl App {
             );
             return;
         }
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-            self.status = None;
-            let id = self.next_id();
-            let req = self.panels[idx].begin_change_dir(
-                id,
-                dir.to_path_buf(),
-                Some(name.to_os_string()),
-                LoadKind::Enter,
-            );
-            self.dispatch(idx, req);
+        self.status = None;
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir(id, dir, focus, LoadKind::Enter);
+        self.dispatch(idx, req);
+        if on {
             self.report_missing = Some(idx);
         }
     }
