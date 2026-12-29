@@ -2471,6 +2471,8 @@ pub struct App {
     pub(crate) history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
+    /// The server whose folders it shows; `None`: this computer's.
+    tree_server: Option<Arc<RemoteSession>>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
     /// Regex and case for the next search (Alt+R / Alt+C on the results).
@@ -3168,6 +3170,7 @@ impl App {
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
+            tree_server: None,
             search: None,
             search_flags: crate::search::Flags::default(),
             jump: None,

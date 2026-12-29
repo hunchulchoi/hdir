@@ -249,7 +249,7 @@ impl App {
             FollowLog => self.why_no_follow(),
 
             // the folder, or the server it is on
-            Mkdir | NewFile | FindFiles | GoHome | ToggleHidden => self.why_disconnected(),
+            Mkdir | NewFile | FindFiles | GoHome | ToggleHidden | Tree => self.why_disconnected(),
             Parent if !here.is_list() && here.cwd.parent().is_none() => Some(
                 t(
                     "맨 위 폴더라 더 올라갈 곳이 없음",
@@ -258,10 +258,6 @@ impl App {
                 .into(),
             ),
             TrashView => not_remote("원격: 휴지통 없음", "Remote: no trash"),
-            Tree => not_remote(
-                "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
-                "The directory tree is not available on remote panels yet",
-            ),
             FileJump => not_remote(
                 "원격 패널에서는 파일 점프를 아직 지원하지 않음",
                 "Jumping to a file is not available on remote panels yet",
