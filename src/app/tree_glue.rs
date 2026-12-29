@@ -69,6 +69,9 @@ impl App {
 
     /// The favorites changed under an open tree: list them again.
     pub(super) fn refresh_tree_places(&mut self) {
+        if self.tree.is_none() {
+            return;
+        }
         let recent = self.tree_recent();
         if let Some(tree) = self.tree.as_mut() {
             tree.set_places(&self.favorites.places(), &recent);

@@ -658,13 +658,16 @@ impl App {
                 ));
                 self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
             }
-            (PendingAction::CleanupTrash { items }, DialogResult::Confirmed) => {
+            (
+                PendingAction::CleanupTrash { items },
+                DialogResult::Confirmed | DialogResult::Chosen(0),
+            ) => {
                 self.confirm_cleanup_delete(items);
             }
             (PendingAction::CleanupTrashAfterProblem { items, asked }, DialogResult::Chosen(1)) => {
                 self.queue_cleanup_delete(items, &asked);
             }
-            (PendingAction::Trash { paths }, DialogResult::Confirmed) => {
+            (PendingAction::Trash { paths }, DialogResult::Confirmed | DialogResult::Chosen(0)) => {
                 if let Some((asked, msg)) = self.earlier_problem(&paths, None) {
                     self.dialog = Some((
                         Self::ask_again_dialog(msg),

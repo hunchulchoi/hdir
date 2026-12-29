@@ -106,6 +106,16 @@ fn message(app: &App) -> Vec<String> {
     }
 }
 
+/// Yes to a question about a delete, red or not.
+fn agree(app: &mut App) {
+    if matches!(app.dialog, Some((Dialog::Choice { .. }, _))) {
+        perm_delete::use_fake_time(app);
+        press(app, KeyCode::Char('y'));
+        perm_delete::later(1000);
+    }
+    press(app, KeyCode::Enter);
+}
+
 const WARNING: &str =
     "즐겨찾기 3개가 이 안에 있음: 프로젝트, sub, logs — 지우면 즐겨찾기에서도 뺌";
 
@@ -114,22 +124,18 @@ fn f8_warns_in_red_and_yes_takes_the_favorites_out_and_saves_once() {
     let mut e = env().with_favorites();
     cursor_to(&mut e.app, "adir");
     press(&mut e.app, KeyCode::F(8));
-    let Some((Dialog::Confirm { message, danger, .. }, PendingAction::Trash { .. })) =
-        &e.app.dialog
-    else {
-        panic!("the trash question: {:?}", e.app.dialog);
-    };
-    assert!(danger, "warning style");
-    assert_eq!(message, &[WARNING, "adir"]);
+    let (selected, message) = red_question(&e.app);
+    assert_eq!(selected, 1, "Cancel is highlighted");
+    assert_eq!(message, [WARNING, "adir"]);
     let seq = e.app.fav_seq;
-    press(&mut e.app, KeyCode::Enter);
+    agree(&mut e.app);
     let left = e.at(&["adir-2", "bdir"]);
     until(&mut e.app, &left);
     done(&mut e.app);
     assert_eq!(e.app.fav_seq, seq + 1, "one save");
     assert_eq!(e.on_disk(), left);
     let status = e.app.status.clone().unwrap();
-    assert!(status.contains("휴지통: 1개") && status.contains(NOTE), "{status}");
+    assert_eq!(status, NOTE, "a message of its own");
 }
 
 #[test]
@@ -195,7 +201,7 @@ fn what_the_trash_refused_keeps_its_favorites() {
     press(&mut e.app, KeyCode::Char(' '));
     press(&mut e.app, KeyCode::F(8));
     assert!(message(&e.app)[0].starts_with("즐겨찾기 2개"));
-    press(&mut e.app, KeyCode::Enter);
+    agree(&mut e.app);
     let left = e.at(&["bdir"]);
     until(&mut e.app, &left);
     done(&mut e.app);
@@ -301,7 +307,7 @@ fn the_question_is_in_english_too() {
             message(&e.app)[0],
             "1 favorite is in it: sub — it is removed from the favorites too"
         );
-        press(&mut e.app, KeyCode::Enter);
+        agree(&mut e.app);
         until(&mut e.app, &[]);
         done(&mut e.app);
         let status = e.app.status.clone().unwrap();
@@ -318,7 +324,7 @@ fn an_open_tree_lists_the_favorites_again() {
     e.save();
     cursor_to(&mut e.app, "adir");
     press(&mut e.app, KeyCode::F(8));
-    press(&mut e.app, KeyCode::Enter);
+    agree(&mut e.app);
     e.app.open_tree();
     let places = |app: &App| {
         let rows = app.tree.as_ref().unwrap().rows();
@@ -331,8 +337,8 @@ fn an_open_tree_lists_the_favorites_again() {
     assert_eq!(places(&e.app), 0);
 }
 
-#[test]
-fn the_cleanup_window_warns_and_takes_them_out() {
+/// A Downloads folder with one unfinished download that is a folder.
+fn downloads() -> (TempDir, PathBuf) {
     let downloads = tempfile::tempdir().unwrap();
     let part = downloads.path().join("old.zip.download");
     fs::create_dir_all(part.join("keep")).unwrap();
@@ -340,29 +346,245 @@ fn the_cleanup_window_warns_and_takes_them_out() {
     for d in [part.join("keep"), part.clone()] {
         fs::File::open(&d).unwrap().set_modified(old).unwrap();
     }
+    (downloads, part)
+}
+
+/// The cleanup window of `downloads`, with its one item marked.
+fn open_cleanup(app: &mut App, downloads: &TempDir) {
+    let dir = downloads.path().to_path_buf();
+    app.downloads_dir = Arc::new(move || Some(dir.clone()));
+    app.panel_action(Action::CleanDownloads);
+    wait_until("the scan", || {
+        app.tick();
+        !app.cleanup.as_ref().unwrap().scanning()
+    });
+    press(app, KeyCode::Down);
+    press(app, KeyCode::Char(' '));
+}
+
+#[test]
+fn the_cleanup_window_warns_and_takes_them_out() {
+    let (downloads, part) = downloads();
     let mut e = env();
     assert!(e.app.favorites.add(&part.join("keep"), None));
     e.save();
-    let dir = downloads.path().to_path_buf();
-    e.app.downloads_dir = Arc::new(move || Some(dir.clone()));
-    e.app.panel_action(Action::CleanDownloads);
-    wait_until("the scan", || {
-        e.app.tick();
-        !e.app.cleanup.as_ref().unwrap().scanning()
-    });
-    press(&mut e.app, KeyCode::Down);
-    press(&mut e.app, KeyCode::Char(' '));
+    open_cleanup(&mut e.app, &downloads);
     press(&mut e.app, KeyCode::F(8));
-    let Some((Dialog::Confirm { message, danger, .. }, PendingAction::CleanupTrash { .. })) =
-        &e.app.dialog
-    else {
-        panic!("the cleanup question: {:?}", e.app.dialog);
-    };
-    assert!(danger);
+    let (selected, message) = red_question(&e.app);
+    assert_eq!(selected, 1);
     assert!(message[1].contains("keep"), "{message:?}");
-    press(&mut e.app, KeyCode::Enter);
+    let seq = e.app.fav_seq;
+    agree(&mut e.app);
     until(&mut e.app, &[]);
+    wait_until("the cleanup is told", || {
+        e.app.tick();
+        !e.app.cleanup_deleting() && e.app.fav_gone.is_empty()
+    });
     assert!(!part.exists());
+    assert_eq!(e.app.fav_seq, seq + 1, "one save");
+    assert_eq!(e.on_disk(), Vec::<PathBuf>::new());
+    assert_eq!(e.app.status.as_deref(), Some(NOTE));
+}
+
+#[test]
+fn shift_f8_in_the_cleanup_window_warns_and_takes_them_out() {
+    let (downloads, part) = downloads();
+    let mut e = env();
+    assert!(e.app.favorites.add(&part.join("keep"), None));
+    e.save();
+    open_cleanup(&mut e.app, &downloads);
+    shift(&mut e.app, KeyCode::F(8));
+    let (selected, message) = red_question(&e.app);
+    assert_eq!(selected, 1);
+    assert!(message[1].contains("keep"), "{message:?}");
+    wait_until("the records", || {
+        e.app.tick();
+        e.app.perm_ready()
+    });
+    agree(&mut e.app);
+    until(&mut e.app, &[]);
+    done(&mut e.app);
+    assert!(!part.exists());
+    assert_eq!(e.on_disk(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn cleanup_and_sudo_questions_are_as_before_without_a_favorite_in_them() {
+    let (downloads, _part) = downloads();
+    let ask = |e: &mut Env| {
+        open_cleanup(&mut e.app, &downloads);
+        press(&mut e.app, KeyCode::F(8));
+        e.app.dialog.as_ref().map(|d| d.0.clone()).unwrap()
+    };
+    let plain = ask(&mut env());
+    let mut e = env();
+    e.favorite("bdir", None);
+    assert_eq!(ask(&mut e), plain);
+    assert!(matches!(plain, Dialog::Confirm { danger: false, .. }));
+
+    let mut plain = env();
+    offer_sudo(&mut plain);
+    let mut e = env();
+    e.favorite("adir-2", None);
+    offer_sudo(&mut e);
+    let lines = |e: &Env| {
+        let root = e.root.display().to_string();
+        let lines = message(&e.app).into_iter();
+        lines.map(|l| l.replace(&root, "")).collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&e), lines(&plain));
+}
+
+#[test]
+fn a_bare_or_hasty_enter_on_the_red_trash_question_deletes_nothing() {
+    let mut e = env().with_favorites();
+    cursor_to(&mut e.app, "adir");
+    perm_delete::use_fake_time(&mut e.app);
+    press(&mut e.app, KeyCode::F(8));
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none() && e.app.task.is_none(), "cancelled");
+
+    press(&mut e.app, KeyCode::F(8));
+    press(&mut e.app, KeyCode::Char('y'));
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_some() && e.app.task.is_none(), "too soon");
+    assert!(e.fake.trashed.lock().unwrap().is_empty());
+    assert!(e.root.join("adir").is_dir());
+}
+
+#[test]
+fn a_disk_that_is_gone_keeps_its_favorites() {
+    let mut e = env();
+    fs::create_dir_all(e.root.join("vol/adir/sub")).unwrap();
+    e.favorite("vol/adir", None);
+    e.favorite("vol/adir/sub", None);
+    let all = fav_paths(&e.app);
+    // the volume left while the delete ran
+    fs::remove_dir_all(e.root.join("vol")).unwrap();
+    let target = e.at(&["vol/adir"]);
+    e.app.look_for_gone_favorites(&target, false);
+    done(&mut e.app);
+    assert_eq!(fav_paths(&e.app), all);
+}
+
+#[test]
+fn a_missing_favorite_in_a_folder_the_trash_refused_stays() {
+    let mut e = env();
+    e.favorite("adir/gone already", None);
+    e.save();
+    let all = fav_paths(&e.app);
+    e.fake
+        .fail_paths
+        .lock()
+        .unwrap()
+        .insert(e.app.panels[0].cwd.join("adir"), "거절".into());
+    cursor_to(&mut e.app, "adir");
+    press(&mut e.app, KeyCode::F(8));
+    agree(&mut e.app);
+    done(&mut e.app);
+    assert_eq!(fav_paths(&e.app), all);
+}
+
+#[test]
+fn a_cancelled_delete_takes_out_only_what_it_had_done() {
+    use std::sync::atomic::AtomicBool;
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.favorite("adir-2/gone already", None);
+    e.save();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (at, go) = (entered.clone(), release.clone());
+    e.app.perm_delete_hook = Some(Arc::new(move |p: &Path| {
+        if p.ends_with("adir-2") {
+            at.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }));
+    for name in ["adir", "adir-2", "bdir"] {
+        cursor_to(&mut e.app, name);
+        press(&mut e.app, KeyCode::Char(' '));
+    }
+    shift(&mut e.app, KeyCode::F(8));
+    wait_until("the records", || {
+        e.app.tick();
+        e.app.perm_ready()
+    });
+    agree(&mut e.app);
+    wait_until("the second item", || entered.load(Ordering::SeqCst));
+    press(&mut e.app, KeyCode::Esc);
+    release.store(true, Ordering::SeqCst);
+    let left = e.at(&["adir-2/gone already"]);
+    until(&mut e.app, &left);
+    done(&mut e.app);
+    assert!(e.root.join("bdir").is_dir(), "never started");
+    assert_eq!(e.on_disk(), left);
+}
+
+#[test]
+fn the_question_after_no_trash_warns_and_takes_them_out() {
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.save();
+    let all = fav_paths(&e.app);
+    e.fake.fail_paths.lock().unwrap().insert(
+        e.app.panels[0].cwd.join("adir"),
+        crate::recycle::no_trash_on_network(),
+    );
+    cursor_to(&mut e.app, "adir");
+    press(&mut e.app, KeyCode::F(8));
+    agree(&mut e.app);
+    wait_until("the second question", || {
+        e.app.tick();
+        matches!(e.app.dialog, Some((_, PendingAction::DeletePermanent { .. })))
+            && e.app.perm_ready()
+    });
+    assert_eq!(fav_paths(&e.app), all, "the trash took nothing");
+    assert!(message(&e.app)[1].starts_with("즐겨찾기 1개"));
+    perm_delete::later(1000);
+    agree(&mut e.app);
+    until(&mut e.app, &[]);
+    done(&mut e.app);
+    assert_eq!(e.on_disk(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn the_end_of_the_run_waits_for_a_look_that_is_under_way() {
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.favorite("bdir", None);
+    e.save();
+    fs::remove_dir_all(e.root.join("adir")).unwrap();
+    let target = e.at(&["adir"]);
+    e.app.look_for_gone_favorites(&target, false);
+    // no tick: hdir ends
+    assert!(e.app.flush_favorites(LONG));
+    let list = crate::places::load_favorites(Some(e.cfg.path())).0;
+    assert_eq!(list.places()[0].0, e.root.join("bdir"));
+    assert_eq!(list.places().len(), 1);
+}
+
+#[test]
+fn an_answer_under_a_dialog_redraws_the_list_afterwards() {
+    let mut e = env();
+    e.favorite("adir/sub", Some("프로젝트"));
+    e.save();
+    e.app.open_favorites(0);
+    e.app.dialog = Some((Dialog::confirm("?", Vec::new()), PendingAction::Notice));
+    let listed = |app: &App| {
+        let open = app.menu.as_ref().unwrap();
+        format!("{:?}", open.menu).contains("프로젝트")
+    };
+    fs::remove_dir_all(e.root.join("adir")).unwrap();
+    let target = e.at(&["adir"]);
+    e.app.look_for_gone_favorites(&target, false);
+    until(&mut e.app, &[]);
+    assert!(e.app.fav_stale.is_some() && listed(&e.app));
+    e.app.dialog = None;
+    e.app.tick();
+    assert!(e.app.fav_stale.is_none() && !listed(&e.app));
 }
 
 /// A terminal whose command ends with this code.
@@ -387,20 +609,16 @@ impl crate::launcher::Launcher for SudoRan {
     }
 }
 
-#[test]
-fn a_sudo_delete_warns_and_takes_out_only_what_it_deleted() {
+/// The question of a sudo delete of adir and bdir.
+fn offer_sudo(e: &mut Env) {
     use crate::fs_ops::{OpOutcome, OpReport};
     use crate::permdel::{FileId, Kind, Record, Target};
-    let mut e = env();
-    e.favorite("adir/sub", None);
-    e.favorite("bdir", None);
-    e.save();
     e.app.sudo_gate = crate::app::sudo_delete_glue::SudoGate {
         windows: false,
         root: false,
         shared: |_| false,
     };
-    // (ended with a failure: one of the two stayed)
+    // (the command ends with a failure: not all of it is gone)
     e.app.launcher = Arc::new(SudoRan(4));
     let target = |path: PathBuf| Target {
         record: Ok(Record {
@@ -423,6 +641,15 @@ fn a_sudo_delete_warns_and_takes_out_only_what_it_deleted() {
     }));
     assert_eq!(e.app.offer_sudo_delete(&report, true), None);
     e.app.tick();
+}
+
+#[test]
+fn a_sudo_delete_warns_and_takes_out_only_what_it_deleted() {
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.favorite("bdir", None);
+    e.save();
+    offer_sudo(&mut e);
     let message = message(&e.app);
     assert!(message[2].starts_with("즐겨찾기 2개"), "{message:?}");
     press(&mut e.app, KeyCode::Char('y'));

@@ -308,20 +308,48 @@ impl App {
         })
     }
 
+    /// The question before a move to the trash that takes favorites along:
+    /// red, with Cancel highlighted and the wait of a permanent delete.
+    pub(super) fn favorite_delete_dialog(title: &str, message: Vec<String>) -> Dialog {
+        Dialog::danger_choice(
+            title,
+            message,
+            crate::i18n::t("삭제", "Delete"),
+            crate::i18n::t("취소", "Cancel"),
+        )
+    }
+
     /// A delete of the local `targets` is over (`trash`: a move to the
-    /// trash): have a worker look which favorites in them are gone.
+    /// trash): have a worker look which favorites in them are gone. One
+    /// counts as gone when it is not found while the folder around its target
+    /// still is: a disk or share that went away takes nothing out.
     pub(super) fn look_for_gone_favorites(&mut self, targets: &[PathBuf], trash: bool) {
-        let paths = self.favorites.paths_within(&Under::new(targets));
-        if paths.is_empty() {
+        let under = Under::new(targets);
+        let looks: Vec<(PathBuf, Vec<PathBuf>)> = self
+            .favorites
+            .paths_within(&under)
+            .into_iter()
+            .map(|path| {
+                let over = under.over(&path);
+                let around = over.iter().filter_map(|t| t.parent());
+                let around = around.map(Path::to_path_buf).collect();
+                (path, around)
+            })
+            .collect();
+        if looks.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let gone = |p: &PathBuf| {
-                let seen = std::fs::symlink_metadata(crate::platform::exact(p));
+            let gone = |(path, around): &(PathBuf, Vec<PathBuf>)| {
+                let seen = std::fs::symlink_metadata(crate::platform::exact(path));
                 seen.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && around
+                        .iter()
+                        .any(|d| std::fs::metadata(crate::platform::exact(d)).is_ok())
             };
-            let _ = tx.send(paths.into_iter().filter(gone).collect());
+            let gone = looks.into_iter().filter(|l| gone(l));
+            let _ = tx.send(gone.map(|(path, _)| path).collect());
         });
         self.fav_gone.push((rx, trash));
     }
@@ -330,6 +358,11 @@ impl App {
     fn tick_gone_favorites(&mut self) -> bool {
         let mut changed = false;
         for (rx, trash) in std::mem::take(&mut self.fav_gone) {
+            // (the cleanup tells its result first: it would cover the note)
+            if trash && self.cleanup_delete.is_some() {
+                self.fav_gone.push((rx, trash));
+                continue;
+            }
             match rx.try_recv() {
                 Ok(gone) => changed |= self.forget_favorites(&gone, trash),
                 Err(TryRecvError::Empty) => self.fav_gone.push((rx, trash)),
@@ -342,7 +375,7 @@ impl App {
     /// Take out the favorites on the folders `gone`, and save.
     fn forget_favorites(&mut self, gone: &[PathBuf], trash: bool) -> bool {
         let old = self.favorites.clone();
-        if !self.favorites.remove_within(&Under::new(gone)) {
+        if !self.favorites.remove_paths(gone) {
             return false;
         }
         if self.dialog.is_none() {
@@ -357,10 +390,7 @@ impl App {
                 "휴지통에서 되살려도 즐겨찾기는 돌아오지 않음",
                 "restoring from the trash does not bring the favorites back",
             );
-            self.status = Some(match self.status.take() {
-                Some(status) => format!("{status} · {note}"),
-                None => note.to_string(),
-            });
+            self.status = Some(note.into());
         }
         true
     }

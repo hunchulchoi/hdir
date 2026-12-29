@@ -254,7 +254,7 @@ impl App {
                     .collect();
                 let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
                 self.follow_removed(None, &asked);
-                self.look_for_gone_favorites(&asked, true);
+                self.look_for_gone_favorites(&done, true);
                 let to_ask = self.note_no_trash(&results, queued);
                 let ok = done.len();
                 let first = failed

@@ -310,7 +310,11 @@ impl App {
             self.follow_removed(host.as_deref(), &paths);
         }
         if job.kind == JobKind::Delete && host.is_none() {
-            self.look_for_gone_favorites(&paths, false);
+            // one that was stopped: only what it says it has done. A folder
+            // that failed part way is not among those, though some is gone.
+            let part = report.outcome == OpOutcome::Done && report.partial > 0;
+            let targets = if part { &paths } else { &report.done_sources };
+            self.look_for_gone_favorites(targets, false);
         }
         // only what did arrive, and only on this computer
         if job.kind == JobKind::Move && host.is_none() {

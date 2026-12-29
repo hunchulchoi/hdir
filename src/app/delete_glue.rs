@@ -175,10 +175,10 @@ impl App {
         self.status = None;
         let title = crate::i18n::t("휴지통으로 이동", "Move to trash");
         let ask = match self.favorite_warning(&paths) {
-            // red; the keys are those of the usual question
+            // the red two-button question: a bare Enter cancels
             Some(warning) => {
                 msg.insert(0, warning);
-                Dialog::danger(title, msg)
+                Self::favorite_delete_dialog(title, msg)
             }
             None => Dialog::confirm(title, msg),
         };

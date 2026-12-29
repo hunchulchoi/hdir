@@ -352,11 +352,11 @@ impl App {
         let ask = match self.favorite_warning(&paths) {
             Some(warning) => {
                 lines.insert(1, warning);
-                Dialog::danger(title, lines)
+                Self::favorite_delete_dialog(title, lines).reflow()
             }
-            None => Dialog::confirm(title, lines),
+            None => Dialog::confirm(title, lines).wrapped(),
         };
-        self.dialog = Some((ask.wrapped(), PendingAction::CleanupTrash { items }));
+        self.dialog = Some((ask, PendingAction::CleanupTrash { items }));
     }
 
     /// Shift+F8: the red question and the job of the panel's Shift+F8, with
