@@ -1062,7 +1062,10 @@ mod tests {
         assert!(l.remove_paths(&["/a/b", "/a/b/c"].map(PathBuf::from)));
         assert_eq!(paths(&l), ["/a/bc", "/q+/r"]);
         assert!(!l.marks().contains(Path::new("/a/b")), "the marks follow");
-        assert!(!l.remove_paths(&[PathBuf::from("/a/b")]), "nothing left there");
+        assert!(
+            !l.remove_paths(&[PathBuf::from("/a/b")]),
+            "nothing left there"
+        );
     }
 
     fn labeled(p: &str, l: &str) -> HotEntry {

@@ -134,8 +134,7 @@ fn agree(app: &mut App) {
     press(app, KeyCode::Enter);
 }
 
-const WARNING: &str =
-    "즐겨찾기 3개가 이 안에 있음: 프로젝트, sub, logs — 지우면 즐겨찾기에서도 뺌";
+const WARNING: &str = "즐겨찾기 3개가 이 안에 있음: 프로젝트, sub, logs — 지우면 즐겨찾기에서도 뺌";
 
 #[test]
 fn f8_warns_in_red_and_yes_takes_the_favorites_out_and_saves_once() {
@@ -599,8 +598,10 @@ fn the_question_after_no_trash_warns_and_takes_them_out() {
     agree(&mut e.app);
     wait_until("the second question", || {
         e.app.tick();
-        matches!(e.app.dialog, Some((_, PendingAction::DeletePermanent { .. })))
-            && e.app.perm_ready()
+        matches!(
+            e.app.dialog,
+            Some((_, PendingAction::DeletePermanent { .. }))
+        ) && e.app.perm_ready()
     });
     assert_eq!(fav_paths(&e.app), all, "the trash took nothing");
     assert!(message(&e.app)[1].starts_with("즐겨찾기 1개"));
