@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use ratatui::crossterm::event::Event;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
+use winit::event::{ElementState, Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
@@ -28,6 +28,7 @@ use super::fontwalk;
 use super::grid::{self, CellSize};
 use super::icon;
 use super::input;
+use super::macos_keys;
 #[cfg(target_os = "macos")]
 use super::macos_menu::MenuQuit;
 use super::mouse::Mouse;
@@ -107,7 +108,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         settling: Settling::default(),
         ime_at: None,
         redraws: Redraws::new(),
-        mods: Modifiers::default(),
+        mods: winit_keys::Held::default(),
         ime: winit_keys::ImeGate::default(),
         loose: Loose::default(),
         mouse: Mouse::default(),
@@ -325,7 +326,7 @@ struct Gui<'a> {
     ime_at: Option<(u16, u16, CellSize)>,
     /// Every decision about when and how to draw; this file carries them out.
     redraws: Redraws,
-    mods: Modifiers,
+    mods: winit_keys::Held,
     ime: winit_keys::ImeGate,
     /// The letter the input method left out (macOS).
     loose: Loose,
@@ -493,7 +494,7 @@ impl Gui<'_> {
 
     /// The modifiers held, as hdir counts them.
     fn held(&self) -> input::GuiMods {
-        winit_keys::held_of(&self.mods, cfg!(target_os = "macos"))
+        self.mods.mods(cfg!(target_os = "macos"))
     }
 
     /// The left Option is Alt: macOS's input method stays out of its chords.
@@ -503,12 +504,22 @@ impl Gui<'_> {
             return;
         }
         let text = self.session.app().is_none_or(|app| app.takes_text());
-        let alt = self.held().alt;
+        let alt = self.mods.keeps_ime_off(true);
+        let begun = self.ime.composing();
+        let made = self.ime.finished_by(alt, text);
         // asked only with a window, so what the gate remembers was applied
         if let Some(w) = &self.window
             && let Some(allowed) = self.ime.switch(alt, text)
         {
             w.set_ime_allowed(allowed);
+            if begun && !allowed {
+                macos_keys::forget_composition();
+            }
+        }
+        if let Some(made) = made {
+            self.type_made(&made);
+            self.finish_syllable();
+            self.show_made("");
         }
         // like what the input method had begun: not an answer to a question
         if !text && !self.loose.take().is_empty() {
@@ -523,6 +534,14 @@ impl Gui<'_> {
             && t.backend_mut().set_preedit(&shown)
         {
             self.redraws.changed();
+        }
+    }
+
+    /// Types what the input method has `made` and is done with.
+    fn type_made(&mut self, made: &str) {
+        if self.redraws.accepts_input() {
+            let done = self.loose.commit(made);
+            self.feed(input::ime_commit_events(&done));
         }
     }
 
@@ -564,7 +583,7 @@ impl Gui<'_> {
             }
             WindowEvent::ModifiersChanged(m) => {
                 let old = self.held();
-                self.mods = m;
+                self.mods.changed(&m);
                 let new = self.held();
                 self.gate_ime();
                 // Alt or Ctrl held alone shows its key list; while input is
@@ -584,7 +603,8 @@ impl Gui<'_> {
                 let released = self.mouse.released();
                 self.feed_mouse(released.into_iter().collect());
                 let old = self.held();
-                self.mods = Modifiers::default();
+                self.mods.left();
+                self.ime.left();
                 self.gate_ime();
                 self.feed(input::modifier_events(old, input::GuiMods::default()));
             }
@@ -592,6 +612,8 @@ impl Gui<'_> {
                 if let Some(app) = self.session.app() {
                     window_returned(&back, app);
                 }
+                self.mods.returned(macos_keys::option_down());
+                self.gate_ime();
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -705,16 +727,17 @@ impl Gui<'_> {
                     // would come once more, as a key (see `about_to_wait`)
                     return;
                 }
-                self.gate_ime();
+                // (one that has begun with Option down is finished once the
+                // input method is done with the key, see `about_to_wait`)
+                if !self.ime.composing() {
+                    self.gate_ime();
+                }
                 let made = match &ime {
                     Ime::Preedit(text, _) => text.as_str(),
                     _ => "",
                 };
-                if let Ime::Commit(text) = &ime
-                    && self.redraws.accepts_input()
-                {
-                    let done = self.loose.commit(text);
-                    self.feed(input::ime_commit_events(&done));
+                if let Ime::Commit(text) = &ime {
+                    self.type_made(text);
                 }
                 self.show_made(made);
             }
@@ -1197,6 +1220,7 @@ impl ApplicationHandler for Gui<'_> {
         self.own_drag.clear();
         self.take_dropped(now);
         self.tick(now);
+        self.mods.asked_again(macos_keys::option_down);
         // after every key and tick: what takes the next key may have changed
         self.gate_ime();
         if !self.settle(event_loop) {
