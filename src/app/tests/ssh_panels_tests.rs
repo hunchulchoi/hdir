@@ -159,6 +159,12 @@ impl Cmd for FakeSsh {
             },
         }
     }
+    /// Only the settings of hdir on the server come as a stream here.
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<crate::session::Stream, String> {
+        let asked = strs(argv).iter().any(|a| a.contains("visits.toml"));
+        (asked.then(|| crate::testutil::ended_stream(self.run(argv))))
+            .ok_or_else(|| "no stream".into())
+    }
     /// Answered as one `["pipe", from.., "|", to..]` argv (see
     /// `testutil::FakeCmd::run_pipe`).
     fn run_pipe(
@@ -193,6 +199,13 @@ fn cmds(f: &FakeSsh) -> Vec<String> {
         .filter_map(|a| crate::testutil::remote_cmd(a).map(str::to_string))
         .filter(|c| !c.starts_with("cd -- "))
         .collect()
+}
+
+impl FakeSsh {
+    /// Every command that was sent.
+    pub(super) fn sent(&self) -> Vec<String> {
+        all_cmds(self)
+    }
 }
 
 /// Every remote shell command, listings included.

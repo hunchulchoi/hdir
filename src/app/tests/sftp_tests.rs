@@ -337,6 +337,30 @@ fn sftp_connect_message_says_files_only() {
     assert_eq!(app.status.as_deref(), Some("win 연결됨 (SFTP: 파일만)"));
 }
 
+/// Such a server cannot be asked for its hdir settings (HDIR-500): that is no
+/// failure to be written down at every connection.
+#[test]
+fn sftp_server_is_not_asked_for_its_hdir_settings() {
+    let (_t, mut app) = fixture();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    app.reads_server_home = true;
+    let cmd = FakeCmd::new(|_| ok(""));
+    let session = sftp_session(cmd.clone(), &server_fs());
+    assert!(!app.read_server_home(&session), "nothing was started");
+    app.attach_remote(
+        0,
+        crate::session::Established {
+            session: session.clone(),
+            start: "/srv".into(),
+        },
+    );
+    app.tick();
+    assert!(session.server_home().is_none() && started(&cmd).is_empty());
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    assert!(crate::failure_log::read(cfg.path()).is_empty());
+}
+
 #[test]
 fn sftp_env_file_behind_a_link_is_masked_in_quick_view_and_viewer() {
     let (_t, mut app, cmd) = on_sftp(0);

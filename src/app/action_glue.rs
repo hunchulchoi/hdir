@@ -194,10 +194,7 @@ impl App {
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),
             Action::Help => self.open_help(),
-            Action::Favorites => {
-                self.open_favorites(0);
-                self.check_favorites();
-            }
+            Action::Favorites => self.open_favorites_here(),
             Action::Hotlist1
             | Action::Hotlist2
             | Action::Hotlist3
@@ -207,7 +204,7 @@ impl App {
             | Action::Hotlist7
             | Action::Hotlist8
             | Action::Hotlist9 => self.jump_favorite(action.hotlist_number().unwrap_or(0)),
-            Action::History => self.open_history(),
+            Action::History => self.open_history_here(),
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
             Action::FileJump => self.open_file_jump(),

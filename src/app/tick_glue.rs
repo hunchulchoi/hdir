@@ -57,6 +57,7 @@ impl App {
             | self.tick_locations()
             | self.tick_owner()
             | self.tick_servers()
+            | self.tick_server_home()
             | self.tick_compare()
             | self.tick_env_compare()
             | self.tick_dircmp()
@@ -84,6 +85,7 @@ impl App {
             | self.tick_git_write()
             | self.tick_cleanup()
             | self.tick_purge_offer()
+            | self.follow_new_copy()
             | self.tick_update()
             | self.tell_arrival()
             | self.tick_offline_offer()
@@ -260,6 +262,7 @@ impl App {
                     .collect();
                 let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
                 self.follow_removed(None, &asked);
+                self.look_for_gone_favorites(&done);
                 let to_ask = self.note_no_trash(&results, queued);
                 let ok = done.len();
                 let first = failed

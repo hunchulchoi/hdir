@@ -916,6 +916,10 @@ pub struct RemoteSession {
     mac: std::sync::OnceLock<bool>,
     /// This boot of the server ([`crate::transfer::HOST_ID_CMD`]), once asked.
     host_id: std::sync::OnceLock<Option<String>>,
+    /// What hdir has on the server, once read.
+    server_home: std::sync::OnceLock<crate::server_home::ServerHome>,
+    /// Why it could not be asked, until that is in the record of failures.
+    server_home_failed: std::sync::Mutex<Option<String>>,
     /// The connection of a server without `sh`; `None` for every other.
     sftp: Option<SftpSide>,
 }
@@ -976,6 +980,8 @@ impl RemoteSession {
             acl_tidy: std::sync::OnceLock::new(),
             mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
+            server_home: std::sync::OnceLock::new(),
+            server_home_failed: std::sync::Mutex::new(None),
             sftp: None,
         }
     }
@@ -1093,6 +1099,29 @@ impl RemoteSession {
     /// Like [`tar_acls`](Self::tar_acls): asked once per connection.
     pub fn host_id(&self, ask: impl FnOnce() -> Option<String>) -> Option<String> {
         self.host_id.get_or_init(ask).clone()
+    }
+
+    /// What hdir has on the server, once a worker has read it.
+    pub fn server_home(&self) -> Option<&crate::server_home::ServerHome> {
+        self.server_home.get()
+    }
+
+    pub fn keep_server_home(&self, home: crate::server_home::ServerHome) {
+        // (read twice, the first stays)
+        let _ = self.server_home.set(home);
+    }
+
+    /// The server did not answer when it was asked for that.
+    pub fn no_server_home(&self, why: String) {
+        *(self.server_home_failed.lock()).unwrap_or_else(|e| e.into_inner()) = Some(why);
+        self.keep_server_home(Default::default());
+    }
+
+    /// Why, once.
+    pub fn take_server_home_failure(&self) -> Option<String> {
+        (self.server_home_failed.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn is_alive(&self) -> bool {

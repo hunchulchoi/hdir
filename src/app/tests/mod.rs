@@ -152,6 +152,9 @@ mod plugin_tests;
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
 
+#[path = "fav_delete_tests.rs"]
+mod fav_delete;
+
 #[path = "fav_follow_tests.rs"]
 mod fav_follow;
 
@@ -308,6 +311,10 @@ mod shell_tests;
 
 #[path = "single_panel_tests.rs"]
 mod single_panel;
+
+#[cfg(unix)]
+#[path = "server_home_tests.rs"]
+mod server_home;
 
 #[cfg(unix)]
 #[path = "ssh_panels_tests.rs"]

@@ -10,6 +10,8 @@ use crate::update::Version;
 pub(super) struct NewProgram {
     pub(super) version: Version,
     pub(super) path: PathBuf,
+    /// Where it was unpacked, beside the old one (HDIR-506).
+    pub(super) folder: Option<PathBuf>,
 }
 
 impl App {
@@ -58,6 +60,7 @@ impl App {
         let Some(u) = self.update.as_mut() else {
             return;
         };
+        let folder = new.folder.clone();
         u.installed = Some(new);
         let Some(why) = stay.or_else(|| self.restart_loses()) else {
             self.quit(Leaving::Restart);
@@ -68,10 +71,14 @@ impl App {
             "{version} 설치함 · 다시 시작",
             "{version} installed · restart"
         ));
-        self.status = Some(crate::tr!(
+        let mut said = crate::tr!(
             "{said} · {why} 바로 바꾸지 않음",
             "{said} · not done by itself: {why}"
-        ));
+        );
+        if let Some(folder) = folder {
+            said = format!("{said} · {}", crate::platform::shown(&folder));
+        }
+        self.status = Some(said);
     }
 
     /// The Update action once the new version is there: what is left of it is
