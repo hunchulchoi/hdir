@@ -1827,7 +1827,7 @@ fn info_line(
         .fg(theme.fkey_label_fg)
         .bg(theme.fkey_label_bg);
     let key = Style::default()
-        .fg(theme.fkey_num_fg)
+        .fg(theme.key_fg_on(theme.fkey_label_bg))
         .bg(theme.fkey_label_bg);
     let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
     let mut left: Vec<String> = Vec::new();
@@ -1960,7 +1960,7 @@ fn classic_fkey_line(
         .fg(theme.fkey_label_fg)
         .bg(theme.fkey_label_bg);
     let num = Style::default()
-        .fg(theme.fkey_num_fg)
+        .fg(theme.key_fg_on(theme.fkey_label_bg))
         .bg(theme.fkey_label_bg);
     let sep = Style::default().fg(theme.bg).bg(theme.fkey_label_bg);
     let mut spans = Vec::new();
@@ -1997,7 +1997,9 @@ fn draw_scrollbar(
         return;
     }
     let track = Style::default().fg(theme.status_bg).bg(theme.border);
-    let arrow = Style::default().fg(theme.fkey_num_fg).bg(theme.border);
+    let arrow = Style::default()
+        .fg(theme.key_fg_on(theme.border))
+        .bg(theme.border);
     let mut cells: Vec<Line> = vec![Line::from(Span::styled(" ", track)); h];
     if h >= 3 {
         cells[0] = Line::from(Span::styled("▲", arrow));
@@ -2317,7 +2319,7 @@ fn draw_third(
         .max()
         .unwrap_or(0)
         .min((inner.width as usize) / 2);
-    let key_style = Style::default().fg(theme.fkey_num_fg).bg(theme.bg);
+    let key_style = Style::default().fg(theme.key_fg_on(theme.bg)).bg(theme.bg);
     let lines: Vec<Line> = commands
         .iter()
         .take(inner.height as usize)
@@ -4796,6 +4798,83 @@ mod tests {
             "{info}"
         );
         assert!(info.contains("압축파일"), "{info}");
+    }
+
+    #[test]
+    fn classic_mode_keys_stay_readable_in_tokyo_night_and_light_themes() {
+        use crate::compare_view::contrast;
+        for name in ["tokyo-night", "dark", "light"] {
+            let theme = crate::theme::builtin(name).unwrap();
+            let pa = fixed_panel("/tmp/a", &[("a.txt", EntryKind::File, 10)]);
+            let pb = fixed_panel("/tmp/b", &[]);
+            let cmds = vec![("F4".to_string(), "Edit".to_string())];
+            let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            let view = View {
+                clear: ClearKeys::default(),
+                columns: [&Columns::default_set(), &Columns::default_set()],
+                third: Some(ThirdView {
+                    width: 24,
+                    commands: &cmds,
+                    commands_only: true,
+                }),
+                favorites: None,
+                panels: [&pa, &pb],
+                active: 0,
+                status: None,
+                shell: "zsh",
+                assoc: &AssocTable::default(),
+                os: "macos",
+                mode: Mode::Classic,
+                preview: None,
+                quick: false,
+                rule: Rule::TWO,
+                trash: [None, None],
+                theme: &theme,
+                panel_themes: [&theme, &theme],
+                fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+                fkeys_off: &[],
+                cmdline: None,
+                now: Some(now()),
+                update: None,
+                icons: false,
+            };
+            term.draw(|f| draw(f, &view)).unwrap();
+            let buf = term.backend().buffer();
+
+            // Top Classic F-key bar: first key cell
+            let top_cell = &buf[(0, 0)];
+            assert!(
+                contrast(top_cell.fg, top_cell.bg).unwrap() >= 4.0,
+                "{name} top bar key unreadable: {:?} on {:?}",
+                top_cell.fg,
+                top_cell.bg
+            );
+
+            // Bottom info bar: `F` of `F1=...`
+            let f1_x = (0..100u16)
+                .find(|&x| buf[(x, 11)].symbol() == "F" && buf[(x + 1, 11)].symbol() == "1")
+                .expect("F1 in info bar");
+            let f1_cell = &buf[(f1_x, 11)];
+            assert!(
+                contrast(f1_cell.fg, f1_cell.bg).unwrap() >= 4.0,
+                "{name} bottom F1 key unreadable: {:?} on {:?}",
+                f1_cell.fg,
+                f1_cell.bg
+            );
+
+            // Right Commands column: `F` of `F4`
+            let (cmd_x, cmd_y) = (60..100u16)
+                .flat_map(|x| (1..10u16).map(move |y| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol() == "F" && buf[(x + 1, y)].symbol() == "4")
+                .expect("F4 in Commands column");
+            let cmd_cell = &buf[(cmd_x, cmd_y)];
+            assert!(
+                contrast(cmd_cell.fg, cmd_cell.bg).unwrap() >= 4.0,
+                "{name} Commands key unreadable: {:?} on {:?}",
+                cmd_cell.fg,
+                cmd_cell.bg
+            );
+        }
     }
 
     #[test]

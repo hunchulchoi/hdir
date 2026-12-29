@@ -174,6 +174,45 @@ impl Theme {
         picked.unwrap_or(fg)
     }
 
+    /// Key-hint foreground on `surface` (e.g. `fkey_label_bg`, `bg`, or `border`
+    /// in Classic mode). Modern dark/light themes set `fkey_num_fg` to contrast
+    /// with the bright `fkey_num_bg` badge (often matching `bg`), which makes
+    /// keys unreadable on `fkey_label_bg` or `bg`. Keeps `fkey_num_fg` when it
+    /// already contrasts with `surface` (e.g. DOS `mdir` yellow-on-cyan);
+    /// otherwise picks the best readable accent/foreground from the theme.
+    pub fn key_fg_on(&self, surface: Color) -> Color {
+        use crate::compare_view::contrast;
+        const READABLE: f64 = 2.5;
+        if contrast(self.fkey_num_fg, surface).is_none_or(|r| r >= READABLE) {
+            return self.fkey_num_fg;
+        }
+        let candidates = [
+            self.fkey_num_bg,
+            self.border_active,
+            self.selected,
+            self.fkey_label_fg,
+            self.fg,
+            self.bg,
+        ];
+        for min in [4.5, 3.0] {
+            if let Some(c) = candidates
+                .into_iter()
+                .find(|&c| contrast(c, surface).is_some_and(|r| r >= min))
+            {
+                return c;
+            }
+        }
+        candidates
+            .into_iter()
+            .chain(std::iter::once(self.fkey_num_fg))
+            .max_by(|&a, &b| {
+                let ca = contrast(a, surface).unwrap_or(0.0);
+                let cb = contrast(b, surface).unwrap_or(0.0);
+                ca.total_cmp(&cb)
+            })
+            .unwrap_or(self.fkey_num_fg)
+    }
+
     /// Copy with every RGB color approximated by the nearest xterm-256 index
     /// (for terminals without truecolor).
     pub fn to_256(&self) -> Theme {
@@ -1272,6 +1311,48 @@ mod tests {
                 assert_eq!(got, want, "{name} ({tag})");
             }
         }
+    }
+
+    #[test]
+    fn key_fg_on_keeps_classic_mdir_and_rescues_low_contrast_themes() {
+        use crate::compare_view::contrast;
+        for name in ["mdir", "mdir-blue", "mdir-red", "mdir-green"] {
+            let t = builtin(name).unwrap();
+            for surface in [t.fkey_label_bg, t.bg] {
+                assert_eq!(
+                    t.key_fg_on(surface),
+                    t.fkey_num_fg,
+                    "{name} keeps classic key color on bar/bg"
+                );
+            }
+        }
+        let mdir = builtin("mdir").unwrap();
+        assert_eq!(
+            mdir.key_fg_on(mdir.border),
+            mdir.fkey_num_fg,
+            "mdir keeps classic scrollbar arrow color"
+        );
+        for name in builtin_names() {
+            let base = builtin(name).unwrap();
+            for (tag, t) in [("rgb", base.clone()), ("256", base.to_256())] {
+                for (label, surface) in [
+                    ("fkey_label_bg", t.fkey_label_bg),
+                    ("bg", t.bg),
+                    ("border", t.border),
+                ] {
+                    let fg = t.key_fg_on(surface);
+                    let ratio = contrast(fg, surface).unwrap();
+                    assert!(
+                        ratio >= 2.5,
+                        "{name} ({tag}) key_fg_on({label}): {fg:?} on {surface:?} has contrast {ratio:.2}"
+                    );
+                }
+            }
+        }
+        let tn = builtin("tokyo-night").unwrap();
+        assert_ne!(tn.key_fg_on(tn.bg), tn.bg);
+        assert!(contrast(tn.key_fg_on(tn.fkey_label_bg), tn.fkey_label_bg).unwrap() >= 4.5);
+        assert!(contrast(tn.key_fg_on(tn.bg), tn.bg).unwrap() >= 4.5);
     }
 
     #[test]
