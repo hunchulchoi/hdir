@@ -781,7 +781,7 @@ impl WikiPane {
         }
         frame.render_widget(Clear, area);
 
-        let title = self.window_title(body);
+        let title = self.window_title(body, area.width.saturating_sub(2) as usize);
         let border_style = if focused {
             Style::default()
                 .fg(theme.border_active)
@@ -833,7 +833,18 @@ impl WikiPane {
         self.draw_footer(frame, chunks[2], footer_hint, theme);
     }
 
-    fn window_title(&self, body: &WikiBodyState) -> String {
+    /// With the end of the path, when `room` is not enough for all of it.
+    fn window_title(&self, body: &WikiBodyState, room: usize) -> String {
+        let whole = self.title_with(body, None);
+        let over = whole.width().saturating_sub(room);
+        match over {
+            0 => whole,
+            _ => self.title_with(body, Some(over)),
+        }
+    }
+
+    /// The title with its path `over` columns shorter.
+    fn title_with(&self, body: &WikiBodyState, over: Option<usize>) -> String {
         let scope = &self.scope_label;
         match body {
             WikiBodyState::Page {
@@ -842,7 +853,10 @@ impl WikiPane {
                 pinned,
                 ..
             } => {
-                let path = clean(&folder.to_string_lossy());
+                let mut path = clean(&folder.to_string_lossy()).to_string();
+                if let Some(over) = over {
+                    path = crate::ui::tail_width(&path, path.width().saturating_sub(over).max(8));
+                }
                 if *pinned {
                     crate::tr!(
                         " 위키 [{scope}] (고정) · {path} ",
@@ -1278,6 +1292,7 @@ impl WikiPane {
                 None => "    ",
             };
             let folder = clean(&item.entry.folder.to_string_lossy());
+            let folder = crate::ui::tail_width(&folder, width.saturating_sub(mark.width()));
             let text = crate::ui::fit_width(&format!("{mark}{folder}"), width);
             let style = if selected {
                 Style::default()
@@ -1513,6 +1528,35 @@ mod tests {
             pane.handle_key(key(KeyCode::Esc), false, false),
             WikiOutcome::Close
         );
+    }
+
+    /// Folders below one long path would all look the same.
+    #[test]
+    fn a_path_that_is_too_long_shows_its_end() {
+        let deep = "/srv/projects/a-long-customer-name/2026/releases/production";
+        let toc = ["web", "database"].map(|name| {
+            let entry = WikiEntry {
+                folder: PathBuf::from(format!("{deep}/{name}")),
+                rel_file: PathBuf::from(format!("pages{deep}/{name}.md")),
+            };
+            TocItem::new(entry, None)
+        });
+        let mut pane = WikiPane::new("local".into());
+        pane.set_toc(toc.to_vec());
+        pane.tab = WikiTab::Toc;
+        let page = WikiBodyState::Page {
+            doc: Arc::new(WikiDoc::parse("# x\n", false)),
+            folder: PathBuf::from(format!("{deep}/web")),
+            kind: MatchKind::Exact,
+            pinned: true,
+            status_note: None,
+        };
+        let shown = render_pane(&mut pane, &page, 40, 8);
+        assert!(shown.contains("production/web"), "{shown}");
+        assert!(shown.contains("production/database"), "{shown}");
+        let title = shown.lines().next().unwrap_or_default();
+        assert!(title.replace(' ', "").contains("/web┐"), "{title}");
+        assert!(title.replace(' ', "").contains("(고정)"), "{title}");
     }
 
     #[test]
