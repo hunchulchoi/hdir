@@ -3368,4 +3368,80 @@ head -c {} -- \"$f\"",
             "modifying page during read-for-edit cat must return EXIT_CHANGED"
         );
     }
+
+    /// The last moment there is: every check has passed and `mv` or `ln` is
+    /// being started. Only their own flags are left to keep the page here.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_becomes_a_link_as_it_is_moved_takes_nothing_outside() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let os = match cfg!(target_os = "linux") {
+            true => RemoteOs::Linux,
+            false => RemoteOs::Bsd,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let wiki = root.join("wiki");
+        let (outside, bin) = (root.join("outside"), root.join("bin"));
+        for dir in [&wiki, &outside, &bin] {
+            fs::create_dir(dir).unwrap();
+        }
+        for tool in ["mv", "ln"] {
+            crate::testutil::write_script(
+                &bin.join(tool),
+                &format!(
+                    "#!/bin/sh\n\
+                     for last; do :; done\n\
+                     if [ \"$last\" = ../page.md ]; then\n\
+                       rm -f ../page.md; /bin/ln -s '{}' ../page.md; : > '{}'\n\
+                     fi\n\
+                     exec /bin/{tool} \"$@\"\n",
+                    outside.display(),
+                    root.join(tool).display()
+                ),
+            );
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let run = |script: Vec<u8>, path: &str, text: &[u8]| {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(String::from_utf8(script).unwrap())
+                .env("PATH", path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(text).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let swapped = format!("{}:{path}", bin.display());
+        let dir = remote_bytes(wiki.as_os_str());
+        let rel = Path::new("page.md");
+        let write = |stamp: &WikiStamp| remote_wiki_write_cmd(&os, &dir, rel, 5, stamp).unwrap();
+        let nothing_outside = || fs::read_dir(&outside).unwrap().next().is_none();
+
+        // a new page: the link is in its place, and is left alone
+        let out = run(write(&WikiStamp::MustNotExist), &swapped, b"text\n");
+        assert!(root.join("ln").exists(), "{out:?}");
+        assert!(nothing_outside());
+        assert_eq!(out.status.code(), Some(EXIT_EXISTS), "{out:?}");
+
+        // a page that is there: the link itself is replaced
+        let page = wiki.join("page.md");
+        fs::remove_file(&page).unwrap();
+        fs::write(&page, "old\n").unwrap();
+        let read = remote_wiki_read_for_edit_cmd(&os, &dir, rel).unwrap();
+        let read = run(read, &path, b"");
+        let (code, text, why) = (read.status.code(), &read.stdout, &read.stderr);
+        let old = parse_remote_read_for_edit(code, text, why, &wiki).unwrap();
+        let out = run(write(&old.stamp), &swapped, b"text\n");
+        assert!(root.join("mv").exists(), "{out:?}");
+        assert!(nothing_outside());
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(fs::symlink_metadata(&page).unwrap().is_file());
+        assert_eq!(fs::read(&page).unwrap(), b"text\n");
+    }
 }
