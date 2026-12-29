@@ -481,7 +481,12 @@ fn the_staging_folder_is_the_user_s_alone_and_the_plugin_is_as_trust_asks() {
 fn a_folder_moved_aside_before_is_cleared_out_of_the_way() {
     let e = env();
     e.put(5, "1").unwrap();
-    fs::create_dir(staging_dir(&e.config).join("a.old")).unwrap();
+    // as installed: nothing of the user's is in it
+    let aside = staging_dir(&e.config).join("a.old");
+    fs::create_dir(&aside).unwrap();
+    for name in ["plugin.toml", "list.sh"] {
+        fs::copy(e.dir().join(name), aside.join(name)).unwrap();
+    }
     assert!(matches!(e.up(6, "2", false), Ok(Updated::Updated(_))));
     assert_eq!(e.staged(), Vec::<String>::new());
 }
@@ -821,4 +826,214 @@ fn a_seen_file_without_withdrawals_still_loads() {
     // the same serial again fills in what was not written
     assert!(take(&e, 10, gone("leaks", "2")).is_err());
     assert!(e.put(9, "1").unwrap_err().contains("leaks"));
+}
+
+/// hdir killed after the swap, or a rollback that failed: the new version is
+/// in place and the folder moved aside still has the user's edit.
+#[test]
+fn an_edit_left_aside_beside_the_new_version_is_kept() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let aside = staging_dir(&e.config).join("a.old");
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("list.sh"), "mine").unwrap();
+    let said = tidy(&e.config).unwrap().join("\n");
+    let [holder] = &kept(&e)[..] else {
+        panic!("not kept: {:?}", e.staged());
+    };
+    let at = holder.join("a");
+    assert_eq!(fs::read_to_string(at.join("list.sh")).unwrap(), "mine");
+    assert!(
+        said.starts_with("a: ") && said.contains(&shown(&at)),
+        "{said}"
+    );
+    assert!(!aside.exists());
+    assert!(e.script().contains("echo 1"));
+}
+
+#[test]
+fn a_folder_left_aside_is_not_deleted_while_the_records_cannot_be_read() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let aside = staging_dir(&e.config).join("a.old");
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("list.sh"), "mine").unwrap();
+    fs::write(records_file(&e.config), "[[plugin]\n").unwrap();
+    clean_staging(&e.config);
+    assert!(aside.join("list.sh").is_file());
+}
+
+#[test]
+fn a_save_that_fails_after_an_edit_leaves_no_empty_holder() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    let done = update_with(&e.config, &b, entry, HDIR, false, unsaved, edit_meanwhile);
+    assert_eq!(done.unwrap_err(), "disk full");
+    assert_eq!(e.script(), "mine");
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+#[test]
+fn an_index_read_before_another_was_remembered_does_not_take_it_back() {
+    let e = env();
+    let seen = |serial, p| e.bundle(serial, &[p]).index;
+    remember(&e.config, SOURCE, &seen(5, plugin("a", "1"))).unwrap();
+    let older = seen(8, plugin("a", "1"));
+    let newer = seen(9, gone("leaks", "2"));
+    remember_with(&e.config, SOURCE, &older, || {
+        remember(&e.config, SOURCE, &newer).unwrap();
+    })
+    .unwrap();
+    assert_eq!(seen_serial(&e.config, SOURCE), Ok(Some(9)));
+    let since = withdrawn_since(&e.config, SOURCE, 8).unwrap();
+    assert_eq!(since.get("a").map(String::as_str), Some("leaks"));
+}
+
+#[test]
+fn what_is_remembered_is_written_under_the_lock() {
+    let e = env();
+    let five = e.bundle(5, &[plugin("a", "1")]).index;
+    remember(&e.config, SOURCE, &five).unwrap();
+    let held = fs::File::open(staging_dir(&e.config).join(".lock")).unwrap();
+    held.try_lock().unwrap();
+    // nothing to write: nothing to wait for
+    remember(&e.config, SOURCE, &five).unwrap();
+    let six = e.bundle(6, &[plugin("a", "1")]).index;
+    let why = remember(&e.config, SOURCE, &six).unwrap_err();
+    assert!(why.contains("다른 hdir"), "{why}");
+    assert_eq!(seen_serial(&e.config, SOURCE), Ok(Some(5)));
+    held.unlock().unwrap();
+}
+
+#[test]
+fn nothing_to_remember_makes_no_folder() {
+    let e = env();
+    fs::create_dir_all(&e.config).unwrap();
+    let row = format!("[[registry]]\nsource = \"{SOURCE}\"\nserial = 10\n");
+    crate::config::write_through(&seen_file(&e.config), &row).unwrap();
+    for serial in [9, 10] {
+        let index = e.bundle(serial, &[plugin("a", "1")]).index;
+        remember(&e.config, SOURCE, &index).unwrap();
+    }
+    assert!(!staging_dir(&e.config).exists());
+}
+
+#[test]
+fn the_same_serial_again_does_not_clear_a_withdrawal() {
+    let e = env();
+    assert!(take(&e, 10, gone("leaks", "2")).is_err());
+    let again = e.bundle(10, &[plugin("a", "1")]).index;
+    remember(&e.config, SOURCE, &again).unwrap();
+    assert!(e.put(9, "1").unwrap_err().contains("leaks"));
+}
+
+/// An entry this hdir cannot read still withdraws its name.
+#[test]
+fn a_withdrawal_in_an_entry_that_cannot_be_used_is_remembered() {
+    for extra in [
+        json!({"plugin_api": "2"}),
+        json!({"files": []}),
+        json!({"os": {"any": true}}),
+        json!({"version": "2.0", "withdrawn": {"why": "later form"}}),
+    ] {
+        let e = env();
+        let mut p = gone("leaks", "2");
+        for (k, v) in extra.as_object().unwrap() {
+            p.extra[k] = v.clone();
+        }
+        let b = e.bundle(10, &[p, plugin("b", "1")]);
+        let other = b.index.entries.iter().find(|x| x.name == "b").unwrap();
+        install(&e.config, &b, other, HDIR).unwrap();
+        let why = e.put(9, "1").unwrap_err();
+        assert!(why.contains("철회"), "{extra}: {why}");
+        assert!(!e.dir().exists(), "{extra}");
+    }
+}
+
+/// Only what is for this system, and under a name that could be installed.
+#[test]
+fn a_withdrawal_for_another_system_or_no_name_is_not_taken() {
+    let e = env();
+    let mut other = gone("leaks", "2");
+    other.extra = json!({"withdrawn": "leaks", "os": ["plan9"], "plugin_api": "2"});
+    let mut unnamed = plugin("A", "2");
+    unnamed.extra = json!({"withdrawn": "leaks"});
+    let index = e.bundle(10, &[other]).index;
+    remember(&e.config, SOURCE, &index).unwrap();
+    let index = e.bundle(11, &[unnamed]).index;
+    remember(&e.config, SOURCE, &index).unwrap();
+    assert_eq!(
+        withdrawn_since(&e.config, SOURCE, 9).unwrap(),
+        BTreeMap::new()
+    );
+}
+
+/// A record file that the fingerprint cannot take stops the run.
+#[test]
+fn a_record_file_that_is_no_small_file_stops_the_run() {
+    let e = env();
+    let mut p = plugin("a", "1");
+    p.files.push(("lib/x-lib.sh", "echo old\n".into()));
+    let b = e.bundle(5, &[p]);
+    install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
+    let lib = e.dir().join("lib/x-lib.sh");
+    let job = run::Job {
+        config_dir: e.config.clone(),
+        plugin_dir: e.dir(),
+        ..run::Job::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let answer = || run::read(&job, &Nothing, &cancel).answer;
+    for folder in [true, false] {
+        fs::remove_file(&lib).unwrap();
+        if folder {
+            fs::create_dir(&lib).unwrap();
+        } else {
+            let file = fs::File::create(&lib).unwrap();
+            file.set_len(64 * 1024 * 1024 + 1).unwrap();
+        }
+        let got = answer();
+        assert!(
+            matches!(&got, run::Answer::Failed(why) if why.contains("x-lib.sh")),
+            "folder {folder}: {got:?}"
+        );
+        if folder {
+            fs::remove_dir(&lib).unwrap();
+            fs::write(&lib, "echo old\n").unwrap();
+        }
+    }
+}
+
+/// The same name as an entry that can be used and as one that cannot, which
+/// withdraws it.
+#[test]
+fn a_name_the_index_also_withdraws_is_not_taken_from_that_index() {
+    let unread = |os: &str| {
+        let mut p = gone("leaks", "2");
+        p.extra = json!({"withdrawn": "leaks", "plugin_api": "2", "os": [os]});
+        p
+    };
+    for updating in [false, true] {
+        let e = env();
+        if updating {
+            e.put(5, "1").unwrap();
+        }
+        let b = e.bundle(10, &[plugin("a", "2"), unread(std::env::consts::OS)]);
+        let (found, _) = b.index.for_os(std::env::consts::OS);
+        let entry = found[0];
+        let why = match updating {
+            true => update(&e.config, &b, entry, HDIR, false).unwrap_err(),
+            false => install(&e.config, &b, entry, HDIR).unwrap_err(),
+        };
+        assert!(why.contains("leaks"), "updating {updating}: {why}");
+        assert_eq!(e.dir().exists(), updating);
+        // as `search` shows it
+        assert_eq!(status(entry, 10, HDIR, Here::Absent), Status::Withdrawn);
+    }
+    // one for another system says nothing of this one
+    let e = env();
+    let b = e.bundle(10, &[plugin("a", "2"), unread("plan9")]);
+    install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
 }
