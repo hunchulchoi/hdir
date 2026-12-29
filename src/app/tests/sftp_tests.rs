@@ -7,6 +7,7 @@ use crate::vfs::Location;
 
 const NOT_YET: &str = "SFTP 서버에서는 아직 안 됨";
 const NO_SH: &str = "이 서버에는 sh가 없어 쓸 수 없음";
+const SERVERS: &str = "서버끼리는 바로 보낼 수 없음: 이 컴퓨터를 거쳐 두 번에 나눠 복사하세요";
 
 fn server_fs() -> FakeFs {
     FakeFs::new(
@@ -65,8 +66,6 @@ fn sftp_panel_says_why_each_action_is_dim() {
     let (_t, mut app, cmd) = on_sftp(0);
     on(&mut app, "f.txt");
     for a in [
-        Copy,
-        Move,
         Delete,
         DeletePermanent,
         Rename,
@@ -115,6 +114,8 @@ fn sftp_panel_says_why_each_action_is_dim() {
         CopyPath,
         CommandLine,
         QuickView,
+        Copy,
+        Move,
     ] {
         assert_eq!(why(&app, a), None, "{a:?}");
     }
@@ -125,8 +126,9 @@ fn sftp_panel_says_why_each_action_is_dim() {
 fn sftp_other_panel_refuses_what_would_write_there() {
     let (_t, mut app, _) = on_sftp(1);
     on(&mut app, "f.txt");
-    for a in [Action::Copy, Action::Move, Action::Unpack] {
-        assert_eq!(why(&app, a).as_deref(), Some(NOT_YET), "{a:?}");
+    assert_eq!(why(&app, Action::Unpack).as_deref(), Some(NOT_YET));
+    for a in [Action::Copy, Action::Move] {
+        assert_eq!(why(&app, a), None, "{a:?}");
     }
     for a in [
         Action::Rename,
@@ -140,7 +142,7 @@ fn sftp_other_panel_refuses_what_would_write_there() {
     // server to server goes through this computer
     let other = sftp_session(FakeCmd::new(|_| ok("")), &server_fs());
     app.panels[0].location = Location::Remote(other);
-    assert_eq!(why(&app, Action::Copy).as_deref(), Some(NO_SH));
+    assert_eq!(why(&app, Action::Copy).as_deref(), Some(SERVERS));
 }
 
 #[test]
@@ -224,20 +226,103 @@ fn sftp_cd_takes_a_windows_path_as_it_is_written() {
 }
 
 #[test]
-fn sftp_takes_no_copy_from_elsewhere() {
+fn sftp_takes_no_drop() {
     let (t, mut app, cmd) = on_sftp(1);
-    let file = t.path().join("f.txt");
-    app.start_job(JobKind::Copy, vec![file], "/srv");
-    assert_eq!(app.status.as_deref(), Some(NOT_YET));
-    assert!(app.job.is_none() && app.pending_conflict.is_none());
     app.active = 1;
-    app.status = None;
     app.dropped_files(vec![t.path().join("f.txt")]);
     while app.drop_is_checked() {
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(app.dialog.is_none() && app.job.is_none());
+    assert!(started(&cmd).is_empty());
+}
+
+#[test]
+fn sftp_copies_between_two_servers_are_refused() {
+    let (_t, mut app, cmd) = on_sftp(1);
+    let other = sftp_session(FakeCmd::new(|_| ok("")), &server_fs());
+    app.panels[0].location = Location::Remote(other);
+    app.panels[0].cwd = "/srv".into();
+    app.start_job(JobKind::Copy, vec!["/srv/f.txt".into()], "/srv");
+    assert_eq!(app.status.as_deref(), Some(SERVERS));
+    assert!(app.job.is_none());
+    assert!(started(&cmd).is_empty());
+}
+
+fn wait_done(app: &mut App) {
+    wait_job(app);
+    settle_loads(app);
+}
+
+fn names(app: &App, side: usize) -> Vec<String> {
+    let entries = app.panels[side].entries.iter();
+    entries.map(|e| e.name.clone()).collect()
+}
+
+#[test]
+fn sftp_f5_sends_asks_and_brings_back() {
+    let (t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs_ = server_fs();
+    app.cmd = cmd.clone();
+    app.panels[1].location = Location::Remote(sftp_session(cmd.clone(), &fs_));
+    app.panels[1].cwd = "/srv".into();
+    app.reload_panel(1, None);
+    settle_loads(&mut app);
+    std::fs::write(t.path().join("f.txt"), "from here").unwrap();
+    on(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(5));
+    assert!(app.dialog.is_some(), "{:?}", app.status);
+    press(&mut app, KeyCode::Enter);
+    // there is one already: asked
+    wait_dialog(&mut app);
+    assert_eq!(fs_.file("/srv/f.txt").unwrap(), b"plain");
+    press(&mut app, KeyCode::Char('o'));
+    wait_done(&mut app);
+    assert_eq!(fs_.file("/srv/f.txt").unwrap(), b"from here");
+    // a new one shows in the panel without asking for it
+    std::fs::write(t.path().join("new.txt"), "new").unwrap();
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    on(&mut app, "new.txt");
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    wait_done(&mut app);
+    assert!(names(&app, 1).contains(&"new.txt".to_string()));
+    // and back, moved
+    app.active = 1;
+    on(&mut app, "adir");
+    std::fs::remove_dir_all(t.path().join("adir")).unwrap();
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Enter);
+    wait_done(&mut app);
+    assert!(t.path().join("adir/inner").exists(), "{:?}", app.status);
+    assert!(fs_.node("/srv/adir").is_none());
+    assert!(!names(&app, 1).contains(&"adir".to_string()));
+    assert!(names(&app, 0).contains(&"adir".to_string()));
+    assert!(started(&cmd).is_empty());
+}
+
+/// What is typed as the destination is a path of the server.
+#[test]
+fn sftp_typed_destination_is_taken_as_the_server_writes_it() {
+    let (t, mut app) = fixture();
+    let cmd = FakeCmd::new(|_| ok(""));
+    let fs_ = FakeFs::new("/C:/Users/me", &[("/C:/srv/in/x", Node::File(Vec::new()))]);
+    app.panels[1].location = Location::Remote(sftp_session(cmd.clone(), &fs_));
+    app.panels[1].cwd = "/C:/srv".into();
+    std::fs::write(t.path().join("f.txt"), "typed").unwrap();
+    app.start_job(JobKind::Copy, vec![t.path().join("f.txt")], "C:\\srv\\in");
+    wait_job(&mut app);
+    assert_eq!(
+        fs_.file("/C:/srv/in/f.txt").unwrap(),
+        b"typed",
+        "{:?}",
+        app.status
+    );
     assert!(started(&cmd).is_empty());
 }
 

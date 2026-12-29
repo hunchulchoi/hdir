@@ -445,11 +445,22 @@ impl App {
         match on_sftp(action) {
             OnSftp::Works => None,
             OnSftp::NotYet => here.then(not_yet),
+            // between an SFTP server and this computer
             OnSftp::Transfer => {
-                let both = self.active_panel().location.is_remote()
-                    && self.other_panel().location.is_remote();
-                // server to server is `ssh` on one of the two
-                (here || there).then(|| if both { no_sh() } else { not_yet() })
+                use crate::vfs::Location::{List, Local};
+                if !(here || there) {
+                    return None;
+                }
+                let from = &self.active_panel().location;
+                let to = &self.other_panel().location;
+                if from.is_remote() && to.is_remote() {
+                    return Some(crate::sftp_copy::server_to_server_msg().into());
+                }
+                let works = match here {
+                    true => matches!(to, Local),
+                    false => matches!(from, Local | List(_)),
+                };
+                (!works).then(not_yet)
             }
             OnSftp::Into => (here || there).then(not_yet),
             OnSftp::NoSh => {

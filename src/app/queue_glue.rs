@@ -145,8 +145,16 @@ impl App {
         // asked again here: the dialog's answer comes later than the menu
         let sftp = |p: &Panel| p.location.session().is_some_and(|s| s.is_sftp());
         if self.panels.iter().any(sftp) {
-            self.status = Some(crate::sftp_panel::not_yet_msg().into());
-            return;
+            let remote = |p: &Panel| p.location.is_remote();
+            if remote(self.active_panel()) && remote(self.other_panel()) {
+                self.status = Some(crate::sftp_copy::server_to_server_msg().into());
+                return;
+            }
+            let archive = |p: &Panel| matches!(p.location, Location::Archive(_));
+            if self.panels.iter().any(archive) {
+                self.status = Some(crate::sftp_panel::not_yet_msg().into());
+                return;
+            }
         }
         if let Location::Archive(sess) = self.active_panel().location.clone() {
             self.start_extract(sess, &sources, input);
@@ -183,6 +191,16 @@ impl App {
             let dest_dir = match dst_loc {
                 Location::Local | Location::Archive(_) | Location::List(_) => {
                     resolve_dest(input, other)
+                }
+                // the server's own way of writing paths, drives and all
+                Location::Remote(ref s) if s.is_sftp() => {
+                    let typed = crate::sftp_panel::typed(
+                        &crate::platform::remote_bytes(other.as_os_str()),
+                        s.sftp_home(),
+                        input,
+                        s.sftp_windows(),
+                    );
+                    crate::platform::os_from_bytes(typed).into()
                 }
                 Location::Remote(_) => other.join(input),
             };

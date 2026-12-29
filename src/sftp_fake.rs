@@ -15,6 +15,8 @@ pub enum Node {
     Link(&'static str),
     /// A fifo: opening one would hang a real server.
     Special,
+    /// A Windows junction: `lstat` and listings show a plain folder.
+    Junction(&'static str),
 }
 
 #[derive(Default)]
@@ -28,7 +30,23 @@ pub struct Tree {
     pub cut: bool,
     /// Every request, as (type, path).
     pub log: Vec<(u8, String)>,
+    /// What was set, else [`MTIME`] and the mode of the kind.
+    pub times: HashMap<String, u32>,
+    pub modes: HashMap<String, u32>,
+    pub no_posix_rename: bool,
+    pub no_fsync: bool,
+    /// Names a folder lists besides what it holds, each as a file.
+    pub listed: HashMap<String, Vec<String>>,
+    /// End the connection at this WRITE (the first is 0).
+    pub cut_write: Option<usize>,
+    /// Never answer a WRITE from this one on.
+    pub hang_write: Option<usize>,
+    /// Another program makes this file as the first handle is closed.
+    pub appears: Option<String>,
+    writes: usize,
 }
+
+pub const MTIME: u32 = 3000;
 
 #[derive(Clone)]
 pub struct FakeFs {
@@ -78,7 +96,58 @@ fn normal(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// `path` with the folders above its last name followed.
+fn through(tree: &Tree, path: &str) -> String {
+    let mut at = String::new();
+    let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        at = format!("{at}/{part}");
+        if parts.peek().is_some() {
+            at = target(tree, at);
+        }
+    }
+    if at.is_empty() { "/".into() } else { at }
+}
+
+/// `at`, a link or junction in the last place followed.
+fn target(tree: &Tree, mut at: String) -> String {
+    for _ in 0..10 {
+        let to = match tree.nodes.get(&at) {
+            Some(Node::Link(to) | Node::Junction(to)) => to,
+            _ => break,
+        };
+        at = if to.starts_with('/') {
+            normal(to)
+        } else {
+            let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
+            normal(&format!("{dir}/{to}"))
+        };
+    }
+    at
+}
+
 impl FakeFs {
+    fn windows(&self) -> bool {
+        self.home.as_bytes().get(2) == Some(&b':')
+    }
+
+    pub fn node(&self, path: &str) -> Option<Node> {
+        self.tree.lock().unwrap().nodes.get(path).cloned()
+    }
+
+    /// The bytes of the file at `path`.
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        match self.node(path) {
+            Some(Node::File(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Every path the server holds.
+    pub fn paths(&self) -> Vec<String> {
+        self.tree.lock().unwrap().nodes.keys().cloned().collect()
+    }
+
     /// `nodes`: full paths; the folders above each are made.
     pub fn new(home: &'static str, nodes: &[(&str, Node)]) -> FakeFs {
         let mut tree = Tree::default();
@@ -138,12 +207,35 @@ impl FakeFs {
             let reply = if kind == 1 {
                 let mut v = vec![2];
                 v.extend_from_slice(&3u32.to_be_bytes());
+                let tree = self.tree.lock().unwrap();
+                for (name, off) in [
+                    ("posix-rename@openssh.com", tree.no_posix_rename),
+                    ("fsync@openssh.com", tree.no_fsync),
+                ] {
+                    if !off {
+                        put_str(&mut v, name.as_bytes());
+                        put_str(&mut v, b"1");
+                    }
+                }
                 v
             } else {
                 let id = b.u32();
-                if self.tree.lock().unwrap().cut {
+                let mut tree = self.tree.lock().unwrap();
+                if tree.cut {
                     return;
                 }
+                if kind == 6 {
+                    let n = tree.writes;
+                    tree.writes += 1;
+                    if tree.cut_write.is_some_and(|at| n >= at) {
+                        tree.cut = true;
+                        return;
+                    }
+                    if tree.hang_write.is_some_and(|at| n >= at) {
+                        continue;
+                    }
+                }
+                drop(tree);
                 self.answer(kind, id, b, &mut handles, &mut next)
             };
             let mut framed = Vec::new();
@@ -174,13 +266,20 @@ impl FakeFs {
             put_str(&mut v, b"");
             v
         };
-        let arg = String::from_utf8_lossy(b.str()).into_owned();
-        let path = match kind {
-            4 | 5 | 8 | 12 => match handles.get(&arg) {
+        let mut arg = String::from_utf8_lossy(b.str()).into_owned();
+        // an extension is told by its name; its own words follow
+        let mut extension = String::new();
+        if kind == 200 {
+            extension = std::mem::take(&mut arg);
+            arg = String::from_utf8_lossy(b.str()).into_owned();
+        }
+        let by_handle = matches!(kind, 4 | 5 | 6 | 8 | 10 | 12) || extension.starts_with("fsync");
+        let path = match by_handle {
+            true => match handles.get(&arg) {
                 Some((path, _)) => path.clone(),
                 None => return status(4),
             },
-            _ => arg.clone(),
+            false => arg.clone(),
         };
         let mut tree = self.tree.lock().unwrap();
         tree.log.push((kind, path.clone()));
@@ -190,35 +289,26 @@ impl FakeFs {
         let dotted = if path == "." {
             self.home.to_string()
         } else {
-            normal(&path)
+            through(&tree, &normal(&path))
         };
-        // a link in the last place, followed
-        let follow = |tree: &Tree, mut at: String| {
-            for _ in 0..10 {
-                let Some(Node::Link(to)) = tree.nodes.get(&at) else {
-                    break;
-                };
-                at = if to.starts_with('/') {
-                    normal(to)
-                } else {
-                    let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
-                    normal(&format!("{dir}/{to}"))
-                };
-            }
-            at
-        };
+        let follow = target;
         let attrs = |tree: &Tree, at: &str| -> Option<Vec<u8>> {
             let node = tree.nodes.get(at)?;
             let (mode, len): (u32, u64) = match node {
-                Node::Dir => (0o040755, 0),
+                Node::Dir | Node::Junction(_) => (0o040755, 0),
                 Node::File(d) => (0o100644, d.len() as u64),
                 Node::Link(t) => (0o120777, t.len() as u64),
                 Node::Special => (0o010644, 0),
             };
             let size = tree.claimed.get(at).copied().unwrap_or(len);
+            let mode = tree
+                .modes
+                .get(at)
+                .map_or(mode, |m| mode & 0o170000 | m & 0o7777);
+            let mtime = tree.times.get(at).copied().unwrap_or(MTIME);
             let mut v = 0x0f_u32.to_be_bytes().to_vec();
             v.extend_from_slice(&size.to_be_bytes());
-            for n in [1000, 1001, mode, 2000, 3000_u32] {
+            for n in [1000, 1001, mode, 2000, mtime] {
                 v.extend_from_slice(&n.to_be_bytes());
             }
             Some(v)
@@ -241,6 +331,14 @@ impl FakeFs {
             put_str(&mut v, h.as_bytes());
             v
         };
+        let parent_is_dir = |tree: &Tree, at: &str| {
+            let up = at.rsplit_once('/').map_or("", |(d, _)| d);
+            let up = if up.is_empty() { "/" } else { up };
+            matches!(
+                tree.nodes.get(&target(tree, up.to_string())),
+                Some(Node::Dir)
+            )
+        };
         match kind {
             // realpath
             16 => names(vec![(follow(&tree, dotted), 0_u32.to_be_bytes().to_vec())]),
@@ -261,19 +359,51 @@ impl FakeFs {
                 Some(Node::Link(t)) => {
                     names(vec![((*t).to_string(), 0_u32.to_be_bytes().to_vec())])
                 }
-                _ => status(4),
+                Some(Node::Junction(_)) => status(5),
+                None => status(2),
+                // OpenSSH: a plain folder is a plain failure on Windows only
+                _ => status(if self.windows() { 4 } else { 5 }),
             },
             // open
-            3 => match tree.nodes.get(&follow(&tree, dotted.clone())) {
-                Some(Node::File(_)) => give_handle(follow(&tree, dotted)),
-                Some(_) => status(4),
-                None => status(2),
-            },
+            3 => {
+                let flags = b.u32();
+                let mode = (b.u32() & 4 != 0).then(|| b.u32());
+                let (create, excl) = (flags & 8 != 0, flags & 0x20 != 0);
+                let mut at = dotted;
+                if create && self.windows() {
+                    let (dir, name) = at.rsplit_once('/').unwrap_or(("", &at));
+                    // Windows says it did, and makes another file
+                    if let Some((file, _)) = name.split_once(':')
+                        && !(name.len() == 2 && dir.is_empty())
+                    {
+                        let file = format!("{dir}/{file}");
+                        tree.nodes.insert(file, Node::File(Vec::new()));
+                        return give_handle(String::from("hidden stream"));
+                    }
+                    at = at.trim_end_matches(['.', ' ']).to_string();
+                }
+                match tree.nodes.get(&at) {
+                    Some(_) if create && excl => status(4),
+                    Some(_) => match tree.nodes.get(&follow(&tree, at.clone())) {
+                        Some(Node::File(_)) => give_handle(follow(&tree, at)),
+                        _ => status(4),
+                    },
+                    None if create && parent_is_dir(&tree, &at) => {
+                        if let Some(mode) = mode {
+                            tree.modes.insert(at.clone(), mode);
+                        }
+                        tree.nodes.insert(at.clone(), Node::File(Vec::new()));
+                        give_handle(at)
+                    }
+                    None => status(2),
+                }
+            }
             // opendir
             11 => {
                 let at = follow(&tree, dotted);
                 match tree.nodes.get(&at) {
                     Some(Node::Dir) => give_handle(at),
+                    Some(Node::Junction(_)) => status(4),
                     Some(_) => status(4),
                     None => status(2),
                 }
@@ -300,6 +430,11 @@ impl FakeFs {
                         list.push((name.to_string(), attrs(&tree, at).unwrap()));
                     }
                 }
+                for name in tree.listed.get(&path).into_iter().flatten() {
+                    let file = tree.nodes.iter().find(|(_, n)| matches!(n, Node::File(_)));
+                    let like = file.and_then(|(p, _)| attrs(&tree, p));
+                    list.push((name.clone(), like.unwrap_or_else(|| vec![0; 4])));
+                }
                 names(list)
             }
             // read
@@ -319,8 +454,112 @@ impl FakeFs {
             }
             4 => {
                 handles.remove(&arg);
+                if let Some(path) = tree.appears.take() {
+                    tree.nodes.insert(path, Node::File(b"theirs".to_vec()));
+                }
                 status(0)
             }
+            // write
+            6 => {
+                let offset = usize::try_from(b.u64()).unwrap_or(usize::MAX);
+                let data = b.str();
+                match tree.nodes.get_mut(&path) {
+                    Some(Node::File(d)) => {
+                        d.resize(d.len().max(offset + data.len()), 0);
+                        d[offset..offset + data.len()].copy_from_slice(data);
+                        status(0)
+                    }
+                    _ if path == "hidden stream" => status(0),
+                    _ => status(4),
+                }
+            }
+            // setstat, fsetstat
+            9 | 10 => {
+                let at = if kind == 9 { dotted } else { path };
+                let flags = b.u32();
+                if flags & 4 != 0 {
+                    let mode = b.u32();
+                    tree.modes.insert(at.clone(), mode);
+                }
+                if flags & 8 != 0 {
+                    let _atime = b.u32();
+                    let mtime = b.u32();
+                    tree.times.insert(at, mtime);
+                }
+                status(0)
+            }
+            // remove
+            13 => match tree.nodes.get(&dotted) {
+                Some(Node::Dir) => status(4),
+                Some(_) => {
+                    tree.nodes.remove(&dotted);
+                    status(0)
+                }
+                None => status(2),
+            },
+            // mkdir
+            14 => {
+                if tree.nodes.contains_key(&dotted) {
+                    status(4)
+                } else if !parent_is_dir(&tree, &dotted) {
+                    status(2)
+                } else {
+                    tree.nodes.insert(dotted, Node::Dir);
+                    status(0)
+                }
+            }
+            // rmdir: a link or a junction goes alone
+            15 => match tree.nodes.get(&dotted) {
+                Some(Node::Dir) => {
+                    let below = format!("{dotted}/");
+                    if tree.nodes.keys().any(|k| k.starts_with(&below)) {
+                        status(4)
+                    } else {
+                        tree.nodes.remove(&dotted);
+                        status(0)
+                    }
+                }
+                Some(Node::Junction(_)) => {
+                    tree.nodes.remove(&dotted);
+                    status(0)
+                }
+                Some(_) => status(4),
+                None => status(2),
+            },
+            // rename, posix-rename
+            18 | 200 if kind == 18 || extension.starts_with("posix-rename") => {
+                let to = String::from_utf8_lossy(b.str()).into_owned();
+                let to = through(&tree, &normal(&to));
+                if kind == 18 && tree.nodes.contains_key(&to) {
+                    return status(4);
+                }
+                if matches!(tree.nodes.get(&to), Some(Node::Dir)) {
+                    return status(4);
+                }
+                let Some(node) = tree.nodes.remove(&dotted) else {
+                    return status(2);
+                };
+                if let Some(m) = tree.modes.remove(&dotted) {
+                    tree.modes.insert(to.clone(), m);
+                }
+                if let Some(m) = tree.times.remove(&dotted) {
+                    tree.times.insert(to.clone(), m);
+                }
+                tree.nodes.insert(to, node);
+                status(0)
+            }
+            // symlink, in OpenSSH's order: the target, then the link
+            20 => {
+                let link = String::from_utf8_lossy(b.str()).into_owned();
+                let link = through(&tree, &normal(&link));
+                if tree.nodes.contains_key(&link) {
+                    return status(4);
+                }
+                let to: &'static str = arg.leak();
+                tree.nodes.insert(link, Node::Link(to));
+                status(0)
+            }
+            200 if extension.starts_with("fsync") => status(0),
             _ => status(8),
         }
     }

@@ -1011,6 +1011,12 @@ impl RemoteSession {
         self.sftp.is_some()
     }
 
+    /// A connection for one job, so that a big copy does not hold up the
+    /// listing on the panel's. Blocking.
+    pub fn open_sftp_for_job(&self) -> Result<Sftp, SftpError> {
+        self.cmd.open_sftp(&sftp_argv(&self.target), CMD_TIMEOUT)
+    }
+
     /// An SFTP session on a Windows server.
     pub fn sftp_windows(&self) -> bool {
         self.sftp.as_ref().is_some_and(|s| s.windows)

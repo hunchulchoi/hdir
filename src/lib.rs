@@ -192,6 +192,7 @@ pub mod services_run;
 pub mod services_view;
 pub mod session;
 pub mod sftp;
+pub mod sftp_copy;
 #[cfg(test)]
 pub(crate) mod sftp_fake;
 pub mod sftp_panel;
