@@ -49,6 +49,8 @@ pub enum Outcome {
     Install(Box<Row>),
     /// Update the installed plugin of this name.
     Update(String),
+    /// Ask, then remove the plugin of this folder name.
+    Remove(String),
 }
 
 /// What the user has to allow before a plugin runs.
@@ -414,10 +416,11 @@ impl PluginPane {
 
     /// Why an entry of the leader menu does nothing now.
     pub fn why_not(&self, cmd: Cmd) -> Option<String> {
-        let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'i' | 'u')) = cmd else {
+        let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'i' | 'u' | 'd')) = cmd
+        else {
             return None;
         };
-        if matches!(c, 'i' | 'u') {
+        if matches!(c, 'i' | 'u' | 'd') {
             let inside = t("플러그인 목록에서만 됨", "Only on the list of plugins");
             return self.open.is_some().then(|| inside.into());
         }
@@ -471,6 +474,7 @@ impl PluginPane {
             // (in a table these are the plugin's own keys)
             KeyCode::Char('i') if self.open.is_none() => return Some(self.install_row()),
             KeyCode::Char('u') if self.open.is_none() => return Some(self.update_row()),
+            KeyCode::Char('d') if self.open.is_none() => return Some(self.remove_row()),
             KeyCode::Char(c @ ('/' | '<' | '>' | '=')) => {
                 // the list of plugins has nothing to sort
                 self.open.as_mut()?.command(c);
@@ -669,6 +673,7 @@ impl PluginPane {
                 items.insert(1, (1, "i".into(), t("설치", "install")));
                 items.insert(2, (1, "u".into(), t("업데이트", "update")));
             }
+            items.insert(1, (1, "d".into(), t("제거", "remove")));
             let close = if self.stoppable() {
                 t("중지", "stop")
             } else {

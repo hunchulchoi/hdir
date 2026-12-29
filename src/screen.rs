@@ -1408,7 +1408,14 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 7] = [
+    let rows: [(&str, &str); 8] = [
+        (
+            "d",
+            t(
+                "플러그인 목록: 플러그인 제거 (확인)",
+                "plugin list: remove; asks",
+            ),
+        ),
         ("Enter", log.as_str()),
         (
             "Enter",

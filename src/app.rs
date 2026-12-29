@@ -420,6 +420,11 @@ pub enum PendingAction {
     PluginAct(Box<plugin_action_glue::Pending>),
     /// Install this plugin of the registry.
     PluginInstall(Box<crate::plugin::catalog::Row>),
+    /// Remove this plugin.
+    PluginRemove(Box<crate::plugin::install::Removal>),
+    /// The same with the data of the plugin of this name, which was chosen in
+    /// that question.
+    PluginRemoveData(String),
     /// Update this plugin though files of it were changed.
     PluginOverwrite(Box<crate::plugin::catalog::Confirmed>),
     /// Stop the running action of a plugin with this number.

@@ -475,3 +475,209 @@ fn an_open_plugin_is_not_written_over_by_a_late_yes() {
     assert_eq!(s.web.asked().len(), asked);
     assert_eq!(fs::read_to_string(script(&s)).unwrap(), "mine");
 }
+
+/// `d` on the row, then the question that comes from a worker.
+fn ask_remove(s: &mut Setup) {
+    key(&mut s.app, 'd');
+    assert!(s.app.dialog.is_some(), "not asked: {}", screen(&mut s.app));
+}
+
+fn plugin_folder(s: &Setup) -> PathBuf {
+    s.cfg.path().join("plugins/a")
+}
+
+fn data_folder(s: &Setup) -> PathBuf {
+    s.cfg.path().join("plugin-data/a")
+}
+
+fn installed() -> Setup {
+    let mut s = setup(&[plugin("a", "1")]);
+    open(&mut s.app);
+    install(&mut s);
+    s
+}
+
+#[test]
+fn d_asks_cancel_first_and_removes_in_offline_mode_too() {
+    let mut s = installed();
+    s.app.settings.offline = true;
+    s.app.settle_offline();
+    let asked = s.web.asked().len();
+    ask_remove(&mut s);
+    let text = screen(&mut s.app);
+    assert!(
+        text.contains("plugins") && text.contains("지웁니다"),
+        "{text}"
+    );
+    assert!(!text.contains("자료까지"), "there is none: {text}");
+    // a bare Enter cancels
+    no(&mut s.app);
+    assert!(s.app.dialog.is_none() && script(&s).is_file());
+    ask_remove(&mut s);
+    yes(&mut s.app);
+    assert!(!plugin_folder(&s).exists(), "{}", screen(&mut s.app));
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("a: 제거함"), "{said}");
+    // the list was read again
+    let text = screen(&mut s.app);
+    assert!(text.contains("설치 안 됨"), "{text}");
+    assert_eq!(s.web.asked().len(), asked, "nothing was asked for");
+    key(&mut s.app, 'd');
+    assert!(s.app.dialog.is_none(), "it is not installed");
+}
+
+#[test]
+fn the_question_names_the_data_and_has_a_button_for_it() {
+    for with_data in [false, true] {
+        let mut s = installed();
+        fs::create_dir_all(data_folder(&s)).unwrap();
+        ask_remove(&mut s);
+        let text = screen(&mut s.app);
+        assert!(text.contains("plugin-data"), "{text}");
+        assert!(text.contains("자료까지"), "{text}");
+        wait_guard(&mut s.app);
+        press(&mut s.app, KeyCode::Char('y'));
+        if with_data {
+            press(&mut s.app, KeyCode::Right);
+        }
+        wait_guard(&mut s.app);
+        press(&mut s.app, KeyCode::Enter);
+        settle(&mut s.app);
+        if with_data {
+            // nothing brings it back: asked once more, and nothing done yet
+            assert!(plugin_folder(&s).is_dir() && data_folder(&s).is_dir());
+            let text = screen(&mut s.app);
+            assert!(text.contains("되돌릴 수 없음"), "{text}");
+            assert!(text.contains("plugin-data"), "{text}");
+            yes(&mut s.app);
+        }
+        assert!(!plugin_folder(&s).exists());
+        assert_eq!(data_folder(&s).is_dir(), !with_data);
+    }
+}
+
+#[test]
+fn a_bare_enter_at_the_question_for_the_data_removes_nothing() {
+    let mut s = installed();
+    fs::create_dir_all(data_folder(&s)).unwrap();
+    ask_remove(&mut s);
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Left);
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    no(&mut s.app);
+    assert!(s.app.dialog.is_none());
+    assert!(plugin_folder(&s).is_dir() && data_folder(&s).is_dir());
+}
+
+#[test]
+fn an_edited_one_is_said_to_be_kept_and_is() {
+    let mut s = installed();
+    fs::write(script(&s), "mine").unwrap();
+    ask_remove(&mut s);
+    let text = screen(&mut s.app);
+    assert!(text.contains("지우지 않고"), "{text}");
+    yes(&mut s.app);
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("removed-a-"), "{said}");
+    assert!(!plugin_folder(&s).exists());
+    let staged = fs::read_dir(s.cfg.path().join("plugin-staging")).unwrap();
+    let mut kept = staged.map(|e| e.unwrap().path().join("a/list.sh"));
+    assert!(kept.any(|p| fs::read_to_string(p).is_ok_and(|t| t == "mine")));
+}
+
+#[test]
+fn a_broken_plugin_is_removed_too() {
+    let mut s = setup(&[]);
+    fs::create_dir_all(plugin_folder(&s)).unwrap();
+    fs::write(plugin_folder(&s).join("plugin.toml"), "not [toml").unwrap();
+    open(&mut s.app);
+    ask_remove(&mut s);
+    yes(&mut s.app);
+    assert!(!plugin_folder(&s).exists(), "{}", screen(&mut s.app));
+}
+
+#[test]
+fn d_is_refused_while_the_registry_is_at_work() {
+    let mut s = installed();
+    s.web.hold_at("index.json");
+    press(&mut s.app, KeyCode::Char('r'));
+    let web = s.web.clone();
+    tick_until(&mut s.app, "the fetch", |_| web.waiting() == 1);
+    press(&mut s.app, KeyCode::Char('d'));
+    assert_eq!(
+        s.app.status.as_deref(),
+        Some("플러그인 저장소 작업이 진행 중")
+    );
+    assert!(s.app.dialog.is_none() && script(&s).is_file());
+    s.web.release();
+    settle(&mut s.app);
+}
+
+#[test]
+fn a_plugin_opened_under_the_question_is_not_removed() {
+    let mut s = installed();
+    ask_remove(&mut s);
+    // as the palette does, past the question
+    let dir = plugin_folder(&s);
+    s.app.plugin.as_mut().unwrap().show(dir.clone());
+    tick_until(&mut s.app, "the table", |a| {
+        a.plugin.as_ref().is_some_and(|p| p.opened(&dir))
+    });
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Char('y'));
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    // (read before the plugin's own question comes over it)
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("열려 있어"), "{said}");
+    settle(&mut s.app);
+    assert!(script(&s).is_file());
+}
+
+#[test]
+fn a_plugin_whose_command_runs_is_not_removed() {
+    let toml = "api = 1\ntitle = \"t\"\nlist = [\"./list.sh\"]\n\
+                [[actions]]\ntitle = \"go\"\nrun = [\"./go.sh\"]\nshow = \"quiet\"\n";
+    let mut p = plugin("a", "1");
+    p.files[0].1 = toml.into();
+    p.files.push(("go.sh", "#!/bin/sh\n".into()));
+    let mut s = setup(&[p]);
+    let done = Arc::new(AtomicBool::new(false));
+    s.app.plugin_runner = Some(Arc::new(Held(done.clone())));
+    open(&mut s.app);
+    install(&mut s);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    yes(&mut s.app);
+    wait_guard(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    tick_until(&mut s.app, "the action's question", |a| a.dialog.is_some());
+    yes(&mut s.app);
+    tick_until(&mut s.app, "the action", |a| {
+        a.plugin_acts.running_title().is_some()
+    });
+    press(&mut s.app, KeyCode::Char('q'));
+    open(&mut s.app);
+    press(&mut s.app, KeyCode::Char('d'));
+    s.app.tick();
+    let said = s.app.status.clone().unwrap_or_default();
+    assert!(said.contains("도는 중"), "{said}");
+    assert!(s.app.dialog.is_none() && script(&s).is_file());
+    done.store(true, Ordering::SeqCst);
+    tick_until(&mut s.app, "the action's end", |a| !a.plugin_acts.acting());
+}
+
+#[test]
+fn the_hint_and_f1_name_the_key() {
+    let mut s = installed();
+    let text = screen(&mut s.app);
+    assert!(text.contains("d 제거"), "{text}");
+    press(&mut s.app, KeyCode::F(1));
+    let mut all = String::new();
+    for _ in 0..40 {
+        all += &screen(&mut s.app);
+        press(&mut s.app, KeyCode::PageDown);
+    }
+    assert!(all.contains("플러그인 제거"), "{all}");
+}

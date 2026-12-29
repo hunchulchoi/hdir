@@ -1,6 +1,6 @@
-//! The plugin registry in the app (HDIR-490): the daily look, `r`, `i` and
-//! `u` of the plugin window, and their questions. One worker at a time does
-//! whatever writes; what it does is `plugin::catalog`.
+//! The plugin registry in the app (HDIR-490): the daily look, `r`, `i`, `u`
+//! and `d` of the plugin window, and their questions. One worker at a time does
+//! whatever writes; what it does is `plugin::catalog` and `plugin::install`.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -9,12 +9,16 @@ use crate::fail_box::Failure;
 use crate::i18n::t;
 use crate::net_fails::NetFails;
 use crate::plugin::catalog::{self, Applied, Confirmed, DAY, Looked, Order, Row, Source, Trigger};
-use crate::plugin::{install, registry};
+use crate::plugin::install::{self, DataFolder, Removal, Removed};
+use crate::plugin::registry;
 use crate::plugin_view::Told;
 
 enum Worker {
     Look(Trigger, Receiver<Looked>),
     Apply(String, Receiver<Applied>),
+    /// What a removal would do is looked up (it hashes the folder).
+    Plan(String, Receiver<Result<Removal, String>>),
+    Remove(String, Receiver<Result<Removed, String>>),
 }
 
 #[derive(Default)]
@@ -29,6 +33,8 @@ pub(super) struct State {
     next_due: Option<u64>,
     /// An update that found edited files and waits to ask.
     ask: Option<Box<Confirmed>>,
+    /// A removal that was looked up and waits to ask.
+    ask_removal: Option<Box<Removal>>,
 }
 
 impl App {
@@ -60,6 +66,10 @@ impl App {
                 .map(|r| r.name.clone())
                 .collect(),
             writing,
+            removing: match &self.plugin_repo.worker {
+                Some(Worker::Remove(name, _)) => Some(name.clone()),
+                _ => None,
+            },
         };
         self.plugin.as_mut().is_some_and(|p| p.tell(told))
     }
@@ -209,6 +219,165 @@ impl App {
         self.open_repo_question(dialog, action);
     }
 
+    /// Why `d` does nothing now for the plugin of this name.
+    fn removal_refused(&self, name: &str) -> Option<String> {
+        let dir = install::plugin_dir(self.config_dir.as_ref()?, name);
+        if self.plugin_repo.worker.is_some() {
+            Some(busy_msg())
+        } else if self.plugin_acts.holds(&dir) {
+            Some(crate::tr!(
+                "{name}: 그 플러그인의 명령이 도는 중이라 제거하지 않음",
+                "{name}: a command of the plugin runs, not removed"
+            ))
+        } else if self.plugin.as_ref().is_some_and(|p| p.opened(&dir)) {
+            Some(crate::tr!(
+                "{name}: 열려 있어 제거하지 않음 (목록에서 다시)",
+                "{name}: it is open, not removed (again from the list)"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Run `work` on a thread that quitting waits for.
+    fn plugin_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Receiver<T> {
+        let alive = Arc::clone(&self.list_readers);
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("hdir-plugins".into())
+            .spawn(move || {
+                let _alive = alive;
+                let _ = tx.send(work());
+            });
+        // without a thread the receiver reports it on the next tick
+        drop(spawned);
+        rx
+    }
+
+    /// `d` of the window: look what there is to remove, then ask.
+    pub(super) fn plan_plugin_removal(&mut self, name: String) {
+        let Some(config) = self.config_dir.clone() else {
+            return;
+        };
+        if let Some(why) = self.removal_refused(&name) {
+            self.status = Some(why);
+            return;
+        }
+        let plugin = name.clone();
+        let rx = self.plugin_job(move || install::plan_remove(&config, &plugin));
+        self.plugin_repo.worker = Some(Worker::Plan(name, rx));
+    }
+
+    /// Cancel is where a bare Enter goes.
+    fn ask_plugin_removal(&mut self, asked: Box<Removal>) {
+        let name = &asked.name;
+        let path = |p: &std::path::Path| crate::search_view::escaped(&p.to_string_lossy());
+        let dir = path(&asked.dir);
+        let mut message = vec![format!("{name}: {dir}")];
+        message.push(match asked.keeps {
+            false => t(
+                "설치한 그대로라 폴더를 지웁니다.",
+                "It is as installed: the folder is deleted.",
+            )
+            .into(),
+            true => t(
+                "직접 고쳤거나 직접 넣은 것이라 지우지 않고 plugin-staging으로 옮겨 둡니다.",
+                "It is edited or your own: not deleted, moved aside into plugin-staging.",
+            )
+            .into(),
+        });
+        let mut options = vec![t("제거", "Remove")];
+        if let Some(data) = &asked.data {
+            let data = path(data);
+            message.push(crate::tr!(
+                "자료 폴더(자료까지 고르지 않으면 남음): {data}",
+                "Data folder (stays unless removed with it): {data}"
+            ));
+            options.push(t("자료까지 제거", "Remove with data"));
+        }
+        options.push(t("취소", "Cancel"));
+        let cancel = options.len() - 1;
+        let dialog = Dialog::choice_with_default(
+            t("플러그인 제거", "Remove a plugin"),
+            message,
+            options.into_iter().map(String::from).collect(),
+            cancel,
+        );
+        self.open_repo_question(dialog, PendingAction::PluginRemove(asked));
+    }
+
+    pub(super) fn answer_plugin_removal(&mut self, asked: Removal, answer: DialogResult) {
+        match answer {
+            DialogResult::Chosen(0) => self.remove_plugin(asked.name, false),
+            DialogResult::Chosen(1) if asked.data.is_some() => self.ask_data_removal(asked),
+            _ => {}
+        }
+    }
+
+    /// Nothing brings the data back: asked for by itself, in red.
+    fn ask_data_removal(&mut self, asked: Removal) {
+        let name = &asked.name;
+        let data = asked.data.iter();
+        let data = data.map(|d| crate::search_view::escaped(&d.to_string_lossy()));
+        let mut message = vec![crate::tr!(
+            "{name}: 플러그인이 모아 둔 자료도 지웁니다. 되돌릴 수 없음",
+            "{name}: what the plugin has stored is deleted too, for good"
+        )];
+        message.extend(data);
+        let dialog = Dialog::danger_choice(
+            t("플러그인과 자료 제거", "Remove a plugin and its data"),
+            message,
+            t("자료까지 제거", "Remove with data"),
+            t("취소", "Cancel"),
+        );
+        self.open_repo_question(dialog, PendingAction::PluginRemoveData(asked.name));
+    }
+
+    pub(super) fn answer_data_removal(&mut self, name: String, yes: bool) {
+        if yes {
+            self.remove_plugin(name, true);
+        }
+    }
+
+    fn remove_plugin(&mut self, name: String, with_data: bool) {
+        let Some(config) = self.config_dir.clone() else {
+            return;
+        };
+        // (checked here again: much may have happened under a question)
+        if let Some(why) = self.removal_refused(&name) {
+            self.status = Some(why);
+            return;
+        }
+        let plugin = name.clone();
+        let rx = self.plugin_job(move || install::remove(&config, &plugin, with_data));
+        self.plugin_repo.worker = Some(Worker::Remove(name, rx));
+        // (at once: the plugin is not to be opened from here on)
+        self.tell_plugin_registry();
+        self.status = Some(t("플러그인 제거 중…", "Removing the plugin…").into());
+    }
+
+    fn take_removed(&mut self, name: &str, done: Result<Removed, String>) {
+        match done {
+            Ok(done) => self.status = Some(removed_msg(name, &done)),
+            Err(why) => self.removal_failed(why),
+        }
+        if let Some(pane) = self.plugin.as_mut() {
+            pane.rescan();
+        }
+    }
+
+    fn removal_failed(&mut self, why: String) {
+        self.record_failure(&Failure::new(
+            t("플러그인 제거 실패", "A plugin was not removed"),
+            registry::SOURCE.to_string(),
+            vec![why.clone()],
+        ));
+        self.status = why.lines().next().map(str::to_string);
+    }
+
     /// The red question before the user's changes are thrown away.
     fn ask_plugin_overwrite(&mut self, asked: Box<Confirmed>) {
         let name = asked.name.clone();
@@ -306,7 +475,47 @@ impl App {
                     changed = true;
                 }
             },
+            Some(Worker::Plan(name, rx)) => match rx.try_recv() {
+                Ok(planned) => {
+                    match planned {
+                        Ok(removal) => self.plugin_repo.ask_removal = Some(Box::new(removal)),
+                        Err(why) => self.status = Some(why),
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.plugin_repo.worker = Some(Worker::Plan(name, rx));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.status = Some(unremoved_msg(&name));
+                    changed = true;
+                }
+            },
+            Some(Worker::Remove(name, rx)) => match rx.try_recv() {
+                Ok(done) => {
+                    self.take_removed(&name, done);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.plugin_repo.worker = Some(Worker::Remove(name, rx));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.status = Some(unremoved_msg(&name));
+                    changed = true;
+                }
+            },
             None => self.look_daily(),
+        }
+        if self.plugin_repo.ask_removal.is_some() {
+            // (a window that was closed asks nothing)
+            if self.plugin.is_none() {
+                self.plugin_repo.ask_removal = None;
+            } else if self.plugin_may_ask()
+                && let Some(asked) = self.plugin_repo.ask_removal.take()
+            {
+                self.ask_plugin_removal(asked);
+                changed = true;
+            }
         }
         if self.plugin_repo.ask.is_some() {
             if self.plugin.is_none() {
@@ -460,6 +669,30 @@ impl App {
             source.web.stop();
         }
     }
+}
+
+/// What the status line says of a removal that was done.
+fn removed_msg(name: &str, done: &Removed) -> String {
+    let path = |p: &std::path::Path| crate::search_view::escaped(&p.to_string_lossy());
+    let mut said = vec![crate::tr!("{name}: 제거함", "{name}: removed")];
+    if let Some(kept) = &done.kept {
+        let kept = path(kept);
+        said.push(crate::tr!("지우지 않고 남긴 곳: {kept}", "kept in: {kept}"));
+    }
+    said.extend(done.warnings.first().cloned());
+    match &done.data {
+        DataFolder::None => {}
+        DataFolder::Left(at) => {
+            let at = path(at);
+            said.push(crate::tr!("자료는 남음: {at}", "data stays: {at}"));
+        }
+        DataFolder::Deleted(_) => said.push(t("자료도 지움", "data deleted").into()),
+    }
+    said.join(" · ")
+}
+
+fn unremoved_msg(name: &str) -> String {
+    crate::tr!("{name}: 제거하지 못함", "{name}: could not be removed")
 }
 
 fn busy_msg() -> String {
