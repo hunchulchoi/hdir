@@ -1075,10 +1075,10 @@ const SCREEN_LEFT: &str = "\x1b[?1049l";
 
 /// The folder history never answers from now on: a pipe with no writer is in
 /// the place of its file, so the save at the end hangs and is given up on
-/// after its limit (2 s).
+/// after its limit (2 s). Before hdir starts: a folder counts as visited after
+/// 3 s, and on a slow machine that save was done before the pipe was there.
 fn stuck_history(home: &Home) {
     let file = home.path(".config/hdir/visits.toml");
-    let _ = std::fs::remove_file(&file);
     let made = Command::new("mkfifo").arg(&file).status().unwrap();
     assert!(made.success(), "mkfifo: {made:?}");
 }
@@ -1096,8 +1096,8 @@ fn ended_after_the_wait(p: &mut Pty, home: &Home, began: Instant) {
 fn more_hangups_do_not_cut_the_end_short() {
     for sig in [libc::SIGHUP, libc::SIGTERM] {
         let home = Home::new();
-        let mut p = start(&home, false);
         stuck_history(&home);
+        let mut p = start(&home, false);
         let began = Instant::now();
         p.signal(sig);
         p.wait_text(SCREEN_LEFT);
@@ -1112,8 +1112,8 @@ fn more_hangups_do_not_cut_the_end_short() {
 #[test]
 fn a_terminal_closed_while_a_quit_waits_does_not_cut_it_short() {
     let home = Home::new();
-    let mut p = start(&home, false);
     stuck_history(&home);
+    let mut p = start(&home, false);
     let began = Instant::now();
     p.send(b"q");
     p.wait_text(SCREEN_LEFT);
@@ -1127,8 +1127,8 @@ fn a_terminal_closed_while_a_quit_waits_does_not_cut_it_short() {
 #[test]
 fn hangups_after_a_terminal_closed_under_a_command_do_not_cut_the_end_short() {
     let home = Home::new();
-    let mut p = start(&home, false);
     stuck_history(&home);
+    let mut p = start(&home, false);
     // the folder counts as visited after 3 s: its save hangs from then on
     // (after a command the panel is being read, and the end would add none)
     p.drain(Duration::from_secs(5));
@@ -1149,8 +1149,8 @@ fn hangups_after_a_terminal_closed_under_a_command_do_not_cut_the_end_short() {
 fn ctrl_c_still_cuts_the_wait_of_a_quit_short() {
     use std::os::unix::process::ExitStatusExt;
     let home = Home::new();
-    let mut p = start(&home, false);
     stuck_history(&home);
+    let mut p = start(&home, false);
     p.send(b"q");
     p.wait_text(SCREEN_LEFT);
     // more than once: hdir lets go of the signal just after that text, and
