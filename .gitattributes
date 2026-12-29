@@ -7,3 +7,6 @@
 *.egg binary
 # the font in hdir-gui
 *.ttf binary
+# the plugin registry's signature and hashes are over these exact bytes
+examples/plugins/** -text
+tests/fixtures/plugin-registry/** -text

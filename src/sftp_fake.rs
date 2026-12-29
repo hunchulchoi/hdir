@@ -59,7 +59,7 @@ pub struct Tree {
     /// The next rename is not answered; the flag is set. With a text,
     /// somebody else's link to it stands at the new name instead.
     pub mute_rename: Option<(Arc<AtomicBool>, Option<&'static str>)>,
-    reads: usize,
+    pub reads: usize,
     /// The server says no times of these.
     pub no_times: Vec<String>,
     /// Windows' read-only files: not opened for writing, not removed.

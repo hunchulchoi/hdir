@@ -222,8 +222,8 @@ impl App {
         true
     }
 
-    /// The running job's status line plus how many wait and how many ended
-    /// badly.
+    /// The running job's status line plus how many wait, how many ended
+    /// badly, and whether a save waits for it.
     pub(super) fn with_queue_note(&self, line: String) -> String {
         use unicode_width::UnicodeWidthStr;
         let mut note = String::new();
@@ -234,6 +234,9 @@ impl App {
         let problems = self.queue.problems();
         if problems > 0 {
             note.push_str(&crate::tr!(" · 문제 {problems}", " · {problems} failed"));
+        }
+        if self.save_waits() {
+            note.push_str(crate::i18n::t(" · 저장 기다림", " · a save waits"));
         }
         // the counts are what the user must see: a long name gives way
         let room = usize::from(self.term_width)

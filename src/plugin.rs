@@ -4,14 +4,21 @@
 
 pub mod approval;
 pub mod args;
+pub mod bundle;
 pub mod bundled;
 pub mod check;
+pub mod command;
 #[cfg(test)]
 mod examples_tests;
 pub mod find;
+pub mod install;
 pub mod manifest;
 pub mod output;
+pub mod registry;
+pub mod registry_key;
 pub mod run;
+#[cfg(test)]
+mod testkit;
 pub mod trust;
 pub mod words;
 

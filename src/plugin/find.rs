@@ -81,6 +81,13 @@ pub fn find(config_dir: &Path) -> Found {
         .into_iter()
         .map(|n| load(&root.join(&n), &n))
         .collect();
+    // (every plugin is asked about once more then: docs/plugin-registry.md 5)
+    if let Err(why) = super::install::records(config_dir) {
+        found.warnings.push(crate::tr!(
+            "설치 기록을 읽을 수 없음: {why}",
+            "cannot read the install records: {why}"
+        ));
+    }
     found
 }
 
@@ -164,6 +171,17 @@ mod tests {
         assert!(f.plugins[1].manifest.is_err());
         assert_eq!(f.plugins[0].source, GOOD.as_bytes());
         assert_eq!(f.plugins[0].dir, config.join("plugins").join("a b"));
+    }
+
+    #[test]
+    fn install_records_that_cannot_be_read_are_warned_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "a", GOOD);
+        fs::write(tmp.path().join("plugin-installs.toml"), "[[plugin]\n").unwrap();
+        let f = find(tmp.path());
+        assert_eq!(names(&f), ["a"]);
+        assert_eq!(f.warnings.len(), 1, "{:?}", f.warnings);
+        assert!(f.warnings[0].contains("plugin-installs.toml"));
     }
 
     #[test]

@@ -133,6 +133,13 @@ pub fn prepare_with(
             let _ = std::io::stdout().write_all(report.text.as_bytes());
             return Prepared::Exit(u8::from(!report.ok), None);
         }
+        Ok(Cli::PluginRepo(command)) => {
+            let done = crate::plugin::command::run(&command, user.config.as_deref());
+            // (a closed pipe is no panic)
+            let _ = std::io::stdout().write_all(done.out.as_bytes());
+            let _ = std::io::stderr().write_all(done.err.as_bytes());
+            return Prepared::Exit(done.code, None);
+        }
         Ok(Cli::PluginAdd(name)) => return Prepared::Exit(plugin_add(name, user.config), None),
         Err(e) => {
             eprintln!("hdir: {e}\n\n{}", cli::usage());
