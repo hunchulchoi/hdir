@@ -51,8 +51,8 @@ fn on_sftp(action: Action) -> OnSftp {
     match action {
         Copy | Move => OnSftp::Transfer,
         Unpack => OnSftp::Into,
-        Delete | DeletePermanent | Chmod | Chown | ToggleExec | Rename | MultiRename | Mkdir
-        | NewFile | Edit | MakeSymlink | Pack => OnSftp::NotYet,
+        Delete | DeletePermanent | Rename | Mkdir | NewFile | Edit => OnSftp::Works,
+        Chmod | Chown | ToggleExec | MultiRename | MakeSymlink | Pack => OnSftp::NotYet,
         Subshell | PanelShell | FollowLog | FindFiles | SystemMonitor | Checksum
         | CompareChecksum | OpenTerminal | OpenIde => OnSftp::NoSh,
         DiskUsage => OnSftp::Window(Kind::DiskUsage),
@@ -702,9 +702,6 @@ impl App {
 
     fn why_not_viewer(&self, action: Action) -> Option<String> {
         if action == Action::Edit {
-            if self.viewer_session.as_ref().is_some_and(|s| s.is_sftp()) {
-                return Some(crate::sftp_panel::not_yet_msg().into());
-            }
             return self.viewer_readonly.map(viewer_read_only_msg);
         }
         let viewer = self.viewer.as_ref()?;

@@ -454,8 +454,20 @@ impl std::fmt::Debug for Pending {
 impl Pending {
     /// The answer: a status that says "failed" comes as an error, `OK` and
     /// `EOF` as [`Answer::Status`].
-    pub fn wait(mut self, limit: Duration, cancel: &AtomicBool) -> Result<Answer, SftpError> {
+    pub fn wait(self, limit: Duration, cancel: &AtomicBool) -> Result<Answer, SftpError> {
+        self.wait_after(limit, cancel, Duration::ZERO)
+    }
+
+    /// [`Pending::wait`], giving the answer `grace` more once `cancel` is
+    /// set: what was asked may well be done by then.
+    pub fn wait_after(
+        mut self,
+        limit: Duration,
+        cancel: &AtomicBool,
+        grace: Duration,
+    ) -> Result<Answer, SftpError> {
         let start = Instant::now();
+        let mut cancelled = None;
         let mut st = self.shared.lock();
         let answer = loop {
             if matches!(st.slots.get(&self.id), Some(Slot::Answered(_))) {
@@ -468,7 +480,9 @@ impl Pending {
             let left = limit.saturating_sub(start.elapsed());
             let given_up = if let Some(why) = &st.dead {
                 SftpError::Disconnected(why.clone())
-            } else if cancel.load(Ordering::SeqCst) {
+            } else if cancel.load(Ordering::SeqCst)
+                && cancelled.get_or_insert_with(Instant::now).elapsed() >= grace
+            {
                 SftpError::Cancelled
             } else if left.is_zero() {
                 SftpError::TimedOut

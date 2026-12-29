@@ -497,14 +497,18 @@ fn sftp_read_whole_keeps_to_its_limit() {
 }
 
 #[test]
-fn sftp_fetch_copies_a_file_to_open_and_not_to_edit() {
+fn sftp_fetch_copies_a_file_to_open_and_stamps_one_to_edit() {
     let cmd = FakeCmd::new(|_| ok(""));
     let s = sftp_session(cmd.clone(), &files_fs());
     let got = remote_ops::fetch(&s, Path::new("/srv/big"), false).unwrap();
     assert_eq!(got.local.file_name().unwrap(), "big");
     assert_eq!(std::fs::metadata(&got.local).unwrap().len(), 400_000);
-    let err = remote_ops::fetch(&s, Path::new("/srv/big"), true).unwrap_err();
-    assert_eq!(err, "SFTP 서버에서는 아직 안 됨");
+    assert!(
+        got.remote.is_empty(),
+        "a file that is only opened is not stamped"
+    );
+    let edit = remote_ops::fetch(&s, Path::new("/srv/big"), true).unwrap();
+    assert!(!edit.remote.is_empty() && edit.stamp.is_some());
     assert!(remote_ops::fetch(&s, Path::new("/srv/pipe"), false).is_err());
     no_sh(&cmd);
 }

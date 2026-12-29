@@ -205,6 +205,9 @@ fn ok_or_stderr(out: CmdOutput) -> Result<CmdOutput, String> {
 
 /// `mkdir -- parent/name` (never `-p`: an existing name is an error).
 pub fn mkdir(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::mkdir(s, parent, name);
+    }
     validate_name(name)?;
     let path = parent.join(name);
     run_ok(s, &mkdir_cmd(&remote_bytes(path.as_os_str())))?;
@@ -213,6 +216,9 @@ pub fn mkdir(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, St
 
 /// An empty file `parent/name`; an existing name is an error.
 pub fn new_file(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::new_file(s, parent, name);
+    }
     validate_name(name)?;
     let path = parent.join(name);
     let out = s
@@ -230,6 +236,9 @@ pub fn new_file(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf,
 
 /// Remove a file made by [`new_file`], only while it is still empty.
 pub fn rm_empty(s: &RemoteSession, path: &Path) -> Result<(), String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::rm_empty(s, path);
+    }
     let out = s
         .exec(&rm_empty_cmd(&remote_bytes(path.as_os_str())))
         .map_err(|e| e.message())?;
@@ -254,6 +263,9 @@ pub fn not_empty_msg() -> String {
 
 /// Rename `from` to `new_name` in the same directory without replacing.
 pub fn rename(s: &RemoteSession, from: &Path, new_name: &str) -> Result<PathBuf, String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::rename(s, from, new_name);
+    }
     validate_name(new_name)?;
     let to = from.with_file_name(new_name);
     let cmd = rename_cmd(
@@ -276,6 +288,9 @@ pub fn rename(s: &RemoteSession, from: &Path, new_name: &str) -> Result<PathBuf,
 
 /// `rmdir` (only an empty directory goes away).
 pub fn rmdir(s: &RemoteSession, path: &Path) -> Result<(), String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::rmdir(s, path);
+    }
     run_ok(s, &rmdir_cmd(&remote_bytes(path.as_os_str()))).map(|_| ())
 }
 
@@ -352,7 +367,10 @@ pub fn symlink(
 
 /// `cwd` as bytes and `names` as bytes, refusing anything that is not a
 /// plain child name (empty, `.`, `..`, containing `/`) or a relative `cwd`.
-fn delete_args(cwd: &Path, names: &[OsString]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+pub(crate) fn delete_args(
+    cwd: &Path,
+    names: &[OsString],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     let base = remote_bytes(cwd.as_os_str()).into_owned();
     if base.first() != Some(&b'/') {
         return Err(crate::tr!(
@@ -386,6 +404,9 @@ fn delete_args(cwd: &Path, names: &[OsString]) -> Result<(Vec<u8>, Vec<Vec<u8>>)
 /// Many names go in as many scripts as one `ssh` call can carry, each with
 /// the same checks; the first that fails stops the rest.
 pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::delete(s, cwd, names, &AtomicBool::new(false));
+    }
     let (base, names) = delete_args(cwd, names)?;
     let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     let runs = crate::remote::batches(&refs, |r| delete_cmd(&base, r));
@@ -724,6 +745,10 @@ pub fn remote_stamp(s: &RemoteSession, path: &Path) -> Result<Vec<u8>, String> {
 /// that cannot be written. An answer that is not clear is `false`: the edit
 /// goes on and fails with its own message.
 pub fn edit_denied(s: &RemoteSession, path: &Path) -> Result<bool, String> {
+    // (no sudo over SFTP: the save says by itself that it may not write)
+    if s.is_sftp() {
+        return Ok(false);
+    }
     let cmd = crate::sudoedit::remote_probe_cmd(&remote_bytes(path.as_os_str()));
     let out = s.exec(&cmd).map_err(|e| e.message())?;
     Ok(out.code == Some(0) && crate::sudoedit::probe_denied(&out.stdout))
@@ -737,10 +762,6 @@ pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCop
     let name = remote
         .file_name()
         .ok_or_else(|| crate::tr!("잘못된 경로", "Invalid path"))?;
-    // (nothing is saved back over SFTP yet)
-    if for_edit && s.is_sftp() {
-        return Err(crate::sftp_panel::not_yet_msg().into());
-    }
     let mut builder = tempfile::Builder::new();
     builder.prefix("hdir-remote-");
     #[cfg(unix)]
@@ -752,7 +773,7 @@ pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCop
     let dir = builder
         .tempdir()
         .map_err(|e| crate::tr!("임시 폴더 생성 실패: {e}", "Cannot create temp folder: {e}"))?;
-    let remote_st = if for_edit {
+    let mut remote_st = if for_edit && !s.is_sftp() {
         remote_stamp(s, remote)?
     } else {
         Vec::new()
@@ -762,7 +783,15 @@ pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCop
         let never = AtomicBool::new(false);
         let mut file = std::fs::File::create_new(&local)
             .map_err(|e| crate::tr!("임시 파일: {e}", "temp file: {e}"))?;
+        let before = if for_edit {
+            Some(crate::sftp_ops::facts(s, remote)?)
+        } else {
+            None
+        };
         crate::sftp_panel::download(s, remote, &mut file, &never)?;
+        if let Some(before) = before {
+            remote_st = crate::sftp_ops::stamp(before, &local)?;
+        }
     } else {
         let argv = scp_argv(
             &Endpoint::Remote(&s.target, &remote_bytes(remote.as_os_str())),
@@ -824,6 +853,9 @@ pub fn upload_replace(
     remote: &Path,
     expect: &[u8],
 ) -> Result<(), String> {
+    if s.is_sftp() {
+        return crate::sftp_ops::upload(s, local, remote, expect);
+    }
     let size = std::fs::metadata(local)
         .map_err(|e| {
             crate::tr!(

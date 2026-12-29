@@ -258,7 +258,7 @@ fn same_folder_msg() -> String {
 /// A name as a disk that does not tell case or composition apart has it. No
 /// two disks have the same table: this takes more for the same than any of
 /// them (`ς` and `σ`, `ß` and `SS`), and who asks looks at the disk as well.
-fn fold(name: &[u8]) -> String {
+pub(crate) fn fold(name: &[u8]) -> String {
     use unicode_normalization::UnicodeNormalization;
     let name: String = String::from_utf8_lossy(name).nfc().collect();
     let name = name.to_lowercase().to_uppercase().to_lowercase();
@@ -270,7 +270,7 @@ fn shown(path: &[u8]) -> String {
     crate::search_view::clean(&String::from_utf8_lossy(path))
 }
 
-fn child(dir: &[u8], name: &[u8]) -> Vec<u8> {
+pub(crate) fn child(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut p = dir.to_vec();
     if p.last() != Some(&b'/') {
         p.push(b'/');

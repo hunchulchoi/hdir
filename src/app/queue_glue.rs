@@ -513,9 +513,22 @@ impl App {
         }
         let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
         let dir = cwd.clone();
+        // only the delete over SFTP has a way to stop part-way
+        let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
+        let flag = stop.clone();
         self.task = Some(BgTask::spawn(
-            BgKind::RemoteDelete { panel, cwd, paths },
-            move || BgResult::RemoteDelete(remote_ops::delete(&session, &dir, &names)),
+            BgKind::RemoteDelete {
+                panel,
+                cwd,
+                paths,
+                stop,
+            },
+            move || {
+                BgResult::RemoteDelete(match flag {
+                    Some(flag) => crate::sftp_ops::delete(&session, &dir, &names, &flag),
+                    None => remote_ops::delete(&session, &dir, &names),
+                })
+            },
         ));
         self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
     }

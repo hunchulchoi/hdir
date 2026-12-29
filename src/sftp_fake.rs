@@ -61,6 +61,23 @@ pub struct Tree {
     reads: usize,
     /// The server says no times of these.
     pub no_times: Vec<String>,
+    /// Windows' read-only files: not opened for writing, not removed.
+    pub readonly: Vec<String>,
+    /// The server has `copy-data`.
+    pub copy_data: bool,
+    /// Writes and copies into this file are refused, this many times, after
+    /// half of the bytes have arrived.
+    pub fail_writes: Option<(String, usize)>,
+    /// End the connection half way through a write or copy into this file.
+    pub cut_write_to: Option<String>,
+    /// Another program saves this into the file as a new one is made.
+    pub saves: Option<(String, &'static str)>,
+    /// Set at the first REMOVE.
+    pub at_remove: Option<Arc<AtomicBool>>,
+    /// No REMOVE is answered.
+    pub hang_remove: bool,
+    /// The next rename is neither done nor answered; the flag is set.
+    pub lose_rename: Option<Arc<AtomicBool>>,
 }
 
 pub const MTIME: u32 = 3000;
@@ -153,6 +170,31 @@ fn target(tree: &Tree, mut at: String) -> String {
     at
 }
 
+fn patch(tree: &mut Tree, path: &str, offset: usize, data: &[u8]) {
+    if let Some(Node::File(d)) = tree.nodes.get_mut(path) {
+        d.resize(d.len().max(offset + data.len()), 0);
+        d[offset..offset + data.len()].copy_from_slice(data);
+    }
+}
+
+/// Whether this write into `path` is one of [`Tree::fail_writes`].
+fn refused(tree: &mut Tree, path: &str) -> bool {
+    match &mut tree.fail_writes {
+        Some((of, left)) if of == path && *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_folder_link(tree: &Tree, at: &str) -> bool {
+    matches!(
+        tree.nodes.get(&target(tree, at.to_string())),
+        Some(Node::Dir)
+    )
+}
+
 impl FakeFs {
     fn windows(&self) -> bool {
         self.home.as_bytes().get(2) == Some(&b':')
@@ -236,6 +278,7 @@ impl FakeFs {
                 v.extend_from_slice(&3u32.to_be_bytes());
                 let tree = self.tree.lock().unwrap();
                 for (name, off) in [
+                    ("copy-data", !tree.copy_data),
                     ("posix-rename@openssh.com", tree.no_posix_rename),
                     ("fsync@openssh.com", tree.no_fsync),
                 ] {
@@ -276,6 +319,9 @@ impl FakeFs {
                 drop(tree);
                 self.answer(kind, id, b, &mut handles, &mut next)
             };
+            if self.tree.lock().unwrap().cut {
+                return;
+            }
             let mut framed = Vec::new();
             put_str(&mut framed, &reply);
             // an empty answer: none is sent
@@ -315,7 +361,9 @@ impl FakeFs {
             extension = std::mem::take(&mut arg);
             arg = String::from_utf8_lossy(b.str()).into_owned();
         }
-        let by_handle = matches!(kind, 4 | 5 | 6 | 8 | 10 | 12) || extension.starts_with("fsync");
+        let by_handle = matches!(kind, 4 | 5 | 6 | 8 | 10 | 12)
+            || extension.starts_with("fsync")
+            || extension == "copy-data";
         let path = match by_handle {
             true => match handles.get(&arg) {
                 Some((path, _)) => path.clone(),
@@ -432,6 +480,9 @@ impl FakeFs {
                     }
                     at = at.trim_end_matches(['.', ' ']).to_string();
                 }
+                if flags & 2 != 0 && tree.readonly.contains(&at) {
+                    return status(3);
+                }
                 match tree.nodes.get(&at) {
                     Some(_) if create && excl => status(4),
                     Some(_) => match tree.nodes.get(&follow(&tree, at.clone())) {
@@ -443,6 +494,10 @@ impl FakeFs {
                             tree.modes.insert(at.clone(), mode);
                         }
                         tree.nodes.insert(at.clone(), Node::File(Vec::new()));
+                        if let Some((path, text)) = tree.saves.take() {
+                            tree.times.insert(path.clone(), MTIME + 1);
+                            tree.nodes.insert(path, Node::File(text.into()));
+                        }
                         give_handle(at)
                     }
                     None => status(2),
@@ -516,6 +571,16 @@ impl FakeFs {
             6 => {
                 let offset = usize::try_from(b.u64()).unwrap_or(usize::MAX);
                 let data = b.str();
+                if tree.cut_write_to.as_deref() == Some(path.as_str()) {
+                    tree.cut_write_to = None;
+                    patch(&mut tree, &path, offset, &data[..data.len() / 2]);
+                    tree.cut = true;
+                    return Vec::new();
+                }
+                if refused(&mut tree, &path) {
+                    patch(&mut tree, &path, offset, &data[..data.len() / 2]);
+                    return status(4);
+                }
                 match tree.nodes.get_mut(&path) {
                     Some(Node::File(d)) => {
                         d.resize(d.len().max(offset + data.len()), 0);
@@ -531,6 +596,12 @@ impl FakeFs {
             9 | 10 => {
                 let at = if kind == 9 { dotted } else { path };
                 let flags = b.u32();
+                if flags & 1 != 0 {
+                    let size = usize::try_from(b.u64()).unwrap_or(usize::MAX);
+                    if let Some(Node::File(d)) = tree.nodes.get_mut(&at) {
+                        d.resize(size, 0);
+                    }
+                }
                 if flags & 4 != 0 {
                     let mode = b.u32();
                     tree.modes.insert(at.clone(), mode);
@@ -543,9 +614,18 @@ impl FakeFs {
                 status(0)
             }
             // remove
+            13 if tree.hang_remove => Vec::new(),
             13 => match tree.nodes.get(&dotted) {
+                _ if tree.readonly.contains(&dotted) => status(3),
                 Some(Node::Dir) => status(4),
+                // Windows removes a link to a folder as a folder
+                Some(Node::Link(_)) if self.windows() && is_folder_link(&tree, &dotted) => {
+                    status(4)
+                }
                 Some(_) => {
+                    if let Some(flag) = &tree.at_remove {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                     tree.nodes.remove(&dotted);
                     status(0)
                 }
@@ -577,6 +657,10 @@ impl FakeFs {
                     tree.nodes.remove(&dotted);
                     status(0)
                 }
+                Some(Node::Link(_)) if self.windows() && is_folder_link(&tree, &dotted) => {
+                    tree.nodes.remove(&dotted);
+                    status(0)
+                }
                 Some(_) => status(4),
                 None => status(2),
             },
@@ -584,7 +668,11 @@ impl FakeFs {
             18 | 200 if kind == 18 || extension.starts_with("posix-rename") => {
                 let to = String::from_utf8_lossy(b.str()).into_owned();
                 let to = through(&tree, &normal(&to));
-                if kind == 18 && tree.nodes.contains_key(&to) {
+                if let Some(flag) = tree.lose_rename.take() {
+                    flag.store(true, Ordering::SeqCst);
+                    return Vec::new();
+                }
+                if kind == 18 && tree.nodes.contains_key(&folded(&tree, to.clone())) {
                     return status(4);
                 }
                 if matches!(tree.nodes.get(&to), Some(Node::Dir)) {
@@ -626,6 +714,38 @@ impl FakeFs {
                 status(0)
             }
             200 if extension.starts_with("fsync") => status(0),
+            200 if extension == "copy-data" => {
+                let from = usize::try_from(b.u64()).unwrap_or(usize::MAX);
+                let len = usize::try_from(b.u64()).unwrap_or(usize::MAX);
+                let to = String::from_utf8_lossy(b.str()).into_owned();
+                let to_at = usize::try_from(b.u64()).unwrap_or(usize::MAX);
+                let Some((to, _)) = handles.get(&to) else {
+                    return status(4);
+                };
+                let to = to.clone();
+                let Some(Node::File(d)) = tree.nodes.get(&path) else {
+                    return status(4);
+                };
+                let rest = &d[from.min(d.len())..];
+                let data = rest[..if len == 0 {
+                    rest.len()
+                } else {
+                    len.min(rest.len())
+                }]
+                    .to_vec();
+                if tree.cut_write_to.as_deref() == Some(to.as_str()) {
+                    tree.cut_write_to = None;
+                    patch(&mut tree, &to, to_at, &data[..data.len() / 2]);
+                    tree.cut = true;
+                    return Vec::new();
+                }
+                if refused(&mut tree, &to) {
+                    patch(&mut tree, &to, to_at, &data[..data.len() / 2]);
+                    return status(4);
+                }
+                patch(&mut tree, &to, to_at, &data);
+                status(0)
+            }
             _ => status(8),
         }
     }

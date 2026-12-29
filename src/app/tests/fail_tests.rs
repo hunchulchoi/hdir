@@ -432,6 +432,7 @@ fn quit_during_a_remote_delete(answer: Option<Result<(), String>>) -> (bool, Str
     app.task = Some(BgTask {
         rx,
         kind: BgKind::RemoteDelete {
+            stop: None,
             panel: 0,
             cwd: PathBuf::from("/srv"),
             paths: vec![PathBuf::from("/srv/a b"), PathBuf::from("/srv/한")],

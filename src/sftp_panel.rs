@@ -91,7 +91,7 @@ fn without_slashes(mut path: Vec<u8>) -> Vec<u8> {
 }
 
 /// The folder and the name of `path`; `None` for `/`.
-fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = path.iter().rposition(|&b| b == b'/')?;
     let name = &path[at + 1..];
     let dir = if at == 0 { &path[..1] } else { &path[..at] };

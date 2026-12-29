@@ -59,6 +59,8 @@ impl App {
                         ));
                     }
                     self.status = Some(told);
+                } else if self.stop_remote_delete() {
+                    self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
                 } else if let Some(id) = self.beside().first().map(|b| b.id) {
                     if self.panel_esc_spares(id) {
                         self.say_esc_spares();
