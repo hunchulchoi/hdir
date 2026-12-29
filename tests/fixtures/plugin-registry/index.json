@@ -1,0 +1,153 @@
+{
+ "format": 1,
+ "serial": 2026122901,
+ "plugins": [
+  {
+   "name": "s3",
+   "os": [
+    "linux",
+    "macos"
+   ],
+   "version": "1.0.0",
+   "plugin_api": 1,
+   "title": "S3",
+   "about": {
+    "ko": "S3 버킷(AWS, MinIO, R2): 다니며 보기, 내려받기, 올리기, 삭제",
+    "en": "S3 buckets (AWS, MinIO, R2): browse, view, download, upload, delete"
+   },
+   "needs": [
+    "aws"
+   ],
+   "dir": "plugins/s3",
+   "files": [
+    {
+     "path": "plugin.toml",
+     "size": 1584,
+     "sha256": "735fef9a63d093a0536baf6ae264122a1728222e7726300993c1ced7625e5a7d",
+     "exec": false
+    },
+    {
+     "path": "s3.sh",
+     "size": 12849,
+     "sha256": "9a661d0051c41433506e6fc60b25d4ec94f87b5cc2bcc5208f079a4807ed0d5a",
+     "exec": true
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.48",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/s3",
+   "license": "MIT"
+  },
+  {
+   "name": "s3",
+   "os": [
+    "windows"
+   ],
+   "version": "1.0.0",
+   "plugin_api": 1,
+   "title": "S3",
+   "about": {
+    "ko": "S3 버킷(AWS, MinIO, R2): 다니며 보기, 내려받기, 올리기, 삭제",
+    "en": "S3 buckets (AWS, MinIO, R2): browse, view, download, upload, delete"
+   },
+   "needs": [
+    "aws.exe"
+   ],
+   "dir": "plugins/s3-windows",
+   "files": [
+    {
+     "path": "plugin.toml",
+     "size": 2193,
+     "sha256": "a6575ab9ed5bdcf84dd69ef5a62ed9c27f48f7f4ba74f19a6871bedc0e45c34e",
+     "exec": false
+    },
+    {
+     "path": "s3.ps1",
+     "size": 20247,
+     "sha256": "199273b7baaa9af126c254c66ba992e630fb4ebb5849b654d4b1ef887f46ba52",
+     "exec": false
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.48",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/s3-windows",
+   "license": "MIT"
+  },
+  {
+   "name": "k8s-pods",
+   "os": [
+    "linux",
+    "macos"
+   ],
+   "version": "1.0.0",
+   "plugin_api": 1,
+   "title": "Kubernetes 파드",
+   "about": {
+    "ko": "Kubernetes 파드: 로그, 자세히, 셸, 삭제",
+    "en": "Kubernetes pods: logs, describe, shell, delete"
+   },
+   "needs": [
+    "kubectl",
+    "awk"
+   ],
+   "dir": "plugins/k8s-pods",
+   "files": [
+    {
+     "path": "list.sh",
+     "size": 399,
+     "sha256": "28d70e936b501265dc58d6ee0d6ea059f1232e36d054ea884d5d5dcd011d32c2",
+     "exec": true
+    },
+    {
+     "path": "plugin.toml",
+     "size": 668,
+     "sha256": "472f95f37ea65283511df446fd96d101382b3a3fdfcafe8de714ca103a0a5146",
+     "exec": false
+    },
+    {
+     "path": "pod.sh",
+     "size": 850,
+     "sha256": "58413197f2818804a70a479298239e2ceaa9b397a4de00265678e543fe3e6463",
+     "exec": true
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.46",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/k8s-pods",
+   "license": "MIT"
+  },
+  {
+   "name": "windows-services",
+   "os": [
+    "windows"
+   ],
+   "version": "1.0.0",
+   "plugin_api": 1,
+   "title": "Windows 서비스",
+   "about": {
+    "ko": "Windows 서비스: 보기만",
+    "en": "The services of Windows, to look at only"
+   },
+   "needs": [],
+   "dir": "plugins/windows-services",
+   "files": [
+    {
+     "path": "list.ps1",
+     "size": 712,
+     "sha256": "eaae5e7c675ec299264165bd15c2439869a7bcd69c815be7bb0cab2dc23604a4",
+     "exec": false
+    },
+    {
+     "path": "plugin.toml",
+     "size": 335,
+     "sha256": "fc3a680c475ad6817b0d13e7d49300a0dc3254b25f678cc22394e8d386a74789",
+     "exec": false
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.46",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/windows-services",
+   "license": "MIT"
+  }
+ ]
+}
