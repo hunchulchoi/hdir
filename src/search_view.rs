@@ -995,6 +995,12 @@ impl SearchView {
                         s.hidden
                     ));
                 }
+                if s.indexed_only {
+                    out.push_str(crate::i18n::t(
+                        " · 색인하는 폴더에서만",
+                        " · in the indexed folders only",
+                    ));
+                }
                 if s.index_days > 0 {
                     out.push_str(&crate::tr!(
                         " · 색인은 {}일 전 것",

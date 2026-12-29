@@ -683,7 +683,7 @@ impl StreamHandle for ChildHandle {
     }
 }
 
-fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
+fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> {
     let Some((prog, args)) = argv.split_first() else {
         return Err("empty command".into());
     };
@@ -698,6 +698,13 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    if off_console {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = off_console;
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
@@ -718,6 +725,22 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
     })
 }
 
+/// [`SystemCmd`] away from hdir's own console on Windows, for a program that
+/// writes on it (see [`run_off_console`]).
+pub struct OffConsoleCmd;
+
+impl Cmd for OffConsoleCmd {
+    fn run(&self, argv: &[OsString]) -> CmdOutput {
+        run_off_console(argv, CMD_TIMEOUT, &AtomicBool::new(false))
+    }
+    fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+        SystemCmd.run_interactive(argv)
+    }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        spawn_stream(argv, true)
+    }
+}
+
 impl Cmd for SystemCmd {
     fn open_sftp(&self, argv: &[OsString], limit: Duration) -> Result<Sftp, SftpError> {
         Sftp::start(argv, limit)
@@ -734,7 +757,7 @@ impl Cmd for SystemCmd {
         run_limited(argv, limit)
     }
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
-        spawn_stream(argv)
+        spawn_stream(argv, false)
     }
     fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, TRANSFER_TIMEOUT)

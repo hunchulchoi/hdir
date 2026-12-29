@@ -1,13 +1,13 @@
 //! HDIR-501: a file by its name anywhere on this computer, asked of the
 //! index the system keeps (Spotlight on macOS, `plocate` or `locate` on
-//! Linux) instead of walking the disk.
+//! Linux, Windows Search on Windows) instead of walking the disk.
 //!
 //! The index is asked for more than is wanted (case aside, `?` as `*`), and
 //! every answer goes through the pattern the user typed ([`Matcher`]), as in
 //! a search below a folder. An index knows the past: what is gone since is
 //! left out, and hidden files are when the panel does not show them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -35,6 +35,8 @@ pub enum Tool {
     Spotlight,
     /// `plocate`, `mlocate` or the `locate` of GNU findutils, by its path.
     Locate(PathBuf),
+    /// The index of Windows, asked by the PowerShell at this path.
+    WindowsSearch(PathBuf),
 }
 
 impl Tool {
@@ -44,6 +46,15 @@ impl Tool {
             Tool::Spotlight => "Spotlight",
             Tool::Locate(p) if p.file_name().is_some_and(|n| n == "plocate") => "plocate",
             Tool::Locate(_) => "locate",
+            Tool::WindowsSearch(_) => "Windows Search",
+        }
+    }
+
+    /// The path that a record of the answer names.
+    fn path(&self, record: Vec<u8>) -> PathBuf {
+        match self {
+            Tool::WindowsSearch(_) => of_item_url(&String::from_utf8_lossy(&record)).into(),
+            _ => PathBuf::from(crate::platform::os_from_bytes(record)),
         }
     }
 }
@@ -63,7 +74,11 @@ impl Env {
     pub fn system() -> Env {
         Env {
             tool: Arc::new(find_tool),
-            cmd: Arc::new(crate::session::SystemCmd),
+            // (PowerShell writes its progress and its title on a console)
+            cmd: match cfg!(windows) {
+                true => Arc::new(crate::session::OffConsoleCmd),
+                false => Arc::new(crate::session::SystemCmd),
+            },
             databases: [
                 "/var/lib/plocate/plocate.db",
                 "/var/lib/mlocate/mlocate.db",
@@ -83,11 +98,17 @@ fn find_tool() -> Result<Tool, String> {
         return Err("no index in tests".into());
     }
     if cfg!(windows) {
-        return Err(t(
-            "Windows에서는 아직 지원하지 않음",
-            "Not supported on Windows yet",
-        )
-        .into());
+        // by its whole path: not one of that name in the folder of the panel
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let shell = Path::new(&windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        return match shell.is_file() {
+            true => Ok(Tool::WindowsSearch(shell)),
+            false => Err(t(
+                "Windows PowerShell이 없어 색인에 물을 수 없음",
+                "Windows PowerShell is not there to ask the index",
+            )
+            .into()),
+        };
     }
     if cfg!(target_os = "macos") {
         return Ok(Tool::Spotlight);
@@ -144,7 +165,99 @@ pub fn commands(tool: &Tool, name: &Matcher) -> Vec<Vec<OsString>> {
                 })
                 .collect()
         }
+        Tool::WindowsSearch(shell) => {
+            let words = windows_questions(&globs).join("\n");
+            let script = ASK_WINDOWS.replace("{}", &crate::clipboard::base64(words.as_bytes()));
+            let mut argv = vec![shell.clone().into_os_string()];
+            let how = ["-NoProfile", "-NonInteractive", "-InputFormat", "None"];
+            argv.extend(how.map(OsString::from));
+            argv.extend(["-Command".into(), script.into()]);
+            vec![argv]
+        }
     }
+}
+
+/// What PowerShell runs: each question to the index, one in a line, and a NUL
+/// after each answer. The questions come in base64, so that nothing typed is
+/// ever read as PowerShell. Only the last one has to be answered. All goes out
+/// as bytes: to name an encoding would change the code page of the console.
+/// No command of PowerShell is called (`New-Object`): the first one has it look
+/// through its modules (measured: 22 s on one computer, 0.3 s without).
+const ASK_WINDOWS: &str = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+$u=[Text.Encoding]::UTF8;$o=[Console]::OpenStandardOutput();$left=1;\
+try{\
+$all=$u.GetString([Convert]::FromBase64String('{}')).Split([char]10);$left=$all.Length;\
+$c=[Data.OleDb.OleDbConnection]::new('Provider=Search.CollatorDSO;Extended Properties=''Application=Windows'';');\
+$c.Open();\
+foreach($w in $all){$left--;try{\
+$q=$c.CreateCommand();$q.CommandTimeout=0;$q.CommandText=$w;$r=$q.ExecuteReader();\
+while($r.Read()){$b=$u.GetBytes([string]$r[0]+[char]0);$o.Write($b,0,$b.Length);$o.Flush()}\
+$r.Close()}catch{if($left -eq 0){throw}}}\
+}catch{\
+$m=$_.Exception.GetBaseException().Message;\
+try{[void][Reflection.Assembly]::LoadWithPartialName('System.ServiceProcess');\
+$on=[ServiceProcess.ServiceController]::new('WSearch').Status -eq 'Running'}catch{$on=$false};\
+if(!$on){$m='hdir:off'};\
+$b=$u.GetBytes($m);[Console]::OpenStandardError().Write($b,0,$b.Length);exit 1}";
+
+/// What [`ASK_WINDOWS`] says when the service does not run.
+const WINDOWS_OFF: &str = "hdir:off";
+
+/// The questions to Windows Search for `globs`: first for the words that
+/// begin a word of a name, which it answers at once, then for all (measured:
+/// 0.1 s and 15 s). The display path would be shorter to read, but has the
+/// translated names of folders (`C:\사용자`), which are not there.
+fn windows_questions(globs: &[String]) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let ask = |all: Vec<String>| {
+        let any = all.join(" OR ");
+        format!("SELECT System.ItemUrl FROM SystemIndex WHERE scope='file:' AND ({any})")
+    };
+    let quick = |g: &String| {
+        // letters and digits only: nothing that ends a string
+        let words = g.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|w| !w.is_empty()).map(|w| format!("\"{w}*\""));
+        let words = words.collect::<Vec<_>>().join(" AND ");
+        (!words.is_empty()).then(|| format!("CONTAINS(System.FileName,'{words}')"))
+    };
+    let whole = |g: &String| {
+        // a disk may hold a name composed or in pieces
+        let pieces: String = g.nfd().collect();
+        let both = (pieces != *g)
+            .then_some(pieces)
+            .into_iter()
+            .chain([g.clone()]);
+        let both = both.map(|g| format!("System.FileName LIKE '{}'", for_like(&g)));
+        both.collect::<Vec<_>>()
+    };
+    let quick: Vec<String> = globs.iter().filter_map(quick).collect();
+    let first = (!quick.is_empty()).then(|| ask(quick));
+    let all = ask(globs.iter().flat_map(whole).collect());
+    first.into_iter().chain([all]).collect()
+}
+
+/// `glob` between the quotes of a `LIKE`: what means something there or ends
+/// the string becomes the wildcard. (`_` stands for any character and stays.)
+fn for_like(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len());
+    for c in glob.chars() {
+        let special = matches!(c, '*' | '%' | '\'' | '"' | '[' | ']' | '^' | '\\');
+        let c = if special || c.is_control() { '%' } else { c };
+        if c != '%' || !out.ends_with('%') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The path of an item of the index: `file:C:/a/b`, or `file://server/share`
+/// for one on another computer. (Nothing is escaped in it.)
+fn of_item_url(url: &str) -> String {
+    let path = url.strip_prefix("file:").unwrap_or_default();
+    let below = path.trim_start_matches('/');
+    let drive = matches!(below.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
+    let path = if drive { below } else { path };
+    path.replace('/', "\\")
 }
 
 /// `glob` between the quotes of a Spotlight query.
@@ -191,6 +304,24 @@ pub fn names_something(name: &Matcher) -> bool {
 fn is_hidden(path: &Path) -> bool {
     let dotted = |c: Component| matches!(c, Component::Normal(n) if crate::platform::os_bytes(n).starts_with(b"."));
     path.components().any(dotted)
+}
+
+/// Whether an entry of `path` below the root has the mark for hidden ones
+/// that Windows has besides the dot. `known`: the folders looked at before.
+fn is_marked_hidden(path: &Path, known: &mut HashMap<PathBuf, bool>) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let marked = |p: &Path| {
+        let look = std::fs::symlink_metadata(p);
+        look.is_ok_and(|m| crate::panel::is_hidden("", &m))
+    };
+    // (the root of a drive has the mark, and is shown)
+    let folders = path.ancestors().skip(1).filter(|p| p.parent().is_some());
+    marked(path)
+        || folders
+            .into_iter()
+            .any(|p| *known.entry(p.into()).or_insert_with(|| marked(p)))
 }
 
 /// `path` as a hit, or `None` when nothing is there any more.
@@ -249,7 +380,7 @@ fn search(
     let send = |m| deliver(tx, m, cancel, waited);
     send(Msg::Tool(tool.name()));
     let mut sum = Summary::default();
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     let mut answers = 0usize;
     let mut complaint = None;
     let stopped = || kill.is_closed() || cancel.load(Ordering::Relaxed);
@@ -283,7 +414,7 @@ fn search(
             if record.last() == Some(&0) {
                 record.pop();
             }
-            let path = PathBuf::from(crate::platform::os_from_bytes(std::mem::take(&mut record)));
+            let path = tool.path(std::mem::take(&mut record));
             answers += 1;
             let Some(hit) = wanted(job, path, &mut seen, &mut sum) else {
                 continue;
@@ -312,10 +443,16 @@ fn search(
         }
     }
     sum.cancelled = stopped();
-    if let (false, 0, Some(why)) = (sum.cancelled, answers, complaint) {
-        return Err(why);
+    if let (false, Some(why)) = (sum.cancelled, complaint) {
+        match tool {
+            // (its quick answers are not all there is)
+            Tool::WindowsSearch(_) => return Err(why_not_windows(why)),
+            _ if answers == 0 => return Err(why),
+            _ => {}
+        }
     }
     match tool {
+        Tool::WindowsSearch(_) => sum.indexed_only = true,
         Tool::Spotlight if answers == 0 && !stopped() => spotlight_is_on(&*job.env.cmd)?,
         Tool::Spotlight => {}
         Tool::Locate(_) => sum.index_days = age_in_days(&job.env.databases, SystemTime::now()),
@@ -323,17 +460,25 @@ fn search(
     Ok(sum)
 }
 
+/// What a search has met already.
+#[derive(Default)]
+struct Seen {
+    /// (Several patterns may find the same one.)
+    answers: HashSet<PathBuf>,
+    /// For [`is_marked_hidden`].
+    folders: HashMap<PathBuf, bool>,
+}
+
 /// The answer `path` as a hit when it is one for the user.
-/// (Several patterns may find the same one: `seen`.)
-fn wanted(job: &Job, path: PathBuf, seen: &mut HashSet<PathBuf>, sum: &mut Summary) -> Option<Hit> {
+fn wanted(job: &Job, path: PathBuf, seen: &mut Seen, sum: &mut Summary) -> Option<Hit> {
     let name = path.file_name().filter(|_| path.is_absolute())?;
     let name = name.to_string_lossy().into_owned();
     // (a pattern for folders may match a file here: told apart below)
-    if !job.name.filters(&name, true) || !seen.insert(path.clone()) {
+    if !job.name.filters(&name, true) || !seen.answers.insert(path.clone()) {
         return None;
     }
     let hit = look(&path).filter(|h| job.name.filters(&name, h.is_dir))?;
-    if !job.hidden && is_hidden(&path) {
+    if !job.hidden && (is_hidden(&path) || is_marked_hidden(&path, &mut seen.folders)) {
         sum.hidden += 1;
         return None;
     }
@@ -350,6 +495,18 @@ fn first_line(from: impl Read) -> Option<String> {
     let text = String::from_utf8_lossy(&all);
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(crate::search_view::clean(line))
+}
+
+/// Why Windows Search did not answer, `said` by [`ASK_WINDOWS`].
+fn why_not_windows(said: String) -> String {
+    match said == WINDOWS_OFF {
+        true => t(
+            "Windows Search 서비스가 꺼져 있음 (services.msc의 Windows Search)",
+            "The Windows Search service does not run (see services.msc)",
+        )
+        .into(),
+        false => said,
+    }
 }
 
 /// Spotlight knew no such name: an error when it knows none at all.
@@ -443,6 +600,115 @@ mod tests {
         }
     }
 
+    /// The questions in what Windows PowerShell is given.
+    fn windows(text: &str) -> Vec<String> {
+        use std::io::Write;
+        let all = asked(&Tool::WindowsSearch("ps.exe".into()), text);
+        assert_eq!(all.len(), 1, "one program for all the questions");
+        let how = "ps.exe -NoProfile -NonInteractive -InputFormat None -Command";
+        assert_eq!(all[0][..6], how.split(' ').collect::<Vec<_>>());
+        assert_eq!(all[0].len(), 7);
+        let (before, after) = ASK_WINDOWS.split_once("{}").unwrap();
+        let typed = all[0][6].strip_prefix(before).unwrap();
+        let typed = typed.strip_suffix(after).unwrap();
+        // whatever is typed, the script holds no more than this of it
+        let safe = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+        assert!(typed.chars().all(safe), "{typed}");
+        let mut out = Vec::new();
+        for four in typed.as_bytes().chunks(4) {
+            const ALL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let at = |b: &u8| ALL.iter().position(|a| a == b).unwrap_or(0) as u32;
+            let n = four.iter().fold(0, |n, b| (n << 6) | at(b));
+            let pad = four.iter().filter(|b| **b == b'=').count();
+            out.write_all(&n.to_be_bytes()[1..4 - pad]).unwrap();
+        }
+        let out = String::from_utf8(out).unwrap();
+        out.lines().map(str::to_string).collect()
+    }
+
+    fn sql(any: &str) -> String {
+        format!("SELECT System.ItemUrl FROM SystemIndex WHERE scope='file:' AND ({any})")
+    }
+
+    #[test]
+    fn windows_is_asked_for_words_first_and_then_for_every_name() {
+        let words = |w: &str| sql(&format!("CONTAINS(System.FileName,'{w}')"));
+        let like = |l: &str| sql(&format!("System.FileName LIKE '{l}'"));
+        assert_eq!(windows("Report"), [words("\"report*\""), like("%report%")]);
+        assert_eq!(windows("*.toml"), [words("\"toml*\""), like("%.toml")]);
+        assert_eq!(
+            windows("my file?.md"),
+            [
+                words("\"my*\" AND \"file*\" AND \"md*\""),
+                like("my file%.md")
+            ]
+        );
+        assert_eq!(windows("--"), [like("%--%")], "no word in it");
+        // several patterns are one question; a name composed or in pieces
+        let (one, two) = ("가", "\u{1100}\u{1161}");
+        assert_eq!(
+            windows("가;b"),
+            [
+                sql(&format!(
+                    "CONTAINS(System.FileName,'\"{one}*\"') OR CONTAINS(System.FileName,'\"b*\"')"
+                )),
+                sql(&format!(
+                    "System.FileName LIKE '%{two}%' OR System.FileName LIKE '%{one}%' \
+                     OR System.FileName LIKE '%b%'"
+                )),
+            ]
+        );
+    }
+
+    /// What is typed ends no string and adds no question, here and in
+    /// PowerShell (see [`windows`]).
+    #[test]
+    fn a_name_cannot_leave_the_question_to_windows() {
+        for (typed, like) in [
+            ("it's", "%it%s%"),
+            ("a' OR 'b'='b", "%a% or %b%=%b%"),
+            ("a\"b`c$(d)", "%a%b`c$(d)%"),
+            ("50%_[x]^\\", "%50%_%x%"),
+            ("a\nSELECT", "%a%select%"),
+            ("a’b", "%a’b%"),
+        ] {
+            let asked = windows(typed);
+            assert_eq!(asked.len(), 2, "{asked:?}");
+            assert_eq!(asked[1], sql(&format!("System.FileName LIKE '{like}'")));
+            assert_eq!(asked[0].matches('\'').count(), 4, "{asked:?}");
+            assert_eq!(asked[1].matches('\'').count(), 4, "{asked:?}");
+        }
+    }
+
+    /// See [`ASK_WINDOWS`]: a command is named `Verb-Noun`.
+    #[test]
+    fn powershell_is_not_made_to_load_its_modules() {
+        let mut parts = ASK_WINDOWS.split('-');
+        let mut before = parts.next().unwrap();
+        for after in parts {
+            let verb = before.ends_with(|c: char| c.is_alphanumeric());
+            let noun = after.starts_with(|c: char| c.is_alphanumeric());
+            assert!(!(verb && noun), "{before}-{after}");
+            before = after;
+        }
+    }
+
+    #[test]
+    fn an_item_of_windows_search_is_a_path() {
+        for (url, path) in [
+            (
+                "file:C:/a b/보고서 100%25 #1.txt",
+                r"C:\a b\보고서 100%25 #1.txt",
+            ),
+            ("file:///D:/x", r"D:\x"),
+            ("file://server/share/x", r"\\server\share\x"),
+            ("mapi://a", ""),
+            ("", ""),
+        ] {
+            assert_eq!(of_item_url(url), path, "{url}");
+        }
+    }
+
     use crate::follow_src::Kill;
     use crate::search::MAX_RESULTS;
     use crate::session::CmdOutput;
@@ -523,10 +789,15 @@ mod tests {
             (at.join("보고서 폴더"), true),
             (at.join("a 보고서's.txt"), false),
         ];
-        assert_eq!(shown, want);
-        assert_eq!((hits[0].size, hits[1].size), (None, Some(3)));
         let sum = end.unwrap();
-        assert_eq!((sum.found, sum.hidden), (2, 1), "{sum:?}");
+        if is_marked_hidden(&at, &mut HashMap::new()) {
+            // (the temp folder of a person on Windows is below a hidden one)
+            assert_eq!((shown.len(), sum.found, sum.hidden), (0, 0, 3), "{sum:?}");
+        } else {
+            assert_eq!(shown, want);
+            assert_eq!((hits[0].size, hits[1].size), (None, Some(3)));
+            assert_eq!((sum.found, sum.hidden), (2, 1), "{sum:?}");
+        }
         let said = all.clone();
         let (hits, end, _) = heard(locate(), "보고서", true, move |_| ok(&said));
         assert_eq!((hits.len(), end.unwrap().hidden), (3, 0));
@@ -573,6 +844,65 @@ mod tests {
         let off = state("/:\n\tIndexing disabled.\n");
         let (_, end, _) = heard(Tool::Spotlight, "nope", false, off);
         assert!(end.unwrap_err().contains("꺼져"));
+    }
+
+    #[test]
+    fn windows_search_says_what_it_covers_and_why_it_does_not_answer() {
+        let shell = || Tool::WindowsSearch("ps.exe".into());
+        let (_, end, _) = heard(shell(), "nope", false, |_| ok(""));
+        assert!(end.unwrap().indexed_only);
+        let (_, end, _) = heard(shell(), "nope", false, |_| fail(1, WINDOWS_OFF));
+        assert!(end.unwrap_err().contains("Windows Search"));
+        // its quick answers alone are not the whole answer
+        let (_, end, _) = heard(shell(), "a", false, |_| CmdOutput {
+            code: Some(1),
+            stdout: b"file:C:/nope/a\0".to_vec(),
+            stderr: b"broke off\r\n".to_vec(),
+        });
+        assert_eq!(end, Err("broke off".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_windows_marks_hidden_is_counted_and_not_shown() {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let hide = |p: &Path| {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a string that ends with 0
+            let done = unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 2)
+            };
+            assert_ne!(done, 0);
+        };
+        let at = |n: &str| dir.path().join(n);
+        std::fs::create_dir(at("in")).unwrap();
+        for f in ["a1", "a2", "in/a3"] {
+            std::fs::write(at(f), "").unwrap();
+        }
+        hide(&at("a2"));
+        hide(&at("in"));
+        let said: String = ["a1", "a2", "in/a3"]
+            .map(|f| format!("file:{}\0", at(f).display()).replace('\\', "/"))
+            .concat();
+        let shell = || Tool::WindowsSearch("ps.exe".into());
+        // (the temp folder of a person is below a hidden one)
+        let above = is_marked_hidden(dir.path(), &mut HashMap::new());
+        let all = said.clone();
+        let (hits, end, _) = heard(shell(), "a?", false, move |_| ok(&all));
+        let shown: Vec<_> = hits.iter().map(|h| h.rel.clone()).collect();
+        match above {
+            true => assert_eq!((shown.len(), end.unwrap().hidden), (0, 3)),
+            false => assert_eq!((shown, end.unwrap().hidden), (vec![at("a1")], 2)),
+        }
+        let (hits, end, _) = heard(shell(), "a?", true, move |_| ok(&said));
+        assert_eq!((hits.len(), end.unwrap().hidden), (3, 0));
+        // the root of a drive is marked, and what is in it is not hidden
+        let root = Path::new(r"C:\");
+        let meta = std::fs::symlink_metadata(root).unwrap();
+        assert!(crate::panel::is_hidden("", &meta));
+        let system = Path::new(r"C:\Windows\System32");
+        assert!(!is_marked_hidden(system, &mut HashMap::new()));
     }
 
     /// A command that goes on for ever ends with the page's last row, and
