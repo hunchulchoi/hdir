@@ -5023,6 +5023,7 @@ mod tests {
                     width: 24,
                     commands: &cmds,
                     commands_only: true,
+                    wiki: None,
                 }),
                 favorites: None,
                 panels: [&pa, &pb],
