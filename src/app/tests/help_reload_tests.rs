@@ -85,18 +85,21 @@ fn hreload_the_help_keeps_its_scroll_and_search() {
         press(&mut app, KeyCode::Char(c));
     }
     shot(&mut app, 80, 14);
-    press(&mut app, KeyCode::Down);
+    while page(&app).scroll == 0 {
+        press(&mut app, KeyCode::Down);
+    }
     let before = shot(&mut app, 80, 14);
     assert!(!before.contains("Ctrl+J"));
-    assert_eq!(page(&app).scroll, 1);
-    let matches = page(&app).match_count();
+    let (at, matches) = (page(&app).entry(), page(&app).match_count());
     land(&mut app, &cfg, tx, REBOUND);
     assert_eq!(page(&app).query, "복사");
     assert_eq!(page(&app).match_count(), matches);
-    // the row under the rebound one stays where it was on the screen
+    assert_eq!(page(&app).entry(), at, "the same entry has the cursor");
+    // the rows under the rebound one stay where they were on the screen
     let seen = shot(&mut app, 80, 14);
-    assert_eq!(seen.lines().nth(2), before.lines().nth(2), "{seen}");
+    assert_eq!(seen.lines().nth(5), before.lines().nth(5), "{seen}");
     // and the box draws the new key where the action is listed now
+    press(&mut app, KeyCode::Home);
     assert!((0..200).any(|_| {
         press(&mut app, KeyCode::Down);
         shot(&mut app, 80, 14).contains("Ctrl+J")
@@ -318,10 +321,19 @@ fn hreload_a_new_language_reaches_the_palette_labels() {
     });
 }
 
-/// The first line inside the help box, its words only.
-fn top_line(app: &mut App) -> String {
+/// Line `n` of the table in the help box: right of the list of topics and
+/// under the tabs.
+fn table_line(app: &mut App, n: usize) -> String {
     let seen = shot(app, 80, 14);
-    let line = seen.lines().nth(1).expect("a body line");
+    let line = seen.lines().nth(2 + n).expect("a body line");
+    let inside = line.strip_prefix('│').expect("the box's border");
+    let table = inside.find(['│', '┌', '├', '└']).expect("a table");
+    inside[table..].to_string()
+}
+
+/// The first line of it, its words only.
+fn top_line(app: &mut App) -> String {
+    let line = table_line(app, 0);
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -361,10 +373,12 @@ fn hreload_a_shorter_page_clamps_the_scroll() {
     let tx = start_reload(&mut app);
     press(&mut app, KeyCode::F(1));
     shot(&mut app, 80, 14);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::End);
     let end = page(&app).scroll;
-    // without a leader key the help has no sections about its menus
-    land(&mut app, &cfg, tx, "[keys]\nleader_key = \"none\"\n");
+    // the longest of the sub-menus is gone
+    land(&mut app, &cfg, tx, "[keys.leader]\nx = \"none\"\n");
     let at = page(&app).scroll;
     assert!(at < end, "{at} {end}");
     press(&mut app, KeyCode::Down);
@@ -415,13 +429,13 @@ fn hreload_the_rebound_row_on_top_does_not_drag_the_view_along() {
         if top_line(&mut app).contains("F5, Alt+5") {
             break;
         }
-        press(&mut app, KeyCode::Down);
+        // (as the wheel does)
+        app.screen.as_mut().unwrap().roll(true);
     }
     assert!(top_line(&mut app).contains("F5, Alt+5"));
-    let second = shot(&mut app, 80, 14).lines().nth(2).unwrap().to_string();
+    let second = table_line(&mut app, 1);
     land(&mut app, &cfg, tx, REBOUND);
-    let seen = shot(&mut app, 80, 14);
-    assert_eq!(seen.lines().nth(2), Some(second.as_str()), "{seen}");
+    assert_eq!(table_line(&mut app, 1), second);
 }
 
 /// HDIR-365: the F9 lines that name a key, each with its action.

@@ -1,7 +1,10 @@
 //! Full-screen scrollable text pages (help, key settings, config warnings).
 //!
 //! State and key handling are pure; keys arrive as keymap [`Action`]s from the
-//! viewer context.
+//! viewer context. [`nav`] is what the help box has besides: tabs, a list of
+//! topics and a cursor.
+
+mod nav;
 
 use crate::spots::{self, Spot};
 use std::path::Path;
@@ -21,6 +24,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::leader::{Cmd, Leader, Node, with_keys};
 use crate::theme::Theme;
 use crate::ui::fit_width;
+pub use nav::Set;
 
 /// What a page was built from, so that a config reload can build it again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -49,8 +53,11 @@ pub struct TextScreen {
     /// Help mode: drawn as a box over the screen, with a search line.
     modal: bool,
     pub query: String,
-    /// The page as tables; empty for a page of plain lines.
+    /// The page as tables; empty for a page of plain lines and in the help
+    /// box, which has them in `nav`: see [`TextScreen::sections`].
     sections: Vec<Section>,
+    /// The help box's tabs, topics and cursor.
+    nav: Option<nav::Nav>,
     /// What `query` leaves; `None` while it is empty.
     filtered: Option<Filtered>,
     /// Columns inside the frame as of the last render.
@@ -64,6 +71,8 @@ pub struct TextScreen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Filtered {
     sections: Vec<Section>,
+    /// Where each of them is in the page without the search.
+    from: Vec<usize>,
     lines: Vec<String>,
     matches: usize,
 }
@@ -110,6 +119,7 @@ impl TextScreen {
             modal: false,
             query: String::new(),
             sections: Vec::new(),
+            nav: None,
             filtered: None,
             width: None,
             page: Vec::new(),
@@ -117,19 +127,56 @@ impl TextScreen {
         }
     }
 
-    /// A page of tables: the help box (`modal`, a box over the screen that
-    /// filters as you type) or a full screen.
-    pub fn table(title: &str, sections: Vec<Section>, footer: String, modal: bool) -> Self {
+    /// A page of tables on the full screen.
+    pub fn table(title: &str, sections: Vec<Section>, footer: String) -> Self {
         let lines = help_table::to_lines(&sections);
         Self {
-            modal,
             sections,
             ..Self::new(title, lines, footer)
         }
     }
 
+    /// A page of tables as a box that filters as you type, with nothing around
+    /// the table: for the tests of the table itself.
+    #[cfg(test)]
+    pub(crate) fn boxed(title: &str, sections: Vec<Section>) -> Self {
+        Self {
+            modal: true,
+            ..Self::table(title, sections, String::new())
+        }
+    }
+
     pub fn is_modal(&self) -> bool {
         self.modal
+    }
+
+    /// The tables of the page, or of the set the help box shows.
+    fn sections(&self) -> &[Section] {
+        match &self.nav {
+            Some(nav) => nav.sections(),
+            None => &self.sections,
+        }
+    }
+
+    /// What the search leaves of them.
+    fn offered(&self) -> &[Section] {
+        match &self.filtered {
+            Some(f) => &f.sections,
+            None => self.sections(),
+        }
+    }
+
+    /// The tables on the page: of what is on offer, the topic that is chosen.
+    fn on_page(&self) -> &[Section] {
+        let offered = self.offered();
+        let Some(topic) = self.nav.as_ref().and_then(nav::Nav::topic) else {
+            return offered;
+        };
+        let at = match &self.filtered {
+            Some(f) => f.from.iter().position(|&i| i == topic),
+            None => Some(topic),
+        };
+        at.and_then(|i| offered.get(i..=i)).unwrap_or(&[])
     }
 
     /// The rows on offer: all lines, or the ones matching the query.
@@ -146,17 +193,28 @@ impl TextScreen {
         self.filter();
         self.scroll = 0;
         self.pending.clear();
+        if let Some(nav) = self.nav.as_mut() {
+            nav.start(&self.query);
+        }
         if let Some(width) = self.width {
             self.page = self.laid_out(width);
+            self.settle_cursor();
         }
     }
 
     fn filter(&mut self) {
         self.filtered = (!self.query.is_empty()).then(|| {
-            let (sections, matches) = help_table::filter(&self.sections, &self.query);
+            let (mut sections, mut from, mut matches) = (Vec::new(), Vec::new(), 0);
+            for (i, section) in self.sections().iter().enumerate() {
+                let (left, n) = help_table::filter(std::slice::from_ref(section), &self.query);
+                from.extend(left.iter().map(|_| i));
+                sections.extend(left);
+                matches += n;
+            }
             Filtered {
                 lines: help_table::to_lines(&sections),
                 sections,
+                from,
                 matches,
             }
         });
@@ -164,36 +222,40 @@ impl TextScreen {
 
     /// Put new tables into an open page. The search stays, and so does what
     /// is in view, as far as the new page goes.
-    pub fn renew(&mut self, title: &str, sections: Vec<Section>) {
+    pub fn renew(&mut self, title: &str, sets: Vec<Set>) {
         let rows = self.source_rows();
         self.title = title.to_string();
-        self.lines = help_table::to_lines(&sections);
-        self.sections = sections;
-        self.filter();
+        if self.nav.is_some() {
+            self.renew_sets(sets);
+        } else {
+            self.sections = sets.into_iter().flat_map(|s| s.sections).collect();
+            self.lines = help_table::to_lines(&self.sections);
+            self.filter();
+        }
+        let cursor = self.cursor().and_then(|at| {
+            let new = self.source_rows();
+            nth_same(&rows, at, &new)
+        });
         if let Some(width) = self.width {
             let new = self.laid_out(width);
             let page = std::mem::replace(&mut self.page, new);
             let at = self.anchored(&rows, &page).unwrap_or(self.scroll);
             self.scroll = at.min(self.max_scroll());
         }
+        self.set_cursor(cursor);
+        self.settle_cursor();
     }
 
     /// The tables on offer, drawn `width` columns wide.
     fn laid_out(&self, width: usize) -> Vec<Drawn> {
-        if self.sections.is_empty() {
-            return Vec::new();
-        }
-        let sections = self
-            .filtered
-            .as_ref()
-            .map_or(&self.sections, |f| &f.sections);
-        help_table::layout(sections, width, &self.query)
+        help_table::layout(self.on_page(), width, &self.query)
     }
 
     /// Takes the size of the box. A page of tables laid out anew keeps the
     /// row that was at the top in view.
     fn resize(&mut self, width: usize, rows: usize) {
         let old = self.width.replace(width);
+        let sized = old != Some(width) || self.rows != rows;
         self.rows = rows;
         if old != Some(width) {
             let top = (self.scroll > 0)
@@ -209,6 +271,9 @@ impl TextScreen {
             }
         }
         self.scroll = self.scroll.min(self.max_scroll());
+        if sized || self.cursor().is_none() {
+            self.settle_cursor();
+        }
         for action in std::mem::take(&mut self.pending) {
             self.scroll_by(action);
         }
@@ -221,11 +286,8 @@ impl TextScreen {
 
     /// The source rows on offer, in the order `Drawn::rows` counts them.
     fn source_rows(&self) -> Vec<Row> {
-        let sections = self
-            .filtered
-            .as_ref()
-            .map_or(&self.sections, |f| &f.sections);
-        sections.iter().flat_map(|s| s.rows.clone()).collect()
+        let sections = self.on_page().iter();
+        sections.flat_map(|s| s.rows.clone()).collect()
     }
 
     /// Where the view goes after the tables changed from `rows` drawn as
@@ -239,10 +301,7 @@ impl TextScreen {
         let new = self.source_rows();
         let below = page.iter().skip(self.scroll);
         below.flat_map(|l| &l.rows).find_map(|&at| {
-            let row = &rows[at];
-            let nth = rows[..at].iter().filter(|r| *r == row).count();
-            let same = new.iter().enumerate().filter(|(_, r)| *r == row);
-            let now = self.line_of(same.map(|(i, _)| i).nth(nth)?)?;
+            let now = self.line_of(nth_same(rows, at, &new)?)?;
             let was = page.iter().position(|l| l.rows.contains(&at))?;
             Some((now + self.scroll).saturating_sub(was))
         })
@@ -250,7 +309,7 @@ impl TextScreen {
 
     /// Lines of the page as drawn.
     fn height(&self) -> usize {
-        if self.sections.is_empty() {
+        if self.sections().is_empty() {
             self.shown().len()
         } else {
             self.page.len()
@@ -279,6 +338,15 @@ impl TextScreen {
         self.refilter();
         true
     }
+}
+
+/// Where row `at` of `old` is in `new`, by what it says: the second of two
+/// that say the same stays the second.
+fn nth_same(old: &[Row], at: usize, new: &[Row]) -> Option<usize> {
+    let row = old.get(at)?;
+    let nth = old[..at].iter().filter(|r| *r == row).count();
+    let same = new.iter().enumerate().filter(|(_, r)| *r == row);
+    same.map(|(i, _)| i).nth(nth)
 }
 
 /// Outcome of a key inside the help modal.
@@ -333,7 +401,24 @@ impl TextScreen {
                     HelpOutcome::Close
                 };
             }
+            KeyCode::Enter if self.enter_enters() => {
+                self.apply(Action::ScrollRight);
+                return HelpOutcome::Stay;
+            }
             KeyCode::Enter | KeyCode::F(1) => return HelpOutcome::Close,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.next_set();
+                return HelpOutcome::Stay;
+            }
+            // (whatever the viewer's table has them do)
+            KeyCode::Left if plain => {
+                self.apply(Action::ScrollLeft);
+                return HelpOutcome::Stay;
+            }
+            KeyCode::Right if plain => {
+                self.apply(Action::ScrollRight);
+                return HelpOutcome::Stay;
+            }
             _ => {}
         }
         match action {
@@ -365,6 +450,9 @@ impl TextScreen {
     }
 
     fn scroll_by(&mut self, action: Action) {
+        if self.nav.is_some() {
+            return self.go(action);
+        }
         let max = self.max_scroll();
         let page = self.rows.max(1);
         match action {
@@ -393,7 +481,7 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let w = inner.width as usize;
     screen.resize(w, inner.height as usize);
     spots::note(inner, Spot::Turns);
-    let lines: Vec<Line> = if screen.sections.is_empty() {
+    let lines: Vec<Line> = if screen.sections().is_empty() {
         screen
             .lines
             .iter()
@@ -447,7 +535,8 @@ fn table_lines(
 pub fn help_rect(area: Rect) -> Rect {
     // u32: a big GUI grid times 80 does not fit in u16
     let pct = |n: u16, p: u32| (u32::from(n) * p / 100) as u16;
-    let w = pct(area.width, 80).max(60.min(area.width));
+    // (room for the list of topics on a terminal 80 columns wide)
+    let w = pct(area.width, 80).max(76.min(area.width));
     let h = pct(area.height, 85).max(12.min(area.height));
     crate::dialog::centered(area, w, h)
 }
@@ -460,27 +549,16 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     }
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
     let accent = Style::default().fg(theme.title).bg(theme.dialog_bg);
-    let title = match screen.match_count() {
+    // (with tabs the count of each set is in them)
+    let title = match screen.match_count().filter(|_| !screen.has_tabs()) {
         Some(1) => crate::tr!("{} · 1개 일치", "{} · 1 match", screen.title),
         Some(n) => crate::tr!("{} · {n}개 일치", "{} · {n} matches", screen.title),
         None => screen.title.clone(),
-    };
-    let hint = if screen.query.is_empty() {
-        t(
-            "글자 입력: 검색 · ↑↓ 스크롤 · Esc 닫기",
-            "Type to search · ↑↓ scroll · Esc close",
-        )
-    } else {
-        t(
-            "Esc: 검색 지움 · ↑↓ 스크롤 · F1 닫기",
-            "Esc: clear search · ↑↓ scroll · F1 close",
-        )
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(accent)
         .title(Span::styled(format!(" {title} "), accent))
-        .title_bottom(format!(" {hint} "))
         .style(base);
     let inner = block.inner(rect);
     crate::dialog::clear(frame, rect);
@@ -516,41 +594,49 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let w = inner.width as usize;
-    let body_rows = inner.height.saturating_sub(1);
-    screen.resize(w, body_rows as usize);
     spots::note(inner, Spot::Turns);
+    let table = screen.draw_around(frame, inner, base, accent, theme);
     let body = Rect {
-        height: body_rows,
-        ..inner
+        height: table.height.saturating_sub(1),
+        ..table
     };
-    let lines = if screen.shown().is_empty() {
-        vec![Line::styled(
-            fit_width(t("일치하는 항목 없음", "No matches"), w),
-            base,
-        )]
+    let w = usize::from(body.width);
+    screen.resize(w, body.height.into());
+    let lines = if screen.on_page().is_empty() {
+        vec![Line::styled(fit_width(&screen.nothing(), w), base)]
     } else {
         table_lines(screen, base, accent, theme)
     };
     frame.render_widget(Paragraph::new(lines).style(base), body);
+    screen.draw_cursor(frame, body, theme);
     // where one is, on the bottom border, when there is more than a page
     let total = screen.height();
+    let mut room = usize::from(inner.width);
     if total > screen.rows {
         let at = format!(" {}/{total} ", screen.scroll + screen.rows);
         let len = at.width() as u16;
         if len < inner.width {
+            room -= usize::from(len);
             let x = inner.right() - len;
             frame
                 .buffer_mut()
                 .set_string(x, rect.bottom() - 1, at, accent);
         }
     }
+    let mut keys = screen.keys_line(room);
+    if keys.width() > room {
+        keys = fit_width(&keys, room);
+    }
+    frame
+        .buffer_mut()
+        .set_string(inner.x, rect.bottom() - 1, keys, base);
     // the search line, last row of the box
     let row = Rect {
-        y: inner.y + body_rows,
+        y: inner.bottom() - 1,
         height: 1,
         ..inner
     };
+    let w = usize::from(inner.width);
     let prompt = t("검색: ", "Search: ");
     let dim = base.add_modifier(Modifier::DIM);
     let room = w.saturating_sub(prompt.width());
@@ -1026,11 +1112,9 @@ pub fn explain_dim(sections: &mut [Section]) {
     }
 }
 
-/// The viewer's help: its own keys and the log filter; `leader` is the
-/// leader menu's section, between the two.
-pub fn viewer_help_sections(km: &Keymap, leader: Vec<Section>, off: Off) -> Vec<Section> {
+/// The viewer's help: its own keys and the log filter.
+pub fn viewer_help_sections(km: &Keymap, off: Off) -> Vec<Section> {
     let mut out = keymap_sections(km, &[Context::Viewer], off);
-    out.extend(leader);
     out.push(log_filter_section());
     out.push(readme_section());
     out
@@ -2196,7 +2280,7 @@ mod tests {
     }
 
     fn help_screen() -> TextScreen {
-        TextScreen::table("Help", sample(), "footer".into(), true)
+        TextScreen::boxed("Help", sample())
     }
 
     /// A help box of `n` notes, `row00` on.
@@ -2206,7 +2290,7 @@ mod tests {
             whole_by: None,
             rows: (0..n).map(|i| Row::Note(format!("row{i:02}"))).collect(),
         };
-        TextScreen::table("h", vec![notes], String::new(), true)
+        TextScreen::boxed("h", vec![notes])
     }
 
     /// The help box after typing `query`.
@@ -2389,7 +2473,7 @@ mod tests {
             let mut s = help_screen();
             let buf = draw_modal(&mut s, 100, 40);
             let hint = row_text(&buf, 36);
-            assert!(hint.contains("Type to search"), "{hint}");
+            assert!(hint.contains("type to search"), "{hint}");
             assert!(hint.contains("Esc"), "{hint}");
             s.type_char('f');
             s.type_char('7');
@@ -2603,7 +2687,7 @@ mod en_tests {
     #[test]
     fn help_event_triggers_readme_viewer_and_browser() {
         let km = crate::keymap::build(&Default::default()).0;
-        let mut s = TextScreen::table("도움말", help_sections(&km), String::new(), true);
+        let mut s = TextScreen::boxed("도움말", help_sections(&km));
         s.page_kind = Page::Help;
         assert_eq!(
             s.help_event(&KeyEvent::from(KeyCode::F(2)), None),
@@ -2645,7 +2729,7 @@ mod en_tests {
         let theme = crate::theme::builtin("mdir").unwrap();
         for (lang, web) in [(Lang::Ko, "[F3 웹]"), (Lang::En, "[F3 Web]")] {
             with_lang(lang, || {
-                let mut s = TextScreen::table("Help", help_sections(&km), String::new(), true);
+                let mut s = TextScreen::boxed("Help", help_sections(&km));
                 s.page_kind = Page::Help;
                 assert!(
                     s.lines.iter().any(|l| l.contains(crate::README_URL)),
