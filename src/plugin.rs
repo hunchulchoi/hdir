@@ -20,6 +20,7 @@ pub mod output;
 pub mod prefs;
 pub mod registry;
 pub mod registry_key;
+pub mod root;
 pub mod run;
 #[cfg(test)]
 pub(crate) mod testkit;

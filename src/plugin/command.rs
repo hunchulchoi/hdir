@@ -10,7 +10,7 @@ use super::bundle::{Bundle, Verify};
 use super::install::{self, Updated};
 use super::online::{self, Fetch, SIGNED_URL, Web};
 use super::registry::{Entry, SOURCE, Status, status};
-use super::{catalog, data};
+use super::{catalog, data, root};
 use crate::cli::Repo;
 use crate::i18n::{Lang, lang, t};
 use crate::search_view::escaped;
@@ -171,6 +171,10 @@ fn attempt(
         command;
     let config = config_dir
         .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())?;
+    // before anything is fetched
+    if !matches!(command, Repo::Search { .. }) {
+        root::refusal(config)?;
+    }
     // the signed index as it came from the internet, for the window
     let mut came = None;
     let bundle = match from {

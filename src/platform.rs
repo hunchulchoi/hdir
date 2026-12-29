@@ -281,9 +281,13 @@ pub struct Heir(#[cfg(unix)] Option<(u32, u32)>);
 #[cfg(unix)]
 impl Heir {
     pub fn of(folder: &Path) -> Heir {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         // SAFETY: geteuid has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
+        Heir::seen_by(folder, unsafe { libc::geteuid() })
+    }
+
+    /// [`Heir::of`] for the user `euid`.
+    pub(crate) fn seen_by(folder: &Path, euid: u32) -> Heir {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         if euid != 0 {
             return Heir(None);
         }
@@ -294,6 +298,11 @@ impl Heir {
             .open(if here { Path::new(".") } else { folder });
         let of = opened.and_then(|f| f.metadata()).ok();
         Heir(of.and_then(|m| heir(euid, m.uid(), m.gid())))
+    }
+
+    /// Whether what is made there goes to another than who makes it.
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
     }
 
     /// What root would find in a folder of `owner` and `group`.

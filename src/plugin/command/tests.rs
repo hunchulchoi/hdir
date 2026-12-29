@@ -447,3 +447,29 @@ fn remove_says_where_things_are_and_needs_no_network() {
     assert_eq!(super::remove("a".as_ref(), false, None).code, 1);
     assert!(e.web.asked().is_empty());
 }
+
+#[test]
+fn root_in_a_users_folder_searches_but_does_not_install_or_update() {
+    let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    let from = e.bundle(5, &[plugin("a", "1")]);
+    let _root = crate::plugin::root::pretend(&e.config);
+    for command in [search_online(None), search_online(Some("a"))] {
+        let o = e.run(command);
+        assert_eq!(o.code, 0, "{}", o.err);
+        said(&o, &["serial 5"]);
+    }
+    assert_eq!(e.search(&from, None).code, 0);
+    let asked = e.web.asked().len();
+    for o in [
+        e.run(install_online("a")),
+        e.run(update_online(None)),
+        e.install(&from, "a"),
+        remove("a".as_ref(), false, Some(&e.config)),
+    ] {
+        assert_eq!(o.code, 1, "{}", o.out);
+        said(&o, &["sudo 없이"]);
+    }
+    assert_eq!(e.web.asked().len(), asked, "nothing was fetched");
+    assert!(!e.config.exists());
+}

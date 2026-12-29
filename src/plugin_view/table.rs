@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{Question, Tick};
 use crate::i18n::t;
 use crate::plugin::find::Plugin;
+use crate::plugin::install::InUse;
 use crate::plugin::manifest::Action;
 use crate::plugin::output::{Listing, Row};
 use crate::plugin::run::{self, Answer, Env, Job, Order as Chosen, Reply, Runner};
@@ -98,6 +99,8 @@ pub(super) struct Table {
     logged: HashMap<String, String>,
     /// Why the last run had no data folder, as it was told.
     no_data: Option<String>,
+    /// From before the plugin is read until the table is closed.
+    pub held: Option<InUse>,
 }
 
 impl Drop for Table {
@@ -110,7 +113,7 @@ impl Drop for Table {
 }
 
 impl Table {
-    pub fn new(plugin: &Plugin) -> Self {
+    pub fn new(plugin: &Plugin, held: Option<InUse>) -> Self {
         let mut table = Table {
             dir: plugin.dir.clone(),
             title: plugin.name.clone(),
@@ -142,6 +145,7 @@ impl Table {
             session: None,
             logged: HashMap::new(),
             no_data: None,
+            held,
         };
         table.learn(plugin);
         table
@@ -188,13 +192,17 @@ impl Table {
             approve: approve.clone(),
             session: self.session.clone(),
             search: std::env::var_os("PATH"),
+            held: self.held.clone(),
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, runner, alive) = (cancel.clone(), Arc::clone(runner), Arc::clone(readers));
         std::thread::spawn(move || {
             let _alive = alive;
-            let _ = tx.send(run::read(&job, &*runner, &stop));
+            let reply = run::read(&job, &*runner, &stop);
+            // (let go before the reply is seen)
+            drop(job);
+            let _ = tx.send(reply);
         });
         self.reading = Some(Reading {
             rx,
@@ -632,7 +640,7 @@ mod tests {
             std::fs::write(tmp.path().join("plugin.toml"), toml).unwrap();
             crate::plugin::find::load(tmp.path(), "p".as_ref())
         };
-        let mut table = Table::new(&load("first"));
+        let mut table = Table::new(&load("first"), None);
         let rows = crate::plugin::output::parse(b"one\n", false, Default::default());
         table.apply(rows.unwrap());
         assert!(table.enter().is_none() && table.menu.is_some());
@@ -645,7 +653,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let toml = "api = 1\ntitle = \"p\"\nlist = [\"x\"]\n";
         std::fs::write(tmp.path().join("plugin.toml"), toml).unwrap();
-        let mut table = Table::new(&crate::plugin::find::load(tmp.path(), "p".as_ref()));
+        let mut table = Table::new(&crate::plugin::find::load(tmp.path(), "p".as_ref()), None);
         let text = b"b\t1\n10\t2\nA\t3\n9\t4\na\t5\n9.0\t6\n";
         let rows = crate::plugin::output::parse(text, false, Default::default());
         table.apply(rows.unwrap());

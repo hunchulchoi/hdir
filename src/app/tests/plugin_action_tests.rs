@@ -1075,3 +1075,43 @@ fn after_the_yes_the_action_is_stopped_and_that_is_no_failure() {
         "{log:?}"
     );
 }
+
+fn taken_alone(s: &Setup) -> bool {
+    crate::plugin::install::alone(s.cfg.path(), "pods").is_ok()
+}
+
+#[test]
+fn an_action_that_goes_on_holds_its_plugin_after_the_window_closed() {
+    let (mut s, held) = held();
+    assert!(!taken_alone(&s), "the window is open");
+    press(&mut s.app, KeyCode::Char('v'));
+    until(&mut s.app, "started", || {
+        held.started.lock().unwrap().len() == 2
+    });
+    press(&mut s.app, KeyCode::Char('q'));
+    s.app.tick();
+    assert!(s.app.plugin.is_none());
+    assert!(!taken_alone(&s), "the action still runs");
+    held.release.store(true, Ordering::SeqCst);
+    tick_until(&mut s.app, "done", |a| !a.quit_refused());
+    let cfg = s.cfg.path().to_path_buf();
+    tick_until(&mut s.app, "let go", |_| {
+        crate::plugin::install::alone(&cfg, "pods").is_ok()
+    });
+}
+
+#[test]
+fn a_command_that_waits_for_the_terminal_holds_its_plugin() {
+    let mut s = table();
+    s.app.launcher = Arc::new(Term::default());
+    press(&mut s.app, KeyCode::Down);
+    key_(&mut s.app, 'e');
+    yes(&mut s.app);
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Char('q'));
+    assert!(s.app.plugin.is_none() && s.app.has_pending_run());
+    assert!(!taken_alone(&s), "it is still to run");
+    s.app.run_pending(|f| Ok(f()));
+    settle(&mut s.app);
+    assert!(taken_alone(&s));
+}

@@ -3,6 +3,7 @@
 //! whatever writes; what it does is `plugin::catalog` and `plugin::install`.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::fail_box::Failure;
@@ -10,7 +11,7 @@ use crate::i18n::t;
 use crate::net_fails::NetFails;
 use crate::plugin::catalog::{self, Applied, Confirmed, DAY, Looked, Order, Row, Source, Trigger};
 use crate::plugin::install::{self, DataFolder, Removal, Removed};
-use crate::plugin::registry;
+use crate::plugin::{registry, root};
 use crate::plugin_view::Told;
 
 enum Worker {
@@ -35,6 +36,8 @@ pub(super) struct State {
     ask: Option<Box<Confirmed>>,
     /// A removal that was looked up and waits to ask.
     ask_removal: Option<Box<Removal>>,
+    /// What mending after a kill had to say, not told yet.
+    mended: Arc<Mutex<Vec<String>>>,
 }
 
 impl App {
@@ -97,6 +100,11 @@ impl App {
         let (Some(source), Some(config)) = (&self.plugin_repo.source, &self.config_dir) else {
             return;
         };
+        // root in a user's folder remembers nothing, and would ask every time
+        if trigger == Trigger::Daily && root::in_users_folder(config) {
+            self.plugin_repo.next_due = Some(now.saturating_add(DAY));
+            return;
+        }
         if by_itself && (!source.by_itself || self.plugin_repo.started_blind) {
             return;
         }
@@ -151,11 +159,13 @@ impl App {
         let (source, config) = (source.clone(), config.clone());
         let alive = Arc::clone(&self.list_readers);
         let name = order.name.clone();
+        let mended = Arc::clone(&self.plugin_repo.mended);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("hdir-plugins".into())
             .spawn(move || {
                 let _alive = alive;
+                mend(&config, &mended);
                 let _ = tx.send(catalog::apply(&source, &config, false, &order, &fails, now));
             });
         drop(spawned);
@@ -179,6 +189,10 @@ impl App {
         let Some(config) = &self.config_dir else {
             return;
         };
+        if let Err(why) = root::refusal(config) {
+            self.status = Some(why);
+            return;
+        }
         let name = row.name.clone();
         let version = row.available.clone().unwrap_or_default();
         let dir = install::plugin_dir(config, &name);
@@ -267,7 +281,11 @@ impl App {
             return;
         }
         let plugin = name.clone();
-        let rx = self.plugin_job(move || install::plan_remove(&config, &plugin));
+        let mended = Arc::clone(&self.plugin_repo.mended);
+        let rx = self.plugin_job(move || {
+            mend(&config, &mended);
+            install::plan_remove(&config, &plugin)
+        });
         self.plugin_repo.worker = Some(Worker::Plan(name, rx));
     }
 
@@ -352,7 +370,11 @@ impl App {
             return;
         }
         let plugin = name.clone();
-        let rx = self.plugin_job(move || install::remove(&config, &plugin, with_data));
+        let mended = Arc::clone(&self.plugin_repo.mended);
+        let rx = self.plugin_job(move || {
+            mend(&config, &mended);
+            install::remove(&config, &plugin, with_data)
+        });
         self.plugin_repo.worker = Some(Worker::Remove(name, rx));
         // (at once: the plugin is not to be opened from here on)
         self.tell_plugin_registry();
@@ -395,6 +417,9 @@ impl App {
         if files.len() > 8 {
             let more = files.len() - 8;
             message.push(crate::tr!("  … 외 {more}개", "  … and {more} more"));
+        }
+        if asked.more {
+            message.push(install::more_than_looked_at());
         }
         message.push(
             t(
@@ -534,7 +559,25 @@ impl App {
                 changed = true;
             }
         }
-        changed
+        changed | self.tell_mended()
+    }
+
+    /// After what the worker did and asks, not to be written over by it.
+    fn tell_mended(&mut self) -> bool {
+        let repo = &self.plugin_repo;
+        if repo.worker.is_some() || repo.ask.is_some() || repo.ask_removal.is_some() {
+            return false;
+        }
+        let Ok(mut mended) = repo.mended.lock() else {
+            return false;
+        };
+        if mended.is_empty() {
+            return false;
+        }
+        let mut said: Vec<String> = self.status.take().into_iter().collect();
+        said.append(&mut mended);
+        self.status = Some(said.join(" · "));
+        true
     }
 
     fn look_daily(&mut self) {
@@ -668,6 +711,14 @@ impl App {
         if let Some(source) = &self.plugin_repo.source {
             source.web.stop();
         }
+    }
+}
+
+/// On a worker, before it looks at what is installed.
+fn mend(config: &std::path::Path, told: &Mutex<Vec<String>>) {
+    let warnings = install::mend(config);
+    if let Ok(mut all) = told.lock() {
+        all.extend(warnings);
     }
 }
 

@@ -91,6 +91,7 @@ pub fn add(config_dir: &Path, name: &str, windows: bool) -> Result<PathBuf, Stri
             "no such example: {name}\n{list}"
         )
     })?;
+    super::root::refusal(config_dir)?;
     let dir = config_dir.join("plugins").join(name);
     let shown = || escaped(&dir.to_string_lossy());
     make(&dir, example.files).map_err(|e| match e.kind() {
@@ -166,6 +167,15 @@ mod tests {
             // only the plugin: no yes to it was written
             assert_eq!(fs::read_dir(cfg.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn root_adds_none_to_a_users_folder() {
+        let cfg = tempfile::tempdir().unwrap();
+        let _root = crate::plugin::root::pretend(cfg.path());
+        let name = examples(cfg!(windows))[0].name;
+        assert!(add(cfg.path(), name, cfg!(windows)).is_err());
+        assert_eq!(fs::read_dir(cfg.path()).unwrap().count(), 0);
     }
 
     #[test]

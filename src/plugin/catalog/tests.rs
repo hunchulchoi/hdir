@@ -645,3 +645,21 @@ fn hdir_looks_by_itself_unless_told_not_to_or_a_build() {
     assert!(!looks_by_itself(Some(OsStr::new("1")), Some(installed)));
     assert!(!looks_by_itself(None, Some(built)));
 }
+
+#[test]
+fn a_look_by_root_in_a_users_folder_is_shown_and_not_kept() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    let _root = crate::plugin::root::pretend(&e.config);
+    let looked = e.look(Trigger::Press, NOW);
+    assert_eq!(looked.tried, Some(Ok(())));
+    assert_eq!(e.row("a").mark, Some(Mark::Is(Status::NotInstalled)));
+    assert!(!e.config.exists());
+    let asked = e.web.asked().len();
+    let Applied::Failed(why) = e.install("a") else {
+        panic!("installed")
+    };
+    assert!(why.contains("sudo 없이"), "{why}");
+    assert_eq!(e.web.asked().len(), asked, "nothing was fetched");
+    assert!(!e.config.exists());
+}
