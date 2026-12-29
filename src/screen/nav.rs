@@ -480,8 +480,9 @@ impl TextScreen {
         }
         // (of all topics, so that a search does not move the table)
         let names = nav.sections().iter().map(|s| s.title.width());
-        let widest = names.clone().max().unwrap_or(0) + 3;
-        nav.listed = inner.width >= LISTED && names.count() > 1;
+        nav.listed = inner.width >= LISTED && names.clone().count() > 1;
+        let all = t("전체", "All").width();
+        let widest = names.fold(all, usize::max) + 3;
         if !nav.listed {
             return inner;
         }
