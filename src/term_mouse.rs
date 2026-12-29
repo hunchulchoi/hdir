@@ -39,6 +39,18 @@ fn rows_a_turn(env: &TermEnv) -> usize {
     if each_line { 1 } else { NOTCH }
 }
 
+/// The key with which a drag is the terminal's own, not that of the program
+/// in it.
+pub fn own_key(env: &TermEnv) -> &'static str {
+    if env.lc_terminal == "iTerm2" || env.term_program == "iTerm.app" {
+        "Option"
+    } else if env.term_program == "Apple_Terminal" {
+        "Fn"
+    } else {
+        "Shift"
+    }
+}
+
 impl TermMouse {
     pub fn new(env: &TermEnv) -> TermMouse {
         TermMouse {
@@ -195,5 +207,21 @@ mod tests {
         // a pointer that only moves is told by the console of Windows
         let moved = event(MouseEventKind::Moved, 1, 2);
         assert_eq!(read(&mut mouse(), &[moved]), []);
+    }
+
+    #[test]
+    fn the_key_for_the_terminals_own_selection_is_that_of_the_terminal() {
+        let program = |name: &str| TermEnv {
+            term_program: name.into(),
+            ..TermEnv::default()
+        };
+        assert_eq!(own_key(&program("iTerm.app")), "Option");
+        assert_eq!(own_key(&program("Apple_Terminal")), "Fn");
+        assert_eq!(own_key(&program("WezTerm")), "Shift");
+        let over_ssh = TermEnv {
+            lc_terminal: "iTerm2".into(),
+            ..TermEnv::default()
+        };
+        assert_eq!(own_key(&over_ssh), "Option");
     }
 }

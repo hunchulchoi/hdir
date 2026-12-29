@@ -31,6 +31,9 @@ pub(super) struct Mouse {
     /// The button was let go in a terminal: what was chosen is copied, once
     /// a picture has shown it.
     let_go: bool,
+    /// What was shown as chosen in a terminal with the button down, where
+    /// something else has come to stand since: it is still what is meant.
+    gone: Option<String>,
 }
 
 struct Held {
@@ -553,10 +556,14 @@ impl App {
         let Some(text) = self.chosen_text().map(str::to_string) else {
             return false;
         };
+        self.copy_what_was_chosen(&text);
+        true
+    }
+
+    fn copy_what_was_chosen(&mut self, text: &str) {
         let n = text.lines().count();
         let done = crate::tr!("글자를 복사함 ({n}줄)", "Text copied ({n} lines)");
-        self.copy_raw_text(&text, done);
-        true
+        self.copy_raw_text(text, done);
     }
 
     /// The terminal is to tell of its mouse.
@@ -569,18 +576,19 @@ impl App {
         let on = !self.wants_mouse();
         self.mouse.here = Some(on);
         let t = crate::i18n::t;
-        let told = match (on, self.settings.mouse) {
-            (true, _) => t(
-                "마우스 켬. 터미널의 글자 고르기는 Option(iTerm2)이나 Shift를 누른 채 끌기",
-                "Mouse on. To select as the terminal does, drag with Option (iTerm2) or Shift",
+        let key = crate::term_mouse::own_key(&crate::term::TermEnv::from_env());
+        self.status = Some(match (on, self.settings.mouse) {
+            (true, _) => crate::tr!(
+                "마우스 켬. 터미널의 글자 고르기는 {key} 키를 누른 채 끌기",
+                "Mouse on. To select as the terminal does, drag with {key} held"
             ),
             (false, true) => t(
                 "마우스 끔, 이번만. 늘 끄려면 config.toml 맨 위에 mouse = false",
                 "Mouse off, this time. To keep it off: mouse = false atop config.toml",
-            ),
-            (false, false) => t("마우스 끔", "Mouse off"),
-        };
-        self.status = Some(told.into());
+            )
+            .into(),
+            (false, false) => t("마우스 끔", "Mouse off").into(),
+        });
     }
 
     /// Settings read again, in which the mouse is `now`: what was turned on
@@ -603,8 +611,13 @@ impl App {
         if !drawn || !std::mem::take(&mut self.mouse.let_go) {
             return false;
         }
-        let blank = |text: &str| text.trim().is_empty();
-        !self.chosen_text().is_none_or(blank) && self.copy_chosen()
+        let gone = self.mouse.gone.take();
+        let text = self.chosen_text().map(str::to_string).or(gone);
+        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+            return false;
+        };
+        self.copy_what_was_chosen(&text);
+        true
     }
 
     /// A press or a key ends what was chosen: `true` if there was something.
@@ -617,6 +630,9 @@ impl App {
             Event::Paste(_) => true,
             _ => false,
         };
+        if ends {
+            self.mouse.gone = None;
+        }
         ends && self.mouse.chosen.take().is_some()
     }
 
@@ -661,6 +677,9 @@ impl App {
         let spots = &self.mouse.spots;
         let there = |place: Rect, from: Position| spots.place(from.x, from.y) == Some(place);
         self.mouse.held.take_if(|h| !there(h.place, h.from));
+        if self.mouse.held.is_none() {
+            self.mouse.gone = None;
+        }
         let mut chosen = self.mouse.chosen.take();
         if let Some(held) = &mut self.mouse.held
             && let Some(to) = held.to.take()
@@ -682,7 +701,10 @@ impl App {
             wraps.get(row).is_some_and(|w| *w)
         };
         if chosen.lay(frame.buffer_mut(), on) {
+            self.mouse.gone = None;
             self.mouse.chosen = Some(chosen);
+        } else if !self.in_window {
+            self.mouse.gone = chosen.text().map(str::to_string);
         }
     }
 

@@ -569,13 +569,17 @@ pub fn set_mouse(on: bool) -> io::Result<()> {
         return switch_mouse(&mut io::stdout(), &MOUSE_ON, on);
     }
     // the console has no such codes for the program in it, but a mode
-    if MOUSE_ON.swap(on, Ordering::SeqCst) == on {
+    if MOUSE_ON.load(Ordering::SeqCst) == on {
         return Ok(());
     }
-    match on {
-        true => execute!(io::stdout(), EnableMouseCapture),
-        false => execute!(io::stdout(), DisableMouseCapture),
+    if on {
+        // (one that failed changed nothing: it is tried again)
+        execute!(io::stdout(), EnableMouseCapture)?;
+        MOUSE_ON.store(true, Ordering::SeqCst);
+        return Ok(());
     }
+    MOUSE_ON.store(false, Ordering::SeqCst);
+    execute!(io::stdout(), DisableMouseCapture)
 }
 
 /// [`set_mouse`] on `out`; `state` is what the terminal was last told.
@@ -595,19 +599,34 @@ pub fn mouse_came() {
 
 /// What the mouse did until the terminal had read that it is given back is
 /// still on its way: the shell or the program that comes next would take it
-/// for typed text. `wait`: for how long nothing more is to come.
+/// for typed text. `wait`: for how long nothing more is to come; `most`: all
+/// of it takes hardly longer than that.
 fn drop_late_mouse(
     wait: Duration,
+    most: Duration,
     poll: &mut dyn FnMut(Duration) -> io::Result<bool>,
     read: &mut dyn FnMut() -> io::Result<Event>,
 ) {
     /// (a terminal that goes on sending does not hold hdir up)
     const MOST: usize = 256;
+    let start = Instant::now();
     for _ in 0..MOST {
+        // (`read` does not wait: `poll` has the whole event)
         if !matches!(poll(wait), Ok(true)) || !matches!(read(), Ok(Event::Mouse(_))) {
             break;
         }
+        if start.elapsed() > most {
+            break;
+        }
     }
+}
+
+/// How long to wait for what the mouse, last heard of `ago`, may still send:
+/// a wheel goes on turning for a while. `None`: nothing is to come, and what
+/// was typed ahead is left alone. `far`: the terminal is on another computer.
+fn late_mouse_wait(ago: Option<Duration>, far: bool) -> Option<Duration> {
+    let lately = ago.is_some_and(|ago| ago < Duration::from_secs(1));
+    lately.then(|| Duration::from_millis(if far { 200 } else { 40 }))
 }
 
 /// The real terminal on stdout.
@@ -629,13 +648,14 @@ impl TermOps for CrosstermOps {
         }
         let stopped = set_mouse(false);
         let came = MOUSE_CAME.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // (a wheel may turn on for a while; a console's records are no text)
-        let lately = came.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        if lately && !cfg!(windows) {
-            let far = TermEnv::from_env().ssh;
-            let wait = Duration::from_millis(if far { 200 } else { 40 });
+        let ago = came.map(|at| at.elapsed());
+        // (a console's records are no text)
+        if !cfg!(windows)
+            && let Some(wait) = late_mouse_wait(ago, TermEnv::from_env().ssh)
+        {
+            let most = Duration::from_secs(1);
             let mut poll = |wait| crate::ttyguard::poll(|| crossterm::event::poll(wait));
-            drop_late_mouse(wait, &mut poll, &mut crossterm::event::read);
+            drop_late_mouse(wait, most, &mut poll, &mut crossterm::event::read);
         }
         stopped
     }
@@ -1926,6 +1946,7 @@ mod tests {
             let mut waits = 0;
             drop_late_mouse(
                 Duration::from_millis(7),
+                Duration::from_secs(60),
                 &mut |wait| {
                     assert_eq!(wait, Duration::from_millis(7));
                     waits += 1;
@@ -1940,9 +1961,34 @@ mod tests {
         // a key ends it: what is typed after that is for what comes next
         assert_eq!(run(vec![mouse.clone(), key.clone(), key]), (1, 2));
         // one that never ends is left
-        assert_eq!(run(vec![mouse; 1000]).0, 744);
+        assert_eq!(run(vec![mouse.clone(); 1000]).0, 744);
         let mut dead = |_| Err(io::Error::other("gone"));
-        drop_late_mouse(Duration::ZERO, &mut dead, &mut || unreachable!());
+        let most = Duration::from_secs(60);
+        drop_late_mouse(Duration::ZERO, most, &mut dead, &mut || unreachable!());
+        // nor is one waited for that sends slowly
+        let mut read = 0;
+        drop_late_mouse(
+            Duration::ZERO,
+            Duration::from_millis(1),
+            &mut |_| {
+                std::thread::sleep(Duration::from_millis(3));
+                Ok(true)
+            },
+            &mut || {
+                read += 1;
+                Ok(mouse.clone())
+            },
+        );
+        assert_eq!(read, 1);
+    }
+
+    #[test]
+    fn only_a_mouse_just_used_is_waited_for() {
+        let ms = Duration::from_millis;
+        assert_eq!(late_mouse_wait(None, false), None);
+        assert_eq!(late_mouse_wait(Some(ms(1000)), true), None);
+        assert_eq!(late_mouse_wait(Some(ms(999)), false), Some(ms(40)));
+        assert_eq!(late_mouse_wait(Some(ms(0)), true), Some(ms(200)));
     }
 
     #[cfg(unix)]

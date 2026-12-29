@@ -1880,7 +1880,8 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - **터미널의 글자 고르기**: iTerm2는 Option, macOS의 터미널은 Fn, Windows Terminal·WezTerm·kitty·Ghostty·GNOME 터미널 등은 Shift를 누른 채 끕니다.
 - **iTerm2**: Settings > Profiles > Terminal의 "Enable mouse reporting"이 켜져 있어야 합니다(기본으로 켜져 있음). Ctrl+누름과 오른쪽 단추(두 손가락 누름)는 iTerm2가 자기 메뉴를 여는 데 씁니다. hdir에서 쓰려면 Settings > Pointer에서 "^-Click reported to apps, does not open menu"와 오른쪽 단추의 같은 항목을 켜세요. 켜지 않아도 고르기는 Space, 파일 메뉴는 `|`로 합니다.
 - **휠**: 한 칸에 세 줄입니다. 돌린 만큼 여러 번 알려 주는 iTerm2, macOS의 터미널, kitty, Ghostty에서는 터미널이 알려 준 만큼 움직입니다.
-- 편집기나 셸처럼 hdir이 화면을 넘겨준 프로그램이 도는 동안과 끝난 뒤에는 마우스를 터미널에 돌려줍니다. tmux와 zellij 안에서도, SSH로 접속한 서버의 hdir에서도 됩니다.
+- 편집기나 셸처럼 hdir이 화면을 넘겨준 프로그램이 도는 동안과 끝난 뒤에는 마우스를 터미널에 돌려줍니다. tmux 안에서도, SSH로 접속한 서버의 hdir에서도 됩니다. hdir이 `kill -9`처럼 치울 틈 없이 끝나 터미널을 누를 때마다 글자가 찍히면 `reset`을 치세요.
+- **Windows**: 오른쪽 단추로 붙여넣기와 옛 콘솔 창의 끌어서 고르기(빠른 편집)는 마우스가 켜져 있는 동안 hdir의 것이 됩니다. 콘솔의 것을 쓰려면 끄세요.
 
 The mouse works the same in `hdir-gui` and in the terminal's `hdir` ([what differs in a terminal](#mouse-in-a-terminal)). A press is always the same as some key.
 
@@ -1905,7 +1906,8 @@ It is on by default. `\ z s` or the command palette (action `toggle_mouse`) turn
 - **Selecting as the terminal does**: drag with Option held in iTerm2, Fn in the Terminal of macOS, Shift in Windows Terminal, WezTerm, kitty, Ghostty, GNOME Terminal and most others.
 - **iTerm2**: "Enable mouse reporting" in Settings > Profiles > Terminal has to be on (it is by default). iTerm2 opens its own menu for Ctrl+click and for the right button (a tap with two fingers). To have them in hdir, turn on "^-Click reported to apps, does not open menu" and the same for the right button in Settings > Pointer. Without that Space selects and `|` opens the file menu.
 - **The wheel**: three rows a notch. iTerm2, the Terminal of macOS, kitty and Ghostty tell of a turn several times, by how far it is: there the list moves as often as they do.
-- A program that hdir hands the screen to, such as an editor or a shell, finds the mouse as it was, and so does the terminal after hdir. It works inside tmux and zellij, and in an hdir on a server over SSH.
+- A program that hdir hands the screen to, such as an editor or a shell, finds the mouse as it was, and so does the terminal after hdir. It works inside tmux, and in an hdir on a server over SSH. If hdir ended without a chance to clean up (`kill -9`) and every click types something, run `reset`.
+- **Windows**: pasting with the right button, and selecting by a drag in the old console window (quick edit), are hdir's while the mouse is on. Turn it off to have those of the console.
 
 ### 파일 끌어다 놓기
 

@@ -1,7 +1,7 @@
 //! HDIR-423: text on the screen is chosen by dragging, and copied. No test
 //! here reaches a clipboard: the text goes out as for a terminal (`osc_out`).
 
-use super::job_window::fake_mono;
+use super::job_window::{advance, fake_mono};
 use super::shell_tests::{fake_shell, open, until};
 use super::*;
 use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
@@ -330,6 +330,64 @@ fn nothing_chosen_leaves_the_clipboard() {
     assert!(sent(&mut app).is_empty() && !app.copy_is_due());
 }
 
+/// A list that is read again under the pointer: what was shown as chosen is
+/// copied, not what stands there now.
+#[test]
+fn what_was_seen_is_copied_though_the_list_has_changed_since() {
+    let (_t, mut app) = files();
+    let from = find(&mut app, "adir");
+    let to = (from.0 + 3, from.1);
+    let choose = |app: &mut App| {
+        // (not the second of two presses)
+        advance(1_000);
+        mouse(app, MouseEventKind::Down(LEFT), from);
+        mouse(app, MouseEventKind::Drag(LEFT), to);
+        draw_app(app, W, H);
+        assert_eq!(app.chosen_text(), Some("adir"));
+    };
+    let rename = |app: &mut App, name: &str| {
+        let e = app.panels[0].entries.iter_mut();
+        for e in e.filter(|e| e.name == "adir" || e.name == "zdir") {
+            e.name = name.into();
+        }
+        draw_app(app, W, H);
+    };
+    choose(&mut app);
+    rename(&mut app, "zdir");
+    assert_eq!(app.chosen_text(), None);
+    app.tick();
+    assert!(sent(&mut app).is_empty(), "the button is down");
+    mouse(&mut app, MouseEventKind::Up(LEFT), to);
+    draw_app(&mut app, W, H);
+    app.tick();
+    assert_eq!(sent(&mut app), [osc("adir")]);
+    // moving on chooses among what is there now
+    rename(&mut app, "adir");
+    choose(&mut app);
+    rename(&mut app, "zdir");
+    mouse(&mut app, MouseEventKind::Drag(LEFT), (to.0 - 1, to.1));
+    mouse(&mut app, MouseEventKind::Up(LEFT), (to.0 - 1, to.1));
+    draw_app(&mut app, W, H);
+    app.tick();
+    assert_eq!(sent(&mut app), [osc("zdi")]);
+    // a key, or a window over the list: it is not wanted any more
+    for over in [false, true] {
+        rename(&mut app, "adir");
+        choose(&mut app);
+        rename(&mut app, "zdir");
+        if over {
+            app.tell_failure(crate::fail_box::Failure::new("안 됨", "까닭", Vec::new()));
+            draw_app(&mut app, W, H);
+        } else {
+            app.handle_event(Event::Key(KeyEvent::from(KeyCode::Down)));
+        }
+        mouse(&mut app, MouseEventKind::Up(LEFT), to);
+        draw_app(&mut app, W, H);
+        app.tick();
+        assert!(sent(&mut app).is_empty(), "{over}");
+    }
+}
+
 /// The window has a copy key: a drag alone changes no clipboard there.
 #[test]
 fn in_the_window_nothing_is_copied_without_its_key() {
@@ -360,7 +418,7 @@ fn the_leader_menu_turns_the_mouse_off_and_on_for_this_run() {
     assert_eq!(app.chosen_text(), None);
     hit(&mut app);
     assert!(app.wants_mouse());
-    assert!(app.status.as_deref().unwrap().contains("Option"));
+    assert!(app.status.as_deref().unwrap().contains("키를 누른 채 끌기"));
     // the window has its own
     app.show_in_window();
     app.status = None;
