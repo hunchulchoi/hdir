@@ -610,6 +610,32 @@ fn no_update_check_while_it_is_not_known_to_be_wanted() {
     assert!(l.app.update.is_none());
 }
 
+/// The registry is there for later, and asks nothing until then.
+#[test]
+fn no_plugin_registry_request_while_the_settings_are_unknown() {
+    use crate::plugin::catalog::Trigger;
+    let mut l = late();
+    let web = Arc::new(crate::plugin::testkit::FakeWeb::default());
+    l.app
+        .enable_plugin_registry(crate::plugin::testkit::source(&web));
+    l.app.config_dir = Some(l.cfg.clone());
+    for trigger in [Trigger::Daily, Trigger::Open, Trigger::Press] {
+        l.app.look_at_registry(trigger);
+    }
+    assert!(!l.app.plugin_repo_busy());
+    assert!(web.asked().is_empty());
+}
+
+#[test]
+fn the_real_program_has_the_plugin_registry_after_any_start() {
+    let mut l = late();
+    l.app.enable_update_check();
+    assert!(l.app.plugin_registry_source().is_some(), "a slow start");
+    let mut app = App::new(l.root.clone(), l.root.clone());
+    app.enable_update_check();
+    assert!(app.plugin_registry_source().is_some());
+}
+
 #[test]
 fn the_workers_read_what_the_app_would() {
     let l = late();

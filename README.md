@@ -1391,6 +1391,8 @@ hdir plugin install s3
 hdir plugin update
 ```
 
+hdir 안에서는 플러그인 창(`\` `x` `+`, F9 메뉴, 명령 팔레트)의 목록에 저장소의 플러그인도 보입니다. `i` 설치, `u` 업데이트, `r` 지금 확인, `/` 찾기. 직접 고친 플러그인을 업데이트할 때는 빨간 창으로 묻습니다. 저장소는 창을 열 때와 하루 한 번 확인하며, `config.toml`의 `[plugins] check_updates = false`로 끄면 `r`을 누를 때만 확인합니다.
+
 인터넷이 없는 곳에서는 [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 옮긴 다음 `--from`에 그대로 줍니다(폴더와 tar.gz도 됩니다). 오프라인 모드(`offline_mode = true`)에서는 저장소에 아무것도 묻지 않고 `--from`만 됩니다.
 
 ```sh
@@ -1464,6 +1466,8 @@ hdir plugin search
 hdir plugin install s3
 hdir plugin update
 ```
+
+Inside hdir the plugin window (`\` `x` `+`, the F9 menu, the command palette) lists the registry's plugins too: `i` installs, `u` updates, `r` looks now, `/` searches. Updating a plugin you changed asks in red first. The registry is looked at when the window opens and once a day; with `[plugins] check_updates = false` in `config.toml` only `r` does.
 
 Without internet, take the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) there and give it to `--from` as it is (a folder or a tar.gz works too). In the offline mode (`offline_mode = true`) the registry is never asked and only `--from` works.
 

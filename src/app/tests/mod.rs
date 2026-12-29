@@ -146,6 +146,7 @@ mod plugin_action_tests;
 mod plugin_menu_tests;
 #[path = "plugin_place_tests.rs"]
 mod plugin_place_tests;
+mod plugin_registry_tests;
 #[path = "plugin_tests.rs"]
 mod plugin_tests;
 

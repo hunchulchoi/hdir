@@ -414,6 +414,10 @@ pub enum PendingAction {
     },
     /// Run an action of a plugin.
     PluginAct(Box<plugin_action_glue::Pending>),
+    /// Install this plugin of the registry.
+    PluginInstall(Box<crate::plugin::catalog::Row>),
+    /// Update this plugin though files of it were changed.
+    PluginOverwrite(String),
     /// Stop the running action of a plugin with this number.
     PluginStop(u64),
     /// To open a repository with unknown settings: git's folder of it, and
@@ -2304,6 +2308,7 @@ pub struct App {
     pub(crate) plugin_runner: Option<Arc<dyn crate::plugin::run::Runner>>,
     plugin_serial: u64,
     plugin_acts: plugin_action_glue::State,
+    plugin_repo: plugin_repo_glue::State,
     /// Runner for companion tool probing/installs; tests may inject a fake.
     pub companion_local: Option<Arc<dyn crate::packages_run::Runner>>,
     pub cron_backups: Option<PathBuf>,
@@ -3043,6 +3048,7 @@ impl App {
             plugin_runner: None,
             plugin_serial: 0,
             plugin_acts: Default::default(),
+            plugin_repo: Default::default(),
             companion_local: None,
             cron_backups: cron_glue::default_backups(),
             git: None,
@@ -3706,6 +3712,7 @@ mod perm_glue;
 mod place_glue;
 mod plugin_action_glue;
 mod plugin_glue;
+mod plugin_repo_glue;
 mod preview_full_glue;
 mod preview_glue;
 mod queue_glue;

@@ -6,6 +6,7 @@ pub mod approval;
 pub mod args;
 pub mod bundle;
 pub mod bundled;
+pub mod catalog;
 pub mod check;
 pub mod command;
 #[cfg(test)]
@@ -15,11 +16,12 @@ pub mod install;
 pub mod manifest;
 pub mod online;
 pub mod output;
+pub mod prefs;
 pub mod registry;
 pub mod registry_key;
 pub mod run;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 pub mod trust;
 pub mod words;
 

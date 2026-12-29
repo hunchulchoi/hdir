@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::online::{self, Fetch};
 use super::registry::{self, Entry, Index};
 use crate::archive_io::{open_regular, zip_eocd_info};
 use crate::checksum::Sha256;
 use crate::i18n::t;
+use crate::net_fails::Failure;
 use crate::search_view::escaped;
 
 pub(super) const INDEX: &str = "index.json";
@@ -58,6 +59,8 @@ pub struct Bundle {
     limits: Limits,
     /// Where the files come from when the bundle is not on this computer.
     web: Option<Arc<dyn Fetch>>,
+    /// What the last fetch of a file that failed says of the internet.
+    failure: Arc<Mutex<Option<Failure>>>,
 }
 
 /// Why the head of a bundle is not taken.
@@ -120,6 +123,7 @@ fn open_bundle(path: &Path, verify: Verify, limits: Limits) -> Result<Bundle, St
         prefix,
         limits,
         web: None,
+        failure: Arc::default(),
     })
 }
 
@@ -425,6 +429,18 @@ impl Bundle {
             prefix: String::new(),
             limits: Limits::default(),
             web: Some(web),
+            failure: Arc::default(),
+        }
+    }
+
+    /// Why the files of the registry last did not come, for `net_fails`.
+    pub(super) fn failure(&self) -> Option<Failure> {
+        self.failure.lock().ok().and_then(|f| *f)
+    }
+
+    fn failed(&self, why: Failure) {
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = Some(why);
         }
     }
 
@@ -445,8 +461,10 @@ impl Bundle {
                 .iter()
                 .zip(&entry.files)
                 .map(|(name, f)| {
-                    web.get(name, f.size)
-                        .map_err(|ended| online::file_not_fetched(name, ended))
+                    web.get(name, f.size).map_err(|ended| {
+                        self.failed(Failure::of_curl(ended));
+                        online::file_not_fetched(name, ended)
+                    })
                 })
                 .collect::<Result<_, _>>()?,
             (None, Kind::Folder) => names
@@ -477,7 +495,10 @@ impl Bundle {
             sha.update(bytes);
             if bytes.len() as u64 != f.size || sha.finalize_hex() != f.sha256 {
                 return Err(match self.web {
-                    Some(_) => online::changing(name),
+                    Some(_) => {
+                        self.failed(Failure::Answered);
+                        online::changing(name)
+                    }
                     None => damaged(name),
                 });
             }

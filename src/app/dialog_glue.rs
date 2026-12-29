@@ -931,6 +931,12 @@ impl App {
             (PendingAction::PluginStop(id), answer) => {
                 self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
             }
+            (PendingAction::PluginInstall(row), answer) => {
+                self.answer_plugin_install(*row, answer == DialogResult::Chosen(0))
+            }
+            (PendingAction::PluginOverwrite(name), answer) => {
+                self.answer_plugin_overwrite(name, answer == DialogResult::Chosen(0))
+            }
             (PendingAction::PluginAct(pending), answer) => {
                 self.answer_plugin_action(*pending, answer == DialogResult::Chosen(0))
             }

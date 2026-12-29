@@ -31,7 +31,7 @@ impl Env {
 
     fn open(&self, offline: bool) -> Result<Bundle, OpenError> {
         let web: Arc<dyn Fetch> = self.web.clone();
-        open(&web, &self.config, offline, fake_verify)
+        open(&web, &self.config, offline, fake_verify).map(|o| o.bundle)
     }
 }
 

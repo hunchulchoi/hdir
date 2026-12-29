@@ -162,6 +162,8 @@ impl App {
         if !self.starts_blind() {
             self.enable_updates(Env::real());
         }
+        // (it asks nothing while the settings are not known)
+        self.enable_plugin_registry(crate::plugin::catalog::Source::real());
     }
 
     pub fn enable_updates(&mut self, env: Env) {

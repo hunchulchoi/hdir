@@ -13,7 +13,7 @@ use super::online::Fetch;
 use crate::checksum::Sha256;
 use crate::update::Ended;
 
-pub(super) fn fake_verify(_: &[u8], signature: &str) -> Result<u64, String> {
+pub(crate) fn fake_verify(_: &[u8], signature: &str) -> Result<u64, String> {
     signature.trim().parse().map_err(|_| "bad signature".into())
 }
 
@@ -24,7 +24,7 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 /// A plugin of a fake bundle: its name and files.
-pub(super) struct Fake {
+pub(crate) struct Fake {
     pub name: &'static str,
     pub files: Vec<(&'static str, String)>,
     /// Keys to set on the entry.
@@ -32,7 +32,7 @@ pub(super) struct Fake {
 }
 
 /// A plugin that can be used: `plugin.toml` and a script with `text` in it.
-pub(super) fn plugin(name: &'static str, text: &str) -> Fake {
+pub(crate) fn plugin(name: &'static str, text: &str) -> Fake {
     let toml = "api = 1\ntitle = \"t\"\nlist = [\"sh\", \"list.sh\"]\n";
     Fake {
         name,
@@ -73,7 +73,7 @@ fn index_of(serial: u64, plugins: &[Fake]) -> Vec<u8> {
 }
 
 /// The files of a bundle, by their names in it.
-pub(super) fn members(serial: u64, plugins: &[Fake]) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn members(serial: u64, plugins: &[Fake]) -> Vec<(String, Vec<u8>)> {
     let mut out = vec![
         ("index.json".to_string(), index_of(serial, plugins)),
         ("index.json.minisig".to_string(), serial.to_string().into()),
@@ -87,7 +87,7 @@ pub(super) fn members(serial: u64, plugins: &[Fake]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-pub(super) fn write_folder(dir: &Path, members: &[(String, Vec<u8>)]) {
+pub(crate) fn write_folder(dir: &Path, members: &[(String, Vec<u8>)]) {
     for (name, bytes) in members {
         let path = dir.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -97,7 +97,7 @@ pub(super) fn write_folder(dir: &Path, members: &[(String, Vec<u8>)]) {
 
 /// A registry in memory: it counts what was asked and reaches nothing.
 #[derive(Debug, Default)]
-pub(super) struct FakeWeb {
+pub(crate) struct FakeWeb {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
     fail: Mutex<Option<Ended>>,
@@ -142,13 +142,24 @@ impl Fetch for FakeWeb {
     }
 }
 
-pub(super) fn open(path: &Path) -> Result<Bundle, String> {
+pub(crate) fn open(path: &Path) -> Result<Bundle, String> {
     bundle::open_with(path, fake_verify, Limits::default())
 }
 
 /// A folder bundle under `root`, opened.
-pub(super) fn folder(root: &Path, serial: u64, plugins: &[Fake]) -> Bundle {
+pub(crate) fn folder(root: &Path, serial: u64, plugins: &[Fake]) -> Bundle {
     let dir = root.join(format!("묶음 {serial}'s"));
     write_folder(&dir, &members(serial, plugins));
     open(&dir).unwrap()
+}
+
+/// The registry of a test: `web`, signed as the tests sign, on Linux.
+pub(crate) fn source(web: &std::sync::Arc<FakeWeb>) -> super::catalog::Source {
+    super::catalog::Source {
+        web: web.clone(),
+        verify: fake_verify,
+        os: "linux",
+        hdir: crate::update::Version(0, 1, 48),
+        by_itself: true,
+    }
 }

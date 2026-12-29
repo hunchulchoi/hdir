@@ -55,11 +55,13 @@ pub(super) const MENU_PURGE: usize = 24;
 
 pub(super) const MENU_COMPANION: usize = 25;
 
-pub(super) const MENU_PLACES: usize = 26;
+pub(super) const MENU_PLUGINS: usize = 26;
 
-pub(super) const MENU_SUBSHELL: usize = 27;
+pub(super) const MENU_PLACES: usize = 27;
 
-pub(super) const MENU_REFRESH: usize = 28;
+pub(super) const MENU_SUBSHELL: usize = 28;
+
+pub(super) const MENU_REFRESH: usize = 29;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -89,6 +91,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_SUBSHELL => Action::Subshell,
         MENU_REFRESH => Action::Reload,
         MENU_COMPANION => Action::CompanionTools,
+        MENU_PLUGINS => Action::Plugins,
         _ => return None,
     })
 }
@@ -174,6 +177,7 @@ impl App {
                     t("동반 도구", "Companion tools"),
                     of(Action::CompanionTools),
                 ),
+                (t("플러그인", "Plugins"), of(Action::Plugins)),
                 (
                     t("드라이브·서버", "Drives & servers"),
                     of(Action::Locations),

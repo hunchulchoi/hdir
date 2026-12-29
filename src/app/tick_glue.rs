@@ -81,6 +81,7 @@ impl App {
             | self.tick_companion()
             | self.tick_faillog()
             | self.tick_plugins()
+            | self.tick_plugin_repo()
             | self.tick_git()
             | self.tick_git_write()
             | self.tick_cleanup()

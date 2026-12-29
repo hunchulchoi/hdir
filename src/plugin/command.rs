@@ -89,7 +89,7 @@ fn date_of(serial: u64) -> String {
     }
 }
 
-fn label(status: Status) -> &'static str {
+pub(crate) fn label(status: Status) -> &'static str {
     match status {
         Status::NotInstalled => t("설치 안 됨", "not installed"),
         Status::Installed => t("설치됨", "installed"),
@@ -115,7 +115,11 @@ fn attempt(
         .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())?;
     let bundle = match from {
         Some(from) => (with.open)(from)?,
-        None => online::open(&with.web, config, with.offline, with.verify).map_err(|e| e.why)?,
+        None => {
+            online::open(&with.web, config, with.offline, with.verify)
+                .map_err(|e| e.why)?
+                .bundle
+        }
     };
     let serial = bundle.index.serial;
     o.say(&crate::tr!(

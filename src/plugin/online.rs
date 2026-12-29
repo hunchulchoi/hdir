@@ -26,6 +26,10 @@ pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
 pub trait Fetch: Debug + Send + Sync {
     /// The file at `path` of the registry, of at most `cap` bytes.
     fn get(&self, path: &str, cap: u64) -> Result<Vec<u8>, Ended>;
+    /// Kill what runs and start nothing more.
+    fn stop(&self) {}
+    /// Start again after a `stop`.
+    fn resume(&self) {}
 }
 
 /// The request: https only (also after a redirect), bounded in time and size,
@@ -89,6 +93,14 @@ impl Fetch for Web {
         let limit = usize::try_from(cap).unwrap_or(usize::MAX);
         self.system.run(&curl_argv(&url, cap), limit)
     }
+
+    fn stop(&self) {
+        self.system.stop();
+    }
+
+    fn resume(&self) {
+        self.system.resume();
+    }
 }
 
 /// Why there is no index, and what that says of the internet.
@@ -146,6 +158,15 @@ pub(super) fn file_not_fetched(name: &str, ended: Ended) -> String {
     }
 }
 
+/// A fetched index that was taken: the bundle, and the bytes it was checked
+/// from, to be kept.
+#[derive(Debug)]
+pub(super) struct Opened {
+    pub bundle: Bundle,
+    pub index: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
 /// The registry's index, fetched and checked, and no older than one seen. In
 /// the offline mode nothing is asked. The caller is to remember it.
 pub(super) fn open(
@@ -153,7 +174,7 @@ pub(super) fn open(
     config_dir: &Path,
     offline: bool,
     verify: Verify,
-) -> Result<Bundle, OpenError> {
+) -> Result<Opened, OpenError> {
     let failed = |why, failure| OpenError { why, failure };
     if offline {
         let why = t(
@@ -166,9 +187,9 @@ pub(super) fn open(
         web.get(path, cap)
             .map_err(|ended| failed(not_fetched(path, ended), Failure::of_curl(ended)))
     };
-    let index = get(INDEX, registry::MAX_INDEX_BYTES)?;
+    let raw = get(INDEX, registry::MAX_INDEX_BYTES)?;
     let signature = get(SIGNATURE, MAX_SIGNATURE_BYTES)?;
-    let index = signed_index(&index, &signature, verify).map_err(|e| {
+    let index = signed_index(&raw, &signature, verify).map_err(|e| {
         let why = match e {
             HeadError::Unsigned(why) => format!("{why}. {}", changing_hint()),
             HeadError::Unreadable(why) => why,
@@ -184,7 +205,11 @@ pub(super) fn open(
         );
         return Err(failed(why, Failure::Answered));
     }
-    Ok(Bundle::online(Arc::clone(web), index))
+    Ok(Opened {
+        bundle: Bundle::online(Arc::clone(web), index),
+        index: raw,
+        signature,
+    })
 }
 
 #[cfg(test)]

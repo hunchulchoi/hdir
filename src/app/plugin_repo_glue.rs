@@ -1,0 +1,477 @@
+//! The plugin registry in the app (HDIR-490): the daily look, `r`, `i` and
+//! `u` of the plugin window, and their questions. One worker at a time does
+//! whatever writes; what it does is `plugin::catalog`.
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use super::*;
+use crate::fail_box::Failure;
+use crate::i18n::t;
+use crate::net_fails::NetFails;
+use crate::plugin::catalog::{self, Applied, DAY, Looked, Order, Row, Source, Trigger};
+use crate::plugin::{install, registry};
+use crate::plugin_view::Told;
+
+enum Worker {
+    Look(Trigger, Receiver<Looked>),
+    Apply(String, Receiver<Applied>),
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    /// `None`: nothing is asked of a registry (tests, a blind start).
+    source: Option<Source>,
+    worker: Option<Worker>,
+    /// When the daily look is due; `None`: a worker has to find out.
+    next_due: Option<u64>,
+    /// An update that found edited files and waits to ask.
+    ask: Option<(String, Vec<String>)>,
+}
+
+impl App {
+    pub(crate) fn enable_plugin_registry(&mut self, source: Source) {
+        self.plugin_repo.source = Some(source);
+    }
+
+    /// For a plugin window that is being opened.
+    pub(super) fn plugin_registry_source(&self) -> Option<Source> {
+        self.plugin_repo.source.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn plugin_repo_busy(&self) -> bool {
+        self.plugin_repo.worker.is_some()
+    }
+
+    /// What the window draws and refuses by. True when that changed.
+    pub(super) fn tell_plugin_registry(&mut self) -> bool {
+        let writing = match &self.plugin_repo.worker {
+            Some(Worker::Apply(name, _)) => Some(name.clone()),
+            _ => None,
+        };
+        let told = Told {
+            offline: self.settings.offline,
+            checking: matches!(self.plugin_repo.worker, Some(Worker::Look(..))),
+            others: (self.settings.plugins.registries.iter())
+                .map(|r| r.name.clone())
+                .collect(),
+            writing,
+        };
+        self.plugin.as_mut().is_some_and(|p| p.tell(told))
+    }
+
+    fn repo_counter(&self) -> NetFails {
+        NetFails::new(self.net_fails_file(), false)
+    }
+
+    /// Look at the registry on a worker, unless one is at work. Nothing in
+    /// the offline mode, and by itself nothing when the config says so.
+    pub(super) fn look_at_registry(&mut self, trigger: Trigger) {
+        let by_itself = trigger != Trigger::Press;
+        if self.starts_blind() {
+            // (`offline_mode` is not known either)
+            if !by_itself {
+                self.status = Some(unread_msg());
+            }
+            return;
+        }
+        if self.settings.offline || (by_itself && !self.settings.plugins.check_updates) {
+            return;
+        }
+        let now = self.unix_now();
+        let fails = self.repo_counter();
+        let (Some(source), Some(config)) = (&self.plugin_repo.source, &self.config_dir) else {
+            return;
+        };
+        if by_itself && !source.by_itself {
+            return;
+        }
+        if self.plugin_repo.worker.is_some() {
+            if !by_itself {
+                self.status = Some(busy_msg());
+            }
+            return;
+        }
+        let (source, config) = (source.clone(), config.clone());
+        let alive = Arc::clone(&self.list_readers);
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("hdir-plugins".into())
+            .spawn(move || {
+                let _alive = alive;
+                let _ = tx.send(catalog::look(&source, &config, false, trigger, &fails, now));
+            });
+        // without a thread the receiver reports it on the next tick
+        drop(spawned);
+        self.plugin_repo.worker = Some(Worker::Look(trigger, rx));
+    }
+
+    fn write_plugin(&mut self, order: Order) {
+        if self.starts_blind() {
+            self.status = Some(unread_msg());
+            return;
+        }
+        if self.settings.offline {
+            return;
+        }
+        let now = self.unix_now();
+        let fails = self.repo_counter();
+        let (Some(source), Some(config)) = (&self.plugin_repo.source, &self.config_dir) else {
+            return;
+        };
+        if self.plugin_repo.worker.is_some() {
+            self.status = Some(busy_msg());
+            return;
+        }
+        // (checked here again: an action may have begun under a question)
+        let dir = install::plugin_dir(config, &order.name);
+        if self.plugin_acts.holds(&dir) {
+            self.status = Some(running_msg(&order.name));
+            return;
+        }
+        // (a question may come after the plugin was opened)
+        if self.plugin.as_ref().is_some_and(|p| p.opened(&dir)) {
+            self.status = Some(open_msg(&order.name));
+            return;
+        }
+        let (source, config) = (source.clone(), config.clone());
+        let alive = Arc::clone(&self.list_readers);
+        let name = order.name.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("hdir-plugins".into())
+            .spawn(move || {
+                let _alive = alive;
+                let _ = tx.send(catalog::apply(&source, &config, false, &order, &fails, now));
+            });
+        drop(spawned);
+        self.plugin_repo.worker = Some(Worker::Apply(name, rx));
+        // (at once: the plugin is not to be opened from here on)
+        self.tell_plugin_registry();
+        self.status = Some(t("플러그인 받는 중…", "Fetching the plugin…").into());
+    }
+
+    /// `u` of the window.
+    pub(super) fn update_plugin(&mut self, name: String) {
+        self.write_plugin(Order {
+            name,
+            install: None,
+            overwrite: false,
+        });
+    }
+
+    /// `i` of the window: ask first. Cancel is where a bare Enter goes.
+    pub(super) fn ask_plugin_install(&mut self, row: Row) {
+        let Some(config) = &self.config_dir else {
+            return;
+        };
+        let name = row.name.clone();
+        let version = row.available.clone().unwrap_or_default();
+        let dir = install::plugin_dir(config, &name);
+        let dir = crate::search_view::escaped(&dir.to_string_lossy());
+        let title = &row.title;
+        let source = registry::SOURCE;
+        let mut message = vec![
+            format!("{name} {version} · {title}"),
+            crate::tr!("저장소: {source}", "Registry: {source}"),
+            crate::tr!("넣는 곳: {dir}", "Into: {dir}"),
+        ];
+        if !row.needs.is_empty() {
+            let needs = row.needs.join(", ");
+            message.push(crate::tr!("필요한 프로그램: {needs}", "Needs: {needs}"));
+        }
+        message.push(
+            t(
+                "플러그인은 내 권한으로 도는 프로그램이고 hdir는 가두지 않습니다.",
+                "A plugin is a program that runs as you; hdir does not confine it.",
+            )
+            .into(),
+        );
+        message.push(
+            t(
+                "설치는 아무것도 실행하지 않고, 처음 열 때 명령을 보이고 묻습니다.",
+                "Installing runs nothing; hdir shows the commands and asks at the first run.",
+            )
+            .into(),
+        );
+        let options = [t("설치", "Install"), t("취소", "Cancel")];
+        let dialog = Dialog::choice_with_default(
+            t("플러그인 설치", "Install a plugin"),
+            message,
+            options.map(String::from).to_vec(),
+            1,
+        );
+        let action = PendingAction::PluginInstall(Box::new(row));
+        self.open_repo_question(dialog, action);
+    }
+
+    /// The red question before the user's changes are thrown away.
+    fn ask_plugin_overwrite(&mut self, name: String, files: Vec<String>) {
+        let mut message = vec![crate::tr!(
+            "{name}: 직접 고친 파일이 있음",
+            "{name}: you changed these files"
+        )];
+        message.extend(files.iter().take(8).map(|f| format!("  {f}")));
+        if files.len() > 8 {
+            let more = files.len() - 8;
+            message.push(crate::tr!("  … 외 {more}개", "  … and {more} more"));
+        }
+        message.push(
+            t(
+                "업데이트하면 고친 것이 사라집니다.",
+                "Updating throws your changes away.",
+            )
+            .into(),
+        );
+        let dialog = Dialog::danger_choice(
+            t("플러그인 업데이트", "Update a plugin"),
+            message,
+            t("업데이트", "Update"),
+            t("취소", "Cancel"),
+        );
+        self.open_repo_question(dialog, PendingAction::PluginOverwrite(name));
+    }
+
+    fn open_repo_question(&mut self, dialog: Dialog, action: PendingAction) {
+        // no letter of a button presses it, and what was typed ahead does not
+        let mut dialog = dialog.yes_by_y().guarded(dialog::ALIAS_SETTLE_MS);
+        dialog.note_key(self.mono_ms());
+        self.status = None;
+        self.dialog = Some((dialog, action));
+        self.guard_new_question(KeyCode::Enter);
+        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+    }
+
+    pub(super) fn answer_plugin_install(&mut self, row: Row, yes: bool) {
+        if yes {
+            self.write_plugin(Order {
+                name: row.name,
+                install: Some(row.hashes),
+                overwrite: false,
+            });
+        }
+    }
+
+    pub(super) fn answer_plugin_overwrite(&mut self, name: String, yes: bool) {
+        if yes {
+            self.write_plugin(Order {
+                name,
+                install: None,
+                overwrite: true,
+            });
+        }
+    }
+
+    pub(super) fn tick_plugin_repo(&mut self) -> bool {
+        let mut changed = self.tell_plugin_registry();
+        match self.plugin_repo.worker.take() {
+            Some(Worker::Look(trigger, rx)) => match rx.try_recv() {
+                Ok(looked) => {
+                    self.take_look(trigger, looked);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.plugin_repo.worker = Some(Worker::Look(trigger, rx));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.plugin_repo.next_due =
+                        Some(self.unix_now().saturating_add(catalog::RETRY));
+                    changed = true;
+                }
+            },
+            Some(Worker::Apply(name, rx)) => match rx.try_recv() {
+                Ok(done) => {
+                    self.take_applied(done);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.plugin_repo.worker = Some(Worker::Apply(name, rx));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.status = Some(crate::tr!(
+                        "{name}: 설치하거나 업데이트하지 못함",
+                        "{name}: could not be installed or updated"
+                    ));
+                    changed = true;
+                }
+            },
+            None => self.look_daily(),
+        }
+        if self.plugin_repo.ask.is_some() {
+            if self.plugin.is_none() {
+                if let Some((name, _)) = self.plugin_repo.ask.take() {
+                    self.status = Some(crate::tr!(
+                        "{name}: 직접 고친 파일이 있어 업데이트하지 않음",
+                        "{name}: you changed its files, not updated"
+                    ));
+                    changed = true;
+                }
+            } else if self.plugin_may_ask()
+                && let Some((name, files)) = self.plugin_repo.ask.take()
+            {
+                self.ask_plugin_overwrite(name, files);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn look_daily(&mut self) {
+        if !self.running || self.plugin_repo.source.is_none() {
+            return;
+        }
+        let now = self.unix_now();
+        // further off than a day: the clock went back
+        let due = (self.plugin_repo.next_due).is_none_or(|due| now >= due || due - now > DAY);
+        if due {
+            self.look_at_registry(Trigger::Daily);
+        }
+    }
+
+    fn take_look(&mut self, trigger: Trigger, looked: Looked) {
+        // (a look for the window says nothing of when the daily one is due)
+        let now = self.unix_now();
+        self.plugin_repo.next_due = Some(looked.next_due.max(now.saturating_add(1)));
+        let by_hand = trigger == Trigger::Press;
+        match looked.tried {
+            None => return,
+            Some(Ok(())) => {
+                self.withdraw_offline_offer();
+                if by_hand {
+                    self.status = Some(t("저장소를 확인함", "Looked at the registry").into());
+                }
+            }
+            Some(Err(why)) => {
+                if by_hand {
+                    self.status = Some(crate::tr!(
+                        "저장소를 볼 수 없음: {why}",
+                        "Cannot see the registry: {why}"
+                    ));
+                } else {
+                    self.offer_offline_mode(looked.offer);
+                }
+            }
+        }
+        if !looked.withdrawn.is_empty() {
+            let names = looked.withdrawn.join(", ");
+            self.status = Some(crate::tr!(
+                "철회된 플러그인이 설치되어 있음: {names}",
+                "An installed plugin was withdrawn: {names}"
+            ));
+        }
+        if let Some(pane) = self.plugin.as_mut() {
+            pane.rescan();
+        }
+    }
+
+    fn take_applied(&mut self, done: Applied) {
+        let said = |name: &str, what: String, warnings: &[String]| match warnings.first() {
+            Some(warning) => format!("{name}: {warning}"),
+            None => what,
+        };
+        match done {
+            Applied::Installed {
+                name,
+                version,
+                warnings,
+            } => {
+                self.withdraw_offline_offer();
+                let what = crate::tr!(
+                    "{name} {version} 넣음: 처음 열 때 명령을 보이고 묻습니다",
+                    "Installed {name} {version}: hdir asks before it runs"
+                );
+                self.status = Some(said(&name, what, &warnings));
+            }
+            Applied::Updated {
+                name,
+                version,
+                warnings,
+            } => {
+                self.withdraw_offline_offer();
+                let what = crate::tr!(
+                    "{name} {version} 업데이트함: 처음 열 때 다시 묻습니다",
+                    "Updated {name} {version}: hdir asks again before it runs"
+                );
+                self.status = Some(said(&name, what, &warnings));
+            }
+            Applied::Current(name) => {
+                self.withdraw_offline_offer();
+                self.status = Some(crate::tr!("{name}: 이미 최신", "{name}: up to date"));
+            }
+            Applied::Edited { name, files } => {
+                self.status = None;
+                self.plugin_repo.ask = Some((name, files));
+            }
+            Applied::Failed(why) => {
+                self.record_failure(&Failure::new(
+                    t("플러그인 설치 실패", "A plugin was not installed"),
+                    registry::SOURCE.to_string(),
+                    vec![why.clone()],
+                ));
+                self.status = why.lines().next().map(str::to_string);
+            }
+        }
+        if let Some(pane) = self.plugin.as_mut() {
+            pane.rescan();
+        }
+    }
+
+    /// The offline mode as it is now: turned on, what runs is killed and the
+    /// questions go.
+    pub(super) fn settle_plugin_repo(&mut self, offline: bool) {
+        let Some(source) = &self.plugin_repo.source else {
+            return;
+        };
+        if !offline {
+            source.web.resume();
+            return;
+        }
+        source.web.stop();
+        if matches!(self.plugin_repo.worker, Some(Worker::Look(..))) {
+            self.plugin_repo.worker = None;
+        }
+        self.plugin_repo.ask = None;
+        if matches!(
+            &self.dialog,
+            Some((
+                _,
+                PendingAction::PluginInstall(_) | PendingAction::PluginOverwrite(_)
+            ))
+        ) {
+            self.dialog = None;
+        }
+    }
+
+    /// Quitting: the fetch is killed, not waited for.
+    pub(super) fn stop_plugin_registry(&mut self) {
+        if let Some(source) = &self.plugin_repo.source {
+            source.web.stop();
+        }
+    }
+}
+
+fn busy_msg() -> String {
+    t(
+        "플러그인 저장소 작업이 진행 중",
+        "The plugin registry is at work already",
+    )
+    .into()
+}
+
+fn unread_msg() -> String {
+    t("설정을 아직 읽는 중", "The settings are not read yet").into()
+}
+
+fn open_msg(name: &str) -> String {
+    crate::tr!(
+        "{name}: 열려 있어 업데이트하지 않음 (목록에서 다시)",
+        "{name}: it is open, not updated (again from the list)"
+    )
+}
+
+fn running_msg(name: &str) -> String {
+    crate::tr!(
+        "{name}: 그 플러그인의 명령이 도는 중이라 업데이트하지 않음",
+        "{name}: a command of the plugin runs, not updated"
+    )
+}
