@@ -1558,3 +1558,20 @@ fn a_quick_second_esc_leaves_the_list_unless_the_first_cleared_its_filter() {
         assert!(!app.active_panel().is_list());
     }
 }
+
+/// Where the terminal tells a repeat from a press there is nothing to guess.
+#[test]
+fn an_esc_told_to_be_held_on_never_leaves_the_list() {
+    let (_t, mut app) = same_names();
+    app.panel_action(Action::Properties);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.props.open.is_none());
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Esc, KeyEventKind::Repeat));
+        settle(&mut app);
+        assert!(app.active_panel().is_list());
+    }
+    press(&mut app, KeyCode::Esc);
+    settle(&mut app);
+    assert!(!app.active_panel().is_list());
+}

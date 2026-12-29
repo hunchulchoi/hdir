@@ -1245,6 +1245,7 @@ fn esc_goes_to_the_shell_and_not_to_the_filter_of_the_files() {
     app.panels[0].set_filter("a");
     open(&mut app);
     assert!(app.shell_takes_keys());
+    assert_eq!(app.clear_keys(), (None, None));
     seen.take_sent();
     press(&mut app, KeyCode::Esc);
     until(&mut app, |_| !seen.sent.lock().unwrap().is_empty());

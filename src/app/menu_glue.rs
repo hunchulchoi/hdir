@@ -194,6 +194,11 @@ impl App {
     /// again turns the order round).
     pub(super) fn open_sort(&mut self) {
         let now = self.active_panel().sort;
+        // (a letter the config gave to the menus does that)
+        let free = |c: char| {
+            let key = KeyEvent::from(KeyCode::Char(c));
+            (self.settings.keymap.lookup(Context::Menu, &key)).is_none()
+        };
         let mut items: Vec<String> = SORT_LETTERS
             .iter()
             .map(|&(c, k)| {
@@ -203,12 +208,20 @@ impl App {
                     format!("  {}", k.label())
                 };
                 let up = c.to_ascii_uppercase();
-                crate::tr!("{name} ({c}, 반대로 {up})", "{name} ({c}, reversed {up})")
+                match (free(c), free(up)) {
+                    (true, true) => {
+                        crate::tr!("{name} ({c}, 반대로 {up})", "{name} ({c}, reversed {up})")
+                    }
+                    (true, false) => format!("{name} ({c})"),
+                    (false, true) => crate::tr!("{name} (반대로 {up})", "{name} (reversed {up})"),
+                    (false, false) => name,
+                }
             })
             .collect();
         if now != crate::panel::Sort::default() {
+            let key = if free('x') { " (x)" } else { "" };
             items.push(format!(
-                "  {} (x)",
+                "  {}{key}",
                 crate::i18n::t("기본으로", "Default order")
             ));
         }

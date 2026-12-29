@@ -322,7 +322,8 @@ impl App {
         let panel = self.active_panel();
         let plain = panel.filter().is_none() && panel.sort == Default::default();
         if plain
-            || self.filter_input.is_some()
+            || self.over_the_files()
+            || self.drop_is_checked()
             || self.follow_takes_keys()
             || self.tool_window().is_some()
             || self.shell_takes_keys()
@@ -334,7 +335,9 @@ impl App {
         // (Esc stops a job first)
         let works =
             self.cleanup_delete.is_some() || self.job.is_some() || !self.beside().is_empty();
-        let filter = (!works)
+        // (nor is it the filter's in the leader menu, which goes on to the
+        // keys of the order)
+        let filter = (!works && self.leader.is_none())
             .then(|| leader.label_for(&self.settings.keymap, Context::Panel, Action::CancelJob))
             .flatten();
         // (a leader key that the config gave to something else opens no menu)

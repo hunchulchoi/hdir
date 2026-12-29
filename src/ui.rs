@@ -422,26 +422,32 @@ fn title_for(panel: &Panel, width: usize) -> String {
     title_with(panel, width, ClearKeys::default()).0
 }
 
-/// How a mark names the key that undoes it, the longest first.
-#[derive(Clone, Copy, PartialEq)]
+/// How a mark names the key that undoes it.
+#[derive(Clone, Copy)]
 enum Naming {
     /// `[크기↓ · \ s x 해제]`
     Whole,
     /// `[크기↓ \sx]`
     Key,
     None,
-    /// Not even the whole filter.
-    Cut,
 }
 
-/// The place, which is what the line is for, has at least so many cells
+/// The cells that the place, which is what the line is for, has at least
 /// beside marks that name a key.
 const PLACE_CELLS: usize = 12;
+/// The same where only one key is still named, that of the filter.
+const PLACE_CELLS_LESS: usize = 8;
 
 /// The marks of what narrows or orders the list of `panel`: they are drawn
-/// highlighted.
-fn marks_of(panel: &Panel, keys: ClearKeys, naming: Naming) -> Vec<String> {
-    let mark = |what: String, key: Option<&str>| match (key, naming) {
+/// highlighted. `naming` is for the order and the filter; the filter has its
+/// last `cut` cells.
+fn marks_of(
+    panel: &Panel,
+    keys: ClearKeys,
+    naming: (Naming, Naming),
+    cut: Option<usize>,
+) -> Vec<String> {
+    let mark = |what: String, key: Option<&str>, naming| match (key, naming) {
         (Some(key), Naming::Whole) => {
             format!("[{what} · {key} {}]", crate::i18n::t("해제", "clears"))
         }
@@ -450,16 +456,13 @@ fn marks_of(panel: &Panel, keys: ClearKeys, naming: Naming) -> Vec<String> {
     };
     let mut marks = Vec::new();
     if panel.sort != crate::panel::Sort::default() {
-        marks.push(mark(panel.sort.label(), keys.sort));
+        marks.push(mark(panel.sort.label(), keys.sort, naming.0));
     }
     if let Some(f) = panel.filter() {
-        let f = match naming {
-            // (the last letters are the ones just typed)
-            Naming::Cut => tail_width(f, 8),
-            _ => f.to_string(),
-        };
+        // (the last letters are the ones just typed)
+        let f = cut.map_or_else(|| f.to_string(), |cells| tail_width(f, cells));
         let what = format!("{}: {f}", crate::i18n::t("필터", "filter"));
-        marks.push(mark(what, keys.filter));
+        marks.push(mark(what, keys.filter, naming.1));
     }
     marks
 }
@@ -467,8 +470,11 @@ fn marks_of(panel: &Panel, keys: ClearKeys, naming: Naming) -> Vec<String> {
 /// The title of a panel within `width` cells, and its marks. The keys are
 /// named where they leave room for the place.
 fn title_with(panel: &Panel, width: usize, keys: ClearKeys) -> (String, Vec<String>) {
-    let marks_as = |naming| marks_of(panel, keys, naming);
-    if marks_as(Naming::None).is_empty() {
+    use Naming::{Key, Whole};
+    let marks_as = |naming, cut| marks_of(panel, keys, naming, cut);
+    // (the shortest there are)
+    let least = marks_as((Naming::None, Naming::None), Some(5));
+    if least.is_empty() {
         return (title_of(panel, width, &[]), Vec::new());
     }
     let cells = |marks: &[String]| marks.iter().map(|m| m.width() + 1).sum::<usize>();
@@ -476,14 +482,25 @@ fn title_with(panel: &Panel, width: usize, keys: ClearKeys) -> (String, Vec<Stri
     let branch = (panel.marks.label()).filter(|_| panel.marks.active());
     let beside = state_of(panel).width() + branch.map_or(0, |b| b.width() + 3);
     let whole = title_of(panel, 10_000, &[]).width();
-    let place = beside + whole.saturating_sub(beside).min(PLACE_CELLS);
-    // the whole place counts more than the words beside a key
-    let (long, short, none) = (Naming::Whole, Naming::Key, Naming::None);
-    let marks = [(long, whole), (short, place), (none, place)]
-        .into_iter()
-        .map(|(naming, place)| (marks_as(naming), place))
-        .find(|(marks, place)| cells(marks) + place <= width)
-        .map_or_else(|| marks_as(Naming::Cut), |(marks, _)| marks);
+    let place = |cells: usize| beside + whole.saturating_sub(beside).min(cells);
+    // the whole place counts more than the words beside a key, and the key
+    // of the filter more than that of the order, which a menu names too
+    let marks = [
+        ((Whole, Whole), None, whole),
+        ((Key, Key), None, place(PLACE_CELLS)),
+        ((Naming::None, Key), None, place(PLACE_CELLS)),
+        ((Naming::None, Key), Some(8), place(PLACE_CELLS_LESS)),
+        ((Naming::None, Key), Some(5), place(PLACE_CELLS_LESS)),
+        (
+            (Naming::None, Naming::None),
+            Some(8),
+            place(PLACE_CELLS_LESS),
+        ),
+    ]
+    .into_iter()
+    .map(|(naming, cut, place)| (marks_as(naming, cut), place))
+    .find(|(marks, place)| cells(marks) + place <= width)
+    .map_or(least, |(marks, _)| marks);
     (title_of(panel, width, &marks), marks)
 }
 
@@ -2691,15 +2708,17 @@ mod tests {
             let marks = " [크기↓ \\sx] [필터: rs Esc]";
             assert_eq!(at(place.width() + 42), format!("{place}{marks}"));
             // it keeps its room, and the keys give way first
-            for (width, marks) in [
-                (39, " [크기↓ \\sx] [필터: rs Esc]"),
-                (38, " [크기↓] [필터: rs]"),
-                (31, " [크기↓] [필터: rs]"),
+            for (width, marks, room) in [
+                (39, " [크기↓ \\sx] [필터: rs Esc]", PLACE_CELLS),
+                // Esc is named longer than the keys of the order
+                (38, " [크기↓] [필터: rs Esc]", PLACE_CELLS),
+                (31, " [크기↓] [필터: rs Esc]", PLACE_CELLS_LESS),
+                (30, " [크기↓] [필터: rs]", PLACE_CELLS_LESS),
             ] {
                 let t = at(width);
                 assert!(t.ends_with(marks) && t.width() <= width, "{width}: {t}");
                 let place = t.strip_suffix(marks).unwrap();
-                assert!(place.width() + 1 >= PLACE_CELLS, "{width}: {t}");
+                assert!(place.width() >= room, "{width}: {t}");
             }
             // half of 80 columns, with one of them
             pa.clear_filter();
@@ -2712,7 +2731,9 @@ mod tests {
             // a long filter does not take the place's room
             pa.set_filter("*.first;*.second;*.third");
             let t = title_with(&pa, 33, keys).0;
-            assert!(t.starts_with("/etc ") && t.ends_with("third]"), "{t}");
+            assert!(t.starts_with("/etc ") && t.ends_with("third Esc]"), "{t}");
+            let t = title_with(&pa, 30, keys).0;
+            assert!(t.starts_with("/etc ") && t.ends_with("ird Esc]"), "{t}");
         });
     }
 

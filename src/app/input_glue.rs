@@ -87,6 +87,7 @@ impl App {
             }
             // a key let go is activity too: a red question counts it
             Event::Key(key) => {
+                self.note_key_down(&key);
                 self.window_key_released(key.code);
                 self.plugin_key_released(key.code);
                 self.note_release();
@@ -108,7 +109,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let mut let_go = false;
-        self.note_esc(&key);
+        self.note_key_down(&key);
         if key.kind != KeyEventKind::Release && !matches!(key.code, KeyCode::Modifier(_)) {
             self.last_input = Some((self.mono)());
             if key.code != KeyCode::Esc {
@@ -232,30 +233,45 @@ impl App {
         }
     }
 
-    /// Is this Esc the one before it, held on? Not every terminal tells a
-    /// repeat from a press, nor when a key is let go.
-    fn note_esc(&mut self, key: &KeyEvent) {
-        self.esc_held = EscHeld::No;
-        let before = self.esc_down.take();
-        if key.code != KeyCode::Esc || key.kind == KeyEventKind::Release {
-            self.esc_cleared = false;
+    /// Is this key the one before it, held on? Not every terminal tells a
+    /// repeat from a press, nor when a key is let go; the window does.
+    fn note_key_down(&mut self, key: &KeyEvent) {
+        let code = crate::key_hints::legacy_ctrl(*key).code;
+        if matches!(code, KeyCode::Modifier(_)) {
+            return;
+        }
+        self.key_held = KeyHeld::No;
+        if key.kind == KeyEventKind::Release {
+            self.key_down.take_if(|down| down.code == code);
             return;
         }
         let now = (self.mono)();
-        let held = before.and_then(|h| h.again(now));
-        self.esc_held = if key.kind == KeyEventKind::Repeat {
-            EscHeld::Yes
-        } else if held.is_some() && !self.ask_guard.is_zero() {
-            EscHeld::Maybe
+        let held = (self.key_down.take())
+            .filter(|down| down.code == code)
+            .and_then(|down| down.again(now));
+        self.key_held = if key.kind == KeyEventKind::Repeat {
+            KeyHeld::Yes
+        } else if held.is_some() && !self.ask_guard.is_zero() && !self.in_window {
+            KeyHeld::Maybe
         } else {
-            self.esc_cleared = false;
-            EscHeld::No
+            self.key_cleared = false;
+            KeyHeld::No
         };
-        self.esc_down = held.or(Some(HeldAnswer {
-            code: key.code,
+        self.key_down = held.or(Some(HeldAnswer {
+            code,
             last: now,
             repeating: false,
         }));
+    }
+
+    /// A program had the keys until now: the Esc that it ended with may
+    /// still be down.
+    pub(super) fn esc_may_be_down(&mut self) {
+        self.key_down = Some(HeldAnswer {
+            code: KeyCode::Esc,
+            last: (self.mono)(),
+            repeating: false,
+        });
     }
 
     /// A key arrived: is it still the one that answered a job's question?

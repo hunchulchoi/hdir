@@ -1340,7 +1340,7 @@ const REPEAT_GAP: Duration = Duration::from_millis(200);
 
 /// Is a key the one before it, held on?
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EscHeld {
+enum KeyHeld {
     No,
     Maybe,
     Yes,
@@ -1948,13 +1948,13 @@ pub struct App {
     /// The Esc being handled gave up something that was waited for: no filter
     /// is cleared with it too.
     esc_spares_filter: bool,
-    /// The last Esc, while it may still be down.
-    esc_down: Option<HeldAnswer>,
-    /// The Esc being handled is the one before it, held on: told so by the
+    /// The last key, while it may still be down.
+    key_down: Option<HeldAnswer>,
+    /// The key being handled is the one before it, held on: told so by the
     /// terminal, or guessed (it may be a quick second one).
-    esc_held: EscHeld,
-    /// This Esc, or the one it is held on from, cleared a filter.
-    esc_cleared: bool,
+    key_held: KeyHeld,
+    /// This key, or the one it is held on from, cleared a filter.
+    key_cleared: bool,
     /// The undo that runs only answers that it cannot be done.
     undo_refused: bool,
     /// Programs that did not start, noted by the threads that start them.
@@ -2839,9 +2839,9 @@ impl App {
             hangul_notice: None,
             fail_box: Default::default(),
             esc_spares_filter: false,
-            esc_down: None,
-            esc_held: EscHeld::No,
-            esc_cleared: false,
+            key_down: None,
+            key_held: KeyHeld::No,
+            key_cleared: false,
             faillog: None,
             faillog_threads: Default::default(),
             launch_failures: Default::default(),

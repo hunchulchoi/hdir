@@ -67,7 +67,7 @@ impl App {
                     }
                 } else if self.active_panel().filter().is_some() {
                     // the whole list first, and one more Esc is another step
-                    if self.esc_held == EscHeld::Maybe {
+                    if self.key_held == KeyHeld::Maybe {
                         // (a quick second Esc is told what it takes)
                         self.status = Some(
                             crate::i18n::t(
@@ -76,15 +76,15 @@ impl App {
                             )
                             .into(),
                         );
-                    } else if !self.esc_spares_filter && self.esc_held == EscHeld::No {
-                        self.esc_cleared = true;
+                    } else if !self.esc_spares_filter && self.key_held == KeyHeld::No {
+                        self.key_cleared = true;
                         let active = self.active;
                         self.panels[active].clear_filter();
                         self.status = Some(crate::i18n::t("필터를 풂", "Filter cleared").into());
                     }
                 } else if self.active_panel().is_list()
-                    && self.esc_held != EscHeld::Yes
-                    && !(self.esc_held == EscHeld::Maybe && self.esc_cleared)
+                    && self.key_held != KeyHeld::Yes
+                    && !(self.key_held == KeyHeld::Maybe && self.key_cleared)
                 {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
