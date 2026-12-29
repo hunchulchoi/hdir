@@ -133,7 +133,11 @@ pub fn commands(tool: &Tool, name: &Matcher) -> Vec<Vec<OsString>> {
             }
             all.into_iter()
                 .map(|g| {
-                    let mut argv = vec![program.clone().into_os_string()];
+                    // (without a language `plocate` refuses a Hangul name)
+                    let mut argv = ["/usr/bin/env", "LC_ALL=C.UTF-8"]
+                        .map(OsString::from)
+                        .to_vec();
+                    argv.push(program.clone().into_os_string());
                     argv.extend(["-b", "-i", "-0", "--"].map(OsString::from));
                     argv.push(g.into());
                     argv
@@ -412,7 +416,12 @@ mod tests {
     #[test]
     fn locate_is_asked_once_for_each_pattern() {
         let tool = Tool::Locate("/usr/bin/plocate".into());
-        let line = |g: &str| ["/usr/bin/plocate", "-b", "-i", "-0", "--", g].map(String::from);
+        let line = |g: &str| {
+            let words = "/usr/bin/env LC_ALL=C.UTF-8 /usr/bin/plocate -b -i -0 --";
+            let mut words: Vec<String> = words.split(' ').map(String::from).collect();
+            words.push(g.into());
+            words
+        };
         assert_eq!(asked(&tool, "Report"), [line("*report*")]);
         assert_eq!(asked(&tool, "-rf;*.md"), [line("*-rf*"), line("*.md")]);
         // brackets and backslashes are wildcards there, and names here
