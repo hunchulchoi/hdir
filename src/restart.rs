@@ -851,6 +851,7 @@ mod tests {
         fn a_ctrl_c_in_the_shell_does_not_end_the_new_window() {
             match std::env::var(ROLE).as_deref() {
                 Ok("shell") => return shell(),
+                Ok(name @ ("plain" | "box")) => return on_a_console(name),
                 Ok(name) => return window(name),
                 Err(_) => {}
             }
@@ -869,7 +870,9 @@ mod tests {
                 .unwrap();
             let said = std::fs::read(&said).unwrap();
             assert!(status.success(), "{}", String::from_utf8_lossy(&said));
-            assert!(t.path().join("new.lived").exists(), "the shell did nothing");
+            for name in ["new.lived", "plain.ran", "box.ran"] {
+                assert!(t.path().join(name).exists(), "{name}");
+            }
         }
 
         fn wait(what: &str, mut ok: impl FnMut() -> bool) {
@@ -904,6 +907,34 @@ mod tests {
             std::fs::write(mark(&format!("{name}.up")), "").unwrap();
             wait("the end", || mark("end").exists());
             std::fs::write(mark(&format!("{name}.lived")), "").unwrap();
+            starts_programs();
+        }
+
+        /// What the new window starts has a console as before: a program as
+        /// git and ssh are started, and one in a box as the editor is.
+        fn starts_programs() {
+            let exe = std::env::current_exe().unwrap();
+            let args = ["--exact", NAME];
+            let mut plain = Command::new(&exe);
+            plain.args(args).env(ROLE, "plain").stdin(Stdio::null());
+            assert!(plain.output().unwrap().status.success());
+            let argv = [exe.into_os_string(), args[0].into(), args[1].into()];
+            let role = [(ROLE.into(), "box".into())];
+            let here = std::env::current_dir().unwrap();
+            let boxed = crate::shellpane::pty::spawn(&argv, &here, &role, &[], 24, 80, 0);
+            let mut boxed = boxed.unwrap();
+            wait("the program in the box", || {
+                crate::shellpane::pty::Pty::ended(&mut boxed).is_some()
+            });
+        }
+
+        /// Keys can be read from a console, and it can be written to.
+        fn on_a_console(name: &str) {
+            for device in ["CONIN$", "CONOUT$"] {
+                let mut open = std::fs::File::options();
+                open.read(true).write(true).open(device).unwrap();
+            }
+            std::fs::write(mark(&format!("{name}.ran")), "").unwrap();
         }
 
         fn shell() {
@@ -943,6 +974,9 @@ mod tests {
             press();
             drop(end);
             wait("the new window ended too", || mark("new.lived").exists());
+            for name in ["plain.ran", "box.ran"] {
+                wait(name, || mark(name).exists());
+            }
         }
     }
 }
