@@ -1805,6 +1805,12 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 
+### `sh`가 없는 서버 (SFTP)
+
+SSH의 기본 셸이 PowerShell·cmd인 Windows 서버, SFTP만 허용한 계정은 ssh의 `sftp` 하위 시스템으로 엽니다(상태줄에 `연결됨 (SFTP: 파일만)`). 목록, 폴더 이동, `cd`와 경로 입력(Windows 서버의 드라이브는 `/` 아래 `C:`, `D:`), 미리보기, F3 보기, 연결 프로그램으로 열기, 속성을 씁니다. 복사·이동(이 서버로 보내는 것 포함), 삭제, 이름 바꾸기, 새 폴더·파일, F4 편집, 권한 바꾸기, 링크 만들기는 아직 안 됩니다. 셸, 명령줄의 명령, 모니터, Docker·서비스·cron·패키지 창, 파일 찾기, 용량 분석, 로그 따라가기, 플러그인은 `sh`가 있어야 되므로 쓸 수 없습니다. 복사와 변경 기능은 다음 단계에서 들어옵니다.
+
+On a server without `sh` (a Windows server whose SSH shell is PowerShell or cmd, or an SFTP-only account) the panel is opened over ssh's `sftp` subsystem (the status line says `connected (SFTP: files only)`). Listing, moving about, `cd` and typed paths (a Windows server's drives are `C:`, `D:` under `/`), previews, the F3 viewer, "open with" and properties work. Copying and moving (also into such a server), deleting, renaming, new folders and files, F4 editing, permissions and links do not work yet. The shell, commands on the command line, the monitor, the Docker, services, cron and packages windows, file search, disk usage, log following and plugins need `sh` and are not available. Copying and changing follow in a later step.
+
 ## GUI 창 (`hdir-gui`)
 
 같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고 `gui` 기능을 켜야 빌드됩니다. 창 제목에 현재 버전(`hdir v<버전>`)이 표시되고, Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.

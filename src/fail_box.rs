@@ -40,6 +40,8 @@ pub struct Failure {
     pub place: Option<String>,
     /// `c` looks where the connection to this server is stuck.
     pub check: Option<SshTarget>,
+    /// The connection failed after the login had gone through.
+    pub logged_in: bool,
 }
 
 impl Failure {
@@ -55,6 +57,7 @@ impl Failure {
             items: Vec::new(),
             place: None,
             check: None,
+            logged_in: false,
         }
     }
 
@@ -296,6 +299,11 @@ impl FailBox {
     /// The front box shows a check, running or done.
     pub fn has_check(&self) -> bool {
         self.check.is_some()
+    }
+
+    /// Whether the failure shown came after a login that worked.
+    pub(crate) fn checks_logged_in(&self) -> bool {
+        self.queue.front().is_some_and(|f| f.logged_in)
     }
 
     /// What to check, after `c` was pressed.

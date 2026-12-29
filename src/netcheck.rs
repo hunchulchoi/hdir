@@ -207,6 +207,8 @@ pub enum Step {
     LocalNetworkHint,
     Banner(Banner),
     NetworkFine,
+    /// The login went through; the server could not give a panel.
+    ServerSide,
 }
 
 impl Step {
@@ -309,6 +311,11 @@ impl Step {
                 "SSH 응답: SSH 서버가 아님 ({line})",
                 "SSH answer: not an SSH server ({line})",
             ),
+            Step::ServerSide => t(
+                "네트워크는 정상. 로그인은 됨. 서버에서 패널을 열지 못함: 위의 메시지를 확인",
+                "The network is fine. The login works; the server gave no panel: see the message above",
+            )
+            .into(),
             Step::NetworkFine => t(
                 "네트워크는 정상. 로그인 단계에서 막힘: 위의 ssh 메시지를 확인",
                 "The network is fine. It stops at the login: see the ssh message above",
@@ -374,12 +381,24 @@ impl Default for Limits {
 pub struct Check {
     rx: Receiver<Step>,
     cancel: Arc<AtomicBool>,
+    logged_in: bool,
 }
 
 impl Check {
+    /// For a connection that failed after its login: a fine network does not
+    /// point at the login then.
+    pub fn after_login(self, logged_in: bool) -> Check {
+        let mut check = self;
+        check.logged_in = logged_in;
+        check
+    }
+
     /// The next line; `Disconnected` = that was all.
     pub fn try_next(&self) -> Result<Step, TryRecvError> {
-        self.rx.try_recv()
+        self.rx.try_recv().map(|step| match step {
+            Step::NetworkFine if self.logged_in => Step::ServerSide,
+            step => step,
+        })
     }
 }
 
@@ -400,7 +419,11 @@ pub fn spawn(cmd: Arc<dyn Cmd>, target: SshTarget, net: Arc<dyn Net>, limits: Li
     };
     // nothing joins it: hdir can end while it waits
     std::thread::spawn(move || worker.run(&*cmd, &target));
-    Check { rx, cancel }
+    Check {
+        rx,
+        cancel,
+        logged_in: false,
+    }
 }
 
 struct Worker {

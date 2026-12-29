@@ -1292,3 +1292,6 @@ fn counting_runner(app: &mut App) -> Log2 {
 }
 
 type Log2 = Arc<Mutex<Vec<String>>>;
+
+#[path = "sftp_tests.rs"]
+mod sftp_panels;
