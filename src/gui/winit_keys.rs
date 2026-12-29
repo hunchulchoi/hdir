@@ -272,11 +272,12 @@ pub const OPTION_AS_ALT: winit::platform::macos::OptionAsAlt =
 /// hear of it with the next key only.
 ///
 /// On macOS winit hands it Option chords too, and what it keeps never comes
-/// back: it is off while Alt (the left Option) is held as well. Not while a
-/// syllable is being composed, which turning it off would drop.
+/// back: it is off while Alt (the left Option) is held as well. A syllable
+/// that is being composed then is typed first, see [`ImeGate::finished_by`].
 #[derive(Debug)]
 pub struct ImeGate {
-    composing: bool,
+    /// What is being composed.
+    made: String,
     /// What is being composed was handed over already (see
     /// [`ImeGate::held_back`]).
     given: bool,
@@ -288,7 +289,7 @@ impl Default for ImeGate {
     /// The window is made with the input method on.
     fn default() -> Self {
         Self {
-            composing: false,
+            made: String::new(),
             given: false,
             allowed: true,
         }
@@ -298,8 +299,8 @@ impl Default for ImeGate {
 impl ImeGate {
     pub fn heard(&mut self, ime: &Ime) {
         match ime {
-            Ime::Preedit(text, _) => self.composing = !text.is_empty(),
-            Ime::Commit(_) | Ime::Disabled => self.composing = false,
+            Ime::Preedit(text, _) => self.made.clone_from(text),
+            Ime::Commit(_) | Ime::Disabled => self.made.clear(),
             Ime::Enabled => {}
         }
         if matches!(ime, Ime::Enabled | Ime::Disabled) {
@@ -322,10 +323,27 @@ impl ImeGate {
         }
     }
 
+    /// The window has lost the focus: what was being composed is no longer
+    /// known. The input method commits it, or it is gone.
+    pub fn left(&mut self) {
+        self.made.clear();
+    }
+
+    /// A syllable is being composed.
+    pub fn composing(&self) -> bool {
+        !self.made.is_empty()
+    }
+
+    /// Alt goes down over a syllable that is being composed: what to type of
+    /// it, once, before the input method is switched off.
+    pub fn finished_by(&mut self, alt: bool, text: bool) -> Option<String> {
+        (alt && text && self.composing()).then(|| std::mem::take(&mut self.made))
+    }
+
     /// What to tell the window now that `alt` is held or not, and that text is
     /// typed or not; `None` when it was told that already.
     pub fn switch(&mut self, alt: bool, text: bool) -> Option<bool> {
-        let allowed = text && (!alt || self.composing);
+        let allowed = text && !alt;
         (std::mem::replace(&mut self.allowed, allowed) != allowed).then_some(allowed)
     }
 }
@@ -354,7 +372,7 @@ pub fn held_mods(state: ModifiersState, lalt: bool, ralt: bool, mac: bool) -> Gu
     }
 }
 
-/// What [`held_of`] reads of winit's `Modifiers`, which tests cannot build
+/// What [`Held`] reads of winit's `Modifiers`, which tests cannot build
 /// with a side down.
 pub trait ModifierSides {
     fn state(&self) -> ModifiersState;
@@ -374,10 +392,64 @@ impl ModifierSides for Modifiers {
     }
 }
 
-/// [`held_mods`] of what winit reports.
-pub fn held_of(m: &impl ModifierSides, mac: bool) -> GuiMods {
-    let down = |s| s == ModifiersKeyState::Pressed;
-    held_mods(m.state(), down(m.lalt_state()), down(m.ralt_state()), mac)
+/// The modifiers that are down in the window.
+#[derive(Debug, Default)]
+pub struct Held {
+    state: ModifiersState,
+    /// The sides of Alt that are down.
+    left: bool,
+    right: bool,
+    /// The left Option, or one of no known side, was down as the window got
+    /// the focus: winit has not said so, and does not say when it is let go.
+    before: bool,
+}
+
+impl Held {
+    pub fn state(&self) -> ModifiersState {
+        self.state
+    }
+
+    /// What hdir sees, see [`held_mods`].
+    pub fn mods(&self, mac: bool) -> GuiMods {
+        held_mods(self.state, self.left, self.right, mac)
+    }
+
+    /// winit reports a change.
+    pub fn changed(&mut self, m: &impl ModifierSides) {
+        let down = |s| s == ModifiersKeyState::Pressed;
+        let (left, right) = (down(m.lalt_state()), down(m.ralt_state()));
+        // the flags of a mouse event may leave the side out: it is the same
+        let untold = m.state().alt_key() && !left && !right;
+        if !(untold && self.state.alt_key()) {
+            (self.left, self.right) = (left, right);
+        }
+        self.state = m.state();
+        self.before = false;
+    }
+
+    /// The window has lost the focus: what is let go now is never reported.
+    pub fn left(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The window has the focus, with an Option of these (left, right) sides
+    /// down already or with none.
+    pub fn returned(&mut self, option: Option<(bool, bool)>) {
+        self.before = option.is_some_and(|(left, right)| left || !right);
+    }
+
+    /// `option` is what is down of it now; asked only while winit would not
+    /// tell that it is let go.
+    pub fn asked_again(&mut self, option: impl FnOnce() -> Option<(bool, bool)>) {
+        if self.before {
+            self.returned(option());
+        }
+    }
+
+    /// The input method stays out of the keys, see [`ImeGate`].
+    pub fn keeps_ime_off(&self, mac: bool) -> bool {
+        mac && (self.before || self.mods(mac).alt)
+    }
 }
 
 pub fn key_state(state: ElementState, repeat: bool) -> KeyState {
@@ -695,17 +767,53 @@ mod tests {
         assert_eq!(gate.switch(false, true), None);
     }
 
+    /// Left to it, the input method would keep the chord's key as well: the
+    /// syllable is typed as it stands, and the chord comes as a key.
     #[test]
-    fn a_syllable_being_composed_keeps_the_input_method_on_until_it_is_done() {
+    fn option_finishes_the_syllable_that_is_being_composed() {
+        let mut gate = ImeGate::default();
+        assert_eq!(gate.finished_by(true, true), None, "nothing begun");
+        gate.heard(&preedit("하"));
+        assert_eq!(gate.finished_by(false, true), None, "no Option");
+        assert_eq!(gate.finished_by(true, true).as_deref(), Some("하"));
+        assert_eq!(gate.switch(true, true), Some(false));
+        // once, and what winit says of its end adds nothing
+        assert_eq!(gate.finished_by(true, true), None);
+        gate.heard(&Ime::Disabled);
+        assert_eq!(gate.switch(false, true), Some(true), "Option is let go");
+        // an accent begun with the right Option, then the left one
+        gate.heard(&preedit("´"));
+        assert_eq!(gate.finished_by(right().alt, true), None);
+        assert_eq!(gate.finished_by(left().alt, true).as_deref(), Some("´"));
+        // where a letter is a command it was one already
+        gate.heard(&preedit("하"));
+        assert_eq!(gate.finished_by(true, false), None);
+    }
+
+    /// What becomes of it is the input method's to say, by a commit: Option
+    /// after the return must not type it late.
+    #[test]
+    fn a_syllable_left_behind_with_the_window_is_not_typed_later() {
         let mut gate = ImeGate::default();
         gate.heard(&preedit("하"));
-        // Option goes down: turning it off would drop the syllable
-        assert_eq!(gate.switch(true, true), None);
-        // committed while Option is still held: off, with no modifier change
-        gate.heard(&preedit(""));
-        gate.heard(&Ime::Commit("하".into()));
-        assert_eq!(gate.switch(true, true), Some(false));
-        assert_eq!(gate.switch(false, true), Some(true));
+        gate.left();
+        assert!(!gate.composing());
+        assert_eq!(gate.finished_by(true, true), None);
+        // one that was a command already is still not one twice
+        gate.heard(&preedit("ㅌ"));
+        assert_eq!(gate.held_back(&preedit("ㅌ"), false), Some("ㅌ"));
+        gate.left();
+        assert_eq!(gate.held_back(&Ime::Commit("ㅌ".into()), true), Some(""));
+    }
+
+    #[test]
+    fn a_syllable_that_is_cut_off_is_known_to_be_one() {
+        let mut gate = ImeGate::default();
+        assert!(!gate.composing());
+        gate.heard(&preedit("하"));
+        assert!(gate.composing());
+        assert!(gate.finished_by(true, true).is_some());
+        assert!(!gate.composing());
     }
 
     #[test]
@@ -1082,11 +1190,105 @@ mod tests {
         }
     }
 
+    const UP: ModifiersKeyState = ModifiersKeyState::Unknown;
+    const DOWN: ModifiersKeyState = ModifiersKeyState::Pressed;
+
+    /// Nothing is down.
+    struct Nothing;
+
+    impl ModifierSides for Nothing {
+        fn state(&self) -> ModifiersState {
+            ModifiersState::empty()
+        }
+        fn lalt_state(&self) -> ModifiersKeyState {
+            UP
+        }
+        fn ralt_state(&self) -> ModifiersKeyState {
+            UP
+        }
+    }
+
+    /// The flags of a mouse event may name no side.
+    #[test]
+    fn the_side_of_option_is_kept_while_it_is_not_told() {
+        let mut held = Held::default();
+        held.changed(&Sides(UP, DOWN));
+        assert!(!held.mods(true).alt, "the right one");
+        held.changed(&Sides(UP, UP));
+        assert!(!held.mods(true).alt, "the mouse moved");
+        assert!(!held.keeps_ime_off(true));
+        held.changed(&Sides(DOWN, DOWN));
+        held.changed(&Sides(UP, UP));
+        assert!(held.mods(true).alt, "both");
+        // let go: the next one is of no known side again
+        held.changed(&Nothing);
+        held.changed(&Sides(UP, UP));
+        assert!(held.mods(true).alt, "a remapper");
+        // and one side for the other
+        held.changed(&Sides(UP, DOWN));
+        held.changed(&Sides(DOWN, UP));
+        assert!(held.mods(true).alt, "left");
+        assert!(held.state().alt_key());
+    }
+
+    /// winit says nothing of a key that was down before the window had the
+    /// focus: the first letter with it would stay with the input method.
+    #[test]
+    fn an_option_down_as_the_window_comes_back_keeps_the_input_method_off() {
+        let mut held = Held::default();
+        held.returned(Some((true, false)));
+        assert!(held.keeps_ime_off(true));
+        assert!(!held.mods(true).alt, "no key list for it");
+        assert!(!held.keeps_ime_off(false), "elsewhere it is never off");
+        // still down when it is asked again, then let go: winit is silent
+        held.asked_again(|| Some((true, false)));
+        assert!(held.keeps_ime_off(true));
+        held.asked_again(|| None);
+        assert!(!held.keeps_ime_off(true));
+        // the left one is let go, the right one is still down
+        held.returned(Some((true, true)));
+        held.asked_again(|| Some((false, true)));
+        assert!(!held.keeps_ime_off(true));
+        // what winit tells counts from then on, and nobody is asked
+        for (told, off) in [(&Sides(DOWN, UP), true), (&Sides(UP, DOWN), false)] {
+            held.returned(Some((true, false)));
+            held.changed(told);
+            assert_eq!(held.keeps_ime_off(true), off);
+            held.asked_again(|| panic!("asked"));
+        }
+        // the right one types accents; none, and one of no known side
+        for (option, off) in [
+            (Some((false, true)), false),
+            (Some((true, true)), true),
+            (Some((false, false)), true),
+            (None, false),
+        ] {
+            held.left();
+            held.returned(option);
+            assert_eq!(held.keeps_ime_off(true), off, "{option:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_held_once_the_window_has_lost_the_focus() {
+        let mut held = Held::default();
+        held.changed(&Sides(DOWN, UP));
+        held.left();
+        assert_eq!(held.mods(true), GuiMods::default());
+        assert!(!held.keeps_ime_off(true) && held.state().is_empty());
+        held.returned(Some((true, false)));
+        held.left();
+        assert!(!held.keeps_ime_off(true));
+    }
+
     #[test]
     fn the_held_sides_are_read_the_right_way_round() {
         use ModifiersKeyState::{Pressed, Unknown};
-        assert!(held_of(&Sides(Pressed, Unknown), true).alt, "left");
-        assert!(!held_of(&Sides(Unknown, Pressed), true).alt, "right");
+        for (left, right, alt) in [(Pressed, Unknown, true), (Unknown, Pressed, false)] {
+            let mut held = Held::default();
+            held.changed(&Sides(left, right));
+            assert_eq!(held.mods(true).alt, alt, "{left:?} {right:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]

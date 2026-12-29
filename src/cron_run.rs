@@ -2092,6 +2092,35 @@ esac
         assert!(matches!(got, Read::Failed(_)), "{got:?}");
     }
 
+    /// One output lost on the way (`head` failed once) in any of the reads of
+    /// a write is read again: it is no empty crontab, and so no change that
+    /// another made.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_lost_once_during_a_write_is_not_taken_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        // loaded, before the backup, after it, after the cut install
+        for lost in 1..=4 {
+            let s = ShServer::new(Some(b"a\n"));
+            *s.cut.lock().unwrap() = Some(1);
+            let count = s.dir.path().join("tab.heads");
+            std::fs::write(&count, "").unwrap();
+            crate::testutil::write_script(
+                &s.dir.path().join("bin/head"),
+                &format!(
+                    "#!/bin/sh\necho x >> \"$FAKE_TAB.heads\"\n\
+                     [ $(wc -l < \"$FAKE_TAB.heads\") -eq {lost} ] && exit 1\n\
+                     PATH=/usr/bin:/bin exec head \"$@\"\n"
+                ),
+            );
+            let e = remote_put(&s, dir.path(), b"new one\nx\n", false).unwrap_err();
+            assert!(matches!(e, WriteError::Install(_)), "{lost}: {e:?}");
+            assert_eq!(s.tab().unwrap(), b"a\n", "{lost}");
+            let heads = std::fs::read_to_string(&count).unwrap().lines().count();
+            assert!(heads > lost, "{lost}: {heads}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_command_the_server_s_crontab_echoes_is_said_nowhere() {
