@@ -537,7 +537,7 @@ impl App {
     }
 
     /// Decide whether the lists show icons for the current `icons` setting.
-    /// `auto` reads Windows Terminal's settings file, so this is only for
+    /// `auto` reads the terminal's settings file, so this is only for
     /// startup (before the first draw); a reload resolves it on the
     /// background runner and carries the result.
     pub(super) fn apply_icons(&mut self) {
