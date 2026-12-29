@@ -454,9 +454,14 @@ impl App {
         self.start.settings
     }
 
+    pub(super) fn start_settings_unread(&self) -> bool {
+        self.start.settings
+    }
+
     /// The settings were read again and count as a whole.
     pub(super) fn settings_reloaded(&mut self) {
         self.start.late_restore = None;
+        self.read_setting_win();
     }
 
     /// Something of the config folder did not come (yet): it is not to be

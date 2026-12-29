@@ -433,7 +433,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `U` | 업데이트 | `Q` | 이동 없이 종료 |
 | `W` | [다시 시작](#hdir-다시-시작) | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, 대문자 `N` `S` `D` `E`는 반대로, `r` 뒤집기, `x` 기본으로 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
-| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
+| `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `o` 설정, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
@@ -904,7 +904,7 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log, settings) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
 
 - **Between the window and the files**: a window has the keys when it opens. Tab, or the arrow towards the files, goes to the file panel; there Tab, or the arrow towards the window, goes back (inside a log the arrows scroll sideways, so only Tab). While the files have the keys the frame of the window is dim and its bottom line names the way back. `q` on the files closes the window first.
 - **The key that opens it**, pressed again, closes it from the window and goes to it from the files. If the files have gone to another server meanwhile, or (Git, disk usage) out of the folder the window shows, it opens anew for where they are.
@@ -1438,6 +1438,22 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - Windows: `%APPDATA%\hdir\config.toml`
 
 잘못된 값이 있어도 hdir는 멈추지 않습니다. 해당 부분만 기본값으로 돌아가고, 상태줄에 경고가 뜹니다(F9 메뉴에서 전체 경고 보기). 메뉴에서 설정을 다시 읽거나 테마를 바꿀 수 있습니다.
+
+**설정 창**: `\` `z` `o`, F9 메뉴의 `설정`, 명령 팔레트(`settings`)로 모든 설정을 목록으로 보고 바꿉니다. 커서가 있는 설정은 아래에 설명, 파일의 키, 기본값인지 파일의 몇 번째 줄인지, 언제부터 쓰이는지가 나옵니다.
+
+- Enter로 값을 고르거나(숫자와 색은 적기) Space나 `t`로 켜고 끕니다. 고르면 바로 `config.toml`에 저장하고 설정을 다시 읽습니다. 그 설정의 줄만 바꾸고 주석과 순서는 그대로 둡니다. 목록의 `기본값으로`(숫자와 색은 비우기)는 그 줄을 지웁니다.
+- `/` 거르기(이름, 키, 설명), `e` 편집기로 열기, `r` 파일 다시 읽기, `f` 전체 화면, Esc 닫기.
+- 명령(`ide`, `terminal`, `monitor` 등)과 키·서버·확장자 표는 정해 두었는지만 보이고 편집기로 고칩니다.
+- `지금은 다름`은 이번 실행에서만 바꾼 것(`\` `z` `s`의 마우스 등)이 있다는 뜻입니다. 창에서 같은 설정을 고르면 그 값이 쓰입니다.
+- 파일을 해석할 수 없으면 틀린 줄을 알리고 아무것도 쓰지 않습니다. 켤 때 설정 파일을 읽지 못했으면 설정을 다시 읽을 때까지 저장하지 않습니다. 창이 보여 준 뒤에 같은 설정이 파일에서 바뀌었으면 쓰지 않고 다시 보여 줍니다.
+
+**Settings window**: `\` `z` `o`, the F9 menu entry `Settings` or the command palette (`settings`) lists every setting. Below the list: what the one under the cursor is about, its key, whether it is the default or on which line of the file it is, and from when a change counts.
+
+- Enter picks a value (numbers and colours are typed), Space or `t` turns on and off. It is saved in `config.toml` at once and the config is read again. Only the line of that setting changes; comments and order stay. `Back to the default` (for numbers and colours: leave it empty) takes the line out.
+- `/` filters (name, key, description), `e` opens the editor, `r` reads the file again, `f` full screen, Esc closes.
+- Commands (`ide`, `terminal`, `monitor`, …) and the tables of keys, servers and extensions only show whether they are set; change them in the editor.
+- `Now it is another` means that something was changed for this run only (the mouse by `\` `z` `s`, for one). Picking the same setting in the window ends that.
+- A file that cannot be parsed is not written; the window names the line. If the config file could not be read at the start, nothing is saved until the config is reloaded. If the same setting was changed in the file after the window showed it, it is not written but shown again.
 
 **설정 파일 편집**: F9 메뉴의 `설정 파일 편집`, 리더 키 `\` `z` `e`, 명령 팔레트(`edit_config`)로 `config.toml`을 F4와 같은 편집기(`$VISUAL`, `$EDITOR`)에서 엽니다. 원격 패널이나 압축 파일 안에서도 항상 이 컴퓨터의 파일입니다. 파일이 없으면 편집기를 실행하기 직전에 주석으로 된 예시를 담아 새로 만들고(폴더도 만들며, Linux·macOS에서는 0600) 상태줄에 `설정 파일을 새로 만들었습니다: <경로>`를 보입니다. 편집기가 실행되지 않으면 만들지 않습니다. 이미 있는 파일은 심볼릭 링크이거나 읽을 수 없어도 덮어쓰거나 다시 만들지 않습니다. 편집기를 닫으면 설정을 다시 읽습니다. 파일에 오류가 있으면 지금 설정을 그대로 쓰고 오류가 난 줄을 알려 줍니다(설정 경고 보기). 기본 직접 키는 없고 `[keys.bind]`의 `edit_config`로 묶을 수 있습니다.
 
