@@ -640,10 +640,10 @@ impl App {
         paths: &[PathBuf],
     ) -> Option<tasks::SelectionBack> {
         let p = &mut self.panels[panel];
-        let list = p.is_list();
+        let (list, by) = (p.is_list(), p.names());
         let mut names: Vec<OsString> = paths
             .iter()
-            .filter_map(|q| crate::panel::selection_key(list, &at.1, q))
+            .filter_map(|q| crate::panel::selection_key(by, &at.1, q))
             .filter(|k| p.selected.remove(k))
             .collect();
         if list {

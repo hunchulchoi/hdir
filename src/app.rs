@@ -321,6 +321,8 @@ pub enum PendingAction {
     },
     /// Alt+F7, first question: the name pattern.
     FindName,
+    /// The name to find on the whole computer.
+    FindComputer,
     /// Ctrl+G: the path to go to.
     GoToPath,
     /// A number or a colour for the settings window.
@@ -1802,8 +1804,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if here {
         return match action {
             Move | Mkdir | NewFile | Rename | Delete | DeletePermanent | Edit | MultiRename
-            | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
-            | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
+            | CompareDirs | CompareFiles | FindFiles | FindComputer | Undo | TrashView | Pack
+            | ToggleExec | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
             | Locations | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2
             | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
@@ -2610,6 +2612,8 @@ pub struct App {
     pub tree_device: TreeDevice,
     /// The properties popup (Alt+I) and its reader.
     pub props: crate::props::Props,
+    /// The index of names the system keeps.
+    index_env: crate::name_index::Env,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -3250,6 +3254,7 @@ impl App {
             server_walkers_live: Arc::default(),
             tree_device: Arc::new(crate::search::device_of),
             props: crate::props::Props::new(),
+            index_env: crate::name_index::Env::system(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,

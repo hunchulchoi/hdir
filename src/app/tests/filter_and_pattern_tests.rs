@@ -817,6 +817,7 @@ fn refresh_removing_file_closes_open_completion_and_works_on_remote_archive_list
             query: "foo".into(),
             capped: false,
             back_focus: None,
+            whole: false,
         }),
         vec![crate::panel::Entry {
             name: "sub/list_hit.rs".into(),
