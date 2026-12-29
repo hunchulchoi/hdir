@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseEventKind,
 };
 
 use ratatui::Frame;
@@ -144,10 +144,12 @@ pub fn fkey_slots(actions: &[Option<Action>]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Events that are not a key to act on: releases and keys that only change
-/// state (a modifier, a lock, a media key).
+/// Events that are not a key to act on: releases, keys that only change
+/// state (a modifier, a lock, a media key), and a pointer that only moves
+/// (the console of Windows tells of it).
 pub fn is_noise(ev: &Event) -> bool {
     match ev {
+        Event::Mouse(m) => m.kind == MouseEventKind::Moved,
         Event::Key(k) => k.kind == KeyEventKind::Release || is_state_key(k.code),
         _ => false,
     }

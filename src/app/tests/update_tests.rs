@@ -9,6 +9,9 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "offline_offer_tests.rs"]
+mod offline_offer;
+
 const BREW: &str = "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir";
 const PLAIN: &str = "/usr/local/bin/hdir";
 

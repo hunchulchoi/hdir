@@ -9,14 +9,14 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::KeyboardMode;
 
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -158,8 +158,11 @@ static SCREEN_HELD: AtomicBool = AtomicBool::new(false);
 /// The escape sequences of a restore, for a terminal whose settings are not
 /// hdir's to change any more (see `ttyguard`).
 #[cfg(unix)]
-fn hand_back_bytes(pushed: bool) -> io::Result<Vec<u8>> {
+fn hand_back_bytes(pushed: bool, mouse: bool) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    if mouse {
+        out.extend(MOUSE_END);
+    }
     write_pop(&mut out, pushed)?;
     write_ansi(&mut out, LeaveAlternateScreen)?;
     write_ansi(&mut out, Show)?;
@@ -174,18 +177,19 @@ pub(crate) fn hand_back() -> Option<Vec<u8>> {
         return None;
     }
     let id = PICTURE.swap(0, Ordering::SeqCst);
-    orphan_bytes(id, KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+    let pushed = KEYS_PUSHED.swap(false, Ordering::SeqCst);
+    orphan_bytes(id, pushed, MOUSE_ON.swap(false, Ordering::SeqCst)).ok()
 }
 
 /// What [`hand_back`] writes: the Kitty picture `id` (0: none) goes, then the
 /// screen is restored.
 #[cfg(unix)]
-fn orphan_bytes(id: u32, pushed: bool) -> io::Result<Vec<u8>> {
+fn orphan_bytes(id: u32, pushed: bool, mouse: bool) -> io::Result<Vec<u8>> {
     // what was being written may be cut inside a picture's command, the
     // screen held for it: both are ended first
     let mut out = b"\x1b\\\x1b[?2026l".to_vec();
     out.extend(picture_goodbye(id).unwrap_or_default());
-    out.extend(hand_back_bytes(pushed)?);
+    out.extend(hand_back_bytes(pushed, mouse)?);
     Ok(out)
 }
 
@@ -442,6 +446,9 @@ unsafe extern "system" fn on_ctrl(event: u32) -> windows_sys::core::BOOL {
 trait TermOps {
     fn enable_raw(&mut self) -> io::Result<()>;
     fn disable_raw(&mut self) -> io::Result<()>;
+    /// Give the mouse back (only if it was asked for), while what it still
+    /// sends can be read: see [`drop_late_mouse`].
+    fn stop_mouse(&mut self) -> io::Result<()>;
     /// Enter the alternate screen and hide the cursor.
     fn enter_screen(&mut self) -> io::Result<()>;
     /// Leave the alternate screen and show the cursor.
@@ -544,6 +551,84 @@ fn switch_paste(out: &mut impl io::Write, state: &AtomicBool, on: bool) -> io::R
     Ok(())
 }
 
+/// Asks a terminal for presses, drags and the wheel, not for every move of
+/// the pointer, with cells of any number (`1006`).
+const MOUSE_ASK: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+/// Takes that back.
+const MOUSE_END: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+/// The terminal tells hdir of its mouse now.
+static MOUSE_ON: AtomicBool = AtomicBool::new(false);
+/// When the mouse was last heard of, for [`drop_late_mouse`].
+static MOUSE_CAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Ask the terminal for its mouse, or give it back; nothing is written when
+/// it is so already.
+pub fn set_mouse(on: bool) -> io::Result<()> {
+    if !cfg!(windows) {
+        return switch_mouse(&mut io::stdout(), &MOUSE_ON, on);
+    }
+    // the console has no such codes for the program in it, but a mode
+    if MOUSE_ON.load(Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    if on {
+        // (one that failed changed nothing: it is tried again)
+        execute!(io::stdout(), EnableMouseCapture)?;
+        MOUSE_ON.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    MOUSE_ON.store(false, Ordering::SeqCst);
+    execute!(io::stdout(), DisableMouseCapture)
+}
+
+/// [`set_mouse`] on `out`; `state` is what the terminal was last told.
+fn switch_mouse(out: &mut impl io::Write, state: &AtomicBool, on: bool) -> io::Result<()> {
+    // (before the write: a part of it may get through)
+    if state.swap(on, Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    out.write_all(if on { MOUSE_ASK } else { MOUSE_END })?;
+    out.flush()
+}
+
+/// The mouse was heard of.
+pub fn mouse_came() {
+    *MOUSE_CAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// What the mouse did until the terminal had read that it is given back is
+/// still on its way: the shell or the program that comes next would take it
+/// for typed text. `wait`: for how long nothing more is to come; `most`: all
+/// of it takes hardly longer than that.
+fn drop_late_mouse(
+    wait: Duration,
+    most: Duration,
+    poll: &mut dyn FnMut(Duration) -> io::Result<bool>,
+    read: &mut dyn FnMut() -> io::Result<Event>,
+) {
+    /// (a terminal that goes on sending does not hold hdir up)
+    const MOST: usize = 256;
+    let start = Instant::now();
+    for _ in 0..MOST {
+        // (`read` does not wait: `poll` has the whole event)
+        if !matches!(poll(wait), Ok(true)) || !matches!(read(), Ok(Event::Mouse(_))) {
+            break;
+        }
+        if start.elapsed() > most {
+            break;
+        }
+    }
+}
+
+/// How long to wait for what the mouse, last heard of `ago`, may still send:
+/// a wheel goes on turning for a while. `None`: nothing is to come, and what
+/// was typed ahead is left alone. `far`: the terminal is on another computer.
+fn late_mouse_wait(ago: Option<Duration>, far: bool) -> Option<Duration> {
+    let lately = ago.is_some_and(|ago| ago < Duration::from_secs(1));
+    lately.then(|| Duration::from_millis(if far { 200 } else { 40 }))
+}
+
 /// The real terminal on stdout.
 struct CrosstermOps;
 
@@ -556,6 +641,23 @@ impl TermOps for CrosstermOps {
     }
     fn disable_raw(&mut self) -> io::Result<()> {
         disable_raw_mode()
+    }
+    fn stop_mouse(&mut self) -> io::Result<()> {
+        if !MOUSE_ON.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let stopped = set_mouse(false);
+        let came = MOUSE_CAME.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let ago = came.map(|at| at.elapsed());
+        // (a console's records are no text)
+        if !cfg!(windows)
+            && let Some(wait) = late_mouse_wait(ago, TermEnv::from_env().ssh)
+        {
+            let most = Duration::from_secs(1);
+            let mut poll = |wait| crate::ttyguard::poll(|| crossterm::event::poll(wait));
+            drop_late_mouse(wait, most, &mut poll, &mut crossterm::event::read);
+        }
+        stopped
     }
     fn enter_screen(&mut self) -> io::Result<()> {
         // before the write: a part of it may get through
@@ -612,6 +714,9 @@ fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
     if ops.handed_over() {
         return Ok(());
     }
+    // in raw mode: what comes late is not to be echoed, and the console of
+    // Windows goes back to the mode it had
+    let _ = ops.stop_mouse();
     // before leaving the alternate screen: each screen has its own key mode
     let _ = ops.pop_keys();
     let _ = ops.disable_raw();
@@ -1288,6 +1393,9 @@ mod tests {
         fn disable_raw(&mut self) -> io::Result<()> {
             self.step("disable_raw")
         }
+        fn stop_mouse(&mut self) -> io::Result<()> {
+            self.step("stop_mouse")
+        }
         fn enter_screen(&mut self) -> io::Result<()> {
             self.step("enter_screen")
         }
@@ -1380,6 +1488,7 @@ mod tests {
             [
                 "enable_raw",
                 "enter_screen",
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1400,6 +1509,7 @@ mod tests {
                 "enter_screen",
                 "push_keys",
                 "catch_signals",
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1412,7 +1522,10 @@ mod tests {
     fn restore_ignores_raw_failure_and_still_leaves_screen() {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+        assert_eq!(
+            *log.borrow(),
+            ["stop_mouse", "pop_keys", "disable_raw", "leave_screen"]
+        );
     }
 
     #[test]
@@ -1557,6 +1670,7 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1583,6 +1697,7 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1739,6 +1854,7 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1747,6 +1863,7 @@ mod tests {
                 "enter_screen",
                 "push_keys",
                 "clear_all",
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen"
@@ -1781,7 +1898,108 @@ mod tests {
     fn a_failed_pop_does_not_stop_the_restore() {
         let (mut ops, log) = Fake::new(Some("pop_keys"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+        assert_eq!(
+            *log.borrow(),
+            ["stop_mouse", "pop_keys", "disable_raw", "leave_screen"]
+        );
+    }
+
+    #[test]
+    fn the_mouse_is_asked_for_once_and_given_back_once() {
+        let state = AtomicBool::new(false);
+        let mut out = Vec::new();
+        switch_mouse(&mut out, &state, false).unwrap();
+        assert!(out.is_empty());
+        switch_mouse(&mut out, &state, true).unwrap();
+        switch_mouse(&mut out, &state, true).unwrap();
+        assert_eq!(out, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        out.clear();
+        switch_mouse(&mut out, &state, false).unwrap();
+        switch_mouse(&mut out, &state, false).unwrap();
+        assert_eq!(out, b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+        // what could not be written whole is still taken back
+        let full = &mut [0u8; 4][..];
+        assert!(switch_mouse(&mut { full }, &state, true).is_err());
+        assert!(state.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_mouse_that_cannot_be_given_back_does_not_stop_the_restore() {
+        let (mut ops, log) = Fake::new(Some("stop_mouse"));
+        assert!(restore_with(&mut ops).is_ok());
+        assert_eq!(log.borrow().last(), Some(&"leave_screen"));
+    }
+
+    #[test]
+    fn what_the_mouse_did_last_is_no_text_for_the_shell() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
+        let mouse = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        let key = Event::Key(KeyEvent::from(KeyCode::Char('l')));
+        // how many of `events` are read, and how often is waited
+        let run = |events: Vec<Event>| {
+            let left = std::cell::RefCell::new(events);
+            let mut waits = 0;
+            drop_late_mouse(
+                Duration::from_millis(7),
+                Duration::from_secs(60),
+                &mut |wait| {
+                    assert_eq!(wait, Duration::from_millis(7));
+                    waits += 1;
+                    Ok(!left.borrow().is_empty())
+                },
+                &mut || Ok(left.borrow_mut().remove(0)),
+            );
+            (left.into_inner().len(), waits)
+        };
+        assert_eq!(run(vec![]), (0, 1));
+        assert_eq!(run(vec![mouse.clone(); 3]), (0, 4));
+        // a key ends it: what is typed after that is for what comes next
+        assert_eq!(run(vec![mouse.clone(), key.clone(), key]), (1, 2));
+        // one that never ends is left
+        assert_eq!(run(vec![mouse.clone(); 1000]).0, 744);
+        let mut dead = |_| Err(io::Error::other("gone"));
+        let most = Duration::from_secs(60);
+        drop_late_mouse(Duration::ZERO, most, &mut dead, &mut || unreachable!());
+        // nor is one waited for that sends slowly
+        let mut read = 0;
+        drop_late_mouse(
+            Duration::ZERO,
+            Duration::from_millis(1),
+            &mut |_| {
+                std::thread::sleep(Duration::from_millis(3));
+                Ok(true)
+            },
+            &mut || {
+                read += 1;
+                Ok(mouse.clone())
+            },
+        );
+        assert_eq!(read, 1);
+    }
+
+    #[test]
+    fn only_a_mouse_just_used_is_waited_for() {
+        let ms = Duration::from_millis;
+        assert_eq!(late_mouse_wait(None, false), None);
+        assert_eq!(late_mouse_wait(Some(ms(1000)), true), None);
+        assert_eq!(late_mouse_wait(Some(ms(999)), false), Some(ms(40)));
+        assert_eq!(late_mouse_wait(Some(ms(0)), true), Some(ms(200)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_left_to_itself_gets_its_mouse_back() {
+        let end = String::from_utf8(MOUSE_END.to_vec()).unwrap();
+        for mouse in [false, true] {
+            let out = orphan_bytes(0, false, mouse).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.contains(&end), mouse, "{out:?}");
+        }
     }
 
     #[test]
@@ -1884,6 +2102,7 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "stop_mouse",
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
@@ -1902,12 +2121,21 @@ mod tests {
     fn only_the_final_restore_gives_the_signals_back() {
         let (mut ops, log) = Fake::new(None);
         restore_with(&mut ops).unwrap();
-        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+        assert_eq!(
+            *log.borrow(),
+            ["stop_mouse", "pop_keys", "disable_raw", "leave_screen"]
+        );
         let (mut ops, log) = Fake::new(None);
         restore_final_with(&mut ops).unwrap();
         assert_eq!(
             *log.borrow(),
-            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
+            [
+                "stop_mouse",
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "release_signals"
+            ]
         );
     }
 
@@ -2082,6 +2310,9 @@ mod tests {
             fn disable_raw(&mut self) -> io::Result<()> {
                 Ok(())
             }
+            fn stop_mouse(&mut self) -> io::Result<()> {
+                Ok(())
+            }
             fn enter_screen(&mut self) -> io::Result<()> {
                 Ok(())
             }
@@ -2227,7 +2458,7 @@ mod picture_tests {
     #[test]
     fn the_hand_back_ends_an_unfinished_command_first() {
         for id in [0, 7] {
-            let out = super::orphan_bytes(id, false).unwrap();
+            let out = super::orphan_bytes(id, false, false).unwrap();
             let start = b"\x1b\\\x1b[?2026l";
             assert!(
                 out.starts_with(start),

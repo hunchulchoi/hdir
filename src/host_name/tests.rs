@@ -61,6 +61,7 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
     let view = View {
         columns: [&d, &d],
         third: None,
+        clear: Default::default(),
         favorites: None,
         panels: [p, p],
         active: 0,

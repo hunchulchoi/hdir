@@ -21,8 +21,12 @@ pub enum Cmd {
     Action(Action),
     /// Order the active panel by this key (again on the same key: reversed).
     Sort(SortKey),
+    /// Order the active panel by this key, the other way round.
+    SortDown(SortKey),
     /// Reverse the active panel's order.
     SortReverse,
+    /// Back to the order a panel starts with.
+    SortDefault,
     /// Press the F key with this number in a pane whose F keys are its own
     /// (Docker, services): `"f4"` in the config.
     Key(u8),
@@ -37,7 +41,11 @@ impl Cmd {
         match self {
             Cmd::Key(n) => Some(KeyCode::F(n)),
             Cmd::Letter(c) => Some(KeyCode::Char(c)),
-            Cmd::Action(_) | Cmd::Sort(_) | Cmd::SortReverse => None,
+            Cmd::Action(_)
+            | Cmd::Sort(_)
+            | Cmd::SortDown(_)
+            | Cmd::SortReverse
+            | Cmd::SortDefault => None,
         }
     }
 }
@@ -236,7 +244,8 @@ pub const DEFAULT_KEYS: [char; 2] = ['\\', '₩'];
 
 impl Cmd {
     /// The snake_case name `config.toml` uses: an action's own name, or
-    /// `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`.
+    /// `sort_name`, `sort_ext`, `sort_size`, `sort_date` (each also with
+    /// `_reversed`), `sort_reverse`, `sort_default`.
     pub fn name(&self) -> String {
         match self {
             Cmd::Action(a) => a.name(),
@@ -244,7 +253,9 @@ impl Cmd {
             Cmd::Sort(SortKey::Ext) => "sort_ext".into(),
             Cmd::Sort(SortKey::Size) => "sort_size".into(),
             Cmd::Sort(SortKey::Time) => "sort_date".into(),
+            Cmd::SortDown(key) => format!("{}_reversed", Cmd::Sort(*key).name()),
             Cmd::SortReverse => "sort_reverse".into(),
+            Cmd::SortDefault => "sort_default".into(),
             Cmd::Key(n) => format!("f{n}"),
             Cmd::Letter(c) => format!("key_{c}"),
         }
@@ -257,6 +268,13 @@ impl Cmd {
             "sort_size" => Some(Cmd::Sort(SortKey::Size)),
             "sort_date" => Some(Cmd::Sort(SortKey::Time)),
             "sort_reverse" => Some(Cmd::SortReverse),
+            "sort_default" => Some(Cmd::SortDefault),
+            _ if s.starts_with("sort_") && s.ends_with("_reversed") => {
+                match Cmd::from_name(s.strip_suffix("_reversed")?) {
+                    Some(Cmd::Sort(key)) => Some(Cmd::SortDown(key)),
+                    _ => None,
+                }
+            }
             _ if s.starts_with("key_") => {
                 let mut letter = s["key_".len()..].chars();
                 match (letter.next(), letter.next()) {
@@ -276,7 +294,9 @@ impl Cmd {
         match self {
             Cmd::Action(a) => crate::screen::action_label(*a).to_string(),
             Cmd::Sort(k) => k.label().to_string(),
+            Cmd::SortDown(k) => crate::tr!("{} 반대로", "{} reversed", k.label()),
             Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
+            Cmd::SortDefault => t("기본으로", "Default").to_string(),
             Cmd::Key(n) => format!("F{n}"),
             Cmd::Letter(c) => c.to_string(),
         }
@@ -736,6 +756,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::PreviewFull => ("미리보기 전체 화면", "Full preview"),
         A::ThirdColumn => ("정보 열", "Info column"),
         A::PanelCount => ("패널 수", "One or two panels"),
+        A::ToggleMouse => ("마우스", "Mouse"),
         A::CycleColumns => ("열 전환", "Columns"),
         A::Reload => ("새로 고침", "Reload"),
         A::ToggleHidden => ("숨김 파일", "Hidden files"),
@@ -888,6 +909,11 @@ fn panel_menu() -> Group {
                 cmd('d', Cmd::Sort(SortKey::Time)),
                 cmd('e', Cmd::Sort(SortKey::Ext)),
                 cmd('r', Cmd::SortReverse),
+                cmd('N', Cmd::SortDown(SortKey::Name)),
+                cmd('S', Cmd::SortDown(SortKey::Size)),
+                cmd('D', Cmd::SortDown(SortKey::Time)),
+                cmd('E', Cmd::SortDown(SortKey::Ext)),
+                cmd('x', Cmd::SortDefault),
             ],
         ),
         group(
@@ -917,6 +943,7 @@ fn panel_menu() -> Group {
                 act('h', A::ToggleHidden),
                 act('r', A::Reload),
                 act('m', A::ToggleMode),
+                act('s', A::ToggleMouse),
                 act('e', A::EditConfig),
                 act('?', A::Readme),
             ],
@@ -1405,6 +1432,11 @@ impl Leader {
         self.spoken(path)
     }
 
+    /// [`path_text`](Self::path_text) for any command.
+    pub fn cmd_text(&self, ctx: Context, cmd: Cmd) -> Option<String> {
+        self.spoken(self.menu_for(ctx)?.path_to(cmd)?)
+    }
+
     /// The leader key and the path under it that press the F key `n` in the
     /// pane of `ctx`, for a terminal that does not send it. Without blanks
     /// (`\4`): it stands in a line of keys with blanks between them.
@@ -1427,7 +1459,12 @@ impl Leader {
     /// `action` opens a choice of, where it has one (sorting: `s`).
     fn submenu_text(&self, ctx: Context, action: Action) -> Option<String> {
         let only: fn(&Cmd) -> bool = match action {
-            Action::Sort => |c: &Cmd| matches!(c, Cmd::Sort(_) | Cmd::SortReverse),
+            Action::Sort => |c: &Cmd| {
+                matches!(
+                    c,
+                    Cmd::Sort(_) | Cmd::SortDown(_) | Cmd::SortReverse | Cmd::SortDefault
+                )
+            },
             _ => return None,
         };
         let path = self.menu_for(ctx)?.group_path(only)?;
@@ -2480,6 +2517,11 @@ mod tests {
             run("sd", Cmd::Sort(SortKey::Time)),
             run("se", Cmd::Sort(SortKey::Ext)),
             run("sr", Cmd::SortReverse),
+            run("sN", Cmd::SortDown(SortKey::Name)),
+            run("sS", Cmd::SortDown(SortKey::Size)),
+            run("sD", Cmd::SortDown(SortKey::Time)),
+            run("sE", Cmd::SortDown(SortKey::Ext)),
+            run("sx", Cmd::SortDefault),
             sub("V"),
             act("Va", A::SelectAll),
             act("V+", A::SelectPattern),
@@ -2497,6 +2539,7 @@ mod tests {
             act("zh", A::ToggleHidden),
             act("zr", A::Reload),
             act("zm", A::ToggleMode),
+            act("zs", A::ToggleMouse),
             act("ze", A::EditConfig),
             act("z?", A::Readme),
             sub("g"),
@@ -2597,6 +2640,11 @@ mod tests {
             "sd -",
             "se -",
             "sr -",
+            "sN -",
+            "sS -",
+            "sD -",
+            "sE -",
+            "sx -",
             "V 선택|Select > 선택|Select",
             "Va 전체 선택|Select all",
             "V+ 패턴 선택|Select by pattern",
@@ -2614,6 +2662,7 @@ mod tests {
             "zh 숨김 파일|Hidden files",
             "zr 새로 고침|Reload",
             "zm 모드 전환|Mode",
+            "zs 마우스|Mouse",
             "ze 설정 파일 편집|Edit config file",
             "z? 설명서 (README)|Manual (README)",
             "g 이동|Go > 이동|Go",

@@ -127,6 +127,7 @@ pub mod ndjson;
 #[cfg(all(test, unix))]
 mod needs_root;
 pub mod nerdfont;
+pub mod net_fails;
 pub mod netcheck;
 pub mod netinfo;
 pub mod netinfo_view;
@@ -206,6 +207,7 @@ pub mod sudoedit;
 pub mod sysmon;
 pub mod tasks;
 pub mod term;
+pub mod term_mouse;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;

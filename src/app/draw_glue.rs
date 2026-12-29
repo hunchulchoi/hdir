@@ -124,6 +124,7 @@ impl App {
         };
         let update_mark = self.update_mark();
         let favorites = self.favorites.marks();
+        let (clear_filter, clear_sort) = self.clear_keys();
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -164,6 +165,10 @@ impl App {
                 self.settings.columns.get(self.panels[1].col_set),
             ],
             favorites: Some(&favorites),
+            clear: ui::ClearKeys {
+                filter: clear_filter.as_deref(),
+                sort: clear_sort.as_deref(),
+            },
             third: (third_w > 0).then_some(ui::ThirdView {
                 width: third_w,
                 commands_only: quick || self.third_remote(),

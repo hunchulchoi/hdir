@@ -356,11 +356,16 @@ impl App {
             self.purge_ready = Some(ready.max(now_ms.saturating_add(dialog::SETTLE_MS)));
             return;
         }
-        if let PendingAction::NewVersion(new) = act
-            && !new.takes(&key, now_ms, burst)
+        let unasked = match act {
+            PendingAction::NewVersion(new) => Some((&mut new.guard, update_glue::LETTERS)),
+            PendingAction::OfflineMode(guard) => Some((guard, offline_offer_glue::LETTERS)),
+            _ => None,
+        };
+        if let Some((guard, letters)) = unasked
+            && !guard.takes(&key, now_ms, burst, letters)
         {
             // (what is only typed on needs no word)
-            if !burst && update_glue::NewVersion::answers(&key) {
+            if !burst && update_glue::Unasked::answers(&key, letters) {
                 self.status = Some(just_came());
             }
             return;
@@ -1118,6 +1123,7 @@ impl App {
                 }
             }
             (PendingAction::NewVersion(new), result) => self.answer_new_version(new, &result),
+            (PendingAction::OfflineMode(_), result) => self.answer_offline_mode(&result),
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
             (PendingAction::ExtractLarge, result) => {
