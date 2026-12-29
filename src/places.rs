@@ -1037,8 +1037,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_verbatim_spelling_is_the_same_folder() {
-        assert!(under(&[r"\\?\C:\a"]).holds(Path::new(r"C:\a\b")));
-        assert!(under(&[r"C:\a"]).holds(Path::new(r"\\?\C:\a\b")));
+        // (as the app builds it: with the rule of this system)
+        let under = |folder: &str| Under::new(&[PathBuf::from(folder)]);
+        assert!(under(r"\\?\C:\a").holds(Path::new(r"C:\a\b")));
+        assert!(under(r"C:\a").holds(Path::new(r"\\?\C:\a\b")));
     }
 
     #[test]

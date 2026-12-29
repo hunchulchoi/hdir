@@ -365,7 +365,7 @@ fn downloads() -> (TempDir, PathBuf) {
     fs::create_dir_all(part.join("keep")).unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
     for d in [part.join("keep"), part.clone()] {
-        fs::File::open(&d).unwrap().set_modified(old).unwrap();
+        crate::platform::set_dir_modified(&d, old).unwrap();
     }
     (downloads, part)
 }
@@ -445,7 +445,7 @@ fn shift_f8_in_the_cleanup_window_warns_and_takes_them_out() {
 }
 
 #[test]
-fn cleanup_and_sudo_questions_are_as_before_without_a_favorite_in_them() {
+fn the_cleanup_question_is_as_before_without_a_favorite_in_it() {
     let (downloads, _part) = downloads();
     let ask = |e: &mut Env| {
         open_cleanup(&mut e.app, &downloads);
@@ -457,7 +457,11 @@ fn cleanup_and_sudo_questions_are_as_before_without_a_favorite_in_them() {
     e.favorite("bdir", None);
     assert_eq!(ask(&mut e), plain);
     assert!(matches!(plain, Dialog::Confirm { danger: false, .. }));
+}
 
+#[cfg(unix)]
+#[test]
+fn the_sudo_question_is_as_before_without_a_favorite_in_it() {
     let mut plain = env();
     offer_sudo(&mut plain);
     let mut e = env();
@@ -548,9 +552,11 @@ fn a_missing_favorite_in_a_folder_the_trash_refused_stays() {
 #[test]
 fn a_cancelled_delete_takes_out_only_what_it_had_done() {
     use std::sync::atomic::AtomicBool;
+    // Cancelled while adir-2 is at hand: Windows removes a folder in one
+    // call, so that one may still go. bdir is never started on any system.
     let mut e = env();
     e.favorite("adir/sub", None);
-    e.favorite("adir-2/gone already", None);
+    e.favorite("bdir/gone already", None);
     e.save();
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -576,7 +582,7 @@ fn a_cancelled_delete_takes_out_only_what_it_had_done() {
     wait_until("the second item", || entered.load(Ordering::SeqCst));
     press(&mut e.app, KeyCode::Esc);
     release.store(true, Ordering::SeqCst);
-    let left = e.at(&["adir-2/gone already"]);
+    let left = e.at(&["bdir/gone already"]);
     until(&mut e.app, &left);
     done(&mut e.app);
     assert!(e.root.join("bdir").is_dir(), "never started");
@@ -650,8 +656,10 @@ fn an_answer_under_a_dialog_redraws_the_list_afterwards() {
 }
 
 /// A terminal whose command ends with this code.
+#[cfg(unix)]
 struct SudoRan(i32);
 
+#[cfg(unix)]
 impl crate::launcher::Launcher for SudoRan {
     fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
         unreachable!("it uses run_shell_env")
@@ -672,6 +680,7 @@ impl crate::launcher::Launcher for SudoRan {
 }
 
 /// The question of a sudo delete of adir and bdir.
+#[cfg(unix)]
 fn offer_sudo(e: &mut Env) {
     use crate::fs_ops::{OpOutcome, OpReport};
     use crate::permdel::{FileId, Kind, Record, Target};
@@ -705,6 +714,8 @@ fn offer_sudo(e: &mut Env) {
     e.app.tick();
 }
 
+// (Windows has no sudo delete)
+#[cfg(unix)]
 #[test]
 fn a_sudo_delete_warns_and_takes_out_only_what_it_deleted() {
     let mut e = env();
