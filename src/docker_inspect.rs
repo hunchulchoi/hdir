@@ -57,8 +57,9 @@ pub fn parse(out: &[u8]) -> Result<Node, String> {
 }
 
 /// The object with its secrets behind [`Node::Hidden`]: every value of the
-/// environment, as the `.env` views hide every value, and the values of the
-/// words of a command that name a password or the like.
+/// environment, as the `.env` views hide every value, the values of the words
+/// of a command, the labels and the options of the log driver that name a
+/// password or the like, and the logins in addresses.
 pub fn mask(c: Node) -> Node {
     match c {
         Node::Map(m) => Node::Map(
@@ -67,6 +68,15 @@ pub fn mask(c: Node) -> Node {
                     let v = match (key.as_str(), v) {
                         ("Env", Node::List(l)) => Node::List(l.into_iter().map(entry).collect()),
                         ("Cmd" | "Args" | "Entrypoint" | "CreateCommand" | "Test", v) => command(v),
+                        ("Labels", Node::Map(m)) => named(m),
+                        ("LogConfig", Node::Map(m)) => Node::Map(
+                            m.into_iter()
+                                .map(|(key, v)| match v {
+                                    Node::Map(options) => (key, named(options)),
+                                    v => (key, v),
+                                })
+                                .collect(),
+                        ),
                         (_, v) => mask(v),
                     };
                     (key, v)
@@ -74,6 +84,10 @@ pub fn mask(c: Node) -> Node {
                 .collect(),
         ),
         Node::List(l) => Node::List(l.into_iter().map(mask).collect()),
+        Node::Str(s) => match masked_urls(&s) {
+            Some(masked) => hidden(masked, Node::Str(s)),
+            None => Node::Str(s),
+        },
         other => other,
     }
 }
@@ -189,17 +203,85 @@ fn masked_word(word: &str, before: &mut Before) -> Option<String> {
                 }
                 out.push_str(blank);
             }
-            None => out.push_str(piece),
+            None => match masked_urls(part) {
+                Some(masked) => {
+                    found = true;
+                    out.push_str(&masked);
+                    out.push_str(blank);
+                }
+                None => out.push_str(piece),
+            },
         }
     }
     found.then_some(out)
+}
+
+/// `text` with the logins in its addresses masked (`None`: it has none):
+/// the password of `scheme://user:password@host`, and what stands before
+/// the `@` of a web address (a token).
+fn masked_urls(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut from = 0;
+    while let Some(i) = text[from..].find("://") {
+        let web = text[..from + i].ends_with("http") || text[..from + i].ends_with("https");
+        from += i + 3;
+        let Some(login) = login_of(&text[from..]) else {
+            continue;
+        };
+        let user = match login.split_once(':') {
+            Some((_, "")) => continue,
+            Some((user, _)) => user.len() + 1,
+            None if web => 0,
+            None => continue,
+        };
+        out.push_str(&text[shown..from + user]);
+        out.push_str(MASK);
+        shown = from + login.len();
+        from = shown;
+    }
+    (shown > 0).then(|| out + &text[shown..])
+}
+
+/// What stands before the `@` of an address (`after`: from its `://` on).
+fn login_of(after: &str) -> Option<&str> {
+    let blank = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>');
+    // (a login is not long: many addresses in one long word stay cheap)
+    let most = after.char_indices().take(1024);
+    let end = most
+        .take_while(|&(_, c)| !blank(c))
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let word = &after[..end];
+    let host = &word[..word.find(['/', '?', '#']).unwrap_or(end)];
+    let at = host.rfind('@').or_else(|| {
+        // a password may hold a `/`; what follows the `:` of a host is a port
+        let (user, rest) = host.split_once(':')?;
+        let port = rest.bytes().all(|b| b.is_ascii_digit());
+        (!port && !user.starts_with('['))
+            .then(|| word.rfind('@'))
+            .flatten()
+    })?;
+    Some(&word[..at]).filter(|l| !l.is_empty())
+}
+
+/// The values of labels or options: hidden where the name says so.
+fn named(m: Vec<(String, Node)>) -> Node {
+    let value = |(key, v): (String, Node)| {
+        let v = match v {
+            Node::Str(s) if !s.is_empty() && secret_name(&key) => hidden(MASK.into(), Node::Str(s)),
+            v => mask(v),
+        };
+        (key, v)
+    };
+    Node::Map(m.into_iter().map(value).collect())
 }
 
 /// The lines above the whole object.
 pub fn summary(c: &Node) -> Vec<Spans> {
     let config = c.get("Config");
     let under = |key: &str| config.and_then(|c| c.get(key));
-    let text = |n: Option<&Node>| n.and_then(Node::as_str).unwrap_or("").to_string();
+    let text = |n: Option<&Node>| n.map_or("", shown).to_string();
     let name = text(c.get("Name"));
     let mut out = vec![
         field("ID", &text(c.get("Id"))),
@@ -229,10 +311,7 @@ pub fn summary(c: &Node) -> Vec<Spans> {
         .map(|(k, v)| {
             vec![
                 (format!("  {}:", one_line(k)), Ink::LabelKey),
-                (
-                    format!(" {}", one_line(v.as_str().unwrap_or(""))),
-                    Ink::Plain,
-                ),
+                (format!(" {}", one_line(shown(v))), Ink::Plain),
             ]
         })
         .collect();
@@ -246,6 +325,14 @@ pub fn summary(c: &Node) -> Vec<Spans> {
     section(&mut out, "Ports", ports(c));
     out.push(Vec::new());
     out
+}
+
+/// A text as it is shown before it is asked for.
+fn shown(n: &Node) -> &str {
+    match n {
+        Node::Hidden { masked, .. } => masked,
+        n => n.as_str().unwrap_or(""),
+    }
 }
 
 fn field(label: &str, value: &str) -> Spans {
@@ -295,7 +382,7 @@ fn quoted(word: &str) -> String {
 }
 
 fn mount(m: &Node) -> Spans {
-    let text = |key: &str| m.get(key).and_then(Node::as_str).unwrap_or("");
+    let text = |key: &str| m.get(key).map_or("", shown);
     let from = match text("Source") {
         "" => text("Type"),
         source => source,
@@ -480,6 +567,70 @@ mod tests {
         "Healthcheck": {"Test": ["CMD", "ping", "--pass=pingpw"]}
       }
     }]"#;
+
+    #[test]
+    fn a_password_in_an_address_is_hidden_wherever_it_stands() {
+        let shown = |s: &str| masked_urls(s).unwrap_or_else(|| s.to_string());
+        for (text, want) in [
+            ("postgres://u:pw@db/x", "postgres://u:••••••••@db/x"),
+            ("redis://:pw@h:6379", "redis://:••••••••@h:6379"),
+            // (a password with a `/` or an `@` of its own)
+            ("amqp://u:p/w@h", "amqp://u:••••••••@h"),
+            ("amqp://u:p@w@h/v", "amqp://u:••••••••@h/v"),
+            // a token in the place of the user
+            (
+                "https://ghp_x@github.com/a",
+                "https://••••••••@github.com/a",
+            ),
+            (
+                "two http://a:b@c, http://d:e@f ok",
+                "two http://a:••••••••@c, http://d:••••••••@f ok",
+            ),
+            (
+                "curl 'http://u:p@h/' failed",
+                "curl 'http://u:••••••••@h/' failed",
+            ),
+            ("한글://사용자:암호@서버", "한글://사용자:••••••••@서버"),
+        ] {
+            assert_eq!(shown(text), want);
+        }
+        for plain in [
+            "http://host:8080/path",
+            "http://host:8080/mail@x",
+            "http://host/?q=a:b@c",
+            "ssh://git@host/r",
+            "http://u:@h",
+            "://",
+            "a@b://",
+            "",
+        ] {
+            assert_eq!(masked_urls(plain), None, "{plain}");
+        }
+    }
+
+    #[test]
+    fn labels_and_the_options_of_the_log_driver_hide_what_is_named_a_secret() {
+        let all = r#"[{"Args": ["--db", "DSN=mysql://u:pw1@h/x", "mysql://u:pw2@h"],
+          "Config": {"Labels": {"api.token": "pw3", "db": "http://u:pw4@h", "a": "b", "key": ""}},
+          "HostConfig": {"LogConfig": {"Type": "splunk", "Config": {"splunk-token": "pw5", "tag": "t"}}},
+          "State": {"Health": {"Log": [{"Output": "no http://u:pw6@h/"}]}}}]"#;
+        let c = mask(parse(all.as_bytes()).unwrap());
+        let json = c.to_json();
+        assert!(!json.contains("pw"), "{json}");
+        for kept in [
+            "DSN=mysql://u:",
+            "\"a\": \"b\"",
+            "\"key\": \"\"",
+            "splunk",
+            "\"t\"",
+        ] {
+            assert!(json.contains(kept), "{kept}: {json}");
+        }
+        let head = text(&summary(&c)).join("\n");
+        assert!(!head.contains("pw"), "{head}");
+        assert!(head.contains("api.token: ••••••••"), "{head}");
+        assert!(head.contains("db: http://u:••••••••@h"), "{head}");
+    }
 
     #[test]
     fn env_values_and_secret_words_are_hidden_and_names_stay() {
