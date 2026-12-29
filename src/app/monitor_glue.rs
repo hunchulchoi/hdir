@@ -22,6 +22,10 @@ impl App {
         if self.tool_toggles(Kind::Monitor) {
             return;
         }
+        if server.as_ref().is_some_and(|s| s.is_sftp()) {
+            self.status = Some(crate::session::no_sh_msg().into());
+            return;
+        }
         self.status = None;
         self.close_tools();
         let pane = match server {

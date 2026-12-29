@@ -22,6 +22,13 @@ use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
 
 /// Resolve `target` (as typed after `cd`) against `cwd` on the host.
 pub fn resolve_cd(s: &RemoteSession, cwd: &Path, target: &str) -> Result<PathBuf, String> {
+    if s.is_sftp() {
+        let at = crate::sftp_panel::resolve(s, cwd, target, false)?;
+        return match at.focus {
+            None => Ok(at.dir),
+            Some(_) => Err(crate::tr!("폴더가 아님", "Not a folder")),
+        };
+    }
     let out = run_ok(s, &cd_cmd(&remote_bytes(cwd.as_os_str()), target))?;
     let end = out.stdout.iter().position(|&b| b == 0).unwrap_or(0);
     if end == 0 || out.stdout[0] != b'/' {
@@ -51,6 +58,9 @@ pub fn resolve_goto(
     target: &str,
     missing_ok: bool,
 ) -> Result<Goto, String> {
+    if s.is_sftp() {
+        return crate::sftp_panel::resolve(s, cwd, target, missing_ok);
+    }
     let err = match resolve_cd(s, cwd, target) {
         Ok(dir) => {
             return Ok(Goto {
@@ -440,6 +450,9 @@ pub fn is_secret_env_remote(s: &RemoteSession, path: &Path, known_symlink: bool)
     if !known_symlink {
         return false;
     }
+    if s.is_sftp() {
+        return crate::sftp_panel::leads_to_secret(s, path);
+    }
     let bytes = remote_bytes(path.as_os_str());
     match s.exec(&crate::remote::resolve_link_cmd(&bytes)) {
         Ok(out) if out.code == Some(0) => {
@@ -464,6 +477,9 @@ pub fn is_secret_env_remote_probe(s: &RemoteSession, path: &Path) -> bool {
     if crate::env_guard::is_secret_env_path(path) {
         return true;
     }
+    if s.is_sftp() {
+        return crate::sftp_panel::leads_to_secret(s, path);
+    }
     let bytes = remote_bytes(path.as_os_str());
     match s.exec(&crate::remote::resolve_link_cmd(&bytes)) {
         Ok(out) if out.code == Some(0) => {
@@ -480,6 +496,9 @@ pub fn is_secret_env_remote_probe(s: &RemoteSession, path: &Path) -> bool {
 /// preview does: at most `limits.max_bytes` (+3 so a split character can be
 /// completed) cross the wire, then [`preview::classify_with`] decides.
 pub fn preview(s: &RemoteSession, path: &Path, limits: Limits) -> Preview {
+    if s.is_sftp() {
+        return crate::sftp_panel::preview(s, path, limits);
+    }
     let bytes = remote_bytes(path.as_os_str());
     let out = match s.exec(&preview_cmd(&s.os, &bytes, limits.max_bytes + 3)) {
         Ok(o) => o,
@@ -523,6 +542,9 @@ pub fn preview(s: &RemoteSession, path: &Path, limits: Limits) -> Preview {
 /// ([`crate::session::run_through_files`]). `Ok(None)`: it has more than
 /// `limit` bytes.
 pub fn read_whole(s: &RemoteSession, path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    if s.is_sftp() {
+        return crate::sftp_panel::read_whole(s, path, limit);
+    }
     let bytes = remote_bytes(path.as_os_str());
     let max = usize::try_from(limit).unwrap_or(usize::MAX - 1) + 1;
     let out = s
@@ -715,6 +737,10 @@ pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCop
     let name = remote
         .file_name()
         .ok_or_else(|| crate::tr!("잘못된 경로", "Invalid path"))?;
+    // (nothing is saved back over SFTP yet)
+    if for_edit && s.is_sftp() {
+        return Err(crate::sftp_panel::not_yet_msg().into());
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix("hdir-remote-");
     #[cfg(unix)]
@@ -731,13 +757,20 @@ pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCop
     } else {
         Vec::new()
     };
-    let argv = scp_argv(
-        &Endpoint::Remote(&s.target, &remote_bytes(remote.as_os_str())),
-        &Endpoint::Local(dir.path()),
-        s.scp_mode,
-    );
-    scp_run(s, argv)?;
     let local = dir.path().join(name);
+    if s.is_sftp() {
+        let never = AtomicBool::new(false);
+        let mut file = std::fs::File::create_new(&local)
+            .map_err(|e| crate::tr!("임시 파일: {e}", "temp file: {e}"))?;
+        crate::sftp_panel::download(s, remote, &mut file, &never)?;
+    } else {
+        let argv = scp_argv(
+            &Endpoint::Remote(&s.target, &remote_bytes(remote.as_os_str())),
+            &Endpoint::Local(dir.path()),
+            s.scp_mode,
+        );
+        scp_run(s, argv)?;
+    }
     let unreadable = |e: std::io::Error| {
         crate::tr!(
             "내려받은 파일을 읽을 수 없음: {e}",
