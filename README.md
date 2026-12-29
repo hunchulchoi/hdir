@@ -159,7 +159,7 @@ PowerShell 7과 5.1은 `$PROFILE`이 서로 다릅니다. 둘 다에서 `h`를 �
 | 1. 설치 | `cargo install --path <저장소> --locked`. `cargo`가 없으면 [rustup](https://rustup.rs) 안내 후 멈춥니다. |
 | 2. 아이콘 글꼴 | Nerd Fonts v3.5.1의 D2Coding(`D2KodingLigature Nerd Font Mono`) Regular·Bold를 사용자 폴더에 설치합니다. 공식 릴리스에서 내려받고 SHA-256을 고정값과 비교해, 다르면 아무것도 설치하지 않습니다. 글꼴은 SIL OFL 라이선스입니다. 이미 같은 크기의 파일이 있으면 건너뜁니다. 위치: Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts`(관리자 권한 불필요, 사용자 레지스트리에 등록), macOS `~/Library/Fonts`, Linux `${XDG_DATA_HOME:-~/.local/share}/fonts`(`fc-cache -f`). |
 | 3. 터미널 글꼴 | Windows: Windows Terminal `settings.json`이 있으면 `profiles.defaults.font.face`를 설정합니다(원본은 `settings.json.hdir-backup-<시각>`으로 백업, 주석·서식 유지, 고친 결과를 쓰기 전에 메모리에서 검증하고 실패하면 파일은 그대로 두며, 쓰다가 실패하면 백업으로 되돌림). `defaults`에 이미 글꼴이 있거나 구조가 낯설면 건드리지 않고 직접 하는 방법만 알려 줍니다. `profiles.list`의 프로필이 자체 `font.face`를 가지면 그 프로필은 기본 글꼴을 따르지 않으므로 경고하고, `auto`는 프로필마다 글꼴을 보므로 그런 프로필만 아이콘이 꺼진 채로 남습니다(`icons = "nerd"`를 권하지 않고, 그 프로필의 글꼴을 바꾸라고 안내합니다. `-IconsNerd`를 명시하면 경고하고 씁니다). macOS·Linux: 터미널별 설정 방법만 안내합니다. |
-| 4. icons | macOS·Linux: `auto`는 Windows Terminal만 감지하므로 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음, 같은 폴더의 임시 파일에 써서 바꾸므로 실패해도 원본은 그대로). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
+| 4. icons | macOS·Linux: `auto`는 Windows Terminal과 macOS iTerm2만 감지하므로, 그 밖의 터미널을 위해 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음, 같은 폴더의 임시 파일에 써서 바꾸므로 실패해도 원본은 그대로). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
 | 5. 셸 통합 | PowerShell `$PROFILE`, 또는 현재 셸의 설정 파일에 `shell/hdir.*`를 불러오는 줄을 한 번만 추가합니다(백업 후, 경로는 인용). bash는 Linux에서 `~/.bashrc`, macOS에서 로그인 셸이 읽는 파일(`~/.bash_profile`, 없으면 이미 있는 `~/.bash_login`, `~/.profile` 순, 하나도 없으면 `~/.bash_profile`을 만듭니다), zsh는 `$ZDOTDIR/.zshrc`(`ZDOTDIR`가 없으면 `~/.zshrc`), fish는 `~/.config/fish/config.fish`입니다. |
 
 옵션 (Windows / Unix):
@@ -1382,6 +1382,21 @@ Files named `.env`, `.envrc`, `.env.*` or `*.env` (local and SSH remote files as
 - 오프라인 모드는 플러그인에 `HDIR_OFFLINE=1`로 알려 줄 뿐입니다. 지키는지는 플러그인에 달렸습니다.
 - 서버(ssh) 패널에서 실행하기와 실시간 갱신은 안 됩니다. 자세한 것은 [docs/plugins.md](docs/plugins.md).
 
+### 플러그인 저장소
+
+[hdir_plugins](https://github.com/hunchulchoi/hdir_plugins)의 플러그인을 내려받은 묶음에서 넣고 업데이트합니다. 지금은 hdir가 직접 받지 않습니다(온라인 설치는 다음 판). [`signed` 가지의 zip](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip)을 받아 그대로 주면 됩니다(폴더와 tar.gz도 됩니다).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- 묶음의 목록은 **서명(minisign)**이 맞아야 하고, 파일은 목록의 크기와 SHA-256이 맞아야 합니다. 하나라도 틀리면 아무것도 쓰지 않습니다.
+- 설치와 업데이트는 아무것도 실행하지 않습니다. 처음 열 때(업데이트한 뒤에도) 명령을 보이고 묻습니다.
+- 직접 고친(파일을 더한 것도) 플러그인은 `--overwrite-edited` 없이는 업데이트하지 않습니다. 이 옵션은 고친 것을 버립니다.
+- 서명은 저장소가 냈다는 것만 보증합니다. 플러그인이 안전하다는 보증은 아닙니다. 자세한 것은 [docs/plugin-registry.md](docs/plugin-registry.md).
+
 ### S3 버킷 (플러그인)
 
 AWS S3, MinIO, Cloudflare R2처럼 S3로 말하는 저장소를 폴더처럼 다닙니다. [`aws` 명령](https://aws.amazon.com/cli/)이 있어야 합니다.
@@ -1432,6 +1447,21 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 - Offline mode only tells a plugin (`HDIR_OFFLINE=1`); keeping to it is up to the plugin.
 - Plugins do not run on a server panel and do not update live. See [docs/plugins.md](docs/plugins.md) (Korean).
 
+### Plugin registry
+
+Plugins of [hdir_plugins](https://github.com/hunchulchoi/hdir_plugins) are installed and updated from a bundle you have downloaded. hdir does not fetch them itself yet (online install comes with the next version). Download the [zip of the branch `signed`](https://github.com/hunchulchoi/hdir_plugins/archive/refs/heads/signed.zip) and give it as it is (a folder or a tar.gz works too).
+
+```sh
+hdir plugin search --from signed.zip
+hdir plugin install --from signed.zip s3
+hdir plugin update --from signed.zip
+```
+
+- The bundle's index must carry a good **minisign signature**, and every file the size and SHA-256 the index gives. If one is wrong, nothing is written.
+- Install and update run nothing. hdir shows the commands and asks before the first run, and again after an update.
+- A plugin you changed (added files too) is not updated without `--overwrite-edited`, which throws the changes away.
+- The signature says that the registry issued the files, not that a plugin is safe. More in [docs/plugin-registry.md](docs/plugin-registry.md) (Korean).
+
 ## 설정
 
 설정 파일은 다음 위치에 있습니다. 없으면 기본값으로 동작합니다.
@@ -1464,7 +1494,7 @@ A plugin adds a tool window without changing hdir. It is a trial: the format of 
 
 **Pictures in the preview** (`image_preview`: `true` by default, `"blocks"` for half blocks only, `false` for the text line): Quick View, the Dev preview, the info column and the F3 viewer show a local PNG, JPEG, GIF, WebP or BMP file (known by its first bytes, not its name) as one line, `PNG · 1920×1080 · 1.2M`, with the picture below it made of half blocks (`▀`, `▄`: two pixels in a cell), in proportion, centred and never larger than itself. The JPEG orientation (EXIF) is applied, a GIF shows its first frame, and the preview background shows through where the picture is less than half opaque. It works in any terminal with colours, through tmux and ssh, and in `hdir-gui` (256 colours without 24-bit colour). F3 on a picture file shows its line with a picture as big as the screen has room for under it. Where the terminal can show pixels (iTerm2 and WezTerm with the iTerm2 protocol, kitty and Ghostty with the Kitty protocol), the real picture (up to 1280 px on the longer side) is laid over the half-block one; while a window or menu covers it, it is taken away. `hdir-gui` uses none of these protocols and draws the real picture in its window itself, never larger than the file's picture (so a very small one is smaller than its half-block form). The terminal is not asked: the environment decides (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`, `GHOSTTY_RESOURCES_DIR`, `LC_TERMINAL`; `LC_TERMINAL=iTerm2` crosses ssh; `TERM=xterm-kitty` or `xterm-ghostty` decides first, then `TERM_PROGRAM`, and the other variables count only when `TERM_PROGRAM` is empty). The real picture is put up once the same one has been wanted for about 0.15 s. Over ssh (`SSH_TTY`, `SSH_CONNECTION`) one placement stays below 256 KiB: the picture is made smaller (down to 320 px), and one still too heavy is shown in half blocks only. The terminal stretches the real picture over all the cells the half blocks take, so a small preview may look up to half a row taller; `hdir-gui` does not enlarge small pictures. Half blocks only in tmux, screen and zellij, on Windows and in hdir's own shell pane; Sixel is not supported (Windows Terminal stays with half blocks). A picture that stays over 1 MiB for Kitty even at 480 px is shown in half blocks only. The picture is shaped by the cell size the terminal reports (1:2 when it reports none). Below 8 columns or 3 rows inside the preview only the line is shown. A file over 64 MiB, or a picture over 67,108,864 pixels (8192×8192; 32768 on a side) or 256 MiB of memory, says `the picture is too big to show`; a broken one `the picture cannot be read`. On Linux a picture that may need more than half of the free memory is not decoded: `too little free memory to show the picture`. Not drawn: pictures on a remote panel or inside an archive (only their first bytes are read), HEIC, SVG, animation. With `mask_env` on, a picture under a secret `.env` name is not decoded. A matching `[[preview]]` rule goes first. `false` leaves the text line only; reloading the config applies it at once.
 
-`icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal에서 현재 프로필의 글꼴(`settings.json`의 `font.face`, 없으면 `profiles.defaults`)이 Nerd Font일 때만 켭니다. 글꼴 이름에 "Nerd Font"가 들어 있거나 ` NF`·` NFM`·` NFP`로 끝나는 경우입니다. 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 봅니다. Windows Terminal 안에서 실행한 프로그램은 `WT_SESSION`을 그대로 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, macOS·Linux 터미널)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 창 버전 `hdir-gui`에는 Nerd Font가 들어 있어 `auto`면 켜집니다. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. 한중일 글꼴을 쓰는 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다.
+`icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal(`settings.json`의 현재 프로필 `font.face`, 없으면 `profiles.defaults`)이나 macOS iTerm2(`TERM_PROGRAM=iTerm.app`, `~/Library/Preferences/com.googlecode.iterm2.plist` 또는 절대 경로·`~/` 사용자 지정 설정 폴더의 현재 프로필에서 `Use Non-ASCII Font`가 켜져 있으면 `Non Ascii Font`만, 꺼져 있으면 `Normal Font`만 확인)의 글꼴이 Nerd Font일 때 켭니다. 글꼴 이름에 "Nerd Font"·"NerdFont"가 들어 있거나 `NF`·`NFM`·`NFP` 표기(`CaskaydiaCove NF`, `MesloLGS-NF-Regular`, `HackNFM-Regular` 등)가 있는 경우입니다. Windows Terminal에서 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 보고, iTerm2에서 `ITERM_PROFILE`이 없으면 기본 프로필(`Default Bookmark Guid`)을 봅니다. iTerm2에서 세션에서만 바꾼 글꼴, 동적 프로필(Dynamic Profiles), 같은 이름의 프로필이 서로 다른 글꼴을 쓰는 경우, `tmux` 안(`TERM_PROGRAM`이 바뀜 — `icons = "nerd"`로 직접 켜기), 1 MiB를 넘는 plist 파일은 감지하지 않고 꺼진 채로 둡니다. Windows Terminal 안에서 실행한 프로그램은 세션 환경 변수를 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, Apple Terminal, Linux 터미널 등)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 창 버전 `hdir-gui`에는 Nerd Font가 들어 있어 `auto`면 켜집니다. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. 한중일 글꼴을 쓰는 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다. (In English: `icons = "auto"` turns Nerd Font icons on in `hdir-gui`, in Windows Terminal when the active profile's `font.face` or `profiles.defaults` is a Nerd Font, and in macOS iTerm2 when `TERM_PROGRAM=iTerm.app` and the active profile in `~/Library/Preferences/com.googlecode.iterm2.plist` or a local custom preferences folder uses a Nerd Font — checking `Non Ascii Font` only when "Use a different font for non-ASCII text" is on, and `Normal Font` only when it is off. In iTerm2, `auto` stays off for a font changed for the current session only, dynamic profiles, duplicate profile names with conflicting fonts, inside `tmux` — set `icons = "nerd"` there — and plist files over 1 MiB.)
 
 `clipboard`는 경로 복사(Ctrl+Insert / Alt+C)가 쓸 방법을 정합니다. `"auto"`(기본)는 hdir이 SSH 세션 안에서 돌면(`SSH_CONNECTION`·`SSH_TTY`) 터미널에 OSC 52 시퀀스를 보내고, 아니면 OS 명령(macOS `pbcopy`, Linux `wl-copy`·`xclip`·`xsel`, Windows `clip.exe`)을 쓰며, 명령이 없으면 OSC 52로 갑니다. `"osc52"`는 항상 OSC 52, `"off"`는 OS 명령만 씁니다. 선택한 항목(없으면 커서 항목, `..` 제외)의 전체 경로를 줄바꿈으로 이어 복사하며, 원격 패널에서는 원격 경로 문자열 그대로입니다. 이름에 제어 문자(개행 포함)가 있거나 UTF-8이 아니면 붙여 넣을 때 줄이 갈리거나 셸에서 실행될 수 있어 전체를 복사하지 않고 알립니다. OSC 52는 base64로 약 75000바이트까지이며 넘으면 자르지 않고 복사를 거부합니다. OSC 52를 쓰려면 터미널이 지원·허용해야 하고, tmux 안에서는 `set -g set-clipboard on`과 `set -g allow-passthrough on` 중 하나만 켜져 있으면 됩니다(두 형식을 모두 보냅니다). Linux에서 화면(`WAYLAND_DISPLAY`·`DISPLAY`)이 없으면 `xclip` 등이 설치돼 있어도 OS 명령이 없는 것으로 봅니다. OS 명령은 별도 스레드에서 3초 안에 끝나야 하며 실패하면 상태 줄에 알립니다.
 
@@ -1517,7 +1547,7 @@ history = true
 # 화면 언어: "ko", "en", "auto"(기본, 로케일을 따름)
 lang = "ko"
 
-# 파일 아이콘: "auto"(기본, Windows Terminal의 글꼴이 Nerd Font일 때와 hdir-gui에서 켬), "nerd"(항상), "none"(끔)
+# 파일 아이콘: "auto"(기본, Windows Terminal·iTerm2의 글꼴이 Nerd Font일 때와 hdir-gui에서 켬), "nerd"(항상), "none"(끔)
 icons = "auto"
 
 # 경로 복사(Ctrl+Insert / Alt+C): "auto"(기본, SSH 안이면 OSC 52, 아니면 OS 명령), "osc52", "off"

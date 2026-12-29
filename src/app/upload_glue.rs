@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl Upload {
+    /// Lets a save that waits begin.
+    fn go_on(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            // (nobody listens where nothing had changed)
+            let _ = hold.send(());
+        }
+    }
+}
+
 impl App {
     /// On a worker: hash the edited copy and, if the content changed, upload
     /// it. The temp dir goes away after a successful upload (or no change)
@@ -28,12 +38,25 @@ impl App {
         let abandon = Arc::new(AtomicBool::new(false));
         let (s2, r2, l2) = (Arc::clone(&session), remote.clone(), local.clone());
         let (up, ab) = (Arc::clone(&self.uploader), Arc::clone(&abandon));
+        let (hold, held) = self
+            .job_reads(&session, &remote)
+            .then(mpsc::channel)
+            .unzip();
         std::thread::spawn(move || {
             // no stamp (never for an edit): treat it as changed and upload
             let changed = stamp.map_or(Ok(true), |s| s.differs(&l2));
             let (result, unchanged) = match changed {
                 Ok(false) => (Ok(()), true),
-                Ok(true) => (up(&s2, &l2, &r2, &remote_st), false),
+                Ok(true) => {
+                    // dropped without a word: hdir breaks down, and a save
+                    // begun now would be cut off in the middle
+                    let go = held.is_none_or(|held| held.recv().is_ok());
+                    let done = match go {
+                        true => up(&s2, &l2, &r2, &remote_st),
+                        false => Err(crate::i18n::t("업로드 중단됨", "Upload aborted").into()),
+                    };
+                    (done, false)
+                }
                 Err(e) => (
                     Err(crate::tr!(
                         "편집한 파일을 읽을 수 없음: {e}",
@@ -61,7 +84,28 @@ impl App {
             abandon,
             edited,
             editor_status,
+            hold,
         });
+    }
+
+    /// Whether the job that runs reads `remote`, and a save would write into
+    /// the file it reads: in `hdir-gui` a copy can start while the editor's box
+    /// is open. (Where there is `sh`, a save puts a new file in its place.)
+    fn job_reads(&self, session: &RemoteSession, remote: &Path) -> bool {
+        let job = self.job.as_ref().and_then(|j| self.queue.get(j.id));
+        let Some((host, port)) = job.and_then(|j| j.meta.at.as_ref()) else {
+            return false;
+        };
+        let machine = |host: &str, port| servers::machine(host, port, &self.ssh_hosts);
+        let t = &session.target;
+        session.is_sftp()
+            && job.is_some_and(|j| j.meta.paths.iter().any(|p| remote.starts_with(p)))
+            && machine(host, *port) == machine(&t.host, t.port)
+    }
+
+    /// Whether an edit that came back waits for the job that runs.
+    pub(super) fn save_waits(&self) -> bool {
+        self.uploads.iter().any(|u| u.hold.is_some())
     }
 
     /// The edit from here that is being written on the computer of `at`, into
@@ -100,6 +144,12 @@ impl App {
 
     /// Apply finished uploads; returns true when the screen changed.
     pub(super) fn tick_uploads(&mut self) -> bool {
+        for i in 0..self.uploads.len() {
+            let u = &self.uploads[i];
+            if u.hold.is_some() && !self.job_reads(&u.session, &u.remote) {
+                self.uploads[i].go_on();
+            }
+        }
         let mut done = Vec::new();
         let mut pending = Vec::new();
         for u in std::mem::take(&mut self.uploads) {
@@ -227,6 +277,10 @@ impl App {
         until: &mut dyn FnMut() -> Option<Instant>,
     ) -> UploadReport {
         let mut deadline = Instant::now() + timeout;
+        // (the job is over, or it ends with hdir: a copy cut short is not used)
+        for u in &mut self.uploads {
+            u.go_on();
+        }
         while self.has_uploads() {
             deadline = until().map_or(deadline, |by| deadline.min(by));
             if Instant::now() >= deadline {
@@ -294,6 +348,7 @@ impl App {
             abandon: Arc::new(AtomicBool::new(false)),
             edited: true,
             editor_status: String::new(),
+            hold: None,
         });
     }
 

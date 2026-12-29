@@ -12,7 +12,7 @@ use super::find::{self, Plugin};
 use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
-use super::{API, approval, drawable};
+use super::{API, approval, drawable, install};
 use crate::companion::check_windows_path;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner as _};
@@ -160,6 +160,7 @@ fn allowed<'a>(
     let files = trust::folder_files(dir, manifest, cfg!(windows))?;
     trust::check_safety(dir, &files)?;
     let print = trust::fingerprint(dir, &plugin.source, &files)?;
+    let print = install::with_record(&job.config_dir, dir, &files, print)?;
     approval::trusted(&job.config_dir)?;
     if job.approve.as_ref() == Some(&print) {
         *unsaved = approval::remember(&job.config_dir, dir, &print).err();

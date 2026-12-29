@@ -818,6 +818,7 @@ impl App {
                 self.apply_lang();
                 // after the language: the pages are written in it
                 self.renew_key_texts();
+                self.start.icons = None;
                 self.icons_on = icons_on;
                 if self.apply_owner_lookup() {
                     self.reload_both();
