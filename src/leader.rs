@@ -347,7 +347,7 @@ impl Cmd {
                             | A::QuitNoCd
                     )
             }
-            (Context::Docker, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6 | 8),
+            (Context::Docker, Cmd::Key(n)) => matches!(n, 2..=6 | 8),
             (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
             (Context::Packages, Cmd::Letter(c)) => {
@@ -1118,6 +1118,7 @@ fn docker_menu() -> Group {
     use Action as A;
     root(vec![
         fk(2, "시작", "Start"),
+        fk(3, "자세히", "Details"),
         fk(4, "중지", "Stop"),
         fk(5, "재시작", "Restart"),
         fk(6, "셸", "Shell"),
@@ -1128,6 +1129,7 @@ fn docker_menu() -> Group {
         kk('R', 5, "재시작", "Restart"),
         kk('e', 6, "셸", "Shell"),
         kk('d', 8, "삭제", "Remove"),
+        kk('i', 3, "자세히", "Details"),
         named('l', A::Enter, "로그", "Logs"),
         letter('o', "폴더·설정 파일", "Go to its folder"),
         named('x', A::Quit, "닫기", "Close"),
@@ -4299,8 +4301,7 @@ mod tests {
                 (A::ItemDown, "favorites only: in their menu"),
                 (A::Edit, "the drives and servers list only: in its menu"),
             ],
-            Context::Docker
-            | Context::Services
+            Context::Services
             | Context::Packages
             | Context::Cron
             | Context::Env
@@ -4317,6 +4318,9 @@ mod tests {
         let mut found = false;
         walk(menu, &mut |_, it| match it.node {
             Node::Cmd(Cmd::Action(b)) => found |= a == b,
+            Node::Cmd(Cmd::Key(3)) => {
+                found |= ctx == Context::Docker && a == Action::View;
+            }
             Node::Cmd(Cmd::Key(8)) => {
                 found |= ctx == Context::Docker && a == Action::Delete;
             }
@@ -4555,6 +4559,8 @@ mod tests {
             "search_view.rs",
             // no keys of its own beside the pager's
             "props_view.rs",
+            // letters, Esc and the panel table's cursor keys: no F key
+            "fold_view.rs",
         ];
         let scanned: Vec<_> = fixed_screens().iter().map(|s| s.file).collect();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -4615,7 +4621,7 @@ mod tests {
             (Context::Cleanup, "8", act(A::Delete)),
             (Context::Cleanup, "0", act(A::Quit)),
             (Context::Docker, "2", Some(Cmd::Key(2))),
-            (Context::Docker, "3", None),
+            (Context::Docker, "3", Some(Cmd::Key(3))),
             (Context::Docker, "f", None),
             (Context::Docker, "4", Some(Cmd::Key(4))),
             (Context::Docker, "5", Some(Cmd::Key(5))),
