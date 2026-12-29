@@ -777,7 +777,12 @@ impl App {
     fn box_done(&mut self, work: Work) {
         self.work_box = None;
         self.box_left = true;
+        // every key for the box came through here, so the one that may still
+        // be down is known; an Esc has done its work there
+        let down = self.key_down.take();
         self.terminal_returned();
+        self.key_cleared = down.as_ref().is_some_and(|d| d.code == KeyCode::Esc);
+        self.key_down = down;
         work.after(self, Ok(()));
     }
 

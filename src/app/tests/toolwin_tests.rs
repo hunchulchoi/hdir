@@ -2546,3 +2546,22 @@ fn toollog_a_held_enter_sent_as_presses_does_not_start_stream_after_stream() {
         }
     });
 }
+
+/// Esc is for the window that has the keys, also held on as it closes.
+#[test]
+fn toolwin_table_esc_never_clears_the_filter_of_the_files() {
+    for kind in Kind::ALL {
+        let mut e = open_at(kind, 120, 40);
+        e.app.panels[0].set_filter("a");
+        for _ in 0..5 {
+            if e.app.tool_window().is_none() {
+                break;
+            }
+            press(&mut e.app, KeyCode::Esc);
+        }
+        assert_eq!(e.app.tool_window(), None, "{kind:?}");
+        let held = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        e.app.handle_key(held);
+        assert_eq!(e.app.panels[0].filter(), Some("a"), "{kind:?}");
+    }
+}

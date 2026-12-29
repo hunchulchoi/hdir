@@ -122,6 +122,18 @@ fn settled(app: &mut App) {
     advance(GUARD + 1);
 }
 
+/// (HDIR-493) The path line names no key that the window takes.
+#[test]
+fn under_the_window_no_key_of_the_panel_is_named() {
+    let (_tmp, mut app, gate) = held();
+    app.panels[0].set_filter("a");
+    let named = app.clear_keys();
+    assert!(named.0.is_none() && named.1.is_some(), "{named:?}");
+    settled(&mut app);
+    assert_eq!(app.clear_keys(), (None, None));
+    end(&mut app, &gate);
+}
+
 fn cancelling(app: &App) -> bool {
     app.job.as_ref().is_some_and(|j| j.cancelling)
 }

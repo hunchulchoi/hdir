@@ -1340,6 +1340,14 @@ const REPEAT_DELAY: Duration = Duration::from_millis(750);
 /// ...and then keeps coming with gaps shorter than this.
 const REPEAT_GAP: Duration = Duration::from_millis(200);
 
+/// Is a key the one before it, held on?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyHeld {
+    No,
+    Maybe,
+    Yes,
+}
+
 /// The key that answered a job's question.
 struct HeldAnswer {
     code: KeyCode,
@@ -1939,6 +1947,16 @@ pub struct App {
     faillog_threads: Arc<std::sync::atomic::AtomicUsize>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
     fail_box: crate::fail_box::FailBox,
+    /// The Esc being handled gave up something that was waited for: no filter
+    /// is cleared with it too.
+    esc_spares_filter: bool,
+    /// The last key, while it may still be down.
+    key_down: Option<HeldAnswer>,
+    /// The key being handled is the one before it, held on: told so by the
+    /// terminal, or guessed (it may be a quick second one).
+    key_held: KeyHeld,
+    /// This key, or the one it is held on from, cleared a filter.
+    key_cleared: bool,
     /// The undo that runs only answers that it cannot be done.
     undo_refused: bool,
     /// Programs that did not start, noted by the threads that start them.
@@ -2823,6 +2841,10 @@ impl App {
             side_closer: None,
             hangul_notice: None,
             fail_box: Default::default(),
+            esc_spares_filter: false,
+            key_down: None,
+            key_held: KeyHeld::No,
+            key_cleared: false,
             faillog: None,
             faillog_threads: Default::default(),
             launch_failures: Default::default(),
