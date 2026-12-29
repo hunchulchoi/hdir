@@ -7,7 +7,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -310,24 +310,42 @@ fn over_another_name(
         .finish();
     let between = child(dir, format!(".hdir-name-{random:016x}").as_bytes());
     let w_between = wire(&between, true);
-    let left_at = |why: SftpError| {
+    // where the folder is once an answer is lost, or the way back is
+    let settle = |why: SftpError| {
         let (name, why) = (shown(&between), why.message());
-        Why::Text(crate::tr!(
-            "이름을 바꾸다 멈춤: 폴더가 {name}(으)로 남아 있을 수 있음: {why}",
-            "Stopped while renaming: the folder may be left as {name}: {why}"
-        ))
+        let listed = names(sftp, dir, true).ok().filter(|(_, whole)| *whole);
+        let has = |path: &[u8]| {
+            let name = split(path).map(|(_, name)| name);
+            listed
+                .as_ref()
+                .is_some_and(|(all, _)| all.iter().any(|n| Some(n.as_slice()) == name))
+        };
+        Err(Why::Text(match (has(from), has(&between), has(to)) {
+            (false, false, true) => return Ok(()),
+            (true, false, false) => {
+                crate::tr!("이름이 바뀌지 않음: {why}", "Not renamed: {why}")
+            }
+            (false, true, false) => crate::tr!(
+                "이름을 바꾸다 멈춤: 폴더가 {name}(으)로 남음: {why}",
+                "Stopped while renaming: the folder is left as {name}: {why}"
+            ),
+            _ => crate::tr!(
+                "이름을 바꾸다 멈춤: 폴더가 {name}(으)로 남아 있을 수 있음: {why}",
+                "Stopped while renaming: the folder may be left as {name}: {why}"
+            ),
+        }))
     };
     match sftp.rename(from, &w_between, cancel) {
         Ok(()) => {}
-        Err(why @ SftpError::Unsure(_)) => return Err(left_at(why)),
+        Err(why @ SftpError::Unsure(_)) => return settle(why),
         Err(why) => return Err(why.into()),
     }
     match sftp.rename(&w_between, to, cancel) {
         Ok(()) => Ok(()),
-        Err(why @ SftpError::Unsure(_)) => Err(left_at(why)),
+        Err(why @ SftpError::Unsure(_)) => settle(why),
         Err(why) => match sftp.rename(&w_between, from, &AtomicBool::new(false)) {
             Ok(()) => Err(why.into()),
-            Err(_) => Err(left_at(why)),
+            Err(_) => settle(why),
         },
     }
 }
@@ -342,7 +360,7 @@ fn home_refused() -> String {
     .into()
 }
 
-pub(crate) fn system_refused(name: &[u8]) -> String {
+fn system_refused(name: &[u8]) -> String {
     let name = shown(name);
     crate::tr!(
         "삭제 거부: 시스템 폴더나 그 안의 것은 지울 수 없음 ({name})",
@@ -377,7 +395,7 @@ fn parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Whether `full`, on a Windows server, is a folder of the system.
-pub(crate) fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError> {
+fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError> {
     let parts: Vec<String> = parts(full).map(fold).collect();
     Ok(match parts.as_slice() {
         // Windows' own, however deep, but for what lies in its Temp
@@ -388,6 +406,36 @@ pub(crate) fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError>
         }
         _ => false,
     })
+}
+
+/// Whether the folder `base` on a Windows server is reached through plain
+/// folders alone, so that it is where its path says.
+fn plain_way(sftp: &Sftp, base: &[u8]) -> Result<bool, SftpError> {
+    let mut at = Vec::new();
+    for (i, part) in parts(base).enumerate() {
+        at = [&at[..], b"/", part].concat();
+        let plain = i == 0 || matches!(what(sftp, &at, true)?, What::Folder(_));
+        if !plain || short_name(part) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Why `name` in `base` on a Windows server may not be moved away: a move
+/// deletes it there, and takes no more than a delete does.
+pub(crate) fn move_refused(
+    sftp: &Sftp,
+    base: &[u8],
+    name: &[u8],
+) -> Result<Option<String>, SftpError> {
+    let full = child(base, name);
+    if system_folder(sftp, &full)? {
+        return Ok(Some(system_refused(name)));
+    }
+    let folder = matches!(what(sftp, &full, true)?, What::Folder(_));
+    let sure = !folder || !short_name(name) && plain_way(sftp, base)?;
+    Ok((!sure).then(unsure_way))
 }
 
 /// Whether everything to be deleted may be: looked at before anything goes.
@@ -450,15 +498,8 @@ fn check(
             continue;
         };
         if windows {
-            if parts(&full).any(short_name) {
+            if short_name(name) || !plain_way(sftp, base).map_err(why)? {
                 return Err(unsure_way());
-            }
-            let mut at = Vec::new();
-            for (i, part) in parts(base).enumerate() {
-                at = [&at[..], b"/", part].concat();
-                if i > 0 && !matches!(what(sftp, &at, true).map_err(why)?, What::Folder(_)) {
-                    return Err(unsure_way());
-                }
             }
         } else {
             let mode = |at: &[u8]| sftp.stat(at, cancel).map(|a| a.mode).map_err(why);
@@ -930,27 +971,72 @@ fn said(why: Why) -> String {
     }
 }
 
-/// What there is to say about a save beside its result, by session and file:
-/// where both contents are while the file itself is being written, and what
-/// could not be cleaned up after it.
-static NOTES: Mutex<Vec<(usize, PathBuf, String)>> = Mutex::new(Vec::new());
+/// What there is to say about a save beside its result.
+struct Note {
+    id: u64,
+    session: usize,
+    remote: PathBuf,
+    /// Where both contents are while the file itself is being written; else
+    /// what could not be cleaned up after a good save.
+    half: bool,
+    text: String,
+}
 
-fn note(s: &RemoteSession, remote: &Path, text: Option<String>) {
-    let _ = take_note(s, remote);
-    if let Some(text) = text {
-        let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-        notes.push((std::ptr::from_ref(s) as usize, remote.to_path_buf(), text));
+static NOTES: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+
+fn notes() -> std::sync::MutexGuard<'static, Vec<Note>> {
+    NOTES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn add_note(s: &RemoteSession, remote: &Path, half: bool, text: String) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    notes().push(Note {
+        id,
+        session: std::ptr::from_ref(s) as usize,
+        remote: remote.to_path_buf(),
+        half,
+        text,
+    });
+    id
+}
+
+impl Note {
+    fn is(&self, s: &RemoteSession, remote: &Path, half: bool) -> bool {
+        let session = std::ptr::from_ref(s) as usize;
+        self.half == half && self.session == session && self.remote == remote
     }
 }
 
-/// The note about the save of `remote`, once.
-pub(crate) fn take_note(s: &RemoteSession, remote: &Path) -> Option<String> {
-    let session = std::ptr::from_ref(s) as usize;
-    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = notes
-        .iter()
-        .position(|(of, path, _)| *of == session && path == remote)?;
-    Some(notes.swap_remove(at).2)
+/// Takes its note away when the write is over, however it ends.
+struct HalfWritten(u64);
+
+impl Drop for HalfWritten {
+    fn drop(&mut self) {
+        notes().retain(|n| n.id != self.0);
+    }
+}
+
+fn half_written_until_dropped(s: &RemoteSession, remote: &Path, text: String) -> HalfWritten {
+    HalfWritten(add_note(s, remote, true, text))
+}
+
+fn leave_note(s: &RemoteSession, remote: &Path, text: String) {
+    add_note(s, remote, false, text);
+}
+
+/// Where both contents are of each save that is writing into `remote` now.
+pub(crate) fn half_written(s: &RemoteSession, remote: &Path) -> Vec<String> {
+    let notes = notes();
+    let of_it = notes.iter().filter(|n| n.is(s, remote, true));
+    of_it.map(|n| n.text.clone()).collect()
+}
+
+/// What a good save of `remote` left behind, told once.
+pub(crate) fn take_left(s: &RemoteSession, remote: &Path) -> Option<String> {
+    let mut notes = notes();
+    let at = notes.iter().position(|n| n.is(s, remote, false))?;
+    Some(notes.remove(at).text)
 }
 
 /// Write `local` into the file `remote` itself, so that it stays the same
@@ -1062,13 +1148,13 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
     }
 
     let (part_at, old_at) = (shown(&part), kept_at.display().to_string());
-    note(
+    let writing = half_written_until_dropped(
         s,
         remote,
-        Some(crate::tr!(
+        crate::tr!(
             "원격 파일은 덜 쓴 상태일 수 있음 · 새 내용: 서버의 {part_at} · 원래 내용의 사본: {old_at}",
             "The remote file may be half written · the new content: {part_at} on the server · copy of the old content: {old_at}"
-        )),
+        ),
     );
     let written = (|| {
         let copied = sftp.has(COPY_DATA) && size > 0 && {
@@ -1097,7 +1183,6 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
             if restored.is_err() {
                 // both are kept: the new content there, the old one here
                 let _ = kept.keep();
-                note(s, remote, None);
                 return Err(crate::tr!(
                     "원격 파일 쓰기와 복원 실패, 새 내용은 서버의 {part_at}에 남음 (원본 사본: {old_at}, {e})",
                     "Remote write and restore failed, the new content is left in {part_at} on the server (copy of the original: {old_at}, {e})"
@@ -1117,18 +1202,20 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
         )
     });
     let _ = sftp.close(target, &never);
-    note(s, remote, None);
+    drop(writing);
     match (done, left) {
         (Ok(()), left) => {
             // what is written into a removed file is lost with it
             if matches!(look(sftp, &real, windows), Ok(None)) {
-                return Err(crate::i18n::t(
-                    "저장하는 동안 원격 파일이 지워지거나 이름이 바뀜",
-                    "The remote file was removed or renamed while it was saved",
-                )
-                .into());
+                let left = left.map_or(String::new(), |l| format!(" · {l}"));
+                return Err(crate::tr!(
+                    "저장하는 동안 원격 파일이 지워지거나 이름이 바뀜 (이름만 바뀌었으면 새 내용은 그 파일에 있음){left}",
+                    "The remote file was removed or renamed while it was saved (when renamed, the new content is in it){left}"
+                ));
             }
-            note(s, remote, left);
+            if let Some(left) = left {
+                leave_note(s, remote, left);
+            }
             Ok(())
         }
         (Err(e), Some(left)) => Err(format!("{e} · {left}")),

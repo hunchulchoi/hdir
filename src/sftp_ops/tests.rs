@@ -219,6 +219,39 @@ fn sftp_rename_of_a_folders_case_that_fails_half_way_goes_back() {
     assert!(!e.fs.paths().iter().any(|p| p.contains(".hdir-name-")));
 }
 
+/// Where the folder is when an answer to one of the two renames is lost.
+#[test]
+fn sftp_rename_of_a_folders_case_without_an_answer_says_where_it_is() {
+    let made = || {
+        let e = win(&[("/C:/Users/u/dir/x", file("x"))]);
+        e.set(|t| t.folds = true);
+        (e, Arc::new(AtomicBool::new(false)))
+    };
+    let rename =
+        |e: &Env, flag: &AtomicBool| super::rename_with(&e.s, &p("/C:/Users/u/dir"), "DIR", flag);
+    // the first was never done
+    let (e, flag) = made();
+    e.set(|t| t.lose_rename = Some(flag.clone()));
+    let err = rename(&e, &flag).unwrap_err();
+    assert!(err.contains("이름이 바뀌지 않음"), "{err}");
+    assert_eq!(e.text("/C:/Users/u/dir/x"), "x");
+    // the first was
+    let (e, flag) = made();
+    e.set(|t| t.mute_rename = Some((flag.clone(), None)));
+    let err = rename(&e, &flag).unwrap_err();
+    let left = e.fs.paths();
+    let left = left.iter().find(|p| p.ends_with("/x")).unwrap();
+    let left = left.strip_suffix("/x").unwrap();
+    assert!(left.contains(".hdir-name-"), "{left}");
+    assert!(err.contains(&format!("폴더가 {left}(으)로 남음")), "{err}");
+    // the second was
+    let (e, flag) = made();
+    e.set(|t| t.quiet_rename_to = Some(("/C:/Users/u/DIR".into(), flag.clone())));
+    assert_eq!(rename(&e, &flag).unwrap(), p("/C:/Users/u/DIR"));
+    assert!(flag.load(Ordering::SeqCst));
+    assert_eq!(e.text("/C:/Users/u/DIR/x"), "x");
+}
+
 #[test]
 fn sftp_rename_without_an_answer_looks_at_both_names() {
     let e = unix(&[("/home/u/a", file("1"))]);
@@ -633,6 +666,23 @@ fn sftp_save_touches_nothing_when_the_file_changed_once_it_was_read() {
         assert_eq!(e.text("/home/u/f"), his);
         assert!(leftovers(&e).is_empty());
     }
+}
+
+/// Two saves of one file, and one that ended.
+#[test]
+fn sftp_notes_of_saves_are_kept_apart() {
+    let (e, other) = (unix(&[]), unix(&[]));
+    let at = p("/home/u/f");
+    let one = super::half_written_until_dropped(&e.s, &at, "one".into());
+    let two = super::half_written_until_dropped(&e.s, &at, "two".into());
+    super::leave_note(&e.s, &at, "left".into());
+    drop(one);
+    assert_eq!(super::half_written(&e.s, &at), vec!["two"]);
+    assert!(super::half_written(&other.s, &at).is_empty());
+    assert_eq!(super::take_left(&e.s, &at).as_deref(), Some("left"));
+    assert_eq!(super::take_left(&e.s, &at), None);
+    drop(two);
+    assert!(super::half_written(&e.s, &at).is_empty());
 }
 
 /// On Unix a removed file still takes what is written into it.

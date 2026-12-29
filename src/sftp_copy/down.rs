@@ -157,11 +157,8 @@ impl Job<'_> {
             };
             let refused = match refused {
                 None if really.is_some() && self.windows => {
-                    match crate::sftp_ops::system_folder(&self.sftp, &at) {
-                        Ok(true) => Some(crate::sftp_ops::system_refused(&bytes)),
-                        Ok(false) => None,
-                        Err(e) => Some(e.message()),
-                    }
+                    crate::sftp_ops::move_refused(&self.sftp, &from, &bytes)
+                        .unwrap_or_else(|e| Some(e.message()))
                 }
                 refused => refused,
             };

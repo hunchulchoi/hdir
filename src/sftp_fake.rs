@@ -83,6 +83,8 @@ pub struct Tree {
     pub at_remove: Option<Arc<AtomicBool>>,
     /// No REMOVE is answered.
     pub hang_remove: bool,
+    /// The rename to this name is done and not answered; the flag is set.
+    pub quiet_rename_to: Option<(String, Arc<AtomicBool>)>,
     /// A plain rename to this name is refused.
     pub refuse_rename_to: Option<String>,
     /// The next rename is neither done nor answered; the flag is set.
@@ -448,7 +450,14 @@ impl FakeFs {
         };
         match kind {
             // realpath
-            16 => names(vec![(follow(&tree, dotted), 0_u32.to_be_bytes().to_vec())]),
+            16 => {
+                // (Windows follows neither links nor junctions here)
+                let real = match self.windows() {
+                    true => dotted,
+                    false => follow(&tree, dotted),
+                };
+                names(vec![(real, 0_u32.to_be_bytes().to_vec())])
+            }
             // lstat, stat, fstat
             7 | 17 | 8 => {
                 let at = if kind == 7 {
@@ -721,7 +730,14 @@ impl FakeFs {
                     let new = format!("{to}/{}", &old[inside.len()..]);
                     tree.nodes.insert(new, node);
                 }
-                let muted = tree.mute_rename.take();
+                let quiet = tree.quiet_rename_to.as_ref().is_some_and(|q| q.0 == to);
+                let muted = match tree.quiet_rename_to.take() {
+                    Some((_, flag)) if quiet => Some((flag, None)),
+                    other => {
+                        tree.quiet_rename_to = other;
+                        tree.mute_rename.take()
+                    }
+                };
                 if let Some((flag, Some(theirs))) = &muted {
                     tree.nodes.insert(to, Node::Link(theirs));
                     flag.store(true, Ordering::SeqCst);

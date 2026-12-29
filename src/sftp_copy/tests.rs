@@ -715,6 +715,30 @@ fn sftp_down_move_leaves_the_system_folders_of_windows() {
     assert!(fs_.file("/C:/Windows/Temp/t.txt").is_none());
 }
 
+/// The folder may be the home, seen through a junction.
+#[test]
+fn sftp_down_move_of_a_folder_on_windows_needs_a_surely_plain_way() {
+    let fs_ = windows(&[
+        ("/C:/Users/me/x", file("x")),
+        ("/C:/srv/f", file("f")),
+        ("/C:/j", Node::Junction("/C:/Users")),
+        ("/C:/k", Node::Junction("/C:/srv")),
+    ]);
+    let e = env(&fs_);
+    let here = e.here.to_str().unwrap();
+    let r = run(
+        &e.spec(JobKind::Move, false, "/C:/j", &["me"], here),
+        &mut Ctl::new(),
+    );
+    assert!(said(&r, "확실하지 않음"), "{r:?}");
+    assert_eq!(e.listing(), Vec::<String>::new());
+    assert_eq!(fs_.file("/C:/Users/me/x").unwrap(), b"x");
+    // a file is taken as it was chosen
+    let spec = e.spec(JobKind::Move, false, "/C:/k", &["f"], here);
+    done(&run(&spec, &mut Ctl::new()));
+    assert!(fs_.file("/C:/srv/f").is_none());
+}
+
 #[test]
 fn sftp_down_move_deletes_only_what_is_still_as_it_was() {
     let fs_ = unix(&[("/srv/d/a", file("a")), ("/srv/d/b", file("b"))]);

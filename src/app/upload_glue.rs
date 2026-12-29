@@ -107,7 +107,7 @@ impl App {
                 Ok(()) => {
                     let told =
                         crate::tr!("편집 완료: {name} (업로드됨)", "Edited: {name} (uploaded)");
-                    match crate::sftp_ops::take_note(&session, &remote) {
+                    match crate::sftp_ops::take_left(&session, &remote) {
                         Some(left) => format!("{told} · {left}"),
                         None => told,
                     }
@@ -211,16 +211,17 @@ impl App {
         let mut left = Vec::new();
         for u in &self.uploads {
             // the file itself may be half written, and its old content here
-            let half = crate::sftp_ops::take_note(&u.session, &u.remote);
+            let half = crate::sftp_ops::half_written(&u.session, &u.remote);
             if !u.abandon.swap(true, Ordering::SeqCst) {
                 let mut failure =
                     fail_glue::unfinished_upload(&u.name, &u.session, &u.remote, &u.local);
                 failure.details.extend(half.clone());
                 left.push(failure);
             }
-            let half = half.map_or(String::new(), |h| {
-                format!("\n  {}", crate::search_view::clean(&h))
-            });
+            let half: String = half
+                .iter()
+                .map(|h| format!("\n  {}", crate::search_view::clean(h)))
+                .collect();
             notes.push(crate::tr!(
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}{}",
