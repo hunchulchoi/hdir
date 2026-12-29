@@ -3,6 +3,7 @@
 
 use super::ssh_panels::{FakeSsh, connect_prod, env, out, script, wait_remote};
 use super::*;
+use crate::config::Mode;
 use crate::i18n::{Lang, with_lang};
 
 const FAVORITES: &str = "[[entries]]\npath = \"~/일감\"\nlabel = \"일 \\u001b[2J\"\n\
@@ -100,6 +101,7 @@ fn the_favorites_of_the_server_open_on_it() {
         let status = app.status.clone().unwrap_or_default();
         assert!(status.contains("prod 연결됨"), "{status}");
         assert!(status.contains("즐겨찾기 4") && status.contains("최근 폴더 2"));
+        assert!(!status.contains("테마"), "`[[servers]]` has one: {status}");
         press(&mut app, KeyCode::F(11));
         assert_eq!(
             rows(&app),
@@ -233,6 +235,89 @@ fn the_theme_of_the_server_is_for_its_panel_unless_the_person_set_one() {
     assert!(matches!(open.kind, MenuKind::Favorites));
 }
 
+/// Its colours may make text unreadable: that must end at its panel.
+#[test]
+fn the_theme_of_the_server_colours_nothing_but_its_panel() {
+    use ratatui::style::Color;
+    const ONE: &str = "base = \"mdir\"\n[colors]\nbg = \"#010203\"\nfg = \"#010203\"\n\
+        title = \"#010203\"\nborder = \"#010203\"\nborder_active = \"#010203\"\n\
+        status_bg = \"#010203\"\nstatus_fg = \"#010203\"\nfkey_num_fg = \"#010203\"\n\
+        fkey_num_bg = \"#010203\"\nfkey_label_fg = \"#010203\"\nfkey_label_bg = \"#010203\"\n\
+        cursor_bg = \"#010203\"\npreview_bg = \"#010203\"\n";
+    const NAMED: &str = "[theme]\nclassic = \"one\"\ndev = \"one\"\n";
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app, fake) = env();
+        app.mode = mode;
+        app.settings.config.servers[0].theme = None;
+        has(&fake, &[("config.toml", NAMED), ("themes/one.toml", ONE)]);
+        on_server(&mut app);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains(" one"), "{status}");
+        for active in [1, 0] {
+            app.active = active;
+            let (w, h) = (120, 30);
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer();
+            let theirs = |x, y| {
+                let cell = &buf[(x, y)];
+                [cell.fg, cell.bg].contains(&Color::Rgb(1, 2, 3))
+            };
+            assert!((60..w).any(|x| theirs(x, 5)), "its panel has them");
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let outside = x < 60 || y == 0 || y >= h - 2;
+                assert!(!outside || !theirs(x, y), "{mode:?} {active}: {x},{y}");
+            }
+        }
+    }
+}
+
+/// A login that may run no commands is no news at every connection.
+#[test]
+fn a_server_that_refuses_the_question_is_only_in_the_record() {
+    let (_t, mut app, fake) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    script(&fake, |a| {
+        let cmd = crate::testutil::remote_cmd(a)?;
+        cmd.contains("visits.toml")
+            .then(|| crate::session::CmdOutput {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: "This login is for files only\n".into(),
+            })
+    });
+    on_server(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        !status.contains("hdir") && !status.contains("files only"),
+        "{status}"
+    );
+    press(&mut app, KeyCode::F(11));
+    let status = app.status.clone().unwrap_or_default();
+    assert!(!status.contains("files only"), "{status}");
+    // and there once
+    app.server_home_seen[1] = false;
+    app.tick();
+    assert!(app.flush_failure_log(Duration::from_secs(60)));
+    let kept = crate::failure_log::read(cfg.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].summary, "This login is for files only");
+    assert_eq!(kept[0].server.as_deref(), Some("prod"));
+}
+
+#[test]
+fn a_folder_with_a_newline_in_its_name_opens() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[("favorites.toml", "paths = [\"/a\\nb\"]\n")]);
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(11));
+    assert_eq!(rows(&app)[0], "1 /a?b");
+    press(&mut app, KeyCode::Enter);
+    arrive(&mut app);
+    assert_eq!(at(&app), "/a\nb");
+}
+
 #[test]
 fn a_server_with_nothing_of_hdir_is_as_before() {
     let (_t, mut app, fake) = env();
@@ -274,6 +359,11 @@ fn a_late_answer_stays_with_its_connection() {
     session.keep_server_home(crate::server_home::parse(text.as_bytes()));
     app.tick();
     assert!(app.server_home(0).is_none() && app.server_home(1).is_none());
+    // nor is it for a new connection with the same server
+    let new = crate::testutil::session(crate::testutil::FakeCmd::new(|_| out(0, "")));
+    app.panels[1].set_location(Location::Remote(new), "/srv/data".into());
+    app.tick();
+    assert!(app.server_home(1).is_none());
     app.active = 1;
     press(&mut app, KeyCode::F(11));
     assert!(matches!(
@@ -377,4 +467,18 @@ fn the_name_of_a_folder_that_is_gone_is_made_harmless() {
     let status = app.status.clone().unwrap_or_default();
     assert!(status.contains("/gone"), "{status}");
     assert!(!status.contains('\u{202e}'), "{status}");
+    let said = goto_glue::one_line("cd: /gone\u{202e}x:\r\nnot there\n");
+    assert_eq!(said, "cd: /gone?x: not there");
+}
+
+/// Marks have no width: a label of nothing else is not drawn whole.
+#[test]
+fn a_label_without_a_width_is_cut_too() {
+    let marks: &'static str = "\u{301}".repeat(50_000).leak();
+    let list = format!("[[entries]]\npath = \"/a\"\nlabel = \"{marks}\"\n");
+    let (_t, mut app, fake) = env();
+    has(&fake, vec![("favorites.toml", &*list.leak())].leak());
+    on_server(&mut app);
+    press(&mut app, KeyCode::F(11));
+    assert!(rows(&app)[0].chars().count() <= 100);
 }

@@ -1,6 +1,7 @@
 //! Theme slots, color parsing, base inheritance, built-in and user themes.
 
 use ratatui::style::Color;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -467,6 +468,9 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<String>) {
     themes_of_files(files)
 }
 
+/// So many user themes may be based on one another, one after the other.
+const MAX_BASES: usize = 8;
+
 /// The themes of the files in a folder `themes` of another computer: their
 /// names, and what is in them.
 pub fn themes_of(files: Vec<(String, Result<String, String>)>) -> (Vec<Theme>, Vec<String>) {
@@ -488,6 +492,8 @@ fn themes_of_files(
     };
 
     let mut json_themes: Vec<Theme> = Vec::new();
+    // where each name is in it (a file may hold thousands of themes)
+    let mut at: HashMap<String, usize> = HashMap::new();
     for (p, text) in json {
         let stem = stem_of(&p);
         match text {
@@ -502,14 +508,15 @@ fn themes_of_files(
                             t.name
                         ));
                     }
-                    if let Some(existing) = json_themes.iter_mut().find(|x| x.name == t.name) {
+                    if let Some(&existing) = at.get(&t.name) {
                         warnings.push(format!(
                             "{}: duplicate user theme {:?}, replacing earlier definition",
                             p.display(),
                             t.name
                         ));
-                        *existing = t;
+                        json_themes[existing] = t;
                     } else {
+                        at.insert(t.name.clone(), json_themes.len());
                         json_themes.push(t);
                     }
                 }
@@ -518,7 +525,6 @@ fn themes_of_files(
         }
     }
 
-    // name -> (source, base)
     let mut sources: Vec<(String, String)> = Vec::new();
     for (p, text) in toml {
         let stem = stem_of(&p);
@@ -538,85 +544,71 @@ fn themes_of_files(
         }
     }
 
-    let base_of = |src: &str| -> Option<String> {
-        src.parse::<toml::Table>()
-            .ok()?
-            .get("base")?
-            .as_str()
-            .map(str::to_string)
-    };
-    let find = |n: &str| sources.iter().find(|(name, _)| name == n);
-
-    // Cycle detection: follow user-theme bases; a base equal to the current
-    // name refers to the built-in and ends the chain.
-    let mut cyclic: Vec<String> = Vec::new();
-    for (name, src) in &sources {
-        let mut seen = vec![name.clone()];
-        let mut cur = (name.clone(), base_of(src));
-        while let Some(b) = cur.1 {
-            if b == cur.0 {
-                break;
-            }
-            if seen.contains(&b) {
-                cyclic.push(name.clone());
-                warnings.push(format!("theme {name}: base cycle via {b:?}, using mdir"));
-                break;
-            }
-            let Some((bn, bs)) = find(&b) else { break };
-            seen.push(bn.clone());
-            cur = (bn.clone(), base_of(bs));
-        }
+    /// What the themes are built from.
+    struct Files<'a> {
+        /// The first source of each name.
+        toml: HashMap<&'a str, &'a str>,
+        json: HashMap<&'a str, &'a Theme>,
+        warnings: std::cell::RefCell<Vec<String>>,
+        /// The theme being built is based on too many others.
+        too_deep: std::cell::Cell<bool>,
     }
 
-    fn build(
-        name: &str,
-        sources: &[(String, String)],
-        json_themes: &[Theme],
-        cyclic: &[String],
-        parent: Option<&str>,
-        sink: &std::cell::RefCell<Vec<String>>,
-    ) -> Option<Theme> {
+    /// `below` holds the themes that are based on this one, one on the other.
+    fn build(name: &str, files: &Files, below: &mut Vec<String>) -> Option<Theme> {
+        let not_toml = || (files.json.get(name).map(|t| (*t).clone())).or_else(|| builtin(name));
         // A theme extending its own name means the built-in (or user JSON of that name).
-        if parent == Some(name) {
-            return json_themes
-                .iter()
-                .find(|t| t.name == name)
-                .cloned()
-                .or_else(|| builtin(name));
+        if below.last().is_some_and(|n| n == name) {
+            return not_toml();
         }
         // Not a user TOML theme: fall through to user JSON themes, then built-ins.
-        let Some((_, src)) = sources.iter().find(|(n, _)| n == name) else {
-            return json_themes
-                .iter()
-                .find(|t| t.name == name)
-                .cloned()
-                .or_else(|| builtin(name));
+        let Some(src) = files.toml.get(name) else {
+            return not_toml();
         };
-        if cyclic.iter().any(|c| c == name) {
-            let mut t = builtin("mdir")?;
-            t.name = name.to_string();
-            return Some(t);
+        // counted here and not by what `base` says: a theme without one, or
+        // with one that is nowhere, is based on `mdir`, maybe a user's
+        if below.len() > MAX_BASES {
+            files.too_deep.set(true);
+            return builtin("mdir");
         }
-        let (t, w) = from_toml_named(src, name, |b| {
-            build(b, sources, json_themes, cyclic, Some(name), sink)
-        });
-        sink.borrow_mut().extend(w);
+        below.push(name.to_string());
+        let below = std::cell::RefCell::new(below);
+        let (t, w) = from_toml_named(src, name, |b| build(b, files, &mut below.borrow_mut()));
+        below.borrow_mut().pop();
+        files.warnings.borrow_mut().extend(w);
         Some(t)
     }
 
-    let sink = std::cell::RefCell::new(Vec::new());
+    let mut files = Files {
+        toml: HashMap::new(),
+        json: json_themes.iter().map(|t| (t.name.as_str(), t)).collect(),
+        warnings: Default::default(),
+        too_deep: Default::default(),
+    };
+    for (name, src) in &sources {
+        files.toml.entry(name).or_insert(src);
+    }
     let mut themes = Vec::new();
     for (name, _) in &sources {
-        if let Some(t) = build(name, &sources, &json_themes, &cyclic, None, &sink) {
-            themes.push(t);
+        let Some(mut t) = build(name, &files, &mut Vec::new()) else {
+            continue;
+        };
+        if files.too_deep.take() {
+            t = builtin("mdir").unwrap_or(t);
+            t.name = name.clone();
+            files.warnings.borrow_mut().push(format!(
+                "theme {name}: a base cycle, or more than {MAX_BASES} themes based on one another; using mdir"
+            ));
         }
+        themes.push(t);
     }
+    let names: HashSet<String> = files.toml.keys().map(|n| n.to_string()).collect();
     // Base resolution for names that are not user themes falls through to
     // built-ins.
-    warnings.extend(sink.into_inner());
+    warnings.extend(files.warnings.into_inner());
 
     for t in json_themes {
-        if themes.iter().any(|x| x.name == t.name) {
+        if names.contains(&t.name) {
             warnings.push(format!(
                 "theme {:?}: JSON theme ignored because a user TOML theme has the same name",
                 t.name
@@ -1042,6 +1034,54 @@ mod tests {
         assert_eq!(themes.len(), 2);
         for t in themes {
             assert_eq!(t.bg, builtin("mdir").unwrap().bg);
+        }
+    }
+
+    /// Building follows the bases, so the files of a server must not decide
+    /// how deep it goes.
+    #[test]
+    fn themes_based_on_one_another_end_after_a_few() {
+        let chain = |n: usize| {
+            let file = |i| {
+                let text = match i {
+                    0 => "[colors]\nbg = \"#010203\"\n".to_string(),
+                    _ => format!("base = \"t{}\"\n", i - 1),
+                };
+                (format!("t{i}.toml"), Ok(text))
+            };
+            themes_of((0..n).map(file).collect())
+        };
+        let bg = |themes: &[Theme], name: &str| {
+            let t = themes.iter().find(|t| t.name == name);
+            t.unwrap_or_else(|| panic!("no {name}")).bg
+        };
+        let (themes, w) = chain(MAX_BASES + 1);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(bg(&themes, "t8"), rgb(1, 2, 3));
+        let (themes, w) = chain(MAX_BASES + 2);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("theme t9: "), "{w:?}");
+        assert_eq!(bg(&themes, "t8"), rgb(1, 2, 3));
+        assert_eq!(bg(&themes, "t9"), builtin("mdir").unwrap().bg);
+        // a stack does not hold as many
+        let (themes, w) = chain(1000);
+        assert_eq!((themes.len(), w.len()), (1000, 1000 - MAX_BASES - 1));
+    }
+
+    /// A theme that names no base, or one that is nowhere, is based on
+    /// `mdir`, which may be a file too.
+    #[test]
+    fn a_circle_through_the_base_that_nobody_wrote_ends() {
+        for a in ["", "base = \"nowhere\"\n", "base = \"a\"\n"] {
+            let files = [("mdir.toml", "base = \"a\"\n"), ("a.toml", a)];
+            let files = files.map(|(name, text)| (name.to_string(), Ok(text.to_string())));
+            let (themes, w) = themes_of(files.to_vec());
+            assert_eq!(themes.len(), 2, "{a}");
+            for t in &themes {
+                assert_eq!(t.bg, builtin("mdir").unwrap().bg);
+                let told = format!("theme {}: a base cycle", t.name);
+                assert!(w.iter().any(|w| w.starts_with(&told)), "{a} {w:?}");
+            }
         }
     }
 

@@ -1669,7 +1669,7 @@ macOS 터미널은 시스템 언어가 영어면 `LANG=en_US.UTF-8`이라 영어
 
 클래식 화면은 위에서부터 F2~F9 막대, 패널별 경로, 목록(오른쪽에 스크롤바), 파일·폴더 수와 남은 용량, 현재 항목 정보·오늘 날짜·시각·F1/F10 순서입니다. 목록 열은 화면이 좁아지면 시간, 날짜, 확장자 순으로 빠집니다.
 
-사용자 테마는 설정 폴더의 `themes/*.toml` 또는 [Windows Terminal 테마](https://windowsterminalthemes.dev) 형식의 `themes/*.json`으로 둡니다(예: `~/.config/hdir/themes/my-blue.toml`, `~/.config/hdir/themes/cobalt2.json`). JSON은 단일 테마 객체, 테마 배열(`themes.json`), Windows Terminal `settings.json`의 `"schemes"` 배열(`//`·`/* */` 주석과 끝 쉼표, UTF-8 BOM 포함)을 모두 지원하며, 사이트에서 **Get theme**으로 복사한 뒤 `F9 → 테마 선택 → + 클립보드에서 테마 가져오기`로 바로 저장하고 적용할 수도 있습니다(SSH 원격 세션 안에서 실행할 때는 hdir이 도는 서버의 클립보드를 읽습니다). 같은 이름이면 내장 테마보다 우선합니다. TOML에서 `base`를 지정하면 적지 않은 색은 그 테마(내장·사용자 TOML·사용자 JSON 포함)에서 가져옵니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
+사용자 테마는 설정 폴더의 `themes/*.toml` 또는 [Windows Terminal 테마](https://windowsterminalthemes.dev) 형식의 `themes/*.json`으로 둡니다(예: `~/.config/hdir/themes/my-blue.toml`, `~/.config/hdir/themes/cobalt2.json`). JSON은 단일 테마 객체, 테마 배열(`themes.json`), Windows Terminal `settings.json`의 `"schemes"` 배열(`//`·`/* */` 주석과 끝 쉼표, UTF-8 BOM 포함)을 모두 지원하며, 사이트에서 **Get theme**으로 복사한 뒤 `F9 → 테마 선택 → + 클립보드에서 테마 가져오기`로 바로 저장하고 적용할 수도 있습니다(SSH 원격 세션 안에서 실행할 때는 hdir이 도는 서버의 클립보드를 읽습니다). 같은 이름이면 내장 테마보다 우선합니다. TOML에서 `base`를 지정하면 적지 않은 색은 그 테마(내장·사용자 TOML·사용자 JSON 포함)에서 가져옵니다. 사용자 테마끼리 돌고 돌거나 8단계 넘게 이어지면 그 테마는 `mdir` 색으로 나오고 알려 줍니다. 색은 `#RRGGBB`이고, 256색 터미널에서는 가장 가까운 색으로 바뀝니다.
 
 <!-- example: themes/my-blue.toml -->
 ```toml
@@ -1694,7 +1694,7 @@ color = "#FFAF5F"
 
 Built-in themes: `mdir` (default), `mdir-blue`, `mdir-red`, `mdir-green`, `dark`, `light`, `dracula`, `night-owl`, `nord`, `tokyo-night`, `gruvbox-dark` (see [`themes/THIRD_PARTY_LICENSES.md`](themes/THIRD_PARTY_LICENSES.md) for upstream MIT notices).
 
-User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.json`, compatible with [windowsterminalthemes.dev](https://windowsterminalthemes.dev)) inside the config directory. JSON files accept a single scheme object, an array of schemes (`themes.json`), or a Windows Terminal `settings.json` with `"schemes"` (including UTF-8 BOM, `//`/`/* */` comments, and trailing commas). You can also copy a scheme via **Get theme** and choose `F9 → Choose theme → + Import theme from clipboard` to save and apply it immediately without overwriting unrelated files (note: when running `hdir` over SSH, clipboard import reads the server's clipboard). A user theme overrides a built-in of the same name, and a TOML theme's `base` can inherit from built-in, user TOML, or user JSON themes.
+User themes live in `themes/*.toml` or Windows Terminal JSON files (`themes/*.json`, compatible with [windowsterminalthemes.dev](https://windowsterminalthemes.dev)) inside the config directory. JSON files accept a single scheme object, an array of schemes (`themes.json`), or a Windows Terminal `settings.json` with `"schemes"` (including UTF-8 BOM, `//`/`/* */` comments, and trailing commas). You can also copy a scheme via **Get theme** and choose `F9 → Choose theme → + Import theme from clipboard` to save and apply it immediately without overwriting unrelated files (note: when running `hdir` over SSH, clipboard import reads the server's clipboard). A user theme overrides a built-in of the same name, and a TOML theme's `base` can inherit from built-in, user TOML, or user JSON themes (user themes based on one another in a circle, or more than 8 deep, get the colours of `mdir` and a warning).
 
 ### 오프라인 모드 (폐쇄망)
 
@@ -1795,10 +1795,11 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 접속한 서버에 내 hdir 설정이 있으면 그 서버를 보는 패널에서만 씁니다. 접속한 뒤 뒤에서 한 번 읽고, 다 읽으면 상태 줄에 무엇을 찾았는지 나옵니다.
 
 - **즐겨찾기**(F11, `\` `g` `f`)와 **최근 경로**(F12)는 서버의 목록을 엽니다. 고르면 접속한 채로 그 폴더로 갑니다. 즐겨찾기는 `1`~`9`로도 고릅니다. 맨 아래 줄은 이 컴퓨터의 내 목록을 엽니다. Ctrl+1~9는 늘 내 즐겨찾기입니다.
-- **테마**는 그 패널에만 씁니다. 이 컴퓨터의 `[[servers]]`에 그 서버의 `theme`이 있으면 그것이 먼저입니다. 서버의 `themes/`에 직접 만든 테마도 됩니다.
+- **테마**는 그 패널에만 씁니다. 상태 줄과 F키 줄, 창은 내 테마 그대로입니다. 이 컴퓨터의 `[[servers]]`에 그 서버의 `theme`이 있으면 그것이 먼저입니다. 서버의 `themes/`에 직접 만든 테마도 됩니다.
 - 서버의 목록은 읽기만 합니다. 편집 키는 서버의 파일도 내 즐겨찾기도 고치지 않습니다. 다른 서버의 폴더(`user@host:/경로`)와 두 패널 묶음은 흐리게 나오고 열리지 않습니다. 서버의 단축키나 명령 설정은 쓰지 않습니다.
-- 읽는 곳은 접속한 사용자의 `$XDG_CONFIG_HOME/hdir`, 없으면 `~/.config/hdir`입니다. macOS도 같습니다. `XDG_CONFIG_HOME`을 `.bashrc` 같은 셸 설정에서만 정하면, SSH로 명령을 실행할 때는 읽히지 않아 `~/.config/hdir`을 봅니다.
-- 파일 하나가 256 KB를 넘거나 읽을 수 없으면 그 파일만 빼고 상태 줄에 알립니다. 즐겨찾기는 200개, 최근 경로는 50개까지 보입니다.
+- 읽는 곳은 접속한 사용자의 `$XDG_CONFIG_HOME/hdir`, 없으면 `~/.config/hdir`입니다. macOS도 같습니다. `XDG_CONFIG_HOME`은 절대 경로일 때만 씁니다. `.bashrc` 같은 셸 설정에서만 정하면, SSH로 명령을 실행할 때는 읽히지 않아 `~/.config/hdir`을 봅니다.
+- 파일 하나가 256 KB를 넘거나 읽을 수 없으면 그 파일만 빼고 상태 줄에 알립니다. `themes/`의 파일은 40개까지 읽고, `config.toml`이 고른 테마의 파일일 때만 알립니다. 즐겨찾기는 200개, 최근 경로는 50개까지 보입니다.
+- 명령을 실행할 수 없는 계정처럼 서버에 아예 물어보지 못했으면 화면에는 알리지 않고 [실패 기록](#실패-기록)에만 적습니다.
 - 오프라인 모드에서도 읽습니다. 인터넷이 아니라 이미 연결된 SSH로 묻기 때문입니다.
 - 끄려면 `config.toml`에 `server_config = false`를 적습니다.
 
@@ -1807,10 +1808,11 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 If the server has your hdir settings, the panel that shows the server uses them, and no other panel does. They are read once, in the background, after connecting; the status line then says what was found.
 
 - **Favorites** (F11, `\` `g` `f`) and **History** (F12) open the lists of the server. Choosing a folder goes there over the same connection; `1`-`9` choose a favorite. The last row opens your own list of this computer. Ctrl+1-9 are always your own favorites.
-- The **theme** is for that panel only. A `theme` for the server in `[[servers]]` here comes first. Your own themes in `themes/` on the server work too.
+- The **theme** is for that panel only; the status line, the F-key bar and the windows keep yours. A `theme` for the server in `[[servers]]` here comes first. Your own themes in `themes/` on the server work too.
 - The lists of the server are only read: the editing keys change neither the server's files nor your own favorites. A folder of another server (`user@host:/path`) and a pair of folders are shown dimmed and do not open. Keys and commands set on the server are not used.
-- They are read from `$XDG_CONFIG_HOME/hdir` of the user you log in as, or else `~/.config/hdir`, on macOS too. An `XDG_CONFIG_HOME` that is set only in a shell file such as `.bashrc` is not seen by commands over SSH.
-- A file longer than 256 KB, or one that cannot be read, is left out and the status line says so. Up to 200 favorites and 50 recent folders are shown.
+- They are read from `$XDG_CONFIG_HOME/hdir` of the user you log in as, or else `~/.config/hdir`, on macOS too. `XDG_CONFIG_HOME` counts only as an absolute path, and one that is set only in a shell file such as `.bashrc` is not seen by commands over SSH.
+- A file longer than 256 KB, or one that cannot be read, is left out and the status line says so. Up to 40 files of `themes/` are read, and only the one of the theme that `config.toml` names is told. Up to 200 favorites and 50 recent folders are shown.
+- Where the server could not be asked at all, as with a login that may run no commands, only the failure log says so.
 - Offline mode does not stop it: it goes over the SSH connection that is already there, not to the internet.
 - `server_config = false` in `config.toml` turns this off.
 

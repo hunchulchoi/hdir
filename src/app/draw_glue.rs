@@ -140,7 +140,11 @@ impl App {
                 user: self.panel_count,
             },
             trash: [self.trash_views[0].as_ref(), self.trash_views[1].as_ref()],
-            theme: &themes[self.active],
+            // (a server's own is for its panel: it might hide the rest)
+            theme: match self.theme_of_server(self.active) {
+                Some(_) => &self.theme,
+                None => &themes[self.active],
+            },
             panel_themes: [&themes[0], &themes[1]],
             fkeys: &fkeys,
             fkeys_off: &fkeys_off,

@@ -27,6 +27,11 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 const MAX_FAVORITES: usize = 200;
 const MAX_RECENT: usize = 50;
+/// So many entries of the favorites are looked at (lines between them and
+/// folders that are there twice are entries too).
+const LOOK_AT: usize = 1000;
+/// No system opens a longer one.
+const MAX_PATH: usize = 4096;
 
 /// The name of a file in `themes`, and its text or why there is none.
 type ThemeFile = (String, Result<String, String>);
@@ -60,14 +65,6 @@ pub struct ServerHome {
 }
 
 impl ServerHome {
-    /// Nothing could be read, for the reason `why`.
-    pub fn unread(why: String) -> ServerHome {
-        ServerHome {
-            notes: vec![why],
-            ..ServerHome::default()
-        }
-    }
-
     pub fn theme(&self, mode: Mode) -> Option<&Theme> {
         match mode {
             Mode::Classic => self.classic.as_ref(),
@@ -86,11 +83,13 @@ impl ServerHome {
 
 /// Prints the home folder, then name and text of each file, all ended by a
 /// NUL; a file that may not be read has a `!` before its name, and no text.
-/// The folder is where hdir itself looks on unix. It only reads.
+/// The folder is where hdir itself looks on unix (a relative
+/// `XDG_CONFIG_HOME` counts for nothing: it would be another folder in each
+/// one). It only reads.
 pub fn read_cmd() -> Vec<u8> {
     let cap = FILE_CAP + 1;
     let script = format!(
-        "LC_ALL=C; export LC_ALL; d=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/hdir\"; \
+        "LC_ALL=C; export LC_ALL; case $XDG_CONFIG_HOME in /*) d=$XDG_CONFIG_HOME;; *) d=$HOME/.config;; esac; d=$d/hdir; \
          one() {{ [ -f \"$d/$1\" ] || return 0; \
          [ -r \"$d/$1\" ] || {{ printf '!%s\\0\\0' \"$1\"; return 0; }}; \
          printf '%s\\0' \"$1\"; head -c {cap} \"$d/$1\" | tr -d '\\000'; printf '\\0'; }}; \
@@ -112,12 +111,17 @@ pub fn parse(out: &[u8]) -> ServerHome {
     parts.pop();
     let mut parts = parts.into_iter();
     let mut home = ServerHome::default();
-    let Some(at) = parts.next().map(String::from_utf8_lossy) else {
+    let Some(at) = parts.next() else {
         return home;
     };
+    // (a home folder whose name cannot be written here: `~` stays, which
+    // opens nothing, and not another folder)
+    let at = std::str::from_utf8(at).unwrap_or("~");
     let at = at.trim_end_matches('/').to_string();
     let mut themes: Vec<ThemeFile> = Vec::new();
     let mut config = None;
+    // what was asked for beside the themes, each once ("hdir" is the folder)
+    let mut asked = vec!["hdir", "config.toml", "favorites.toml", "visits.toml"];
     while let (Some(name), Some(bytes)) = (parts.next(), parts.next()) {
         let name = String::from_utf8_lossy(name).into_owned();
         let (name, denied) = match name.strip_prefix('!') {
@@ -133,9 +137,16 @@ pub fn parse(out: &[u8]) -> ServerHome {
                 .map_err(|_| crate::i18n::t("UTF-8이 아님", "not UTF-8").to_string())
         };
         if let Some(file) = name.strip_prefix("themes/") {
-            themes.push((file.to_string(), text));
+            // (the server may send more than it was asked for)
+            if themes.len() < THEME_FILES {
+                themes.push((file.to_string(), text));
+            }
             continue;
         }
+        let Some(at_asked) = asked.iter().position(|a| *a == name) else {
+            continue;
+        };
+        asked.remove(at_asked);
         let used = text.and_then(|text| match name.as_str() {
             "favorites.toml" => favorites(&text, &at).map(|list| home.favorites = list),
             "visits.toml" => recent(&text).map(|list| home.recent = list),
@@ -156,7 +167,7 @@ pub fn parse(out: &[u8]) -> ServerHome {
             let found = crate::theme::builtin(name);
             // a file of theirs that should have been it is told, also where
             // a built-in one takes its place
-            if let Some(why) = theme_file_failed(&themes, name, found.is_none()) {
+            if let Some(why) = theme_file_failed(&themes, name) {
                 home.notes.push(why);
             } else if found.is_none() {
                 let why = crate::tr!("테마 {name} 없음", "no theme {name}");
@@ -172,34 +183,31 @@ pub fn parse(out: &[u8]) -> ServerHome {
     home
 }
 
-/// Why the theme `name` did not come from its file, or, where `any`, from
-/// one that could not be read at all (a file may hold themes of other names).
-fn theme_file_failed(files: &[ThemeFile], name: &str, any: bool) -> Option<String> {
+/// Why the theme `name` did not come from its file.
+fn theme_file_failed(files: &[ThemeFile], name: &str) -> Option<String> {
     let stem = |file: &str| file.rsplit_once('.').map(|(stem, _)| stem.to_string());
-    let own = files.iter().find(|(f, _)| stem(f).as_deref() == Some(name));
-    let own = own.and_then(|file| {
-        let why = match &file.1 {
-            Err(why) => why.clone(),
-            Ok(_) => {
-                let (_, said) = crate::theme::themes_of(vec![file.clone()]);
-                let said = said.into_iter().next()?;
-                let line = said.lines().next().unwrap_or_default();
-                line.trim_start_matches(&format!("{}: ", file.0)).into()
-            }
-        };
-        Some((&file.0, why))
-    });
-    let unread =
-        || (files.iter().filter(|_| any)).find_map(|(f, text)| Some((f, text.clone().err()?)));
-    let (file, why) = own.or_else(unread)?;
-    Some(note(&format!("themes/{file}"), &why))
+    let file = files
+        .iter()
+        .find(|(f, _)| stem(f).as_deref() == Some(name))?;
+    let why = match &file.1 {
+        Err(why) => why.clone(),
+        Ok(_) => {
+            let (_, said) = crate::theme::themes_of(vec![file.clone()]);
+            let said = said.into_iter().next()?;
+            let line = said.lines().next().unwrap_or_default();
+            line.trim_start_matches(&format!("{}: ", file.0)).into()
+        }
+    };
+    Some(note(&format!("themes/{}", file.0), &why))
 }
 
 fn note(file: &str, why: &str) -> String {
-    let (file, why) = (
-        crate::search_view::clean(file),
-        crate::search_view::clean(why),
-    );
+    // (both may be as long as a file)
+    let short = |text: &str| -> String {
+        let text: String = text.chars().take(200).collect();
+        crate::search_view::clean(&text)
+    };
+    let (file, why) = (short(file), short(why));
     crate::tr!(
         "서버의 {file} 못 씀: {why}",
         "{file} of the server not used: {why}"
@@ -226,7 +234,8 @@ fn at_home(path: &str, home: &str) -> String {
 fn favorites(text: &str, home: &str) -> Result<Vec<Place>, String> {
     use crate::places::HotEntry;
     table(text)?;
-    let loaded = crate::places::parse_favorites_at(text, &|p| PathBuf::from(at_home(p, home)));
+    let expand = |p: &str| PathBuf::from(at_home(p, home));
+    let loaded = crate::places::parse_favorites_at(text, &expand, LOOK_AT);
     if loaded.broken {
         return Err(loaded.warnings.into_iter().next().unwrap_or_default());
     }
@@ -245,6 +254,12 @@ fn favorites(text: &str, home: &str) -> Result<Vec<Place>, String> {
             }),
             HotEntry::Separator => None,
         })
+        .filter(|p| {
+            [Some(&p.path), p.beside.as_ref()]
+                .iter()
+                .flatten()
+                .all(|p| p.len() <= MAX_PATH)
+        })
         .take(MAX_FAVORITES)
         .collect())
 }
@@ -258,7 +273,7 @@ fn recent(text: &str) -> Result<Vec<Place>, String> {
         .filter_map(|row| {
             let path = row.get("path")?.as_str()?;
             let last = row.get("last").and_then(toml::Value::as_integer);
-            path.starts_with('/')
+            (path.starts_with('/') && path.len() <= MAX_PATH)
                 .then_some((last.unwrap_or_default(), path))
         })
         .collect();
@@ -379,19 +394,25 @@ mod tests {
         let home = parse(&printed(&[("config.toml", "lang = \"ko\"\n")]));
         assert!(home.theme(Mode::Classic).is_none() && home.is_empty());
         assert!(home.notes.is_empty());
-        // a file that is broken or too long is named, not `config.toml`
+        // a file that is broken or too long is named, not `config.toml`;
+        // one of another name says nothing about it
         let long = "#".repeat(FILE_CAP + 1);
         for (file, text, found) in [
             ("themes/mine.toml", "[colors", None),
             ("themes/nord.toml", "[colors", Some("nord")),
+            ("themes/mine.json", long.as_str(), None),
             ("themes/all.json", long.as_str(), None),
         ] {
             let name = found.unwrap_or("mine");
+            let told = match file {
+                "themes/all.json" => "config.toml",
+                _ => file,
+            };
             let config = format!("[theme]\nclassic = \"{name}\"\n");
             let home = parse(&printed(&[("config.toml", &config), (file, text)]));
             assert_eq!(home.theme(Mode::Classic).map(|t| t.name.as_str()), found);
             assert_eq!(home.notes.len(), 1, "{:?}", home.notes);
-            assert!(home.notes[0].contains(file), "{:?}", home.notes);
+            assert!(home.notes[0].contains(told), "{:?}", home.notes);
         }
         // one that is not there
         let config = "[theme]\nclassic = \"x\\u001b[2J\"\ndev = \"x\\u001b[2J\"\n";
@@ -399,6 +420,64 @@ mod tests {
         assert!(home.theme(Mode::Classic).is_none());
         assert_eq!(home.notes.len(), 1, "{:?}", home.notes);
         assert!(!home.notes[0].contains('\u{1b}'));
+    }
+
+    /// It may send more than it was asked for.
+    #[test]
+    fn a_server_does_not_decide_how_much_is_looked_at() {
+        let mut files = vec![(
+            "config.toml".to_string(),
+            "[theme]\nclassic = \"t39\"\ndev = \"t40\"\n".to_string(),
+        )];
+        files.extend((0..60).map(|n| (format!("themes/t{n}.toml"), "base = \"dark\"\n".into())));
+        let files: Vec<(&str, &str)> = (files.iter())
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        let home = parse(&printed(&files));
+        assert_eq!(home.theme(Mode::Classic).unwrap().name, "t39");
+        assert!(home.theme(Mode::Dev).is_none(), "the 41st file");
+        // what nobody asked for, and a file that comes again
+        let home = parse(&printed(&[
+            ("!any", ""),
+            ("!some", ""),
+            ("favorites.toml", "paths = [\"/a\"]\n"),
+            ("favorites.toml", "paths = [\"/b\"]\n"),
+            ("!favorites.toml", ""),
+        ]));
+        assert_eq!(paths(&home.favorites), ["/a"]);
+        assert_eq!(home.notes, Vec::<String>::new());
+        // the same folder over and over, before another one
+        let entry = |path: &str| format!("[[entries]]\npath = \"{path}\"\n");
+        let many = |n| entry("/a").repeat(n) + &entry("/b");
+        let found =
+            |text: &str| paths(&parse(&printed(&[("favorites.toml", text)])).favorites).len();
+        assert_eq!((found(&many(LOOK_AT - 1)), found(&many(LOOK_AT))), (2, 1));
+        let plain = |n| format!("paths = [{}\"/b\"]\n", "\"/a\",".repeat(n));
+        assert_eq!((found(&plain(LOOK_AT - 1)), found(&plain(LOOK_AT))), (2, 1));
+        // no folder has such a name
+        let long = format!("/{}", "x".repeat(MAX_PATH));
+        assert_eq!(found(&(entry(&long) + &entry("/b"))), 1);
+        let visits = format!("[[dirs]]\npath = \"{long}\"\nlast = 1\n");
+        assert!(
+            parse(&printed(&[("visits.toml", &visits)]))
+                .recent
+                .is_empty()
+        );
+        let name = "\u{301}".repeat(10_000);
+        let config = format!("[theme]\nclassic = \"{name}\"\n");
+        let home = parse(&printed(&[("config.toml", &config)]));
+        assert!(home.notes[0].chars().count() < 300);
+    }
+
+    /// `~` is no other folder where the name of the home folder cannot be
+    /// written here.
+    #[test]
+    fn a_home_folder_that_is_not_utf8_opens_nothing_else() {
+        let mut out = b"/home/\xff\0favorites.toml\0".to_vec();
+        out.extend(b"paths = [\"~/a\", \"/b\"]\n\0");
+        let home = parse(&out);
+        assert_eq!(paths(&home.favorites), ["~/a", "/b"]);
+        assert!(!home.favorites[0].opens() && home.favorites[1].opens());
     }
 
     #[test]
@@ -424,27 +503,60 @@ mod tests {
         }
     }
 
+    /// What the command prints for this home folder. One that waits for
+    /// something is a failure, not a test without an end.
+    #[cfg(unix)]
+    fn asked(home: &std::path::Path, xdg: Option<&std::ffi::OsStr>) -> Vec<u8> {
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c").arg(String::from_utf8(read_cmd()).unwrap());
+        sh.env("HOME", home).stdin(std::process::Stdio::null());
+        match xdg {
+            Some(dir) => sh.env("XDG_CONFIG_HOME", dir),
+            None => sh.env_remove("XDG_CONFIG_HOME"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(sh.output()));
+        let out = rx.recv_timeout(Duration::from_secs(60));
+        let out = out.expect("the command does not end").unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        out.stdout
+    }
+
+    /// Only a whole path says where the config folder is.
+    #[cfg(unix)]
+    #[test]
+    fn the_config_folder_is_the_one_of_the_environment_if_that_is_a_whole_path() {
+        use std::fs;
+        let t = tempfile::tempdir().unwrap();
+        let list = |dir: PathBuf, path: &str| {
+            fs::create_dir_all(dir.join("hdir")).unwrap();
+            let text = format!("paths = [\"{path}\"]\n");
+            fs::write(dir.join("hdir/favorites.toml"), text).unwrap();
+        };
+        list(t.path().join(".config"), "/home");
+        let other = t.path().join("-x 'y' $z");
+        list(other.clone(), "/other");
+        let found = |xdg: Option<&std::ffi::OsStr>| {
+            let home = parse(&asked(t.path(), xdg));
+            home.favorites.first().map(|p| p.path.clone())
+        };
+        assert_eq!(found(Some(other.as_os_str())).as_deref(), Some("/other"));
+        for xdg in [None, Some(""), Some("-c"), Some("src"), Some("~/x")] {
+            let got = found(xdg.map(std::ffi::OsStr::new));
+            assert_eq!(got.as_deref(), Some("/home"), "{xdg:?}");
+        }
+    }
+
     /// The command as the server's shell runs it, on folders made here.
     #[cfg(unix)]
     #[test]
     fn the_command_prints_what_is_read_and_changes_nothing() {
         use std::fs;
-        let run = |home: &std::path::Path, xdg: Option<&std::path::Path>| {
-            let cmd = String::from_utf8(read_cmd()).unwrap();
-            let mut sh = std::process::Command::new("sh");
-            sh.arg("-c").arg(cmd).env("HOME", home);
-            match xdg {
-                Some(dir) => sh.env("XDG_CONFIG_HOME", dir),
-                None => sh.env_remove("XDG_CONFIG_HOME"),
-            };
-            let out = sh.output().unwrap();
-            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-            parse(&out.stdout)
-        };
+        let run = |home: &std::path::Path| parse(&asked(home, None));
         let t = tempfile::tempdir().unwrap();
         let home = t.path().join("집 'q'");
         fs::create_dir(&home).unwrap();
-        assert!(run(&home, None).is_empty(), "no folder of hdir");
+        assert!(run(&home).is_empty(), "no folder of hdir");
         let dir = home.join(".config/hdir");
         fs::create_dir_all(dir.join("themes")).unwrap();
         fs::write(dir.join("favorites.toml"), "paths = [\"~/a\"]\n").unwrap();
@@ -454,7 +566,7 @@ mod tests {
         let fifo = std::ffi::CString::new(dir.join("visits.toml").to_str().unwrap()).unwrap();
         // SAFETY: a valid C string that lives through the call
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let got = run(&home, None);
+        let got = run(&home);
         assert_eq!(got.favorites[0].path, format!("{}/a", home.display()));
         assert_eq!(got.theme(Mode::Classic).unwrap().name, "m y");
         assert!(got.notes.is_empty(), "{:?}", got.notes);
@@ -463,7 +575,7 @@ mod tests {
             list.unwrap().stdout
         };
         let before = count();
-        run(&home, None);
+        run(&home);
         assert_eq!(before, count());
         // what the login may not read is told (root may read all)
         use std::os::unix::fs::PermissionsExt;
@@ -472,13 +584,17 @@ mod tests {
         };
         let list = dir.join("favorites.toml");
         mode(&list, 0o000);
-        if fs::read(&list).is_err() {
-            let got = run(&home, None);
+        if fs::read(&list).is_ok() {
+            // SAFETY: it only asks
+            let who = unsafe { libc::geteuid() };
+            assert_eq!(who, 0, "only root reads a file of mode 0");
+        } else {
+            let got = run(&home);
             assert!(got.favorites.is_empty());
             assert_eq!(got.notes.len(), 1, "{:?}", got.notes);
             assert!(got.notes[0].contains("favorites.toml"));
             mode(&dir, 0o600);
-            let got = run(&home, None);
+            let got = run(&home);
             mode(&dir, 0o700);
             assert!(got.is_empty() && got.notes.len() == 1, "{:?}", got.notes);
         }
@@ -491,21 +607,10 @@ mod tests {
             )
             .unwrap();
         }
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(String::from_utf8(read_cmd()).unwrap())
-            .env("HOME", &home)
-            .env_remove("XDG_CONFIG_HOME")
-            .output()
-            .unwrap();
-        let names = out.stdout.split(|&b| b == 0);
+        let out = asked(&home, None);
+        let names = out.split(|&b| b == 0);
         let themes = names.filter(|n| n.starts_with(b"themes/")).count();
         assert_eq!(themes, THEME_FILES);
-        // the other place of the config folder
-        let xdg = t.path().join("xdg");
-        fs::create_dir_all(xdg.join("hdir")).unwrap();
-        fs::write(xdg.join("hdir/favorites.toml"), "paths = [\"/x\"]\n").unwrap();
-        assert_eq!(run(&home, Some(&xdg)).favorites[0].path, "/x");
     }
 
     /// A server that sends without end is cut, and one that never answers is

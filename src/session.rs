@@ -906,6 +906,8 @@ pub struct RemoteSession {
     host_id: std::sync::OnceLock<Option<String>>,
     /// What hdir has on the server, once read.
     server_home: std::sync::OnceLock<crate::server_home::ServerHome>,
+    /// Why it could not be asked, until that is in the record of failures.
+    server_home_failed: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for RemoteSession {
@@ -949,6 +951,7 @@ impl RemoteSession {
             mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
             server_home: std::sync::OnceLock::new(),
+            server_home_failed: std::sync::Mutex::new(None),
         }
     }
 
@@ -988,6 +991,19 @@ impl RemoteSession {
     pub fn keep_server_home(&self, home: crate::server_home::ServerHome) {
         // (read twice, the first stays)
         let _ = self.server_home.set(home);
+    }
+
+    /// The server did not answer when it was asked for that.
+    pub fn no_server_home(&self, why: String) {
+        *(self.server_home_failed.lock()).unwrap_or_else(|e| e.into_inner()) = Some(why);
+        self.keep_server_home(Default::default());
+    }
+
+    /// Why, once.
+    pub fn take_server_home_failure(&self) -> Option<String> {
+        (self.server_home_failed.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn is_alive(&self) -> bool {

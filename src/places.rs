@@ -594,12 +594,14 @@ pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
 
 /// [`parse_favorites`], also saying whether the text was unreadable.
 pub fn parse_favorites_checked(text: &str) -> Loaded {
-    parse_favorites_at(text, &expand_tilde)
+    parse_favorites_at(text, &expand_tilde, usize::MAX)
 }
 
-/// The same for the file of another computer: `expand` says where `~` is.
-pub fn parse_favorites_at(text: &str, expand: &dyn Fn(&str) -> PathBuf) -> Loaded {
-    let f = match toml::from_str::<FavoritesFile>(text) {
+/// The same for the file of another computer: `expand` says where `~` is, and
+/// no more than the first `most` entries are looked at (each is compared with
+/// those before it).
+pub fn parse_favorites_at(text: &str, expand: &dyn Fn(&str) -> PathBuf, most: usize) -> Loaded {
+    let mut f = match toml::from_str::<FavoritesFile>(text) {
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
@@ -615,6 +617,12 @@ pub fn parse_favorites_at(text: &str, expand: &dyn Fn(&str) -> PathBuf) -> Loade
             };
         }
     };
+    if let Some(paths) = &mut f.paths {
+        paths.truncate(most);
+    }
+    if let Some(entries) = &mut f.entries {
+        entries.truncate(most);
+    }
     let mut warnings = Vec::new();
     let items: Option<Vec<HotEntry>> = f.entries.map(|entries| {
         entries

@@ -22,7 +22,7 @@ fn connected_note(session: &RemoteSession) -> String {
 
 /// What the status line adds once the files of the server are read: what is
 /// wrong, and what there is.
-fn told(home: &ServerHome, mode: Mode) -> Option<String> {
+fn told(home: &ServerHome, theme: Option<&Theme>) -> Option<String> {
     let mut has = Vec::new();
     let mut count = |what: &str, n: usize| {
         if n > 0 {
@@ -31,8 +31,8 @@ fn told(home: &ServerHome, mode: Mode) -> Option<String> {
     };
     count(t("즐겨찾기", "favorites"), home.favorites.len());
     count(t("최근 폴더", "recent folders"), home.recent.len());
-    if let Some(theme) = home.theme(mode) {
-        has.push(format!("{} {}", t("테마", "theme"), clean(&theme.name)));
+    if let Some(theme) = theme {
+        has.push(format!("{} {}", t("테마", "theme"), label_of(&theme.name)));
     }
     let mut lines = home.notes.clone();
     if !has.is_empty() {
@@ -50,7 +50,8 @@ const LABEL_WIDTH: usize = 24;
 
 fn label_of(text: &str) -> String {
     use unicode_width::UnicodeWidthStr;
-    let text = clean(text);
+    // (marks without a width of their own have no end by the width)
+    let text: String = clean(text).chars().take(LABEL_WIDTH * 4).collect();
     if text.width() <= LABEL_WIDTH {
         return text;
     }
@@ -71,15 +72,9 @@ impl App {
         // (without a thread the panel is as it was before)
         std::thread::Builder::new()
             .name("hdir-server-home".into())
-            .spawn(move || {
-                let home = server_home::read(&session).unwrap_or_else(|why| {
-                    ServerHome::unread(crate::tr!(
-                        "서버의 hdir 설정을 읽지 못함: {}",
-                        "The hdir settings of the server could not be read: {}",
-                        clean(&why)
-                    ))
-                });
-                session.keep_server_home(home);
+            .spawn(move || match server_home::read(&session) {
+                Ok(home) => session.keep_server_home(home),
+                Err(why) => session.no_server_home(why),
             })
             .is_ok()
     }
@@ -105,9 +100,23 @@ impl App {
             let Some(session) = self.panels[idx].location.session().filter(|_| seen) else {
                 continue;
             };
+            // a login that may run no commands is no fault to be told at
+            // every connection: it is only written down
+            if let Some(why) = session.take_server_home_failure() {
+                let title = t(
+                    "서버의 hdir 설정을 읽지 못함",
+                    "The hdir settings of the server could not be read",
+                );
+                let failure = crate::fail_box::Failure::new(title, clean(&why), Vec::new());
+                let failure = failure.on(Some(clean(&session.name)));
+                self.record_failure(&failure);
+                continue;
+            }
             let connected = connected_note(session);
             let name = clean(&session.name);
-            let Some(told) = self.server_home(idx).and_then(|h| told(h, self.mode)) else {
+            let Some(told) =
+                (self.server_home(idx)).and_then(|h| told(h, self.theme_of_server(idx)))
+            else {
                 continue;
             };
             // (what else the line says by now stays)
