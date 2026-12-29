@@ -145,9 +145,11 @@ fn an_edited_plugin_is_not_written_over_from_the_web() {
     let script = e.config.join("plugins/a/list.sh");
     fs::write(&script, "mine").unwrap();
     e.web.serve(members(6, &[plugin("a", "2")]));
+    let asked = e.web.asked().len();
     let o = e.run(update_online(Some("a")));
     assert_eq!(o.code, 1);
     said(&o, &["--overwrite-edited"]);
+    assert_eq!(e.web.asked().len(), asked + 2, "no file for a refusal");
     assert_eq!(fs::read_to_string(script).unwrap(), "mine");
 }
 
@@ -387,4 +389,12 @@ fn an_older_bundle_than_seen_goes_forward_only_and_brings_nothing_back() {
     assert_eq!(o.code, 0, "{}", o.err);
     said(&o, &["오래됨"]);
     assert_eq!(e.update(&older, Some("a"), false).code, 1);
+}
+
+#[test]
+fn a_search_online_keeps_the_list_for_the_window() {
+    let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    assert_eq!(e.run(search_online(None)).code, 0);
+    assert!(e.config.join("plugin-cache/signed-index").is_file());
 }

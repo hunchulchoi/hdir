@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -101,6 +102,28 @@ pub(crate) struct FakeWeb {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
     fail: Mutex<Option<Ended>>,
+    gate: Mutex<Gate>,
+    moved: Condvar,
+    hook: Hook,
+}
+
+#[derive(Debug, Default)]
+struct Gate {
+    /// A request for a path that starts so does not end by itself.
+    hold: Option<String>,
+    stopped: bool,
+    waiting: usize,
+}
+
+type OnGet = Box<dyn Fn(&str) + Send>;
+
+#[derive(Default)]
+struct Hook(Mutex<Option<OnGet>>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("hook")
+    }
 }
 
 impl FakeWeb {
@@ -123,6 +146,30 @@ impl FakeWeb {
         *self.fail.lock().unwrap() = ended;
     }
 
+    /// Requests for `path` (its start) wait until `release` or `stop`.
+    pub fn hold_at(&self, path: &str) {
+        self.gate.lock().unwrap().hold = Some(path.into());
+    }
+
+    pub fn release(&self) {
+        self.gate.lock().unwrap().hold = None;
+        self.moved.notify_all();
+    }
+
+    /// Requests that wait now.
+    pub fn waiting(&self) -> usize {
+        self.gate.lock().unwrap().waiting
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.gate.lock().unwrap().stopped
+    }
+
+    /// Called at each request, before it is answered.
+    pub fn on_get(&self, hook: impl Fn(&str) + Send + 'static) {
+        *self.hook.0.lock().unwrap() = Some(Box::new(hook));
+    }
+
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
@@ -130,7 +177,32 @@ impl FakeWeb {
 
 impl Fetch for FakeWeb {
     fn get(&self, path: &str, cap: u64) -> Result<Vec<u8>, Ended> {
+        // (as the real one: once stopped, nothing is started)
+        if self.stopped() {
+            return Err(Ended::Stopped);
+        }
         self.asked.lock().unwrap().push(path.into());
+        if let Some(hook) = self.hook.0.lock().unwrap().as_ref() {
+            hook(path);
+        }
+        let held =
+            |g: &mut Gate| !g.stopped && g.hold.as_deref().is_some_and(|h| path.starts_with(h));
+        let mut gate = self.gate.lock().unwrap();
+        if held(&mut gate) {
+            gate.waiting += 1;
+            // (a test that forgets to release does not hang the run)
+            let limit = Duration::from_secs(60);
+            let (back, out) = self.moved.wait_timeout_while(gate, limit, held).unwrap();
+            gate = back;
+            gate.waiting -= 1;
+            if out.timed_out() {
+                return Err(Ended::Late);
+            }
+        }
+        if gate.stopped {
+            return Err(Ended::Stopped);
+        }
+        drop(gate);
         if let Some(ended) = *self.fail.lock().unwrap() {
             return Err(ended);
         }
@@ -139,6 +211,15 @@ impl Fetch for FakeWeb {
             Some(bytes) if bytes.len() as u64 > cap => Err(Ended::TooLong),
             Some(bytes) => Ok(bytes.clone()),
         }
+    }
+
+    fn stop(&self) {
+        self.gate.lock().unwrap().stopped = true;
+        self.moved.notify_all();
+    }
+
+    fn resume(&self) {
+        self.gate.lock().unwrap().stopped = false;
     }
 }
 

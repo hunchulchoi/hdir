@@ -8,7 +8,7 @@ use super::*;
 use crate::fail_box::Failure;
 use crate::i18n::t;
 use crate::net_fails::NetFails;
-use crate::plugin::catalog::{self, Applied, DAY, Looked, Order, Row, Source, Trigger};
+use crate::plugin::catalog::{self, Applied, Confirmed, DAY, Looked, Order, Row, Source, Trigger};
 use crate::plugin::{install, registry};
 use crate::plugin_view::Told;
 
@@ -19,17 +19,21 @@ enum Worker {
 
 #[derive(Default)]
 pub(super) struct State {
-    /// `None`: nothing is asked of a registry (tests, a blind start).
+    /// `None`: nothing is asked of a registry (tests).
     source: Option<Source>,
+    /// The settings had not come when this started: as the version check,
+    /// hdir does not look by itself for the whole session.
+    started_blind: bool,
     worker: Option<Worker>,
     /// When the daily look is due; `None`: a worker has to find out.
     next_due: Option<u64>,
     /// An update that found edited files and waits to ask.
-    ask: Option<(String, Vec<String>)>,
+    ask: Option<Box<Confirmed>>,
 }
 
 impl App {
     pub(crate) fn enable_plugin_registry(&mut self, source: Source) {
+        self.plugin_repo.started_blind = self.starts_blind();
         self.plugin_repo.source = Some(source);
     }
 
@@ -83,7 +87,7 @@ impl App {
         let (Some(source), Some(config)) = (&self.plugin_repo.source, &self.config_dir) else {
             return;
         };
-        if by_itself && !source.by_itself {
+        if by_itself && (!source.by_itself || self.plugin_repo.started_blind) {
             return;
         }
         if self.plugin_repo.worker.is_some() {
@@ -156,7 +160,7 @@ impl App {
         self.write_plugin(Order {
             name,
             install: None,
-            overwrite: false,
+            overwrite: None,
         });
     }
 
@@ -206,10 +210,17 @@ impl App {
     }
 
     /// The red question before the user's changes are thrown away.
-    fn ask_plugin_overwrite(&mut self, name: String, files: Vec<String>) {
+    fn ask_plugin_overwrite(&mut self, asked: Box<Confirmed>) {
+        let name = asked.name.clone();
+        let files: Vec<String> = asked
+            .files
+            .keys()
+            .map(|f| crate::plugin::drawable(f))
+            .collect();
+        let version = crate::plugin::drawable(&asked.version);
         let mut message = vec![crate::tr!(
-            "{name}: 직접 고친 파일이 있음",
-            "{name}: you changed these files"
+            "{name} {version}: 직접 고친 파일이 있음",
+            "{name} {version}: you changed these files"
         )];
         message.extend(files.iter().take(8).map(|f| format!("  {f}")));
         if files.len() > 8 {
@@ -229,7 +240,7 @@ impl App {
             t("업데이트", "Update"),
             t("취소", "Cancel"),
         );
-        self.open_repo_question(dialog, PendingAction::PluginOverwrite(name));
+        self.open_repo_question(dialog, PendingAction::PluginOverwrite(asked));
     }
 
     fn open_repo_question(&mut self, dialog: Dialog, action: PendingAction) {
@@ -247,17 +258,17 @@ impl App {
             self.write_plugin(Order {
                 name: row.name,
                 install: Some(row.hashes),
-                overwrite: false,
+                overwrite: None,
             });
         }
     }
 
-    pub(super) fn answer_plugin_overwrite(&mut self, name: String, yes: bool) {
+    pub(super) fn answer_plugin_overwrite(&mut self, asked: Box<Confirmed>, yes: bool) {
         if yes {
             self.write_plugin(Order {
-                name,
+                name: asked.name.clone(),
                 install: None,
-                overwrite: true,
+                overwrite: Some(asked),
             });
         }
     }
@@ -299,7 +310,8 @@ impl App {
         }
         if self.plugin_repo.ask.is_some() {
             if self.plugin.is_none() {
-                if let Some((name, _)) = self.plugin_repo.ask.take() {
+                if let Some(asked) = self.plugin_repo.ask.take() {
+                    let name = &asked.name;
                     self.status = Some(crate::tr!(
                         "{name}: 직접 고친 파일이 있어 업데이트하지 않음",
                         "{name}: you changed its files, not updated"
@@ -307,9 +319,9 @@ impl App {
                     changed = true;
                 }
             } else if self.plugin_may_ask()
-                && let Some((name, files)) = self.plugin_repo.ask.take()
+                && let Some(asked) = self.plugin_repo.ask.take()
             {
-                self.ask_plugin_overwrite(name, files);
+                self.ask_plugin_overwrite(asked);
                 changed = true;
             }
         }
@@ -398,9 +410,9 @@ impl App {
                 self.withdraw_offline_offer();
                 self.status = Some(crate::tr!("{name}: 이미 최신", "{name}: up to date"));
             }
-            Applied::Edited { name, files } => {
+            Applied::Edited(asked) => {
                 self.status = None;
-                self.plugin_repo.ask = Some((name, files));
+                self.plugin_repo.ask = Some(asked);
             }
             Applied::Failed(why) => {
                 self.record_failure(&Failure::new(

@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::bundle::{Bundle, INDEX, MAX_SIGNATURE_BYTES, SIGNATURE, Verify, signed_index};
+use super::bundle::{Bundle, MAX_SIGNATURE_BYTES, Verify, signed_index};
 use super::find::Found;
-use super::install::{self, Updated};
+use super::install::{self, Overwrite, Updated};
 use super::online::{self, Fetch, Web};
 use super::registry::{self, Entry, Here, Index, Record, SOURCE, Status, status};
 use super::{drawable, registry_key};
@@ -159,40 +159,75 @@ fn save_state(config: &Path, state: &State) {
     }
 }
 
-/// The last index taken, checked again as when it came.
+/// The signature and the index it is over, in one file so that neither is
+/// ever read beside another one's: the signature's length, a newline, both.
+const KEPT: &str = "signed-index";
+
+/// Best effort, as the state.
+pub(super) fn keep(config: &Path, index: &[u8], signature: &[u8]) {
+    let mut bytes = format!("{}\n", signature.len()).into_bytes();
+    bytes.extend_from_slice(signature);
+    bytes.extend_from_slice(index);
+    let _ = write(config, KEPT, &bytes);
+}
+
+/// The last index taken, checked again as when it came. Not one older than
+/// one that has been seen since.
 fn kept(source: &Source, config: &Path) -> Option<Index> {
-    let dir = cache_dir(config);
-    let index = read_capped(&dir.join(INDEX), registry::MAX_INDEX_BYTES)?;
-    let signature = read_capped(&dir.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
-    signed_index(&index, &signature, source.verify).ok()
+    let cap = registry::MAX_INDEX_BYTES + MAX_SIGNATURE_BYTES + 32;
+    let bytes = read_capped(&cache_dir(config).join(KEPT), cap)?;
+    let at = bytes.iter().take(16).position(|b| *b == b'\n')?;
+    let length: usize = std::str::from_utf8(&bytes[..at]).ok()?.parse().ok()?;
+    let (signature, index) = bytes[at + 1..].split_at_checked(length)?;
+    if signature.len() as u64 > MAX_SIGNATURE_BYTES
+        || index.len() as u64 > registry::MAX_INDEX_BYTES
+    {
+        return None;
+    }
+    let index = signed_index(index, signature, source.verify).ok()?;
+    let seen = install::seen_serial(config, SOURCE).ok()?;
+    seen.is_none_or(|seen| index.serial >= seen)
+        .then_some(index)
+}
+
+/// Why `fetch` brought nothing.
+struct NoBundle {
+    why: String,
+    /// No look was made.
+    stopped: bool,
 }
 
 /// The registry's index anew: checked, remembered and kept, and how it went
-/// recorded here and in `fails`. In the offline mode nothing at all.
+/// recorded here and in `fails`. In the offline mode nothing at all, and a
+/// stopped one records nothing.
 fn fetch(
     source: &Source,
     config: &Path,
     offline: bool,
     fails: &NetFails,
     now: u64,
-) -> (Result<Bundle, String>, State) {
+) -> (Result<Bundle, NoBundle>, State) {
     let mut state = read_state(config);
     let opened = online::open(&source.web, config, offline, source.verify);
-    if offline {
-        return (opened.map(|o| o.bundle).map_err(|e| e.why), state);
-    }
     let taken = match opened {
         Ok(opened) => {
             fails.succeeded();
-            install::remember(config, SOURCE, &opened.bundle.index).map(|()| {
-                let _ = write(config, INDEX, &opened.index);
-                let _ = write(config, SIGNATURE, &opened.signature);
-                opened.bundle
-            })
+            // (another hdir may hold the lock: the serial is remembered at
+            // the next look, and at an install before anything is written)
+            let _ = install::remember(config, SOURCE, &opened.bundle.index);
+            keep(config, &opened.index, &opened.signature);
+            Ok(opened.bundle)
         }
         Err(e) => {
+            let gone = NoBundle {
+                why: e.why,
+                stopped: e.stopped,
+            };
+            if offline || e.stopped {
+                return (Err(gone), state);
+            }
             fails.failed(e.failure, now);
-            Err(e.why)
+            Err(gone)
         }
     };
     state.tried = now;
@@ -202,9 +237,9 @@ fn fetch(
             state.fails = 0;
             state.why.clear();
         }
-        Err(why) => {
+        Err(gone) => {
             state.fails = state.fails.saturating_add(1);
-            state.why = why.clone();
+            state.why = gone.why.clone();
         }
     }
     save_state(config, &state);
@@ -232,7 +267,9 @@ pub fn look(
     now: u64,
 ) -> Looked {
     let state = read_state(config);
-    if offline || !due(&state, trigger, now) {
+    // a window with no list to show does not wait for the time
+    let bare = || trigger == Trigger::Open && state.fails == 0 && kept(source, config).is_none();
+    if offline || !(due(&state, trigger, now) || bare()) {
         return Looked {
             next_due: next_due(&state),
             ..Looked::default()
@@ -258,9 +295,10 @@ pub fn look(
                 .collect();
             looked.tried = Some(Ok(()));
         }
-        Err(why) => {
+        Err(gone) if gone.stopped => {}
+        Err(gone) => {
             looked.offer = trigger != Trigger::Press && fails.should_offer(now);
-            looked.tried = Some(Err(why));
+            looked.tried = Some(Err(gone.why));
         }
     }
     looked
@@ -405,8 +443,18 @@ pub struct Order {
     pub name: String,
     /// `None`: update. `Some`: install what has these hashes.
     pub install: Option<BTreeMap<String, String>>,
-    /// The user's changes may be lost: said to the red question.
-    pub overwrite: bool,
+    /// The user's changes may be lost: what the red question showed.
+    pub overwrite: Option<Box<Confirmed>>,
+}
+
+/// What the red question was about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Confirmed {
+    pub name: String,
+    pub version: String,
+    /// Of what the index had: path to SHA-256.
+    pub hashes: BTreeMap<String, String>,
+    pub files: install::Edits,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -423,10 +471,7 @@ pub enum Applied {
     },
     Current(String),
     /// Nothing was done: the user has changed these files.
-    Edited {
-        name: String,
-        files: Vec<String>,
-    },
+    Edited(Box<Confirmed>),
     Failed(String),
 }
 
@@ -442,7 +487,7 @@ pub fn apply(
 ) -> Applied {
     let bundle = match fetch(source, config, offline, fails, now).0 {
         Ok(bundle) => bundle,
-        Err(why) => return Applied::Failed(why),
+        Err(gone) => return Applied::Failed(gone.why),
     };
     let done = write_to(source, config, &bundle, order);
     match done {
@@ -489,21 +534,40 @@ fn write_to(
             warnings: done.warnings,
         });
     }
-    if !order.overwrite {
-        let records = install::records(config)?;
-        let record = records.iter().find(|r| r.name == name);
-        if let Some(record) = record.filter(|r| r.files != entry.hashes()) {
-            let dir = install::plugin_dir(config, &name);
-            // (one that cannot be looked at is for `update` to refuse)
-            if let Ok(changed) = install::edited(&dir, record)
-                && !changed.is_empty()
-            {
-                let files = changed.iter().map(|f| drawable(f)).collect();
-                return Ok(Applied::Edited { name, files });
-            }
+    let hashes = entry.hashes();
+    if let Some(asked) = &order.overwrite
+        && (asked.version != version || asked.hashes != hashes)
+    {
+        return Err(t(
+            "그사이 저장소의 목록이 바뀜: u로 다시",
+            "the registry's list changed meanwhile: press u again",
+        )
+        .into());
+    }
+    let overwrite = match &order.overwrite {
+        Some(asked) => Overwrite::Only(asked.files.clone()),
+        None => Overwrite::No,
+    };
+    // (the files before the folder is looked at: what was edited while they
+    // came is asked about. Nothing comes for a folder that is refused anyway)
+    let bundle = &install::fetched(config, bundle, entry, source.hdir, Some(&overwrite))?;
+    let records = install::records(config)?;
+    let record = records.iter().find(|r| r.name == name);
+    if let Some(record) = record.filter(|r| r.files != hashes) {
+        let dir = install::plugin_dir(config, &name);
+        // (one that cannot be looked at is for `update` to refuse)
+        if let Ok(false) = overwrite.covers(&dir, record)
+            && let Ok(files) = install::edits(&dir, record)
+        {
+            return Ok(Applied::Edited(Box::new(Confirmed {
+                name,
+                version,
+                hashes,
+                files,
+            })));
         }
     }
-    let done = install::update(config, bundle, entry, source.hdir, order.overwrite)?;
+    let done = install::update(config, bundle, entry, source.hdir, overwrite)?;
     Ok(match done {
         Updated::Current => Applied::Current(name),
         Updated::Updated(done) => Applied::Updated {

@@ -70,15 +70,24 @@ impl Env {
         self.apply(&Order {
             name: name.into(),
             install: Some(hashes),
-            overwrite: false,
+            overwrite: None,
         })
     }
 
-    fn update(&self, name: &str, overwrite: bool) -> Applied {
+    fn update(&self, name: &str) -> Applied {
         self.apply(&Order {
             name: name.into(),
             install: None,
-            overwrite,
+            overwrite: None,
+        })
+    }
+
+    /// The yes to the red question.
+    fn overwrite(&self, asked: &Confirmed) -> Applied {
+        self.apply(&Order {
+            name: asked.name.clone(),
+            install: None,
+            overwrite: Some(Box::new(asked.clone())),
         })
     }
 }
@@ -186,7 +195,7 @@ fn in_the_offline_mode_a_look_and_an_install_ask_nothing() {
         let order = Order {
             name: "a".into(),
             install,
-            overwrite: false,
+            overwrite: None,
         };
         let done = apply(&e.source, &e.config, true, &order, &e.fails(), NOW);
         assert!(
@@ -248,7 +257,7 @@ fn what_is_installed_is_what_was_asked_about() {
     let done = e.apply(&Order {
         name: "a".into(),
         install: Some(hashes),
-        overwrite: false,
+        overwrite: None,
     });
     assert!(
         matches!(&done, Applied::Failed(why) if why.contains("바뀜")),
@@ -272,19 +281,187 @@ fn an_edited_plugin_is_asked_about_before_it_is_written_over() {
     // edited after the row was shown
     let script = e.config.join("plugins/a/list.sh");
     fs::write(&script, "mine").unwrap();
-    let done = e.update("a", false);
-    assert_eq!(
-        done,
-        Applied::Edited {
-            name: "a".into(),
-            files: vec!["list.sh".into()]
-        }
-    );
+    let asked = edited(e.update("a"));
+    assert_eq!(asked.name, "a");
+    assert_eq!(asked.files.keys().collect::<Vec<_>>(), ["list.sh"]);
     assert_eq!(fs::read_to_string(&script).unwrap(), "mine");
-    assert!(matches!(e.update("a", true), Applied::Updated { .. }));
+    assert!(matches!(e.overwrite(&asked), Applied::Updated { .. }));
     assert!(fs::read_to_string(&script).unwrap().contains("echo 2"));
     assert!(!e.config.join("plugin-approvals.toml").exists());
-    assert_eq!(e.update("a", false), Applied::Current("a".into()));
+    assert_eq!(e.update("a"), Applied::Current("a".into()));
+}
+
+fn edited(done: Applied) -> Confirmed {
+    match done {
+        Applied::Edited(asked) => *asked,
+        other => panic!("not asked: {other:?}"),
+    }
+}
+
+/// Installed, edited, and a newer version there: what `u` answers.
+fn asked_about(e: &Env) -> (PathBuf, Confirmed) {
+    e.serve(5, &[plugin("a", "1")]);
+    e.look(Trigger::Press, NOW);
+    e.install("a");
+    e.serve(6, &[plugin("a", "2")]);
+    let script = e.config.join("plugins/a/list.sh");
+    fs::write(&script, "mine").unwrap();
+    let asked = edited(e.update("a"));
+    (script, asked)
+}
+
+fn files_asked(e: &Env) -> usize {
+    let asked = e.web.asked();
+    asked.iter().filter(|p| p.starts_with("plugins/")).count()
+}
+
+#[test]
+fn the_question_comes_before_any_file_is_fetched() {
+    let e = env();
+    asked_about(&e);
+    assert_eq!(files_asked(&e), 2, "those of the install");
+}
+
+#[test]
+fn an_edit_after_the_question_is_asked_about_again() {
+    let e = env();
+    let (script, asked) = asked_about(&e);
+    // the same file once more: its name alone would pass
+    fs::write(&script, "mine too").unwrap();
+    let again = edited(e.overwrite(&asked));
+    assert_ne!(again.files, asked.files);
+    assert_eq!(fs::read_to_string(&script).unwrap(), "mine too");
+    // a file that the question did not name
+    fs::write(e.config.join("plugins/a/note.txt"), "n").unwrap();
+    let more = edited(e.overwrite(&again));
+    assert_eq!(more.files.len(), 2);
+    assert!(matches!(e.overwrite(&more), Applied::Updated { .. }));
+}
+
+#[test]
+fn an_edit_that_is_taken_back_needs_no_new_question() {
+    let e = env();
+    let (script, asked) = asked_about(&e);
+    fs::write(e.config.join("plugins/a/note.txt"), "n").unwrap();
+    let two = edited(e.overwrite(&asked));
+    fs::remove_file(e.config.join("plugins/a/note.txt")).unwrap();
+    assert!(matches!(e.overwrite(&two), Applied::Updated { .. }));
+    assert!(fs::read_to_string(&script).unwrap().contains("echo 2"));
+}
+
+#[test]
+fn a_version_published_after_the_question_is_not_installed_by_its_yes() {
+    let e = env();
+    let (script, asked) = asked_about(&e);
+    assert_eq!(asked.version, "1.0.0");
+    e.serve(7, &[plugin("a", "3")]);
+    let files = files_asked(&e);
+    let done = e.overwrite(&asked);
+    assert_eq!(files_asked(&e), files, "refused before a file");
+    assert!(
+        matches!(&done, Applied::Failed(why) if why.contains("바뀜")),
+        "{done:?}"
+    );
+    assert_eq!(fs::read_to_string(&script).unwrap(), "mine");
+}
+
+#[test]
+fn a_stopped_fetch_is_no_failed_look() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.web.fail(Some(Ended::Stopped));
+    let looked = e.look(Trigger::Daily, NOW);
+    assert_eq!(looked.tried, None);
+    assert_eq!(read_state(&e.config), State::default());
+    assert!(!e.config.join("plugin-cache").exists());
+}
+
+#[test]
+fn the_files_are_fetched_before_the_lock_is_taken() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.look(Trigger::Press, NOW);
+    let free = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watch = |e: &Env| {
+        let (config, free) = (e.config.clone(), free.clone());
+        e.web.on_get(move |path| {
+            if path.starts_with("plugins/") {
+                let taken = install::lock(&config);
+                free.lock().unwrap().push(taken.is_ok());
+            }
+        });
+    };
+    watch(&e);
+    assert!(matches!(e.install("a"), Applied::Installed { .. }));
+    e.serve(6, &[plugin("a", "2")]);
+    assert!(matches!(e.update("a"), Applied::Updated { .. }));
+    assert_eq!(*free.lock().unwrap(), [true; 4]);
+    // nothing to update: nothing fetched
+    assert_eq!(e.update("a"), Applied::Current("a".into()));
+    assert_eq!(free.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn a_look_while_another_hdir_installs_shows_the_list_and_counts_nothing() {
+    let e = env();
+    // (the lock's folder has to be there)
+    let held = install::lock(&e.config).unwrap();
+    e.serve(5, &[plugin("a", "1")]);
+    let looked = e.look(Trigger::Press, NOW);
+    assert_eq!(looked.tried, Some(Ok(())));
+    assert_eq!(read_state(&e.config).fails, 0);
+    assert_eq!(e.row("a").available.as_deref(), Some("1.0.0"));
+    assert_eq!(install::seen_serial(&e.config, SOURCE).unwrap(), None);
+    drop(held);
+    e.look(Trigger::Press, NOW + 1);
+    assert_eq!(install::seen_serial(&e.config, SOURCE).unwrap(), Some(5));
+}
+
+fn cached(e: &Env) -> Vec<String> {
+    let dir = fs::read_dir(e.config.join("plugin-cache")).unwrap();
+    let mut names: Vec<String> = dir
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_kept_index_and_its_signature_are_one_file() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.look(Trigger::Press, NOW);
+    assert_eq!(cached(&e), ["signed-index", "state.toml"]);
+}
+
+#[test]
+fn a_kept_index_older_than_one_seen_is_not_shown_and_the_window_looks_again() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.look(Trigger::Press, NOW);
+    // another one is taken, which this cache has not
+    let newer = crate::plugin::testkit::folder(e.tmp.path(), 6, &[plugin("a", "2")]);
+    install::remember(&e.config, SOURCE, &newer.index).unwrap();
+    assert!(e.listing().rows.is_empty(), "{:?}", e.listing().rows);
+    e.serve(6, &[plugin("a", "2")]);
+    let looked = e.look(Trigger::Open, NOW + 1);
+    assert_eq!(looked.tried, Some(Ok(())));
+    assert_eq!(e.listing().rows.len(), 1);
+}
+
+#[test]
+fn a_signature_that_is_too_long_says_to_try_again_and_is_an_answer() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.web.put("index.json.minisig", &vec![b'5'; 5000]);
+    e.fails()
+        .failed(crate::net_fails::Failure::NoAnswer, NOW - DAY);
+    e.fails()
+        .failed(crate::net_fails::Failure::NoAnswer, NOW - 100);
+    let looked = e.look(Trigger::Press, NOW);
+    let why = looked.tried.unwrap().unwrap_err();
+    assert!(why.contains("몇 분 뒤 다시"), "{why}");
+    assert!(!e.fails().should_offer(NOW));
 }
 
 #[test]
@@ -300,7 +477,7 @@ fn a_hash_that_differs_leaves_the_plugin_and_counts_as_an_answer() {
         .failed(crate::net_fails::Failure::NoAnswer, NOW - DAY);
     e.fails()
         .failed(crate::net_fails::Failure::NoAnswer, NOW - 100);
-    let done = e.update("a", false);
+    let done = e.update("a");
     assert!(
         matches!(&done, Applied::Failed(why) if why.contains("몇 분 뒤 다시")),
         "{done:?}"
@@ -378,8 +555,18 @@ fn a_kept_index_that_was_tampered_with_is_not_shown() {
     let e = env();
     e.serve(5, &[plugin("a", "1")]);
     e.look(Trigger::Press, NOW);
-    fs::write(e.config.join("plugin-cache/index.json"), "{}").unwrap();
-    assert!(e.listing().rows.is_empty());
+    let file = e.config.join("plugin-cache/signed-index");
+    let good = fs::read_to_string(&file).unwrap();
+    assert!(good.starts_with("1\n5{"), "{good}");
+    for bad in [
+        good.replace("Title a", "Title b").replacen("\n5", "\n4", 1),
+        "999999\n5{}".into(),
+        "x".into(),
+        String::new(),
+    ] {
+        fs::write(&file, &bad).unwrap();
+        assert!(e.listing().rows.is_empty(), "{bad}");
+    }
 }
 
 #[test]

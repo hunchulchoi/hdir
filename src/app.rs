@@ -417,7 +417,7 @@ pub enum PendingAction {
     /// Install this plugin of the registry.
     PluginInstall(Box<crate::plugin::catalog::Row>),
     /// Update this plugin though files of it were changed.
-    PluginOverwrite(String),
+    PluginOverwrite(Box<crate::plugin::catalog::Confirmed>),
     /// Stop the running action of a plugin with this number.
     PluginStop(u64),
     /// To open a repository with unknown settings: git's folder of it, and

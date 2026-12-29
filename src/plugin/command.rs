@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::bundle::{Bundle, Verify};
+use super::catalog;
 use super::install::{self, Updated};
 use super::online::{self, Fetch, SIGNED_URL, Web};
 use super::registry::{Entry, SOURCE, Status, status};
@@ -113,12 +114,15 @@ fn attempt(
         command;
     let config = config_dir
         .ok_or_else(|| t("설정 폴더를 알 수 없음", "There is no config folder").to_string())?;
+    // the signed index as it came from the internet, for the window
+    let mut came = None;
     let bundle = match from {
         Some(from) => (with.open)(from)?,
         None => {
-            online::open(&with.web, config, with.offline, with.verify)
-                .map_err(|e| e.why)?
-                .bundle
+            let opened =
+                online::open(&with.web, config, with.offline, with.verify).map_err(|e| e.why)?;
+            came = Some((opened.index, opened.signature));
+            opened.bundle
         }
     };
     let serial = bundle.index.serial;
@@ -145,6 +149,9 @@ fn attempt(
         ));
     }
     install::remember(config, SOURCE, &bundle.index)?;
+    if let Some((index, signature)) = came {
+        catalog::keep(config, &index, &signature);
+    }
     if !matches!(command, Repo::Search { .. }) {
         for warning in install::tidy(config)? {
             o.warn(&warning);
