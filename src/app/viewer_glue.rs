@@ -3,6 +3,33 @@
 use super::*;
 use crate::config::ImagePreview;
 
+impl ViewerLoaded {
+    /// `read`: the content and, where it is the whole of the file at `path`,
+    /// its text ([`preview::with_text`]). `stop`: nobody waits for it now.
+    pub(super) fn new(
+        path: &Path,
+        read: (Preview, Option<String>),
+        skipped: usize,
+        (env_secret, mask_env): (bool, bool),
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Self {
+        let (preview, text) = read;
+        let hide = env_secret && mask_env;
+        let masked = hide
+            .then(|| crate::viewer::MaskedEnv::from_preview(&preview, skipped))
+            .flatten();
+        let fold =
+            (text.filter(|_| !hide)).and_then(|text| crate::fold_doc::view(path, &text, stop));
+        Self {
+            preview,
+            skipped,
+            env_secret,
+            masked,
+            fold,
+        }
+    }
+}
+
 impl App {
     /// F3: view the current file (directories and `..` do nothing).
     pub(super) fn open_viewer(&mut self) {
@@ -55,18 +82,19 @@ impl App {
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
+        let load = ViewerLoad::new(rx);
+        let dropped = Arc::clone(&load.dropped);
         std::thread::spawn(move || {
             // one byte more than the viewer shows: it marks the cut
             let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
             let never = std::sync::atomic::AtomicBool::new(false);
-            let preview = archive_entry_preview(&sess, &inner, &name, &loader, max, &never);
-            let env_secret = crate::env_guard::is_secret_env_path(&shown);
-            let masked = (mask_env && env_secret)
-                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, 0))
-                .flatten();
-            let _ = tx.send((preview, 0, env_secret, masked));
+            let read = preview::with_text(|| {
+                archive_entry_preview(&sess, &inner, &name, &loader, max, &never)
+            });
+            let secret = (crate::env_guard::is_secret_env_path(&shown), mask_env);
+            let _ = tx.send(ViewerLoaded::new(&shown, read, 0, secret, &dropped));
         });
-        self.viewer_load = Some(ViewerLoad::new(rx));
+        self.viewer_load = Some(load);
     }
 
     pub(super) fn view_path(&mut self, path: PathBuf) {
@@ -123,13 +151,15 @@ impl App {
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
+        let load = ViewerLoad::new(rx);
+        let dropped = Arc::clone(&load.dropped);
         std::thread::spawn(move || {
             let env_secret = if mask_env {
                 crate::env_guard::is_secret_env_resolved(&path)
             } else {
                 crate::env_guard::is_secret_env_path(&path)
             };
-            let whole = loader(&path);
+            let (whole, text) = preview::with_text(|| loader(&path));
             let short =
                 matches!(&whole, Preview::Text { lines, truncated: true } if lines.len() < line);
             let (preview, skipped) = match short {
@@ -145,12 +175,10 @@ impl App {
                     Err(_) => (whole, 0),
                 },
             };
-            let masked = (mask_env && env_secret)
-                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, skipped))
-                .flatten();
-            let _ = tx.send((preview, skipped, env_secret, masked));
+            let (read, secret) = ((preview, text), (env_secret, mask_env));
+            let _ = tx.send(ViewerLoaded::new(&path, read, skipped, secret, &dropped));
         });
-        self.viewer_load = Some(ViewerLoad::new(rx));
+        self.viewer_load = Some(load);
     }
 
     /// F3 / Enter / Open-with on a remote file: read its head over ssh.
@@ -183,13 +211,17 @@ impl App {
         v.mask_env = mask_env;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
+        let load = ViewerLoad::new(rx);
+        let dropped = Arc::clone(&load.dropped);
         std::thread::spawn(move || {
             let env_secret = if mask_env {
                 remote_ops::is_secret_env_remote_probe(&session, &path)
             } else {
                 crate::env_guard::is_secret_env_path(&path)
             };
-            let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);
+            let (head, text) = preview::with_text(|| {
+                remote_ops::preview(&session, &path, preview::Limits::VIEWER)
+            });
             let short =
                 matches!(&head, Preview::Text { lines, truncated: true } if lines.len() < line);
             let (preview, skipped) = if short {
@@ -208,12 +240,10 @@ impl App {
             } else {
                 (head, 0)
             };
-            let masked = (mask_env && env_secret)
-                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, skipped))
-                .flatten();
-            let _ = tx.send((preview, skipped, env_secret, masked));
+            let (read, secret) = ((preview, text), (env_secret, mask_env));
+            let _ = tx.send(ViewerLoaded::new(&path, read, skipped, secret, &dropped));
         });
-        self.viewer_load = Some(ViewerLoad::new(rx));
+        self.viewer_load = Some(load);
     }
 
     /// Read `path` for the open viewer on a worker; replaces (abandons) any
@@ -234,7 +264,7 @@ impl App {
                 (None, true) => crate::env_guard::is_secret_env_resolved(&path),
                 (None, false) => crate::env_guard::is_secret_env_path(&path),
             };
-            let preview = match session {
+            let read = preview::with_text(|| match session {
                 Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),
                 None => {
                     // a secret file is not even decoded
@@ -243,16 +273,16 @@ impl App {
                         crate::picture::asked_if(asked, &dropped, || loader(&path))
                     })
                 }
-            };
-            let masked = (mask_env && env_secret)
-                .then(|| crate::viewer::MaskedEnv::from_preview(&preview, 0))
-                .flatten();
-            let _ = tx.send((preview, 0, env_secret, masked));
+            });
+            let secret = (env_secret, mask_env);
+            let _ = tx.send(ViewerLoaded::new(&path, read, 0, secret, &dropped));
         });
         self.viewer_load = Some(load);
     }
 
     fn close_viewer(&mut self) {
+        let seen = self.viewer.as_mut().and_then(|v| v.seen.take());
+        self.status = self.status.take().or(seen);
         if self.viewer_readonly == Some(ViewerReadOnly::BundledDoc)
             && let Some(back) = self.viewer_back.take()
         {
@@ -284,24 +314,28 @@ impl App {
         let Some(load) = self.viewer_load.as_ref() else {
             return false;
         };
-        let (preview, skipped, env_secret, masked) = match load.rx.try_recv() {
+        let got = match load.rx.try_recv() {
             Ok(got) => got,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => (
-                Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into()),
-                0,
-                false,
-                None,
-            ),
+            Err(TryRecvError::Disconnected) => ViewerLoaded {
+                preview: Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into()),
+                skipped: 0,
+                env_secret: false,
+                masked: None,
+                fold: None,
+            },
         };
         self.viewer_load = None;
-        match self.viewer.as_mut() {
-            Some(v) => {
-                v.set_preview_at_with_env(preview, skipped, env_secret, masked);
-                true
-            }
-            None => false,
+        let Some(v) = self.viewer.as_mut() else {
+            return false;
+        };
+        // (a line that was asked for is one of the source)
+        let raw = v.waits_for_line();
+        v.set_preview_at_with_env(got.preview, got.skipped, got.env_secret, got.masked);
+        if let Some(tree) = got.fold {
+            v.set_fold(tree, raw);
         }
+        true
     }
 
     /// F1 inside the viewer: help for the viewer keys only.
@@ -313,11 +347,20 @@ impl App {
         let Some(v) = self.viewer.as_mut() else {
             return;
         };
-        if v.input.is_some() {
-            v.input_key(key);
+        if v.typing() && v.input_key(key) {
             return;
         }
+        // what was said is read by now
+        v.notice = None;
+        v.seen = self.status.take().or(v.seen.take());
         let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+            if let Some(out) = v.fold_key(&key) {
+                if let crate::fold_view::Outcome::Copy(text, _) = out {
+                    let done = crate::i18n::t("JSON으로 복사", "Copied as JSON");
+                    self.copy_raw_text(&text, done.into());
+                }
+                return;
+            }
             if !self.open_leader(&key, Context::Viewer) {
                 self.hint_unbound(&key, Context::Viewer);
             }

@@ -1731,10 +1731,18 @@ enum BgResult {
     LocalGoto(Result<crate::goto::Landing, String>),
 }
 
-/// Result produced by a viewer-loading worker thread (content, skipped lines,
-/// whether the target or its resolved local symlink is a secret `.env` file,
-/// and any precomputed masked lines built off the UI thread).
-pub(super) type ViewerLoaded = (Preview, usize, bool, Option<crate::viewer::MaskedEnv>);
+/// What a viewer-loading worker thread read and made of it, so that the UI
+/// thread has only to show it.
+struct ViewerLoaded {
+    preview: Preview,
+    /// Lines of the file before the first one here.
+    skipped: usize,
+    /// The file, or what its link leads to, is a secret `.env` file.
+    env_secret: bool,
+    masked: Option<crate::viewer::MaskedEnv>,
+    /// A JSON or YAML file as a tree, or why it is none.
+    fold: Option<Result<crate::fold_view::FoldView, String>>,
+}
 
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
 /// Closing the viewer or starting another load drops the receiver, so a late
