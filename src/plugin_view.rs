@@ -8,8 +8,8 @@ mod registry;
 mod table;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -19,6 +19,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::leader::Cmd;
 use crate::plugin::catalog::{self, Listing, Row, Source};
 use crate::plugin::find::{self, Found};
+use crate::plugin::install::{self, InUse};
 use crate::plugin::run::{Env, Order, Runner};
 use crate::ports_view::is_cursor_action;
 
@@ -87,6 +88,9 @@ pub struct PluginPane {
     env: Env,
     found: Found,
     finding: Option<Receiver<(Found, Listing)>>,
+    /// What mending after a kill had to say, not told yet. (Not sent with what
+    /// was found: that is dropped when the folder is read anew.)
+    mended: Arc<Mutex<Vec<String>>>,
     /// The registry; `None`: the window shows the installed plugins alone.
     source: Option<Source>,
     listing: Listing,
@@ -130,6 +134,7 @@ impl PluginPane {
             env: Env::default(),
             found: Found::default(),
             finding: None,
+            mended: Arc::default(),
             source,
             listing: Listing::default(),
             registry: registry::Told::default(),
@@ -153,8 +158,14 @@ impl PluginPane {
         let (tx, rx) = mpsc::channel();
         let alive = Arc::clone(&self.readers);
         let source = self.source.clone();
+        let mended = Arc::clone(&self.mended);
         std::thread::spawn(move || {
             let _alive = alive;
+            // (before anything of the folders is looked at)
+            let warnings = install::mend(&dir);
+            if let Ok(mut all) = mended.lock() {
+                all.extend(warnings);
+            }
             let found = find::find(&dir);
             // (it hashes what is installed: not for the UI thread)
             let listing = match source {
@@ -267,6 +278,15 @@ impl PluginPane {
         });
         if due {
             self.start(None);
+            tick.changed = true;
+        }
+        // (the worker never holds it for longer than a push)
+        if let Ok(mut all) = self.mended.lock()
+            && !all.is_empty()
+        {
+            let mut said = std::mem::take(&mut *all);
+            said.extend(tick.notice.take());
+            tick.notice = Some(said.join(" · "));
             tick.changed = true;
         }
         tick
@@ -582,11 +602,29 @@ impl PluginPane {
         match &plugin.manifest {
             Err(why) => Outcome::Notice(why.clone()),
             Ok(_) => {
-                self.open = Some(Table::new(plugin));
+                let held = match self.hold(&plugin.dir) {
+                    Ok(held) => held,
+                    Err(why) => return Outcome::Notice(why),
+                };
+                self.open = Some(Table::new(plugin, held));
                 self.start(None);
                 Outcome::None
             }
         }
+    }
+
+    /// The plugin in `dir` is taken in use, before it is read.
+    fn hold(&self, dir: &Path) -> Result<Option<InUse>, String> {
+        let name = dir.file_name().and_then(|n| n.to_str());
+        match (&self.config_dir, name) {
+            (Some(config), Some(name)) => install::using(config, name),
+            _ => Ok(None),
+        }
+    }
+
+    /// The hold on the open plugin, for a command of it.
+    pub fn held(&self) -> Option<InUse> {
+        self.open.as_ref()?.held.clone()
     }
 
     fn go_in(&mut self) -> Outcome {

@@ -121,12 +121,14 @@ impl App {
 
     /// Why `paths` on the server of `session` are to be left alone for now.
     pub(super) fn saving_in(&self, session: &RemoteSession, paths: &[PathBuf]) -> Option<String> {
-        let u = self.save_into((&session.target.host, session.target.port), paths)?;
-        Some(crate::tr!(
-            "저장하는 중: {}. 끝난 뒤에 다시 하세요",
-            "Being saved: {}. Try again after that",
-            crate::search_view::clean(&u.name)
-        ))
+        if let Some(u) = self.save_into((&session.target.host, session.target.port), paths) {
+            return Some(crate::tr!(
+                "저장하는 중: {}. 끝난 뒤에 다시 하세요",
+                "Being saved: {}. Try again after that",
+                crate::search_view::clean(&u.name)
+            ));
+        }
+        self.wiki_saving_in(session, paths)
     }
 
     /// The file whose save the next job in the line waits for: the job reads
@@ -261,7 +263,7 @@ impl App {
         for failure in failures {
             self.tell_failure(failure);
         }
-        changed
+        changed | self.tick_wiki_writes()
     }
 
     /// Wait (bounded) for uploads still running when the app quits. Every
@@ -281,7 +283,7 @@ impl App {
         for u in &mut self.uploads {
             u.go_on();
         }
-        while self.has_uploads() {
+        while self.has_uploads() || self.has_wiki_writes() {
             deadline = until().map_or(deadline, |by| deadline.min(by));
             if Instant::now() >= deadline {
                 break;
@@ -319,6 +321,7 @@ impl App {
         for failure in &left {
             self.record_failure(failure);
         }
+        self.finish_wiki_writes_notes(&mut notes);
         UploadReport {
             failed: !notes.is_empty(),
             notes,
@@ -367,7 +370,7 @@ impl App {
         } else {
             timeout
         };
-        if self.has_uploads() {
+        if self.has_uploads() || self.has_wiki_writes() {
             let secs = timeout.as_millis().div_ceil(1000);
             let _ = writeln!(
                 err,

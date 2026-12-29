@@ -218,6 +218,7 @@ impl App {
         let from_the_form = self.git_write.editing.is_some() && self.staying();
         (self.pending_edit.is_some() && (self.terminal_free() || from_the_form))
             || self.edit_is_late()
+            || self.wiki_edit_is_ready()
     }
 
     /// The editor to start next comes from a worker's answer, long after the
@@ -260,9 +261,12 @@ impl App {
                 return Some(self.commit_editor_work(dir, job.argv));
             }
             (job, None)
-        } else {
-            let w = self.waiting_edit.take()?;
+        } else if let Some(w) = self.waiting_edit.take() {
             (w.job, Some(w.ctx))
+        } else if self.wiki_edit_is_ready() {
+            return self.wiki_edit_work();
+        } else {
+            return None;
         };
         if std::mem::take(&mut self.server_ui.editing) {
             // (after the editor: the list is read as it was saved)

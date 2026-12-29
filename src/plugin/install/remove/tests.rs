@@ -46,7 +46,7 @@ impl Env {
             return Vec::new();
         };
         dir.map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n != ".lock")
+            .filter(|n| n != ".lock" && !n.starts_with(".use-"))
             .collect()
     }
 
@@ -294,4 +294,25 @@ fn what_an_interrupted_update_left_is_not_given_up_with_the_record() {
     let file = staging_dir(&e.config).join(kept).join("a/mine");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), "edit");
+}
+
+#[test]
+fn what_another_hdir_uses_is_not_removed() {
+    let e = env();
+    let held = using(&e.config, "a").unwrap();
+    for with_data in [false, true] {
+        let why = remove(&e.config, "a", with_data).unwrap_err();
+        assert!(why.starts_with("a: 다른 hdir에서 쓰는 중"), "{why}");
+        e.whole();
+        assert!(e.listed() && e.allowed());
+        assert_eq!(e.staged(), Vec::<String>::new());
+    }
+    // nor its data, when the folder was taken away by hand
+    fs::remove_dir_all(e.dir()).unwrap();
+    assert!(remove(&e.config, "a", true).is_err());
+    assert!(e.data().join("places").is_file());
+    drop(held);
+    remove(&e.config, "a", true).unwrap();
+    assert!(!e.data().exists());
+    assert!(using(&e.config, "a").unwrap().is_some());
 }

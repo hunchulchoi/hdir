@@ -24,6 +24,7 @@ pub(super) enum BlockId {
     /// A git that changes a repository (HDIR-329).
     Git,
     Upload(PathBuf),
+    WikiWrite(u64),
     Cron,
     Env,
     /// A program in the panel shell.
@@ -255,6 +256,18 @@ impl App {
         for u in &self.uploads {
             let name = crate::tr!("원격 업로드 {}", "Upload {}", u.name);
             out.push(row(BlockId::Upload(u.local.clone()), name));
+        }
+        for op in &self.wiki.writes {
+            let folder = crate::search_view::clean(&op.folder.display().to_string());
+            let name = match op.kind {
+                wiki_write_glue::WikiWriteKind::Save { .. } => {
+                    crate::tr!("위키 저장 {folder}", "Saving wiki {folder}")
+                }
+                wiki_write_glue::WikiWriteKind::Delete => {
+                    crate::tr!("위키 삭제 {folder}", "Deleting wiki {folder}")
+                }
+            };
+            out.push(row(BlockId::WikiWrite(op.id), name));
         }
         if let Some((what, stopping)) = self.plugin_blocker() {
             let name = t("플러그인 동작", "A plugin's action");

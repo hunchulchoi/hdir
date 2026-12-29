@@ -95,6 +95,9 @@ mod tree_boxes;
 #[path = "wiki_tests.rs"]
 mod wiki_tests;
 
+#[path = "wiki_write_tests.rs"]
+mod wiki_write_tests;
+
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 

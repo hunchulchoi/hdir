@@ -74,8 +74,11 @@ fn data_there(config_dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// What [`remove`] would do now.
 pub fn plan_remove(config_dir: &Path, name: &str) -> Result<Removal, String> {
+    root::refusal(config_dir)?;
     let dir = removable(config_dir, name)?;
     let records = records(config_dir)?;
+    // (said before the question; taken again to remove)
+    alone(config_dir, name)?;
     let keeps = !as_installed(&dir, records.iter().find(|r| r.name == name));
     Ok(Removal {
         name: name.into(),
@@ -107,6 +110,7 @@ fn remove_with(
     // the folder has just left `plugins`: tests stop here
     moved: fn(&Path),
 ) -> Result<Removed, String> {
+    root::refusal(config_dir)?;
     // before the folders of an install are made
     if let Err(why) = removable(config_dir, name) {
         return match data_alone(config_dir, name) {
@@ -123,6 +127,8 @@ fn remove_with(
     }
     let (_lock, mut warnings) = prepare(config_dir)?;
     let dest = removable(config_dir, name)?;
+    // to the end: nobody opens or runs it while it goes
+    let _alone = alone(config_dir, name)?;
     let mut records = records(config_dir)?;
     let staging = staging_dir(config_dir);
     // one that `clean_staging` left for later would be deleted by it once the
@@ -210,6 +216,8 @@ fn data_alone(config_dir: &Path, name: &str) -> Option<PathBuf> {
 
 fn remove_data(config_dir: &Path, name: &str, at: PathBuf) -> Result<Removed, String> {
     let (_lock, mut warnings) = prepare(config_dir)?;
+    // (a command of it may still run, after the folder was taken away by hand)
+    let _alone = alone(config_dir, name)?;
     // (installed again, or put back, since)
     let data = match data_alone(config_dir, name) {
         Some(at) => data_deleted(at, &mut warnings),

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bundle::Bundle;
 use super::registry::{self, Entry, Here, Index, Record, SOURCE};
-use super::{approval, check, drawable, trust};
+use super::{approval, check, drawable, root, trust};
 use crate::checksum::Sha256;
 use crate::file_lock::FileLock;
 use crate::fs_ops::rename_noreplace;
@@ -21,6 +21,8 @@ use crate::i18n::t;
 use crate::update::Version;
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+/// `plugin-staging/<name>.new.toml`, see [`note_file`].
+const NOTE: &str = ".new.toml";
 /// A plugin folder with more in it is taken as edited without reading it all.
 const MAX_WALKED: usize = 200;
 /// A longer reason for a withdrawal is cut: the file it is kept in has a limit.
@@ -187,6 +189,10 @@ fn remember_with(
     // between the first look and the lock: tests remember another index here
     before_lock: impl FnOnce(),
 ) -> Result<(), String> {
+    // (root in a user's folder: looked up, not kept)
+    if root::in_users_folder(config_dir) {
+        return Ok(());
+    }
     // with nothing to write no folder is made, and nobody is waited for
     if taken(seen_row(config_dir, source)?, source, index).is_none() {
         return Ok(());
@@ -238,12 +244,13 @@ fn still_listed(config_dir: &Path, bundle: &Bundle, entry: &Entry) -> Result<(),
 }
 
 /// Path to SHA-256 of what is in `dir`; `None` for what is no small file. No
-/// link is followed.
+/// link is followed. `false`: there is more than [`MAX_WALKED`], not all of it
+/// is in `found`.
 fn walk(
     dir: &Path,
     under: &str,
     found: &mut BTreeMap<String, Option<String>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, e))? {
         let entry = entry.map_err(|e| cannot(dir, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -252,14 +259,16 @@ fn walk(
             continue;
         }
         if found.len() >= MAX_WALKED {
-            return Ok(());
+            return Ok(false);
         }
         let name = format!("{under}{name}");
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| cannot(&path, e))?;
         // (a listed path has at most three parts)
         if kind.is_dir() && name.matches('/').count() < 2 {
-            walk(&path, &format!("{name}/"), found)?;
+            if !walk(&path, &format!("{name}/"), found)? {
+                return Ok(false);
+            }
             continue;
         }
         let small = kind.is_file()
@@ -276,24 +285,49 @@ fn walk(
         };
         found.insert(name, hash);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Whether `dir` has more in it than is looked at: the list of what was
+/// changed there is cut.
+pub fn cut(dir: &Path) -> bool {
+    walk(dir, "", &mut BTreeMap::new()).is_ok_and(|all| !all)
 }
 
 /// The files of `dir` that are not as `record` has them: changed, added or
-/// gone.
+/// gone. A key of the record that is no path of a plugin is never opened and
+/// counts as changed.
 pub fn edited(dir: &Path, record: &Record) -> Result<Vec<String>, String> {
     let mut found = BTreeMap::new();
-    walk(dir, "", &mut found)?;
+    let all = walk(dir, "", &mut found)?;
     let mut changed: Vec<String> = found
         .iter()
         // (what has no hash is never the record's)
-        .filter(|(name, hash)| hash.is_none() || hash.as_ref() != record.files.get(*name))
+        .filter(|(name, hash)| {
+            hash.is_none() || hash.as_ref() != record.files.get(*name) || unsafe_key(record, name)
+        })
         .map(|(name, _)| name.clone())
         .collect();
-    let gone = record.files.keys().filter(|n| !found.contains_key(*n));
-    changed.extend(gone.cloned());
+    for (name, hash) in &record.files {
+        if found.contains_key(name) {
+            continue;
+        }
+        // one that a cut look did not reach is looked at by itself
+        let same = !all
+            && !unsafe_key(record, name)
+            && content(&dir.join(name)).is_ok_and(|now| now == *hash);
+        if !same {
+            changed.push(name.clone());
+        }
+    }
     changed.sort();
     Ok(changed)
+}
+
+/// A name that only the record has to say for, and no path of a plugin: the
+/// file of records may have been written by hand.
+fn unsafe_key(record: &Record, name: &str) -> bool {
+    record.files.contains_key(name) && !registry::valid_path(name)
 }
 
 pub fn plugin_dir(config_dir: &Path, name: &str) -> PathBuf {
@@ -402,6 +436,17 @@ fn chmod(path: &Path, mode: u32) -> Result<(), String> {
 /// `plugin-staging` is the user's alone: nothing in it is run, and nobody
 /// else may put something there that would be moved to `plugins`.
 fn own_staging(staging: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    // SAFETY: a plain syscall
+    let own = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let own = 0;
+    own_staging_as(staging, own)
+}
+
+fn own_staging_as(staging: &Path, own: u32) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = own;
     match folder_builder().create(staging) {
         Ok(()) => chmod(staging, 0o700)?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -413,9 +458,20 @@ fn own_staging(staging: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: a plain syscall
-        let own = unsafe { libc::geteuid() };
+        // as `sudo hdir` of before left it, with the home of the user
+        if meta.uid() != own {
+            let folder = crate::remote::sh_quote(staging.as_os_str().as_bytes());
+            let folder = String::from_utf8_lossy(&folder);
+            return Err(cannot(
+                staging,
+                crate::tr!(
+                    "주인이 다른 사용자라 쓰지 않음. 고치려면: sudo chown -R {own} {folder}",
+                    "another user's, not used. To mend it: sudo chown -R {own} {folder}"
+                ),
+            ));
+        }
         if super::trust::exposed((meta.uid(), meta.gid()), meta.mode(), own).is_some() {
             return Err(cannot(
                 staging,
@@ -431,6 +487,8 @@ fn own_staging(staging: &Path) -> Result<(), String> {
 
 /// This hdir alone in `plugin-staging`, which is made where it is not there.
 pub(super) fn lock(config_dir: &Path) -> Result<FileLock, String> {
+    // before anything is made there
+    root::refusal(config_dir)?;
     crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, why))?;
     let staging = staging_dir(config_dir);
     own_staging(&staging)?;
@@ -545,6 +603,24 @@ fn record_of(entry: &Entry, serial: u64) -> Record {
     }
 }
 
+/// The record that is about to be saved, on disk before the folder goes to
+/// `plugins`: after a kill between the two, [`clean_staging`] takes it over.
+fn note_file(config_dir: &Path, name: &str) -> PathBuf {
+    staging_dir(config_dir).join(format!("{name}{NOTE}"))
+}
+
+fn write_note(config_dir: &Path, record: &Record) -> Result<(), String> {
+    let plugin = vec![record.clone()];
+    let file = note_file(config_dir, &record.name);
+    save_state(config_dir, &file, &Installs { plugin })
+}
+
+/// Nothing is left to take over: the record is saved, or all was put back.
+fn drop_note(config_dir: &Path, name: &str) {
+    // (one that stays is dropped or taken over by the next to clean)
+    let _ = fs::remove_file(note_file(config_dir, name));
+}
+
 fn save_record(config_dir: &Path, records: &[Record], record: Record) -> Result<(), String> {
     let mut plugin: Vec<Record> = records.to_vec();
     plugin.retain(|r| r.name != record.name);
@@ -574,6 +650,7 @@ pub fn install(
     entry: &Entry,
     hdir: Version,
 ) -> Result<Done, String> {
+    root::refusal(config_dir)?;
     let bundle = &fetched(config_dir, bundle, entry, hdir, None)?;
     install_with(config_dir, bundle, entry, hdir, save_record)
 }
@@ -606,16 +683,23 @@ fn install_with(
     let staged = stage(config_dir, bundle, entry)?;
     approval::forget(config_dir, &dest)?;
     set_mode(staged.path(), true)?;
-    retried(TRIES, || rename_noreplace(staged.path(), &dest)).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => there(),
-        _ => cannot(&dest, e),
-    })?;
     let record = record_of(entry, bundle.index.serial);
+    write_note(config_dir, &record)?;
+    if let Err(e) = retried(TRIES, || rename_noreplace(staged.path(), &dest)) {
+        drop_note(config_dir, &entry.name);
+        return Err(match e.kind() {
+            io::ErrorKind::AlreadyExists => there(),
+            _ => cannot(&dest, e),
+        });
+    }
     if let Err(why) = save(config_dir, &records, record) {
         // no plugin without its record
-        let _ = rename_noreplace(&dest, staged.path());
+        if rename_noreplace(&dest, staged.path()).is_ok() {
+            drop_note(config_dir, &entry.name);
+        }
         return Err(why);
     }
+    drop_note(config_dir, &entry.name);
     Ok(after(config_dir, &entry.name, cleared))
 }
 
@@ -630,11 +714,15 @@ pub enum Updated {
 pub type Edits = BTreeMap<String, String>;
 
 /// [`edited`], each with what it has now: the SHA-256, `-` for one that is
-/// gone, and size and time for what is no small file.
+/// gone, size and time for what is no small file, and `?` for one that is not
+/// opened.
 pub fn edits(dir: &Path, record: &Record) -> Result<Edits, String> {
     let names = edited(dir, record)?.into_iter();
     names
         .map(|name| {
+            if unsafe_key(record, &name) {
+                return Ok((name, "?".into()));
+            }
             let path = dir.join(&name);
             let now = content(&path).map_err(|e| cannot(&path, e))?;
             Ok((name, now))
@@ -658,6 +746,14 @@ fn content(path: &Path) -> io::Result<String> {
     let mut sha = Sha256::new();
     sha.update(&fs::read(path)?);
     Ok(sha.finalize_hex())
+}
+
+/// For a list of changes of a folder that is [`cut`].
+pub fn more_than_looked_at() -> String {
+    crate::tr!(
+        " … 더 있음 (항목이 {MAX_WALKED}개를 넘어 다 보지 않음)",
+        " … and there are more (over {MAX_WALKED} entries, not all looked at)"
+    )
 }
 
 /// Which of the user's changes to a plugin may be lost.
@@ -724,6 +820,7 @@ pub fn update(
     hdir: Version,
     overwrite: impl Into<Overwrite>,
 ) -> Result<Updated, String> {
+    root::refusal(config_dir)?;
     let overwrite: Overwrite = overwrite.into();
     let bundle = &fetched(config_dir, bundle, entry, hdir, Some(&overwrite))?;
     update_with(
@@ -786,10 +883,16 @@ fn update_with(
         return Ok(Updated::Current);
     }
     usable(entry, hdir)?;
+    // to the end: nobody opens or runs it while it is looked at and swapped
+    let _alone = alone(config_dir, name)?;
     let changed = edited(&dest, record)?;
     if !changed.is_empty() && !overwrite.covers(&dest, record)? {
         let changed: Vec<String> = changed.iter().map(|f| drawable(f)).collect();
         let changed = changed.join(", ");
+        let changed = match cut(&dest) {
+            true => format!("{changed}{}", more_than_looked_at()),
+            false => changed,
+        };
         return Err(crate::tr!(
             "{name}: 직접 고친 파일이 있어 그대로 둠: {changed}\n버려도 되면 --overwrite-edited",
             "{name}: left alone, you changed: {changed}\n--overwrite-edited throws the changes away"
@@ -799,11 +902,18 @@ fn update_with(
     approval::forget(config_dir, &dest)?;
     set_mode(staged.path(), true)?;
     let mut old = staging_dir(config_dir).join(format!("{name}.old"));
+    let new = record_of(entry, serial);
+    write_note(config_dir, &new)?;
     before_swap(&dest);
-    swap(staged.path(), &dest, &old, TRIES, rename_noreplace).map_err(|e| cannot(&dest, e))?;
+    if let Err(e) = swap(staged.path(), &dest, &old, TRIES, rename_noreplace) {
+        drop_note(config_dir, name);
+        return Err(cannot(&dest, e));
+    }
+    // (where it cannot be put back, the note stays for the new folder)
     let back = |old: &Path| {
         if rename_noreplace(&dest, staged.path()).is_ok() {
             let _ = rename_noreplace(old, &dest);
+            drop_note(config_dir, name);
         }
     };
     // a file may have been changed since the folder was looked at
@@ -817,7 +927,7 @@ fn update_with(
             }
         }
     }
-    if let Err(why) = save(config_dir, &records, record_of(entry, serial)) {
+    if let Err(why) = save(config_dir, &records, new) {
         back(&old);
         // the folder `keep_edited` made, when the old one has left it
         if changed && let Some(holder) = old.parent() {
@@ -825,6 +935,7 @@ fn update_with(
         }
         return Err(why);
     }
+    drop_note(config_dir, name);
     if changed {
         let at = shown(&old);
         cleared.push(crate::tr!(
@@ -970,7 +1081,56 @@ fn clean_staging(config_dir: &Path) -> Vec<String> {
             let _ = fs::remove_dir_all(&path);
         }
     }
+    // (after the folders: they are judged by the records as they were)
+    take_notes(config_dir, &mut warnings);
     warnings
+}
+
+/// The records that were about to be saved when a kill came: one whose folder
+/// is in `plugins` exactly as it says is saved now. Each note is dropped, but
+/// kept while the records cannot be read or saved, or the folder cannot be
+/// looked at.
+fn take_notes(config_dir: &Path, warnings: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(staging_dir(config_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_str().and_then(|n| n.strip_suffix(NOTE));
+        let Some(name) = name.filter(|n| registry::valid_name(n)) else {
+            continue;
+        };
+        let Ok(records) = records(config_dir) else {
+            return;
+        };
+        let noted = state::<Installs>(&entry.path()).ok().map(|i| i.plugin);
+        let noted = noted.and_then(|all| all.into_iter().find(|r| r.name == name));
+        let dest = plugin_dir(config_dir, name);
+        let not_older = |r: &Record| {
+            !records
+                .iter()
+                .any(|o| o.name == name && o.serial > r.serial)
+        };
+        if let Some(record) = noted.filter(not_older) {
+            let changed = match fs::symlink_metadata(&dest) {
+                Ok(m) if m.is_dir() => edited(&dest, &record).map(|c| !c.is_empty()),
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(cannot(&dest, e)),
+            };
+            let taken = match changed {
+                Ok(false) => save_record(config_dir, &records, record),
+                Ok(true) => Ok(()),
+                // (it cannot be looked at just now: left for later)
+                Err(why) => Err(why),
+            };
+            if let Err(why) = taken {
+                warnings.push(why);
+                continue;
+            }
+        }
+        let _ = fs::remove_file(entry.path());
+    }
 }
 
 /// Clear what an earlier run left in `plugin-staging`; what is to be told.
@@ -981,6 +1141,42 @@ pub fn tidy(config_dir: &Path) -> Result<Vec<String>, String> {
     }
     Ok(prepare(config_dir)?.1)
 }
+
+/// Whether a kill may have left something in `plugin-staging`.
+fn interrupted(config_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(staging_dir(config_dir)) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.ends_with(".old") || name.ends_with(NOTE)
+    })
+}
+
+/// [`tidy`] for the window, on a worker, before it looks at what is installed;
+/// what is to be told. The lock of all installs is taken only when there may
+/// be something to mend, so that a look does not get in the way of an install.
+/// One that holds it is waited for a moment; where it stays, or anything else
+/// fails, the window goes on with what is there.
+pub fn mend(config_dir: &Path) -> Vec<String> {
+    if root::in_users_folder(config_dir) {
+        return Vec::new();
+    }
+    for _ in 0..5 {
+        if !interrupted(config_dir) {
+            break;
+        }
+        match tidy(config_dir) {
+            Ok(warnings) => return warnings,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    Vec::new()
+}
+
+mod in_use;
+pub use in_use::{InUse, alone, using};
 
 mod remove;
 pub use remove::{DataFolder, Removal, Removed, plan_remove, remove};

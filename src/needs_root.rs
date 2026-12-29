@@ -154,3 +154,27 @@ fn a_socket_folder_with_a_file_of_another_user_is_refused_until_it_is_gone() {
     give(&dir);
     assert!(refused().contains("소유자가 다름"));
 }
+
+/// `sudo hdir` with the home of a user writes nothing of the plugin registry
+/// there: the user could not install anything afterwards.
+#[test]
+#[ignore = "needs root or fakeroot: see needs_root.rs"]
+fn sudo_hdir_writes_nothing_of_the_plugin_registry_at_home() {
+    use crate::plugin::{catalog, install, root};
+    let (_t, home) = home();
+    let cfg = home.join(".config/hdir");
+    let refused = || {
+        assert!(root::in_users_folder(&cfg));
+        assert!(root::refusal(&cfg).is_err());
+        assert_eq!(install::using(&cfg, "a"), Ok(None));
+        assert!(install::alone(&cfg, "a").unwrap().is_none());
+        assert!(install::remove(&cfg, "a", false).is_err());
+    };
+    // not there yet, then there
+    refused();
+    assert!(!home.join(".config").exists());
+    crate::config::make_dir(&cfg).unwrap();
+    refused();
+    catalog::keep(&cfg, b"index", b"signature");
+    assert_eq!(cfg.read_dir().unwrap().count(), 0);
+}
