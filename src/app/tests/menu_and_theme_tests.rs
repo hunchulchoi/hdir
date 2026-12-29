@@ -136,6 +136,7 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
             "mdir",
             "mdir-red",
             "mdir-green",
+            "mdir-blue",
             "dark",
             "light",
             "dracula",
@@ -148,7 +149,7 @@ fn theme_menu_lists_builtin_then_user_themes_with_cursor_on_current() {
         ],
         "built-ins first, user themes after; same name is listed once"
     );
-    assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 3, "current theme");
+    assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 4, "current theme");
 }
 
 #[test]
@@ -410,9 +411,9 @@ fn theme_cursor_move_previews_and_esc_restores() {
 fn theme_enter_saves_for_the_current_mode_preserving_the_file() {
     let (_t, cfg, mut app) = app_with_dir("# mine\n[keys]\npreset = \"mdir\"\n");
     open_theme_menu(&mut app);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down); // dark
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down); // the last one: dark
+    }
     press(&mut app, KeyCode::Enter);
     settle_task(&mut app);
     assert!(app.menu.is_none());

@@ -1944,6 +1944,9 @@ pub struct App {
     side_closer: Option<HeldAnswer>,
     /// The "Korean input is on" box (`app/hangul_glue.rs`).
     hangul_notice: Option<HangulNotice>,
+    /// When an Enter chose a theme of the list, until the next key (see
+    /// `app/theme_paste_glue.rs`).
+    theme_chosen: Option<Instant>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
     /// Workers on the failure log alive, also of closed windows.
@@ -2843,6 +2846,7 @@ impl App {
             held_no: None,
             side_closer: None,
             hangul_notice: None,
+            theme_chosen: None,
             fail_box: Default::default(),
             esc_spares_filter: false,
             key_down: None,

@@ -478,6 +478,7 @@ impl App {
                 self.menu = None;
                 if let Some(n) = names.get(i) {
                     self.commit_theme(n);
+                    self.theme_chosen = Some((self.mono)());
                 } else if i == names.len() {
                     self.import_theme_from_clipboard();
                 }

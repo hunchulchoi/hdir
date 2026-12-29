@@ -11,8 +11,8 @@ const QUIET: Duration = Duration::from_millis(300);
 const NO_BRACKET: Duration = Duration::from_secs(2);
 /// And while one is open: a slow line stops in the middle.
 const OPEN_BRACKET: Duration = Duration::from_secs(5);
-/// The window stays this long behind the last key when the theme is in: the
-/// end of the paste (an Enter) must not reach the panel.
+/// The window stays this long behind the import and the last key: the end
+/// of the paste (an Enter) must not reach the panel.
 const LINGER: Duration = Duration::from_secs(1);
 
 /// The text pasted so far.
@@ -31,7 +31,7 @@ pub struct ThemePaste {
     open: usize,
     string: bool,
     escaped: bool,
-    /// The last bracket was closed: what follows is another text.
+    /// The outermost bracket was closed.
     whole: bool,
     /// Why the text before this one, or the clipboard, did not do.
     why: Option<String>,
@@ -53,15 +53,19 @@ impl ThemePaste {
 
     pub(super) fn key(&mut self, c: char, now: Instant) {
         self.last_key = Some(now);
-        if self.done || self.whole && c.is_whitespace() {
+        // (white space before the text and behind it is none of it)
+        let outside = self.text.is_empty() || self.whole;
+        if self.done || outside && c.is_whitespace() {
             return;
         }
-        if self.whole || self.tried {
+        if self.tried {
             *self = ThemePaste {
                 last_key: self.last_key,
                 ..ThemePaste::because(self.why.take())
             };
         }
+        // (more behind the last bracket: still the same text)
+        self.whole = false;
         self.count += 1;
         // (one more than allowed, so that the import says it is too much)
         if self.text.len() <= crate::clipboard::MAX_READ {
@@ -103,7 +107,9 @@ impl ThemePaste {
             (false, _) => OPEN_BRACKET,
         };
         self.tried = self.quiet_for(quiet, now);
-        self.tried.then(|| self.text.clone())
+        // (one scheme of a list is copied with its comma)
+        let text = self.text.trim_end().trim_end_matches(',');
+        self.tried.then(|| text.into())
     }
 
     fn quiet_for(&self, time: Duration, now: Instant) -> bool {
@@ -116,7 +122,8 @@ impl ThemePaste {
         let mut lines: Vec<String> = Vec::new();
         if self.done {
             let done = t("테마를 가져왔습니다.", "The theme is in.").into();
-            return Dialog::confirm(t("테마 붙여넣기", "Paste a theme"), vec![done]);
+            lines.push(done);
+            return Self::window(lines);
         }
         if let Some(why) = &self.why {
             lines.extend([crate::compare_view::sanitize(why), String::new()]);
@@ -144,6 +151,11 @@ impl ThemePaste {
             let got = crate::tr!("받은 글자: {n}", "Characters received: {n}");
             lines.extend([String::new(), got]);
         }
+        Self::window(lines)
+    }
+
+    fn window(lines: Vec<String>) -> Dialog {
+        let t = crate::i18n::t;
         Dialog::choice(
             t("테마 붙여넣기", "Paste a theme"),
             lines,
@@ -190,6 +202,21 @@ impl App {
             return false;
         }
         self.close_theme_list();
+        self.open_theme_paste(None);
+        self.theme_paste_key(key);
+        true
+    }
+
+    /// An Enter has chosen a theme of the list, and `key` came with it: the
+    /// Enter was the first of a pasted text, and `key` goes to the window.
+    pub(super) fn rest_of_theme(&mut self, key: KeyEvent) -> bool {
+        let Some(chosen) = self.theme_chosen.take() else {
+            return false;
+        };
+        let late = (self.mono)().saturating_duration_since(chosen) >= super::pasted_glue::TAIL;
+        if late || !self.key_is_pasted() || !self.calm() {
+            return false;
+        }
         self.open_theme_paste(None);
         self.theme_paste_key(key);
         true
@@ -244,7 +271,10 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::ALT);
         let c = match key.code {
             KeyCode::Esc => {
-                self.dialog = None;
+                // (one inside a paste closes nothing)
+                if !self.key_is_pasted() {
+                    self.dialog = None;
+                }
                 return;
             }
             // the terminal has no paste on this key and hands it over
@@ -293,10 +323,9 @@ impl App {
     pub(super) fn no_theme_came(&mut self, why: &NoTheme, pasted: bool) -> bool {
         let (NoTheme::Text(text) | NoTheme::Disk(text)) = why;
         let told = self.with_theme_paste(|paste| {
-            // (what came meanwhile is another text, or the rest of this one)
-            if paste.tried && !paste.whole && paste.open == 0 {
-                paste.text.clear();
-                paste.count = 0;
+            // (what came meanwhile is another text)
+            if paste.tried {
+                *paste = ThemePaste::default();
             }
             paste.why = Some(text.clone());
         });
@@ -321,11 +350,16 @@ impl App {
         let Some((_, PendingAction::ThemePaste(paste))) = &mut self.dialog else {
             return;
         };
-        if paste.tried {
-            paste.done = true;
-            if paste.quiet_for(LINGER, now) {
-                self.dialog = None;
-            }
+        if !paste.tried {
+            return;
         }
+        if paste.last_key.is_none() {
+            self.dialog = None;
+            return;
+        }
+        self.with_theme_paste(|paste| {
+            paste.done = true;
+            paste.last_key = Some(now);
+        });
     }
 }

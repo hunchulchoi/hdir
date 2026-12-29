@@ -107,9 +107,11 @@ fn a_theme_can_be_pasted_onto_the_list_of_themes() {
     assert!(app.menu.is_none() && !is_open(&app));
 }
 
-/// `text` as the keys of a paste.
+/// `text` as the keys of a paste: read together, and only the first of them
+/// could be somebody's own.
 fn keys(app: &mut App, text: &str) {
-    for c in text.chars() {
+    for (i, c) in text.chars().enumerate() {
+        app.burst = i > 0;
         let code = match c {
             '\n' => KeyCode::Enter,
             '\t' => KeyCode::Tab,
@@ -117,6 +119,7 @@ fn keys(app: &mut App, text: &str) {
         };
         app.handle_event(Event::Key(KeyEvent::from(code)));
     }
+    app.burst = false;
 }
 
 type Place = (PathBuf, usize, usize);
@@ -150,8 +153,12 @@ fn a_paste_that_comes_as_keys_is_taken_when_it_is_over() {
     finish(&mut app);
     assert_eq!(app.theme.name, "밤 하늘");
     // it comes late: the window is still there to take it
-    assert!(is_open(&app));
+    let text = window(&mut app);
+    assert!(text.contains("테마를 가져왔습니다"), "{text}");
+    assert!(!text.contains("Yes"), "{text}");
+    advance(900);
     keys(&mut app, "\n\n");
+    app.tick();
     assert!(is_open(&app));
     advance(900);
     app.tick();
@@ -163,21 +170,100 @@ fn a_paste_that_comes_as_keys_is_taken_when_it_is_over() {
     assert!(app.status.clone().unwrap().contains("테마 가져옴"));
 }
 
-/// The first Enter of the text would choose a theme of the list, and the
-/// keys behind it would be pressed on the panel.
+/// An Enter of the text would choose a theme of the list, and the keys
+/// behind it would be pressed on the panel.
 #[test]
 fn a_paste_of_keys_onto_the_list_of_themes_goes_to_the_window() {
+    for (white, chosen) in [("", "mdir"), ("\t  ", "mdir"), ("\n\n  ", "mdir-red")] {
+        let (_t, _cfg, mut app) = app();
+        app.open_theme_menu();
+        press(&mut app, KeyCode::Down);
+        let before = place(&app);
+        keys(&mut app, &format!("{white}{NIGHT}"));
+        assert!(app.menu.is_none() && is_open(&app), "{white:?}");
+        assert_eq!(app.settings.config.theme.name_for(app.mode), chosen);
+        advance(400);
+        finish(&mut app);
+        assert_eq!(app.theme.name, "밤 하늘", "{white:?}");
+        assert_eq!(place(&app), before);
+    }
+}
+
+/// An Enter by hand chooses a theme, and the next key is the panel's.
+#[test]
+fn a_key_after_a_chosen_theme_opens_no_window() {
     let (_t, _cfg, mut app) = app();
-    app.open_theme_menu();
-    press(&mut app, KeyCode::Down);
+    for wait in [0, 300] {
+        app.open_theme_menu();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        advance(wait);
+        // read with others, but not with the Enter
+        app.burst = wait > 0;
+        let cursor = app.active_panel().cursor;
+        press(&mut app, KeyCode::Down);
+        app.burst = false;
+        assert!(app.dialog.is_none());
+        assert_ne!(app.active_panel().cursor, cursor);
+        press(&mut app, KeyCode::Up);
+    }
+}
+
+/// An Esc among the keys is a part of the text; one by hand closes.
+#[test]
+fn an_esc_inside_a_paste_does_not_close_the_window() {
+    let (_t, _cfg, mut app) = app();
+    import(&mut app);
     let before = place(&app);
+    keys(&mut app, "{\"name\"");
+    // (as it comes from the terminal: soon after the others)
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Esc)));
+    keys(&mut app, ":\n");
+    assert!(is_open(&app));
+    assert_eq!(place(&app), before);
+    advance(500);
+    app.handle_event(Event::Key(KeyEvent::from(KeyCode::Esc)));
+    assert!(app.dialog.is_none());
+}
+
+/// A scheme out of a list, with its comma; two without their list are no
+/// theme, and that is said.
+#[test]
+fn what_stands_behind_the_last_bracket_is_not_lost() {
+    let (_t, _cfg, mut app) = app();
+    let one = NIGHT.trim_end();
+    for pasted in [false, true] {
+        import(&mut app);
+        let two = format!("{one},\n{one}\n");
+        match pasted {
+            true => _ = app.handle_event(Event::Paste(two)),
+            false => keys(&mut app, &two),
+        }
+        advance(400);
+        finish(&mut app);
+        let shown = window(&mut app);
+        assert!(shown.contains("테마 JSON이 아님"), "{shown}");
+        assert_eq!(app.theme.name, "mdir");
+        app.dialog = None;
+    }
+    import(&mut app);
+    keys(&mut app, &format!("{one},\n"));
+    advance(2_100);
+    finish(&mut app);
+    assert_eq!(app.theme.name, "밤 하늘");
+}
+
+/// The box about Korean input would take the first key.
+#[test]
+fn the_window_opens_without_the_box_about_korean_input() {
+    let (_t, _cfg, mut app) = app();
+    press(&mut app, KeyCode::Char('ㅂ'));
+    assert!(app.hangul_notice.is_some());
+    import(&mut app);
     keys(&mut app, NIGHT);
-    assert!(app.menu.is_none() && is_open(&app));
-    assert_eq!(app.theme.name, "mdir", "a theme was chosen");
     advance(400);
     finish(&mut app);
     assert_eq!(app.theme.name, "밤 하늘");
-    assert_eq!(place(&app), before);
 }
 
 /// A bracket in the middle, or in a name, is not the end of the text.
@@ -257,7 +343,6 @@ fn a_paste_during_the_import_is_imported_after_it() {
     assert!(!is_open(&app));
 }
 
-/// A key costs the same however much has come.
 #[test]
 fn what_is_too_much_is_counted_but_not_kept() {
     let mut paste = super::super::theme_paste_glue::ThemePaste::default();
