@@ -364,9 +364,7 @@ impl MonitorPane {
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
         // a symbol may come with Shift
-        let chord = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let chord = !(key.modifiers - KeyModifiers::SHIFT).is_empty();
         if !self.typing_now() && !chord {
             match key.code {
                 KeyCode::Char(']') => {
@@ -1478,6 +1476,28 @@ mod tests {
         assert_eq!(r.pane.tab(), Tab::Ports);
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Processes);
+    }
+
+    #[test]
+    fn a_letter_or_bracket_with_any_modifier_but_shift_is_another_key() {
+        let mut r = rig(Tab::Processes);
+        for m in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ] {
+            for c in ['[', ']', 'f', 'q', 'r'] {
+                let done = r.pane.key(KeyEvent::new(KeyCode::Char(c), m), &km());
+                assert_eq!(r.pane.tab(), Tab::Processes, "{m:?} {c}");
+                assert!(!matches!(done, Outcome::Close), "{m:?} {c}");
+                assert!(!r.pane.full, "{m:?} {c}");
+            }
+        }
+        let shifted = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::SHIFT);
+        r.pane.key(shifted, &km());
+        assert_eq!(r.pane.tab(), Tab::Ports, "a layout may need Shift for it");
     }
 
     #[test]
