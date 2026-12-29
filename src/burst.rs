@@ -178,7 +178,7 @@ impl<E> Filter<E> {
                 self.noise.push(ev);
             }
         }
-        // (asked for while an event is handled: what is kept came after it)
+        // (what is kept came after the event read last)
         self.after = self.noise.len();
         Ok(())
     }

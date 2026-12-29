@@ -110,6 +110,10 @@ impl Console {
             )
             .unwrap();
             app.burst = false;
+            // what came after the last event, as `main.rs` does it
+            for event in filter.borrow_mut().take_noise() {
+                self.dirty |= app.handle_event(event);
+            }
         }
         self.dirty |= app.tick_for(filter);
     }
@@ -445,7 +449,6 @@ fn a_dropped_file_is_copied() {
 #[test]
 fn a_key_that_comes_with_its_release_answers_a_red_question() {
     let mut c = console("mdir");
-    c.app.incoming.bare = false;
     c.presses(KeyCode::F(8), KeyModifiers::SHIFT);
     c.settles();
     assert!(matches!(
