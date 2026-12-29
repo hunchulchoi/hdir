@@ -15,6 +15,7 @@ fn with_index(
         tool: Arc::new(|| Ok(Tool::Locate("/usr/bin/plocate".into()))),
         cmd: Arc::<FakeCmd>::clone(&cmd),
         databases: Vec::new(),
+        marked: |_| false,
     };
     (t, app, cmd)
 }
@@ -105,6 +106,7 @@ fn listed(far: &Path) -> (TempDir, App, Fake) {
         tool: Arc::new(|| Ok(Tool::Locate("/usr/bin/plocate".into()))),
         cmd: FakeCmd::new(move |_| ok(&said)),
         databases: Vec::new(),
+        marked: |_| false,
     };
     app.panels[0].show_hidden = true;
     app.panels[0].reload();
@@ -188,6 +190,15 @@ fn a_far_entry_of_the_list_is_the_one_that_is_renamed_and_deleted() {
     want.sort();
     assert_eq!(trashed, want);
     assert!(app.active_panel().selected.is_empty());
+}
+
+#[test]
+fn the_page_says_that_windows_search_knows_some_folders_only() {
+    let (_t, mut app, _) = with_index(|_| ok(""));
+    app.index_env.tool = Arc::new(|| Ok(Tool::WindowsSearch("ps.exe".into())));
+    find(&mut app, "report");
+    let text = draw_text(&mut app, 140, 20);
+    assert!(text.contains("색인하는 폴더에서만"), "{text}");
 }
 
 #[test]

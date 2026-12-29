@@ -702,6 +702,10 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
     if off_console {
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // (it would keep the folder hdir was started in from being deleted)
+        if let Some(neutral) = std::env::var_os("SystemRoot") {
+            command.current_dir(neutral);
+        }
     }
     #[cfg(not(windows))]
     let _ = off_console;
@@ -2095,6 +2099,19 @@ mod tests {
     use super::*;
     use crate::remote::{check_argv, exec_argv, master_argv};
     use std::sync::Mutex;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stream_off_the_console_gives_all_and_the_code() {
+        let argv = ["cmd.exe", "/d", "/c", "cd& echo no>&2& exit 3"].map(OsString::from);
+        let mut s = OffConsoleCmd.spawn_stream(&argv).unwrap();
+        let (mut out, mut err) = (String::new(), String::new());
+        s.stdout.read_to_string(&mut out).unwrap();
+        s.stderr.read_to_string(&mut err).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(out.trim().to_lowercase(), root.to_lowercase());
+        assert_eq!((err.trim(), s.handle.wait()), ("no", Some(3)));
+    }
 
     /// npm on Windows is a batch file, and what it starts must not go on
     /// asking a registry when it is stopped.
