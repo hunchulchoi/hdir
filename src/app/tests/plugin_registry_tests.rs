@@ -303,8 +303,8 @@ impl Runner for Held {
 
 #[test]
 fn a_plugin_whose_command_runs_is_not_updated() {
-    let toml = "api = 1\ntitle = \"t\"\nlist = [\"sh\", \"list.sh\"]\n\
-                [[actions]]\ntitle = \"go\"\nrun = [\"sh\", \"go.sh\"]\nshow = \"quiet\"\n";
+    let toml = "api = 1\ntitle = \"t\"\nlist = [\"./list.sh\"]\n\
+                [[actions]]\ntitle = \"go\"\nrun = [\"./go.sh\"]\nshow = \"quiet\"\n";
     let acting = |text: &str| {
         let mut p = plugin("a", text);
         p.files[0].1 = toml.into();

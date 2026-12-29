@@ -34,7 +34,8 @@ pub(crate) struct Fake {
 
 /// A plugin that can be used: `plugin.toml` and a script with `text` in it.
 pub(crate) fn plugin(name: &'static str, text: &str) -> Fake {
-    let toml = "api = 1\ntitle = \"t\"\nlist = [\"sh\", \"list.sh\"]\n";
+    // (its own program: a Windows without Git's tools has no sh to be found)
+    let toml = "api = 1\ntitle = \"t\"\nlist = [\"./list.sh\"]\n";
     Fake {
         name,
         files: vec![
