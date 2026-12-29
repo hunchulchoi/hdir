@@ -242,6 +242,7 @@ impl App {
             Action::Reload => {
                 self.status = None;
                 self.reload_after_op(self.active, None);
+                self.refresh_active_wiki();
             }
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),

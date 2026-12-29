@@ -23,6 +23,11 @@ pub const MAX_SCAN_DEPTH: usize = 12;
 const MAX_COMPONENT_BYTES: usize = 255;
 /// Maximum cached terminal widths per [`WikiDoc`].
 const MAX_CACHED_WIDTHS: usize = 4;
+/// Prefix cap for non-scrolling info-column rendering (keeps even a 256 KiB
+/// wiki page well under 5 ms on the UI thread while `clean_source` stays whole
+/// for the future scrollable wiki window).
+const INFO_MAX_BYTES: usize = 16 * 1024;
+const INFO_MAX_RAW_LINES: usize = 120;
 
 /// Sentinel folder path for the machine-wide `index.md` on Windows (`/` on Unix).
 pub const WINDOWS_ROOT_SENTINEL: &str = "\\";
@@ -176,15 +181,15 @@ pub fn folder_to_rel(folder: &Path, windows: bool) -> Option<PathBuf> {
     if segments[last_idx].len() + 3 > MAX_COMPONENT_BYTES {
         return None;
     }
-    let mut rel = PathBuf::from("pages");
+    let mut rel = String::from("pages");
     for (i, seg) in segments.iter().enumerate() {
+        rel.push('/');
+        rel.push_str(seg);
         if i == last_idx {
-            rel.push(format!("{seg}.md"));
-        } else {
-            rel.push(seg);
+            rel.push_str(".md");
         }
     }
-    Some(rel)
+    Some(PathBuf::from(rel))
 }
 
 /// Inverse of [`folder_to_rel`]: map a relative Markdown path inside `wiki_dir`
@@ -298,10 +303,21 @@ impl WikiIndex {
     where
         I: IntoIterator<Item = PathBuf>,
     {
-        let mut sorted: Vec<PathBuf> = rel_files.into_iter().collect();
-        sorted.sort();
+        let mut normalized: Vec<(String, PathBuf)> = rel_files
+            .into_iter()
+            .filter_map(|rel| {
+                let s = rel.to_str()?;
+                let norm = if windows {
+                    s.replace('\\', "/")
+                } else {
+                    s.to_string()
+                };
+                Some((norm.clone(), PathBuf::from(norm)))
+            })
+            .collect();
+        normalized.sort_by(|a, b| a.0.cmp(&b.0));
         let mut idx = Self::new(windows, names);
-        for rel in sorted {
+        for (_, rel) in normalized {
             let Some(folder) = rel_to_folder(&rel, windows) else {
                 continue;
             };
@@ -541,6 +557,30 @@ pub fn md_style(st: &markdown::Style, theme: &Theme) -> Style {
     s
 }
 
+/// Prefix of `src` bounded to at most `INFO_MAX_RAW_LINES` lines and
+/// `INFO_MAX_BYTES` bytes (on a UTF-8 char boundary), plus whether it was cut.
+fn info_prefix(src: &str) -> (&str, bool) {
+    let mut end = src.len();
+    let mut lines = 0usize;
+    let mut cut = false;
+    for (idx, ch) in src.char_indices() {
+        if idx >= INFO_MAX_BYTES {
+            end = idx;
+            cut = true;
+            break;
+        }
+        if ch == '\n' {
+            lines += 1;
+            if lines >= INFO_MAX_RAW_LINES {
+                end = idx;
+                cut = true;
+                break;
+            }
+        }
+    }
+    (&src[..end], cut)
+}
+
 /// A loaded, sanitized wiki document with per-width layout caching so the body
 /// is rendered at most once per column width.
 #[derive(Debug)]
@@ -588,7 +628,9 @@ impl WikiDoc {
         }
     }
 
-    /// Rendered Markdown lines for `width` columns, computed once per `width`.
+    /// Rendered Markdown lines for the non-scrolling info column at `width`
+    /// columns, computed at most once per `width` and bounded to a fast prefix
+    /// so even a 256 KiB page stays well under 5 ms on the UI thread.
     pub fn md_lines(&self, width: usize) -> Arc<Vec<MdLine>> {
         let width = width.max(1);
         if let Some((_, lines)) = self
@@ -601,8 +643,9 @@ impl WikiDoc {
             return Arc::clone(lines);
         }
         self.renders.fetch_add(1, Ordering::Relaxed);
-        let mut rendered = markdown::render(&self.clean_source, width);
-        if self.truncated {
+        let (src, prefix_cut) = info_prefix(&self.clean_source);
+        let mut rendered = markdown::render(src, width);
+        if self.truncated || prefix_cut {
             if !rendered.is_empty() {
                 rendered.push(Vec::new());
             }
@@ -625,10 +668,20 @@ impl WikiDoc {
         arc
     }
 
-    /// Convert the cached [`MdLine`]s for `width` into styled ratatui [`Line`]s.
-    pub fn styled_lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    /// Convert only the first `max_lines` cached [`MdLine`]s for `width` into
+    /// styled ratatui [`Line`]s (avoids allocating styles for off-screen lines).
+    pub fn styled_lines_take(
+        &self,
+        width: usize,
+        max_lines: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
         let md = self.md_lines(width);
         md.iter()
+            .take(max_lines)
             .map(|line| {
                 if line.is_empty() {
                     Line::default()
@@ -666,15 +719,17 @@ mod tests {
         ];
         for (folder, rel) in cases {
             let got_rel = folder_to_rel(Path::new(folder), false).expect(folder);
-            assert_eq!(got_rel, Path::new(rel), "folder={folder}");
+            assert_eq!(got_rel.to_str(), Some(rel), "folder={folder}");
             let back = rel_to_folder(&got_rel, false).expect(rel);
-            assert_eq!(back, Path::new(folder), "rel={rel}");
+            assert_eq!(back.to_str(), Some(folder), "rel={rel}");
         }
 
         // Trailing or repeated slashes normalize cleanly to the canonical path.
         assert_eq!(
-            folder_to_rel(Path::new("/etc//nginx/"), false),
-            Some(PathBuf::from("pages/etc/nginx.md"))
+            folder_to_rel(Path::new("/etc//nginx/"), false)
+                .as_deref()
+                .and_then(Path::to_str),
+            Some("pages/etc/nginx.md")
         );
 
         // `pages/etc/nginx/index.md` is ONLY `/etc/nginx/index`, NEVER `/etc/nginx`,
@@ -706,12 +761,16 @@ mod tests {
             Some(PathBuf::from(r"C:\"))
         );
         assert_eq!(
-            folder_to_rel(Path::new(r"C:\Users\me\Work"), true),
-            Some(PathBuf::from("pages/C/Users/me/Work.md"))
+            folder_to_rel(Path::new(r"C:\Users\me\Work"), true)
+                .as_deref()
+                .and_then(Path::to_str),
+            Some("pages/C/Users/me/Work.md")
         );
         assert_eq!(
-            rel_to_folder(Path::new("pages/c/Users/me/Work.md"), true),
-            Some(PathBuf::from(r"C:\Users\me\Work"))
+            rel_to_folder(Path::new("pages/c/Users/me/Work.md"), true)
+                .as_deref()
+                .and_then(Path::to_str),
+            Some(r"C:\Users\me\Work")
         );
 
         // Windows UNC paths have no wiki (not an error).
@@ -911,5 +970,33 @@ mod tests {
         assert_eq!(doc.render_count(), 2);
         let _ = doc.md_lines(44);
         assert_eq!(doc.render_count(), 2, "previous width remains cached");
+    }
+
+    #[test]
+    fn large_256kib_page_bounds_info_column_rendering_and_keeps_full_source() {
+        let mut raw = String::from("# Big Ops Runbook\n\n");
+        for i in 0..4000 {
+            raw.push_str(&format!(
+                "- Step {i:04}: check `systemctl status app-{i:04}` and verify **metrics**.\n"
+            ));
+        }
+        assert!(raw.len() >= MAX_WIKI_BYTES);
+        let raw = &raw[..MAX_WIKI_BYTES];
+
+        let doc = WikiDoc::parse(raw, false);
+        assert!(
+            doc.clean_source.len() > INFO_MAX_BYTES,
+            "full clean_source must remain intact for the wiki window"
+        );
+
+        let md = doc.md_lines(48);
+        assert!(
+            md.len() < 400,
+            "info-column layout must be bounded to the prefix, got {} lines",
+            md.len()
+        );
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let styled = doc.styled_lines_take(48, 15, &theme);
+        assert_eq!(styled.len(), 15);
     }
 }

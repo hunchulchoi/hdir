@@ -1248,8 +1248,8 @@ fn resolve_local_wiki_dir(value: Option<&toml::Value>) -> Result<LocalWikiDir, S
     };
     let Some(raw) = value.as_str() else {
         return Err(crate::tr!(
-            "config: wiki_dir는 경로 문자열 또는 \"\"여야 함, 기본값 사용",
-            "config: wiki_dir must be a path string or \"\", using the default"
+            "config: wiki_dir는 경로 문자열 또는 \"\"여야 함, 로컬 위키 끔",
+            "config: wiki_dir must be a path string or \"\", local wiki disabled"
         ));
     };
     if raw.is_empty() {
@@ -1257,8 +1257,8 @@ fn resolve_local_wiki_dir(value: Option<&toml::Value>) -> Result<LocalWikiDir, S
     }
     if raw.chars().any(char::is_control) {
         return Err(crate::tr!(
-            "config: wiki_dir에 제어문자가 들어 있음, 기본값 사용",
-            "config: wiki_dir contains control characters, using the default"
+            "config: wiki_dir에 제어문자가 들어 있음, 로컬 위키 끔",
+            "config: wiki_dir contains control characters, local wiki disabled"
         ));
     }
     let expanded = if raw == "~" {
@@ -1277,8 +1277,8 @@ fn resolve_local_wiki_dir(value: Option<&toml::Value>) -> Result<LocalWikiDir, S
     match expanded.filter(|p| p.is_absolute()) {
         Some(p) => Ok(LocalWikiDir::Custom(p)),
         None => Err(crate::tr!(
-            "config: wiki_dir는 절대 경로, ~/ 경로, 또는 \"\"여야 함, 기본값 사용",
-            "config: wiki_dir must be an absolute path, ~/ path, or \"\", using the default"
+            "config: wiki_dir는 절대 경로, ~/ 경로, 또는 \"\"여야 함, 로컬 위키 끔",
+            "config: wiki_dir must be an absolute path, ~/ path, or \"\", local wiki disabled"
         )),
     }
 }
@@ -1477,7 +1477,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         Ok(d) => d,
         Err(w) => {
             warnings.push(w);
-            LocalWikiDir::Default
+            LocalWikiDir::Disabled
         }
     };
     let image_preview = match resolve_image_preview(config.image_preview.as_ref()) {

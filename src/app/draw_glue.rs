@@ -183,6 +183,7 @@ impl App {
                     title: &w.title,
                     kind: w.kind,
                     doc: &w.doc,
+                    partial_note: w.partial_note.as_deref(),
                 }),
             }),
         };

@@ -14,6 +14,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::cloud::{Asks, Refused, open_here};
 use crate::dircmp::NameRule;
@@ -27,11 +28,15 @@ use crate::wiki::{
 
 /// Cap on raw stdout bytes accepted from a remote TOC `find` (`2 MiB`).
 const REMOTE_SCAN_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Short timeout for remote wiki TOC scans and page reads (never holds slots
+/// for `TRANSFER_TIMEOUT = 6h`).
+pub const WIKI_REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_NOT_DIR: i32 = 21;
 const EXIT_DENIED: i32 = 22;
 const EXIT_FILE_MISSING: i32 = 23;
 const EXIT_BROKEN_LINK: i32 = 24;
 const EXIT_NOT_REGULAR: i32 = 25;
+const EXIT_SYMLINK: i32 = 26;
 
 /// Result of scanning `wiki_dir` for `.md` pages.
 #[derive(Debug, Clone)]
@@ -97,15 +102,29 @@ find . -maxdepth {max_depth} -type f -name '*.md' -print0 | head -c {REMOTE_SCAN
 }
 
 /// Build the remote POSIX shell script that reads up to `MAX_WIKI_BYTES + 1`
-/// bytes of a regular file `<wiki_dir>/<rel_file>`.
+/// bytes of a regular file `<wiki_dir>/<rel_file>`, refusing symlinks anywhere
+/// below `wiki_dir` (while `wiki_dir` itself may be a symlink, matching scan).
 pub fn remote_read_cmd(wiki_dir: &[u8], rel_file: &Path) -> Vec<u8> {
     let quoted_dir = quote_remote_wiki_dir(wiki_dir);
-    let quoted_rel = sh_quote(&remote_bytes(rel_file.as_os_str()));
+    let rel_str = rel_file.to_string_lossy().replace('\\', "/");
     let cap = MAX_WIKI_BYTES + 1;
-    let mut script = Vec::with_capacity(quoted_dir.len() + quoted_rel.len() + 220);
-    script.extend_from_slice(b"LC_ALL=C; f=");
+    let mut script = Vec::with_capacity(quoted_dir.len() + rel_str.len() * 2 + 320);
+    script.extend_from_slice(b"LC_ALL=C; d=");
     script.extend_from_slice(&quoted_dir);
-    script.push(b'/');
+    script.extend_from_slice(format!("; cd -P -- \"$d\" || exit {EXIT_DENIED}").as_bytes());
+    let mut prefix = String::new();
+    for comp in rel_str.split('/').filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        let q = sh_quote(prefix.as_bytes());
+        script.extend_from_slice(b"; if [ -L ");
+        script.extend_from_slice(&q);
+        script.extend_from_slice(format!(" ]; then exit {EXIT_SYMLINK}; fi").as_bytes());
+    }
+    let quoted_rel = sh_quote(rel_str.as_bytes());
+    script.extend_from_slice(b"; f=");
     script.extend_from_slice(&quoted_rel);
     script.extend_from_slice(
         format!(
@@ -208,7 +227,7 @@ pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Sca
 /// Scan `wiki_dir` on a remote server over `session`.
 pub fn scan_remote(session: &RemoteSession, wiki_dir: &Path, cancel: &AtomicBool) -> ScanOutcome {
     let cmd = remote_scan_cmd(&remote_bytes(wiki_dir.as_os_str()));
-    match session.exec_cancellable_quiet(&cmd, cancel) {
+    match session.exec_cancellable_within_quiet(&cmd, WIKI_REMOTE_TIMEOUT, cancel) {
         Ok(out) => parse_remote_scan(out.code, &out.stdout, &out.stderr),
         Err(e) => ScanOutcome::Denied(crate::dialog::clean(&e.message())),
     }
@@ -243,7 +262,7 @@ pub fn read_remote(
     cancel: &AtomicBool,
 ) -> ReadOutcome {
     let cmd = remote_read_cmd(&remote_bytes(wiki_dir.as_os_str()), rel_file);
-    let out = match session.exec_cancellable_quiet(&cmd, cancel) {
+    let out = match session.exec_cancellable_within_quiet(&cmd, WIKI_REMOTE_TIMEOUT, cancel) {
         Ok(o) => o,
         Err(e) => return ReadOutcome::Error(crate::dialog::clean(&e.message())),
     };
@@ -254,6 +273,13 @@ pub fn read_remote(
         Some(EXIT_NOT_REGULAR) => {
             ReadOutcome::Error(t("일반 파일이 아님", "Not a regular file").to_string())
         }
+        Some(EXIT_SYMLINK) => ReadOutcome::Error(
+            t(
+                "위키 안의 심볼릭 링크는 읽지 않음",
+                "Symlinks inside wiki are not read",
+            )
+            .to_string(),
+        ),
         c => ReadOutcome::Error(first_stderr_line(
             &out.stderr,
             &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
@@ -398,24 +424,31 @@ fn walk_pages_dir(
 }
 
 /// Read one wiki page from local disk without blocking on FIFOs or downloading
-/// cloud placeholders (`Asks::UNBIDDEN`).
+/// cloud placeholders (`Asks::UNBIDDEN`), refusing symlinks anywhere below
+/// `wiki_dir` (while `wiki_dir` itself may be a symlink, matching scan).
 pub fn read_local(wiki_dir: &Path, rel_file: &Path) -> ReadOutcome {
-    let full = wiki_dir.join(rel_file);
-    // Reject symlinks on the leaf wiki file itself as well.
-    match fs::symlink_metadata(&full) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return ReadOutcome::Error(
-                t(
-                    "위키 안의 심볼릭 링크는 읽지 않음",
-                    "Symlinks inside wiki are not read",
-                )
-                .to_string(),
-            );
+    let mut cur = wiki_dir.to_path_buf();
+    for comp in rel_file.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return ReadOutcome::Error(t("잘못된 위키 경로", "Invalid wiki path").to_string());
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return ReadOutcome::Error(
+                    t(
+                        "위키 안의 심볼릭 링크는 읽지 않음",
+                        "Symlinks inside wiki are not read",
+                    )
+                    .to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
+            Err(e) => return ReadOutcome::Error(crate::dialog::clean(&e.to_string())),
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
-        Err(e) => return ReadOutcome::Error(crate::dialog::clean(&e.to_string())),
     }
+    let full = cur;
     let (file, _) = match open_here(&full, &Asks::UNBIDDEN) {
         Ok(opened) => opened,
         Err(Refused::Io(e)) if e.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
@@ -682,6 +715,39 @@ mod tests {
                 ReadOutcome::Error(_)
             ));
 
+            // Symlinked parent folder inside `pages/` is ALSO refused by both
+            // `read_local` and `remote_read_cmd` (while symlinked `wiki_dir`
+            // itself is allowed).
+            let outside_dir = tmp.path().join("outside_dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("secret.md"), "# Secret").unwrap();
+            symlink(&outside_dir, wiki.join("pages/linked_parent")).unwrap();
+            assert!(matches!(
+                read_local(&wiki, Path::new("pages/linked_parent/secret.md")),
+                ReadOutcome::Error(_)
+            ));
+
+            let wiki_link = tmp.path().join("wiki_root_link");
+            symlink(&wiki, &wiki_link).unwrap();
+            let run_read_sh = |dir: &Path, rel: &Path| {
+                let script = remote_read_cmd(&remote_bytes(dir.as_os_str()), rel);
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(String::from_utf8(script).unwrap())
+                    .output()
+                    .unwrap()
+            };
+            // Symlinked `wiki_dir` itself reading a regular page succeeds
+            let ok_out = run_read_sh(&wiki_link, Path::new("index.md"));
+            assert_eq!(ok_out.status.code(), Some(0));
+            // Symlinked parent folder below `wiki_dir` exits EXIT_SYMLINK (26)
+            let link_parent_out =
+                run_read_sh(&wiki_link, Path::new("pages/linked_parent/secret.md"));
+            assert_eq!(link_parent_out.status.code(), Some(EXIT_SYMLINK));
+            // Symlinked leaf file below `wiki_dir` exits EXIT_SYMLINK (26)
+            let link_leaf_out = run_read_sh(&wiki_link, Path::new("pages/srv/link.md"));
+            assert_eq!(link_leaf_out.status.code(), Some(EXIT_SYMLINK));
+
             // FIFO inside `wiki_dir` returns NotRegular immediately without blocking!
             let fifo_path = wiki.join("pages/srv/fifo.md");
             let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
@@ -692,5 +758,25 @@ mod tests {
                 ReadOutcome::Error(_)
             ));
         }
+    }
+
+    #[test]
+    fn remote_read_cmd_exact_bytes_for_two_folder_deep_page() {
+        let rel = crate::wiki::folder_to_rel(Path::new("/etc/nginx"), false).unwrap();
+        assert_eq!(rel.to_str(), Some("pages/etc/nginx.md"));
+        let cmd = remote_read_cmd(b"/var/lib/hdir/wiki", &rel);
+        let expected = format!(
+            "LC_ALL=C; d='/var/lib/hdir/wiki'; cd -P -- \"$d\" || exit {EXIT_DENIED}\
+; if [ -L 'pages' ]; then exit {EXIT_SYMLINK}; fi\
+; if [ -L 'pages/etc' ]; then exit {EXIT_SYMLINK}; fi\
+; if [ -L 'pages/etc/nginx.md' ]; then exit {EXIT_SYMLINK}; fi\
+; f='pages/etc/nginx.md'; if [ ! -e \"$f\" ]; then \
+if [ -L \"$f\" ]; then exit {EXIT_BROKEN_LINK}; fi; \
+exit {EXIT_FILE_MISSING}; fi; \
+if [ ! -f \"$f\" ]; then exit {EXIT_NOT_REGULAR}; fi; \
+head -c {} -- \"$f\"",
+            MAX_WIKI_BYTES + 1
+        );
+        assert_eq!(cmd, expected.as_bytes());
     }
 }

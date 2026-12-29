@@ -368,7 +368,7 @@ pub fn merge(ssh: &[SshHost], cfg: &[ServerConfig]) -> (Vec<Server>, Vec<String>
             && !valid_remote_wiki_dir(w)
         {
             warnings.push(format!(
-                "[[servers]] #{}: wiki_dir must start with '/' or '~/' (or \"\" to disable), ignored",
+                "[[servers]] #{}: wiki_dir must start with '/' or '~/' (or \"\" to disable), wiki disabled for this server",
                 i + 1
             ));
         }
@@ -437,31 +437,27 @@ fn valid_remote_wiki_dir(s: &str) -> bool {
 }
 
 /// Remote `wiki_dir` resolution: exact `[[servers]]` entry -> first `match`
-/// glob -> [`DEFAULT_REMOTE_WIKI_DIR`]. An empty string (`wiki_dir = ""`)
-/// disables the wiki for that server (`None`).
+/// glob -> [`DEFAULT_REMOTE_WIKI_DIR`]. An empty string (`wiki_dir = ""`) or
+/// an invalid/relative `wiki_dir` disables the wiki for that server (`None`).
 pub fn wiki_dir_for(server_name: &str, server_host: &str, cfg: &[ServerConfig]) -> Option<PathBuf> {
-    let usable = |w: &str| w.is_empty() || valid_remote_wiki_dir(w);
     let exact = cfg
         .iter()
         .find(|c| {
             c.host.is_some()
                 && c.name.as_deref().or(c.host.as_deref()) == Some(server_name)
-                && c.wiki_dir.as_deref().is_some_and(usable)
+                && c.wiki_dir.is_some()
         })
         .and_then(|c| c.wiki_dir.as_deref());
     let chosen = exact.or_else(|| {
         cfg.iter()
-            .filter_map(|c| {
-                let g = c.match_glob.as_deref()?;
-                let w = c.wiki_dir.as_deref().filter(|w| usable(w))?;
-                Some((g, w))
-            })
+            .filter_map(|c| Some((c.match_glob.as_deref()?, c.wiki_dir.as_deref()?)))
             .find(|(g, _)| glob_match(g, server_name) || glob_match(g, server_host))
             .map(|(_, w)| w)
     });
     match chosen {
         Some("") => None,
-        Some(w) => Some(PathBuf::from(w)),
+        Some(w) if valid_remote_wiki_dir(w) => Some(PathBuf::from(w)),
+        Some(_) => None,
         None => Some(PathBuf::from(DEFAULT_REMOTE_WIKI_DIR)),
     }
 }

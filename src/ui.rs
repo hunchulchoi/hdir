@@ -100,6 +100,8 @@ pub struct ThirdWiki<'a> {
     pub title: &'a str,
     pub kind: crate::wiki::MatchKind,
     pub doc: &'a crate::wiki::WikiDoc,
+    /// Shown on the bottom border when the TOC was truncated or partially failed.
+    pub partial_note: Option<&'a str>,
 }
 
 /// The third column: its width and the commands for the situation. The
@@ -2368,25 +2370,34 @@ fn draw_wiki_box(frame: &mut Frame, area: Rect, wiki: &ThirdWiki, theme: &Theme)
     }
     let base = Style::default().fg(theme.fg).bg(theme.bg);
     let title = fit_width(wiki.title, (area.width as usize).saturating_sub(2));
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border).bg(theme.bg))
         .title(title)
         .style(base);
+    if let Some(note) = wiki.partial_note {
+        let room = (area.width as usize).saturating_sub(4);
+        let note = fit_width(note, room);
+        block = block.title_bottom(Span::styled(
+            format!(" {} ", note.trim_end()),
+            Style::default().fg(theme.hidden).bg(theme.bg),
+        ));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return 0;
     }
-    let lines = wiki.doc.styled_lines(inner.width as usize, theme);
-    let total = lines.len();
+    let lines = wiki
+        .doc
+        .styled_lines_take(inner.width as usize, inner.height as usize, theme);
     let shown: Vec<Line<'static>> = lines
         .into_iter()
-        .take(inner.height as usize)
         .map(|l| crate::ansi::clip_line(&l, inner.width as usize))
         .collect();
+    let count = shown.len();
     frame.render_widget(Paragraph::new(shown), inner);
-    total
+    count
 }
 
 /// The info column: optional folder wiki on top (exact match always above
@@ -2425,8 +2436,8 @@ fn draw_third(frame: &mut Frame, area: Rect, view: &View, third: &ThirdView) {
             };
         }
         (true, Some(wiki), true) => {
-            // Exact folder wiki on top, cursor item preview in the middle (with
-            // priority so file preview is never squeezed out), commands at bottom.
+            // Exact folder wiki on top (at most half of the upper area),
+            // leaving at least half (and at least 5 rows) for the cursor preview.
             let top_total = area
                 .height
                 .saturating_sub(cmd_rows)
