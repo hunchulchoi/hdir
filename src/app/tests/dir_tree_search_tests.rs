@@ -117,7 +117,7 @@ fn without_a_match_the_cursor_stays_and_the_hint_names_the_key_that_opens_all() 
     type_keys(&mut app, "한글없음");
     let text = en(&mut app);
     assert!(text.contains("`F4`") && !text.contains("`*`"), "{text}");
-    let note = crate::tree::no_match_note(&crate::keymap::Keymap::default());
+    let note = crate::tree::no_match_note(&crate::keymap::Keymap::default(), false);
     assert!(!note.contains('`'), "no key to name: {note}");
 }
 

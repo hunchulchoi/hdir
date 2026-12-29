@@ -95,6 +95,7 @@ impl App {
             let before_server = server(self);
             let failed = res.result.is_err();
             let still_there = res.still_there;
+            let above = res.dir.parent().map(std::path::Path::to_path_buf);
             if self.panels[idx].finish_load(res) {
                 changed = true;
                 // (a move that failed leaves the window its keys, and says why)
@@ -178,6 +179,16 @@ impl App {
                     _ if !failed => self.settle_left(idx, id),
                     Some(LoadKind::Reload) if !still_there => self.leave_removed(idx),
                     Some(LoadKind::Reload) => {}
+                    // the folder a list goes back to is gone (renamed in the
+                    // list, say): the nearest one above it
+                    Some(LoadKind::Parent) if !still_there && self.panels[idx].is_list() => {
+                        if let Some(dir) = above.filter(|_| self.panels[idx].loading.is_none()) {
+                            let id = self.next_id();
+                            let kind = LoadKind::Parent;
+                            let req = self.panels[idx].begin_change_dir(id, dir, None, kind);
+                            self.dispatch(idx, req);
+                        }
+                    }
                     // the folder that could not be entered says nothing about
                     // the one still shown: look at that one
                     _ if self.panels[idx].loading.is_none() && self.panels[idx].may_be_gone() => {

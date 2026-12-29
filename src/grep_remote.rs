@@ -702,6 +702,7 @@ pub(crate) fn run(
         not_downloaded: 0,
         cancelled: false,
         trimmed: builder.trimmed,
+        ..Summary::default()
     }));
 }
 

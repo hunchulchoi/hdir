@@ -39,8 +39,10 @@ pub enum SortKey {
     Created,
 }
 
+mod inspect;
 mod places;
 mod stacks;
+pub use inspect::InspectPane;
 pub use places::Found;
 use stacks::{At, Head, Line, stack_text};
 
@@ -56,6 +58,13 @@ pub enum Outcome {
         id: String,
         name: String,
     },
+    /// All `docker inspect` says of this container.
+    Inspect {
+        id: String,
+        name: String,
+    },
+    /// Put this on the clipboard.
+    Copy(String, bool),
     /// A shell in this container, on the terminal.
     Exec {
         id: String,
@@ -85,6 +94,12 @@ pub struct DockerPane {
     pub log: Option<crate::follow_view::FollowPane>,
     /// What that log is of, to follow it again once it has ended.
     pub log_of: Option<(String, String)>,
+    /// The details of a row, inside the window.
+    pub inspect: Option<InspectPane>,
+    /// The workers of the details that are still alive.
+    inspectors: Arc<()>,
+    /// Nerd Font marks in the details (the `icons` setting).
+    pub icons: bool,
     transport: Arc<dyn Transport>,
     lister: Lister,
     reply_tx: Sender<Reply>,
@@ -144,6 +159,9 @@ impl DockerPane {
         Self {
             log: None,
             log_of: None,
+            inspect: None,
+            inspectors: Arc::default(),
+            icons: false,
             lister: Lister::spawn_counted(Arc::clone(&t), every, readers),
             transport: t,
             reply_tx,
@@ -312,7 +330,8 @@ impl DockerPane {
     }
 
     pub fn typing(&self) -> bool {
-        self.typing
+        let search = (self.inspect.as_ref()).and_then(|p| p.view.as_ref());
+        self.typing || search.is_some_and(crate::fold_view::FoldView::typing)
     }
 
     pub fn sort(&self) -> (SortKey, bool) {
@@ -334,6 +353,9 @@ impl DockerPane {
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        if self.inspect.is_some() {
+            return self.inspect_key(key, km);
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -354,7 +376,12 @@ impl DockerPane {
             || matches!(
                 action,
                 Some(
-                    Action::Enter | Action::Cancel | Action::Delete | Action::Quit | Action::Docker
+                    Action::Enter
+                        | Action::View
+                        | Action::Cancel
+                        | Action::Delete
+                        | Action::Quit
+                        | Action::Docker
                 )
             );
         match key.code {
@@ -375,6 +402,7 @@ impl DockerPane {
             Some(Action::Home) => self.cursor = 0,
             Some(Action::End) => self.cursor = self.lines.len().saturating_sub(1),
             Some(Action::Enter) => return self.enter(),
+            Some(Action::View) => return self.inspect_request(),
             Some(Action::Delete) => return self.remove_request(),
             Some(Action::Quit | Action::Docker) => return Outcome::Close,
             Some(Action::Cancel) => return self.back(),
@@ -416,6 +444,7 @@ impl DockerPane {
         Some(match code {
             KeyCode::Char('t' | ' ') => self.toggle_request(),
             KeyCode::F(2) => self.start_request(),
+            KeyCode::F(3) | KeyCode::Char('i') => self.inspect_request(),
             KeyCode::F(4) => self.stop_request(),
             KeyCode::Char('R') | KeyCode::F(5) => self.restart_request(),
             KeyCode::F(6) => self.exec_request(),
@@ -431,6 +460,7 @@ impl DockerPane {
             Cmd::Letter('s') => return self.why_no_stacks(),
             Cmd::Action(Action::Delete) => Some(self.remove_request()),
             Cmd::Action(Action::Enter) => return self.why_no_enter(),
+            Cmd::Action(Action::View) => Some(self.inspect_request()),
             _ => cmd.key_code().and_then(|code| self.asks(code)),
         };
         notice_of(out?)
@@ -706,6 +736,7 @@ pub fn hint(width: usize, leader: Option<&Leader>) -> String {
         (4, "o".into(), t("폴더", "folder")),
         (5, "R".into(), t("재시작", "restart")),
         (6, "s".into(), t("스택", "stacks")),
+        (8, "i".into(), t("자세히", "details")),
         (8, fkey(6), t("셸", "shell")),
         (10, "d".into(), t("삭제", "rm")),
         (11, "< > =".into(), t("정렬", "sort")),
@@ -851,6 +882,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if pane.inspect.is_some() {
+        pane.render_inspect(frame, area, theme, hint);
+        return;
+    }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let border_style = Style::default()
         .fg(theme.border_active)
@@ -944,6 +979,7 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DockerPane, theme: &Them
 mod tests {
     use super::*;
 
+    mod inspect;
     mod stack;
 
     use crate::docker_run::fake::Fake;

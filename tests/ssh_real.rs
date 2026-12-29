@@ -1068,6 +1068,79 @@ fn counts_a_remote_folder_with_du_and_leaves_no_du_behind() {
     }
 }
 
+/// Removes exactly what the test of the tree made: files by name, and
+/// folders that are empty by then.
+struct TreeTmp(Arc<dyn Cmd>, SshTarget, String);
+
+impl Drop for TreeTmp {
+    fn drop(&mut self) {
+        let q = String::from_utf8(sh_quote(self.2.as_bytes())).unwrap();
+        let s = format!(
+            "cd -- {q} && rm -f -- file link to-file broken && \
+             rmdir -- \"한글 it's/안 쪽\" \"한글 it's\" ./-rf .hidden locked; \
+             cd / && rmdir -- {q}"
+        );
+        let _ = self.0.run(&exec_argv(&self.1, s.as_bytes()));
+    }
+}
+
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn reads_the_folders_of_a_server_for_the_tree() {
+    use hdir::tree::read_server_subdirs;
+
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    let (_cleanup, cmd, est) = connect(host);
+    let session = Arc::clone(&est.session);
+    let target = session.target.clone();
+    let made = cmd.run(&exec_argv(&target, b"mktemp -d"));
+    assert_eq!(made.code, Some(0), "mktemp -d failed");
+    let dir = String::from_utf8(made.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string();
+    assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
+    let _cleanup_dir = TreeTmp(Arc::clone(&cmd), target.clone(), dir.clone());
+    let qd = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
+    let script = format!(
+        "cd -- {qd} && mkdir -p \"한글 it's/안 쪽\" ./-rf .hidden locked && echo x > file \
+         && ln -s ./-rf link && ln -s file to-file && ln -s nowhere broken && chmod 0 locked"
+    );
+    let out = cmd.run(&exec_argv(&target, script.as_bytes()));
+    assert_eq!(
+        out.code,
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let at = PathBuf::from(&dir);
+    let read = |dir: &std::path::Path, hidden| {
+        read_server_subdirs(&session, dir, hidden).map(|subs| {
+            let row = |s: hdir::tree::Sub| (s.path, s.link);
+            subs.into_iter().map(row).collect::<Vec<_>>()
+        })
+    };
+    let subs = [
+        (at.join("-rf"), false),
+        (at.join("link"), true),
+        (at.join("locked"), false),
+        (at.join("한글 it's"), false),
+    ];
+    assert_eq!(read(&at, false).unwrap(), subs);
+    let all = read(&at, true).unwrap();
+    assert!(all.contains(&(at.join(".hidden"), false)), "{all:?}");
+    assert_eq!(all.len(), 5, "{all:?}");
+    let inside = at.join("한글 it's");
+    let want = [(inside.join("안 쪽"), false)];
+    assert_eq!(read(&inside, false).unwrap(), want);
+    assert_eq!(read(&at.join("-rf"), false).unwrap(), []);
+    // why it is not read is told (root could read it)
+    let why = read(&at.join("locked"), false).unwrap_err();
+    assert!(!why.trim().is_empty());
+    read(&at.join("not there"), false).unwrap_err();
+}
+
 #[test]
 #[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
 fn rsync_transfers_special_names_and_conflicts() {

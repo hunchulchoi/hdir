@@ -85,6 +85,9 @@ mod dir_jump;
 
 #[path = "dir_tree_tests.rs"]
 mod dir_tree;
+#[cfg(unix)]
+#[path = "tree_server_tests.rs"]
+mod tree_server;
 
 #[path = "tree_boxes_tests.rs"]
 mod tree_boxes;
@@ -177,6 +180,10 @@ mod file_ops;
 
 #[path = "filter_and_pattern_tests.rs"]
 mod filter_and_pattern;
+
+#[cfg(unix)]
+#[path = "find_computer_tests.rs"]
+mod find_computer;
 
 #[path = "find_files_tests.rs"]
 mod find_files;
