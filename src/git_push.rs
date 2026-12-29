@@ -477,14 +477,14 @@ pub(crate) fn no_talk(ran: Ran, commands: &Commands) -> End {
 /// A program for ssh to ask with that is not there. (Named whole, in a folder
 /// that only an administrator writes to: one of the repository, or on the
 /// PATH, must not be found by that name.)
-const NOBODY: &str = "/System32/hdir-asks-nobody";
+pub(crate) const NOBODY: &str = "/System32/hdir-asks-nobody";
 
 /// What makes the ssh of Windows end where it would ask. It waits for good
 /// at a console that nobody sees, also with `GIT_TERMINAL_PROMPT=0`; the
 /// others end by themselves (measured). `own`: the user has a program that
 /// asks in a window, and it is that one's turn. ssh before 8.4 knows nothing
 /// of this.
-fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
+pub(crate) fn ask_nobody(windows: Option<&str>, own: bool) -> Vec<(&'static str, String)> {
     let Some(windows) = windows else {
         return Vec::new();
     };
@@ -521,18 +521,9 @@ pub(crate) fn wants_an_answer(said: &str) -> bool {
         .any(|text| said.contains(text))
 }
 
-/// [`ask_nobody`] on this computer, and whether the user has a program of
-/// their own.
-pub(crate) fn nobody_here() -> (Vec<(&'static str, String)>, bool) {
-    let windows =
-        cfg!(windows).then(|| std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into()));
-    let own = std::env::var_os("SSH_ASKPASS").is_some_and(|program| !program.is_empty());
-    (ask_nobody(windows.as_deref(), own), own)
-}
-
 /// `said` without the lines about [`NOBODY`], who is our doing. ssh says it
 /// in two; the first alone is of another program that is not there.
-pub(crate) fn without_nobody(said: &str) -> String {
+fn without_nobody(said: &str) -> String {
     let ssh = |line: &str| line.starts_with("ssh_askpass: ");
     let mut lines = said.lines().peekable();
     let mut kept = Vec::new();
@@ -554,7 +545,10 @@ impl Writer {
         args: &[OsString],
         progress: &Progress,
     ) -> Result<Ran, RunError> {
-        let (nobody, own) = nobody_here();
+        let windows = cfg!(windows)
+            .then(|| std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into()));
+        let own = std::env::var_os("SSH_ASKPASS").is_some_and(|program| !program.is_empty());
+        let nobody = ask_nobody(windows.as_deref(), own);
         let mut envs = vec![ENGLISH[0], ("GIT_TERMINAL_PROMPT", "0")];
         envs.extend(nobody.iter().map(|(name, value)| (*name, &**value)));
         let mut ran = self.run_with(args, &envs, progress)?;

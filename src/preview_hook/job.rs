@@ -179,7 +179,7 @@ pub(super) fn terminate(pid: u32) {
 }
 
 #[cfg(test)]
-pub(super) fn holds(pid: u32) -> bool {
+pub(crate) fn holds(pid: u32) -> bool {
     jobs().iter().any(|(p, _)| *p == pid)
 }
 

@@ -108,6 +108,7 @@ pub mod idle;
 pub mod job;
 pub mod job_window;
 pub mod jump;
+mod jump_host;
 pub mod jump_view;
 pub mod keep;
 pub mod key_hints;
