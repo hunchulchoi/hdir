@@ -412,7 +412,7 @@ fn an_update_whose_record_cannot_be_written_puts_the_old_one_back() {
     e.put(5, "1").unwrap();
     let b = e.bundle(6, &[plugin("a", "2")]);
     let entry = &b.index.entries[0];
-    let done = update_with(&e.config, &b, entry, HDIR, false, unsaved);
+    let done = update_with(&e.config, &b, entry, HDIR, false, unsaved, |_| {});
     assert_eq!(done.unwrap_err(), "disk full");
     assert!(e.script().contains("echo 1"));
     assert_eq!(records(&e.config).unwrap()[0].serial, 5);
@@ -650,4 +650,175 @@ fn a_name_that_is_taken_is_not_tried_again() {
     assert!(swap(&new, &dest, &old, 5, taken).is_err());
     assert_eq!(calls.get(), 1);
     assert!(dest.is_dir() && !old.exists());
+}
+
+fn edit_meanwhile(dir: &Path) {
+    fs::write(dir.join("list.sh"), "mine").unwrap();
+}
+
+fn kept(e: &Env) -> Vec<PathBuf> {
+    e.staged()
+        .into_iter()
+        .filter(|n| n.starts_with("edited-"))
+        .map(|n| staging_dir(&e.config).join(n))
+        .collect()
+}
+
+/// A plugin whose name starts as hdir's own leftovers do.
+#[test]
+fn an_edit_made_between_the_check_and_the_swap_is_kept() {
+    for name in ["a", "hdir-a"] {
+        let e = env();
+        let with = |serial, text: &str| e.bundle(serial, &[plugin(name, text)]);
+        let dest = plugin_dir(&e.config, name);
+        let b = with(5, "1");
+        install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
+        let b = with(6, "2");
+        let entry = &b.index.entries[0];
+        let done = update_with(
+            &e.config,
+            &b,
+            entry,
+            HDIR,
+            false,
+            save_record,
+            edit_meanwhile,
+        );
+        let Ok(Updated::Updated(done)) = done else {
+            panic!("{done:?}");
+        };
+        let script = fs::read_to_string(dest.join("list.sh")).unwrap();
+        assert!(script.contains("echo 2"), "{script}");
+        let [holder] = &kept(&e)[..] else {
+            panic!("not kept: {:?}", e.staged());
+        };
+        let at = &holder.join(name);
+        assert_eq!(fs::read_to_string(at.join("list.sh")).unwrap(), "mine");
+        let said = done.warnings.join("\n");
+        assert!(said.contains(&shown(at)), "{said}");
+        tidy(&e.config).unwrap();
+        assert!(at.join("list.sh").is_file(), "cleared later");
+    }
+}
+
+#[test]
+fn with_overwrite_an_edit_made_meanwhile_goes_too() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let b = e.bundle(6, &[plugin("a", "2")]);
+    let entry = &b.index.entries[0];
+    let done = update_with(
+        &e.config,
+        &b,
+        entry,
+        HDIR,
+        true,
+        save_record,
+        edit_meanwhile,
+    );
+    assert!(matches!(done, Ok(Updated::Updated(_))));
+    assert_eq!(e.staged(), Vec::<String>::new());
+}
+
+/// The yes is to the bytes on disk, also of a file that only the script reads.
+#[test]
+fn a_change_on_disk_of_an_installed_file_asks_again() {
+    let e = env();
+    let mut p = plugin("a", "1");
+    p.files.push(("lib/x-lib.sh", "echo old\n".into()));
+    let b = e.bundle(5, &[p]);
+    install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
+    let lib = e.dir().join("lib/x-lib.sh");
+    let mut job = run::Job {
+        config_dir: e.config.clone(),
+        plugin_dir: e.dir(),
+        ..run::Job::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let answer = |job: &run::Job| run::read(job, &Nothing, &cancel).answer;
+    let asked = |job: &run::Job| match answer(job) {
+        run::Answer::Ask { print, .. } => Some(print),
+        _ => None,
+    };
+    // the window's yes, then the one that is written down
+    for written in [false, true] {
+        let print = asked(&job).expect("not asked");
+        match written {
+            true => job.approve = Some(print),
+            false => job.session = Some(print),
+        }
+        assert_eq!(asked(&job), None);
+        job.approve = None;
+        for change in [Some("echo new\n"), None] {
+            match change {
+                Some(text) => fs::write(&lib, text).unwrap(),
+                None => fs::remove_file(&lib).unwrap(),
+            }
+            assert!(asked(&job).is_some(), "written {written}, {change:?}");
+        }
+        fs::write(&lib, "echo old\n").unwrap();
+        job.session = None;
+        approval::forget(&e.config, &e.dir()).unwrap();
+    }
+}
+
+fn gone(why: &str, text: &str) -> Fake {
+    let mut p = plugin("a", text);
+    p.extra = json!({"withdrawn": why});
+    p
+}
+
+/// What [`install`] is told of a bundle, whether or not it installs.
+fn take(e: &Env, serial: u64, p: Fake) -> Result<Done, String> {
+    let b = e.bundle(serial, &[p]);
+    install(&e.config, &b, &b.index.entries[0], HDIR)
+}
+
+#[test]
+fn what_was_withdrawn_is_not_installed_from_an_older_bundle() {
+    let e = env();
+    assert!(take(&e, 10, gone("leaks keys", "2")).is_err());
+    let why = e.put(9, "1").unwrap_err();
+    assert!(why.contains("leaks keys") && why.contains("철회"), "{why}");
+    assert!(!e.dir().exists());
+    // a newer index that no longer has it withdrawn
+    e.put(11, "3").unwrap();
+    fs::remove_dir_all(e.dir()).unwrap();
+    e.put(9, "1").unwrap();
+}
+
+#[test]
+fn an_index_that_leaves_the_name_out_does_not_clear_a_withdrawal() {
+    let e = env();
+    assert!(take(&e, 10, gone("leaks", "2")).is_err());
+    let b = e.bundle(11, &[plugin("b", "1")]);
+    install(&e.config, &b, &b.index.entries[0], HDIR).unwrap();
+    assert!(e.put(9, "1").unwrap_err().contains("leaks"));
+}
+
+#[test]
+fn what_was_withdrawn_is_not_updated_from_an_older_bundle() {
+    let e = env();
+    e.put(5, "1").unwrap();
+    let b = e.bundle(10, &[gone("leaks", "2")]);
+    assert!(update(&e.config, &b, &b.index.entries[0], HDIR, false).is_err());
+    for (serial, text) in [(7, "7"), (7, "1")] {
+        let why = e.up(serial, text, true).unwrap_err();
+        assert!(why.contains("leaks"), "{why}");
+    }
+    assert!(e.script().contains("echo 1"));
+    assert_eq!(records(&e.config).unwrap()[0].serial, 5);
+}
+
+#[test]
+fn a_seen_file_without_withdrawals_still_loads() {
+    let e = env();
+    fs::create_dir_all(&e.config).unwrap();
+    let old = format!("[[registry]]\nsource = \"{SOURCE}\"\nserial = 10\n");
+    crate::config::write_through(&seen_file(&e.config), &old).unwrap();
+    assert_eq!(seen_serial(&e.config, SOURCE), Ok(Some(10)));
+    e.put(9, "1").unwrap();
+    // the same serial again fills in what was not written
+    assert!(take(&e, 10, gone("leaks", "2")).is_err());
+    assert!(e.put(9, "1").unwrap_err().contains("leaks"));
 }

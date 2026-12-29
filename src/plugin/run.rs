@@ -160,7 +160,7 @@ fn allowed<'a>(
     let files = trust::folder_files(dir, manifest, cfg!(windows))?;
     trust::check_safety(dir, &files)?;
     let print = trust::fingerprint(dir, &plugin.source, &files)?;
-    let print = install::with_record(&job.config_dir, dir, print);
+    let print = install::with_record(&job.config_dir, dir, &files, print)?;
     approval::trusted(&job.config_dir)?;
     if job.approve.as_ref() == Some(&print) {
         *unsaved = approval::remember(&job.config_dir, dir, &print).err();

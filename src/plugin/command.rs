@@ -116,11 +116,11 @@ fn attempt(
     if seen.is_some_and(|seen| serial < seen) {
         let date = date_of(serial);
         o.say(&crate::tr!(
-            "이 묶음은 {date}의 것, 이미 본 것보다 오래됨",
-            "this bundle is of {date}, older than one seen before"
+            "이 묶음은 {date}의 것, 이미 본 것보다 오래됨: 설치한 것보다 오래된 것으로는 바꾸지 않고, 그 뒤 철회된 것은 넣지 않음",
+            "this bundle is of {date}, older than one seen before: nothing installed goes back to it, and what was withdrawn since is not taken"
         ));
     }
-    install::remember_serial(config, SOURCE, serial)?;
+    install::remember(config, SOURCE, &bundle.index)?;
     if !matches!(command, Repo::Search { .. }) {
         for warning in install::tidy(config)? {
             o.warn(&warning);
@@ -248,6 +248,7 @@ fn search(
     word: Option<&str>,
 ) -> Result<(), String> {
     let records = install::records(config)?;
+    let since = install::withdrawn_since(config, SOURCE, serial)?;
     let word = word.unwrap_or_default().to_lowercase();
     let mut any = false;
     for entry in entries {
@@ -256,8 +257,13 @@ fn search(
             continue;
         }
         any = true;
+        // what a newer index withdrew is so in an older bundle too
+        let mut entry = (*entry).clone();
+        if let Some(why) = since.get(&entry.name) {
+            entry.withdrawn = Some(why.clone());
+        }
         let here = install::here(config, &records, &entry.name);
-        let state = label(status(entry, serial, hdir, here));
+        let state = label(status(&entry, serial, hdir, here));
         let about = match lang() {
             Lang::Ko => &entry.about_ko,
             Lang::En => &entry.about_en,
@@ -267,7 +273,7 @@ fn search(
             "  {name:<18} {version}  [{state}]  {title}: {about}"
         ));
         if !entry.needs.is_empty() {
-            o.say(&needs(entry));
+            o.say(&needs(&entry));
         }
         if let Some(why) = &entry.withdrawn {
             o.say(&crate::tr!("      철회: {why}", "      withdrawn: {why}"));

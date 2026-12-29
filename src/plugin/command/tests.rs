@@ -245,3 +245,29 @@ fn install_records_that_cannot_be_read_stop_the_command_and_are_named() {
         said(&o, &["plugin-installs.toml"]);
     }
 }
+
+/// An older bundle than one seen is told of: it goes forward from what is
+/// installed, never back, and brings nothing back that was withdrawn since.
+#[test]
+fn an_older_bundle_than_seen_goes_forward_only_and_brings_nothing_back() {
+    let e = env();
+    let mut gone = plugin("b", "1");
+    gone.extra = json!({"withdrawn": "leaks"});
+    let first = e.bundle(5, &[plugin("a", "1"), plugin("b", "1")]);
+    let newest = e.bundle(10, &[plugin("a", "3"), gone]);
+    let between = e.bundle(7, &[plugin("a", "2"), plugin("b", "1")]);
+    let older = e.bundle(6, &[plugin("a", "0")]);
+    assert_eq!(e.install(&first, "a").code, 0);
+    assert_eq!(e.search(&newest, None).code, 0);
+    let o = e.search(&between, None);
+    said(
+        &o,
+        &["설치한 것보다 오래된 것으로는 바꾸지 않", "업데이트 있음"],
+    );
+    said(&o, &["[철회됨]", "leaks"]);
+    assert_eq!(e.install(&between, "b").code, 1);
+    let o = e.update(&between, Some("a"), false);
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(&o, &["오래됨"]);
+    assert_eq!(e.update(&older, Some("a"), false).code, 1);
+}
