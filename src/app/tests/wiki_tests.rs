@@ -1275,12 +1275,10 @@ fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
         CLK3.with(|c| c.set(secs));
         let _ = app2.tick();
         app2.refresh_active_wiki();
+        // (a slot is taken before its thread runs: this does not wait for one)
+        let live = app2.wiki.live_local_scanners.load(Ordering::Acquire);
+        assert_eq!(live, 1, "the first scan hangs, at {secs} s");
     }
-    assert_eq!(
-        spawned_scans.load(Ordering::SeqCst),
-        1,
-        "stuck first local scan must never stack additional scans"
-    );
     {
         let (lock, cv) = &*scan_release;
         *lock.lock().unwrap() = true;
@@ -1294,6 +1292,12 @@ fn dead_local_drive_bounds_live_threads_and_stuck_first_scan_does_not_stack() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    // counted once every thread has ended
+    assert_eq!(
+        spawned_scans.load(Ordering::SeqCst),
+        1,
+        "stuck first local scan must never stack additional scans"
+    );
 }
 
 #[test]
