@@ -1,6 +1,6 @@
 [package]
 name = "hdir"
-version = "0.1.48"
+version = "0.1.49"
 edition = "2024"
 rust-version = "1.95"
 description = "Mdir-style dual-panel TUI file manager"
@@ -67,7 +67,7 @@ required-features = ["gui"]
 # the versions winit uses (see gui/macos_menu.rs)
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.5.2", optional = true }
-objc2-app-kit = { version = "0.2.2", optional = true, features = ["NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-app-kit = { version = "0.2.2", optional = true, features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSTextInputContext"] }
 objc2-foundation = { version = "0.2.2", optional = true, features = ["NSArray"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -360,6 +360,8 @@ fn pending_install_does_not_clobber_other_dialog_and_r_does_not_cancel_check_and
         app.companion.as_ref().map(|p| p.has_pending())
     );
     press(&mut app, KeyCode::Esc);
+    // the look for the tools that `r` began: until it ends Enter only says so
+    settle_companion(&mut app);
 
     // Open install dialog, then reopen companion pane with a new serial -> keep_packages_question closes stale dialog
     press(&mut app, KeyCode::Enter);

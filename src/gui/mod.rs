@@ -21,6 +21,8 @@ pub mod grid;
 pub mod guard;
 pub mod icon;
 pub mod input;
+#[cfg(feature = "gui")]
+mod macos_keys;
 #[cfg(all(feature = "gui", target_os = "macos"))]
 mod macos_menu;
 pub mod mask;
