@@ -311,6 +311,7 @@ impl App {
         match part {
             Part::Settings(s) => {
                 self.start.settings = false;
+                self.settings.unread = s.unread;
                 self.start.late_restore = Some(s.restore);
                 // what counts at once: whether folders may be recorded,
                 // zoxide run, and the internet asked
@@ -454,9 +455,14 @@ impl App {
         self.start.settings
     }
 
+    pub(super) fn start_settings_unread(&self) -> bool {
+        self.start.settings
+    }
+
     /// The settings were read again and count as a whole.
     pub(super) fn settings_reloaded(&mut self) {
         self.start.late_restore = None;
+        self.read_setting_win();
     }
 
     /// Something of the config folder did not come (yet): it is not to be

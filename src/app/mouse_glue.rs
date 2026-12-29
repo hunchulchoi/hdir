@@ -580,7 +580,7 @@ impl App {
         self.mouse_is_on() && !self.theme_paste_is_open()
     }
 
-    fn mouse_is_on(&self) -> bool {
+    pub(super) fn mouse_is_on(&self) -> bool {
         self.mouse.here.unwrap_or(self.settings.mouse)
     }
 
@@ -610,6 +610,11 @@ impl App {
         if self.settings.mouse != now {
             self.mouse.here = None;
         }
+    }
+
+    /// It is as the settings say, whatever was done by hand.
+    pub(super) fn mouse_as_set(&mut self) {
+        self.mouse.here = None;
     }
 
     /// What was chosen in a terminal is still to be copied.

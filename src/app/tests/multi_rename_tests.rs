@@ -442,7 +442,7 @@ fn it_is_in_the_menu_and_the_help() {
     let (_t, mut app) = rename_app();
     app.open_main_menu();
     let items = menu_items(&app);
-    assert_eq!(items.len(), MENU_REFRESH + 1);
+    assert_eq!(items.len(), MENU_SETTINGS + 1);
     assert!(items[MENU_RENAME].contains("\\ n"), "{items:?}");
     select(&mut app, &["a.txt"]);
     app.open_main_menu();

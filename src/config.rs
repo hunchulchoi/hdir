@@ -16,6 +16,7 @@ use crate::i18n::{self, Lang};
 use crate::icons::{self, IconMode};
 use crate::keymap::{self, Keymap, KeysConfig};
 use crate::servers::ServerConfig;
+use crate::setting_text::{self, Key};
 use crate::theme::{self, Theme};
 use crate::top_load::LoadStyle;
 
@@ -933,6 +934,8 @@ pub struct Settings {
     pub update: crate::update::UpdateConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
+    /// The file is there, but could not be read (not: not be parsed).
+    pub unread: bool,
     /// The one of `warnings` that says a reload kept these settings.
     pub kept_note: Option<String>,
 }
@@ -1329,7 +1332,17 @@ pub fn reload_settings(dir: Option<&Path>) -> Result<Settings, Unread> {
     Ok(settings_from(dir, Ok(config)))
 }
 
+/// What a file that says `table` comes to, without the themes of a folder.
+/// An error: it could not be taken at all.
+pub(crate) fn settings_of(table: toml::Table) -> Result<Settings, String> {
+    // (by way of the text: from the table a date would pass for a text)
+    let text = toml::to_string(&table).map_err(|e| e.to_string())?;
+    let config = toml::from_str(&text).map_err(|e| e.message().to_string())?;
+    Ok(settings_from(None, Ok(config)))
+}
+
 fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
+    let unread = matches!(read, Err(Unread::Io(_)));
     let (config, mut warnings) = or_defaults(dir, read);
     // (nothing but a file that cannot be read warns there)
     let broken = !warnings.is_empty();
@@ -1582,6 +1595,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         services,
         update,
         warnings,
+        unread,
         kept_note: None,
     }
 }
@@ -1598,71 +1612,12 @@ pub fn warning_summary(warnings: &[String]) -> Option<String> {
     })
 }
 
-/// Put `new` in the place of `old`, with the comment and the spaces beside it.
-/// Not with `insert`: that also writes the key anew, and the comment above it
-/// is gone.
-fn replace_value(old: &mut toml_edit::Value, mut new: toml_edit::Value) {
-    *new.decor_mut() = old.decor().clone();
-    *old = new;
-}
-
-/// Set `theme.<key> = "<name>"` in `text` with `toml_edit`, so comments,
-/// formatting, multiline strings and every other key are left as they are.
-/// Works for a `[theme]` table, dotted keys and an inline table; a missing
-/// table is created. Errors (unparsable file, `theme` not a table) mean nothing
-/// should be written.
-pub fn set_theme_in_text(text: &str, key: &str, name: &str) -> Result<String, String> {
-    use toml_edit::{DocumentMut, Item, Table, value};
-    let fail = |why: &str| {
-        crate::tr!(
-            "config.toml을 자동 수정할 수 없음 ({why}); 직접 [theme] 수정 필요",
-            "Cannot edit config.toml automatically ({why}); edit [theme] by hand"
-        )
-    };
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| fail(e.message()))?;
-    if !doc.contains_key("theme") {
-        // New table goes last; comments that trailed the file stay above it.
-        let trailing = doc
-            .trailing()
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_default();
-        doc.set_trailing("");
-        let mut table = Table::new();
-        let first = doc.as_table().is_empty() && trailing.is_empty();
-        let sep = if first || trailing.ends_with("\n\n") {
-            ""
-        } else {
-            "\n"
-        };
-        table.decor_mut().set_prefix(format!("{trailing}{sep}"));
-        doc.insert("theme", Item::Table(table));
-    }
-    let item = doc.entry("theme").or_insert(Item::None);
-    fn set(t: &mut dyn toml_edit::TableLike, key: &str, name: &str) {
-        match t.get_mut(key).and_then(Item::as_value_mut) {
-            Some(old) => replace_value(old, name.into()),
-            None => {
-                t.insert(key, value(name));
-            }
-        }
-    }
-    match item.as_table_like_mut() {
-        Some(t) => set(t, key, name),
-        None => {
-            return Err(fail(crate::i18n::t(
-                "theme이 테이블이 아님",
-                "theme is not a table",
-            )));
-        }
-    }
-    let mut out = doc.to_string();
-    if text.contains("\r\n") {
-        out = out.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
-    Ok(out)
+/// Set `theme.<key> = "<name>"` in `text`; everything else in it stays as it
+/// is. An error (unparsable file, `theme` not a table) means that nothing is
+/// to be written.
+pub fn set_theme_in_text(text: &str, key: &'static str, name: &str) -> Result<String, String> {
+    let name = toml::Value::String(name.into());
+    setting_text::changed(text, Key::of("theme", key), Some(&name))
 }
 
 /// [`write_atomic`] to the file that a symlinked `path` leads to: the link of
@@ -2114,35 +2069,49 @@ pub fn save_offline(dir: &Path) -> Result<(), String> {
     save_setting(dir, set_offline_in_text)
 }
 
+/// Make the change of the settings window in `<dir>/config.toml`, unless that
+/// says something else there than the window showed.
+pub fn save_value(dir: &Path, change: &crate::setting_view::Change) -> Result<(), String> {
+    let key = change.key;
+    let set = |text: &str| {
+        let text = setting_text::Text::parse(text).map_err(|e| e.to_string())?;
+        if text.value(key) != change.shown.as_ref() {
+            return Err(crate::tr!(
+                "그사이 파일의 {key}이(가) 바뀜, 다시 읽었으니 보고 고르세요",
+                "{key} was changed in the file meanwhile; it was read again, look and pick"
+            ));
+        }
+        text.with(key, change.value.as_ref())
+    };
+    if change.stays() {
+        // (nothing to write, but the window may show an old value)
+        return set(&read_text(dir)?).map(drop);
+    }
+    save_setting(dir, set)
+}
+
+/// The text of `<dir>/config.toml`, empty where there is no file.
+pub(crate) fn read_text(dir: &Path) -> Result<String, String> {
+    let path = config_file(dir);
+    let failed = |e: std::io::Error| {
+        crate::tr!(
+            "{} 읽기 실패: {e}",
+            "could not read {}: {e}",
+            path.display()
+        )
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if no_file(&path, &e) => not_lost(dir).map(|()| String::new()),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 /// `text` of a config.toml with the offline mode on, everything else in it as
 /// it was.
 fn set_offline_in_text(text: &str) -> Result<String, String> {
-    let bare = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let doc = toml_edit::Document::parse(bare).map_err(|e| {
-        crate::tr!(
-            "config.toml을 해석할 수 없음: {}",
-            "config.toml cannot be parsed: {}",
-            e.message()
-        )
-    })?;
-    let bom = &text[..text.len() - bare.len()];
-    let Some(old) = doc.get("offline_mode") else {
-        // above everything, so that it is in no table
-        let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let gap = if bare.is_empty() { "" } else { end };
-        return Ok(format!("{bom}offline_mode = true{end}{gap}{bare}"));
-    };
-    if old.as_bool() == Some(true) {
-        return Ok(text.into());
-    }
-    let Some(at) = old.as_value().and_then(|v| v.span()) else {
-        return Err(crate::i18n::t(
-            "config.toml의 offline_mode가 값이 아님",
-            "offline_mode in config.toml is not a value",
-        )
-        .into());
-    };
-    Ok(format!("{bom}{}true{}", &bare[..at.start], &bare[at.end..]))
+    let on = toml::Value::Boolean(true);
+    setting_text::changed(text, Key::top("offline_mode"), Some(&on))
 }
 
 /// One write of config.toml by this program at a time: each reads the file,

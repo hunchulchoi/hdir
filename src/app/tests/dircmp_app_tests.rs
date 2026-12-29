@@ -121,7 +121,7 @@ fn the_f9_menu_and_help_list_it() {
     crate::i18n::set_lang(crate::i18n::Lang::En);
     let (_l, _r, mut app) = dc_app();
     app.open_main_menu();
-    assert_eq!(menu_items(&app).len(), MENU_REFRESH + 1);
+    assert_eq!(menu_items(&app).len(), MENU_SETTINGS + 1);
     assert!(menu_items(&app)[MENU_DIRCMP].contains("\\ x r"));
     for _ in 0..MENU_DIRCMP {
         press(&mut app, KeyCode::Down);

@@ -538,6 +538,9 @@ impl App {
                 self.status = Some(panels_changed_msg().into());
             }
             (PendingAction::GoToPath, DialogResult::Submitted(text)) => self.run_go_to_path(&text),
+            (PendingAction::Setting(key), DialogResult::Submitted(text)) => {
+                self.setting_typed(key, &text);
+            }
             (PendingAction::TrashSelectOlder { panel }, DialogResult::Submitted(text)) => {
                 self.select_trash_older(panel, &text);
             }

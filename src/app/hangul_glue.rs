@@ -240,6 +240,9 @@ impl App {
         if self.faillog_takes_keys() {
             return !self.faillog.as_ref().is_some_and(|p| p.typing());
         }
+        if self.setting_win_takes_keys() {
+            return !self.setting_win.as_ref().is_some_and(|p| p.typing());
+        }
         // no letter begins a filter in a pane: each is a key or nothing
         !self.pane_typing() && !self.shell_takes_keys()
     }

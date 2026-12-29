@@ -154,6 +154,8 @@ mod plugin_tests;
 
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
+#[path = "setting_tests.rs"]
+mod setting_tests;
 
 #[path = "fav_delete_tests.rs"]
 mod fav_delete;

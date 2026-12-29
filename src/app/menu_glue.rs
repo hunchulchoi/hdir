@@ -61,6 +61,8 @@ pub(super) const MENU_SUBSHELL: usize = 27;
 
 pub(super) const MENU_REFRESH: usize = 28;
 
+pub(super) const MENU_SETTINGS: usize = 29;
+
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
 fn main_menu_action(row: usize) -> Option<Action> {
@@ -88,6 +90,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_PLACES => Action::Locations,
         MENU_SUBSHELL => Action::Subshell,
         MENU_REFRESH => Action::Reload,
+        MENU_SETTINGS => Action::Settings,
         MENU_COMPANION => Action::CompanionTools,
         _ => return None,
     })
@@ -180,6 +183,7 @@ impl App {
                 ),
                 (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
                 (t("패널 새로 고침", "Reload the panel"), of(Action::Reload)),
+                (t("설정", "Settings"), of(Action::Settings)),
             ]
             .map(|(label, keys)| crate::leader::with_keys(label, keys)),
         );
@@ -350,6 +354,19 @@ impl App {
                     MenuEvent::Delete(i) if i > 0 => self.delete_favorite(i),
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
+                }
+                return;
+            }
+            MenuKind::Setting(key, values) => {
+                let key = *key;
+                let picked = match event {
+                    MenuEvent::Chosen(i) => values.get(i).cloned(),
+                    MenuEvent::Cancelled => None,
+                    _ => return,
+                };
+                self.menu = None;
+                if let Some(value) = picked {
+                    self.pick_setting(key, value);
                 }
                 return;
             }
