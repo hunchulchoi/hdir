@@ -1114,3 +1114,124 @@ fn review_12_leader_wiki_menu_has_open_action_and_dims_e_on_no_page() {
         "e must be dimmed on NoPage with a hint to press a"
     );
 }
+
+/// A folder and its wiki with one other page; `a` was pressed for the folder
+/// and the editor will write a page. The scanner that is put in gives what it
+/// saw at once, but only when the gate opens, the first time it is asked.
+fn new_page_beside_a_slow_scan(tmp: &TempDir, gate: &Arc<Mutex<()>>) -> (App, Arc<AtomicUsize>) {
+    let folder = tmp.path().join("cur");
+    let other = tmp.path().join("other");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    for dir in [&folder, &other, &draft_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_local_page(&wiki_dir, &other, "# Other\n");
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    app.editor_runner = Arc::new(|argv| {
+        fs::write(PathBuf::from(argv.last().unwrap()), "# New Cur\n").unwrap();
+        Ok(())
+    });
+    app.handle_key(key_char('a'));
+    tick_until(&mut app, "add prepares", App::has_pending_edit);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (gate, count) = (Arc::clone(gate), Arc::clone(&asked));
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        let seen = crate::wiki_io::scan_local(dir);
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            drop(gate.lock().unwrap());
+        }
+        seen
+    });
+    (app, asked)
+}
+
+fn pages_listed(app: &App) -> Option<usize> {
+    let (scope, _) = app.panel_wiki_scope(0).unwrap();
+    match app.wiki.scopes.get(&scope) {
+        Some(crate::app::wiki_glue::ScopeState::Ready { index, .. }) => Some(index.len()),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_scan_older_than_a_save_does_not_take_the_page_out_again() {
+    let tmp = TempDir::new().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let shut = gate.lock().unwrap();
+    let (mut app, asked) = new_page_beside_a_slow_scan(&tmp, &gate);
+    let (scope, sess) = app.panel_wiki_scope(0).unwrap();
+    app.start_wiki_scan(scope, sess);
+    tick_until(&mut app, "scan begins", |_| {
+        asked.load(Ordering::SeqCst) == 1
+    });
+    app.run_edit(|f| Ok(f()));
+    tick_until(&mut app, "saved", |a| !a.has_wiki_writes());
+    assert_eq!(pages_listed(&app), Some(2));
+    drop(shut);
+    tick_until(&mut app, "looked again", |a| {
+        assert_eq!(pages_listed(a), Some(2), "the page is always there");
+        asked.load(Ordering::SeqCst) == 2
+    });
+    settle_wiki(&mut app);
+    assert_eq!(pages_listed(&app), Some(2));
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "once is enough");
+}
+
+#[test]
+fn a_new_scan_is_asked_until_a_worker_is_free() {
+    let tmp = TempDir::new().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let shut = gate.lock().unwrap();
+    let (mut app, asked) = new_page_beside_a_slow_scan(&tmp, &gate);
+    let (scope, sess) = app.panel_wiki_scope(0).unwrap();
+    app.wiki.scopes.remove(&scope);
+    app.start_wiki_scan(scope, sess);
+    tick_until(&mut app, "scan begins", |_| {
+        asked.load(Ordering::SeqCst) == 1
+    });
+    app.run_edit(|f| Ok(f()));
+    tick_until(&mut app, "saved", |a| !a.has_wiki_writes());
+    // the finished worker holds its place a little longer than its answer
+    app.wiki.live_local_scanners.fetch_add(1, Ordering::SeqCst);
+    drop(shut);
+    tick_until(&mut app, "first answer", |a| pages_listed(a).is_some());
+    app.tick();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    app.wiki.live_local_scanners.fetch_sub(1, Ordering::SeqCst);
+    tick_until(&mut app, "the page is listed", |a| {
+        pages_listed(a) == Some(2)
+    });
+}
+
+#[test]
+fn a_save_that_fails_as_hdir_ends_names_its_draft() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("cur");
+    let wiki_dir = tmp.path().join("wiki");
+    let draft_dir = tmp.path().join("drafts");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    let page = write_local_page(&wiki_dir, &folder, "# Page\n");
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &draft_dir, Arc::new(FakeTrash::new()));
+    app.editor_runner = Arc::new(move |argv| {
+        fs::write(PathBuf::from(argv.last().unwrap()), "# Mine\n").unwrap();
+        fs::write(&page, "# Of somebody else\n").unwrap();
+        Ok(())
+    });
+    app.handle_key(key_char('e'));
+    tick_until(&mut app, "edit prepares", App::has_pending_edit);
+    app.run_edit(|f| Ok(f()));
+    // (the answer is there, and no tick has seen it)
+    std::thread::sleep(Duration::from_millis(300));
+    let mut notes = Vec::new();
+    app.finish_wiki_writes_notes(&mut notes);
+    let drafts = find_draft_files(&draft_dir);
+    assert_eq!(drafts.len(), 1);
+    let name = drafts[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(notes.iter().any(|n| n.contains(&name)), "{notes:?}");
+}

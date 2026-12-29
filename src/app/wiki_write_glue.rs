@@ -376,9 +376,19 @@ impl App {
         self.status = Some(msg);
     }
 
-    fn bump_wiki_mutation(&mut self, scope: &WikiScopeKey) {
-        let entry = self.wiki.mutation_rev.entry(scope.clone()).or_insert(0);
-        *entry = entry.wrapping_add(1);
+    /// A page was saved or deleted: without a settled list (or with a scan
+    /// under way that may have missed it) the scope is scanned again.
+    fn wiki_list_changed(&mut self, scope: &WikiScopeKey) {
+        let settled = matches!(
+            self.wiki.scopes.get(scope),
+            Some(ScopeState::Ready {
+                refreshing: None,
+                ..
+            })
+        );
+        if !settled {
+            self.wiki.rescan.insert(scope.clone());
+        }
     }
 
     /// Resolve the active panel's scope for creating a new page for `panel.cwd`.
@@ -1478,7 +1488,7 @@ impl App {
                 self.set_wiki_notice(msg);
             }
             WikiWriteDone::Saved { doc } | WikiWriteDone::SavedAfterAbandon { doc } => {
-                self.bump_wiki_mutation(&op.scope);
+                self.wiki_list_changed(&op.scope);
                 self.wiki
                     .store_doc(op.scope.clone(), op.rel_file.clone(), doc, now);
                 self.wiki
@@ -1497,8 +1507,6 @@ impl App {
                 {
                     index.upsert(entry);
                     *rev = next_rev;
-                } else {
-                    self.start_wiki_scan(op.scope.clone(), op.session.clone());
                 }
                 self.set_wiki_notice(crate::tr!(
                     "위키 저장됨: {folder_clean}",
@@ -1531,7 +1539,7 @@ impl App {
                 }
             }
             WikiWriteDone::Deleted => {
-                self.bump_wiki_mutation(&op.scope);
+                self.wiki_list_changed(&op.scope);
                 self.wiki.remove_doc(&op.scope, &op.rel_file);
                 self.wiki
                     .failed
@@ -1543,8 +1551,6 @@ impl App {
                 {
                     index.remove_rel(&op.rel_file);
                     *rev = next_rev;
-                } else {
-                    self.start_wiki_scan(op.scope.clone(), op.session.clone());
                 }
                 // Unpin ONLY when both rel_file AND scope match (Review point 9).
                 let pin_same_scope = self.wiki.pinned_scope.as_ref().is_some_and(|ps| {
@@ -1738,6 +1744,8 @@ impl App {
         for f in &left {
             self.record_failure(f);
         }
+        // (a save that failed just now: its draft is told as well)
+        notes.append(&mut self.failed_copies);
     }
 
     /// Why a leader command is dimmed in `Context::Wiki`.

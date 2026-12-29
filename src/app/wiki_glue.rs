@@ -17,7 +17,7 @@
 //!   reads back off exponentially (10s -> 60s -> 300s) and reset on Ctrl+R or
 //!   when a TOC refresh changes the index.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -204,7 +204,6 @@ pub(crate) enum WikiMsg {
     Scanned {
         generation: u64,
         scope: WikiScopeKey,
-        scan_mutation_rev: u64,
         outcome: ScanOutcome,
     },
     Read {
@@ -330,9 +329,9 @@ pub(crate) struct WikiState {
     pub(super) active_edit_draft: Option<ActiveWikiDraft>,
     pub(super) writes: Vec<WikiWriteOp>,
     pub(super) next_write_id: u64,
-    /// Per-scope mutation counter incremented on every wiki save or delete so a
-    /// scan started before the mutation knows to re-scan once it finishes.
-    pub(super) mutation_rev: HashMap<WikiScopeKey, u64>,
+    /// Scopes to be scanned anew: a page was saved or deleted while a scan was
+    /// under way (or no list was there). Taken out when a scan really starts.
+    pub(super) rescan: HashSet<WikiScopeKey>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
     pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>, Instant)>,
     pub(crate) live_local_scanners: Arc<AtomicUsize>,
@@ -381,7 +380,7 @@ impl Default for WikiState {
             active_edit_draft: None,
             writes: Vec::new(),
             next_write_id: 1,
-            mutation_rev: HashMap::new(),
+            rescan: HashSet::new(),
             scopes: HashMap::new(),
             in_flight: HashMap::new(),
             live_local_scanners: Arc::new(AtomicUsize::new(0)),
@@ -422,6 +421,7 @@ impl WikiState {
             cancel.store(true, Ordering::Relaxed);
         }
         self.scopes.clear();
+        self.rescan.clear();
         self.in_flight.clear();
         self.preparing.clear();
         self.pinned_scope = None;
@@ -658,6 +658,9 @@ impl App {
             }
             keep
         });
+        self.wiki
+            .rescan
+            .retain(|k| matches!(k, WikiScopeKey::Local(_)) || active.contains(k));
         self.wiki.in_flight.retain(|(k, _), (_, cancel, _)| {
             let keep = matches!(k, WikiScopeKey::Local(_)) || active.contains(k);
             if !keep {
@@ -782,7 +785,6 @@ impl App {
                 WikiMsg::Scanned {
                     generation,
                     scope,
-                    scan_mutation_rev,
                     outcome,
                 } => {
                     if generation != self.wiki.generation {
@@ -793,9 +795,16 @@ impl App {
                         self.wiki.scopes.remove(&scope);
                         continue;
                     }
-                    let mutated_meanwhile =
-                        self.wiki.mutation_rev.get(&scope).copied().unwrap_or(0)
-                            > scan_mutation_rev;
+                    // Older than a save or delete: the list that knows of it
+                    // stays, and the scopes below are scanned again.
+                    if self.wiki.rescan.contains(&scope)
+                        && let Some(ScopeState::Ready { refreshing, .. }) =
+                            self.wiki.scopes.get_mut(&scope)
+                    {
+                        *refreshing = None;
+                        changed = true;
+                        continue;
+                    }
                     match outcome {
                         ScanOutcome::Ready(index) => {
                             let list_changed = match self.wiki.scopes.get(&scope) {
@@ -808,7 +817,7 @@ impl App {
                             let rev = self.wiki.next_toc_rev;
                             self.wiki.next_toc_rev = self.wiki.next_toc_rev.wrapping_add(1);
                             self.wiki.scopes.insert(
-                                scope.clone(),
+                                scope,
                                 ScopeState::Ready {
                                     index,
                                     rev,
@@ -833,7 +842,7 @@ impl App {
                             }
                             _ => {
                                 self.wiki.scopes.insert(
-                                    scope.clone(),
+                                    scope,
                                     ScopeState::Denied {
                                         reason,
                                         at: now,
@@ -842,10 +851,6 @@ impl App {
                                 );
                             }
                         },
-                    }
-                    if mutated_meanwhile {
-                        let sess = self.session_for_wiki_scope(&scope);
-                        self.start_wiki_scan(scope, sess);
                     }
                     changed = true;
                 }
@@ -1010,7 +1015,9 @@ impl App {
                 Some(ScopeState::Scanning { .. }) => false,
                 Some(ScopeState::Ready { at, refreshing, .. })
                 | Some(ScopeState::Denied { at, refreshing, .. }) => {
-                    refreshing.is_none() && now.saturating_duration_since(*at) >= TOC_TTL
+                    refreshing.is_none()
+                        && (now.saturating_duration_since(*at) >= TOC_TTL
+                            || self.wiki.rescan.contains(&scope))
                 }
             };
             if needs_scan {
@@ -1192,11 +1199,11 @@ impl App {
         let Some(slot) = WorkerSlot::try_acquire(counter, limit) else {
             return;
         };
+        self.wiki.rescan.remove(&scope);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
         let generation = self.wiki.generation;
-        let scan_mutation_rev = self.wiki.mutation_rev.get(&scope).copied().unwrap_or(0);
         let scope_worker = scope.clone();
         let local_scanner = Arc::clone(&self.wiki.local_scanner);
         let started = std::thread::Builder::new()
@@ -1216,7 +1223,6 @@ impl App {
                     let _ = tx.send(WikiMsg::Scanned {
                         generation,
                         scope: scope_worker,
-                        scan_mutation_rev,
                         outcome,
                     });
                 }
