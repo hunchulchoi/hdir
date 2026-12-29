@@ -299,6 +299,43 @@ fn a_silent_server_does_not_hold_up_the_tree_of_this_computer() {
     drop(held);
 }
 
+/// ... nor a place among the walks of a disk (the expand-all here, the file
+/// search and the file jump).
+#[test]
+fn opening_all_on_a_silent_server_leaves_the_searches_of_this_computer_alone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (_t, mut app, f) = on_server(DISK);
+    open(&mut app);
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let g = Arc::clone(&gate);
+    script(&f, move |a| {
+        listed(a)?;
+        drop(g.lock().unwrap());
+        Some(no_folder())
+    });
+    go(&mut app, "/srv/other");
+    let from = f.sent().len();
+    for n in 1..=TREE_WALKERS {
+        press(&mut app, KeyCode::Char('*'));
+        assert!(app.tree_walk.is_some(), "{}", note(&app));
+        // (one that is stopped before it reads just ends)
+        let until = Instant::now() + Duration::from_secs(20);
+        while asked(&f, from).len() < n {
+            assert!(Instant::now() < until, "nothing was asked");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.tree_walk.is_none() && app.tree.is_some());
+    }
+    assert_eq!(app.walkers_live.load(SeqCst), 0);
+    // no more than so many of them wait for the server
+    press(&mut app, KeyCode::Char('*'));
+    assert!(app.tree_walk.is_none(), "{}", note(&app));
+    assert!(note(&app).contains("아직 끝나지 않음"), "{}", note(&app));
+    drop(held);
+}
+
 #[test]
 fn tree_of_a_server_that_is_gone_is_refused_with_the_reason() {
     let (_t, mut app, _f) = on_server(DISK);

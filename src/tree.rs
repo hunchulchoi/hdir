@@ -1593,13 +1593,10 @@ pub fn read_server_subdirs(
                 } => true,
                 _ => return None,
             };
-            let path = match session.is_sftp() {
-                true => crate::sftp_panel::join(dir, &e.os_name),
-                false => dir.join(&e.os_name),
-            };
             Some(Sub {
+                // (with the server's `/`, on Windows too)
+                path: crate::sftp_panel::join(dir, &e.os_name),
                 name: e.name,
-                path,
                 link,
             })
         })

@@ -7,8 +7,9 @@ use crate::tree::Part;
 /// threads).
 pub(super) const TREE_READERS: usize = 4;
 
-/// The same for the tree of a server: a silent one leaves readers for the
-/// trees of this computer, and sessions for its panel.
+/// The same for the tree of a server (an expand-all reads beside them, one
+/// folder at a time): a silent one leaves readers for the trees of this
+/// computer, and sessions for its panel.
 const TREE_READERS_SERVER: usize = 2;
 
 /// How long the cursor must rest on a Favorite/Recent place before passive
@@ -501,7 +502,12 @@ impl App {
     fn start_walk(&mut self, root: PathBuf) {
         use std::sync::atomic::Ordering::SeqCst;
         // checked first: a refused `*` leaves a running walk alone
-        if self.walkers_live.load(SeqCst) >= TREE_WALKERS {
+        let live = match self.tree_server {
+            Some(_) => &self.server_walkers_live,
+            None => &self.walkers_live,
+        };
+        let live = Arc::clone(live);
+        if live.load(SeqCst) >= TREE_WALKERS {
             self.tree_note = Some(
                 crate::i18n::t(
                     "이전 펼치기가 아직 끝나지 않음 (읽는 중인 폴더가 응답하지 않을 수 있음)",
@@ -517,8 +523,8 @@ impl App {
         // bounded: a worker ahead of the UI waits, and a dropped receiver frees it
         let (tx, rx) = mpsc::sync_channel(TREE_WALK_QUEUE);
         let cancel = Arc::new(AtomicBool::new(false));
-        let guard = WalkerGuard(Arc::clone(&self.walkers_live));
-        self.walkers_live.fetch_add(1, SeqCst);
+        live.fetch_add(1, SeqCst);
+        let guard = WalkerGuard(live);
         let server = self.tree_server.is_some();
         let device: TreeDevice = match server {
             // (not known there: nothing is asked of the disk of that name here)

@@ -2604,6 +2604,9 @@ pub struct App {
     tree_walk: Option<TreeWalk>,
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
+    /// The same for servers: one that is silent takes no place of a walk or
+    /// a search on this computer.
+    server_walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
     /// The properties popup (Alt+I) and its reader.
     pub props: crate::props::Props,
@@ -3244,6 +3247,7 @@ impl App {
             tree_walk: None,
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            server_walkers_live: Arc::default(),
             tree_device: Arc::new(crate::search::device_of),
             props: crate::props::Props::new(),
             tree_walk_cap: crate::tree::WALK_CAP,
