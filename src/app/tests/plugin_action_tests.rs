@@ -209,6 +209,68 @@ fn a_quiet_action_shows_the_command_and_a_bare_enter_runs_nothing() {
     assert_eq!(s.fake.count(), 1);
 }
 
+/// The lines of the question.
+fn asked(app: &App) -> Vec<String> {
+    match &app.dialog {
+        Some((Dialog::Choice { message, .. }, _)) => message.clone(),
+        other => panic!("no question: {}", other.is_some()),
+    }
+}
+
+/// An id may be a mere number: the question says what row it is.
+#[test]
+fn the_question_shows_the_row_that_was_chosen() {
+    let mut s = table();
+    press(&mut s.app, KeyCode::Down);
+    key_(&mut s.app, 's');
+    assert_eq!(asked(&s.app)[2], "고른 줄: web-2 · Pending");
+    press(&mut s.app, KeyCode::Esc);
+    settle(&mut s.app);
+    // red ones too, and the one that is picked from the list of actions, of
+    // the row it was opened on
+    key_(&mut s.app, 'd');
+    assert!(red(&s.app));
+    assert_eq!(asked(&s.app)[2], "고른 줄: web-2 · Pending");
+    press(&mut s.app, KeyCode::Esc);
+    settle(&mut s.app);
+    press(&mut s.app, KeyCode::Enter);
+    press(&mut s.app, KeyCode::Down);
+    press(&mut s.app, KeyCode::Enter);
+    settle(&mut s.app);
+    assert_eq!(asked(&s.app)[2], "고른 줄: web-2 · Pending");
+}
+
+/// The cells are the plugin's text: no control character, no second line, and
+/// not so much that the command does not fit.
+#[test]
+fn the_row_in_the_question_is_one_clean_line() {
+    let long = "x".repeat(5000);
+    let rows = format!("web-1\ta\u{1b}[31mb\u{202e}c{long}\n");
+    let mut s = table_of(PODS, &rows);
+    key_(&mut s.app, 'd');
+    let line = asked(&s.app)[2].clone();
+    assert!(line.starts_with("고른 줄: web-1 · a"), "{line:?}");
+    assert!(
+        !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "{line:?}"
+    );
+    assert!(line.chars().count() <= 220, "{}", line.chars().count());
+    assert!(line.ends_with('…'), "{line:?}");
+    let text: String = screen(&mut s.app).split_whitespace().collect();
+    assert!(text.contains("delete"), "{text}");
+}
+
+/// What does not work on a row does not speak of one.
+#[test]
+fn an_action_that_takes_no_row_shows_none() {
+    let toml = PODS.replace("\"restart\", \"--\", \"{id}\", \"{dir}\"", "\"restart\"");
+    assert_ne!(toml, PODS);
+    let mut s = table_of(&toml, ROWS);
+    key_(&mut s.app, 's');
+    let lines = asked(&s.app);
+    assert!(!lines.iter().any(|l| l.contains("고른 줄")), "{lines:?}");
+}
+
 #[test]
 fn an_enter_that_follows_y_at_once_is_not_a_yes() {
     let mut s = table();
@@ -375,11 +437,9 @@ fn a_long_id_that_fits_is_shown_whole_and_can_be_answered() {
         let text = screen(&mut s.app);
         // the box of the question only: the panel cuts its own path
         let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("  │")).collect();
-        let shown = rows.concat();
-        assert!(
-            shown.contains('끝') && !shown.contains('…'),
-            "{key}:\n{text}"
-        );
+        let inside = rows.iter().filter_map(|l| l.split('│').nth(1));
+        let shown = inside.map(str::trim).collect::<String>();
+        assert!(shown.contains(&format!("-- {id}")), "{key}:\n{text}");
         yes(&mut s.app);
         assert_eq!(ran(&s.fake)[1][2], id, "{key}");
     }
