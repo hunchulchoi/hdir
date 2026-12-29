@@ -258,10 +258,6 @@ impl App {
                 .into(),
             ),
             TrashView => not_remote("원격: 휴지통 없음", "Remote: no trash"),
-            FindComputer => not_remote(
-                "이 컴퓨터의 색인에서 찾는 것이라 서버 패널에서는 못 씀",
-                "It asks the index of this computer: not on a server panel",
-            ),
             Tree => not_remote(
                 "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
                 "The directory tree is not available on remote panels yet",
@@ -269,6 +265,10 @@ impl App {
             FileJump => not_remote(
                 "원격 패널에서는 파일 점프를 아직 지원하지 않음",
                 "Jumping to a file is not available on remote panels yet",
+            ),
+            FindComputer => not_remote(
+                "이 컴퓨터의 색인에서 찾는 것이라 서버 패널에서는 못 씀",
+                "It asks the index of this computer: not on a server panel",
             ),
             CompareDirs => self.why_no_dircmp(),
             CleanFolder => (!matches!(here.location, Location::Local)).then(|| {
