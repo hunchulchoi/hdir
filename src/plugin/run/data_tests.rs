@@ -347,13 +347,20 @@ fn a_junction_in_the_folder_s_place_runs_nothing() {
 fn where_no_folder_can_be_made_the_commands_run_without_the_variable() {
     let s = setup();
     let fake = Fake::answering("a\n");
-    set_mode(&s.job.config_dir, 0o500);
+    /// (else the temporary folder cannot be removed)
+    struct Open(PathBuf);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            set_mode(&self.0, 0o700);
+        }
+    }
+    let open = Open(s.job.config_dir.clone());
+    set_mode(&open.0, 0o500);
     let reply = read(&s.job, &*fake, &AtomicBool::new(false));
     let kept = given(&fake.last());
     let got = go(&s, &order(&s, 1), &fake);
     let screen = go(&s, &confirmed(&s, 2), &fake);
-    // (else the temporary folder cannot be removed)
-    set_mode(&s.job.config_dir, 0o700);
+    drop(open);
     assert!(matches!(reply.answer, Answer::Listed(_)), "{reply:?}");
     let why = reply.no_data.expect("it is said");
     assert!(

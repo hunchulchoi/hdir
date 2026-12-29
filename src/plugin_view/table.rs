@@ -224,8 +224,9 @@ impl Table {
         // (a list that is read every few seconds says it once)
         let no_data = (reply.no_data.clone()).filter(|why| self.no_data.as_ref() != Some(why));
         self.no_data = reply.no_data;
-        if let Some(why) = reply.unsaved.or(no_data) {
-            tick.notice = Some(why);
+        let why: Vec<String> = reply.unsaved.into_iter().chain(no_data).collect();
+        if !why.is_empty() {
+            tick.notice = Some(why.join(" · "));
         }
         if approve.is_some() && !matches!(reply.answer, Answer::Ask { .. }) {
             self.session = approve;
