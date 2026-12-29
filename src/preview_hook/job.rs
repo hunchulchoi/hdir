@@ -24,7 +24,8 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    TerminateProcess,
 };
 
 /// What ending a hook goes through.
@@ -190,23 +191,31 @@ pub(super) fn contain_running(child: &Child) -> Option<Contained> {
 
 /// Starts `cmd` in a job of its own.
 pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Option<Contained>)> {
-    spawn_with(cmd, contain, resume)
+    spawn_with(cmd, 0, contain, resume)
 }
 
-/// [`spawn`] with the two steps that can fail given by the caller.
+/// [`spawn`] for a program that writes on a console: it gets one of its own
+/// that is not shown.
+pub(crate) fn spawn_off_console(cmd: &mut Command) -> std::io::Result<(Child, Option<Contained>)> {
+    spawn_with(cmd, CREATE_NO_WINDOW, contain, resume)
+}
+
+/// [`spawn`] with more creation `flags`, and the two steps that can fail given
+/// by the caller.
 pub(super) fn spawn_with(
     cmd: &mut Command,
+    flags: u32,
     contain: impl FnOnce(&Child) -> Option<OwnedHandle>,
     resume: impl FnOnce(&Child) -> bool,
 ) -> std::io::Result<(Child, Option<Contained>)> {
-    let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+    let mut child = cmd.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
     let job = contain(&child);
     if !resume(&child) {
         // it never ran: end it and start over the plain way
         drop(job);
         let _ = child.kill();
         let _ = child.wait();
-        let child = cmd.creation_flags(0).spawn()?;
+        let child = cmd.creation_flags(flags).spawn()?;
         let contained = Contained::list(&child, None);
         return Ok((child, contained));
     }

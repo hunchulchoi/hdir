@@ -709,7 +709,7 @@ impl StreamHandle for ChildHandle {
     }
 }
 
-fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
+fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> {
     let Some((prog, args)) = argv.split_first() else {
         return Err("empty command".into());
     };
@@ -724,15 +724,24 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    if off_console && let Some(neutral) = std::env::var_os("SystemRoot") {
+        // (it would keep the folder hdir was started in from being deleted)
+        command.current_dir(neutral);
+    }
     let failed = |e: std::io::Error| format!("{}: {e}", prog.to_string_lossy());
     let alone = crate::jump_host::asks_nobody(argv);
     crate::jump_host::nor_ask(&mut command, argv);
     #[cfg(windows)]
-    let (mut child, job) = if alone {
+    let (mut child, job) = if off_console {
+        crate::preview_hook::job::spawn_off_console(&mut command).map_err(failed)?
+    } else if alone {
         crate::preview_hook::job::spawn(&mut command).map_err(failed)?
     } else {
         (command.spawn().map_err(failed)?, None)
     };
+    #[cfg(not(windows))]
+    let _ = off_console;
     #[cfg(not(windows))]
     let mut child = command.spawn().map_err(failed)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -759,6 +768,22 @@ fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
     })
 }
 
+/// [`SystemCmd`] away from hdir's own console on Windows, for a program that
+/// writes on it (see [`run_off_console`]).
+pub struct OffConsoleCmd;
+
+impl Cmd for OffConsoleCmd {
+    fn run(&self, argv: &[OsString]) -> CmdOutput {
+        run_off_console(argv, CMD_TIMEOUT, &AtomicBool::new(false))
+    }
+    fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+        SystemCmd.run_interactive(argv)
+    }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        spawn_stream(argv, true)
+    }
+}
+
 impl Cmd for SystemCmd {
     fn open_sftp(&self, argv: &[OsString], limit: Duration) -> Result<Sftp, SftpError> {
         Sftp::start(argv, limit)
@@ -775,7 +800,7 @@ impl Cmd for SystemCmd {
         run_limited(argv, limit)
     }
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
-        spawn_stream(argv)
+        spawn_stream(argv, false)
     }
     fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, TRANSFER_TIMEOUT)
@@ -2131,6 +2156,19 @@ mod tests {
     use super::*;
     use crate::remote::{check_argv, exec_argv, master_argv};
     use std::sync::Mutex;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stream_off_the_console_gives_all_and_the_code() {
+        let argv = ["cmd.exe", "/d", "/c", "cd& echo no>&2& exit 3"].map(OsString::from);
+        let mut s = OffConsoleCmd.spawn_stream(&argv).unwrap();
+        let (mut out, mut err) = (String::new(), String::new());
+        s.stdout.read_to_string(&mut out).unwrap();
+        s.stderr.read_to_string(&mut err).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(out.trim().to_lowercase(), root.to_lowercase());
+        assert_eq!((err.trim(), s.handle.wait()), ("no", Some(3)));
+    }
 
     /// npm on Windows is a batch file, and what it starts must not go on
     /// asking a registry when it is stopped.

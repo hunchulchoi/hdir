@@ -208,6 +208,8 @@ pub struct Summary {
     pub not_downloaded: usize,
     /// Hidden ones an index knew and that are not shown.
     pub hidden: usize,
+    /// The index that was asked knows only the folders it is set to.
+    pub indexed_only: bool,
     /// The age in days of the index that was asked, when it is known.
     pub index_days: u64,
 }

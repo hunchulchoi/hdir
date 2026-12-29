@@ -229,7 +229,7 @@ mod tests {
     #[cfg(windows)]
     mod windows {
         use super::super::*;
-        use crate::session::{Cmd, SystemCmd};
+        use crate::session::{Cmd, OffConsoleCmd, SystemCmd};
         use crate::sftp::Sftp;
         use std::os::windows::fs::OpenOptionsExt;
         use std::path::{Path, PathBuf};
@@ -377,6 +377,21 @@ mod tests {
             // a stream that is stopped
             let m = Marks::new();
             let stream = SystemCmd.spawn_stream(&argv("first", m.0.path())).unwrap();
+            m.go();
+            m.up();
+            stream.handle.kill();
+            m.gone();
+        }
+
+        /// The PowerShell that asks the index is no ssh: it has a job as well,
+        /// so that it ends when hdir is gone.
+        #[test]
+        fn a_stream_off_the_console_ends_with_all_it_started() {
+            let m = Marks::new();
+            let mut plain = argv("first", m.0.path());
+            plain.retain(|a| a != BATCH);
+            let stream = OffConsoleCmd.spawn_stream(&plain).unwrap();
+            // (this waits until it is listed with its job)
             m.go();
             m.up();
             stream.handle.kill();

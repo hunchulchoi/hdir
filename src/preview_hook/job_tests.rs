@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 use super::job;
@@ -33,6 +34,11 @@ fn helper() {
     match mode {
         "sleep" => std::thread::sleep(HELPER_LIFE),
         "print" => println!("hi"),
+        // SAFETY: no argument
+        "window" => match unsafe { GetConsoleWindow() }.is_null() {
+            true => println!("window-none"),
+            false => println!("window-some"),
+        },
         "parent-waits" | "parent-exits" => {
             let pids = PathBuf::from(arg("hdir-pids=").unwrap());
             // inherits the output pipe
@@ -289,17 +295,35 @@ fn spawned_waiting(
 #[test]
 fn closing_the_job_ends_the_whole_tree() {
     // what the system does with the handle when hdir is gone
-    let (mut child, contained, c, g) = spawned_waiting(|cmd| job::spawn(cmd).unwrap());
-    assert!(contained.as_ref().unwrap().has_job(), "a job was made");
-    drop(contained);
-    assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
-    child.wait().unwrap();
+    for spawn in [job::spawn, job::spawn_off_console] {
+        let (mut child, contained, c, g) = spawned_waiting(|cmd| spawn(cmd).unwrap());
+        assert!(contained.as_ref().unwrap().has_job(), "a job was made");
+        drop(contained);
+        assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
+        child.wait().unwrap();
+    }
+}
+
+/// (Where the tests themselves have no console, this shows only that it runs.)
+#[test]
+fn a_program_off_the_console_has_no_window_however_it_was_started() {
+    let ways: [fn(&std::process::Child) -> bool; 2] = [job::resume, |_| false];
+    for resume in ways {
+        let mut cmd = command(&helper_argv("window", None));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child, contained) =
+            job::spawn_with(&mut cmd, CREATE_NO_WINDOW, job::contain, resume).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains("window-none"), "{out}");
+        drop(contained);
+    }
 }
 
 #[test]
 fn a_hook_still_runs_when_no_job_can_be_made() {
     let (mut child, contained, c, g) =
-        spawned_waiting(|cmd| job::spawn_with(cmd, |_| None, job::resume).unwrap());
+        spawned_waiting(|cmd| job::spawn_with(cmd, 0, |_| None, job::resume).unwrap());
     assert!(!contained.as_ref().unwrap().has_job());
     assert!(!c.ends_within(Duration::from_millis(100)), "it is running");
     // `kill_live` and the timeout path both come through here
@@ -314,7 +338,7 @@ fn a_hook_still_runs_when_no_job_can_be_made() {
 fn a_hook_that_cannot_be_resumed_is_started_again_without_suspending() {
     let mut first = None;
     let (mut child, contained, c, g) = spawned_waiting(|cmd| {
-        job::spawn_with(cmd, job::contain, |child| {
+        job::spawn_with(cmd, 0, job::contain, |child| {
             first = Some(Proc::open(child.id()));
             false
         })
