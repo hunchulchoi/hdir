@@ -1747,7 +1747,13 @@ fn login_error(code: Option<i32>, stderr: &[u8]) -> String {
 
 /// What to do where a key is not enough. On Windows the terminal is no way
 /// out: nothing is shared there, and each command logs in anew.
-fn only_keys() -> &'static str {
+fn only_keys(too_many: bool) -> &'static str {
+    if cfg!(windows) && too_many {
+        return crate::i18n::t(
+            "ssh 설정에서 이 서버에 쓸 키를 정하세요 (IdentityFile, IdentitiesOnly yes)",
+            "Name the key for this server in the ssh config (IdentityFile, IdentitiesOnly yes)",
+        );
+    }
     if cfg!(windows) {
         return crate::i18n::t(
             "Windows에서는 키 인증만 됩니다. ssh-agent에 키를 넣거나 암호 없는 키를 쓰세요",
@@ -1766,7 +1772,7 @@ pub fn batch_login_error(code: Option<i32>, stderr: &[u8], host: &str) -> String
     let text = String::from_utf8_lossy(stderr);
     let refused = ["Permission denied (", "Too many authentication failures"];
     let hint = if code == Some(255) && refused.iter().any(|r| text.contains(r)) {
-        only_keys().into()
+        only_keys(!text.contains(refused[0])).into()
     } else if text.contains("Host key verification failed") {
         crate::tr!(
             "서버의 호스트 키를 확인할 수 없음. 터미널에서 ssh {host} 로 확인하세요",
@@ -2191,17 +2197,29 @@ mod tests {
         let told = |lang, code, stderr: &str| {
             with_lang(lang, || batch_login_error(code, stderr.as_bytes(), "h 'x'"))
         };
-        for auth in [
-            "u@h: Permission denied (publickey,password).\n",
-            "Received disconnect from 1.2.3.4: Too many authentication failures\n",
+        let terminal = [
+            "Only key authentication works in the app. Use hdir in a terminal",
+            "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
+        ];
+        let agent = [
+            "Only key authentication works on Windows. Use ssh-agent or a key without a passphrase",
+            "Windows에서는 키 인증만 됩니다. ssh-agent에 키를 넣거나 암호 없는 키를 쓰세요",
+        ];
+        let which = [
+            "Name the key for this server in the ssh config (IdentityFile, IdentitiesOnly yes)",
+            "ssh 설정에서 이 서버에 쓸 키를 정하세요 (IdentityFile, IdentitiesOnly yes)",
+        ];
+        for (auth, on_windows) in [
+            ("u@h: Permission denied (publickey,password).\n", agent),
+            (
+                "Received disconnect from 1.2.3.4: Too many authentication failures\n",
+                which,
+            ),
         ] {
+            let to_do = if cfg!(windows) { on_windows } else { terminal };
             let en = told(Lang::En, Some(255), auth);
             let (why, hint) = en.rsplit_once('\n').unwrap();
-            let to_do = match cfg!(windows) {
-                true => "on Windows. Use ssh-agent or a key without a passphrase",
-                false => "in the app. Use hdir in a terminal",
-            };
-            assert_eq!(hint, format!("Only key authentication works {to_do}"));
+            assert_eq!(hint, to_do[0]);
             assert_eq!(in_one_line(&en), hint);
             // and the same as the terminal says
             let f = Fake::new(move |_| CmdOutput {
@@ -2213,13 +2231,7 @@ mod tests {
             assert_eq!(terminal, Err(why.to_string()));
             assert!(why.ends_with(auth.trim()), "{why}");
             let ko = told(Lang::Ko, Some(255), auth);
-            let hint = match cfg!(windows) {
-                true => {
-                    "Windows에서는 키 인증만 됩니다. ssh-agent에 키를 넣거나 암호 없는 키를 쓰세요"
-                }
-                false => "앱에서는 키 인증만 됩니다. 터미널의 hdir를 사용하세요",
-            };
-            assert_eq!(in_one_line(&ko), hint);
+            assert_eq!(in_one_line(&ko), to_do[1]);
         }
         let key = told(Lang::En, Some(255), "Host key verification failed.\n");
         assert!(key.contains("host key") && key.contains("h 'x'"), "{key}");

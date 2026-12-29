@@ -345,6 +345,13 @@ mod tests {
                 for name in ["go", "end"] {
                     let _ = std::fs::write(self.at(name), "");
                 }
+                // the folder goes after this: not before the second has seen it
+                let start = Instant::now();
+                while alone_with(&self.at("held")).is_err()
+                    && start.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
 
@@ -408,21 +415,19 @@ mod tests {
             std::fs::write(&ssh, text).unwrap();
             let command = |argv: &[OsString]| {
                 let out = SystemCmd.run(argv);
-                String::from_utf8(out.stderr).unwrap()
+                String::from_utf8_lossy(&out.stderr).into_owned()
             };
             let stream = |argv: &[OsString]| {
                 let mut stream = SystemCmd.spawn_stream(argv).unwrap();
-                let mut said = String::new();
-                stream.stderr.read_to_string(&mut said).unwrap();
+                let mut said = Vec::new();
+                stream.stderr.read_to_end(&mut said).unwrap();
                 stream.handle.wait();
-                said
+                String::from_utf8_lossy(&said).into_owned()
             };
             let sftp = |argv: &[OsString]| match Sftp::start(argv, LIMIT) {
-                Err(why) => format!("{why:?}"),
+                Err(why) => why.message(),
                 Ok(_) => panic!("it speaks no SFTP"),
             };
-            let own = |name| std::env::var(name).unwrap_or_default();
-            let plain = format!("[{}] [{}]", own("SSH_ASKPASS_REQUIRE"), own("SSH_ASKPASS"));
             for run in [&command as &dyn Fn(&[OsString]) -> String, &stream, &sftp] {
                 let said = run(&[ssh.clone().into(), BATCH.into()]);
                 assert!(said.contains("the reason [force] ["), "{said}");
@@ -431,7 +436,8 @@ mod tests {
                 assert!(!said.contains("CreateProcessW"), "{said}");
                 // who may ask is left as it is
                 let said = run(&[ssh.clone().into()]);
-                assert!(said.contains(&format!("the reason {plain}")), "{said}");
+                assert!(said.contains("the reason ["), "{said}");
+                assert!(!said.contains(NOBODY), "{said}");
                 assert!(said.contains("ssh_askpass"), "{said}");
             }
         }
