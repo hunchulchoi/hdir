@@ -466,6 +466,37 @@ fn a_last_place_that_could_not_be_read_is_not_replaced() {
     assert!(l.app.place_to_save().is_some() && l.app.place_absent().is_none());
 }
 
+/// HDIR-492: the window reads the file, but this run goes by the defaults: it
+/// saves nothing before the settings have come, nor when they came unread.
+#[test]
+fn the_settings_window_saves_nothing_before_the_settings_were_read() {
+    let mut l = late();
+    let mouse = crate::setting_text::Key::top("mouse");
+    let pick = |l: &mut Late| {
+        let until = Instant::now() + Duration::from_secs(30);
+        let settle = |l: &mut Late| {
+            while (l.app.setting_win.as_ref()).is_some_and(|p| p.loading()) {
+                assert!(Instant::now() < until);
+                l.app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        settle(l);
+        l.app.pick_setting(mouse, Some(toml::Value::Boolean(false)));
+        settle(l);
+        l.text("config.toml").contains("mouse")
+    };
+    l.app.panel_action(Action::Settings);
+    assert!(!pick(&mut l), "not read yet");
+    let mut unread = config::load_settings(None);
+    unread.unread = true;
+    l.config.send(Part::Settings(Box::new(unread))).unwrap();
+    l.app.tick();
+    assert!(!pick(&mut l), "could not be read");
+    l.arrive(&[settings]);
+    assert!(pick(&mut l), "{:?}", l.app.status);
+}
+
 #[test]
 fn the_warnings_of_late_settings_are_shown() {
     let mut l = late();

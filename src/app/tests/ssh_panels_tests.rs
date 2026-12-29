@@ -2299,6 +2299,184 @@ fn editing_with_uploader(
     (t, app, f)
 }
 
+/// a.txt is being written on the server until the sender is used.
+fn saving_a_txt() -> (TempDir, App, Arc<FakeSsh>, std::sync::mpsc::Sender<()>) {
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (t, app, f) = editing_with_uploader(move |_, _, _, _| {
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        Ok(())
+    });
+    (t, app, f, go)
+}
+
+#[test]
+fn a_server_file_that_is_being_saved_is_not_edited_renamed_or_deleted() {
+    let (_t, mut app, f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    let wait = "저장하는 중: a.txt. 끝난 뒤에 다시 하세요";
+    let before = f.calls.lock().unwrap().len();
+    cursor_to(&mut app, "a.txt");
+    press(&mut app, KeyCode::F(4));
+    assert_eq!(app.status.as_deref(), Some(wait), "edit");
+    let here = app.panels[1].location.session().cloned().unwrap();
+    app.status = None;
+    app.start_remote_fetch(here, "/srv/data/a.txt".into(), FetchPurpose::ViewerEdit);
+    assert_eq!(app.status.as_deref(), Some(wait), "edit from the viewer");
+    rename_to(&mut app, "b.txt");
+    assert_eq!(app.status.as_deref(), Some(wait), "rename");
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    assert_eq!(app.status.as_deref(), Some(wait), "delete");
+    assert!(app.task.is_none());
+    assert_eq!(f.calls.lock().unwrap().len(), before, "nothing was sent");
+    // another file of that folder is free
+    cursor_to(&mut app, "한글 b.txt");
+    rename_to(&mut app, "c.txt");
+    assert_eq!(app.status.as_deref(), Some("이름 변경 중…"));
+    wait_idle(&mut app);
+    go.send(()).unwrap();
+    wait_uploads(&mut app);
+    wait_remote(&mut app);
+    press(&mut app, KeyCode::Home);
+    cursor_to(&mut app, "a.txt");
+    rename_to(&mut app, "b.txt");
+    assert_eq!(app.status.as_deref(), Some("이름 변경 중…"), "saved: free");
+    wait_idle(&mut app);
+}
+
+/// Ctrl+Z of a rename takes the name away too; it stays to be undone.
+#[test]
+fn a_rename_is_not_undone_while_that_file_is_being_saved() {
+    let (_t, mut app, f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    app.undo.push(UndoOp::RemoteRename {
+        session,
+        from: "/srv/data/old.txt".into(),
+        to: "/srv/data/a.txt".into(),
+    });
+    let before = f.calls.lock().unwrap().len();
+    ctrl_z(&mut app);
+    let wait = "저장하는 중: a.txt. 끝난 뒤에 다시 하세요";
+    assert_eq!(app.status.as_deref(), Some(wait));
+    assert!(app.task.is_none());
+    assert_eq!(f.calls.lock().unwrap().len(), before);
+    assert_eq!(app.undo.len(), 1);
+    go.send(()).unwrap();
+    wait_uploads(&mut app);
+    wait_remote(&mut app);
+    ctrl_z(&mut app);
+    wait_idle(&mut app);
+    assert_eq!(app.undo.len(), 0);
+}
+
+/// The new content comes with the rights and the owner the file had when it
+/// was read: a change of them meanwhile would be lost.
+#[test]
+fn the_rights_of_a_file_that_is_being_saved_are_not_changed() {
+    let (_t, mut app, f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    let before = f.calls.lock().unwrap().len();
+    let wait = "저장하는 중: a.txt. 끝난 뒤에 다시 하세요";
+    cursor_to(&mut app, "a.txt");
+    for (action, typed) in [
+        (Action::Chmod, "644"),
+        (Action::Chown, "me"),
+        (Action::ToggleExec, ""),
+    ] {
+        app.status = None;
+        app.panel_action(action);
+        if !typed.is_empty() {
+            for _ in 0..10 {
+                press(&mut app, KeyCode::Backspace);
+            }
+            type_str(&mut app, typed);
+            press(&mut app, KeyCode::Enter);
+        }
+        assert_eq!(app.status.as_deref(), Some(wait), "{action:?}");
+        assert!(app.perm.is_none());
+    }
+    assert_eq!(f.calls.lock().unwrap().len(), before);
+    go.send(()).unwrap();
+}
+
+/// The folder it lies in is not taken away either.
+#[test]
+fn what_is_being_saved_is_known_by_its_folder_and_by_its_server() {
+    let (_t, app, _f, go) = saving_a_txt();
+    let here = app.panels[1].location.session().cloned().unwrap();
+    let saved = |s: &RemoteSession, p: &str| app.saving_in(s, &[p.into()]).is_some();
+    assert!(saved(&here, "/srv/data/a.txt"));
+    assert!(saved(&here, "/srv/data"));
+    assert!(saved(&here, "/"));
+    assert!(!saved(&here, "/srv/data/a.txt.bak"));
+    assert!(!saved(&here, "/srv/data/sub"));
+    // a second login on the same server, and another server
+    let mut app = app;
+    app.ssh_hosts = vec![crate::servers::SshHost {
+        alias: "prod-web".into(),
+        hostname: Some("192.0.2.7".into()),
+        user: None,
+        port: None,
+        source: PathBuf::new(),
+        line: 0,
+    }];
+    let mut target = here.target.clone();
+    let login = |target| {
+        RemoteSession::new(
+            "x".into(),
+            target,
+            here.os.clone(),
+            here.scp_mode,
+            crate::testutil::FakeCmd::new(|_| crate::testutil::fail(1, "")),
+        )
+    };
+    let saved = |target: &SshTarget| {
+        let other = login(target.clone());
+        app.saving_in(&other, &["/srv/data/a.txt".into()]).is_some()
+    };
+    assert!(saved(&target));
+    target.host = "me@192.0.2.7".into();
+    assert!(saved(&target), "the same computer under another name");
+    target.port = Some(2222);
+    assert!(!saved(&target));
+    target.host = "elsewhere".into();
+    target.port = None;
+    assert!(!saved(&target));
+    go.send(()).unwrap();
+}
+
+/// F6 would read a file that is half written, and delete it then.
+#[test]
+fn a_move_of_a_file_that_is_being_saved_starts_after_the_save() {
+    let (t, mut app, _f, go) = saving_a_txt();
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..20 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.job.is_none(), "it waits");
+    let told = format!(
+        "대기열에 넣음: 이동 (a.txt 저장이 끝나면 시작) · 목록 {}",
+        app.jobs_keys()
+    );
+    assert_eq!(app.status.as_deref(), Some(told.as_str()));
+    assert_eq!(app.queue.waiting(), 1);
+    assert!(!t.path().join("a.txt").exists());
+    go.send(()).unwrap();
+    wait_uploads(&mut app);
+    let start = Instant::now();
+    while app.queue.waiting() > 0 || app.job.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn quitting_waits_for_a_running_upload() {
     let (_t, mut app, _f) = editing_with_uploader(|_, _, _, _| {

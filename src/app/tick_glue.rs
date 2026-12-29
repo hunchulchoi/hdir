@@ -80,7 +80,9 @@ impl App {
             | self.tick_env()
             | self.tick_companion()
             | self.tick_faillog()
+            | self.tick_setting_win()
             | self.tick_plugins()
+            | self.tick_wiki()
             | self.tick_git()
             | self.tick_git_write()
             | self.tick_cleanup()
@@ -245,6 +247,9 @@ impl App {
         let queued = self.task_job.take();
         let finder = self.end_finder();
         let changes = task.kind.changes_something();
+        if task.kind.saves_a_theme() {
+            self.read_setting_win();
+        }
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
                 self.disk_changed();
@@ -748,9 +753,15 @@ impl App {
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 let mask_changed = self.settings.mask_env != settings.mask_env;
                 let pictures_changed = self.settings.image_preview != settings.image_preview;
+                let wiki_changed = self.settings.wiki != settings.wiki
+                    || self.settings.wiki_dir != settings.wiki_dir
+                    || self.settings.config.servers != settings.config.servers;
                 self.mouse_setting(settings.mouse);
                 self.settings = *settings;
                 self.keep_offline_over_reload();
+                if wiki_changed {
+                    self.reset_wiki();
+                }
                 if mask_changed || pictures_changed {
                     self.preview.cache.clear();
                     self.preview.shown = None;

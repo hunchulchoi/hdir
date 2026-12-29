@@ -89,6 +89,9 @@ mod dir_tree;
 #[path = "tree_boxes_tests.rs"]
 mod tree_boxes;
 
+#[path = "wiki_tests.rs"]
+mod wiki_tests;
+
 #[path = "dir_tree_search_tests.rs"]
 mod dir_tree_search;
 
@@ -151,6 +154,8 @@ mod plugin_tests;
 
 #[path = "faillog_tests.rs"]
 mod faillog_tests;
+#[path = "setting_tests.rs"]
+mod setting_tests;
 
 #[path = "fav_delete_tests.rs"]
 mod fav_delete;

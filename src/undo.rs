@@ -82,6 +82,16 @@ pub enum UndoOp {
 }
 
 impl UndoOp {
+    /// The server that this was done on.
+    pub fn server(&self) -> Option<&Arc<RemoteSession>> {
+        match self {
+            UndoOp::RemoteNewFile { session, .. }
+            | UndoOp::RemoteMkdir { session, .. }
+            | UndoOp::RemoteRename { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
     /// The folders and files that reversing this takes away from where they
     /// are now, and the host they are on (`None`: this computer).
     pub fn takes_away(&self) -> (Option<&str>, Vec<PathBuf>) {

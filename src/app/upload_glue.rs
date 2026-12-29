@@ -64,6 +64,36 @@ impl App {
         });
     }
 
+    /// The edit from here that is being written on the computer of `at`, into
+    /// one of `paths` or into a folder among them.
+    fn save_into(&self, at: (&str, Option<u16>), paths: &[PathBuf]) -> Option<&Upload> {
+        let machine = |host: &str, port| servers::machine(host, port, &self.ssh_hosts);
+        let there = machine(at.0, at.1);
+        self.uploads.iter().find(|u| {
+            let t = &u.session.target;
+            paths.iter().any(|p| u.remote.starts_with(p)) && machine(&t.host, t.port) == there
+        })
+    }
+
+    /// Why `paths` on the server of `session` are to be left alone for now.
+    pub(super) fn saving_in(&self, session: &RemoteSession, paths: &[PathBuf]) -> Option<String> {
+        let u = self.save_into((&session.target.host, session.target.port), paths)?;
+        Some(crate::tr!(
+            "저장하는 중: {}. 끝난 뒤에 다시 하세요",
+            "Being saved: {}. Try again after that",
+            crate::search_view::clean(&u.name)
+        ))
+    }
+
+    /// The file whose save the next job in the line waits for: the job reads
+    /// or removes it.
+    pub(super) fn next_job_waits_for(&self) -> Option<String> {
+        let meta = &self.queue.next_waiting()?.meta;
+        let (host, port) = meta.at.as_ref()?;
+        let u = self.save_into((host, *port), &meta.paths)?;
+        Some(crate::search_view::clean(&u.name))
+    }
+
     pub fn has_uploads(&self) -> bool {
         !self.uploads.is_empty()
     }

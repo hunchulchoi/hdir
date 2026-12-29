@@ -73,6 +73,7 @@ impl App {
         (match kind {
             Kind::Git => self.git.as_ref().is_some_and(GitPane::typing),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.typing()),
+            Kind::Settings => self.setting_win.as_ref().is_some_and(|p| p.typing()),
             Kind::Docker => self.docker.as_ref().is_some_and(DockerPane::typing),
             Kind::Services => self.services.as_ref().is_some_and(ServicesPane::typing),
             Kind::Packages => self.packages.as_ref().is_some_and(PackagesPane::typing),

@@ -37,6 +37,8 @@ impl App {
             Some(Kind::DiskUsage)
         } else if self.faillog.is_some() {
             Some(Kind::FailureLog)
+        } else if self.setting_win.is_some() {
+            Some(Kind::Settings)
         } else if self.monitor.is_some() {
             Some(Kind::Monitor)
         } else if self.docker.is_some() {
@@ -118,7 +120,7 @@ impl App {
         let (of, dir) = &self.tool_at;
         let within = |top: &Path| cwd.starts_with(top);
         match kind {
-            Kind::FailureLog => true,
+            Kind::FailureLog | Kind::Settings => true,
             Kind::DiskUsage => host == *of && within(dir),
             Kind::Env => host == *of && cwd == *dir,
             Kind::Git => {
@@ -150,6 +152,7 @@ impl App {
             Kind::Companion => self.close_companion(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
+            Kind::Settings => self.leave_setting_win(),
             Kind::Plugin => self.plugin = None,
         }
         self.window_jump = None;
@@ -333,6 +336,7 @@ impl App {
             Kind::Companion => self.companion.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
+            Kind::Settings => self.setting_win.as_mut().map(|p| &mut p.full),
             Kind::Plugin => self.plugin.as_mut().map(|p| &mut p.full),
         }
     }
@@ -350,6 +354,7 @@ impl App {
             Kind::Companion => self.companion.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
+            Kind::Settings => self.setting_win.as_ref().is_some_and(|p| p.full),
             Kind::Plugin => self.plugin.as_ref().is_some_and(|p| p.full),
         }
     }
@@ -461,7 +466,7 @@ impl App {
                     || choosing
                     || matches!(
                         self.tool_window(),
-                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog)
+                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog | Kind::Settings)
                     )
                 {
                     let jobs = self.jobs_keys();
@@ -606,6 +611,7 @@ impl App {
             Kind::Companion => self.handle_companion_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
+            Kind::Settings => self.handle_setting_key(key),
             Kind::Plugin => self.handle_plugin_key(key),
         }
     }
@@ -641,6 +647,7 @@ impl App {
                 crate::packages_view::hint(width, menu, inside, several, results, audit, manager)
             }
             Kind::Cron => crate::cron_view::hint(width, menu),
+            Kind::Settings => crate::setting_view::hint(width),
             Kind::Env => crate::env_view::hint(width, menu),
             Kind::Companion => crate::companion_view::hint(width, menu),
             Kind::Git => self
@@ -744,6 +751,10 @@ impl App {
             self.draw_faillog(frame, area, hint);
             return;
         }
+        if kind == Kind::Settings {
+            self.draw_setting_win(frame, area, hint);
+            return;
+        }
         let theme = &self.theme;
         match kind {
             Kind::DiskUsage => {
@@ -808,7 +819,7 @@ impl App {
                     crate::plugin_view::render(frame, area, p, theme, hint);
                 }
             }
-            Kind::FailureLog => {}
+            Kind::FailureLog | Kind::Settings => {}
         }
     }
 

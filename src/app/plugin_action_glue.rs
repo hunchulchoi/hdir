@@ -436,13 +436,15 @@ impl App {
         let folder = crate::search_view::escaped(&pending.job.plugin_dir.to_string_lossy());
         let mut message = vec![crate::tr!("실행: {name}", "Run: {name}"), line];
         // (the lines that a narrow screen may cut)
-        let cut = match names {
-            Some(names) => {
-                message.extend(names);
-                vec![0, 2]
-            }
-            None => vec![0],
-        };
+        let mut cut = vec![0];
+        if let Some(row) = run::drawn_row(&pending.order) {
+            cut.push(message.len());
+            message.push(crate::tr!("고른 줄: {row}", "Row: {row}"));
+        }
+        if let Some(names) = names {
+            cut.push(message.len());
+            message.extend(names);
+        }
         message.push(crate::tr!("폴더: {folder}", "Folder: {folder}"));
         let action = &pending.order.action;
         let red = action.danger || action.deletes || action.key == Some('d');
