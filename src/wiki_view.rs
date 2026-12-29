@@ -291,6 +291,12 @@ impl WikiPane {
         self.formatted_cache = Some((doc_id, width.max(1), layout));
     }
 
+    /// The page as it is written, not formatted.
+    pub fn show_source(&mut self) {
+        self.raw = true;
+        self.pending_width = None;
+    }
+
     /// Store a worker-built raw layout for the currently shown page (Medium E).
     pub fn store_raw_layout(&mut self, doc_id: u64, layout: Arc<RawLayout>) {
         self.raw_cache = Some((doc_id, layout));
@@ -630,9 +636,9 @@ impl WikiPane {
                 self.scroll_x = 0;
             }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
-                self.raw = !self.raw;
-                if self.raw {
-                    self.pending_width = None;
+                match self.raw {
+                    true => self.raw = false,
+                    false => self.show_source(),
                 }
                 self.scroll_y = 0;
                 self.scroll_x = 0;

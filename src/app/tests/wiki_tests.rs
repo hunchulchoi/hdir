@@ -2041,6 +2041,21 @@ fn pinned_remote_page_rebinds_after_reconnect_and_reports_when_no_panel_is_on_se
         "pinned page must rebind to reconnected session of same server:\n{reconnected_screen}"
     );
 
+    // The wiki of that server is turned off: its old folder is not read on.
+    app.settings.config.servers = vec![ServerConfig {
+        name: Some("server-r".into()),
+        host: Some("192.0.2.88".into()),
+        wiki_dir: Some(String::new()),
+        ..Default::default()
+    }];
+    let _ = app.tick();
+    let off = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(
+        off.contains("위키가꺼져") && !off.contains("ServerV2"),
+        "{off}"
+    );
+    app.settings.config.servers.clear();
+
     // Now switch panel 0 away to Local so NO panel is on server-r -> must NOT say disconnected!
     app.panels[0].location = Location::Local;
     let _ = app.tick();
@@ -2196,8 +2211,8 @@ fn render_done_wakes_wanted_render_after_slots_were_full_and_drops_stale_results
         .tx
         .send(crate::app::wiki_glue::WikiMsg::RenderDone {
             generation: app.wiki.generation,
-            doc_id: wanted_id + 999,
-            target: crate::wiki_view::RenderTarget::Formatted(17),
+            mark: Arc::default(),
+            broken: None,
         });
     assert!(
         app.tick(),
@@ -2209,6 +2224,105 @@ fn render_done_wakes_wanted_render_after_slots_were_full_and_drops_stale_results
         "re-triggered worker must render the real page:\n{ready}"
     );
     assert!(!ready.contains("StaleWrong"));
+}
+
+/// The wiki window on a page that no worker lays out yet: both slots are taken.
+fn page_waiting_for_its_layout() -> (
+    tempfile::TempDir,
+    App,
+    (u64, crate::wiki_view::RenderTarget),
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# RealPage\n\nExpected body.\n").unwrap();
+    let mut app = App::new(proj.clone(), proj);
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+    app.panel_action(crate::keymap::Action::Wiki);
+    app.wiki.live_renderers.store(2, Ordering::SeqCst);
+    let _ = draw_app(&mut app, 120, 40);
+    let wanted = app.wiki_win.as_ref().unwrap().wanted_render;
+    app.wiki.live_renderers.store(0, Ordering::SeqCst);
+    (tmp, app, wanted.expect("wanted_render set"))
+}
+
+#[test]
+fn a_worker_that_panics_frees_its_slot_and_says_what_it_could_not_lay_out() {
+    use crate::app::wiki_glue::{RenderDropGuard, WikiMsg};
+    let (tx, rx) = std::sync::mpsc::channel();
+    for panics in [true, false] {
+        let what = (7, crate::wiki_view::RenderTarget::Formatted(40));
+        let guard = RenderDropGuard {
+            slot: None,
+            tx: tx.clone(),
+            generation: 3,
+            mark: Arc::default(),
+            what,
+        };
+        let ended = std::thread::spawn(move || {
+            let _guard = guard;
+            assert!(!panics, "a page that cannot be laid out (this test's own)");
+        });
+        assert_eq!(ended.join().is_err(), panics);
+        let WikiMsg::RenderDone { broken, .. } = rx.recv().unwrap() else {
+            panic!("another message");
+        };
+        assert_eq!(broken, panics.then_some(what));
+    }
+}
+
+#[test]
+fn a_page_that_cannot_be_laid_out_is_shown_as_its_source_and_not_tried_for_ever() {
+    let (_tmp, mut app, wanted) = page_waiting_for_its_layout();
+    let end = |app: &App, broken| {
+        let _ = app
+            .wiki
+            .tx
+            .send(crate::app::wiki_glue::WikiMsg::RenderDone {
+                generation: app.wiki.generation,
+                mark: Arc::default(),
+                broken: Some(broken),
+            });
+    };
+    end(&app, wanted);
+    assert!(app.tick());
+    assert!(app.wiki.render_in_flight.is_none(), "it is not tried again");
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("원문"), "{said}");
+    let shown = draw_wiki_settled(&mut app, 120, 40);
+    assert!(shown.contains("# RealPage"), "{shown}");
+    // and when its source cannot be split either: nothing goes on by itself
+    let raw = (wanted.0, crate::wiki_view::RenderTarget::Raw);
+    app.wiki_win.as_mut().unwrap().wanted_render = Some(raw);
+    end(&app, raw);
+    let _ = app.tick();
+    assert!(app.wiki.render_in_flight.is_none());
+    assert!(app.wiki_win.as_ref().unwrap().wanted_render.is_none());
+}
+
+#[test]
+fn a_late_end_of_an_older_render_leaves_the_mark_of_the_newer_one() {
+    let (_tmp, mut app, (doc_id, target)) = page_waiting_for_its_layout();
+    let newer: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    app.wiki.render_in_flight = Some((doc_id, target, Arc::clone(&newer)));
+    let _ = app
+        .wiki
+        .tx
+        .send(crate::app::wiki_glue::WikiMsg::RenderDone {
+            generation: app.wiki.generation,
+            mark: Arc::default(),
+            broken: None,
+        });
+    let _ = app.tick();
+    let kept = app.wiki.render_in_flight.as_ref();
+    assert!(kept.is_some_and(|(_, _, mark)| Arc::ptr_eq(mark, &newer)));
 }
 
 #[test]

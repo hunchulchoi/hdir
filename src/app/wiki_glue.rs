@@ -52,7 +52,7 @@ pub(crate) type LocalWikiReader = Arc<dyn Fn(&Path, &Path) -> ReadOutcome + Send
 
 /// RAII guard for one live background wiki worker thread. Lowered only when
 /// the worker thread itself exits (even if a local mount hangs).
-struct WorkerSlot(Arc<AtomicUsize>);
+pub(crate) struct WorkerSlot(Arc<AtomicUsize>);
 
 impl WorkerSlot {
     fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
@@ -225,9 +225,34 @@ pub(crate) enum WikiMsg {
     /// (including after cancellation or panic) once its `WorkerSlot` is freed.
     RenderDone {
         generation: u64,
-        doc_id: u64,
-        target: RenderTarget,
+        /// The cancel mark of that worker: which render it was.
+        mark: Arc<AtomicBool>,
+        /// What it could not lay out: it panicked.
+        broken: Option<(u64, RenderTarget)>,
     },
+}
+
+/// Held by a render worker: its slot is free, and then its end is told,
+/// however it ends.
+pub(crate) struct RenderDropGuard {
+    pub slot: Option<WorkerSlot>,
+    pub tx: Sender<WikiMsg>,
+    pub generation: u64,
+    pub mark: Arc<AtomicBool>,
+    pub what: (u64, RenderTarget),
+}
+
+impl Drop for RenderDropGuard {
+    fn drop(&mut self) {
+        // Release the WorkerSlot BEFORE notifying the UI thread so the
+        // next `try_acquire` in `tick_wiki` sees the freed slot!
+        self.slot.take();
+        let _ = self.tx.send(WikiMsg::RenderDone {
+            generation: self.generation,
+            mark: Arc::clone(&self.mark),
+            broken: std::thread::panicking().then_some(self.what),
+        });
+    }
 }
 
 /// Scope and server identity of a pinned TOC page in `wiki_win` (High 1 / Medium C).
@@ -244,6 +269,30 @@ enum PinRemoteState {
     Live(WikiScopeKey, Arc<RemoteSession>),
     Disconnected,
     NotOpen,
+    /// The settings turn the wiki of that server off.
+    Off,
+}
+
+impl PinRemoteState {
+    /// Why the pinned page cannot be read now.
+    fn why_not(&self) -> Option<&'static str> {
+        use crate::i18n::t;
+        match self {
+            PinRemoteState::Live(..) => None,
+            PinRemoteState::Disconnected => Some(t(
+                "고정된 문서의 서버 연결이 끊어졌습니다.",
+                "The pinned page's server is disconnected.",
+            )),
+            PinRemoteState::NotOpen => Some(t(
+                "이 서버를 연 패널이 없습니다.",
+                "No panel is currently on that server.",
+            )),
+            PinRemoteState::Off => Some(t(
+                "이 서버의 위키가 꺼져 있습니다 (config.toml의 wiki_dir).",
+                "The wiki of this server is off (wiki_dir in config.toml).",
+            )),
+        }
+    }
 }
 
 type TocSyncKey = (WikiScopeKey, u64, Option<(PathBuf, MatchKind)>);
@@ -266,7 +315,7 @@ pub(crate) struct WikiState {
     pub(crate) live_local_readers: Arc<AtomicUsize>,
     pub(crate) live_remote_readers: Arc<AtomicUsize>,
     pub(crate) live_renderers: Arc<AtomicUsize>,
-    render_in_flight: Option<(u64, RenderTarget, Arc<AtomicBool>)>,
+    pub(crate) render_in_flight: Option<(u64, RenderTarget, Arc<AtomicBool>)>,
     /// Scope + display label + server identity of the pinned page in `wiki_win`.
     pinned_scope: Option<PinnedScope>,
     /// When the current uncached page started waiting to be read (Medium 7).
@@ -466,14 +515,12 @@ impl App {
     /// Matches exact `session_id` first, then falls back to a live session of
     /// the same server `(name, host, port)` (e.g. after a reconnect).
     fn resolve_pinned_remote(&self, pin: &PinnedScope) -> PinRemoteState {
-        let WikiScopeKey::Remote {
-            session_id,
-            wiki_dir,
-            ..
-        } = &pin.scope
-        else {
+        let WikiScopeKey::Remote { session_id, .. } = &pin.scope else {
             return PinRemoteState::NotOpen;
         };
+        let servers = &self.settings.config.servers;
+        let dir_of =
+            |s: &RemoteSession| crate::servers::wiki_dir_for(&s.name, &s.target.host, servers);
         if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
             Location::Remote(sess)
                 if sess.id == *session_id && sess.is_alive() && !sess.is_sftp() =>
@@ -482,6 +529,9 @@ impl App {
             }
             _ => None,
         }) {
+            if dir_of(&sess).is_none() {
+                return PinRemoteState::Off;
+            }
             return PinRemoteState::Live(pin.scope.clone(), sess);
         }
         if let Some((name, host, port)) = &pin.remote_id {
@@ -498,12 +548,9 @@ impl App {
                 }
                 _ => None,
             }) {
-                let dir = crate::servers::wiki_dir_for(
-                    &sess.name,
-                    &sess.target.host,
-                    &self.settings.config.servers,
-                )
-                .unwrap_or_else(|| wiki_dir.clone());
+                let Some(dir) = dir_of(&sess) else {
+                    return PinRemoteState::Off;
+                };
                 let new_scope = WikiScopeKey::Remote {
                     session_id: sess.id,
                     server_name: sess.name.clone(),
@@ -853,17 +900,36 @@ impl App {
                 }
                 WikiMsg::RenderDone {
                     generation,
-                    doc_id,
-                    target,
+                    mark,
+                    broken,
                 } => {
                     if generation != self.wiki.generation {
                         continue;
                     }
-                    if matches!(
-                        self.wiki.render_in_flight,
-                        Some((id, t, _)) if id == doc_id && t == target
-                    ) {
+                    // (an older render of the same page may end late)
+                    if (self.wiki.render_in_flight.as_ref())
+                        .is_some_and(|(_, _, now)| Arc::ptr_eq(now, &mark))
+                    {
                         self.wiki.render_in_flight = None;
+                    }
+                    // What cannot be laid out would fail again and again: its
+                    // source is shown, and `m` tries once more.
+                    if let Some(what) = broken
+                        && let Some(pane) = self.wiki_win.as_mut()
+                        && pane.wanted_render == Some(what)
+                    {
+                        pane.wanted_render = None;
+                        if what.1 != RenderTarget::Raw {
+                            pane.show_source();
+                            changed = true;
+                            self.status = Some(
+                                crate::i18n::t(
+                                    "이 문서는 서식을 만들지 못해 원문으로 보입니다",
+                                    "This page could not be formatted: its source is shown",
+                                )
+                                .into(),
+                            );
+                        }
                     }
                     // Medium A: if a render is still wanted (e.g. earlier
                     // `try_acquire` failed while cancelled workers held the
@@ -932,7 +998,7 @@ impl App {
                             }
                             Some((new_scope, Some(sess), rel_file))
                         }
-                        PinRemoteState::Disconnected | PinRemoteState::NotOpen => None,
+                        _ => None,
                     },
                 }
             } else {
@@ -1197,25 +1263,6 @@ impl App {
         let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_renderers, 2) else {
             return;
         };
-        struct RenderDropGuard {
-            slot: Option<WorkerSlot>,
-            tx: Sender<WikiMsg>,
-            generation: u64,
-            doc_id: u64,
-            target: RenderTarget,
-        }
-        impl Drop for RenderDropGuard {
-            fn drop(&mut self) {
-                // Release the WorkerSlot BEFORE notifying the UI thread so the
-                // next `try_acquire` in `tick_wiki` sees the freed slot!
-                self.slot.take();
-                let _ = self.tx.send(WikiMsg::RenderDone {
-                    generation: self.generation,
-                    doc_id: self.doc_id,
-                    target: self.target,
-                });
-            }
-        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
@@ -1228,8 +1275,8 @@ impl App {
                     slot: Some(slot),
                     tx: tx.clone(),
                     generation,
-                    doc_id,
-                    target,
+                    mark: Arc::clone(&cancel_worker),
+                    what: (doc_id, target),
                 };
                 if cancel_worker.load(Ordering::Relaxed) {
                     return;
@@ -1376,29 +1423,9 @@ impl App {
                 WikiScopeKey::Local(_) => pin_info.scope.clone(),
                 WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(&pin_info) {
                     PinRemoteState::Live(resolved_scope, _) => resolved_scope,
-                    PinRemoteState::Disconnected => {
-                        return (
-                            pin_label,
-                            WikiBodyState::Disabled {
-                                reason: crate::i18n::t(
-                                    "고정된 문서의 서버 연결이 끊어졌습니다.",
-                                    "The pinned page's server is disconnected.",
-                                )
-                                .to_string(),
-                            },
-                        );
-                    }
-                    PinRemoteState::NotOpen => {
-                        return (
-                            pin_label,
-                            WikiBodyState::Disabled {
-                                reason: crate::i18n::t(
-                                    "이 서버를 연 패널이 없습니다.",
-                                    "No panel is currently on that server.",
-                                )
-                                .to_string(),
-                            },
-                        );
+                    gone => {
+                        let reason = gone.why_not().unwrap_or_default().to_string();
+                        return (pin_label, WikiBodyState::Disabled { reason });
                     }
                 },
             };
@@ -1705,27 +1732,9 @@ impl App {
                                     }
                                     (resolved_scope, Some(sess))
                                 }
-                                PinRemoteState::Disconnected => {
+                                gone => {
                                     if let Some(pane) = self.wiki_win.as_mut() {
-                                        pane.note = Some(
-                                            crate::i18n::t(
-                                                "고정된 문서의 서버 연결이 끊어졌습니다.",
-                                                "The pinned page's server is disconnected.",
-                                            )
-                                            .to_string(),
-                                        );
-                                    }
-                                    return;
-                                }
-                                PinRemoteState::NotOpen => {
-                                    if let Some(pane) = self.wiki_win.as_mut() {
-                                        pane.note = Some(
-                                            crate::i18n::t(
-                                                "이 서버를 연 패널이 없습니다.",
-                                                "No panel is currently on that server.",
-                                            )
-                                            .to_string(),
-                                        );
+                                        pane.note = gone.why_not().map(str::to_string);
                                     }
                                     return;
                                 }
