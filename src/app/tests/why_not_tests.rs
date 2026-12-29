@@ -629,7 +629,8 @@ fn the_faded_colour_is_readable_and_weaker_in_every_theme() {
                 (theme.dialog_fg, theme.dialog_bg),
                 (theme.fg, theme.bg),
                 (theme.fkey_label_fg, theme.fkey_label_bg),
-                (theme.fkey_num_fg, theme.fkey_label_bg),
+                // (Classic mode, as it is drawn there)
+                (theme.key_fg_on(theme.fkey_label_bg), theme.fkey_label_bg),
                 (theme.fkey_num_fg, theme.fkey_num_bg),
             ] {
                 let off = theme.faded(fg, bg);

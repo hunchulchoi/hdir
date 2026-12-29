@@ -160,10 +160,12 @@ impl Theme {
             .map(mix)
             .find(|c| contrast(*c, bg).is_some_and(|c| c >= READABLE));
         // On a 256-color palette, a saturated tint (e.g. Tokyo Night) can jump
-        // over the readable-but-faded band (> 3.2) onto a bright cube cell;
-        // existing built-ins stay <= 3.2 so their colors are unchanged.
+        // over the readable-but-faded band (> 3.2) onto a bright cube cell, or
+        // land close to the text itself (a key of `dark` or `light` on the
+        // Classic bar): a gray then.
         if let Some(c @ Color::Indexed(_)) = picked
-            && contrast(c, bg).is_some_and(|r| r > 3.2)
+            && (contrast(c, bg).is_some_and(|r| r > 3.2)
+                || contrast(c, fg).is_some_and(|r| r < 1.8))
             && let Some(gray) = (232u8..=255).map(Color::Indexed).find(|&g| {
                 contrast(g, bg).is_some_and(|r| (READABLE..=3.2).contains(&r))
                     && contrast(g, fg).is_some_and(|r| r >= 1.8)
