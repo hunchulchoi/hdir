@@ -206,7 +206,8 @@ pub fn begin() -> Began {
     began(&mut |name| {
         let var = std::env::var_os(name);
         if var.is_some() {
-            // SAFETY: no other thread is running yet (see above).
+            // SAFETY: no other thread is running yet (see above); on Windows,
+            // where `hand_over` may have left one, this is safe with threads.
             unsafe { std::env::remove_var(name) };
         }
         var

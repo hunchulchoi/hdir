@@ -552,8 +552,8 @@ impl Sftp {
         }
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| failed(e.to_string()))?;
+        // (`restart::begin` has done it for hdir; the tests do not go through it)
         #[cfg(windows)]
-        // (the tests do not go through `restart::begin`)
         command.env_remove(crate::restart::FD_STATE);
         // on Windows a job takes the place of the process group
         #[cfg(windows)]
