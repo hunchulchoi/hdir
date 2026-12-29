@@ -1173,7 +1173,7 @@ fn why_not_the_docker_menu_on_a_stack_line() {
 
 // ---- the details (HDIR-515)
 
-const INSPECT: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx"},"State":{"Status":"running","Pid":7,"Running":true}}]"#;
+const INSPECT: &str = r#"[{"Id":"aaaa","Name":"/web","Config":{"Image":"nginx","Env":["A=1"]},"State":{"Status":"running","Pid":7,"Running":true}}]"#;
 
 fn details_env(out: crate::session::CmdOutput) -> (Arc<FakeDocker>, TempDir, App) {
     let list = sample();
@@ -1264,6 +1264,8 @@ fn y_in_the_details_puts_the_json_on_the_clipboard() {
     wait_for(&mut app, "the details", |a| details_read(a));
     press(&mut app, KeyCode::Char('y'));
     assert!(app.take_osc52().is_some(), "{:?}", app.status);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(status.contains("가린"), "{status}");
 }
 
 #[test]

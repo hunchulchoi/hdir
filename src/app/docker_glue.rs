@@ -125,8 +125,16 @@ impl App {
                     pane.open_inspect(&id, &name);
                 }
             }
-            Outcome::Copy(text) => {
-                let done = t("JSON 복사", "Copied the JSON").to_string();
+            Outcome::Copy(text, hidden) => {
+                let done = if hidden {
+                    t(
+                        "JSON 복사 (숨긴 값은 가린 채)",
+                        "Copied the JSON, hidden values still masked",
+                    )
+                } else {
+                    t("JSON 복사", "Copied the JSON")
+                }
+                .to_string();
                 self.copy_raw_text(&text, done);
             }
             Outcome::None => {}

@@ -82,7 +82,9 @@ fn the_details_come_from_a_worker_and_esc_goes_back_to_the_list() {
     for c in ['t', 'd', 's', 'R', 'r', 'o'] {
         assert_eq!(press(&mut p, ch(c)), Outcome::None, "{c}");
     }
-    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t) if t.contains("\"A=1\"")));
+    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t, true) if !t.contains("A=1")));
+    press(&mut p, ch('V'));
+    assert!(matches!(press(&mut p, ch('y')), Outcome::Copy(t, false) if t.contains("\"A=1\"")));
     press(&mut p, ch('/'));
     assert!(p.typing(), "the search is typed text");
     press(&mut p, key(KeyCode::Esc));
@@ -112,4 +114,94 @@ fn a_failed_inspect_closes_the_window_and_says_why() {
     let (_f, mut p) = answering(testutil::ok("not json"));
     opened(&mut p);
     assert!(answer(&mut p).is_err());
+}
+
+/// `inspect` waits to be let go, and notes whether it was told to stop.
+#[derive(Default)]
+struct Held {
+    calls: std::sync::atomic::AtomicUsize,
+    let_go: std::sync::atomic::AtomicUsize,
+    told_to_stop: AtomicBool,
+}
+
+impl Transport for Held {
+    fn run(&self, a: &[String], _l: Duration, cancel: &AtomicBool) -> crate::session::CmdOutput {
+        use std::sync::atomic::Ordering::SeqCst;
+        if a[0] == "ps" {
+            return testutil::ok(&sample());
+        }
+        let n = self.calls.fetch_add(1, SeqCst);
+        let start = Instant::now();
+        while self.let_go.load(SeqCst) <= n && start.elapsed() < Duration::from_secs(30) {
+            if cancel.load(SeqCst) {
+                self.told_to_stop.store(true, SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        testutil::ok(&format!(r#"[{{"Id":"{}"}}]"#, a[a.len() - 1]))
+    }
+    fn stream(&self, _a: &[String]) -> Result<crate::session::Stream, String> {
+        Err("no".into())
+    }
+    fn tty_argv(
+        &self,
+        _a: &[String],
+    ) -> Result<Vec<std::ffi::OsString>, crate::docker::DockerError> {
+        Err(crate::docker::DockerError::Missing)
+    }
+    fn host(&self) -> Option<String> {
+        None
+    }
+    fn asked_program(&self) -> Option<String> {
+        None
+    }
+}
+
+fn until(what: &str, ok: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn closing_stops_the_question_and_its_answer_is_never_shown() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let held = Arc::new(Held::default());
+    let mut p = DockerPane::open_every(held.clone(), Duration::from_secs(3600));
+    wait(&mut p, "the list", |p| !p.loading());
+    opened(&mut p);
+    until("asked", || held.calls.load(SeqCst) == 1);
+    press(&mut p, key(KeyCode::Esc));
+    until("told to stop", || held.told_to_stop.load(SeqCst));
+    // one question at a time: the first is still finishing
+    press(&mut p, key(KeyCode::Down));
+    let other = p.selected().unwrap().id.clone();
+    assert_ne!(other, id('a'));
+    assert_eq!(press(&mut p, ch('i')), Outcome::Notice(busy().into()));
+    held.let_go.store(1, SeqCst);
+    until("free", || {
+        matches!(p.inspect_request(), Outcome::Inspect { .. })
+    });
+    opened(&mut p);
+    assert!(p.tick_inspect().is_none(), "nothing of the old one");
+    held.let_go.store(2, SeqCst);
+    assert_eq!(answer(&mut p), Ok(()));
+    let lines = p.inspect.as_ref().unwrap().view.as_ref().unwrap().lines();
+    assert!(lines[0].contains(&other), "{lines:#?}");
+}
+
+#[test]
+fn a_docker_key_typed_into_the_search_is_text() {
+    let cfg: crate::keymap::KeysConfig = toml::from_str("bind = { docker = [\"x\"] }").unwrap();
+    let (km, _) = crate::keymap::build(&cfg);
+    let (_f, mut p) = answering(testutil::ok(DOC));
+    opened(&mut p);
+    assert_eq!(answer(&mut p), Ok(()));
+    p.key(ch('/'), &km);
+    assert_eq!(p.key(ch('x'), &km), Outcome::None);
+    assert!(p.typing());
+    p.key(key(KeyCode::Esc), &km);
+    assert_eq!(p.key(ch('x'), &km), Outcome::Close, "not typing: its key");
 }

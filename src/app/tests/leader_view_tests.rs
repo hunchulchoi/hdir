@@ -227,6 +227,13 @@ fn docker_menu_asks_like_its_f_keys_and_guards_the_question() {
     assert_eq!(app.docker.as_ref().unwrap().full, full);
     // 3 is F3 and `i` the same: the details of the row
     for path in ["3", "i"] {
+        // one question at a time: the one before has to be over
+        let start = std::time::Instant::now();
+        let key = crate::leader::Cmd::Key(3);
+        while app.docker.as_ref().unwrap().why_not(key).is_some() {
+            assert!(start.elapsed().as_secs() < 30, "still asking");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         menu(&mut app, path);
         assert!(app.docker.as_ref().unwrap().inspect.is_some(), "{path}");
         press(&mut app, KeyCode::Esc);

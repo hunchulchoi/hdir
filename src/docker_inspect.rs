@@ -4,7 +4,10 @@
 //! Unlike [`crate::docker_places`], this asks for all docker knows, the
 //! values of the environment included: it is what the person asked to see.
 
+use std::collections::HashSet;
+
 use crate::docker::{clip, valid_id};
+use crate::envfile::MASK;
 use crate::fold_view::{Ink, Node, Spans, one_line};
 use crate::i18n::t;
 
@@ -21,19 +24,175 @@ pub fn args(id: &str) -> Result<Vec<String>, String> {
     Ok(head.map(String::from).to_vec())
 }
 
+/// A longer answer is not read: a container's is some tens of KiB.
+const CAP: usize = 2 << 20;
+
 /// The one object of the answer.
 pub fn parse(out: &[u8]) -> Result<Node, String> {
-    let first = match serde_json::from_slice::<Node>(out) {
-        Ok(Node::List(list)) => list.into_iter().next(),
+    if out.len() > CAP {
+        return Err(t(
+            "docker의 답이 너무 큼: 2 MiB를 넘음",
+            "docker's answer is too large: over 2 MiB",
+        )
+        .into());
+    }
+    // (cut, broken or too deeply nested: serde says which, and where)
+    let answer = serde_json::from_slice::<Node>(out).map_err(|e| {
+        crate::tr!(
+            "docker의 답이 JSON이 아님: {e}",
+            "docker's answer is not JSON: {e}"
+        )
+    })?;
+    let first = match answer {
+        Node::List(list) => list.into_iter().next(),
         _ => None,
     };
     first.filter(|c| matches!(c, Node::Map(_))).ok_or_else(|| {
         t(
-            "docker의 답을 읽지 못함",
-            "docker's answer could not be read",
+            "docker의 답에 컨테이너가 없음",
+            "no container in docker's answer",
         )
         .into()
     })
+}
+
+/// The object with its secrets behind [`Node::Hidden`]: every value of the
+/// environment, as the `.env` views hide every value, and the values of the
+/// words of a command that name a password or the like.
+pub fn mask(c: Node) -> Node {
+    match c {
+        Node::Map(m) => Node::Map(
+            m.into_iter()
+                .map(|(key, v)| {
+                    let v = match (key.as_str(), v) {
+                        ("Env", Node::List(l)) => Node::List(l.into_iter().map(entry).collect()),
+                        ("Cmd" | "Args" | "Entrypoint" | "CreateCommand" | "Test", v) => command(v),
+                        (_, v) => mask(v),
+                    };
+                    (key, v)
+                })
+                .collect(),
+        ),
+        Node::List(l) => Node::List(l.into_iter().map(mask).collect()),
+        other => other,
+    }
+}
+
+fn hidden(masked: String, real: Node) -> Node {
+    Node::Hidden {
+        masked,
+        real: Box::new(real),
+    }
+}
+
+/// `NAME=value` of the environment: the name stays, an empty value too.
+fn entry(n: Node) -> Node {
+    match n {
+        Node::Str(s) => match s.split_once('=') {
+            Some((name, value)) if !value.is_empty() => {
+                hidden(format!("{name}={MASK}"), Node::Str(s))
+            }
+            _ => Node::Str(s),
+        },
+        Node::Null => Node::Null,
+        other => hidden(MASK.into(), other),
+    }
+}
+
+/// The words of a command: a list of them, or one string.
+fn command(n: Node) -> Node {
+    let mut before = Before::Nothing;
+    let mut word = |n: Node| {
+        let Node::Str(s) = n else {
+            return mask(n);
+        };
+        match masked_word(&s, &mut before) {
+            Some(masked) => hidden(masked, Node::Str(s)),
+            None => Node::Str(s),
+        }
+    };
+    match n {
+        Node::List(l) => Node::List(l.into_iter().map(word).collect()),
+        other => word(other),
+    }
+}
+
+/// What the word before says about the next one.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    /// `--password`: the next is its value.
+    Secret,
+    /// `-e`: the next is an entry of the environment.
+    Env,
+}
+
+/// Whether a flag or a variable of this name holds something to hide.
+fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "pass",
+        "pwd",
+        "token",
+        "secret",
+        "key",
+        "credential",
+        "auth",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+/// `word` with its secrets masked (`None`: it has none). It may be a whole
+/// shell line, so each part between blanks is looked at.
+fn masked_word(word: &str, before: &mut Before) -> Option<String> {
+    let mut out = String::new();
+    let mut found = false;
+    for piece in word.split_inclusive(char::is_whitespace) {
+        let part = piece.trim_end();
+        let blank = &piece[part.len()..];
+        if part.is_empty() {
+            out.push_str(piece);
+            continue;
+        }
+        let was = std::mem::replace(before, Before::Nothing);
+        // (where the name's `=` is: `--env=NAME=value` has two)
+        let skip = if part.starts_with("--env=") { 6 } else { 0 };
+        let split = part[skip..].find('=').map(|i| skip + i);
+        // (what a secret flag is followed by, a `=` in it or not)
+        let value_of_flag = was == Before::Secret && !part.starts_with('-');
+        let masked = match split {
+            _ if value_of_flag => Some((MASK.to_string(), part)),
+            Some(i) => {
+                let (name, value) = (&part[..i], &part[i + 1..]);
+                let secret = was == Before::Env || skip > 0 || secret_name(name);
+                (secret && !value.is_empty()).then(|| (format!("{name}={MASK}"), value))
+            }
+            None => {
+                if matches!(part, "-e" | "--env") {
+                    *before = Before::Env;
+                } else if part.starts_with('-') && secret_name(part) {
+                    *before = Before::Secret;
+                }
+                None
+            }
+        };
+        match masked {
+            Some((masked, value)) => {
+                found = true;
+                out.push_str(&masked);
+                // a quoted value that goes on over blanks: nothing after it
+                // is shown
+                let open = value.starts_with(['"', '\'']) && !value[1..].contains(&value[..1]);
+                if open {
+                    break;
+                }
+                out.push_str(blank);
+            }
+            None => out.push_str(piece),
+        }
+    }
+    found.then_some(out)
 }
 
 /// The lines above the whole object.
@@ -50,7 +209,6 @@ pub fn summary(c: &Node) -> Vec<Spans> {
     let words: Vec<String> = ["Entrypoint", "Cmd"]
         .into_iter()
         .flat_map(|key| words_of(under(key)))
-        .map(quoted)
         .collect();
     out.push(field(
         "Command",
@@ -107,12 +265,19 @@ fn section(out: &mut Vec<Spans>, label: &str, lines: Vec<Spans>) {
     }
 }
 
-/// A command as docker has it: a list, or (some engines) one string.
-fn words_of(n: Option<&Node>) -> Vec<&str> {
+/// A command as docker has it: a list, or (some engines) one string. Each
+/// word as a shell would need it typed; a masked one as it is.
+fn words_of(n: Option<&Node>) -> Vec<String> {
+    let word = |n: &Node| match n {
+        Node::Str(s) => Some(quoted(s)),
+        Node::Hidden { masked, .. } => Some(masked.clone()),
+        _ => None,
+    };
     match n {
-        Some(Node::List(l)) => l.iter().filter_map(Node::as_str).collect(),
-        Some(Node::Str(s)) if !s.is_empty() => vec![s],
-        _ => Vec::new(),
+        Some(Node::List(l)) => l.iter().filter_map(word).collect(),
+        Some(Node::Str(s)) if s.is_empty() => Vec::new(),
+        Some(n) => word(n).into_iter().collect(),
+        None => Vec::new(),
     }
 }
 
@@ -150,7 +315,8 @@ fn ports(c: &Node) -> Vec<Spans> {
     let Some(Node::Map(ports)) = ports else {
         return Vec::new();
     };
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for (inside, bound) in ports {
         let Node::List(bound) = bound else {
             continue;
@@ -163,12 +329,12 @@ fn ports(c: &Node) -> Vec<Spans> {
                 ip => format!("{ip}:"),
             };
             let line = one_line(&format!("  {host}{}: {inside}", text("HostPort")));
-            if !seen.contains(&line) {
-                seen.push(line);
+            if seen.insert(line.clone()) {
+                out.push(vec![(line, Ink::Plain)]);
             }
         }
     }
-    seen.into_iter().map(|l| vec![(l, Ink::Plain)]).collect()
+    out
 }
 
 #[cfg(test)]
@@ -270,6 +436,84 @@ mod tests {
     fn an_answer_that_is_no_container_is_an_error() {
         for bad in ["", "[]", "{", "[1]", "Error: no such object"] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_or_broken_answer_says_why() {
+        let cut = &FULL[..FULL.len() / 2];
+        let why = parse(cut.as_bytes()).unwrap_err();
+        assert!(why.contains("JSON") && why.contains("line"), "{why}");
+        let deep = format!("[{}{}]", "[".repeat(200), "]".repeat(200));
+        let why = parse(deep.as_bytes()).unwrap_err();
+        assert!(why.contains("JSON") && why.contains("line"), "{why}");
+        let big = format!(r#"[{{"a":"{}"}}]"#, "x".repeat(2 << 20));
+        let why = parse(big.as_bytes()).unwrap_err();
+        assert!(why.contains("2 MiB"), "{why}");
+    }
+
+    #[test]
+    fn many_ports_are_each_listed_once() {
+        let port = |i: u32| {
+            format!(
+                r#""{i}/tcp":[{{"HostIp":"0.0.0.0","HostPort":"{i}"}},{{"HostIp":"::","HostPort":"{i}"}}]"#
+            )
+        };
+        let all: Vec<_> = (0..3000).map(port).collect();
+        let json = format!(
+            r#"[{{"NetworkSettings":{{"Ports":{{{}}}}}}}]"#,
+            all.join(",")
+        );
+        let lines = of(&json);
+        assert_eq!(lines.iter().filter(|l| l.ends_with("/tcp")).count(), 3000);
+    }
+
+    const SECRETS: &str = r#"[{
+      "Path": "redis-server",
+      "Args": ["--requirepass", "hunter2", "--port", "6379"],
+      "Config": {
+        "Env": ["PASSWORD=hunter2", "PATH=/bin", "EMPTY=", "BARE"],
+        "Entrypoint": "run --token=tok123",
+        "Cmd": ["--password=hunter2", "sh -c 'DB_SECRET=s3 app'", "--name=web",
+          "--requirepass", "dGVzdA==", "--token", "abc=def"],
+        "CreateCommand": ["podman", "run", "-e", "K=v4lue", "--env=L=other", "img"],
+        "Healthcheck": {"Test": ["CMD", "ping", "--pass=pingpw"]}
+      }
+    }]"#;
+
+    #[test]
+    fn env_values_and_secret_words_are_hidden_and_names_stay() {
+        let c = mask(parse(SECRETS.as_bytes()).unwrap());
+        let json = c.to_json();
+        for secret in [
+            "hunter2", "/bin", "tok123", "s3 app", "v4lue", "other", "pingpw", "dGVzdA", "abc",
+            "def",
+        ] {
+            assert!(!json.contains(secret), "{secret}: {json}");
+        }
+        for kept in [
+            "PASSWORD=••••••••",
+            "PATH=••••••••",
+            "\"EMPTY=\"",
+            "\"BARE\"",
+            "--password=••••••••",
+            "--token=••••••••",
+            "DB_SECRET=••••••••",
+            "K=••••••••",
+            "--env=L=••••••••",
+            "--requirepass",
+            "--name=web",
+            "6379",
+        ] {
+            assert!(json.contains(kept), "{kept}: {json}");
+        }
+        let command = text(&summary(&c))
+            .into_iter()
+            .find(|l| l.starts_with("Command:"))
+            .unwrap();
+        assert!(command.contains("--password=••••••••"), "{command}");
+        for secret in ["hunter2", "tok123", "dGVzdA", "abc", "def"] {
+            assert!(!command.contains(secret), "{secret}: {command}");
         }
     }
 }

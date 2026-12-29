@@ -64,7 +64,7 @@ pub enum Outcome {
         name: String,
     },
     /// Put this on the clipboard.
-    Copy(String),
+    Copy(String, bool),
     /// A shell in this container, on the terminal.
     Exec {
         id: String,
@@ -96,6 +96,8 @@ pub struct DockerPane {
     pub log_of: Option<(String, String)>,
     /// The details of a row, inside the window.
     pub inspect: Option<InspectPane>,
+    /// The workers of the details that are still alive.
+    inspectors: Arc<()>,
     /// Nerd Font marks in the details (the `icons` setting).
     pub icons: bool,
     transport: Arc<dyn Transport>,
@@ -158,6 +160,7 @@ impl DockerPane {
             log: None,
             log_of: None,
             inspect: None,
+            inspectors: Arc::default(),
             icons: false,
             lister: Lister::spawn_counted(Arc::clone(&t), every, readers),
             transport: t,

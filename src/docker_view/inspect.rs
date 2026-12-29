@@ -25,6 +25,8 @@ impl Drop for InspectPane {
 impl DockerPane {
     pub(super) fn inspect_request(&self) -> Outcome {
         match self.selected() {
+            // one question at a time: a closed one may still be ending
+            Some(_) if Arc::strong_count(&self.inspectors) > 1 => Outcome::Notice(busy().into()),
             Some(c) => Outcome::Inspect {
                 id: c.id.clone(),
                 name: c.name.clone(),
@@ -40,6 +42,7 @@ impl DockerPane {
         let (t, stop) = (Arc::clone(&self.transport), Arc::clone(&cancel));
         // (quitting waits for it as for a reader of the list)
         let counted = self.readers.upgrade();
+        let alive = Arc::clone(&self.inspectors);
         let id = id.to_string();
         // a thread that cannot start leaves `rx` disconnected: it is said
         let _ = std::thread::Builder::new()
@@ -47,10 +50,24 @@ impl DockerPane {
             .spawn(move || {
                 let _counted = counted;
                 // (the tree is built here too: the answer may be large)
-                let view = fetch_inspect(&*t, &id, &stop).map(|c| {
-                    let head = crate::docker_inspect::summary(&c);
-                    FoldView::new(head, "Full details", c)
+                let view = fetch_inspect(&*t, &id, &stop).and_then(|c| {
+                    use crate::docker_inspect::{mask, summary};
+                    let real = summary(&c);
+                    let c = mask(c);
+                    let head = summary(&c);
+                    let differ: Vec<_> = (0..)
+                        .zip(head.iter().zip(real))
+                        .filter(|(_, (shown, real))| *shown != real)
+                        .map(|(i, (_, real))| (i, real))
+                        .collect();
+                    let mut view = FoldView::new(head, "Full details", c)?;
+                    for (line, real) in differ {
+                        view.hide_head(line, real);
+                    }
+                    Ok(view)
                 });
+                // (free before the answer is seen)
+                drop(alive);
                 let _ = tx.send(view);
             });
         self.inspect = Some(InspectPane {
@@ -86,13 +103,13 @@ impl DockerPane {
     /// The keys while the details are up: none reaches the list behind them.
     pub(super) fn inspect_key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
         let action = km.lookup(Context::Panel, &key);
-        if action == Some(Action::Docker) {
-            return Outcome::Close;
-        }
         let Some(pane) = self.inspect.as_mut() else {
             return Outcome::None;
         };
         let typing = pane.view.as_ref().is_some_and(FoldView::typing);
+        if !typing && action == Some(Action::Docker) {
+            return Outcome::Close;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -111,7 +128,7 @@ impl DockerPane {
         };
         match out {
             fold_view::Outcome::None => Outcome::None,
-            fold_view::Outcome::Copy(text) => Outcome::Copy(text),
+            fold_view::Outcome::Copy(text, hidden) => Outcome::Copy(text, hidden),
             fold_view::Outcome::Close => {
                 self.inspect = None;
                 Outcome::None
@@ -141,8 +158,7 @@ impl DockerPane {
                     t("읽는 중…", "reading…").to_string(),
                     fold_view::Ink::Plain,
                 )]];
-                let mut view = FoldView::new(reading, "", fold_view::Node::Null);
-                view.only_head();
+                let mut view = FoldView::message(reading);
                 fold_view::render(frame, area, &mut view, theme, &title, hint);
             }
         }
