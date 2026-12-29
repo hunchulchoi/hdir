@@ -18,6 +18,7 @@ use crate::docker::{
     remote_script_follow,
 };
 use crate::docker_places::{Place, inspect_args, parse_places};
+use crate::fold_view::Node;
 use crate::monitor_remote::{CloseGuard, run_bounded};
 use crate::session::{Cmd, CmdOutput, RemoteSession, Stream};
 
@@ -382,6 +383,15 @@ pub fn run_op(t: &dyn Transport, op: Op, id: &str, cancel: &AtomicBool) -> Resul
     } else {
         Err(failure(&out).message(t.asked_program().as_deref()))
     }
+}
+
+/// All `docker inspect` says of one container.
+pub fn fetch_inspect(t: &dyn Transport, id: &str, cancel: &AtomicBool) -> Result<Node, String> {
+    let out = t.run(&crate::docker_inspect::args(id)?, LIST_TIMEOUT, cancel);
+    if out.code != Some(0) {
+        return Err(failure(&out).message(t.asked_program().as_deref()));
+    }
+    crate::docker_inspect::parse(&out.stdout)
 }
 
 /// Where these containers come from: `docker inspect` once.

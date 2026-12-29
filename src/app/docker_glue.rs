@@ -68,7 +68,7 @@ impl App {
     pub(super) fn handle_docker_key(&mut self, key: KeyEvent) {
         // `\` is text only in the filter being typed
         if self.settings.keymap.lookup(Context::Panel, &key).is_none()
-            && !self.docker.as_ref().is_some_and(DockerPane::typing)
+            && !(self.docker.as_ref()).is_some_and(|p| p.typing() || p.inspect.is_some())
             && self.open_leader(&key, Context::Docker)
         {
             return;
@@ -119,6 +119,16 @@ impl App {
                 image,
                 live,
             } => self.ask_docker(op, id, name, &image, live),
+            Outcome::Inspect { id, name } => {
+                self.status = None;
+                if let Some(pane) = self.docker.as_mut() {
+                    pane.open_inspect(&id, &name);
+                }
+            }
+            Outcome::Copy(text) => {
+                let done = t("JSON 복사", "Copied the JSON").to_string();
+                self.copy_raw_text(&text, done);
+            }
             Outcome::None => {}
         }
     }
@@ -196,9 +206,15 @@ impl App {
             return found;
         };
         // behind the logs nothing is shown: over ssh each ask is a session
-        pane.set_paused(pane.log.is_some());
+        pane.set_paused(pane.log.is_some() || pane.inspect.is_some());
         let mut changed = found | pane.log.as_mut().is_some_and(FollowPane::tick);
         changed |= pane.tick();
+        if let Some(answer) = pane.tick_inspect() {
+            changed = true;
+            if let Err(why) = answer {
+                self.status = Some(why);
+            }
+        }
         let replies: Vec<_> = std::iter::from_fn(|| pane.take_reply()).collect();
         for reply in replies {
             changed = true;

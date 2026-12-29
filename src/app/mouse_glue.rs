@@ -430,7 +430,7 @@ impl App {
             if let Some(down) = turns {
                 let ctx = if log { Context::Follow } else { Context::Panel };
                 let key = self.key_of(ctx, down);
-                let list = line.is_some() || log;
+                let list = line.is_some() || log || self.open_tool_details();
                 let Some(key) = key.filter(|_| list && !self.tool_typing(kind)) else {
                     return false;
                 };
