@@ -80,6 +80,7 @@ impl App {
             | self.tick_env()
             | self.tick_companion()
             | self.tick_faillog()
+            | self.tick_setting_win()
             | self.tick_plugins()
             | self.tick_git()
             | self.tick_git_write()
@@ -245,6 +246,9 @@ impl App {
         let queued = self.task_job.take();
         let finder = self.end_finder();
         let changes = task.kind.changes_something();
+        if task.kind.saves_a_theme() {
+            self.read_setting_win();
+        }
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
                 self.disk_changed();

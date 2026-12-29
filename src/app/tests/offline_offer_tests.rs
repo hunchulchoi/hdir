@@ -498,3 +498,112 @@ fn on_the_status_line_it_only_tells_how() {
     next_check(&mut t);
     assert_eq!(t.app.status, None, "once");
 }
+
+fn settings_read(t: &mut T) {
+    let start = Instant::now();
+    while (t.app.setting_win.as_ref()).is_some_and(|p| p.loading()) || t.app.config_reread {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        t.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    done(&mut t.app);
+}
+
+/// In the settings window it does all that the answer does: what runs ends,
+/// the counter knows it, and it holds at once.
+#[test]
+fn the_settings_window_turns_it_on_as_the_answer_does_and_off_again() {
+    with_lang(Lang::Ko, || {
+        let mut t = asked("# 내 설정\n");
+        let asked_so_far = t.server.curls();
+        t.app.panel_action(Action::Settings);
+        hit(&mut t.app, KeyCode::Esc);
+        assert!(question(&t.app).is_none());
+        if t.app.setting_win.is_none() {
+            t.app.panel_action(Action::Settings);
+        }
+        settings_read(&mut t);
+        let offline = crate::setting_text::Key::top("offline_mode");
+        t.app
+            .pick_setting(offline, Some(toml::Value::Boolean(true)));
+        assert!(t.app.settings.offline, "before it is written");
+        settings_read(&mut t);
+        assert_eq!(config_text(&t), "offline_mode = true\n\n# 내 설정\n");
+        for _ in 0..3 {
+            next_check(&mut t);
+        }
+        assert_eq!(t.server.curls(), asked_so_far, "nothing is asked");
+        assert!(question(&t.app).is_none());
+        // off: the timer goes on
+        settings_read(&mut t);
+        t.app.pick_setting(offline, None);
+        settings_read(&mut t);
+        assert_eq!(config_text(&t), "\n# 내 설정\n");
+        assert!(!t.app.settings.offline);
+        next_check(&mut t);
+        assert!(t.server.curls() > asked_so_far);
+    });
+}
+
+/// It is on for this run only, as it could not be saved: the file says off,
+/// and off picked in the window counts.
+#[test]
+fn the_settings_window_ends_an_offline_mode_that_was_not_saved() {
+    with_lang(Lang::Ko, || {
+        let mut t = asked("");
+        let file = t._cfg.path().join("config.toml");
+        fs::write(&file, "[ui\n").unwrap();
+        pass(1_000);
+        press(&mut t.app, 'y');
+        done(&mut t.app);
+        fs::write(&file, "").unwrap();
+        t.app.reload_config();
+        done(&mut t.app);
+        assert!(t.app.settings.offline, "a reload does not end it");
+        t.app.panel_action(Action::Settings);
+        settings_read(&mut t);
+        let offline = crate::setting_text::Key::top("offline_mode");
+        t.app
+            .pick_setting(offline, Some(toml::Value::Boolean(false)));
+        settings_read(&mut t);
+        assert!(!t.app.settings.offline);
+        assert_eq!(config_text(&t), "");
+    });
+}
+
+/// On is not saved yet, and the window does not show it: nothing else can be
+/// picked before that, and Space held adds no threads.
+#[test]
+fn the_settings_window_waits_until_the_offline_mode_is_saved() {
+    with_lang(Lang::Ko, || {
+        let mut t = without_net("");
+        done(&mut t.app);
+        t.app.panel_action(Action::Settings);
+        settings_read(&mut t);
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        t.app.write_answer(move || {
+            let _ = held.recv();
+        });
+        let offline = crate::setting_text::Key::top("offline_mode");
+        t.app
+            .pick_setting(offline, Some(toml::Value::Boolean(true)));
+        for off in [None, Some(toml::Value::Boolean(false))] {
+            t.app.tick();
+            t.app.pick_setting(offline, off);
+            assert!(t.app.settings.offline);
+            assert!(
+                status(&t.app).contains("읽거나 쓰는 중"),
+                "{}",
+                status(&t.app)
+            );
+        }
+        go.send(()).unwrap();
+        done(&mut t.app);
+        settings_read(&mut t);
+        assert_eq!(config_text(&t), "offline_mode = true\n");
+        t.app.pick_setting(offline, None);
+        settings_read(&mut t);
+        assert!(!t.app.settings.offline);
+        assert_eq!(config_text(&t), "");
+    });
+}

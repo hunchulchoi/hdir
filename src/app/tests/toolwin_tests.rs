@@ -107,6 +107,7 @@ fn action(kind: Kind) -> Action {
         Kind::Monitor => Action::Monitor,
         Kind::DiskUsage => Action::DiskUsage,
         Kind::FailureLog => Action::FailureLog,
+        Kind::Settings => Action::Settings,
         Kind::Plugin => Action::Plugins,
     }
 }
@@ -121,6 +122,7 @@ fn loading(app: &App) -> bool {
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
         || app.faillog.as_ref().is_some_and(|p| p.loading())
+        || app.setting_win.as_ref().is_some_and(|p| p.loading())
         || app.plugin.as_ref().is_some_and(|p| p.busy())
 }
 
@@ -178,7 +180,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             press(&mut e.app, KeyCode::Enter);
             settle(&mut e.app);
         }
-        Kind::Monitor | Kind::Companion => return false,
+        Kind::Monitor | Kind::Companion | Kind::Settings => return false,
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
     true
@@ -197,7 +199,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Plugin => e.app.plugin.as_ref().is_some_and(|p| p.title().is_some()),
-        Kind::Monitor | Kind::Companion => false,
+        Kind::Monitor | Kind::Companion | Kind::Settings => false,
     }
 }
 
@@ -210,6 +212,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
         Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
+        Kind::Settings => app.setting_win.as_ref().unwrap().filter().to_string(),
         Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin => String::new(),
     }
 }
@@ -850,6 +853,7 @@ fn toolwin_table_the_hint_says_slash_filters() {
                 (Kind::Monitor, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Ports),
                 (Kind::FailureLog, MonitorTab::Processes),
+                (Kind::Settings, MonitorTab::Processes),
             ] {
                 for (w, h) in [(120, 40), (79, 30)] {
                     let mut e = env();
@@ -917,7 +921,7 @@ fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
                 // the git list's `inside` is read off the Korean hint
                 if matches!(
                     kind,
-                    Kind::Cron | Kind::Env | Kind::Companion | Kind::Monitor
+                    Kind::Cron | Kind::Env | Kind::Companion | Kind::Monitor | Kind::Settings
                 ) {
                     continue;
                 }
@@ -1019,7 +1023,8 @@ fn takes_the_terminal(app: &App) -> [bool; 4] {
 #[test]
 fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
     with_lang(Lang::Ko, || {
-        let cases: [(Kind, &str, KeyCode); 15] = [
+        let cases: [(Kind, &str, KeyCode); 16] = [
+            (Kind::Settings, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "confirm", KeyCode::Char('c')),
             (Kind::Docker, "filter", KeyCode::Char('/')),
@@ -1244,7 +1249,7 @@ fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
 }
 
 /// The windows with a filter, and what to type so that rows stay.
-const FILTERS: [(Kind, MonitorTab, &str); 7] = [
+const FILTERS: [(Kind, MonitorTab, &str); 8] = [
     (Kind::Docker, MonitorTab::Processes, "w"),
     (Kind::Services, MonitorTab::Processes, "s"),
     (Kind::Packages, MonitorTab::Processes, "w"),
@@ -1252,6 +1257,7 @@ const FILTERS: [(Kind, MonitorTab, &str); 7] = [
     (Kind::Monitor, MonitorTab::Ports, "1"),
     (Kind::Git, MonitorTab::Processes, "a"),
     (Kind::FailureLog, MonitorTab::Processes, "y"),
+    (Kind::Settings, MonitorTab::Processes, "o"),
 ];
 
 fn filtering(kind: Kind, tab: MonitorTab, text: &str) -> Env {

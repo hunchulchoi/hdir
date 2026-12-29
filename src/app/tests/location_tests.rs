@@ -95,15 +95,17 @@ fn the_leader_opens_the_list_for_the_active_panel() {
 fn the_f9_menu_and_the_palette_open_it_too() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(9));
-    // the third from the end: "open a shell here" and "reload" are below it
+    // the fourth from the end: "open a shell here", "reload" and the settings
+    // are below it
     press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Up);
     assert!(
         items(&app)
             .iter()
             .rev()
-            .nth(2)
+            .nth(3)
             .unwrap()
             .contains("드라이브·서버")
     );

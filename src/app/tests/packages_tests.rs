@@ -101,6 +101,7 @@ fn packages_one_tool_window_at_a_time() {
         Action::Git,
         Action::DiskUsage,
         Action::FailureLog,
+        Action::Settings,
     ] {
         app.panel_action(Action::Packages);
         if app.packages.is_none() {

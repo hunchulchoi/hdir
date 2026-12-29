@@ -79,6 +79,8 @@ impl App {
     /// changes but the warnings, which say so once, and the offline mode
     /// where a line of the file turns it on.
     pub(super) fn keep_settings(&mut self, why: config::Unread, offline: bool) {
+        self.settings.unread = matches!(why, config::Unread::Io(_));
+        self.read_setting_win();
         let note = match why {
             config::Unread::Io(e) => crate::tr!(
                 "config: config.toml 읽기 실패, 지금 설정을 그대로 씀: {e}",

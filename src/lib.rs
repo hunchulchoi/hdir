@@ -194,6 +194,9 @@ pub mod services_logs;
 pub mod services_run;
 pub mod services_view;
 pub mod session;
+pub mod setting_table;
+pub mod setting_text;
+pub mod setting_view;
 pub mod sftp;
 pub mod sftp_copy;
 #[cfg(test)]

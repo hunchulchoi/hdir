@@ -184,6 +184,9 @@ pub enum Action {
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
+    /// The settings window (again: close it). No default key: the leader menu
+    /// `\ z o` or the palette.
+    Settings,
     /// The plugins of the config folder in a tool window (again: close it):
     /// a list, then the table of one. Local folder only. No default key: the
     /// leader menu `\ x +` or the palette.
