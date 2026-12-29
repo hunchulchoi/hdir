@@ -603,6 +603,7 @@ fn help_lists_the_other_screens_menus() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         app.open_help();
+        press(&mut app, KeyCode::Tab);
         let lines = app.screen.as_ref().unwrap().lines.join("\n");
         for title in [
             "검색 결과",
@@ -612,12 +613,10 @@ fn help_lists_the_other_screens_menus() {
             "즐겨찾기",
             "별칭",
         ] {
-            assert!(
-                lines.contains(&format!("\\ {title}")) || lines.contains(title),
-                "{title}"
-            );
+            assert!(lines.contains(&format!("[{title}]")), "{title}");
         }
-        assert!(lines.contains("리더 키 메뉴: Docker"), "{lines}");
+        assert!(lines.contains("[Docker]"), "{lines}");
+        let lines = page_text(&app);
         for plain in [
             "F키 대신",
             "패널·도구 창 공통",

@@ -117,45 +117,71 @@ impl App {
 
     /// The help box: a searchable modal over the current screen.
     pub(super) fn open_help_box(&mut self, kind: Page) {
-        let (title, sections) = self.page_tables(kind);
+        let (title, sets) = self.page_tables(kind);
         self.status = None;
         self.invalidate_probe();
-        let mut page = TextScreen::table(title, sections, String::new(), true);
+        let mut page = TextScreen::help(title, sets);
         page.page_kind = kind;
         self.screen = Some(page);
     }
 
-    /// The title and tables of a page of kind `kind`, from the settings in
-    /// force.
+    /// All of the help, whichever tab it is under.
     #[cfg(test)]
     pub(super) fn page_tables_for_tests(&self) -> Vec<help_table::Section> {
+        let sets = self.help_sets_for_tests().into_iter();
+        sets.flat_map(|s| s.sections).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn help_sets_for_tests(&self) -> Vec<screen::Set> {
         self.page_tables(Page::Help).1
     }
 
-    fn page_tables(&self, kind: Page) -> (&'static str, Vec<help_table::Section>) {
+    /// The plain keys, and those of the leader key where there is one: the
+    /// two tabs of the help box.
+    fn help_sets(
+        &self,
+        mut keys: Vec<help_table::Section>,
+        leader: Vec<help_table::Section>,
+    ) -> Vec<screen::Set> {
+        keys.extend(self.hangul_help());
+        let mut sets = vec![(crate::i18n::t("일반 단축키", "Keys").to_string(), keys)];
+        let lead = self.settings.leader.keys.first();
+        if let Some(lead) = lead.filter(|_| !leader.is_empty()) {
+            sets.push((crate::tr!("{lead} 단축키", "{lead} keys"), leader));
+        }
+        let set = |(name, mut sections): (String, Vec<_>)| {
+            screen::explain_dim(&mut sections);
+            screen::Set { name, sections }
+        };
+        sets.into_iter().map(set).collect()
+    }
+
+    /// The title and tables of a page of kind `kind`, from the settings in
+    /// force.
+    fn page_tables(&self, kind: Page) -> (&'static str, Vec<screen::Set>) {
         match kind {
             Page::Text => ("", Vec::new()),
             Page::Help => {
                 let off =
                     |ctx, action| ctx == Context::Panel && self.why_not(ctx, action).is_some();
-                let mut sections =
+                let keys =
                     screen::help_sections_off(&self.settings.keymap, &self.settings.leader, &off);
-                self.add_leader_help(&mut sections, Context::Panel);
-                sections.extend(crate::leader::help_other_sections(
+                let mut leader = self.leader_help(Context::Panel);
+                leader.extend(crate::leader::help_other_sections(
                     &self.settings.leader,
                     &|ctx, cmd| self.why_not_cmd(ctx, cmd).is_some(),
                 ));
-                screen::explain_dim(&mut sections);
-                (crate::i18n::t("도움말", "Help"), sections)
+                (
+                    crate::i18n::t("도움말", "Help"),
+                    self.help_sets(keys, leader),
+                )
             }
             Page::ViewerHelp => {
-                let mut leader = Vec::new();
-                self.add_leader_help(&mut leader, Context::Viewer);
                 let off = |ctx, action| self.why_not(ctx, action).is_some();
-                let mut sections =
-                    screen::viewer_help_sections(&self.settings.keymap, leader, &off);
-                screen::explain_dim(&mut sections);
-                (crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sections)
+                let keys = screen::viewer_help_sections(&self.settings.keymap, &off);
+                let sets = self.help_sets(keys, self.leader_help(Context::Viewer));
+                (crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), sets)
             }
             Page::KeySettings { file_exists } => {
                 let path = self.config_dir.as_deref().map(config::config_file);
@@ -167,7 +193,9 @@ impl App {
                     &self.settings.keymap,
                     &self.settings.leader,
                 );
-                (crate::i18n::t("키 설정", "Key settings"), sections)
+                let name = String::new();
+                let set = screen::Set { name, sections };
+                (crate::i18n::t("키 설정", "Key settings"), vec![set])
             }
         }
     }
@@ -184,10 +212,11 @@ impl App {
         let file_exists =
             !self.config_hangs() && path.as_deref().is_some_and(std::path::Path::is_file);
         let kind = Page::KeySettings { file_exists };
-        let (title, sections) = self.page_tables(kind);
+        let (title, sets) = self.page_tables(kind);
+        let sections = sets.into_iter().flat_map(|s| s.sections).collect();
         self.status = None;
         self.invalidate_probe();
-        let mut page = TextScreen::table(title, sections, self.close_hint(), false);
+        let mut page = TextScreen::table(title, sections, self.close_hint());
         page.page_kind = kind;
         self.screen = Some(page);
     }
@@ -204,8 +233,8 @@ impl App {
                 if !page.is_modal() {
                     page.footer = hint;
                 }
-                if let Some((title, sections)) = tables {
-                    page.renew(title, sections);
+                if let Some((title, sets)) = tables {
+                    page.renew(title, sets);
                 }
             }
         }
