@@ -19,6 +19,12 @@ use crate::{startup, term};
 pub const PLACE_VAR: &str = "HDIR_RESTART_PLACE";
 /// Tells the new process which version was updated (HDIR-508).
 pub const FROM_VAR: &str = "HDIR_UPDATED_FROM";
+
+/// `sshd` on Windows tells a program without a terminal what its handles are
+/// (asynchronous pipes) in this variable, and everything below that program
+/// inherits it. An `ssh.exe` that hdir starts would take hdir's pipes for such
+/// ones and never answer.
+pub const FD_STATE: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
 /// A longer value is not ours.
 const PLACE_MAX: usize = 64 * 1024;
 /// How long the folder of the new process may take to answer.
@@ -197,14 +203,20 @@ pub struct Began {
 /// handed things out of the environment, so that no program hdir starts gets
 /// them. To be called before any thread.
 pub fn begin() -> Began {
-    let take = |name| {
+    began(&mut |name| {
         let var = std::env::var_os(name);
         if var.is_some() {
-            // SAFETY: no other thread is running yet (see above).
+            // SAFETY: no other thread is running yet (see above); on Windows,
+            // where `hand_over` may have left one, this is safe with threads.
             unsafe { std::env::remove_var(name) };
         }
         var
-    };
+    })
+}
+
+/// `take` gives a variable and removes it.
+fn began(take: &mut dyn FnMut(&str) -> Option<OsString>) -> Began {
+    let _ = take(FD_STATE);
     Began {
         argv0: std::env::args_os().next().unwrap_or_default(),
         dir: std::env::current_dir().unwrap_or_default(),
@@ -581,6 +593,20 @@ mod tests {
         assert_eq!(code, 1);
         let written = std::fs::read_to_string(t.path().join("cwd file")).unwrap();
         assert!(crate::platform::same_dir(Path::new(&written), &here));
+    }
+
+    #[test]
+    fn what_was_for_hdir_alone_is_not_handed_on() {
+        let mut taken = Vec::new();
+        let began = began(&mut |name| {
+            taken.push(name.to_string());
+            (name == FROM_VAR).then(|| "0.1.50".into())
+        });
+        taken.sort();
+        let mut want = [PLACE_VAR, FROM_VAR, FD_STATE];
+        want.sort();
+        assert_eq!(taken, want);
+        assert_eq!(began.from, Some(Version(0, 1, 50)));
     }
 
     #[test]
