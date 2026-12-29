@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl Upload {
+    /// Lets a save that waits begin.
+    fn go_on(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            // (nobody listens where nothing had changed)
+            let _ = hold.send(());
+        }
+    }
+}
+
 impl App {
     /// On a worker: hash the edited copy and, if the content changed, upload
     /// it. The temp dir goes away after a successful upload (or no change)
@@ -38,11 +48,14 @@ impl App {
             let (result, unchanged) = match changed {
                 Ok(false) => (Ok(()), true),
                 Ok(true) => {
-                    // (nothing is ever sent: this ends when `hold` is dropped)
-                    if let Some(held) = held {
-                        let _: Result<(), _> = held.recv();
-                    }
-                    (up(&s2, &l2, &r2, &remote_st), false)
+                    // dropped without a word: hdir breaks down, and a save
+                    // begun now would be cut off in the middle
+                    let go = held.is_none_or(|held| held.recv().is_ok());
+                    let done = match go {
+                        true => up(&s2, &l2, &r2, &remote_st),
+                        false => Err(crate::i18n::t("업로드 중단됨", "Upload aborted").into()),
+                    };
+                    (done, false)
                 }
                 Err(e) => (
                     Err(crate::tr!(
@@ -90,9 +103,9 @@ impl App {
             && machine(host, *port) == machine(&t.host, t.port)
     }
 
-    /// Whether the last edit that came back waits for the job that runs.
+    /// Whether an edit that came back waits for the job that runs.
     pub(super) fn save_waits(&self) -> bool {
-        self.uploads.last().is_some_and(|u| u.hold.is_some())
+        self.uploads.iter().any(|u| u.hold.is_some())
     }
 
     /// The edit from here that is being written on the computer of `at`, into
@@ -134,7 +147,7 @@ impl App {
         for i in 0..self.uploads.len() {
             let u = &self.uploads[i];
             if u.hold.is_some() && !self.job_reads(&u.session, &u.remote) {
-                self.uploads[i].hold = None;
+                self.uploads[i].go_on();
             }
         }
         let mut done = Vec::new();
@@ -266,7 +279,7 @@ impl App {
         let mut deadline = Instant::now() + timeout;
         // (the job is over, or it ends with hdir: a copy cut short is not used)
         for u in &mut self.uploads {
-            u.hold = None;
+            u.go_on();
         }
         while self.has_uploads() {
             deadline = until().map_or(deadline, |by| deadline.min(by));

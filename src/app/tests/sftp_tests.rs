@@ -640,6 +640,8 @@ fn sftp_save_waits_for_the_copy_that_reads_the_file() {
         let name = edited.rsplit('/').next().unwrap();
         let told = format!("저장 기다림: {name} (도는 작업이 끝나면 올림)");
         assert_eq!(app.status.as_deref(), Some(told.as_str()));
+        // the line that tells how far the copy is says it as well
+        assert_eq!(app.with_queue_note("x".into()), "x · 저장 기다림");
         for _ in 0..100 {
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
@@ -650,7 +652,29 @@ fn sftp_save_waits_for_the_copy_that_reads_the_file() {
         stop_job(&mut app);
         super::ssh_panels::wait_uploads(&mut app);
         assert_eq!(fs.file(&there), Some(b"mine".to_vec()), "{copied}");
+        assert!(!app.with_queue_note("x".into()).contains("저장"));
     }
+}
+
+/// hdir breaks down while a save waits: what is on the server stays whole,
+/// and the edited copy is kept.
+#[cfg(unix)]
+#[test]
+fn sftp_save_that_waits_is_not_begun_when_hdir_breaks_down() {
+    let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "only.txt", Some("mine"));
+    app.run_here(Some(editor), |f| Ok(f()));
+    // as the unwinding does
+    let mut save = app.uploads.pop().unwrap();
+    save.hold = None;
+    let done = save.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(done.result.is_err());
+    assert_eq!(fs.file("/srv/only.txt"), Some(b"plain".to_vec()));
+    let kept = done.kept.unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"mine");
+    // (only what is empty by then)
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::remove_dir(kept.parent().unwrap()).unwrap();
+    stop_job(&mut app);
 }
 
 #[cfg(unix)]
@@ -685,6 +709,9 @@ fn sftp_quitting_does_not_lose_a_save_that_waits() {
     let (_t, mut app, fs, editor) = copying_while_editing("only.txt", "only.txt", Some("mine"));
     app.run_here(Some(editor), |f| Ok(f()));
     let mut out = Vec::new();
+    // (the order of `startup::finish`: the copy is stopped first)
+    app.quit_jobs(Duration::from_secs(30), &mut out);
+    assert!(app.job.as_ref().is_none_or(|j| j.handle.is_finished()));
     assert!(app.quit_uploads(Duration::from_secs(30), &mut || None, &mut out));
     assert_eq!(fs.file("/srv/only.txt"), Some(b"mine".to_vec()));
 }

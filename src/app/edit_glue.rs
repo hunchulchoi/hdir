@@ -389,7 +389,7 @@ impl App {
                 crate::tr!("변경 확인 중…: {name}", "Checking changes…: {name}"),
             );
             self.start_upload(ctx, name.clone(), edited, editor_status);
-            if self.save_waits() {
+            if self.uploads.last().is_some_and(|u| u.hold.is_some()) {
                 status = crate::tr!(
                     "저장 기다림: {name} (도는 작업이 끝나면 올림)",
                     "Save waits: {name} (uploaded once the running job is over)"
