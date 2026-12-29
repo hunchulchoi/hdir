@@ -584,6 +584,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_in_another_folder_is_started_or_else_this_one() {
+        let t = tempfile::tempdir().unwrap();
+        let program = |name: &str| {
+            let path = t.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let (old, new) = (program("old hdir.exe"), program("새 hdir.exe"));
+        let began = Began {
+            exe: Some(old.clone()),
+            ..Began::default()
+        };
+        let wanted = Wanted {
+            place: None,
+            active_dir: None,
+            cwd_file: None,
+            program: Some(new.clone()),
+            from: None,
+        };
+        assert_eq!(began.again(&wanted).unwrap().program, new);
+        // gone since the app looked: there must be an hdir after this one
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(began.again(&wanted).unwrap().program, old);
+    }
+
+    #[test]
     fn a_restarted_hdir_has_no_start_screen() {
         let t = tempfile::tempdir().unwrap();
         for place in [None, Some(saved())] {

@@ -38,12 +38,17 @@ pub enum Kind {
     /// A permission or owner change, or a link being made.
     Perm,
     Checksum,
+    /// A new version of hdir is fetched.
+    Update,
 }
 
 impl Kind {
     /// Runs beside the queue: no number, and no "from → to".
     pub fn beside(self) -> bool {
-        matches!(self, Kind::Archive | Kind::Perm | Kind::Checksum)
+        matches!(
+            self,
+            Kind::Archive | Kind::Perm | Kind::Checksum | Kind::Update
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -58,6 +63,7 @@ impl Kind {
             Kind::Archive => t("압축", "Archive"),
             Kind::Perm => t("권한·링크", "Perm/link"),
             Kind::Checksum => t("체크섬", "Checksum"),
+            Kind::Update => t("새 버전", "Update"),
         }
     }
 }

@@ -15,6 +15,9 @@ mod offline_offer;
 #[path = "go_on_tests.rs"]
 mod go_on;
 
+#[path = "new_copy_tests.rs"]
+mod new_copy;
+
 /// (a real one could be on the computer that runs the tests)
 const BREW: &str = "/opt/no homebrew/Cellar/hdir/0.1.1/bin/hdir";
 const PLAIN: &str = "/usr/local/bin/hdir";

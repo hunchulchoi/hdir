@@ -453,7 +453,8 @@ impl App {
                 // what is allowed to run must have been read whole
                 PendingAction::RunAlias { .. }
                 | PendingAction::PluginRun { .. }
-                | PendingAction::PluginAct(_) => true,
+                | PendingAction::PluginAct(_)
+                | PendingAction::Update(_) => true,
                 PendingAction::NewVersion(new) => new.runs(),
                 _ => false,
             }
@@ -1121,12 +1122,8 @@ impl App {
             (PendingAction::CancelAllQuit { .. }, _) => self.pump_queue(),
             (PendingAction::EndShell, DialogResult::Chosen(0)) => self.end_shell(),
             (PendingAction::EndShell, _) => {}
-            (PendingAction::Update(job), DialogResult::Confirmed) => {
-                if self.jobs_run() {
-                    self.refuse_update();
-                } else {
-                    self.pending_update = Some(job);
-                }
+            (PendingAction::Update(way), DialogResult::Confirmed | DialogResult::Chosen(0)) => {
+                self.start_update(way);
             }
             (PendingAction::NewVersion(new), result) => self.answer_new_version(new, &result),
             (PendingAction::OfflineMode(_), result) => self.answer_offline_mode(&result),

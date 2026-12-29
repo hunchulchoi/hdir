@@ -262,7 +262,7 @@ pub enum PendingAction {
         items: Vec<crate::cleanup::Candidate>,
     },
     /// Run the commands that install a newer hdir.
-    Update(update_glue::UpdateJob),
+    Update(update_glue::Way),
     /// The window that tells of a new version by itself: the commands (none
     /// where they cannot run from here), later, or never.
     NewVersion(update_glue::NewVersion),
@@ -2401,6 +2401,8 @@ pub struct App {
     /// being opened there is in (reading at once would cancel that).
     perm_reload: [bool; 2],
     checksum: Option<ChecksumJob>,
+    /// A new version of hdir is fetched.
+    new_copy: Option<new_copy_glue::NewCopyJob>,
     /// Finished checksums waiting for the panels to be free, oldest first.
     pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
@@ -3108,6 +3110,7 @@ impl App {
             finish_by: None,
             perm_reload: [false; 2],
             checksum: None,
+            new_copy: None,
             pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
             // the caller gives it (`startup::UserDirs`): a test never makes
@@ -3686,6 +3689,7 @@ mod location_glue;
 mod menu_glue;
 mod monitor_glue;
 mod mouse_glue;
+mod new_copy_glue;
 mod new_name_glue;
 mod offline_offer_glue;
 mod open_glue;

@@ -19,12 +19,20 @@ pub struct UpdateJob {
 /// The version there after the commands, and what keeps hdir from a restart.
 type Installation = (Option<Version>, Option<&'static str>);
 
+/// How hdir gets a newer version by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    Commands(UpdateJob),
+    /// The zip, into the Downloads folder.
+    Download(crate::portable::NewCopy),
+}
+
 /// What the window about a new version was made for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewVersion {
     version: Version,
-    /// The first button, where the commands can run from here.
-    job: Option<UpdateJob>,
+    /// The first button, where it can be done from here.
+    job: Option<Way>,
     pub(super) guard: Unasked,
 }
 
@@ -90,9 +98,9 @@ enum Claim {
 /// What there is to say about a newer version and how to get it.
 struct Offer {
     lines: Vec<String>,
-    /// Which of them are commands.
+    /// Which of them are commands, or the folder.
     commands: std::ops::Range<usize>,
-    job: Option<UpdateJob>,
+    job: Option<Way>,
 }
 
 /// So long without a key or the mouse, and the window about a new version
@@ -119,8 +127,10 @@ pub(super) struct Updates {
     pub(super) idle_wait: Duration,
     /// The person asked for an update, after this many key presses.
     pub(super) asked: Option<u64>,
-    /// The commands ran: this one waits for a restart.
+    /// The commands ran, or the zip is unpacked: this one waits for a restart.
     pub(super) installed: Option<go_on_glue::NewProgram>,
+    /// The Downloads folder, where a newer version can be unpacked.
+    downloads: Option<PathBuf>,
 }
 
 fn check_failed_msg() -> String {
@@ -168,6 +178,7 @@ impl App {
             idle_wait: IDLE,
             asked: None,
             installed: None,
+            downloads: None,
         }));
     }
 
@@ -222,6 +233,9 @@ impl App {
             return;
         }
         u.env.system.stop();
+        if let Some(new) = &self.new_copy {
+            new.reins.cancel.store(true, Ordering::Relaxed);
+        }
         u.rx = None;
         u.asked = None;
         if matches!(
@@ -323,6 +337,7 @@ impl App {
         if report.newer.is_some() {
             u.known = report.newer;
             u.program = report.program;
+            u.downloads = report.downloads;
         } else if report.ok && !report.skipped {
             u.known = None;
         }
@@ -529,11 +544,7 @@ impl App {
         let way = self.update_way();
         match (button, job) {
             (0, Some(job)) => {
-                if self.jobs_run() {
-                    self.refuse_update();
-                } else {
-                    self.pending_update = Some(job);
-                }
+                self.start_update(job);
             }
             (2, _) => {
                 self.hush(version, u64::MAX);
@@ -549,6 +560,17 @@ impl App {
                     "You will be reminded tomorrow ({way}: update now)"
                 ));
             }
+        }
+    }
+
+    /// The person said yes to it.
+    pub(super) fn start_update(&mut self, way: Way) {
+        if self.jobs_run() {
+            return self.refuse_update();
+        }
+        match way {
+            Way::Commands(job) => self.pending_update = Some(job),
+            Way::Download(copy) => self.start_new_copy(copy),
         }
     }
 
@@ -582,17 +604,20 @@ impl App {
         if self.status.is_some() || self.splash.is_some() || self.leader.is_some() || !self.calm() {
             return false;
         }
-        self.status = Some(match how {
-            Installed::Other | Installed::Dev => crate::tr!(
+        let by_hand = (self.update.as_ref())
+            .is_none_or(|u| u.env.plan(how, v, u.downloads.as_deref()) == Plan::Page);
+        self.status = Some(if by_hand {
+            crate::tr!(
                 "새 버전 {v}: {}",
                 "New version {v}: {}",
                 crate::update::RELEASES_URL
-            ),
-            _ => crate::tr!(
+            )
+        } else {
+            crate::tr!(
                 "새 버전 {v} ({}: 업데이트)",
                 "New version {v} ({}: update)",
                 self.update_way()
-            ),
+            )
         });
         if let Some(u) = self.update.as_mut() {
             u.noticed = Some(v);
@@ -670,27 +695,28 @@ impl App {
             self.hush(version, self.unix_now().saturating_add(LATER_SECS));
         }
         let title = crate::i18n::t("업데이트", "Update hdir");
-        let Some(job) = offer.job else {
-            self.dialog = Some((
-                Dialog::confirm(title, offer.lines).wrapped(),
-                PendingAction::Notice,
-            ));
-            return;
-        };
-        self.dialog = Some((
-            Dialog::confirm(title, offer.lines).wrapped(),
-            PendingAction::Update(job),
-        ));
+        let commands = Dialog::confirm(title, offer.lines.clone()).wrapped();
+        self.dialog = Some(match offer.job {
+            None => (commands, PendingAction::Notice),
+            Some(way @ Way::Commands(_)) => (commands, PendingAction::Update(way)),
+            Some(way @ Way::Download(_)) => {
+                let t = crate::i18n::t;
+                let options = [t("받기(y)", "Yes"), t("취소(n)", "No")].map(String::from);
+                let ask = Dialog::choice_with_default(title, offer.lines, options.to_vec(), 1)
+                    .exact_lines(offer.commands.collect());
+                (ask, PendingAction::Update(way))
+            }
+        });
     }
 
     fn update_offer(&self, version: Version, how: Installed) -> Option<Offer> {
         let u = self.update.as_ref()?;
-        let (current, windows, root) = (u.env.current, u.env.windows, u.env.root);
+        let (current, windows) = (u.env.current, u.env.windows);
         let mut lines = vec![crate::tr!(
             "새 버전 {version} (지금 {current})",
             "New version {version} (now {current})"
         )];
-        let commands = match crate::update::plan(how, version, windows, root) {
+        let commands = match u.env.plan(how, version, u.downloads.as_deref()) {
             Plan::Run(commands) => commands,
             Plan::AfterQuit(commands) => {
                 // Windows does not replace a program that runs, and these
@@ -724,14 +750,36 @@ impl App {
                     job: None,
                 });
             }
-            Plan::Page => {
+            Plan::Download(copy) => {
                 lines.push(
+                    crate::i18n::t(
+                        "zip을 받아 sha256을 확인하고 이 폴더에 풉니다 (지금 쓰는 폴더는 그대로 둠):",
+                        "The zip is fetched, its sha256 compared, and it is unpacked into this folder (the one in use stays):",
+                    )
+                    .into(),
+                );
+                let first = lines.len();
+                lines.push(crate::platform::shown(&copy.folder()).to_string());
+                return Some(Offer {
+                    commands: first..lines.len(),
+                    lines,
+                    job: Some(Way::Download(copy)),
+                });
+            }
+            Plan::Page => {
+                let no_folder = how == Installed::Other && u.env.downloads.is_some();
+                let text = if no_folder {
+                    crate::i18n::t(
+                        "다운로드 폴더를 찾을 수 없음. 여기서 받으세요:",
+                        "There is no Downloads folder. Get it from:",
+                    )
+                } else {
                     crate::i18n::t(
                         "설치 방법을 알 수 없음. 여기서 받으세요:",
                         "Unknown installation. Get it from:",
                     )
-                    .into(),
-                );
+                };
+                lines.push(text.into());
                 lines.push(crate::update::RELEASES_URL.into());
                 return Some(Offer {
                     commands: 0..0,
@@ -752,13 +800,13 @@ impl App {
         Some(Offer {
             commands: first..lines.len(),
             lines,
-            job: Some(UpdateJob {
+            job: Some(Way::Commands(UpdateJob {
                 version,
                 // without a path there is nothing to check the result with:
                 // the installation is unknown then, and has no commands anyway
                 program: u.program.clone()?,
                 commands,
-            }),
+            })),
         })
     }
 
@@ -838,7 +886,11 @@ impl App {
             Ok(Ok((installed, stay))) => match installed {
                 Some(v) if v >= job.version => {
                     let path = job.program.clone();
-                    let new = go_on_glue::NewProgram { version: v, path };
+                    let new = go_on_glue::NewProgram {
+                        version: v,
+                        path,
+                        folder: None,
+                    };
                     return self.go_on_with(new, stay);
                 }
                 Some(_) => crate::tr!(
