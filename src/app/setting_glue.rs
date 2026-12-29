@@ -12,7 +12,7 @@ use toml::Value;
 
 impl App {
     /// The window over the panels, or close it.
-    pub(super) fn toggle_settings(&mut self) {
+    pub(crate) fn toggle_settings(&mut self) {
         if self.tool_toggles(Kind::Settings) {
             return;
         }
@@ -86,7 +86,9 @@ impl App {
             );
             return Some(why.into());
         }
-        (pane.loading() || pane.report().is_none())
+        // (the offline mode is saved past the window: until then the window
+        // does not show what was picked)
+        (pane.loading() || pane.report().is_none() || self.offline_mode_saving())
             .then(|| t("설정 파일을 읽거나 쓰는 중", "The config file is in use").into())
     }
 
@@ -197,7 +199,7 @@ impl App {
     }
 
     /// `value` was picked for `key`; `None`: the default.
-    pub(super) fn pick_setting(&mut self, key: Key, value: Option<Value>) {
+    pub(crate) fn pick_setting(&mut self, key: Key, value: Option<Value>) {
         // (the window may have been read again under the list)
         if let Some(why) = self.no_setting_change() {
             self.status = Some(why);
@@ -227,15 +229,29 @@ impl App {
             shown: state.raw,
             value,
         };
-        if self.work_on_settings(Some(change)) {
-            self.status = Some(t("저장 중…", "Saving…").into());
-        }
+        self.status = Some(if self.work_on_settings(Some(change)) {
+            t("저장 중…", "Saving…").into()
+        } else {
+            t(
+                "저장하지 않음: 설정 폴더가 답하지 않음",
+                "Not saved: the config folder does not answer",
+            )
+            .into()
+        });
     }
 
     /// The window goes; what it is saving is still followed.
     pub(super) fn leave_setting_win(&mut self) {
         let pane = self.setting_win.take();
         self.setting_left.extend(pane.filter(|p| p.saving()));
+    }
+
+    /// Why a change could not be written, where nothing told so yet: for the
+    /// end of the program.
+    pub(crate) fn setting_unsaved(&mut self) -> Option<String> {
+        let panes = self.setting_left.iter_mut().chain(&mut self.setting_win);
+        let changes = panes.filter_map(|p| p.tick()?.change);
+        changes.filter_map(|(_, saved)| saved.err()).last()
     }
 
     fn setting_done(&mut self, done: Option<setting_view::Done>) {

@@ -88,6 +88,8 @@ pub struct SettingsPane {
     writes: bool,
     /// Read again once the worker is done.
     stale: bool,
+    /// No worker for this window: too many hang.
+    blocked: bool,
     told_slow: bool,
     threads: Arc<AtomicUsize>,
     pub full: bool,
@@ -112,6 +114,7 @@ impl SettingsPane {
             rx: None,
             writes: false,
             stale: false,
+            blocked: false,
             told_slow: false,
             threads,
             full: false,
@@ -130,6 +133,10 @@ impl SettingsPane {
     }
 
     fn slow(&self, now: Instant) -> bool {
+        self.blocked || self.hangs(now)
+    }
+
+    fn hangs(&self, now: Instant) -> bool {
         self.rx
             .as_ref()
             .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= SLOW_AFTER)
@@ -152,8 +159,10 @@ impl SettingsPane {
         now: Instant,
     ) -> Option<impl FnOnce() + Send + 'static> {
         let dir = self.dir.clone()?;
-        let hangs = self.slow(now) && !self.writes && change.is_none();
-        if (self.rx.is_some() && !hangs) || self.threads.load(Ordering::SeqCst) >= MAX_THREADS {
+        let hangs = self.hangs(now) && !self.writes && change.is_none();
+        let full = self.threads.load(Ordering::SeqCst) >= MAX_THREADS;
+        self.blocked = full && self.rx.is_none();
+        if (self.rx.is_some() && !hangs) || full {
             self.stale |= change.is_none();
             return None;
         }
@@ -606,3 +615,7 @@ pub fn render(
     lines.push(Line::styled(fit_width(&foot, w), bar));
     frame.render_widget(Paragraph::new(lines), inner);
 }
+
+#[cfg(test)]
+#[path = "setting_view_tests.rs"]
+mod tests;

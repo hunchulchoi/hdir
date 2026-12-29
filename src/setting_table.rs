@@ -166,7 +166,7 @@ pub const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Theme,
                 when: When::Now,
-                now: |s| text(&s.config.theme.classic),
+                now: |s| text(&s.classic.name),
             },
             Row {
                 key: Key::of("theme", "dev"),
@@ -177,7 +177,7 @@ pub const GROUPS: &[Group] = &[
                 ),
                 kind: Kind::Theme,
                 when: When::Now,
-                now: |s| text(&s.config.theme.dev),
+                now: |s| text(&s.dev.name),
             },
             Row {
                 key: Key::top("icons"),

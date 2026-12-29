@@ -570,3 +570,40 @@ fn the_settings_window_ends_an_offline_mode_that_was_not_saved() {
         assert_eq!(config_text(&t), "");
     });
 }
+
+/// On is not saved yet, and the window does not show it: nothing else can be
+/// picked before that, and Space held adds no threads.
+#[test]
+fn the_settings_window_waits_until_the_offline_mode_is_saved() {
+    with_lang(Lang::Ko, || {
+        let mut t = without_net("");
+        done(&mut t.app);
+        t.app.panel_action(Action::Settings);
+        settings_read(&mut t);
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        t.app.write_answer(move || {
+            let _ = held.recv();
+        });
+        let offline = crate::setting_text::Key::top("offline_mode");
+        t.app
+            .pick_setting(offline, Some(toml::Value::Boolean(true)));
+        for off in [None, Some(toml::Value::Boolean(false))] {
+            t.app.tick();
+            t.app.pick_setting(offline, off);
+            assert!(t.app.settings.offline);
+            assert!(
+                status(&t.app).contains("읽거나 쓰는 중"),
+                "{}",
+                status(&t.app)
+            );
+        }
+        go.send(()).unwrap();
+        done(&mut t.app);
+        settings_read(&mut t);
+        assert_eq!(config_text(&t), "offline_mode = true\n");
+        t.app.pick_setting(offline, None);
+        settings_read(&mut t);
+        assert!(!t.app.settings.offline);
+        assert_eq!(config_text(&t), "");
+    });
+}

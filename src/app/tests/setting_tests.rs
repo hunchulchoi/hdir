@@ -370,6 +370,20 @@ fn settings_window_a_theme_is_seen_at_once() {
     });
 }
 
+/// What is in the file is wrong, not what hdir goes by.
+#[test]
+fn settings_window_a_theme_that_is_not_there_is_wrong_and_no_more() {
+    with_lang(Lang::Ko, || {
+        let mut e = env(Some("[theme]\nclassic = \"gone\"\n"));
+        e.on("theme.classic");
+        let text = draw_text(&mut e.app, 200, 40);
+        assert!(text.contains("mdir (잘못된 값)"), "{text}");
+        assert!(!text.contains("지금은"), "{text}");
+        e.choose("mdir");
+        assert_eq!(e.file(), "[theme]\nclassic = \"mdir\"\n");
+    });
+}
+
 #[test]
 fn settings_window_never_shows_what_a_command_says() {
     with_lang(Lang::Ko, || {
@@ -444,9 +458,10 @@ fn settings_window_opens_by_the_leader_and_the_menu_and_e_edits() {
     });
 }
 
-/// The letters work with the Korean input on; the filter takes Hangul as text.
+/// With the Korean input on a letter does nothing and says so, as in the other
+/// windows; the filter takes Hangul as text.
 #[test]
-fn settings_window_takes_hangul_for_its_keys_but_not_in_the_filter() {
+fn settings_window_tells_of_the_korean_input_but_not_in_the_filter() {
     with_lang(Lang::Ko, || {
         let mut e = env(None);
         press(&mut e.app, KeyCode::Char('/'));
@@ -458,10 +473,7 @@ fn settings_window_takes_hangul_for_its_keys_but_not_in_the_filter() {
         // (the t key)
         press(&mut e.app, KeyCode::Char('ㅅ'));
         settle(&mut e.app);
-        let told = e.app.hangul_notice.is_some();
-        assert!(
-            told || e.file() == "mouse = false\n",
-            "neither did nor said"
-        );
+        assert!(e.app.hangul_notice.is_some());
+        assert_eq!(e.file(), "");
     });
 }

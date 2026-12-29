@@ -186,6 +186,11 @@ impl App {
         true
     }
 
+    /// It is being written, or nobody has looked how that went.
+    pub(crate) fn offline_mode_saving(&self) -> bool {
+        self.offline_offer.saved.is_some()
+    }
+
     /// Why the offline mode could not be written, where nothing told so yet:
     /// for the end of the program, after [`Self::flush_offline_mode`].
     pub(crate) fn offline_mode_unsaved(&mut self) -> Option<String> {

@@ -311,6 +311,7 @@ impl App {
         match part {
             Part::Settings(s) => {
                 self.start.settings = false;
+                self.settings.unread = s.unread;
                 self.start.late_restore = Some(s.restore);
                 // what counts at once: whether folders may be recorded,
                 // zoxide run, and the internet asked

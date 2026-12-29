@@ -405,19 +405,28 @@ fn aliases(q: &mut Quit) {
     }
 }
 
-/// The answer to the question about the offline mode.
+/// The answer to the question about the offline mode, and what was picked in
+/// the settings window.
 fn settings(q: &mut Quit) {
     // (a wait of no use is not counted among those of the config folder)
     if !q.app.offline_mode_written() {
         let wait = q.config_wait(WRITE_WAIT);
         if !q.app.flush_offline_mode(wait) {
             q.said = true;
+            let offline = q.app.offline_mode_saving();
             say!(
                 "hdir: {}",
-                crate::tr!(
-                    "오프라인 모드 설정이 저장되지 않았을 수 있음",
-                    "the offline mode may not have been saved"
-                )
+                if offline {
+                    crate::i18n::t(
+                        "오프라인 모드 설정이 저장되지 않았을 수 있음",
+                        "the offline mode may not have been saved",
+                    )
+                } else {
+                    crate::i18n::t(
+                        "바꾼 설정이 저장되지 않았을 수 있음",
+                        "the changed setting may not have been saved",
+                    )
+                }
             );
             return;
         }
@@ -430,6 +439,17 @@ fn settings(q: &mut Quit) {
             crate::tr!(
                 "오프라인 모드 저장 실패: {why}",
                 "the offline mode was not saved: {why}"
+            )
+        );
+    }
+    if let Some(why) = q.app.setting_unsaved() {
+        let why = crate::search_view::clean(&why);
+        q.said = true;
+        say!(
+            "hdir: {}",
+            crate::tr!(
+                "바꾼 설정 저장 실패: {why}",
+                "the changed setting was not saved: {why}"
             )
         );
     }
@@ -1128,6 +1148,43 @@ mod tests {
             run_steps(&mut q, &[step]);
             assert!(q.ok);
             assert_eq!(q.said, told, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_end_waits_for_a_changed_setting_and_says_that_it_was_not_saved() {
+        let t = tempfile::tempdir().unwrap();
+        for (text, told) in [("[ui\n", true), ("# mine\n", false)] {
+            let cfg = tempfile::tempdir().unwrap();
+            let file = cfg.path().join("config.toml");
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            app.toggle_settings();
+            let until = Instant::now() + Duration::from_secs(30);
+            while app.setting_win.as_ref().is_some_and(|p| p.loading()) {
+                assert!(Instant::now() < until);
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::fs::write(&file, text).unwrap();
+            let mouse = crate::setting_text::Key::top("mouse");
+            app.pick_setting(mouse, Some(toml::Value::Boolean(false)));
+            let mut q = Quit {
+                app: &mut app,
+                cwd_file: None,
+                result: Ok(()),
+                stopped: &|| false,
+                by: None,
+                ok: true,
+                saves: None,
+                fav_failed: false,
+                said: false,
+            };
+            let step = *steps().iter().find(|s| s.0 == "settings").expect("step");
+            run_steps(&mut q, &[step]);
+            assert_eq!(q.said, told, "{text}");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(saved.contains("mouse = false"), !told, "{saved}");
         }
     }
 

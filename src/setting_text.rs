@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use toml_edit::{Document, DocumentMut, Item, TableLike};
+use toml_edit::{Document, Item, TableLike};
 
 /// `name` at the top of the file, or in `[table]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -282,41 +282,45 @@ impl<'a> Text<'a> {
         ))
     }
 
-    /// A change inside `ui = { … }`, which has its commas.
+    /// A change inside `ui = { … }`, which has its commas. Nothing outside of
+    /// the braces is touched.
     fn edited(&self, key: Key, value: Option<&str>) -> Result<String, String> {
-        let mut doc: DocumentMut = self
-            .bare
-            .parse()
-            .map_err(|e: toml_edit::TomlError| e.message().to_string())?;
-        let table = key.table.and_then(|t| doc.get_mut(t));
-        if let Some(table) = table.and_then(Item::as_table_like_mut) {
+        let parse = |text: &str| -> Result<toml_edit::Value, String> {
+            text.parse()
+                .map_err(|e: toml_edit::TomlError| e.message().to_string())
+        };
+        let at = self.parent(key).and_then(Item::span);
+        let at = at.ok_or_else(|| crate::tr!("{key}의 자리를 모름", "{key} is not found"))?;
+        let old = &self.bare[at.clone()];
+        let mut braces = parse(old)?;
+        if let Some(table) = braces.as_inline_table_mut() {
             match value {
                 Some(value) => {
-                    let mut value: toml_edit::Value = value
-                        .parse()
-                        .map_err(|e: toml_edit::TomlError| e.message().to_string())?;
+                    let mut value = parse(value)?;
                     // (the space before the `}` stays there)
-                    let last = table.iter_mut().last();
-                    if let Some(last) = last.and_then(|(_, v)| v.as_value_mut()) {
+                    if let Some((_, last)) = table.iter_mut().last() {
                         let decor = last.decor_mut();
                         let end = decor.suffix().and_then(|s| s.as_str());
                         value.decor_mut().set_suffix(end.unwrap_or_default());
                         value.decor_mut().set_prefix(" ");
                         decor.set_suffix("");
                     }
-                    table.insert(key.name, Item::Value(value));
+                    table.insert(key.name, value);
                 }
                 None => {
                     table.remove(key.name);
                 }
             }
         }
-        let out = doc.to_string();
-        Ok(if self.line_end() == "\r\n" {
-            out.replace("\r\n", "\n").replace('\n', "\r\n")
-        } else {
-            out
-        })
+        let mut new = braces.to_string().trim().to_string();
+        if old.contains("\r\n") {
+            new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        Ok(format!(
+            "{}{new}{}",
+            &self.bare[..at.start],
+            &self.bare[at.end..]
+        ))
     }
 }
 
@@ -481,6 +485,12 @@ mod tests {
             ("[ui]\nshow_host = true\n", HOST, "[ui]\n"),
             ("ui.show_host = true\nx = 1\n", HOST, "x = 1\n"),
             ("ui = { show_host = true }\n", HOST, "ui = {}\n"),
+            // (line ends of both kinds stay as they are)
+            (
+                "a = 1\nui = { show_host = true, b = 1 } # x\r\nc = 1\n",
+                HOST,
+                "a = 1\nui = { b = 1 } # x\r\nc = 1\n",
+            ),
             ("# splash = true\n", SPLASH, "# splash = true\n"),
         ] {
             assert_eq!(changed(before, key, None).unwrap(), after);
