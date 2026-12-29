@@ -1,6 +1,6 @@
 [package]
 name = "hdir"
-version = "0.1.50"
+version = "0.1.51"
 edition = "2024"
 rust-version = "1.95"
 description = "Mdir-style dual-panel TUI file manager"
@@ -58,6 +58,11 @@ notify = "8.2.2"
 [features]
 # Native window front end (`hdir-gui`). Off by default so the TUI build stays small.
 gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph", "dep:ttf-parser", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+
+# a copy of it plays the new version: it has a `main` of its own
+[[test]]
+name = "hand_over"
+harness = false
 
 [[bin]]
 name = "hdir-gui"

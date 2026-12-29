@@ -18,6 +18,10 @@ fn main() -> ExitCode {
     if let Some(code) = hdir::sudo_delete::from_args(std::env::args_os().skip(1)) {
         return ExitCode::from(code);
     }
+    // an old version whose place a newer one takes (HDIR-506)
+    if let Some(code) = hdir::hand_over::hand_over() {
+        return ExitCode::from(code);
+    }
     // then, before any thread and before the folder changes: what a restart
     // hands over and how hdir was started (HDIR-428)
     let mut began = restart::begin();
@@ -47,13 +51,19 @@ fn main() -> ExitCode {
     // a panic in the window code is an error like any other, so the quit
     // steps (favourites, uploads, the cwd file) still run
     let result = hdir::gui::guard::guarded(|| run(&mut session));
+    let failed = result.is_err();
     // hook commands do not end with the window by themselves (unix: their own
     // process groups)
     let code = session.end(result, hdir::preview_hook::kill_live);
     // nothing is left to wait for: a signal ends what may still hang
     term::remove_signal_handlers();
     let not_restarted = restart::end_in_window(&began, session.take_restart());
-    let code = if not_restarted.is_some() { 1 } else { code };
+    let code = match (failed, &not_restarted) {
+        // (an older hdir that started this one starts itself instead)
+        (true, _) => hdir::hand_over::BROKE,
+        (_, Some(_)) => 1,
+        _ => code,
+    };
     // last: the saves do not wait for someone to read it
     alert(started, session.error().or(not_restarted.as_deref()));
     ExitCode::from(code)

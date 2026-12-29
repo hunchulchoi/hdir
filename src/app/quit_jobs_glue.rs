@@ -33,6 +33,9 @@ impl App {
     /// Stop the app; `cd`: whether the shell should follow the active panel,
     /// or hdir start again.
     pub(super) fn quit(&mut self, cd: Leaving) {
+        if cd == Leaving::Restart && !self.may_restart() {
+            return self.quit_block.close();
+        }
         // nothing may start from here on (`pump_queue`); the waiting jobs are
         // dropped and the running one is told to stop, so it cleans up a
         // partial file instead of being cut off (`quit_jobs` waits for it);
@@ -57,6 +60,9 @@ impl App {
         }
         if let Some(pm) = self.perm.as_ref() {
             pm.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(new) = self.new_copy.as_ref() {
+            new.reins.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -116,6 +122,8 @@ impl App {
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
         let clean = self.quit_git_write(end, err) && clean;
+        let left = end.saturating_duration_since(Instant::now());
+        let clean = self.quit_new_copy(left.max(PERM_STOP_MIN), err) && clean;
         let over = self.finish_jobs_by(end);
         // what else failed during the waits
         self.say_waiting_failures(err);
@@ -354,6 +362,9 @@ impl App {
     /// once when `confirm_quit` is off, or ask.
     pub(super) fn quit_or_ask(&mut self, cd: Leaving, ctx: Context) {
         self.quit_guard = None;
+        if cd == Leaving::Restart && !self.may_restart() {
+            return;
+        }
         if self.quit_refused() {
             return self.refuse_quit(cd, ctx);
         }
@@ -450,6 +461,7 @@ impl App {
         let jobs = self.job.is_some()
             || self.pack.is_some()
             || self.perm.is_some()
+            || self.new_copy.is_some()
             || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
             || self.remote_deleting();
@@ -600,6 +612,15 @@ impl App {
                 crate::i18n::t(
                     "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 멈추도록 요청하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
                     "Permissions or owners are being changed, or a link is being made. Quitting asks it to stop and waits up to 5 seconds; what it has already changed is not undone, and work on a server may go on there.",
+                )
+                .into(),
+            );
+        }
+        if self.new_copy.is_some() {
+            lines.push(
+                crate::i18n::t(
+                    "새 버전을 받는 중입니다. 끝내면 취소하고 최대 5초 기다립니다.",
+                    "A new version is being fetched. Quitting cancels it and waits up to 5 seconds.",
                 )
                 .into(),
             );

@@ -19,6 +19,7 @@ pub(super) enum BlockId {
     Task,
     Pack(JobId),
     Perm(JobId),
+    NewCopy(JobId),
     Server,
     /// A git that changes a repository (HDIR-329).
     Git,
@@ -154,7 +155,10 @@ impl App {
         use tasks::State as Is;
         let t = crate::i18n::t;
         let row = |id: BlockId, name: String| Blocker {
-            listed: matches!(id, BlockId::Queue(_) | BlockId::Pack(_) | BlockId::Perm(_)),
+            listed: matches!(
+                id,
+                BlockId::Queue(_) | BlockId::Pack(_) | BlockId::Perm(_) | BlockId::NewCopy(_)
+            ),
             id,
             name,
             waiting: false,
@@ -220,6 +224,14 @@ impl App {
                     &j.row,
                     &j.cancel,
                     tasks::Kind::Perm,
+                )
+            }),
+            (self.new_copy.as_ref()).map(|j| {
+                (
+                    BlockId::NewCopy(j.row.id),
+                    &j.row,
+                    &j.reins.cancel,
+                    tasks::Kind::Update,
                 )
             }),
         ];
@@ -449,6 +461,9 @@ impl App {
         }
         if let Some(pm) = &self.perm {
             pm.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(new) = &self.new_copy {
+            new.reins.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(d) = &self.cleanup_delete {
             d.cancel();

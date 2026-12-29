@@ -26,6 +26,10 @@ fn main() -> ExitCode {
     if let Some(code) = hdir::sudo_delete::from_args(std::env::args_os().skip(1)) {
         return ExitCode::from(code);
     }
+    // an old version whose place a newer one takes (HDIR-506)
+    if let Some(code) = hdir::hand_over::hand_over() {
+        return ExitCode::from(code);
+    }
     // then, before any thread: takes the place a restart handed over out of
     // the environment (HDIR-428)
     let mut began = restart::begin();

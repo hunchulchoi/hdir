@@ -2,12 +2,13 @@
 //! this run (most recent first).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
-use crate::favmark::FavMarks;
+use crate::dircmp::NameRule;
+use crate::favmark::{self, FavMarks};
 use crate::platform::shown_path;
 
 /// Folders moved from `.0` to `.1`, for paths written down before: a path
@@ -49,6 +50,60 @@ impl Follow {
             }
             HotEntry::Separator => {}
         }
+    }
+}
+
+/// Folders that are being (or have been) deleted. A path is under them when
+/// it is one of them or lies below one (whole path components), with names
+/// matched as the ★ marks match them ([`crate::favmark`]). Folding can only
+/// make this hold more: nothing is removed before the disk is asked.
+pub struct Under {
+    folders: HashMap<String, PathBuf>,
+    windows: bool,
+    names: NameRule,
+}
+
+impl Under {
+    pub fn new(folders: &[PathBuf]) -> Self {
+        Self::with_rule(folders, cfg!(windows), NameRule::platform())
+    }
+
+    pub fn with_rule(folders: &[PathBuf], windows: bool, names: NameRule) -> Self {
+        let folders = folders
+            .iter()
+            .filter_map(|p| Some((favmark::key(p, windows, names)?, p.clone())))
+            .collect();
+        Self {
+            folders,
+            windows,
+            names,
+        }
+    }
+
+    pub fn holds(&self, path: &Path) -> bool {
+        !self.over(path).is_empty()
+    }
+
+    /// The folders that `path` is, or lies in. None for a path with `..` in
+    /// it: what it names cannot be told from the text.
+    pub fn over(&self, path: &Path) -> Vec<&Path> {
+        let dots = path.components().any(|c| c == Component::ParentDir);
+        let key = favmark::key(path, self.windows, self.names);
+        let Some(key) = key.filter(|_| !dots) else {
+            return Vec::new();
+        };
+        let sep = if self.windows { '\\' } else { '/' };
+        // (the separators a path starts with are a folder of their own: `/`)
+        let lead = key.len() - key.trim_start_matches(sep).len();
+        let above = key
+            .match_indices(sep)
+            .flat_map(|(i, _)| [Some(&key[..i]), (i < lead).then(|| &key[..=i])])
+            .flatten();
+        std::iter::once(key.as_str())
+            .chain(above)
+            .filter_map(|k| self.folders.get(k))
+            .map(PathBuf::as_path)
+            .collect()
     }
 }
 
@@ -135,6 +190,13 @@ impl HotEntry {
             HotEntry::Pair { left, right, .. } => Some((left, right)),
             _ => None,
         }
+    }
+
+    /// The folder, or both of a pair.
+    fn sides(&self) -> impl Iterator<Item = &Path> {
+        let pair = self.pair_paths();
+        let sides = [self.path(), pair.map(|p| p.0), pair.map(|p| p.1)];
+        sides.into_iter().flatten()
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -396,6 +458,35 @@ impl Hotlist {
         true
     }
 
+    /// The entries with a folder in `under`, each with the first such side.
+    pub fn entries_within(&self, under: &Under) -> Vec<(&HotEntry, &Path)> {
+        self.entries
+            .iter()
+            .filter_map(|e| Some((e, e.sides().find(|p| under.holds(p))?)))
+            .collect()
+    }
+
+    /// Every folder of an entry that is in `under`.
+    pub fn paths_within(&self, under: &Under) -> Vec<PathBuf> {
+        let sides = self.entries.iter().flat_map(HotEntry::sides);
+        let within = sides.filter(|p| under.holds(p));
+        within.map(Path::to_path_buf).collect()
+    }
+
+    /// Remove the entries with one of exactly these folders; `true` when
+    /// there were.
+    pub fn remove_paths(&mut self, gone: &[PathBuf]) -> bool {
+        let before = self.entries.len();
+        let is_gone = |p: &Path| gone.iter().any(|g| g == p);
+        self.entries.retain(|e| !e.sides().any(is_gone));
+        if self.entries.len() == before {
+            return false;
+        }
+        self.marks = Default::default();
+        self.normalize(0);
+        true
+    }
+
     /// Folders with their labels, separators left out.
     pub fn places(&self) -> Vec<(PathBuf, Option<String>)> {
         self.entries
@@ -442,11 +533,11 @@ pub fn expand_tilde(p: &str) -> PathBuf {
     }
 }
 
-fn plain(paths: Vec<String>) -> Hotlist {
+fn plain(paths: Vec<String>, expand: &dyn Fn(&str) -> PathBuf) -> Hotlist {
     Hotlist::from_entries(
         paths
             .into_iter()
-            .map(|p| HotEntry::dir(expand_tilde(&p), None))
+            .map(|p| HotEntry::dir(expand(&p), None))
             .collect(),
     )
 }
@@ -594,7 +685,14 @@ pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
 
 /// [`parse_favorites`], also saying whether the text was unreadable.
 pub fn parse_favorites_checked(text: &str) -> Loaded {
-    let f = match toml::from_str::<FavoritesFile>(text) {
+    parse_favorites_at(text, &expand_tilde, usize::MAX)
+}
+
+/// The same for the file of another computer: `expand` says where `~` is, and
+/// no more than the first `most` entries are looked at (each is compared with
+/// those before it).
+pub fn parse_favorites_at(text: &str, expand: &dyn Fn(&str) -> PathBuf, most: usize) -> Loaded {
+    let mut f = match toml::from_str::<FavoritesFile>(text) {
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
@@ -610,6 +708,12 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
             };
         }
     };
+    if let Some(paths) = &mut f.paths {
+        paths.truncate(most);
+    }
+    if let Some(entries) = &mut f.entries {
+        entries.truncate(most);
+    }
     let mut warnings = Vec::new();
     let items: Option<Vec<HotEntry>> = f.entries.map(|entries| {
         entries
@@ -623,13 +727,11 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
                             "favorites.toml: an entry with path and left/right uses only path"
                         ));
                     }
-                    Some(HotEntry::dir(expand_tilde(&p), e.label.as_deref()))
+                    Some(HotEntry::dir(expand(&p), e.label.as_deref()))
                 }
-                (false, None, Some(l), Some(r)) => Some(HotEntry::pair(
-                    expand_tilde(&l),
-                    expand_tilde(&r),
-                    e.label.as_deref(),
-                )),
+                (false, None, Some(l), Some(r)) => {
+                    Some(HotEntry::pair(expand(&l), expand(&r), e.label.as_deref()))
+                }
                 (false, None, Some(_), None) | (false, None, None, Some(_)) => {
                     warnings.push(crate::tr!(
                         "favorites.toml: left·right 중 하나만 있는 항목은 건너뜀",
@@ -649,7 +751,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
     });
     let list = match (f.paths, items) {
         (None, None) => Hotlist::default(),
-        (Some(paths), None) => plain(paths),
+        (Some(paths), None) => plain(paths, expand),
         (None, Some(items)) => {
             duplicate_label_warnings(&items, &mut warnings);
             Hotlist::from_entries(items)
@@ -657,7 +759,7 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
         (Some(paths), Some(items)) => {
             duplicate_label_warnings(&items, &mut warnings);
             let full = Hotlist::from_entries(items);
-            let by_paths = plain(paths);
+            let by_paths = plain(paths, expand);
             if folders(&full) == folders(&by_paths) {
                 full
             } else {
@@ -870,6 +972,113 @@ mod tests {
             follow.path(&mut p);
             assert_eq!(p, Path::new(to), "{from}");
         }
+    }
+
+    fn under(folders: &[&str]) -> Under {
+        ruled(folders, false, NameRule::EXACT)
+    }
+
+    fn ruled(folders: &[&str], windows: bool, names: NameRule) -> Under {
+        let folders: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+        Under::with_rule(&folders, windows, names)
+    }
+
+    #[test]
+    fn a_deleted_folder_is_matched_as_the_marks_match_names() {
+        use unicode_normalization::UnicodeNormalization;
+        let composed = "/u/월간 보고서";
+        let decomposed: String = composed.nfd().collect();
+        let mac = NameRule {
+            fold_case: true,
+            nfc: true,
+        };
+        for (folder, fav) in [(composed, decomposed.as_str()), (&decomposed, composed)] {
+            let u = ruled(&[folder], false, mac);
+            assert!(u.holds(Path::new(&format!("{fav}/x"))), "{folder:?}");
+            assert!(!under(&[folder]).holds(Path::new(fav)));
+        }
+        assert!(ruled(&["/A/B"], false, mac).holds(Path::new("/a/b/c")));
+        assert!(!ruled(&["/A/B"], false, mac).holds(Path::new("/a/bc")));
+        let windows = NameRule {
+            fold_case: true,
+            nfc: false,
+        };
+        let u = ruled(&[r"C:\Work\Dir"], true, windows);
+        for p in [r"c:\work\dir", "c:/WORK/dir/sub"] {
+            assert!(u.holds(Path::new(p)), "{p}");
+        }
+        assert!(!u.holds(Path::new(r"c:\work\dirx")));
+        assert!(!u.holds(Path::new(r"c:\work")));
+    }
+
+    #[test]
+    fn a_favorite_written_with_two_dots_is_left_alone() {
+        let u = under(&["/a/b"]);
+        for p in ["/a/b/../c", "/a/x/../b", "/a/b/c/.."] {
+            assert!(!u.holds(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn only_the_very_paths_that_are_gone_are_removed() {
+        let mut l = list(vec![dir("/a/X"), dir("/a/x"), dir("/a/X/sub")]);
+        assert!(l.remove_paths(&[PathBuf::from("/a/X")]));
+        assert_eq!(paths(&l), ["/a/x", "/a/X/sub"]);
+    }
+
+    #[test]
+    fn a_favorite_is_in_a_deleted_folder_by_whole_names_only() {
+        let u = under(&["/a/b", "/x/새 '곳'"]);
+        for p in [
+            "/a/b",
+            "/a/b/",
+            "/a/b/c",
+            "/a/b/c/한 글",
+            "/x/새 '곳'/\"q\"",
+        ] {
+            assert!(u.holds(Path::new(p)), "{p}");
+        }
+        for p in ["/a/bc", "/a/b-2/c", "/a", "/", "/a/B", "/z/a/b"] {
+            assert!(!u.holds(Path::new(p)), "{p}");
+        }
+        assert!(under(&["/a/b/"]).holds(Path::new("/a/b")));
+        assert!(!under(&[]).holds(Path::new("/a")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_spelling_is_the_same_folder() {
+        // (as the app builds it: with the rule of this system)
+        let under = |folder: &str| Under::new(&[PathBuf::from(folder)]);
+        assert!(under(r"\\?\C:\a").holds(Path::new(r"C:\a\b")));
+        assert!(under(r"C:\a").holds(Path::new(r"\\?\C:\a\b")));
+    }
+
+    #[test]
+    fn removing_what_is_in_a_folder_takes_pairs_with_one_side_in_it() {
+        let mut l = list(vec![
+            dir("/a/b"),
+            HotEntry::Separator,
+            HotEntry::pair("/q", "/a/b/c", None),
+            HotEntry::Separator,
+            dir("/a/bc"),
+            HotEntry::pair("/q", "/r", None),
+        ]);
+        let u = under(&["/a/b"]);
+        assert_eq!(
+            l.paths_within(&u),
+            ["/a/b", "/a/b/c"].map(PathBuf::from).to_vec()
+        );
+        let sides: Vec<&Path> = l.entries_within(&u).iter().map(|x| x.1).collect();
+        assert_eq!(sides, [Path::new("/a/b"), Path::new("/a/b/c")]);
+        assert!(l.marks().contains(Path::new("/a/b")));
+        assert!(l.remove_paths(&["/a/b", "/a/b/c"].map(PathBuf::from)));
+        assert_eq!(paths(&l), ["/a/bc", "/q+/r"]);
+        assert!(!l.marks().contains(Path::new("/a/b")), "the marks follow");
+        assert!(
+            !l.remove_paths(&[PathBuf::from("/a/b")]),
+            "nothing left there"
+        );
     }
 
     fn labeled(p: &str, l: &str) -> HotEntry {

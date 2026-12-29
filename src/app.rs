@@ -262,7 +262,7 @@ pub enum PendingAction {
         items: Vec<crate::cleanup::Candidate>,
     },
     /// Run the commands that install a newer hdir.
-    Update(update_glue::UpdateJob),
+    Update(update_glue::Way),
     /// The window that tells of a new version by itself: the commands (none
     /// where they cannot run from here), later, or never.
     NewVersion(update_glue::NewVersion),
@@ -623,6 +623,8 @@ enum MenuKind {
     /// Where a container comes from (`o` in the Docker window), parallel to
     /// the menu items.
     DockerPlaces(Vec<crate::docker_places::Place>),
+    /// Favorites or recent folders that hdir has on the server of the panel.
+    ServerPlaces(server_home_glue::ServerPlaces),
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
     /// Alt+W: copy path format & separator choices.
@@ -2200,6 +2202,11 @@ pub struct App {
     picture_budget: usize,
     /// Drawn in `hdir-gui`'s window: see [`App::show_in_window`].
     in_window: bool,
+    /// What hdir has on a server is read after connecting: not in tests,
+    /// which count what is asked of their server.
+    pub(crate) reads_server_home: bool,
+    /// It was there at the last tick, for each panel.
+    server_home_seen: [bool; 2],
     cell: (u32, u32),
     picture_shown: Option<crate::picture_layer::Shown>,
     /// Whether reading a path would download it: asked (on the worker)
@@ -2394,6 +2401,8 @@ pub struct App {
     /// being opened there is in (reading at once would cancel that).
     perm_reload: [bool; 2],
     checksum: Option<ChecksumJob>,
+    /// A new version of hdir is fetched.
+    new_copy: Option<new_copy_glue::NewCopyJob>,
     /// Finished checksums waiting for the panels to be free, oldest first.
     pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
@@ -2618,6 +2627,13 @@ pub struct App {
     /// The favorites list on screen is of this one: redrawn once no dialog is
     /// over it.
     fav_stale: Option<crate::places::Hotlist>,
+    /// Looks on worker threads for the favorites a delete took away.
+    fav_gone: Vec<mpsc::Receiver<Vec<PathBuf>>>,
+    /// What the `sudo` delete on the terminal was asked to delete.
+    sudo_deleting: Vec<PathBuf>,
+    /// The device of each folder around a delete's targets, as it was when
+    /// the question came.
+    fav_devices: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>,
     /// A look at the file was asked for before its first read was in.
     fav_check_wanted: bool,
     /// `favorites.toml` was not there: one that is there at a save and
@@ -2978,6 +2994,8 @@ impl App {
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
             in_window: false,
+            reads_server_home: false,
+            server_home_seen: [false; 2],
             picture_budget: crate::picture::SEQUENCE_MAX,
             cell: (1, 2),
             picture_shown: None,
@@ -3092,6 +3110,7 @@ impl App {
             finish_by: None,
             perm_reload: [false; 2],
             checksum: None,
+            new_copy: None,
             pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
             // the caller gives it (`startup::UserDirs`): a test never makes
@@ -3217,6 +3236,9 @@ impl App {
             fav_locked_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fav_retried: false,
             fav_stale: None,
+            fav_gone: Vec::new(),
+            sudo_deleting: Vec::new(),
+            fav_devices: Default::default(),
             fav_check_wanted: false,
             fav_absent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
@@ -3667,6 +3689,7 @@ mod location_glue;
 mod menu_glue;
 mod monitor_glue;
 mod mouse_glue;
+mod new_copy_glue;
 mod new_name_glue;
 mod offline_offer_glue;
 mod open_glue;
@@ -3688,6 +3711,7 @@ mod quit_glue;
 mod quit_jobs_glue;
 mod rename_glue;
 mod server_glue;
+mod server_home_glue;
 mod services_glue;
 mod settings_glue;
 mod shell_glue;

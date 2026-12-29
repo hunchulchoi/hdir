@@ -181,12 +181,7 @@ impl Cmd for FakeCmd {
     /// A stream is answered as a run that has already ended: what `run`
     /// answers, then its exit code (an action that ends by itself).
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
-        let out = self.run(argv);
-        Ok(Stream {
-            stdout: Box::new(std::io::Cursor::new(out.stdout)),
-            stderr: Box::new(std::io::Cursor::new(out.stderr)),
-            handle: Arc::new(Ended(out.code)),
-        })
+        Ok(ended_stream(self.run(argv)))
     }
     /// A pipe is answered as one argv: `["pipe", <from...>, "|", <to...>]`;
     /// the reply is the `to` side's (the `from` side succeeds), unless its
@@ -212,6 +207,15 @@ impl Cmd for FakeCmd {
 
 /// The handle of a [`FakeCmd`] stream: it has ended with this code.
 struct Ended(Option<i32>);
+
+/// A run that has already ended, as a stream.
+pub fn ended_stream(out: CmdOutput) -> Stream {
+    Stream {
+        stdout: Box::new(std::io::Cursor::new(out.stdout)),
+        stderr: Box::new(std::io::Cursor::new(out.stderr)),
+        handle: Arc::new(Ended(out.code)),
+    }
+}
 
 impl StreamHandle for Ended {
     fn kill(&self) {}
