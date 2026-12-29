@@ -285,6 +285,16 @@ impl App {
         let now = (self.mono)();
         let turns = turn_of(event.kind);
         let settled = self.mouse.spots.settled(event.column, event.row, now);
+        if self.help_has_keys() {
+            let Some(page) = self.screen.as_mut() else {
+                return false;
+            };
+            // (the wheel over the list goes from topic to topic)
+            return match turns {
+                Some(down) => page.next_topic(down),
+                None => settled && page.pick_topic(row),
+            };
+        }
         let free = self.dispatch_context() == Some(Context::Tree)
             && self.leader.is_none()
             && !self.fail_box_visible()
@@ -319,8 +329,23 @@ impl App {
         true
     }
 
+    /// The help box is what the keys go to.
+    fn help_has_keys(&self) -> bool {
+        self.screen.as_ref().is_some_and(TextScreen::is_modal)
+            && self.dispatch_context() == Some(Context::Viewer)
+            && self.leader.is_none()
+            && !self.fail_box_visible()
+            && !self.boxes_came()
+    }
+
     /// One row of the wheel, where the arrows turn what has the keys.
     fn turn(&mut self, down: bool) -> bool {
+        // (there the arrows may be in the list beside the table)
+        if self.help_has_keys()
+            && let Some(page) = self.screen.as_mut()
+        {
+            return page.roll(down);
+        }
         let Some(key) = self.arrow_key(down) else {
             return false;
         };

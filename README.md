@@ -7,7 +7,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
 - 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`, 색은 `host_fg`·`host_bg`)과 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
-- 도움말(F1): 실시간 검색 표, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ z ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
+- 도움말(F1): 왼쪽 주제 목록과 실시간 검색 표, `Tab`으로 일반 단축키와 `\` 단축키 바꿔 보기, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ z ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
 - 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
 - 탐색·보기·비교: 파일·폴더 퍼지 점프(Ctrl+P / Alt+Z), 명령 팔레트(Ctrl+E), 리더 키(`\`), 디렉터리 트리, 파일 찾기(원격 rg/grep), 파일·폴더 비교와 동기화 복사, 일괄 이름 변경, 마크다운·NDJSON 뷰어, 로그 따라가기(색상·필터)
 - 개발·운영 도구 창: Git(변경·diff·스테이징·커밋·브랜치·push), Docker 컨테이너, systemd 서비스, 패키지(brew·apt·dnf·winget·npm·pipx·uv), 예약 작업(crontab), 시스템 모니터(개요·프로세스·열린 포트·연결·네트워크), 디스크 사용량, 실패 기록
@@ -386,7 +386,7 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 - 방향키로 골라 Enter로 실행할 수도 있습니다. 처음에는 아무 항목도 고른 상태가 아니고(이때 Enter는 아무것도 하지 않습니다), 첫 방향키가 왼쪽 위 항목을 고릅니다. ←→는 같은 줄에서, ↑↓는 윗줄·아랫줄의 가장 가까운 항목으로 옮기고 끝에서는 멈춥니다. Home/End는 처음/끝입니다. Enter는 고른 명령을 실행하거나 `▸` 하위 메뉴를 열고(오른쪽에 항목이 없는 `▸`에서는 →도 엽니다), 이렇게 연 하위 메뉴는 첫 항목이 골라져 있습니다. 방향키를 쓰다가 위 메뉴로 돌아오면 나온 하위 메뉴가 골라져 있습니다. 글자로 연 하위 메뉴에는 고른 항목이 없고, 이때 ←는 이전 메뉴로 돌아갑니다. 누른 채 반복되는 Enter는 방금 열거나 실행한 것에 전달되지 않으며, 그래서 하위 메뉴를 연 뒤 0.7초 안에 누른 Enter는 무시합니다(다른 키를 누르면 바로 풀립니다).
 - 목록의 키를 누르면 그 동작을 실행하고 닫힙니다. `▸`가 붙은 항목은 하위 메뉴(그룹)로, 제목에 `\ s 정렬`처럼 지나온 키가 보입니다. 하위 메뉴에서는 Esc, Backspace, 그리고 ←(고른 항목의 왼쪽에 옮길 곳이 없을 때)가 한 단계 위로 돌아갑니다. 맨 위 메뉴에서는 Esc와 Backspace가 아무것도 하지 않고 닫고, `\` 한 번 더는 어느 단계에서든 닫습니다. 맨 위의 ←는 메뉴를 닫지 않습니다. 목록에 없는 키는 메뉴를 닫고 상태 줄에 "없는 키"만 보입니다(그 키의 평소 동작은 실행하지 않습니다).
 - 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스·패키지의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
-- Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말 끝에 기본 리더 키 전체가 나옵니다.
+- Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말에서 `Tab`을 누르면 리더 키 전체가 하위 메뉴별로 나옵니다.
 
 **지금 안 되는 기능은 흐리게 나옵니다.** 리더 키 메뉴, F9 메뉴, [파일 메뉴](#파일-메뉴), 명령 팔레트, Alt/Ctrl 키 목록, F키 줄, F1 도움말이 모두 그렇습니다. 예를 들면 커서가 `..`에 있을 때의 복사·이동·삭제, 폴더에 있을 때의 보기·편집, 서버 패널의 디렉터리 트리, 압축 파일 안에서의 이동, 연결이 끊긴 서버의 작업, 등록하지 않은 번호의 즐겨찾기입니다. 메뉴에서 흐린 항목에 커서를 두면 상자 맨 아래 줄에 이유가 나옵니다. 흐린 항목을 고르거나 그 단축키를 누르면 아무것도 실행하지 않고 상태 줄에 같은 이유를 보입니다. 휴지통 보기와 뷰어도 같습니다. 도움말은 연 순간의 상태를 보여 줍니다. Docker·서비스·패키지·예약 작업·Git·`.env` 창과 찾기 결과·다운로드 정리의 리더 키 메뉴도 흐려지며, 흐린 항목의 키는 그 창의 알림 줄에 이유를 보입니다.
 
@@ -515,9 +515,37 @@ Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir 
 
 An old letter that is free now, such as `\ c` or `\ t`, says in the status line where the thing is. The other old letters now do something else (`\ y` copy, `\ m` move, `\ a` new folder, `\ e` edit, `\ v` view, `\ r` rename). Copy and move ask for the target path, filled in with the other panel's folder, so Enter starts them at once; `\ e` opens the editor without asking. Your `[keys.leader]` entries always win: a table or an entry at an old letter (`[keys.leader.e]`, `v = "none"`) and an entry at a new letter (`z = "undo"`) are obeyed, and the config warnings say what they keep, replace or remove.
 
-도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 상자 제목에 표시합니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 스크롤합니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ z ?`를 누르면 내장 README가 열립니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
+도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%, 너비는 76칸 이상)로 뜨고 뒤의 패널이 그대로 보입니다. 왼쪽에는 주제 목록이, 오른쪽에는 고른 주제의 표가 나옵니다(처음에는 `전체`).
 
-The help box (F1, in the viewer too) draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in the title, and a section whose name matches is shown whole. Backspace removes a character, Ctrl+U the whole search; the arrows, PageUp/PageDown and Home/End scroll. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). `F2` or `Ctrl+R` in the box opens this README, which is built in, in the viewer (read-only, works offline; opened over a file you were viewing, that file comes back after it), and `F3` or `Ctrl+O` opens its page on GitHub in the browser; `\ z ?` on a panel opens the built-in one without an F key. Esc clears the search, or closes the box when there is none; F1 and Enter close it. The key settings page shows the same tables full screen, without the search.
+| 키 | 하는 일 |
+|---|---|
+| `Tab` | 일반 단축키와 `\` 단축키(리더 키, 하위 메뉴와 창마다 한 주제)를 바꿔 보기. 검색어는 그대로 |
+| ↑ ↓ | 주제 고르기, 표 안에서는 항목 옮기기. Home/End는 처음/끝 |
+| → 또는 Enter | 목록에서 표로 들어가기. 표에서는 → ←로 옆 칸 |
+| ← | 표의 맨 왼쪽 칸에서 목록으로 |
+| PageUp/PageDown | 표를 한 쪽씩 넘기기(목록에 있을 때도) |
+| 글자 | 검색 |
+| Esc | 검색어 지우기, 없으면 닫기. F1과 표에서의 Enter도 닫기 |
+
+마우스로는 주제와 탭을 누르고 휠로 넘깁니다. 상자 안이 60칸보다 좁으면 목록 없이 표만 나오고 화살표는 표에서 움직입니다. 리더 키를 껐으면 탭이 없습니다.
+
+내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 탭마다 표시합니다. 목록에는 맞은 것이 있는 주제만 남고, 커서는 처음 맞은 항목에 놓입니다. 지금 탭에 맞은 것이 없으면 다른 탭에 몇 개 있는지 알려 줍니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지웁니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ z ?`를 누르면 내장 README가 열립니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
+
+The help box (F1, in the viewer too) has a list of topics on the left and the tables of the chosen one on the right (`All` at first). It is about 80% of the terminal wide, and at least 76 columns.
+
+| Key | What it does |
+|---|---|
+| `Tab` | Between the plain keys and those of the leader key (`\`; a topic for each sub-menu and window). The search stays |
+| ↑ ↓ | Choose a topic; in the table, go from entry to entry. Home/End: first and last |
+| → or Enter | From the list into the table. There → and ← go to the column beside |
+| ← | From the first column back to the list |
+| PageUp/PageDown | Turn the table, from the list too |
+| Letters | Search |
+| Esc | Clear the search, or close the box when there is none. F1, and Enter in the table, close it too |
+
+A mouse press picks a topic or the other tab, the wheel turns the list or the table. A box with less than 60 columns inside has no list, and the arrows move in the table. Without a leader key there are no tabs.
+
+The box draws framed tables: a table per section with its name on the border, the key and its meaning in cells of their own, two or three pairs side by side on a wide box, and a plain list where the box is narrower than 30 columns inside. Type to search the keys and the meanings (case does not matter): the tables are laid out again with what matches, the matches are highlighted and counted in each tab, only topics with a match stay in the list, the cursor stands on the first match, and a section whose name matches is shown whole. When only the other tab has matches, the box says how many. Backspace removes a character, Ctrl+U the whole search. When the page is longer than the box, the bottom border says where you are, such as `38/292` (last line in view / lines in all). `F2` or `Ctrl+R` in the box opens this README, which is built in, in the viewer (read-only, works offline; opened over a file you were viewing, that file comes back after it), and `F3` or `Ctrl+O` opens its page on GitHub in the browser; `\ z ?` on a panel opens the built-in one without an F key. The key settings page shows the same tables full screen, without the search.
 
 휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
@@ -1839,7 +1867,7 @@ cp -R "$(brew --prefix hdir-gui)/hdir.app" ~/Applications/
 - 방금 뜬 창과 메뉴는 0.5초 동안 눌리지 않습니다. 다른 것을 누르려던 순간에 뜬 창에 답하지 않게 하려는 것입니다. 창 밖을 눌러도 창은 닫히지 않습니다(파일 메뉴만 닫힙니다).
 - macOS에서 뒤에 있던 창을 앞으로 가져오는 누름은 그 일만 합니다.
 - **도구 창**(Docker, 서비스, 패키지, 모니터, Git 등)과 이동·검색 창: 줄을 누르면 커서가 가고, 두 번 누르면 Enter입니다. 폴더 비교와 정리 화면에서는 두 번 눌러도 커서만 갑니다(거기서 Enter는 복사와 삭제입니다). 글자를 입력하는 동안에는 줄이 눌리지 않습니다.
-- **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다. 도움말 위 테두리의 `[F2 README]`·`[F3 웹]`을 누르면 내장 마크다운 뷰어나 브라우저로 README를 엽니다.
+- **뷰어, 도움말, 비교, 속성**: 휠로 넘깁니다. 도움말의 주제와 탭은 누르면 고릅니다. 도움말 위 테두리의 `[F2 README]`·`[F3 웹]`을 누르면 내장 마크다운 뷰어나 브라우저로 README를 엽니다.
 - **옆 패널의 로그·도구 창·셸**: 누르면 키가 그리로 가고, 파일 목록이나 기능키 줄을 누르면 돌아옵니다. 휠은 키를 옮기지 않고 포인터가 있는 쪽을 움직입니다.
 - **셸과 작업 상자**: 휠로 지난 출력을 봅니다. 글자를 입력하면 맨 아래로 돌아옵니다. `less`나 `vim`처럼 화면 전체를 쓰는 프로그램에는 휠이 화살표로 갑니다. 누르는 것은 프로그램에 전하지 않습니다.
 - **글자 고르고 복사하기**: 왼쪽 단추를 누른 채 끌면 글자가 골라지고(반대 색), Cmd+C(Linux와 Windows는 Ctrl+Shift+C나 Ctrl+Insert)로 복사합니다. 끌기를 시작한 자리(한 패널, 셸, 뷰어 등) 안에서만 골라지므로 옆 패널의 글이 섞이지 않습니다. 셸에서 너비 때문에 나뉜 줄은 한 줄로 복사됩니다. 누르거나 키를 치거나 그 자리의 글이 바뀌면 풀립니다. 화면에 보이는 것만 고를 수 있습니다.
@@ -1854,7 +1882,7 @@ The mouse works in `hdir-gui` only; the terminal's `hdir` leaves it to the termi
 - A window or menu that has just come up cannot be clicked for half a second, so that a click meant for what was there before does not answer it. A click outside a window does not close it (only the file menu closes).
 - On macOS the click that brings the window to the front does nothing else.
 - **Tool windows** (Docker, services, packages, the monitor, Git and so on) and the jump and search windows: a click puts the cursor on the row, a double click is Enter. In the folder compare and the cleanup view a double click only moves the cursor (Enter copies or deletes there). While something is being typed the rows cannot be clicked.
-- **Viewer, help, compare, properties**: the wheel turns the text. Clicking `[F2 README]` or `[F3 Web]` on the help box's top border opens the README in the built-in viewer or browser.
+- **Viewer, help, compare, properties**: the wheel turns the text. In the help a press picks a topic or the other tab. Clicking `[F2 README]` or `[F3 Web]` on the help box's top border opens the README in the built-in viewer or browser.
 - **A log, a tool window or the shell in the other panel's place**: a click brings the keys there, a click on the files or on the key bar takes them back. The wheel moves what is under the pointer and leaves the keys where they are.
 - **The shell and the box for programs**: the wheel shows earlier output, and typing goes back to the end. A program that has the whole screen, such as `less` or `vim`, gets the wheel as arrow keys. Clicks are not passed on to programs.
 - **Selecting and copying text**: drag with the left button (the text is shown in reverse), then Cmd+C (on Linux and Windows Ctrl+Shift+C or Ctrl+Insert). The selection stays within the place it began in, such as one panel, the shell or the viewer, so the text of the panel beside it is not mixed in. A line of the shell that was too long for its width is copied as one line. A click, a key or new text there ends the selection. Only what is on the screen can be selected.

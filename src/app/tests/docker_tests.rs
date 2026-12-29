@@ -1129,17 +1129,18 @@ fn why_not_dim_entries_are_drawn_dim_in_the_menu_and_on_the_help_page() {
     press(&mut app, KeyCode::Esc);
 
     let sections = app.page_tables_for_tests();
+    let led = |r: &crate::help_table::Row| matches!(r, crate::help_table::Row::Pair { key, .. } if key.starts_with('\\'));
     let docker = sections
         .iter()
-        .find(|s| s.title.contains("Docker ("))
+        .find(|s| s.title == "Docker" && s.rows.iter().any(led))
         .unwrap();
     let off = |key: &str| {
         docker.rows.iter().any(
             |r| matches!(r, crate::help_table::Row::Pair { key: k, off: true, .. } if k == key),
         )
     };
-    assert!(off("u"), "{:?}", docker.title);
-    assert!(!off("s"));
+    assert!(off("\\ u"), "{:?}", docker.rows);
+    assert!(!off("\\ s"));
 }
 
 #[test]

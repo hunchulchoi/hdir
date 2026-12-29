@@ -3,6 +3,8 @@
 //! [`filter`] works on the data, [`layout`] turns it into drawn lines;
 //! `screen` paints them.
 
+use std::ops::Range;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -48,6 +50,9 @@ pub struct Drawn {
     pub spans: Vec<(String, Part)>,
     /// The source rows (counted through the page) with text on this line.
     pub rows: Vec<usize>,
+    /// The entries that have a place on this line, from the left: the source
+    /// row and its columns. Beside a longer entry a line of it can be blank.
+    pub pairs: Vec<(usize, Range<usize>)>,
 }
 
 /// Narrower than this there is no room for a table: the plain list is drawn.
@@ -123,7 +128,7 @@ pub fn filter(sections: &[Section], query: &str) -> (Vec<Section>, usize) {
 }
 
 /// A tab or line break of a label from the config is drawn as a blank.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -306,6 +311,7 @@ fn rule(
     Drawn {
         spans,
         rows: Vec::new(),
+        pairs: Vec::new(),
     }
 }
 
@@ -321,6 +327,7 @@ fn wide(shape: &Shape, text: &str, part: Part, row: usize, query: &str, out: &mu
         out.push(Drawn {
             spans,
             rows: vec![row],
+            pairs: Vec::new(),
         });
     }
 }
@@ -352,6 +359,14 @@ fn cells(shape: &Shape, pairs: &[Cell], query: &str, out: &mut Vec<Drawn>) {
             .map(|(s, w, part)| (s, w, part, wrap(s, w), match_ranges(s, query)))
             .collect();
         let lines = contents.iter().map(|c| c.3.len()).max().unwrap_or(1).max(1);
+        // each entry's two cells, without the borders around them
+        let mut x = 0;
+        let mut pairs = Vec::new();
+        for (p, text_w) in row.iter().zip(&shape.text_w) {
+            let end = x + shape.key_w + text_w + 6;
+            pairs.extend(p.map(|c| (c.row, x + 1..end)));
+            x = end;
+        }
         for i in 0..lines {
             let mut spans = Vec::new();
             for (s, w, part, ranges, hits) in &contents {
@@ -371,7 +386,11 @@ fn cells(shape: &Shape, pairs: &[Cell], query: &str, out: &mut Vec<Drawn>) {
                 .filter(|(x, _)| contents[x * 2].3.len() > i || contents[x * 2 + 1].3.len() > i)
                 .filter_map(|(_, p)| p.map(|c| c.row))
                 .collect();
-            out.push(Drawn { spans, rows });
+            out.push(Drawn {
+                spans,
+                rows,
+                pairs: pairs.clone(),
+            });
         }
     }
 }
@@ -379,27 +398,30 @@ fn cells(shape: &Shape, pairs: &[Cell], query: &str, out: &mut Vec<Drawn>) {
 /// The plain list, cut to the width: for a box too narrow for a table.
 fn plain(sections: &[Section], width: usize, query: &str) -> Vec<Drawn> {
     let mut out = Vec::new();
-    let mut push = |line: &str, part: Part, rows: Vec<usize>| {
+    let mut push = |line: &str, part: Part, rows: Vec<usize>, entry: bool| {
         let fitted = fit_width(&clean(line), width);
         let hits = match_ranges(fitted.trim_end(), query);
         let mut spans = Vec::new();
         marked(&mut spans, &fitted, (0, fitted.len()), &hits, part);
-        out.push(Drawn { spans, rows });
+        let pairs = rows.iter().filter(|_| entry).map(|&r| (r, 0..width));
+        let pairs = pairs.collect();
+        out.push(Drawn { spans, rows, pairs });
     };
     let mut row = 0;
     for (n, s) in sections.iter().enumerate() {
         if n > 0 {
-            push("", Part::Text, Vec::new());
+            push("", Part::Text, Vec::new(), false);
         }
         if !s.title.is_empty() {
-            push(&format!("[{}]", s.title), Part::Title, Vec::new());
+            push(&format!("[{}]", s.title), Part::Title, Vec::new(), false);
         }
         for r in &s.rows {
             let part = match r {
                 Row::Pair { off: true, .. } => Part::Off,
                 _ => Part::Text,
             };
-            push(&row_line(r), part, vec![row]);
+            let entry = matches!(r, Row::Pair { .. });
+            push(&row_line(r), part, vec![row], entry);
             row += 1;
         }
     }
@@ -532,7 +554,7 @@ mod tests {
     /// The whole page of F1, as the app puts it together.
     fn page_with(l: &Leader) -> Vec<Section> {
         let mut s = help_sections(&Keymap::preset("mdir").unwrap());
-        s.extend(crate::leader::help_section(l, Context::Panel, &|_| false));
+        s.extend(crate::leader::help_sections(l, Context::Panel, &|_| false));
         s.extend(crate::leader::help_other_sections(l, &|_, _| false));
         s
     }
@@ -976,7 +998,9 @@ mod tests {
         }
     }
 
-    const VIEWS: [Context; 14] = [
+    const VIEWS: [Context; 16] = [
+        Context::Viewer,
+        Context::Trash,
         Context::Search,
         Context::Cleanup,
         Context::Docker,
@@ -1001,15 +1025,26 @@ mod tests {
                     let lead = l.keys[0];
                     for ctx in [Context::Panel, Context::Viewer] {
                         let menu = l.menu_for(ctx).unwrap();
-                        let mut want = Vec::new();
-                        entries(menu, &format!("{lead} "), true, &mut want);
-                        let got = crate::leader::help_section(&l, ctx, &|_| false).unwrap();
-                        assert!(got.title.ends_with(&format!("({lead})")), "{}", got.title);
-                        let (notes, pairs): (Vec<_>, Vec<_>) = got
-                            .rows
+                        // the menu, then all of each sub-menu
+                        let mut want = vec![Vec::new()];
+                        entries(menu, &format!("{lead} "), false, &mut want[0]);
+                        for it in &menu.items {
+                            if let Node::Group(sub) = &it.node {
+                                let mut rows = Vec::new();
+                                entries(sub, &format!("{lead} {} ", it.key), true, &mut rows);
+                                want.push(rows);
+                            }
+                        }
+                        let mut got = crate::leader::help_sections(&l, ctx, &|_| false);
+                        for s in &got {
+                            assert!(s.title.starts_with(&format!("{lead} ")), "{}", s.title);
+                        }
+                        let (notes, pairs): (Vec<_>, Vec<_>) = std::mem::take(&mut got[0].rows)
                             .into_iter()
                             .partition(|r| matches!(r, Row::Note(_)));
-                        assert_eq!(pairs, want, "{lang:?} {ctx:?}");
+                        got[0].rows = pairs;
+                        let got: Vec<_> = got.into_iter().map(|s| s.rows).collect();
+                        assert_eq!(got, want, "{lang:?} {ctx:?}");
                         let fkeys = menu.items.iter().any(|i| i.fkey);
                         assert_eq!(notes.len(), 2 + usize::from(fkeys), "{notes:?}");
                     }
@@ -1018,7 +1053,7 @@ mod tests {
                         .filter_map(|&c| l.menu_for(c).filter(|m| !m.items.is_empty()))
                         .map(|m| {
                             let mut rows = Vec::new();
-                            entries(m, "", false, &mut rows);
+                            entries(m, &format!("{lead} "), false, &mut rows);
                             rows
                         })
                         .collect();
@@ -1036,8 +1071,9 @@ mod tests {
     fn a_users_names_stay_as_written() {
         with_lang(Lang::En, || {
             let l = users_menu();
-            let panel = crate::leader::help_section(&l, Context::Panel, &|_| false).unwrap();
-            assert_eq!(panel.title, "Leader key menu ())");
+            let panel = crate::leader::help_sections(&l, Context::Panel, &|_| false);
+            assert_eq!(panel[0].title, ") menu");
+            assert!(panel.iter().any(|s| s.title == ") Z Copy · a b"));
             let undo = crate::screen::action_label(crate::keymap::Action::Undo);
             for (key, text) in [
                 (") Z", "Copy · a b ▸"),
@@ -1045,14 +1081,16 @@ mod tests {
                 (") Z a", undo),
                 (") W b c d e a", undo),
             ] {
-                assert!(panel.rows.contains(&pair(key, text)), "{key} {text}");
+                let has = |s: &Section| s.rows.contains(&pair(key, text));
+                assert!(panel.iter().any(has), "{key} {text}");
             }
             let docker = crate::leader::help_other_sections(&l, &|_, _| false)
                 .into_iter()
                 .find(|s| s.title.contains("Docker"))
                 .unwrap();
-            assert!(docker.rows.contains(&pair("Z", "Copy · a b ▸")));
-            let made_up = |r: &Row| matches!(r, Row::Pair { key, .. } if key == "a" || key == "b");
+            assert!(docker.rows.contains(&pair(") Z", "Copy · a b ▸")));
+            let made_up =
+                |r: &Row| matches!(r, Row::Pair { key, .. } if key == ") a" || key == ") b");
             let z = docker.rows.iter().filter(|r| made_up(r)).count();
             let real = l.menu_for(Context::Docker).unwrap();
             assert_eq!(
@@ -1086,7 +1124,7 @@ mod tests {
     }
 
     fn screen() -> TextScreen {
-        TextScreen::table("Help", whole_help(), String::new(), true)
+        TextScreen::boxed("Help", whole_help())
     }
 
     #[test]
@@ -1223,7 +1261,7 @@ mod tests {
                 let pages = [
                     whole_help(),
                     page_with(&users_menu()),
-                    crate::screen::viewer_help_sections(&km, Vec::new(), &|_, _| false),
+                    crate::screen::viewer_help_sections(&km, &|_, _| false),
                     crate::screen::key_settings_sections(
                         None,
                         false,
@@ -1311,11 +1349,13 @@ mod tests {
             for c in "file".chars() {
                 s.type_char(c);
             }
-            // (one page: further down, a page here begins on a divider, which
-            // holds no entry to keep)
             s.apply(Action::PageDown);
             let (kept, _) = filter(&whole_help(), "file");
             let narrow = layout(&kept, inner_width(80, 24), "file");
+            // (a divider on top holds no entry to keep)
+            while narrow[s.scroll].rows.is_empty() {
+                s.apply(Action::CursorDown);
+            }
             let top = narrow[s.scroll].rows.clone();
             assert!(s.scroll > 0 && !top.is_empty());
             let (body, bottom) = draw(&mut s, 163, 20);
