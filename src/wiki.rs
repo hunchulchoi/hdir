@@ -599,8 +599,10 @@ pub struct RawLayout {
 
 static NEXT_WIKI_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// A loaded, sanitized wiki document with per-width layout caching so the body
-/// is rendered at most once per column width.
+/// A loaded, sanitized wiki document with per-width info-column layout caching.
+/// Full-window and raw layouts for the scrollable wiki window live on
+/// `WikiPane` (only for the currently shown page) so closing the window or
+/// switching pages drops them immediately (HDIR-497).
 #[derive(Debug)]
 pub struct WikiDoc {
     pub id: u64,
@@ -609,26 +611,18 @@ pub struct WikiDoc {
     pub truncated: bool,
     /// Info-column prefix layouts (fast 16 KiB / 120-line prefix).
     layouts: Mutex<Vec<(usize, Arc<Vec<MdLine>>)>>,
-    /// Full-document layouts for the scrollable wiki tool window (HDIR-497).
-    full_layouts: Mutex<Vec<(usize, Arc<FullLayout>)>>,
-    /// Pre-split raw lines for the `m` raw toggle (HDIR-497).
-    raw_layout: Mutex<Option<Arc<RawLayout>>>,
     renders: AtomicUsize,
 }
 
 impl Clone for WikiDoc {
     fn clone(&self) -> Self {
         let cached = self.layouts.lock().unwrap().clone();
-        let full_cached = self.full_layouts.lock().unwrap().clone();
-        let raw_cached = self.raw_layout.lock().unwrap().clone();
         Self {
             id: self.id,
             title: self.title.clone(),
             clean_source: self.clean_source.clone(),
             truncated: self.truncated,
             layouts: Mutex::new(cached),
-            full_layouts: Mutex::new(full_cached),
-            raw_layout: Mutex::new(raw_cached),
             renders: AtomicUsize::new(self.renders.load(Ordering::Relaxed)),
         }
     }
@@ -654,8 +648,6 @@ impl WikiDoc {
             clean_source,
             truncated,
             layouts: Mutex::new(Vec::new()),
-            full_layouts: Mutex::new(Vec::new()),
-            raw_layout: Mutex::new(None),
             renders: AtomicUsize::new(0),
         }
     }
@@ -705,52 +697,10 @@ impl WikiDoc {
         Arc::new(RawLayout { lines, lines_lower })
     }
 
-    /// Full sanitized Markdown lines for the scrollable wiki tool window
-    /// (HDIR-497), cached per width (up to 2 widths) separately from the info
-    /// column's 16 KiB prefix cache.
+    /// Convenience helper for unit tests.
+    #[cfg(test)]
     pub fn full_md_lines(&self, width: usize) -> Arc<FullLayout> {
-        let width = width.max(1);
-        if let Some(layout) = self.cached_full_md_lines(width) {
-            return layout;
-        }
-        let arc = Self::build_full_layout(&self.clean_source, self.truncated, width);
-        self.store_full_md_lines(width, Arc::clone(&arc));
-        arc
-    }
-
-    /// Look up an already-cached full layout at `width`, or `None` if not yet rendered.
-    pub fn cached_full_md_lines(&self, width: usize) -> Option<Arc<FullLayout>> {
-        let width = width.max(1);
-        self.full_layouts
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(w, _)| *w == width)
-            .map(|(_, layout)| Arc::clone(layout))
-    }
-
-    /// Store a pre-rendered full layout (from a background worker) for `width`.
-    pub fn store_full_md_lines(&self, width: usize, layout: Arc<FullLayout>) {
-        let width = width.max(1);
-        let mut cache = self.full_layouts.lock().unwrap();
-        if let Some(pos) = cache.iter().position(|(w, _)| *w == width) {
-            cache[pos].1 = layout;
-            return;
-        }
-        if cache.len() >= 2 {
-            cache.remove(0);
-        }
-        cache.push((width, layout));
-    }
-
-    /// Look up the cached raw-text layout, or `None` if not yet prepared.
-    pub fn cached_raw_lines(&self) -> Option<Arc<RawLayout>> {
-        self.raw_layout.lock().unwrap().clone()
-    }
-
-    /// Store a pre-built raw-text layout (from a background worker).
-    pub fn store_raw_lines(&self, layout: Arc<RawLayout>) {
-        *self.raw_layout.lock().unwrap() = Some(layout);
+        Self::build_full_layout(&self.clean_source, self.truncated, width)
     }
 
     /// Rendered Markdown lines for the non-scrolling info column at `width`

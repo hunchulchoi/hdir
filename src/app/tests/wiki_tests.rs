@@ -1651,6 +1651,11 @@ fn wiki_window_beside_panel_toc_open_pin_jump_and_esc_order() {
     }
     app.handle_key(key(KeyCode::Enter));
     app.handle_key(key(KeyCode::Char('o')));
+    // Low I: verify `o` dispatched to the listing worker (not synchronous is_dir() on UI thread).
+    assert!(
+        app.panels[0].loading.is_some(),
+        "TOC `o` must dispatch to listing worker instead of checking is_dir() on UI thread"
+    );
     settle(&mut app);
     assert!(
         crate::platform::same_dir(&app.panels[0].cwd, &proj_b),
@@ -1917,6 +1922,293 @@ fn wiki_window_in_search_list_and_trash_says_no_folder_here() {
         screen.contains("폴더가없") || screen.contains("nofolder"),
         "search list must say there is no folder here:\n{screen}"
     );
+
+    // Trash view branch (Low I)
+    app.panels[0].location = Location::Local;
+    app.trash_views[0] = Some(crate::trash::TrashView::new(root));
+    let trash_screen = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(
+        !trash_screen.contains("wiki_dir"),
+        "trash view must NOT blame wiki_dir:\n{trash_screen}"
+    );
+    assert!(
+        trash_screen.contains("폴더가없") || trash_screen.contains("nofolder"),
+        "trash view must say there is no folder here:\n{trash_screen}"
+    );
+}
+
+#[test]
+fn toc_o_on_remote_server_enters_folder_and_root_via_go_server_dir() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let mut pages = std::collections::HashMap::new();
+    pages.insert("pages/etc/nginx.md".into(), b"# Nginx\n".to_vec());
+    pages.insert("index.md".into(), b"# Root\n".to_vec());
+    let cmd = Arc::new(GatedRemote {
+        calls: Mutex::new(Vec::new()),
+        toc: b"./index.md\0./pages/etc/nginx.md\0".to_vec(),
+        pages,
+        read_gate: None,
+    });
+    let sess = make_remote_session("prod", "ops@192.0.2.77", cmd);
+
+    let mut app = App::new(root.clone(), root);
+    app.enable_wiki();
+    app.panels[0].location = Location::Remote(sess);
+    app.panels[0].cwd = PathBuf::from("/var/log");
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+
+    app.panel_action(crate::keymap::Action::Wiki);
+    app.handle_key(key(KeyCode::Char(']')));
+
+    // Row 0 is `/` (`_root.md`), Row 1 is `/etc/nginx`
+    // Press `o` on `/` -> must dispatch begin_change_dir to `/` (not no-op!)
+    app.handle_key(key(KeyCode::Char('o')));
+    let loading_root = app.panels[0]
+        .loading
+        .as_ref()
+        .map(|r| (r.dir.clone(), r.focus.clone()));
+    assert_eq!(
+        loading_root,
+        Some((PathBuf::from("/"), None)),
+        "remote TOC `o` on root `/` must enter `/` via go_server_dir"
+    );
+
+    // Move cursor to `/etc/nginx` and press `o` -> must enter `/etc/nginx` (NOT `/etc` with focus `nginx`)!
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('o')));
+    let loading_nginx = app.panels[0]
+        .loading
+        .as_ref()
+        .map(|r| (r.dir.clone(), r.focus.clone()));
+    assert_eq!(
+        loading_nginx,
+        Some((PathBuf::from("/etc/nginx"), None)),
+        "remote TOC `o` on folder must enter `/etc/nginx`, not parent `/etc`"
+    );
+}
+
+#[test]
+fn pinned_remote_page_rebinds_after_reconnect_and_reports_when_no_panel_is_on_server() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let mut pages = std::collections::HashMap::new();
+    pages.insert("pages/etc/nginx.md".into(), b"# ServerV1\n".to_vec());
+    let cmd1 = Arc::new(GatedRemote {
+        calls: Mutex::new(Vec::new()),
+        toc: b"./pages/etc/nginx.md\0".to_vec(),
+        pages,
+        read_gate: None,
+    });
+    let sess1 = make_remote_session("server-r", "ops@192.0.2.88", cmd1);
+
+    let mut app = App::new(root.clone(), root);
+    app.enable_wiki();
+    app.panels[0].location = Location::Remote(sess1);
+    app.panels[0].cwd = PathBuf::from("/etc/nginx");
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+
+    // Pin /etc/nginx on server-r
+    app.panel_action(crate::keymap::Action::Wiki);
+    app.handle_key(key(KeyCode::Char(']')));
+    app.handle_key(key(KeyCode::Enter));
+    settle_wiki(&mut app);
+    let _ = draw_wiki_settled(&mut app, 120, 40);
+
+    // Simulate reconnect: new RemoteSession with a new session_id for the SAME server!
+    let mut pages2 = std::collections::HashMap::new();
+    pages2.insert("pages/etc/nginx.md".into(), b"# ServerV2\n".to_vec());
+    let cmd2 = Arc::new(GatedRemote {
+        calls: Mutex::new(Vec::new()),
+        toc: b"./pages/etc/nginx.md\0".to_vec(),
+        pages: pages2,
+        read_gate: None,
+    });
+    let sess2 = make_remote_session("server-r", "ops@192.0.2.88", cmd2);
+    app.panels[0].location = Location::Remote(sess2);
+    settle_wiki(&mut app);
+    let reconnected_screen = draw_wiki_settled(&mut app, 120, 40);
+    assert!(
+        reconnected_screen.contains("ServerV2"),
+        "pinned page must rebind to reconnected session of same server:\n{reconnected_screen}"
+    );
+
+    // Now switch panel 0 away to Local so NO panel is on server-r -> must NOT say disconnected!
+    app.panels[0].location = Location::Local;
+    let _ = app.tick();
+    let gone_screen = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(
+        gone_screen.contains("연패널이없") || gone_screen.contains("Nopanel"),
+        "when no panel is on that server, must say so instead of disconnected:\n{gone_screen}"
+    );
+}
+
+#[test]
+fn r_on_pinned_page_reads_page_even_while_toc_scan_is_running() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::sync::atomic::AtomicUsize;
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# PinnedV1\n").unwrap();
+
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&scan_calls);
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _guard = ReleaseOnDrop(Arc::clone(&release));
+    let rel_w = Arc::clone(&release);
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&read_calls);
+
+    let mut app = App::new(proj.clone(), proj);
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir.clone());
+    app.wiki.local_scanner = Arc::new(move |dir| {
+        let n = sc.fetch_add(1, Ordering::SeqCst);
+        if n >= 1 {
+            // Second scan (refresh) blocks!
+            let (lock, cv) = &*rel_w;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        }
+        crate::wiki_io::scan_local(dir)
+    });
+    app.wiki.local_reader = Arc::new(move |dir, rel_f| {
+        rc.fetch_add(1, Ordering::SeqCst);
+        crate::wiki_io::read_local(dir, rel_f)
+    });
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+
+    // Pin the page
+    app.panel_action(crate::keymap::Action::Wiki);
+    app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    settle_wiki(&mut app);
+
+    // Start a blocking TOC refresh in the background and let its initial read settle.
+    app.refresh_active_wiki();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scan_calls.load(Ordering::SeqCst) < 2 || !app.wiki.in_flight.is_empty() {
+        assert!(Instant::now() < deadline, "second scan never started");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Update the file on disk and press `r` on the pinned page -> MUST still re-read it!
+    let prev_reads = read_calls.load(Ordering::SeqCst);
+    fs::write(wiki_dir.join(&rel), "# PinnedV2\n").unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_calls.load(Ordering::SeqCst) <= prev_reads {
+        assert!(
+            Instant::now() < deadline,
+            "r on pinned page must re-read even while TOC scan is running"
+        );
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn render_done_wakes_wanted_render_after_slots_were_full_and_drops_stale_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let wiki_dir = root.join("wiki");
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rel = folder_to_rel(&proj, cfg!(windows)).unwrap();
+    fs::create_dir_all(wiki_dir.join(rel.parent().unwrap())).unwrap();
+    fs::write(wiki_dir.join(&rel), "# RealPage\n\nExpected body.\n").unwrap();
+
+    let mut app = App::new(proj.clone(), proj);
+    app.enable_wiki();
+    app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
+    settle_wiki(&mut app);
+    let _ = draw_app(&mut app, 120, 40);
+    app.panel_action(crate::keymap::Action::Wiki);
+
+    // Medium A: occupy both render slots so initial `draw_app` cannot spawn a worker.
+    app.wiki.live_renderers.store(2, Ordering::SeqCst);
+    let first = draw_app(&mut app, 120, 40).join("\n").replace(' ', "");
+    assert!(first.contains("준비중") || first.contains("Preparing"));
+    let (wanted_id, wanted_target) = app
+        .wiki_win
+        .as_ref()
+        .unwrap()
+        .wanted_render
+        .expect("wanted_render set");
+
+    // Low I: send a stale Rendered result for a DIFFERENT doc_id and a DIFFERENT width ->
+    // BOTH must be dropped (not stored, wanted_render stays intact)!
+    let bogus = crate::wiki::WikiDoc::build_full_layout("# StaleWrong\n", false, 40);
+    let _ = app.wiki.tx.send(crate::app::wiki_glue::WikiMsg::Rendered {
+        generation: app.wiki.generation,
+        doc_id: wanted_id + 999,
+        width: match wanted_target {
+            crate::wiki_view::RenderTarget::Formatted(w) => w,
+            crate::wiki_view::RenderTarget::Raw => 58,
+        },
+        layout: Arc::clone(&bogus),
+    });
+    let _ = app.wiki.tx.send(crate::app::wiki_glue::WikiMsg::Rendered {
+        generation: app.wiki.generation,
+        doc_id: wanted_id,
+        width: 17,
+        layout: bogus,
+    });
+    let _ = app.tick();
+    assert_eq!(
+        app.wiki_win.as_ref().unwrap().wanted_render,
+        Some((wanted_id, wanted_target)),
+        "stale render for another doc or width must be dropped"
+    );
+
+    // Now simulate one cancelled worker finishing: it releases its slot and sends RenderDone ->
+    // `tick()` must wake up and start the wanted render without any user key!
+    app.wiki.live_renderers.store(0, Ordering::SeqCst);
+    let _ = app
+        .wiki
+        .tx
+        .send(crate::app::wiki_glue::WikiMsg::RenderDone {
+            generation: app.wiki.generation,
+            doc_id: wanted_id + 999,
+            target: crate::wiki_view::RenderTarget::Formatted(17),
+        });
+    assert!(
+        app.tick(),
+        "RenderDone must wake and re-trigger wanted render"
+    );
+    let ready = draw_wiki_settled(&mut app, 120, 40);
+    assert!(
+        ready.contains("RealPage"),
+        "re-triggered worker must render the real page:\n{ready}"
+    );
+    assert!(!ready.contains("StaleWrong"));
 }
 
 #[test]

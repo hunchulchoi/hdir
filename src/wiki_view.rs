@@ -207,6 +207,11 @@ pub struct WikiPane {
     pending_width: Option<(usize, Instant)>,
     /// Background render request needed by the last `draw_body` frame.
     pub wanted_render: Option<(u64, RenderTarget)>,
+    /// Single-page formatted layout cache (owned by the open window only,
+    /// dropped when closed or when another page is shown — Medium E).
+    formatted_cache: Option<(u64, usize, Arc<FullLayout>)>,
+    /// Single-page raw layout cache (owned by the open window only — Medium E).
+    raw_cache: Option<(u64, Arc<RawLayout>)>,
     /// Layout currently displayed in Body (if loaded and prepared).
     active_body: Option<ActiveBody>,
     /// Transient status note shown in the pane footer (e.g. "not found").
@@ -243,6 +248,8 @@ impl WikiPane {
             last_width: 0,
             pending_width: None,
             wanted_render: None,
+            formatted_cache: None,
+            raw_cache: None,
             active_body: None,
             note: None,
             area: Rect::default(),
@@ -276,6 +283,17 @@ impl WikiPane {
             ),
             _ => None,
         }
+    }
+
+    /// Store a worker-rendered formatted layout for the currently shown page
+    /// (replaces any previous page/width layout immediately — Medium E).
+    pub fn store_full_layout(&mut self, doc_id: u64, width: usize, layout: Arc<FullLayout>) {
+        self.formatted_cache = Some((doc_id, width.max(1), layout));
+    }
+
+    /// Store a worker-built raw layout for the currently shown page (Medium E).
+    pub fn store_raw_layout(&mut self, doc_id: u64, layout: Arc<RawLayout>) {
+        self.raw_cache = Some((doc_id, layout));
     }
 
     /// True if `(col, row)` lies inside this window's last drawn area.
@@ -751,6 +769,8 @@ impl WikiPane {
         self.area = area;
         self.spots = Spots::default();
         if area.width < 4 || area.height < 4 {
+            self.pending_width = None;
+            self.wanted_render = None;
             return;
         }
         frame.render_widget(Clear, area);
@@ -778,6 +798,8 @@ impl WikiPane {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height < 2 {
+            self.pending_width = None;
+            self.wanted_render = None;
             return;
         }
 
@@ -948,9 +970,22 @@ impl WikiPane {
 
         match body {
             WikiBodyState::Page { doc, .. } => {
+                // Medium E: drop cached layouts of any other page immediately.
+                if self
+                    .formatted_cache
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id != doc.id)
+                {
+                    self.formatted_cache = None;
+                }
+                if self.raw_cache.as_ref().is_some_and(|(id, _)| *id != doc.id) {
+                    self.raw_cache = None;
+                }
                 if self.raw {
                     self.pending_width = None;
-                    let Some(layout) = doc.cached_raw_lines() else {
+                    let Some((_, layout)) =
+                        self.raw_cache.as_ref().map(|(id, l)| (*id, Arc::clone(l)))
+                    else {
                         self.active_body = None;
                         self.wanted_render = Some((doc.id, RenderTarget::Raw));
                         let lines = vec![Line::styled(
@@ -991,7 +1026,11 @@ impl WikiPane {
                     frame.render_widget(Paragraph::new(visible).style(base), area);
                 } else {
                     let eff_w = self.effective_render_width(width, now);
-                    let Some(layout) = doc.cached_full_md_lines(eff_w) else {
+                    let cached = self
+                        .formatted_cache
+                        .as_ref()
+                        .map(|(_, w, l)| (*w, Arc::clone(l)));
+                    let Some((drawn_w, layout)) = cached else {
                         self.active_body = None;
                         self.wanted_render = Some((doc.id, RenderTarget::Formatted(eff_w)));
                         let lines = vec![Line::styled(
@@ -1001,15 +1040,20 @@ impl WikiPane {
                         frame.render_widget(Paragraph::new(lines).style(base), area);
                         return;
                     };
+                    // Low F: if the width changed, keep drawing the previous
+                    // layout (cut to `width`) while the worker renders `eff_w`.
+                    if drawn_w != eff_w {
+                        self.wanted_render = Some((doc.id, RenderTarget::Formatted(eff_w)));
+                    }
                     let changed = !matches!(
                         &self.active_body,
                         Some(ActiveBody::Formatted { doc_id, width: w, .. })
-                            if *doc_id == doc.id && *w == eff_w
+                            if *doc_id == doc.id && *w == drawn_w
                     );
                     if changed {
                         self.active_body = Some(ActiveBody::Formatted {
                             doc_id: doc.id,
-                            width: eff_w,
+                            width: drawn_w,
                             layout: Arc::clone(&layout),
                         });
                         if !self.search_query.is_empty() {
@@ -1408,12 +1452,12 @@ mod tests {
             "# Runbook\n\nline one\n\nalpha match\n\nline two\n\nalpha second\n",
             false,
         ));
-        let _ = doc.full_md_lines(58);
         let entry = WikiEntry {
             folder: PathBuf::from("/etc/nginx"),
             rel_file: PathBuf::from("pages/etc/nginx.md"),
         };
         let mut pane = WikiPane::new("prod".into());
+        pane.store_full_layout(doc.id, 58, doc.full_md_lines(58));
         pane.pin_page(entry.clone());
         let body = WikiBodyState::Page {
             doc,
@@ -1669,6 +1713,70 @@ mod tests {
     }
 
     #[test]
+    fn tiny_area_early_return_clears_resize_pending_and_width_drag_keeps_last_layout() {
+        let doc = Arc::new(WikiDoc::parse(
+            "# DragTest\n\nSome content line here.\n",
+            false,
+        ));
+        let body = WikiBodyState::Page {
+            doc: Arc::clone(&doc),
+            folder: PathBuf::from("/etc/nginx"),
+            kind: MatchKind::Exact,
+            pinned: false,
+            status_note: None,
+        };
+        let mut pane = WikiPane::new("local".into());
+        let t0 = Instant::now();
+        let theme = crate::theme::builtin("mdir").unwrap();
+
+        // Medium D: set pending_width, then draw into a tiny 3x3 area (early return)
+        // -> pending_width MUST be cleared!
+        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, 80, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, 60, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        let after_debounce = t0 + Duration::from_millis(120);
+        assert!(pane.resize_pending(after_debounce));
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, 3, 3), &body, &theme, t0, true, ""))
+            .unwrap();
+        assert!(
+            !pane.resize_pending(after_debounce),
+            "tiny area early return must clear resize_pending"
+        );
+
+        // Low F: once a layout is shown at width 78, resizing to width 58 keeps
+        // drawing the last layout (no blink to "Preparing") while requesting 58!
+        let mut term2 = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let layout_78 = WikiDoc::build_full_layout(&doc.clean_source, doc.truncated, 78);
+        pane.store_full_layout(doc.id, 78, layout_78);
+        term2
+            .draw(|f| pane.draw(f, Rect::new(0, 0, 80, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        // Now resize to 60 (inner 58) after debounce
+        let t1 = t0 + Duration::from_millis(200);
+        term2
+            .draw(|f| pane.draw(f, Rect::new(0, 0, 60, 12), &body, &theme, t0, true, ""))
+            .unwrap();
+        term2
+            .draw(|f| pane.draw(f, Rect::new(0, 0, 60, 12), &body, &theme, t1, true, ""))
+            .unwrap();
+        let buf = term2.backend().buffer();
+        let screen: String = (0..12)
+            .map(|y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("DragTest"),
+            "width drag must keep showing last layout instead of blinking to preparing:\n{screen}"
+        );
+        assert_eq!(
+            pane.wanted_render,
+            Some((doc.id, RenderTarget::Formatted(58)))
+        );
+    }
+
+    #[test]
     fn diagnostic_states_including_slow_scan_and_sanitized_errors() {
         let mut pane = WikiPane::new("local".into());
         let slow_scan = WikiBodyState::Scanning {
@@ -1707,9 +1815,6 @@ mod tests {
         assert!(!layout.lines.is_empty());
         assert_eq!(layout.lines.len(), layout.plain.len());
         assert_eq!(layout.lines.len(), layout.plain_lower.len());
-        // Cache hit on second call
-        let layout2 = doc.full_md_lines(100);
-        assert!(Arc::ptr_eq(&layout, &layout2));
         for line in &layout.plain {
             assert!(
                 line.width() <= 100,
@@ -1726,6 +1831,7 @@ mod tests {
         // Measure one steady-state draw frame (100 inner cols), one width change
         // (100 -> 80 cols on worker), and one `/` search pass.
         let mut pane = WikiPane::new("prod".into());
+        pane.store_full_layout(doc.id, 100, Arc::clone(&layout));
         let body = WikiBodyState::Page {
             doc: Arc::clone(&doc),
             folder: PathBuf::from("/etc/nginx"),
@@ -1740,7 +1846,7 @@ mod tests {
 
         let t_width = Instant::now();
         let layout_80 = WikiDoc::build_full_layout(&doc.clean_source, doc.truncated, 80);
-        doc.store_full_md_lines(80, layout_80);
+        pane.store_full_layout(doc.id, 80, layout_80);
         let dt_width = t_width.elapsed();
 
         pane.search_query = "gamma".into();

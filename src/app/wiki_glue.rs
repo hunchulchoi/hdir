@@ -196,7 +196,8 @@ impl FailedRead {
     }
 }
 
-enum WikiMsg {
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) enum WikiMsg {
     Scanned {
         generation: u64,
         scope: WikiScopeKey,
@@ -220,6 +221,29 @@ enum WikiMsg {
         doc_id: u64,
         layout: Arc<RawLayout>,
     },
+    /// Sent unconditionally by [`RenderDropGuard`] when a render worker exits
+    /// (including after cancellation or panic) once its `WorkerSlot` is freed.
+    RenderDone {
+        generation: u64,
+        doc_id: u64,
+        target: RenderTarget,
+    },
+}
+
+/// Scope and server identity of a pinned TOC page in `wiki_win` (High 1 / Medium C).
+#[derive(Debug, Clone)]
+struct PinnedScope {
+    scope: WikiScopeKey,
+    label: String,
+    /// `(server_name, host, port)` when `scope` is Remote, so reconnecting to
+    /// the same server rebinds the pin cleanly.
+    remote_id: Option<(String, String, Option<u16>)>,
+}
+
+enum PinRemoteState {
+    Live(WikiScopeKey, Arc<RemoteSession>),
+    Disconnected,
+    NotOpen,
 }
 
 type TocSyncKey = (WikiScopeKey, u64, Option<(PathBuf, MatchKind)>);
@@ -230,10 +254,10 @@ pub(crate) struct WikiState {
     /// scan commands; always enabled in real runs (`!cfg!(test)`) and in wiki
     /// tests via [`App::enable_wiki`].
     pub(crate) enabled: bool,
-    generation: u64,
+    pub(crate) generation: u64,
     next_read_id: u64,
     next_toc_rev: u64,
-    tx: Sender<WikiMsg>,
+    pub(crate) tx: Sender<WikiMsg>,
     rx: Receiver<WikiMsg>,
     pub(crate) scopes: HashMap<WikiScopeKey, ScopeState>,
     pub(crate) in_flight: HashMap<(WikiScopeKey, PathBuf), (u64, Arc<AtomicBool>, Instant)>,
@@ -241,10 +265,10 @@ pub(crate) struct WikiState {
     pub(crate) live_remote_scanners: Arc<AtomicUsize>,
     pub(crate) live_local_readers: Arc<AtomicUsize>,
     pub(crate) live_remote_readers: Arc<AtomicUsize>,
-    live_renderers: Arc<AtomicUsize>,
+    pub(crate) live_renderers: Arc<AtomicUsize>,
     render_in_flight: Option<(u64, RenderTarget, Arc<AtomicBool>)>,
-    /// Scope + display label of the pinned page in `wiki_win` (High 1).
-    pinned_scope: Option<(WikiScopeKey, String)>,
+    /// Scope + display label + server identity of the pinned page in `wiki_win`.
+    pinned_scope: Option<PinnedScope>,
     /// When the current uncached page started waiting to be read (Medium 7).
     read_wait: Option<((WikiScopeKey, PathBuf), Instant)>,
     /// Last TOC snapshot pushed to `wiki_win`, to avoid cloning 2000 entries
@@ -438,19 +462,72 @@ impl App {
         }
     }
 
-    /// Find a live, sh-capable remote session matching `scope`.
-    fn session_for_scope(&self, scope: &WikiScopeKey) -> Option<Arc<RemoteSession>> {
-        let WikiScopeKey::Remote { session_id, .. } = scope else {
-            return None;
+    /// Resolve a pinned remote scope against currently open panels.
+    /// Matches exact `session_id` first, then falls back to a live session of
+    /// the same server `(name, host, port)` (e.g. after a reconnect).
+    fn resolve_pinned_remote(&self, pin: &PinnedScope) -> PinRemoteState {
+        let WikiScopeKey::Remote {
+            session_id,
+            wiki_dir,
+            ..
+        } = &pin.scope
+        else {
+            return PinRemoteState::NotOpen;
         };
-        self.panels.iter().find_map(|p| match &p.location {
+        if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
             Location::Remote(sess)
                 if sess.id == *session_id && sess.is_alive() && !sess.is_sftp() =>
             {
                 Some(Arc::clone(sess))
             }
             _ => None,
-        })
+        }) {
+            return PinRemoteState::Live(pin.scope.clone(), sess);
+        }
+        if let Some((name, host, port)) = &pin.remote_id {
+            // Check for a live reconnected session of the same server first.
+            if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
+                Location::Remote(sess)
+                    if sess.name == *name
+                        && sess.target.host == *host
+                        && sess.target.port == *port
+                        && sess.is_alive()
+                        && !sess.is_sftp() =>
+                {
+                    Some(Arc::clone(sess))
+                }
+                _ => None,
+            }) {
+                let dir = crate::servers::wiki_dir_for(
+                    &sess.name,
+                    &sess.target.host,
+                    &self.settings.config.servers,
+                )
+                .unwrap_or_else(|| wiki_dir.clone());
+                let new_scope = WikiScopeKey::Remote {
+                    session_id: sess.id,
+                    server_name: sess.name.clone(),
+                    wiki_dir: dir,
+                };
+                return PinRemoteState::Live(new_scope, sess);
+            }
+            // If any panel is still on that server (same id or same identity)
+            // but disconnected, report disconnected; otherwise no panel has it.
+            let has_dead = self.panels.iter().any(|p| match &p.location {
+                Location::Remote(sess) => {
+                    (sess.id == *session_id
+                        || (sess.name == *name
+                            && sess.target.host == *host
+                            && sess.target.port == *port))
+                        && !sess.is_alive()
+                }
+                _ => false,
+            });
+            if has_dead {
+                return PinRemoteState::Disconnected;
+            }
+        }
+        PinRemoteState::NotOpen
     }
 
     fn active_scope_label(&self) -> String {
@@ -743,13 +820,12 @@ impl App {
                     ) {
                         self.wiki.render_in_flight = None;
                     }
-                    // Store only if the wiki window still wants this exact doc & width.
-                    let wanted = self.wiki_win.as_ref().and_then(|p| p.wanted_render);
-                    if wanted == Some((doc_id, RenderTarget::Formatted(width)))
-                        && let Some((_, cached)) =
-                            self.wiki.docs.iter().find(|(_, c)| c.doc.id == doc_id)
+                    // Store on the open window ONLY if it still wants this exact doc & width.
+                    if let Some(pane) = self.wiki_win.as_mut()
+                        && pane.wanted_render == Some((doc_id, RenderTarget::Formatted(width)))
                     {
-                        cached.doc.store_full_md_lines(width, layout);
+                        pane.store_full_layout(doc_id, width, layout);
+                        pane.wanted_render = None;
                         changed = true;
                     }
                 }
@@ -767,12 +843,38 @@ impl App {
                     ) {
                         self.wiki.render_in_flight = None;
                     }
-                    let wanted = self.wiki_win.as_ref().and_then(|p| p.wanted_render);
-                    if wanted == Some((doc_id, RenderTarget::Raw))
-                        && let Some((_, cached)) =
-                            self.wiki.docs.iter().find(|(_, c)| c.doc.id == doc_id)
+                    if let Some(pane) = self.wiki_win.as_mut()
+                        && pane.wanted_render == Some((doc_id, RenderTarget::Raw))
                     {
-                        cached.doc.store_raw_lines(layout);
+                        pane.store_raw_layout(doc_id, layout);
+                        pane.wanted_render = None;
+                        changed = true;
+                    }
+                }
+                WikiMsg::RenderDone {
+                    generation,
+                    doc_id,
+                    target,
+                } => {
+                    if generation != self.wiki.generation {
+                        continue;
+                    }
+                    if matches!(
+                        self.wiki.render_in_flight,
+                        Some((id, t, _)) if id == doc_id && t == target
+                    ) {
+                        self.wiki.render_in_flight = None;
+                    }
+                    // Medium A: if a render is still wanted (e.g. earlier
+                    // `try_acquire` failed while cancelled workers held the
+                    // slots, or the previous worker panicked), re-trigger now!
+                    if let Some((wanted_id, wanted_target)) =
+                        self.wiki_win.as_ref().and_then(|p| p.wanted_render)
+                        && let Some((_, cached)) =
+                            self.wiki.docs.iter().find(|(_, c)| c.doc.id == wanted_id)
+                    {
+                        let doc = Arc::clone(&cached.doc);
+                        self.ensure_wiki_render(doc, wanted_target);
                         changed = true;
                     }
                 }
@@ -809,20 +911,33 @@ impl App {
         let folder_entered = active_place != self.wiki.last_active;
         self.wiki.last_active = active_place;
 
-        // High 1: a pinned page belongs to its own `pinned_scope`, not the
-        // currently focused file panel's scope.
-        let pinned_target: Option<(WikiScopeKey, Option<Arc<RemoteSession>>, PathBuf)> = match (
-            self.wiki_win.as_ref().and_then(|p| p.pinned.as_ref()),
-            self.wiki.pinned_scope.as_ref(),
-        ) {
-            (Some(entry), Some((pin_scope, _))) => match pin_scope {
-                WikiScopeKey::Local(_) => Some((pin_scope.clone(), None, entry.rel_file.clone())),
-                WikiScopeKey::Remote { .. } => self
-                    .session_for_scope(pin_scope)
-                    .map(|sess| (pin_scope.clone(), Some(sess), entry.rel_file.clone())),
-            },
-            _ => None,
-        };
+        // High 1 / Medium C: a pinned page belongs to its own `pinned_scope`,
+        // and automatically rebinds if the same remote server reconnected.
+        let pinned_target: Option<(WikiScopeKey, Option<Arc<RemoteSession>>, PathBuf)> =
+            if let (Some(rel_file), Some(pin_scope)) = (
+                self.wiki_win
+                    .as_ref()
+                    .and_then(|p| p.pinned.as_ref().map(|e| e.rel_file.clone())),
+                self.wiki.pinned_scope.clone(),
+            ) {
+                match &pin_scope.scope {
+                    WikiScopeKey::Local(_) => Some((pin_scope.scope, None, rel_file)),
+                    WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(&pin_scope) {
+                        PinRemoteState::Live(new_scope, sess) => {
+                            if let Some(ps) = self.wiki.pinned_scope.as_mut()
+                                && ps.scope != new_scope
+                            {
+                                ps.scope = new_scope.clone();
+                                changed = true;
+                            }
+                            Some((new_scope, Some(sess), rel_file))
+                        }
+                        PinRemoteState::Disconnected | PinRemoteState::NotOpen => None,
+                    },
+                }
+            } else {
+                None
+            };
         let panel_target: Option<(WikiScopeKey, Option<Arc<RemoteSession>>, PathBuf)> =
             active_ctx.as_ref().and_then(|(scope, session, cwd)| {
                 let index = self.wiki.scopes.get(scope)?.index()?;
@@ -1082,6 +1197,25 @@ impl App {
         let Some(slot) = WorkerSlot::try_acquire(&self.wiki.live_renderers, 2) else {
             return;
         };
+        struct RenderDropGuard {
+            slot: Option<WorkerSlot>,
+            tx: Sender<WikiMsg>,
+            generation: u64,
+            doc_id: u64,
+            target: RenderTarget,
+        }
+        impl Drop for RenderDropGuard {
+            fn drop(&mut self) {
+                // Release the WorkerSlot BEFORE notifying the UI thread so the
+                // next `try_acquire` in `tick_wiki` sees the freed slot!
+                self.slot.take();
+                let _ = self.tx.send(WikiMsg::RenderDone {
+                    generation: self.generation,
+                    doc_id: self.doc_id,
+                    target: self.target,
+                });
+            }
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let tx = self.wiki.tx.clone();
@@ -1090,7 +1224,13 @@ impl App {
         let started = std::thread::Builder::new()
             .name("hdir-wiki-render".into())
             .spawn(move || {
-                let _slot = slot;
+                let _guard = RenderDropGuard {
+                    slot: Some(slot),
+                    tx: tx.clone(),
+                    generation,
+                    doc_id,
+                    target,
+                };
                 if cancel_worker.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1224,26 +1364,44 @@ impl App {
             );
         }
 
-        // High 1: if a TOC page is pinned, always resolve it against its own
-        // `pinned_scope` even when the user Tabs to another panel.
-        if let (Some(pin), Some((pin_scope, pin_label))) = (
+        // High 1 / Medium C: if a TOC page is pinned, always resolve it against
+        // its own `pinned_scope` (rebound to a live session of the same server
+        // if reconnected).
+        if let (Some(pin), Some(pin_info)) = (
             self.wiki_win.as_ref().and_then(|p| p.pinned.clone()),
             self.wiki.pinned_scope.clone(),
         ) {
-            if matches!(pin_scope, WikiScopeKey::Remote { .. })
-                && self.session_for_scope(&pin_scope).is_none()
-            {
-                return (
-                    pin_label,
-                    WikiBodyState::Disabled {
-                        reason: crate::i18n::t(
-                            "고정된 문서의 서버 연결이 끊어졌습니다.",
-                            "The pinned page's server is disconnected.",
-                        )
-                        .to_string(),
-                    },
-                );
-            }
+            let pin_label = pin_info.label.clone();
+            let pin_scope = match &pin_info.scope {
+                WikiScopeKey::Local(_) => pin_info.scope.clone(),
+                WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(&pin_info) {
+                    PinRemoteState::Live(resolved_scope, _) => resolved_scope,
+                    PinRemoteState::Disconnected => {
+                        return (
+                            pin_label,
+                            WikiBodyState::Disabled {
+                                reason: crate::i18n::t(
+                                    "고정된 문서의 서버 연결이 끊어졌습니다.",
+                                    "The pinned page's server is disconnected.",
+                                )
+                                .to_string(),
+                            },
+                        );
+                    }
+                    PinRemoteState::NotOpen => {
+                        return (
+                            pin_label,
+                            WikiBodyState::Disabled {
+                                reason: crate::i18n::t(
+                                    "이 서버를 연 패널이 없습니다.",
+                                    "No panel is currently on that server.",
+                                )
+                                .to_string(),
+                            },
+                        );
+                    }
+                },
+            };
             let status_note = self
                 .wiki
                 .scopes
@@ -1530,46 +1688,50 @@ impl App {
                 }
             }
             WikiOutcome::Refresh => {
-                // High 1: if a page is pinned, refresh its own scope & page.
-                if let (Some(pin), Some((pin_scope, _))) = (
+                // High 1 / Medium C / Low G: if a page is pinned, always
+                // re-read the pinned page from its own scope (even if a TOC
+                // scan is currently running on that wiki).
+                if let (Some(pin), Some(pin_info)) = (
                     self.wiki_win.as_ref().and_then(|p| p.pinned.clone()),
                     self.wiki.pinned_scope.clone(),
                 ) {
-                    let session = match &pin_scope {
-                        WikiScopeKey::Local(_) => None,
+                    let (pin_scope, session) = match &pin_info.scope {
+                        WikiScopeKey::Local(_) => (pin_info.scope.clone(), None),
                         WikiScopeKey::Remote { .. } => {
-                            let Some(sess) = self.session_for_scope(&pin_scope) else {
-                                if let Some(pane) = self.wiki_win.as_mut() {
-                                    pane.note = Some(
-                                        crate::i18n::t(
-                                            "고정된 문서의 서버 연결이 끊어졌습니다.",
-                                            "The pinned page's server is disconnected.",
-                                        )
-                                        .to_string(),
-                                    );
+                            match self.resolve_pinned_remote(&pin_info) {
+                                PinRemoteState::Live(resolved_scope, sess) => {
+                                    if let Some(ps) = self.wiki.pinned_scope.as_mut() {
+                                        ps.scope = resolved_scope.clone();
+                                    }
+                                    (resolved_scope, Some(sess))
                                 }
-                                return;
-                            };
-                            Some(sess)
+                                PinRemoteState::Disconnected => {
+                                    if let Some(pane) = self.wiki_win.as_mut() {
+                                        pane.note = Some(
+                                            crate::i18n::t(
+                                                "고정된 문서의 서버 연결이 끊어졌습니다.",
+                                                "The pinned page's server is disconnected.",
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
+                                    return;
+                                }
+                                PinRemoteState::NotOpen => {
+                                    if let Some(pane) = self.wiki_win.as_mut() {
+                                        pane.note = Some(
+                                            crate::i18n::t(
+                                                "이 서버를 연 패널이 없습니다.",
+                                                "No panel is currently on that server.",
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
                         }
                     };
-                    if self
-                        .wiki
-                        .scopes
-                        .get(&pin_scope)
-                        .is_some_and(ScopeState::is_scanning)
-                    {
-                        if let Some(pane) = self.wiki_win.as_mut() {
-                            pane.note = Some(
-                                crate::i18n::t(
-                                    "이전 목차 읽기가 아직 진행 중입니다",
-                                    "An earlier index scan is still running",
-                                )
-                                .to_string(),
-                            );
-                        }
-                        return;
-                    }
                     let key = (pin_scope.clone(), pin.rel_file.clone());
                     self.wiki.failed.remove(&key);
                     if !self.wiki.in_flight.contains_key(&key) {
@@ -1601,7 +1763,14 @@ impl App {
             WikiOutcome::OpenPage(entry) => {
                 if let Some((scope, session)) = self.panel_wiki_scope(self.active) {
                     let label = self.active_scope_label();
-                    self.wiki.pinned_scope = Some((scope.clone(), label));
+                    let remote_id = session
+                        .as_ref()
+                        .map(|s| (s.name.clone(), s.target.host.clone(), s.target.port));
+                    self.wiki.pinned_scope = Some(PinnedScope {
+                        scope: scope.clone(),
+                        label,
+                        remote_id,
+                    });
                     let key = (scope.clone(), entry.rel_file.clone());
                     self.wiki.failed.remove(&key);
                     if self.wiki.cached_doc(&scope, &entry.rel_file).is_none()
@@ -1615,9 +1784,9 @@ impl App {
                 self.wiki.pinned_scope = None;
             }
             WikiOutcome::JumpFolder(folder) => {
-                // High 2: never call `folder.is_dir()` on the UI thread; let
-                // the listing worker report missing/permission errors while
-                // keeping the panel on its current folder.
+                // High 2 / Medium B: never call `folder.is_dir()` on the UI
+                // thread, and enter remote folders (including `/`) directly via
+                // `go_server_dir`.
                 let idx = self.active;
                 match &self.panels[idx].location {
                     Location::Local => {
@@ -1625,7 +1794,7 @@ impl App {
                     }
                     Location::Remote(sess) => {
                         let sess = Arc::clone(sess);
-                        self.go_remote_found(&sess, &folder);
+                        self.go_server_dir(&sess, folder);
                     }
                     Location::Archive(_) | Location::List(_) => {}
                 }
