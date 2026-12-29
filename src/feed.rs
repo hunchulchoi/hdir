@@ -35,6 +35,8 @@ pub struct ListSession {
     pub capped: bool,
     /// The entry the cursor was on in the folder before, to go back to.
     pub back_focus: Option<OsString>,
+    /// That folder, when it is not `root`.
+    pub back: Option<PathBuf>,
 }
 
 static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -47,6 +49,7 @@ impl ListSession {
             query,
             capped,
             back_focus,
+            back: None,
         }
     }
 }
@@ -279,8 +282,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename
         | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Restart | Undo | CommandLine
         | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith | Favorites | History
-        | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases | FeedPanel
-        | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
+        | Tree | FindFiles | FindComputer | FileJump | DirJump | CommandPalette | Aliases
+        | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
         | Properties | CompareFiles | QuickView | PreviewFull | ThirdColumn | PanelCount
         | ToggleMouse | FollowLog | FollowPause | FollowFilter | FollowFull | CycleColumns
@@ -306,7 +309,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | ToggleSelect | ToggleHidden | View | Edit | Mkdir | NewFile | Rename | Delete
         | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd | Restart | Undo
         | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | Favorites | History | Tree | FindFiles | FindComputer | FileJump | DirJump | Aliases
         | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
         | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | PreviewFull

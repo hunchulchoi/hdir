@@ -53,7 +53,7 @@ fn on_sftp(action: Action) -> OnSftp {
         Unpack => OnSftp::Into,
         Delete | DeletePermanent | Rename | Mkdir | NewFile | Edit => OnSftp::Works,
         Chmod | Chown | ToggleExec | MultiRename | MakeSymlink | Pack => OnSftp::NotYet,
-        Subshell | PanelShell | FollowLog | FindFiles | SystemMonitor | Checksum
+        Subshell | PanelShell | FollowLog | FindFiles | FindComputer | SystemMonitor | Checksum
         | CompareChecksum | OpenTerminal | OpenIde => OnSftp::NoSh,
         DiskUsage => OnSftp::Window(Kind::DiskUsage),
         Monitor => OnSftp::Window(Kind::Monitor),
@@ -258,6 +258,10 @@ impl App {
                 .into(),
             ),
             TrashView => not_remote("원격: 휴지통 없음", "Remote: no trash"),
+            FindComputer => not_remote(
+                "이 컴퓨터의 색인에서 찾는 것이라 서버 패널에서는 못 씀",
+                "It asks the index of this computer: not on a server panel",
+            ),
             Tree => not_remote(
                 "원격 패널의 디렉터리 트리는 아직 지원하지 않음",
                 "The directory tree is not available on remote panels yet",

@@ -851,6 +851,7 @@ fn user_program_is_refused_in_archive_trash_search_list_and_remote_panel() {
             query: "f".into(),
             capped: false,
             back_focus: None,
+            back: None,
         }),
         Vec::new(),
     );

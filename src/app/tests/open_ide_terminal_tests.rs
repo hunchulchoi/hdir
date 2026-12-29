@@ -128,6 +128,7 @@ fn open_ide_and_terminal_refuse_list_panel() {
         query: "find".into(),
         capped: false,
         back_focus: None,
+        back: None,
     }));
 
     app.panel_action(Action::OpenIde);

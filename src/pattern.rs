@@ -67,6 +67,23 @@ impl Matcher {
         self.pats.is_empty()
     }
 
+    /// The patterns as globs over a whole name with `*` as the only
+    /// wildcard, lowercased: they match all that this matches, and more.
+    pub fn globs(&self) -> Vec<String> {
+        let glob = |p: &Pat| {
+            let ends = (!p.glob).then_some('*');
+            let body = p.chars.iter().map(|&c| if c == '?' { '*' } else { c });
+            let mut out = String::new();
+            for c in ends.into_iter().chain(body).chain(ends) {
+                if c != '*' || !out.ends_with('*') {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        self.pats.iter().map(glob).collect()
+    }
+
     fn name_matches(p: &Pat, name: &[char]) -> bool {
         if p.glob {
             glob(&p.chars, name)

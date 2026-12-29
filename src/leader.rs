@@ -710,6 +710,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
     use Action as A;
     Some(match a {
         A::FindFiles => ("찾기", "Find"),
+        A::FindComputer => ("전체 찾기", "Find all"),
         A::Filter => ("필터", "Filter"),
         A::FileJump => ("파일 점프", "Jump to file"),
         A::CommandPalette => ("명령 팔레트", "Commands"),
@@ -878,6 +879,7 @@ fn panel_menu() -> Group {
         named('e', A::Edit, "편집", "Edit"),
         named('v', A::View, "보기", "View"),
         act('/', A::FindFiles),
+        act('F', A::FindComputer),
         act('f', A::Filter),
         act('j', A::FileJump),
         act('p', A::CommandPalette),
@@ -2494,6 +2496,7 @@ mod tests {
             act("e", A::Edit),
             act("v", A::View),
             act("/", A::FindFiles),
+            act("F", A::FindComputer),
             act("f", A::Filter),
             act("j", A::FileJump),
             act("p", A::CommandPalette),
@@ -2618,6 +2621,7 @@ mod tests {
             "e 편집|Edit",
             "v 보기|View",
             "/ 찾기|Find",
+            "F 전체 찾기|Find all",
             "f 필터|Filter",
             "j 파일 점프|Jump to file",
             "p 명령 팔레트|Commands",
@@ -4097,8 +4101,8 @@ mod tests {
             };
             assert!(at("\u{251c}\u{2500} F키 ") < at("\u{251c}\u{2500} 명령 "));
             assert!(at("\u{251c}\u{2500} 명령 ") < at("\u{251c}\u{2500} 하위 메뉴 "));
-            // 15 rows of entries, 3 band names, the top and the bottom
-            assert_eq!(box_lines(&text), 20, "{text}");
+            // 16 rows of entries, 3 band names, the top and the bottom
+            assert_eq!(box_lines(&text), 21, "{text}");
             // 100x30: 12 rows, with a line between each two
             let text = screen(&l, Context::Panel, "", 100, 30);
             assert_eq!(box_lines(&text), 26, "{text}");

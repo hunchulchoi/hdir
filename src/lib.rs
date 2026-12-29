@@ -71,6 +71,7 @@ pub mod feed;
 pub mod fetcher;
 pub mod file_lock;
 pub mod filter_complete;
+pub mod find_index;
 pub mod follow;
 pub mod follow_remote;
 pub mod follow_src;

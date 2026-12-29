@@ -208,6 +208,7 @@ impl App {
             Action::History => self.open_history_here(),
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
+            Action::FindComputer => self.open_find_computer(""),
             Action::FileJump => self.open_file_jump(),
             Action::ShowFolder => self.show_entry_folder(),
             Action::CommandPalette => self.open_command_palette(),

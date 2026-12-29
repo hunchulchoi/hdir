@@ -715,6 +715,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::History => ("최근 경로", "History"),
         Action::Tree => ("디렉터리 트리", "Directory tree"),
         Action::FindFiles => ("파일 찾기", "Find files"),
+        Action::FindComputer => (
+            "컴퓨터 전체에서 이름으로 찾기 (색인)",
+            "Find by name on the whole computer (index)",
+        ),
         Action::FileJump => (
             "하위 파일로 바로 이동 (퍼지)",
             "Jump to a file below (fuzzy)",
@@ -1009,8 +1013,8 @@ fn panel_group(a: Action) -> usize {
         | SelectSameExt | UnselectSameExt | ToggleHidden | Reload | Sort | Filter
         | CycleColumns | ThirdColumn | PanelCount | ToggleMode | ToggleMouse => 2,
         // find and look
-        OpenWith | FindFiles | FileJump | FeedPanel | ShowFolder | CompareFiles | CompareDirs
-        | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
+        OpenWith | FindFiles | FindComputer | FileJump | FeedPanel | ShowFolder | CompareFiles
+        | CompareDirs | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
         | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools

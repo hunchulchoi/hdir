@@ -178,6 +178,10 @@ mod file_ops;
 #[path = "filter_and_pattern_tests.rs"]
 mod filter_and_pattern;
 
+#[cfg(unix)]
+#[path = "find_computer_tests.rs"]
+mod find_computer;
+
 #[path = "find_files_tests.rs"]
 mod find_files;
 

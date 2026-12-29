@@ -562,6 +562,9 @@ impl App {
                     PendingAction::FindText { pattern },
                 ));
             }
+            (PendingAction::FindComputer, DialogResult::Submitted(name)) => {
+                self.start_find_computer(name);
+            }
             (PendingAction::FindText { pattern }, DialogResult::Submitted(text)) => {
                 self.start_search(pattern, text);
             }

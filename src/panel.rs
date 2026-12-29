@@ -1128,6 +1128,7 @@ impl Panel {
                 .path
                 .parent()
                 .map_or_else(|| self.cwd.clone(), Path::to_path_buf),
+            Location::List(s) => s.back.clone().unwrap_or_else(|| self.cwd.clone()),
             _ => self.cwd.clone(),
         }
     }
@@ -1137,7 +1138,7 @@ impl Panel {
         if let Location::List(s) = &self.location {
             // back to the searched folder, the cursor where it was
             let focus = s.back_focus.clone();
-            let dir = self.cwd.clone();
+            let dir = s.back.clone().unwrap_or_else(|| self.cwd.clone());
             return Some(self.begin_change_dir(id, dir, focus, LoadKind::Parent));
         }
         let parent = self.cwd.parent().map(Path::to_path_buf)?;

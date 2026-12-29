@@ -88,10 +88,16 @@ pub enum State {
 
 /// What a search that waits for a slot starts with.
 struct Launch {
-    query: Query,
-    env: search::Env,
+    what: What,
     slots: Slots,
     tx: SyncSender<Msg>,
+}
+
+enum What {
+    /// A walk below the folder.
+    Walk(Query, search::Env),
+    /// A question to the system's index.
+    Index(crate::find_index::Job, Arc<crate::follow_src::Kill>),
 }
 
 pub struct SearchView {
@@ -115,8 +121,11 @@ pub struct SearchView {
     pub session: Option<Arc<crate::session::RemoteSession>>,
     /// Why the search could not run (shown with [`State::Failed`]).
     pub error: Option<String>,
-    /// The tool a remote search runs with, for the title.
+    /// The tool a remote search runs with (or the index asked), for the
+    /// title.
     pub tool: Option<&'static str>,
+    /// The whole computer was searched: the hits have full paths.
+    pub whole: bool,
     /// Stops a remote search's `ssh` child.
     kill: Option<Arc<crate::follow_src::Kill>>,
     /// A content search: the other half of a wide page shows the lines
@@ -419,6 +428,7 @@ impl SearchView {
             session: None,
             error: None,
             tool: None,
+            whole: false,
             kill: None,
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
@@ -547,10 +557,10 @@ impl SearchView {
             session: None,
             error: None,
             tool: None,
+            whole: false,
             kill: None,
             launch: Some(Launch {
-                query,
-                env,
+                what: What::Walk(query, env),
                 slots,
                 tx,
             }),
@@ -577,12 +587,19 @@ impl SearchView {
             self.launch = Some(launch);
             return;
         };
-        let Launch { query, env, tx, .. } = launch;
+        let Launch { what, tx, .. } = launch;
         let (cancel, root) = (Arc::clone(&self.cancel), self.root.clone());
         let waited = Arc::clone(&self.waited);
         let started = std::thread::Builder::new()
             .name("hdir-search".into())
             .spawn(move || {
+                let (query, env) = match what {
+                    What::Walk(query, env) => (query, env),
+                    What::Index(job, kill) => {
+                        crate::find_index::run(&job, &tx, &cancel, &kill, &waited, slot);
+                        return;
+                    }
+                };
                 let hit_tx = tx.clone();
                 let flag = Arc::clone(&cancel);
                 let seen = Arc::clone(&waited);
@@ -597,6 +614,39 @@ impl SearchView {
             Ok(_) => State::Running,
             Err(_) => State::Failed,
         };
+    }
+
+    /// A search of the whole computer by the system's index: names only.
+    pub fn spawn_index(
+        env: crate::find_index::Env,
+        pattern: String,
+        hidden: bool,
+        slots: Slots,
+    ) -> SearchView {
+        let kill = Arc::new(crate::follow_src::Kill::default());
+        let job = crate::find_index::Job {
+            env,
+            name: crate::pattern::Matcher::new(&pattern),
+            hidden,
+            most: search::MAX_RESULTS,
+        };
+        let mut view = Self::spawn_inner(
+            PathBuf::from("/"),
+            pattern,
+            None,
+            hidden,
+            slots,
+            search::Env::system(),
+            QUEUE,
+            Flags::default(),
+        );
+        if let Some(launch) = view.launch.as_mut() {
+            launch.what = What::Index(job, Arc::clone(&kill));
+        }
+        view.kill = Some(kill);
+        view.whole = true;
+        view.try_start();
+        view
     }
 
     /// Waiting for a slot or walking.
@@ -938,6 +988,20 @@ impl SearchView {
                         s.not_downloaded
                     ));
                 }
+                if s.hidden > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 숨긴 것 {}개 뺌",
+                        " · {} hidden not shown",
+                        s.hidden
+                    ));
+                }
+                if s.index_days > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 색인은 {}일 전 것",
+                        " · the index is {} days old",
+                        s.index_days
+                    ));
+                }
                 if s.skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", s.skipped));
                 }
@@ -1001,6 +1065,7 @@ impl SearchView {
             session: Some(Arc::clone(&session)),
             error: None,
             tool: None,
+            whole: false,
             kill: Some(Arc::clone(&kill)),
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
@@ -1372,6 +1437,12 @@ fn render_results(
                 title.push_str(&format!(" ({t})"));
             }
         }
+        (None, tool) if view.whole => {
+            title.push_str(t(" @ 컴퓨터 전체", " @ the whole computer"));
+            if let Some(tool) = tool {
+                title.push_str(&format!(" ({tool})"));
+            }
+        }
         (None, _) => title.push_str(&format!(" @ {}", crate::ui::tilde_path(&view.root))),
     }
     let block = Block::default()
@@ -1473,6 +1544,7 @@ mod tests {
             session: None,
             error: None,
             tool: None,
+            whole: false,
             kill: None,
             preview_on: false,
             away: Arc::new(crate::cloud::path_not_downloaded),
@@ -2423,6 +2495,7 @@ mod tests {
             skipped: 3,
             cancelled: false,
             trimmed: 0,
+            ..Summary::default()
         };
         tx.send(Msg::Done(sum)).unwrap();
         v.cancel();

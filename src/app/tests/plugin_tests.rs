@@ -553,6 +553,7 @@ fn not_opened_where_there_is_no_folder_to_name() {
         query: "f".into(),
         capped: false,
         back_focus: None,
+        back: None,
     };
     s.app.panels[0].feed_list(Arc::new(list), Vec::new());
     refused(&mut s.app, "목록");

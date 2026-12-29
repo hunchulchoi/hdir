@@ -20,6 +20,45 @@ impl App {
         ));
     }
 
+    /// Ask which name to find on the whole computer.
+    pub(super) fn open_find_computer(&mut self, text: &str) {
+        self.status = None;
+        self.dialog = Some((
+            Dialog::input_optional(
+                crate::i18n::t("컴퓨터 전체에서 찾기", "Find on the whole computer"),
+                crate::i18n::t(
+                    "이름 (; 로 여러 개, * ? 사용 가능):",
+                    "Name (; for several, * and ? as wildcards):",
+                ),
+                text,
+            ),
+            PendingAction::FindComputer,
+        ));
+    }
+
+    /// Ask the system's index and show the results page.
+    pub(super) fn start_find_computer(&mut self, name: String) {
+        if !crate::find_index::names_something(&crate::pattern::Matcher::new(&name)) {
+            // back to the question, with what was typed
+            self.open_find_computer(&name);
+            self.status = Some(
+                crate::i18n::t(
+                    "찾을 이름을 적으세요 (모든 파일은 찾지 않음)",
+                    "Type a name (not for every file there is)",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.status = None;
+        let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
+        let hidden = self.active_panel().show_hidden;
+        let env = self.index_env.clone();
+        let mut view = crate::search_view::SearchView::spawn_index(env, name, hidden, slots);
+        view.results_left = self.active == 0;
+        self.search = Some(view);
+    }
+
     /// Start the search worker and show its results page.
     pub(super) fn start_search(&mut self, pattern: String, text: String) {
         let root = self.active_panel().cwd.clone();
@@ -266,7 +305,7 @@ impl App {
         // only the folder that was searched: a panel that has moved on, a
         // server or an archive would show paths that are not its own
         let here = matches!(panel.location, Location::Local | Location::List(_))
-            && panel.cwd == view.root
+            && (view.whole || panel.cwd == view.root)
             && self.trash_views[self.active].is_none();
         if !here {
             return say(
@@ -297,13 +336,24 @@ impl App {
             None => view.pattern.clone(),
         };
         let capped = !matches!(view.state, State::Done(s) if !s.capped);
-        let session = Arc::new(crate::feed::ListSession::new(
-            view.root.clone(),
-            query,
-            capped,
-            back_focus,
-        ));
-        let entries = crate::feed::entries_from_hits(&view.hits);
+        // (the folder of a list from the whole computer is no place to stay)
+        let back = view.whole.then(|| panel.real_cwd());
+        let session = Arc::new(crate::feed::ListSession {
+            back,
+            ..crate::feed::ListSession::new(view.root.clone(), query, capped, back_focus)
+        });
+        let entries = match view.whole {
+            false => crate::feed::entries_from_hits(&view.hits),
+            // full paths: below the root of the list
+            true => {
+                let below = |h: &crate::search::Hit| {
+                    let rel = h.rel.strip_prefix(&view.root).ok()?.to_path_buf();
+                    Some(crate::search::Hit { rel, ..h.clone() })
+                };
+                let hits: Vec<_> = view.hits.iter().filter_map(below).collect();
+                crate::feed::entries_from_hits(&hits)
+            }
+        };
         self.search = None;
         self.invalidate_probe();
         self.status = None;
