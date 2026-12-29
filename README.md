@@ -1769,7 +1769,7 @@ match = "stg-*"                    # host 없이 match만: ssh 별칭에 테마�
 theme = "mdir-green"
 ```
 
-`theme`과 `wiki_dir`는 이름이 같은 항목, 접속 주소(`host`와 `port`)가 같은 항목, `match`가 맞는 첫 항목 순으로 찾습니다. `:ssh deploy@prod.example.com`처럼 주소로 바로 열어도 위의 `prod` 설정이 쓰입니다.
+`theme`과 `wiki_dir`는 이름이 같은 항목, 접속 주소(`host`와 `port`)가 같은 항목, `match`가 맞는 첫 항목, 사용자나 별칭만 다르고 같은 컴퓨터로 가는 항목 순으로 찾습니다. `:ssh deploy@prod.example.com`처럼 주소로 바로 열거나 `:ssh prod -p 2222`처럼 옵션을 붙여도 위의 `prod` 설정이 쓰입니다.
 
 ### 언어
 

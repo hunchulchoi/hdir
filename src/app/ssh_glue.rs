@@ -580,20 +580,14 @@ impl App {
     /// The name of the theme the person set for the server of panel `idx`.
     fn chosen_theme(&self, idx: usize) -> Option<String> {
         let sess = self.panels[idx].location.session()?;
-        // (opened with options: the theme is that of the server's own name)
-        let own = |c: &servers::ServerConfig| c.name.as_ref() == Some(&sess.name);
-        let name = match cmdline::parse_ssh_line(&sess.name) {
-            Ok(line) if !self.settings.config.servers.iter().any(own) => line.server,
-            _ => sess.name.clone(),
-        };
         let server = Server {
-            name,
+            name: sess.name.clone(),
             host: sess.target.host.clone(),
             port: sess.target.port,
             start_path: None,
             theme: None,
             from_ssh_config: false,
         };
-        servers::own_theme_for(&server, &self.settings.config.servers)
+        servers::own_theme_for(&server, &self.settings.config.servers, &self.ssh_hosts)
     }
 }

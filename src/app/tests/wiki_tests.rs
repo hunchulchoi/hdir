@@ -490,19 +490,19 @@ fn wiki_dir_config_resolving_turns_off_on_invalid_or_relative_and_handles_tilde_
         },
     ];
     assert_eq!(
-        crate::servers::wiki_dir_for("bad-exact", "ops@192.0.2.41", None, &cfgs),
+        crate::servers::wiki_dir_for("bad-exact", "ops@192.0.2.41", None, &cfgs, &[]),
         None
     );
     assert_eq!(
-        crate::servers::wiki_dir_for("bad-match-1", "ops@192.0.2.42", None, &cfgs),
+        crate::servers::wiki_dir_for("bad-match-1", "ops@192.0.2.42", None, &cfgs, &[]),
         None
     );
     assert_eq!(
-        crate::servers::wiki_dir_for("tilde-1", "ops@192.0.2.43", None, &cfgs),
+        crate::servers::wiki_dir_for("tilde-1", "ops@192.0.2.43", None, &cfgs, &[]),
         Some(PathBuf::from("~/team-wiki"))
     );
     assert_eq!(
-        crate::servers::wiki_dir_for("other", "ops@192.0.2.44", None, &cfgs),
+        crate::servers::wiki_dir_for("other", "ops@192.0.2.44", None, &cfgs, &[]),
         Some(PathBuf::from(crate::servers::DEFAULT_REMOTE_WIKI_DIR))
     );
 }

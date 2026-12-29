@@ -544,6 +544,7 @@ impl App {
                     &sess.target.host,
                     sess.target.port,
                     &self.settings.config.servers,
+                    &self.ssh_hosts,
                 )?;
                 let key = WikiScopeKey::Remote {
                     session_id: sess.id,
@@ -565,7 +566,13 @@ impl App {
         };
         let servers = &self.settings.config.servers;
         let dir_of = |s: &RemoteSession| {
-            crate::servers::wiki_dir_for(&s.name, &s.target.host, s.target.port, servers)
+            crate::servers::wiki_dir_for(
+                &s.name,
+                &s.target.host,
+                s.target.port,
+                servers,
+                &self.ssh_hosts,
+            )
         };
         if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
             Location::Remote(sess)

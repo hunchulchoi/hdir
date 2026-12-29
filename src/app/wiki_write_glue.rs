@@ -251,6 +251,10 @@ fn make_draft(
     }
 }
 
+fn checking_page() -> &'static str {
+    t("삭제 대상 확인 중…", "Checking page before delete…")
+}
+
 fn root_draft_suffix(draft_file: &Path) -> &'static str {
     if is_root_owned_draft(draft_file) {
         t(" (root 소유, 0600)", " (owned by root, 0600)")
@@ -922,7 +926,7 @@ impl App {
         let tx = self.wiki.prep_tx.clone();
         let generation = self.wiki.generation;
         let current_folder = self.panels[self.active].cwd.clone();
-        self.set_wiki_notice(t("삭제 대상 확인 중…", "Checking page before delete…").into());
+        self.set_wiki_notice(checking_page().into());
 
         std::thread::spawn(move || {
             let tid = target_id.clone();
@@ -963,11 +967,16 @@ impl App {
     /// Open the red `Dialog::danger_choice` (Cancel default, settle time) for
     /// a prepared delete target.
     fn open_wiki_delete_dialog(&mut self, target: WikiDeleteTarget) {
-        // (it is looked up now: "checking" is over)
-        if let Some(pane) = self.wiki_win.as_mut() {
+        // (it is looked up now; what another job said since stays)
+        let over = |said: &Option<String>| said.as_deref() == Some(checking_page());
+        if let Some(pane) = self.wiki_win.as_mut()
+            && over(&pane.note)
+        {
             pane.note = None;
         }
-        self.status = None;
+        if over(&self.status) {
+            self.status = None;
+        }
         let is_remote = target.session.is_some();
         let scope_label = dialog::clean(&target.scope_label);
         let folder = dialog::clean(&target.folder.display().to_string());
@@ -1019,7 +1028,6 @@ impl App {
             .guarded(dialog::SETTLE_MS)
             .reflow();
         d.note_key(self.mono_ms());
-        self.status = None;
         self.dialog = Some((d, PendingAction::WikiDelete(Box::new(target))));
     }
 
