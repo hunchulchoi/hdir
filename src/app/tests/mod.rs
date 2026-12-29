@@ -142,6 +142,8 @@ mod failed_work;
 
 #[path = "plugin_action_tests.rs"]
 mod plugin_action_tests;
+#[path = "plugin_menu_tests.rs"]
+mod plugin_menu_tests;
 #[path = "plugin_place_tests.rs"]
 mod plugin_place_tests;
 #[path = "plugin_tests.rs"]

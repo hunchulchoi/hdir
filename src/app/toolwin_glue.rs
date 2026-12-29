@@ -5,6 +5,7 @@
 
 use super::leader_glue::HELD_GAP;
 use super::*;
+use crate::plugin_view::PluginPane;
 use crate::toolwin::{self, Kind, MODAL_MIN_HEIGHT, MODAL_MIN_WIDTH};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
@@ -453,10 +454,14 @@ impl App {
                 self.tool_lead = Some(0);
                 // a window with a menu opens it, as before; the Git diff
                 // has none either
+                // (nor has the list of a plugin's actions, and a letter after
+                // this key must not be a choice from it)
+                let choosing = self.plugin.as_ref().is_some_and(PluginPane::choosing);
                 if self.compare.is_some()
+                    || choosing
                     || matches!(
                         self.tool_window(),
-                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog | Kind::Plugin)
+                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog)
                     )
                 {
                     let jobs = self.jobs_keys();
@@ -648,7 +653,7 @@ impl App {
             Kind::Plugin => self
                 .plugin
                 .as_ref()
-                .map_or_else(String::new, |p| p.hint(width)),
+                .map_or_else(String::new, |p| p.hint(width, menu)),
         }
     }
 

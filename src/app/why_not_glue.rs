@@ -72,6 +72,7 @@ impl App {
             Context::Packages => self.packages.as_ref()?.why_not(cmd),
             Context::Cron => self.cron.as_ref()?.why_not(cmd),
             Context::Git => (self.git.as_ref()?).why_not(cmd, self.git_write.running()),
+            Context::Plugin => self.plugin.as_ref()?.why_not(cmd),
             Context::Search => self.why_not_search(cmd),
             Context::Cleanup => self.why_not_cleanup(cmd),
             _ => None,

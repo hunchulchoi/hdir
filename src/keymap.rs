@@ -372,6 +372,8 @@ pub enum Context {
     Env,
     /// The companion tools pane.
     Companion,
+    /// The window of the plugins.
+    Plugin,
     /// The Git pane.
     Git,
     /// The shell in a panel's place: every key but the leader is its own.
@@ -1061,6 +1063,7 @@ pub struct KeysConfig {
     pub leader_cron: Option<toml::Value>,
     pub leader_env: Option<toml::Value>,
     pub leader_companion: Option<toml::Value>,
+    pub leader_plugin: Option<toml::Value>,
     pub leader_git: Option<toml::Value>,
     pub leader_shell: Option<toml::Value>,
     pub leader_favorites: Option<toml::Value>,

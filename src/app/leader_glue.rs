@@ -5,6 +5,7 @@
 use super::*;
 use crate::help_table::{Row, Section};
 use crate::leader::{Cmd, Group, Item, Label, Nav, NavKey, Node, Step};
+use crate::plugin_view::PluginPane;
 use std::sync::LazyLock;
 
 /// The menu of a log inside a tool window, for terminals that pass few
@@ -95,7 +96,6 @@ impl App {
             || self.du_takes_keys()
             || self.monitor_takes_keys()
             || self.faillog_takes_keys()
-            || self.plugin_takes_keys()
         {
             return None;
         }
@@ -123,6 +123,10 @@ impl App {
         }
         if self.companion_takes_keys() {
             return Some(Context::Companion);
+        }
+        if self.plugin_takes_keys() {
+            let busy = |p: &PluginPane| p.typing() || p.choosing();
+            return (!self.plugin.as_ref().is_some_and(busy)).then_some(Context::Plugin);
         }
         if self.git_takes_keys() {
             return (!self.git_typing()).then_some(Context::Git);
@@ -254,6 +258,9 @@ impl App {
             Step::Stay => self.leader = Some((ctx, nav)),
             Step::Run(cmd) => {
                 self.run_leader(ctx, cmd);
+                if ctx == Context::Plugin {
+                    self.hold_plugin_key(key.code);
+                }
                 if let Some(pane) = self.git.as_mut() {
                     pane.asked_by = Some(key.code);
                 }
@@ -316,6 +323,9 @@ impl App {
             (Context::Companion, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.companion_command(c)
             }
+            // (the window of another subject: as from the panels)
+            (Context::Plugin, Cmd::Action(a @ Action::FailureLog)) => self.panel_action(a),
+            (Context::Plugin, c @ (Cmd::Action(_) | Cmd::Letter(_))) => self.plugin_command(c),
             (Context::Follow, Cmd::Action(a)) => self.tool_log_action(a),
             (Context::Git, c @ (Cmd::Action(_) | Cmd::Key(_) | Cmd::Letter(_))) => {
                 self.git_command(c)

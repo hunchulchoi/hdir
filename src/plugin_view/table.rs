@@ -299,24 +299,35 @@ impl Table {
     /// Whether there is an action (of the key `c`, if given) but no row for it.
     pub fn wants_row(&self, c: Option<char>) -> bool {
         let mut actions = self.actions.iter();
-        self.row().is_none() && !self.reading() && actions.any(|a| c.is_none() || a.key == c)
+        self.row().is_none() && actions.any(|a| c.is_none() || a.key == c)
     }
 
     /// Enter on a row: the only action at once, else the list of them. With
     /// no row, those that need none.
     pub fn enter(&mut self) -> Option<Chosen> {
-        let row = self.row();
-        // (nothing is known of a list that is still being read)
-        if row.is_none() && self.listing.is_none() && self.reading() {
-            return None;
-        }
-        let fits = |a: &&Action| row.is_some() || !a.needs_row();
         if let [only] = self.actions.as_slice() {
-            return Some(only)
-                .filter(fits)
-                .map(|a| self.order(a, &self.at, row));
+            let fits = !self.fitting().is_empty();
+            return fits.then(|| self.order(only, &self.at, self.row()));
         }
-        let actions: Vec<Action> = self.actions.iter().filter(fits).cloned().collect();
+        self.list_actions();
+        None
+    }
+
+    /// The actions that can be done here: without a row, those that need none.
+    pub fn fitting(&self) -> Vec<Action> {
+        let row = self.row().is_some();
+        // (nothing is known of a list that is still being read)
+        if !row && self.listing.is_none() && self.reading() {
+            return Vec::new();
+        }
+        let fits = |a: &&Action| row || !a.needs_row();
+        self.actions.iter().filter(fits).cloned().collect()
+    }
+
+    /// Choose from them, on the row the cursor is on now.
+    pub fn list_actions(&mut self) {
+        let actions = self.fitting();
+        let row = self.row();
         if !actions.is_empty() {
             self.menu = Some(Menu {
                 actions,
@@ -327,7 +338,6 @@ impl Table {
                 path: row.and_then(|r| r.1).map(Path::to_path_buf),
             });
         }
-        None
     }
 
     /// The id of the row under the cursor, if it can be gone into.

@@ -92,6 +92,7 @@ pub struct Leader {
     pub cron: Group,
     pub env: Group,
     pub companion: Group,
+    pub plugin: Group,
     pub git: Group,
     pub shell: Group,
     pub favorites: Group,
@@ -100,7 +101,7 @@ pub struct Leader {
 }
 
 /// Every context with a menu, and the name of its config table.
-pub const MENUS: [(Context, &str); 16] = [
+pub const MENUS: [(Context, &str); 17] = [
     (Context::Panel, "keys.leader"),
     (Context::Trash, "keys.leader_trash"),
     (Context::Viewer, "keys.leader_viewer"),
@@ -112,6 +113,7 @@ pub const MENUS: [(Context, &str); 16] = [
     (Context::Cron, "keys.leader_cron"),
     (Context::Env, "keys.leader_env"),
     (Context::Companion, "keys.leader_companion"),
+    (Context::Plugin, "keys.leader_plugin"),
     (Context::Git, "keys.leader_git"),
     (Context::Shell, "keys.leader_shell"),
     (Context::Favorites, "keys.leader_favorites"),
@@ -390,6 +392,16 @@ impl Cmd {
                             | A::Quit
                             | A::Cancel
                             | A::SwitchPanel
+                    )
+            }
+            (Context::Plugin, Cmd::Letter(c)) => {
+                matches!(c, 'a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'r')
+            }
+            (Context::Plugin, Cmd::Action(a)) => {
+                moves(a)
+                    || matches!(
+                        a,
+                        A::Plugins | A::FailureLog | A::Enter | A::Parent | A::Quit | A::Cancel
                     )
             }
             (Context::Shell, Cmd::Letter(c)) => {
@@ -1220,6 +1232,24 @@ fn companion_menu() -> Group {
     ])
 }
 
+fn plugin_menu() -> Group {
+    use Action as A;
+    root(vec![
+        f('0', A::Quit, "닫기", "Close"),
+        named('e', A::Enter, "열기", "Open"),
+        letter('a', "동작 목록", "Actions"),
+        letter('/', "거르기", "Filter"),
+        letter('<', "앞 열로 정렬", "Sort: column before"),
+        letter('>', "다음 열로 정렬", "Sort: next column"),
+        letter('=', "거꾸로 정렬", "Sort: reverse"),
+        letter('y', "복사", "Copy"),
+        letter('o', "패널에서 보기", "Show in the panel"),
+        letter('r', "새로고침", "Reload"),
+        named('h', A::FailureLog, "실패 기록", "Failures"),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
 fn env_menu() -> Group {
     use Action as A;
     root(vec![
@@ -1300,6 +1330,7 @@ impl Leader {
             Context::Cron => Some(cron_menu()),
             Context::Env => Some(env_menu()),
             Context::Companion => Some(companion_menu()),
+            Context::Plugin => Some(plugin_menu()),
             Context::Git => Some(git_menu()),
             Context::Shell => Some(shell_menu()),
             Context::Favorites => Some(favorites_menu()),
@@ -1324,6 +1355,7 @@ impl Leader {
             Context::Cron => Some(&self.cron),
             Context::Env => Some(&self.env),
             Context::Companion => Some(&self.companion),
+            Context::Plugin => Some(&self.plugin),
             Context::Git => Some(&self.git),
             Context::Shell => Some(&self.shell),
             Context::Favorites => Some(&self.favorites),
@@ -1345,6 +1377,7 @@ impl Leader {
             Context::Cron => &mut self.cron,
             Context::Env => &mut self.env,
             Context::Companion => &mut self.companion,
+            Context::Plugin => &mut self.plugin,
             Context::Git => &mut self.git,
             Context::Shell => &mut self.shell,
             Context::Favorites => &mut self.favorites,
@@ -1436,6 +1469,7 @@ impl Default for Leader {
             cron: cron_menu(),
             env: env_menu(),
             companion: companion_menu(),
+            plugin: plugin_menu(),
             git: git_menu(),
             shell: shell_menu(),
             favorites: favorites_menu(),
@@ -2008,6 +2042,7 @@ pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
         cfg.leader_cron.as_ref(),
         cfg.leader_env.as_ref(),
         cfg.leader_companion.as_ref(),
+        cfg.leader_plugin.as_ref(),
         cfg.leader_git.as_ref(),
         cfg.leader_shell.as_ref(),
         cfg.leader_favorites.as_ref(),
@@ -2217,6 +2252,7 @@ pub fn help_other_sections(l: &Leader, off: &dyn Fn(Context, Cmd) -> bool) -> Ve
         (Context::Cron, t("예약 작업", "Scheduled jobs")),
         (Context::Env, ".env"),
         (Context::Companion, t("동반 도구", "Companion tools")),
+        (Context::Plugin, t("플러그인", "Plugins")),
         (Context::Git, "Git"),
         (Context::Shell, t("패널 셸", "Panel shell")),
         (Context::Favorites, t("즐겨찾기", "Favorites")),
@@ -4126,7 +4162,7 @@ mod tests {
     }
 
     /// Every screen with keys, the key table it reads, and its menu.
-    const SCREENS: [(Context, Context); 21] = [
+    const SCREENS: [(Context, Context); 22] = [
         (Context::Panel, Context::Panel),
         (Context::Trash, Context::Trash),
         (Context::Viewer, Context::Viewer),
@@ -4138,6 +4174,7 @@ mod tests {
         (Context::Cron, Context::Panel),
         (Context::Env, Context::Panel),
         (Context::Companion, Context::Panel),
+        (Context::Plugin, Context::Panel),
         (Context::Git, Context::Panel),
         (Context::Favorites, Context::Menu),
         (Context::Aliases, Context::Menu),
@@ -4273,6 +4310,7 @@ mod tests {
             screen!("cron_view.rs", Context::Cron, &[], &[]),
             screen!("env_view.rs", Context::Env, &[], &[]),
             screen!("companion_view.rs", Context::Companion, &[], &[]),
+            screen!("plugin_view.rs", Context::Plugin, &[], &[]),
             screen!("git_view.rs", Context::Git, &[], &[]),
             screen!(
                 "cleanup_view.rs",

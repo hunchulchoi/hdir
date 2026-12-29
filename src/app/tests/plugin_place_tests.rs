@@ -12,7 +12,7 @@ use crate::clipboard::{ClipRunner, OsCommand, Platform};
 use crate::plugin::run::{Command, Runner};
 use crate::preview_hook::{Captured, Failed, RunError};
 
-const STORE: &str = r#"api = 1
+pub(super) const STORE: &str = r#"api = 1
 title = "저장소"
 places = true
 format = "json"
@@ -41,11 +41,11 @@ fn rows(ids: &[&str]) -> String {
 
 /// Lists by the place; everything else ends well and says nothing.
 #[derive(Default)]
-struct Tree {
+pub(super) struct Tree {
     places: Mutex<HashMap<String, Result<String, String>>>,
     ran: Mutex<Vec<Vec<String>>>,
     /// A read of one of these waits until it is taken out, or cancelled.
-    held: Mutex<HashSet<String>>,
+    pub(super) held: Mutex<HashSet<String>>,
     /// Whatever is no list fails.
     fails: AtomicBool,
     cancelled: Mutex<Vec<String>>,
@@ -53,7 +53,7 @@ struct Tree {
 }
 
 impl Tree {
-    fn set(&self, at: &str, ids: &[&str]) {
+    pub(super) fn set(&self, at: &str, ids: &[&str]) {
         let mut all = self.places.lock().unwrap();
         all.insert(at.into(), Ok(rows(ids)));
     }
@@ -63,13 +63,13 @@ impl Tree {
     }
 
     /// The places listed, in order.
-    fn read(&self) -> Vec<String> {
+    pub(super) fn read(&self) -> Vec<String> {
         let ran = self.ran();
         let lists = ran.iter().filter(|a| a.first().is_some_and(|w| w == "ls"));
         lists.map(|a| a[1].clone()).collect()
     }
 
-    fn actions(&self) -> Vec<Vec<String>> {
+    pub(super) fn actions(&self) -> Vec<Vec<String>> {
         let ran = self.ran().into_iter();
         ran.filter(|a| a.first().is_some_and(|w| w != "ls"))
             .collect()
@@ -112,22 +112,22 @@ impl Runner for Tree {
     }
 }
 
-struct Setup {
+pub(super) struct Setup {
     files: TempDir,
     cfg: TempDir,
-    tree: Arc<Tree>,
-    app: App,
+    pub(super) tree: Arc<Tree>,
+    pub(super) app: App,
 }
 
 /// Windows has no name with a quote.
 const ODD: &str = if cfg!(windows) { "c&.txt" } else { "c\".txt" };
 
-fn settle(app: &mut App) {
+pub(super) fn settle(app: &mut App) {
     tick_until(app, "the plugin window", |a| !a.plugin_busy());
     app.tick();
 }
 
-fn setup_with(toml: &str) -> Setup {
+pub(super) fn setup_with(toml: &str) -> Setup {
     let files = tempfile::tempdir().unwrap();
     for name in ["a b.txt", "한글 '.txt", ODD, "d.txt", "e.txt"] {
         fs::write(files.path().join(name), "x").unwrap();
@@ -160,20 +160,20 @@ fn setup_with(toml: &str) -> Setup {
     }
 }
 
-fn store() -> Setup {
+pub(super) fn store() -> Setup {
     setup_with(STORE)
 }
 
-fn hit(app: &mut App, code: KeyCode) {
+pub(super) fn hit(app: &mut App, code: KeyCode) {
     press(app, code);
     settle(app);
 }
 
-fn screen(app: &mut App) -> String {
+pub(super) fn screen(app: &mut App) -> String {
     draw_text(app, 80, 24)
 }
 
-fn selected(app: &App) -> Option<String> {
+pub(super) fn selected(app: &App) -> Option<String> {
     app.plugin.as_ref()?.selected_id().map(String::from)
 }
 
@@ -467,7 +467,7 @@ fn the_hint_says_that_enter_goes_into_a_place() {
 }
 
 #[derive(Default)]
-struct Clip(Mutex<Vec<String>>);
+pub(super) struct Clip(pub(super) Mutex<Vec<String>>);
 
 impl ClipRunner for Clip {
     fn run(&self, _: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
