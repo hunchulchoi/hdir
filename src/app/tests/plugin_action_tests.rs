@@ -256,8 +256,11 @@ fn the_row_in_the_question_is_one_clean_line() {
     );
     assert!(line.chars().count() <= 220, "{}", line.chars().count());
     assert!(line.ends_with('…'), "{line:?}");
-    let text: String = screen(&mut s.app).split_whitespace().collect();
-    assert!(text.contains("delete"), "{text}");
+    // (a yes is only taken where the whole command is in view)
+    let text = screen(&mut s.app);
+    yes(&mut s.app);
+    assert!(s.app.dialog.is_none(), "{:?}\n{text}", s.app.status);
+    assert_eq!(ran(&s.fake)[1][2], "web-1");
 }
 
 /// Wide letters take two columns: the row leaves the command its room.
