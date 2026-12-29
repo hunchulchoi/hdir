@@ -23,6 +23,10 @@ fn filter_for(app: &mut App, text: &str) {
     assert_eq!(app.active_panel().filter(), Some(text));
 }
 
+/// Room for the whole path, which is long in a temporary folder of macOS, and
+/// the marks with their keys, in each of three columns.
+const WIDE: u16 = 420;
+
 /// The text on the path lines that is highlighted.
 fn highlighted(app: &mut App, w: u16, rows: std::ops::Range<u16>) -> String {
     let mut terminal = Terminal::new(TestBackend::new(w, 24)).unwrap();
@@ -102,12 +106,12 @@ fn a_filter_and_an_order_are_highlighted_with_the_key_that_clears_them() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         // Classic: the path line is the second row
-        assert_eq!(highlighted(&mut app, 240, 0..3), "");
+        assert_eq!(highlighted(&mut app, WIDE, 0..3), "");
         keys(&mut app, "\\sS");
-        assert_eq!(highlighted(&mut app, 240, 0..3), "[크기↑ · \\ s x 해제]");
+        assert_eq!(highlighted(&mut app, WIDE, 0..3), "[크기↑ · \\ s x 해제]");
         filter_for(&mut app, "f");
         assert_eq!(
-            highlighted(&mut app, 240, 0..3),
+            highlighted(&mut app, WIDE, 0..3),
             "[크기↑ · \\ s x 해제][필터: f · Esc 해제]"
         );
         // half of 80 columns: the path has its room before the keys have
@@ -116,16 +120,16 @@ fn a_filter_and_an_order_are_highlighted_with_the_key_that_clears_them() {
         assert!(highlighted(&mut app, 60, 0..3).contains("필터: f"));
         // the keys work for the panel that has them: the other one names none
         press(&mut app, KeyCode::Tab);
-        assert_eq!(highlighted(&mut app, 240, 0..3), "[크기↑][필터: f]");
+        assert_eq!(highlighted(&mut app, WIDE, 0..3), "[크기↑][필터: f]");
         press(&mut app, KeyCode::Tab);
         app.set_mode(Mode::Dev);
-        assert!(highlighted(&mut app, 240, 0..2).contains("[필터: f · Esc 해제]"));
+        assert!(highlighted(&mut app, WIDE, 0..2).contains("[필터: f · Esc 해제]"));
         // as named: Esc and \ s x
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.active_panel().filter(), None);
         assert_eq!(order(&app), (SortKey::Size, true), "one thing at a time");
         keys(&mut app, "\\sx");
-        assert_eq!(highlighted(&mut app, 240, 0..2), "");
+        assert_eq!(highlighted(&mut app, WIDE, 0..2), "");
     });
 }
 
@@ -136,9 +140,9 @@ fn a_key_is_named_only_where_it_clears_now() {
         filter_for(&mut app, "f");
         // while it is typed the line below says how
         press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
-        assert_eq!(highlighted(&mut app, 240, 0..3), "[필터: f]");
+        assert_eq!(highlighted(&mut app, WIDE, 0..3), "[필터: f]");
         press(&mut app, KeyCode::Enter);
-        assert!(highlighted(&mut app, 240, 0..3).contains("Esc"));
+        assert!(highlighted(&mut app, WIDE, 0..3).contains("Esc"));
     });
 }
 
@@ -148,13 +152,13 @@ fn esc_is_for_the_job_while_one_runs() {
     start_conflict(&mut app, &t);
     app.dialog = None;
     app.panels[0].set_filter("a");
-    let mark = highlighted(&mut app, 240, 0..3);
+    let mark = highlighted(&mut app, WIDE, 0..3);
     assert!(mark.ends_with(": a]"), "{mark}");
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.active_panel().filter(), Some("a"));
     stop_job(&mut app);
     wait_idle(&mut app);
-    assert!(highlighted(&mut app, 240, 0..3).contains("Esc"));
+    assert!(highlighted(&mut app, WIDE, 0..3).contains("Esc"));
 }
 
 #[test]
@@ -294,14 +298,14 @@ fn without_a_leader_menu_no_key_is_named_for_the_order() {
                 key: SortKey::Size,
                 reverse: false,
             });
-            assert_eq!(highlighted(&mut app, 240, 0..3), "[크기↓]", "{text}");
+            assert_eq!(highlighted(&mut app, WIDE, 0..3), "[크기↓]", "{text}");
         }
         let (_t, mut app) = configured("[keys]\nleader_key = \",\"\n", None);
         app.panels[0].set_sort(Sort {
             key: SortKey::Size,
             reverse: false,
         });
-        let marks = highlighted(&mut app, 240, 0..3);
+        let marks = highlighted(&mut app, WIDE, 0..3);
         assert_eq!(marks, "[크기↓ · , s x 해제]");
     });
 }
