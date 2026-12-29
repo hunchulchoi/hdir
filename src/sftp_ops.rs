@@ -408,6 +408,13 @@ fn system_folder(sftp: &Sftp, full: &[u8]) -> Result<bool, SftpError> {
     })
 }
 
+/// Whether Windows opens what `full` says: a part that it cannot hold
+/// (`Windows.`, `a `) is another name to it than the one listed.
+fn as_listed(full: &[u8]) -> bool {
+    let drive = parts(full).next().is_some_and(|d| d.ends_with(b":"));
+    drive && parts(full).skip(1).all(windows_can_hold)
+}
+
 /// Whether the folder `base` on a Windows server is reached through plain
 /// folders alone, so that it is where its path says.
 fn plain_way(sftp: &Sftp, base: &[u8]) -> Result<bool, SftpError> {
@@ -432,6 +439,9 @@ pub(crate) fn move_refused(
     let full = child(base, name);
     if system_folder(sftp, &full)? {
         return Ok(Some(system_refused(name)));
+    }
+    if !as_listed(&full) {
+        return Ok(Some(unsure_way()));
     }
     let folder = matches!(what(sftp, &full, true)?, What::Folder(_));
     let sure = !folder || !short_name(name) && plain_way(sftp, base)?;
@@ -485,9 +495,7 @@ fn check(
             if system_folder(sftp, &full).map_err(why)? {
                 return Err(system_refused(name));
             }
-            // (Windows would open another name than the one listed)
-            let drive = parts(&full).next().is_some_and(|d| d.ends_with(b":"));
-            if !drive || !parts(&full).skip(1).all(windows_can_hold) {
+            if !as_listed(&full) {
                 return Err(unsure_way());
             }
         }

@@ -799,6 +799,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::Update => ("업데이트", "Update hdir"),
         Action::EditConfig => ("설정 파일 편집", "Edit config file"),
+        Action::Settings => ("설정 (보기·바꾸기)", "Settings (see and change)"),
         Action::Reload => ("패널 새로 고침", "Reload the panel"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
@@ -1012,8 +1013,8 @@ fn panel_group(a: Action) -> usize {
         | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Plugins | Git | Env | CompanionTools | OpenIde
-        | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
+        | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools
+        | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
         | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
