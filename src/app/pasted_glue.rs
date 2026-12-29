@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{Event, MouseEventKind};
 
 /// A key this soon after one of a paste is a part of it: a burst ends after
 /// some keys, and Windows gives a long text in waves up to 50 ms apart.
-const TAIL: Duration = Duration::from_millis(100);
+pub(super) const TAIL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(super) struct Pasted {
@@ -134,6 +134,9 @@ impl App {
     pub fn drawing_took(&mut self, took: Duration) {
         if let Some(until) = &mut self.pasted.until {
             *until += took;
+        }
+        if let Some(chosen) = &mut self.theme_chosen {
+            *chosen += took;
         }
     }
 

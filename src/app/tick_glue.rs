@@ -1,5 +1,6 @@
 //! What is looked at between two events: finished work, splash, watched folders.
 
+use super::theme_paste_glue::NoTheme;
 use super::*;
 
 impl App {
@@ -88,6 +89,7 @@ impl App {
             | self.tick_hints()
             | self.tick_shell()
             | self.tick_drop()
+            | self.tick_theme_paste()
             | self.tick_box()
             | self.tick_complete()
             | self.sync_leader();
@@ -814,7 +816,8 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
-            (BgKind::ThemeImport { mode }, Some(BgResult::ThemeImported(res))) => match res {
+            (BgKind::ThemeImport { mode, pasted }, Some(BgResult::ThemeImported(res))) => match res
+            {
                 Ok((imported, first_name)) => {
                     let count = imported.len();
                     for t in imported {
@@ -840,6 +843,7 @@ impl App {
                             self.settings.dev = t;
                         }
                     }
+                    self.theme_came();
                     self.apply_theme();
                     let safe = crate::compare_view::sanitize(&first_name);
                     self.status = Some(if count > 1 {
@@ -857,7 +861,8 @@ impl App {
                         )
                     });
                 }
-                Err(e) => {
+                Err(e) if self.no_theme_came(&e, pasted) => self.status = None,
+                Err(NoTheme::Text(e) | NoTheme::Disk(e)) => {
                     let safe = crate::compare_view::sanitize(&e);
                     self.status = Some(crate::tr!(
                         "테마 가져오기 실패: {safe}",

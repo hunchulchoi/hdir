@@ -72,6 +72,9 @@ fn just_came() -> String {
 
 impl App {
     pub(super) fn handle_dialog_key(&mut self, key: KeyEvent) {
+        if self.theme_paste_is_open() {
+            return self.theme_paste_key(key);
+        }
         if matches!(
             self.dialog,
             Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
