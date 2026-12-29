@@ -4,6 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::{drawable, registry};
@@ -20,9 +21,19 @@ pub fn dir(config_dir: &Path, name: &OsStr) -> Option<PathBuf> {
     Some(config_dir.join("plugin-data").join(name))
 }
 
-/// Make [`dir`], for the user alone, or say why nothing may be run with it.
-/// Only right before a command runs. Blocks: for a worker.
-pub fn ensure(config_dir: &Path, name: &OsStr) -> Result<(), String> {
+/// Why there is no data folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum No {
+    /// It is not there and cannot be made: a full or read-only disk. The
+    /// commands run without [`VAR`].
+    Room(String),
+    /// What is in its place may be somebody else's: nothing is run.
+    Trust(String),
+}
+
+/// Make [`dir`], for the user alone. Only right before a command runs.
+/// Blocks: for a worker.
+pub fn ensure(config_dir: &Path, name: &OsStr) -> Result<(), No> {
     #[cfg(unix)]
     // SAFETY: a plain syscall
     let own = unsafe { libc::geteuid() };
@@ -30,7 +41,7 @@ pub fn ensure(config_dir: &Path, name: &OsStr) -> Result<(), String> {
     let own = 0;
     match dir(config_dir, name) {
         Some(data) => {
-            crate::config::make_dir(config_dir).map_err(|why| cannot(config_dir, &why))?;
+            crate::config::make_dir(config_dir).map_err(|why| not_made(config_dir, &why))?;
             // the one it is in first: nothing is made through a link
             data.parent().map_or(Ok(()), |p| own_folder(p, own))?;
             own_folder(&data, own)
@@ -60,12 +71,12 @@ fn refusal((uid, gid): (u32, u32), mode: u32, own_uid: u32) -> Option<&'static s
 /// that root makes in a user's folder is the user's ([`make_dirs`]).
 ///
 /// [`make_dirs`]: crate::platform::make_dirs
-fn own_folder(path: &Path, own_uid: u32) -> Result<(), String> {
+fn own_folder(path: &Path, own_uid: u32) -> Result<(), No> {
     // (what is there already and is no folder is said below)
     if let Err(e) = crate::platform::make_dirs(path, true)
-        && fs::symlink_metadata(path).is_err()
+        && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
     {
-        return Err(cannot(path, &e));
+        return Err(not_made(path, &e));
     }
     let meta = fs::symlink_metadata(path).map_err(|e| cannot(path, &e))?;
     // (on Windows a junction and every other reparse point too)
@@ -100,13 +111,22 @@ fn own_folder(path: &Path, own_uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn cannot(path: &Path, why: &dyn std::fmt::Display) -> String {
+fn not_made(path: &Path, why: &dyn std::fmt::Display) -> No {
     let path = drawable(&path.to_string_lossy());
     let why = drawable(&why.to_string());
-    crate::tr!(
+    No::Room(crate::tr!(
+        "플러그인 자료 폴더를 만들 수 없어 {VAR} 없이 실행함: {path}: {why}",
+        "run without {VAR}, the plugin's data folder cannot be made: {path}: {why}"
+    ))
+}
+
+fn cannot(path: &Path, why: &dyn std::fmt::Display) -> No {
+    let path = drawable(&path.to_string_lossy());
+    let why = drawable(&why.to_string());
+    No::Trust(crate::tr!(
         "플러그인 자료 폴더를 쓸 수 없어 실행하지 않음: {path}: {why}",
         "not run, the plugin's data folder cannot be used: {path}: {why}"
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -150,7 +170,9 @@ mod tests {
         let path = tmp.path().join("plugin-data");
         fs::create_dir(&path).unwrap();
         let owner = fs::metadata(&path).unwrap().uid();
-        let why = own_folder(&path, owner + 1).unwrap_err();
+        let No::Trust(why) = own_folder(&path, owner + 1).unwrap_err() else {
+            panic!("not refused");
+        };
         let named = format!("{}: ", drawable(&path.to_string_lossy()));
         assert!(why.contains(&named), "{why}");
         assert_eq!(own_folder(&path, owner), Ok(()));

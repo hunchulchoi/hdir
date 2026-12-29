@@ -106,12 +106,16 @@ fn yes(app: &mut App) {
 
 /// The table of the one plugin, allowed and read.
 fn table(s: &mut Setup) {
-    open(&mut s.app);
-    press(&mut s.app, KeyCode::Enter);
-    settle(&mut s.app);
-    assert!(s.app.dialog.is_some(), "not asked");
-    yes(&mut s.app);
-    assert_eq!(s.fake.count(), 1);
+    table_shown(&s.fake, &mut s.app);
+}
+
+fn table_shown(fake: &Fake, app: &mut App) {
+    open(app);
+    press(app, KeyCode::Enter);
+    settle(app);
+    assert!(app.dialog.is_some(), "not asked");
+    yes(app);
+    assert_eq!(fake.count(), 1);
 }
 
 fn screen(app: &mut App) -> String {
@@ -648,4 +652,30 @@ fn the_question_loses_no_part_of_a_long_command() {
     }
     settle(&mut s.app);
     assert_eq!(s.fake.count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_data_folder_that_cannot_be_made_is_told_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = pods();
+    let mode = |m: u32| {
+        fs::set_permissions(s.cfg.path(), fs::Permissions::from_mode(m)).unwrap();
+    };
+    table_shown(&s.fake, &mut s.app);
+    fs::remove_dir_all(s.cfg.path().join("plugin-data")).unwrap();
+    mode(0o500);
+    s.app.status = None;
+    press(&mut s.app, KeyCode::Char('r'));
+    settle(&mut s.app);
+    let first = s.app.status.take().unwrap_or_default();
+    press(&mut s.app, KeyCode::Char('r'));
+    settle(&mut s.app);
+    let second = s.app.status.take().unwrap_or_default();
+    // (else the temporary folder cannot be removed)
+    mode(0o700);
+    assert!(first.contains("HDIR_PLUGIN_DATA"), "{first}");
+    assert!(!second.contains("HDIR_PLUGIN_DATA"), "{second}");
+    assert_eq!(s.fake.count(), 3);
+    assert!(screen(&mut s.app).contains("web-1"));
 }

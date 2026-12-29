@@ -6,12 +6,13 @@ use std::ffi::OsString;
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::bundle::{
     Bundle, HeadError, INDEX, MAX_SIGNATURE_BYTES, SIGNATURE, Verify, signed_index,
 };
-use super::install;
 use super::registry::{self, SOURCE};
+use super::{catalog, install};
 use crate::i18n::t;
 use crate::net_fails::Failure;
 use crate::search_view::escaped;
@@ -20,12 +21,18 @@ use crate::update::{Ended, System};
 /// The branch of the one registry that has the signed index.
 pub const SIGNED_URL: &str = "https://raw.githubusercontent.com/hunchulchoi/hdir_plugins/signed/";
 /// The longest one file may take: a little over curl's own limit.
-pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
+pub const DEADLINE: Duration = Duration::from_secs(35);
+/// After this no further file of a plugin is begun.
+pub const ALL_FILES: Duration = Duration::from_secs(180);
 
 /// Where the bytes of the registry come from: the real one is [`Web`].
 pub trait Fetch: Debug + Send + Sync {
     /// The file at `path` of the registry, of at most `cap` bytes.
     fn get(&self, path: &str, cap: u64) -> Result<Vec<u8>, Ended>;
+    /// The clock that a limit over several files is measured with.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     /// Kill what runs and start nothing more.
     fn stop(&self) {}
     /// Start again after a `stop`.
@@ -166,6 +173,15 @@ pub(super) fn file_not_fetched(name: &str, ended: Ended) -> String {
     }
 }
 
+/// [`ALL_FILES`] was over with `came` of `all` files there.
+pub(super) fn too_slow(came: usize, all: usize) -> String {
+    let minutes = ALL_FILES.as_secs() / 60;
+    crate::tr!(
+        "너무 느림: {minutes}분 동안 파일 {came}/{all}개만 받아 그만둠, 바뀐 것은 없음",
+        "too slow: {came}/{all} files came in {minutes} minutes, given up, nothing was changed"
+    )
+}
+
 /// A fetched index that was taken: the bundle, and the bytes it was checked
 /// from, to be kept.
 #[derive(Debug)]
@@ -217,6 +233,8 @@ pub(super) fn open(
         failed(why, Failure::Answered)
     })?;
     let seen = install::seen_serial(config_dir, SOURCE).map_err(|w| failed(w, Failure::Unknown))?;
+    // (one that was kept may not have been remembered: another hdir had the lock)
+    let seen = seen.max(catalog::kept_serial(config_dir, verify));
     let serial = index.serial;
     if let Some(seen) = seen.filter(|seen| serial < *seen) {
         let why = crate::tr!(

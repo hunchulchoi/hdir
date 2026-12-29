@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::bundle::{Bundle, Verify};
-use super::catalog;
 use super::install::{self, Updated};
 use super::online::{self, Fetch, SIGNED_URL, Web};
 use super::registry::{Entry, SOURCE, Status, status};
+use super::{catalog, data};
 use crate::cli::Repo;
 use crate::i18n::{Lang, lang, t};
 use crate::search_view::escaped;
@@ -191,10 +191,19 @@ fn attempt(
             let named = name.is_some();
             if !named {
                 for gone in install::forget_gone(config)? {
-                    o.warn(&crate::tr!(
+                    let mut said = crate::tr!(
                         "{gone}: 폴더가 없어 설치 기록에서 지움",
                         "{gone}: its folder is gone, dropped from the install records"
-                    ));
+                    );
+                    let left = data::dir(config, gone.as_ref());
+                    if let Some(left) = left.filter(|d| d.is_dir()) {
+                        let left = escaped(&left.to_string_lossy());
+                        said += &crate::tr!(
+                            " (자료 폴더는 남아 있음: {left})",
+                            " (its data folder is still there: {left})"
+                        );
+                    }
+                    o.warn(&said);
                 }
             }
             let names: Vec<String> = match name {

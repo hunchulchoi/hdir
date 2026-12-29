@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 
@@ -415,6 +416,60 @@ fn a_look_while_another_hdir_installs_shows_the_list_and_counts_nothing() {
     drop(held);
     e.look(Trigger::Press, NOW + 1);
     assert_eq!(install::seen_serial(&e.config, SOURCE).unwrap(), Some(5));
+}
+
+#[test]
+fn an_index_older_than_the_kept_one_is_refused_though_the_kept_was_not_remembered() {
+    let e = env();
+    e.serve(5, &[plugin("a", "1")]);
+    e.look(Trigger::Press, NOW);
+    let held = install::lock(&e.config).unwrap();
+    e.serve(7, &[plugin("a", "1"), plugin("b", "1")]);
+    assert_eq!(e.look(Trigger::Press, NOW + 1).tried, Some(Ok(())));
+    assert_eq!(install::seen_serial(&e.config, SOURCE).unwrap(), Some(5));
+    drop(held);
+    // an old copy of a server between
+    e.serve(6, &[plugin("a", "0")]);
+    let why = e.look(Trigger::Press, NOW + 2).tried.unwrap().unwrap_err();
+    assert!(
+        why.contains("serial 6") && why.contains("serial 7"),
+        "{why}"
+    );
+    let done = e.install("a");
+    assert!(
+        matches!(&done, Applied::Failed(why) if why.contains("serial 6")),
+        "{done:?}"
+    );
+    assert!(!e.config.join("plugins/a").exists());
+    assert_eq!(e.row("b").mark, Some(Mark::Is(Status::NotInstalled)));
+    e.serve(7, &[plugin("a", "1"), plugin("b", "1")]);
+    assert_eq!(e.look(Trigger::Press, NOW + 3).tried, Some(Ok(())));
+    assert_eq!(install::seen_serial(&e.config, SOURCE).unwrap(), Some(7));
+}
+
+#[test]
+fn the_files_of_a_plugin_have_one_limit_of_time_together() {
+    let e = env();
+    let mut a = plugin("a", "1");
+    let more = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"];
+    a.files.extend(more.map(|f| (f, "x".into())));
+    e.serve(5, &[a]);
+    e.look(Trigger::Press, NOW);
+    let before = e.web.asked().len();
+    e.web.each_takes(Duration::from_secs(29));
+    let done = e.install("a");
+    let Applied::Failed(why) = &done else {
+        panic!("{done:?}");
+    };
+    // (180 s: the seventh begins in time)
+    let files = e.web.asked().split_off(before);
+    let files = files.iter().filter(|f| f.starts_with("plugins/")).count();
+    assert_eq!(files, 7);
+    assert!(why.contains("3분") && why.contains("7/12"), "{why}");
+    assert!(!e.config.join("plugins/a").exists());
+    // in time together
+    e.web.each_takes(Duration::from_secs(14));
+    assert!(matches!(e.install("a"), Applied::Installed { .. }));
 }
 
 fn cached(e: &Env) -> Vec<String> {

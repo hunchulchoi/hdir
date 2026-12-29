@@ -952,12 +952,11 @@ mod tests {
     #[test]
     fn run_shell_env_without_takes_out_what_hdir_has() {
         let t = tempfile::tempdir().unwrap();
-        // (cargo gives it to every test)
-        let ok = sh("test -z \"${CARGO_MANIFEST_DIR+set}\" && test \"$HDIR_T\" = x");
+        // (whoever starts the tests has one, and no sh sets it by itself)
+        let ok = sh("test -z \"${HOME+set}\" && test \"$HDIR_T\" = x");
         let env = [(OsString::from("HDIR_T"), OsString::from("x"))];
         assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &env), Ok(1));
-        let got =
-            SystemLauncher.run_shell_env_without(&ok, t.path(), &env, &["CARGO_MANIFEST_DIR"]);
+        let got = SystemLauncher.run_shell_env_without(&ok, t.path(), &env, &["HOME"]);
         assert_eq!(got, Ok(0));
     }
 

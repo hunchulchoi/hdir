@@ -96,6 +96,8 @@ pub(super) struct Table {
     pub session: Option<String>,
     /// The failure that is in the log already, by place.
     logged: HashMap<String, String>,
+    /// Why the last run had no data folder, as it was told.
+    no_data: Option<String>,
 }
 
 impl Drop for Table {
@@ -139,6 +141,7 @@ impl Table {
             declined: false,
             session: None,
             logged: HashMap::new(),
+            no_data: None,
         };
         table.learn(plugin);
         table
@@ -218,7 +221,10 @@ impl Table {
             return;
         };
         self.learn(&reply.plugin);
-        if let Some(why) = reply.unsaved {
+        // (a list that is read every few seconds says it once)
+        let no_data = (reply.no_data.clone()).filter(|why| self.no_data.as_ref() != Some(why));
+        self.no_data = reply.no_data;
+        if let Some(why) = reply.unsaved.or(no_data) {
             tick.notice = Some(why);
         }
         if approve.is_some() && !matches!(reply.answer, Answer::Ask { .. }) {

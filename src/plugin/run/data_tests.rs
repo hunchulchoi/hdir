@@ -340,3 +340,36 @@ fn a_junction_in_the_folder_s_place_runs_nothing() {
     refused(&s, &s.parent());
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
+
+/// The folder can be made by nobody: a full disk, a read-only one.
+#[cfg(unix)]
+#[test]
+fn where_no_folder_can_be_made_the_commands_run_without_the_variable() {
+    let s = setup();
+    let fake = Fake::answering("a\n");
+    set_mode(&s.job.config_dir, 0o500);
+    let reply = read(&s.job, &*fake, &AtomicBool::new(false));
+    let kept = given(&fake.last());
+    let got = go(&s, &order(&s, 1), &fake);
+    let screen = go(&s, &confirmed(&s, 2), &fake);
+    // (else the temporary folder cannot be removed)
+    set_mode(&s.job.config_dir, 0o700);
+    assert!(matches!(reply.answer, Answer::Listed(_)), "{reply:?}");
+    let why = reply.no_data.expect("it is said");
+    assert!(
+        why.contains(&*drawable(&s.parent().to_string_lossy())),
+        "{why}"
+    );
+    assert_eq!(kept, Some(None), "list");
+    assert!(matches!(got, Acted::Ran(_)), "{got:?}");
+    assert_eq!(given(&fake.last()), Some(None), "action");
+    let Acted::Screen(command) = screen else {
+        panic!("{screen:?}");
+    };
+    assert_eq!(given(&command), Some(None), "screen");
+    assert!(!s.parent().exists());
+    // and with it once it can
+    let reply = read(&s.job, &*fake, &AtomicBool::new(false));
+    assert_eq!(reply.no_data, None);
+    assert_eq!(given(&fake.last()), Some(Some(s.data().into())));
+}
