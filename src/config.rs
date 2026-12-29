@@ -2000,35 +2000,48 @@ fn set_offline_in_text(text: &str) -> Result<String, String> {
 /// changes its own line and writes all of it.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn save_setting(
-    dir: &Path,
-    change: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<(), String> {
+/// So often is a config.toml read anew that another program wrote meanwhile.
+const SAVE_TRIES: usize = 5;
+
+/// Write what `change` makes of the text of `<dir>/config.toml`. What an
+/// editor or another hdir saves in between is not overwritten: `change` is
+/// asked again with that.
+fn save_setting(dir: &Path, change: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
     let _alone = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_file(dir);
-    let real = real_config_path(&path)?;
-    let existing = match std::fs::read_to_string(&real) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(crate::tr!(
-                "{} 읽기 실패: {e}",
-                "could not read {}: {e}",
-                real.display()
-            ));
-        }
+    // `None`: there is no file
+    let read = |real: &Path| match std::fs::read_to_string(real) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::tr!(
+            "{} 읽기 실패: {e}",
+            "could not read {}: {e}",
+            real.display()
+        )),
     };
-    let updated = change(&existing)?;
-    if let Some(parent) = real.parent() {
-        make_dir(parent).map_err(|e| {
-            crate::tr!(
-                "{} 생성 실패: {e}",
-                "could not create {}: {e}",
-                parent.display()
-            )
-        })?;
+    for _ in 0..SAVE_TRIES {
+        let real = real_config_path(&path)?;
+        let existing = read(&real)?;
+        let updated = change(existing.as_deref().unwrap_or_default())?;
+        if let Some(parent) = real.parent() {
+            make_dir(parent).map_err(|e| {
+                crate::tr!(
+                    "{} 생성 실패: {e}",
+                    "could not create {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let still = || read(&real).is_ok_and(|now| now == existing);
+        if write_atomic_bytes_if(&real, updated.as_bytes(), still)? {
+            return Ok(());
+        }
     }
-    write_atomic(&real, &updated)
+    Err(crate::tr!(
+        "{}: 다른 프로그램이 계속 고치고 있어 저장하지 못함",
+        "{} was not saved: another program keeps changing it",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -2704,6 +2717,53 @@ cmd = "x {}"
             assert!(save_offline(d.path()).is_err());
             assert_eq!(fs::read(config_file(d.path())).unwrap(), before);
         }
+    }
+
+    /// An editor that saves between our reading and our writing.
+    #[test]
+    fn what_another_program_saves_meanwhile_is_kept() {
+        for (before, meanwhile) in [
+            (Some("lang = \"ko\"\n"), "lang = \"en\"\n# 새 줄\n"),
+            (None, "# 새 파일\n"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            if let Some(before) = before {
+                write_cfg(d.path(), before);
+            }
+            let asked = std::cell::Cell::new(0);
+            save_setting(d.path(), |text| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 {
+                    write_cfg(d.path(), meanwhile);
+                }
+                set_offline_in_text(text)
+            })
+            .unwrap();
+            assert_eq!(asked.get(), 2);
+            assert_eq!(
+                fs::read_to_string(config_file(d.path())).unwrap(),
+                format!("offline_mode = true\n\n{meanwhile}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_that_keeps_changing_is_given_up_and_left_as_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let asked = std::cell::Cell::new(0);
+        let saved = save_setting(d.path(), |text| {
+            asked.set(asked.get() + 1);
+            write_cfg(d.path(), &format!("# {}\n", asked.get()));
+            set_offline_in_text(text)
+        });
+        assert!(saved.is_err());
+        assert_eq!(asked.get(), SAVE_TRIES);
+        let left: Vec<_> = fs::read_dir(d.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file stays: {left:?}");
+        assert_eq!(
+            fs::read_to_string(config_file(d.path())).unwrap(),
+            format!("# {SAVE_TRIES}\n")
+        );
     }
 
     /// Read wrongly, it must not send anything out of a closed network.

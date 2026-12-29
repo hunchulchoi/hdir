@@ -155,7 +155,7 @@ impl App {
 
     /// Do `work`, which writes a file, on a thread of its own: no other task
     /// is to keep an answer waiting.
-    fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
+    pub(super) fn write_answer(&mut self, work: impl FnOnce() + Send + 'static) {
         let before = self.offline_offer.writing.take();
         self.offline_offer.writing = std::thread::Builder::new()
             .name("hdir-offline-answer".into())
@@ -184,6 +184,12 @@ impl App {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// Why the offline mode could not be written, where nothing told so yet:
+    /// for the end of the program, after [`Self::flush_offline_mode`].
+    pub(crate) fn offline_mode_unsaved(&mut self) -> Option<String> {
+        self.offline_saved()?.err()
     }
 
     pub(super) fn tick_offline_offer(&mut self) -> bool {
@@ -272,7 +278,7 @@ impl App {
         self.status = Some(told.text().into());
     }
 
-    fn save_offline_mode(&mut self) {
+    pub(crate) fn save_offline_mode(&mut self) {
         let (tx, rx) = mpsc::channel();
         self.offline_offer.held = Held::Saving;
         self.offline_offer.saved = Some(rx);
@@ -290,13 +296,11 @@ impl App {
         }
     }
 
-    fn take_offline_saved(&mut self) -> bool {
-        let Some(rx) = &self.offline_offer.saved else {
-            return false;
-        };
-        let saved = match rx.try_recv() {
+    /// How the write went, once: `None` while it runs, or where there is none.
+    fn offline_saved(&mut self) -> Option<Result<(), String>> {
+        let saved = match self.offline_offer.saved.as_ref()?.try_recv() {
             Ok(saved) => saved,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(crate::i18n::t(
                 "저장하는 스레드가 끝나 버림",
                 "the thread that saves it ended",
@@ -304,6 +308,13 @@ impl App {
             .into()),
         };
         self.offline_offer.saved = None;
+        Some(saved)
+    }
+
+    fn take_offline_saved(&mut self) -> bool {
+        let Some(saved) = self.offline_saved() else {
+            return false;
+        };
         let told = match saved {
             Ok(()) => {
                 let reloads = (self.task.as_ref())

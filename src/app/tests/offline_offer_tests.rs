@@ -344,6 +344,64 @@ fn a_config_that_cannot_be_written_is_told() {
     assert!(t.app.settings.offline);
 }
 
+/// The program ends before anything on the screen could say so: before the
+/// write, and with it done but not looked at.
+#[test]
+fn a_failed_write_is_known_to_the_end_of_the_program() {
+    for held in [false, true] {
+        let mut t = asked("");
+        fs::write(t._cfg.path().join("config.toml"), "[ui\n").unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        if held {
+            t.app.write_answer(move || {
+                let _ = wait.recv();
+            });
+        }
+        pass(1_000);
+        press(&mut t.app, 'y');
+        if held {
+            assert!(!t.app.offline_mode_written());
+            assert_eq!(t.app.offline_mode_unsaved(), None, "not known yet");
+        }
+        drop(go);
+        assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+        let why = t.app.offline_mode_unsaved().expect("the reason");
+        assert!(why.contains("config.toml"), "{why}");
+        assert_eq!(t.app.offline_mode_unsaved(), None, "said once");
+    }
+    // nothing to say of one that went well
+    let mut t = asked("");
+    pass(1_000);
+    press(&mut t.app, 'y');
+    assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+    assert_eq!(t.app.offline_mode_unsaved(), None);
+}
+
+/// The settings are read again while the answer is still being written.
+#[test]
+fn a_reload_during_the_write_keeps_the_offline_mode() {
+    let mut t = asked("");
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    t.app.write_answer(move || {
+        let _ = wait.recv();
+    });
+    pass(1_000);
+    press(&mut t.app, 'y');
+    t.app.reload_config();
+    let start = Instant::now();
+    while t.app.task.is_some() {
+        t.app.tick();
+        assert!(start.elapsed() < Duration::from_secs(30), "not read");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!t.app.offline_mode_written());
+    assert!(t.app.settings.offline, "the file did not have it yet");
+    drop(go);
+    done(&mut t.app);
+    assert!(t.app.settings.offline);
+    assert!(config_text(&t).contains("offline_mode = true"));
+}
+
 /// A folder that does not answer holds the one task for long.
 #[test]
 fn a_yes_is_written_whatever_else_runs() {

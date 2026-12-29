@@ -406,17 +406,29 @@ fn aliases(q: &mut Quit) {
 
 /// The answer to the question about the offline mode.
 fn settings(q: &mut Quit) {
-    if q.app.offline_mode_written() {
-        return;
+    // (a wait of no use is not counted among those of the config folder)
+    if !q.app.offline_mode_written() {
+        let wait = q.config_wait(WRITE_WAIT);
+        if !q.app.flush_offline_mode(wait) {
+            q.said = true;
+            say!(
+                "hdir: {}",
+                crate::tr!(
+                    "오프라인 모드 설정이 저장되지 않았을 수 있음",
+                    "the offline mode may not have been saved"
+                )
+            );
+            return;
+        }
     }
-    let wait = q.config_wait(WRITE_WAIT);
-    if !q.app.flush_offline_mode(wait) {
+    if let Some(why) = q.app.offline_mode_unsaved() {
+        let why = crate::search_view::clean(&why);
         q.said = true;
         say!(
             "hdir: {}",
             crate::tr!(
-                "오프라인 모드 설정이 저장되지 않았을 수 있음",
-                "the offline mode may not have been saved"
+                "오프라인 모드 저장 실패: {why}",
+                "the offline mode was not saved: {why}"
             )
         );
     }
@@ -1089,6 +1101,33 @@ mod tests {
         assert!(!q.fav_failed);
         let list = crate::places::load_favorites(Some(cfg.path())).0;
         assert_eq!(list.len(), 1, "{list:?}");
+    }
+
+    #[test]
+    fn the_end_says_that_the_offline_mode_was_not_saved() {
+        let t = tempfile::tempdir().unwrap();
+        for (text, told) in [("[ui\n", true), ("lang = \"ko\"\n", false)] {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            std::fs::write(cfg.path().join("config.toml"), text).unwrap();
+            app.save_offline_mode();
+            let mut q = Quit {
+                app: &mut app,
+                cwd_file: None,
+                result: Ok(()),
+                stopped: &|| false,
+                by: None,
+                ok: true,
+                saves: None,
+                fav_failed: false,
+                said: false,
+            };
+            let step = *steps().iter().find(|s| s.0 == "settings").expect("step");
+            run_steps(&mut q, &[step]);
+            assert!(q.ok);
+            assert_eq!(q.said, told, "{text}");
+        }
     }
 
     #[test]
