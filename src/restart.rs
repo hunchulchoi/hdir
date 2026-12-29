@@ -841,6 +841,8 @@ mod tests {
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
         const ROLE: &str = "HDIR_TEST_RESTART_ROLE";
+        /// The folder of the marks. (Nobody works in it, so that it can go.)
+        const MARKS: &str = "HDIR_TEST_RESTART_MARKS";
         const NAME: &str =
             "restart::tests::console::a_ctrl_c_in_the_shell_does_not_end_the_new_window";
         const ENDED_BY_CTRL_C: i32 = 0xC000_013A_u32.cast_signed();
@@ -858,7 +860,7 @@ mod tests {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env(ROLE, "shell")
-                .current_dir(t.path())
+                .env(MARKS, t.path())
                 .stdin(Stdio::null())
                 .stdout(out.try_clone().unwrap())
                 .stderr(out)
@@ -878,6 +880,19 @@ mod tests {
             }
         }
 
+        fn mark(name: &str) -> PathBuf {
+            PathBuf::from(std::env::var_os(MARKS).unwrap()).join(name)
+        }
+
+        /// Lets the others end, also when the shell fails.
+        struct End;
+
+        impl Drop for End {
+            fn drop(&mut self) {
+                let _ = std::fs::write(mark("end"), "");
+            }
+        }
+
         /// Whoever started the tests may ignore Ctrl+C, which is inherited.
         fn take_ctrl_c() {
             // SAFETY: no handler is named, only the mark is taken off
@@ -886,14 +901,15 @@ mod tests {
 
         fn window(name: &str) {
             take_ctrl_c();
-            std::fs::write(format!("{name}.up"), "").unwrap();
-            wait("the end", || Path::new("end").exists());
-            std::fs::write(format!("{name}.lived"), "").unwrap();
+            std::fs::write(mark(&format!("{name}.up")), "").unwrap();
+            wait("the end", || mark("end").exists());
+            std::fs::write(mark(&format!("{name}.lived")), "").unwrap();
         }
 
         fn shell() {
             take_ctrl_c();
             let _not_me = term::ChildInterrupts::hold();
+            let end = End;
             let again = Again {
                 program: std::env::current_exe().unwrap(),
                 args: ["--exact", NAME].map(OsString::from).into(),
@@ -909,7 +925,7 @@ mod tests {
             role("new");
             start_window(&again).unwrap();
             for name in ["old.up", "new.up"] {
-                wait(name, || Path::new(name).exists());
+                wait(name, || mark(name).exists());
             }
             let press = || {
                 term::forget_interrupt();
@@ -925,10 +941,8 @@ mod tests {
             });
             assert_eq!(code.unwrap().code(), Some(ENDED_BY_CTRL_C));
             press();
-            std::fs::write("end", "").unwrap();
-            wait("the new window ended too", || {
-                Path::new("new.lived").exists()
-            });
+            drop(end);
+            wait("the new window ended too", || mark("new.lived").exists());
         }
     }
 }
