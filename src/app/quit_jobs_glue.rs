@@ -42,6 +42,7 @@ impl App {
         // a question it waits on is answered "cancel"
         self.quitting = true;
         self.stop_update_check();
+        self.stop_plugin_registry();
         self.queue.drop_waiting();
         self.quit_finder();
         self.cd_on_exit = cd != Leaving::NoCd;

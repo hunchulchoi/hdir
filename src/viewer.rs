@@ -15,6 +15,7 @@ use ratatui::widgets::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::fold_view::{self, FoldView};
 use crate::i18n::t;
 use crate::keymap::Action;
 use crate::preview::Preview;
@@ -312,6 +313,11 @@ pub struct Viewer {
     md: Option<MdView>,
     ndjson: Option<NdjsonView>,
     env: Option<EnvView>,
+    fold: Option<Fold>,
+    /// Nerd Font marks in the tree of a JSON or YAML file.
+    pub icons: bool,
+    /// A message of the program that was seen here: for after the viewer.
+    pub seen: Option<String>,
     /// The line (1-based) to open at, taken by the first content that comes.
     goto: Option<usize>,
     /// Text the line at `goto` held when it was found (a snippet, maybe
@@ -329,6 +335,14 @@ pub struct Viewer {
     pub env_secret: bool,
     /// The terminal shows 24-bit colour: what a picture is drawn with.
     pub truecolor: bool,
+}
+
+/// A JSON or YAML file as a tree (HDIR-516).
+#[derive(Debug, Clone, PartialEq)]
+struct Fold {
+    view: FoldView,
+    /// The source is shown instead.
+    raw: bool,
 }
 
 /// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
@@ -399,6 +413,48 @@ impl Viewer {
         }
     }
 
+    /// The file as a tree, or why it cannot be one ([`crate::fold_doc`]);
+    /// `raw`: the source is shown first. Told after the content.
+    pub fn set_fold(&mut self, tree: Result<FoldView, String>, raw: bool) {
+        if self.env_masked() || !matches!(self.content, Content::Text { .. }) {
+            return;
+        }
+        match tree {
+            Ok(view) => {
+                self.ndjson = None;
+                self.fold = Some(Fold { view, raw });
+            }
+            // (JSON lines have a view of their own)
+            Err(_) if self.ndjson.is_some() || raw => {}
+            Err(why) => {
+                let why = crate::compare_view::sanitize(&why);
+                self.notice = Some(crate::tr!(
+                    "접어 보기 안 됨: {why}",
+                    "No folding view: {why}"
+                ));
+            }
+        }
+    }
+
+    /// The tree, while it is what is shown.
+    pub fn fold_view(&self) -> Option<&FoldView> {
+        self.fold.as_ref().filter(|f| !f.raw).map(|f| &f.view)
+    }
+
+    fn fold_view_mut(&mut self) -> Option<&mut FoldView> {
+        self.fold.as_mut().filter(|f| !f.raw).map(|f| &mut f.view)
+    }
+
+    /// Letters are typed into the line at the bottom.
+    pub fn typing(&self) -> bool {
+        self.input.is_some() || self.fold_view().is_some_and(FoldView::typing)
+    }
+
+    /// A key only a tree has; `None`: nothing for it.
+    pub fn fold_key(&mut self, key: &KeyEvent) -> Option<fold_view::Outcome> {
+        self.fold_view_mut()?.own_key(key)
+    }
+
     /// Opened at a line, which is still to be shown.
     pub(crate) fn waits_for_line(&self) -> bool {
         self.goto.is_some()
@@ -423,6 +479,7 @@ impl Viewer {
             }
             self.md = None;
             self.ndjson = None;
+            self.fold = None;
             self.hscroll = 0;
             self.lower = None;
             self.line_index.clear();
@@ -478,6 +535,9 @@ impl Viewer {
             md: None,
             ndjson: None,
             env: None,
+            fold: None,
+            icons: false,
+            seen: None,
             goto: None,
             expect: None,
             skipped: 0,
@@ -607,6 +667,7 @@ impl Viewer {
         self.md = None;
         self.ndjson = None;
         self.env = None;
+        self.fold = None;
         self.skipped = skipped;
         // kept for set_preview_at, which knows the part it is
         let goto = self.goto;
@@ -830,6 +891,21 @@ impl Viewer {
             "값이 가려진 상태에서는 안 됨 (v로 보기)",
             "Not available while values are hidden (v to show)",
         );
+        if let Some(tree) = self.fold_view() {
+            return match action {
+                Action::SearchNext if !tree.searched() => Some(t(
+                    "먼저 찾을 말을 넣으세요 (/)",
+                    "Search for something first (/)",
+                )),
+                Action::FollowFilter => Some(t(
+                    "접어 보기에서는 안 됨 (J로 원문 보기)",
+                    "Not in the folding view (J shows the source)",
+                )),
+                Action::ToggleMarkdown => Some(t("Markdown 파일이 아님", "Not a Markdown file")),
+                Action::ToggleEnvMask => Some(t("가릴 .env 파일이 아님", "Not a masked .env file")),
+                _ => None,
+            };
+        }
         match action {
             Action::Search
             | Action::SearchNext
@@ -866,6 +942,21 @@ impl Viewer {
 
     /// Apply a viewer-context action; returns true when the viewer should close.
     pub fn apply(&mut self, action: Action) -> bool {
+        if let Some(fold) = self.fold.as_mut() {
+            match action {
+                Action::Quit | Action::Cancel => return true,
+                Action::ToggleJson => {
+                    fold.raw = !fold.raw;
+                    self.notice = None;
+                    return false;
+                }
+                _ if !fold.raw => {
+                    fold.view.action(action);
+                    return false;
+                }
+                _ => {}
+            }
+        }
         let max = self.max_scroll();
         let page = self.rows.max(1);
         match action {
@@ -973,10 +1064,14 @@ impl Viewer {
         }
     }
 
-    /// Raw key while the search input is open.
-    pub fn input_key(&mut self, key: KeyEvent) {
+    /// Raw key while the search input is open; false: it ended the input and
+    /// has still to do what it does elsewhere.
+    pub fn input_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(tree) = self.fold_view_mut() {
+            return tree.type_key(&key);
+        }
         let Some(input) = self.input.as_mut() else {
-            return;
+            return false;
         };
         match key.code {
             KeyCode::Esc => self.input = None,
@@ -1000,6 +1095,7 @@ impl Viewer {
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.push(c),
             _ => {}
         }
+        true
     }
 
     /// `N/M` plus the truncation marker; empty while loading or for messages.
@@ -1007,6 +1103,10 @@ impl Viewer {
         let Content::Text { truncated, .. } = &self.content else {
             return String::new();
         };
+        if let Some(tree) = self.fold_view() {
+            let (at, all) = tree.place();
+            return format!("{at}/{all} · [{}]", t("접어 보기", "folding view"));
+        }
         // a part of the file counts in the file's lines
         let total = self.lines().len();
         let n = (self.scroll + 1).min(total) + self.skipped;
@@ -1208,6 +1308,22 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         )
     };
     let mut lines: Vec<Line> = vec![Line::styled(fit_width(&header, w), bar)];
+    let icons = v.icons;
+    if let Some(tree) = v.fold_view_mut() {
+        tree.icons = icons;
+        frame.render_widget(Paragraph::new(lines), Rect { height: 1, ..area });
+        let rest = Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        };
+        let hint = crate::tr!(
+            "{close_hint} · J: 원문 · Enter: 접기/펴기 · + -: 모두 · y: JSON 복사",
+            "{close_hint} · J: source · Enter: fold · + -: all · y: copy JSON"
+        );
+        fold_view::render_body(frame, rest, tree, theme, theme.bg, &hint);
+        return;
+    }
     let log = v.log_colours && !v.env_masked() && crate::logcolor::is_log_path(&v.path);
     let colours = log.then(|| crate::logcolor::Colours::new(theme, theme.bg));
 
@@ -1328,6 +1444,10 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
                 crate::ui::typing_foot(head, &q, "", w)
             }
             (None, Some(n)) => format!(" {n}"),
+            (None, None) if v.fold.is_some() => crate::tr!(
+                " {close_hint} · J: 접어 보기",
+                " {close_hint} · J: folding view"
+            ),
             (None, None) if v.ndjson.is_some() => {
                 let next_badge = v.ndjson.as_ref().unwrap().mode.next().badge();
                 crate::tr!(

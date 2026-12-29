@@ -17,7 +17,7 @@ impl App {
             return None;
         }
         if let Some(v) = &self.viewer {
-            return v.input.is_none().then_some(Context::Viewer);
+            return (!v.typing()).then_some(Context::Viewer);
         }
         // no list of keys over the shell: they are all its own
         if self.shell_takes_keys() {
@@ -170,7 +170,7 @@ impl App {
             || self.jump.is_some()
             || self.dir_jump.is_some()
             || self.screen.is_some()
-            || self.viewer.as_ref().is_some_and(|v| v.input.is_some())
+            || self.viewer.as_ref().is_some_and(Viewer::typing)
             || self.alias_view.as_ref().is_some_and(|v| v.form.is_some())
             || self.server_ui.form.is_some()
             || self.cron_form.is_some()

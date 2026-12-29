@@ -228,6 +228,21 @@ pub(crate) fn clean_line(line: &str) -> String {
     out
 }
 
+thread_local! {
+    /// The text of the file classified on this thread, while it is asked for.
+    static WHOLE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What `read` returns, and the text of the file it classified as it is
+/// written (the lines of a [`Preview`] are made for the screen). `None`:
+/// that was no text, or not the whole file.
+pub fn with_text<T>(read: impl FnOnce() -> T) -> (T, Option<String>) {
+    WHOLE.set(Some(None));
+    let got = read();
+    (got, WHOLE.take().flatten())
+}
+
 pub fn classify(bytes: &[u8], file_size: u64) -> Preview {
     classify_with(bytes, file_size, Limits::PREVIEW)
 }
@@ -275,6 +290,11 @@ pub fn classify_with(bytes: &[u8], file_size: u64, limits: Limits) -> Preview {
         }
     };
     let mut lines: Vec<String> = decoded.lines().map(clean_line).collect();
+    WHOLE.with_borrow_mut(|asked| {
+        if let Some(text) = asked {
+            *text = (!truncated).then_some(decoded);
+        }
+    });
     if lines.len() > limits.max_lines {
         lines.truncate(limits.max_lines);
         truncated = true;
@@ -334,6 +354,27 @@ mod tests {
             Limits::VIEWER,
         ));
         assert_eq!((lines.len(), truncated), (1000, false));
+    }
+
+    #[test]
+    fn the_whole_text_is_there_as_it_is_written_when_it_is_asked_for() {
+        let read = |b: &'static [u8], size: u64, limits| {
+            let (p, whole) = with_text(|| classify_with(b, size, limits));
+            (matches!(p, Preview::Text { .. }), whole)
+        };
+        let small = Limits {
+            max_bytes: 5,
+            max_lines: 1,
+        };
+        let want = Some("a\tb\n\u{7f}".to_string());
+        assert_eq!(read(b"a\tb\n\x7f", 5, Limits::VIEWER), (true, want.clone()));
+        // cut by its lines only: the text is whole
+        assert_eq!(read(b"a\tb\n\x7f", 5, small), (true, want));
+        assert_eq!(read(b"abcdefgh", 8, small), (true, None));
+        assert_eq!(read(b"\0\x01", 2, Limits::VIEWER), (false, None));
+        // not kept for the next one
+        classify(b"later", 5);
+        assert_eq!(with_text(|| ()), ((), None));
     }
 
     #[test]

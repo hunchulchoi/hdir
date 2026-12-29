@@ -115,6 +115,7 @@ macro_rules! fields {
 fn no_setting_is_missing_from_the_window() {
     use crate::config::{Config, DirJumpConfig, ThemeConfig, UiConfig};
     use crate::docker::DockerConfig;
+    use crate::plugin::prefs::PluginsConfig;
     use crate::rsync::RsyncConfig;
     use crate::services::ServicesConfig;
     use crate::sysmon::MonitorConfig;
@@ -139,6 +140,7 @@ fn no_setting_is_missing_from_the_window() {
         ("docker", fields!(DockerConfig: command)),
         ("services", fields!(ServicesConfig: scope)),
         ("update", fields!(UpdateConfig: check interval_hours notify)),
+        ("plugins", fields!(PluginsConfig: check_updates registries)),
     ];
     let mut want: Vec<String> = fields!(Config: theme keys assoc preview programs servers
         lang icons clipboard ide terminal confirm_quit job_window server_config
@@ -146,7 +148,7 @@ fn no_setting_is_missing_from_the_window() {
         auto_refresh_network auto_refresh_network_seconds mouse splash
         hangul_notice log_colors mask_env image_preview restore failure_log
         offline_mode columns wiki wiki_dir dir_jump rsync ui monitor docker services
-        update)
+        update plugins)
     .into_iter()
     .filter(|name| tables.iter().all(|(table, _)| table != name))
     .map(str::to_string)

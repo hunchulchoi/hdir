@@ -1,22 +1,30 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::json;
 
 use super::*;
-use crate::plugin::testkit::{self, Fake, members, plugin, write_folder};
+use crate::plugin::testkit::{self, Fake, FakeWeb, fake_verify, members, plugin, write_folder};
 
 const HDIR: Version = Version(0, 1, 48);
 
 struct Env {
     tmp: tempfile::TempDir,
     config: PathBuf,
+    web: Arc<FakeWeb>,
+    offline: bool,
 }
 
 fn env() -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config");
-    Env { tmp, config }
+    Env {
+        tmp,
+        config,
+        web: Arc::default(),
+        offline: false,
+    }
 }
 
 impl Env {
@@ -27,7 +35,15 @@ impl Env {
     }
 
     fn run(&self, command: Repo) -> Output {
-        run_with(&command, Some(&self.config), "linux", HDIR, testkit::open)
+        let with = With {
+            os: "linux",
+            hdir: HDIR,
+            open: testkit::open,
+            verify: fake_verify,
+            offline: self.offline,
+            web: self.web.clone(),
+        };
+        run_with(&command, Some(&self.config), &with)
     }
 
     fn search(&self, from: &Path, word: Option<&str>) -> Output {
@@ -60,29 +76,132 @@ fn said(o: &Output, words: &[&str]) {
     }
 }
 
+fn search_online(word: Option<&str>) -> Repo {
+    Repo::Search {
+        from: None,
+        word: word.map(Into::into),
+    }
+}
+
+fn install_online(name: &str) -> Repo {
+    Repo::Install {
+        from: None,
+        name: name.into(),
+    }
+}
+
+fn update_online(name: Option<&str>) -> Repo {
+    Repo::Update {
+        from: None,
+        name: name.map(Into::into),
+        overwrite: false,
+    }
+}
+
 #[test]
-fn without_from_it_says_that_online_comes_later() {
+fn without_from_the_registry_is_searched_installed_and_updated_from_the_web() {
     let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    let o = e.run(search_online(None));
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(
+        &o,
+        &[
+            "serial 5",
+            "Title a",
+            "설치 안 됨",
+            crate::plugin::online::SIGNED_URL,
+        ],
+    );
+    assert_eq!(e.web.asked().len(), 2, "the index and its signature");
+    let o = e.run(install_online("a"));
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(
+        &o,
+        &["github.com/hunchulchoi/hdir_plugins", "serial 5", "1.0.0"],
+    );
+    assert_eq!(e.web.asked().len(), 6, "and the two files");
+    assert!(!e.config.join("plugin-approvals.toml").exists());
+    let o = e.run(update_online(None));
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(&o, &["이미 최신"]);
+    assert_eq!(e.web.asked().len(), 8, "no file again");
+    e.web.serve(members(6, &[plugin("a", "2")]));
+    let o = e.run(update_online(Some("a")));
+    assert_eq!(o.code, 0, "{}", o.err);
+    said(&o, &["업데이트함", "serial 6"]);
+    assert!(!e.config.join("plugin-approvals.toml").exists());
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    let o = e.run(update_online(None));
+    assert_eq!(o.code, 1);
+    said(&o, &["오래"]);
+}
+
+#[test]
+fn an_edited_plugin_is_not_written_over_from_the_web() {
+    let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    assert_eq!(e.run(install_online("a")).code, 0);
+    let script = e.config.join("plugins/a/list.sh");
+    fs::write(&script, "mine").unwrap();
+    e.web.serve(members(6, &[plugin("a", "2")]));
+    let asked = e.web.asked().len();
+    let o = e.run(update_online(Some("a")));
+    assert_eq!(o.code, 1);
+    said(&o, &["--overwrite-edited"]);
+    assert_eq!(e.web.asked().len(), asked + 2, "no file for a refusal");
+    assert_eq!(fs::read_to_string(script).unwrap(), "mine");
+}
+
+#[test]
+fn a_hash_that_differs_online_says_to_try_again() {
+    let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    e.web.put("plugins/a/list.sh", b"#!/bin/sh\necho 9\n");
+    let o = e.run(install_online("a"));
+    assert_eq!(o.code, 1);
+    said(&o, &["저장소가 바뀌는 중", "몇 분 뒤 다시"]);
+    assert!(!e.config.join("plugins/a").exists());
+}
+
+#[test]
+fn in_the_offline_mode_no_request_is_made_and_a_local_bundle_still_installs() {
+    let mut e = env();
+    e.offline = true;
+    e.web.serve(members(5, &[plugin("a", "1")]));
     for command in [
-        Repo::Search {
-            from: None,
-            word: None,
-        },
-        Repo::Install {
-            from: None,
-            name: "a".into(),
-        },
-        Repo::Update {
-            from: None,
-            name: None,
-            overwrite: false,
-        },
+        search_online(None),
+        install_online("a"),
+        update_online(None),
     ] {
         let o = e.run(command);
-        assert_ne!(o.code, 0);
-        said(&o, &["--from"]);
+        assert_eq!(o.code, 1);
+        said(&o, &["오프라인 모드", "--from"]);
     }
     assert!(!e.config.exists());
+    let from = e.bundle(5, &[plugin("a", "1")]);
+    assert_eq!(e.search(&from, None).code, 0);
+    assert_eq!(e.install(&from, "a").code, 0);
+    assert_eq!(e.update(&from, None, false).code, 0);
+    assert_eq!(e.web.asked(), Vec::<String>::new());
+}
+
+/// Read as the app reads it: a doubtful setting is offline.
+#[test]
+fn the_offline_mode_of_the_config_file_counts_for_the_command() {
+    let e = env();
+    fs::create_dir_all(&e.config).unwrap();
+    let file = e.config.join("config.toml");
+    let offline = || With::real(Some(&e.config)).offline;
+    assert!(!offline());
+    for text in [
+        "offline_mode = true\n",
+        "offline_mode = \"yes\"\n",
+        "offline_mode = true\n[",
+    ] {
+        fs::write(&file, text).unwrap();
+        assert!(offline(), "{text:?}");
+    }
 }
 
 #[test]
@@ -270,4 +389,12 @@ fn an_older_bundle_than_seen_goes_forward_only_and_brings_nothing_back() {
     assert_eq!(o.code, 0, "{}", o.err);
     said(&o, &["오래됨"]);
     assert_eq!(e.update(&older, Some("a"), false).code, 1);
+}
+
+#[test]
+fn a_search_online_keeps_the_list_for_the_window() {
+    let e = env();
+    e.web.serve(members(5, &[plugin("a", "1")]));
+    assert_eq!(e.run(search_online(None)).code, 0);
+    assert!(e.config.join("plugin-cache/signed-index").is_file());
 }

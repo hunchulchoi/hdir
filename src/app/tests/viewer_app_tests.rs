@@ -102,6 +102,49 @@ fn typing_q_in_search_input_does_not_close_the_viewer() {
 }
 
 #[test]
+fn why_a_key_does_nothing_is_said_in_the_viewer_until_the_next_key() {
+    let (_t, mut app) = fixture();
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    // (what was said before does not hide it)
+    for c in "/nowhere".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(draw_app(&mut app, 80, 8)[7].contains("찾을 수 없음"));
+    press(&mut app, KeyCode::Char('m'));
+    let foot = draw_app(&mut app, 80, 8)[7].clone();
+    assert!(foot.contains("Markdown 파일이 아님"), "{foot}");
+    press(&mut app, KeyCode::Down);
+    let foot = draw_app(&mut app, 80, 8)[7].clone();
+    assert!(
+        !foot.contains("Markdown") && foot.contains("닫기"),
+        "{foot}"
+    );
+}
+
+#[test]
+fn a_message_that_came_meanwhile_is_seen_there_and_is_still_there_after_it() {
+    let (_t, mut app) = fixture();
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    app.status = Some("a job ended".into());
+    assert!(draw_app(&mut app, 80, 8)[7].contains("a job ended"));
+    press(&mut app, KeyCode::Down);
+    assert!(!draw_app(&mut app, 80, 8)[7].contains("a job ended"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("a job ended"));
+    // a newer one is not covered by it
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    app.status = Some("old".into());
+    press(&mut app, KeyCode::Down);
+    app.status = Some("new".into());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("new"));
+}
+
+#[test]
 fn closing_the_viewer_while_loading_drops_the_result() {
     let (_t, mut app) = fixture();
     open_view(&mut app, "f.txt");

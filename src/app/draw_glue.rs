@@ -213,7 +213,8 @@ impl App {
             "{} · /: search · n: next",
             self.close_hint()
         );
-        let viewer_hint = match &notice {
+        // (there is no status line under it)
+        let viewer_hint = match notice.as_ref().or(self.status.as_ref()) {
             Some(n) => format!("{n} · {viewer_hint}"),
             None => viewer_hint,
         };
@@ -317,6 +318,7 @@ impl App {
             let hint = &viewer_hint;
             v.log_colours = self.settings.log_colors;
             v.truecolor = self.truecolor;
+            v.icons = self.icons_on;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let menu = leader_key

@@ -988,6 +988,28 @@ pub const GROUPS: &[Group] = &[
                     Notify::Status => text("status"),
                 },
             },
+            Row {
+                key: Key::of("plugins", "check_updates"),
+                name: ("플러그인 업데이트 확인", "Look for plugin updates"),
+                about: (
+                    "하루 한 번과 플러그인 창을 열 때 저장소를 확인. 오프라인 모드에서는 안 함",
+                    "Once a day and when the plugin window opens; never in the offline mode",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.plugins.check_updates),
+            },
+            Row {
+                key: Key::of("plugins", "registries"),
+                name: ("플러그인 저장소 추가", "More plugin registries"),
+                about: (
+                    "기본 저장소에 더한 곳 (아직 받지 않음)",
+                    "Besides the one of hdir (not fetched yet)",
+                ),
+                kind: Kind::Shown,
+                when: When::Now,
+                now: |_| Bool(false),
+            },
         ],
     },
 ];
