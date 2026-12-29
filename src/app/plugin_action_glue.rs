@@ -528,16 +528,18 @@ impl App {
             job,
             |job, hands| {
                 let c = &job.command;
-                // one that is not to be there is emptied if hdir has it
-                let env: Vec<(OsString, OsString)> = c
-                    .env
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        let none = || std::env::var_os(name).map(|_| OsString::new());
-                        Some((name.clone(), value.clone().or_else(none)?))
-                    })
-                    .collect();
-                let ran = hands.launcher.run_shell_env(&c.argv, &c.cwd, &env);
+                let mut env = Vec::new();
+                // what is not to be there, also if hdir has it
+                let mut without = Vec::new();
+                for (name, value) in &c.env {
+                    match value {
+                        Some(value) => env.push((name.clone(), value.clone())),
+                        None => without.extend(name.to_str()),
+                    }
+                }
+                let ran = hands
+                    .launcher
+                    .run_shell_env_without(&c.argv, &c.cwd, &env, &without);
                 // the reason is read before the screen comes back
                 if let Ok(code) = ran
                     && code != 0

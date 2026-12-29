@@ -336,6 +336,16 @@ impl launcher::Launcher for BoxLauncher {
         self.line.run(argv.to_vec(), cwd, env, &[])
     }
 
+    fn run_shell_env_without(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        without: &[&str],
+    ) -> Result<i32, String> {
+        self.line.run(argv.to_vec(), cwd, env, without)
+    }
+
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
         self.under.spawn_detached(argv, cwd)
     }
@@ -985,6 +995,39 @@ mod tests {
         let (program, dir) = (PathBuf::from("cmd.exe"), PathBuf::from("새 폴더 it's"));
         assert_eq!(boxed.open_console(&program, &dir), Ok(()));
         assert_eq!(*under.0.lock().unwrap(), [(program, dir)]);
+    }
+
+    #[test]
+    fn what_is_to_be_gone_is_taken_out_of_a_program_in_the_box() {
+        use launcher::Launcher;
+        let seen: Arc<Mutex<Vec<OsString>>> = Arc::default();
+        let keep = seen.clone();
+        let line = Arc::new(Line {
+            words: Mutex::new(mpsc::channel().0),
+            shared: Arc::new(Shared {
+                screen: Arc::new(Mutex::new(Screen::new(5, 20))),
+                said: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+            }),
+            started: AtomicBool::new(false),
+            start: Arc::new(move |start| {
+                *keep.lock().unwrap() = start.remove;
+                Err("not started".into())
+            }),
+            set: Vec::new(),
+            remove: vec!["OF_THE_BOX".into()],
+            lines: 0,
+        });
+        let boxed = BoxLauncher {
+            under: Arc::new(Consoles(Mutex::default())),
+            line,
+        };
+        let argv = [OsString::from("x")];
+        let cwd = std::env::temp_dir();
+        let got = boxed.run_shell_env_without(&argv, &cwd, &[], &["HDIR_PLUGIN_DATA"]);
+        assert_eq!(got, Err("not started".into()));
+        assert_eq!(*seen.lock().unwrap(), ["OF_THE_BOX", "HDIR_PLUGIN_DATA"]);
     }
 
     #[test]

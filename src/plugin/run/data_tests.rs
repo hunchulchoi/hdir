@@ -1,5 +1,6 @@
 //! HDIR-519: the folder a plugin keeps its own data in. Everything is under a
-//! temporary folder, and nothing is started but by the fake.
+//! temporary folder. The plugin's commands are started by the fake only; the
+//! junction test of Windows runs `mklink`.
 
 use std::fs;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +24,10 @@ show = "view"
 title = "screen"
 run = ["./list.sh", "{id}"]
 show = "screen"
+[[actions]]
+title = "gone"
+run = ["no-such-tool-hdir-519", "{id}"]
+show = "view"
 "#;
 
 const VAR: &str = "HDIR_PLUGIN_DATA";
@@ -217,8 +222,30 @@ fn what_is_written_into_the_data_folder_is_not_asked_about() {
     assert!(matches!(list(&s.job, &*fake), Answer::Listed(_)));
 }
 
-/// Neither the list nor an action starts; the reason names the folder.
-fn refused(s: &Setup) {
+#[test]
+fn a_question_on_the_way_of_an_action_makes_no_folder() {
+    let mut s = setup();
+    s.job.session = None;
+    let got = go(&s, &order(&s, 1), &Fake::default());
+    assert!(matches!(got, Acted::Ask { .. }), "{got:?}");
+    assert!(!s.parent().exists());
+}
+
+#[test]
+fn a_command_that_cannot_be_made_makes_no_folder() {
+    let s = setup();
+    let got = go(&s, &order(&s, 3), &Fake::default());
+    let Acted::Failed(why) = got else {
+        panic!("{got:?}");
+    };
+    assert!(why.contains("no-such-tool-hdir-519"), "{why}");
+    assert!(!s.parent().exists());
+}
+
+/// Neither the list nor an action starts; the reason names `folder`.
+fn refused(s: &Setup, folder: &Path) {
+    // (up to the colon after it: the one inside has the outer's path too)
+    let named = format!("{}: ", drawable(&folder.to_string_lossy()));
     let fake = Fake::answering("a\n");
     for got in [
         match list(&s.job, &*fake) {
@@ -234,7 +261,7 @@ fn refused(s: &Setup) {
             other => panic!("{other:?}"),
         },
     ] {
-        assert!(got.contains("plugin-data"), "{got}");
+        assert!(got.contains(&named), "{got}");
     }
     assert_eq!(fake.count(), 0);
 }
@@ -243,11 +270,11 @@ fn refused(s: &Setup) {
 fn a_file_in_the_folder_s_place_runs_nothing() {
     let s = setup();
     fs::write(s.parent(), "x").unwrap();
-    refused(&s);
+    refused(&s, &s.parent());
     fs::remove_file(s.parent()).unwrap();
     fs::create_dir(s.parent()).unwrap();
     fs::write(s.data(), "x").unwrap();
-    refused(&s);
+    refused(&s, &s.data());
 }
 
 #[cfg(unix)]
@@ -265,7 +292,7 @@ fn a_link_in_the_folder_s_place_runs_nothing_and_is_not_followed() {
             fs::create_dir(s.parent()).unwrap();
             symlink(&elsewhere, s.data()).unwrap();
         }
-        refused(&s);
+        refused(&s, &if whole { s.parent() } else { s.data() });
         assert_eq!(mode_of(&elsewhere), 0o755);
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
@@ -291,7 +318,7 @@ fn a_folder_that_others_can_write_runs_nothing_and_is_left_so() {
         fs::create_dir_all(s.data()).unwrap();
         let open = if whole { s.parent() } else { s.data() };
         set_mode(&open, 0o777);
-        refused(&s);
+        refused(&s, &open);
         assert_eq!(mode_of(&open), 0o777);
     }
 }
@@ -309,6 +336,6 @@ fn a_junction_in_the_folder_s_place_runs_nothing() {
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
-    refused(&s);
+    refused(&s, &s.parent());
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }

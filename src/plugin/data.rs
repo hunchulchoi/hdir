@@ -4,7 +4,6 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::{drawable, registry};
@@ -12,10 +11,12 @@ use crate::i18n::t;
 
 pub const VAR: &str = "HDIR_PLUGIN_DATA";
 
-/// The data folder of the plugin in `plugins/<name>`; `None` for one whose
-/// name is not one of a plugin ([`registry::valid_name`]).
+/// The data folder of the plugin in `plugins/<name>`, as a whole path: a
+/// plugin starts in another folder than hdir. `None` for one whose name is
+/// not one of a plugin ([`registry::valid_name`]).
 pub fn dir(config_dir: &Path, name: &OsStr) -> Option<PathBuf> {
     let name = name.to_str().filter(|n| registry::valid_name(n))?;
+    let config_dir = std::path::absolute(config_dir).ok()?;
     Some(config_dir.join("plugin-data").join(name))
 }
 
@@ -38,16 +39,33 @@ pub fn ensure(config_dir: &Path, name: &OsStr) -> Result<(), String> {
     }
 }
 
-/// A real folder at `path` that nobody else had a hand in; 0700 on Unix.
+/// Why a data folder with this owner, group and mode is not used by the user
+/// `own_uid`.
+#[cfg(unix)]
+fn refusal((uid, gid): (u32, u32), mode: u32, own_uid: u32) -> Option<&'static str> {
+    // root's passes [`exposed`](super::trust::exposed): the user could not
+    // use it, and root does not hand one over that was there
+    if uid != own_uid {
+        Some(t("주인이 다른 사용자", "it is another user's"))
+    } else if super::trust::exposed((uid, gid), mode, own_uid).is_some() {
+        Some(t("남이 쓸 수 있음", "others can write it"))
+    } else if uid == 0 && mode & 0o777 != 0o700 {
+        Some(t("root의 것인데 0700이 아님", "root's, and not 0700"))
+    } else {
+        None
+    }
+}
+
+/// A real folder at `path` that nobody else had a hand in; 0700 on Unix. One
+/// that root makes in a user's folder is the user's ([`make_dirs`]).
+///
+/// [`make_dirs`]: crate::platform::make_dirs
 fn own_folder(path: &Path, own_uid: u32) -> Result<(), String> {
-    #[allow(unused_mut)]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(cannot(path, &e)),
+    // (what is there already and is no folder is said below)
+    if let Err(e) = crate::platform::make_dirs(path, true)
+        && fs::symlink_metadata(path).is_err()
+    {
+        return Err(cannot(path, &e));
     }
     let meta = fs::symlink_metadata(path).map_err(|e| cannot(path, &e))?;
     // (on Windows a junction and every other reparse point too)
@@ -59,19 +77,21 @@ fn own_folder(path: &Path, own_uid: u32) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if super::trust::exposed((meta.uid(), meta.gid()), meta.mode(), own_uid).is_some() {
-            return Err(cannot(
-                path,
-                &t(
-                    "주인이 다르거나 남이 쓸 수 있음",
-                    "another's, or others can write it",
-                ),
-            ));
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // looked at and changed by one handle: a chmod by name follows links
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| cannot(path, &e))?;
+        let meta = folder.metadata().map_err(|e| cannot(path, &e))?;
+        if let Some(why) = refusal((meta.uid(), meta.gid()), meta.mode(), own_uid) {
+            return Err(cannot(path, &why));
         }
-        // the umask, or whoever made it, may have left it otherwise
-        if meta.uid() == own_uid && meta.mode() & 0o777 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        // whoever made it may have left it otherwise
+        if meta.mode() & 0o777 != 0o700 {
+            folder
+                .set_permissions(fs::Permissions::from_mode(0o700))
                 .map_err(|e| cannot(path, &e))?;
         }
     }
@@ -96,13 +116,30 @@ mod tests {
     #[test]
     fn only_a_plugin_s_name_has_a_folder() {
         let config = Path::new("c");
+        // (the plugin starts in another folder than hdir)
+        let here = std::env::current_dir().unwrap();
         assert_eq!(
             dir(config, "s3".as_ref()),
-            Some(config.join("plugin-data").join("s3"))
+            Some(here.join("c").join("plugin-data").join("s3"))
         );
         for bad in ["", "..", ".", "a/b", "a b", "한글", "a'b", "A", "nul", "a-"] {
             assert_eq!(dir(config, bad.as_ref()), None, "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_one_s_own_folder_is_used() {
+        // root's: the user could not enter it, or it is open to everybody
+        assert!(refusal((0, 0), 0o40755, 501).is_some());
+        assert!(refusal((0, 0), 0o40700, 501).is_some());
+        // as root: its own that is not 0700 stays as it is, and a user's is
+        // another's
+        assert!(refusal((0, 0), 0o40755, 0).is_some());
+        assert!(refusal((501, 501), 0o40700, 0).is_some());
+        assert!(refusal((0, 0), 0o40700, 0).is_none());
+        assert!(refusal((501, 501), 0o40755, 501).is_none());
+        assert!(refusal((501, 20), 0o40777, 501).is_some());
     }
 
     #[cfg(unix)]
@@ -113,11 +150,9 @@ mod tests {
         let path = tmp.path().join("plugin-data");
         fs::create_dir(&path).unwrap();
         let owner = fs::metadata(&path).unwrap().uid();
-        // (root's are taken: nothing to tell apart when the tests are root's)
-        if owner != 0 {
-            let why = own_folder(&path, owner + 1).unwrap_err();
-            assert!(why.contains("plugin-data"), "{why}");
-        }
+        let why = own_folder(&path, owner + 1).unwrap_err();
+        let named = format!("{}: ", drawable(&path.to_string_lossy()));
+        assert!(why.contains(&named), "{why}");
         assert_eq!(own_folder(&path, owner), Ok(()));
     }
 }
