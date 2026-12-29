@@ -21,8 +21,11 @@ fn help_screen_takes_all_keys_and_scrolls() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(1));
     draw_text(&mut app, 80, 10);
+    press(&mut app, KeyCode::PageDown);
+    assert!(app.screen.as_ref().unwrap().scroll > 1);
+    // into the table, and through it
+    press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Down);
-    assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
     assert_eq!(app.panels[0].cursor, 0, "panel must not move");
     press(&mut app, KeyCode::F(5));
     assert!(app.dialog.is_none(), "no copy dialog from help");
@@ -48,9 +51,10 @@ fn f1_help_is_a_modal_box_over_the_panels() {
         rows[1]
     );
     assert!(rows[3].contains("도움말"), "{}", rows[3]);
-    assert!(rows[4].contains("─ 패널 · 파일 작업 ─"), "{}", rows[4]);
+    assert!(rows[4].contains("[일반 단축키]"), "{}", rows[4]);
+    assert!(rows[5].contains("─ 패널 · 파일 작업 ─"), "{}", rows[5]);
     // (the cursor is on `..`: copying and more do not work there)
-    assert!(rows[5].contains("흐린 항목"), "{}", rows[5]);
+    assert!(rows[6].contains("흐린 항목"), "{}", rows[6]);
 }
 
 #[test]
@@ -111,12 +115,19 @@ fn the_help_scrolls_the_filtered_list_with_the_arrow_keys() {
     press(&mut app, KeyCode::F(1));
     type_text(&mut app, "a");
     draw_text(&mut app, 80, 12);
-    press(&mut app, KeyCode::Down);
-    assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
+    // from match to match, and the page goes along
+    let s = app.screen.as_ref().unwrap();
+    let matches = s.entries();
+    assert_eq!(s.cursor_at(), matches.first().copied());
+    for want in &matches[1..=12] {
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen.as_ref().unwrap().cursor_at(), Some(*want));
+    }
+    assert!(app.screen.as_ref().unwrap().scroll > 0);
     press(&mut app, KeyCode::End);
     // by drawn lines: the box's bottom border says "last/total"
     let end = app.screen.as_ref().unwrap().scroll;
-    let at = format!(" {0}/{0} ", end + 9);
+    let at = format!(" {0}/{0} ", end + 8);
     let text = draw_text(&mut app, 80, 12);
     assert!(end > 0 && text.contains(&at), "{at}: {text}");
     press(&mut app, KeyCode::Down);

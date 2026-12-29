@@ -404,6 +404,7 @@ fn help_has_a_leader_section() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         app.open_help();
+        press(&mut app, KeyCode::Tab);
         let lines = app.screen.as_ref().unwrap().lines.join("\n");
         assert!(lines.contains("리더 키"), "{lines}");
         assert!(lines.contains("\\ s n"), "{lines}");
@@ -421,8 +422,8 @@ fn the_hangul_note_of_the_help_stands_by_itself() {
                 .iter()
                 .position(|l| l.contains("hangul_notice"))
                 .unwrap();
-            // a section without a title: a blank before it, no name
-            assert_eq!(lines[at - 1], "", "{config:?}: {:?}", &lines[at - 2..=at]);
+            // a section of its own: it is not about the one before it
+            assert_eq!(lines[at - 1], "[한글 입력]", "{config:?}");
             assert!(
                 lines.get(at + 1).is_none_or(String::is_empty),
                 "{config:?}: {:?}",
@@ -434,7 +435,7 @@ fn the_hangul_note_of_the_help_stands_by_itself() {
 
 #[test]
 fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
-    use crate::leader::{Leader, help_section};
+    use crate::leader::{Leader, help_sections};
     with_lang(Lang::En, || {
         let empty = |ctx: Context| {
             let mut l = Leader::default();
@@ -446,7 +447,10 @@ fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
         };
         for ctx in [Context::Panel, Context::Viewer] {
             let l = empty(ctx);
-            let section = help_section(&l, ctx, &|_| false).unwrap();
+            let sections = help_sections(&l, ctx, &|_| false);
+            let [section] = &sections[..] else {
+                panic!("{sections:?}");
+            };
             assert!(
                 section
                     .rows
@@ -464,9 +468,9 @@ fn a_users_emptied_menu_is_on_the_help_as_its_notes_alone() {
             } else {
                 app.open_help();
             }
-            // (the whole help at once: 500 lines, in 85% of the height)
-            let text = draw_text(&mut app, 100, 1000);
-            assert!(text.contains("Leader key menu (\\)"), "{text}");
+            press(&mut app, KeyCode::Tab);
+            let text = draw_text(&mut app, 100, 40);
+            assert!(text.contains("┌─ \\ menu"), "{text}");
         }
     });
 }
