@@ -72,7 +72,9 @@ impl Matcher {
     pub fn globs(&self) -> Vec<String> {
         let glob = |p: &Pat| {
             let ends = (!p.glob).then_some('*');
-            let body = p.chars.iter().map(|&c| if c == '?' { '*' } else { c });
+            // (`İ` lowercased is an `i` and a dot: two characters for one)
+            let any = |c| matches!(c, '?' | '\u{307}');
+            let body = p.chars.iter().map(|&c| if any(c) { '*' } else { c });
             let mut out = String::new();
             for c in ends.into_iter().chain(body).chain(ends) {
                 if c != '*' || !out.ends_with('*') {

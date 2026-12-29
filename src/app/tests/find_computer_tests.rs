@@ -93,30 +93,99 @@ fn without_a_name_it_asks_again_and_no_index_is_asked() {
     assert_eq!(cmd.log.lock().unwrap()[0].last().unwrap(), "*.zz");
 }
 
-#[test]
-fn the_results_go_to_the_panel_and_back_to_its_own_folder() {
-    let far = far_away();
-    let said = two_files(far.path());
-    let (t, mut app, _) = with_index(move |_| ok(&said));
-    let home = app.active_panel().cwd.clone();
+/// `\\ F report`, then Tab: the two files of `far` as a list in the panel.
+fn listed(far: &Path) -> (TempDir, App, Fake) {
+    let said = two_files(far);
+    let (t, mut app, fake) = fixture_trash();
+    // (a third one that is below the folder of the panel)
+    let near = app.panels[0].cwd.join("adir/near report.txt");
+    fs::write(&near, "near").unwrap();
+    let said = format!("{said}{}\0", near.display());
+    app.index_env = Env {
+        tool: Arc::new(|| Ok(Tool::Locate("/usr/bin/plocate".into()))),
+        cmd: FakeCmd::new(move |_| ok(&said)),
+        databases: Vec::new(),
+    };
+    app.panels[0].show_hidden = true;
+    app.panels[0].reload();
     cursor_to(&mut app, "f.txt");
     find(&mut app, "report");
     press(&mut app, KeyCode::Tab);
     settle(&mut app);
     assert!(app.search.is_none(), "{:?}", app.status);
+    assert!(app.active_panel().is_list());
+    (t, app, fake)
+}
+
+#[test]
+fn the_results_go_to_the_panel_which_stays_in_its_own_folder() {
+    let far = far_away();
+    let (_t, mut app, _) = listed(far.path());
+    let home = app.panels[1].cwd.clone();
     let panel = app.active_panel();
-    assert!(panel.is_list());
     let sizes: Vec<_> = panel.entries.iter().map(|e| (&*e.name, e.size)).collect();
-    assert_eq!(sizes, [("report 1.txt", 3), ("report 2.txt", 3)]);
-    // a shell, the exit and `:` are in the folder of the panel, not in `/`
-    assert_eq!(panel.real_cwd(), home);
+    let want = [
+        ("near report.txt", 4),
+        ("report 1.txt", 3),
+        ("report 2.txt", 3),
+    ];
+    assert_eq!(sizes, want);
+    let text = draw_text(&mut app, 160, 20);
+    assert!(text.contains("report · 3개 · 컴퓨터 전체"), "{text}");
+    // a shell, the exit, `:` and the visits go by the folder of the panel
+    assert_eq!(app.active_panel().cwd, home);
+    assert_eq!(app.exit_cwd(), Some(home.as_path()));
+    // so does an ordinary search from here
+    app.panel_action(Action::FindFiles);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.search.as_ref().unwrap().root, home);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.search.is_none() && app.active_panel().is_list());
     press(&mut app, KeyCode::Backspace);
     settle(&mut app);
     let panel = app.active_panel();
     assert!(!panel.is_list());
     assert_eq!(panel.cwd, home);
     assert_eq!(panel.current().unwrap().name, "f.txt");
-    drop(t);
+}
+
+#[test]
+fn a_far_entry_of_the_list_is_the_one_that_is_renamed_and_deleted() {
+    let far = far_away();
+    let (_t, mut app, fake) = listed(far.path());
+    let deep = fs::canonicalize(far.path()).unwrap().join("deep");
+    cursor_to(&mut app, "report 2.txt");
+    press(&mut app, KeyCode::F(2));
+    for _ in 0.."report 2.txt".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, "new.txt");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    settle(&mut app);
+    assert_eq!(fs::read_to_string(deep.join("new.txt")).unwrap(), "abc");
+    assert!(!deep.join("report 2.txt").exists());
+    let panel = app.active_panel();
+    assert_eq!(panel.entries.len(), 3);
+    assert_eq!(panel.current().unwrap().os_name, deep.join("new.txt"));
+    // both kinds of names in one selection
+    app.active_panel_mut().selected.clear();
+    for name in ["near report.txt", "new.txt"] {
+        cursor_to(&mut app, name);
+        press(&mut app, KeyCode::Char(' '));
+    }
+    let near = app.panels[1].cwd.join("adir/near report.txt");
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    let mut trashed = fake.trashed.lock().unwrap().clone();
+    trashed.sort();
+    let mut want = vec![near, deep.join("new.txt")];
+    want.sort();
+    assert_eq!(trashed, want);
+    assert!(app.active_panel().selected.is_empty());
 }
 
 #[test]

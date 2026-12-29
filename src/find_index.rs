@@ -426,6 +426,7 @@ mod tests {
         assert_eq!(asked(&tool, "-rf;*.md"), [line("*-rf*"), line("*.md")]);
         // brackets and backslashes are wildcards there, and names here
         assert_eq!(asked(&tool, r"a[1]\b?"), [line("a*1*b*")]);
+        assert_eq!(asked(&tool, "İst"), [line("*i*st*")]);
         // a disk may hold a name composed or in pieces
         let both = asked(&tool, "é");
         assert_eq!(both, [line("*é*"), line("*e\u{301}*")]);

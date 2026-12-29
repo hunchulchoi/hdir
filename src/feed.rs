@@ -35,8 +35,9 @@ pub struct ListSession {
     pub capped: bool,
     /// The entry the cursor was on in the folder before, to go back to.
     pub back_focus: Option<OsString>,
-    /// That folder, when it is not `root`.
-    pub back: Option<PathBuf>,
+    /// The whole computer was searched: an entry outside `root` (the
+    /// folder the panel was in) has its full path for a name.
+    pub whole: bool,
 }
 
 static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -49,7 +50,7 @@ impl ListSession {
             query,
             capped,
             back_focus,
-            back: None,
+            whole: false,
         }
     }
 }
@@ -213,7 +214,10 @@ pub fn title(session: &ListSession, shown: usize, width: usize) -> String {
         head.push_str(crate::i18n::t(" · 일부만", " · partial"));
     }
     let head = crate::ui::fit_width(&head, width).trim_end().to_string();
-    let root = crate::ui::tilde_path(&session.root);
+    let root = match session.whole {
+        true => crate::i18n::t("컴퓨터 전체", "the whole computer").to_string(),
+        false => crate::ui::tilde_path(&session.root),
+    };
     let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(head.as_str()) + 3);
     if room >= 8 {
         format!("{head} · {}", crate::ui::tail_width(&root, room))

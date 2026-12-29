@@ -105,16 +105,36 @@ impl Sort {
     }
 }
 
-/// [`Panel::key_of`] for a panel in folder `cwd` (`list`: showing a list).
-pub fn selection_key(list: bool, cwd: &Path, path: &Path) -> Option<OsString> {
-    if list {
+/// How the entries of a panel are named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// By their name in the folder.
+    Folder,
+    /// A list: by their path below the folder.
+    Below,
+    /// A list from the whole computer: so too, and by the full path where
+    /// they are elsewhere.
+    Anywhere,
+}
+
+/// [`Panel::key_of`] for a panel in folder `cwd`.
+pub fn selection_key(names: Names, cwd: &Path, path: &Path) -> Option<OsString> {
+    if names != Names::Folder {
         // (on Windows the path may be spelled `\\?\`, the folder not)
         let shown = crate::platform::shown_path;
         let rel = match path.strip_prefix(cwd) {
             Ok(rel) => rel.to_path_buf(),
-            Err(_) => shown(path).strip_prefix(shown(cwd)).ok()?.to_path_buf(),
+            Err(_) => match shown(path).strip_prefix(shown(cwd)) {
+                Ok(rel) => rel.to_path_buf(),
+                Err(_) if names == Names::Anywhere => path.to_path_buf(),
+                Err(_) => return None,
+            },
         };
-        return (!rel.as_os_str().is_empty()).then(|| rel.into_os_string());
+        return match rel.as_os_str().is_empty() {
+            false => Some(rel.into_os_string()),
+            // the folder of the panel itself
+            true => (names == Names::Anywhere).then(|| path.into()),
+        };
     }
     if !crate::platform::is_in(path, cwd) {
         return None;
@@ -972,7 +992,15 @@ impl Panel {
     /// The selection key of `path` in this panel: its name in a folder, its
     /// path below `cwd` in a list; `None` when it is not one of its entries.
     pub fn key_of(&self, path: &Path) -> Option<OsString> {
-        selection_key(self.is_list(), &self.cwd, path)
+        selection_key(self.names(), &self.cwd, path)
+    }
+
+    pub fn names(&self) -> Names {
+        match &self.location {
+            Location::List(s) if s.whole => Names::Anywhere,
+            Location::List(_) => Names::Below,
+            _ => Names::Folder,
+        }
     }
 
     /// A file of a list was renamed from `from` to `to`: its entry takes the
@@ -1128,7 +1156,6 @@ impl Panel {
                 .path
                 .parent()
                 .map_or_else(|| self.cwd.clone(), Path::to_path_buf),
-            Location::List(s) => s.back.clone().unwrap_or_else(|| self.cwd.clone()),
             _ => self.cwd.clone(),
         }
     }
@@ -1138,7 +1165,7 @@ impl Panel {
         if let Location::List(s) = &self.location {
             // back to the searched folder, the cursor where it was
             let focus = s.back_focus.clone();
-            let dir = s.back.clone().unwrap_or_else(|| self.cwd.clone());
+            let dir = self.cwd.clone();
             return Some(self.begin_change_dir(id, dir, focus, LoadKind::Parent));
         }
         let parent = self.cwd.parent().map(Path::to_path_buf)?;

@@ -154,7 +154,7 @@ fn not_in_an_archive_or_a_list_of_found_files() {
         query: "find".into(),
         capped: false,
         back_focus: None,
-        back: None,
+        whole: false,
     }));
     open(&mut app);
     assert!(!app.has_pending_shell());

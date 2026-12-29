@@ -336,24 +336,28 @@ impl App {
             None => view.pattern.clone(),
         };
         let capped = !matches!(view.state, State::Done(s) if !s.capped);
-        // (the folder of a list from the whole computer is no place to stay)
-        let back = view.whole.then(|| panel.real_cwd());
-        let session = Arc::new(crate::feed::ListSession {
-            back,
-            ..crate::feed::ListSession::new(view.root.clone(), query, capped, back_focus)
-        });
+        // the folder of the panel stays its folder: for a shell, the exit,
+        // the next search and the way back
+        let root = match view.whole {
+            true => panel.cwd.clone(),
+            false => view.root.clone(),
+        };
         let entries = match view.whole {
             false => crate::feed::entries_from_hits(&view.hits),
-            // full paths: below the root of the list
             true => {
-                let below = |h: &crate::search::Hit| {
-                    let rel = h.rel.strip_prefix(&view.root).ok()?.to_path_buf();
+                let named = |h: &crate::search::Hit| {
+                    let by = crate::panel::Names::Anywhere;
+                    let rel = crate::panel::selection_key(by, &root, &h.rel)?.into();
                     Some(crate::search::Hit { rel, ..h.clone() })
                 };
-                let hits: Vec<_> = view.hits.iter().filter_map(below).collect();
+                let hits: Vec<_> = view.hits.iter().filter_map(named).collect();
                 crate::feed::entries_from_hits(&hits)
             }
         };
+        let session = Arc::new(crate::feed::ListSession {
+            whole: view.whole,
+            ..crate::feed::ListSession::new(root, query, capped, back_focus)
+        });
         self.search = None;
         self.invalidate_probe();
         self.status = None;
