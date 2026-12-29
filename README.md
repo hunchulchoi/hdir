@@ -1769,6 +1769,8 @@ match = "stg-*"                    # host 없이 match만: ssh 별칭에 테마�
 theme = "mdir-green"
 ```
 
+`theme`과 `wiki_dir`는 이름이 같은 항목, 접속 주소(`host`와 `port`)가 같은 항목, `match`가 맞는 첫 항목 순으로 찾습니다. `:ssh deploy@prod.example.com`처럼 주소로 바로 열어도 위의 `prod` 설정이 쓰입니다.
+
 ### 언어
 
 화면 문구는 한국어와 영어를 지원합니다. 다음 순서로 고릅니다.

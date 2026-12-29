@@ -542,6 +542,7 @@ impl App {
                 let dir = crate::servers::wiki_dir_for(
                     &sess.name,
                     &sess.target.host,
+                    sess.target.port,
                     &self.settings.config.servers,
                 )?;
                 let key = WikiScopeKey::Remote {
@@ -563,8 +564,9 @@ impl App {
             return PinRemoteState::NotOpen;
         };
         let servers = &self.settings.config.servers;
-        let dir_of =
-            |s: &RemoteSession| crate::servers::wiki_dir_for(&s.name, &s.target.host, servers);
+        let dir_of = |s: &RemoteSession| {
+            crate::servers::wiki_dir_for(&s.name, &s.target.host, s.target.port, servers)
+        };
         if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
             Location::Remote(sess)
                 if sess.id == *session_id && sess.is_alive() && !sess.is_sftp() =>

@@ -414,19 +414,33 @@ pub fn theme_for(server: &Server, cfg: &[ServerConfig], global: &str) -> String 
     own_theme_for(server, cfg).unwrap_or_else(|| global.to_string())
 }
 
+/// What `[[servers]]` sets for a server: the entry of its name, else the one
+/// that leads to its address and port (a server opened by its address has that
+/// for a name), else the first `match`. Entries that do not set it are skipped.
+fn set_for<'a>(
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    cfg: &'a [ServerConfig],
+    get: impl Fn(&'a ServerConfig) -> Option<&'a str>,
+) -> Option<&'a str> {
+    let port = port.unwrap_or(22);
+    let first =
+        |meant: &dyn Fn(&ServerConfig) -> bool| cfg.iter().filter(|c| meant(c)).find_map(&get);
+    first(&|c| c.name.as_deref().or(c.host.as_deref()) == Some(name))
+        .or_else(|| first(&|c| c.host.as_deref() == Some(host) && c.port.unwrap_or(22) == port))
+        .or_else(|| {
+            first(&|c| {
+                let glob = c.match_glob.as_deref();
+                glob.is_some_and(|g| glob_match(g, name) || glob_match(g, host))
+            })
+        })
+}
+
 /// The theme that `[[servers]]` names for `server`.
 pub fn own_theme_for(server: &Server, cfg: &[ServerConfig]) -> Option<String> {
-    if let Some(t) = cfg
-        .iter()
-        .find(|c| c.name.as_deref() == Some(server.name.as_str()) && c.theme.is_some())
-        .and_then(|c| c.theme.clone())
-    {
-        return Some(t);
-    }
-    cfg.iter()
-        .filter_map(|c| Some((c.match_glob.as_deref()?, c.theme.as_ref()?)))
-        .find(|(g, _)| glob_match(g, &server.name) || glob_match(g, &server.host))
-        .map(|(_, t)| t.clone())
+    let (name, host) = (&server.name, &server.host);
+    set_for(name, host, server.port, cfg, |c| c.theme.as_deref()).map(str::to_string)
 }
 
 /// Default shared wiki folder on a remote Unix server when `wiki_dir` is unset.
@@ -436,24 +450,16 @@ fn valid_remote_wiki_dir(s: &str) -> bool {
     !s.chars().any(char::is_control) && (s.starts_with('/') || s == "~" || s.starts_with("~/"))
 }
 
-/// Remote `wiki_dir` resolution: exact `[[servers]]` entry -> first `match`
-/// glob -> [`DEFAULT_REMOTE_WIKI_DIR`]. An empty string (`wiki_dir = ""`) or
-/// an invalid/relative `wiki_dir` disables the wiki for that server (`None`).
-pub fn wiki_dir_for(server_name: &str, server_host: &str, cfg: &[ServerConfig]) -> Option<PathBuf> {
-    let exact = cfg
-        .iter()
-        .find(|c| {
-            c.host.is_some()
-                && c.name.as_deref().or(c.host.as_deref()) == Some(server_name)
-                && c.wiki_dir.is_some()
-        })
-        .and_then(|c| c.wiki_dir.as_deref());
-    let chosen = exact.or_else(|| {
-        cfg.iter()
-            .filter_map(|c| Some((c.match_glob.as_deref()?, c.wiki_dir.as_deref()?)))
-            .find(|(g, _)| glob_match(g, server_name) || glob_match(g, server_host))
-            .map(|(_, w)| w)
-    });
+/// Remote `wiki_dir`: what [`set_for`] finds, else [`DEFAULT_REMOTE_WIKI_DIR`].
+/// An empty string (`wiki_dir = ""`) or an invalid/relative `wiki_dir` disables
+/// the wiki for that server (`None`).
+pub fn wiki_dir_for(
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    cfg: &[ServerConfig],
+) -> Option<PathBuf> {
+    let chosen = set_for(name, host, port, cfg, |c| c.wiki_dir.as_deref());
     match chosen {
         Some("") => None,
         Some(w) if valid_remote_wiki_dir(w) => Some(PathBuf::from(w)),
@@ -840,6 +846,65 @@ mod tests {
         assert_eq!(theme_for(&server("stg-web"), &cfg, "g"), "red");
         assert_eq!(theme_for(&server("stg-db"), &cfg, "g"), "green");
         assert_eq!(theme_for(&server("prod"), &cfg, "g"), "g");
+    }
+
+    /// Opened by its address (`:ssh user@host`), the server has that for a
+    /// name: the entry that leads there is meant all the same.
+    #[test]
+    fn an_entry_counts_for_a_server_opened_by_its_address() {
+        let of = |name: &str, host: &str, port| ServerConfig {
+            port,
+            wiki_dir: Some(format!("/srv/{name}")),
+            ..entry(Some(name), Some(host), None, Some(name))
+        };
+        let cfg = [
+            of("web", "ops@192.0.2.7", None),
+            of("other", "ops@192.0.2.7", Some(2222)),
+            of("ops@192.0.2.9", "ops@192.0.2.8", None),
+            of("named", "ops@192.0.2.9", None),
+            entry(None, None, Some("*192.0.2.7"), Some("glob")),
+        ];
+        let theme = |name: &str, host: &str, port| {
+            let opened = Server {
+                host: host.into(),
+                port,
+                ..server(name)
+            };
+            own_theme_for(&opened, &cfg)
+        };
+        let wiki = |name: &str, host: &str, port| wiki_dir_for(name, host, port, &cfg);
+        for (name, host, port, want) in [
+            ("ops@192.0.2.7", "ops@192.0.2.7", None, "web"),
+            ("ops@192.0.2.7", "ops@192.0.2.7", Some(22), "web"),
+            (
+                "-p 2222 ops@192.0.2.7",
+                "ops@192.0.2.7",
+                Some(2222),
+                "other",
+            ),
+            // (the name goes before the address)
+            ("ops@192.0.2.9", "ops@192.0.2.9", None, "ops@192.0.2.9"),
+        ] {
+            assert_eq!(theme(name, host, port).as_deref(), Some(want), "{name}");
+            let dir = PathBuf::from(format!("/srv/{want}"));
+            assert_eq!(wiki(name, host, port), Some(dir), "{name}");
+        }
+        // another port, another user: another server
+        let (theirs, default) = ("ops@192.0.2.7", PathBuf::from(DEFAULT_REMOTE_WIKI_DIR));
+        assert_eq!(theme(theirs, theirs, Some(2200)).as_deref(), Some("glob"));
+        assert_eq!(wiki(theirs, theirs, Some(2200)), Some(default.clone()));
+        assert_eq!(wiki("me@192.0.2.7", "me@192.0.2.7", None), Some(default));
+    }
+
+    #[test]
+    fn a_wiki_that_is_off_is_off_by_address_too() {
+        let cfg = [ServerConfig {
+            wiki_dir: Some(String::new()),
+            ..entry(Some("web"), Some("ops@192.0.2.7"), None, None)
+        }];
+        assert_eq!(wiki_dir_for("web", "ops@192.0.2.7", None, &cfg), None);
+        let by_address = wiki_dir_for("ops@192.0.2.7", "ops@192.0.2.7", None, &cfg);
+        assert_eq!(by_address, None);
     }
 
     #[test]

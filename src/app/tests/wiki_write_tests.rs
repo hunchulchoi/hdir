@@ -418,6 +418,9 @@ fn local_delete_uses_danger_choice_cancel_default_settle_time_and_trash_shim() {
         a.dialog.is_some()
     });
 
+    let note = |a: &App| a.wiki_win.as_ref().unwrap().note.clone();
+    assert_eq!((note(&app), app.status.clone()), (None, None), "asked now");
+
     // Bare Enter must cancel (Cancel is selected by default!).
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.dialog.is_none(), "bare Enter must cancel");

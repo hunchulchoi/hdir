@@ -963,6 +963,11 @@ impl App {
     /// Open the red `Dialog::danger_choice` (Cancel default, settle time) for
     /// a prepared delete target.
     fn open_wiki_delete_dialog(&mut self, target: WikiDeleteTarget) {
+        // (it is looked up now: "checking" is over)
+        if let Some(pane) = self.wiki_win.as_mut() {
+            pane.note = None;
+        }
+        self.status = None;
         let is_remote = target.session.is_some();
         let scope_label = dialog::clean(&target.scope_label);
         let folder = dialog::clean(&target.folder.display().to_string());
