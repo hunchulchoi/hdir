@@ -237,7 +237,7 @@ impl App {
             && self
                 .viewer
                 .as_ref()
-                .is_some_and(|v| v.path == w.ctx.remote && v.input.is_none());
+                .is_some_and(|v| v.path == w.ctx.remote && !v.typing());
         let allowed = if asked_here { VIEWER_WINDOW } else { 0 };
         self.windows_in_the_way() & !allowed == 0
     }

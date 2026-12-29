@@ -13,7 +13,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use unicode_width::UnicodeWidthChar;
 
 use crate::compare_view::{contrast, sanitize};
@@ -28,7 +27,11 @@ use crate::theme::Theme;
 pub enum Node {
     Null,
     Bool(bool),
-    Num(serde_json::Number),
+    /// A number of JSON, with the digits it was written with.
+    Num(String),
+    /// A bare word that is no text and that JSON does not know (`0x1F`,
+    /// `.inf`): shown as it is, a text in JSON.
+    Word(String),
     Str(String),
     List(Vec<Node>),
     Map(Vec<(String, Node)>),
@@ -37,74 +40,6 @@ pub enum Node {
         masked: String,
         real: Box<Node>,
     },
-}
-
-impl<'de> Deserialize<'de> for Node {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(NodeVisitor)
-    }
-}
-
-struct NodeVisitor;
-
-impl<'de> Visitor<'de> for NodeVisitor {
-    type Value = Node;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a value")
-    }
-
-    fn visit_unit<E>(self) -> Result<Node, E> {
-        Ok(Node::Null)
-    }
-
-    fn visit_none<E>(self) -> Result<Node, E> {
-        Ok(Node::Null)
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Node, D::Error> {
-        Node::deserialize(d)
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Node, E> {
-        Ok(Node::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Node, E> {
-        Ok(Node::Num(v.into()))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Node, E> {
-        Ok(Node::Num(v.into()))
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Node, E> {
-        Ok(serde_json::Number::from_f64(v).map_or(Node::Null, Node::Num))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Node, E> {
-        Ok(Node::Str(v.into()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Node, E> {
-        Ok(Node::Str(v))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
-        let mut list = Vec::new();
-        while let Some(v) = a.next_element()? {
-            list.push(v);
-        }
-        Ok(Node::List(list))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
-        let mut map = Vec::new();
-        while let Some(pair) = a.next_entry()? {
-            map.push(pair);
-        }
-        Ok(Node::Map(map))
-    }
 }
 
 impl Node {
@@ -135,8 +70,8 @@ impl Node {
         let (open, close, items): (char, char, Vec<(Option<&String>, &Node)>) = match self {
             Node::Null => return out.push_str("null"),
             Node::Bool(b) => return out.push_str(&b.to_string()),
-            Node::Num(n) => return out.push_str(&n.to_string()),
-            Node::Str(s) => return out.push_str(&quoted(s)),
+            Node::Num(n) => return out.push_str(n),
+            Node::Str(s) | Node::Word(s) => return out.push_str(&quoted(s)),
             Node::Hidden { masked, .. } => return out.push_str(&quoted(masked)),
             Node::List(l) => ('[', ']', l.iter().map(|v| (None, v)).collect()),
             Node::Map(m) => ('{', '}', m.iter().map(|(k, v)| (Some(k), v)).collect()),
@@ -164,6 +99,9 @@ impl Node {
 
 /// `s` as it is drawn: on one line, with nothing that moves the terminal.
 pub(crate) fn one_line(s: &str) -> String {
+    if s.bytes().all(|b| (b' '..0x7f).contains(&b)) {
+        return s.to_string();
+    }
     sanitize(
         &s.replace('\n', "\\n")
             .replace('\r', "\\r")
@@ -181,10 +119,12 @@ pub enum Ink {
     Str,
     Num,
     Atom,
+    /// What is said by the way.
+    Faint,
 }
 
 impl Ink {
-    pub const ALL: [Ink; 7] = [
+    pub const ALL: [Ink; 8] = [
         Ink::Plain,
         Ink::Bold,
         Ink::Key,
@@ -192,6 +132,7 @@ impl Ink {
         Ink::Str,
         Ink::Num,
         Ink::Atom,
+        Ink::Faint,
     ];
 
     /// The theme's colour for it, or its text colour where that one could
@@ -203,6 +144,7 @@ impl Ink {
             Ink::LabelKey | Ink::Num => theme.selected,
             Ink::Str => theme.exec,
             Ink::Atom => theme.favorite,
+            Ink::Faint => theme.hidden,
         };
         let faint = contrast(wished, bg).is_some_and(|r| r < 3.0);
         let style = Style::default()
@@ -223,18 +165,32 @@ pub type Spans = Vec<(String, Ink)>;
 pub enum Outcome {
     None,
     Close,
-    /// Put this on the clipboard.
     /// Put this on the clipboard; true: with values still hidden.
     Copy(String, bool),
 }
 
+#[derive(Debug, Clone, PartialEq)]
 enum Value {
     Scalar(Node),
     Map(usize),
     List(usize),
 }
 
+impl Value {
+    /// How much is in a map or a list.
+    fn count(&self) -> Option<String> {
+        match self {
+            Value::Map(0) => Some("{}".into()),
+            Value::List(0) => Some("[]".into()),
+            Value::Map(n) => Some(format!("{{{n}}}")),
+            Value::List(n) => Some(format!("[{n}]")),
+            Value::Scalar(_) => None,
+        }
+    }
+}
+
 /// One node of the tree, in the document's order.
+#[derive(Debug, Clone, PartialEq)]
 struct Row {
     /// `None`: an item of a list.
     key: Option<String>,
@@ -258,7 +214,9 @@ const SMALL: usize = 2;
 /// How far one level is set in.
 const STEP: usize = 2;
 
+/// `open`: down to this depth all is open at first.
 fn flatten(
+    open: usize,
     rows: &mut Vec<Row>,
     folded: &mut Vec<bool>,
     key: Option<String>,
@@ -306,9 +264,9 @@ fn flatten(
         && children
             .iter()
             .all(|(_, v)| !matches!(v, Node::Map(_) | Node::List(_)));
-    folded.push(depth > 0 && !small);
+    folded.push(depth > open && !small);
     for (k, v) in children {
-        flatten(rows, folded, k, v, depth + 1, Some(at));
+        flatten(open, rows, folded, k, v, depth + 1, Some(at));
     }
     rows[at].end = rows.len();
 }
@@ -341,9 +299,14 @@ fn fits(node: &Node, left: &mut usize) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct FoldView {
     /// Fold marks as Nerd Font squares, as in the folder tree.
     pub icons: bool,
+    /// What is shut gives a look inside, on the rest of its line.
+    peek: bool,
+    /// The columns it was drawn in last.
+    width: usize,
     head: Vec<Spans>,
     rows: Vec<Row>,
     folded: Vec<bool>,
@@ -368,7 +331,15 @@ impl FoldView {
     /// `head`: lines above the tree that never fold. `label`: the line of the
     /// tree's root. `Err`: there are too many entries to show.
     pub fn new(head: Vec<Spans>, label: &str, root: Node) -> Result<Self, String> {
-        Self::with_limit(head, label, root, ROW_LIMIT)
+        Self::with_limit(head, label, root, ROW_LIMIT, 0)
+    }
+
+    /// A file as a tree under its name; the first `open` levels below the
+    /// root are open.
+    pub fn of_file(name: &str, root: Node, open: usize) -> Result<Self, String> {
+        let mut v = Self::with_limit(Vec::new(), name, root, ROW_LIMIT, open)?;
+        v.peek = true;
+        Ok(v)
     }
 
     /// Line `line` above the tree is `real` once it is asked for.
@@ -382,7 +353,13 @@ impl FoldView {
         self.reveal_all || self.revealed == Some(at)
     }
 
-    fn with_limit(head: Vec<Spans>, label: &str, root: Node, limit: usize) -> Result<Self, String> {
+    fn with_limit(
+        head: Vec<Spans>,
+        label: &str,
+        root: Node,
+        limit: usize,
+        open: usize,
+    ) -> Result<Self, String> {
         let mut left = limit;
         if !fits(&root, &mut left) {
             return Err(crate::tr!(
@@ -391,7 +368,8 @@ impl FoldView {
             ));
         }
         let (mut rows, mut folded) = (Vec::new(), Vec::new());
-        flatten(&mut rows, &mut folded, Some(label.into()), root, 0, None);
+        let label = Some(label.into());
+        flatten(open, &mut rows, &mut folded, label, root, 0, None);
         let mut v = Self::message(head);
         (v.rows, v.folded) = (rows, folded);
         v.lay_out();
@@ -402,6 +380,8 @@ impl FoldView {
     pub fn message(head: Vec<Spans>) -> Self {
         Self {
             icons: false,
+            peek: false,
+            width: 80,
             head,
             under: HashMap::new(),
             revealed: None,
@@ -490,13 +470,7 @@ impl FoldView {
         let lead = format!("{}{mark}", " ".repeat(STEP * row.depth));
         let mut start = lead.len();
         let mut out = vec![(lead, Ink::Plain)];
-        let summary = match row.value {
-            Value::Map(0) => Some("{}".to_string()),
-            Value::List(0) => Some("[]".to_string()),
-            Value::Map(n) => shut.then(|| format!("{{{n}}}")),
-            Value::List(n) => shut.then(|| format!("[{n}]")),
-            Value::Scalar(_) => None,
-        };
+        let summary = (row.value.count()).filter(|_| shut || !row.foldable());
         let mut key_end = None;
         // what the key leaves for the value
         let mut left = cap;
@@ -519,6 +493,14 @@ impl FoldView {
             out.push((" ".into(), Ink::Plain));
             out.push(value);
         }
+        if self.peek && shut && row.foldable() {
+            let used: usize = out.iter().map(|s| columns(&s.0)).sum();
+            let look = self.look_inside(at, self.width.saturating_sub(used + 1));
+            if !look.is_empty() {
+                out.push((" ".into(), Ink::Plain));
+                out.push((look, Ink::Faint));
+            }
+        }
         let all: usize = out.iter().map(|s| s.0.len()).sum();
         if key_end.is_none() {
             // past the bullet and its space; an open map or list has
@@ -527,9 +509,58 @@ impl FoldView {
         }
         let end = match node {
             Some(_) => all,
+            // (the root's name is not of the document)
+            None if at == 0 => 0,
             None => key_end.unwrap_or(start),
         };
         (out, start.min(end)..end)
+    }
+
+    /// The first things in the map or list `at`, in `room` columns.
+    fn look_inside(&self, at: usize, room: usize) -> String {
+        let mut out = String::new();
+        let mut i = at + 1;
+        while i < self.rows[at].end && columns(&out) <= room {
+            let row = &self.rows[i];
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            if let Some(key) = &row.key {
+                out.push_str(&one_line(first(key, room).0));
+                out.push_str(": ");
+            }
+            match (self.scalar_at(i), row.value.count()) {
+                (Some(node), _) => out.push_str(&scalar(&node, room).0),
+                (None, count) => out.push_str(&count.unwrap_or_default()),
+            }
+            i = row.end;
+        }
+        if columns(&out) <= room {
+            return out;
+        }
+        // (no room for one letter and the mark: nothing)
+        let (mut cut, mut used) = (String::new(), 1);
+        for c in out.chars() {
+            used += c.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            cut.push(c);
+        }
+        if !cut.is_empty() {
+            cut.push('…');
+        }
+        cut
+    }
+
+    /// The cursor's line, counted from one, and how many lines there are.
+    pub fn place(&self) -> (usize, usize) {
+        (self.cursor + 1, self.len())
+    }
+
+    /// Whether something was searched for.
+    pub fn searched(&self) -> bool {
+        self.query.is_some()
     }
 
     /// The lines there are now, as text.
@@ -552,37 +583,70 @@ impl FoldView {
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if self.input.is_some() && self.typing_key(key.code, plain) {
+        if self.type_key(&key) {
             return Outcome::None;
+        }
+        if let Some(out) = self.own_key(&key) {
+            return out;
         }
         self.notice = None;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') if plain => self.unfold(),
-            KeyCode::Left | KeyCode::Char('h') if plain => self.fold_or_up(),
-            KeyCode::Enter | KeyCode::Char(' ') if plain => self.toggle(),
-            KeyCode::Char('+' | '*') if plain => self.fold_all(false),
-            KeyCode::Char('-') if plain => self.fold_all(true),
-            KeyCode::Char('/') if plain => self.input = Some(String::new()),
-            KeyCode::Char('n') if plain => self.again(true),
-            KeyCode::Char('N') if plain => self.again(false),
-            KeyCode::Char('v') if plain => {
+            KeyCode::Char('q') if is_plain(&key) => Outcome::Close,
+            // (the panel's table has no Esc of its own)
+            KeyCode::Esc => self.act(Some(Action::Cancel)),
+            _ => self.act(km.lookup(Context::Panel, &key)),
+        }
+    }
+
+    /// A key while a search is typed; false: none is, or the key ended it
+    /// and still has to act.
+    pub fn type_key(&mut self, key: &KeyEvent) -> bool {
+        self.input.is_some() && self.typing_key(key.code, is_plain(key))
+    }
+
+    /// The keys a tree has whatever the tables say; `None`: not one of them.
+    pub fn own_key(&mut self, key: &KeyEvent) -> Option<Outcome> {
+        if !is_plain(key) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Right | KeyCode::Char('l') => self.unfold(),
+            KeyCode::Left | KeyCode::Char('h') => self.fold_or_up(),
+            KeyCode::Enter | KeyCode::Char(' ') => self.toggle(),
+            KeyCode::Char('+' | '*') => self.fold_all(false),
+            KeyCode::Char('-') => self.fold_all(true),
+            KeyCode::Char('/') => self.input = Some(String::new()),
+            KeyCode::Char(c @ ('n' | 'N')) => {
+                self.again(c == 'n');
+                return Some(Outcome::None);
+            }
+            KeyCode::Char('v') => {
                 let at = self.document_place();
                 self.revealed = (self.revealed != Some(at)).then_some(at);
             }
-            KeyCode::Char('V') if plain => {
+            KeyCode::Char('V') => {
                 self.reveal_all = !self.reveal_all;
                 self.revealed = None;
             }
-            KeyCode::Char('y') if plain => {
-                return Outcome::Copy(self.copy_text(), self.copies_hidden());
+            KeyCode::Char('y') => {
+                self.notice = None;
+                return Some(Outcome::Copy(self.copy_text(), self.copies_hidden()));
             }
-            KeyCode::Char('q') if plain => return Outcome::Close,
-            // (the panel's table has no Esc of its own)
-            KeyCode::Esc => return self.act(Some(Action::Cancel)),
-            _ => return self.act(km.lookup(Context::Panel, &key)),
+            _ => return None,
+        }
+        self.notice = None;
+        Some(Outcome::None)
+    }
+
+    /// What the owner's own table of keys asks for.
+    pub fn action(&mut self, action: Action) -> Outcome {
+        self.notice = None;
+        match action {
+            Action::ScrollRight => self.unfold(),
+            Action::ScrollLeft => self.fold_or_up(),
+            Action::Search => self.input = Some(String::new()),
+            Action::SearchNext => self.again(true),
+            other => return self.act(Some(other)),
         }
         Outcome::None
     }
@@ -705,6 +769,7 @@ impl FoldView {
     }
 
     fn again(&mut self, on: bool) {
+        self.notice = None;
         if self.query.is_none() {
             self.notice =
                 Some(t("먼저 /로 검색어를 입력하세요", "Type a search with / first").into());
@@ -713,6 +778,28 @@ impl FoldView {
         let all = self.head.len() + self.rows.len();
         let from = (self.document_place() + if on { 1 } else { all - 1 }) % all.max(1);
         self.find(from, on);
+    }
+
+    /// What a search looks at of the line at place `p`: the text that
+    /// [`marked`](Self::marked) gives the range of, without the drawing (a
+    /// search may go over all of a big document).
+    fn words(&self, p: usize) -> String {
+        let Some(at) = p.checked_sub(self.head.len()) else {
+            let (spans, range) = self.marked(p, usize::MAX);
+            let text: String = spans.into_iter().map(|s| s.0).collect();
+            return text[range].to_string();
+        };
+        let node = self.scalar_at(at);
+        // (the root's name is not of the document)
+        let key = (self.rows[at].key.as_deref()).filter(|_| at > 0 || node.is_some());
+        let mut out = key.map(one_line).unwrap_or_default();
+        if let Some(node) = node {
+            if key.is_some() {
+                out.push_str(": ");
+            }
+            out.push_str(&scalar(&node, usize::MAX).0);
+        }
+        out
     }
 
     /// The first match from place `from` on (or back), going round.
@@ -724,14 +811,7 @@ impl FoldView {
         let all = heads + self.rows.len();
         let found = (0..all)
             .map(|i| (from + if on { i } else { all - i }) % all)
-            .find(|&p| {
-                let (spans, range) = match p.checked_sub(heads) {
-                    None => self.marked(p, usize::MAX),
-                    Some(at) => self.row_spans(at, usize::MAX),
-                };
-                let text: String = spans.into_iter().map(|s| s.0).collect();
-                re.is_match(&text[range])
-            });
+            .find(|&p| re.is_match(&self.words(p)));
         let Some(p) = found else {
             self.notice = Some(t("찾는 것이 없음", "Nothing matches").into());
             return;
@@ -853,6 +933,7 @@ impl FoldView {
     fn scroll(&mut self, width: usize, body: usize) {
         self.cursor = self.cursor.min(self.len().saturating_sub(1));
         self.page = body.max(1);
+        self.width = width;
         self.top = self
             .top
             .clamp((self.cursor + 1).saturating_sub(self.page), self.cursor);
@@ -863,6 +944,15 @@ impl FoldView {
             self.top += 1;
         }
     }
+}
+
+fn is_plain(key: &KeyEvent) -> bool {
+    !(key.modifiers).intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The columns of `s`, letter by letter as a line is wrapped.
+fn columns(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// The first `cap` characters of `s`, and whether there are more.
@@ -882,7 +972,10 @@ fn scalar(node: &Node, cap: usize) -> (String, Ink) {
             let end = if more { "…" } else { "\"" };
             (format!("\"{inside}{end}"), Ink::Str)
         }
-        Node::Num(n) => (n.to_string(), Ink::Num),
+        Node::Num(s) | Node::Word(s) => {
+            let (some, more) = first(s, cap);
+            (one_line(some) + if more { "…" } else { "" }, Ink::Num)
+        }
         Node::Bool(b) => (b.to_string(), Ink::Atom),
         Node::Hidden { masked, .. } => (format!("\"{}\"", one_line(masked)), Ink::Str),
         _ => ("null".into(), Ink::Atom),
@@ -933,9 +1026,23 @@ pub fn render(
         .style(base);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_body(frame, inner, view, theme, bg, hint);
+}
+
+/// The tree without a border, and a line for the hint under it.
+pub fn render_body(
+    frame: &mut Frame,
+    inner: Rect,
+    view: &mut FoldView,
+    theme: &Theme,
+    bg: Color,
+    hint: &str,
+) {
+    let inner = inner.intersection(frame.area());
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let base = Style::default().fg(theme.fg).bg(bg);
     spots::note(inner, Spot::Turns);
     let w = usize::from(inner.width);
     let body = usize::from(inner.height) - 1;
@@ -1007,7 +1114,7 @@ mod tests {
     }"#;
 
     fn node(s: &str) -> Node {
-        serde_json::from_str(s).unwrap()
+        crate::fold_doc::json(s).unwrap()
     }
 
     fn view() -> FoldView {
@@ -1190,6 +1297,142 @@ mod tests {
         assert_eq!(ch(&mut v, 'y'), Outcome::Copy(args, false));
         go(&mut v, r#"Id: "abc""#);
         assert_eq!(ch(&mut v, 'y'), Outcome::Copy("\"abc\"".into(), false));
+    }
+
+    /// `text` as a file is shown: with a look into what is shut.
+    fn file(text: &str) -> FoldView {
+        FoldView::of_file("a.json", node(text), 0).unwrap()
+    }
+
+    #[test]
+    fn what_is_shut_in_a_file_gives_a_look_inside_on_one_line() {
+        let list = r#"[{"id":1,"name":"kim","tags":["x"],"o":{},"n":null},[1,[2,3],"a\nb"]]"#;
+        let mut v = file(list);
+        let want = [
+            "[-] a.json:",
+            r#"  [+] - {5} id: 1, name: "kim", tags: [1], o: {}, n: null"#,
+            r#"  [+] - [3] 1, [2], "a\nb""#,
+        ];
+        assert_eq!(v.lines(), want);
+        let (rows, _) = draw(&mut v, 30, 8);
+        assert!(rows[2].contains(r#"- {5} id: 1, name"#), "{rows:#?}");
+        assert!(
+            rows[2].trim_end_matches('│').trim_end().ends_with('…'),
+            "{rows:#?}"
+        );
+        assert!(rows[3].contains("- [3] 1, [2]"), "one row each: {rows:#?}");
+        // it is no place where a search stops
+        type_search(&mut v, "kim");
+        assert_eq!(at(&v).trim(), r#"name: "kim""#);
+        // and open, it is gone
+        assert!(v.lines()[1].ends_with(" -"), "{:#?}", v.lines());
+        // the details of a container are as they were
+        assert!(view().lines().contains(&"  [+] State: {4}".to_string()));
+    }
+
+    #[test]
+    fn a_look_inside_costs_what_is_seen_and_keeps_wide_letters_whole() {
+        let long = format!(r#"{{"a":[{}0]}}"#, "\"한글한글\",".repeat(50_000));
+        let mut v = file(&long);
+        let n: usize = v.drawn(1, 200).iter().map(|s| s.0.chars().count()).sum();
+        assert!(n <= 220, "{n}");
+        for w in 3..40 {
+            let (rows, _) = draw(&mut v, w, 6);
+            assert!(
+                rows.iter().all(|r| r.width() <= usize::from(w)),
+                "{w}: {rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_search_looks_at_the_words_that_are_marked() {
+        let odd = r#"{"k\n":"a\"\\\nb","":"","e":{},"l":[[],"x",{"한글":-1.50}],"n":null}"#;
+        for (text, shut) in [(DOC, false), (odd, false), (odd, true)] {
+            let head = vec![vec![("ID: ".into(), Ink::Bold), ("x".into(), Ink::Plain)]];
+            let mut v = FoldView::new(head, "root", node(text)).unwrap();
+            v.peek = true;
+            v.fold_all(shut);
+            for line in 0..v.len() {
+                let (spans, range) = v.marked(line, usize::MAX);
+                let all: String = spans.into_iter().map(|s| s.0).collect();
+                let place = v.row_at(line).map_or(line, |at| v.head.len() + at);
+                assert_eq!(v.words(place), all[range], "{all:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_root_is_nothing_to_find() {
+        let mut v = file(r#"{"b":"json","c":1}"#);
+        type_search(&mut v, "json");
+        assert_eq!(at(&v).trim(), r#"b: "json""#);
+        ch(&mut v, 'n');
+        assert_eq!(at(&v).trim(), r#"b: "json""#);
+    }
+
+    #[test]
+    fn the_first_levels_of_many_documents_are_open() {
+        let docs = r#"[{"a":1,"b":[1,2,3]},{"c":1,"d":2,"e":3}]"#;
+        let v = FoldView::of_file("a.yaml", node(docs), 1).unwrap();
+        let lines = v.lines();
+        assert_eq!(
+            lines[1..4],
+            ["  [-] -", "        a: 1", "    [+] b: [3] 1, 2, 3"]
+        );
+        assert_eq!(lines.len(), 8, "{lines:#?}");
+    }
+
+    #[test]
+    fn an_action_does_what_its_key_does() {
+        let mut v = file(r#"{"a":{"b":1,"c":2,"d":3},"e":4}"#);
+        v.action(Action::CursorDown);
+        v.action(Action::ScrollRight);
+        assert_eq!(v.lines().len(), 6);
+        v.action(Action::ScrollLeft);
+        assert_eq!(v.lines().len(), 3);
+        v.action(Action::End);
+        assert_eq!(at(&v).trim(), "e: 4");
+        v.action(Action::Search);
+        assert!(v.typing());
+        for c in "c:".chars() {
+            ch(&mut v, c);
+        }
+        press(&mut v, KeyCode::Enter);
+        assert_eq!(at(&v).trim(), "c: 2");
+        v.action(Action::Home);
+        v.action(Action::SearchNext);
+        assert_eq!(at(&v).trim(), "c: 2");
+        assert_eq!(v.place(), (4, 6));
+    }
+
+    #[test]
+    fn only_its_own_keys_are_taken() {
+        let mut v = file(r#"{"a":{"b":1,"c":2,"d":3}}"#);
+        let mut own = |code| {
+            v.own_key(&KeyEvent::new(code, KeyModifiers::NONE))
+                .is_some()
+        };
+        for c in ['+', '-', '*', 'y', 'N', 'l', 'h', ' '] {
+            assert!(own(KeyCode::Char(c)), "{c}");
+        }
+        assert!(own(KeyCode::Enter));
+        for code in [
+            KeyCode::Char('q'),
+            KeyCode::Char('z'),
+            KeyCode::Esc,
+            KeyCode::F(5),
+        ] {
+            assert!(!own(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_json_does_not_know_is_shown_bare_and_copied_as_a_text() {
+        let root = Node::Map(vec![("a".into(), Node::Word("0x1F".into()))]);
+        let v = FoldView::of_file("a.yaml", root.clone(), 0).unwrap();
+        assert_eq!(v.lines()[1], "      a: 0x1F");
+        assert_eq!(root.get("a").unwrap().to_json(), "\"0x1F\"");
     }
 
     #[test]
@@ -1413,10 +1656,8 @@ mod tests {
     #[test]
     fn more_entries_than_the_limit_are_refused_with_the_reason() {
         let n = node("[1,[2,3]]");
-        assert!(FoldView::with_limit(vec![], "r", n.clone(), 5).is_ok());
-        let why = FoldView::with_limit(vec![], "r", n, 4)
-            .err()
-            .expect("too many");
+        assert!(FoldView::with_limit(vec![], "r", n.clone(), 5, 0).is_ok());
+        let why = FoldView::with_limit(vec![], "r", n, 4, 0).expect_err("too many");
         assert!(why.contains('4'), "{why}");
     }
 

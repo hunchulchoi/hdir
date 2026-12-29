@@ -382,7 +382,7 @@ impl App {
             || self.cmdline.is_some()
             || self.filter_input.is_some()
             || self.pane_typing()
-            || self.viewer.as_ref().is_some_and(|v| v.input.is_some())
+            || self.viewer.as_ref().is_some_and(Viewer::typing)
             || (self.follow_takes_keys() && self.follow.as_ref().is_some_and(|f| f.typing()));
         if typed {
             return None;

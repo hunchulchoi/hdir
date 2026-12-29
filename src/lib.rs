@@ -72,6 +72,7 @@ pub mod feed;
 pub mod fetcher;
 pub mod file_lock;
 pub mod filter_complete;
+pub mod fold_doc;
 pub mod fold_view;
 pub mod follow;
 pub mod follow_remote;
