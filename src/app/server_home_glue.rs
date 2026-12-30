@@ -64,8 +64,6 @@ impl App {
     pub(super) fn read_server_home(&self, session: &Arc<RemoteSession>) -> bool {
         if !self.reads_server_home
             || !self.settings.server_config
-            // (it has no `sh` to answer)
-            || session.is_sftp()
             || session.server_home().is_some()
         {
             return false;
