@@ -1171,7 +1171,10 @@ fn reading_for_the_form_holds_up_nobody_who_quits() {
         return;
     };
     press(&mut app, KeyCode::Char('c'));
-    assert!(app.git_write.running() && !app.git_write.writes());
+    // (what the pane says instead, when it takes no commit now)
+    let said = (app.status.clone(), screen(&mut app, 80, 24));
+    assert!(app.git_write.running(), "{said:?}");
+    assert!(!app.git_write.writes(), "{said:?}");
     assert!(app.blockers().is_empty() && app.cut_short_lines().is_empty());
     commit_now_after(&mut app);
     assert_eq!(app.blockers().len(), 1);

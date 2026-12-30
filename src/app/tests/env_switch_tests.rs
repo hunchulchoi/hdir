@@ -210,8 +210,9 @@ fn the_menu_dims_u_with_the_reason_of_the_key() {
         assert!(key.contains(want), "{tab}: {key}");
         assert_eq!(menu.as_deref(), Some(key.as_str()), "{tab}");
     }
-    // there is no file, and the list is not read yet
-    let (_t, mut app) = disk(&[]);
+    // the file went away after the folder was read, and the window has no list yet
+    let (t, mut app) = disk(&[(".env", "")]);
+    fs::remove_file(t.path().join(".env")).unwrap();
     open_window(&mut app);
     let (menu, key) = refusals(&mut app);
     assert_eq!(menu.as_deref(), Some(key.as_str()));

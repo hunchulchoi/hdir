@@ -709,6 +709,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::ToggleMode => ("모드 전환", "Switch mode"),
         Action::ConnectLeft => ("왼쪽 패널 연결", "Connect left panel"),
         Action::ConnectRight => ("오른쪽 패널 연결", "Connect right panel"),
+        Action::LeaveServer => (
+            "서버에서 나오기 (이 컴퓨터의 폴더로)",
+            "Leave the server (back to this computer)",
+        ),
         Action::Locations => ("드라이브·서버", "Drives & servers"),
         Action::OpenWith => ("연결 프로그램 선택", "Choose program"),
         Action::Favorites => ("즐겨찾기", "Favorites"),
@@ -1025,9 +1029,9 @@ fn panel_group(a: Action) -> usize {
         | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools | Wiki
         | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
-        ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
-        | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-        | Hotlist8 | Hotlist9 => 5,
+        ConnectLeft | ConnectRight | LeaveServer | Locations | Favorites | History | Tree
+        | DirJump | GoHome | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 => 5,
         // others, and what only other views bind
         Menu | Help | Quit | QuitNoCd | Restart | CommandLine | CommandPalette | ContextMenu
         | Readme | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip

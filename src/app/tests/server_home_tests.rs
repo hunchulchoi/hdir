@@ -323,8 +323,8 @@ fn a_server_with_nothing_of_hdir_is_as_before() {
     let (_t, mut app, fake) = env();
     has(&fake, &[]);
     on_server(&mut app);
-    let status = app.status.clone().unwrap_or_default();
-    assert!(!status.contains('·'), "{status}");
+    // (nothing about settings of hdir on it)
+    assert_eq!(app.status.as_deref(), Some("prod 연결됨 · 나오기 \\ R x"));
     press(&mut app, KeyCode::F(11));
     assert!(matches!(
         app.menu.as_ref().unwrap().kind,

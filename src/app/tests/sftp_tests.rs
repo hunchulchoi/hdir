@@ -334,7 +334,10 @@ fn sftp_connect_message_says_files_only() {
             start: "/srv".into(),
         },
     );
-    assert_eq!(app.status.as_deref(), Some("win 연결됨 (SFTP: 파일만)"));
+    assert_eq!(
+        app.status.as_deref(),
+        Some("win 연결됨 (SFTP: 파일만) · 나오기 \\ R x")
+    );
 }
 
 /// Such a server cannot be asked for its hdir settings (HDIR-500): that is no

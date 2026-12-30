@@ -39,10 +39,13 @@ fn env() -> Env {
     write(d, "a.txt", "A");
     write(d, "b.txt", "B");
     write(d, "sub/deep.txt", "deep");
+    // (the window reads the fake, but opens only where a panel saw a file)
+    write(d, ".env", "");
     commit_all(d, "one");
     write(d, "a.txt", "AA");
     let dst = tempfile::tempdir().unwrap();
     fs::write(dst.path().join("b.txt"), "OLD").unwrap();
+    fs::write(dst.path().join(".env"), "").unwrap();
     let backups = tempfile::tempdir().unwrap();
     let docker = FakeDocker::listing(&format!(
         "{{\"ID\":\"{}\",\"Names\":\"web\",\"Image\":\"nginx\",\"State\":\"running\",\"Status\":\"Up\"}}\n",

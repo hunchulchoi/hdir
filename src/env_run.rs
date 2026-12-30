@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::env_guard::{
-    ignore_rule, is_env_filename, is_secret_env_name, is_secret_env_path, no_ignore_rule,
+    ignore_rule, is_env_file, is_secret_env_name, is_secret_env_path, no_ignore_rule,
 };
 use crate::i18n::t;
 
@@ -212,17 +212,11 @@ impl EnvRunner for LocalEnvRunner {
         let mut out = Vec::new();
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            // (nor the half written file of a save)
-            if !is_env_filename(&name) || name.starts_with(".hdir-tmp-") {
-                continue;
-            }
-            let path = entry.path();
-            // Follow symlinks to skip directories named `.env`
-            if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            if is_env_file(dir, &entry.file_name()) {
                 out.push(EnvFileEntry {
                     is_secret: is_secret_env_name(&name),
                     name,
-                    path,
+                    path: entry.path(),
                 });
             }
         }
@@ -601,7 +595,7 @@ pub mod fake {
                 .filter(|p| p.parent() == Some(dir))
                 .filter_map(|p| {
                     let name = p.file_name()?.to_string_lossy().into_owned();
-                    is_env_filename(&name).then(|| EnvFileEntry {
+                    crate::env_guard::is_env_filename(&name).then(|| EnvFileEntry {
                         is_secret: is_secret_env_name(&name),
                         name,
                         path: p.clone(),

@@ -81,11 +81,13 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
                 Run(A::CopyPathMenu),
                 Run(A::Properties),
             ],
+            vec![Run(A::LeaveServer)],
         ],
         (_, What::Folder) => vec![
             vec![Run(A::Enter), OtherPanel, TerminalThere, Run(A::ShowFolder)],
             vec![Run(A::Copy), Run(A::Move), Run(A::Rename), Run(A::Delete)],
             vec![Run(A::Pack), Run(A::CopyPathMenu), Run(A::Properties)],
+            vec![Run(A::LeaveServer)],
         ],
         // (what works on the entry under the cursor only is not here)
         (_, What::Many) => vec![
@@ -104,6 +106,7 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
             },
             vec![Run(A::NewFile), Run(A::Mkdir), Reload],
             vec![Run(A::OpenTerminal), Run(A::Sort), Run(A::SelectAll)],
+            vec![Run(A::LeaveServer)],
         ],
     };
     let mut out: Vec<Option<Act>> = Vec::new();
