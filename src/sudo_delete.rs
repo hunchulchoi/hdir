@@ -501,9 +501,10 @@ mod unix {
             probe,
             &|| false,
             &mut |_, _| {},
+            &mut |_| {},
             // said as it goes: a Ctrl+C leaves what is gone on the screen
-            &mut |path, deleted| {
-                if deleted {
+            &mut |path, ended| {
+                if ended == crate::permdel::Ended::Gone {
                     let path = path.display();
                     line(out, &crate::tr!("지움: {path}", "Deleted: {path}"));
                 }

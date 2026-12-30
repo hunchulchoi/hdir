@@ -596,11 +596,7 @@ impl App {
         if let Some(job) = self.job.as_ref().filter(|j| j.id == id) {
             let v = &job.view;
             face.cancelling = job.cancelling;
-            face.current = v
-                .current
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned());
+            face.current = v.current_label();
             if v.files_total > 0 {
                 face.count = Some((v.files_done, v.files_total));
             }

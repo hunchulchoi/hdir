@@ -314,8 +314,9 @@ impl App {
         }
         if job.kind == JobKind::Delete && host.is_none() {
             // one that was stopped: only what it says it has done. A folder
-            // that failed part way is not among those, though some is gone.
-            let part = report.outcome == OpOutcome::Done && report.partial > 0;
+            // that failed or was cancelled part way is not among those,
+            // though some is gone: then every target is looked at.
+            let part = report.partial > 0;
             let targets = if part { &paths } else { &report.done_sources };
             self.look_for_gone_favorites(targets);
         }
