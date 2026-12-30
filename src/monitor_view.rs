@@ -24,6 +24,8 @@ use crate::netinfo_view::{self, NetPane};
 use crate::ports::{self, Platform, SystemRunner};
 use crate::ports_view::{self, Outcome, PortsPane, Reply};
 use crate::session::RemoteSession;
+use crate::sysinfo_tab;
+use crate::sysinfo_view::{self, SysInfoPane};
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size};
 
@@ -35,15 +37,17 @@ pub enum Tab {
     Ports,
     Connections,
     Network,
+    SystemInfo,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Processes,
         Tab::Ports,
         Tab::Connections,
         Tab::Network,
+        Tab::SystemInfo,
     ];
 
     pub fn label(self) -> &'static str {
@@ -53,6 +57,7 @@ impl Tab {
             Tab::Ports => t("포트", "Ports"),
             Tab::Connections => t("연결", "Connections"),
             Tab::Network => t("네트워크", "Network"),
+            Tab::SystemInfo => t("시스템", "System"),
         }
     }
 
@@ -72,6 +77,7 @@ pub struct MonitorPane {
     ports: PortsPane,
     conns: PortsPane,
     net: NetPane,
+    sysinfo: SysInfoPane,
     tab: Tab,
     snap: Option<Snapshot>,
     sort: SortKey,
@@ -117,9 +123,11 @@ impl MonitorPane {
             Platform::current(),
         );
         let net = NetPane::new(Box::new(netinfo::spawn_collect));
+        let sysinfo = SysInfoPane::new(Box::new(sysinfo_tab::spawn_collect));
         Self::with_parts(worker, ports, tab)
             .with_conns(conns)
             .with_net(net)
+            .with_sysinfo(sysinfo)
     }
 
     /// A server's monitor: its script is run every two seconds over the
@@ -170,10 +178,16 @@ impl MonitorPane {
             guard.flag(),
             readers,
         ));
+        let sysinfo = SysInfoPane::new(sysinfo_tab::remote_source_counted(
+            Arc::clone(&session),
+            guard.flag(),
+            readers,
+        ));
         let name = session.name.clone();
         let mut pane = Self::with_parts(worker, ports, tab)
             .with_conns(conns)
-            .with_net(net);
+            .with_net(net)
+            .with_sysinfo(sysinfo);
         pane.host = Some(name);
         pane._guard = Some(guard);
         pane
@@ -212,9 +226,15 @@ impl MonitorPane {
             let _ = tx.send(Err(not_yet_msg().into()));
             rx
         }));
+        let sysinfo = SysInfoPane::new(Box::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(sysinfo_tab::SysInfoMsg::Base(Err(not_yet_msg().into())));
+            rx
+        }));
         let mut pane = Self::with_parts(worker, ports, tab)
             .with_conns(conns)
-            .with_net(net);
+            .with_net(net)
+            .with_sysinfo(sysinfo);
         pane.host = Some(session.name.clone());
         pane.proc_ops = Some(Arc::new(ops));
         pane._guard = Some(guard);
@@ -233,6 +253,7 @@ impl MonitorPane {
             ports,
             conns: PortsPane::empty().connections(),
             net: NetPane::empty(),
+            sysinfo: SysInfoPane::empty(),
             tab,
             snap: None,
             sort: SortKey::Cpu,
@@ -313,6 +334,10 @@ impl MonitorPane {
         &self.net
     }
 
+    pub fn sysinfo(&self) -> &SysInfoPane {
+        &self.sysinfo
+    }
+
     pub fn conns(&self) -> &PortsPane {
         &self.conns
     }
@@ -335,6 +360,15 @@ impl MonitorPane {
         self
     }
 
+    /// Feed the system info tab from `sysinfo`.
+    pub fn with_sysinfo(mut self, sysinfo: SysInfoPane) -> Self {
+        self.sysinfo = sysinfo;
+        if self.tab == Tab::SystemInfo {
+            self.sysinfo.refresh();
+        }
+        self
+    }
+
     /// Take what the workers sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
@@ -352,6 +386,7 @@ impl MonitorPane {
                 self.ports.tick();
                 self.conns.tick();
                 self.net.tick();
+                self.sysinfo.tick();
                 return true;
             }
             self.stale_error = None;
@@ -365,7 +400,7 @@ impl MonitorPane {
             self.rebuild(keep);
             changed = true;
         }
-        changed | self.ports.tick() | self.conns.tick() | self.net.tick()
+        changed | self.ports.tick() | self.conns.tick() | self.net.tick() | self.sysinfo.tick()
     }
 
     fn enter_tab(&mut self) {
@@ -376,6 +411,7 @@ impl MonitorPane {
             Tab::Ports => self.ports.refresh(),
             Tab::Connections => self.conns.refresh(),
             Tab::Network => self.net.refresh(),
+            Tab::SystemInfo => self.sysinfo.refresh(),
             Tab::Overview | Tab::Processes => {}
         }
     }
@@ -413,6 +449,7 @@ impl MonitorPane {
             Tab::Ports => self.ports.typing(),
             Tab::Network => self.net.typing(),
             Tab::Connections => self.conns.typing(),
+            Tab::SystemInfo => self.sysinfo.typing(),
         }
     }
 
@@ -466,6 +503,10 @@ impl MonitorPane {
             Tab::Network => {
                 self.net.full = self.full;
                 self.net.key(key, km)
+            }
+            Tab::SystemInfo => {
+                self.sysinfo.full = self.full;
+                self.sysinfo.key(key, km)
             }
         }
     }
@@ -641,7 +682,7 @@ impl MonitorPane {
         match self.tab {
             Tab::Ports => self.ports.refresh(),
             Tab::Connections => self.conns.refresh(),
-            Tab::Overview | Tab::Processes | Tab::Network => {}
+            Tab::Overview | Tab::Processes | Tab::Network | Tab::SystemInfo => {}
         }
     }
 }
@@ -683,6 +724,14 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
             view,
             ("/".into(), t("거르기", "filter")),
             ("Enter".into(), t("값", "values")),
+            ("r".into(), t("새로고침", "refresh")),
+        ],
+        Tab::SystemInfo => vec![
+            close,
+            tabs,
+            view,
+            ("/".into(), t("거르기", "filter")),
+            ("y".into(), t("복사", "copy")),
             ("r".into(), t("새로고침", "refresh")),
         ],
         Tab::Ports | Tab::Connections => vec![
@@ -1003,6 +1052,7 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
         Tab::Ports => format!(" · {}", ports_view::summary(&pane.ports)),
         Tab::Connections => format!(" · {}", ports_view::summary(&pane.conns)),
         Tab::Network => format!(" · {}", netinfo_view::summary(&pane.net)),
+        Tab::SystemInfo => format!(" · {}", sysinfo_view::summary(&pane.sysinfo)),
     };
     let host = pane
         .host
@@ -1025,7 +1075,7 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
         .iter()
         .find(|c| c.trim_end().width() <= width)
         .unwrap_or(&choices[2]);
-    fit_width(title, width)
+    fit_width(title.trim_end(), width)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &Theme, hint: &str) {
@@ -1069,6 +1119,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
                 .map(|s| [&s.nets[..], &s.nets_apart[..]].concat());
             let rates = rates.as_deref();
             netinfo_view::render_inner(frame, inner, &mut pane.net, theme, hint, rates);
+            return;
+        }
+        Tab::SystemInfo => {
+            pane.sysinfo.full = pane.full;
+            sysinfo_view::render_inner(frame, inner, &mut pane.sysinfo, theme, hint);
             return;
         }
         Tab::Overview => match &pane.snap {
@@ -1530,7 +1585,12 @@ mod tests {
         assert_eq!(r.pane.tab(), Tab::Network);
         assert!(title(&mut r).contains(&tab_name(Tab::Network)));
         r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::SystemInfo);
+        assert!(title(&mut r).contains(&tab_name(Tab::SystemInfo)));
+        r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Overview, "it goes round");
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::SystemInfo);
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Network);
         r.key(KeyCode::Char('['));
@@ -2379,6 +2439,8 @@ mod tests {
         }
         assert_eq!(asked(), 0);
         r.key(KeyCode::Char('['));
+        assert_eq!((r.pane.tab(), asked()), (Tab::SystemInfo, 0));
+        r.key(KeyCode::Char('['));
         assert_eq!((r.pane.tab(), asked()), (Tab::Network, 1));
         r.pane.tick();
         r.feed(snap(true));
@@ -2422,7 +2484,7 @@ mod tests {
         r.key(KeyCode::Enter);
         assert!(r.pane.net().box_open());
         r.key(KeyCode::Char(']'));
-        assert_eq!(r.pane.tab(), Tab::Overview);
+        assert_eq!(r.pane.tab(), Tab::SystemInfo);
         assert!(!r.pane.net().box_open());
         r.key(KeyCode::Char('['));
         r.pane.tick();
@@ -2480,7 +2542,8 @@ mod tests {
                 Tab::Processes,
                 Tab::Ports,
                 Tab::Connections,
-                Tab::Network
+                Tab::Network,
+                Tab::SystemInfo,
             ]
         );
     }
@@ -2617,7 +2680,64 @@ mod tests {
             .chars()
             .take(12)
             .collect();
-        let shown = draw(&mut pane, 78, 20);
-        assert!(shown.contains(&start), "{shown}");
+        for tab in &Tab::ALL[4..] {
+            pane.tab = *tab;
+            pane.enter_tab();
+            pane.tick();
+            let shown = draw(&mut pane, 78, 20);
+            assert!(shown.contains(&start), "{tab:?}: {shown}");
+        }
+    }
+
+    // ---- system info tab (HDIR-539)
+
+    #[test]
+    fn sysinfo_is_collected_on_entering_tab_and_supports_filter_and_quiet_copy() {
+        use crate::sysinfo_tab::{DiskStatus, Section, SysInfo, SysInfoMsg, SysInfoRow};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asked_c = Arc::clone(&asked);
+        let sysinfo = SysInfoPane::new(Box::new(move || {
+            asked_c.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(SysInfoMsg::Base(Ok(SysInfo {
+                rows: vec![
+                    SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", "srv-demo"),
+                    SysInfoRow::new(Section::Cpu, "모델", "Model", "ExampleCPU"),
+                ],
+                disks: DiskStatus::Ready(Vec::new()),
+                notes: Vec::new(),
+            })));
+            rx
+        }));
+        let mut r = rig(Tab::Network);
+        r.pane = r.pane.with_sysinfo(sysinfo);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "deferred until tab entered"
+        );
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::SystemInfo);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        r.pane.tick();
+
+        // y returns Outcome::CopyQuiet
+        assert_eq!(
+            r.key(KeyCode::Char('y')),
+            Outcome::CopyQuiet("srv-demo".into())
+        );
+
+        // typing `]` in filter stays on SystemInfo tab
+        r.key(KeyCode::Char('/'));
+        r.chars("]");
+        assert_eq!(
+            (r.pane.tab(), r.pane.sysinfo().filter()),
+            (Tab::SystemInfo, "]")
+        );
+
+        // hint fits at narrow width
+        assert!(hint(20, Tab::SystemInfo, None).width() <= 20);
+        let drawn = draw(&mut r.pane, 80, 16);
+        assert!(drawn.contains(&tab_name(Tab::SystemInfo)), "{drawn}");
     }
 }

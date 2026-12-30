@@ -54,8 +54,8 @@ const END_GRACE: Duration = Duration::from_secs(2);
 /// What this window cannot show of a Windows server.
 pub fn not_yet_msg() -> &'static str {
     t(
-        "Windows 서버에서는 네트워크 탭이 아직 안 됨",
-        "The network tab does not work on a Windows server yet",
+        "Windows 서버에서는 네트워크 탭과 시스템 탭이 아직 안 됨",
+        "The network and system tabs do not work on a Windows server yet",
     )
 }
 
