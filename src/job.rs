@@ -390,6 +390,16 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
     report
 }
 
+/// The job window's mark for how a permanently deleted item ended.
+fn delete_mark(ended: crate::permdel::Ended) -> Mark {
+    match ended {
+        crate::permdel::Ended::Gone => Mark::Done,
+        crate::permdel::Ended::Failed => Mark::Failed,
+        // the person's own cancel: not counted among the failures
+        crate::permdel::Ended::Partly => Mark::Skipped,
+    }
+}
+
 /// The delete job's report: `copied` deleted items, `done_sources` their
 /// paths, `skipped` items a cancel left (never started, or a folder stopped
 /// part way), and one
@@ -434,10 +444,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
             w.inside = n;
             w.send_progress_throttled();
         },
-        &mut |path, deleted| {
-            let mark = if deleted { Mark::Done } else { Mark::Failed };
-            lines.push(mark, path);
-        },
+        &mut |path, ended| lines.push(delete_mark(ended), path),
         &mut |path| {
             let offered = spec.recheck.iter().find(|c| c.path == path)?;
             let stale = checker.recheck(offered, &cancelled).err()?;
@@ -2434,6 +2441,14 @@ mod tests {
         assert_eq!(delete_counts(&r), (2, 1, 0));
         assert!(r.warnings[0].contains("gone"), "{:?}", r.warnings);
         assert_eq!(r.done_sources, vec![s.join("a"), s.join("c")]);
+    }
+
+    #[test]
+    fn a_folder_left_partly_is_marked_as_left_not_failed() {
+        use crate::permdel::Ended;
+        assert_eq!(delete_mark(Ended::Gone), Mark::Done);
+        assert_eq!(delete_mark(Ended::Failed), Mark::Failed);
+        assert_eq!(delete_mark(Ended::Partly), Mark::Skipped);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
@@ -102,20 +102,21 @@ fn reparse_tag(f: &File, attributes: u32) -> io::Result<u32> {
     tag_info(f).map(|info| info.ReparseTag)
 }
 
-/// The attributes and reparse tag of what `f` is open on, in one query. A
-/// file system without that query is asked for the attributes alone, which
-/// will do when there is no reparse point.
+/// The attributes and reparse tag of what `f` is open on, in one query where
+/// the file system has it (see [`walk::attributes_and_tag`]).
 fn attributes_and_tag(f: &File) -> io::Result<(u32, u32)> {
-    match tag_info(f) {
-        Ok(info) => Ok((info.FileAttributes, info.ReparseTag)),
-        Err(e) => {
-            let attributes = by_handle(f)?.dwFileAttributes;
-            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(e);
-            }
-            Ok((attributes, 0))
-        }
-    }
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    walk::attributes_and_tag(
+        &REFUSED,
+        &|| tag_info(f).map(|info| (info.FileAttributes, info.ReparseTag)),
+        &|| Ok(by_handle(f)?.dwFileAttributes),
+        &|e| {
+            matches!(
+                code(e),
+                Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+            )
+        },
+    )
 }
 
 fn tag_info(f: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {

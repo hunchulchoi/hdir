@@ -33,6 +33,7 @@ fn run_counting(
     cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
     inside: &mut dyn FnMut(u64),
+    after: &mut dyn FnMut(&Path, Ended),
 ) -> (Report, TempDir) {
     let home = tempdir().unwrap();
     let r = delete_all_held(
@@ -43,7 +44,7 @@ fn run_counting(
         cancel,
         progress,
         inside,
-        &mut |_, _| {},
+        after,
         &mut |_| None,
     );
     (r, home)
@@ -61,6 +62,7 @@ fn what_is_gone_inside_a_folder_is_counted() {
         &|| false,
         &mut |_, _| {},
         &mut |n| seen.push(n),
+        &mut |_, _| {},
     );
     assert_eq!(r.deleted, std::slice::from_ref(&d), "{r:?}");
     assert!(!d.exists());
@@ -77,6 +79,7 @@ fn a_cancel_part_way_leaves_the_rest_and_says_so() {
     let other = t.path().join("other");
     fs::write(&other, "x").unwrap();
     let stop = AtomicBool::new(false);
+    let mut told = Vec::new();
     let (r, _h) = run_counting(
         &[target(&d, Kind::Dir), target(&other, Kind::File)],
         &|| stop.load(SeqCst),
@@ -86,7 +89,10 @@ fn a_cancel_part_way_leaves_the_rest_and_says_so() {
                 stop.store(true, SeqCst);
             }
         },
+        &mut |path, ended| told.push((path.to_path_buf(), ended)),
     );
+    // the job window hears of the folder, not of the one never started
+    assert_eq!(told, [(d.clone(), Ended::Partly)]);
     assert!(r.cancelled, "{r:?}");
     // the folder stopped part way is left too, with the one not started
     assert_eq!((r.partial, r.untouched), (1, 2), "{r:?}");
@@ -108,6 +114,7 @@ fn a_cancel_before_anything_inside_goes_is_not_partly() {
         &|| stop.load(SeqCst),
         &mut |_, _| stop.store(true, SeqCst),
         &mut |_| {},
+        &mut |_, _| {},
     );
     assert!(r.cancelled);
     assert_eq!((r.partial, r.untouched), (0, 1), "{r:?}");
@@ -222,11 +229,16 @@ fn a_file_that_became_a_folder_after_the_listing_goes_as_a_folder() {
     let mut tick = |n| last = n;
     let mut watch = Watch::new(&never, &mut tick);
     by_fd::take_shortcuts();
+    // asked while `d` is still there
+    let shortcuts = by_fd::takes_shortcuts(&d);
     let r = remove_with(&d, &mut watch);
     by_fd::after_listing(|| {});
     assert!(r.is_ok(), "{r:?}");
-    // every plain file (3, and the 2 in x) went without a look first
-    assert_eq!(by_fd::take_shortcuts(), 5);
+    // every plain file (3, and the 2 in x) went without a look first, where
+    // the file system and the user allow it
+    if shortcuts {
+        assert_eq!(by_fd::take_shortcuts(), 5);
+    }
     assert!(!d.exists());
     // 3 files, x and the 2 in it
     assert_eq!(last, 6);
@@ -383,6 +395,7 @@ mod cloud_folders {
             &|| false,
             &mut |_, _| {},
             &mut |n| seen = n,
+            &mut |_, _| {},
         );
         assert_eq!(r.deleted, std::slice::from_ref(&d), "{r:?}");
         assert!(!d.exists());

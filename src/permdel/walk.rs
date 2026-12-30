@@ -3,6 +3,8 @@
 //! drive (Windows). No system calls here: the callers give the work.
 
 #[cfg(any(windows, test))]
+use std::io;
+#[cfg(any(windows, test))]
 use std::sync::Mutex;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -156,6 +158,9 @@ impl<'a> Watch<'a> {
     }
 }
 
+#[cfg(any(windows, test))]
+const REPARSE_POINT: u32 = 0x400;
+
 /// Windows: whether an entry with these attributes and reparse tag stands for
 /// something else (a symlink, junction or mount point): a reparse point whose
 /// tag is a name surrogate (`IsReparseTagNameSurrogate`), as std's
@@ -163,9 +168,44 @@ impl<'a> Watch<'a> {
 /// (cloud placeholders, deduplication) are what they look like.
 #[cfg(any(windows, test))]
 pub(crate) fn is_link(attributes: u32, tag: u32) -> bool {
-    const REPARSE_POINT: u32 = 0x400;
     const NAME_SURROGATE: u32 = 0x2000_0000;
     attributes & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0
+}
+
+/// The attributes and reparse tag of an open folder: `query` asks for both,
+/// `plain` for the attributes alone, which will do when there is no reparse
+/// point. Once the query was `unsupported`, `refused` keeps plain folders
+/// from making it again.
+#[cfg(any(windows, test))]
+pub(crate) fn attributes_and_tag(
+    refused: &AtomicBool,
+    query: &dyn Fn() -> io::Result<(u32, u32)>,
+    plain: &dyn Fn() -> io::Result<u32>,
+    unsupported: &dyn Fn(&io::Error) -> bool,
+) -> io::Result<(u32, u32)> {
+    // `refused` comes from any volume, so it only decides what is asked
+    // first: a reparse point is still asked for its tag
+    if refused.load(Ordering::Relaxed) {
+        let attributes = plain()?;
+        return if attributes & REPARSE_POINT == 0 {
+            Ok((attributes, 0))
+        } else {
+            query()
+        };
+    }
+    match query() {
+        Ok(both) => Ok(both),
+        Err(e) => {
+            if unsupported(&e) {
+                refused.store(true, Ordering::Relaxed);
+            }
+            let attributes = plain()?;
+            if attributes & REPARSE_POINT != 0 {
+                return Err(e);
+            }
+            Ok((attributes, 0))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,5 +364,78 @@ mod tests {
         for tag in [0, 0xA000_000C] {
             assert!(!is_link(DIRECTORY, tag), "{tag:#x}");
         }
+    }
+
+    /// A volume asked once: what it answers, and how often each way was taken.
+    struct Volume {
+        refused: AtomicBool,
+        queries: std::cell::Cell<u32>,
+        plain: std::cell::Cell<u32>,
+    }
+
+    impl Volume {
+        fn new(refused: bool) -> Self {
+            Volume {
+                refused: AtomicBool::new(refused),
+                queries: Default::default(),
+                plain: Default::default(),
+            }
+        }
+
+        /// `tag`: the tag query answers, or fails with this error.
+        fn ask(&self, attributes: u32, tag: Result<u32, i32>) -> io::Result<(u32, u32)> {
+            attributes_and_tag(
+                &self.refused,
+                &|| {
+                    self.queries.set(self.queries.get() + 1);
+                    tag.map(|tag| (attributes, tag))
+                        .map_err(io::Error::from_raw_os_error)
+                },
+                &|| {
+                    self.plain.set(self.plain.get() + 1);
+                    Ok(attributes)
+                },
+                // ERROR_INVALID_PARAMETER
+                &|e| e.raw_os_error() == Some(87),
+            )
+        }
+    }
+
+    const DIRECTORY: u32 = 0x10;
+
+    #[test]
+    fn an_unsupported_tag_query_is_not_made_again_for_a_plain_folder() {
+        let v = Volume::new(false);
+        for _ in 0..3 {
+            assert_eq!(v.ask(DIRECTORY, Err(87)).unwrap(), (DIRECTORY, 0));
+        }
+        assert_eq!((v.queries.get(), v.plain.get()), (1, 3));
+    }
+
+    #[test]
+    fn a_reparse_point_is_always_asked_for_its_tag() {
+        let reparse = DIRECTORY | REPARSE_POINT;
+        // another volume refused before: this one may answer
+        let v = Volume::new(true);
+        assert_eq!(v.ask(reparse, Ok(7)).unwrap(), (reparse, 7));
+        assert_eq!(v.queries.get(), 1);
+        // and with no tag to be had it fails, the first time and after
+        for refused in [false, true] {
+            let v = Volume::new(refused);
+            for _ in 0..2 {
+                let e = v.ask(reparse, Err(87)).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(87));
+            }
+            assert_eq!(v.queries.get(), 2);
+        }
+    }
+
+    #[test]
+    fn only_an_unsupported_answer_is_remembered() {
+        let v = Volume::new(false);
+        // ERROR_ACCESS_DENIED
+        assert_eq!(v.ask(DIRECTORY, Err(5)).unwrap(), (DIRECTORY, 0));
+        assert_eq!(v.ask(DIRECTORY, Err(5)).unwrap(), (DIRECTORY, 0));
+        assert_eq!(v.queries.get(), 2);
     }
 }

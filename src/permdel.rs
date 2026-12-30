@@ -576,7 +576,7 @@ pub fn delete_all_held(
     cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
     inside: &mut dyn FnMut(u64),
-    after: &mut dyn FnMut(&Path, bool),
+    after: &mut dyn FnMut(&Path, Ended),
     veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     run_all(
@@ -703,8 +703,20 @@ pub fn delete_all_with(
     )
 }
 
+/// How an item whose turn came ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Deleted.
+    Gone,
+    /// Not deleted, or only in part, because something went wrong.
+    Failed,
+    /// A folder the person's cancel stopped part way: not a failure.
+    Partly,
+}
+
 /// Every way in, with the filesystem questions explicit: the `held` paths are
-/// left alone, `after` is told of each item as it is done with.
+/// left alone, `after` is told of each item as it is done with, and of a
+/// folder a cancel stopped part way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_all(
     targets: &[Target],
@@ -715,7 +727,7 @@ pub(crate) fn run_all(
     cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
     inside: &mut dyn FnMut(u64),
-    after: &mut dyn FnMut(&Path, bool),
+    after: &mut dyn FnMut(&Path, Ended),
     veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     let held: std::collections::HashMap<&Path, &str> = held
@@ -794,7 +806,7 @@ pub(crate) fn run_all(
                 })
                 .collect();
             for (path, _) in &report.failed {
-                after(path, false);
+                after(path, Ended::Failed);
             }
             return report;
         }
@@ -809,7 +821,7 @@ pub(crate) fn run_all(
         let held = held.get(t.path.as_path()).map(|why| why.to_string());
         if let Some(why) = held.or_else(|| veto(&t.path)) {
             report.failed.push((t.path.clone(), why));
-            after(&t.path, false);
+            after(&t.path, Ended::Failed);
             continue;
         }
         let failed_before = report.failed.len();
@@ -852,10 +864,18 @@ pub(crate) fn run_all(
                 report.cancelled = true;
                 report.untouched = targets.len() - i;
                 report.partial += 1;
+                after(&t.path, Ended::Partly);
                 break;
             }
         }
-        after(&t.path, report.failed.len() == failed_before);
+        after(
+            &t.path,
+            if report.failed.len() == failed_before {
+                Ended::Gone
+            } else {
+                Ended::Failed
+            },
+        );
     }
     report
 }
@@ -1370,6 +1390,14 @@ pub(crate) mod by_fd {
     }
 
     /// Entries this thread unlinked without a look since the last call.
+    /// Whether every entry of `dir` goes without a look first here: the
+    /// file system must give its type.
+    #[cfg(test)]
+    pub(super) fn takes_shortcuts(dir: &std::path::Path) -> bool {
+        let dir = OwnedFd::from(std::fs::File::open(dir).unwrap());
+        unlink_without_looking() && entries(&dir).unwrap().iter().all(|e| known_plain(e.1))
+    }
+
     #[cfg(test)]
     pub(super) fn take_shortcuts() -> u32 {
         SHORTCUTS.with(|n| n.replace(0))
