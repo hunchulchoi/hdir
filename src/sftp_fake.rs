@@ -44,6 +44,8 @@ pub struct Tree {
     pub hang_write: Option<usize>,
     /// Another program makes this file as the first handle is closed.
     pub appears: Option<String>,
+    /// So long the server takes for each request.
+    pub slow: std::time::Duration,
     /// Once this file is open, nothing about it is answered.
     pub silent: Option<String>,
     /// How many WRITEs have come.
@@ -329,7 +331,9 @@ impl FakeFs {
                         continue;
                     }
                 }
+                let slow = tree.slow;
                 drop(tree);
+                std::thread::sleep(slow);
                 self.answer(kind, id, b, &mut handles, &mut next)
             };
             if self.tree.lock().unwrap().cut {

@@ -524,7 +524,7 @@ impl App {
 
     /// Effective wiki scope of panel `idx`, or `None` when wiki is disabled
     /// globally/per-server, when viewing trash/archive/search list, or when a
-    /// remote session is disconnected or SFTP-only (no `sh`).
+    /// remote session is disconnected.
     pub(crate) fn panel_wiki_scope(
         &self,
         idx: usize,
@@ -538,14 +538,8 @@ impl App {
                 let dir = self.settings.wiki_dir.resolve(self.config_dir.as_deref())?;
                 Some((WikiScopeKey::Local(dir), None))
             }
-            Location::Remote(sess) if sess.is_alive() && !sess.is_sftp() => {
-                let dir = crate::servers::wiki_dir_for(
-                    &sess.name,
-                    &sess.target.host,
-                    sess.target.port,
-                    &self.settings.config.servers,
-                    &self.ssh_hosts,
-                )?;
+            Location::Remote(sess) if sess.is_alive() => {
+                let dir = self.wiki_dir_of(sess)?;
                 let key = WikiScopeKey::Remote {
                     session_id: sess.id,
                     server_name: sess.name.clone(),
@@ -557,6 +551,22 @@ impl App {
         }
     }
 
+    /// The wiki folder of the server `s`; `None`: its wiki is off.
+    fn wiki_dir_of(&self, s: &RemoteSession) -> Option<PathBuf> {
+        let dir = match s.sftp_windows() {
+            true => crate::servers::wiki_dir_on_windows,
+            false => crate::servers::wiki_dir_for,
+        };
+        let servers = &self.settings.config.servers;
+        dir(
+            &s.name,
+            &s.target.host,
+            s.target.port,
+            servers,
+            &self.ssh_hosts,
+        )
+    }
+
     /// Resolve a pinned remote scope against currently open panels.
     /// Matches exact `session_id` first, then falls back to a live session of
     /// the same server `(name, host, port)` (e.g. after a reconnect).
@@ -564,25 +574,13 @@ impl App {
         let WikiScopeKey::Remote { session_id, .. } = &pin.scope else {
             return PinRemoteState::NotOpen;
         };
-        let servers = &self.settings.config.servers;
-        let dir_of = |s: &RemoteSession| {
-            crate::servers::wiki_dir_for(
-                &s.name,
-                &s.target.host,
-                s.target.port,
-                servers,
-                &self.ssh_hosts,
-            )
-        };
         if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
-            Location::Remote(sess)
-                if sess.id == *session_id && sess.is_alive() && !sess.is_sftp() =>
-            {
+            Location::Remote(sess) if sess.id == *session_id && sess.is_alive() => {
                 Some(Arc::clone(sess))
             }
             _ => None,
         }) {
-            if dir_of(&sess).is_none() {
+            if self.wiki_dir_of(&sess).is_none() {
                 return PinRemoteState::Off;
             }
             return PinRemoteState::Live(pin.scope.clone(), sess);
@@ -594,14 +592,13 @@ impl App {
                     if sess.name == *name
                         && sess.target.host == *host
                         && sess.target.port == *port
-                        && sess.is_alive()
-                        && !sess.is_sftp() =>
+                        && sess.is_alive() =>
                 {
                     Some(Arc::clone(sess))
                 }
                 _ => None,
             }) {
-                let Some(dir) = dir_of(&sess) else {
+                let Some(dir) = self.wiki_dir_of(&sess) else {
                     return PinRemoteState::Off;
                 };
                 let new_scope = WikiScopeKey::Remote {
@@ -1597,9 +1594,6 @@ impl App {
                     },
                 );
             }
-            Location::Remote(sess) if sess.is_sftp() => {
-                return (default_label, WikiBodyState::SftpOnly);
-            }
             Location::Remote(sess) if !sess.is_alive() => {
                 return (
                     default_label,
@@ -1894,6 +1888,15 @@ impl App {
                     }
                     Location::Remote(sess) => {
                         let sess = Arc::clone(sess);
+                        // (a page of a Windows server names `C:\…`)
+                        let folder = match sess.sftp_windows() {
+                            true => {
+                                let folder = folder.to_string_lossy();
+                                let at = crate::sftp_panel::typed(b"/", b"/", &folder, true);
+                                PathBuf::from(crate::platform::os_from_bytes(at))
+                            }
+                            false => folder,
+                        };
                         self.go_server_dir(&sess, folder);
                     }
                     Location::Archive(_) | Location::List(_) => {}

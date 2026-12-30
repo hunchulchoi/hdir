@@ -98,6 +98,11 @@ fn split_folder_segments(folder: &Path, windows: bool) -> Option<Vec<String>> {
         folder.to_path_buf()
     };
     let raw = shown.to_str()?;
+    // (the panel of a Windows server says `/C:/…`)
+    let raw = match raw.as_bytes() {
+        [b'/', d, b':', ..] if windows && d.is_ascii_alphabetic() => &raw[1..],
+        _ => raw,
+    };
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
@@ -239,6 +244,10 @@ pub fn rel_to_folder(rel: &Path, windows: bool) -> Option<PathBuf> {
     let mut segments = Vec::with_capacity(page_parts.len());
     for (i, &seg) in page_parts.iter().enumerate() {
         let s = if i + 1 == page_parts.len() { stem } else { seg };
+        // a device, a stream or a name Windows would shorten
+        if windows && !(crate::fs_ops::windows_name_ok(seg) && crate::fs_ops::windows_name_ok(s)) {
+            return None;
+        }
         if !valid_segment(s, MAX_COMPONENT_BYTES, windows) {
             return None;
         }

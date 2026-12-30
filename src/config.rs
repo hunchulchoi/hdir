@@ -183,6 +183,9 @@ pub fn config_dir_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<P
 /// `%APPDATA%` is not known here.
 pub const WINDOWS_CONFIG_BELOW_HOME: &str = "AppData/Roaming/hdir";
 
+/// The folder of the wiki in the config folder.
+pub const WIKI_FOLDER: &str = "wiki";
+
 /// The real config directory: `%APPDATA%\hdir` on Windows, else see [`config_dir_from`].
 pub fn default_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -1289,7 +1292,7 @@ impl LocalWikiDir {
     /// Effective local wiki directory given `config_dir`.
     pub fn resolve(&self, config_dir: Option<&Path>) -> Option<PathBuf> {
         match self {
-            LocalWikiDir::Default => config_dir.map(|d| d.join("wiki")),
+            LocalWikiDir::Default => config_dir.map(|d| d.join(WIKI_FOLDER)),
             LocalWikiDir::Disabled => None,
             LocalWikiDir::Custom(p) => Some(p.clone()),
         }

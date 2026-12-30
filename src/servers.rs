@@ -366,9 +366,10 @@ pub fn merge(ssh: &[SshHost], cfg: &[ServerConfig]) -> (Vec<Server>, Vec<String>
         if let Some(w) = c.wiki_dir.as_deref()
             && !w.is_empty()
             && !valid_remote_wiki_dir(w)
+            && !on_a_drive(w)
         {
             warnings.push(format!(
-                "[[servers]] #{}: wiki_dir must start with '/' or '~/' (or \"\" to disable), wiki disabled for this server",
+                "[[servers]] #{}: wiki_dir must start with '/' or '~/' or, for a Windows server, a drive (or \"\" to disable), wiki disabled for this server",
                 i + 1
             ));
         }
@@ -453,6 +454,33 @@ pub const DEFAULT_REMOTE_WIKI_DIR: &str = "/var/lib/hdir/wiki";
 
 fn valid_remote_wiki_dir(s: &str) -> bool {
     !s.chars().any(char::is_control) && (s.starts_with('/') || s == "~" || s.starts_with("~/"))
+}
+
+/// `C:\…` or `C:/…`, for a Windows server.
+fn on_a_drive(s: &str) -> bool {
+    let drive = matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    drive && !s.chars().any(char::is_control)
+}
+
+/// [`wiki_dir_for`] a Windows server without `sh`: a folder on a drive or
+/// below the home folder of the login, else where hdir keeps the wiki there
+/// for itself.
+pub fn wiki_dir_on_windows(
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    cfg: &[ServerConfig],
+    hosts: &[SshHost],
+) -> Option<PathBuf> {
+    match set_for(name, host, port, cfg, hosts, |c| c.wiki_dir.as_deref()) {
+        Some(w) if on_a_drive(w) => Some(PathBuf::from(w)),
+        Some(w) if w.starts_with('~') && valid_remote_wiki_dir(w) => Some(PathBuf::from(w)),
+        Some(_) => None,
+        None => {
+            use crate::config::{WIKI_FOLDER, WINDOWS_CONFIG_BELOW_HOME};
+            Some(format!("~/{WINDOWS_CONFIG_BELOW_HOME}/{WIKI_FOLDER}").into())
+        }
+    }
 }
 
 /// Remote `wiki_dir`: what [`set_for`] finds, else [`DEFAULT_REMOTE_WIKI_DIR`].
@@ -986,5 +1014,36 @@ mod tests {
         let main = t.path().join("config");
         fs::write(&main, "Include d/*\n").unwrap();
         assert_eq!(aliases(&load_ssh_config(&main).0), ["new"]);
+    }
+
+    #[test]
+    fn the_wiki_of_a_windows_server_is_on_a_drive_or_below_its_home() {
+        let of = |dir: Option<&str>| {
+            let cfg = [ServerConfig {
+                name: Some("win".into()),
+                wiki_dir: dir.map(str::to_string),
+                ..ServerConfig::default()
+            }];
+            let dir = |f: fn(&str, &str, Option<u16>, &[ServerConfig], &[SshHost]) -> _| {
+                let dir: Option<PathBuf> = f("win", "win", None, &cfg, &[]);
+                dir.map(|d| d.to_string_lossy().into_owned())
+            };
+            (dir(wiki_dir_on_windows), dir(wiki_dir_for))
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            of(None),
+            (
+                some("~/AppData/Roaming/hdir/wiki"),
+                some(DEFAULT_REMOTE_WIKI_DIR)
+            )
+        );
+        assert_eq!(of(Some("D:\\wiki")), (some("D:\\wiki"), None));
+        assert_eq!(of(Some("D:/wiki")), (some("D:/wiki"), None));
+        assert_eq!(of(Some("~/w")), (some("~/w"), some("~/w")));
+        assert_eq!(of(Some("/srv/w")), (None, some("/srv/w")));
+        for off in ["", "wiki", "D:wiki", "D:\\a\u{7}"] {
+            assert_eq!(of(Some(off)), (None, None), "{off:?}");
+        }
     }
 }

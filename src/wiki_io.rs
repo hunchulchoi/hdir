@@ -247,6 +247,9 @@ pub fn parse_remote_scan(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Sca
 
 /// Scan `wiki_dir` on a remote server over `session`.
 pub fn scan_remote(session: &RemoteSession, wiki_dir: &Path, cancel: &AtomicBool) -> ScanOutcome {
+    if session.is_sftp() {
+        return crate::wiki_sftp::scan(session, wiki_dir, cancel);
+    }
     let cmd = remote_scan_cmd(&remote_bytes(wiki_dir.as_os_str()));
     match session.exec_cancellable_within_quiet(&cmd, WIKI_REMOTE_TIMEOUT, cancel) {
         Ok(out) => parse_remote_scan(out.code, &out.stdout, &out.stderr),
@@ -256,6 +259,10 @@ pub fn scan_remote(session: &RemoteSession, wiki_dir: &Path, cancel: &AtomicBool
 
 /// Decode raw file bytes (capped at `MAX_WIKI_BYTES + 1`) into a [`ReadOutcome`].
 pub fn decode_doc_bytes(bytes: &[u8]) -> ReadOutcome {
+    // (what some Windows programs write)
+    if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+        return not_utf8("UTF-16");
+    }
     let probe_len = bytes.len().min(8192);
     if bytes[..probe_len].contains(&0) {
         return ReadOutcome::Error(t("바이너리 파일", "Binary file").to_string());
@@ -271,8 +278,23 @@ pub fn decode_doc_bytes(bytes: &[u8]) -> ReadOutcome {
     } else {
         bytes
     };
+    let slice = slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(slice);
     let text = String::from_utf8_lossy(slice);
+    if let std::borrow::Cow::Owned(text) = &text {
+        // a damaged character or two is shown, a page in another encoding not
+        let odd = text.matches('\u{FFFD}').count();
+        if odd * 50 > text.chars().count() {
+            return not_utf8(t("UTF-8이 아님", "not UTF-8"));
+        }
+    }
     ReadOutcome::Doc(Arc::new(WikiDoc::parse(&text, truncated)))
+}
+
+fn not_utf8(what: &str) -> ReadOutcome {
+    ReadOutcome::Error(crate::tr!(
+        "문자 인코딩을 읽을 수 없음({what}): UTF-8로 저장하세요",
+        "The text encoding cannot be read ({what}): save the page as UTF-8"
+    ))
 }
 
 /// Read one wiki page from a remote server over `session`.
@@ -282,6 +304,9 @@ pub fn read_remote(
     rel_file: &Path,
     cancel: &AtomicBool,
 ) -> ReadOutcome {
+    if session.is_sftp() {
+        return crate::wiki_sftp::read(session, wiki_dir, rel_file, cancel);
+    }
     let cmd = remote_read_cmd(&remote_bytes(wiki_dir.as_os_str()), rel_file);
     let out = match session.exec_cancellable_within_quiet(&cmd, WIKI_REMOTE_TIMEOUT, cancel) {
         Ok(o) => o,
@@ -2100,6 +2125,24 @@ mod tests {
             last_arg.contains("cd -P"),
             "must follow symlinked wiki_dir: {last_arg}"
         );
+    }
+
+    #[test]
+    fn text_of_windows_programs_is_read_or_told() {
+        let told = |bytes: &[u8]| match decode_doc_bytes(bytes) {
+            ReadOutcome::Doc(doc) => Ok(doc.clean_source.clone()),
+            ReadOutcome::Error(why) => Err(why),
+            ReadOutcome::Missing => unreachable!(),
+        };
+        assert_eq!(told(b"\xef\xbb\xbf# a\n").unwrap().trim(), "# a");
+        assert!(told(b"\xff\xfe#\0 \0a\0").unwrap_err().contains("UTF-16"));
+        assert!(told(b"\xfe\xff\0#\0 \0a").unwrap_err().contains("UTF-16"));
+        // `# 제목` in the code page of a Korean Windows
+        assert!(told(b"# \xc1\xa6\xb8\xf1\n").unwrap_err().contains("UTF-8"));
+        // one damaged character in a page is no reason to hide the page
+        let mut page = "내용 ".repeat(100).into_bytes();
+        page.push(0xc1);
+        assert!(told(&page).is_ok());
     }
 
     #[cfg(unix)]
