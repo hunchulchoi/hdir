@@ -41,23 +41,37 @@ impl Field {
         self.lines > 1
     }
 
-    /// `text` as this field can hold it: no controls but the line breaks of a
-    /// field with lines.
-    /// `text` as the field takes it: what is given to the command is what is
-    /// seen.
+    /// `text` as the field takes it: no controls but the line breaks of a
+    /// field with lines, and nothing that is not seen.
     pub fn clean(&self, text: &str) -> String {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let blanks = if self.many_lines() { "    " } else { " " };
         let text = text.replace('\t', blanks);
-        text.chars()
-            .filter(|&c| match c {
+        let mut before = ' ';
+        let mut letters = text.chars().peekable();
+        let mut clean = String::with_capacity(text.len());
+        while let Some(c) = letters.next() {
+            let keep = match c {
                 '\n' => self.many_lines(),
-                // (they join letters, and the parts of an emoji)
-                '\u{200C}' | '\u{200D}' => true,
+                // (they join the letters of some scripts and the parts of an
+                // emoji; in a token or an address they are only not seen)
+                '\u{200C}' | '\u{200D}' => {
+                    joins(before) && letters.peek().copied().is_some_and(joins)
+                }
                 _ => !crate::search_view::is_unsafe(c),
-            })
-            .collect()
+            };
+            if keep {
+                before = c;
+                clean.push(c);
+            }
+        }
+        clean
     }
+}
+
+/// Can `c` be one side of a joiner?
+fn joins(c: char) -> bool {
+    !c.is_ascii() && !crate::search_view::is_unsafe(c)
 }
 
 const KEYS: [&str; 6] = ["name", "label", "lines", "choices", "default", "required"];
@@ -388,6 +402,11 @@ lines = 6
         let field = &ok(FORM)[1];
         assert_eq!(field.clean("a\u{200b}b\u{feff}\u{202e}c\u{2066}d"), "abcd");
         // (those that join letters and emoji stay)
+        // a joiner is unseen where it joins nothing
+        assert_eq!(
+            field.clean("to\u{200d}ken\u{200c} \u{200d}한\u{200d}"),
+            "token 한"
+        );
         let joined = "👩\u{200d}💻 می\u{200c}خواهم 한글 é";
         assert_eq!(field.clean(joined), joined);
         assert!(check(&ok(FORM), &texts(["GET", "http://a\u{202e}b", ""])).is_err());

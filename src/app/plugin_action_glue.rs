@@ -143,6 +143,11 @@ impl State {
     }
 }
 
+/// The title of the box and of the record.
+fn action_failed() -> &'static str {
+    t("플러그인 동작 실패", "A plugin's action failed")
+}
+
 impl App {
     /// Is `code` a repeat of the key that chose the last action? One that is
     /// not asked about would run again as soon as it ended.
@@ -312,6 +317,12 @@ impl App {
         self.plugin.as_ref().is_some_and(|p| p.serial == serial)
     }
 
+    /// So is the table that `pending` is of.
+    fn plugin_table_is(&self, pending: &Pending) -> bool {
+        self.plugin_window_is(pending.serial)
+            && (self.plugin.as_ref()).is_some_and(|p| p.shows(&pending.job.plugin_dir))
+    }
+
     /// The workers of the actions, and what waits for its turn.
     pub(super) fn tick_plugin_actions(&mut self) -> bool {
         let mut changed = self.tick_plugin_form();
@@ -409,7 +420,7 @@ impl App {
             }
             Acted::Failed(why) => {
                 self.status = Some(why.clone());
-                let title = t("플러그인 동작 실패", "A plugin's action failed");
+                let title = action_failed();
                 let answered = !pending.order.answers.is_empty();
                 // (a command may repeat a token it was given)
                 let kept = match answered {
@@ -422,7 +433,7 @@ impl App {
                 };
                 let record = Failure::new(title, name.clone(), vec![kept]);
                 // what was typed is there to be corrected, with the reason
-                if answered && !pending.changes() && self.plugin_window_is(pending.serial) {
+                if answered && !pending.changes() && self.plugin_table_is(&pending) {
                     self.record_failure(&record);
                     self.plugin_acts.held = Some(Held::Form(pending, why));
                     return;
@@ -443,8 +454,18 @@ impl App {
         let Some(held) = &self.plugin_acts.held else {
             return false;
         };
-        if !self.plugin_window_is(held.pending().serial) {
-            self.plugin_acts.held = None;
+        let gone = match held {
+            // (it would stand over the table of another plugin)
+            Held::Form(pending, _) => !self.plugin_table_is(pending),
+            _ => !self.plugin_window_is(held.pending().serial),
+        };
+        if gone {
+            // (it is in the log already, without the reason)
+            if let Some(Held::Form(pending, why)) = self.plugin_acts.held.take() {
+                let mut failure = Failure::new(action_failed(), pending.name(), vec![why]);
+                failure.printed = Some(Vec::new());
+                self.fail_box.push(failure, (self.mono)());
+            }
             return true;
         }
         if !self.plugin_may_ask() {

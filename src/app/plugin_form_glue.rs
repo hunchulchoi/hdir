@@ -12,7 +12,7 @@ use crate::plugin_form::{Event, PluginForm};
 
 pub(super) struct Open {
     pub(super) form: PluginForm,
-    pending: Pending,
+    pub(super) pending: Pending,
     /// To know it again by, when the clipboard has been read.
     began: Instant,
 }

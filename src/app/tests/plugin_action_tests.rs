@@ -1245,7 +1245,81 @@ fn the_reason_of_a_command_that_got_answers_is_not_written_down() {
             log.lines().partition(|l| l.contains("플러그인 동작 실패"));
         assert_eq!(of_actions.len(), 1, "{log}");
         assert!(!of_actions[0].contains("SECRET-1"), "{log}");
+        // nor is it printed as hdir quits, where a file may take it
+        let mut out = Vec::new();
+        s.app.quit_jobs(Duration::from_secs(1), &mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.contains("플러그인 동작 실패"), key == 's', "{out}");
+        assert!(!out.contains("SECRET-1"), "{out}");
     }
+}
+
+/// The window has gone to the table of another plugin meanwhile: the form
+/// would stand over that one.
+#[test]
+fn the_form_does_not_come_back_over_the_table_of_another_plugin() {
+    for late in [false, true] {
+        let mut s = table_of(REQUEST, "");
+        allowed(s.cfg.path(), "other", PODS);
+        key_(&mut s.app, 'n');
+        typed(&mut s.app, "htp://a");
+        s.fake.say(Err("틀림"));
+        advance(5000);
+        press(&mut s.app, KeyCode::Enter);
+        advance(5000);
+        press(&mut s.app, KeyCode::Enter);
+        let go = |s: &mut Setup| {
+            let dir = s.cfg.path().join("plugins").join("other");
+            s.app.plugin.as_mut().unwrap().show(dir);
+        };
+        if late {
+            // it waits for its turn already
+            let other = crate::dialog::Dialog::confirm("다른 창", vec![]);
+            s.app.dialog = Some((other, PendingAction::Notice));
+            settle(&mut s.app);
+            go(&mut s);
+            s.app.dialog = None;
+        } else {
+            go(&mut s);
+        }
+        settle(&mut s.app);
+        assert!(s.app.plugin_acts.form.is_none(), "{late}");
+        // that it failed is said all the same
+        assert!(screen(&mut s.app).contains("플러그인 동작 실패"), "{late}");
+    }
+}
+
+#[test]
+fn a_form_that_is_open_is_not_replaced_and_its_table_is_not_read_again() {
+    let toml = REQUEST.replace(
+        "[[actions]]\nkey = \"n\"",
+        "refresh_secs = 2\n[[actions]]\nkey = \"n\"",
+    );
+    let mut s = table_of(&toml, "");
+    let time_goes_on = |s: &mut Setup| {
+        advance(5000);
+        s.app.note_input();
+        settle(&mut s.app);
+        settle(&mut s.app);
+    };
+    // (with nothing in the way it is read again)
+    time_goes_on(&mut s);
+    assert_eq!(s.fake.count(), 2);
+    key_(&mut s.app, 'n');
+    typed(&mut s.app, "http://a");
+    for _ in 0..3 {
+        time_goes_on(&mut s);
+    }
+    assert_eq!(s.fake.count(), 2);
+    let open = s.app.plugin_acts.form.take().unwrap();
+    let pending = open.pending.clone();
+    s.app.plugin_acts.form = Some(open);
+    let began = s.app.plugin_form_began();
+    advance(5000);
+    s.app.open_plugin_form(pending, Some("다른 이유".into()));
+    assert_eq!(s.app.plugin_form_began(), began);
+    let open = s.app.plugin_acts.form.as_ref().unwrap();
+    assert!(open.form.error.is_none());
 }
 
 /// The form that comes back waits for its turn, and does not come to a window
