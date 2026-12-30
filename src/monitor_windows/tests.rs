@@ -396,7 +396,7 @@ fn windows_powershell_answers_the_script_and_ends_with_its_stdin() {
         assert!(s.ticks[at].is_some(), "{pid}");
     }
 
-    let read = "S 'cpu' {";
+    let read = "S 'net' {";
     assert_eq!(SCRIPT.matches(read).count(), 1);
     let hangs = format!("$o.Flush();{read}[Threading.Thread]::Sleep(-1);");
     let (_, ended) = run_here(&SCRIPT.replace(read, &hangs), "@@hdir:clock");
