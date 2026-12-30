@@ -23,7 +23,7 @@ impl App {
             return;
         }
         // (PowerShell is asked on a Windows server)
-        let no_shell = |s: &Arc<RemoteSession>| s.is_sftp() && !s.sftp_windows();
+        let no_shell = |s: &Arc<RemoteSession>| s.is_sftp() && !s.has_powershell();
         if server.as_ref().is_some_and(no_shell) {
             self.status = Some(crate::session::no_sh_msg().into());
             return;

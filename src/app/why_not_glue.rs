@@ -487,7 +487,7 @@ impl App {
             OnSftp::Window(kind) => (here && !self.tool_only_toggles(kind)).then(no_sh),
             OnSftp::Monitor => {
                 let session = self.active_panel().location.session();
-                let works = session.is_some_and(|s| s.sftp_windows())
+                let works = session.is_some_and(|s| s.has_powershell())
                     || self.tool_only_toggles(Kind::Monitor);
                 (here && !works).then(no_sh)
             }

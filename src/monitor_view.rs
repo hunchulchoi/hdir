@@ -88,7 +88,7 @@ pub struct MonitorPane {
     pub full: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
-    /// See [`MonitorPane::look_only`].
+    /// Nothing can be ended here and no folder be gone to (a Windows server).
     look_only: bool,
     /// The last sample was an error and the data on screen is the one
     /// before it.
@@ -214,11 +214,6 @@ impl MonitorPane {
         pane.look_only = true;
         pane._guard = Some(guard);
         pane
-    }
-
-    /// Nothing can be ended here and no folder be gone to (a Windows server).
-    pub fn look_only(&self) -> bool {
-        self.look_only
     }
 
     /// A pane over a worker and a ports pane of the caller's.
@@ -655,8 +650,7 @@ fn lookup(key: &KeyEvent, km: &Keymap) -> Option<Action> {
 /// useful items left out.
 /// `beside`: the pane stands beside the files, which Tab goes to.
 /// `to_files`: the key that goes to the files, when it stands beside them.
-/// `look_only`: [`MonitorPane::look_only`].
-pub fn hint(width: usize, tab: Tab, to_files: Option<&str>, look_only: bool) -> String {
+pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
     let view = ("f".to_string(), t("전체", "full"));
     let close = ("Esc".to_string(), t("닫기", "close"));
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
@@ -690,9 +684,6 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>, look_only: bool) -> 
             ("r".into(), t("새로고침", "refresh")),
         ],
     };
-    if look_only {
-        items.retain(|(k, _)| !matches!(k.as_str(), "d" | "Enter"));
-    }
     if let Some(key) = to_files {
         items.insert(1, (key.to_string(), t("파일", "files")));
     }
@@ -829,7 +820,9 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
         return vec![plain(sanitize(e))];
     }
     // CPU
-    if snap.measured {
+    if snap.cpu_total < 0.0 {
+        out.push(usage_line("CPU", 4, None, "-", w, theme));
+    } else if snap.measured {
         let right = format!("{:.1}%", snap.cpu_total);
         out.push(usage_line(
             "CPU",
@@ -906,7 +899,9 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
             head,
         ));
         for p in monitor::top_by_cpu(&snap.procs, 5) {
-            let cpu = if snap.measured {
+            let cpu = if p.cpu < 0.0 {
+                "     -".to_string()
+            } else if snap.measured {
                 format!("{:>5.1}%", p.cpu)
             } else {
                 "     …".to_string()
@@ -941,7 +936,9 @@ fn proc_line(p: Option<&ProcSnap>, measured: bool, marks: [&str; 5], w: usize) -
         Some(p) => (
             p.pid.to_string(),
             sanitize(&p.user),
-            if measured {
+            if p.cpu < 0.0 {
+                "-".into()
+            } else if measured {
                 format!("{:.1}", p.cpu)
             } else {
                 "…".into()
@@ -1365,7 +1362,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            let hint = hint(usize::from(w), pane.tab(), None, pane.look_only());
+            let hint = hint(usize::from(w), pane.tab(), None);
             render(f, area, pane, &th(), &hint);
         })
         .unwrap();
@@ -2149,19 +2146,19 @@ mod tests {
     fn the_hint_names_the_keys_of_the_tab_and_fits_its_width() {
         for tab in Tab::ALL {
             for w in [10, 30, 60, 120] {
-                let h = hint(w, tab, (w % 4 == 0).then_some("Tab"), false);
+                let h = hint(w, tab, (w % 4 == 0).then_some("Tab"));
                 assert!(h.width() <= w, "{tab:?} {w}: {h}");
             }
         }
-        let p = hint(200, Tab::Processes, None, false);
+        let p = hint(200, Tab::Processes, None);
         assert!(
             p.contains("d ") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
         assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
-        let o = hint(200, Tab::Overview, None, false);
+        let o = hint(200, Tab::Overview, None);
         assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
-        assert!(hint(200, Tab::Ports, None, false).contains("[ ]"));
+        assert!(hint(200, Tab::Ports, None).contains("[ ]"));
     }
 
     struct Fake(Arc<AtomicUsize>);
@@ -2430,12 +2427,12 @@ mod tests {
             (crate::i18n::Lang::En, ["filter", "values", "refresh"]),
         ] {
             crate::i18n::with_lang(lang, || {
-                let h = hint(120, Tab::Network, None, false);
+                let h = hint(120, Tab::Network, None);
                 for w in want {
                     assert!(h.contains(w), "{w}: {h}");
                 }
                 assert!(!h.contains("!/F8"), "{h}");
-                assert!(hint(20, Tab::Network, None, false).width() <= 20);
+                assert!(hint(20, Tab::Network, None).width() <= 20);
             });
         }
     }
@@ -2587,7 +2584,6 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains(t("거르기", "filter")), "{shown}");
-        assert!(!shown.contains(t("작업 폴더", "cwd")), "{shown}");
         let start: String = crate::monitor_windows::not_yet_msg()
             .chars()
             .take(12)

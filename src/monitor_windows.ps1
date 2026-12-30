@@ -13,15 +13,16 @@ $w=[PowerShell]::Create().AddScript({
 while([Console]::OpenStandardInput().Read([byte[]]::new(64),0,64)){}
 [Diagnostics.Process]::GetCurrentProcess().Kill()})
 [void]$w.BeginInvoke()
+try{[void](K 'Processor Information');[void](K 'Process')}catch{}
 while(1){
-S 'clock' {[Diagnostics.Stopwatch]::GetTimestamp()/[double][Diagnostics.Stopwatch]::Frequency}
-S 'cpu' {foreach($v in (K 'Processor')['% processor time'].Values){if($v.InstanceName -ne '_Total'){"$($v.InstanceName)$t$($v.RawValue)$t$($v.Sample.TimeStamp100nSec)"}}}
+S 'cpu' {foreach($v in (K 'Processor Information')['% processor time'].Values){if($v.InstanceName -notlike '*_Total'){"$($v.InstanceName)$t$($v.RawValue)$t$($v.Sample.TimeStamp100nSec)"}}}
 S 'mem' {
 [void][Reflection.Assembly]::LoadWithPartialName('Microsoft.VisualBasic')
 $m=[Microsoft.VisualBasic.Devices.ComputerInfo]::new()
 "$($m.TotalPhysicalMemory)$t$($m.AvailablePhysicalMemory)"}
 S 'swap' {foreach($v in (K 'Paging File')['% usage'].Values){if($v.InstanceName -eq '_Total'){"$($v.RawValue)$t$($v.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}
 S 'disk' {foreach($d in [IO.DriveInfo]::GetDrives()){if(('Fixed','Removable') -contains $d.DriveType -and $d.IsReady){"$($d.Name)$t$($d.TotalSize)$t$($d.TotalFreeSpace)$t$($d.VolumeLabel)"}}}
+S 'clock' {[Diagnostics.Stopwatch]::GetTimestamp()/[double][Diagnostics.Stopwatch]::Frequency}
 S 'net' {foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.OperationalStatus -eq 'Up' -and "$($n.GetPhysicalAddress())"){$s=$n.GetIPStatistics();"$($s.BytesReceived)$t$($s.BytesSent)$t$($n.Name)"}}}
 S 'ps' {
 $u=@{}

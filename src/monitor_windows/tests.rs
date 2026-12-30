@@ -17,8 +17,8 @@ fn sample(step: u64) -> String {
         "@@hdir:clock".into(),
         format!("{}.5", 90_061 + step),
         "@@hdir:cpu".into(),
-        format!("1\t{idle1}\t{at}"),
-        format!("0\t{idle0}\t{at}"),
+        format!("1,0\t{idle1}\t{at}"),
+        format!("0,1\t{idle0}\t{at}"),
         "@@hdir:mem".into(),
         "8000000000\t3000000000".into(),
         "@@hdir:swap".into(),
@@ -131,15 +131,21 @@ fn a_sample_is_read_and_its_cores_are_in_order() {
 #[test]
 fn what_a_login_may_not_read_is_a_note_and_the_rest_shows() {
     let out = "@@hdir:clock\n5\n@@hdir:cpu\n@@hdir:failed-cpu\n@@hdir:mem\n10\t4\n\
-@@hdir:disk\n@@hdir:failed-disk\n@@hdir:net\n1\t2\tnic\n@@hdir:ps\n8\t1\t2\ta\n@@hdir:end\n";
+@@hdir:swap\n@@hdir:failed-swap\n@@hdir:disk\nC:\\\t5\t1\t\n@@hdir:failed-disk\n@@hdir:net\n1\t2\tnic\n@@hdir:ps\n8\t1\t2\ta\n@@hdir:end\n";
     let s = parse(out.as_bytes()).unwrap();
     assert_eq!(s.raw.mem_used, 6);
     assert_eq!(
         s.raw.notes,
-        [note_missing("CPU", "CPU"), note_missing("디스크", "disks")]
+        [
+            note_missing("CPU", "CPU"),
+            note_missing("페이지 파일", "page file"),
+            note_missing("디스크", "disks")
+        ]
     );
     let snap = to_snapshot(&s, None);
     assert!(snap.error.is_none() && snap.cpu_cores.is_empty());
+    // not 0 %, which would say it is idle
+    assert_eq!((snap.cpu_total, snap.procs[0].cpu), (UNKNOWN, 0.0));
 }
 
 #[test]
@@ -147,7 +153,7 @@ fn an_answer_without_numbers_is_an_error_not_a_panic() {
     for out in [
         &b""[..],
         b"Welcome!\n@@hdir:end\n",
-        b"@@hdir:clock\n\xff\xfe\n@@hdir:cpu\n\t\t\n@@hdir:ps\nx\n@@hdir:mem\n1\n@@hdir:end\n",
+        b"@@hdir:clock\n\xff\xfe\n@@hdir:cpu\n\t\t\n3\t1\t1\n@@hdir:ps\nx\n@@hdir:mem\n1\n@@hdir:end\n",
         b"@@hdir:clock\nNaN\n@@hdir:end\n",
         b"@@hdir:clock\n-1\n@@hdir:end\n",
     ] {
@@ -156,7 +162,7 @@ fn an_answer_without_numbers_is_an_error_not_a_panic() {
     // numbers beyond the ends
     let max = u64::MAX;
     let wild = format!(
-        "@@hdir:clock\n1\n@@hdir:cpu\n0\t{max}\t1\n1\t{max}\t{max}\n@@hdir:mem\n1\t{max}\n\
+        "@@hdir:clock\n1\n@@hdir:cpu\n0,0\t{max}\t1\n0,1\t{max}\t{max}\n@@hdir:mem\n1\t{max}\n\
 @@hdir:swap\n{max}\t{max}\t{max}\n@@hdir:disk\nC:\\\t1\t{max}\n@@hdir:end\n"
     );
     let s = parse(wild.as_bytes()).unwrap();
@@ -178,7 +184,7 @@ fn two_samples_of_one_powershell_give_the_percentages() {
     assert_eq!(snap.cpu_cores, [100.0, 0.0], "busy, idle");
     assert_eq!(snap.cpu_total, 50.0);
     let cpu: Vec<f32> = snap.procs.iter().map(|p| p.cpu).collect();
-    assert_eq!(cpu, [0.0, 50.0, 0.0, 0.0]);
+    assert_eq!(cpu, [0.0, 50.0, UNKNOWN, 0.0]);
     assert_eq!(snap.net_total(), (300, 50), "a second");
     // the overview needs no list
     child.stdout(sample(4).as_bytes());
@@ -193,6 +199,7 @@ fn two_samples_of_one_powershell_give_the_percentages() {
     assert!(!child.killed());
     drop(s);
     child.wait_killed();
+    assert!(child.waited(), "a dead ssh stays on unix else");
 }
 
 #[test]
@@ -239,6 +246,29 @@ fn a_sample_is_whole_however_it_arrives_and_the_newest_counts() {
 }
 
 #[test]
+fn a_minute_of_samples_may_pass_over() {
+    let one: &[u8] = b"@@hdir:clock\n9\n@@hdir:end\n";
+    // the first is new, each after it passes over one
+    for (more, goes_on) in [(LEFT_ALONE - 1, true), (LEFT_ALONE, false)] {
+        let all = one.repeat(1 + more as usize);
+        assert_eq!(read_samples(&all[..], &Shared::default(), 1000), goes_on);
+    }
+}
+
+/// The rates are over the time between two clocks: nothing slow may come
+/// between a clock and what is read for it.
+#[test]
+fn the_script_loads_the_names_first_and_reads_the_clock_beside_the_counts() {
+    let at = |what: &str| {
+        assert_eq!(SCRIPT.matches(what).count(), 1, "{what}");
+        SCRIPT.find(what).unwrap()
+    };
+    assert!(at("[void](K 'Process')") < at("while(1){"));
+    let order = ["S 'cpu'", "S 'disk'", "S 'clock'", "S 'net'", "S 'ps'"].map(at);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[test]
 fn an_answer_without_an_end_is_cut() {
     let line = [b'x'; 60];
     let got = inbox(&[&line, &line, &line], 100);
@@ -256,14 +286,9 @@ fn a_powershell_that_nobody_listens_to_ends_and_another_starts_when_asked() {
     let child = cmd.child();
     child.stdout(sample(0).as_bytes());
     assert!(s.sample(true).error.is_none());
-    for step in 1..=u64::from(LEFT_ALONE) {
+    for step in 1..=u64::from(LEFT_ALONE) + 1 {
         child.stdout(sample(step).as_bytes());
     }
-    assert!(
-        !child.killed(),
-        "one of them is new, the others passed over"
-    );
-    child.stdout(sample(99).as_bytes());
     child.wait_killed();
     let child = cmd.child();
     child.stdout(sample(200).as_bytes());
@@ -334,6 +359,16 @@ fn only_a_windows_server_is_asked() {
     let no_sh = crate::session::no_sh_msg();
     assert_eq!(refused(&session(&cmd, "/srv")), no_sh, "an SFTP account");
     assert_eq!(refused(&cmd.session()), no_sh, "one with sh");
+    let fs = FakeFs::new("/C:/u", &[("/C:/u/a", Node::File(Vec::new()))]);
+    let files_only = RemoteSession::new_sftp(
+        "win".into(),
+        cmd.session().target.clone(),
+        Arc::clone(&cmd) as Arc<dyn Cmd>,
+        fs.connect().unwrap(),
+        true,
+        b"/C:/u".to_vec(),
+    );
+    assert_eq!(refused(&files_only.files_only()), no_sh, "SFTP on Windows");
     let windows = session(&cmd, "/C:/Users/me");
     windows.set_alive(false);
     assert_eq!(refused(&windows), crate::session::disconnected_msg());

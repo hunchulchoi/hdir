@@ -13,12 +13,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::i18n::t;
-use crate::monitor::{DiskSnap, ProcSnap, Sampler, Snapshot};
+use crate::monitor::{DiskSnap, ProcSnap, Sampler, Snapshot, UNKNOWN};
 use crate::monitor_remote::{CpuTimes, NetCount, OUTPUT_CAP, Raw, note_missing, sections};
 use crate::session::{RemoteSession, Stream, StreamHandle};
 
-/// In Windows PowerShell 5.1's language, which every Windows has. It holds
-/// nothing of the caller's.
+/// In the language of Windows PowerShell 5.1, which Windows has since 10 and
+/// Server 2016. It holds nothing of the caller's.
 const SCRIPT: &str = include_str!("monitor_windows.ps1");
 
 /// The line that ends a sample.
@@ -94,14 +94,19 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
         raw.clock = Some(at);
         raw.uptime = at as u64;
     }
-    // core, idle time, the time it was read (both in units of 100 ns)
-    let mut cores: Vec<(u64, u64, u64)> = rows("cpu")
+    // processor group and core, idle time, the time it was read (both in
+    // units of 100 ns)
+    let mut cores: Vec<((u64, u64), u64, u64)> = rows("cpu")
         .iter()
-        .filter_map(|r| Some((num(r, 0)?, num(r, 1)?, num(r, 2)?)))
+        .filter_map(|r| {
+            let (group, core) = r[0].split_once(',')?;
+            let core = (group.trim().parse().ok()?, core.trim().parse().ok()?);
+            Some((core, num(r, 1)?, num(r, 2)?))
+        })
         .collect();
     cores.sort_unstable();
     if !cores.is_empty() {
-        let mean = |of: fn(&(u64, u64, u64)) -> u64| {
+        let mean = |of: fn(&((u64, u64), u64, u64)) -> u64| {
             (cores.iter().map(|c| u128::from(of(c))).sum::<u128>() / cores.len() as u128) as u64
         };
         let times = |idle: u64, total: u64| CpuTimes {
@@ -168,14 +173,17 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
         )
         .into());
     }
-    for (missing, ko, en) in [
-        (raw.cpu.is_empty(), "CPU", "CPU"),
-        (raw.mem_total == 0, "메모리", "memory"),
-        (raw.disks.is_empty(), "디스크", "disks"),
-        (raw.nets.is_empty(), "네트워크", "network"),
-        (raw.procs.is_empty(), "프로세스", "processes"),
+    for (section, missing, ko, en) in [
+        ("cpu", raw.cpu.is_empty(), "CPU", "CPU"),
+        ("mem", raw.mem_total == 0, "메모리", "memory"),
+        // (no page file is no fault)
+        ("swap", false, "페이지 파일", "page file"),
+        ("disk", raw.disks.is_empty(), "디스크", "disks"),
+        ("net", raw.nets.is_empty(), "네트워크", "network"),
+        ("ps", raw.procs.is_empty(), "프로세스", "processes"),
     ] {
-        if missing {
+        // (a section that failed may have a part of its lines)
+        if missing || sec.contains_key(format!("failed-{section}").as_str()) {
             raw.notes.push(note_missing(ko, en));
         }
     }
@@ -194,6 +202,12 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
 pub fn to_snapshot(cur: &Sample, prev: Option<(&Sample, f64)>) -> Snapshot {
     let mut snap =
         crate::monitor_remote::to_snapshot(&cur.raw, prev.map(|(p, s)| (&p.raw, s)), true);
+    if cur.raw.cpu.is_empty() {
+        snap.cpu_total = UNKNOWN;
+    }
+    for (p, _) in (snap.procs.iter_mut().zip(&cur.ticks)).filter(|(_, t)| t.is_none()) {
+        p.cpu = UNKNOWN;
+    }
     if let Some((prev, secs)) = prev {
         // (a number may be another process by now: its name goes with it)
         let before: std::collections::HashMap<(u32, &str), u64> = (prev.raw.procs.iter())
@@ -282,9 +296,13 @@ impl Running {
         let inbox = Arc::clone(&shared);
         let own = Arc::clone(&handle);
         std::thread::spawn(move || {
-            if !read_samples(stdout, &inbox, OUTPUT_CAP) {
+            let ends = read_samples(stdout, &inbox, OUTPUT_CAP);
+            // (its own exit code tells why it ended)
+            if !ends || own.wait_for(END_GRACE).is_none() {
                 own.kill();
             }
+            // on unix an ended child stays until it is waited for
+            own.wait();
         });
         // read so that it cannot fill up, and not shown: Windows writes it in
         // an encoding of its own

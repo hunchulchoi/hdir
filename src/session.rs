@@ -1017,6 +1017,8 @@ struct SftpSide {
     /// The panel's connection, replaced by a reconnect.
     conn: std::sync::Mutex<Arc<Sftp>>,
     windows: bool,
+    /// The login runs no command, only SFTP.
+    files_only: bool,
     /// `realpath .` at the login.
     home: Vec<u8>,
 }
@@ -1090,6 +1092,7 @@ impl RemoteSession {
         s.sftp = Some(SftpSide {
             conn: std::sync::Mutex::new(Arc::new(conn)),
             windows,
+            files_only: false,
             home,
         });
         s
@@ -1116,6 +1119,19 @@ impl RemoteSession {
     /// An SFTP session on a Windows server.
     pub fn sftp_windows(&self) -> bool {
         self.sftp.as_ref().is_some_and(|s| s.windows)
+    }
+
+    /// The login of this SFTP session runs no command.
+    pub fn files_only(mut self) -> Self {
+        if let Some(side) = &mut self.sftp {
+            side.files_only = true;
+        }
+        self
+    }
+
+    /// A Windows server without `sh` whose login may run PowerShell.
+    pub fn has_powershell(&self) -> bool {
+        (self.sftp.as_ref()).is_some_and(|s| s.windows && !s.files_only)
     }
 
     pub fn sftp_home(&self) -> &[u8] {
@@ -1253,7 +1269,7 @@ impl RemoteSession {
     /// Start `command` on a Windows server, as [`follow_stream`]
     /// (Self::follow_stream) does on one with `sh`; every other refuses.
     pub fn windows_stream(&self, command: &str) -> Result<Stream, SessionError> {
-        if !self.sftp_windows() {
+        if !self.has_powershell() {
             return Err(SessionError::Spawn(no_sh_msg().into()));
         }
         if !self.is_alive() {
@@ -2057,7 +2073,9 @@ pub fn establish_told(
         Some(_) => {}
     }
     if !sftp_panel::speaks_shell(uname.code, &uname.stdout) {
-        return establish_sftp(cmd, name, target, start_path).map_err(later);
+        // (what `ForceCommand internal-sftp` leaves of a command)
+        let silent = uname.code == Some(0) && uname.stdout.trim_ascii().is_empty();
+        return establish_sftp(cmd, name, target, start_path, silent).map_err(later);
     }
     establish_sh(cmd, name, target, start_path, &uname.stdout).map_err(later)
 }
@@ -2068,6 +2086,7 @@ fn establish_sftp(
     name: &str,
     target: SshTarget,
     start_path: Option<&str>,
+    files_only: bool,
 ) -> Result<Established, String> {
     let off = |e: SftpError| {
         let said = crate::i18n::t(
@@ -2086,14 +2105,18 @@ fn establish_sftp(
         .map_err(off)?;
     let home = conn.realpath(b".", &never).map_err(off)?;
     let windows = sftp_panel::is_windows_home(&home);
-    let session = Arc::new(RemoteSession::new_sftp(
+    let session = RemoteSession::new_sftp(
         name.to_string(),
         target,
         Arc::clone(cmd),
         conn,
         windows,
         home.clone(),
-    ));
+    );
+    let session = Arc::new(match files_only {
+        true => session.files_only(),
+        false => session,
+    });
     let home = PathBuf::from(os_from_bytes(home));
     let typed = match start_path.unwrap_or("") {
         "" => "~",

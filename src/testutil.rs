@@ -749,6 +749,8 @@ struct ChildState {
     killed_cv: Condvar,
     /// Messages of stdout the reader has taken so far.
     out_taken: std::sync::atomic::AtomicUsize,
+    /// Somebody waited for its end (on unix it would stay else).
+    waited: std::sync::atomic::AtomicBool,
 }
 
 /// Reads what a test sends; an empty message is the end of the stream.
@@ -793,6 +795,9 @@ impl StreamHandle for FakeHandle {
         finish(&self.st, &self.out, &self.err, Some(137));
     }
     fn wait(&self) -> Option<i32> {
+        self.st
+            .waited
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut ended = self.st.ended.lock().unwrap();
         while ended.is_none() {
             ended = self.st.cv.wait(ended).unwrap();
@@ -862,6 +867,19 @@ impl FakeChild {
     pub fn stdout_taken(&self) -> usize {
         self.st.out_taken.load(std::sync::atomic::Ordering::SeqCst)
     }
+    /// Whether its end was waited for, given some time.
+    pub fn waited(&self) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if self.st.waited.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
     pub fn killed(&self) -> bool {
         *self.st.killed.lock().unwrap()
     }
@@ -901,6 +919,7 @@ impl FakeStreamCmd {
             killed: Mutex::new(false),
             killed_cv: Condvar::new(),
             out_taken: std::sync::atomic::AtomicUsize::new(0),
+            waited: std::sync::atomic::AtomicBool::new(false),
         });
         self.queue.lock().unwrap().push_back(Stream {
             stdout: Box::new(ChanReader {
