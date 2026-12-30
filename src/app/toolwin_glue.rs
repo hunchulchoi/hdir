@@ -25,6 +25,7 @@ impl App {
         self.services = None;
         self.monitor = None;
         self.plugin = None;
+        self.tool_session = None;
         let end = by.min(Instant::now() + self.reader_stop);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));

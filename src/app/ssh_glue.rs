@@ -562,7 +562,7 @@ impl App {
     /// Whether a background `read_server_home` is actually running for `session`
     /// (so we wait before applying the OS default theme to avoid flicker, but
     /// never wait forever if no read was started).
-    fn awaiting_server_home(&self, session: &RemoteSession) -> bool {
+    pub(super) fn awaiting_server_home(&self, session: &RemoteSession) -> bool {
         self.settings.server_config
             && session.server_home_reading()
             && session.server_home().is_none()

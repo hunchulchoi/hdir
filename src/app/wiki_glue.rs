@@ -1755,21 +1755,16 @@ impl App {
         let (scope_label, body) = self.wiki_body_state();
         let now = (self.mono)();
         let focused = self.wiki_takes_keys();
+        // A pinned page keeps the theme for when its server is not connected any
+        // more; not what stands in for it while the server's own is being read.
+        // (asked before the theme is made: the reading may end in between)
+        let settled = (self.wiki.pinned_scope.as_ref()).is_some_and(|pin| {
+            matches!(self.resolve_pinned_remote(pin),
+                PinRemoteState::Live(_, sess) if !self.awaiting_server_home(&sess))
+        });
         let theme = self.tool_theme(crate::toolwin::Kind::Wiki);
-        if self
-            .wiki_win
-            .as_ref()
-            .and_then(|p| p.pinned.as_ref())
-            .is_some()
-            && let Some(pin_info) = self.wiki.pinned_scope.as_ref()
-            && matches!(pin_info.scope, WikiScopeKey::Remote { .. })
-            && matches!(
-                self.resolve_pinned_remote(pin_info),
-                PinRemoteState::Live(..)
-            )
-            && let Some(ps) = self.wiki.pinned_scope.as_mut()
-        {
-            ps.theme = Some(theme.clone());
+        if let Some(pin) = self.wiki.pinned_scope.as_mut().filter(|_| settled) {
+            pin.theme = Some(theme.clone());
         }
         let wanted = if let Some(pane) = self.wiki_win.as_mut() {
             pane.scope_label = crate::dialog::clean(&scope_label);
@@ -1916,12 +1911,12 @@ impl App {
                     let remote_id = session
                         .as_ref()
                         .map(|s| (s.name.clone(), s.target.host.clone(), s.target.port));
-                    let theme = session.as_ref().map(|s| self.theme_for_session(s));
                     self.wiki.pinned_scope = Some(PinnedScope {
                         scope: scope.clone(),
                         label,
                         remote_id,
-                        theme,
+                        // (drawing it finds out)
+                        theme: None,
                     });
                     let key = (scope.clone(), entry.rel_file.clone());
                     self.wiki.failed.remove(&key);

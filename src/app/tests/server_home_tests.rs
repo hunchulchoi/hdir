@@ -456,7 +456,8 @@ fn remote_tool_windows_follow_their_server_theme_and_keep_it_across_focus_and_di
 }
 
 /// Whether a cell of `area` that a terminal draws has the background `bg`.
-/// The second cell of a wide letter is not drawn: it has what was there.
+/// The second cell of a wide letter is not drawn: ratatui leaves it without a
+/// style.
 fn shows(
     buf: &ratatui::buffer::Buffer,
     area: ratatui::layout::Rect,
@@ -677,30 +678,40 @@ fn pinned_remote_wiki_keeps_last_theme_after_disconnect_without_holding_session(
     let (_t, mut app, fake) = env();
     has(&fake, &[]);
     app.settings.config.servers[0].theme = None;
-    on_server(&mut app);
+    connect_prod(&mut app);
     app.active = 1;
     let sess = app.panels[1].location.session().unwrap().clone();
     let weak = Arc::downgrade(&sess);
-    let remote_theme = app.theme_for_session(&sess);
-    assert_eq!(remote_theme.name, "night-owl");
 
-    // Simulate a pinned remote wiki page holding only the Theme, not the session
+    // A pinned page of that server holds the theme only, not the session
     let mut pane = crate::wiki_view::WikiPane::new("prod".into());
     pane.pinned = Some(crate::wiki::WikiEntry {
         folder: "/srv".into(),
         rel_file: PathBuf::from("pages/srv.md"),
     });
     app.wiki_win = Some(pane);
-    let mut ps = wiki_glue::PinnedScope::new_for_test(
+    app.wiki.pinned_scope = Some(wiki_glue::PinnedScope::new_for_test(
         wiki_glue::WikiScopeKey::Remote {
             session_id: sess.id,
             server_name: sess.name.clone(),
             wiki_dir: "/srv/wiki".into(),
         },
         "prod".into(),
-    );
-    ps.theme = Some(remote_theme);
-    app.wiki.pinned_scope = Some(ps);
+    ));
+    let kept = |app: &App| {
+        let pin = app.wiki.pinned_scope.as_ref().unwrap();
+        pin.theme.as_ref().map(|t| t.name.clone())
+    };
+    // while the server's own theme is being read, this computer's stands in
+    // for it: that one is not kept
+    assert!(sess.start_server_home_read());
+    assert_eq!(app.tool_theme(Kind::Wiki).name, app.theme.name);
+    draw_text(&mut app, 120, 30);
+    assert_eq!(kept(&app), None);
+    sess.keep_server_home(Default::default());
+    sess.finish_server_home_read();
+    draw_text(&mut app, 120, 30);
+    assert_eq!(kept(&app).as_deref(), Some("night-owl"));
     drop(sess);
 
     // Panel leaves the server: session is fully dropped, yet pinned wiki keeps night-owl
