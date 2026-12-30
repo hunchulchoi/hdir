@@ -43,6 +43,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
             || self.props.open.is_some()
             || self.tree.is_some()
             || self.screen.is_some()
@@ -83,6 +84,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
             || self.props.open.is_some()
         {
             return None;
@@ -176,6 +178,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
             || self.git_typing()
             || self.env.as_ref().is_some_and(EnvPane::typing)
             || self.faillog.as_ref().is_some_and(|p| p.typing())

@@ -91,6 +91,7 @@ fn order(s: &Setup, n: usize) -> Order {
         files: Vec::new(),
         path: None,
         confirmed: None,
+        answers: Vec::new(),
     }
 }
 

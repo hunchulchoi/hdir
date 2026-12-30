@@ -937,7 +937,15 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
+    // past the system, which asks the server and is given up
+    let system = cmd.child();
     press(&mut app, KeyCode::Char(']'));
+    while cmd.argvs.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "not asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Char(']'));
+    system.wait_killed();
     press(&mut app, KeyCode::Char('>'));
     // one that Windows needs is not asked about
     press(&mut app, KeyCode::End);
@@ -964,7 +972,7 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(cmd.argvs.lock().unwrap().len(), 1 + usize::from(ends));
+        assert_eq!(cmd.argvs.lock().unwrap().len(), 2 + usize::from(ends));
     }
     press(&mut app, KeyCode::Char('q'));
     assert!(app.monitor.is_none());

@@ -190,6 +190,11 @@ impl PluginPane {
         self.scan();
     }
 
+    /// The table of the plugin in `dir` is what it shows.
+    pub fn shows(&self, dir: &Path) -> bool {
+        self.open.as_ref().is_some_and(|t| t.dir == dir)
+    }
+
     /// The actions of a row are listed.
     pub fn choosing(&self) -> bool {
         self.open.as_ref().is_some_and(|t| t.menu.is_some())

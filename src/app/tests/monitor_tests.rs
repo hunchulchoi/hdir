@@ -452,6 +452,7 @@ fn a_new_pane_opens_on_the_overview_and_on_the_tab_it_had_last() {
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Overview);
     press(&mut app, KeyCode::Char(']'));
+    press(&mut app, KeyCode::Char(']'));
     assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Processes);
     press(&mut app, KeyCode::Esc);
     assert!(app.monitor.is_none());
@@ -768,6 +769,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "no sample", has_data);
         press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
         // sorted by CPU: 4242 first
         assert_eq!(app.monitor.as_ref().unwrap().shown_pids()[0], 4242);
         press(&mut app, KeyCode::F(8));
@@ -813,6 +815,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "no sample", has_data);
         press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
         press(&mut app, KeyCode::F(8));
         later(&mut app);
         press(&mut app, KeyCode::Left);
@@ -829,6 +832,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         let (_t, mut app) = remote_app(&cmd);
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "no sample", has_data);
+        press(&mut app, KeyCode::Char(']'));
         press(&mut app, KeyCode::Char(']'));
         press(&mut app, KeyCode::Char(']'));
         wait_status(&mut app, "no ports", |a| {
@@ -859,7 +863,6 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         let (_t, mut app) = remote_app(&cmd);
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "no sample", has_data);
-        press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('['));
         assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Connections);
@@ -1002,14 +1005,15 @@ fn sysinfo_env() -> (TempDir, App) {
                 used: 10 << 30,
                 total: 50 << 30,
             }]),
+            clock: None,
             notes: Vec::new(),
         })));
         rx
     }));
     app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac).with_sysinfo(sysinfo));
-    // Ports -> Connections -> Network -> SystemInfo
-    for _ in 0..3 {
-        press(&mut app, KeyCode::Char(']'));
+    // Ports -> Processes -> SystemInfo
+    for _ in 0..2 {
+        press(&mut app, KeyCode::Char('['));
     }
     app.tick();
     assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::SystemInfo);

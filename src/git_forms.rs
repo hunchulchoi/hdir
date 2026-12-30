@@ -3,14 +3,15 @@
 //! it and has the commit made.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::compare_view::sanitize;
 use crate::i18n::t;
+use crate::text_box::{TextBox, with_cursor};
 use crate::theme::Theme;
 
 /// A title longer than this is cut in many lists of commits.
@@ -20,112 +21,6 @@ const TITLE: usize = 50;
 pub const SETTLE_MS: u64 = 300;
 /// The most of a title and a text together, in bytes.
 pub const MOST: usize = 64 * 1024;
-
-/// Text of several lines with a cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextBox {
-    text: Vec<char>,
-    cursor: usize,
-    /// Columns it was drawn with last: up and down go by the rows as drawn.
-    width: usize,
-}
-
-impl TextBox {
-    pub fn new(text: &str) -> TextBox {
-        let text: Vec<char> = text.chars().filter(|c| *c != '\r').collect();
-        TextBox {
-            cursor: text.len(),
-            text,
-            width: 60,
-        }
-    }
-
-    pub fn text(&self) -> String {
-        self.text.iter().collect()
-    }
-
-    /// The rows on the screen, from and to: a long line takes several. The
-    /// line break belongs to none.
-    fn rows(&self) -> Vec<(usize, usize)> {
-        let mut rows = Vec::new();
-        let (mut from, mut used) = (0, 0);
-        for (i, c) in self.text.iter().enumerate() {
-            if *c == '\n' {
-                rows.push((from, i));
-                (from, used) = (i + 1, 0);
-                continue;
-            }
-            let wide = c.width().unwrap_or(0);
-            if used + wide > self.width.max(2) {
-                rows.push((from, i));
-                (from, used) = (i, 0);
-            }
-            used += wide;
-        }
-        rows.push((from, self.text.len()));
-        rows
-    }
-
-    /// The row the cursor is on, among `rows`.
-    fn row(&self, rows: &[(usize, usize)]) -> usize {
-        rows.iter()
-            .rposition(|(from, _)| *from <= self.cursor)
-            .unwrap_or(0)
-    }
-
-    /// Columns from `from` to `to`.
-    fn columns(&self, from: usize, to: usize) -> usize {
-        let wide = |c: &char| c.width().unwrap_or(0);
-        self.text[from..to].iter().map(wide).sum()
-    }
-
-    /// Move `by` rows, about in the same column; false: there is none.
-    fn move_rows(&mut self, by: isize) -> bool {
-        let rows = self.rows();
-        let row = self.row(&rows);
-        let Some(&(from, to)) = row.checked_add_signed(by).and_then(|to| rows.get(to)) else {
-            return false;
-        };
-        let column = self.columns(rows[row].0, self.cursor);
-        // (at the end of a row that goes on, the cursor is on the next one)
-        let goes_on = to < self.text.len() && self.text[to] != '\n';
-        let last = if goes_on { to.max(from + 1) - 1 } else { to };
-        self.cursor = (from..=last)
-            .take_while(|at| self.columns(from, *at) <= column)
-            .last()
-            .unwrap_or(from);
-        true
-    }
-
-    fn key(&mut self, key: &KeyEvent) {
-        let rows = self.rows();
-        let (from, to) = rows[self.row(&rows)];
-        let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        match key.code {
-            KeyCode::Enter => self.insert('\n'),
-            KeyCode::Char(c) if !key.modifiers.intersects(chord) && !c.is_control() => {
-                self.insert(c)
-            }
-            KeyCode::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
-                self.text.remove(self.cursor);
-            }
-            KeyCode::Delete if self.cursor < self.text.len() => {
-                self.text.remove(self.cursor);
-            }
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
-            KeyCode::Home => self.cursor = from,
-            KeyCode::End => self.cursor = to,
-            _ => {}
-        }
-    }
-
-    fn insert(&mut self, c: char) {
-        self.text.insert(self.cursor, c);
-        self.cursor += 1;
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -278,10 +173,7 @@ impl CommitForm {
     fn set(&mut self, draft: Draft) {
         self.cursor = draft.title.chars().count();
         self.title = draft.title;
-        self.body = TextBox {
-            width: self.body.width,
-            ..TextBox::new(&draft.body)
-        };
+        self.body.set(&draft.body);
     }
 
     /// Say why not, on the field it is about.
@@ -294,6 +186,38 @@ impl CommitForm {
         Event::Commit
     }
 
+    /// A paste in one piece: in the title it is one line.
+    pub fn paste(&mut self, text: &str, now: u64) {
+        self.last_ms = now;
+        let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = match self.field {
+            Field::Title => lines.trim_matches('\n').replace(['\n', '\t'], " "),
+            Field::Body => lines.replace('\t', "    "),
+            _ => {
+                let why = t(
+                    "글을 적는 칸이 아님: Tab으로 옮겨서 붙여넣기",
+                    "Not a field for text: go to one with Tab, then paste",
+                );
+                self.error = Some(why.into());
+                return;
+            }
+        };
+        let text = crate::search_view::only_seen(&text);
+        if self.title.len() + self.body.bytes() + text.len() > MOST {
+            self.error = Some(too_long());
+            return;
+        }
+        if self.field == Field::Body {
+            self.body.insert_all(&text);
+        } else {
+            let mut at = self.title.char_indices().map(|(i, _)| i);
+            let at = at.nth(self.cursor).unwrap_or(self.title.len());
+            self.title.insert_str(at, &text);
+            self.cursor += text.chars().count();
+        }
+        self.error = None;
+    }
+
     pub fn key(&mut self, key: KeyEvent, now: u64) -> Event {
         // (a clock that went back is one that was changed)
         let settled = now < self.last_ms || now - self.last_ms >= SETTLE_MS;
@@ -304,18 +228,9 @@ impl CommitForm {
             KeyCode::Enter if self.field == Field::Body => 1,
             _ => 0,
         };
-        if on_text && more > 0 {
-            let text: usize = self.body.text.iter().map(|c| c.len_utf8()).sum();
-            if self.title.len() + text + more > MOST {
-                self.error = Some(
-                    t(
-                        "글은 64 KiB까지입니다",
-                        "The message can have 64 KiB at the most",
-                    )
-                    .into(),
-                );
-                return Event::None;
-            }
+        if on_text && more > 0 && self.title.len() + self.body.bytes() + more > MOST {
+            self.error = Some(too_long());
+            return Event::None;
         }
         match (key.code, self.field) {
             (KeyCode::Esc, _) => return Event::Cancel,
@@ -355,18 +270,17 @@ impl CommitForm {
     }
 }
 
+fn too_long() -> String {
+    t(
+        "글은 64 KiB까지입니다",
+        "The message can have 64 KiB at the most",
+    )
+    .into()
+}
+
 const WIDTH: u16 = 76;
 /// Rows of the text, where the screen has them.
 const ROWS: usize = 12;
-
-/// The spans of a line with the cursor on the cell `under`.
-fn with_cursor(before: String, under: String, after: String, base: Style) -> Vec<Span<'static>> {
-    vec![
-        Span::raw(before),
-        Span::styled(under, base.add_modifier(crate::dialog::CARET)),
-        Span::raw(after),
-    ]
-}
 
 pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
@@ -374,7 +288,7 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     let width = screen.width.min(WIDTH);
     let inside = usize::from(width).saturating_sub(2);
     // ` │ text`, and a cell for the cursor behind the last character
-    form.body.width = inside.saturating_sub(5).max(2);
+    form.body.set_width(inside.saturating_sub(5));
     let info = if form.hooks.is_empty() {
         t("훅: 없음", "Hooks: none").to_string()
     } else {
@@ -482,25 +396,8 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
         Line::from(format!("{}{}", mark(Field::Body), t("본문", "Text"))),
     ];
 
-    let all = form.body.rows();
-    let at = form.body.row(&all);
-    let first = (at + 1).saturating_sub(rows);
-    for i in first..first + rows {
-        let mut spans = vec![Span::raw(" │ ")];
-        if let Some(&(from, to)) = all.get(i) {
-            let part = |a: usize, b: usize| form.body.text[a..b].iter().collect::<String>();
-            if i == at && form.field == Field::Body {
-                let cursor = form.body.cursor;
-                let next = (cursor + 1).min(to).max(cursor);
-                let under = part(cursor, next);
-                let under = if under.is_empty() { " ".into() } else { under };
-                spans.extend(with_cursor(part(from, cursor), under, part(next, to), base));
-            } else {
-                spans.push(Span::raw(part(from, to)));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
+    let (body, at) = form.body.lines(rows, form.field == Field::Body, base);
+    lines.extend(body);
     lines.extend(notes.into_iter().map(|n| Line::from(format!(" {n}"))));
     let button = |field: Field, text: &str| {
         let on = form.field == field;
@@ -524,7 +421,7 @@ pub fn render(frame: &mut Frame, form: &mut CommitForm, theme: &Theme) {
     let shown = usize::from(area.height).saturating_sub(2).max(1);
     let on = match form.field {
         Field::Title => 0,
-        Field::Body => 2 + at - first,
+        Field::Body => 2 + at,
         _ => lines.len() - 1,
     };
     let skip = (on + 1).saturating_sub(shown);
@@ -547,6 +444,8 @@ fn shorten(text: &mut String, most: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::crossterm::event::KeyModifiers;
+
     use super::*;
 
     fn form() -> CommitForm {
@@ -774,27 +673,6 @@ mod tests {
         assert_eq!(f.field(), Field::Commit);
         press(&mut f, KeyCode::Up);
         assert_eq!(f.field(), Field::Body);
-    }
-
-    #[test]
-    fn text_is_taken_out_and_put_in_where_the_cursor_is() {
-        let mut b = TextBox::new("한글\r\n끝");
-        assert_eq!(b.text(), "한글\n끝");
-        let mut key = |code: KeyCode| {
-            b.key(&code.into());
-            b.text()
-        };
-        key(KeyCode::Home);
-        assert_eq!(key(KeyCode::Backspace), "한글끝");
-        assert_eq!(key(KeyCode::Delete), "한글");
-        assert_eq!(key(KeyCode::Delete), "한글");
-        key(KeyCode::Left);
-        assert_eq!(key(KeyCode::Enter), "한\n글");
-        key(KeyCode::Right);
-        assert_eq!(key(KeyCode::Char('!')), "한\n글!");
-        // a chord is no text
-        b.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
-        assert_eq!(b.text(), "한\n글!");
     }
 
     fn drawn(f: &mut CommitForm, w: u16, h: u16) -> String {

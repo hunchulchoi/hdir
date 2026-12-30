@@ -2612,7 +2612,7 @@ pub struct App {
     /// The window's paste: how the clipboard is read (tests put a stand-in
     /// here), and the text that is on its way.
     clip_reader: Arc<shell_glue::ClipReader>,
-    clip_read: Option<(Instant, Receiver<Result<String, String>>)>,
+    clip_read: Option<(field_paste_glue::PasteTo, Receiver<Result<String, String>>)>,
     /// Shells told to end: hdir waits for that before it leaves.
     shells_ending: Vec<(Instant, Box<dyn crate::shellpane::pty::Pty>)>,
     /// Work of a front end without a terminal.
@@ -3759,6 +3759,7 @@ mod fail_glue;
 mod faillog_glue;
 mod fav_glue;
 mod fetch_glue;
+mod field_paste_glue;
 mod filter_glue;
 mod find_glue;
 mod finder_glue;
@@ -3797,6 +3798,7 @@ mod pasted_glue;
 mod perm_glue;
 mod place_glue;
 mod plugin_action_glue;
+mod plugin_form_glue;
 mod plugin_glue;
 mod plugin_repo_glue;
 mod preview_full_glue;

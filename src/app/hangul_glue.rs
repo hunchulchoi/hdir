@@ -180,6 +180,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
             || self.palette.is_some()
         {
             return false;
@@ -214,8 +215,8 @@ impl App {
         if self.jump.is_some() || self.dir_jump.is_some() {
             return false;
         }
-        if self.env_compare.is_some() {
-            return true;
+        if let Some(v) = &self.env_compare {
+            return !v.typing();
         }
         if self.compare.is_some() || self.dircmp.is_some() || self.cleanup.is_some() {
             return true;

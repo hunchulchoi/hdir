@@ -12,6 +12,7 @@ pub mod command;
 pub mod data;
 #[cfg(test)]
 mod examples_tests;
+pub mod fields;
 pub mod find;
 pub mod install;
 pub mod manifest;

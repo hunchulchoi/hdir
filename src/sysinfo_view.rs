@@ -99,6 +99,33 @@ impl SysInfoPane {
         self.loading = false;
     }
 
+    /// The clock of the machine at `now` (unix seconds here); `true` if what
+    /// is shown changed.
+    pub fn run_clock(&mut self, now: i64) -> bool {
+        let Some(info) = &mut self.info else {
+            return false;
+        };
+        let text = info.clock.and_then(|c| c.text(now));
+        let row = info.rows.iter_mut().find(|r| r.is_clock());
+        let (Some(text), Some(row)) = (text, row) else {
+            return false;
+        };
+        if row.value == text {
+            return false;
+        }
+        row.value.clone_from(&text);
+        let name = row.label();
+        for shown in &mut self.rows {
+            if let DisplayRow::Item { label, value } = shown
+                && label == name
+            {
+                *value = text;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Poll the active worker channel; returns `true` if visible state changed.
     pub fn tick(&mut self) -> bool {
         let Some((id, rx)) = self.active_rx.take() else {
@@ -554,7 +581,7 @@ pub fn render_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sysinfo_tab::{DiskEntry, SysInfoRow};
+    use crate::sysinfo_tab::{DiskEntry, MachineClock, SysInfoRow};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::sync::Arc;
@@ -575,8 +602,49 @@ mod tests {
                 used: 10 * 1024 * 1024 * 1024,
                 total: 50 * 1024 * 1024 * 1024,
             }]),
+            clock: None,
             notes: Vec::new(),
         }
+    }
+
+    /// HDIR-551: the time goes on without the rest being read again.
+    #[test]
+    fn the_clock_runs_while_the_tab_is_looked_at() {
+        let mut info = sample_info();
+        info.rows.insert(
+            2,
+            SysInfoRow::new(Section::HostOs, "시스템 시간", "System time", "old"),
+        );
+        let now = 1_700_000_000;
+        info.clock = MachineClock::of_server("2026-12-30T23:59:58", now);
+        let mut pane = SysInfoPane::new(Box::new(move || {
+            let (s, r) = mpsc::channel();
+            s.send(SysInfoMsg::Base(Ok(info.clone()))).unwrap();
+            r
+        }));
+        assert!(!pane.run_clock(now), "nothing was read yet");
+        pane.refresh();
+        assert!(pane.tick());
+        assert!(pane.run_clock(now + 1));
+        assert!(!pane.run_clock(now + 1), "the same second is drawn once");
+        assert!(render_text(&mut pane, 60, 20).contains("2026-12-30 23:59:59"));
+        assert!(pane.run_clock(now + 2));
+        // `y` copies what is shown
+        let km = Keymap::preset("mdir").unwrap();
+        let mut press = |code| pane.key(KeyEvent::new(code, KeyModifiers::NONE), &km);
+        press(KeyCode::Down);
+        press(KeyCode::Down);
+        let Outcome::CopyQuiet(text) = press(KeyCode::Char('y')) else {
+            panic!("nothing copied");
+        };
+        assert!(text.starts_with("2026-12-31 00:00:00"), "{text}");
+        // filtered away, it wakes nobody
+        for c in ['/', 'E', 'x', 'a', 'm'] {
+            pane.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &km);
+        }
+        assert!(!pane.run_clock(now + 3));
+        pane.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &km);
+        assert!(render_text(&mut pane, 60, 20).contains("2026-12-31 00:00:01"));
     }
 
     #[test]

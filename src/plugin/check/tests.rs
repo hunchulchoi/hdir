@@ -178,3 +178,30 @@ fn it_says_whether_the_plugin_has_places() {
     assert!(text.contains("곳(places): 있음"), "{text}");
     assert!(text.contains("-n {at} {dir}"), "{text}");
 }
+
+/// HDIR-550: what the user will be asked for, and the variable of each.
+#[test]
+fn the_fields_of_an_action_are_named_with_their_variables() {
+    let form = r#"[[actions.fields]]
+name = "how"
+label = "방법"
+choices = ["GET", "POST"]
+[[actions.fields]]
+name = "url"
+label = "주소"
+required = true
+[[actions.fields]]
+name = "body"
+label = "본문"
+lines = 4
+"#;
+    let (_tmp, dir) = plugin(&format!("{TOML}{form}"));
+    let report = with_lang(Lang::Ko, || check(&dir));
+    for line in [
+        "입력 칸: 방법 · HDIR_FIELD_HOW · GET, POST",
+        "입력 칸: 주소 · HDIR_FIELD_URL · 한 줄 · 필수",
+        "입력 칸: 본문 · HDIR_FIELD_BODY · 여러 줄",
+    ] {
+        assert!(report.text.contains(line), "{line}\n{}", report.text);
+    }
+}

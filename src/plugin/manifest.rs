@@ -6,6 +6,7 @@ use std::time::Duration;
 use crate::i18n::t;
 
 use super::args::{self, Part, Template};
+use super::fields::{self, Field};
 use super::{API, MAX_COLUMNS, drawable};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
@@ -45,6 +46,8 @@ pub struct Action {
     pub ask: Option<bool>,
     /// Written with the key `d`, whether or not it got the key.
     pub deletes: bool,
+    /// What the user fills in before it runs.
+    pub fields: Vec<Field>,
 }
 
 impl Action {
@@ -230,9 +233,23 @@ const KEYS: [&str; 9] = [
     "places",
     "actions",
 ];
-const ACTION_KEYS: [&str; 7] = ["key", "title", "run", "show", "danger", "ask", "timeout_ms"];
+const ACTION_KEYS: [&str; 8] = [
+    "key",
+    "title",
+    "run",
+    "show",
+    "danger",
+    "ask",
+    "timeout_ms",
+    "fields",
+];
 
-fn unknown_keys(table: &toml::Table, known: &[&str], at: &str, warnings: &mut Vec<String>) {
+pub(super) fn unknown_keys(
+    table: &toml::Table,
+    known: &[&str],
+    at: &str,
+    warnings: &mut Vec<String>,
+) {
     for key in table.keys().filter(|k| !known.contains(&k.as_str())) {
         let key = drawable(key);
         warnings.push(crate::tr!(
@@ -357,6 +374,10 @@ fn action(item: &toml::Value, at: &str, warnings: &mut Vec<String>) -> Result<Ac
         text_of(table.get("title")).ok_or_else(|| t("title이 없음", "no title").to_string())?;
     let run = words(table.get("run")).map_err(|why| format!("run: {why}"))?;
     unknown_keys(table, &ACTION_KEYS, at, warnings);
+    let fields = match table.get("fields") {
+        None => Vec::new(),
+        Some(v) => fields::parse(v, at, warnings)?,
+    };
 
     // what is not understood leans to asking
     let show = match table.get("show").map(|v| v.as_str()) {
@@ -432,6 +453,7 @@ fn action(item: &toml::Value, at: &str, warnings: &mut Vec<String>) -> Result<Ac
         danger,
         ask,
         deletes: written.and_then(toml::Value::as_str) == Some("d"),
+        fields,
     })
 }
 
@@ -484,6 +506,29 @@ danger = true
         assert_eq!(m.actions[0].show, Show::View);
         assert!(!m.actions[0].asks());
         assert!(m.actions[1].danger && m.actions[1].asks());
+    }
+
+    /// HDIR-550.
+    #[test]
+    fn an_action_may_ask_for_something_first() {
+        let form = "[[actions.fields]]\nname = \"url\"\nlabel = \"주소\"\n";
+        let m = clean(&format!(
+            "{}{form}{}",
+            action("show = \"view\""),
+            action("")
+        ));
+        assert_eq!(m.actions[0].fields[0].name, "url");
+        assert!(m.actions[1].fields.is_empty() && !m.actions[0].asks());
+        // one whose fields are wrong is left out: it would run without them
+        let wrong = format!(
+            "{}{}{}",
+            action(""),
+            form.replace("url", "U R L"),
+            action("key = \"x\"")
+        );
+        let (m, warnings) = ok(&wrong);
+        assert_eq!((m.actions.len(), m.actions[0].key), (1, Some('x')));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

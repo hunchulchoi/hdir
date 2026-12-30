@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use crate::clock;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::monitor_remote::{SCRIPT_HEAD, cut_note, run_bounded, sections};
@@ -111,10 +112,79 @@ pub enum DiskStatus {
     Failed(String),
 }
 
+/// The clock of the machine the rows are of: the time shown goes on, while
+/// the rest is read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineClock {
+    /// This computer's.
+    Here,
+    /// A server's: how far its wall clock is ahead of the unix time here, in
+    /// seconds.
+    Ahead(i64),
+}
+
+/// The label of the row the clock is in.
+const CLOCK: (&str, &str) = ("시스템 시간", "System time");
+
+impl MachineClock {
+    /// From what a server said at `now` (unix seconds here):
+    /// `2026-12-30T23:41:07`.
+    pub(crate) fn of_server(said: &str, now: i64) -> Option<Self> {
+        let shape = |(i, b): (usize, u8)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        };
+        if said.len() != 19 || !said.bytes().enumerate().all(shape) {
+            return None;
+        }
+        let part = |from, to| said[from..to].parse::<i64>().ok();
+        let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+        let (hour, min, sec) = (part(11, 13)?, part(14, 16)?, part(17, 19)?);
+        let real = (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+            && hour < 24
+            && min < 60
+            // (a leap second)
+            && sec <= 60;
+        real.then(|| Self::Ahead(clock::civil_to_unix(year, month, day, hour, min, sec) - now))
+    }
+
+    /// Date, time and weekday at `now`.
+    pub fn text(self, now: i64) -> Option<String> {
+        let (time, sec) = match self {
+            Self::Here => (clock::local(now)?, now),
+            Self::Ahead(by) => (crate::cron_schedule::fixed_local(now, by)?, now + by),
+        };
+        let (day, sec) = (time.weekday_name(), sec.rem_euclid(60));
+        Some(format!("{}:{sec:02} ({day})", time.long()))
+    }
+
+    /// Unix seconds of this computer.
+    pub(crate) fn now() -> i64 {
+        clock::unix_secs(std::time::SystemTime::now())
+    }
+
+    /// The row with the time of `clock` at `now`.
+    pub(crate) fn row(clock: Option<Self>, now: i64) -> SysInfoRow {
+        let text = clock.and_then(|c| c.text(now)).unwrap_or_else(unknown);
+        SysInfoRow::new(Section::HostOs, CLOCK.0, CLOCK.1, text)
+    }
+}
+
+impl SysInfoRow {
+    /// The one that [`MachineClock::row`] made.
+    pub(crate) fn is_clock(&self) -> bool {
+        self.label_en == CLOCK.1
+    }
+}
+
 /// Collected snapshot for the System Info tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SysInfo {
     pub rows: Vec<SysInfoRow>,
+    pub clock: Option<MachineClock>,
     pub disks: DiskStatus,
     pub notes: Vec<String>,
 }
@@ -415,12 +485,14 @@ fn collect_local_base() -> SysInfo {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(unknown);
 
+    let clock = Some(MachineClock::Here);
     let rows = vec![
         SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", host),
         SysInfoRow::new(Section::HostOs, "운영체제", "OS", os_name),
         SysInfoRow::new(Section::HostOs, "커널", "Kernel", kernel),
         SysInfoRow::new(Section::HostOs, "아키텍처", "Architecture", arch),
         SysInfoRow::new(Section::HostOs, "가동 시간", "Uptime", uptime),
+        MachineClock::row(clock, MachineClock::now()),
         SysInfoRow::new(Section::HostOs, "시간대", "Timezone", tz),
         SysInfoRow::new(Section::Cpu, "모델", "Model", cpu_brand),
         SysInfoRow::new(Section::Cpu, "코어", "Cores", cores_text),
@@ -434,6 +506,7 @@ fn collect_local_base() -> SysInfo {
 
     SysInfo {
         rows,
+        clock,
         disks: DiskStatus::Loading,
         notes: Vec::new(),
     }
@@ -506,8 +579,10 @@ pub(crate) fn remote_base_script(os: &RemoteOs) -> String {
             )
         }
     };
+    // (the time last: what is told of it goes on from when the answer is here)
+    let time = "echo '@@hdir:clock'; date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null; ";
     format!(
-        "ORIG_LOCALE=\"${{LC_ALL:-${{LANG:-}}}}\"; {SCRIPT_HEAD}{{ {body}}} | head -c {SYSINFO_OUTPUT_CAP}; true"
+        "ORIG_LOCALE=\"${{LC_ALL:-${{LANG:-}}}}\"; {SCRIPT_HEAD}{{ {body}{time}}} | head -c {SYSINFO_OUTPUT_CAP}; true"
     )
 }
 
@@ -733,12 +808,16 @@ pub fn parse_remote_base(out: &str) -> SysInfo {
     let locale = kv("env", "loc").unwrap_or_else(unknown);
     let tz = kv("env", "tz").unwrap_or_else(unknown);
 
+    let now = MachineClock::now();
+    let clock = first_non_empty("clock").and_then(|s| MachineClock::of_server(&s, now));
+
     let mut rows = vec![
         SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", host),
         SysInfoRow::new(Section::HostOs, "운영체제", "OS", os_name),
         SysInfoRow::new(Section::HostOs, "커널", "Kernel", kernel),
         SysInfoRow::new(Section::HostOs, "아키텍처", "Architecture", arch),
         SysInfoRow::new(Section::HostOs, "가동 시간", "Uptime", uptime),
+        MachineClock::row(clock, now),
         SysInfoRow::new(Section::HostOs, "시간대", "Timezone", tz),
         SysInfoRow::new(Section::Cpu, "모델", "Model", cpu_brand),
         SysInfoRow::new(Section::Cpu, "코어", "Cores", cores_text),
@@ -762,6 +841,7 @@ pub fn parse_remote_base(out: &str) -> SysInfo {
 
     SysInfo {
         rows,
+        clock,
         disks,
         notes: Vec::new(),
     }
@@ -1096,6 +1176,8 @@ u=ops
 sh=/bin/bash
 loc=en_US.UTF-8
 tz=UTC +0000
+@@hdir:clock
+2026-12-30T23:59:58
 ";
         let info = parse_remote_base(out);
         let get = |en: &str| {
@@ -1117,7 +1199,53 @@ tz=UTC +0000
         assert_eq!(get("Shell"), "/bin/bash");
         assert_eq!(get("Locale"), "en_US.UTF-8");
         assert_eq!(get("Timezone"), "UTC +0000");
+        assert!(get("System time").starts_with("2026-12-30 23:59:58 ("));
+        assert!(matches!(info.clock, Some(MachineClock::Ahead(_))));
         assert_eq!(info.disks, DiskStatus::Loading);
+    }
+
+    #[test]
+    fn the_clock_of_a_server_runs_on_from_what_it_said() {
+        use crate::i18n::{Lang, with_lang};
+        // (whatever the clock of this computer says)
+        for now in [1_700_000_000, 0] {
+            let clock = MachineClock::of_server("2026-12-30T23:59:58", now).unwrap();
+            let at = |by| with_lang(Lang::Ko, || clock.text(now + by).unwrap());
+            assert_eq!(at(0), "2026-12-30 23:59:58 (수)");
+            assert_eq!(at(1), "2026-12-30 23:59:59 (수)");
+            assert_eq!(at(2 + 86_400), "2027-01-01 00:00:00 (금)");
+        }
+        let here = with_lang(Lang::En, || MachineClock::Here.text(1_700_000_005)).unwrap();
+        let local = crate::clock::local(1_700_000_005).unwrap();
+        assert!(
+            here.starts_with(&format!("{}:25 (", local.long())),
+            "{here}"
+        );
+        for wrong in [
+            "",
+            "2026-12-30",
+            "2026-13-30T23:59:58",
+            "2026-00-30T23:59:58",
+            "2026-12-32T23:59:58",
+            "2026-12-30T24:59:58",
+            "2026-12-30T23:60:58",
+            "2026-12-30T23:59:61",
+            "2026-12-30T23:59:5",
+            "+026-12-30T23:59:58",
+            "2026-12-30T23:59:58Z",
+            "２026-12-30T23:59",
+        ] {
+            assert_eq!(MachineClock::of_server(wrong, 0), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn this_computer_has_the_time_beside_its_zone() {
+        let info = collect_local_base();
+        let at = |en: &str| info.rows.iter().position(|r| r.label_en == en).unwrap();
+        assert_eq!(at("System time") + 1, at("Timezone"));
+        assert_eq!(info.clock, Some(MachineClock::Here));
+        assert!(info.rows[at("System time")].value.ends_with(')'));
     }
 
     #[test]
@@ -1149,6 +1277,7 @@ tz=UTC +0000
                 .unwrap()
         };
         assert_eq!(get("Hostname"), "test-host");
+        assert_eq!((get("System time"), info.clock), (&*unknown(), None));
         assert!(get("Model") == "알 수 없음" || get("Model") == "not known");
         assert!(get("RAM") == "알 수 없음" || get("RAM") == "not known");
     }
@@ -1357,6 +1486,13 @@ map auto_home 1024 512 512 50% /System/Volumes/Data/home
             .unwrap();
         assert!(
             !host.is_empty() && host != "not known" && host != "알 수 없음",
+            "{info:?}"
+        );
+        // its clock is the one of this computer
+        let now = crate::clock::unix_secs(std::time::SystemTime::now());
+        let ran = |at| info.clock.unwrap().text(at);
+        assert!(
+            (-3..=3).any(|by| ran(now + by) == MachineClock::Here.text(now)),
             "{info:?}"
         );
 

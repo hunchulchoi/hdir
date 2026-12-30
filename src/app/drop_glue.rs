@@ -159,6 +159,9 @@ impl App {
             self.paste_theme(text);
             return true;
         }
+        if self.plugin_form_has_keys() {
+            return self.paste_into_plugin_form(text);
+        }
         if self.wants_paste() {
             return self.shell_paste(text);
         }

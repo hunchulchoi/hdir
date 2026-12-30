@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $w=[PowerShell]::Create().AddScript({
 $i=[Console]::OpenStandardInput()
-try{$i=[IO.FileStream]::new($i.GetType().GetField('_handle',36).GetValue($i),'Read',1,$true)}catch{}
+try{$i=[IO.FileStream]::new($i.GetType().GetField('_handle',36).GetValue($i).DangerousGetHandle(),'Read',$false,1,$true)}catch{}
 try{[void]$i.ReadAsync([byte[]]::new(1),0,1).Wait(40000)}catch{}
 [Diagnostics.Process]::GetCurrentProcess().Kill()})
 [void]$w.BeginInvoke()
@@ -33,6 +33,7 @@ S 'locale' {[Globalization.CultureInfo]::CurrentCulture.Name}
 S 'swap' {$n=$r.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management').GetValue('ExistingPageFiles')
 if("$n"){foreach($p in [Diagnostics.PerformanceCounterCategory]::new('Paging File').ReadCategory()['% usage'].Values){if($p.InstanceName -eq '_Total'){"$($p.RawValue)$t$($p.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}else{"0${t}0${t}0"}}
 if($y.AsyncWaitHandle.WaitOne(5000)){S 'disk' {$x.EndInvoke($y)}}
+S 'clock' {[DateTime]::Now.ToString('s')}
 $o.WriteLine('@@hdir:end')
 $o.Flush()
 [Environment]::Exit(0)

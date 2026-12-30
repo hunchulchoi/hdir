@@ -55,7 +55,7 @@ fn ctrl_k(app: &mut App) {
 const LEFT: &str = "PORT=hush_left\nA=hush_a\n";
 const RIGHT: &str = "PORT=hush_right\n";
 
-fn opened() -> (TempDir, TempDir, App) {
+pub(super) fn opened() -> (TempDir, TempDir, App) {
     let (l, r, mut app) = pair(&[(".env", LEFT)], &[(".env.example", RIGHT)]);
     point(&mut app, ".env", ".env.example");
     ctrl_k(&mut app);

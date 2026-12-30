@@ -24,7 +24,7 @@ fn later(app: &mut App) {
     MS.with(|m| m.set(m.get() + 1000));
 }
 
-fn setup_local_env(files: &[(&str, &str)]) -> (TempDir, App) {
+pub(super) fn setup_local_env(files: &[(&str, &str)]) -> (TempDir, App) {
     let t = tempfile::tempdir().unwrap();
     for &(name, body) in files {
         fs::write(t.path().join(name), body).unwrap();
@@ -36,7 +36,7 @@ fn setup_local_env(files: &[(&str, &str)]) -> (TempDir, App) {
     (t, app)
 }
 
-fn settle_env(app: &mut App) {
+pub(super) fn settle_env(app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         app.tick();

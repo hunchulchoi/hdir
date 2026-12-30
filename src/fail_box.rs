@@ -29,6 +29,9 @@ pub struct Failure {
     pub details: Vec<String>,
     /// Already printed by another report when hdir quits.
     pub said_at_exit: bool,
+    /// What is printed when hdir quits in place of the details: they are for
+    /// the box only.
+    pub printed: Option<Vec<String>>,
     /// The server it is about, for the record.
     pub server: Option<String>,
     /// The item of the box is this command line: the record names only its
@@ -52,6 +55,7 @@ impl Failure {
             note: None,
             details,
             said_at_exit: false,
+            printed: None,
             server: None,
             command: None,
             items: Vec::new(),

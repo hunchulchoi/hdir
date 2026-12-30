@@ -751,6 +751,8 @@ struct ChildState {
     out_taken: std::sync::atomic::AtomicUsize,
     /// Somebody waited for its end (on unix it would stay else).
     waited: std::sync::atomic::AtomicBool,
+    /// Its end was seen by a look that has a limit.
+    reaped: std::sync::atomic::AtomicBool,
 }
 
 /// Reads what a test sends; an empty message is the end of the stream.
@@ -806,7 +808,11 @@ impl StreamHandle for FakeHandle {
     }
     /// The limit is over at once: a test says whether it has ended.
     fn wait_for(&self, _limit: std::time::Duration) -> Option<Option<i32>> {
-        *self.st.ended.lock().unwrap()
+        let ended = *self.st.ended.lock().unwrap();
+        if ended.is_some() {
+            (self.st.reaped).store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        ended
     }
 }
 
@@ -880,6 +886,11 @@ impl FakeChild {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
+    /// Whether somebody has seen that it ended ([`StreamHandle::wait_for`]):
+    /// a real one is a zombie until then.
+    pub fn reaped(&self) -> bool {
+        self.st.reaped.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn killed(&self) -> bool {
         *self.st.killed.lock().unwrap()
     }
@@ -920,6 +931,7 @@ impl FakeStreamCmd {
             killed_cv: Condvar::new(),
             out_taken: std::sync::atomic::AtomicUsize::new(0),
             waited: std::sync::atomic::AtomicBool::new(false),
+            reaped: std::sync::atomic::AtomicBool::new(false),
         });
         self.queue.lock().unwrap().push_back(Stream {
             stdout: Box::new(ChanReader {

@@ -47,6 +47,7 @@ InstallationType=Client\n\
 @@hdir:locale\nko-KR\n\
 @@hdir:swap\n256\t1024\t4096\n\
 @@hdir:disk\nC:\\\t1000\t400\tNTFS\t시스템\nD:\\\t0\t0\t\t\n\
+@@hdir:clock\n2026-12-30T23:41:07\n\
 @@hdir:end\n";
 
 fn session(cmd: &Arc<FakeStreamCmd>) -> Arc<RemoteSession> {
@@ -159,6 +160,7 @@ fn the_system_is_described_from_the_answer() {
         ("Architecture", "AMD64"),
         ("Uptime", &format_uptime(273_900)),
         ("Timezone", "시험 표준시 -0330"),
+        ("System time", "2026-12-30 23:41:07 (수)"),
         ("Model", "Example CPU 100"),
         ("Frequency", "2400 MHz"),
         ("RAM", "6.0G / 8.0G"),
@@ -170,6 +172,10 @@ fn the_system_is_described_from_the_answer() {
         assert_eq!(value(&info, label), want, "{label}");
     }
     assert!(value(&info, "Cores").starts_with('8'));
+    assert!(matches!(
+        info.clock,
+        Some(crate::sysinfo_tab::MachineClock::Ahead(_))
+    ));
     let DiskStatus::Ready(disks) = info.disks else {
         panic!("{:?}", info.disks);
     };
@@ -199,7 +205,14 @@ fn a_part_that_the_server_could_not_say_is_not_known() {
     let info = parse_sys(few.as_bytes()).unwrap();
     assert_eq!(value(&info, "Hostname"), "SRV");
     for label in [
-        "OS", "Kernel", "Uptime", "Timezone", "Cores", "RAM", "Shell",
+        "OS",
+        "Kernel",
+        "Uptime",
+        "System time",
+        "Timezone",
+        "Cores",
+        "RAM",
+        "Shell",
     ] {
         assert_eq!(value(&info, label), unknown(), "{label}");
     }
@@ -343,8 +356,7 @@ fn only(script: &str, allowed: &[&str]) {
 #[test]
 fn the_scripts_only_read_and_fit_into_cmds_line() {
     let own_end = "[diagnostics.process]::getcurrentprocess().kill()";
-    let own_stdin =
-        "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i),'read',1,$true)";
+    let own_stdin = "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i).dangerousgethandle(),'read',$false,1,$true)";
     // a datagram socket that is connected and closed: Windows looks for the
     // way in its own table, and nothing is sent
     let way = "$k=[net.sockets.socket]::new($d.addressfamily,'dgram','udp')\n\
@@ -470,6 +482,35 @@ mod here {
         }
     }
 
+    /// Where the stdin is not as sshd's, no `FileStream` can be made of it. What
+    /// was made of one by then must not close the stdin when it is cleared
+    /// away: the script would take that for the end and answer nothing. Nor may
+    /// the console's stream, which nobody holds once there is a `FileStream`.
+    #[test]
+    fn what_is_cleared_away_leaves_the_stdin_open() {
+        for script in [NET, SYS, crate::monitor_windows::SCRIPT] {
+            let script = script.replace('\r', "");
+            let made = ",1,$true)}catch{}\n";
+            assert_eq!(script.matches(made).count(), 1);
+            let clear = "[GC]::Collect();[GC]::WaitForPendingFinalizers()\n";
+            let read = "try{[void]$i.ReadAsync(";
+            assert!(script.contains(&format!("{made}{read}")));
+            // (once before the read begins, and while it waits)
+            let script = script.replace(made, &format!("{made}{clear}"));
+            let end = script.rfind("$o.WriteLine('@@hdir:end')");
+            let end = end.or_else(|| script.rfind("W '@@hdir:end'")).unwrap();
+            let script = format!("{}{clear}{}", &script[..end], &script[end..]);
+            for sshd in [false, true] {
+                let (out, ended) = run_here(&script, "@@hdir:end", sshd);
+                let said = String::from_utf8_lossy(&out);
+                // (not what it said: the addresses of this computer are in it)
+                let whole = said.trim_end().ends_with("@@hdir:end");
+                assert!(whole, "sshd {sshd}: it ended after {} bytes", out.len());
+                assert!(ended, "sshd {sshd}: it goes on without a stdin");
+            }
+        }
+    }
+
     #[test]
     fn a_script_ends_with_its_stdin_or_when_its_time_is_up() {
         let life = format!(".Wait({})", LIFE.as_millis());
@@ -484,4 +525,34 @@ mod here {
             assert!(ended, "it goes on for ever");
         }
     }
+}
+
+/// Windows' sshd ends a session two seconds after its program has: an answer
+/// that is here as a whole is not held up by that, nor is the clock in it.
+#[test]
+fn an_answer_that_is_whole_does_not_wait_for_the_end_of_the_session() {
+    let cmd = FakeStreamCmd::new();
+    let (session, looks, readers) = (session(&cmd), Looks::default(), Arc::default());
+    let mut sys = sys_source(&session, &looks, &readers);
+    let (most, rest) = SYS_ANSWER.split_at(SYS_ANSWER.len() - "end\n".len());
+    // (on a busy computer one of them may be late for another reason)
+    let quick = (0..5).any(|_| {
+        let child = cmd.child();
+        // as the connection that several sessions share does
+        child.hold_stderr();
+        child.stdout(most.as_bytes());
+        let got = sys();
+        assert!(got.recv_timeout(Duration::from_millis(150)).is_err());
+        let begun = std::time::Instant::now();
+        child.stdout(rest.replace('\n', "\r\n").as_bytes());
+        let SysInfoMsg::Base(Ok(info)) = got.recv_timeout(LONG).unwrap() else {
+            panic!("no answer");
+        };
+        assert_eq!(value(&info, "User"), "demo");
+        child.wait_killed();
+        let quick = begun.elapsed() < Duration::from_secs(1);
+        assert!(child.reaped(), "a killed ssh is left as a zombie");
+        quick
+    });
+    assert!(quick);
 }
