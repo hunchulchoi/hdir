@@ -84,8 +84,7 @@ fn the_script_only_reads() {
     let s = SCRIPT.to_lowercase();
     assert_eq!(s.matches(own_end).count(), 1);
     // (its own stdin, to see it end)
-    let own_stdin =
-        "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i),'read',1,$true)";
+    let own_stdin = "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i).dangerousgethandle(),'read',$false,1,$true)";
     assert_eq!(s.matches(own_stdin).count(), 1);
     let s = s.replace(own_end, "").replace(own_stdin, "");
     for bad in [
@@ -342,7 +341,7 @@ fn the_script_reads_its_stdin_without_waiting_in_the_read() {
         LIFE.as_millis()
     );
     assert_eq!(SCRIPT.matches(&wait).count(), 1);
-    assert_eq!(SCRIPT.matches("'Read',1,$true)").count(), 1);
+    assert_eq!(SCRIPT.matches("'Read',$false,1,$true)").count(), 1);
     assert!(!SCRIPT.contains(".Read("));
     assert!(RENEW + FIRST_TIMEOUT < LIFE);
 }

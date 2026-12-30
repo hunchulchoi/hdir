@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $w=[PowerShell]::Create().AddScript({
 $i=[Console]::OpenStandardInput()
-try{$i=[IO.FileStream]::new($i.GetType().GetField('_handle',36).GetValue($i),'Read',1,$true)}catch{}
+try{$i=[IO.FileStream]::new($i.GetType().GetField('_handle',36).GetValue($i).DangerousGetHandle(),'Read',$false,1,$true)}catch{}
 try{[void]$i.ReadAsync([byte[]]::new(1),0,1).Wait(40000)}catch{}
 [Diagnostics.Process]::GetCurrentProcess().Kill()})
 [void]$w.BeginInvoke()

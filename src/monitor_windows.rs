@@ -26,7 +26,10 @@ use crate::session::{RemoteSession, Stream, StreamHandle};
 /// It ends when its stdin does. The pipe that sshd on Windows gives is an
 /// overlapped one, on which a plain read that has to wait never comes back:
 /// so `FileStream` reads it as such, and where the handle is a plain one the
-/// console's own stream does. It ends by itself after [`LIFE`] in any case.
+/// console's own stream does. (With a `SafeFileHandle` of its own: .NET closes
+/// that of a stream it could not make when it clears it away, and the script
+/// would take it for the end of its stdin.) It ends by itself after [`LIFE`] in
+/// any case.
 pub(crate) const SCRIPT: &str = include_str!("monitor_windows.ps1");
 
 /// The line that ends a sample.

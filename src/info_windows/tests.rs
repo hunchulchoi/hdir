@@ -343,8 +343,7 @@ fn only(script: &str, allowed: &[&str]) {
 #[test]
 fn the_scripts_only_read_and_fit_into_cmds_line() {
     let own_end = "[diagnostics.process]::getcurrentprocess().kill()";
-    let own_stdin =
-        "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i),'read',1,$true)";
+    let own_stdin = "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i).dangerousgethandle(),'read',$false,1,$true)";
     // a datagram socket that is connected and closed: Windows looks for the
     // way in its own table, and nothing is sent
     let way = "$k=[net.sockets.socket]::new($d.addressfamily,'dgram','udp')\n\
@@ -467,6 +466,26 @@ mod here {
                 .output()
                 .unwrap();
             assert_eq!(out.status.code(), Some(crate::monitor_windows::LIMITED));
+        }
+    }
+
+    /// Where the stdin is not as sshd's, no `FileStream` can be made of it. What
+    /// was made of one by then must not close the stdin when it is cleared
+    /// away: the script would take that for the end and answer nothing.
+    #[test]
+    fn a_stream_that_could_not_be_made_leaves_the_stdin_open() {
+        for script in [NET, SYS, crate::monitor_windows::SCRIPT] {
+            let script = script.replace('\r', "");
+            let made = ",1,$true)}catch{}\n";
+            assert_eq!(script.matches(made).count(), 1);
+            let clear = "[GC]::Collect();[GC]::WaitForPendingFinalizers()\n";
+            let script = script.replace(made, &format!("{made}{clear}"));
+            let (out, ended) = run_here(&script, "@@hdir:end", false);
+            let said = String::from_utf8_lossy(&out);
+            // (not what it said: the addresses of this computer are in it)
+            let whole = said.trim_end().ends_with("@@hdir:end");
+            assert!(whole, "it ended after {} bytes", out.len());
+            assert!(ended, "it goes on without a stdin");
         }
     }
 
