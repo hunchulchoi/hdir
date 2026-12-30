@@ -90,7 +90,8 @@ def main(path, version, url, sha256, *files):
     only(r"\s*bottle do.*", 0)
     lines[only(r'  url "[^"]*"')] = f'  url "{url}"'
     lines[only(r'  sha256 "[^"]*"')] = f'  sha256 "{sha256}"'
-    after = only(r"  license .*") + 1
+    # (one that goes on in the next line is not known here)
+    after = only(r"  license .*[^\[({,]") + 1
     lines[after:after] = bottles(file.removesuffix(".rb"), version, files)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))

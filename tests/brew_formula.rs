@@ -37,6 +37,9 @@ struct Files {
 fn no_python() -> bool {
     let none = Command::new("python3").arg("--version").output().is_err();
     assert!(!none || std::env::var_os("GITHUB_ACTIONS").is_none());
+    if none {
+        eprintln!("skipped: no python3");
+    }
     none
 }
 
@@ -173,6 +176,10 @@ fn what_does_not_belong_together_is_refused() {
         FORMULA.replace("  license", "  sha256 \"2\"\n  license"),
         FORMULA.replace("  sha256 ", "  sha512 "),
         FORMULA.replace("  license \"MIT\"\n", ""),
+        FORMULA.replace(
+            "license \"MIT\"\n",
+            "license all_of: [\n    \"MIT\",\n  ]\n",
+        ),
     ] {
         let f = Files::new(&other);
         f.refuses(&f.run("1.2.3", URL, SUM, &[]), "hdir.rb");
@@ -180,9 +187,9 @@ fn what_does_not_belong_together_is_refused() {
     }
 }
 
-/// Only the block itself goes, also one that was written by hand.
+/// It is not taken away together with what follows it.
 #[test]
-fn what_follows_the_old_bottles_stays() {
+fn a_block_of_another_shape_is_refused() {
     if no_python() {
         return;
     }
