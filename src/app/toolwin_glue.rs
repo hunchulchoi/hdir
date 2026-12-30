@@ -25,6 +25,7 @@ impl App {
         self.services = None;
         self.monitor = None;
         self.plugin = None;
+        self.tool_session = None;
         let end = by.min(Instant::now() + self.reader_stop);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
@@ -159,6 +160,10 @@ impl App {
             Kind::Plugin => self.plugin = None,
         }
         self.window_jump = None;
+        // (it would keep the connection to the server)
+        if self.tool_open().is_none() {
+            self.tool_session = None;
+        }
     }
 
     /// The window of `kind` was asked to close. Esc in full screen goes back
@@ -174,9 +179,16 @@ impl App {
         self.close_tool(kind);
     }
 
+    /// The window of `kind` has just been opened for `session` (if remote).
+    pub(super) fn tool_opened_for(&mut self, kind: Kind, session: Option<Arc<RemoteSession>>) {
+        self.tool_opened(kind);
+        self.tool_session = session;
+    }
+
     /// The window of `kind` has just been opened: it has the keys, in the size
     /// it was left in.
     pub(super) fn tool_opened(&mut self, kind: Kind) {
+        self.tool_session = None;
         self.tool_away = false;
         self.tool_at = self.tool_place();
         let full = self.tool_sizes.full(kind);
@@ -741,11 +753,12 @@ impl App {
         crate::dialog::clear_place(frame, area);
         ui::cover_side(self.mode, frame.area(), self.active);
         self.render_tool(frame, area, kind, &hint);
+        let side_theme = self.tool_theme(kind);
         if !has_keys {
-            toolwin::quiet_frame(frame.buffer_mut(), area, &self.theme);
+            toolwin::quiet_frame(frame.buffer_mut(), area, &side_theme);
         }
         let name = self.tool_name(kind);
-        ui::draw_side_path(frame, self.mode, self.active, &name, "", &self.theme);
+        ui::draw_side_path(frame, self.mode, self.active, &name, "", &side_theme);
     }
 
     pub(super) fn draw_tool_window(
@@ -783,7 +796,8 @@ impl App {
             self.draw_setting_win(frame, area, hint);
             return;
         }
-        let theme = &self.theme;
+        let resolved = self.tool_theme(kind);
+        let theme = &resolved;
         match kind {
             Kind::DiskUsage => {
                 if let Some(p) = self.du.as_mut() {

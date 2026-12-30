@@ -266,6 +266,9 @@ pub(super) struct PinnedScope {
     /// `(server_name, host, port)` when `scope` is Remote, so reconnecting to
     /// the same server rebinds the pin cleanly.
     remote_id: Option<(String, String, Option<u16>)>,
+    /// Last resolved theme of a pinned remote wiki, kept as a `Theme` (not an
+    /// `Arc<RemoteSession>`) so the colour stays if the server disconnects.
+    pub(super) theme: Option<crate::theme::Theme>,
 }
 
 #[cfg(test)]
@@ -275,6 +278,7 @@ impl PinnedScope {
             scope,
             label,
             remote_id: None,
+            theme: None,
         }
     }
 }
@@ -1720,12 +1724,48 @@ impl App {
         (default_label, body)
     }
 
+    /// Theme for the wiki window: pinned pages follow their pinned server's
+    /// live theme, falling back to the last saved `Theme` (never holding a
+    /// session) when the server is no longer live; unpinned pages follow the
+    /// active panel's scope.
+    pub(super) fn wiki_displayed_theme(&self) -> crate::theme::Theme {
+        if self
+            .wiki_win
+            .as_ref()
+            .and_then(|p| p.pinned.as_ref())
+            .is_some()
+            && let Some(pin_info) = self.wiki.pinned_scope.as_ref()
+        {
+            return match &pin_info.scope {
+                WikiScopeKey::Local(_) => self.theme.clone(),
+                WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(pin_info) {
+                    PinRemoteState::Live(_, sess) => self.theme_for_session(&sess),
+                    _ => pin_info.theme.clone().unwrap_or_else(|| self.theme.clone()),
+                },
+            };
+        }
+        match self.panels[self.active].location.session() {
+            Some(sess) => self.theme_for_session(sess),
+            None => self.theme.clone(),
+        }
+    }
+
     pub(super) fn draw_wiki(&mut self, frame: &mut Frame, area: ratatui::layout::Rect, hint: &str) {
         self.sync_wiki_toc();
         let (scope_label, body) = self.wiki_body_state();
         let now = (self.mono)();
         let focused = self.wiki_takes_keys();
-        let theme = self.theme.clone();
+        // A pinned page keeps the theme for when its server is not connected any
+        // more; not what stands in for it while the server's own is being read.
+        // (asked before the theme is made: the reading may end in between)
+        let settled = (self.wiki.pinned_scope.as_ref()).is_some_and(|pin| {
+            matches!(self.resolve_pinned_remote(pin),
+                PinRemoteState::Live(_, sess) if !self.awaiting_server_home(&sess))
+        });
+        let theme = self.tool_theme(crate::toolwin::Kind::Wiki);
+        if let Some(pin) = self.wiki.pinned_scope.as_mut().filter(|_| settled) {
+            pin.theme = Some(theme.clone());
+        }
         let wanted = if let Some(pane) = self.wiki_win.as_mut() {
             pane.scope_label = crate::dialog::clean(&scope_label);
             pane.draw(frame, area, &body, &theme, now, focused, hint);
@@ -1875,6 +1915,8 @@ impl App {
                         scope: scope.clone(),
                         label,
                         remote_id,
+                        // (drawing it finds out)
+                        theme: None,
                     });
                     let key = (scope.clone(), entry.rel_file.clone());
                     self.wiki.failed.remove(&key);

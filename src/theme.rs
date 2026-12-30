@@ -1689,12 +1689,49 @@ mod tests {
                 let sel = contrast(t.selected, t.bg).unwrap();
                 let cur = contrast(t.cursor_fg, t.cursor_bg).unwrap();
                 let err = contrast(t.error, t.bg).unwrap();
+                let err_prev = contrast(t.error, t.preview_bg).unwrap();
+                let sel_prev = contrast(t.selected, t.preview_bg).unwrap();
+                let danger = contrast(t.danger_fg, t.danger_bg).unwrap();
                 assert!(sel >= 3.0, "{os:?} tc={truecolor} selected on bg: {sel:.2}");
                 assert!(
                     cur >= 3.0,
                     "{os:?} tc={truecolor} cursor_fg on cursor_bg: {cur:.2}"
                 );
                 assert!(err >= 3.0, "{os:?} tc={truecolor} error on bg: {err:.2}");
+                assert!(
+                    err_prev >= 3.0,
+                    "{os:?} tc={truecolor} error on preview_bg: {err_prev:.2}"
+                );
+                assert!(
+                    sel_prev >= 3.0,
+                    "{os:?} tc={truecolor} selected on preview_bg: {sel_prev:.2}"
+                );
+                assert!(
+                    danger >= 3.0,
+                    "{os:?} tc={truecolor} danger_fg on danger_bg: {danger:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_builtin_has_readable_log_warn_and_error_colors_in_rgb_and_256() {
+        use crate::compare_view::contrast;
+        use crate::logcolor::{Colours, Part};
+        for name in builtin_names() {
+            let base = builtin(name).unwrap();
+            for (tag, t) in [("rgb", base.clone()), ("256", base.to_256())] {
+                for bg in [t.bg, t.preview_bg] {
+                    let c = Colours::new(&t, bg);
+                    for part in [Part::Warn, Part::Error] {
+                        let fg = c.style(part).fg.unwrap();
+                        let ratio = contrast(fg, bg).unwrap();
+                        assert!(
+                            ratio >= 3.0,
+                            "{name} ({tag}) log {part:?} contrast {ratio:.2}"
+                        );
+                    }
+                }
             }
         }
     }
