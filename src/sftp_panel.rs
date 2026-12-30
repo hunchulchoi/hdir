@@ -348,6 +348,37 @@ fn on_conn<T>(
     }
 }
 
+/// Run `f` with a flag that is raised once `limit` is over or `cancel` is
+/// raised. (Without a thread for it each request still has its own limit.)
+pub(crate) fn within<T>(
+    limit: Duration,
+    cancel: &AtomicBool,
+    f: impl FnOnce(&AtomicBool) -> T,
+) -> T {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let over = AtomicBool::new(false);
+    let until = Instant::now() + limit;
+    std::thread::scope(|scope| {
+        let (_going, ended) = channel::<()>();
+        let watch = std::thread::Builder::new().name("hdir-sftp-limit".into());
+        let _ = watch.spawn_scoped(scope, || {
+            let ended = ended;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                let wait = left.min(Duration::from_millis(50));
+                if ended.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                if left.is_zero() || cancel.load(Ordering::SeqCst) {
+                    over.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+        f(&over)
+    })
+}
+
 /// Where the bytes of a file go.
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8]) -> std::io::Result<()>;
@@ -379,7 +410,8 @@ pub(crate) struct Reading<'a> {
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
-            let _ = self.sftp.close(h, &AtomicBool::new(false));
+            // (not waited for: the server may be the reason to leave)
+            self.sftp.close_later(h);
         }
     }
 }
