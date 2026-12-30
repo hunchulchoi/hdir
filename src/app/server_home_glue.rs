@@ -70,15 +70,31 @@ impl App {
         {
             return false;
         }
-        let session = Arc::clone(session);
+        if !session.start_server_home_read() {
+            return false;
+        }
+        let session_bg = Arc::clone(session);
         // (without a thread the panel is as it was before)
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("hdir-server-home".into())
-            .spawn(move || match server_home::read(&session) {
-                Ok(home) => session.keep_server_home(home),
-                Err(why) => session.no_server_home(why),
+            .spawn(move || {
+                struct ReadGuard(Arc<RemoteSession>);
+                impl Drop for ReadGuard {
+                    fn drop(&mut self) {
+                        self.0.finish_server_home_read();
+                    }
+                }
+                let _guard = ReadGuard(Arc::clone(&session_bg));
+                match server_home::read(&session_bg) {
+                    Ok(home) => session_bg.keep_server_home(home),
+                    Err(why) => session_bg.no_server_home(why),
+                }
             })
-            .is_ok()
+            .is_ok();
+        if !spawned {
+            session.finish_server_home_read();
+        }
+        spawned
     }
 
     /// What hdir has on the server that panel `idx` shows.

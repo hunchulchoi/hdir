@@ -56,7 +56,7 @@
 
 **색**: `ui.host_fg`, `ui.host_bg`. `red`, `#AA0000`, 0~255. 읽는 쪽의 `parse_color`로 확인한다.
 
-**보기만**: 명령을 정하는 `ide` `terminal` `panel_shell` `monitor.*` `docker.command`와, 표인 `keys` `assoc` `preview` `programs` `servers` `columns` `rsync.exclude`, 폴더인 `wiki_dir`. 창에서 명령을 바꿀 수 있으면 잘못 누른 키가 나중에 도는 명령을 바꾼다. 적힌 글에는 비밀번호가 있을 수 있어 보이지 않고, `정해 둠`이나 개수만 보인다.
+**보기만**: 명령을 정하는 `ide` `terminal` `panel_shell` `monitor.*` `docker.command`와, 표인 `theme.remote` `keys` `assoc` `preview` `programs` `servers` `columns` `rsync.exclude`, 폴더인 `wiki_dir`. 창에서 명령을 바꿀 수 있으면 잘못 누른 키가 나중에 도는 명령을 바꾼다. 적힌 글에는 비밀번호가 있을 수 있어 보이지 않고, `정해 둠`이나 개수만 보인다.
 
 ## 3. 목록과 읽는 쪽이 어긋나지 않게
 
