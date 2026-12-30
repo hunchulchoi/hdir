@@ -184,6 +184,10 @@ pub fn config_dir_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<P
     }
 }
 
+/// Where that is on Windows, seen from the home folder: for a server, whose
+/// `%APPDATA%` is not known here.
+pub const WINDOWS_CONFIG_BELOW_HOME: &str = "AppData/Roaming/hdir";
+
 /// The real config directory: `%APPDATA%\hdir` on Windows, else see [`config_dir_from`].
 pub fn default_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -2409,6 +2413,20 @@ mod tests {
         write("servers = [\n  { host = \"a\" },\n  { host = \"b\" },\n]\n");
         let (c, _) = load_config(Some(d.path()));
         assert_eq!(c.servers.iter().map(|s| s.line).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_windows_server_is_looked_at_where_hdir_on_windows_keeps_its_files() {
+        let home = dirs::home_dir().unwrap();
+        // (it may have been moved on this computer)
+        if !dirs::config_dir().unwrap().starts_with(&home) {
+            return;
+        }
+        assert_eq!(
+            default_config_dir().unwrap(),
+            home.join(WINDOWS_CONFIG_BELOW_HOME.replace('/', "\\"))
+        );
     }
 
     #[test]

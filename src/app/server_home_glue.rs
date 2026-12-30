@@ -64,8 +64,6 @@ impl App {
     pub(super) fn read_server_home(&self, session: &Arc<RemoteSession>) -> bool {
         if !self.reads_server_home
             || !self.settings.server_config
-            // (it has no `sh` to answer)
-            || session.is_sftp()
             || session.server_home().is_some()
         {
             return false;
@@ -118,8 +116,7 @@ impl App {
             let Some(session) = self.panels[idx].location.session().filter(|_| seen) else {
                 continue;
             };
-            // a login that may run no commands is no fault to be told at
-            // every connection: it is only written down
+            // no fault to be told at every connection: it is only written down
             if let Some(why) = session.take_server_home_failure() {
                 let title = t(
                     "서버의 hdir 설정을 읽지 못함",

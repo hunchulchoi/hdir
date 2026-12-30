@@ -340,26 +340,60 @@ fn sftp_connect_message_says_files_only() {
     );
 }
 
-/// Such a server cannot be asked for its hdir settings (HDIR-500): that is no
-/// failure to be written down at every connection.
+/// The hdir settings of such a server are read over the same connection
+/// (HDIR-543), and its favorites open in its panel.
 #[test]
-fn sftp_server_is_not_asked_for_its_hdir_settings() {
+fn sftp_server_shows_its_own_favorites_and_theme() {
     let (_t, mut app) = fixture();
     let cfg = tempfile::tempdir().unwrap();
     app.config_dir = Some(cfg.path().to_path_buf());
     app.reads_server_home = true;
     let cmd = FakeCmd::new(|_| ok(""));
-    let session = sftp_session(cmd.clone(), &server_fs());
-    assert!(!app.read_server_home(&session), "nothing was started");
+    let at = "/C:/Users/me/AppData/Roaming/hdir";
+    let file = |text: &str| Node::File(text.as_bytes().to_vec());
+    let fs = FakeFs::new(
+        "/C:/Users/me",
+        &[
+            ("/C:/work/a.txt", file("x")),
+            (
+                &format!("{at}/favorites.toml"),
+                file("[[entries]]\npath = 'C:\\work'\n"),
+            ),
+            (
+                &format!("{at}/config.toml"),
+                file("[theme]\nclassic = \"nord\"\ndev = \"nord\"\n"),
+            ),
+        ],
+    );
+    let session = sftp_session(cmd.clone(), &fs);
     app.attach_remote(
         0,
         crate::session::Established {
             session: session.clone(),
-            start: "/srv".into(),
+            start: "/C:/Users/me".into(),
         },
     );
-    app.tick();
-    assert!(session.server_home().is_none() && started(&cmd).is_empty());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !app.server_home_seen[0] {
+        assert!(Instant::now() < deadline, "not read");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("즐겨찾기 1") && status.contains("nord"),
+        "{status}"
+    );
+    press(&mut app, KeyCode::F(11));
+    let items = app.menu.as_ref().unwrap().menu.items.clone();
+    assert_eq!(items[0], "1 /C:/work");
+    press(&mut app, KeyCode::Char('1'));
+    while app.panels[0].cwd != Path::new("/C:/work") {
+        assert!(Instant::now() < deadline, "not gone to: {:?}", app.status);
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(started(&cmd).is_empty(), "no command");
     assert!(app.flush_failure_log(Duration::from_secs(60)));
     assert!(crate::failure_log::read(cfg.path()).is_empty());
 }
