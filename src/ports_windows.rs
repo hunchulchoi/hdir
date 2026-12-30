@@ -86,6 +86,22 @@ fn run(
     }
 }
 
+/// [`run`] for a script that only reads.
+pub(crate) fn look(
+    session: &Arc<RemoteSession>,
+    script: &str,
+    closed: &AtomicBool,
+) -> Result<CmdOutput, String> {
+    let begun = Instant::now();
+    run(session, script, closed, LIST_TIMEOUT).map_err(|why| {
+        // (it says that something may have been done)
+        match begun.elapsed() < LIST_TIMEOUT {
+            true => why,
+            false => crate::session::timeout_msg().into(),
+        }
+    })
+}
+
 // ------------------------------------------------------------------ lists
 
 /// What the script for the ports printed: the text of `netstat` and the
@@ -184,14 +200,7 @@ fn source(
         let alive = Arc::clone(&readers);
         std::thread::spawn(move || {
             let _alive = alive;
-            let begun = Instant::now();
-            let got = run(&session, PORTS, &closed, LIST_TIMEOUT).map_err(|why| {
-                // (it says that something may have been done)
-                match begun.elapsed() < LIST_TIMEOUT {
-                    true => why,
-                    false => crate::session::timeout_msg().into(),
-                }
-            });
+            let got = look(&session, PORTS, &closed);
             let snap = match got.and_then(|out| parse_list(&out.stdout)) {
                 Ok((netstat, new)) => {
                     let snap = rows(&netstat, &new);

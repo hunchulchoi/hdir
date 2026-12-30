@@ -100,6 +100,9 @@ pub struct MonitorPane {
     /// The last sample was an error and the data on screen is the one
     /// before it.
     stale_error: Option<String>,
+    /// What the network and system tabs ask a Windows server ends when the
+    /// tab is left.
+    looks: Option<crate::info_windows::Looks>,
     /// Closing the pane tells a server's running commands to stop.
     _guard: Option<monitor_remote::CloseGuard>,
 }
@@ -193,14 +196,14 @@ impl MonitorPane {
         pane
     }
 
-    /// The monitor of a Windows server; only the network tab is missing.
+    /// The monitor of a Windows server.
     fn open_windows(
         session: &Arc<RemoteSession>,
         tab: Tab,
         every: Duration,
         readers: &Arc<()>,
     ) -> Self {
-        use crate::monitor_windows::{WindowsSampler, not_yet_msg};
+        use crate::monitor_windows::WindowsSampler;
         use crate::ports_windows::{SharedList, WindowsOps, conns_source, ports_source};
         let guard = monitor_remote::CloseGuard::new();
         // each tab ends what its own list shows
@@ -221,16 +224,9 @@ impl MonitorPane {
             conns_source(session, guard.flag(), readers, &lists[2]),
             &lists[2],
         );
-        let net = NetPane::new(Box::new(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let _ = tx.send(Err(not_yet_msg().into()));
-            rx
-        }));
-        let sysinfo = SysInfoPane::new(Box::new(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let _ = tx.send(sysinfo_tab::SysInfoMsg::Base(Err(not_yet_msg().into())));
-            rx
-        }));
+        let looks = crate::info_windows::Looks::default();
+        let net = NetPane::new(crate::info_windows::net_source(session, &looks, readers));
+        let sysinfo = SysInfoPane::new(crate::info_windows::sys_source(session, &looks, readers));
         let mut pane = Self::with_parts(worker, ports, tab)
             .with_conns(conns)
             .with_net(net)
@@ -238,6 +234,7 @@ impl MonitorPane {
         pane.host = Some(session.name.clone());
         pane.proc_ops = Some(Arc::new(ops));
         pane._guard = Some(guard);
+        pane.looks = Some(looks);
         pane
     }
 
@@ -268,6 +265,7 @@ impl MonitorPane {
             host: None,
             proc_ops: None,
             stale_error: None,
+            looks: None,
             _guard: None,
         };
         pane.enter_tab();
@@ -418,6 +416,11 @@ impl MonitorPane {
 
     fn step_tab(&mut self, by: isize) {
         self.net.close_box();
+        if let Some(looks) = &self.looks {
+            looks.stop();
+            self.net.forget();
+            self.sysinfo.forget();
+        }
         self.tab = self.tab.step(by);
         self.enter_tab();
     }
@@ -2638,7 +2641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_server_shows_its_processes_and_ports_but_no_network() {
+    fn a_windows_server_shows_every_tab_and_is_asked_only_for_the_one_on_screen() {
         use crate::sftp_fake::{FakeFs, Node};
         let cmd = crate::testutil::FakeStreamCmd::new();
         let child = cmd.child();
@@ -2673,20 +2676,63 @@ mod tests {
         }
         let shown = draw(&mut pane, 78, 20);
         assert!(shown.contains("8080") && shown.contains("web"), "{shown}");
-        pane.tab = Tab::Network;
-        pane.enter_tab();
-        pane.tick();
-        let start: String = crate::monitor_windows::not_yet_msg()
-            .chars()
-            .take(12)
-            .collect();
-        for tab in &Tab::ALL[4..] {
-            pane.tab = *tab;
-            pane.enter_tab();
+
+        // the monitor, the ports, and now one more for each tab entered
+        use crate::info_windows::tests::{NET_ANSWER, SYS_ANSWER};
+        let asked = |n: usize| {
+            while cmd.argvs.lock().unwrap().len() < n {
+                assert!(std::time::Instant::now() < deadline, "not asked");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(cmd.argvs.lock().unwrap().len(), n);
+        };
+        asked(2);
+        let _conns = cmd.child();
+        pane.step_tab(1);
+        asked(3);
+        let left = cmd.child();
+        pane.step_tab(1);
+        asked(4);
+        assert!(pane.tab == Tab::Network && pane.net.loading());
+        // left before it answered: what runs on the server ends
+        let system = cmd.child();
+        pane.step_tab(1);
+        left.wait_killed();
+        asked(5);
+        assert!(pane.tab == Tab::SystemInfo && !pane.net.loading());
+        system.stdout(SYS_ANSWER.as_bytes());
+        system.end(Some(0));
+        let again = cmd.child();
+        while pane.sysinfo.loading() {
+            assert!(std::time::Instant::now() < deadline, "no system");
             pane.tick();
-            let shown = draw(&mut pane, 78, 20);
-            assert!(shown.contains(&start), "{tab:?}: {shown}");
+            std::thread::sleep(Duration::from_millis(2));
         }
+        let shown = draw(&mut pane, 78, 40);
+        for part in ["SRV-DEMO", "Windows 11 Pro", "NTFS"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        // and back: it is asked again
+        pane.step_tab(-1);
+        asked(6);
+        again.stdout(NET_ANSWER.as_bytes());
+        again.end(Some(0));
+        while pane.net.loading() {
+            assert!(std::time::Instant::now() < deadline, "no network");
+            pane.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (w, h) in [(80, 24), (60, 20), (40, 12)] {
+            let shown = draw(&mut pane, w, h);
+            assert!(shown.contains("이더넷") && shown.contains("VPN"), "{shown}");
+        }
+        assert!(draw(&mut pane, 80, 24).contains("192.0.2.23/24"));
+        // the window closes while one runs
+        let last = cmd.child();
+        pane.net.refresh();
+        asked(7);
+        drop(pane);
+        last.wait_killed();
     }
 
     // ---- system info tab (HDIR-539)

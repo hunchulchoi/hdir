@@ -119,7 +119,7 @@ impl Iface {
         self.v4.iter().chain(&self.v6)
     }
 
-    fn add(&mut self, addr: Addr) {
+    pub(crate) fn add(&mut self, addr: Addr) {
         let list = if addr.ip.is_ipv4() {
             &mut self.v4
         } else {
@@ -190,7 +190,7 @@ pub fn remote_cmd() -> Vec<u8> {
     cmd
 }
 
-fn mac_of(s: &str) -> Option<String> {
+pub(crate) fn mac_of(s: &str) -> Option<String> {
     let parts: Vec<&str> = s.split([':', '-']).collect();
     if parts.len() != 6 {
         return None;
@@ -220,7 +220,7 @@ pub fn mac_text(bytes: &[u8]) -> Option<String> {
 }
 
 /// `a`, `a/24`, `a%en0`, `a%en0/64`.
-fn addr_of(s: &str) -> Option<Addr> {
+pub(crate) fn addr_of(s: &str) -> Option<Addr> {
     let (s, prefix) = match s.split_once('/') {
         Some((a, p)) => (a, p.parse::<u8>().ok()),
         None => (s, None),
@@ -862,6 +862,19 @@ pub struct Adapter {
     pub index4: u32,
     pub index6: u32,
     pub dns: Vec<Addr>,
+}
+
+/// What an adapter of Windows is, by the `IfType` it says.
+pub fn windows_kind(if_type: u32) -> Kind {
+    match if_type {
+        6 => Kind::Ethernet,
+        71 => Kind::Wifi,
+        24 => Kind::Loopback,
+        // a tunnel, PPP
+        131 | 23 => Kind::Tunnel,
+        53 => Kind::Virtual,
+        _ => Kind::Other,
+    }
 }
 
 /// The index of the adapter a route goes by, and its router.

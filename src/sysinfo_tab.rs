@@ -144,7 +144,7 @@ pub(crate) fn clean_value(raw: &str) -> String {
 }
 
 /// Clean a mount path while preserving consecutive internal spaces.
-fn clean_mount(raw: &str) -> String {
+pub(crate) fn clean_mount(raw: &str) -> String {
     let cleaned = sanitize(raw);
     let trimmed = cleaned.trim_end_matches(['\r', '\n']);
     let mut out = String::new();
@@ -158,7 +158,7 @@ fn clean_mount(raw: &str) -> String {
     out
 }
 
-fn unknown() -> String {
+pub(crate) fn unknown() -> String {
     t("알 수 없음", "not known").to_string()
 }
 

@@ -551,7 +551,7 @@ fn windows_powershell_ends_with_the_stdin_of_sshd_or_when_its_time_is_up() {
 
 /// A stdin as sshd on Windows makes it, and the end that closes it.
 #[cfg(windows)]
-fn overlapped() -> (std::os::windows::io::OwnedHandle, std::fs::File) {
+pub(crate) fn overlapped() -> (std::os::windows::io::OwnedHandle, std::fs::File) {
     use std::os::windows::{fs::OpenOptionsExt, io::FromRawHandle};
     use std::sync::atomic::AtomicU32;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -588,7 +588,7 @@ fn overlapped() -> (std::os::windows::io::OwnedHandle, std::fs::File) {
 /// Run `script` until it says the line `until`, then close its stdin: what it
 /// said, and whether it ended. `sshd`: the stdin is a pipe as sshd's.
 #[cfg(windows)]
-fn run_here(script: &str, until: &str, sshd: bool) -> (Vec<u8>, bool) {
+pub(crate) fn run_here(script: &str, until: &str, sshd: bool) -> (Vec<u8>, bool) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let command = encoded(script);
