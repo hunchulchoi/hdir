@@ -185,7 +185,7 @@ mod tests {
                 "favorites.toml",
                 "[[entries]]\npath = 'C:\\일감'\nlabel = \"일\"\n[[entries]]\npath = '~\\x'\n\
                  [[entries]]\npath = '\\\\nas\\share'\n[[entries]]\npath = \"me@other:/x\"\n\
-                 [[entries]]\npath = \"//nas/share\"\n[[entries]]\npath = \"/foo\"\n\
+                 [[entries]]\npath = \"//nas/other\"\n[[entries]]\npath = \"/foo\"\n\
                  [[entries]]\npath = 'C:/a\\b'\n[[entries]]\npath = \"/D:/x/\"\n",
             ),
             (
@@ -216,7 +216,7 @@ mod tests {
                 ("/C:/Users/me/x", true),
                 ("\\\\nas\\share", false),
                 ("me@other:/x", false),
-                ("\\\\nas\\share", false),
+                ("\\\\nas\\other", false),
                 ("\\foo", false),
                 ("/C:/a/b", true),
                 ("/D:/x", true)
@@ -292,13 +292,18 @@ mod tests {
     fn no_more_theme_files_are_read_than_from_another_server() {
         let mut files = vec![(
             "config.toml".to_string(),
-            "[theme]\nclassic = \"t39\"\ndev = \"t40\"\n",
+            "[theme]\nclassic = \"t02\"\ndev = \"t59\"\n",
         )];
         files.extend((0..60).map(|n| (format!("themes/t{n:02}.toml"), "base = \"dark\"\n")));
         let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), *t)).collect();
-        let home = read_from(&windows(&files), LIMIT).unwrap();
-        assert_eq!(home.theme(Mode::Classic).unwrap().name, "t39");
-        assert!(home.theme(Mode::Dev).is_none(), "the 41st file");
+        let fs = windows(&files);
+        let home = read_from(&fs, LIMIT).unwrap();
+        // the themes that are named are among them
+        assert_eq!(home.theme(Mode::Classic).unwrap().name, "t02");
+        assert_eq!(home.theme(Mode::Dev).unwrap().name, "t59");
+        let tree = fs.tree.lock().unwrap();
+        let opened = |(kind, at): &&(u8, String)| *kind == 3 && at.contains("/themes/");
+        assert_eq!(tree.log.iter().filter(opened).count(), 40);
     }
 
     /// A slow line loses the themes, not the favorites that were read before.
