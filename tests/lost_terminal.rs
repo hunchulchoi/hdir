@@ -916,6 +916,10 @@ fn orphaned_hdir_ends(home: &Home, type_a_key: bool) {
     if let Some((now, foreground)) = job_of(&hdir) {
         assert!(now != parent && !foreground, "not an orphan in the back");
     }
+    if home.path("new-file").exists() {
+        // the panel shows it at once
+        put_file(&home.path("work"), "새 파일", "x");
+    }
     let before = flags(&settings(master));
     if type_a_key {
         // crossterm spins on the EIO this gives
@@ -976,6 +980,17 @@ fn an_orphaned_hdir_gives_the_screen_back_under_tostop() {
     put_file(home.0.path(), "default-ttou", "");
     put_file(home.0.path(), "tostop", "");
     orphaned_hdir_ends(&home, true);
+}
+
+/// And one with something to draw meanwhile: the frame is refused, which is
+/// no reason to end before the screen is given back (HDIR-530).
+#[test]
+fn an_orphaned_hdir_that_draws_under_tostop_gives_the_screen_back() {
+    let home = Home::new();
+    put_file(home.0.path(), "default-ttou", "");
+    put_file(home.0.path(), "tostop", "");
+    put_file(home.0.path(), "new-file", "");
+    orphaned_hdir_ends(&home, false);
 }
 
 /// iTerm and Terminal.app: `login` leads the session, and the shell that gets

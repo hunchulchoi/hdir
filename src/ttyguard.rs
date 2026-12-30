@@ -19,6 +19,9 @@
 //! If the shell is back in front (see `orphan`), the escape sequences that undo hdir's screen
 //! and key modes are written once; over any other program nothing is.
 //!
+//! Until then a frame may be refused there (`stty tostop`): [`wait_refused`]
+//! waits for one or the other instead of ending on the error (HDIR-530).
+//!
 //! The swap is made by the reading thread itself because macOS holds a
 //! `dup2` over a descriptor back for as long as another thread reads it.
 
@@ -39,6 +42,9 @@ mod imp {
     /// The same after a termination signal: longer than any wait crossterm
     /// is asked for (the keyboard question takes up to 2 s).
     const STUCK_STOP: Duration = Duration::from_secs(3);
+    /// The terminal is given up at the latest so long after it refused a
+    /// frame, whatever the watchdog could find out.
+    const REFUSED_MAX: Duration = Duration::from_secs(10);
     /// Sent to the reading thread to have it swap stdin. Ignored by default,
     /// so a stray one, or one that reaches a child, does nothing.
     const KICK: libc::c_int = libc::SIGURG;
@@ -319,7 +325,9 @@ mod imp {
     /// a descriptor of its own, after stdout is gone, so that no frame can
     /// follow it.
     fn abandon(g: &Guard) {
-        ABANDONED.store(true, Ordering::SeqCst);
+        if ABANDONED.swap(true, Ordering::SeqCst) {
+            return;
+        }
         for fd in 1..3 {
             if g.tty[fd] {
                 discard(g, fd as RawFd);
@@ -332,6 +340,35 @@ mod imp {
             let _ = crate::orphan::write_once(std::path::Path::new("/dev/tty"), &bytes);
         }
         LOST.store(true, Ordering::SeqCst);
+    }
+
+    /// Is hdir in the background of its terminal?
+    fn in_background(g: &Guard) -> bool {
+        // SAFETY: only ask about this process and a descriptor
+        let (front, own) = unsafe { (libc::tcgetpgrp(g.stdin.as_raw_fd()), libc::getpgrp()) };
+        front > 0 && front != own
+    }
+
+    /// Was a write to the terminal refused with `error` because hdir is in the
+    /// background there? The kernel says so only to a group that nothing
+    /// brings back (another one is stopped until it is), and only under
+    /// `stty tostop`. Then this waits until hdir is in front all the same or
+    /// the terminal is given up, and says `true`: that is no error.
+    pub fn wait_refused(error: &io::Error) -> bool {
+        let Some(g) = GUARD.get() else {
+            return false;
+        };
+        if error.raw_os_error() != Some(libc::EIO) || !in_background(g) {
+            return false;
+        }
+        let since = Instant::now();
+        while in_background(g) && !gone() && !crate::term::terminate_signalled() {
+            if since.elapsed() >= REFUSED_MAX {
+                abandon(g);
+            }
+            std::thread::sleep(TICK / 4);
+        }
+        true
     }
 
     fn rescue(g: &Guard) {
@@ -404,13 +441,16 @@ mod imp {
     pub fn gone() -> bool {
         false
     }
+    pub fn wait_refused(_: &std::io::Error) -> bool {
+        false
+    }
     pub fn inside<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
     pub fn close() {}
 }
 
-pub use imp::{abandoned, close, gone, inside, install, lost};
+pub use imp::{abandoned, close, gone, inside, install, lost, wait_refused};
 
 /// `event::poll` of crossterm (in `f`), which a terminal that is gone never
 /// enters: then there is nothing to read, and no error either.
