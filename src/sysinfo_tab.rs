@@ -4,15 +4,18 @@
 //! Invariants:
 //! - Never runs on the UI thread.
 //! - Local disk collection (`sysinfo::Disks::new_with_refreshed_list`) runs on
-//!   its own worker thread with a bounded timeout so a dead network mount never
-//!   blocks OS/CPU/RAM/Runtime information.
+//!   its own worker thread with a bounded timeout and concurrency cap so a dead
+//!   network mount never blocks OS/CPU/RAM/Runtime information.
+//! - Remote collection splits base info and `df` into two commands with their
+//!   own timeouts so a hung NFS mount on a server never empties the whole page.
 //! - Remote script uses `LC_ALL=C`, POSIX `df -P` (compatible with BusyBox and
-//!   macOS), `OUTPUT_CAP`, and `CloseGuard` cancellation.
+//!   macOS), 256 KiB output cap, and `CloseGuard` cancellation.
 //! - Missing `/proc` or `sysctl` sections produce "not known" rather than
 //!   failing the whole page.
-//! - No secrets or environment dumps: only user, shell, and locale.
+//! - No secrets or environment dumps: only user, shell, locale, and timezone.
 //! - All untrusted text is length-capped and stripped of control/BiDi chars.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -20,17 +23,21 @@ use std::time::Duration;
 
 use crate::compare_view::sanitize;
 use crate::i18n::t;
-use crate::monitor_remote::{OUTPUT_CAP, SCRIPT_HEAD, cut_note, run_bounded, sections};
+use crate::monitor_remote::{SCRIPT_HEAD, cut_note, run_bounded, sections};
 use crate::remote::RemoteOs;
 use crate::session::RemoteSession;
 use crate::ui::human_size;
 
 /// Maximum characters kept for any single untrusted field from a machine.
 const MAX_VALUE_CHARS: usize = 200;
+/// Maximum bytes read from a remote sysinfo command (256 KiB).
+pub const SYSINFO_OUTPUT_CAP: usize = 256 * 1024;
 /// Maximum time local disk enumeration may take before showing "no answer".
 pub const LOCAL_DISK_TIMEOUT: Duration = Duration::from_secs(3);
-/// Maximum time a remote sysinfo script may run.
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Maximum time a remote base sysinfo script may run.
+const REMOTE_BASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time a remote disk (`df`) script may run before showing "no answer".
+const REMOTE_DISK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Logical section in the System Info tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,12 +95,13 @@ impl SysInfoRow {
 pub struct DiskEntry {
     pub mount: String,
     pub source: String,
+    pub fs_type: String,
     pub used: u64,
     pub total: u64,
 }
 
-/// Async state of the Disks section (populated separately on local so a dead
-/// network mount never stalls the rest of the tab).
+/// Async state of the Disks section (populated separately so a dead network
+/// mount never stalls the rest of the tab).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DiskStatus {
     #[default]
@@ -119,56 +127,87 @@ pub enum SysInfoMsg {
 
 pub type Source = Box<dyn FnMut() -> Receiver<SysInfoMsg> + Send>;
 
-fn clean_value(raw: &str) -> String {
+/// Clean untrusted text: strip control/BiDi/ANSI sequences and cap length.
+pub(crate) fn clean_value(raw: &str) -> String {
     let cleaned = sanitize(raw);
     let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= MAX_VALUE_CHARS {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_VALUE_CHARS).collect();
-        out.push('…');
-        out
+    let mut out = String::new();
+    for (i, ch) in trimmed.chars().enumerate() {
+        if i >= MAX_VALUE_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
     }
+    out
+}
+
+/// Clean a mount path while preserving consecutive internal spaces.
+fn clean_mount(raw: &str) -> String {
+    let cleaned = sanitize(raw);
+    let trimmed = cleaned.trim_end_matches(['\r', '\n']);
+    let mut out = String::new();
+    for (i, ch) in trimmed.chars().enumerate() {
+        if i >= MAX_VALUE_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn unknown() -> String {
     t("알 수 없음", "not known").to_string()
 }
 
+/// Human-readable uptime (`3d 04:12` / `04:12:05`).
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
     let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
     if days > 0 {
-        crate::tr!("{days}일 {hours}시간 {mins}분", "{days}d {hours}h {mins}m")
-    } else if hours > 0 {
-        crate::tr!("{hours}시간 {mins}분", "{hours}h {mins}m")
+        crate::tr!(
+            "{days}일 {hours:02}:{mins:02}",
+            "{days}d {hours:02}:{mins:02}"
+        )
     } else {
-        crate::tr!("{mins}분", "{mins}m")
+        format!("{hours:02}:{mins:02}:{rem:02}")
     }
 }
 
 /// Maximum live local `statvfs` disk workers allowed concurrently so repeated
 /// refreshes on a dead network mount cannot leak unbounded threads.
-const MAX_LOCAL_DISK_WORKERS: usize = 2;
+pub(crate) const MAX_LOCAL_DISK_WORKERS: usize = 2;
 static LIVE_DISK_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-struct DiskWorkerGuard;
+struct DiskWorkerGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
 impl Drop for DiskWorkerGuard {
     fn drop(&mut self) {
-        LIVE_DISK_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        match &self.counter {
+            Some(c) => {
+                c.fetch_sub(1, Ordering::AcqRel);
+            }
+            None => {
+                LIVE_DISK_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 }
 
-fn try_acquire_disk_slot() -> Option<DiskWorkerGuard> {
-    let mut cur = LIVE_DISK_WORKERS.load(Ordering::Acquire);
+fn try_acquire_disk_slot(counter: Option<Arc<AtomicUsize>>) -> Option<DiskWorkerGuard> {
+    let target: &AtomicUsize = counter.as_deref().unwrap_or(&LIVE_DISK_WORKERS);
+    let mut cur = target.load(Ordering::Acquire);
     loop {
         if cur >= MAX_LOCAL_DISK_WORKERS {
             return None;
         }
-        match LIVE_DISK_WORKERS.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => return Some(DiskWorkerGuard),
+        match target.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(DiskWorkerGuard { counter }),
             Err(actual) => cur = actual,
         }
     }
@@ -179,11 +218,12 @@ fn try_acquire_disk_slot() -> Option<DiskWorkerGuard> {
 /// - Worker 2 gathers disks on its own thread with [`LOCAL_DISK_TIMEOUT`] so a
 ///   dead network drive cannot block the tab.
 pub fn spawn_collect() -> Receiver<SysInfoMsg> {
-    spawn_collect_with_disks(LOCAL_DISK_TIMEOUT, collect_local_disks)
+    spawn_collect_with_disks_counter(LOCAL_DISK_TIMEOUT, None, collect_local_disks)
 }
 
-pub(crate) fn spawn_collect_with_disks<F>(
+pub(crate) fn spawn_collect_with_disks_counter<F>(
     disk_timeout: Duration,
+    counter: Option<Arc<AtomicUsize>>,
     disk_fn: F,
 ) -> Receiver<SysInfoMsg>
 where
@@ -202,7 +242,7 @@ where
     let _ = std::thread::Builder::new()
         .name("hdir-sysinfo-disks".into())
         .spawn(move || {
-            let Some(guard) = try_acquire_disk_slot() else {
+            let Some(guard) = try_acquire_disk_slot(counter) else {
                 let _ = tx_disks.send(SysInfoMsg::Disks(DiskStatus::TimedOut));
                 return;
             };
@@ -221,6 +261,76 @@ where
         });
 
     rx
+}
+
+#[cfg(unix)]
+fn local_timezone() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
+    if ok {
+        let offset = tm.tm_gmtoff;
+        let sign = if offset >= 0 { '+' } else { '-' };
+        let abs = offset.unsigned_abs();
+        let hh = abs / 3600;
+        let mm = (abs % 3600) / 60;
+        let abbr = if !tm.tm_zone.is_null() {
+            unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }
+                .to_string_lossy()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        if abbr.is_empty() {
+            return format!("{sign}{hh:02}{mm:02}");
+        }
+        return format!("{abbr} {sign}{hh:02}{mm:02}");
+    }
+    std::env::var("TZ")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(unknown)
+}
+
+#[cfg(windows)]
+fn local_timezone() -> String {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tzi: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let state = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if state == u32::MAX {
+        return unknown();
+    }
+    let (extra, raw_name) = if state == 2 {
+        (tzi.DaylightBias, &tzi.DaylightName[..])
+    } else {
+        (tzi.StandardBias, &tzi.StandardName[..])
+    };
+    let total_min = -(tzi.Bias + extra);
+    let sign = if total_min >= 0 { '+' } else { '-' };
+    let abs = total_min.unsigned_abs();
+    let hh = abs / 60;
+    let mm = abs % 60;
+    let end = raw_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(raw_name.len());
+    let name = String::from_utf16_lossy(&raw_name[..end])
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        format!("{sign}{hh:02}{mm:02}")
+    } else {
+        format!("{name} {sign}{hh:02}{mm:02}")
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_timezone() -> String {
+    unknown()
 }
 
 fn collect_local_base() -> SysInfo {
@@ -247,6 +357,7 @@ fn collect_local_base() -> SysInfo {
         .ok()
         .map(format_uptime)
         .unwrap_or_else(unknown);
+    let tz = local_timezone();
 
     let cpus = sys.as_ref().map(|s| s.cpus()).unwrap_or(&[]);
     let cpu_brand = cpus
@@ -309,6 +420,7 @@ fn collect_local_base() -> SysInfo {
         SysInfoRow::new(Section::HostOs, "커널", "Kernel", kernel),
         SysInfoRow::new(Section::HostOs, "아키텍처", "Architecture", arch),
         SysInfoRow::new(Section::HostOs, "가동 시간", "Uptime", uptime),
+        SysInfoRow::new(Section::HostOs, "시간대", "Timezone", tz),
         SysInfoRow::new(Section::Cpu, "모델", "Model", cpu_brand),
         SysInfoRow::new(Section::Cpu, "코어", "Cores", cores_text),
         SysInfoRow::new(Section::Cpu, "클럭", "Frequency", freq_text),
@@ -338,8 +450,9 @@ fn collect_local_disks() -> Vec<DiskEntry> {
         }
         let used = total.saturating_sub(d.available_space());
         out.push(DiskEntry {
-            mount: clean_value(&d.mount_point().display().to_string()),
+            mount: clean_mount(&d.mount_point().display().to_string()),
             source: clean_value(&d.name().to_string_lossy()),
+            fs_type: clean_value(&d.file_system().to_string_lossy()),
             used,
             total,
         });
@@ -350,15 +463,23 @@ fn collect_local_disks() -> Vec<DiskEntry> {
 
 // ---- Remote POSIX `sh -c` collector & pure parser ----
 
-const REMOTE_COMMON: &str = "\
-echo '@@hdir:uname'; uname -s 2>/dev/null; uname -n 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; \
-echo '@@hdir:disk'; df -P -k 2>/dev/null || df -P 2>/dev/null; \
-echo '@@hdir:env'; id -un 2>/dev/null || echo ''; printf '%s\\n' \"${SHELL:-}\"; printf '%s\\n' \"${ORIG_LOCALE:-}\"; date '+%Z %z' 2>/dev/null || echo ''; ";
+const REMOTE_COMMON_BASE: &str = "\
+echo '@@hdir:uname'; \
+printf 's=%s\\n' \"$(uname -s 2>/dev/null)\"; \
+printf 'n=%s\\n' \"$(uname -n 2>/dev/null)\"; \
+printf 'r=%s\\n' \"$(uname -r 2>/dev/null)\"; \
+printf 'm=%s\\n' \"$(uname -m 2>/dev/null)\"; \
+echo '@@hdir:env'; \
+printf 'u=%s\\n' \"$(id -un 2>/dev/null)\"; \
+printf 'sh=%s\\n' \"${SHELL:-}\"; \
+printf 'loc=%s\\n' \"${ORIG_LOCALE:-}\"; \
+printf 'tz=%s\\n' \"$(date '+%Z %z' 2>/dev/null)\"; ";
 
 const REMOTE_LINUX: &str = "\
 echo '@@hdir:os'; head -n 32 /etc/os-release 2>/dev/null; \
 echo '@@hdir:model'; awk -F: '/^(model name|Hardware|Processor)[[:space:]]*:/{print $2; exit}' /proc/cpuinfo 2>/dev/null; \
 echo '@@hdir:ncpu'; { nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null; }; \
+echo '@@hdir:freq'; { cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || awk -F: '/^cpu MHz[[:space:]]*:/{print $2; exit}' /proc/cpuinfo 2>/dev/null; }; \
 echo '@@hdir:mem'; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/' /proc/meminfo 2>/dev/null; \
 echo '@@hdir:up'; cat /proc/uptime 2>/dev/null; ";
 
@@ -367,32 +488,62 @@ echo '@@hdir:swvers'; sw_vers 2>/dev/null; \
 echo '@@hdir:model'; { sysctl -n machdep.cpu.brand_string || sysctl -n hw.model; } 2>/dev/null; \
 echo '@@hdir:ncpu'; sysctl -n hw.ncpu 2>/dev/null; \
 echo '@@hdir:pcpu'; sysctl -n hw.physicalcpu 2>/dev/null; \
+echo '@@hdir:freq'; sysctl -n hw.cpufrequency 2>/dev/null; \
 echo '@@hdir:memsize'; { sysctl -n hw.memsize || sysctl -n hw.physmem; } 2>/dev/null; \
 echo '@@hdir:swap'; sysctl -n vm.swapusage 2>/dev/null; \
 echo '@@hdir:boot'; sysctl -n kern.boottime 2>/dev/null; \
 echo '@@hdir:now'; date +%s 2>/dev/null; ";
 
-/// Build the single POSIX `sh -c` command that gathers system info on a server.
-pub fn remote_cmd(os: &RemoteOs) -> Vec<u8> {
+/// Build the POSIX `sh -c` script body for base system info (without `df`).
+pub(crate) fn remote_base_script(os: &RemoteOs) -> String {
     let body = match os {
-        RemoteOs::Linux => format!("{REMOTE_COMMON}{REMOTE_LINUX}"),
-        RemoteOs::Bsd => format!("{REMOTE_COMMON}{REMOTE_BSD}"),
+        RemoteOs::Linux => format!("{REMOTE_COMMON_BASE}{REMOTE_LINUX}"),
+        RemoteOs::Bsd => format!("{REMOTE_COMMON_BASE}{REMOTE_BSD}"),
         RemoteOs::Other(_) => {
             format!(
-                "{REMOTE_COMMON}if [ -r /proc/meminfo ]; then {REMOTE_LINUX}else {REMOTE_BSD}fi; "
+                "{REMOTE_COMMON_BASE}if [ -r /proc/meminfo ]; then {REMOTE_LINUX}else {REMOTE_BSD}fi; "
             )
         }
     };
-    // Preserve the session's original locale before forcing LC_ALL=C for parsing.
-    let script = format!(
-        "ORIG_LOCALE=\"${{LC_ALL:-${{LANG:-}}}}\"; {SCRIPT_HEAD}{{ {body}}} | head -c {OUTPUT_CAP}; true"
-    );
+    format!(
+        "ORIG_LOCALE=\"${{LC_ALL:-${{LANG:-}}}}\"; {SCRIPT_HEAD}{{ {body}}} | head -c {SYSINFO_OUTPUT_CAP}; true"
+    )
+}
+
+/// Build the POSIX `sh -c` script body for disks (`df -P -k` without doubling
+/// output when `df` exits non-zero after printing valid rows, plus
+/// `/proc/self/mounts` on Linux for filesystem types).
+pub(crate) fn remote_disk_script(os: &RemoteOs) -> String {
+    let mounts = match os {
+        RemoteOs::Linux => "echo '@@hdir:mounts'; cat /proc/self/mounts 2>/dev/null; ",
+        RemoteOs::Other(_) => {
+            "if [ -r /proc/self/mounts ]; then echo '@@hdir:mounts'; cat /proc/self/mounts 2>/dev/null; fi; "
+        }
+        RemoteOs::Bsd => "",
+    };
+    // Only fall back to `df -P` when `df -P -k` printed nothing at all.
+    let df_part = "echo '@@hdir:disk'; dfo=$(df -P -k 2>/dev/null); if [ -n \"$dfo\" ]; then printf '%s\\n' \"$dfo\"; else df -P 2>/dev/null; fi; ";
+    format!("{SCRIPT_HEAD}{{ {mounts}{df_part}}} | head -c {SYSINFO_OUTPUT_CAP}; true")
+}
+
+/// Build the `sh -c` command that gathers base system info (without `df`).
+pub fn remote_cmd(os: &RemoteOs) -> Vec<u8> {
+    let script = remote_base_script(os);
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(script.as_bytes()));
     cmd
 }
 
-/// Spawn remote system info collection on a worker thread, cancellable via `cancel`.
+/// Build the `sh -c` command that gathers remote disk usage (`df -P`).
+pub fn remote_disk_cmd(os: &RemoteOs) -> Vec<u8> {
+    let script = remote_disk_script(os);
+    let mut cmd = b"sh -c ".to_vec();
+    cmd.extend(crate::remote::sh_quote(script.as_bytes()));
+    cmd
+}
+
+/// Spawn remote system info collection on two worker threads (base + disks),
+/// cancellable via `cancel`.
 pub fn spawn_collect_remote(
     session: Arc<RemoteSession>,
     cancel: Arc<AtomicBool>,
@@ -400,7 +551,7 @@ pub fn spawn_collect_remote(
     spawn_collect_remote_counted(session, cancel, Arc::new(()))
 }
 
-/// Remote [`Source`] whose worker holds a clone of `readers` until it exits,
+/// Remote [`Source`] whose workers hold a clone of `readers` until they exit,
 /// matching [`crate::netinfo::remote_source_counted`].
 pub fn remote_source_counted(
     session: Arc<RemoteSession>,
@@ -423,33 +574,57 @@ fn spawn_collect_remote_counted(
     alive: Arc<()>,
 ) -> Receiver<SysInfoMsg> {
     let (tx, rx) = mpsc::channel();
+    let tx_disks = tx.clone();
+
+    let sess_base = Arc::clone(&session);
+    let cancel_base = Arc::clone(&cancel);
+    let alive_base = Arc::clone(&alive);
     let _ = std::thread::Builder::new()
         .name("hdir-sysinfo-remote".into())
         .spawn(move || {
-            let _alive = alive;
-            let cmd = remote_cmd(&session.os);
-            let res = run_bounded(&session, &cmd, &cancel, REMOTE_TIMEOUT).and_then(|out| {
-                if out.code != Some(0) {
-                    return Err(crate::monitor_remote::failure_text(&out));
-                }
-                let cut = out.stdout.len() >= OUTPUT_CAP;
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut info = parse_remote(&text);
-                if cut {
-                    info.notes.push(cut_note());
-                }
-                Ok(info)
-            });
-            if !cancel.load(Ordering::Relaxed) {
+            let _alive = alive_base;
+            let cmd = remote_cmd(&sess_base.os);
+            let res =
+                run_bounded(&sess_base, &cmd, &cancel_base, REMOTE_BASE_TIMEOUT).and_then(|out| {
+                    if out.code != Some(0) {
+                        return Err(crate::monitor_remote::failure_text(&out));
+                    }
+                    let cut = out.stdout.len() >= SYSINFO_OUTPUT_CAP;
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let mut info = parse_remote_base(&text);
+                    if cut {
+                        info.notes.push(cut_note());
+                    }
+                    Ok(info)
+                });
+            if !cancel_base.load(Ordering::Relaxed) {
                 let _ = tx.send(SysInfoMsg::Base(res));
             }
         });
+
+    let _ = std::thread::Builder::new()
+        .name("hdir-sysinfo-remote-disks".into())
+        .spawn(move || {
+            let _alive = alive;
+            let cmd = remote_disk_cmd(&session.os);
+            let status = match run_bounded(&session, &cmd, &cancel, REMOTE_DISK_TIMEOUT) {
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    DiskStatus::Ready(parse_remote_disks(&text))
+                }
+                Err(_) => DiskStatus::TimedOut,
+            };
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx_disks.send(SysInfoMsg::Disks(status));
+            }
+        });
+
     rx
 }
 
-/// Parse the `@@hdir:` sectioned output of [`remote_cmd`]. Missing sections
-/// produce "not known" rather than failing the whole page.
-pub fn parse_remote(out: &str) -> SysInfo {
+/// Parse the `@@hdir:` sectioned output of [`remote_cmd`] (base info; disks
+/// stay [`DiskStatus::Loading`] unless a `@@hdir:disk` section is also present).
+pub fn parse_remote_base(out: &str) -> SysInfo {
     let sec = sections(out);
     let first_non_empty = |name: &str| -> Option<String> {
         sec.get(name)?
@@ -458,30 +633,29 @@ pub fn parse_remote(out: &str) -> SysInfo {
             .find(|l| !l.is_empty())
             .map(clean_value)
     };
+    let kv = |name: &str, key: &str| -> Option<String> {
+        let prefix = format!("{key}=");
+        sec.get(name)?
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map(clean_value)
+            .filter(|s| !s.is_empty())
+    };
 
-    let uname_lines: Vec<&str> = sec.get("uname").cloned().unwrap_or_default();
-    let uname_s = uname_lines.first().map(|s| s.trim()).unwrap_or("");
-    let host = uname_lines
-        .get(1)
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
-    let kernel_rel = uname_lines.get(2).map(|s| s.trim()).unwrap_or("");
+    let uname_s = kv("uname", "s").unwrap_or_default();
+    let host = kv("uname", "n").unwrap_or_else(unknown);
+    let kernel_rel = kv("uname", "r").unwrap_or_default();
     let kernel = match (uname_s.is_empty(), kernel_rel.is_empty()) {
         (false, false) => clean_value(&format!("{uname_s} {kernel_rel}")),
-        (false, true) => clean_value(uname_s),
-        (true, false) => clean_value(kernel_rel),
+        (false, true) => clean_value(&uname_s),
+        (true, false) => clean_value(&kernel_rel),
         (true, true) => unknown(),
     };
-    let arch = uname_lines
-        .get(3)
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
+    let arch = kv("uname", "m").unwrap_or_else(unknown);
 
     let os_name = parse_os_release(sec.get("os").map(Vec::as_slice).unwrap_or(&[]))
         .or_else(|| parse_sw_vers(sec.get("swvers").map(Vec::as_slice).unwrap_or(&[])))
-        .or_else(|| (!uname_s.is_empty()).then(|| clean_value(uname_s)))
+        .or_else(|| (!uname_s.is_empty()).then(|| clean_value(&uname_s)))
         .unwrap_or_else(unknown);
 
     let uptime = parse_uptime_linux(sec.get("up").map(Vec::as_slice).unwrap_or(&[]))
@@ -504,6 +678,7 @@ pub fn parse_remote(out: &str) -> SysInfo {
         (Some(l), _) if l > 0 => crate::tr!("{l}코어", "{l} cores"),
         _ => unknown(),
     };
+    let freq_text = first_non_empty("freq").and_then(|s| parse_freq_mhz(&s));
 
     let (mem_text, swap_text) = parse_mem_linux(sec.get("mem").map(Vec::as_slice).unwrap_or(&[]))
         .or_else(|| {
@@ -514,31 +689,12 @@ pub fn parse_remote(out: &str) -> SysInfo {
         })
         .unwrap_or_else(|| (unknown(), unknown()));
 
-    let env_lines: Vec<&str> = sec.get("env").cloned().unwrap_or_default();
-    let user = env_lines
-        .first()
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
-    let shell = env_lines
-        .get(1)
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
-    let locale = env_lines
-        .get(2)
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
-    let tz = env_lines
-        .get(3)
-        .map(|s| clean_value(s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(unknown);
+    let user = kv("env", "u").unwrap_or_else(unknown);
+    let shell = kv("env", "sh").unwrap_or_else(unknown);
+    let locale = kv("env", "loc").unwrap_or_else(unknown);
+    let tz = kv("env", "tz").unwrap_or_else(unknown);
 
-    let disks = parse_df_p(sec.get("disk").map(Vec::as_slice).unwrap_or(&[]));
-
-    let rows = vec![
+    let mut rows = vec![
         SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", host),
         SysInfoRow::new(Section::HostOs, "운영체제", "OS", os_name),
         SysInfoRow::new(Section::HostOs, "커널", "Kernel", kernel),
@@ -547,18 +703,64 @@ pub fn parse_remote(out: &str) -> SysInfo {
         SysInfoRow::new(Section::HostOs, "시간대", "Timezone", tz),
         SysInfoRow::new(Section::Cpu, "모델", "Model", cpu_brand),
         SysInfoRow::new(Section::Cpu, "코어", "Cores", cores_text),
+    ];
+    if let Some(freq) = freq_text {
+        rows.push(SysInfoRow::new(Section::Cpu, "클럭", "Frequency", freq));
+    }
+    rows.extend([
         SysInfoRow::new(Section::Memory, "메모리", "RAM", mem_text),
         SysInfoRow::new(Section::Memory, "스왑", "Swap", swap_text),
         SysInfoRow::new(Section::Runtime, "사용자", "User", user),
         SysInfoRow::new(Section::Runtime, "셸", "Shell", shell),
         SysInfoRow::new(Section::Runtime, "로캘", "Locale", locale),
-    ];
+    ]);
+
+    let disks = if sec.contains_key("disk") {
+        DiskStatus::Ready(parse_remote_disks(out))
+    } else {
+        DiskStatus::Loading
+    };
 
     SysInfo {
         rows,
-        disks: DiskStatus::Ready(disks),
+        disks,
         notes: Vec::new(),
     }
+}
+
+/// Parse the `@@hdir:` sectioned output of [`remote_disk_cmd`].
+pub fn parse_remote_disks(out: &str) -> Vec<DiskEntry> {
+    let sec = sections(out);
+    let mounts = parse_proc_mounts(sec.get("mounts").map(Vec::as_slice).unwrap_or(&[]));
+    let mut disks = parse_df_p(sec.get("disk").map(Vec::as_slice).unwrap_or(&[]));
+    for d in &mut disks {
+        if d.fs_type.is_empty()
+            && let Some(ft) = mounts.get(&d.mount)
+        {
+            d.fs_type = clean_value(ft);
+        }
+    }
+    disks
+}
+
+/// Parse CPU frequency from Linux `scaling_cur_freq` (kHz), `/proc/cpuinfo`
+/// `cpu MHz` (float MHz), or BSD `hw.cpufrequency` (Hz).
+fn parse_freq_mhz(raw: &str) -> Option<String> {
+    let val: f64 = raw.trim().parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let mhz = if val >= 100_000_000.0 {
+        // Hz (e.g. 2_400_000_000)
+        (val / 1_000_000.0).round() as u64
+    } else if val >= 100_000.0 {
+        // kHz (e.g. 2_400_000)
+        (val / 1_000.0).round() as u64
+    } else {
+        // MHz (e.g. 2499.998)
+        val.round() as u64
+    };
+    (mhz > 0).then(|| format!("{mhz} MHz"))
 }
 
 fn parse_os_release(lines: &[&str]) -> Option<String> {
@@ -664,41 +866,159 @@ fn parse_mem_linux(lines: &[&str]) -> Option<(String, String)> {
     Some((mem_text, swap_text))
 }
 
+/// Parse a `sysctl vm.swapusage` size token like `2048.00M`, `1.50G`, `512.00K`.
+fn parse_bsd_size(token: &str) -> Option<u64> {
+    let token = token.trim().trim_end_matches(',');
+    let unit = token.chars().last()?;
+    let (num_str, mult): (&str, f64) = match unit {
+        'K' | 'k' => (&token[..token.len() - 1], 1024.0),
+        'M' | 'm' => (&token[..token.len() - 1], 1024.0 * 1024.0),
+        'G' | 'g' => (&token[..token.len() - 1], 1024.0 * 1024.0 * 1024.0),
+        'T' | 't' => (&token[..token.len() - 1], 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        'B' | 'b' => (&token[..token.len() - 1], 1.0),
+        _ => (token, 1.0),
+    };
+    let val: f64 = num_str.parse().ok()?;
+    (val.is_finite() && val >= 0.0).then_some((val * mult).round() as u64)
+}
+
+fn parse_bsd_swap_line(line: &str) -> Option<String> {
+    let find_val = |key: &str| -> Option<u64> {
+        let idx = line.find(key)?;
+        let rest = line[idx + key.len()..].trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        let tok = rest.split_whitespace().next()?;
+        parse_bsd_size(tok)
+    };
+    let total = find_val("total")?;
+    if total == 0 {
+        return Some(t("없음", "none").to_string());
+    }
+    let used = find_val("used").unwrap_or(0);
+    Some(format!("{} / {}", human_size(used), human_size(total)))
+}
+
 fn parse_mem_bsd(memsize_lines: &[&str], swap_lines: &[&str]) -> Option<(String, String)> {
-    let total: u64 = memsize_lines.first()?.trim().parse().ok()?;
-    let mem_text = human_size(total);
+    let bytes: u64 = memsize_lines.first()?.trim().parse().ok()?;
+    let mem_text = human_size(bytes);
     let swap_text = swap_lines
         .first()
-        .map(|s| clean_value(s))
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .and_then(parse_bsd_swap_line)
         .unwrap_or_else(unknown);
     Some((mem_text, swap_text))
 }
 
-fn parse_df_p(lines: &[&str]) -> Vec<DiskEntry> {
+/// Unescape `/proc/self/mounts` octal escapes (`\040`, `\011`, `\012`, `\134`).
+fn unescape_mount_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let v =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proc_mounts(lines: &[&str]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in lines {
+        let mut it = line.split_whitespace();
+        let Some(_dev) = it.next() else { continue };
+        let Some(mp) = it.next() else { continue };
+        let Some(fstype) = it.next() else { continue };
+        map.insert(clean_mount(&unescape_mount_field(mp)), fstype.to_string());
+    }
+    map
+}
+
+/// Parse POSIX `df -P -k` output.
+///
+/// Locates the numeric `<total> <used> <avail> <cap%>` window in each row so
+/// sources containing spaces (`//host/my share`, `map auto_home`) and mount
+/// points containing Hangul or consecutive spaces are preserved intact.
+pub(crate) fn parse_df_p(lines: &[&str]) -> Vec<DiskEntry> {
     let mut out = Vec::new();
-    for line in lines.iter().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 {
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if idx == 0 && line.trim_start().starts_with("Filesystem") {
             continue;
         }
-        let source = parts[0];
-        let Ok(blocks_k) = parts[1].parse::<u64>() else {
-            continue;
-        };
-        let Ok(used_k) = parts[2].parse::<u64>() else {
-            continue;
-        };
-        if blocks_k == 0 {
+        // Collect (start_byte, end_byte, slice) for each whitespace-delimited token.
+        let mut toks: Vec<(usize, usize, &str)> = Vec::new();
+        let mut in_tok = false;
+        let mut start = 0;
+        for (i, ch) in line.char_indices() {
+            if ch.is_whitespace() {
+                if in_tok {
+                    toks.push((start, i, &line[start..i]));
+                    in_tok = false;
+                }
+            } else if !in_tok {
+                start = i;
+                in_tok = true;
+            }
+        }
+        if in_tok {
+            toks.push((start, line.len(), &line[start..]));
+        }
+        if toks.len() < 6 {
             continue;
         }
-        let mount = parts[5..].join(" ");
-        out.push(DiskEntry {
-            mount: clean_value(&mount),
-            source: clean_value(source),
-            used: used_k.saturating_mul(1024),
-            total: blocks_k.saturating_mul(1024),
-        });
+        // Find `<u64> <u64> <u64> <pct%>` preceded by >= 1 source token and
+        // followed by >= 1 mount token.
+        let mut found = None;
+        for i in 1..=toks.len() - 5 {
+            let Ok(blocks_k) = toks[i].2.parse::<u64>() else {
+                continue;
+            };
+            let Ok(used_k) = toks[i + 1].2.parse::<u64>() else {
+                continue;
+            };
+            if toks[i + 2].2.parse::<u64>().is_err() {
+                continue;
+            }
+            let cap = toks[i + 3].2;
+            let cap_ok = cap == "-"
+                || cap.strip_suffix('%').is_some_and(|p| {
+                    p == "-" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                });
+            if !cap_ok {
+                continue;
+            }
+            let mount_start = toks[i + 4].0;
+            if blocks_k == 0 {
+                found = None;
+                break;
+            }
+            let source = line[..toks[i].0].trim();
+            let mount = &line[mount_start..];
+            found = Some((source, mount, used_k, blocks_k));
+            break;
+        }
+        if let Some((source, mount, used_k, blocks_k)) = found {
+            out.push(DiskEntry {
+                mount: clean_mount(mount),
+                source: clean_value(source),
+                fs_type: String::new(),
+                used: used_k.saturating_mul(1024),
+                total: blocks_k.saturating_mul(1024),
+            });
+        }
     }
     out
 }
@@ -711,10 +1031,10 @@ mod tests {
     fn parse_remote_linux_extracts_all_sections_and_sanitizes_untrusted_text() {
         let out = "\
 @@hdir:uname
-Linux
-app-01\x1b[31m\u{202e}evil
-6.8.0-45-generic
-x86_64
+s=Linux
+n=app-01\x1b[31m\u{202e}evil
+r=6.8.0-45-generic
+m=x86_64
 @@hdir:os
 NAME=\"ExampleOS\"
 PRETTY_NAME=\"ExampleOS 24.04 LTS\"
@@ -722,6 +1042,8 @@ PRETTY_NAME=\"ExampleOS 24.04 LTS\"
  Intel(R) Xeon(R) Test CPU @ 2.50GHz
 @@hdir:ncpu
 8
+@@hdir:freq
+2500000
 @@hdir:mem
 MemTotal:       16384000 kB
 MemAvailable:    8192000 kB
@@ -729,17 +1051,13 @@ SwapTotal:       2097152 kB
 SwapFree:        1048576 kB
 @@hdir:up
 90061.50 12345.00
-@@hdir:disk
-Filesystem 1024-blocks Used Available Capacity Mounted on
-/dev/vda1 104857600 41943040 62914560 40% /
-/dev/vdb1 209715200 104857600 104857600 50% /data
 @@hdir:env
-ops
-/bin/bash
-en_US.UTF-8
-UTC +0000
+u=ops
+sh=/bin/bash
+loc=en_US.UTF-8
+tz=UTC +0000
 ";
-        let info = parse_remote(out);
+        let info = parse_remote_base(out);
         let get = |en: &str| {
             info.rows
                 .iter()
@@ -754,24 +1072,34 @@ UTC +0000
         assert_eq!(get("Architecture"), "x86_64");
         assert!(get("Model").contains("Xeon"));
         assert!(get("Cores").contains('8'));
+        assert_eq!(get("Frequency"), "2500 MHz");
         assert_eq!(get("User"), "ops");
         assert_eq!(get("Shell"), "/bin/bash");
         assert_eq!(get("Locale"), "en_US.UTF-8");
         assert_eq!(get("Timezone"), "UTC +0000");
-        match &info.disks {
-            DiskStatus::Ready(d) => {
-                assert_eq!(d.len(), 2);
-                assert_eq!(d[0].mount, "/");
-                assert_eq!(d[1].mount, "/data");
-            }
-            other => panic!("expected Ready disks, got {other:?}"),
-        }
+        assert_eq!(info.disks, DiskStatus::Loading);
+    }
+
+    #[test]
+    fn parse_remote_uname_empty_field_does_not_shift_later_fields() {
+        let out = "@@hdir:uname\ns=Linux\nn=\nr=6.8.0\nm=aarch64\n";
+        let info = parse_remote_base(out);
+        let get = |en: &str| {
+            info.rows
+                .iter()
+                .find(|r| r.label_en == en)
+                .map(|r| r.value.as_str())
+                .unwrap()
+        };
+        assert!(get("Hostname") == "알 수 없음" || get("Hostname") == "not known");
+        assert_eq!(get("Kernel"), "Linux 6.8.0");
+        assert_eq!(get("Architecture"), "aarch64");
     }
 
     #[test]
     fn parse_remote_missing_proc_and_sysctl_never_fails_whole_page() {
-        let out = "@@hdir:uname\nLinux\ntest-host\n\nx86_64\n";
-        let info = parse_remote(out);
+        let out = "@@hdir:uname\ns=Linux\nn=test-host\nr=\nm=x86_64\n";
+        let info = parse_remote_base(out);
         assert!(!info.rows.is_empty());
         let get = |en: &str| {
             info.rows
@@ -786,13 +1114,13 @@ UTC +0000
     }
 
     #[test]
-    fn parse_remote_bsd_handles_sw_vers_and_sysctl() {
+    fn parse_remote_bsd_handles_sw_vers_sysctl_and_formatted_swap() {
         let out = "\
 @@hdir:uname
-Darwin
-mac-test
-24.1.0
-arm64
+s=Darwin
+n=mac-test
+r=24.1.0
+m=arm64
 @@hdir:swvers
 ProductName: macOS
 ProductVersion: 15.1
@@ -802,6 +1130,8 @@ Apple Test Silicon
 12
 @@hdir:pcpu
 6
+@@hdir:freq
+3200000000
 @@hdir:memsize
 34359738368
 @@hdir:swap
@@ -811,12 +1141,12 @@ total = 2048.00M used = 512.00M free = 1536.00M
 @@hdir:now
 1700003660
 @@hdir:env
-dev
-/bin/zsh
-ko_KR.UTF-8
-KST +0900
+u=dev
+sh=/bin/zsh
+loc=ko_KR.UTF-8
+tz=KST +0900
 ";
-        let info = parse_remote(out);
+        let info = parse_remote_base(out);
         let get = |en: &str| {
             info.rows
                 .iter()
@@ -826,45 +1156,212 @@ KST +0900
         };
         assert_eq!(get("OS"), "macOS 15.1");
         assert_eq!(get("Model"), "Apple Test Silicon");
+        assert_eq!(get("Frequency"), "3200 MHz");
         assert!(get("Cores").contains("12") && get("Cores").contains('6'));
         assert!(get("RAM").contains("32"));
+        assert!(
+            get("Swap").contains('/') && !get("Swap").contains("total ="),
+            "BSD swap must be formatted, got: {}",
+            get("Swap")
+        );
     }
 
     #[test]
-    fn local_disk_worker_timeout_does_not_block_base_info() {
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let rx = spawn_collect_with_disks(Duration::from_millis(40), move || {
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            Vec::new()
-        });
-        let mut got_base = false;
-        let mut got_timeout = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !(got_base && got_timeout) {
-            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
-                match msg {
-                    SysInfoMsg::Base(Ok(info)) => {
-                        assert!(!info.rows.is_empty());
-                        assert_eq!(info.disks, DiskStatus::Loading);
-                        got_base = true;
+    fn parse_df_p_handles_spaces_in_source_and_consecutive_spaces_and_hangul_in_mount() {
+        let disk_out = "\
+@@hdir:mounts
+/dev/vda1 / ext4 rw 0 0
+//host/my\\040share /mnt/한글\\040\\040폴더 cifs rw 0 0
+@@hdir:disk
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/vda1 104857600 41943040 62914560 40% /
+//host/my share 209715200 104857600 104857600 50% /mnt/한글  폴더
+map auto_home 1024 512 512 50% /System/Volumes/Data/home
+";
+        let disks = parse_remote_disks(disk_out);
+        assert_eq!(disks.len(), 3, "{disks:?}");
+        assert_eq!(disks[0].mount, "/");
+        assert_eq!(disks[0].fs_type, "ext4");
+        assert_eq!(disks[1].source, "//host/my share");
+        assert_eq!(disks[1].mount, "/mnt/한글  폴더");
+        assert_eq!(disks[1].fs_type, "cifs");
+        assert_eq!(disks[2].source, "map auto_home");
+        assert_eq!(disks[2].mount, "/System/Volumes/Data/home");
+    }
+
+    #[test]
+    fn local_disk_worker_timeout_and_slot_cap_use_isolated_counter() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (r1_tx, r1_rx) = mpsc::channel::<()>();
+        let (r2_tx, r2_rx) = mpsc::channel::<()>();
+
+        let rx1 = spawn_collect_with_disks_counter(
+            Duration::from_millis(40),
+            Some(Arc::clone(&counter)),
+            move || {
+                let _ = r1_rx.recv_timeout(Duration::from_secs(5));
+                Vec::new()
+            },
+        );
+        let rx2 = spawn_collect_with_disks_counter(
+            Duration::from_millis(40),
+            Some(Arc::clone(&counter)),
+            move || {
+                let _ = r2_rx.recv_timeout(Duration::from_secs(5));
+                Vec::new()
+            },
+        );
+
+        let wait_both = |rx: &Receiver<SysInfoMsg>| {
+            let mut got_base = false;
+            let mut got_timeout = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && !(got_base && got_timeout) {
+                if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                    match msg {
+                        SysInfoMsg::Base(Ok(info)) => {
+                            assert!(!info.rows.is_empty());
+                            assert!(
+                                info.rows.iter().any(|r| r.label_en == "Timezone"),
+                                "local base must include Timezone"
+                            );
+                            got_base = true;
+                        }
+                        SysInfoMsg::Disks(DiskStatus::TimedOut) => got_timeout = true,
+                        _ => {}
                     }
-                    SysInfoMsg::Disks(DiskStatus::TimedOut) => {
-                        got_timeout = true;
-                    }
-                    _ => {}
                 }
             }
-        }
-        let _ = release_tx.send(());
-        assert!(got_base, "base info must arrive even while disks hang");
-        assert!(got_timeout, "hung disk worker must report TimedOut");
+            assert!(got_base && got_timeout);
+        };
+        wait_both(&rx1);
+        wait_both(&rx2);
+
+        // Both slots are still held: a 3rd call must immediately report TimedOut
+        // without spawning another statvfs thread.
+        let ran_third = Arc::new(AtomicBool::new(false));
+        let ran_third_c = Arc::clone(&ran_third);
+        let rx3 = spawn_collect_with_disks_counter(
+            Duration::from_secs(5),
+            Some(Arc::clone(&counter)),
+            move || {
+                ran_third_c.store(true, Ordering::SeqCst);
+                Vec::new()
+            },
+        );
+        wait_both(&rx3);
+        assert!(
+            !ran_third.load(Ordering::SeqCst),
+            "3rd disk worker must be refused while 2 slots are stuck"
+        );
+
+        let _ = r1_tx.send(());
+        let _ = r2_tx.send(());
     }
 
     #[test]
-    fn remote_cmd_uses_lc_all_c_and_posix_df_p_without_dash_t() {
-        let cmd = String::from_utf8_lossy(&remote_cmd(&RemoteOs::Linux)).into_owned();
-        assert!(cmd.contains("LC_ALL=C"));
-        assert!(cmd.contains("df -P"));
-        assert!(!cmd.contains("df -PT"), "must not use non-POSIX df -PT");
+    fn remote_cmds_split_base_and_disk_and_never_double_df_output() {
+        let base = remote_base_script(&RemoteOs::Linux);
+        assert!(base.contains("LC_ALL=C"));
+        assert!(
+            !base.contains("df -P"),
+            "df must not run inside base script"
+        );
+
+        let disk = remote_disk_script(&RemoteOs::Linux);
+        assert!(disk.contains("LC_ALL=C"));
+        assert!(disk.contains("df -P -k"));
+        assert!(!disk.contains("df -PT"), "must not use non-POSIX df -PT");
+        assert!(
+            !disk.contains("|| df -P"),
+            "must not double output when df -P -k exits 1 after printing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_scripts_actually_run_under_bin_sh_and_parse_cleanly() {
+        use std::process::Command;
+        let os = if cfg!(target_os = "linux") {
+            RemoteOs::Linux
+        } else {
+            RemoteOs::Bsd
+        };
+        let base_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_base_script(&os))
+            .output()
+            .expect("run /bin/sh base script");
+        assert!(base_out.status.success(), "{base_out:?}");
+        let base_text = String::from_utf8_lossy(&base_out.stdout);
+        let info = parse_remote_base(&base_text);
+        let host = info
+            .rows
+            .iter()
+            .find(|r| r.label_en == "Hostname")
+            .map(|r| r.value.as_str())
+            .unwrap();
+        assert!(
+            !host.is_empty() && host != "not known" && host != "알 수 없음",
+            "{info:?}"
+        );
+
+        let disk_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_disk_script(&os))
+            .output()
+            .expect("run /bin/sh disk script");
+        assert!(disk_out.status.success(), "{disk_out:?}");
+        let disk_text = String::from_utf8_lossy(&disk_out.stdout);
+        let disks = parse_remote_disks(&disk_text);
+        assert!(
+            !disks.is_empty(),
+            "expected at least root mount in {disk_text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_fake_df_in_path_does_not_block_base_script() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_df = tmp.path().join("df");
+        std::fs::write(&fake_df, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_df, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let poisoned_path = format!("{}:{orig_path}", tmp.path().display());
+
+        // Base script completes immediately even when `df` hangs for 30s.
+        let t0 = std::time::Instant::now();
+        let base_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_base_script(&RemoteOs::Bsd))
+            .env("PATH", &poisoned_path)
+            .output()
+            .expect("run base script with hanging df");
+        assert!(base_out.status.success());
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "base script must not be blocked by hanging df"
+        );
+
+        // Disk script actually hits the fake hanging `df` and is still running after 150ms.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_disk_script(&RemoteOs::Bsd))
+            .env("PATH", &poisoned_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn disk script");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "disk script should be waiting on the fake df"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

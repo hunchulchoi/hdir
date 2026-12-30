@@ -18,7 +18,7 @@ use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::ports_view::{Outcome, filter_input, no_use_for};
-use crate::sysinfo_tab::{DiskStatus, Section, Source, SysInfo, SysInfoMsg};
+use crate::sysinfo_tab::{DiskStatus, Section, Source, SysInfo, SysInfoMsg, clean_value};
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size};
 
@@ -121,7 +121,7 @@ impl SysInfoPane {
                             }
                         }
                         SysInfoMsg::Base(Err(why)) => {
-                            self.error = Some(why);
+                            self.error = Some(clean_value(&why));
                             self.base_received = true;
                             finished = true;
                         }
@@ -245,12 +245,22 @@ impl SysInfoPane {
                             let pct = (d.used as u128 * 100)
                                 .checked_div(d.total as u128)
                                 .unwrap_or(0);
-                            let val = format!(
-                                "{} / {} ({pct}%)  {}",
-                                human_size(d.used),
-                                human_size(d.total),
-                                d.source
-                            );
+                            let val = if d.fs_type.is_empty() {
+                                format!(
+                                    "{} / {} ({pct}%)  {}",
+                                    human_size(d.used),
+                                    human_size(d.total),
+                                    d.source
+                                )
+                            } else {
+                                format!(
+                                    "{} / {} ({pct}%)  {}  {}",
+                                    human_size(d.used),
+                                    human_size(d.total),
+                                    d.fs_type,
+                                    d.source
+                                )
+                            };
                             if matches(&d.mount, &val) {
                                 section_items.push(DisplayRow::Item {
                                     label: d.mount.clone(),
@@ -314,14 +324,17 @@ impl SysInfoPane {
                     return Outcome::None;
                 }
                 KeyCode::Char('r') => {
+                    if self.loading {
+                        return Outcome::Notice(t("이미 불러오는 중…", "Already loading…").into());
+                    }
                     self.refresh();
                     return Outcome::None;
                 }
                 KeyCode::Char('y') => {
-                    if let Some(val) = self.selected_value() {
-                        return Outcome::CopyQuiet(val.to_string());
-                    }
-                    return Outcome::None;
+                    return match self.selected_value() {
+                        Some(val) => Outcome::CopyQuiet(val.to_string()),
+                        None => Outcome::Notice(t("복사할 값이 없음", "Nothing to copy").into()),
+                    };
                 }
                 KeyCode::Esc if key.modifiers.is_empty() => return self.back(),
                 _ => {}
@@ -425,14 +438,25 @@ pub fn render_inner(
             base.fg(theme.hidden),
         )]
     } else {
+        let mut stale_prefix: Vec<Line> = Vec::new();
+        if let Some(err) = &pane.error {
+            stale_prefix.push(Line::styled(
+                fit_width(
+                    &format!(" ! {} · {err}", t("앞에 읽은 값", "Previous data")),
+                    w,
+                ),
+                base.fg(theme.error),
+            ));
+        }
+        let list_h = body_h.saturating_sub(stale_prefix.len());
         let selected_row = pane.selectable.get(pane.cursor).copied();
         if let Some(sel) = selected_row
-            && body_h > 0
+            && list_h > 0
         {
             if sel < pane.top {
                 pane.top = sel;
-            } else if sel >= pane.top + body_h {
-                pane.top = sel + 1 - body_h;
+            } else if sel >= pane.top + list_h {
+                pane.top = sel + 1 - list_h;
             }
         }
         let label_w = (w / 3).clamp(8, 18).min(w.saturating_sub(2));
@@ -443,44 +467,46 @@ pub fn render_inner(
             .bg(theme.cursor_bg)
             .add_modifier(Modifier::BOLD);
 
-        pane.rows
-            .iter()
-            .enumerate()
-            .skip(pane.top)
-            .take(body_h)
-            .map(|(idx, row)| match row {
-                DisplayRow::Header(sec) => {
-                    let title = format!(" {} ", sec.title());
-                    Line::styled(fit_width(&title, w), header_style)
-                }
-                DisplayRow::Note(text) => {
-                    Line::styled(fit_width(&format!("  {text}"), w), base.fg(theme.hidden))
-                }
-                DisplayRow::Item { label, value } => {
-                    let is_cur = selected_row == Some(idx);
-                    if w <= label_w + 3 {
-                        let text = format!(" {label}: {value}");
-                        return Line::styled(
-                            fit_width(&text, w),
-                            if is_cur { cursor_style } else { base },
-                        );
+        stale_prefix.extend(
+            pane.rows
+                .iter()
+                .enumerate()
+                .skip(pane.top)
+                .take(list_h)
+                .map(|(idx, row)| match row {
+                    DisplayRow::Header(sec) => {
+                        let title = format!(" {} ", sec.title());
+                        Line::styled(fit_width(&title, w), header_style)
                     }
-                    let l_cell = fit_width(&format!("  {label}"), label_w);
-                    let rem = w.saturating_sub(l_cell.width() + 1);
-                    let v_cell = fit_width(value, rem);
-                    if is_cur {
-                        let full = format!("{l_cell} {v_cell}");
-                        Line::styled(fit_width(&full, w), cursor_style)
-                    } else {
-                        Line::from(vec![
-                            Span::styled(l_cell, key_style),
-                            Span::styled(" ", base),
-                            Span::styled(v_cell, base),
-                        ])
+                    DisplayRow::Note(text) => {
+                        Line::styled(fit_width(&format!("  {text}"), w), base.fg(theme.hidden))
                     }
-                }
-            })
-            .collect()
+                    DisplayRow::Item { label, value } => {
+                        let is_cur = selected_row == Some(idx);
+                        if w <= label_w + 3 {
+                            let text = format!(" {label}: {value}");
+                            return Line::styled(
+                                fit_width(&text, w),
+                                if is_cur { cursor_style } else { base },
+                            );
+                        }
+                        let l_cell = fit_width(&format!("  {label}"), label_w);
+                        let rem = w.saturating_sub(l_cell.width() + 1);
+                        let v_cell = fit_width(value, rem);
+                        if is_cur {
+                            let full = format!("{l_cell} {v_cell}");
+                            Line::styled(fit_width(&full, w), cursor_style)
+                        } else {
+                            Line::from(vec![
+                                Span::styled(l_cell, key_style),
+                                Span::styled(" ", base),
+                                Span::styled(v_cell, base),
+                            ])
+                        }
+                    }
+                }),
+        );
+        stale_prefix
     };
 
     lines.truncate(body_h);
@@ -524,6 +550,7 @@ mod tests {
             disks: DiskStatus::Ready(vec![DiskEntry {
                 mount: "/".into(),
                 source: "/dev/vda1".into(),
+                fs_type: "ext4".into(),
                 used: 10 * 1024 * 1024 * 1024,
                 total: 50 * 1024 * 1024 * 1024,
             }]),
@@ -612,6 +639,7 @@ mod tests {
         tx.send(SysInfoMsg::Disks(DiskStatus::Ready(vec![DiskEntry {
             mount: "/data".into(),
             source: "/dev/vdb1".into(),
+            fs_type: "xfs".into(),
             used: 1 << 30,
             total: 10 << 30,
         }])))
@@ -626,8 +654,86 @@ mod tests {
         assert!(!pane.loading());
         let info = pane.info.as_ref().unwrap();
         match &info.disks {
-            DiskStatus::Ready(d) => assert_eq!(d[0].mount, "/data"),
+            DiskStatus::Ready(d) => {
+                assert_eq!(d[0].mount, "/data");
+                assert_eq!(d[0].fs_type, "xfs");
+            }
             other => panic!("expected Ready disks, got {other:?}"),
         }
+    }
+
+    fn render_text(pane: &mut SysInfoPane, w: u16, h: u16) -> String {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| pane.draw(f, Rect::new(0, 0, w, h), &theme))
+            .unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn error_is_sanitized_and_stale_banner_shows_on_failed_refresh() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step2 = Arc::clone(&step);
+        let mut pane = SysInfoPane::new(Box::new(move || {
+            let (tx, rx) = mpsc::channel();
+            if step2.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = tx.send(SysInfoMsg::Base(Ok(sample_info())));
+            } else {
+                let _ = tx.send(SysInfoMsg::Base(Err("ssh \x1b[31m\u{202e}failed".into())));
+            }
+            rx
+        }));
+        pane.refresh();
+        pane.tick();
+        pane.refresh();
+        pane.tick();
+
+        let sum = pane.summary();
+        assert!(!sum.contains('\x1b') && !sum.contains('\u{202e}'), "{sum}");
+        let drawn = render_text(&mut pane, 80, 14);
+        assert!(
+            drawn.contains("앞에 읽은 값") || drawn.contains("Previous data"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("srv-demo"), "old rows stay visible: {drawn}");
+    }
+
+    #[test]
+    fn timed_out_disks_notes_and_notices_for_busy_r_and_empty_y() {
+        let km = Keymap::default();
+        let mut empty = SysInfoPane::empty();
+        // y on empty pane returns Notice
+        assert!(matches!(
+            empty.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &km),
+            Outcome::Notice(_)
+        ));
+        // r while loading returns Notice
+        empty.refresh();
+        assert!(matches!(
+            empty.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &km),
+            Outcome::Notice(_)
+        ));
+
+        let mut pane = SysInfoPane::new(Box::new(|| {
+            let (tx, rx) = mpsc::channel();
+            let mut info = sample_info();
+            info.disks = DiskStatus::TimedOut;
+            info.notes.push("출력 일부가 잘림".into());
+            let _ = tx.send(SysInfoMsg::Base(Ok(info)));
+            rx
+        }));
+        pane.refresh();
+        pane.tick();
+        let drawn = render_text(&mut pane, 80, 18);
+        assert!(
+            drawn.contains("디스크 응답 없음") || drawn.contains("No answer from disks"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("출력 일부가 잘림"), "{drawn}");
     }
 }

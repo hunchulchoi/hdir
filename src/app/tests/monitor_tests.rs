@@ -998,6 +998,7 @@ fn sysinfo_env() -> (TempDir, App) {
             disks: DiskStatus::Ready(vec![DiskEntry {
                 mount: "/".into(),
                 source: "/dev/vda1".into(),
+                fs_type: "ext4".into(),
                 used: 10 << 30,
                 total: 50 << 30,
             }]),
@@ -1049,6 +1050,22 @@ fn system_info_tab_filter_and_esc_close_order() {
     // second Esc closes the monitor
     press(&mut app, KeyCode::Esc);
     assert!(app.monitor.is_none());
+}
+
+#[test]
+fn hangul_on_the_system_info_tab_command_keys_is_told_and_in_filter_is_text() {
+    let (_t, mut app) = sysinfo_env();
+    app.palette_paste_gap = Duration::ZERO;
+    // `ㄱ` sits on `r`
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_some());
+    // in filter, Hangul is typed as text
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('ㄱ'));
+    assert!(app.hangul_notice.is_none());
+    assert_eq!(app.monitor.as_ref().unwrap().sysinfo().filter(), "ㄱ");
 }
 
 #[test]
@@ -1195,7 +1212,8 @@ fn quitting_waits_until_the_ssh_of_a_servers_sysinfo_is_stopped() {
             Location::Remote(server_of(Arc::new(PortsStall(Arc::clone(&stall)))));
         app.monitor_tab = Tab::SystemInfo;
         press_mods(&mut app, KeyCode::Char('m'), ALT);
-        wait_status(&mut app, "the sysinfo runs", |_| stall.started() == 1);
+        // base and disk workers both run over ssh
+        wait_status(&mut app, "the sysinfo runs", |_| stall.started() == 2);
         if close_first {
             press_mods(&mut app, KeyCode::Char('m'), ALT);
             assert!(app.monitor.is_none());
@@ -1204,7 +1222,7 @@ fn quitting_waits_until_the_ssh_of_a_servers_sysinfo_is_stopped() {
         let start = Instant::now();
         app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
         let took = start.elapsed();
-        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert_eq!(stall.ended(), 2, "closed first: {close_first}");
         assert!(took < UNHURRIED, "{took:?}");
     }
 }
