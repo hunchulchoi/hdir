@@ -10,7 +10,9 @@ try{& $body|%{$o.WriteLine(($_ -replace '[\x00-\x08\x0a-\x1f\x7f]',' '))}}catch{
 }
 function K($n){$c::new($n).ReadCategory()}
 $w=[PowerShell]::Create().AddScript({
-while([Console]::OpenStandardInput().Read([byte[]]::new(64),0,64)){}
+$i=[Console]::OpenStandardInput()
+try{$i=[IO.FileStream]::new($i.GetType().GetField('_handle',36).GetValue($i),'Read',1,$true)}catch{}
+try{[void]$i.ReadAsync([byte[]]::new(1),0,1).Wait(900000)}catch{}
 [Diagnostics.Process]::GetCurrentProcess().Kill()})
 [void]$w.BeginInvoke()
 try{[void](K 'Processor Information');[void](K 'Process')}catch{}
@@ -23,7 +25,7 @@ $m=[Microsoft.VisualBasic.Devices.ComputerInfo]::new()
 S 'swap' {foreach($v in (K 'Paging File')['% usage'].Values){if($v.InstanceName -eq '_Total'){"$($v.RawValue)$t$($v.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}
 S 'disk' {foreach($d in [IO.DriveInfo]::GetDrives()){if(('Fixed','Removable') -contains $d.DriveType -and $d.IsReady){"$($d.Name)$t$($d.TotalSize)$t$($d.TotalFreeSpace)$t$($d.VolumeLabel)"}}}
 S 'clock' {[Diagnostics.Stopwatch]::GetTimestamp()/[double][Diagnostics.Stopwatch]::Frequency}
-S 'net' {foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.OperationalStatus -eq 'Up' -and "$($n.GetPhysicalAddress())"){$s=$n.GetIPStatistics();"$($s.BytesReceived)$t$($s.BytesSent)$t$($n.Name)"}}}
+S 'net' {foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.OperationalStatus -eq 'Up' -and $n.NetworkInterfaceType -notmatch 'Tunnel|Loopback' -and "$($n.GetPhysicalAddress())"){$s=$n.GetIPStatistics();"$($s.BytesReceived)$t$($s.BytesSent)$t$($n.Name)"}}}
 S 'ps' {
 $u=@{}
 try{$k=K 'Process';$i=$k['id process'];foreach($v in $k['% processor time'].Values){$n=$v.InstanceName;$u[[int]$i[$n].RawValue]=$v.RawValue}}catch{}

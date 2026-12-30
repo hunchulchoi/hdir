@@ -77,7 +77,11 @@ fn the_script_only_reads() {
     let own_end = "[diagnostics.process]::getcurrentprocess().kill()";
     let s = SCRIPT.to_lowercase();
     assert_eq!(s.matches(own_end).count(), 1);
-    let s = s.replace(own_end, "");
+    // (its own stdin, to see it end)
+    let own_stdin =
+        "[io.filestream]::new($i.gettype().getfield('_handle',36).getvalue($i),'read',1,$true)";
+    assert_eq!(s.matches(own_stdin).count(), 1);
+    let s = s.replace(own_end, "").replace(own_stdin, "");
     for bad in [
         "set-", "remove-", "stop-", "start-", "new-", "out-", "add-", "invoke-", "kill", "delete",
         "write-", ">", "import-", "install-", "io.file", "registry",
@@ -298,6 +302,74 @@ fn a_powershell_that_nobody_listens_to_ends_and_another_starts_when_asked() {
     drop(child);
 }
 
+/// Read in another way, sshd's pipe is never seen to end and every window
+/// leaves a PowerShell on the server.
+#[test]
+fn the_script_reads_its_stdin_without_waiting_in_the_read() {
+    let wait = format!(
+        ".ReadAsync([byte[]]::new(1),0,1).Wait({})",
+        LIFE.as_millis()
+    );
+    assert_eq!(SCRIPT.matches(&wait).count(), 1);
+    assert_eq!(SCRIPT.matches("'Read',1,$true)").count(), 1);
+    assert!(!SCRIPT.contains(".Read("));
+    assert!(RENEW + FIRST_TIMEOUT < LIFE);
+}
+
+/// The PowerShell ends by itself after a time; what is on screen goes on.
+#[test]
+fn the_next_powershell_takes_over_with_its_first_sample() {
+    let cmd = FakeStreamCmd::new();
+    let started = || cmd.argvs.lock().unwrap().len();
+    let mut s = sampler(&cmd, &open(), LONG);
+    s.renew = Duration::ZERO;
+    let old = cmd.child();
+    old.stdout(sample(0).as_bytes());
+    assert!(s.sample(true).error.is_none());
+    s.renew = LONG;
+    // one that fails is not told, and the next start waits
+    cmd.child().end(Some(1));
+    for step in 1..4 {
+        old.stdout(sample(step).as_bytes());
+        let snap = s.sample(true);
+        assert!(snap.error.is_none() && snap.measured, "{snap:?}");
+        let deadline = Instant::now() + LONG;
+        while (s.coming.as_ref()).is_some_and(|(c, _)| c.has_sample().is_some()) {
+            assert!(Instant::now() < deadline, "its end is not seen");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(s.coming.is_none() && started() == 2);
+
+    s.renew_at = Instant::now();
+    let new = cmd.child();
+    for step in 4..6 {
+        old.stdout(sample(step).as_bytes());
+        assert_eq!(s.sample(true).uptime, 90_061 + step, "still the old one");
+    }
+    assert_eq!(started(), 3);
+    new.stdout(sample(9).as_bytes());
+    let deadline = Instant::now() + LONG;
+    while s.coming.as_ref().unwrap().0.has_sample() != Some(true) {
+        assert!(Instant::now() < deadline, "no sample");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snap = s.sample(true);
+    assert!(snap.error.is_none() && snap.measured, "{snap:?}");
+    assert_eq!(snap.uptime, 90_070, "the new one");
+    old.wait_killed();
+
+    // a window that closes while there are two ends both
+    s.renew_at = Instant::now();
+    let third = cmd.child();
+    new.stdout(sample(10).as_bytes());
+    assert_eq!(s.sample(true).uptime, 90_071);
+    assert!(s.coming.is_some() && started() == 4);
+    drop(s);
+    new.wait_killed();
+    third.wait_killed();
+}
+
 #[test]
 fn a_failure_says_why_and_another_start_waits() {
     let cmd = FakeStreamCmd::new();
@@ -381,7 +453,7 @@ fn only_a_windows_server_is_asked() {
 #[cfg(windows)]
 #[test]
 fn windows_powershell_answers_the_script_and_ends_with_its_stdin() {
-    let (out, ended) = run_here(SCRIPT, "@@hdir:end");
+    let (out, ended) = run_here(SCRIPT, "@@hdir:end", false);
     assert!(ended, "it goes on without a stdin");
     let text = String::from_utf8(out.clone()).expect("UTF-8");
     assert!(!text.contains("@@hdir:failed"), "{text}");
@@ -399,21 +471,77 @@ fn windows_powershell_answers_the_script_and_ends_with_its_stdin() {
     let read = "S 'net' {";
     assert_eq!(SCRIPT.matches(read).count(), 1);
     let hangs = format!("$o.Flush();{read}[Threading.Thread]::Sleep(-1);");
-    let (_, ended) = run_here(&SCRIPT.replace(read, &hangs), "@@hdir:clock");
+    let (_, ended) = run_here(&SCRIPT.replace(read, &hangs), "@@hdir:clock", true);
     assert!(ended, "a read that hangs keeps it");
 }
 
-/// Run `script` until it says the line `until`, then close its stdin: what it
-/// said, and whether it ended.
 #[cfg(windows)]
-fn run_here(script: &str, until: &str) -> (Vec<u8>, bool) {
+#[test]
+fn windows_powershell_ends_with_the_stdin_of_sshd_or_when_its_time_is_up() {
+    let (out, ended) = run_here(SCRIPT, "@@hdir:end", true);
+    assert!(ended && parse(&out).is_ok(), "it goes on without a stdin");
+
+    // its output ends while the stdin is still open
+    let wait = format!("Wait({})", LIFE.as_millis());
+    assert_eq!(SCRIPT.matches(&wait).count(), 1);
+    let (_, ended) = run_here(&SCRIPT.replace(&wait, "Wait(1)"), "never", true);
+    assert!(ended);
+}
+
+/// A stdin as sshd on Windows makes it, and the end that closes it.
+#[cfg(windows)]
+fn overlapped() -> (std::os::windows::io::OwnedHandle, std::fs::File) {
+    use std::os::windows::{fs::OpenOptionsExt, io::FromRawHandle};
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND};
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let name = format!(r"\\.\pipe\hdir-test-{}-{n}", std::process::id());
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: the name ends with a zero, and there are no security attributes.
+    let ours = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_OUTBOUND,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            64,
+            64,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(ours, INVALID_HANDLE_VALUE);
+    // SAFETY: a handle that was just made and belongs to nobody else.
+    let ours = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(ours) };
+    let theirs = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .open(name)
+        .unwrap();
+    (ours, theirs)
+}
+
+/// Run `script` until it says the line `until`, then close its stdin: what it
+/// said, and whether it ended. `sshd`: the stdin is a pipe as sshd's.
+#[cfg(windows)]
+fn run_here(script: &str, until: &str, sshd: bool) -> (Vec<u8>, bool) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let command = encoded(script);
     let mut words = command.split(' ');
+    let (ours, stdin) = match sshd {
+        true => {
+            let (ours, theirs) = overlapped();
+            (Some(ours), Stdio::from(theirs))
+        }
+        false => (None, Stdio::piped()),
+    };
     let mut child = Command::new(words.next().unwrap())
         .args(words)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -433,7 +561,7 @@ fn run_here(script: &str, until: &str) -> (Vec<u8>, bool) {
         let _ = std::io::copy(&mut lines, &mut std::io::sink());
     });
     let out = heard.recv_timeout(Duration::from_secs(180));
-    drop(child.stdin.take());
+    drop((child.stdin.take(), ours));
     let deadline = Instant::now() + LONG;
     let mut ended = false;
     while !ended && Instant::now() < deadline {

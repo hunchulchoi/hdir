@@ -19,6 +19,11 @@ use crate::session::{RemoteSession, Stream, StreamHandle};
 
 /// In the language of Windows PowerShell 5.1, which Windows has since 10 and
 /// Server 2016. It holds nothing of the caller's.
+///
+/// It ends when its stdin does. The pipe that sshd on Windows gives is an
+/// overlapped one, on which a plain read that has to wait never comes back:
+/// so `FileStream` reads it as such, and where the handle is a plain one the
+/// console's own stream does. It ends by itself after [`LIFE`] in any case.
 const SCRIPT: &str = include_str!("monitor_windows.ps1");
 
 /// The line that ends a sample.
@@ -31,6 +36,12 @@ pub const FIRST_TIMEOUT: Duration = Duration::from_secs(40);
 pub const NEXT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long after a failure another PowerShell is started.
 pub const TRY_AGAIN: Duration = Duration::from_secs(10);
+/// How long a PowerShell lives at most: one that is left over on a server
+/// is seen by nobody.
+#[cfg(test)]
+const LIFE: Duration = Duration::from_secs(15 * 60);
+/// When the next one is started, to take over with its first sample.
+const RENEW: Duration = Duration::from_secs(13 * 60);
 /// So many samples that nobody takes (a minute of them: an editor covers the
 /// screen) end the PowerShell; the next one asked for starts another.
 const LEFT_ALONE: u32 = 30;
@@ -316,6 +327,13 @@ impl Running {
         }
     }
 
+    /// Whether a sample waits; `None`: it has ended without one.
+    fn has_sample(&self) -> Option<bool> {
+        let inbox = lock(&self.shared);
+        let has = inbox.newest.is_some();
+        (has || inbox.ended.is_none()).then_some(has)
+    }
+
     fn left_alone(&self) -> bool {
         lock(&self.shared).passed_over >= LEFT_ALONE
     }
@@ -376,7 +394,12 @@ pub struct WindowsSampler {
     first: Duration,
     next: Duration,
     again: Duration,
+    renew: Duration,
     running: Option<Running>,
+    /// When the next one is started beside it.
+    renew_at: Instant,
+    /// That one, until its first sample; and since when.
+    coming: Option<(Running, Instant)>,
     prev: Option<(Sample, Instant)>,
     /// Why the last one failed, and until when no other is started.
     failed: Option<(String, Instant)>,
@@ -392,7 +415,10 @@ impl WindowsSampler {
             first: FIRST_TIMEOUT,
             next: NEXT_TIMEOUT,
             again: TRY_AGAIN,
+            renew: RENEW,
             running: None,
+            renew_at: Instant::now(),
+            coming: None,
             prev: None,
             failed: None,
             _reader: Arc::clone(readers),
@@ -406,19 +432,47 @@ impl WindowsSampler {
         self
     }
 
+    /// The PowerShell ends by itself some day: in time before that another
+    /// one starts, and takes its place once it has a sample. Where it cannot,
+    /// nothing is told as long as the old one answers.
+    fn take_over(&mut self) {
+        let now = Instant::now();
+        if let Some((coming, since)) = self.coming.take() {
+            match coming.has_sample() {
+                Some(true) => {
+                    self.running = Some(coming);
+                    self.renew_at = now + self.renew;
+                }
+                Some(false) if since.elapsed() < self.first => {
+                    self.coming = Some((coming, since));
+                }
+                _ => self.renew_at = now + self.again,
+            }
+        } else if self.running.is_some() && now >= self.renew_at {
+            match self.session.windows_stream(&sample_cmd()) {
+                Ok(stream) => self.coming = Some((Running::start(stream), now)),
+                Err(_) => self.renew_at = now + self.again,
+            }
+        }
+    }
+
     fn run(&mut self) -> Result<Snapshot, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(crate::session::cancelled_msg().into());
         }
+        self.take_over();
         if self.running.as_ref().is_some_and(Running::left_alone) {
             self.running = None;
+            self.coming = None;
             self.prev = None;
         }
         let running = match self.running.take() {
             Some(running) => running,
-            None => Running::start(
-                (self.session.windows_stream(&sample_cmd())).map_err(|e| e.message())?,
-            ),
+            None => {
+                let stream = self.session.windows_stream(&sample_cmd());
+                self.renew_at = Instant::now() + self.renew;
+                Running::start(stream.map_err(|e| e.message())?)
+            }
         };
         let running = self.running.insert(running);
         let limit = if running.answered {
@@ -466,6 +520,7 @@ impl Sampler for WindowsSampler {
             }
             Err(why) => {
                 self.running = None;
+                self.coming = None;
                 self.prev = None;
                 self.failed = Some((why.clone(), Instant::now() + self.again));
                 error(why)
