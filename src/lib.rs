@@ -210,6 +210,7 @@ pub(crate) mod sftp_fake;
 pub mod sftp_ops;
 pub mod sftp_panel;
 pub mod shellpane;
+pub mod space;
 pub mod splash;
 mod spots;
 pub mod ssh_edit;

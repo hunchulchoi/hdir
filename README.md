@@ -874,6 +874,36 @@ Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; th
 - Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; hdir never deletes for good on its own. Where there is no trash it asks (see "No trash there").
 - `[cloud]` marks a file whose content is only in the cloud: deleting it deletes the cloud copy too and frees little space here (the question says how many).
 
+### 용량 알림
+
+다운로드 폴더나 휴지통이 커지거나 디스크가 차면 창으로 알립니다. 저절로 지우는 것은 없습니다.
+
+| 무엇 | 알리는 때 (기본) | `[space_notice]`의 키 |
+|---|---|---|
+| 다운로드 폴더 | 10GB 이상 | `downloads`, `downloads_gb` |
+| 휴지통 | 10GB 이상 | `trash`, `trash_gb` |
+| 홈 폴더가 있는 디스크 | 남은 용량이 10% 미만이고 100GB 미만 | `disk`, `disk_free_percent` |
+
+알릴지와 기준은 설정 창(`\ z o`)의 **용량 알림**에서 바꿉니다. 새로 켜거나 기준을 더 엄하게 바꾸면 바로 다시 잽니다.
+
+| 단추 | 하는 일 |
+|---|---|
+| 다운로드 정리(`d`) | [다운로드 정리](#다운로드-정리)를 엽니다. |
+| 휴지통 열기(`t`) | 휴지통 보기를 엽니다(macOS는 Finder의 휴지통). |
+| 나중에(`l`, Esc) | 7일 뒤에 다시 알립니다. 처음에 골라져 있습니다. |
+| 다시 알리지 않기(`n`) | 지금 알린 항목만 설정에서 끕니다. |
+
+- 하루에 한 번 뒤에서 잽니다. 새 버전 알림처럼 2초 동안 키나 마우스를 쓰지 않았고 다른 창·입력·작업이 없을 때만 뜨며, hdir을 여러 개 켜 두었으면 그중 하나에서만 뜹니다(캐시 폴더에 쓸 수 없으면 켤 때마다, hdir마다 알립니다).
+- 재는 데 2분이 넘으면 거기까지 잰 크기를 `이상`으로 보여 줍니다. 네트워크에 있는 폴더와 내려받지 않은 클라우드 파일은 재지 않습니다.
+- **macOS의 다운로드**: 프로그램이 다운로드 폴더를 처음 읽을 때 macOS가 허용할지 묻습니다. 켜자마자 그 창이 뜨지 않게, hdir에서 다운로드 폴더나 다운로드 정리를 한 번 연 뒤부터 잽니다(터미널마다 따로).
+- **macOS의 휴지통**: 터미널(또는 hdir.app)에 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근을 허용한 때만 잴 수 있습니다. 아니면 휴지통은 알리지 않습니다.
+
+### Space notices
+
+hdir tells you in a window when the Downloads folder or the trash reaches 10 GB, or when less than 10% (and less than 100 GB) of the disk with your home folder is free. Nothing is deleted by itself. Whether it tells, and from when on, is set in the settings window (`\ z o`, **Space notices**) or in `[space_notice]`: `downloads`, `downloads_gb`, `trash`, `trash_gb`, `disk`, `disk_free_percent`.
+
+It looks once a day in the background, and one of the running hdir tells it (where the cache folder cannot be written, each start does). "Later" (Esc) is 7 days; "Never again" turns off what was told. On macOS, Downloads is counted only after you opened it in hdir, because macOS asks you before a program may read it, and the trash only with Full Disk Access for the terminal (or hdir.app). Folders on the network are not counted.
+
 ### 외부 시스템 모니터 (btop)
 
 시스템 모니터 실행(리더 키 `\ x b`, 명령 팔레트 `시스템 모니터 (btop)`): hdir를 잠시 멈추고(F4 편집과 같습니다) 터미널에서 btop을 실행하며, 끝나면 그대로 hdir로 돌아옵니다. 기본 키는 없습니다(`[keys.bind]`의 `system_monitor`로 정하세요. 쓸 만한 Alt 키는 터미널마다 다르게 먹혀서 정하지 않았습니다). 끝난 뒤 "아무 키나 누르세요" 프롬프트는 없습니다.
@@ -1654,6 +1684,16 @@ restore = "gui"
 check = true
 interval_hours = 6
 notify = "window"
+
+# 용량 알림: 다운로드 폴더·휴지통이 몇 GB부터(1~100000), 디스크의 남은 용량이 몇 % 미만이면(1~90) 알릴지.
+# downloads, trash, disk = true(기본) 또는 false
+[space_notice]
+downloads = true
+downloads_gb = 10
+trash = true
+trash_gb = 10
+disk = true
+disk_free_percent = 10
 
 # 터미널 키 보고(Alt/Ctrl을 누르고 있으면 키 목록): "auto"(기본, kitty·WezTerm·Ghostty·foot에서만),
 # true(어떤 터미널이든 물어 보고 켬), false(끔)

@@ -456,7 +456,8 @@ fn settings(q: &mut Quit) {
             )
         );
     }
-    if let Some(why) = q.app.setting_unsaved() {
+    let unsaved = q.app.space_unsaved().or_else(|| q.app.setting_unsaved());
+    if let Some(why) = unsaved {
         let why = crate::search_view::clean(&why);
         q.said = true;
         say!(

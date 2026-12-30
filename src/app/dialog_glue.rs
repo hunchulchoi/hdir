@@ -362,6 +362,7 @@ impl App {
         let unasked = match act {
             PendingAction::NewVersion(new) => Some((&mut new.guard, update_glue::LETTERS)),
             PendingAction::OfflineMode(guard) => Some((guard, offline_offer_glue::LETTERS)),
+            PendingAction::Space(ask) => Some((&mut ask.guard, space_glue::LETTERS)),
             _ => None,
         };
         if let Some((guard, letters)) = unasked
@@ -1159,6 +1160,7 @@ impl App {
             }
             (PendingAction::NewVersion(new), result) => self.answer_new_version(new, &result),
             (PendingAction::OfflineMode(_), result) => self.answer_offline_mode(&result),
+            (PendingAction::Space(ask), result) => self.answer_space(ask, &result),
             (PendingAction::Packages(job), DialogResult::Chosen(0)) => self.confirm_packages(*job),
             (PendingAction::Packages(_), _) => {}
             (PendingAction::ExtractLarge, result) => {

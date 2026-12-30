@@ -317,6 +317,17 @@ impl Heir {
             let _ = std::os::unix::fs::fchown(made, Some(owner), Some(group));
         }
     }
+
+    /// [`Heir::give`] for a file that may have been there before: only one
+    /// that root made there. In a folder of the user it could be a second
+    /// name of any file of root's.
+    pub(crate) fn give_if_new(&self, file: &fs::File) {
+        use std::os::unix::fs::MetadataExt;
+        let only_here = |m: fs::Metadata| m.is_file() && m.uid() == 0 && m.nlink() == 1;
+        if file.metadata().is_ok_and(only_here) {
+            self.give(file);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -326,6 +337,8 @@ impl Heir {
     }
 
     pub fn give(&self, _made: &fs::File) {}
+
+    pub(crate) fn give_if_new(&self, _file: &fs::File) {}
 }
 
 /// Make `dir` and what is missing above it, for this user alone if `private`;
