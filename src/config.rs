@@ -557,6 +557,8 @@ pub struct UiConfig {
     /// The colours of these cells; `None`: the theme's.
     pub host_fg: Option<Color>,
     pub host_bg: Option<Color>,
+    /// The background of a server's name in its panel, by its system.
+    pub host_remote: crate::host_name::ServerColors,
     /// Narrower than this shows only the active panel; 0: always two.
     pub single_panel_width: u16,
     /// Without input for so many minutes the load beside the name rests and
@@ -575,6 +577,7 @@ impl Default for UiConfig {
             show_load: LoadStyle::Spinner,
             host_fg: None,
             host_bg: None,
+            host_remote: Default::default(),
             single_panel_width: crate::panels_layout::DEFAULT_SINGLE_WIDTH,
             idle_rest_minutes: crate::idle::REST_MINUTES,
         }
@@ -669,6 +672,7 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                     )),
                 }
             }
+            "host_remote" => out.host_remote = resolve_host_remote(val, &mut warnings),
             "git_status" => match val.as_bool() {
                 Some(b) => out.git_status = b,
                 None => warnings.push(crate::tr!(
@@ -1019,6 +1023,58 @@ impl Settings {
             Mode::Dev => &self.dev,
         }
     }
+}
+
+/// `[ui] host_remote`: `"same"` (the colours of this computer's name), a
+/// colour, or a table with one of these for each system. What cannot be read
+/// is a warning and keeps the default.
+fn resolve_host_remote(
+    v: &toml::Value,
+    warnings: &mut Vec<String>,
+) -> crate::host_name::ServerColors {
+    use crate::host_name::ServerColors;
+    let mut colors = ServerColors::default();
+    let read = |key: &str, v: &toml::Value, warnings: &mut Vec<String>| {
+        let read = match v.as_str().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("same") => Ok(None),
+            Some(s) => crate::theme::parse_color(s).map(Some),
+            None => Err(crate::i18n::t(
+                "글자(\"red\", \"#AA0000\", \"same\")여야 함",
+                "must be text (\"red\", \"#AA0000\", \"same\")",
+            )
+            .to_string()),
+        };
+        read.map_err(|e| {
+            warnings.push(crate::tr!(
+                "config: [ui] {key} 색을 읽을 수 없음, 무시: {e}",
+                "config: [ui] {key} is not a color, ignored: {e}"
+            ))
+        })
+        .ok()
+    };
+    let Some(table) = v.as_table() else {
+        return read("host_remote", v, warnings).map_or(colors, ServerColors::all);
+    };
+    for (os, v) in table {
+        let slot = match os.as_str() {
+            "linux" => &mut colors.linux,
+            "windows" => &mut colors.windows,
+            "macos" => &mut colors.macos,
+            "bsd" => &mut colors.bsd,
+            "other" => &mut colors.other,
+            other => {
+                warnings.push(crate::tr!(
+                    "config: [ui.host_remote]의 알 수 없는 OS '{other}' 무시",
+                    "config: [ui.host_remote]: unknown OS '{other}', ignored"
+                ));
+                continue;
+            }
+        };
+        if let Some(color) = read(&format!("host_remote.{os}"), v, warnings) {
+            *slot = color;
+        }
+    }
+    colors
 }
 
 /// Parse `[theme] remote = "same" | "<name>"` or `[theme.remote]` per-OS table
@@ -4047,6 +4103,39 @@ cmd = "x {}"
         let (ui, w) = ui_of("[ui]\nshow_host = 1\n");
         assert!(ui.show_host);
         assert!(w.iter().any(|w| w.contains("show_host")), "{w:?}");
+    }
+
+    #[test]
+    fn ui_host_remote_is_same_or_a_colour_or_one_for_each_system() {
+        use crate::host_name::ServerColors;
+        let of = |text: &str| {
+            let (ui, w) = ui_of(text);
+            (ui.host_remote, w)
+        };
+        let default = ServerColors::default();
+        let red = Some(Color::Rgb(0xAA, 0, 0));
+        assert_eq!(of(""), (default, vec![]));
+        let (got, w) = of("[ui]\nhost_remote = \"Same\"\n");
+        assert_eq!((got, w.len()), (ServerColors::all(None), 0));
+        let (got, w) = of("[ui]\nhost_remote = \"#AA0000\"\n");
+        assert_eq!((got, w.len()), (ServerColors::all(red), 0));
+        let (got, w) = of("[ui.host_remote]\nlinux = \"#AA0000\"\nwindows = \"same\"\n");
+        let want = ServerColors {
+            linux: red,
+            windows: None,
+            ..default
+        };
+        assert_eq!((got, w.len()), (want, 0));
+        for (bad, word) in [
+            ("[ui]\nhost_remote = 7\n", "host_remote"),
+            ("[ui]\nhost_remote = \"no colour\"\n", "host_remote"),
+            ("[ui.host_remote]\nlinux = \"\"\n", "host_remote.linux"),
+            ("[ui.host_remote]\nplan9 = \"red\"\n", "plan9"),
+        ] {
+            let (got, w) = of(bad);
+            assert_eq!((got, w.len()), (default, 1), "{bad}");
+            assert!(w[0].contains(word), "{w:?}");
+        }
     }
 
     #[test]

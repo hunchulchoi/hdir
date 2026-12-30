@@ -5,7 +5,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
 - Mdir식 F키 조작과 화면: 검은 목록, 빨간 `[ SubDir ]`, 이름·확장자·크기·날짜·시간 열, 좌우 듀얼 패널, 좁은 화면 한 패널 전환, 넓은 화면 정보 열
-- 클래식 화면 맨 윗줄 앞에 hdir이 도는 컴퓨터의 OS·이름(`[ui] show_host`, `icons`가 켜져 있으면 OS 아이콘 포함, 색은 `host_fg`·`host_bg`)과 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
+- 클래식 화면 맨 윗줄 앞에 활성 패널이 보여 주는 컴퓨터의 OS·이름(`[ui] show_host`, `icons`가 켜져 있으면 OS 아이콘 포함. 이 컴퓨터의 색은 `host_fg`·`host_bg`, 서버는 OS별 색 `host_remote`)과 이 컴퓨터의 CPU·메모리 사용량(`[ui] show_load`), 상태 줄 오른쪽 끝에 현재 버전(`v0.1.31`, 새 버전이 있으면 `v0.1.31 ↑0.1.32`), 맨 아랫줄 권한 옆에 커서 항목의 소유자(자리가 있을 때)
 - 개발자 모드(Ctrl+T): 테두리 패널과 텍스트·이미지 정보 미리보기
 - 도움말(F1): 왼쪽 주제 목록과 실시간 검색 표, `Tab`으로 일반 단축키와 `\` 단축키 바꿔 보기, `F2`/`Ctrl+R`(F키가 안 되는 터미널에서는 패널에서 `\ z ?`)로 내장 마크다운 뷰어에서 README 바로 읽기(오프라인 가능), `F3`/`Ctrl+O`로 브라우저에서 GitHub README 열기(`hdir-gui`에서는 상단 배지 클릭 지원)
 - 셸 통합과 패널 셸: 종료할 때 셸이 마지막 폴더로 `cd`(zsh / bash / fish / PowerShell), 패널 안에서 내 셸 쓰기(`\ ;`, 로컬·SSH 원격), 명령줄(`:`)·별칭·Tab 완성
@@ -1741,6 +1741,15 @@ idle_rest_minutes = 5
 # host_bg = "#AA0000"
 # 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
 single_panel_width = 80
+# 서버 패널에서는 그 서버의 OS·이름이 나오고 바탕색은 OS별(글자색은 자동)
+# 이 컴퓨터와 같게: host_remote = "same", 모든 서버에 한 색: host_remote = "#AA0000"
+# OS별로 정하려면 위의 한 줄 대신 표로 (기본값):
+# [ui.host_remote]
+# linux = "#F5C04A"
+# windows = "#0067C0"
+# macos = "#BD93F9"
+# bsd = "#B84E14"
+# other = "#5F6B7A"
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]
@@ -1922,7 +1931,7 @@ When the check for a new version reaches nobody twice in a row (failures within 
 
 - 점은 CPU가 바쁠수록 빨리 돕니다(10%부터 1초에 두 칸, 100%에서 열 칸. 한 바퀴는 여덟 칸). CPU가 한가하면 멈추고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
-- hdir이 도는 컴퓨터의 값입니다. 서버 패널에 있어도 서버의 값이 아닙니다(서버는 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
+- hdir이 도는 컴퓨터의 값입니다. 서버 패널에서는 이름 칸이 그 서버의 OS와 이름으로(Linux는 배포판 이름, `server_config = false`이면 `Linux`, SFTP만 되고 Windows가 아닌 서버는 `SFTP`), 색은 OS별 색(`[ui.host_remote]`)으로 바뀌고, 이 사용량은 서버의 값으로 잘못 읽히지 않게 숨깁니다(서버의 값은 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
 - 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않습니다. 숫자는 마지막 값이 남습니다. 다음 입력에 바로 다시 돌고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에 나옵니다. [네트워크 폴더](#설정)도 그동안 10분에 한 번만 살핍니다. 작업, 로그 따라가기, 모니터, 셸, 로컬 폴더 감시는 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
@@ -1934,11 +1943,11 @@ Dots that turn and the use of processor and memory stand beside the computer's n
 
 - The dots turn the faster the busier the processor is (from two steps a second at 10% to ten at 100%; eight make a turn). They stop while there is little to do, and then nothing is drawn for them. They also stop while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
-- The numbers are those of the computer hdir runs on, also in a server's panel (for a server: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
+- The numbers are those of the computer hdir runs on. In a server's panel the cell with the name shows that server's OS and name (for Linux the distribution, or `Linux` with `server_config = false`; `SFTP` for a server that has nothing else and is not Windows), in a colour by its OS (`[ui.host_remote]`), and these numbers are hidden so that nobody takes them for the server's (for those: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
 - After 5 minutes without a key or the mouse the dots stop and nothing is measured; the last numbers stay. The next input starts both again at once and does its usual work; new numbers follow after about a second. Network folders are looked at only every 10 minutes meanwhile. Jobs, a followed log, the monitor, the shell and the watch on local folders go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).
-- `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of the name and these numbers.
+- `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of this computer's name and these numbers. `[ui] host_remote` sets the background of a server's name: `"same"` (as this computer's), one colour, or a table `[ui.host_remote]` with `linux`, `windows`, `macos`, `bsd` and `other`; the text is black or white, whichever is easier to read.
 
 ## SSH 원격 패널
 

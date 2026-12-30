@@ -1069,3 +1069,72 @@ fn a_label_without_a_width_is_cut_too() {
     press(&mut app, KeyCode::F(11));
     assert!(rows(&app)[0].chars().count() <= 100);
 }
+
+/// HDIR-549: the cell in front of the F-key bar names the computer that the
+/// active panel shows.
+#[test]
+fn the_top_row_names_the_computer_of_the_active_panel() {
+    let (_t, mut app, fake) = env();
+    has(
+        &fake,
+        &[("os-release", "NAME=\"Rocky Linux\"\nID=\"rocky\"\n")],
+    );
+    app.set_host(crate::host_name::Host::new("macOS", "macbook.local"));
+    on_server(&mut app);
+    let top = |app: &mut App| draw_app(app, 120, 30).remove(0);
+    app.active = 0;
+    assert!(top(&mut app).starts_with(" macOS macbook │"));
+    app.active = 1;
+    let row = top(&mut app);
+    assert!(row.starts_with(" Rocky Linux prod │"), "{row}");
+    app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+    assert!(top(&mut app).starts_with(" macOS macbook │"));
+}
+
+/// HDIR-549: a server's name has the colour of its system; the load is this
+/// computer's and stands beside this computer's name only.
+#[test]
+fn the_top_row_has_the_colours_of_the_servers_system_and_no_load() {
+    use ratatui::style::Color::{Black, Rgb, White};
+    let (_t, mut app, fake) = env();
+    has(&fake, &[("os-release", "NAME=Ubuntu\nID=ubuntu\n")]);
+    app.set_host(crate::host_name::Host::new("macOS", "macbook"));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.top_load = crate::top_load::TopLoad::fed(rx);
+    app.settings.ui.host_fg = Some(White);
+    app.settings.ui.host_bg = Some(Black);
+    on_server(&mut app);
+    let look = |app: &mut App, active: usize| {
+        app.active = active;
+        let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row: String = (0..160).map(|x| buf[(x, 0)].symbol()).collect();
+        (row, buf[(1, 0)].fg, buf[(1, 0)].bg)
+    };
+    let (row, fg, bg) = look(&mut app, 0);
+    assert!(row.contains("CPU") && row.contains("RAM"), "{row}");
+    assert_eq!((fg, bg), (White, Black));
+    let (row, fg, bg) = look(&mut app, 1);
+    assert!(row.starts_with(" Ubuntu prod │2"), "{row}");
+    assert_eq!((fg, bg), (Rgb(0, 0, 0), Rgb(0xF5, 0xC0, 0x4A)));
+    // nothing is measured or drawn for a load that is not there
+    assert!(!app.top_load.measures());
+    // as this computer's, if the config says so
+    app.settings.ui.host_remote = crate::host_name::ServerColors::all(None);
+    let (_, fg, bg) = look(&mut app, 1);
+    assert_eq!((fg, bg), (White, Black));
+    // a dropped connection is still that server's panel
+    let sess = app.panels[1].location.session().unwrap();
+    sess.set_alive(false);
+    assert!(look(&mut app, 1).0.starts_with(" Ubuntu prod │"));
+    app.settings.ui.show_host = false;
+    let (row, ..) = look(&mut app, 1);
+    assert!(!row.contains("prod") && !row.contains("CPU"), "{row}");
+    assert!(look(&mut app, 0).0.contains("CPU"));
+    assert!(app.top_load.measures(), "at once on the way back");
+    // where this computer has no name to show, there is no load either
+    app.set_host(None);
+    let (row, ..) = look(&mut app, 1);
+    assert!(!row.contains("CPU"), "{row}");
+}

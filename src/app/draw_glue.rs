@@ -416,10 +416,26 @@ impl App {
                 true => c,
                 false => c.map(crate::theme::to_256),
             };
+            // The computer of the active panel. The load is this computer's:
+            // beside a server's name it would be read as that server's.
+            let server = (self.panels[self.active].location.session())
+                .filter(|_| self.trash_views[self.active].is_none());
+            // (names are shown at all: `enable_host_info`)
+            let there = (server.filter(|_| self.host.is_some()))
+                .and_then(|s| crate::host_name::Host::of_server(s));
+            let load = (self.top_load.runs()).then_some((&self.top_load, set.show_load));
+            let (host, load, colors) = match server {
+                Some(s) => (
+                    there.as_ref(),
+                    None,
+                    set.host_remote.of(s.os_theme_key()).unzip(),
+                ),
+                None => (self.host.as_ref(), load, (None, None)),
+            };
             let top = Top {
-                host: self.host.as_ref().filter(|_| set.show_host),
-                load: (self.top_load.runs()).then_some((&self.top_load, set.show_load)),
-                colors: (own(set.host_fg), own(set.host_bg)),
+                host: host.filter(|_| set.show_host),
+                load,
+                colors: (own(colors.0.or(set.host_fg)), own(colors.1.or(set.host_bg))),
             };
             ui::draw_hosted_with_wiki(frame, &view, &top, &self.owners, wiki_marks);
             if let Some(rect) = follow_rect
