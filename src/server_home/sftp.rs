@@ -4,30 +4,21 @@
 use super::{FILE_CAP, OUTPUT_CAP, Read, ServerHome, THEME_FILES, gather, table};
 use crate::session::RemoteSession;
 use crate::sftp::{Sftp, SftpError};
-use crate::sftp_panel::{NotRead, open_file};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use crate::sftp_panel::{NotRead, open_file, within};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// So many names of the `themes` folder are looked through.
-const NAMES: usize = 1000;
+const NAMES: usize = 10_000;
 
 /// [`super::read`] over SFTP, all of it within `limit`. Blocks: a worker only.
 pub(super) fn read(s: &RemoteSession, limit: Duration) -> Result<ServerHome, String> {
     let windows = s.sftp_windows();
     let home = s.sftp_home();
     let home = home.strip_suffix(b"/").unwrap_or(home);
-    let late = AtomicBool::new(false);
-    let files = std::thread::scope(|scope| {
-        let (_reading, over) = channel::<()>();
-        // (without it each request still has its own limit)
-        let _ = std::thread::Builder::new().spawn_scoped(scope, || {
-            let over = over;
-            if over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                late.store(true, Ordering::SeqCst);
-            }
-        });
-        s.with_sftp(|sftp| files(sftp, home, windows, &late))
+    let never = AtomicBool::new(false);
+    let files = within(limit, &never, |late| {
+        s.with_sftp(|sftp| files(sftp, home, windows, late))
     });
     let files = files.map_err(|e| match e {
         SftpError::Cancelled => crate::session::timeout_msg().to_string(),
@@ -45,11 +36,11 @@ fn files(
     windows: bool,
     late: &AtomicBool,
 ) -> Result<Vec<(String, Read)>, SftpError> {
-    let below: &[u8] = match windows {
-        true => b"/AppData/Roaming/hdir",
-        false => b"/.config/hdir",
+    let below = match windows {
+        true => crate::config::WINDOWS_CONFIG_BELOW_HOME,
+        false => ".config/hdir",
     };
-    let dir = [home, below].concat();
+    let dir = [home, b"/", below.as_bytes()].concat();
     match sftp.stat(&dir, late) {
         Ok(_) => {}
         Err(SftpError::NoSuchFile) => return Ok(Vec::new()),
@@ -63,16 +54,41 @@ fn files(
             found.push((name.to_string(), read));
         }
     }
-    // the folder of themes is for a theme that is named
-    let config = found.iter().find(|(name, _)| name == "config.toml");
-    let named = config
-        .and_then(|(_, read)| std::str::from_utf8(read.as_ref().ok()?).ok())
-        .and_then(|text| table(text).ok())
-        .is_some_and(|config| config.contains_key("theme"));
-    if !named {
-        return Ok(found);
+    // (the folder may be listed but not gone into: that is one fault)
+    if found.len() == 3 && found.iter().all(|(_, read)| *read == Err(super::denied())) {
+        return Ok(vec![("hdir".into(), Err(super::denied()))]);
     }
-    let themes = [&dir, &b"/themes"[..]].concat();
+    // what is read by now is not lost for the themes
+    let mut themes = Vec::new();
+    match theme_files(sftp, &dir, windows, &found, &mut themes, late) {
+        Err(SftpError::Cancelled | SftpError::TimedOut) => {
+            let why = crate::session::timeout_msg().to_string();
+            found.push(("themes".into(), Err(why)));
+        }
+        read => read?,
+    }
+    found.extend(themes);
+    Ok(found)
+}
+
+/// The files of the `themes` folder into `to`, where `found` names a theme.
+fn theme_files(
+    sftp: &Sftp,
+    dir: &[u8],
+    windows: bool,
+    found: &[(String, Read)],
+    to: &mut Vec<(String, Read)>,
+    late: &AtomicBool,
+) -> Result<(), SftpError> {
+    // the folder is for a theme that is named
+    let config = found.iter().find(|(name, _)| name == "config.toml");
+    let config = config
+        .and_then(|(_, read)| std::str::from_utf8(read.as_ref().ok()?).ok())
+        .and_then(|text| table(text).ok());
+    let Some(named) = config.as_ref().and_then(|c| c.get("theme")?.as_table()) else {
+        return Ok(());
+    };
+    let themes = [dir, b"/themes"].concat();
     let mut names: Vec<Vec<u8>> = match sftp.read_dir(&themes, NAMES, late) {
         Ok((list, _)) => list.into_iter().map(|e| e.name).collect(),
         // (a theme that is not found is told by its name)
@@ -85,20 +101,28 @@ fn files(
         let plain = !windows || crate::fs_ops::windows_name_ok(&String::from_utf8_lossy(n));
         theme && plain && !n.starts_with(b".") && !n.iter().any(|b| b"/\\\0".contains(b))
     });
-    // in the order in which the shell of another server names them
-    names.sort_by_key(|n| (n.ends_with(b".json"), n.clone()));
-    let mut taken = 0;
+    // in the order in which the shell of another server names them, but the
+    // files called as the themes that are named first
+    let wanted = |n: &[u8]| {
+        let stem = &n[..n.len() - b".toml".len()];
+        named
+            .values()
+            .any(|v| v.as_str().is_some_and(|v| v.as_bytes() == stem))
+    };
+    names.sort_by_key(|n| (!wanted(n), n.ends_with(b".json"), n.clone()));
+    let size = |read: &Read| read.as_ref().map_or(0, Vec::len);
+    let mut taken: usize = found.iter().map(|(_, read)| size(read)).sum();
     for name in names.into_iter().take(THEME_FILES) {
-        let at = [&themes, &b"/"[..], &name].concat();
-        if let Some(read) = one(sftp, &at, late)? {
-            taken += read.as_ref().map_or(0, Vec::len);
-            found.push((format!("themes/{}", String::from_utf8_lossy(&name)), read));
-        }
-        if taken > OUTPUT_CAP {
+        if taken + FILE_CAP > OUTPUT_CAP {
             break;
         }
+        let at = [&themes, &b"/"[..], &name].concat();
+        if let Some(read) = one(sftp, &at, late)? {
+            taken += size(&read);
+            to.push((format!("themes/{}", String::from_utf8_lossy(&name)), read));
+        }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// A file as far as it may be long, and one byte more; `None`: no such file.
@@ -160,7 +184,9 @@ mod tests {
             (
                 "favorites.toml",
                 "[[entries]]\npath = 'C:\\일감'\nlabel = \"일\"\n[[entries]]\npath = '~\\x'\n\
-                 [[entries]]\npath = '\\\\nas\\share'\n[[entries]]\npath = \"me@other:/x\"\n",
+                 [[entries]]\npath = '\\\\nas\\share'\n[[entries]]\npath = \"me@other:/x\"\n\
+                 [[entries]]\npath = \"//nas/share\"\n[[entries]]\npath = \"/foo\"\n\
+                 [[entries]]\npath = 'C:/a\\b'\n[[entries]]\npath = \"/D:/x/\"\n",
             ),
             (
                 "visits.toml",
@@ -173,7 +199,9 @@ mod tests {
             ("themes/readme.md", "x"),
             ("themes/NUL.toml", "x"),
         ]);
+        let before = fs.paths();
         let home = read_from(&fs, LIMIT).unwrap();
+        assert_eq!(fs.paths(), before);
         assert_eq!(home.notes, Vec::<String>::new());
         // as the panel of the server names its folders
         let list: Vec<(&str, bool)> = home
@@ -187,7 +215,11 @@ mod tests {
                 ("/C:/일감", true),
                 ("/C:/Users/me/x", true),
                 ("\\\\nas\\share", false),
-                ("me@other:/x", false)
+                ("me@other:/x", false),
+                ("\\\\nas\\share", false),
+                ("\\foo", false),
+                ("/C:/a/b", true),
+                ("/D:/x", true)
             ]
         );
         let recent: Vec<&str> = home.recent.iter().map(|p| p.path.as_str()).collect();
@@ -201,7 +233,7 @@ mod tests {
                 .all(|(_, at)| !at.contains("readme") && !at.contains("NUL"))
         );
         // nothing is written, made, renamed or taken away
-        let writes = |kind: &u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20);
+        let writes = |kind: &u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20 | 200);
         assert!(!tree.log.iter().any(|(kind, _)| writes(kind)));
     }
 
@@ -245,6 +277,12 @@ mod tests {
         assert_eq!(home.notes.len(), 2, "{:?}", home.notes);
         assert!(home.notes[0].contains("config.toml"));
         assert!(home.notes[1].contains("favorites.toml"));
+        // the folder that can be seen and not gone into is one fault
+        for name in ["favorites.toml", "visits.toml"] {
+            fs.tree.lock().unwrap().denied.push(format!("{AT}/{name}"));
+        }
+        let home = read_from(&fs, LIMIT).unwrap();
+        assert!(home.is_empty() && home.notes.len() == 1, "{:?}", home.notes);
         fs.tree.lock().unwrap().denied.push(AT.into());
         let home = read_from(&fs, LIMIT).unwrap();
         assert!(home.is_empty() && home.notes.len() == 1, "{:?}", home.notes);
@@ -261,6 +299,42 @@ mod tests {
         let home = read_from(&windows(&files), LIMIT).unwrap();
         assert_eq!(home.theme(Mode::Classic).unwrap().name, "t39");
         assert!(home.theme(Mode::Dev).is_none(), "the 41st file");
+    }
+
+    /// A slow line loses the themes, not the favorites that were read before.
+    #[test]
+    fn what_was_read_before_the_time_was_up_is_kept() {
+        let fs = windows(&[
+            ("config.toml", "[theme]\nclassic = \"mine\"\n"),
+            ("favorites.toml", "paths = ['C:\\a']\n"),
+            ("themes/a.toml", "base = \"dark\"\n"),
+            ("themes/mine.toml", "base = \"dark\"\n"),
+        ]);
+        let stuck = format!("{AT}/themes/mine.toml");
+        fs.tree.lock().unwrap().silent = Some(stuck.clone());
+        let session = sftp_session(FakeCmd::new(|_| ok("")), &fs);
+        let late = AtomicBool::new(false);
+        let begun = std::time::Instant::now();
+        let found = std::thread::scope(|scope| {
+            // the time is up once the server has gone silent
+            scope.spawn(|| {
+                let asked = |(kind, at): &(u8, String)| *kind == 8 && *at == stuck;
+                while !fs.tree.lock().unwrap().log.iter().any(asked) {
+                    assert!(begun.elapsed() < Duration::from_secs(60), "not asked");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                late.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            session.with_sftp(|sftp| files(sftp, b"/C:/Users/me", true, &late))
+        });
+        // (an answer, to the close too, is waited for a minute)
+        assert!(begun.elapsed() < Duration::from_secs(40));
+        let home = gather("/C:/Users/me", true, found.unwrap().into_iter());
+        assert_eq!(home.favorites.len(), 1);
+        assert_eq!(home.notes.len(), 1, "{:?}", home.notes);
+        assert!(home.notes[0].contains("themes"), "{:?}", home.notes);
+        let log = &fs.tree.lock().unwrap().log;
+        assert!(log.iter().all(|(_, at)| !at.ends_with("/a.toml")));
     }
 
     #[test]

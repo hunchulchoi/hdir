@@ -272,7 +272,7 @@ fn the_theme_of_the_server_colours_nothing_but_its_panel() {
     }
 }
 
-/// A login that may run no commands is no news at every connection.
+/// A server that cannot be asked is no news at every connection.
 #[test]
 fn a_server_that_refuses_the_question_is_only_in_the_record() {
     let (_t, mut app, fake) = env();

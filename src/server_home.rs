@@ -145,8 +145,15 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
     let mut home = ServerHome::default();
     let mut themes: Vec<ThemeFile> = Vec::new();
     let mut config = None;
+    let mut themes_missing = false;
     // what was asked for beside the themes, each once ("hdir" is the folder)
-    let mut asked = vec!["hdir", "config.toml", "favorites.toml", "visits.toml"];
+    let mut asked = vec![
+        "hdir",
+        "themes",
+        "config.toml",
+        "favorites.toml",
+        "visits.toml",
+    ];
     for (name, bytes) in files {
         let text = bytes.and_then(|bytes| {
             if bytes.len() > FILE_CAP {
@@ -173,6 +180,7 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
             _ => Ok(()),
         });
         if let Err(why) = used {
+            themes_missing |= name == "themes";
             home.notes.push(note(&name, &why));
         }
     }
@@ -188,7 +196,7 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
             // a built-in one takes its place
             if let Some(why) = theme_file_failed(&themes, name) {
                 home.notes.push(why);
-            } else if found.is_none() {
+            } else if found.is_none() && !themes_missing {
                 let why = crate::tr!("테마 {name} 없음", "no theme {name}");
                 home.notes.push(note("config.toml", &why));
             }
@@ -261,7 +269,13 @@ fn there(path: &str, home: &str, windows: bool) -> String {
         [d, b':'] | [d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
             format!("/{}", slashes.trim_end_matches('/'))
         }
-        // (a share of the network, another server)
+        [b'/', d, b':'] | [b'/', d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
+            slashes.trim_end_matches('/').into()
+        }
+        // a share of the network, or the drive hdir was on: neither is a
+        // folder of the panel, and `/` in front would make it one
+        [b'/', ..] => slashes.replace('/', "\\"),
+        // (another server)
         _ => path.into(),
     }
 }

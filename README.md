@@ -1970,9 +1970,9 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 - **즐겨찾기**(F11, `\` `g` `f`)와 **최근 경로**(F12)는 서버의 목록을 엽니다. 고르면 접속한 채로 그 폴더로 갑니다. 즐겨찾기는 `1`~`9`로도 고릅니다. 맨 아래 줄은 이 컴퓨터의 내 목록을 엽니다. Ctrl+1~9는 늘 내 즐겨찾기입니다.
 - **테마**는 그 패널에만 씁니다. 상태 줄과 F키 줄, 창은 내 테마 그대로입니다. 이 컴퓨터의 `[[servers]]`에 그 서버의 `theme`이 있으면 그것이 먼저입니다. 서버의 `themes/`에 직접 만든 테마도 됩니다.
 - 서버의 목록은 읽기만 합니다. 편집 키는 서버의 파일도 내 즐겨찾기도 고치지 않습니다. 다른 서버의 폴더(`user@host:/경로`)와 두 패널 묶음은 흐리게 나오고 열리지 않습니다. 서버의 단축키나 명령 설정은 쓰지 않습니다.
-- 읽는 곳은 접속한 사용자의 `$XDG_CONFIG_HOME/hdir`, 없으면 `~/.config/hdir`입니다. `sh`가 없는 Windows 서버에서는 접속한 사용자의 `AppData\Roaming\hdir`입니다(이 폴더를 다른 곳으로 옮긴 PC에서는 찾지 못합니다). macOS도 같습니다. `XDG_CONFIG_HOME`은 절대 경로일 때만 씁니다. `.bashrc` 같은 셸 설정에서만 정하면, SSH로 명령을 실행할 때는 읽히지 않아 `~/.config/hdir`을 봅니다.
+- 읽는 곳은 접속한 사용자의 `$XDG_CONFIG_HOME/hdir`, 없으면 `~/.config/hdir`입니다. macOS도 같습니다. `sh`가 없는 Windows 서버에서는 접속한 사용자의 `AppData\Roaming\hdir`입니다(이 폴더를 다른 곳으로 옮긴 PC에서는 찾지 못합니다). `XDG_CONFIG_HOME`은 절대 경로일 때만 씁니다. `.bashrc` 같은 셸 설정에서만 정하면, SSH로 명령을 실행할 때는 읽히지 않아 `~/.config/hdir`을 봅니다.
 - 파일 하나가 256 KB를 넘거나 읽을 수 없으면 그 파일만 빼고 상태 줄에 알립니다. `themes/`의 파일은 40개까지 읽고, `config.toml`이 고른 테마의 파일일 때만 알립니다. 즐겨찾기는 200개, 최근 경로는 50개까지 보입니다.
-- `sh`가 없어 SFTP로 연 서버(Windows 서버 등)에서는 같은 파일을 SFTP로 읽습니다. 목록의 `C:\폴더`는 패널에서처럼 `/C:/폴더`로 나오고, 네트워크 공유(`\\서버\폴더`)는 흐리게 나오고 열리지 않습니다. `XDG_CONFIG_HOME`은 SFTP로 알 수 없어 보지 않습니다. 명령을 실행할 수 없는 계정처럼 서버에 아예 물어보지 못했으면 화면에는 알리지 않고 [실패 기록](#실패-기록)에만 적습니다.
+- `sh`가 없어 SFTP로 연 서버(Windows 서버 등)에서는 같은 파일을 SFTP로 읽습니다. 목록의 `C:\폴더`는 패널에서처럼 `/C:/폴더`로 나오고, 네트워크 공유(`\\서버\폴더`)는 흐리게 나오고 열리지 않습니다. `XDG_CONFIG_HOME`은 SFTP로 알 수 없어 보지 않습니다. 읽는 도중 접속이 끊긴 때처럼 서버에 물어보지 못했으면 화면에는 알리지 않고 [실패 기록](#실패-기록)에만 적습니다.
 - 오프라인 모드에서도 읽습니다. 인터넷이 아니라 이미 연결된 SSH로 묻기 때문입니다.
 - 끄려면 `config.toml`에 `server_config = false`를 적습니다.
 
@@ -1985,7 +1985,7 @@ If the server has your hdir settings, the panel that shows the server uses them,
 - The lists of the server are only read: the editing keys change neither the server's files nor your own favorites. A folder of another server (`user@host:/path`) and a pair of folders are shown dimmed and do not open. Keys and commands set on the server are not used.
 - They are read from `$XDG_CONFIG_HOME/hdir` of the user you log in as, or else `~/.config/hdir`, on macOS too. On a Windows server without `sh` it is `AppData\Roaming\hdir` of that user (not found on a PC where that folder was moved elsewhere). `XDG_CONFIG_HOME` counts only as an absolute path, and one that is set only in a shell file such as `.bashrc` is not seen by commands over SSH.
 - A file longer than 256 KB, or one that cannot be read, is left out and the status line says so. Up to 40 files of `themes/` are read, and only the one of the theme that `config.toml` names is told. Up to 200 favorites and 50 recent folders are shown.
-- From a server without `sh`, such as a Windows server, the same files are read over SFTP. `C:\folder` in a list is shown as `/C:/folder`, as in the panel, and a network share (`\\server\folder`) is dimmed and does not open. `XDG_CONFIG_HOME` cannot be known over SFTP and is not looked at. Where the server could not be asked at all, as with a login that may run no commands, only the failure log says so.
+- From a server without `sh`, such as a Windows server, the same files are read over SFTP. `C:\folder` in a list is shown as `/C:/folder`, as in the panel, and a network share (`\\server\folder`) is dimmed and does not open. `XDG_CONFIG_HOME` cannot be known over SFTP and is not looked at. Where the server could not be asked, as when the connection is lost meanwhile, only the failure log says so.
 - Offline mode does not stop it: it goes over the SSH connection that is already there, not to the internet.
 - `server_config = false` in `config.toml` turns this off.
 
