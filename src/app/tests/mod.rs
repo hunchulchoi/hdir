@@ -285,6 +285,8 @@ mod panel_keys;
 
 #[path = "sort_filter_tests.rs"]
 mod sort_filter;
+#[path = "space_tests.rs"]
+mod space_tests;
 
 #[path = "pasted_tests.rs"]
 mod pasted;

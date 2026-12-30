@@ -336,6 +336,8 @@ impl App {
             self.third_override = None;
         } else if key == ONE_PANEL {
             self.panel_count = Default::default();
+        } else if key.table == Some("space_notice") {
+            self.space_as_set(key.name);
         }
     }
 
@@ -353,6 +355,12 @@ impl App {
             && let Some(shown) = self.third_override
         {
             return on(shown);
+        }
+        if row.key.table == Some("space_notice")
+            && value.as_bool() == Some(true)
+            && self.space_off_for_now(row.key.name)
+        {
+            return on(false);
         }
         if row.key == ONE_PANEL {
             match self.panel_count {

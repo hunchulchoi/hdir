@@ -169,7 +169,9 @@ impl App {
                     // passed over: none of its buttons stays chosen for Enter
                     Some((
                         dialog,
-                        PendingAction::NewVersion(_) | PendingAction::OfflineMode(_),
+                        PendingAction::NewVersion(_)
+                        | PendingAction::OfflineMode(_)
+                        | PendingAction::Space(_),
                     )) => {
                         dialog.choose(before, of);
                     }

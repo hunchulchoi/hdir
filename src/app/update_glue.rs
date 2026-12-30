@@ -161,6 +161,9 @@ impl App {
         // not before the settings say that it is wanted
         if !self.starts_blind() {
             self.enable_updates(Env::real());
+            if let Some(env) = crate::space::Env::real() {
+                self.enable_space_notice(env);
+            }
         }
         // (it asks nothing while the settings are not known)
         self.enable_plugin_registry(crate::plugin::catalog::Source::real());

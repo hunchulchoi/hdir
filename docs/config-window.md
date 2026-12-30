@@ -47,10 +47,11 @@
 | `dir_jump.update_zoxide` | `true` **`false`** |
 | `rsync.enabled` `compress` `partial` `respect_gitignore` | `true` `false` |
 | `update.check`, `update.notify` | **`true`** `false`, **`"window"`** `"status"` |
+| `space_notice.downloads` `trash` `disk` | **`true`** `false` |
 | `services.scope` | **`"system"`** `"user"` |
 | `keys.preset` | **`"mdir"`** `"vim"` |
 
-**숫자**: `panel_shell_lines`, `auto_refresh_network_seconds`, `ui.third_column_min_width`, `ui.single_panel_width`, `ui.idle_rest_minutes`, `update.interval_hours`. 범위는 읽는 쪽과 같고 입력 창에 적혀 있다.
+**숫자**: `panel_shell_lines`, `auto_refresh_network_seconds`, `ui.third_column_min_width`, `ui.single_panel_width`, `ui.idle_rest_minutes`, `update.interval_hours`, `space_notice.downloads_gb`, `space_notice.trash_gb`, `space_notice.disk_free_percent`. 범위는 읽는 쪽과 같고 입력 창에 적혀 있다.
 
 **색**: `ui.host_fg`, `ui.host_bg`. `red`, `#AA0000`, 0~255. 읽는 쪽의 `parse_color`로 확인한다.
 

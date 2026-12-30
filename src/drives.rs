@@ -118,7 +118,40 @@ fn under(point: &[u8], top: &str) -> bool {
 /// mounted under `/media`, `/run/media` and `/mnt`, and real disks and
 /// network filesystems anywhere but in the system's folders.
 pub fn linux_drives(text: &[u8]) -> Vec<Drive> {
-    // one entry per mount point, the last: it covers the ones before it
+    linux_drives_of(&linux_mounts(text))
+}
+
+/// Of those the ones that are disks of this computer. To look at them asks no
+/// server and mounts nothing, also not on the way there.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_local_disks(text: &[u8]) -> Vec<PathBuf> {
+    let mounts = linux_mounts(text);
+    let bytes = |p: &Path| p.as_os_str().as_encoded_bytes().to_vec();
+    let far = |m: &Mount| {
+        let fstype = m.fstype.as_str();
+        let asks = ["9p", "autofs"].contains(&fstype) || NETWORK.contains(&fstype);
+        asks || fstype.starts_with("fuse.")
+    };
+    let far: Vec<String> = (mounts.iter().filter(|(_, m)| far(m)))
+        .map(|(point, _)| String::from_utf8_lossy(point).into_owned())
+        .collect();
+    let near = |d: &Drive| {
+        let point = bytes(&d.root);
+        !far.iter().any(|top| under(&point, top))
+    };
+    let drives = linux_drives_of(&mounts).into_iter();
+    drives.filter(near).map(|d| d.root).collect()
+}
+
+struct Mount {
+    fstype: String,
+    device: bool,
+    /// The device and the folder of it that is mounted.
+    what: Vec<u8>,
+}
+
+/// One entry per mount point, the last: it covers the ones before it.
+fn linux_mounts(text: &[u8]) -> BTreeMap<Vec<u8>, Mount> {
     let mut mounts = BTreeMap::new();
     for line in text.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
@@ -135,17 +168,24 @@ pub fn linux_drives(text: &[u8]) -> Vec<Drive> {
             continue;
         };
         if point.first() == Some(&b'/') {
-            let fstype = String::from_utf8_lossy(fstype).into_owned();
-            // the device and the folder of it that is mounted
-            let what = [fields[2], fields[3]].join(&b' ');
-            mounts.insert(point, (fstype, source.starts_with(b"/dev/"), what));
+            let mount = Mount {
+                fstype: String::from_utf8_lossy(fstype).into_owned(),
+                device: source.starts_with(b"/dev/"),
+                what: [fields[2], fields[3]].join(&b' '),
+            };
+            mounts.insert(point, mount);
         }
     }
-    let listed = mounts.into_iter().filter(|(point, (fstype, device, _))| {
+    mounts
+}
+
+fn linux_drives_of(mounts: &BTreeMap<Vec<u8>, Mount>) -> Vec<Drive> {
+    let listed = mounts.iter().filter(|(point, m)| {
+        let (point, fstype) = (point.as_slice(), m.fstype.as_str());
         if point == b"/" {
             return true;
         }
-        if PSEUDO.contains(&fstype.as_str()) {
+        if PSEUDO.contains(&fstype) {
             return false;
         }
         let within = |tops: &[&str]| tops.iter().any(|top| under(point, top));
@@ -154,18 +194,18 @@ pub fn linux_drives(text: &[u8]) -> Vec<Drive> {
             return true;
         }
         (within(&["/var/home", "/var/srv", "/var/opt"]) || !within(&SYSTEM))
-            && (*device || DISKS.contains(&fstype.as_str()) || NETWORK.contains(&fstype.as_str()))
+            && (m.device || DISKS.contains(&fstype) || NETWORK.contains(&fstype))
     });
     // one row for a folder mounted twice (a bind mount): `/`, else the
     // shortest path (`/` is the shortest there is)
-    let mut shown: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for (point, (_, _, what)) in listed {
-        let kept = shown.entry(what).or_insert_with(|| point.clone());
-        if (point.len(), &point) < (kept.len(), kept) {
+    let mut shown: BTreeMap<&[u8], &Vec<u8>> = BTreeMap::new();
+    for (point, m) in listed {
+        let kept = shown.entry(&m.what).or_insert(point);
+        if (point.len(), point) < (kept.len(), *kept) {
             *kept = point;
         }
     }
-    let mut points: Vec<Vec<u8>> = shown.into_values().collect();
+    let mut points: Vec<Vec<u8>> = shown.into_values().cloned().collect();
     points.sort();
     points.into_iter().map(|p| drive_at(path_of(p))).collect()
 }
@@ -396,6 +436,42 @@ mod tests {
         );
         assert_eq!(got[5].name, "USB STICK");
         assert_eq!(got[7].name, "한글 '디스크'");
+    }
+
+    /// Nothing that asks a server or mounts something as it is looked at.
+    #[test]
+    fn the_local_disks_are_the_drives_without_the_network() {
+        let got = linux_local_disks(TABLE.as_bytes());
+        for off in [
+            "/home/me/share",
+            "/srv/nfs",
+            "/srv/win",
+            "/vm/host",
+            "/mnt/auto",
+        ] {
+            assert!(!got.contains(&PathBuf::from(off)), "{off}");
+        }
+        for on in [
+            "/",
+            "/data",
+            "/home",
+            "/mnt/data",
+            "/tank",
+            "/run/media/me/한글 '디스크'",
+        ] {
+            assert!(got.contains(&PathBuf::from(on)), "{on}");
+        }
+        // a disk below a share or an automount: the way to it leads there
+        let t = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                 2 1 0:2 / /srv/n rw - nfs4 h:/n rw\n\
+                 3 2 8:2 / /srv/n/disk rw - ext4 /dev/sdb1 rw\n\
+                 4 1 0:3 / /auto rw - autofs a rw\n\
+                 5 4 8:3 / /auto/x rw - ext4 /dev/sdc1 rw\n\
+                 6 1 0:4 / /home/me/f rw - fuse.odd odd rw\n\
+                 7 1 0:5 / /mnt/odd rw - fuse.odd odd rw\n\
+                 8 1 8:4 / /mnt/ntfs rw - fuseblk /dev/sdd1 rw\n";
+        let got = linux_local_disks(t.as_bytes());
+        assert_eq!(got, ["/", "/mnt/ntfs"].map(PathBuf::from));
     }
 
     #[test]

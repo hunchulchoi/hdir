@@ -118,6 +118,7 @@ fn no_setting_is_missing_from_the_window() {
     use crate::plugin::prefs::PluginsConfig;
     use crate::rsync::RsyncConfig;
     use crate::services::ServicesConfig;
+    use crate::space::SpaceConfig;
     use crate::sysmon::MonitorConfig;
     use crate::update::UpdateConfig;
     let tables = [
@@ -141,6 +142,10 @@ fn no_setting_is_missing_from_the_window() {
         ("services", fields!(ServicesConfig: scope)),
         ("update", fields!(UpdateConfig: check interval_hours notify)),
         ("plugins", fields!(PluginsConfig: check_updates registries)),
+        (
+            "space_notice",
+            fields!(SpaceConfig: downloads downloads_gb trash trash_gb disk disk_free_percent),
+        ),
     ];
     let mut want: Vec<String> = fields!(Config: theme keys assoc preview programs servers
         lang icons clipboard ide terminal confirm_quit job_window server_config
@@ -148,7 +153,7 @@ fn no_setting_is_missing_from_the_window() {
         auto_refresh_network auto_refresh_network_seconds mouse splash
         hangul_notice log_colors mask_env image_preview restore failure_log
         offline_mode columns wiki wiki_dir dir_jump rsync ui monitor docker services
-        update plugins)
+        update plugins space_notice)
     .into_iter()
     .filter(|name| tables.iter().all(|(table, _)| table != name))
     .map(str::to_string)

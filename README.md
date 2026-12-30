@@ -26,7 +26,7 @@ DOS 시절 Mdir의 키보드 조작감과 현대 셸 기능을 합친 개발자�
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
 - [GUI 창 (`hdir-gui`)](#gui-창-hdir-gui) ([macOS 앱](#macos-앱-hdirapp) · [마우스 쓰기](#마우스-쓰기) · [창에서 프로그램 쓰기](#창에서-프로그램-쓰기))
-- [개발](#개발) · [라이선스](#라이선스)
+- [개발](#개발) · [개인정보](#개인정보) · [감사의 말](#감사의-말) · [라이선스](#라이선스)
 
 ## 지원 플랫폼
 
@@ -876,6 +876,36 @@ Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; th
 - Each item is checked again right before it goes to the trash; one that changed since the scan, or whose kept copy is gone, is left alone and said so. A trash that fails is reported; hdir never deletes for good on its own. Where there is no trash it asks (see "No trash there").
 - `[cloud]` marks a file whose content is only in the cloud: deleting it deletes the cloud copy too and frees little space here (the question says how many).
 
+### 용량 알림
+
+다운로드 폴더나 휴지통이 커지거나 디스크가 차면 창으로 알립니다. 저절로 지우는 것은 없습니다.
+
+| 무엇 | 알리는 때 (기본) | `[space_notice]`의 키 |
+|---|---|---|
+| 다운로드 폴더 | 10GB 이상 | `downloads`, `downloads_gb` |
+| 휴지통 | 10GB 이상 | `trash`, `trash_gb` |
+| 홈 폴더가 있는 디스크 | 남은 용량이 10% 미만이고 100GB 미만 | `disk`, `disk_free_percent` |
+
+알릴지와 기준은 설정 창(`\ z o`)의 **용량 알림**에서 바꿉니다. 새로 켜거나 기준을 더 엄하게 바꾸면 바로 다시 잽니다.
+
+| 단추 | 하는 일 |
+|---|---|
+| 다운로드 정리(`d`) | [다운로드 정리](#다운로드-정리)를 엽니다. |
+| 휴지통 열기(`t`) | 휴지통 보기를 엽니다(macOS는 Finder의 휴지통). |
+| 나중에(`l`, Esc) | 7일 뒤에 다시 알립니다. 처음에 골라져 있습니다. |
+| 다시 알리지 않기(`n`) | 지금 알린 항목만 설정에서 끕니다. |
+
+- 하루에 한 번 뒤에서 잽니다. 새 버전 알림처럼 2초 동안 키나 마우스를 쓰지 않았고 다른 창·입력·작업이 없을 때만 뜨며, hdir을 여러 개 켜 두었으면 그중 하나에서만 뜹니다(캐시 폴더에 쓸 수 없으면 켤 때마다, hdir마다 알립니다).
+- 재는 데 2분이 넘으면 거기까지 잰 크기를 `이상`으로 보여 줍니다. 네트워크에 있는 폴더와 내려받지 않은 클라우드 파일은 재지 않습니다.
+- **macOS의 다운로드**: 프로그램이 다운로드 폴더를 처음 읽을 때 macOS가 허용할지 묻습니다. 켜자마자 그 창이 뜨지 않게, hdir에서 다운로드 폴더나 다운로드 정리를 한 번 연 뒤부터 잽니다(터미널마다 따로).
+- **macOS의 휴지통**: 터미널(또는 hdir.app)에 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근을 허용한 때만 잴 수 있습니다. 아니면 휴지통은 알리지 않습니다.
+
+### Space notices
+
+hdir tells you in a window when the Downloads folder or the trash reaches 10 GB, or when less than 10% (and less than 100 GB) of the disk with your home folder is free. Nothing is deleted by itself. Whether it tells, and from when on, is set in the settings window (`\ z o`, **Space notices**) or in `[space_notice]`: `downloads`, `downloads_gb`, `trash`, `trash_gb`, `disk`, `disk_free_percent`.
+
+It looks once a day in the background, and one of the running hdir tells it (where the cache folder cannot be written, each start does). "Later" (Esc) is 7 days; "Never again" turns off what was told. On macOS, Downloads is counted only after you opened it in hdir, because macOS asks you before a program may read it, and the trash only with Full Disk Access for the terminal (or hdir.app). Folders on the network are not counted.
+
 ### 외부 시스템 모니터 (btop)
 
 시스템 모니터 실행(리더 키 `\ x b`, 명령 팔레트 `시스템 모니터 (btop)`): hdir를 잠시 멈추고(F4 편집과 같습니다) 터미널에서 btop을 실행하며, 끝나면 그대로 hdir로 돌아옵니다. 기본 키는 없습니다(`[keys.bind]`의 `system_monitor`로 정하세요. 쓸 만한 Alt 키는 터미널마다 다르게 먹혀서 정하지 않았습니다). 끝난 뒤 "아무 키나 누르세요" 프롬프트는 없습니다.
@@ -1657,6 +1687,16 @@ check = true
 interval_hours = 6
 notify = "window"
 
+# 용량 알림: 다운로드 폴더·휴지통이 몇 GB부터(1~100000), 디스크의 남은 용량이 몇 % 미만이면(1~90) 알릴지.
+# downloads, trash, disk = true(기본) 또는 false
+[space_notice]
+downloads = true
+downloads_gb = 10
+trash = true
+trash_gb = 10
+disk = true
+disk_free_percent = 10
+
 # 터미널 키 보고(Alt/Ctrl을 누르고 있으면 키 목록): "auto"(기본, kitty·WezTerm·Ghostty·foot에서만),
 # true(어떤 터미널이든 물어 보고 켬), false(끔)
 [ui]
@@ -2134,6 +2174,76 @@ cargo clippy --all-targets --features gui -- -D warnings && cargo test --feature
 ```
 
 - [구현 계획](docs/plan.md) · [초기 구상](docs/mvp계획.md) · [개발 룰](CLAUDE.md) · [인수인계](docs/HANDOFF.md)
+
+## 개인정보
+
+hdir은 **사용자의 정보를 모으지 않습니다.** 사용 통계, 오류 보고, 광고 식별자를 비롯해 어떤 추적도 하지 않고, 파일 이름·경로·폴더 내용·키 입력·명령·서버 주소를 어디에도 보내지 않습니다. 계정도 가입도 없습니다. 실패 기록(`log/failures.jsonl`)과 설정·즐겨찾기·최근 폴더는 모두 이 컴퓨터의 설정 폴더에만 있습니다.
+
+hdir이 스스로 인터넷에 묻는 일은 아래뿐이고, 모두 시스템의 `curl`로 https만 씁니다(User-Agent는 `hdir`). 식별자·버전·시스템 정보는 보내지 않습니다.
+
+- **새 버전 확인**: 버전 번호 한 줄(`hunchulchoi.github.io/hdir/latest.txt`, winget·Homebrew로 설치했으면 그 패키지 목록)을 읽기만 합니다. `[update] check = false`로 끕니다.
+- **플러그인 저장소**: 플러그인 창을 열 때와 하루 한 번 서명된 목록을 읽습니다. `[plugins] check_updates = false`로 끕니다.
+- **물어본 뒤에만**: 패키지 창의 brew 취약점 확인(설치한 formula의 이름과 버전이 OSV.dev로 감)과 npm의 새 버전 확인(설치한 패키지 이름이 npm 저장소로 감)은 무엇이 어디로 가는지 보여 주고 `y`를 눌러야 보냅니다.
+- **오프라인 모드**(`offline_mode = true`)에서는 이것들을 하나도 하지 않습니다. [오프라인 모드](#오프라인-모드-폐쇄망)를 보세요.
+
+SSH 서버, git의 fetch·pull·push, 네트워크 드라이브, Docker, 패키지 관리자처럼 사용자가 고른 곳에 연결하는 일은 그 도구와 그 곳의 설정대로 나갑니다.
+
+**Privacy.** hdir **collects nothing about you**: no usage statistics, crash reports, advertising ids or tracking of any kind, and no file names, paths, folder contents, keys, commands or server addresses are sent anywhere. There is no account. The failure log, the settings, favorites and recent folders stay in the config folder of this computer. hdir itself only asks the internet for a new version (one line; `[update] check = false` turns it off) and for the signed plugin list (when the plugin window opens and once a day; `[plugins] check_updates = false`), with the system's `curl`, https only, User-Agent `hdir`, and no id, version or system information. The brew audit (OSV.dev) and the npm check of new versions show what goes where and send only after `y`. In the offline mode (`offline_mode = true`) none of this happens. Connections you make yourself (SSH servers, git fetch/pull/push, network drives, Docker, package managers) go out as those tools and places are set up.
+
+## 감사의 말
+
+hdir은 많은 사람이 공들여 만들고 나눠 준 오픈소스 위에 서 있습니다. 아래 모든 프로젝트와 만든 분들께 **깊은 존경과 감사**를 전합니다. 각 프로젝트는 저마다의 라이선스를 따릅니다.
+
+**바탕이 된 것**: 최정한님의 [Mdir](https://ko.wikipedia.org/wiki/Mdir)이 hdir의 시작입니다. Norton Commander와 Total Commander의 두 패널 방식, [lazydocker](https://github.com/jesseduffield/lazydocker)·[lazygit](https://github.com/jesseduffield/lazygit)의 창 구성, [fx](https://github.com/antonmedv/fx)·[jless](https://github.com/PaulJuliusMartinez/jless)의 접었다 펴는 보기, [fzf](https://github.com/junegunn/fzf)의 퍼지 찾기에서 많이 배웠습니다.
+
+**hdir에 들어 있는 Rust 라이브러리** (`Cargo.toml`이 직접 쓰는 것. 이들이 쓰는 라이브러리까지 전부는 [`Cargo.lock`](Cargo.lock)에 있습니다)
+
+| 라이브러리 | 쓰는 곳 | 라이선스 |
+|---|---|---|
+| [Ratatui](https://github.com/ratatui/ratatui) | 화면 전체 | MIT |
+| [crossterm](https://github.com/crossterm-rs/crossterm) | 터미널 입력·출력 | MIT |
+| [serde](https://github.com/serde-rs/serde), [serde_json](https://github.com/serde-rs/json) | 설정·자료 읽고 쓰기 | MIT OR Apache-2.0 |
+| [toml, toml_edit](https://github.com/toml-rs/toml) | `config.toml` 읽기와 주석을 지키며 고치기 | MIT OR Apache-2.0 |
+| [saphyr-parser](https://github.com/saphyr-rs/saphyr) | YAML 보기 | MIT OR Apache-2.0 |
+| [pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) | 마크다운 보기 | MIT |
+| [anyhow](https://github.com/dtolnay/anyhow) | 오류 전달 | MIT OR Apache-2.0 |
+| [dirs](https://codeberg.org/dirs/dirs-rs) | 설정·캐시 폴더 위치 | MIT OR Apache-2.0 |
+| [tempfile](https://github.com/Stebalien/tempfile) | 임시 파일·폴더 | MIT OR Apache-2.0 |
+| [trash](https://github.com/ArturKovacs/trash) | 휴지통 | MIT |
+| [notify](https://github.com/notify-rs/notify) | 폴더 감시 (macOS·Linux) | CC0-1.0 |
+| [ignore](https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore) | `.gitignore`를 따르는 훑기 | Unlicense OR MIT |
+| [nucleo-matcher](https://github.com/helix-editor/nucleo) | 퍼지 찾기 | MPL-2.0 |
+| [regex](https://github.com/rust-lang/regex) | 정규식 | MIT OR Apache-2.0 |
+| [similar](https://github.com/mitsuhiko/similar) | 파일 비교 | Apache-2.0 |
+| [tailspin](https://github.com/bensadeh/tailspin) | 로그 색 | MIT |
+| [unicode-width](https://github.com/unicode-rs/unicode-width), [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation), [unicode-normalization](https://github.com/unicode-rs/unicode-normalization) | 한글·이모지 너비, 글자 나누기, NFC | MIT OR Apache-2.0 (unicode-normalization은 Unicode-3.0도) |
+| [zip](https://github.com/zip-rs/zip2) | zip 압축 파일 | MIT |
+| [tar](https://github.com/composefs/tar-rs) | tar 압축 파일 | MIT OR Apache-2.0 |
+| [flate2](https://github.com/rust-lang/flate2-rs) | gzip·deflate | MIT OR Apache-2.0 |
+| [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust) | 7z 압축 파일 | Apache-2.0 |
+| [unegg](https://github.com/alkegi/unegg) | 알집 egg 압축 파일 | MIT |
+| [image](https://github.com/image-rs/image) | 그림 미리보기 | MIT OR Apache-2.0 |
+| [sysinfo](https://github.com/GuillaumeGomez/sysinfo) | 시스템 모니터 | MIT |
+| [portable-pty](https://github.com/wezterm/wezterm) | 패널 셸·창 안 작업 상자 | MIT |
+| [vt100](https://github.com/doy/vt100-rust) | 패널 셸 화면 해석 | MIT |
+| [minisign-verify](https://github.com/jedisct1/rust-minisign-verify) | 플러그인 목록 서명 확인 | MIT |
+| [libc](https://github.com/rust-lang/libc) | Unix 시스템 호출 | MIT OR Apache-2.0 |
+| [windows-rs](https://github.com/microsoft/windows-rs) (`windows`, `windows-core`, `windows-sys`) | Windows API | MIT OR Apache-2.0 |
+| [winit](https://github.com/rust-windowing/winit) | `hdir-gui` 창 | Apache-2.0 |
+| [softbuffer](https://github.com/rust-windowing/softbuffer) | `hdir-gui` 그리기 | MIT OR Apache-2.0 |
+| [ab_glyph](https://github.com/alexheretic/ab-glyph), [ttf-parser](https://github.com/harfbuzz/ttf-parser) | `hdir-gui` 글꼴 | Apache-2.0 / MIT OR Apache-2.0 |
+| [objc2](https://github.com/madsmtm/objc2) (`objc2`, `objc2-app-kit`, `objc2-foundation`) | `hdir-gui`의 macOS 메뉴·한글 입력 | MIT |
+
+**글꼴과 테마**
+
+- [D2Coding](https://github.com/naver/d2codingfont)(NAVER)과 [Nerd Fonts](https://github.com/ryanoasis/nerd-fonts): `hdir-gui`의 글꼴과 파일 아이콘, SIL Open Font License 1.1 ([assets/fonts/README.md](assets/fonts/README.md))
+- [Dracula](https://github.com/dracula/dracula-theme), [Night Owl](https://github.com/sdras/night-owl-vscode-theme), [Nord](https://github.com/nordtheme/nord), [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme), [Gruvbox](https://github.com/morhetz/gruvbox): 내장 테마, MIT ([themes/THIRD_PARTY_LICENSES.md](themes/THIRD_PARTY_LICENSES.md)). 사용자 테마는 [windowsterminalthemes.dev](https://windowsterminalthemes.dev)의 형식을 그대로 읽습니다.
+
+**함께 쓰는 프로그램** (hdir에 들어 있지 않고, 설치되어 있으면 hdir이 실행합니다): [Git](https://git-scm.com), [OpenSSH](https://www.openssh.com), [rsync](https://rsync.samba.org), [curl](https://curl.se), [lazygit](https://github.com/jesseduffield/lazygit), [lazydocker](https://github.com/jesseduffield/lazydocker), [ripgrep](https://github.com/BurntSushi/ripgrep), [fd](https://github.com/sharkdp/fd), [zoxide](https://github.com/ajeetdsouza/zoxide), [Docker](https://www.docker.com), [Homebrew](https://brew.sh) 등.
+
+그리고 Rust 언어와 그 생태계를 만들고 지켜 온 모든 분께 감사드립니다.
+
+**Thanks.** hdir stands on open source that many people built with care and gave away. To every project and person below goes our **deep respect and gratitude**; each project keeps its own license. hdir began with Mdir by 최정한 (Choi Jeong-han), and learned much from Norton Commander, Total Commander, lazydocker, lazygit, fx, jless and fzf. The Rust libraries it holds are those in the table above (all of them, with what they use, are in [`Cargo.lock`](Cargo.lock)); the `hdir-gui` font is D2Coding (NAVER) patched by Nerd Fonts (SIL OFL 1.1); the built-in themes come from Dracula, Night Owl, Nord, Tokyo Night and Gruvbox (MIT); and the programs it runs when they are installed include Git, OpenSSH, rsync, curl, lazygit, lazydocker, ripgrep, fd, zoxide, Docker and Homebrew. Thanks too to everyone who made and keeps the Rust language and its ecosystem.
 
 ## 라이선스
 
