@@ -893,7 +893,7 @@ Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; th
 | 나중에(`l`, Esc) | 7일 뒤에 다시 알립니다. 처음에 골라져 있습니다. |
 | 다시 알리지 않기(`n`) | 지금 알린 항목만 설정에서 끕니다. |
 
-- 하루에 한 번 뒤에서 잽니다. 새 버전 알림처럼 2초 동안 키나 마우스를 쓰지 않았고 다른 창·입력·작업이 없을 때만 뜨며, hdir을 여러 개 켜 두었으면 그중 하나에서만 뜹니다.
+- 하루에 한 번 뒤에서 잽니다. 새 버전 알림처럼 2초 동안 키나 마우스를 쓰지 않았고 다른 창·입력·작업이 없을 때만 뜨며, hdir을 여러 개 켜 두었으면 그중 하나에서만 뜹니다(캐시 폴더에 쓸 수 없으면 켤 때마다, hdir마다 알립니다).
 - 재는 데 2분이 넘으면 거기까지 잰 크기를 `이상`으로 보여 줍니다. 네트워크에 있는 폴더와 내려받지 않은 클라우드 파일은 재지 않습니다.
 - **macOS의 다운로드**: 프로그램이 다운로드 폴더를 처음 읽을 때 macOS가 허용할지 묻습니다. 켜자마자 그 창이 뜨지 않게, hdir에서 다운로드 폴더나 다운로드 정리를 한 번 연 뒤부터 잽니다(터미널마다 따로).
 - **macOS의 휴지통**: 터미널(또는 hdir.app)에 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근을 허용한 때만 잴 수 있습니다. 아니면 휴지통은 알리지 않습니다.
@@ -902,7 +902,7 @@ Clean up Downloads: leader `\ x j` or the palette entry `Clean up Downloads`; th
 
 hdir tells you in a window when the Downloads folder or the trash reaches 10 GB, or when less than 10% (and less than 100 GB) of the disk with your home folder is free. Nothing is deleted by itself. Whether it tells, and from when on, is set in the settings window (`\ z o`, **Space notices**) or in `[space_notice]`: `downloads`, `downloads_gb`, `trash`, `trash_gb`, `disk`, `disk_free_percent`.
 
-It looks once a day in the background. "Later" (Esc) is 7 days; "Never again" turns off what was told. On macOS, Downloads is counted only after you opened it in hdir, because macOS asks you before a program may read it, and the trash only with Full Disk Access for the terminal (or hdir.app). Folders on the network are not counted.
+It looks once a day in the background, and one of the running hdir tells it (where the cache folder cannot be written, each start does). "Later" (Esc) is 7 days; "Never again" turns off what was told. On macOS, Downloads is counted only after you opened it in hdir, because macOS asks you before a program may read it, and the trash only with Full Disk Access for the terminal (or hdir.app). Folders on the network are not counted.
 
 ### 외부 시스템 모니터 (btop)
 

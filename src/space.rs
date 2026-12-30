@@ -236,13 +236,16 @@ impl Env {
     }
 }
 
+/// A program that does not say its name: any other may be it too.
+const UNKNOWN: &str = "unknown";
+
 /// Whom macOS asks about: the program with the window, not hdir in it.
 fn this_app(var: impl Fn(&str) -> Option<String>) -> String {
     let set = |key| var(key).filter(|v| !v.trim().is_empty());
     let name = match set("SSH_CONNECTION") {
         Some(_) => "ssh".into(),
         None => (set("__CFBundleIdentifier").or_else(|| set("TERM_PROGRAM")))
-            .unwrap_or_else(|| "unknown".into()),
+            .unwrap_or_else(|| UNKNOWN.into()),
     };
     let plain = |c: char| if c.is_ascii_graphic() { c } else { '_' };
     name.chars().take(100).map(plain).collect()
@@ -262,9 +265,34 @@ fn folder_size(folder: &Path, cancel: &AtomicBool) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn trash_size(cancel: &AtomicBool) -> Option<u64> {
-    let folders = trash::os_limited::trash_folders().ok()?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let disks = crate::drives::linux_local_disks(&table);
+    let folders = trash_folders(dirs::data_dir().map(|d| d.join("Trash")), &disks, uid);
     let sizes = (folders.iter()).filter_map(|f| folder_size(&f.join("files"), cancel));
     Some(sizes.fold(0, u64::saturating_add))
+}
+
+/// The trash folders that are there: `home`, and on each of `disks` those of
+/// the user `uid`. (The list of the trash crate looks at every mount, also at
+/// shares and what is mounted by looking at it.)
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn trash_folders(home: Option<PathBuf>, disks: &[PathBuf], uid: u32) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = |path: &Path| path.symlink_metadata().ok().filter(|m| m.is_dir());
+    let on_disks = disks.iter().flat_map(|disk| {
+        // one for all users counts only as the specification wants it
+        let shared = disk.join(".Trash");
+        let sticky = real(&shared).is_some_and(|m| m.mode() & 0o1000 != 0);
+        let own = disk.join(format!(".Trash-{uid}"));
+        [sticky.then(|| shared.join(uid.to_string())), Some(own)]
+    });
+    let mut seen = std::collections::HashSet::new();
+    (home.into_iter().chain(on_disks.flatten()))
+        // (a disk may be mounted twice)
+        .filter(|f| real(f).is_some_and(|m| seen.insert((m.dev(), m.ino()))))
+        .collect()
 }
 
 /// Only with full disk access; without it macOS refuses and asks nobody.
@@ -337,16 +365,20 @@ impl Kept {
         read.map_or_else(|_| Kept::default(), |()| Kept::parse(&text))
     }
 
-    /// Further off than one week: the clock went back.
     fn quiet_until(&self, now: u64) -> Option<u64> {
-        let left = self.quiet.saturating_sub(now);
-        (1..=WEEK).contains(&left).then_some(self.quiet)
+        (self.quiet > now && !clock_went_back(now, self.quiet)).then_some(self.quiet)
     }
 
     fn checked_until(&self, now: u64) -> Option<u64> {
         let ago = now.checked_sub(self.checked)?;
         (ago < DAY).then(|| self.checked.saturating_add(DAY))
     }
+}
+
+/// Whether `until`, at most a week off when it was set, says that the clock
+/// has gone back since. By less than a day it is only set right.
+pub fn clock_went_back(now: u64, until: u64) -> bool {
+    until.saturating_sub(now) > WEEK + DAY
 }
 
 /// Change what is kept, no other hdir at the same time. (Where it cannot be
@@ -394,6 +426,7 @@ pub struct Report {
 pub fn look(env: &Env, config: &SpaceConfig, why: Why, now: u64, cancel: &AtomicBool) -> Report {
     let kept = change(&env.file, |kept| {
         if let Some(app) = env.asks_about.as_ref().filter(|_| why == Why::Opened)
+            && app != UNKNOWN
             && !kept.opened.contains(app)
         {
             kept.opened.push(app.clone());
@@ -401,7 +434,8 @@ pub fn look(env: &Env, config: &SpaceConfig, why: Why, now: u64, cancel: &Atomic
         kept.clone()
     });
     let downloads = (env.downloads)();
-    let closed = (env.asks_about.as_ref()).is_some_and(|app| !kept.opened.contains(app));
+    let closed = why != Why::Opened
+        && (env.asks_about.as_ref()).is_some_and(|app| !kept.opened.contains(app));
     let unopened = (downloads.iter()).filter(|_| closed).flat_map(|folder| {
         let real = crate::platform::canonicalize(folder).ok();
         [Some(folder.clone()), real.filter(|r| r != folder)]

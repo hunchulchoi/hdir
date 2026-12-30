@@ -17,9 +17,9 @@ const LOOK_MAX: Duration = Duration::from_secs(120);
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// So long without a key or the mouse, and the window comes between nothing.
 const IDLE: Duration = Duration::from_secs(2);
-/// So long may the shared file keep the window waiting.
-const CLAIM_WAIT: Duration = Duration::from_secs(5);
-/// So long is it this hdir that tells, once the file says so.
+/// So old may the sizes be that are told: it may have waited behind a job.
+const FRESH: Duration = Duration::from_secs(300);
+/// So long is it this hdir that tells, from when it asked for that.
 const OURS: Duration = Duration::from_secs(space::CLAIM_SECS);
 
 /// The letters of its buttons.
@@ -40,19 +40,32 @@ pub(super) struct SpaceNotice {
     since: Instant,
     pub(super) begin_after: Duration,
     pub(super) idle_wait: Duration,
-    /// How the write of config.toml went.
+    /// What was turned off in the window, and config.toml may not say yet.
+    never: Vec<What>,
+    /// How the write of that went.
     saved: Option<mpsc::Receiver<Result<(), String>>>,
+    /// It is in the file. The next settings may have been read before.
+    written: bool,
+    /// Each worker holds it: one that hangs is not joined by another.
+    busy: Arc<()>,
+}
+
+/// What a look brought, when.
+#[derive(Clone, Copy)]
+struct Seen {
+    found: Found,
+    at: Instant,
 }
 
 enum Step {
     No,
     Looking(Look),
     /// To be told, once nothing is in the way.
-    Wanted(Found),
+    Wanted(Seen),
     /// A worker looks if another hdir tells it, since when.
-    Asked(Found, Instant, mpsc::Receiver<bool>),
+    Asked(Seen, Instant, mpsc::Receiver<bool>),
     /// It is this one, since when.
-    Ours(Found, Instant),
+    Ours(Seen, Instant),
 }
 
 struct Look {
@@ -99,7 +112,10 @@ impl App {
             since: (self.mono)(),
             begin_after: BEGIN_AFTER,
             idle_wait: IDLE,
+            never: Vec::new(),
             saved: None,
+            written: false,
+            busy: Arc::new(()),
         }));
     }
 
@@ -120,10 +136,15 @@ impl App {
         let (mono, now) = ((self.mono)(), self.unix_now());
         let config = self.settings.space;
         let opened = self.downloads_opened();
-        let running = self.running;
+        let (running, known) = (self.running, self.settings.space_known);
         let Some(s) = self.space.as_mut() else {
             return false;
         };
+        if !known {
+            // (nor is it compared with what is wanted once the file is mended)
+            s.step = Step::No;
+            return false;
+        }
         if let Some(old) = s.config.replace(config)
             && config.asks_more(&old)
         {
@@ -144,7 +165,7 @@ impl App {
                         s.downloads = report.downloads;
                         s.unopened = report.unopened;
                         s.step = match report.found {
-                            Some(found) => Step::Wanted(found),
+                            Some(found) => Step::Wanted(Seen { found, at: mono }),
                             None => {
                                 s.why = Why::Due;
                                 Step::No
@@ -167,18 +188,23 @@ impl App {
                     s.unopened.clear();
                     (s.next, s.why) = (0, Why::Opened);
                 }
-                // further off than one week: the clock went back
-                let due = now >= s.next || s.next - now > space::WEEK;
+                let due = now >= s.next || space::clock_went_back(now, s.next);
                 let begun = mono.saturating_duration_since(s.since) >= s.begin_after;
-                if due && begun && running {
+                let free = Arc::strong_count(&s.busy) == 1;
+                if due && begun && running && free {
                     let (tx, rx) = mpsc::channel();
                     let cancel = Arc::new(AtomicBool::new(false));
                     let (env, flag, why) = (Arc::clone(&s.env), Arc::clone(&cancel), s.why);
+                    let busy = Arc::clone(&s.busy);
                     // without a thread the receiver says so on the next tick
                     drop(
                         std::thread::Builder::new()
                             .name("hdir-space".into())
-                            .spawn(move || tx.send(space::look(&env, &config, why, now, &flag))),
+                            .spawn(move || {
+                                let report = space::look(&env, &config, why, now, &flag);
+                                drop(busy);
+                                tx.send(report)
+                            }),
                     );
                     let since = mono;
                     s.step = Step::Looking(Look { rx, cancel, since });
@@ -215,13 +241,10 @@ impl App {
         let Some(s) = self.space.as_mut() else {
             return false;
         };
-        if let Step::Asked(found, since, rx) = &s.step {
-            let found = *found;
+        if let Step::Asked(seen, since, rx) = &s.step {
             s.step = match rx.try_recv() {
-                Ok(true) => Step::Ours(found, mono),
-                Err(TryRecvError::Empty) if mono.saturating_duration_since(*since) < CLAIM_WAIT => {
-                    return false;
-                }
+                Ok(true) => Step::Ours(*seen, *since),
+                Err(TryRecvError::Empty) => return false,
                 // another one told it: it says until when, a look asks that
                 _ => {
                     s.next = now.saturating_add(space::CLAIM_SECS);
@@ -230,12 +253,12 @@ impl App {
                 }
             };
         }
-        let (found, ours) = match &s.step {
-            Step::Wanted(found) => (*found, false),
-            Step::Ours(found, since) => (*found, mono.saturating_duration_since(*since) < OURS),
+        let (seen, ours) = match &s.step {
+            Step::Wanted(seen) => (*seen, false),
+            Step::Ours(seen, since) => (*seen, mono.saturating_duration_since(*since) < OURS),
             _ => return false,
         };
-        let over = space::over(&found, &config);
+        let over = space::over(&seen.found, &config);
         if over.is_empty() {
             s.step = Step::No;
             s.why = Why::Due;
@@ -246,23 +269,33 @@ impl App {
         if quiet < s.idle_wait || !self.new_version_may_ask() {
             return false;
         }
+        let Some(s) = self.space.as_mut() else {
+            return false;
+        };
+        if mono.saturating_duration_since(seen.at) >= FRESH {
+            // look again, for the same reason
+            s.step = Step::No;
+            s.next = 0;
+            return false;
+        }
         if !ours {
             let (tx, rx) = mpsc::channel();
+            let busy = Arc::clone(&s.busy);
             // without a thread the receiver says so on the next tick
             drop(
                 std::thread::Builder::new()
                     .name("hdir-space-claim".into())
-                    .spawn(move || tx.send(space::claim(&file, now, why))),
+                    .spawn(move || {
+                        let ours = space::claim(&file, now, why);
+                        drop(busy);
+                        tx.send(ours)
+                    }),
             );
-            if let Some(s) = self.space.as_mut() {
-                s.step = Step::Asked(found, mono, rx);
-            }
+            s.step = Step::Asked(seen, mono, rx);
             return false;
         }
-        if let Some(s) = self.space.as_mut() {
-            s.step = Step::No;
-            (s.next, s.why) = (now.saturating_add(space::WEEK), Why::Due);
-        }
+        s.step = Step::No;
+        (s.next, s.why) = (now.saturating_add(space::WEEK), Why::Due);
         self.write_answer(move || space::told(&file, now));
         let ways = self
             .settings
@@ -309,7 +342,9 @@ impl App {
         let (tx, rx) = mpsc::channel();
         if let Some(s) = self.space.as_mut() {
             s.config = Some(self.settings.space);
+            s.never.extend_from_slice(whats);
             s.saved = Some(rx);
+            s.written = false;
         }
         let whats = whats.to_vec();
         match self.config_dir.clone() {
@@ -326,25 +361,61 @@ impl App {
         }
     }
 
-    fn take_space_saved(&mut self) -> bool {
-        let Some(rx) = self.space.as_ref().and_then(|s| s.saved.as_ref()) else {
-            return false;
+    /// Settings read again took the place of the ones that were.
+    pub(super) fn keep_space_over_reload(&mut self) {
+        let Some(s) = self.space.as_mut().filter(|s| !s.never.is_empty()) else {
+            return;
         };
-        let saved = match rx.try_recv() {
+        let in_the_file = self.settings.space;
+        for what in &s.never {
+            self.settings.space.turn_off(*what);
+        }
+        if s.written {
+            s.never.clear();
+            // it may have been read before the write: the next one was not
+            self.config_reread |= in_the_file != self.settings.space;
+        }
+    }
+
+    /// Something of `[space_notice]` was picked in the settings: the file
+    /// says what counts.
+    pub(super) fn space_as_set(&mut self) {
+        if let Some(s) = self.space.as_mut() {
+            s.never.clear();
+        }
+    }
+
+    /// What is off in this run only, whatever the file says.
+    pub(super) fn space_off_for_now(&self, key: &str) -> bool {
+        (self.space.as_ref()).is_some_and(|s| s.never.iter().any(|w| w.key() == key))
+    }
+
+    /// Why an answer could not be written, where nothing told so yet: for
+    /// the end of the program, after [`Self::flush_offline_mode`].
+    pub(crate) fn space_unsaved(&mut self) -> Option<String> {
+        self.space_saved()?.err()
+    }
+
+    fn space_saved(&mut self) -> Option<Result<(), String>> {
+        let s = self.space.as_mut()?;
+        let saved = match s.saved.as_ref()?.try_recv() {
             Ok(saved) => saved,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(crate::i18n::t(
                 "저장하는 스레드가 끝나 버림",
                 "the thread that saves it ended",
             )
             .into()),
         };
-        if let Some(s) = self.space.as_mut() {
-            s.saved = None;
-        }
-        // (a reload under way may have read the file before)
-        self.config_reread |=
-            matches!(&self.task, Some(t) if matches!(t.kind, BgKind::ConfigReload));
+        s.saved = None;
+        s.written = saved.is_ok();
+        Some(saved)
+    }
+
+    fn take_space_saved(&mut self) -> bool {
+        let Some(saved) = self.space_saved() else {
+            return false;
+        };
         self.status = Some(match saved {
             Ok(()) => crate::i18n::t(
                 "다시 알리지 않음 (켜려면 설정: 용량 알림)",

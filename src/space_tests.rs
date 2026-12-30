@@ -208,6 +208,17 @@ fn a_look_with_nothing_to_say_is_kept_for_a_day_and_for_every_hdir() {
 }
 
 #[test]
+fn a_clock_set_back_a_little_keeps_the_week() {
+    let f = fake(20 * GIB, None, ROOMY);
+    told(&f.env.file, NOW);
+    for back in [1, 3600, DAY] {
+        assert_eq!(f.look(Why::Due, NOW - back).next, NOW + WEEK, "{back}");
+        assert!(!claim(&f.env.file, NOW - back, Why::Due), "{back}");
+    }
+    assert!(f.look(Why::Due, NOW - DAY - 1).found.is_some());
+}
+
+#[test]
 fn one_with_something_to_say_is_looked_at_again_until_it_was_told() {
     let f = fake(20 * GIB, None, ROOMY);
     for _ in 0..2 {
@@ -270,6 +281,50 @@ fn downloads_that_the_system_asks_about_is_read_once_it_was_opened() {
     assert!(!report.downloads && report.unopened.is_empty());
 }
 
+/// Which program it is cannot be told from another one: what is opened in the
+/// one says nothing about the other.
+#[test]
+fn what_a_nameless_program_opened_is_not_kept() {
+    let mut f = fake(20 * GIB, None, ROOMY);
+    f.env.asks_about = Some(UNKNOWN.into());
+    let found = f.look(Why::Opened, NOW).found.unwrap();
+    assert_eq!(found.downloads, whole(20 * GIB), "it is open now");
+    let report = f.look(Why::Due, NOW + DAY);
+    assert_eq!(report.unopened.len(), 1);
+    assert_eq!(report.found.unwrap().downloads, None);
+}
+
+/// `.Trash/<uid>` where `.Trash` is a real folder with the sticky bit, and
+/// `.Trash-<uid>`; no folder twice, nothing is made.
+#[cfg(unix)]
+#[test]
+fn the_trash_folders_are_those_of_the_home_and_of_each_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |p: &str| dir.path().join(p);
+    for made in [
+        "home",
+        "a/.Trash/7",
+        "a/.Trash-7",
+        "b/.Trash/7",
+        "c",
+        "d",
+        "real/7",
+    ] {
+        std::fs::create_dir_all(at(made)).unwrap();
+    }
+    let sticky = std::fs::Permissions::from_mode(0o1777);
+    std::fs::set_permissions(at("a/.Trash"), sticky.clone()).unwrap();
+    std::fs::set_permissions(at("real"), sticky).unwrap();
+    std::os::unix::fs::symlink(at("real"), at("d/.Trash")).unwrap();
+    std::os::unix::fs::symlink(at("a"), at("again")).unwrap();
+    let disks = ["a", "b", "c", "d", "again", "none"].map(at);
+    let got = trash_folders(Some(at("home")), &disks, 7);
+    assert_eq!(got, ["home", "a/.Trash/7", "a/.Trash-7"].map(at));
+    assert!(trash_folders(Some(at("none")), &[], 7).is_empty());
+    assert!(!at("c/.Trash-7").exists());
+}
+
 #[test]
 fn a_look_that_was_stopped_says_so_and_is_no_look() {
     let mut f = fake(0, Some(0), ROOMY);
@@ -321,7 +376,7 @@ fn the_program_with_the_window_is_the_one_macos_asks_about() {
     let bundle = ("__CFBundleIdentifier", "com.example.term");
     let term = ("TERM_PROGRAM", "내 term");
     let ssh = ("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22");
-    assert_eq!(app(&[]), "unknown");
+    assert_eq!(app(&[]), UNKNOWN);
     assert_eq!(app(&[term, bundle]), "com.example.term");
     assert_eq!(app(&[term]), "__term");
     assert_eq!(app(&[term, bundle, ssh]), "ssh");

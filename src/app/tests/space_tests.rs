@@ -296,6 +296,32 @@ fn a_config_that_cannot_be_written_is_told_and_it_is_off_for_this_run() {
     settle(&mut t.app);
     assert_eq!(config_text(&t), "a = \n");
     assert!(!t.app.fail_box.is_empty() && !t.app.settings.space.downloads);
+    press(&mut t.app, KeyCode::Esc);
+    // mended, it is off all the same in this run
+    fs::write(t.cfg.path().join("config.toml"), "# 고침\n").unwrap();
+    t.app.reload_config();
+    settle(&mut t.app);
+    after(&mut t, 5);
+    assert!(!t.app.settings.space.downloads);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
+    // until it is picked in the settings
+    t.app.space_as_set();
+    t.app.reload_config();
+    settle(&mut t.app);
+    assert!(t.app.settings.space.downloads);
+}
+
+/// The program ended before anyone looked how the write went.
+#[test]
+fn an_answer_that_was_not_written_is_told_at_the_end_of_the_program() {
+    for (config, fails) in [("", false), ("a = \n", true)] {
+        let mut t = start(20, 0, 500, "");
+        after(&mut t, 10);
+        fs::write(t.cfg.path().join("config.toml"), config).unwrap();
+        hit(&mut t, 'n');
+        assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+        assert_eq!(t.app.space_unsaved().is_some(), fails, "{config:?}");
+    }
 }
 
 /// Whoever sets another limit wants to know now, whatever was told before.
@@ -386,8 +412,10 @@ fn downloads_that_the_system_asks_about_waits_until_it_is_opened() {
     assert!(window(&t.app).is_some());
 }
 
+/// One look at a time: a disk that never answers holds one thread, not one
+/// more each day.
 #[test]
-fn a_trash_that_does_not_answer_is_given_up_and_holds_nothing() {
+fn a_trash_that_does_not_answer_is_given_up_and_holds_one_thread() {
     let t = start(20, 0, 500, "");
     let (go, held) = mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);
@@ -407,8 +435,119 @@ fn a_trash_that_does_not_answer_is_given_up_and_holds_nothing() {
     pass(1);
     t.app.tick();
     assert!(!t.app.space_waits(), "given up until tomorrow");
-    pass(DAY - 60);
-    t.app.tick();
-    assert!(!t.app.space_waits());
+    for _ in 0..3 {
+        pass(DAY);
+        t.app.tick();
+        assert!(!t.app.space_waits(), "the first one still hangs");
+    }
     drop(go);
+    let start = Instant::now();
+    while window(&t.app).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no look again");
+        std::thread::sleep(Duration::from_millis(2));
+        t.app.tick();
+    }
+    assert_eq!(looks(&t), 2);
+}
+
+/// The clock is set right all the time, by a second or by an hour.
+#[test]
+fn a_clock_that_goes_back_does_not_bring_it_again() {
+    let mut t = start(20, 0, 500, "");
+    after(&mut t, 10);
+    hit(&mut t, 'l');
+    settle(&mut t.app);
+    NOW.set(NOW.get() - 3600);
+    after(&mut t, 5);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
+    let mut other = start_in(t.dir, t.sizes, "", |_| {});
+    after(&mut other, 10);
+    assert_eq!((looks(&other), window(&other.app)), (1, None));
+    // (one that was wrong by weeks keeps nothing quiet for weeks)
+    NOW.set(NOW.get() - 30 * DAY);
+    after(&mut other, 5);
+    assert!(window(&other.app).is_some());
+}
+
+/// hdir started with a file it could not take, which says nothing of what is
+/// wanted; mended, the week goes on.
+#[test]
+fn a_config_that_was_broken_for_a_while_asks_nothing_again() {
+    let mut t = start(20, 0, 500, "");
+    after(&mut t, 10);
+    hit(&mut t, 'l');
+    settle(&mut t.app);
+    let mut t = start_in(t.dir, t.sizes, "a = \n", |_| {});
+    after(&mut t, 10);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
+    fs::write(t.cfg.path().join("config.toml"), "").unwrap();
+    t.app.reload_config();
+    settle(&mut t.app);
+    assert!(t.app.settings.space.downloads);
+    after(&mut t, 5);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
+}
+
+/// The settings were being read while the answer was written: what was read
+/// is older than the answer.
+#[test]
+fn a_reload_under_way_does_not_bring_back_what_was_turned_off() {
+    let mut t = start(20, 0, 500, "");
+    after(&mut t, 10);
+    let old = config::reload_settings(Some(t.cfg.path())).ok().unwrap();
+    let (go, held) = mpsc::channel::<()>();
+    t.app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+        let _ = held.recv();
+        BgResult::Settings(Box::new(old), false)
+    }));
+    hit(&mut t, 'n');
+    assert!(t.app.flush_offline_mode(Duration::from_secs(30)));
+    drop(go);
+    std::thread::sleep(Duration::from_millis(50));
+    settle(&mut t.app);
+    assert!(!t.app.settings.space.downloads);
+    after(&mut t, 5);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
+    // from then on the file says it, also that it is wanted again
+    fs::write(t.cfg.path().join("config.toml"), "").unwrap();
+    t.app.reload_config();
+    settle(&mut t.app);
+    assert!(t.app.settings.space.downloads);
+    after(&mut t, 5);
+    assert!(window(&t.app).is_some());
+}
+
+/// It waited behind a job for hours: the size is looked at again first.
+#[test]
+fn a_size_that_waited_for_long_is_looked_at_again() {
+    let mut t = start(20, 20, 500, "");
+    settle(&mut t.app);
+    pass(9);
+    press(&mut t.app, KeyCode::Char(':'));
+    after(&mut t, 1);
+    after(&mut t, 3600);
+    t.sizes.trash.store(0, Ordering::SeqCst);
+    press(&mut t.app, KeyCode::Esc);
+    after(&mut t, 5);
+    let (text, ..) = window(&t.app).unwrap();
+    assert!(
+        !text.contains("휴지통:") && !text.contains("Trash:"),
+        "{text}"
+    );
+    assert_eq!(looks(&t), 2);
+}
+
+/// Nothing can be kept: it is told once in each run.
+#[test]
+fn without_a_cache_folder_it_is_told_once_in_a_run() {
+    let t = start(20, 0, 500, "");
+    let nowhere = |e: &mut Env| {
+        let file = e.file.parent().unwrap().to_path_buf();
+        fs::write(&file, "").unwrap();
+    };
+    let mut t = start_in(t.dir, t.sizes, "", nowhere);
+    after(&mut t, 10);
+    hit(&mut t, 'l');
+    after(&mut t, DAY);
+    assert_eq!((looks(&t), window(&t.app)), (1, None));
 }

@@ -885,6 +885,11 @@ pub(crate) fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
         .flatten()
         .map(crate::file_lock::FileLock::new);
     if let Some(file) = &file {
+        // (made by root in the folder of the user, it is the user's)
+        let folder = path.parent().and_then(|d| crate::config::real_dir(d).ok());
+        if let Some(folder) = folder {
+            crate::platform::Heir::of(&folder).give(file);
+        }
         for _ in 0..50 {
             match file.try_lock() {
                 Err(std::fs::TryLockError::WouldBlock) => {

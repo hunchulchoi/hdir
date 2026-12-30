@@ -45,6 +45,7 @@ fn what_sudo_hdir_makes_at_home_is_the_users() {
     let cache = home.join(".cache/hdir");
     crate::update::keep_answer_in(&cache);
     crate::restore::note_failure_in(&cache);
+    crate::space::told(&cache.join("space-notice"), 1);
     for made in [
         ".config",
         ".config/hdir",
@@ -53,6 +54,8 @@ fn what_sudo_hdir_makes_at_home_is_the_users() {
         ".cache/hdir",
         ".cache/hdir/update-check-site",
         ".cache/hdir/last-place-error",
+        ".cache/hdir/space-notice",
+        ".cache/hdir/space-notice.lock",
     ] {
         assert_eq!(of(&home.join(made)), USER, "{made}");
     }

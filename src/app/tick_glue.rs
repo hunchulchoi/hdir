@@ -761,6 +761,7 @@ impl App {
                 self.mouse_setting(settings.mouse);
                 self.settings = *settings;
                 self.keep_offline_over_reload();
+                self.keep_space_over_reload();
                 if wiki_changed {
                     self.reset_wiki();
                 }

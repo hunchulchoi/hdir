@@ -984,6 +984,8 @@ pub struct Settings {
     pub update: crate::update::UpdateConfig,
     /// When Downloads, the trash or the disk is spoken of (`[space_notice]`).
     pub space: crate::space::SpaceConfig,
+    /// `false`: nothing is told, for the file could not be taken.
+    pub space_known: bool,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
     /// The file is there, but could not be read (not: not be parsed).
@@ -1656,6 +1658,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         services,
         update,
         space,
+        space_known: !broken,
         warnings,
         unread,
         kept_note: None,
