@@ -124,6 +124,9 @@ pub enum JobEvent {
         files_done: u64,
         bytes_done: u64,
         current: PathBuf,
+        /// Entries removed so far inside `current`, a folder being deleted
+        /// for good.
+        inside: u64,
     },
     /// What was copied is being made permanent (`true`), or is (`false`).
     /// The counts are those reached, which throttling may have held back.
@@ -213,6 +216,8 @@ struct Worker {
     /// Move jobs report progress per top-level item instead of per file.
     by_items: bool,
     current: PathBuf,
+    /// See [`JobEvent::Progress`].
+    inside: u64,
     last_sent: Instant,
     /// Least time between two throttled progress events.
     interval: Duration,
@@ -239,6 +244,7 @@ impl Worker {
             files_done: self.files_done,
             bytes_done: self.bytes_done,
             current: self.current.clone(),
+            inside: self.inside,
         });
     }
 }
@@ -384,10 +390,22 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
     report
 }
 
+/// The job window's mark for how a permanently deleted item ended.
+fn delete_mark(ended: crate::permdel::Ended) -> Mark {
+    match ended {
+        crate::permdel::Ended::Gone => Mark::Done,
+        crate::permdel::Ended::Failed => Mark::Failed,
+        // the person's own cancel: not counted among the failures
+        crate::permdel::Ended::Partly => Mark::Skipped,
+    }
+}
+
 /// The delete job's report: `copied` deleted items, `done_sources` their
-/// paths, `skipped` items never started because of a cancel, and one
-/// `warnings` entry (`name: reason`) per item that was not deleted. The
-/// outcome is `Cancelled` or `Done`, which is also the case when some failed.
+/// paths, `skipped` items a cancel left (never started, or a folder stopped
+/// part way), and one
+/// `warnings` entry (`name: reason`) per item that was not deleted (but none
+/// for a folder a cancel stopped part way: it counts in `skipped` and
+/// `partial`). The outcome is `Cancelled` or `Done`, which is also the case when some failed.
 fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> OpReport {
     let _ = w.events.send(JobEvent::Started {
         totals: fs_ops::Totals {
@@ -403,6 +421,8 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     let lines = w.lines.clone();
     let mut checker = crate::cleanup::Rechecker::default();
     let cancelled = Arc::clone(&w.cancel);
+    // both callbacks tell the window how far it is
+    let shared = std::cell::RefCell::new(&mut *w);
     let done = crate::permdel::delete_all_held(
         &spec.targets,
         spec.home.as_deref(),
@@ -413,14 +433,18 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
             if let Some(hook) = before {
                 hook(path);
             }
+            let mut w = shared.borrow_mut();
             w.files_done = i as u64;
             w.current = path.to_path_buf();
+            w.inside = 0;
             w.send_progress_throttled();
         },
-        &mut |path, deleted| {
-            let mark = if deleted { Mark::Done } else { Mark::Failed };
-            lines.push(mark, path);
+        &mut |n| {
+            let mut w = shared.borrow_mut();
+            w.inside = n;
+            w.send_progress_throttled();
         },
+        &mut |path, ended| lines.push(delete_mark(ended), path),
         &mut |path| {
             let offered = spec.recheck.iter().find(|c| c.path == path)?;
             let stale = checker.recheck(offered, &cancelled).err()?;
@@ -428,6 +452,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
         },
     );
     w.files_done = (done.deleted.len() + done.failed.len()) as u64;
+    w.inside = 0;
     w.send_progress();
     let mut report = OpReport::failed("");
     report.outcome = if done.cancelled {
@@ -477,7 +502,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     report
 }
 
-/// `(deleted, failed, never started)` of a delete job's report.
+/// `(deleted, failed, left by a cancel)` of a delete job's report.
 pub fn delete_counts(report: &OpReport) -> (usize, usize, usize) {
     (report.copied, report.warnings.len(), report.skipped)
 }
@@ -1056,6 +1081,7 @@ impl JobHandle {
             bytes_done: 0,
             by_items,
             current: PathBuf::new(),
+            inside: 0,
             last_sent: Instant::now(),
             interval,
             on_chunk,
@@ -1139,6 +1165,8 @@ pub struct ProgressView {
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub current: Option<PathBuf>,
+    /// See [`JobEvent::Progress`].
+    pub inside: u64,
     pub kind: JobKind,
     /// What was copied is being made permanent.
     pub flushing: bool,
@@ -1154,6 +1182,7 @@ impl ProgressView {
             bytes_done: 0,
             bytes_total: 0,
             current: None,
+            inside: 0,
             kind,
             flushing: false,
             deleting: None,
@@ -1170,7 +1199,9 @@ impl ProgressView {
                 files_done,
                 bytes_done,
                 current,
+                inside,
             } => {
+                self.inside = *inside;
                 self.files_done = *files_done;
                 self.bytes_done = *bytes_done;
                 self.current = Some(current.clone());
@@ -1202,6 +1233,16 @@ impl ProgressView {
         (u128::from(done) * 100 / u128::from(total)).min(100) as u8
     }
 
+    /// The name of what is being worked on, with the count inside it.
+    pub fn current_label(&self) -> Option<String> {
+        let name = self.current.as_deref().and_then(Path::file_name)?;
+        let name = name.to_string_lossy();
+        Some(match self.inside {
+            0 => name.into_owned(),
+            n => crate::tr!("{name} · {n}개 지움", "{name} · {n} deleted"),
+        })
+    }
+
     pub fn status_line(&self) -> String {
         let verb = match self.kind {
             _ if self.flushing => writing_to_disk(),
@@ -1221,12 +1262,7 @@ impl ProgressView {
                 self.percent()
             ),
         };
-        if let Some(name) = self
-            .current
-            .as_deref()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy())
-        {
+        if let Some(name) = self.current_label() {
             s.push_str(" · ");
             s.push_str(&name);
         }
@@ -1287,6 +1323,28 @@ mod tests {
         with_lang(Lang::Ko, || {
             assert!(v.status_line().starts_with("복사 중 "))
         });
+    }
+
+    #[test]
+    fn the_status_line_says_how_many_are_gone_inside_a_folder() {
+        use crate::i18n::{Lang, with_lang};
+        let mut v = ProgressView::new(JobKind::Delete);
+        let at = |inside| JobEvent::Progress {
+            files_done: 0,
+            bytes_done: 0,
+            current: PathBuf::from("/x/큰 폴더"),
+            inside,
+        };
+        v.apply(&at(1234));
+        with_lang(Lang::Ko, || {
+            assert!(v.status_line().ends_with("큰 폴더 · 1234개 지움"));
+            assert_eq!(v.current_label().unwrap(), "큰 폴더 · 1234개 지움");
+        });
+        with_lang(Lang::En, || {
+            assert!(v.status_line().ends_with("큰 폴더 · 1234 deleted"))
+        });
+        v.apply(&at(0));
+        assert_eq!(v.current_label().unwrap(), "큰 폴더");
     }
 
     #[test]
@@ -2088,6 +2146,7 @@ mod tests {
             files_done: 3,
             bytes_done: 90,
             current: PathBuf::from("/x/name.txt"),
+            inside: 0,
         });
         assert_eq!(v.percent(), 45);
         assert_eq!(v.status_line(), "복사 중 3/12 · 45% · name.txt");
@@ -2095,6 +2154,7 @@ mod tests {
             files_done: 12,
             bytes_done: 999,
             current: PathBuf::from("/x/z"),
+            inside: 0,
         });
         assert_eq!(v.percent(), 100);
     }
@@ -2110,6 +2170,7 @@ mod tests {
             files_done: 2,
             bytes_done: 0,
             current: PathBuf::from("q"),
+            inside: 0,
         });
         assert_eq!(v.percent(), 100);
         assert!(v.status_line().starts_with("이동 중 2/2 · 100%"));
@@ -2383,6 +2444,69 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_left_partly_is_marked_as_left_not_failed() {
+        use crate::permdel::Ended;
+        assert_eq!(delete_mark(Ended::Gone), Mark::Done);
+        assert_eq!(delete_mark(Ended::Failed), Mark::Failed);
+        assert_eq!(delete_mark(Ended::Partly), Mark::Skipped);
+    }
+
+    #[test]
+    fn delete_job_tells_how_many_are_gone_inside_the_folder_it_is_on() {
+        use std::sync::atomic::AtomicBool;
+        let (t, s, _d) = dirs();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let folder = s.join("큰 폴더");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..3 {
+            fs::write(folder.join(format!("f{i}")), "x").unwrap();
+        }
+        let file = s.join("after");
+        fs::write(&file, "x").unwrap();
+        let targets = vec![
+            crate::permdel::Target {
+                path: folder.clone(),
+                kind: crate::permdel::Kind::Dir,
+                record: crate::permdel::record_of(&folder, &crate::permdel::Probe::real())
+                    .map_err(|e| Some(e.to_string())),
+                listing_stale: false,
+            },
+            file_target(&file),
+        ];
+        // held before the second item is told of, so the queue keeps the
+        // last word on the folder
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (e2, r2, second) = (Arc::clone(&entered), Arc::clone(&release), file.clone());
+        let hook: ChunkHook = Arc::new(move |p| {
+            if p == second {
+                e2.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !r2.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        let spec = delete_spec(targets, &home);
+        let h = JobHandle::spawn_worker_every(true, None, Duration::ZERO, move |w| {
+            run_delete(&spec, w, Some(&hook))
+        });
+        let start = Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(30), "no second item");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut view = ProgressView::new(JobKind::Delete);
+        h.try_events().iter().for_each(|e| view.apply(e));
+        assert_eq!(view.current.as_deref(), Some(folder.as_path()));
+        assert_eq!(view.inside, 3);
+        release.store(true, Ordering::SeqCst);
+        wait_events(&h, finished).iter().for_each(|e| view.apply(e));
+        assert_eq!(view.inside, 0);
+    }
+
+    #[test]
     fn delete_job_cancel_stops_before_the_next_item() {
         use std::sync::atomic::AtomicBool;
         let (t, s, _d) = dirs();
@@ -2434,6 +2558,7 @@ mod tests {
             files_done: 1,
             bytes_done: 0,
             current: PathBuf::from("/x/한글 파일.txt"),
+            inside: 0,
         });
         assert_eq!(v.status_line(), "영구 삭제 중 1/4 · 25% · 한글 파일.txt");
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
@@ -2570,6 +2695,7 @@ mod transfer_tests {
                 files_done: 3,
                 bytes_done: 90,
                 current: PathBuf::from("/x/name.txt"),
+                inside: 0,
             });
             assert_eq!(v.status_line(), "Copying 3/12 · 45% · name.txt");
             let mv = ProgressView::new(JobKind::Move);

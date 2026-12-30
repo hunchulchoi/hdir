@@ -18,12 +18,22 @@
 //!   where only an empty folder can be hit. A folder deeper than
 //!   [`MAX_DEPTH`] levels is not emptied (one open folder and one stack
 //!   frame per level).
-//!   On Windows folders are removed with [`std::fs::remove_dir_all`], which
-//!   (per its docs) does not follow links and is protected against links
-//!   swapped in while it runs. The identity is checked on the path just
-//!   before: a real folder renamed into that name in between is removed
-//!   instead. (Holding the folder open without `FILE_SHARE_DELETE` would
-//!   stop the rename, but it also stops the folder's own removal.)
+//!   An entry `readdir` says is not a folder is unlinked without that look
+//!   (on Linux `unlinkat` without `AT_REMOVEDIR` never takes a folder, so no
+//!   folder is removed unchecked; if one is there by then, it gets the look
+//!   after all. As root outside Linux every entry is looked at first).
+//!   On Windows a folder is opened once without following it, and must be the
+//!   confirmed item on that handle; everything below is opened by name
+//!   relative to the handle of the folder it is in and never followed
+//!   (`permdel/win.rs`, after `std::fs::remove_dir_all`). A link, junction or
+//!   mount point inside is deleted as an entry, never entered; a folder with
+//!   another kind of reparse point (OneDrive and other cloud placeholders) is
+//!   a folder like any other. Opening relative to a handle guards against a
+//!   folder swapped on the way on a local volume. On a network share the
+//!   server resolves names by path: the exposure there is that of
+//!   `std::fs::remove_dir_all`, which was used before. A file or a
+//!   link confirmed by itself is checked on its path and then removed, so
+//!   another one renamed into that name in between is removed instead.
 //! - Before each top-level item is deleted it is looked at again
 //!   (`symlink_metadata`): if it is no longer the kind the user confirmed
 //!   (a file replaced by a folder, a folder by a link, ...) it is left alone.
@@ -53,6 +63,18 @@
 //!   removed as a link.
 //! - Windows read-only files and folders are deleted too; when a delete fails
 //!   the read-only attribute that was cleared for it is put back.
+//!
+//! # Speed, progress and cancel
+//! - Windows, a share or mapped drive: each file is a few round trips, so up
+//!   to 8 files of one folder are deleted at a time. A local disk is emptied
+//!   one file at a time.
+//! - Unix: one at a time everywhere (the kernel holds the folder's lock over
+//!   each unlink); a plain file costs one call, not two.
+//! - The entries removed inside the current folder are counted and told to
+//!   the caller as it goes.
+//! - A cancel is looked at between entries, also inside a folder and by
+//!   every thread. A folder it stops part way counts as cancelled and partly
+//!   deleted, not as failed; the targets after it are left alone.
 
 use std::ffi::OsString;
 use std::fs;
@@ -60,6 +82,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::panel::EntryKind;
+
+#[cfg(any(windows, test))]
+mod listing;
+mod walk;
+#[cfg(windows)]
+mod win;
+use walk::Watch;
 
 /// What a panel entry was when the user confirmed the delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,14 +530,16 @@ pub struct Report {
     pub deleted: Vec<PathBuf>,
     /// Not deleted, with the reason; the rest went on.
     pub failed: Vec<(PathBuf, String)>,
-    /// How many of `failed` are folders whose removal began and then failed,
-    /// so part of what was inside may already be gone. The others failed
-    /// before anything was touched (refused, changed, missing) or were a
-    /// single file or link.
+    /// How many folders had their removal begin and not finish, so part of
+    /// what was inside may already be gone: those of `failed` that stopped
+    /// part way, and one a cancel stopped part way (not in `failed`).
+    /// The others of `failed` failed before anything was touched (refused,
+    /// changed, missing) or were a single file or link.
     pub partial: usize,
     /// `(folder, path inside it)`: what stopped a removal part way.
     pub inside: Vec<(PathBuf, PathBuf)>,
-    /// Left alone because the batch was cancelled before their turn.
+    /// Still there because the batch was cancelled: those whose turn never
+    /// came, and a folder the cancel stopped part way (also in `partial`).
     pub untouched: usize,
     pub cancelled: bool,
     /// Those of `failed` that the system refused for lack of rights, in the
@@ -519,14 +550,14 @@ pub struct Report {
     pub denied_partly: bool,
 }
 
-/// Delete `targets` in order. `cancel` is looked at before each item and
-/// while a folder is checked for mount points; `progress(done, path)` is
+/// Delete `targets` in order. `cancel` is looked at before each item, while
+/// a folder is checked for mount points and while it is emptied; `progress(done, path)` is
 /// called before each item with how many were handled so far.
 pub fn delete_all(
     targets: &[Target],
     home: Option<&Path>,
     system: &[PathBuf],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
     delete_all_with(targets, home, system, &Probe::real(), cancel, progress)
@@ -542,9 +573,10 @@ pub fn delete_all_held(
     home: Option<&Path>,
     system: &[PathBuf],
     held: &[(PathBuf, String)],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
-    after: &mut dyn FnMut(&Path, bool),
+    inside: &mut dyn FnMut(u64),
+    after: &mut dyn FnMut(&Path, Ended),
     veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     run_all(
@@ -555,6 +587,7 @@ pub fn delete_all_held(
         &Probe::real(),
         cancel,
         progress,
+        inside,
         after,
         veto,
     )
@@ -653,7 +686,7 @@ pub fn delete_all_with(
     home: Option<&Path>,
     system: &[PathBuf],
     probe: &Probe<'_>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
     run_all(
@@ -664,13 +697,26 @@ pub fn delete_all_with(
         probe,
         cancel,
         progress,
+        &mut |_| {},
         &mut |_, _| {},
         &mut |_| None,
     )
 }
 
+/// How an item whose turn came ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Deleted.
+    Gone,
+    /// Not deleted, or only in part, because something went wrong.
+    Failed,
+    /// A folder the person's cancel stopped part way: not a failure.
+    Partly,
+}
+
 /// Every way in, with the filesystem questions explicit: the `held` paths are
-/// left alone, `after` is told of each item as it is done with.
+/// left alone, `after` is told of each item as it is done with, and of a
+/// folder a cancel stopped part way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_all(
     targets: &[Target],
@@ -678,9 +724,10 @@ pub(crate) fn run_all(
     system: &[PathBuf],
     held: &[(PathBuf, String)],
     probe: &Probe<'_>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
-    after: &mut dyn FnMut(&Path, bool),
+    inside: &mut dyn FnMut(u64),
+    after: &mut dyn FnMut(&Path, Ended),
     veto: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> Report {
     let held: std::collections::HashMap<&Path, &str> = held
@@ -759,7 +806,7 @@ pub(crate) fn run_all(
                 })
                 .collect();
             for (path, _) in &report.failed {
-                after(path, false);
+                after(path, Ended::Failed);
             }
             return report;
         }
@@ -774,10 +821,12 @@ pub(crate) fn run_all(
         let held = held.get(t.path.as_path()).map(|why| why.to_string());
         if let Some(why) = held.or_else(|| veto(&t.path)) {
             report.failed.push((t.path.clone(), why));
-            after(&t.path, false);
+            after(&t.path, Ended::Failed);
             continue;
         }
         let failed_before = report.failed.len();
+        let mut told = |n| inside(n);
+        let mut watch = Watch::new(cancel, &mut told);
         match delete_one(
             t,
             homes.as_deref(),
@@ -785,7 +834,7 @@ pub(crate) fn run_all(
             system,
             broken.as_deref(),
             probe,
-            cancel,
+            &mut watch,
         ) {
             Ok(()) => report.deleted.push(t.path.clone()),
             Err(Stop::Failed(why)) => report.failed.push((t.path.clone(), why)),
@@ -809,8 +858,24 @@ pub(crate) fn run_all(
                 report.untouched = targets.len() - i;
                 break;
             }
+            // the person's own cancel: partly gone, but nothing failed; the
+            // folder is still there, so it is left with the ones after it
+            Err(Stop::CancelledPartly) => {
+                report.cancelled = true;
+                report.untouched = targets.len() - i;
+                report.partial += 1;
+                after(&t.path, Ended::Partly);
+                break;
+            }
         }
-        after(&t.path, report.failed.len() == failed_before);
+        after(
+            &t.path,
+            if report.failed.len() == failed_before {
+                Ended::Gone
+            } else {
+                Ended::Failed
+            },
+        );
     }
     report
 }
@@ -882,7 +947,10 @@ enum Stop {
     /// the path inside it that stopped it, when that is known, and whether
     /// it was for lack of rights.
     FailedPartly(String, Option<PathBuf>, bool),
+    /// Cancelled before anything of this item was removed.
     Cancelled,
+    /// Cancelled after part of what is in the folder was removed.
+    CancelledPartly,
 }
 
 /// The system refused for lack of rights (`EACCES`, `EPERM`).
@@ -977,7 +1045,7 @@ fn delete_one(
     (system, system_ids): (&[PathBuf], &[FileId]),
     broken: Option<&str>,
     probe: &Probe<'_>,
-    cancel: &dyn Fn() -> bool,
+    watch: &mut Watch<'_>,
 ) -> Result<(), Stop> {
     if let Some(why) = broken {
         return failed(why);
@@ -1102,7 +1170,7 @@ fn delete_one(
     }
     if t.kind == Kind::Dir {
         let ids: Vec<FileId> = danger.iter().map(|(id, _, _)| *id).collect();
-        no_mounts(&at, probe, &ids, cancel)?;
+        no_mounts(&at, probe, &ids, watch.cancel_fn())?;
         // the table once more, right before the removal: a mount made since
         // the scan is a mount of the folder about to be emptied
         check_mounts(&at, probe).map_err(Stop::Failed)?;
@@ -1112,7 +1180,9 @@ fn delete_one(
     let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
         return failed(Refusal::Root.message());
     };
-    remove_at(parent, name, t.kind, me).map_err(|e| match e {
+    remove_watched(parent, name, t.kind, me, watch).map_err(|e| match e {
+        RemoveAt::Cancelled if watch.count() == 0 => Stop::Cancelled,
+        RemoveAt::Cancelled => Stop::CancelledPartly,
         RemoveAt::Changed => Stop::Failed(crate::tr!(
             "삭제 거부: 확인한 뒤 다른 항목으로 바뀜",
             "Refused: it is not the item that was confirmed"
@@ -1209,6 +1279,8 @@ pub enum RemoveAt {
     Unopened(io::Error),
     /// The removal itself failed (for a folder: part of it may be gone).
     Io(io::Error),
+    /// Cancelled while a folder was emptied: it is still there.
+    Cancelled,
 }
 
 #[cfg(unix)]
@@ -1216,7 +1288,7 @@ pub(crate) mod by_fd {
     //! Deleting through open folders (`openat` / `unlinkat`), never through a
     //! path looked up again: a folder swapped for a link after the checks
     //! cannot send the delete anywhere else.
-    use super::{FileId, Kind, RemoveAt};
+    use super::{FileId, Kind, RemoveAt, Watch};
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1317,8 +1389,46 @@ pub(crate) mod by_fd {
         check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
     }
 
+    /// Whether every entry of `dir` goes without a look first here: the
+    /// file system must give its type.
+    #[cfg(test)]
+    pub(super) fn takes_shortcuts(dir: &std::path::Path) -> bool {
+        let dir = OwnedFd::from(std::fs::File::open(dir).unwrap());
+        unlink_without_looking() && entries(&dir).unwrap().iter().all(|e| known_plain(e.1))
+    }
+
+    /// Entries this thread unlinked without a look since the last call.
+    #[cfg(test)]
+    pub(super) fn take_shortcuts() -> u32 {
+        SHORTCUTS.with(|n| n.replace(0))
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static SHORTCUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn after_listing(hook: impl Fn() + 'static) {
+        AFTER_LISTING.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    #[cfg(test)]
+    type Hook = std::cell::RefCell<Option<Box<dyn Fn()>>>;
+
+    #[cfg(test)]
+    thread_local! {
+        static AFTER_LISTING: Hook = Default::default();
+    }
+
     /// The names in `dir` (not `.` and `..`).
     pub(crate) fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        Ok(entries(dir)?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// [`names`] with the type `readdir` gives for each (`DT_UNKNOWN` where
+    /// the file system does not say).
+    fn entries(dir: &OwnedFd) -> io::Result<Vec<(CString, u8)>> {
         // fdopendir takes the fd over: give it its own copy
         // SAFETY: a live fd
         let copy = check(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
@@ -1350,7 +1460,8 @@ pub(crate) mod by_fd {
             // SAFETY: readdir gives a NUL-terminated name in a live entry
             let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
             if name.to_bytes() != b"." && name.to_bytes() != b".." {
-                out.push(name.to_owned());
+                // SAFETY: a field of the same live entry
+                out.push((name.to_owned(), unsafe { (*e).d_type }));
             }
         };
         // SAFETY: a live stream, closed once (it closes the copy)
@@ -1393,15 +1504,101 @@ pub(crate) mod by_fd {
         }
     }
 
+    /// Why a walk ended before the folder was empty.
+    enum Halt {
+        Cancelled,
+        Failed(io::Error),
+    }
+
+    impl From<io::Error> for Halt {
+        fn from(e: io::Error) -> Self {
+            Halt::Failed(e)
+        }
+    }
+
+    /// Whether `readdir` said the entry is something other than a folder.
+    fn known_plain(kind: u8) -> bool {
+        matches!(
+            kind,
+            libc::DT_REG
+                | libc::DT_LNK
+                | libc::DT_FIFO
+                | libc::DT_SOCK
+                | libc::DT_CHR
+                | libc::DT_BLK
+        )
+    }
+
+    /// Whether such an entry may be unlinked without a look first: only where
+    /// `unlinkat` cannot take a folder. Linux never does; macOS does not but
+    /// for the superuser, so there root looks first.
+    fn unlink_without_looking() -> bool {
+        // SAFETY: geteuid has no preconditions
+        cfg!(target_os = "linux") || unsafe { libc::geteuid() } != 0
+    }
+
     /// Empty the folder `dir`: links and files are unlinked, folders are
-    /// entered through their fd (never a link) and removed after. A folder
-    /// on another filesystem than `dev` (a mount made since the checks) is
-    /// not entered, nor one more than `depth` levels further down.
+    /// entered through their fd (never a link) and removed after. One at a
+    /// time: the kernel lets only one unlink in a folder run anyway. A folder
+    /// on another filesystem than `dev` (a mount made since the checks) is not
+    /// entered, nor one more than `depth` levels further down.
     ///
     /// `at` follows the walk: after an error it is the path, from `dir`, of
     /// what the walk stopped on.
-    fn empty(dir: &OwnedFd, dev: u64, depth: usize, at: &mut PathBuf) -> io::Result<()> {
-        for name in names(dir)? {
+    fn empty(
+        dir: &OwnedFd,
+        dev: u64,
+        depth: usize,
+        at: &mut PathBuf,
+        watch: &mut Watch<'_>,
+    ) -> Result<(), Halt> {
+        let shortcut = unlink_without_looking();
+        let mut plain = Vec::new();
+        let mut look = Vec::new();
+        for (name, kind) in entries(dir)? {
+            if shortcut && known_plain(kind) {
+                plain.push(name);
+            } else {
+                look.push(name);
+            }
+        }
+        #[cfg(test)]
+        AFTER_LISTING.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+        // no look first; one that became a folder since the listing gets it
+        for name in plain {
+            if watch.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            match unlink_at(dir, &name, false) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    SHORTCUTS.with(|n| n.set(n.get() + 1));
+                    watch.one_gone();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // what a folder in its place gives: EISDIR, EPERM (macOS)
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EISDIR | libc::EPERM | libc::ENOTEMPTY)
+                    ) =>
+                {
+                    look.push(name);
+                }
+                Err(e) => {
+                    at.push(OsStr::from_bytes(name.to_bytes()));
+                    return Err(e.into());
+                }
+            }
+        }
+        for name in look {
+            if watch.cancelled() {
+                return Err(Halt::Cancelled);
+            }
             at.push(OsStr::from_bytes(name.to_bytes()));
             let st = match stat_at(dir, &name) {
                 Ok(st) => st,
@@ -1409,31 +1606,35 @@ pub(crate) mod by_fd {
                     at.pop();
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
-            if is_dir(&st) {
+            let folder = is_dir(&st);
+            if folder {
                 let sub = open_child(dir, &name)?;
                 // what was opened is what was looked at
                 if id(&stat_fd(&sub)?) != id(&st) {
-                    return Err(io::Error::other("a folder changed while it was deleted"));
+                    return Err(io::Error::other("a folder changed while it was deleted").into());
                 }
                 if id(&st).0 != dev {
                     return Err(io::Error::other(crate::tr!(
                         "안에 다른 파일 시스템(마운트)이 있음",
                         "another filesystem (a mount) is inside"
-                    )));
+                    ))
+                    .into());
                 }
                 if depth == 0 {
                     return Err(io::Error::other(crate::tr!(
                         "폴더가 너무 깊음 ({} 단계 넘음)",
                         "the folders go too deep (more than {} levels)",
                         super::MAX_DEPTH
-                    )));
+                    ))
+                    .into());
                 }
-                empty(&sub, dev, depth - 1, at)?;
-                gone_ok(unlink_at(dir, &name, true))?;
-            } else {
-                gone_ok(unlink_at(dir, &name, false))?;
+                empty(&sub, dev, depth - 1, at, watch)?;
+            }
+            match unlink_at(dir, &name, folder) {
+                Ok(()) => watch.one_gone(),
+                r => gone_ok(r)?,
             }
             at.pop();
         }
@@ -1446,6 +1647,7 @@ pub(crate) mod by_fd {
         kind: Kind,
         expect: FileId,
         max_depth: usize,
+        watch: &mut Watch<'_>,
     ) -> Result<(), RemoveAt> {
         let name = cstr(name.as_bytes()).map_err(RemoveAt::Unopened)?;
         let dir = open_parent(parent).map_err(RemoveAt::Unopened)?;
@@ -1473,12 +1675,12 @@ pub(crate) mod by_fd {
             return Err(RemoveAt::Changed);
         }
         let mut at = PathBuf::new();
-        empty(&me, expect.0, max_depth, &mut at).map_err(|e| {
-            RemoveAt::Io(if at.as_os_str().is_empty() {
-                e
-            } else {
-                io::Error::new(e.kind(), super::At { path: at, cause: e })
-            })
+        empty(&me, expect.0, max_depth, &mut at, watch).map_err(|halt| match halt {
+            Halt::Cancelled => RemoveAt::Cancelled,
+            Halt::Failed(e) if at.as_os_str().is_empty() => RemoveAt::Io(e),
+            Halt::Failed(e) => {
+                RemoveAt::Io(io::Error::new(e.kind(), super::At { path: at, cause: e }))
+            }
         })?;
         unlink_at(&dir, &name, true).map_err(RemoveAt::Io)
     }
@@ -1491,21 +1693,39 @@ pub const MAX_DEPTH: usize = 512;
 /// Remove `name` in the folder `parent` as `kind`, only if it is still the
 /// item `expect`. On Unix this goes through the open folder (see
 /// [`by_fd`]): the identity is checked on what is opened, and nothing is
-/// looked up by path again. Elsewhere it is [`remove_item`] on the path,
-/// after the same identity check.
+/// looked up by path again. A folder on Windows goes the same way, through
+/// its open handle (`permdel/win.rs`); a file or a link there is
+/// [`remove_item`] on the path, after the same identity check.
 pub fn remove_at(
     parent: &Path,
     name: &std::ffi::OsStr,
     kind: Kind,
     expect: FileId,
 ) -> Result<(), RemoveAt> {
+    let mut silent = |_| {};
+    let mut watch = Watch::new(&|| false, &mut silent);
+    remove_watched(parent, name, kind, expect, &mut watch)
+}
+
+/// [`remove_at`] that counts what goes inside a folder and can be cancelled.
+fn remove_watched(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    kind: Kind,
+    expect: FileId,
+    watch: &mut Watch<'_>,
+) -> Result<(), RemoveAt> {
     #[cfg(unix)]
     {
-        by_fd::remove_at(parent, name, kind, expect, MAX_DEPTH)
+        by_fd::remove_at(parent, name, kind, expect, MAX_DEPTH, watch)
     }
     #[cfg(not(unix))]
     {
         let path = parent.join(name);
+        #[cfg(windows)]
+        if kind == Kind::Dir {
+            return win::remove_folder(&path, expect, watch);
+        }
         if file_id(&path, false).map_err(RemoveAt::Unopened)? != expect {
             return Err(RemoveAt::Changed);
         }
@@ -1513,14 +1733,24 @@ pub fn remove_at(
     }
 }
 
-/// Remove `path` as what it is: a link as a link, a folder with everything
-/// in it (`remove_dir_all` does not follow links), anything else as a file.
+#[cfg(test)]
+fn remove_folder_at(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    expect: FileId,
+    watch: &mut Watch<'_>,
+) -> Result<(), RemoveAt> {
+    remove_watched(parent, name, Kind::Dir, expect, watch)
+}
+
+/// Remove the file or link `path` as what it is. (A folder is removed with
+/// everything in it by `win::remove_folder`.)
 #[cfg(not(unix))]
 fn remove_item(kind: Kind, path: &Path) -> io::Result<()> {
     remove_clearing_readonly(path, &|p| match kind {
         Kind::File => fs::remove_file(p),
         Kind::Link => crate::platform::remove_link(p),
-        Kind::Dir => fs::remove_dir_all(p),
+        Kind::Dir => fs::remove_dir(p),
     })
 }
 
@@ -1890,6 +2120,9 @@ pub fn remove_clearing_readonly(
 ) -> io::Result<()> {
     remove(path)
 }
+
+#[cfg(test)]
+mod inside_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2940,16 +3173,16 @@ mod tests {
             fs::write(p, "x").unwrap();
         }
         let targets: Vec<Target> = paths.iter().map(|p| file(p)).collect();
-        let stop = Cell::new(false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
         let home = tempdir().unwrap();
         let r = delete_all(
             &targets,
             Some(home.path()),
             &[],
-            &|| stop.get(),
+            &|| stop.load(std::sync::atomic::Ordering::SeqCst),
             &mut |done, _| {
                 if done == 1 {
-                    stop.set(true); // while the second item starts: it finishes, the third never starts
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst); // while the second item starts: it finishes, the third never starts
                 }
             },
         );
@@ -4588,14 +4821,29 @@ mod tests {
             fs::create_dir_all(&deep).unwrap();
             fs::write(deep.join("f"), "f").unwrap();
             let id = file_id(&d, false).unwrap();
-            let r = by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 1);
+            let r = by_fd::remove_at(
+                t.path(),
+                OsStr::new("d"),
+                Kind::Dir,
+                id,
+                1,
+                &mut Watch::new(&|| false, &mut |_| {}),
+            );
             match r {
                 Err(RemoveAt::Io(e)) => assert!(e.to_string().contains("too deep"), "{e}"),
                 r => panic!("{r:?}"),
             }
             assert!(deep.join("f").exists());
             // within the limit it goes
-            by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 3).unwrap();
+            by_fd::remove_at(
+                t.path(),
+                OsStr::new("d"),
+                Kind::Dir,
+                id,
+                3,
+                &mut Watch::new(&|| false, &mut |_| {}),
+            )
+            .unwrap();
             assert!(!d.exists());
         }
 

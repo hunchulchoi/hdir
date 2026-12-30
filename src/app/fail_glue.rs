@@ -374,10 +374,13 @@ pub(super) fn job_failure(
         OpOutcome::Failed(why) => Some(why),
         _ => None,
     };
+    // the person's own cancel part way through a folder is no failure (a
+    // folder that did fail has its warning)
+    let stopped = kind == JobKind::Delete && report.outcome == OpOutcome::Cancelled;
     if why.is_none()
         && report.warnings.is_empty()
         && report.unfinished.is_empty()
-        && report.partial == 0
+        && (report.partial == 0 || stopped)
         && report.changed == 0
         && !report.not_on_disk
     {
@@ -732,6 +735,19 @@ mod tests {
             assert_eq!(job_failure(JobKind::Copy, "복사", &r, "s"), None);
             assert_eq!(job_failure(JobKind::Delete, "삭제", &r, "s"), None);
         }
+    }
+
+    #[test]
+    fn a_cancel_part_way_through_a_folder_is_no_failure_box() {
+        let r = report(0, &[], 1, OpOutcome::Cancelled);
+        let s = delete_summary(&r);
+        assert_eq!(job_failure(JobKind::Delete, "영구 삭제", &r, &s), None);
+        // something that did fail in the same batch still opens it
+        let why = format!("project: no{}", crate::permdel::partly_note());
+        let r = report(0, &[&why], 2, OpOutcome::Cancelled);
+        let s = delete_summary(&r);
+        let f = job_failure(JobKind::Delete, "영구 삭제", &r, &s).expect("a box");
+        assert_eq!(f.details.len(), 1);
     }
 
     #[test]

@@ -3600,7 +3600,8 @@ fn delete_summary_core(report: &OpReport) -> String {
             s.push_str(&crate::tr!(", 실패 {failed}개", ", {failed} failed"));
         }
         s.push_str(&crate::tr!(", 남은 {left}개", ", {left} left"));
-        if ok > 0 {
+        // a folder stopped part way is partly gone for good too
+        if ok > 0 || report.partial > 0 {
             s.push_str(crate::i18n::t(" (되돌릴 수 없음)", " (cannot be undone)"));
         }
         if failed > 0 {
