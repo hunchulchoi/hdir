@@ -861,6 +861,8 @@ fn a_server_is_named_as_in_its_path_line_with_its_own_system() {
     let (os, ..) = named("a\x1b[2Jb", "Linux", Some(&long));
     assert!(!os.contains('\x1b') && os.width() <= NAME_MAX, "{os:?}");
     assert_eq!(named("a\x1b[2Jb", "Linux", None).1, "a?[2Jb");
+    let endless = server("web", &"X".repeat(100_000), None);
+    assert!(endless.system_name().len() <= 64);
 }
 
 #[test]

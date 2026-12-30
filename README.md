@@ -1739,15 +1739,17 @@ idle_rest_minutes = 5
 # 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
 # host_fg = "white"
 # host_bg = "#AA0000"
-# 서버 패널에서는 그 서버의 OS·이름이 나오고 바탕색은 OS별(글자색은 자동). 이 컴퓨터와 같게: host_remote = "same", 모두 한 색: host_remote = "#AA0000"
+# 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
+single_panel_width = 80
+# 서버 패널에서는 그 서버의 OS·이름이 나오고 바탕색은 OS별(글자색은 자동)
+# 이 컴퓨터와 같게: host_remote = "same", 모든 서버에 한 색: host_remote = "#AA0000"
+# OS별로 정하려면 위의 한 줄 대신 표로 (기본값):
 # [ui.host_remote]
 # linux = "#F5C04A"
 # windows = "#0067C0"
 # macos = "#BD93F9"
 # bsd = "#B84E14"
 # other = "#5F6B7A"
-# 이 너비보다 좁으면 활성 패널만 보여 줌: 80(기본), 0(늘 두 패널)
-single_panel_width = 80
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]
@@ -1929,7 +1931,7 @@ When the check for a new version reaches nobody twice in a row (failures within 
 
 - 점은 CPU가 바쁠수록 빨리 돕니다(10%부터 1초에 두 칸, 100%에서 열 칸. 한 바퀴는 여덟 칸). CPU가 한가하면 멈추고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
-- hdir이 도는 컴퓨터의 값입니다. 서버 패널에서는 이름 칸이 그 서버의 OS와 이름으로, 색은 OS별 색(`[ui.host_remote]`)으로 바뀌고, 이 사용량은 서버의 값으로 잘못 읽히지 않게 숨깁니다(서버의 값은 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
+- hdir이 도는 컴퓨터의 값입니다. 서버 패널에서는 이름 칸이 그 서버의 OS와 이름으로(Linux는 배포판 이름, `server_config = false`이면 `Linux`, SFTP만 되고 Windows가 아닌 서버는 `SFTP`), 색은 OS별 색(`[ui.host_remote]`)으로 바뀌고, 이 사용량은 서버의 값으로 잘못 읽히지 않게 숨깁니다(서버의 값은 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
 - 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않습니다. 숫자는 마지막 값이 남습니다. 다음 입력에 바로 다시 돌고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에 나옵니다. [네트워크 폴더](#설정)도 그동안 10분에 한 번만 살핍니다. 작업, 로그 따라가기, 모니터, 셸, 로컬 폴더 감시는 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
@@ -1941,7 +1943,7 @@ Dots that turn and the use of processor and memory stand beside the computer's n
 
 - The dots turn the faster the busier the processor is (from two steps a second at 10% to ten at 100%; eight make a turn). They stop while there is little to do, and then nothing is drawn for them. They also stop while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
-- The numbers are those of the computer hdir runs on. In a server's panel the cell with the name shows that server's OS and name, in a colour by its OS (`[ui.host_remote]`), and these numbers are hidden so that nobody takes them for the server's (for those: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
+- The numbers are those of the computer hdir runs on. In a server's panel the cell with the name shows that server's OS and name (for Linux the distribution, or `Linux` with `server_config = false`; `SFTP` for a server that has nothing else and is not Windows), in a colour by its OS (`[ui.host_remote]`), and these numbers are hidden so that nobody takes them for the server's (for those: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - It is measured every two seconds, and only while it is on the screen.
 - After 5 minutes without a key or the mouse the dots stop and nothing is measured; the last numbers stay. The next input starts both again at once and does its usual work; new numbers follow after about a second. Network folders are looked at only every 10 minutes meanwhile. Jobs, a followed log, the monitor, the shell and the watch on local folders go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).

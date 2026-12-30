@@ -1132,4 +1132,9 @@ fn the_top_row_has_the_colours_of_the_servers_system_and_no_load() {
     let (row, ..) = look(&mut app, 1);
     assert!(!row.contains("prod") && !row.contains("CPU"), "{row}");
     assert!(look(&mut app, 0).0.contains("CPU"));
+    assert!(app.top_load.measures(), "at once on the way back");
+    // where this computer has no name to show, there is no load either
+    app.set_host(None);
+    let (row, ..) = look(&mut app, 1);
+    assert!(!row.contains("CPU"), "{row}");
 }

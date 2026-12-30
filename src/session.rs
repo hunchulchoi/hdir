@@ -1233,7 +1233,8 @@ impl RemoteSession {
         if first == "Darwin" {
             let _ = self.mac.set(true);
         }
-        let _ = self.system.set(first.to_string());
+        // (a server may say anything, and this is looked at in every picture)
+        let _ = self.system.set(first.chars().take(64).collect());
     }
 
     /// The name the server's system gives itself (`FreeBSD`); empty where it
@@ -3768,6 +3769,8 @@ mod tests {
         let cmd: Arc<dyn Cmd> = f;
         let e = establish(&cmd, "mac", target(), Some("~/src")).unwrap();
         assert_eq!(e.session.os, RemoteOs::Bsd);
+        assert!(e.session.mac(|| panic!("it is known")));
+        assert_eq!(e.session.system_name(), "Darwin");
         assert_eq!(e.session.scp_mode, ScpMode::Sftp);
     }
 
