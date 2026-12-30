@@ -123,6 +123,12 @@ impl SysInfoPane {
                         SysInfoMsg::Base(Err(why)) => {
                             self.error = Some(clean_value(&why));
                             self.base_received = true;
+                            if let Some(disks) = self.pending_disks.take()
+                                && let Some(info) = self.info.as_mut()
+                            {
+                                info.disks = disks;
+                                self.rebuild_rows();
+                            }
                             finished = true;
                         }
                         SysInfoMsg::Disks(status) => {
@@ -232,6 +238,14 @@ impl SysInfoPane {
                                 )
                                 .to_string(),
                             ));
+                        }
+                    }
+                    DiskStatus::Failed(why) => {
+                        if q.is_empty() {
+                            section_items.push(DisplayRow::Note(crate::tr!(
+                                "디스크 읽기 실패: {why}",
+                                "Disk read failed: {why}"
+                            )));
                         }
                     }
                     DiskStatus::Ready(disks) if disks.is_empty() => {
@@ -748,5 +762,35 @@ mod tests {
             "{drawn}"
         );
         assert!(drawn.contains("출력 일부가 잘림"), "{drawn}");
+    }
+
+    #[test]
+    fn disk_failed_shows_reason_and_arrived_disks_are_kept_when_base_fails() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step2 = Arc::clone(&step);
+        let mut pane = SysInfoPane::new(Box::new(move || {
+            let (tx, rx) = mpsc::channel();
+            if step2.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = tx.send(SysInfoMsg::Base(Ok(sample_info())));
+            } else {
+                // Disks arrive first (with an SSH error), then Base fails.
+                let _ = tx.send(SysInfoMsg::Disks(DiskStatus::Failed(
+                    "ssh connection refused".into(),
+                )));
+                let _ = tx.send(SysInfoMsg::Base(Err("ssh base failed".into())));
+            }
+            rx
+        }));
+        pane.refresh();
+        pane.tick();
+        pane.refresh();
+        pane.tick();
+
+        let drawn = render_text(&mut pane, 80, 18);
+        assert!(drawn.contains("ssh connection refused"), "{drawn}");
+        assert!(
+            !drawn.contains("네트워크 드라이브 지연") && !drawn.contains("slow/dead drive"),
+            "SSH error must not be labeled as slow/dead drive: {drawn}"
+        );
     }
 }

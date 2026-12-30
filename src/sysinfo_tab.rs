@@ -108,6 +108,7 @@ pub enum DiskStatus {
     Loading,
     Ready(Vec<DiskEntry>),
     TimedOut,
+    Failed(String),
 }
 
 /// Collected snapshot for the System Info tab.
@@ -548,30 +549,47 @@ pub fn spawn_collect_remote(
     session: Arc<RemoteSession>,
     cancel: Arc<AtomicBool>,
 ) -> Receiver<SysInfoMsg> {
-    spawn_collect_remote_counted(session, cancel, Arc::new(()))
+    spawn_collect_remote_counted(
+        session,
+        cancel,
+        Arc::new(()),
+        Arc::new(AtomicBool::new(false)),
+    )
 }
 
 /// Remote [`Source`] whose workers hold a clone of `readers` until they exit,
-/// matching [`crate::netinfo::remote_source_counted`].
+/// matching [`crate::netinfo::remote_source_counted`]. At most one remote `df`
+/// runs at a time per pane so repeated `r` presses cannot pile up stuck `df`
+/// processes on a server.
 pub fn remote_source_counted(
     session: Arc<RemoteSession>,
     cancel: Arc<AtomicBool>,
     readers: &Arc<()>,
 ) -> Source {
     let readers = Arc::clone(readers);
+    let disk_busy = Arc::new(AtomicBool::new(false));
     Box::new(move || {
         spawn_collect_remote_counted(
             Arc::clone(&session),
             Arc::clone(&cancel),
             Arc::clone(&readers),
+            Arc::clone(&disk_busy),
         )
     })
+}
+
+struct BusyFlagGuard(Arc<AtomicBool>);
+impl Drop for BusyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn spawn_collect_remote_counted(
     session: Arc<RemoteSession>,
     cancel: Arc<AtomicBool>,
     alive: Arc<()>,
+    disk_busy: Arc<AtomicBool>,
 ) -> Receiver<SysInfoMsg> {
     let (tx, rx) = mpsc::channel();
     let tx_disks = tx.clone();
@@ -602,17 +620,38 @@ fn spawn_collect_remote_counted(
             }
         });
 
+    if disk_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if !cancel.load(Ordering::Relaxed) {
+            let _ = tx_disks.send(SysInfoMsg::Disks(DiskStatus::TimedOut));
+        }
+        return rx;
+    }
+
     let _ = std::thread::Builder::new()
         .name("hdir-sysinfo-remote-disks".into())
         .spawn(move || {
             let _alive = alive;
+            let _busy = BusyFlagGuard(disk_busy);
             let cmd = remote_disk_cmd(&session.os);
             let status = match run_bounded(&session, &cmd, &cancel, REMOTE_DISK_TIMEOUT) {
                 Ok(out) => {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    DiskStatus::Ready(parse_remote_disks(&text))
+                    if out.code != Some(0) && out.stdout.is_empty() {
+                        DiskStatus::Failed(clean_value(&crate::monitor_remote::failure_text(&out)))
+                    } else {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        DiskStatus::Ready(parse_remote_disks(&text))
+                    }
                 }
-                Err(_) => DiskStatus::TimedOut,
+                Err(why) => {
+                    if why == crate::session::timeout_msg() {
+                        DiskStatus::TimedOut
+                    } else {
+                        DiskStatus::Failed(clean_value(&why))
+                    }
+                }
             };
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx_disks.send(SysInfoMsg::Disks(status));
@@ -989,7 +1028,8 @@ pub(crate) fn parse_df_p(lines: &[&str]) -> Vec<DiskEntry> {
             let Ok(used_k) = toks[i + 1].2.parse::<u64>() else {
                 continue;
             };
-            if toks[i + 2].2.parse::<u64>().is_err() {
+            // Available blocks can be negative on nearly full filesystems (reserved blocks).
+            if toks[i + 2].2.parse::<i64>().is_err() {
                 continue;
             }
             let cap = toks[i + 3].2;
@@ -1190,6 +1230,19 @@ map auto_home 1024 512 512 50% /System/Volumes/Data/home
     }
 
     #[test]
+    fn parse_df_p_keeps_nearly_full_disk_with_negative_available_blocks() {
+        let lines = [
+            "Filesystem 1024-blocks Used Available Capacity Mounted on",
+            "/dev/vda1 104857600 104960000 -102400 101% /var",
+        ];
+        let disks = parse_df_p(&lines);
+        assert_eq!(disks.len(), 1, "{disks:?}");
+        assert_eq!(disks[0].mount, "/var");
+        assert_eq!(disks[0].used, 104_960_000 * 1024);
+        assert_eq!(disks[0].total, 104_857_600 * 1024);
+    }
+
+    #[test]
     fn local_disk_worker_timeout_and_slot_cap_use_isolated_counter() {
         let counter = Arc::new(AtomicUsize::new(0));
         let (r1_tx, r1_rx) = mpsc::channel::<()>();
@@ -1281,6 +1334,7 @@ map auto_home 1024 512 512 50% /System/Volumes/Data/home
     #[cfg(unix)]
     #[test]
     fn remote_scripts_actually_run_under_bin_sh_and_parse_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
         let os = if cfg!(target_os = "linux") {
             RemoteOs::Linux
@@ -1306,29 +1360,50 @@ map auto_home 1024 512 512 50% /System/Volumes/Data/home
             "{info:?}"
         );
 
+        // Use a fake `df` in PATH so a dead network drive on a developer's Mac
+        // can never hang this test.
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_df = tmp.path().join("df");
+        std::fs::write(
+            &fake_df,
+            "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/vda1 104857600 41943040 62914560 40% /'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_df, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let safe_path = format!("{}:{orig_path}", tmp.path().display());
+
         let disk_out = Command::new("/bin/sh")
             .arg("-c")
             .arg(remote_disk_script(&os))
+            .env("PATH", &safe_path)
             .output()
             .expect("run /bin/sh disk script");
         assert!(disk_out.status.success(), "{disk_out:?}");
         let disk_text = String::from_utf8_lossy(&disk_out.stdout);
         let disks = parse_remote_disks(&disk_text);
-        assert!(
-            !disks.is_empty(),
-            "expected at least root mount in {disk_text}"
-        );
+        assert_eq!(disks.len(), 1, "expected fake root mount in {disk_text}");
+        assert_eq!(disks[0].mount, "/");
     }
 
     #[cfg(unix)]
     #[test]
     fn hanging_fake_df_in_path_does_not_block_base_script() {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
         let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("df-started");
         let fake_df = tmp.path().join("df");
-        std::fs::write(&fake_df, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::write(
+            &fake_df,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&fake_df, std::fs::Permissions::from_mode(0o755)).unwrap();
         let orig_path = std::env::var("PATH").unwrap_or_default();
         let poisoned_path = format!("{}:{orig_path}", tmp.path().display());
@@ -1346,22 +1421,131 @@ map auto_home 1024 512 512 50% /System/Volumes/Data/home
             t0.elapsed() < Duration::from_secs(5),
             "base script must not be blocked by hanging df"
         );
+        assert!(!marker.exists(), "base script must never invoke df");
 
-        // Disk script actually hits the fake hanging `df` and is still running after 150ms.
+        // Disk script actually invokes the fake `df` (verified via marker file)
+        // and runs in its own process group so we kill the whole group cleanly.
         let mut child = Command::new("/bin/sh")
             .arg("-c")
             .arg(remote_disk_script(&RemoteOs::Bsd))
             .env("PATH", &poisoned_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .expect("spawn disk script");
-        std::thread::sleep(Duration::from_millis(150));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ran = marker.exists();
+        let still_running = child.try_wait().unwrap().is_none();
+        let pgid = -(child.id() as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+        let _ = child.wait();
+        assert!(ran, "disk script did not invoke the fake df");
         assert!(
-            child.try_wait().unwrap().is_none(),
+            still_running,
             "disk script should be waiting on the fake df"
         );
-        let _ = child.kill();
-        let _ = child.wait();
+    }
+
+    #[test]
+    fn remote_source_limits_concurrent_df_to_one_in_flight() {
+        use crate::session::{Cmd, CmdOutput};
+        use std::ffi::OsString;
+
+        struct HoldDisk {
+            disk_calls: AtomicUsize,
+            release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl Cmd for HoldDisk {
+            fn run(&self, _: &[OsString]) -> CmdOutput {
+                CmdOutput {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }
+            }
+            fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+                self.run(argv)
+            }
+            fn run_cancellable(&self, argv: &[OsString], cancel: &AtomicBool) -> CmdOutput {
+                let is_disk = argv
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("@@hdir:disk"));
+                if is_disk {
+                    self.disk_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !cancel.load(Ordering::Relaxed)
+                            && std::time::Instant::now() < deadline
+                        {
+                            if rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                                break;
+                            }
+                        }
+                    }
+                    return CmdOutput {
+                        code: Some(0),
+                        stdout: b"@@hdir:disk\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 100 50 50 50% /\n".to_vec(),
+                        stderr: Vec::new(),
+                    };
+                }
+                CmdOutput {
+                    code: Some(0),
+                    stdout: b"@@hdir:uname\ns=Linux\nn=srv-demo\nr=6.8\nm=x86_64\n".to_vec(),
+                    stderr: Vec::new(),
+                }
+            }
+        }
+
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let cmd = Arc::new(HoldDisk {
+            disk_calls: AtomicUsize::new(0),
+            release: std::sync::Mutex::new(Some(rel_rx)),
+        });
+        let session = Arc::new(RemoteSession::new(
+            "demo".into(),
+            crate::remote::SshTarget {
+                host: "demo".into(),
+                port: None,
+                control_path: std::path::PathBuf::from("/tmp/none"),
+            },
+            RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            cmd.clone(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let readers = Arc::new(());
+        let mut src = remote_source_counted(session, Arc::clone(&cancel), &readers);
+
+        let _rx1 = src();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cmd.disk_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(cmd.disk_calls.load(Ordering::SeqCst), 1);
+
+        // Second call while first df is still in flight must NOT spawn a 2nd df
+        // and must immediately report TimedOut.
+        let rx2 = src();
+        let mut got_timeout = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !got_timeout {
+            if let Ok(SysInfoMsg::Disks(DiskStatus::TimedOut)) =
+                rx2.recv_timeout(Duration::from_millis(50))
+            {
+                got_timeout = true;
+            }
+        }
+        assert!(got_timeout);
+        assert_eq!(cmd.disk_calls.load(Ordering::SeqCst), 1);
+
+        let _ = rel_tx.send(());
+        cancel.store(true, Ordering::SeqCst);
     }
 }
