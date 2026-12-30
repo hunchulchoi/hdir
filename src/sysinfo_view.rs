@@ -670,7 +670,20 @@ mod tests {
             .unwrap();
         let buf = term.backend().buffer();
         (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| {
+                let mut line = String::new();
+                let mut skip = 0usize;
+                for x in 0..w {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let s = buf[(x, y)].symbol();
+                    skip = s.width().saturating_sub(1);
+                    line.push_str(s);
+                }
+                line
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
