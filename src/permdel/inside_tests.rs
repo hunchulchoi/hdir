@@ -309,6 +309,24 @@ mod old_disposition {
         set_readonly(&exe, false);
     }
 
+    /// The attribute belongs to the file, not to the name that goes.
+    #[test]
+    fn another_name_of_a_deleted_file_stays_read_only() {
+        let t = tempdir().unwrap();
+        let (inside, outside) = (t.path().join("d"), t.path().join("other name.txt"));
+        files(&inside, 0);
+        fs::write(&outside, "x").unwrap();
+        fs::hard_link(&outside, inside.join("name.txt")).unwrap();
+        set_readonly(&outside, true);
+        win::take_cleared();
+        win::delete_path(&inside.join("name.txt"), true).unwrap();
+        assert_eq!(win::take_cleared(), 1, "the attribute was cleared");
+        assert!(!inside.join("name.txt").exists());
+        let kept = fs::metadata(&outside).unwrap().permissions().readonly();
+        set_readonly(&outside, false);
+        assert!(kept);
+    }
+
     #[test]
     fn a_folder_that_is_not_the_confirmed_one_stays_as_it_is() {
         let t = tempdir().unwrap();

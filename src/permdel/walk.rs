@@ -208,6 +208,17 @@ pub(crate) fn attributes_and_tag(
     }
 }
 
+/// Whether the Win32 error `code` of opening an entry says that it is gone
+/// (or about to be). A share that is not reached any more is no such answer:
+/// what is on it is still there.
+#[cfg(any(windows, test))]
+pub(super) fn means_gone(code: u32) -> bool {
+    const FILE_NOT_FOUND: u32 = 2;
+    const PATH_NOT_FOUND: u32 = 3;
+    const DELETE_PENDING: u32 = 303;
+    matches!(code, FILE_NOT_FOUND | PATH_NOT_FOUND | DELETE_PENDING)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +355,18 @@ mod tests {
         assert_eq!(r, Ok(true));
         assert_eq!(watch.count(), 3);
         assert_eq!(seen.last(), Some(&3));
+    }
+
+    #[test]
+    fn a_share_that_is_not_reached_does_not_make_an_entry_gone() {
+        for code in [2, 3, 303] {
+            assert!(means_gone(code), "{code}");
+        }
+        // bad path, unexpected network error, name deleted, bad net name,
+        // connection aborted, no rights
+        for code in [53, 59, 64, 67, 1236, 5] {
+            assert!(!means_gone(code), "{code}");
+        }
     }
 
     #[test]

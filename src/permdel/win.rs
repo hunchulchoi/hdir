@@ -21,10 +21,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_DELETE_PENDING, ERROR_DIR_NOT_EMPTY,
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    STATUS_DELETE_PENDING, UNICODE_STRING,
+    ERROR_DIR_NOT_EMPTY, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    ERROR_SHARING_VIOLATION, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_DELETE_PENDING,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -310,8 +309,7 @@ fn open_relative(
         let error = unsafe { RtlNtStatusToDosError(status) };
         match error {
             ERROR_INVALID_PARAMETER if attributes != 0 => ATTRIBUTES.store(0, Ordering::Relaxed),
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_BAD_NETPATH
-            | ERROR_BAD_NET_NAME | ERROR_DELETE_PENDING => return Ok(None),
+            _ if walk::means_gone(error) => return Ok(None),
             _ => return Err(io::Error::from_raw_os_error(error as i32)),
         }
     }
@@ -350,8 +348,10 @@ fn remove_entry(parent: &File, name: &[u16], old: bool) -> io::Result<bool> {
 }
 
 /// Without POSIX delete a read-only item is refused: clear the attribute and
-/// try once more, and put it back if that fails too. `first` is the answer
-/// when it is not read-only, or is a link (never touched beyond its removal).
+/// try once more, and put it back: the item is still there if that fails too,
+/// and the file may have another name (a hard link) if not. `first` is the
+/// answer when it is not read-only, or is a link (never touched beyond its
+/// removal).
 fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) -> io::Result<bool> {
     let access = SYNCHRONIZE | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
     let f = match open_relative(parent, name, access, FILE_SYNCHRONOUS_IO_NONALERT) {
@@ -375,10 +375,10 @@ fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) ->
     }
     #[cfg(test)]
     CLEARED.with(|c| c.set(c.get() + 1));
-    dispose(&f, old).map(|()| true).inspect_err(|_| {
-        // still there: as read-only as it was
-        let _ = set_attributes(&f, was);
-    })
+    let result = dispose(&f, old);
+    // (looked at only when an item is marked for deletion, not when it goes)
+    let _ = set_attributes(&f, was);
+    result.map(|()| true)
 }
 
 /// Mark what `f` is open on for deletion: POSIX semantics where the file

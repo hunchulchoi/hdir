@@ -1389,7 +1389,6 @@ pub(crate) mod by_fd {
         check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
     }
 
-    /// Entries this thread unlinked without a look since the last call.
     /// Whether every entry of `dir` goes without a look first here: the
     /// file system must give its type.
     #[cfg(test)]
@@ -1398,6 +1397,7 @@ pub(crate) mod by_fd {
         unlink_without_looking() && entries(&dir).unwrap().iter().all(|e| known_plain(e.1))
     }
 
+    /// Entries this thread unlinked without a look since the last call.
     #[cfg(test)]
     pub(super) fn take_shortcuts() -> u32 {
         SHORTCUTS.with(|n| n.replace(0))
@@ -1539,9 +1539,9 @@ pub(crate) mod by_fd {
 
     /// Empty the folder `dir`: links and files are unlinked, folders are
     /// entered through their fd (never a link) and removed after. One at a
-    /// time: the kernel lets only one unlink in a folder run anyway. A folder on another filesystem than `dev` (a mount made since
-    /// the checks) is not entered, nor one more than `depth` levels further
-    /// down.
+    /// time: the kernel lets only one unlink in a folder run anyway. A folder
+    /// on another filesystem than `dev` (a mount made since the checks) is not
+    /// entered, nor one more than `depth` levels further down.
     ///
     /// `at` follows the walk: after an error it is the path, from `dir`, of
     /// what the walk stopped on.
