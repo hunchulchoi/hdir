@@ -191,6 +191,7 @@ impl App {
             }
             Action::ConnectLeft => self.connect_side(0),
             Action::ConnectRight => self.connect_side(1),
+            Action::LeaveServer => self.switch_local(self.active),
             Action::Locations => self.open_location_menu(self.active),
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),

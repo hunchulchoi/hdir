@@ -67,11 +67,11 @@ fn on_sftp(action: Action) -> OnSftp {
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
         | FocusLeft | FocusRight | ToggleSelect | SelectSameExt | UnselectSameExt | SelectAll
         | SelectPattern | UnselectPattern | InvertSelect | Menu | Help | Quit | QuitNoCd
-        | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations
-        | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter | PanelCount
-        | ContextMenu | FailureLog | Settings | Readme | GoToPath | CleanDownloads | CancelJob
-        | JobList | Confirm | Cancel | EditConfig | Reload | Properties | View | OpenWith
-        | ShowFolder | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath
+        | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight | LeaveServer
+        | Locations | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
+        | PanelCount | ContextMenu | FailureLog | Settings | Readme | GoToPath | CleanDownloads
+        | CancelJob | JobList | Confirm | Cancel | EditConfig | Reload | Properties | View
+        | OpenWith | ShowFolder | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath
         | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools
         | Wiki | QuickView | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo
         | Update | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
@@ -251,13 +251,23 @@ impl App {
 
             // the folder, or the server it is on
             Mkdir | NewFile | FindFiles | GoHome | ToggleHidden | Tree => self.why_disconnected(),
-            Parent if !here.is_list() && here.cwd.parent().is_none() => Some(
-                t(
+            Parent if !here.is_list() && here.cwd.parent().is_none() => Some({
+                let top = t(
                     "맨 위 폴더라 더 올라갈 곳이 없음",
                     "This is the top folder: nothing is above it",
+                );
+                match self.way_out_of_server(self.active) {
+                    Some(way) => format!("{top} · {way}"),
+                    None => top.into(),
+                }
+            }),
+            LeaveServer => (!here.location.is_remote()).then(|| {
+                t(
+                    "서버 패널에서만 쓰는 명령: 이 컴퓨터의 폴더를 보고 있음",
+                    "Only on a server panel: this one shows this computer",
                 )
-                .into(),
-            ),
+                .into()
+            }),
             TrashView => not_remote("원격: 휴지통 없음", "Remote: no trash"),
             FileJump => not_remote(
                 "원격 패널에서는 파일 점프를 아직 지원하지 않음",
@@ -487,6 +497,17 @@ impl App {
     }
 
     /// The active panel's server is gone.
+    /// How to leave the server panel `idx` shows, for a line that has room for
+    /// more; `None` on this computer.
+    pub(super) fn way_out_of_server(&self, idx: usize) -> Option<String> {
+        self.panels[idx].location.is_remote().then(|| {
+            let key = self.label_for(Context::Panel, Action::LeaveServer);
+            // (without the leader menu, the command line has it)
+            let key = key.unwrap_or_else(|| ":exit".into());
+            crate::tr!("나오기 {key}", "leave: {key}")
+        })
+    }
+
     fn why_disconnected(&self) -> Option<String> {
         let session = self.active_panel().location.session()?;
         (!session.is_alive()).then(|| disconnected_msg().into())

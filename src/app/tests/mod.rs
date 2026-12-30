@@ -394,6 +394,9 @@ mod waiting;
 #[path = "why_not_tests.rs"]
 mod why_not;
 
+#[path = "leave_server_tests.rs"]
+mod leave_server;
+
 #[path = "work_on_workers_tests.rs"]
 mod work_on_workers;
 

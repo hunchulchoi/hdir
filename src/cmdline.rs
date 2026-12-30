@@ -474,6 +474,13 @@ pub enum LocationCmd {
     SshUsage,
 }
 
+/// Is `cmd` nothing but `exit` or `logout`, what ends a session on a server?
+/// (On a panel of this computer the line is the shell's.)
+pub fn leaves_server(cmd: &str) -> bool {
+    let cmd = cmd.trim().trim_start_matches(':').trim();
+    matches!(cmd, "exit" | "logout")
+}
+
 /// Recognize `ssh <host>[:<path>]` and `local` (a leading `:` is tolerated).
 /// Everything else is `None` and goes on to the shell.
 pub fn parse_location_cmd(cmd: &str) -> Option<LocationCmd> {

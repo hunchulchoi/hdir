@@ -425,7 +425,10 @@ mod tests {
     fn leader_entries_the_place_refuses_are_left_out_and_empty_groups_with_them() {
         use Action as A;
         let st = settings();
-        let refuse = |a: Action| matches!(a, A::Undo | A::ConnectLeft | A::ConnectRight | A::Pack);
+        let refuse = |a: Action| {
+            let remote = matches!(a, A::ConnectLeft | A::ConnectRight | A::LeaveServer);
+            remote || matches!(a, A::Undo | A::Pack)
+        };
         let r = with_lang(Lang::En, || {
             context_commands(&st.keymap, &st.leader, &sit(0, Place::InArchive), &refuse)
         });

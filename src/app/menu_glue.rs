@@ -63,7 +63,9 @@ pub(super) const MENU_SUBSHELL: usize = 28;
 
 pub(super) const MENU_REFRESH: usize = 29;
 
-pub(super) const MENU_SETTINGS: usize = 30;
+pub(super) const MENU_LEAVE: usize = 30;
+
+pub(super) const MENU_SETTINGS: usize = 31;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -92,6 +94,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_PLACES => Action::Locations,
         MENU_SUBSHELL => Action::Subshell,
         MENU_REFRESH => Action::Reload,
+        MENU_LEAVE => Action::LeaveServer,
         MENU_SETTINGS => Action::Settings,
         MENU_COMPANION => Action::CompanionTools,
         MENU_PLUGINS => Action::Plugins,
@@ -187,6 +190,10 @@ impl App {
                 ),
                 (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
                 (t("패널 새로 고침", "Reload the panel"), of(Action::Reload)),
+                (
+                    t("서버에서 나오기", "Leave the server"),
+                    of(Action::LeaveServer),
+                ),
                 (t("설정", "Settings"), of(Action::Settings)),
             ]
             .map(|(label, keys)| crate::leader::with_keys(label, keys)),

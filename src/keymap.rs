@@ -73,6 +73,9 @@ pub enum Action {
     ToggleMode,
     ConnectLeft,
     ConnectRight,
+    /// From a server panel back to this computer. No default key: `\\ R x`,
+    /// the F9 menu, the file menu, or `exit` on the command line.
+    LeaveServer,
     /// The drives and servers for the active panel.
     Locations,
     OpenWith,

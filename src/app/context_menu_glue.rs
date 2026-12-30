@@ -427,6 +427,7 @@ fn fits(act: Act, here: &Location) -> bool {
         Act::OtherPanel | Act::TerminalThere => matches!(here, Location::Local | Location::List(_)),
         Act::Reload => true,
         Act::Run(Action::ShowFolder) => here.is_list(),
+        Act::Run(Action::LeaveServer) => here.is_remote(),
         // (refused there with a word of their own)
         Act::Run(Action::OpenTerminal) if here.is_list() || here.is_remote() => false,
         Act::Run(Action::Pack | Action::Unpack | Action::MultiRename) if here.is_remote() => false,
