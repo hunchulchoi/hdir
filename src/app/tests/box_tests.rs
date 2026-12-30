@@ -514,7 +514,7 @@ fn what_follows_the_work_is_done_though_it_broke() {
 fn a_paste_goes_to_the_program_as_it_wants_it() {
     let (_tmp, mut app, starts) = app_of(80, 24);
     let seen = command(&mut app, &starts, "vi x");
-    assert!(app.wants_paste());
+    assert!(app.wants_paste() && app.takes_clipboard());
     app.handle_event(Event::Paste("a\\b".into()));
     assert_eq!(seen.take_sent(), "a\\b");
     seen.says("\x1b[?2004h");

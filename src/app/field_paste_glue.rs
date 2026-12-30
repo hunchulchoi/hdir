@@ -46,7 +46,7 @@ fn one_line(text: &str) -> String {
 impl App {
     /// The window's paste key has somewhere to go.
     pub fn takes_clipboard(&self) -> bool {
-        self.paste_to().is_some()
+        self.takes_theme() || self.paste_to().is_some()
     }
 
     pub(super) fn paste_to(&self) -> Option<PasteTo> {

@@ -354,7 +354,7 @@ fn a_paste_is_one_piece_and_asked_for_only_while_the_shell_is_typed_into() {
     // (a paste that comes all the same is nobody's)
     app.handle_event(Event::Paste("rm x\n".into()));
     open(&mut app);
-    assert!(app.wants_paste());
+    assert!(app.wants_paste() && app.takes_clipboard());
     app.handle_event(Event::Paste("a\\*.rs\nb".into()));
     assert_eq!(seen.take_sent(), "a\\*.rs\rb");
     seen.says("\x1b[?2004h");
