@@ -2,6 +2,7 @@
 //! manager, and every state file is in a temporary folder.
 
 use super::*;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Instant;
 
 /// Answers by program name and records what was asked.
@@ -10,6 +11,9 @@ pub struct Fake {
     pub calls: Mutex<Vec<Vec<OsString>>>,
     /// curl's answer; `None`: it fails.
     pub body: Mutex<Option<Vec<u8>>>,
+    /// The answer about what is new, asked for on its own; `None`: it fails.
+    pub changes: Mutex<Option<String>>,
+    pub asked_changes: std::sync::atomic::AtomicUsize,
     /// How curl ends without one; `None`: the name of the server is not found.
     pub ended: Mutex<Option<Ended>>,
     pub dpkg: Option<String>,
@@ -53,6 +57,11 @@ impl Fake {
 
 impl System for Fake {
     fn run(&self, argv: &[OsString], _: usize) -> Result<Vec<u8>, Ended> {
+        if argv.last().is_some_and(|a| a == crate::changes::URL) {
+            self.asked_changes.fetch_add(1, SeqCst);
+            let answer = self.changes.lock().unwrap().clone();
+            return answer.map(String::into_bytes).ok_or(Ended::Code(Some(22)));
+        }
         self.calls.lock().unwrap().push(argv.to_vec());
         let not_run = Ended::NotStarted;
         if argv.get(1).is_some_and(|a| a == "--version") {
@@ -139,6 +148,7 @@ pub fn env(dir: &Path, fake: Arc<Fake>, exe: &str) -> Env {
         off: false,
         home: dir.to_path_buf(),
         downloads: None,
+        own_changes: "",
     }
 }
 
@@ -1099,4 +1109,59 @@ fn a_program_that_is_just_starting_does_not_keep_the_lock() {
     let again = file.try_lock();
     drop(start);
     assert!(again.is_ok(), "{again:?}");
+}
+
+#[test]
+fn what_is_new_is_asked_only_about_a_newer_version() {
+    const TEXT: &str = "## 0.1.3\nko: 셋\nen: three\n";
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.1");
+    *fake.changes.lock().unwrap() = Some(TEXT.into());
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    let r = check(&e, 1000, false);
+    assert!(r.newer.is_none() && r.changes.is_empty());
+    assert_eq!(fake.asked_changes.load(SeqCst), 0, "nothing to tell");
+    *fake.body.lock().unwrap() = Some(b"0.1.3".to_vec());
+    let r = check(&e, 1000 + FRESH_SECS, false);
+    assert_eq!(r.changes, crate::changes::parse(TEXT));
+    assert_eq!(r.changes.len(), 1);
+    assert_eq!(fake.asked_changes.load(SeqCst), 1);
+    // the kept answer has only the version
+    let r = check(&e, 1001 + FRESH_SECS, false);
+    assert_eq!((fake.curls(), r.changes.len()), (2, 1));
+}
+
+/// The version is what counts: it is told without them.
+#[test]
+fn a_version_is_told_when_its_changes_cannot_be_read() {
+    for answer in [None, Some("<html>404</html>")] {
+        let t = tempfile::tempdir().unwrap();
+        let fake = Fake::answering("0.1.3");
+        *fake.changes.lock().unwrap() = answer.map(String::from);
+        let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+        for now in [1000, 1000 + 2 * FRESH_SECS] {
+            let r = check(&e, now, false);
+            assert!(r.ok && r.newer.is_some() && r.changes.is_empty());
+            assert!(!r.offer_offline, "the internet was reached");
+        }
+        assert_eq!(fake.asked_changes.load(SeqCst), 2);
+    }
+}
+
+/// As the request for the version: https only, bounded, nothing sent.
+#[test]
+fn the_request_for_the_changes_is_the_one_for_the_version() {
+    let with = |url: &str, size: &str| {
+        let argv = curl_argv(Source::Site);
+        let old = [SITE_URL.to_string(), LIMIT.to_string()];
+        let new = [url, size].map(OsString::from);
+        (argv.into_iter())
+            .map(|a| match old.iter().position(|o| a == **o) {
+                Some(i) => new[i].clone(),
+                None => a,
+            })
+            .collect::<Vec<_>>()
+    };
+    let limit = LIMIT.to_string();
+    assert_eq!(changes_argv(), with(crate::changes::URL, &limit));
 }

@@ -63,7 +63,9 @@ pub(super) const MENU_SUBSHELL: usize = 28;
 
 pub(super) const MENU_REFRESH: usize = 29;
 
-pub(super) const MENU_SETTINGS: usize = 30;
+pub(super) const MENU_LEAVE: usize = 30;
+
+pub(super) const MENU_SETTINGS: usize = 31;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -92,6 +94,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_PLACES => Action::Locations,
         MENU_SUBSHELL => Action::Subshell,
         MENU_REFRESH => Action::Reload,
+        MENU_LEAVE => Action::LeaveServer,
         MENU_SETTINGS => Action::Settings,
         MENU_COMPANION => Action::CompanionTools,
         MENU_PLUGINS => Action::Plugins,
@@ -109,6 +112,11 @@ const SORT_LETTERS: [(char, crate::panel::SortKey); 4] = {
         ('d', K::Time),
     ]
 };
+
+#[cfg(test)]
+pub(super) fn main_menu_action_for_tests(row: usize) -> Option<Action> {
+    main_menu_action(row)
+}
 
 impl App {
     /// What does nothing now in an open F9 menu, looked up at every drawing:
@@ -128,15 +136,17 @@ impl App {
 
     pub fn open_main_menu(&mut self) {
         use crate::i18n::t;
-        let mut warnings = crate::i18n::t("설정 경고 보기", "View config warnings").to_string();
+        // (the help lists them too)
+        let [theme, keys, reload, warnings] = crate::screen::menu_only();
+        let mut warnings = warnings.to_string();
         if !self.settings.warnings.is_empty() {
             warnings.push_str(&format!(" ({})", self.settings.warnings.len()));
         }
         let mut items: Vec<String> = [
-            crate::i18n::t("테마 선택", "Choose theme"),
+            theme,
             crate::i18n::t("숨김 파일 보기 토글", "Toggle hidden files"),
-            crate::i18n::t("키 설정 보기", "View key settings"),
-            crate::i18n::t("설정 다시 읽기", "Reload config"),
+            keys,
+            reload,
             crate::i18n::t("설정 파일 편집", "Edit config file"),
         ]
         .map(String::from)
@@ -187,6 +197,10 @@ impl App {
                 ),
                 (t("셸 열기", "Open a shell here"), of(Action::Subshell)),
                 (t("패널 새로 고침", "Reload the panel"), of(Action::Reload)),
+                (
+                    t("서버에서 나오기", "Leave the server"),
+                    of(Action::LeaveServer),
+                ),
                 (t("설정", "Settings"), of(Action::Settings)),
             ]
             .map(|(label, keys)| crate::leader::with_keys(label, keys)),

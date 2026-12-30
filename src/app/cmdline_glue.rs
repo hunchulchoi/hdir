@@ -89,7 +89,11 @@ impl App {
         }
         let cwd = self.active_panel().cwd.clone();
         if let Some(session) = self.active_panel().location.session().cloned() {
-            self.run_remote_command_line(session, cwd, cmd);
+            if cmdline::leaves_server(cmd) {
+                self.switch_local(self.active);
+            } else {
+                self.run_remote_command_line(session, cwd, cmd);
+            }
             return;
         }
         if let Some(target) = cmdline::parse_cd(cmd, self.home_dir.as_deref()) {

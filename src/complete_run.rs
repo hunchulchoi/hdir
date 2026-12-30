@@ -50,7 +50,7 @@ pub fn list_remote(
     dir: &Path,
     hidden: bool,
 ) -> Result<(Vec<Cand>, bool), String> {
-    let (entries, _) = session.list(dir, hidden)?;
+    let entries = session.list(dir, hidden)?.entries;
     let more = entries.len() > READ_LIMIT;
     let out = entries
         .iter()

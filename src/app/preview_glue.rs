@@ -96,6 +96,8 @@ impl App {
     /// its size, and more of them.
     pub fn show_in_window(&mut self) {
         self.in_window = true;
+        self.sync_truecolor();
+        self.apply_theme();
         self.preview
             .cache
             .set_max_bytes(preview_sched::WINDOW_CACHE_BYTES);

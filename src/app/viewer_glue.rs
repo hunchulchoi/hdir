@@ -79,6 +79,7 @@ impl App {
         let mut v = Viewer::loading(shown.clone());
         let mask_env = self.settings.mask_env;
         v.mask_env = mask_env;
+        v.truecolor = self.truecolor;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
@@ -103,6 +104,7 @@ impl App {
         self.viewer_readonly = None;
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
+        v.truecolor = self.truecolor;
         self.viewer = Some(v);
         self.start_viewer_load(path);
     }
@@ -124,11 +126,13 @@ impl App {
         self.viewer_session = None;
         self.viewer_load = None;
         self.viewer_readonly = Some(ViewerReadOnly::BundledDoc);
-        self.viewer = Some(Viewer::from_markdown(
+        let mut v = Viewer::from_markdown(
             // (no file: nothing may read or edit one of this name)
             PathBuf::from("(hdir)/README.md"),
             crate::BUNDLED_README,
-        ));
+        );
+        v.truecolor = self.truecolor;
+        self.viewer = Some(v);
     }
 
     /// The viewer opened at `line` (a search hit), `query` what `n` finds.
@@ -148,6 +152,7 @@ impl App {
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
         let mask_env = self.settings.mask_env;
         v.mask_env = mask_env;
+        v.truecolor = self.truecolor;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
@@ -188,6 +193,7 @@ impl App {
         self.viewer_session = Some(session);
         let mut v = Viewer::loading(path.clone());
         v.mask_env = self.settings.mask_env;
+        v.truecolor = self.truecolor;
         self.viewer = Some(v);
         self.start_viewer_load(path);
     }
@@ -209,6 +215,7 @@ impl App {
         let mut v = Viewer::loading_at(path.clone(), line, query).expecting(expect);
         let mask_env = self.settings.mask_env;
         v.mask_env = mask_env;
+        v.truecolor = self.truecolor;
         self.viewer = Some(v);
         let (tx, rx) = mpsc::channel();
         let load = ViewerLoad::new(rx);

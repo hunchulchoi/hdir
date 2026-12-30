@@ -113,6 +113,9 @@ mod picture_app;
 #[path = "companion_tests.rs"]
 mod companion;
 
+#[path = "env_there_tests.rs"]
+mod env_there;
+
 #[path = "env_switch_tests.rs"]
 mod env_switch;
 
@@ -393,6 +396,9 @@ mod waiting;
 
 #[path = "why_not_tests.rs"]
 mod why_not;
+
+#[path = "leave_server_tests.rs"]
+mod leave_server;
 
 #[path = "work_on_workers_tests.rs"]
 mod work_on_workers;

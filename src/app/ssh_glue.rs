@@ -420,6 +420,10 @@ impl App {
         });
         self.read_server_home(&est.session);
         self.panels[idx].set_location(Location::Remote(est.session), est.start);
+        if let Some(way) = self.way_out_of_server(idx) {
+            let said = self.status.take().unwrap_or_default();
+            self.status = Some(format!("{said} · {way}"));
+        }
         self.active = idx;
         self.reload_panel(idx, None);
     }

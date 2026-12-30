@@ -709,6 +709,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::ToggleMode => ("모드 전환", "Switch mode"),
         Action::ConnectLeft => ("왼쪽 패널 연결", "Connect left panel"),
         Action::ConnectRight => ("오른쪽 패널 연결", "Connect right panel"),
+        Action::LeaveServer => (
+            "서버에서 나오기 (이 컴퓨터의 폴더로)",
+            "Leave the server (back to this computer)",
+        ),
         Action::Locations => ("드라이브·서버", "Drives & servers"),
         Action::OpenWith => ("연결 프로그램 선택", "Choose program"),
         Action::Favorites => ("즐겨찾기", "Favorites"),
@@ -1025,9 +1029,9 @@ fn panel_group(a: Action) -> usize {
         | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools | Wiki
         | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
-        ConnectLeft | ConnectRight | Locations | Favorites | History | Tree | DirJump | GoHome
-        | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-        | Hotlist8 | Hotlist9 => 5,
+        ConnectLeft | ConnectRight | LeaveServer | Locations | Favorites | History | Tree
+        | DirJump | GoHome | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 => 5,
         // others, and what only other views bind
         Menu | Help | Quit | QuitNoCd | Restart | CommandLine | CommandPalette | ContextMenu
         | Readme | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip
@@ -1068,6 +1072,88 @@ fn grouped_panel(km: &Keymap, off: Off) -> Vec<Section> {
     groups.into_iter().filter(|g| !g.rows.is_empty()).collect()
 }
 
+/// The rows of the F9 menu that no action stands for, in its order: no key can
+/// be bound to them.
+pub(crate) fn menu_only() -> [&'static str; 4] {
+    [
+        t("테마 선택", "Choose theme"),
+        t("키 설정 보기", "View key settings"),
+        t("설정 다시 읽기", "Reload config"),
+        t("설정 경고 보기", "View config warnings"),
+    ]
+}
+
+/// What a panel can do and has no key for, with the way to it: the leader
+/// key's path, else the command palette; then the rows of [`menu_only`].
+fn keyless_section(km: &Keymap, leader: &Leader, off: Off) -> Section {
+    use crate::palette::{ORDER, Offer, offer};
+    let ctx = Context::Panel;
+    let pair = |key: String, text: String, off| Row::Pair { key, text, off };
+    let keyless = |a: &Action| km.keys_for(ctx, *a).is_empty();
+    // the nine favorites in one row, where they stand together
+    let nine: Vec<Action> = (ORDER.iter().copied())
+        .filter(|a| a.hotlist_number().is_some())
+        .collect();
+    let together = nine.iter().all(keyless).then(|| {
+        let mut ways = nine.iter().map(|a| {
+            let way = leader.path_text(ctx, *a)?;
+            let digit = a.hotlist_number()?.to_string();
+            way.strip_suffix(&digit).map(str::to_string)
+        });
+        let first = ways.next()??;
+        ways.all(|w| w.as_ref() == Some(&first))
+            .then(|| format!("{first}1-9"))
+    });
+    let together = together.flatten();
+    let menu: Vec<String> = (leader.label_for(km, ctx, Action::Menu).into_iter())
+        .chain(leader.path_text(ctx, Action::Menu))
+        .collect();
+    // (without a plain key the first is the path already)
+    let menu = match &menu[..] {
+        [] => None,
+        [a, b] if a == b => Some(a.clone()),
+        all => Some(all.join(", ")),
+    };
+    // each of the two opens the other
+    let palette = leader.label_for(km, ctx, Action::CommandPalette);
+    let by_palette = palette.clone().or(menu.clone()).unwrap_or_default();
+    let by_menu = menu.or(palette).unwrap_or_default();
+    let in_menu = |name: &str| crate::tr!("{name} (메뉴에서)", "{name} (in the menu)");
+    let mut rows = Vec::new();
+    // (the palette does not list itself)
+    let offered = (ORDER.iter())
+        .filter(|a| offer(**a) != Offer::No)
+        .chain([&Action::CommandPalette]);
+    for &a in offered.filter(|a| keyless(a)) {
+        let dim = off(ctx, a);
+        match (a.hotlist_number(), &together) {
+            (Some(1), Some(ways)) => {
+                let name = t("즐겨찾기 1~9번으로", "Go to favorite 1 to 9");
+                rows.push(pair(ways.clone(), name.into(), dim));
+                continue;
+            }
+            (Some(_), Some(_)) => continue,
+            _ => {}
+        }
+        let name = action_label(a);
+        rows.push(match leader.label_for(km, ctx, a) {
+            Some(way) => pair(way, name.into(), dim),
+            None if a == Action::CommandPalette => pair(by_menu.clone(), in_menu(name), dim),
+            None => {
+                let text = crate::tr!("{name} (명령 팔레트에서)", "{name} (in the palette)");
+                pair(by_palette.clone(), text, dim)
+            }
+        });
+    }
+    rows.extend(menu_only().map(|name| pair(by_menu.clone(), in_menu(name), false)));
+    Section {
+        title: t("단축키 없는 명령", "Commands without a key").to_string(),
+        // a search for "key" or "command" must not bring all of it
+        whole_by: Some(String::new()),
+        rows,
+    }
+}
+
 /// [`help_sections`] with the leader menus in force, for the titles that
 /// name the way to a window.
 pub fn help_sections_with(km: &Keymap, leader: &Leader) -> Vec<Section> {
@@ -1081,6 +1167,7 @@ pub type Off<'a> = &'a dyn Fn(Context, Action) -> bool;
 pub fn help_sections_off(km: &Keymap, leader: &Leader, off: Off) -> Vec<Section> {
     let label = |action| leader.label_for(km, Context::Panel, action);
     let mut out = grouped_panel(km, off);
+    out.push(keyless_section(km, leader, off));
     out.extend(keymap_sections(
         km,
         &[
@@ -2285,6 +2372,104 @@ mod tests {
             }
             for l in &h[start..] {
                 assert!(UnicodeWidthStr::width(l.as_str()) <= 78, "{lang:?} {l}");
+            }
+        }
+    }
+
+    /// The table of the commands without a key: `(way, name)`.
+    fn keyless(km: &Keymap, leader: &Leader) -> Vec<(String, String)> {
+        let rows = keyless_section(km, leader, &|_, _| false).rows.into_iter();
+        rows.map(|r| match r {
+            Row::Pair { key, text, .. } => (key, text),
+            Row::Note(n) => panic!("{n}"),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn the_help_lists_what_has_no_key_and_the_way_to_it() {
+        let has = |rows: &[(String, String)], key: &str, text: &str| {
+            assert!(
+                rows.iter().any(|(k, t)| k == key && t == text),
+                "{key} {text}: {rows:?}"
+            );
+        };
+        let mdir = Keymap::preset("mdir").unwrap();
+        let leader = Leader::default();
+        let rows = keyless(&mdir, &leader);
+        has(&rows, "\\ F", action_label(Action::FindComputer));
+        has(&rows, "F9, \\ 9", "테마 선택 (메뉴에서)");
+        assert!(rows.iter().all(|(k, _)| !k.is_empty()), "{rows:?}");
+        let nine: Vec<_> = rows.iter().filter(|(_, t)| t.contains("번으로")).collect();
+        assert_eq!(nine.len(), 1, "{nine:?}");
+        assert!(nine[0].0.ends_with(" 1-9"), "{nine:?}");
+        // without a leader key: the palette, and the menu by its key
+        let none = Leader {
+            keys: Vec::new(),
+            ..Leader::default()
+        };
+        let rows = keyless(&mdir, &none);
+        let docker = format!("{} (명령 팔레트에서)", action_label(Action::Docker));
+        has(&rows, "Ctrl+E", &docker);
+        has(&rows, "F9", "테마 선택 (메뉴에서)");
+        // a key of one's own takes it from here
+        let own = keyless(
+            &km("[bind]\ndocker = [\"D\"]\nhotlist3 = [\"3\"]\n"),
+            &leader,
+        );
+        let name = |a| own.iter().any(|(_, t)| t == action_label(a));
+        assert!(!name(Action::Docker) && !name(Action::Hotlist3), "{own:?}");
+        assert!(name(Action::Hotlist1) && name(Action::Hotlist9), "{own:?}");
+        // the palette and the menu open each other
+        let palette = keyless(&km("[bind]\ncommand_palette = []\n"), &none);
+        let itself = format!("{} (메뉴에서)", action_label(Action::CommandPalette));
+        has(&palette, "F9", &itself);
+        has(&palette, "F9", &docker);
+        let menu = keyless(&km("[bind]\nmenu = []\n"), &none);
+        has(&menu, "Ctrl+E", "테마 선택 (메뉴에서)");
+    }
+
+    #[test]
+    fn what_has_no_key_is_dim_where_it_does_nothing() {
+        let km = Keymap::preset("mdir").unwrap();
+        let off = |_, a| matches!(a, Action::Chmod | Action::Hotlist1);
+        let rows = keyless_section(&km, &Leader::default(), &off).rows;
+        let dim: Vec<&str> = (rows.iter())
+            .filter_map(|r| match r {
+                Row::Pair { text, off, .. } => off.then_some(text.as_str()),
+                Row::Note(_) => None,
+            })
+            .collect();
+        assert_eq!(dim, [action_label(Action::Chmod), "즐겨찾기 1~9번으로"]);
+    }
+
+    #[test]
+    fn a_common_word_does_not_bring_every_command_without_a_key() {
+        let km = Keymap::preset("mdir").unwrap();
+        let all = [keyless_section(&km, &Leader::default(), &|_, _| false)];
+        for word in ["단축키", "명령"] {
+            let (found, n) = help_table::filter(&all, word);
+            let rows = found.iter().flat_map(|s| &s.rows);
+            assert!(n < 5, "{word}: {n}");
+            for r in rows {
+                assert!(matches!(r, Row::Pair { text, .. } if text.contains(word)));
+            }
+        }
+    }
+
+    /// With a key it stands in the panel's tables, without one here.
+    #[test]
+    fn the_help_names_every_command_of_the_palette() {
+        use crate::palette::{ORDER, Offer, offer};
+        for preset in ["mdir", "vim"] {
+            let km = Keymap::preset(preset).unwrap();
+            let bound = km.describe(Context::Panel);
+            let rows = keyless(&km, &Leader::default());
+            for &a in ORDER.iter().filter(|a| offer(**a) != Offer::No) {
+                let here = rows.iter().any(|(_, t)| t == action_label(a));
+                let keyed = bound.iter().any(|(_, b)| *b == a);
+                let nine = a.hotlist_number().is_some();
+                assert!(here != keyed || nine, "{preset}: {a:?}");
             }
         }
     }

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::loader::Listing;
-use crate::panel::finish_listing;
+use crate::panel::{Listed, finish_listing};
 use crate::platform::{os_from_bytes, remote_bytes};
 use crate::remote::{
     RemoteEntry, RemoteOs, ScpMode, SshTarget, check_argv, exec_argv, list_cmd, master_argv,
@@ -1481,7 +1481,7 @@ impl RemoteSession {
             for e in items.iter_mut().filter(|_| self.sftp_windows()) {
                 e.extra.no_mode = true;
             }
-            return Ok((finish_listing(dir, items), skipped));
+            return Ok(Listed::new(finish_listing(dir, items), skipped));
         }
         let bytes = remote_bytes(dir.as_os_str());
         let out = self
@@ -1503,7 +1503,7 @@ impl RemoteSession {
         let items = entries.iter().map(RemoteEntry::to_entry).collect();
         // A non-zero exit with output means find/stat skipped something.
         let skipped = bad + hidden + usize::from(failed);
-        Ok((finish_listing(dir, items), skipped))
+        Ok(Listed::new(finish_listing(dir, items), skipped))
     }
 }
 
@@ -3791,7 +3791,9 @@ mod tests {
         );
         let f = Fake::new(move |_| out(0, &body));
         let s = session_with(f.clone(), RemoteOs::Linux);
-        let (entries, skipped) = s.list(Path::new("/srv/it's"), false).unwrap();
+        let Listed {
+            entries, skipped, ..
+        } = s.list(Path::new("/srv/it's"), false).unwrap();
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "zdir", "b.txt", "한글 a.txt"]);
         assert_eq!(skipped, 0);
@@ -3804,7 +3806,7 @@ mod tests {
     fn list_root_has_no_parent_entry() {
         let f = Fake::new(|_| out(0, ""));
         let s = session_with(f, RemoteOs::Linux);
-        let (entries, _) = s.list(Path::new("/"), false).unwrap();
+        let entries = s.list(Path::new("/"), false).unwrap().entries;
         assert!(entries.is_empty());
     }
 
@@ -3813,7 +3815,9 @@ mod tests {
         let body = format!("{}garbage\0", linux_rec("f", 5, "ok"));
         let f = Fake::new(move |_| out(1, &body)); // find: some dirs unreadable
         let s = session_with(f, RemoteOs::Linux);
-        let (entries, skipped) = s.list(Path::new("/x"), false).unwrap();
+        let Listed {
+            entries, skipped, ..
+        } = s.list(Path::new("/x"), false).unwrap();
         assert_eq!(entries.len(), 2); // .. + ok
         assert_eq!(skipped, 2); // garbage + exit status 1
     }

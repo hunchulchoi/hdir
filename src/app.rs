@@ -270,6 +270,8 @@ pub enum PendingAction {
     NewVersion(update_glue::NewVersion),
     /// Whether this computer is to be in the offline mode (HDIR-491).
     OfflineMode(update_glue::Unasked),
+    /// What is new after an update: read, nothing to do.
+    News(update_glue::Unasked),
     /// The window that tells that Downloads, the trash or the disk is full
     /// (HDIR-528).
     Space(space_glue::SpaceAsk),
@@ -2200,7 +2202,10 @@ pub struct App {
     /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
     icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
+    /// Effective 24-bit colour flag (computed by [`App::sync_truecolor`]).
     pub(crate) truecolor: bool,
+    /// Startup environment detection (`theme::supports_truecolor(colorterm)`).
+    env_truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
     pub screen: Option<TextScreen>,
     /// `($VISUAL, $EDITOR)` as read at startup; tests inject values.
@@ -3036,6 +3041,7 @@ impl App {
             },
             icons_auto: None,
             truecolor: true,
+            env_truecolor: true,
             screen: None,
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
             editor_runner: editor::system_runner(),
@@ -3765,6 +3771,7 @@ mod monitor_glue;
 mod mouse_glue;
 mod new_copy_glue;
 mod new_name_glue;
+mod news_glue;
 mod offline_offer_glue;
 mod open_glue;
 mod open_in_glue;

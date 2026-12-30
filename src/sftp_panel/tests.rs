@@ -30,7 +30,7 @@ fn no_sh(cmd: &std::sync::Arc<FakeCmd>) {
 }
 
 fn names(listing: &Listing) -> Vec<String> {
-    let (entries, _) = listing.as_ref().unwrap();
+    let entries = &listing.as_ref().unwrap().entries;
     entries.iter().map(|e| e.name.clone()).collect()
 }
 
@@ -184,7 +184,9 @@ fn sftp_lists_a_windows_folder() {
         names(&listing),
         ["..", "to-dir", "문서", "broken", "to-file"]
     );
-    let (entries, skipped) = listing.unwrap();
+    let crate::panel::Listed {
+        entries, skipped, ..
+    } = listing.unwrap();
     assert_eq!(skipped, 0);
     let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
     let link = |target_is_dir| EntryKind::Symlink { target_is_dir };
@@ -551,7 +553,7 @@ fn sftp_windows_shows_no_unix_rights() {
     assert_eq!(f.mode, None);
     assert!(f.owner.is_none() && f.group.is_none());
     let listing = s.list(Path::new(HOME), true);
-    let (entries, _) = listing.as_ref().unwrap();
+    let entries = &listing.as_ref().unwrap().entries;
     for e in entries.iter().filter(|e| e.name != "..") {
         assert_eq!(crate::classic::perm_text(e), "", "{}", e.name);
     }

@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use std::cell::Cell;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{self, Theme};
@@ -96,8 +97,24 @@ pub enum Dialog {
         reflow: bool,
         /// See [`Dialog::must_show_whole`].
         whole: bool,
+        /// See [`Dialog::with_list`].
+        list: List,
     },
 }
+
+/// Lines to read in a question, more than fit: the arrows go through them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct List {
+    lines: Vec<String>,
+    /// The first row that shows.
+    top: usize,
+    /// The furthest `top` and the rows of a page, as last drawn.
+    reach: Cell<(usize, usize)>,
+}
+
+/// The most rows a list of a question takes, and the most columns it asks for.
+const LIST_ROWS: usize = 16;
+const LIST_WIDTH: usize = 76;
 
 /// How long Enter on a red `Delete` button is ignored after the last key.
 pub const SETTLE_MS: u64 = 300;
@@ -205,6 +222,7 @@ impl Dialog {
             spare: Vec::new(),
             reflow: false,
             whole: false,
+            list: List::default(),
         }
     }
 
@@ -227,6 +245,7 @@ impl Dialog {
             spare: Vec::new(),
             reflow: false,
             whole: false,
+            list: List::default(),
         }
     }
 
@@ -308,6 +327,51 @@ impl Dialog {
             *whole = true;
         }
         self
+    }
+
+    /// `lines` under the first line of the message, in as many rows as the
+    /// screen has left; [`scroll_key`](Self::scroll_key) goes through them.
+    /// The rest of the message and the buttons come first.
+    pub fn with_list(mut self, lines: Vec<String>) -> Self {
+        if let Dialog::Choice { list, .. } = &mut self {
+            list.lines = lines;
+        }
+        self
+    }
+
+    /// Whether `key` went through the list of [`with_list`](Self::with_list):
+    /// it is no answer then.
+    pub fn scroll_key(&mut self, key: &KeyEvent) -> bool {
+        let chord = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+        let Dialog::Choice { list, .. } = &*self else {
+            return false;
+        };
+        if key.kind == KeyEventKind::Release || key.modifiers.intersects(chord) {
+            return false;
+        }
+        // (a row of the page before stays in sight)
+        let page = list.reach.get().1.saturating_sub(1).max(1) as isize;
+        self.scroll_by(match key.code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -page,
+            KeyCode::PageDown => page,
+            KeyCode::Home => isize::MIN,
+            KeyCode::End => isize::MAX,
+            _ => return false,
+        })
+    }
+
+    /// The wheel, or a key: `steps` rows down (or up), where there is a list.
+    pub fn scroll_by(&mut self, steps: isize) -> bool {
+        let Dialog::Choice { list, .. } = self else {
+            return false;
+        };
+        let furthest = list.reach.get().0;
+        list.top = (list.top.min(furthest))
+            .saturating_add_signed(steps)
+            .min(furthest);
+        !list.lines.is_empty()
     }
 
     /// The choice stops at its first and last option instead of going round.
@@ -1152,16 +1216,21 @@ fn plain_plan(
         Dialog::Input { prompt, .. } => prompt.width(),
         Dialog::Confirm { message, .. } => message.iter().map(|m| m.width()).max().unwrap_or(0),
         Dialog::Choice {
-            message, options, ..
+            message,
+            options,
+            list,
+            ..
         } => {
             let buttons = options.iter().map(|o| o.width() + 4).sum::<usize>()
                 + options.len().saturating_sub(1);
+            let listed = list.lines.iter().map(|l| l.width()).max().unwrap_or(0);
             message
                 .iter()
                 .map(|m| m.width())
                 .max()
                 .unwrap_or(0)
                 .max(buttons)
+                .max(listed.min(LIST_WIDTH))
         }
     }
     .max(title_w)
@@ -1225,10 +1294,11 @@ fn plain_plan(
             cut,
             spare,
             exact,
+            list,
             ..
         } if !cut.is_empty() => {
             let room = (area.height as usize).saturating_sub(2);
-            let message = fit_message(message, cut, exact, inner_w);
+            let mut message = fit_message(message, cut, exact, inner_w);
             let buttons = buttons_lines(options, *selected, base, inner_w, colors);
             // lower than the buttons: the one Enter takes is what must show
             let buttons = match options.get(*selected) {
@@ -1237,6 +1307,13 @@ fn plain_plan(
                 }
                 _ => buttons,
             };
+            // what the question itself and the blank row above the buttons leave
+            let text: usize = message.iter().map(Vec::len).sum();
+            let left = room.saturating_sub(text + 1 + buttons.len());
+            let rows = list.rows(left, inner_w, message.len() > 1);
+            if !rows.is_empty() {
+                message.insert(message.len().min(1), rows);
+            }
             fit_height(message, spare, room.saturating_sub(buttons.len()), inner_w)
                 .into_iter()
                 .map(|m| Line::styled(m, base))
@@ -1268,6 +1345,53 @@ fn plain_plan(
         }
     };
     (box_w, lines)
+}
+
+impl List {
+    /// The rows to draw, `room` at most: a blank one above them and, where
+    /// more text follows (`below`), one under them. When there are more, the
+    /// last one says which these are. Nothing where there is no room for a few.
+    fn rows(&self, room: usize, width: usize, below: bool) -> Vec<String> {
+        let mut rows: Vec<String> = self.lines.iter().flat_map(|l| hung(l, width)).collect();
+        let all = rows.len();
+        let shown = room.saturating_sub(1 + usize::from(below)).min(LIST_ROWS);
+        if all == 0 || shown < all.min(3) {
+            self.reach.set((0, 0));
+            return Vec::new();
+        }
+        if all <= shown {
+            self.reach.set((0, all));
+        } else {
+            let page = shown - 1;
+            let furthest = all - page;
+            self.reach.set((furthest, page));
+            let top = self.top.min(furthest);
+            rows = rows.split_off(top);
+            rows.truncate(page);
+            let (from, to) = (top + 1, top + page);
+            rows.push(crate::tr!(
+                "↑↓ {from}–{to} / {all}줄",
+                "↑↓ {from}–{to} of {all}"
+            ));
+        }
+        rows.insert(0, String::new());
+        if below {
+            rows.push(String::new());
+        }
+        rows
+    }
+}
+
+/// `line` in rows of `width`; what follows a `- ` stays under its text.
+fn hung(line: &str, width: usize) -> Vec<String> {
+    match line.strip_prefix("- ") {
+        Some(text) if width > 8 => wrap_line(&clean(text), width - 2)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| format!("{}{row}", if i == 0 { "- " } else { "  " }))
+            .collect(),
+        _ => wrap_line(&clean(line), width),
+    }
 }
 
 /// The rows of each message line in a box `width` wide: those at `cut` cut in
@@ -1542,6 +1666,167 @@ mod tests {
     const RED: Color = Color::Rgb(0xAA, 0x00, 0x00);
     /// The highlighted button: the theme's cursor color.
     const HIGHLIGHT: Color = Color::Rgb(0xFF, 0x55, 0x55);
+
+    fn listed(rows: usize) -> Dialog {
+        let lines = (1..=rows).map(|i| format!("- change {i}")).collect();
+        let options = vec!["Update(u)".to_string(), "Later(l)".to_string()];
+        let message = ["New version 0.1.3", "Update with:", "brew upgrade hdir"];
+        Dialog::choice_with_default("t", message.map(String::from).to_vec(), options, 1)
+            .cut_lines(vec![0])
+            .exact_lines(vec![2])
+            .with_list(lines)
+    }
+
+    fn drawn(d: &Dialog, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(f, f.area(), d)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn shown_changes(rows: &[String]) -> Vec<usize> {
+        rows.iter()
+            .filter_map(|r| r.split("- change ").nth(1))
+            .map(|r| r.trim_matches(['│', ' ']).parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_list_stands_between_the_first_line_and_the_rest() {
+        let rows = drawn(&listed(3), 60, 24);
+        let at = |what: &str| {
+            let found = rows.iter().position(|r| r.contains(what));
+            found.unwrap_or_else(|| panic!("{what}: {rows:#?}"))
+        };
+        assert_eq!(at("- change 1"), at("New version") + 2);
+        assert_eq!(at("- change 3"), at("- change 1") + 2);
+        assert_eq!(at("Update with:"), at("- change 3") + 2);
+        assert_eq!(at("brew upgrade"), at("Update with:") + 1);
+        assert_eq!(at("[ Later(l) ]"), at("brew upgrade") + 2);
+        // all of it is there: nothing says that there is more
+        assert!(!rows.iter().any(|r| r.contains('↓')), "{rows:#?}");
+        // a window only to read: one blank row above its button
+        let d = Dialog::choice("t", vec!["Updated".into()], vec!["OK".into()])
+            .cut_lines(vec![0])
+            .with_list(vec!["- change 1".into()]);
+        let rows = drawn(&d, 60, 24);
+        let at = |what: &str| rows.iter().position(|r| r.contains(what)).unwrap();
+        assert_eq!(at("- change 1"), at("Updated") + 2);
+        assert_eq!(at("[ OK ]"), at("- change 1") + 2, "{rows:#?}");
+    }
+
+    #[test]
+    fn the_arrows_go_through_a_list_that_is_too_long() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let mut d = listed(30);
+            let first = drawn(&d, 60, 20);
+            let shown = shown_changes(&first);
+            let page = shown.len();
+            assert!(page >= 5, "{first:#?}");
+            assert_eq!(shown, (1..=page).collect::<Vec<_>>());
+            let mark = format!("↑↓ 1–{page} of 30");
+            assert!(first.iter().any(|r| r.contains(&mark)), "{first:#?}");
+            // what is to be answered is there as well
+            for want in ["brew upgrade hdir", "[ Update(u) ]", "[ Later(l) ]"] {
+                assert!(first.iter().any(|r| r.contains(want)), "{want}");
+            }
+            let mut go = |code: KeyCode, first: usize| {
+                assert!(d.scroll_key(&KeyEvent::from(code)), "{code:?}");
+                let shown = shown_changes(&drawn(&d, 60, 20));
+                let want: Vec<_> = (first..first + page).collect();
+                assert_eq!(shown, want, "{code:?}");
+            };
+            go(KeyCode::Down, 2);
+            go(KeyCode::Up, 1);
+            go(KeyCode::Up, 1);
+            // (the last row stays in sight as the first)
+            go(KeyCode::PageDown, page);
+            go(KeyCode::PageUp, 1);
+            go(KeyCode::End, 31 - page);
+            // not further than the end, and back from there at once
+            go(KeyCode::Down, 31 - page);
+            go(KeyCode::Up, 30 - page);
+            go(KeyCode::Home, 1);
+            // the wheel
+            assert!(d.scroll_by(3));
+            assert_eq!(shown_changes(&drawn(&d, 60, 20))[0], 4);
+            assert!(d.scroll_by(-9));
+            assert_eq!(shown_changes(&drawn(&d, 60, 20))[0], 1);
+            // the buttons have their own keys still
+            assert!(!d.scroll_key(&KeyEvent::from(KeyCode::Left)));
+            assert_eq!(d.handle_key(ch('u')), DialogResult::Chosen(0));
+        });
+    }
+
+    /// A bigger window has fewer rows left to go through.
+    #[test]
+    fn a_list_at_its_end_stays_there_when_the_screen_changes() {
+        let mut d = listed(30);
+        drawn(&d, 60, 14);
+        d.scroll_key(&KeyEvent::from(KeyCode::End));
+        assert_eq!(shown_changes(&drawn(&d, 60, 14)).last(), Some(&30));
+        let big = shown_changes(&drawn(&d, 60, 24));
+        assert_eq!(big.last(), Some(&30));
+        d.scroll_key(&KeyEvent::from(KeyCode::Up));
+        assert_eq!(shown_changes(&drawn(&d, 60, 24)).last(), Some(&29));
+    }
+
+    #[test]
+    fn a_low_screen_leaves_the_list_out_and_keeps_the_question() {
+        for h in 4..=24 {
+            let d = listed(30);
+            let rows = drawn(&d, 60, h);
+            let area = Rect::new(0, 0, 60, h);
+            let without = drawn(&listed(0), 60, h);
+            let whole = shows_whole(&listed(0), area);
+            assert_eq!(
+                shows_whole(&d, area),
+                whole,
+                "{h}: the list is no part of it"
+            );
+            if whole {
+                for want in ["New version", "brew upgrade hdir", "[ Later(l) ]"] {
+                    assert!(
+                        rows.iter().any(|r| r.contains(want)),
+                        "{h}: {want} {rows:#?}"
+                    );
+                }
+            }
+            if shown_changes(&rows).is_empty() {
+                assert_eq!(rows, without, "{h}");
+            }
+        }
+        assert!(shown_changes(&drawn(&listed(30), 60, 8)).is_empty());
+        assert!(!shown_changes(&drawn(&listed(30), 60, 14)).is_empty());
+    }
+
+    #[test]
+    fn a_question_without_a_list_leaves_the_arrows_alone() {
+        let mut d = Dialog::choice("t", vec!["m".into()], vec!["a".into(), "b".into()]);
+        assert!(!d.scroll_key(&KeyEvent::from(KeyCode::Down)));
+        assert!(!d.scroll_by(3));
+        let mut d = Dialog::confirm("t", vec!["m".into()]);
+        assert!(!d.scroll_key(&KeyEvent::from(KeyCode::Down)));
+    }
+
+    /// A long change goes on under its text, and does not make a wide box.
+    #[test]
+    fn a_long_line_of_a_list_wraps_under_its_text() {
+        let long = format!("- {}", "word ".repeat(40).trim_end());
+        let d = listed(0).with_list(vec!["0.1.3".into(), long]);
+        let rows = drawn(&d, 160, 24);
+        let first = rows.iter().find(|r| r.contains("- word")).unwrap();
+        let text = first.trim();
+        assert!(text.chars().count() <= LIST_WIDTH + 4, "{text}");
+        let col = |r: &String| r.chars().position(|c| c == 'w').unwrap();
+        let words: Vec<_> = rows.iter().filter(|r| r.contains("word")).collect();
+        assert!(words.len() >= 3, "{rows:#?}");
+        for r in &words[1..] {
+            assert_eq!(col(r), col(first), "{rows:#?}");
+        }
+    }
 
     #[test]
     fn a_letter_in_brackets_is_the_buttons_shortcut() {
