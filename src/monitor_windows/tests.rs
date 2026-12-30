@@ -439,6 +439,12 @@ fn a_failure_says_why_and_another_start_waits() {
     assert_eq!(cmd.argvs.lock().unwrap().len(), 1, "nothing started");
     drop(next);
 
+    // a policy of the server, in words
+    let cmd = FakeStreamCmd::new();
+    let mut s = sampler(&cmd, &open(), LONG);
+    cmd.child().end(Some(LIMITED));
+    assert_eq!(s.sample(true).error, Some(not_run(Some(LIMITED))));
+
     // with the wait over it starts again, and the next sample is a first one
     let cmd = FakeStreamCmd::new();
     let mut s = sampler(&cmd, &open(), Duration::ZERO);

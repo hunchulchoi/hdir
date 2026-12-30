@@ -1,3 +1,4 @@
+if($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'){exit 77}
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $env:c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE=$null

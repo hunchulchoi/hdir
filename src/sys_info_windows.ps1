@@ -1,3 +1,4 @@
+if($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'){exit 77}
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $w=[PowerShell]::Create().AddScript({
@@ -29,7 +30,8 @@ $m=[Microsoft.VisualBasic.Devices.ComputerInfo]::new()
 S 'user' {[Environment]::UserName}
 S 'shell' {$s=$r.OpenSubKey('SOFTWARE\OpenSSH');if($s){$s.GetValue('DefaultShell')}}
 S 'locale' {[Globalization.CultureInfo]::CurrentCulture.Name}
-S 'swap' {foreach($p in [Diagnostics.PerformanceCounterCategory]::new('Paging File').ReadCategory()['% usage'].Values){if($p.InstanceName -eq '_Total'){"$($p.RawValue)$t$($p.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}
+S 'swap' {$n=$r.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management').GetValue('ExistingPageFiles')
+if("$n"){foreach($p in [Diagnostics.PerformanceCounterCategory]::new('Paging File').ReadCategory()['% usage'].Values){if($p.InstanceName -eq '_Total'){"$($p.RawValue)$t$($p.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}else{"0${t}0${t}0"}}
 if($y.AsyncWaitHandle.WaitOne(5000)){S 'disk' {$x.EndInvoke($y)}}
 $o.WriteLine('@@hdir:end')
 $o.Flush()

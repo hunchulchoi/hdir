@@ -1,3 +1,4 @@
+if($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'){exit 77}
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $o=[IO.StreamWriter]::new([Console]::OpenStandardOutput(),[Text.UTF8Encoding]::new($false))

@@ -49,7 +49,7 @@ macOS와 Linux는 이 컴퓨터와 서버가 같은 스크립트와 같은 해�
 - macOS와 Windows는 문서용 주소로 가는 길을 자기 경로 표에서 찾는다. 밖으로 나가는 것은 없고, VPN이 덮은 경로도 그대로 보인다.
 - macOS: `scutil --dns`의 첫 부분만 읽고(`for scoped queries` 앞까지), `domain`이 있는 resolver(그 도메인 전용, mdns)는 뺀다. `domain`이 없으면 `Supplemental`이어도 모든 이름에 쓰이므로(`man scutil`) 넣는다. Tailscale이 그렇고, 실제로 이름을 찾을 때 그쪽으로 나가는 것을 패킷 수로 확인했다.
 - Windows: `Get-NetAdapter`는 3초, `Get-NetRoute`는 1.4초가 걸려(실기기, 2026-12-26) 쓰지 않는다. `ipconfig` 출력은 표시 언어와 코드 페이지를 탄다. `sysinfo`는 MAC이 없는 인터페이스(Tailscale, WireGuard)를 빼므로 그 속도는 `GetIfTable2`로 따로 재고, 개요의 합계에는 넣지 않는다. DNS는 켜진 어댑터 모두의 것이다(Windows가 모두에게 묻는다).
-- Windows 서버(HDIR-548): Windows PowerShell이 .NET의 `NetworkInterface`로 같은 값을 읽는다(`src/net_info_windows.ps1`, 해석은 `src/info_windows.rs`). 바깥으로 가는 길은 문서용 두 주소에 UDP 소켓을 이어(보내는 것은 없다) Windows가 고른 자기 주소로 어댑터를 찾고, 게이트웨이는 그 어댑터에 적힌 첫 번째 것이다. 그래서 어댑터에 게이트웨이가 적히지 않는 VPN은 이름만 나온다.
+- Windows 서버(HDIR-548): Windows PowerShell이 .NET의 `NetworkInterface`로 같은 값을 읽는다(`src/net_info_windows.ps1`, 해석은 `src/info_windows.rs`). 바깥으로 가는 길은 문서용 두 주소에 UDP 소켓을 이어(보내는 것은 없다) Windows가 고른 자기 주소로 어댑터를 찾고, 게이트웨이는 그 어댑터에 적힌 첫 번째 것이다(둘이면 메트릭이 낮은 것과 다를 수 있다. .NET은 메트릭을 알려 주지 않는다). 그래서 어댑터에 게이트웨이가 적히지 않는 VPN은 이름만 나온다.
 - 정책 라우팅과 VPN의 별도 경로 표는 보지 않는다.
 - 주소는 `IpAddr`로 해석되는 것만 보이고 복사한다. 이름은 화면에 쓰기 전에 제어 문자를 없앤다.
 - 주소, MAC, 이름은 실패 기록에 남기지 않는다.

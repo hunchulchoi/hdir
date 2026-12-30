@@ -27,7 +27,7 @@ use crate::session::{RemoteSession, Stream, StreamHandle};
 /// overlapped one, on which a plain read that has to wait never comes back:
 /// so `FileStream` reads it as such, and where the handle is a plain one the
 /// console's own stream does. It ends by itself after [`LIFE`] in any case.
-const SCRIPT: &str = include_str!("monitor_windows.ps1");
+pub(crate) const SCRIPT: &str = include_str!("monitor_windows.ps1");
 
 /// The line that ends a sample.
 const END: &[u8] = b"@@hdir:end";
@@ -50,6 +50,27 @@ const RENEW: Duration = Duration::from_secs(13 * 60);
 const LEFT_ALONE: u32 = 30;
 /// How long the end of the ssh is waited for once its output has ended.
 const END_GRACE: Duration = Duration::from_secs(2);
+
+/// How the scripts end where the server lets PowerShell run only a part of its
+/// language (AppLocker, WDAC): nothing of them would work.
+pub(crate) const LIMITED: i32 = 77;
+
+/// Why a script of ours did not run.
+pub(crate) fn not_run(code: Option<i32>) -> String {
+    match code {
+        Some(LIMITED) => t(
+            "서버의 보안 정책이 PowerShell을 제한해서 쓸 수 없음 (제한된 언어 모드)",
+            "Not available: the server's policy limits PowerShell (constrained language mode)",
+        )
+        .into(),
+        // (what it wrote is in an encoding of its own)
+        code => crate::tr!(
+            "서버에서 PowerShell을 실행하지 못함 (종료 코드 {})",
+            "PowerShell did not run on the server (exit code {})",
+            code.unwrap_or(-1)
+        ),
+    }
+}
 
 /// The command for the server. The login shell may be cmd or either
 /// PowerShell: it holds nothing that one of them reads in its own way.
@@ -392,16 +413,13 @@ impl Running {
         match self.handle.wait_for(END_GRACE) {
             // ssh's own failure
             Some(Some(255)) => crate::session::disconnected_msg().into(),
+            Some(Some(LIMITED)) => not_run(Some(LIMITED)),
             _ if self.answered => t(
                 "서버의 PowerShell이 끝남: 다시 시작함",
                 "The server's PowerShell ended: it is started again",
             )
             .into(),
-            code => crate::tr!(
-                "서버에서 PowerShell을 실행하지 못함 (종료 코드 {})",
-                "PowerShell did not run on the server (exit code {})",
-                code.flatten().unwrap_or(-1)
-            ),
+            code => not_run(code.flatten()),
         }
     }
 }

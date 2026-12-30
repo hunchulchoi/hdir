@@ -23,7 +23,7 @@ u\t2001:db8::23/64\n\
 g\t192.0.2.1\n\
 g\tfe80::fe%12\n\
 d\t192.0.2.53\n\
-d\tfec0:0:0:ffff::1%1\n\
+d\t2001:db8::53\n\
 a\t71\t0\t1500\t02-00-00-00-00-02\t0\t0\tWi-Fi\n\
 u\t192.0.2.99/24\n\
 d\t203.0.113.53\n\
@@ -87,7 +87,7 @@ fn the_adapters_have_what_was_said_of_them() {
     );
     // those of the adapters that are up, the way outside first
     let dns: Vec<_> = info.dns.iter().map(|a| a.zoned()).collect();
-    assert_eq!(dns, ["198.51.100.53", "192.0.2.53"]);
+    assert_eq!(dns, ["198.51.100.53", "192.0.2.53", "2001:db8::53"]);
     assert_eq!(info.ifaces[0].name, "이더넷\t2");
 }
 
@@ -119,6 +119,12 @@ fn a_cut_or_wrong_answer_is_an_error_and_a_strange_line_is_passed_over() {
     let cut = SYS_ANSWER.replace("@@hdir:end\n", "");
     assert!(parse_sys(cut.as_bytes()).is_err());
     assert!(parse_sys(b"@@hdir:end\n").is_err());
+
+    // a user, or an adapter, that is called as the last line is
+    let named = SYS_ANSWER.replace("demo\n", "@@hdir:end\n");
+    assert!(parse_sys(named.as_bytes()).is_ok());
+    let cut = named.strip_suffix("@@hdir:end\n").unwrap();
+    assert!(parse_sys(cut.as_bytes()).is_err());
 
     // the address after an adapter that is not taken is not the one's before
     let long = "x".repeat(MOST_NAME + 1);
@@ -197,6 +203,12 @@ fn a_part_that_the_server_could_not_say_is_not_known() {
     ] {
         assert_eq!(value(&info, label), unknown(), "{label}");
     }
+    // (counters that could not be read, with and without the heading)
+    assert_eq!(value(&info, "Swap"), unknown());
+    let info = parse_sys(few.replace("@@hdir:swap\n", "").as_bytes()).unwrap();
+    assert_eq!(value(&info, "Swap"), unknown());
+    let without = few.replace("swap\n", "swap\n0\t0\t0\n");
+    let info = parse_sys(without.as_bytes()).unwrap();
     assert_eq!(value(&info, "Swap"), t("없음", "none"));
     for zone in [i32::MIN, i32::MAX, 24 * 60, -24 * 60] {
         let wrong = SYS_ANSWER.replace("\n-210\t", &format!("\n{zone}\t"));
@@ -231,6 +243,10 @@ fn a_look_runs_its_script_once_and_tells_a_failure() {
 
     cmd.child().end(Some(1));
     assert!(net().recv_timeout(LONG).unwrap().unwrap_err().contains('1'));
+    cmd.child().end(Some(77));
+    let why = net().recv_timeout(LONG).unwrap().unwrap_err();
+    assert_eq!(why, crate::monitor_windows::not_run(Some(77)));
+    assert!(!why.contains("77"), "{why}");
     cmd.child().end(Some(1));
     let got = sys().recv_timeout(LONG).unwrap();
     assert!(matches!(got, SysInfoMsg::Base(Err(_))));
@@ -436,6 +452,22 @@ mod here {
         };
         let system = std::env::var("SystemDrive").unwrap();
         assert!(disks.iter().any(|d| d.mount.starts_with(&system)));
+    }
+
+    /// What a policy of the server does, put on this one run.
+    #[test]
+    fn a_powershell_with_a_part_of_its_language_says_so() {
+        let limit = "$ExecutionContext.SessionState.LanguageMode='ConstrainedLanguage'\n";
+        for script in [NET, SYS, crate::monitor_windows::SCRIPT] {
+            let command = encoded(&format!("{limit}{script}"));
+            let mut words = command.split(' ');
+            let out = Command::new(words.next().unwrap())
+                .args(words)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(crate::monitor_windows::LIMITED));
+        }
     }
 
     #[test]

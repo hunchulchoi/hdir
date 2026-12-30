@@ -81,12 +81,7 @@ fn run(
     match out.code {
         Some(0) => Ok(out),
         Some(255) => Err(crate::session::disconnected_msg().into()),
-        // (what it wrote is in an encoding of its own)
-        code => Err(crate::tr!(
-            "서버에서 PowerShell을 실행하지 못함 (종료 코드 {})",
-            "PowerShell did not run on the server (exit code {})",
-            code.unwrap_or(-1)
-        )),
+        code => Err(crate::monitor_windows::not_run(code)),
     }
 }
 

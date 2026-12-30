@@ -110,12 +110,19 @@ fn unreadable() -> String {
     .into()
 }
 
+/// Whether the answer has its last line (a name on the server may be the same
+/// as that line, somewhere before).
+fn whole(text: &str) -> bool {
+    let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    last == Some("@@hdir:end")
+}
+
 /// The adapters, each followed by what belongs to it, and the addresses this
 /// server would go outside with. An answer that was cut is none.
 fn parse_net(out: &[u8]) -> Result<Info, String> {
     let text = String::from_utf8_lossy(out);
     let sec = sections(&text);
-    let (Some(lines), true) = (sec.get("net"), sec.contains_key("end")) else {
+    let (Some(lines), true) = (sec.get("net"), whole(&text)) else {
         return Err(unreadable());
     };
     let mut all: Vec<Adapter> = Vec::new();
@@ -197,7 +204,7 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
     let text = String::from_utf8_lossy(out);
     let sec = sections(&text);
     let answers = ["host", "os", "mem"].iter().any(|n| sec.contains_key(n));
-    if !sec.contains_key("end") || !answers {
+    if !whole(&text) || !answers {
         return Err(unreadable());
     }
     let first = |name: &str| -> Option<&str> {
@@ -246,15 +253,15 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
     let mem = (num(&mem, 0).zip(num(&mem, 1)))
         .filter(|(all, _)| *all > 0)
         .map(|(all, free)| used_of(all.saturating_sub(free), all));
-    // pages used, pages in all, bytes in a page; a computer without a page
-    // file answers with nothing
+    // pages used, pages in all, bytes in a page; no pages: no page file. No
+    // numbers: the counters could not be read
     let swap = fields("swap");
     let swap = match (num(&swap, 0), num(&swap, 1), num(&swap, 2)) {
         (Some(used), Some(all), Some(page)) if all > 0 => {
             let all = all.saturating_mul(page);
             used_of(used.saturating_mul(page).min(all), all)
         }
-        _ if sec.contains_key("swap") => t("없음", "none").to_string(),
+        (_, Some(0), _) => t("없음", "none").to_string(),
         _ => unknown(),
     };
 
