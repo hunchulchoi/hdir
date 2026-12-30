@@ -94,6 +94,8 @@ pub struct MonitorPane {
     pub full: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
+    /// Nothing can be ended here and no folder be gone to (a Windows server).
+    look_only: bool,
     /// The last sample was an error and the data on screen is the one
     /// before it.
     stale_error: Option<String>,
@@ -149,6 +151,9 @@ impl MonitorPane {
         every: Duration,
         readers: &Arc<()>,
     ) -> Self {
+        if session.is_sftp() {
+            return Self::open_windows(&session, tab, every, readers);
+        }
         let guard = monitor_remote::CloseGuard::new();
         let sampler =
             monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag()).counted(readers);
@@ -187,6 +192,50 @@ impl MonitorPane {
         pane
     }
 
+    /// The monitor of a Windows server: the overview and the processes; the
+    /// other tabs and the keys that need `sh` say so.
+    fn open_windows(
+        session: &Arc<RemoteSession>,
+        tab: Tab,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
+        use crate::monitor_windows::{WindowsSampler, not_yet_msg};
+        let guard = monitor_remote::CloseGuard::new();
+        let sampler = WindowsSampler::new(Arc::clone(session), guard.flag(), readers);
+        let worker = Worker::spawn(move || Box::new(sampler), every, tab.wants_procs());
+        let refused = || {
+            let source = || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = tx.send(crate::ports::Snapshot {
+                    rows: Vec::new(),
+                    notes: vec![not_yet_msg().into()],
+                });
+                rx
+            };
+            let runner = Arc::new(SystemRunner::default());
+            PortsPane::deferred(Box::new(source), runner, Platform::Windows)
+        };
+        let net = NetPane::new(Box::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Err(not_yet_msg().into()));
+            rx
+        }));
+        let sysinfo = SysInfoPane::new(Box::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(sysinfo_tab::SysInfoMsg::Base(Err(not_yet_msg().into())));
+            rx
+        }));
+        let mut pane = Self::with_parts(worker, refused(), tab)
+            .with_conns(refused())
+            .with_net(net)
+            .with_sysinfo(sysinfo);
+        pane.host = Some(session.name.clone());
+        pane.look_only = true;
+        pane._guard = Some(guard);
+        pane
+    }
+
     /// A pane over a worker and a ports pane of the caller's.
     pub fn with_parts(worker: Worker, ports: PortsPane, tab: Tab) -> Self {
         let mut pane = Self {
@@ -207,6 +256,7 @@ impl MonitorPane {
             page: 10,
             full: false,
             host: None,
+            look_only: false,
             stale_error: None,
             _guard: None,
         };
@@ -546,6 +596,7 @@ impl MonitorPane {
     /// The files go to the folder it works in.
     fn folder_request(&self) -> Outcome {
         match self.selected() {
+            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
             Some(p) => self.ports.cwd_outcome(Some(p.pid)),
             None => Outcome::None,
         }
@@ -553,6 +604,7 @@ impl MonitorPane {
 
     fn kill_request(&self) -> Outcome {
         match self.selected() {
+            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
             Some(p) => self.ports.kill_outcome(Some(p.pid), &p.name, None),
             None => Outcome::None,
         }
@@ -817,7 +869,9 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
         return vec![plain(sanitize(e))];
     }
     // CPU
-    if snap.measured {
+    if snap.cpu_total < 0.0 {
+        out.push(usage_line("CPU", 4, None, "-", w, theme));
+    } else if snap.measured {
         let right = format!("{:.1}%", snap.cpu_total);
         out.push(usage_line(
             "CPU",
@@ -894,7 +948,9 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
             head,
         ));
         for p in monitor::top_by_cpu(&snap.procs, 5) {
-            let cpu = if snap.measured {
+            let cpu = if p.cpu < 0.0 {
+                "     -".to_string()
+            } else if snap.measured {
                 format!("{:>5.1}%", p.cpu)
             } else {
                 "     …".to_string()
@@ -929,7 +985,9 @@ fn proc_line(p: Option<&ProcSnap>, measured: bool, marks: [&str; 5], w: usize) -
         Some(p) => (
             p.pid.to_string(),
             sanitize(&p.user),
-            if measured {
+            if p.cpu < 0.0 {
+                "-".into()
+            } else if measured {
                 format!("{:.1}", p.cpu)
             } else {
                 "…".into()
@@ -2565,6 +2623,40 @@ mod tests {
                     assert!(s.contains("Esc"), "{s}");
                 }
             });
+        }
+    }
+
+    #[test]
+    fn a_windows_server_shows_two_tabs_and_the_others_say_so() {
+        use crate::sftp_fake::{FakeFs, Node};
+        let cmd = crate::testutil::FakeStreamCmd::new();
+        let child = cmd.child();
+        let fs = FakeFs::new("/C:/u", &[("/C:/u/a", Node::File(Vec::new()))]);
+        let session = crate::testutil::sftp_session_on(cmd, &fs);
+        let mut pane = MonitorPane::open_remote(session, Tab::Processes);
+        child.stdout("@@hdir:clock\n5\n@@hdir:ps\n7\t1\t2\t\u{202e}한글\n@@hdir:end\n".as_bytes());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while pane.snapshot().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no sample");
+            pane.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let shown = draw(&mut pane, 78, 20);
+        assert!(
+            shown.contains("한글") && !shown.contains('\u{202e}'),
+            "{shown}"
+        );
+        assert!(shown.contains(t("거르기", "filter")), "{shown}");
+        let start: String = crate::monitor_windows::not_yet_msg()
+            .chars()
+            .take(12)
+            .collect();
+        for tab in &Tab::ALL[2..] {
+            pane.tab = *tab;
+            pane.enter_tab();
+            pane.tick();
+            let shown = draw(&mut pane, 78, 20);
+            assert!(shown.contains(&start), "{tab:?}: {shown}");
         }
     }
 

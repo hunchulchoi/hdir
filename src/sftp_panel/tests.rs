@@ -109,13 +109,19 @@ fn sftp_server_with_sh_gets_the_same_commands_as_before() {
 
 #[test]
 fn sftp_is_opened_for_a_server_without_sh() {
-    for answer in [code(1), ok(""), ok("MINGW64_NT-10.0\n")] {
+    // (a login that drops the command runs no PowerShell either)
+    for (answer, powershell) in [
+        (code(1), true),
+        (ok(""), false),
+        (ok("MINGW64_NT-10.0\n"), true),
+    ] {
         let cmd = FakeCmd::new(move |_| answer.clone());
         let fs = windows_fs();
         cmd.serve_sftp(move || fs.connect());
         let arc: std::sync::Arc<dyn crate::session::Cmd> = cmd.clone();
         let est = establish(&arc, "w", target(), None).unwrap();
         assert!(est.session.is_sftp() && est.session.sftp_windows());
+        assert_eq!(est.session.has_powershell(), powershell);
         assert_eq!(est.start, Path::new(HOME));
         assert_eq!(cmd.remote_cmds(), ["uname -s"]);
         let opens = cmd.sftp_opens.lock().unwrap();
