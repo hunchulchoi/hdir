@@ -471,21 +471,30 @@ mod here {
 
     /// Where the stdin is not as sshd's, no `FileStream` can be made of it. What
     /// was made of one by then must not close the stdin when it is cleared
-    /// away: the script would take that for the end and answer nothing.
+    /// away: the script would take that for the end and answer nothing. Nor may
+    /// the console's stream, which nobody holds once there is a `FileStream`.
     #[test]
-    fn a_stream_that_could_not_be_made_leaves_the_stdin_open() {
+    fn what_is_cleared_away_leaves_the_stdin_open() {
         for script in [NET, SYS, crate::monitor_windows::SCRIPT] {
             let script = script.replace('\r', "");
             let made = ",1,$true)}catch{}\n";
             assert_eq!(script.matches(made).count(), 1);
             let clear = "[GC]::Collect();[GC]::WaitForPendingFinalizers()\n";
+            let read = "try{[void]$i.ReadAsync(";
+            assert!(script.contains(&format!("{made}{read}")));
+            // (once before the read begins, and while it waits)
             let script = script.replace(made, &format!("{made}{clear}"));
-            let (out, ended) = run_here(&script, "@@hdir:end", false);
-            let said = String::from_utf8_lossy(&out);
-            // (not what it said: the addresses of this computer are in it)
-            let whole = said.trim_end().ends_with("@@hdir:end");
-            assert!(whole, "it ended after {} bytes", out.len());
-            assert!(ended, "it goes on without a stdin");
+            let end = script.rfind("$o.WriteLine('@@hdir:end')");
+            let end = end.or_else(|| script.rfind("W '@@hdir:end'")).unwrap();
+            let script = format!("{}{clear}{}", &script[..end], &script[end..]);
+            for sshd in [false, true] {
+                let (out, ended) = run_here(&script, "@@hdir:end", sshd);
+                let said = String::from_utf8_lossy(&out);
+                // (not what it said: the addresses of this computer are in it)
+                let whole = said.trim_end().ends_with("@@hdir:end");
+                assert!(whole, "sshd {sshd}: it ended after {} bytes", out.len());
+                assert!(ended, "sshd {sshd}: it goes on without a stdin");
+            }
         }
     }
 
