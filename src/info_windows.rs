@@ -13,8 +13,8 @@ use crate::monitor_remote::sections;
 use crate::netinfo::{Adapter, Collected, Iface, Info, WayOut, addr_of, assemble, mac_of};
 use crate::session::RemoteSession;
 use crate::sysinfo_tab::{
-    DiskEntry, DiskStatus, Section, SysInfo, SysInfoMsg, SysInfoRow, clean_mount, clean_value,
-    format_uptime, unknown,
+    DiskEntry, DiskStatus, MachineClock, Section, SysInfo, SysInfoMsg, SysInfoRow, clean_mount,
+    clean_value, format_uptime, unknown,
 };
 use crate::ui::human_size;
 
@@ -276,12 +276,15 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
         true => Some(first("shell").unwrap_or("cmd.exe")),
         false => None,
     };
+    let now = MachineClock::now();
+    let time = first("clock").and_then(|s| MachineClock::of_server(s, now));
     let rows = vec![
         SysInfoRow::new(HostOs, "호스트명", "Hostname", known(first("host"))),
         SysInfoRow::new(HostOs, "운영체제", "OS", or_unknown(os)),
         SysInfoRow::new(HostOs, "커널", "Kernel", or_unknown(kernel)),
         SysInfoRow::new(HostOs, "아키텍처", "Architecture", known(first("arch"))),
         SysInfoRow::new(HostOs, "가동 시간", "Uptime", or_unknown(up)),
+        MachineClock::row(time, now),
         SysInfoRow::new(HostOs, "시간대", "Timezone", or_unknown(zone)),
         SysInfoRow::new(Cpu, "모델", "Model", known(model)),
         SysInfoRow::new(Cpu, "코어", "Cores", or_unknown(cores)),
@@ -303,6 +306,7 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
     };
     Ok(SysInfo {
         rows,
+        clock: time,
         disks,
         notes: Vec::new(),
     })

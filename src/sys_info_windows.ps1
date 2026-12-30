@@ -33,6 +33,7 @@ S 'locale' {[Globalization.CultureInfo]::CurrentCulture.Name}
 S 'swap' {$n=$r.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management').GetValue('ExistingPageFiles')
 if("$n"){foreach($p in [Diagnostics.PerformanceCounterCategory]::new('Paging File').ReadCategory()['% usage'].Values){if($p.InstanceName -eq '_Total'){"$($p.RawValue)$t$($p.Sample.BaseValue)$t$([Environment]::SystemPageSize)"}}}else{"0${t}0${t}0"}}
 if($y.AsyncWaitHandle.WaitOne(5000)){S 'disk' {$x.EndInvoke($y)}}
+S 'clock' {[DateTime]::Now.ToString('s')}
 $o.WriteLine('@@hdir:end')
 $o.Flush()
 [Environment]::Exit(0)

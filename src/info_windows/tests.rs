@@ -47,6 +47,7 @@ InstallationType=Client\n\
 @@hdir:locale\nko-KR\n\
 @@hdir:swap\n256\t1024\t4096\n\
 @@hdir:disk\nC:\\\t1000\t400\tNTFS\t시스템\nD:\\\t0\t0\t\t\n\
+@@hdir:clock\n2026-12-30T23:41:07\n\
 @@hdir:end\n";
 
 fn session(cmd: &Arc<FakeStreamCmd>) -> Arc<RemoteSession> {
@@ -159,6 +160,7 @@ fn the_system_is_described_from_the_answer() {
         ("Architecture", "AMD64"),
         ("Uptime", &format_uptime(273_900)),
         ("Timezone", "시험 표준시 -0330"),
+        ("System time", "2026-12-30 23:41:07 (수)"),
         ("Model", "Example CPU 100"),
         ("Frequency", "2400 MHz"),
         ("RAM", "6.0G / 8.0G"),
@@ -170,6 +172,10 @@ fn the_system_is_described_from_the_answer() {
         assert_eq!(value(&info, label), want, "{label}");
     }
     assert!(value(&info, "Cores").starts_with('8'));
+    assert!(matches!(
+        info.clock,
+        Some(crate::sysinfo_tab::MachineClock::Ahead(_))
+    ));
     let DiskStatus::Ready(disks) = info.disks else {
         panic!("{:?}", info.disks);
     };
@@ -199,7 +205,14 @@ fn a_part_that_the_server_could_not_say_is_not_known() {
     let info = parse_sys(few.as_bytes()).unwrap();
     assert_eq!(value(&info, "Hostname"), "SRV");
     for label in [
-        "OS", "Kernel", "Uptime", "Timezone", "Cores", "RAM", "Shell",
+        "OS",
+        "Kernel",
+        "Uptime",
+        "System time",
+        "Timezone",
+        "Cores",
+        "RAM",
+        "Shell",
     ] {
         assert_eq!(value(&info, label), unknown(), "{label}");
     }
