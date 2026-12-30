@@ -861,6 +861,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         wait_status(&mut app, "no sample", has_data);
         press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('['));
+        press(&mut app, KeyCode::Char('['));
         assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Connections);
         wait_status(&mut app, "no connections", |a| {
             a.monitor.as_ref().unwrap().conns().shown().len() == 1
@@ -979,6 +980,75 @@ fn enter_twice_on_the_network_tab_copies_the_address() {
     let status = app.status.clone().unwrap();
     assert!(status.contains("192.0.2.23"), "{status}");
     assert!(app.monitor.is_some());
+}
+
+// ---- the system info tab (HDIR-539)
+
+fn sysinfo_env() -> (TempDir, App) {
+    use crate::sysinfo_tab::{DiskEntry, DiskStatus, Section, SysInfo, SysInfoMsg, SysInfoRow};
+    let (t, mut app, spy) = env_with(snap());
+    let sysinfo = crate::sysinfo_view::SysInfoPane::new(Box::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(SysInfoMsg::Base(Ok(SysInfo {
+            rows: vec![
+                SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", "srv-demo"),
+                SysInfoRow::new(Section::Cpu, "모델", "Model", "ExampleCPU 8-Core"),
+                SysInfoRow::new(Section::Runtime, "사용자", "User", "tester"),
+            ],
+            disks: DiskStatus::Ready(vec![DiskEntry {
+                mount: "/".into(),
+                source: "/dev/vda1".into(),
+                used: 10 << 30,
+                total: 50 << 30,
+            }]),
+            notes: Vec::new(),
+        })));
+        rx
+    }));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac).with_sysinfo(sysinfo));
+    // Ports -> Connections -> Network -> SystemInfo
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char(']'));
+    }
+    app.tick();
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::SystemInfo);
+    (t, app)
+}
+
+#[test]
+fn y_on_the_system_info_tab_copies_quietly_without_echoing_value() {
+    let (_t, mut app) = sysinfo_env();
+    app.clip_env.ssh = true;
+    press(&mut app, KeyCode::Char('y'));
+    let want = crate::clipboard::emit(b"srv-demo", crate::clipboard::Wrap::Plain).unwrap();
+    assert_eq!(app.osc_out.back(), Some(&want));
+    let status = app.status.clone().unwrap();
+    assert!(
+        !status.contains("srv-demo"),
+        "quiet copy must not repeat the value in status: {status}"
+    );
+    assert!(app.monitor.is_some());
+}
+
+#[test]
+fn system_info_tab_filter_and_esc_close_order() {
+    let (_t, mut app) = sysinfo_env();
+    press(&mut app, KeyCode::Char('/'));
+    for c in "examplecpu".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.monitor.as_ref().unwrap().sysinfo().filter(),
+        "examplecpu"
+    );
+    // first Esc clears the filter, monitor stays open
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_some());
+    assert!(app.monitor.as_ref().unwrap().sysinfo().filter().is_empty());
+    // second Esc closes the monitor
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_none());
 }
 
 #[test]
@@ -1102,6 +1172,30 @@ fn quitting_waits_until_the_ssh_of_a_servers_network_list_is_stopped() {
         app.monitor_tab = Tab::Network;
         press_mods(&mut app, KeyCode::Char('m'), ALT);
         wait_status(&mut app, "the list runs", |_| stall.started() == 1);
+        if close_first {
+            press_mods(&mut app, KeyCode::Char('m'), ALT);
+            assert!(app.monitor.is_none());
+        }
+        app.terminate();
+        let start = Instant::now();
+        app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
+        let took = start.elapsed();
+        assert_eq!(stall.ended(), 1, "closed first: {close_first}");
+        assert!(took < UNHURRIED, "{took:?}");
+    }
+}
+
+#[test]
+fn quitting_waits_until_the_ssh_of_a_servers_sysinfo_is_stopped() {
+    for close_first in [false, true] {
+        let stall = Arc::new(Stall::default());
+        let (_t, mut app, _f) = fixture_trash();
+        app.reader_stop = UNHURRIED;
+        app.panels[0].location =
+            Location::Remote(server_of(Arc::new(PortsStall(Arc::clone(&stall)))));
+        app.monitor_tab = Tab::SystemInfo;
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "the sysinfo runs", |_| stall.started() == 1);
         if close_first {
             press_mods(&mut app, KeyCode::Char('m'), ALT);
             assert!(app.monitor.is_none());
@@ -1400,6 +1494,7 @@ mod beside {
             Tab::Ports,
             Tab::Connections,
             Tab::Network,
+            Tab::SystemInfo,
         ] {
             let (_t, mut app, _tx) = env();
             while app.monitor.as_ref().unwrap().tab() != tab {

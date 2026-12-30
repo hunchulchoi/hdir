@@ -31,6 +31,8 @@ pub enum Outcome {
     Notice(String),
     /// Put this value on the clipboard.
     Copy(String),
+    /// Put this value on the clipboard without echoing the value in the status line.
+    CopyQuiet(String),
     /// Move the file panel to the working folder of this process (the app
     /// says which panel with `start_cwd`).
     Cwd(u32),

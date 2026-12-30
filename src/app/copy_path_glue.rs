@@ -326,6 +326,19 @@ impl App {
         );
     }
 
+    /// Copy one value without repeating the value in the status line.
+    pub(super) fn copy_value_quiet(&mut self, value: &str) {
+        self.put_on_clipboard(
+            value,
+            crate::i18n::t(
+                "값을 터미널로 보냄 (OSC 52)",
+                "Sent value to the terminal (OSC 52)",
+            )
+            .into(),
+            crate::i18n::t("값을 복사함", "Copied value").into(),
+        );
+    }
+
     /// Put `text` on the clipboard; `sent` and `copied` say what was done.
     fn put_on_clipboard(&mut self, text: &str, sent: String, copied: String) {
         use crate::clipboard::{self as clip, Method};
