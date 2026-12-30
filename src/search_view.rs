@@ -1001,6 +1001,12 @@ impl SearchView {
                         " · in the indexed folders only",
                     ));
                 }
+                if s.everything_silent {
+                    out.push_str(crate::i18n::t(
+                        " · Everything은 답하지 못함",
+                        " · Everything could not answer",
+                    ));
+                }
                 if s.index_days > 0 {
                     out.push_str(&crate::tr!(
                         " · 색인은 {}일 전 것",
@@ -2101,6 +2107,16 @@ mod tests {
         assert_eq!(
             v.status(),
             "1 found · 3 not downloaded, not searched · 2 not read"
+        );
+        v.state = State::Done(Summary {
+            found: 1,
+            indexed_only: true,
+            everything_silent: true,
+            ..Summary::default()
+        });
+        assert_eq!(
+            v.status(),
+            "1 found · in the indexed folders only · Everything could not answer"
         );
         v.state = State::Done(Summary {
             found: 1,

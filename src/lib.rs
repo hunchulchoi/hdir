@@ -63,6 +63,7 @@ pub mod env_run;
 pub mod env_sync;
 pub mod env_view;
 pub mod envfile;
+pub mod everything;
 pub mod fail_box;
 pub mod fail_view;
 pub mod failure_log;

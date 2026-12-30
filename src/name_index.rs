@@ -1,6 +1,8 @@
 //! HDIR-501: a file by its name anywhere on this computer, asked of the
 //! index the system keeps (Spotlight on macOS, `plocate` or `locate` on
-//! Linux, Windows Search on Windows) instead of walking the disk.
+//! Linux, Windows Search on Windows) instead of walking the disk. On Windows
+//! Everything is asked first when it runs ([`crate::everything`]): it knows
+//! whole drives, and answers at once.
 //!
 //! The index is asked for more than is wanted (case aside, `?` as `*`), and
 //! every answer goes through the pattern the user typed ([`Matcher`]), as in
@@ -16,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime};
 
+use crate::everything::{self, No};
 use crate::i18n::t;
 use crate::pattern::Matcher;
 use crate::search::{Hit, Summary};
@@ -70,6 +73,8 @@ pub struct Env {
     pub databases: Vec<PathBuf>,
     /// Whether a folder has the mark for hidden ones that Windows has.
     pub marked: fn(&Path) -> bool,
+    /// Everything, on Windows: asked before the index of the system.
+    pub everything: Option<everything::Ask>,
 }
 
 impl Env {
@@ -90,6 +95,11 @@ impl Env {
             .map(PathBuf::from)
             .to_vec(),
             marked: |folder| look(folder).is_some_and(|(_, marked)| marked),
+            // (no test asks the one of a person's computer)
+            #[cfg(all(windows, not(test)))]
+            everything: Some(Arc::new(everything::ask)),
+            #[cfg(not(all(windows, not(test))))]
+            everything: None,
         }
     }
 }
@@ -252,15 +262,21 @@ const SQL_MEANS: &str = "*%'\"[]^\\\u{b4}\u{2b9}\u{2ba}\u{2bb}\u{2bc}\u{2bd}\u{2
 /// So does a letter that does not come back from its capital (`ß`, `ς`): the
 /// index does not take the two for one.
 fn for_like(glob: &str) -> String {
+    with_wildcards(glob, SQL_MEANS, '%')
+}
+
+/// `glob` with the wildcard `any` for what `means` something else there, and
+/// for a letter that does not come back from its capital.
+pub(crate) fn with_wildcards(glob: &str, means: &str, any: char) -> String {
     let mut out = String::with_capacity(glob.len());
     for c in glob.chars() {
         let back = c.to_uppercase().flat_map(char::to_lowercase).eq([c]);
-        let c = if SQL_MEANS.contains(c) || c.is_control() || !back {
-            '%'
+        let c = if means.contains(c) || c.is_control() || !back {
+            any
         } else {
             c
         };
-        if c != '%' || !out.ends_with('%') {
+        if c != any || !out.ends_with(any) {
             out.push(c);
         }
     }
@@ -396,14 +412,105 @@ fn search(
     kill: &crate::follow_src::Kill,
     waited: &AtomicUsize,
 ) -> Result<Summary, String> {
-    let tool = (job.env.tool)()?;
     let send = |m| deliver(tx, m, cancel, waited);
-    send(Msg::Tool(tool.name()));
+    let stopped = || kill.is_closed() || cancel.load(Ordering::Relaxed);
     let mut sum = Summary::default();
     let mut seen = Seen::default();
+    if let Some(ask) = &job.env.everything {
+        match ask_everything(job, ask, &send, &stopped, &mut seen, &mut sum) {
+            Ok(()) => return Ok(sum),
+            Err(No::Stopped) => {
+                sum.cancelled = true;
+                return Ok(sum);
+            }
+            Err(No::Away) => {}
+            Err(No::Silent) => sum.everything_silent = true,
+        }
+    }
+    let silent = sum.everything_silent;
+    let said = ask_system(job, &send, kill, &stopped, seen, sum);
+    said.map_err(|why| match silent {
+        true => crate::tr!(
+            "Everything은 답하지 못함 · {why}",
+            "Everything could not answer · {why}"
+        ),
+        false => why,
+    })
+}
+
+/// Ask Everything, part by part. What is found counts in `sum` also when the
+/// answer breaks off.
+fn ask_everything(
+    job: &Job,
+    ask: &everything::Ask,
+    send: &dyn Fn(Msg) -> bool,
+    stopped: &dyn Fn() -> bool,
+    seen: &mut Seen,
+    sum: &mut Summary,
+) -> Result<(), No> {
+    let text = everything::question(&job.name.globs());
+    if text.is_empty() {
+        send(Msg::Tool("Everything"));
+        return Ok(());
+    }
+    let mut from = 0;
+    loop {
+        let page = ask(&text, from, everything::PAGE, stopped).map_err(|no| match no {
+            // it was there a moment ago
+            No::Away if from > 0 => No::Silent,
+            no => no,
+        })?;
+        if from == 0 {
+            // (without the rights for a drive it runs, and knows nothing)
+            if page.total == 0 && ask("\"*\"", 0, 0, stopped)?.total == 0 {
+                return Err(No::Silent);
+            }
+            send(Msg::Tool("Everything"));
+        }
+        for path in page.paths {
+            if stopped() {
+                return Err(No::Stopped);
+            }
+            let Some(hit) = wanted(job, path, seen, sum) else {
+                continue;
+            };
+            if sum.found == job.most {
+                sum.capped = true;
+            } else if send(Msg::Hit(hit)) {
+                sum.found += 1;
+            } else {
+                return Err(No::Stopped);
+            }
+            if sum.capped {
+                break;
+            }
+        }
+        from = from.saturating_add(page.count);
+        let last = page.count == 0 || from >= page.total;
+        if page.count > everything::AGAIN {
+            from -= everything::AGAIN;
+        }
+        if sum.capped || last {
+            // (network drives are not in it unless somebody adds them)
+            sum.indexed_only = true;
+            return Ok(());
+        }
+    }
+}
+
+/// Ask the index of the system, for what is not `seen` yet.
+fn ask_system(
+    job: &Job,
+    send: &dyn Fn(Msg) -> bool,
+    kill: &crate::follow_src::Kill,
+    stopped: &dyn Fn() -> bool,
+    mut seen: Seen,
+    mut sum: Summary,
+) -> Result<Summary, String> {
+    let tool = (job.env.tool)()?;
+    send(Msg::Tool(tool.name()));
     let mut answers = 0usize;
     let mut complaint = None;
-    let stopped = || kill.is_closed() || cancel.load(Ordering::Relaxed);
     'ask: for argv in commands(&tool, &job.name) {
         if stopped() {
             break;
@@ -527,8 +634,8 @@ fn first_line(from: impl Read) -> Option<String> {
 fn why_not_windows(said: Option<&str>) -> String {
     match said.and_then(|s| s.strip_prefix(OURS)) {
         Some("off") => t(
-            "Windows Search 서비스가 꺼져 있음 (services.msc의 Windows Search)",
-            "The Windows Search service does not run (see services.msc)",
+            "Windows Search 서비스가 꺼져 있음 (services.msc에서 켜거나 Everything을 켜 둠)",
+            "The Windows Search service does not run (see services.msc, or run Everything)",
         )
         .into(),
         Some(why) if !why.is_empty() => format!("Windows Search: {why}"),
@@ -775,13 +882,32 @@ mod tests {
         at != temp && at.starts_with(temp) && (Env::system().marked)(folder)
     }
 
+    type Heard = (Vec<Hit>, Result<Summary, String>, Arc<FakeCmd>);
+
     /// What the page hears of a search with these answers of the index.
     fn heard(
         tool: Tool,
         text: &str,
         hidden: bool,
         answer: impl Fn(&[String]) -> CmdOutput + Send + Sync + 'static,
-    ) -> (Vec<Hit>, Result<Summary, String>, Arc<FakeCmd>) {
+    ) -> Heard {
+        let (hits, end, cmd, _) = heard_with(None, tool, text, hidden, answer);
+        (hits, end, cmd)
+    }
+
+    /// The same with Everything there, and what the title named in turn.
+    fn heard_with(
+        everything: Option<everything::Ask>,
+        tool: Tool,
+        text: &str,
+        hidden: bool,
+        answer: impl Fn(&[String]) -> CmdOutput + Send + Sync + 'static,
+    ) -> (
+        Vec<Hit>,
+        Result<Summary, String>,
+        Arc<FakeCmd>,
+        Vec<&'static str>,
+    ) {
         let cmd = FakeCmd::new(answer);
         let job = Job {
             env: Env {
@@ -789,6 +915,7 @@ mod tests {
                 cmd: Arc::<FakeCmd>::clone(&cmd),
                 databases: Vec::new(),
                 marked: marked_here,
+                everything,
             },
             name: Matcher::new(text),
             hidden,
@@ -798,17 +925,17 @@ mod tests {
         let (cancel, kill) = (AtomicBool::new(false), Kill::default());
         run(&job, &tx, &cancel, &kill, &AtomicUsize::new(0), ());
         drop(tx);
-        let mut hits = Vec::new();
+        let (mut hits, mut tools) = (Vec::new(), Vec::new());
         let mut end = None;
         for msg in rx {
             match msg {
                 Msg::Hit(h) => hits.push(h),
                 Msg::Done(s) => end = Some(Ok(s)),
                 Msg::Failed(e) => end = Some(Err(e)),
-                Msg::Tool(_) => {}
+                Msg::Tool(t) => tools.push(t),
             }
         }
-        (hits, end.expect("no end"), cmd)
+        (hits, end.expect("no end"), cmd, tools)
     }
 
     fn locate() -> Tool {
@@ -925,6 +1052,263 @@ mod tests {
         }
     }
 
+    use crate::everything::Page;
+
+    /// Everything with `names` in its index, `at_once` in one answer, and all
+    /// it was asked. After `until` answers it says no more.
+    fn knows(names: Vec<PathBuf>, at_once: usize, until: usize) -> (everything::Ask, Asked) {
+        let log = Asked::default();
+        let asked = Arc::clone(&log);
+        let ask = move |text: &str, from: u32, most: u32, _: &dyn Fn() -> bool| {
+            let mut asked = asked.lock().unwrap();
+            asked.push((text.to_string(), from));
+            if asked.len() > until {
+                return Err(No::Silent);
+            }
+            let most = at_once.min(most as usize);
+            let paths: Vec<_> = (names.iter().skip(from as usize).take(most).cloned()).collect();
+            Ok(Page {
+                total: names.len() as u32,
+                count: paths.len() as u32,
+                paths,
+            })
+        };
+        (Arc::new(ask), log)
+    }
+
+    type Asked = Arc<std::sync::Mutex<Vec<(String, u32)>>>;
+
+    fn windows_search() -> Tool {
+        Tool::WindowsSearch("ps.exe".into())
+    }
+
+    #[test]
+    fn everything_is_asked_before_the_index_of_windows() {
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(at.join(".x")).unwrap();
+        for f in ["ab 1", "ab 2", ".x/ab 3", "other"] {
+            std::fs::write(at.join(f), "").unwrap();
+        }
+        // in parts, with one that is gone, one no pattern names, and a drive
+        let names = ["ab 1", "gone ab", "other", ".x/ab 3", "ab 2"].map(|f| at.join(f));
+        let names: Vec<PathBuf> = names.into_iter().chain(["C:".into()]).collect();
+        let (ask, asked) = knows(names, 2, usize::MAX);
+        let (hits, end, cmd, tools) =
+            heard_with(Some(ask), windows_search(), "ab", false, |_| fail(1, ""));
+        let shown: Vec<_> = hits.iter().map(|h| h.rel.clone()).collect();
+        assert_eq!(shown, [at.join("ab 1"), at.join("ab 2")]);
+        let sum = end.unwrap();
+        assert_eq!((sum.found, sum.hidden, sum.capped), (2, 1, false));
+        assert!(sum.indexed_only && !sum.everything_silent);
+        assert_eq!(tools, ["Everything"]);
+        assert!(cmd.log.lock().unwrap().is_empty(), "no other index");
+        let all = [0, 2, 4].map(|n| ("\"*ab*\"".to_string(), n));
+        assert_eq!(*asked.lock().unwrap(), all);
+    }
+
+    /// It does not run, is loading, or knows no file at all (without the
+    /// rights for a drive): the index of the system answers, and that is told.
+    #[test]
+    fn the_index_of_the_system_answers_when_everything_does_not() {
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(at.join("ab"), "").unwrap();
+        std::fs::write(at.join("ab 2"), "").unwrap();
+        // (the answers of `locate` are paths of any computer)
+        let said = records(&[at.join("ab"), at.join("ab 2")]);
+        let no = |why: No| -> everything::Ask { Arc::new(move |_, _, _, _| Err(why)) };
+        let (empty, _) = knows(Vec::new(), 9, 9);
+        // (it knows of three names, and ends after the first)
+        let (half, _) = knows(vec![at.join("ab"); 3], 1, 1);
+        // (and here it is closed after the first)
+        let (one, _) = knows(vec![at.join("ab"); 3], 1, 9);
+        let closed: everything::Ask = Arc::new(move |t, from, n, stop| match from {
+            0 => one(t, from, n, stop),
+            _ => Err(No::Away),
+        });
+        for (ask, silent, before) in [
+            (closed, true, 1),
+            (no(No::Away), false, 0),
+            (no(No::Silent), true, 0),
+            (empty, true, 0),
+            (half, true, 1),
+        ] {
+            let all = said.clone();
+            let (hits, end, _, tools) =
+                heard_with(Some(ask), locate(), "ab", true, move |_| ok(&all));
+            let sum = end.unwrap();
+            assert_eq!((hits.len(), sum.found), (2, 2), "each once");
+            assert_eq!(sum.everything_silent, silent);
+            assert_eq!(tools.len(), 1 + before, "{tools:?}");
+            assert_eq!(tools.last(), Some(&"plocate"));
+        }
+        // and when that one does not answer either
+        let off = |_: &[String]| fail(1, "hdir:off");
+        let (_, end, _, _) = heard_with(Some(no(No::Silent)), windows_search(), "a", true, off);
+        let why = end.unwrap_err();
+        assert!(why.contains("Everything은 답하지 못함"), "{why}");
+        assert!(why.contains("서비스가 꺼져 있음"), "{why}");
+        let (_, end, _, _) = heard_with(Some(no(No::Away)), windows_search(), "a", true, off);
+        let why = end.unwrap_err();
+        assert!(
+            !why.contains("답하지 못함") && why.contains("Everything을 켜"),
+            "{why}"
+        );
+    }
+
+    /// Between two parts files come and go, and the places in the list move.
+    #[test]
+    fn a_name_is_not_missed_when_the_list_gets_shorter() {
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        let page = everything::PAGE as usize;
+        let mut names: Vec<_> = (0..page + 50).map(|n| at.join(format!("x{n}"))).collect();
+        let kept = names[page + 2].clone();
+        // (in the end of the first part, which is asked for again)
+        let twice = names[page - 20].clone();
+        std::fs::write(&kept, "").unwrap();
+        std::fs::write(&twice, "").unwrap();
+        let (before, _) = knows(names.clone(), page, 9);
+        names.drain(..5);
+        let (after, asked) = knows(names, page, 9);
+        let ask: everything::Ask = Arc::new(move |t, from, n, stop| match from {
+            0 => before(t, from, n, stop),
+            _ => after(t, from, n, stop),
+        });
+        let (hits, end, ..) = heard_with(Some(ask), locate(), "x", true, |_| fail(1, ""));
+        assert_eq!(
+            hits.iter().map(|h| &h.rel).collect::<Vec<_>>(),
+            [&twice, &kept]
+        );
+        assert_eq!(end.unwrap().found, 2);
+        let asked: Vec<u32> = asked.lock().unwrap().iter().map(|a| a.1).collect();
+        assert_eq!(asked, [everything::PAGE - everything::AGAIN], "and it ends");
+    }
+
+    #[test]
+    fn what_no_name_can_have_is_not_asked() {
+        let ask: everything::Ask = Arc::new(|_, _, _, _| panic!("asked"));
+        let none = |_: &[String]| fail(1, "");
+        let (hits, end, _, tools) = heard_with(Some(ask), locate(), "//", true, none);
+        assert_eq!((hits.len(), end.unwrap().found), (0, 0));
+        assert_eq!(tools, ["Everything"]);
+    }
+
+    #[test]
+    fn a_full_page_or_a_closed_one_asks_everything_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        let names: Vec<_> = (0..6).map(|n| at.join(format!("x{n}"))).collect();
+        names.iter().for_each(|n| std::fs::write(n, "").unwrap());
+        for closed in [false, true] {
+            let kill = Arc::new(Kill::default());
+            let (ask, asked) = knows(names.clone(), 2, 9);
+            let k = Arc::clone(&kill);
+            let ask: everything::Ask = Arc::new(move |t, from, n, stop| {
+                if closed && from == 2 {
+                    k.close();
+                    assert!(stop(), "it is told of the end");
+                    return Err(No::Stopped);
+                }
+                ask(t, from, n, stop)
+            });
+            let job = Job {
+                env: Env {
+                    tool: Arc::new(|| panic!("no other index is asked")),
+                    cmd: FakeCmd::new(|_| ok("")),
+                    databases: Vec::new(),
+                    marked: marked_here,
+                    everything: Some(ask),
+                },
+                name: Matcher::new("x"),
+                hidden: true,
+                most: 3,
+            };
+            let (tx, rx) = mpsc::sync_channel(16);
+            let cancel = AtomicBool::new(false);
+            run(&job, &tx, &cancel, &kill, &AtomicUsize::new(0), ());
+            drop(tx);
+            let mut all: Vec<Msg> = rx.iter().collect();
+            let Some(Msg::Done(sum)) = all.pop() else {
+                panic!("not ended")
+            };
+            assert_eq!((sum.capped, sum.cancelled), (!closed, closed));
+            assert_eq!(
+                all.len(),
+                1 + if closed { 2 } else { 3 },
+                "a title and hits"
+            );
+            assert_eq!(asked.lock().unwrap().len(), if closed { 1 } else { 2 });
+        }
+    }
+
+    /// By hand, with an Everything that `scripts/everything_trial.ps1` starts
+    /// and that knows only the folder in `HDIR_EVERYTHING_DIR`: it finds what
+    /// a look into that folder does.
+    #[cfg(windows)]
+    #[ignore = "needs an Everything started for it"]
+    #[test]
+    fn a_real_everything_finds_what_is_there() {
+        let dir = PathBuf::from(std::env::var_os("HDIR_EVERYTHING_DIR").expect("the folder"));
+        let there = std::fs::read_dir(&dir).unwrap();
+        let there: Vec<_> = there.map(|e| e.unwrap().path()).collect();
+        // (it has just been started)
+        let began = std::time::Instant::now();
+        let knows = || everything::ask("\"*\"", 0, 0, &|| false).map_or(0, |p| p.total as usize);
+        while knows() <= there.len() {
+            assert!(began.elapsed() < Duration::from_secs(60), "{}", knows());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(there.len() > 20, "the files of the script");
+        let asked = "a b;it's;50% off;a(1);a[1];x;é;straße;STRAẞE;-dash;!bang;.dot;#1;&amp;\
+                     =;regexx;가;가나;οδος;ΟΔΟΣ;привет;ist;İst;→📁b;quot;{;+;^;$;@;`;AbC;*.txt;\
+                     a?b.txt;\u{201c}q;,;folder/;*f*/;nothing like it;|;\";%TEMP%;ext:txt";
+        for typed in asked.split(';').chain(["a b;*x.txt", "é*;ä*", "c:\\a"]) {
+            let name = Matcher::new(typed);
+            if !names_something(&name) {
+                println!("{typed:?}: not asked");
+                continue;
+            }
+            let job = Job {
+                env: Env {
+                    tool: Arc::new(|| Err("Everything was not enough".into())),
+                    cmd: FakeCmd::new(|_| fail(1, "")),
+                    databases: Vec::new(),
+                    marked: |_| false,
+                    everything: Some(Arc::new(everything::ask)),
+                },
+                name: Matcher::new(typed),
+                hidden: true,
+                most: MAX_RESULTS,
+            };
+            let (tx, rx) = mpsc::sync_channel(MAX_RESULTS + 8);
+            let (cancel, kill) = (AtomicBool::new(false), Kill::default());
+            let began = std::time::Instant::now();
+            run(&job, &tx, &cancel, &kill, &AtomicUsize::new(0), ());
+            let took = began.elapsed();
+            drop(tx);
+            let mut hits = HashSet::new();
+            for msg in rx {
+                match msg {
+                    Msg::Hit(h) => drop(hits.insert(h.rel)),
+                    Msg::Failed(why) => panic!("{typed}: {why}"),
+                    Msg::Done(sum) => assert!(!sum.everything_silent, "{typed}"),
+                    Msg::Tool(t) => assert_eq!(t, "Everything"),
+                }
+            }
+            // (the folder itself is in the index too)
+            hits.retain(|h| h.parent() == Some(&dir));
+            let fits = |p: &&PathBuf| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                name.filters(&n, p.is_dir())
+            };
+            let want: HashSet<_> = there.iter().filter(fits).cloned().collect();
+            println!("{typed:?}: {} in {took:?}", want.len());
+            assert_eq!(hits, want, "{typed}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn what_windows_marks_hidden_is_counted_and_not_shown() {
@@ -979,6 +1363,7 @@ mod tests {
                     cmd,
                     databases: Vec::new(),
                     marked: marked_here,
+                    everything: None,
                 },
                 name: Matcher::new("x;y"),
                 hidden: true,
