@@ -1369,20 +1369,26 @@ pub enum ColorMode {
 }
 
 /// Resolve top-level `color = "auto" | "truecolor" | "256"` (also accepts
-/// unquoted integer `256`).
+/// unquoted integer `256` and empty string `""` as `auto`).
 pub fn resolve_color(value: Option<&toml::Value>) -> Result<ColorMode, String> {
     match value {
         None => Ok(ColorMode::Auto),
         Some(toml::Value::Integer(256)) => Ok(ColorMode::Color256),
         Some(toml::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(ColorMode::Auto),
+            "" | "auto" => Ok(ColorMode::Auto),
             "truecolor" => Ok(ColorMode::Truecolor),
             "256" => Ok(ColorMode::Color256),
-            other => Err(crate::tr!(
-                "config: 알 수 없는 color 값 {:?} (\"auto\", \"truecolor\", \"256\" 중 하나), 기본값(\"auto\") 사용",
-                "config: unknown color {:?} (expected \"auto\", \"truecolor\" or \"256\"), using the default (\"auto\")",
-                other
-            )),
+            other => {
+                let mut shown: String = other.chars().take(32).collect();
+                if other.chars().count() > 32 {
+                    shown.push('…');
+                }
+                Err(crate::tr!(
+                    "config: 알 수 없는 color 값 {:?} (\"auto\", \"truecolor\", \"256\" 중 하나), 기본값(\"auto\") 사용",
+                    "config: unknown color {:?} (expected \"auto\", \"truecolor\" or \"256\"), using the default (\"auto\")",
+                    shown
+                ))
+            }
         },
         Some(_) => Err(crate::tr!(
             "config: color는 \"auto\", \"truecolor\", \"256\" 중 하나여야 함, 기본값(\"auto\") 사용",

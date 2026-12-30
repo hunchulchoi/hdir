@@ -188,6 +188,16 @@ fn a_value_written_another_way_is_shown_as_what_it_means() {
     let state = tc.state(Key::top("color")).unwrap();
     assert_eq!(state.value, Some(text("truecolor")));
     assert!(matches!(state.from, Origin::File(_)));
+
+    let empty_color = Report::of("color = \"\"\n", Vec::new()).unwrap();
+    let state = empty_color.state(Key::top("color")).unwrap();
+    assert_eq!(state.value, Some(text("auto")));
+    assert!(matches!(state.from, Origin::File(_)));
+
+    let bad_color = Report::of("color = \"16\"\n", Vec::new()).unwrap();
+    let state = bad_color.state(Key::top("color")).unwrap();
+    assert_eq!(state.value, Some(text("auto")));
+    assert!(matches!(state.from, Origin::Wrong(1, _)));
 }
 
 #[test]

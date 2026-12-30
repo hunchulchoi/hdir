@@ -228,6 +228,8 @@ fn color_setting_auto_truecolor_and_256_against_both_environments() {
         ("", None, false, idx_bg),
         ("color = \"auto\"\n", Some("truecolor"), true, rgb_bg),
         ("color = \"auto\"\n", None, false, idx_bg),
+        ("color = \"\"\n", Some("truecolor"), true, rgb_bg),
+        ("color = \"\"\n", None, false, idx_bg),
         // explicit truecolor wins even without COLORTERM (SSH case)
         ("color = \"truecolor\"\n", None, true, rgb_bg),
         ("color = \" TRUECOLOR \"\n", None, true, rgb_bg),
@@ -251,8 +253,15 @@ fn color_setting_auto_truecolor_and_256_against_both_environments() {
         assert_eq!(app.theme.bg, want_bg, "{cfg_line:?} env={env:?}");
     }
 
-    // Windows default is truecolor when COLORTERM is unset; color = "256" overrides it.
+    // Windows default is truecolor when COLORTERM is unset; without a color line
+    // it gives truecolor, and color = "256" overrides it.
     let win_env = crate::config::colorterm_value(None, true);
+    let dir_default = config_with_aubergine("[theme]\nclassic = \"AubergineTest\"\n");
+    let (_t, mut app_default) = fixture();
+    app_default.configure(Some(dir_default.path().to_path_buf()), win_env.as_deref());
+    assert!(app_default.truecolor);
+    assert_eq!(app_default.theme.bg, rgb_bg);
+
     let dir = config_with_aubergine("color = \"256\"\n[theme]\nclassic = \"AubergineTest\"\n");
     let (_t, mut app) = fixture();
     app.configure(Some(dir.path().to_path_buf()), win_env.as_deref());
@@ -262,7 +271,15 @@ fn color_setting_auto_truecolor_and_256_against_both_environments() {
 
 #[test]
 fn color_setting_unknown_values_warn_and_fall_back_to_auto() {
-    for bad in ["color = \"16\"\n", "color = 16\n", "color = true\n"] {
+    for bad in [
+        "color = \"16\"\n",
+        "color = 16\n",
+        "color = -1\n",
+        "color = 1.5\n",
+        "color = true\n",
+        "color = []\n",
+        "color = {}\n",
+    ] {
         let dir = config_with_aubergine(&format!("{bad}[theme]\nclassic = \"AubergineTest\"\n"));
         let (_t, mut app) = fixture();
         app.configure(Some(dir.path().to_path_buf()), Some("truecolor"));
@@ -276,6 +293,76 @@ fn color_setting_unknown_values_warn_and_fall_back_to_auto() {
         );
         assert_eq!(app.theme.name, "AubergineTest", "rest of config still read");
     }
+
+    // Long unknown value is truncated in the warning (on a char boundary, even with Hangul).
+    let long = "가".repeat(60);
+    let err = crate::config::resolve_color(Some(&toml::Value::String(long.clone()))).unwrap_err();
+    assert!(
+        !err.contains(&long),
+        "warning must truncate long value: {err}"
+    );
+    assert!(
+        err.contains('…'),
+        "truncated warning should include ellipsis: {err}"
+    );
+}
+
+#[test]
+fn color_setting_updates_panel_shell_colorterm_and_theme_preview() {
+    use ratatui::style::Color;
+    let rgb_bg = Color::Rgb(0x30, 0x0a, 0x24);
+    let idx_bg = theme::to_256(rgb_bg);
+
+    let dir =
+        config_with_aubergine("color = \"truecolor\"\n[theme]\nclassic = \"AubergineTest\"\n");
+    let (_t, mut app) = fixture();
+    app.configure(Some(dir.path().to_path_buf()), None);
+    assert!(app.truecolor);
+    let (set, remove) =
+        crate::shellpane::pty::shell_env(std::iter::empty::<std::ffi::OsString>(), app.truecolor);
+    assert!(
+        set.iter()
+            .any(|(k, v)| k == "COLORTERM" && v == "truecolor"),
+        "panel shell should receive COLORTERM=truecolor: {set:?}"
+    );
+    assert!(!remove.iter().any(|k| k == "COLORTERM"));
+
+    // Switch to "256": panel shell drops COLORTERM and theme-menu preview maps to 256.
+    std::fs::write(
+        crate::config::config_file(dir.path()),
+        "color = \"256\"\n[theme]\nclassic = \"mdir\"\n",
+    )
+    .unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert!(!app.truecolor);
+    let (set, remove) =
+        crate::shellpane::pty::shell_env(std::iter::empty::<std::ffi::OsString>(), app.truecolor);
+    assert!(!set.iter().any(|(k, _)| k == "COLORTERM"));
+    assert!(
+        remove.iter().any(|k| k == "COLORTERM"),
+        "panel shell should remove COLORTERM under 256: {remove:?}"
+    );
+    app.preview_theme("AubergineTest");
+    assert_eq!(app.theme.bg, idx_bg);
+
+    // Switch back to "truecolor": panel shell gets COLORTERM=truecolor again and preview is RGB.
+    std::fs::write(
+        crate::config::config_file(dir.path()),
+        "color = \"truecolor\"\n[theme]\nclassic = \"mdir\"\n",
+    )
+    .unwrap();
+    app.reload_config();
+    settle_task(&mut app);
+    assert!(app.truecolor);
+    let (set, _) =
+        crate::shellpane::pty::shell_env(std::iter::empty::<std::ffi::OsString>(), app.truecolor);
+    assert!(
+        set.iter()
+            .any(|(k, v)| k == "COLORTERM" && v == "truecolor")
+    );
+    app.preview_theme("AubergineTest");
+    assert_eq!(app.theme.bg, rgb_bg);
 }
 
 #[test]
