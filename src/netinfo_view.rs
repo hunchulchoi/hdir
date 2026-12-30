@@ -101,6 +101,13 @@ impl NetPane {
         self.loading = true;
     }
 
+    /// The collection that runs is not waited for any more; the next
+    /// [`refresh`](Self::refresh) starts another.
+    pub fn forget(&mut self) {
+        self.rx = None;
+        self.loading = false;
+    }
+
     /// Take what the worker sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
         let Some(rx) = &self.rx else { return false };

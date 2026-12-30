@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,18 +72,33 @@ fn run(
     closed: &AtomicBool,
     limit: Duration,
 ) -> Result<CmdOutput, String> {
+    // stopped before it began: no login for nothing
+    if closed.load(Ordering::SeqCst) {
+        return Err(crate::session::cancelled_msg().into());
+    }
     let stream = (session.windows_stream(&encoded(script))).map_err(|e| e.message())?;
     let out = crate::monitor_remote::collect(stream, closed, limit, OUTPUT_CAP, 0)?;
     match out.code {
         Some(0) => Ok(out),
         Some(255) => Err(crate::session::disconnected_msg().into()),
-        // (what it wrote is in an encoding of its own)
-        code => Err(crate::tr!(
-            "서버에서 PowerShell을 실행하지 못함 (종료 코드 {})",
-            "PowerShell did not run on the server (exit code {})",
-            code.unwrap_or(-1)
-        )),
+        code => Err(crate::monitor_windows::not_run(code)),
     }
+}
+
+/// [`run`] for a script that only reads.
+pub(crate) fn look(
+    session: &Arc<RemoteSession>,
+    script: &str,
+    closed: &AtomicBool,
+) -> Result<CmdOutput, String> {
+    let begun = Instant::now();
+    run(session, script, closed, LIST_TIMEOUT).map_err(|why| {
+        // (it says that something may have been done)
+        match begun.elapsed() < LIST_TIMEOUT {
+            true => why,
+            false => crate::session::timeout_msg().into(),
+        }
+    })
 }
 
 // ------------------------------------------------------------------ lists
@@ -184,14 +199,7 @@ fn source(
         let alive = Arc::clone(&readers);
         std::thread::spawn(move || {
             let _alive = alive;
-            let begun = Instant::now();
-            let got = run(&session, PORTS, &closed, LIST_TIMEOUT).map_err(|why| {
-                // (it says that something may have been done)
-                match begun.elapsed() < LIST_TIMEOUT {
-                    true => why,
-                    false => crate::session::timeout_msg().into(),
-                }
-            });
+            let got = look(&session, PORTS, &closed);
             let snap = match got.and_then(|out| parse_list(&out.stdout)) {
                 Ok((netstat, new)) => {
                     let snap = rows(&netstat, &new);

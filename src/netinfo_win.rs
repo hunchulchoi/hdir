@@ -7,9 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    GetBestRoute2, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
-    IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
+    GetBestRoute2, GetIfTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IF_TABLE2,
+    MIB_IPFORWARD_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
@@ -17,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use crate::monitor::Counters;
-use crate::netinfo::{Adapter, Addr, Iface, Info, Kind, WayOut, assemble, mac_text};
+use crate::netinfo::{Adapter, Addr, Iface, Info, WayOut, assemble, mac_text, windows_kind};
 
 /// How often the buffer is made bigger when the adapters grew meanwhile.
 const TRIES: usize = 5;
@@ -127,18 +126,10 @@ unsafe fn adapters(mut p: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
         let a = unsafe { &*p };
         // SAFETY: the name is null or ends with a zero inside the buffer.
         let name = unsafe { wide(a.FriendlyName) };
-        let kind = match a.IfType {
-            IF_TYPE_ETHERNET_CSMACD => Kind::Ethernet,
-            IF_TYPE_IEEE80211 => Kind::Wifi,
-            IF_TYPE_SOFTWARE_LOOPBACK => Kind::Loopback,
-            IF_TYPE_TUNNEL | IF_TYPE_PPP => Kind::Tunnel,
-            IF_TYPE_PROP_VIRTUAL => Kind::Virtual,
-            _ => Kind::Other,
-        };
         let mac_len = (a.PhysicalAddressLength as usize).min(a.PhysicalAddress.len());
         let mut iface = Iface {
             name,
-            kind,
+            kind: windows_kind(a.IfType),
             up: a.OperStatus == IfOperStatusUp,
             mtu: (a.Mtu != u32::MAX).then_some(a.Mtu),
             mac: mac_text(&a.PhysicalAddress[..mac_len]),
@@ -274,6 +265,7 @@ fn totals(info: &mut Info) {
 mod tests {
     use super::*;
     use crate::monitor::Sampler;
+    use crate::netinfo::Kind;
 
     /// The call run for real: the loopback is there with its addresses, and
     /// the names are those the monitor's samples have, by which the rates and
