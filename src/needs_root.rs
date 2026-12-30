@@ -70,6 +70,21 @@ fn what_sudo_hdir_makes_at_home_is_the_users() {
     }
 }
 
+/// A second name of a file of root's, put where hdir locks: it stays root's.
+#[test]
+#[ignore = "needs root or fakeroot: see needs_root.rs"]
+fn a_lock_file_that_is_another_file_of_root_is_not_given_away() {
+    let (t, home) = home();
+    let cache = home.join(".cache/hdir");
+    crate::config::make_cache_dir(&cache).unwrap();
+    let of_root = t.path().join("of root");
+    fs::write(&of_root, "").unwrap();
+    fs::hard_link(&of_root, cache.join("space-notice.lock")).unwrap();
+    crate::space::told(&cache.join("space-notice"), 1);
+    assert_eq!(of(&of_root).0, 0);
+    assert_eq!(of(&cache.join("space-notice")), USER);
+}
+
 /// Root made the link, but the user can put it anywhere in the folder.
 #[test]
 #[ignore = "needs root or fakeroot: see needs_root.rs"]

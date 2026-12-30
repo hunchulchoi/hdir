@@ -337,7 +337,7 @@ impl App {
         } else if key == ONE_PANEL {
             self.panel_count = Default::default();
         } else if key.table == Some("space_notice") {
-            self.space_as_set();
+            self.space_as_set(key.name);
         }
     }
 

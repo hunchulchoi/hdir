@@ -165,7 +165,10 @@ impl App {
                         s.downloads = report.downloads;
                         s.unopened = report.unopened;
                         s.step = match report.found {
-                            Some(found) => Step::Wanted(Seen { found, at: mono }),
+                            Some(found) => Step::Wanted(Seen {
+                                found,
+                                at: look.since,
+                            }),
                             None => {
                                 s.why = Why::Due;
                                 Step::No
@@ -377,11 +380,11 @@ impl App {
         }
     }
 
-    /// Something of `[space_notice]` was picked in the settings: the file
-    /// says what counts.
-    pub(super) fn space_as_set(&mut self) {
+    /// `key` of `[space_notice]` was picked in the settings: for what it is
+    /// about, the file says what counts.
+    pub(super) fn space_as_set(&mut self, key: &str) {
         if let Some(s) = self.space.as_mut() {
-            s.never.clear();
+            s.never.retain(|what| !key.starts_with(what.key()));
         }
     }
 

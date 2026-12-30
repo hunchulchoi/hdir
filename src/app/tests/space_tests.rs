@@ -304,8 +304,12 @@ fn a_config_that_cannot_be_written_is_told_and_it_is_off_for_this_run() {
     after(&mut t, 5);
     assert!(!t.app.settings.space.downloads);
     assert_eq!((looks(&t), window(&t.app)), (1, None));
-    // until it is picked in the settings
-    t.app.space_as_set();
+    // until it is picked in the settings; another row is not it
+    t.app.space_as_set("trash_gb");
+    t.app.reload_config();
+    settle(&mut t.app);
+    assert!(!t.app.settings.space.downloads);
+    t.app.space_as_set("downloads_gb");
     t.app.reload_config();
     settle(&mut t.app);
     assert!(t.app.settings.space.downloads);

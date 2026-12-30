@@ -289,9 +289,13 @@ fn trash_folders(home: Option<PathBuf>, disks: &[PathBuf], uid: u32) -> Vec<Path
         [sticky.then(|| shared.join(uid.to_string())), Some(own)]
     });
     let mut seen = std::collections::HashSet::new();
-    (home.into_iter().chain(on_disks.flatten()))
+    // (the one at home may be a link to where there is room)
+    let home = home.and_then(|f| Some((f.metadata().ok().filter(|m| m.is_dir())?, f)));
+    let on_disks = on_disks.flatten().filter_map(|f| Some((real(&f)?, f)));
+    (home.into_iter().chain(on_disks))
         // (a disk may be mounted twice)
-        .filter(|f| real(f).is_some_and(|m| seen.insert((m.dev(), m.ino()))))
+        .filter(|(m, _)| seen.insert((m.dev(), m.ino())))
+        .map(|(_, f)| f)
         .collect()
 }
 

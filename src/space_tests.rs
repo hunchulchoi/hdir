@@ -322,6 +322,9 @@ fn the_trash_folders_are_those_of_the_home_and_of_each_disk() {
     let got = trash_folders(Some(at("home")), &disks, 7);
     assert_eq!(got, ["home", "a/.Trash/7", "a/.Trash-7"].map(at));
     assert!(trash_folders(Some(at("none")), &[], 7).is_empty());
+    // the person may have put their own elsewhere
+    std::os::unix::fs::symlink(at("c"), at("moved")).unwrap();
+    assert_eq!(trash_folders(Some(at("moved")), &[], 7), [at("moved")]);
     assert!(!at("c/.Trash-7").exists());
 }
 

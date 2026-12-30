@@ -888,7 +888,7 @@ pub(crate) fn alone<T>(path: &Path, work: impl FnOnce() -> T) -> T {
         // (made by root in the folder of the user, it is the user's)
         let folder = path.parent().and_then(|d| crate::config::real_dir(d).ok());
         if let Some(folder) = folder {
-            crate::platform::Heir::of(&folder).give(file);
+            crate::platform::Heir::of(&folder).give_if_new(file);
         }
         for _ in 0..50 {
             match file.try_lock() {
