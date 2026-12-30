@@ -51,6 +51,7 @@ impl App {
             Outcome::Close => self.tool_closes(Kind::Monitor),
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Copy(value) => self.copy_value(&value),
+            Outcome::CopyQuiet(value) => self.copy_value_quiet(&value),
             Outcome::Kill { pid, name, port } => {
                 self.ask_kill(pid, &name, port);
                 if matches!(key.code, KeyCode::Char(_)) {
