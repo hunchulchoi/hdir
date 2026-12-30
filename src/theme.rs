@@ -734,6 +734,119 @@ pub fn to_256(c: Color) -> Color {
     }
 }
 
+/// Which OS a remote server runs, used to pick the default remote panel theme
+/// when neither a per-server theme nor the server's own theme is set (HDIR-546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOsThemeKey {
+    Linux,
+    Windows,
+    MacOs,
+    Bsd,
+    Other,
+}
+
+/// Configured remote theme choice for one OS slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteThemeSlot {
+    /// Explicitly keep this computer's own theme (`"same"`).
+    Same,
+    /// Use a named theme (built-in or user theme).
+    Named(String),
+}
+
+/// Per-OS default theme policy for remote panels (`[theme.remote]` or
+/// `[theme] remote = "same"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThemePolicy {
+    pub linux: RemoteThemeSlot,
+    pub windows: RemoteThemeSlot,
+    pub macos: RemoteThemeSlot,
+    pub bsd: RemoteThemeSlot,
+    pub other: RemoteThemeSlot,
+}
+
+impl Default for RemoteThemePolicy {
+    fn default() -> Self {
+        Self {
+            linux: RemoteThemeSlot::Named("night-owl".into()),
+            windows: RemoteThemeSlot::Named("mdir-blue".into()),
+            macos: RemoteThemeSlot::Named("dracula".into()),
+            bsd: RemoteThemeSlot::Named("dracula".into()),
+            other: RemoteThemeSlot::Named("dracula".into()),
+        }
+    }
+}
+
+impl RemoteThemePolicy {
+    pub fn all_same() -> Self {
+        Self {
+            linux: RemoteThemeSlot::Same,
+            windows: RemoteThemeSlot::Same,
+            macos: RemoteThemeSlot::Same,
+            bsd: RemoteThemeSlot::Same,
+            other: RemoteThemeSlot::Same,
+        }
+    }
+
+    pub fn all_named(name: String) -> Self {
+        Self {
+            linux: RemoteThemeSlot::Named(name.clone()),
+            windows: RemoteThemeSlot::Named(name.clone()),
+            macos: RemoteThemeSlot::Named(name.clone()),
+            bsd: RemoteThemeSlot::Named(name.clone()),
+            other: RemoteThemeSlot::Named(name),
+        }
+    }
+
+    pub fn for_os(&self, os: RemoteOsThemeKey) -> &RemoteThemeSlot {
+        match os {
+            RemoteOsThemeKey::Linux => &self.linux,
+            RemoteOsThemeKey::Windows => &self.windows,
+            RemoteOsThemeKey::MacOs => &self.macos,
+            RemoteOsThemeKey::Bsd => &self.bsd,
+            RemoteOsThemeKey::Other => &self.other,
+        }
+    }
+}
+
+/// Fixed distinct fallback order when the chosen OS default has the same
+/// background as this computer's theme (`mdir` first, then the next distinct).
+const REMOTE_FALLBACKS: &[&str] = &[
+    "mdir",
+    "night-owl",
+    "mdir-blue",
+    "dracula",
+    "nord",
+    "gruvbox-dark",
+    "mdir-green",
+];
+
+/// Pick the default theme for a remote panel of `os`. Compares background
+/// colours (what is drawn), not just names, so a user theme copying a
+/// built-in's background still gets a visually distinct remote theme.
+pub fn pick_remote_os_theme(
+    os: RemoteOsThemeKey,
+    policy: &RemoteThemePolicy,
+    local: &Theme,
+    user_themes: &[Theme],
+) -> Theme {
+    let RemoteThemeSlot::Named(name) = policy.for_os(os) else {
+        return local.clone();
+    };
+    let cand = resolve(name, user_themes).0;
+    if cand.bg != local.bg {
+        return cand;
+    }
+    for &fallback in REMOTE_FALLBACKS {
+        if let Some(t) = builtin(fallback)
+            && t.bg != local.bg
+        {
+            return t;
+        }
+    }
+    cand
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,5 +1518,93 @@ mod tests {
             .expect("load_user_themes hung on FIFO");
         assert!(themes.is_empty());
         assert!(warnings.len() >= 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn remote_os_theme_defaults_and_distinct_fallback_for_every_builtin() {
+        let policy = RemoteThemePolicy::default();
+        let mdir = builtin("mdir").unwrap();
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Linux, &policy, &mdir, &[]).name,
+            "night-owl"
+        );
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Windows, &policy, &mdir, &[]).name,
+            "mdir-blue"
+        );
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::MacOs, &policy, &mdir, &[]).name,
+            "dracula"
+        );
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Bsd, &policy, &mdir, &[]).name,
+            "dracula"
+        );
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Other, &policy, &mdir, &[]).name,
+            "dracula"
+        );
+
+        // When local theme equals the OS default (e.g. night-owl on Linux),
+        // it falls back to `mdir` first.
+        let night_owl = builtin("night-owl").unwrap();
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Linux, &policy, &night_owl, &[]).name,
+            "mdir"
+        );
+
+        // A user theme copying night-owl's background is detected by bg color,
+        // not by name alone, and falls back to `mdir`.
+        let mut copy_bg = night_owl.clone();
+        copy_bg.name = "my-custom-owl".into();
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Linux, &policy, &copy_bg, &[]).name,
+            "mdir"
+        );
+
+        // For EVERY built-in theme as local, every OS key produces a distinct background.
+        for name in builtin_names() {
+            let local = builtin(name).unwrap();
+            for os in [
+                RemoteOsThemeKey::Linux,
+                RemoteOsThemeKey::Windows,
+                RemoteOsThemeKey::MacOs,
+                RemoteOsThemeKey::Bsd,
+                RemoteOsThemeKey::Other,
+            ] {
+                let got = pick_remote_os_theme(os, &policy, &local, &[]);
+                assert_ne!(
+                    got.bg, local.bg,
+                    "local={name} os={os:?} got={} must have distinct bg",
+                    got.name
+                );
+            }
+        }
+
+        // `Same` explicitly keeps the local theme unchanged.
+        let same = RemoteThemePolicy::all_same();
+        assert_eq!(
+            pick_remote_os_theme(RemoteOsThemeKey::Linux, &same, &mdir, &[]).name,
+            "mdir"
+        );
+    }
+
+    #[test]
+    fn remote_default_themes_have_readable_selection_cursor_and_error_contrast() {
+        use crate::compare_view::contrast;
+        for name in ["night-owl", "mdir-blue", "dracula"] {
+            let base = builtin(name).unwrap();
+            for (tag, t) in [("rgb", base.clone()), ("256", base.to_256())] {
+                let sel = contrast(t.selected, t.bg).unwrap();
+                let cur = contrast(t.cursor_fg, t.cursor_bg).unwrap();
+                let err = contrast(t.error, t.bg).unwrap();
+                assert!(sel >= 3.0, "{name} ({tag}) selected on bg: {sel:.2}");
+                assert!(
+                    cur >= 3.0,
+                    "{name} ({tag}) cursor_fg on cursor_bg: {cur:.2}"
+                );
+                assert!(err >= 3.0, "{name} ({tag}) error on bg: {err:.2}");
+            }
+        }
     }
 }

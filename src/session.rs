@@ -1180,6 +1180,22 @@ impl RemoteSession {
         *self.acl_tidy.get_or_init(ask)
     }
 
+    /// Which OS category this remote session belongs to, for default remote
+    /// panel themes (HDIR-546).
+    pub fn os_theme_key(&self) -> crate::theme::RemoteOsThemeKey {
+        if self.sftp_windows() {
+            return crate::theme::RemoteOsThemeKey::Windows;
+        }
+        match &self.os {
+            RemoteOs::Linux => crate::theme::RemoteOsThemeKey::Linux,
+            RemoteOs::Bsd if self.mac.get().copied() == Some(true) => {
+                crate::theme::RemoteOsThemeKey::MacOs
+            }
+            RemoteOs::Bsd => crate::theme::RemoteOsThemeKey::Bsd,
+            RemoteOs::Other(_) => crate::theme::RemoteOsThemeKey::Other,
+        }
+    }
+
     /// Like [`tar_acls`](Self::tar_acls), for whether this is a Mac
     /// ([`RemoteOs::Bsd`] covers the other BSDs too).
     pub fn mac(&self, ask: impl FnOnce() -> bool) -> bool {
@@ -2111,7 +2127,8 @@ fn establish_sh(
     start_path: Option<&str>,
     uname: &[u8],
 ) -> Result<Established, String> {
-    let os = parse_uname(&String::from_utf8_lossy(uname));
+    let uname_s = String::from_utf8_lossy(uname);
+    let os = parse_uname(&uname_s);
     // `ssh -V` prints to stderr; failing to run it is not fatal (assume sftp).
     let v = cmd.run(&[OsString::from("ssh"), OsString::from("-V")]);
     let version = format!(
@@ -2126,6 +2143,9 @@ fn establish_sh(
         scp_mode_from_version(&version),
         Arc::clone(cmd),
     ));
+    if uname_s.trim() == "Darwin" {
+        let _ = session.mac.set(true);
+    }
     let out = session
         .exec(&start_path_cmd(start_path.unwrap_or("")))
         .map_err(|e| e.message())?;

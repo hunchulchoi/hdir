@@ -1732,6 +1732,16 @@ single_panel_width = 80
 [theme]
 classic = "my-blue"     # 아래 사용자 테마
 dev = "dark"
+# 원격 패널 기본 테마 (서버별 지정 테마와 서버의 config.toml 테마가 모두 없을 때 적용)
+# 한 줄로 끄기: remote = "same" (또는 모든 원격 서버에 같은 테마: remote = "nord")
+# OS별로 따로 지정하려면 [theme.remote] 표 사용 (기본: linux = "night-owl", windows = "mdir-blue", macos/bsd/other = "dracula";
+# 로컬 테마와 바탕색이 같으면 mdir 기본 테마로 자동 회피)
+# [theme.remote]
+# linux = "night-owl"
+# windows = "mdir-blue"
+# macos = "dracula"
+# bsd = "dracula"
+# other = "dracula"
 
 # 클래식 화면의 열: name ext size date time mtime perm owner link
 [columns]

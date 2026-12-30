@@ -227,12 +227,51 @@ fn the_theme_of_the_server_is_for_its_panel_unless_the_person_set_one() {
     assert_eq!(app.panel_theme(1), theirs.to_256());
     assert_ne!(theirs, theirs.to_256());
     app.truecolor = true;
-    // turned off
+    // turned off: server's own theme ignored, OS default applies (Linux -> night-owl)
     app.settings.server_config = false;
+    assert_eq!(app.panel_theme(1).name, "night-owl");
+    // `[theme] remote = "same"` keeps this computer's theme
+    app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
     assert_eq!(app.panel_theme(1).name, app.theme.name);
     press(&mut app, KeyCode::F(11));
     let open = app.menu.as_ref().unwrap();
     assert!(matches!(open.kind, MenuKind::Favorites));
+}
+
+#[test]
+fn remote_os_default_waits_for_server_home_without_flicker_and_respects_256_color() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    // Connect without starting server_home read yet
+    app.reads_server_home = false;
+    connect_prod(&mut app);
+    let sess = app.panels[1].location.session().unwrap().clone();
+    assert!(sess.server_home().is_none());
+
+    // While server_home has NOT arrived yet (reads_server_home = true, server_config = true),
+    // panel_theme must stay on local theme to avoid flickering.
+    app.reads_server_home = true;
+    app.settings.server_config = true;
+    assert_eq!(
+        app.panel_theme(1).name,
+        app.theme.name,
+        "no flicker while reading"
+    );
+
+    // Late answer arrives with no theme -> now switches to Linux OS default (night-owl)
+    sess.keep_server_home(crate::server_home::ServerHome::default());
+    let expected = crate::theme::builtin("night-owl").unwrap();
+    assert_eq!(app.panel_theme(1), expected);
+
+    // Under 256-color mode (color = "256"), remote OS default goes through to_256()
+    app.truecolor = false;
+    assert_eq!(app.panel_theme(1), expected.to_256());
+    app.truecolor = true;
+
+    // If local theme has the same background as night-owl, falls back to mdir first
+    app.theme = expected.clone();
+    assert_eq!(app.panel_theme(1).name, "mdir");
 }
 
 /// Its colours may make text unreadable: that must end at its panel.

@@ -559,9 +559,20 @@ impl App {
         self.reload_panel(idx, None);
     }
 
-    /// Theme used to draw panel `idx`: remote panels follow their server's
-    /// theme rule, or the theme hdir has on the server, everything else the
-    /// current mode's theme.
+    /// Whether a background `read_server_home` is still in flight for `session`
+    /// (so we wait before applying the OS default theme to avoid flicker).
+    fn awaiting_server_home(&self, session: &RemoteSession) -> bool {
+        self.reads_server_home
+            && self.settings.server_config
+            && !session.is_sftp()
+            && session.server_home().is_none()
+    }
+
+    /// Theme used to draw panel `idx`:
+    /// 1. per-server theme chosen by the user (`[[servers]]`),
+    /// 2. the server's own theme (`server_home`),
+    /// 3. per-OS remote default theme (once `server_home` is known to have none),
+    /// 4. this computer's current mode theme.
     pub fn panel_theme(&self, idx: usize) -> Theme {
         let t = match (self.chosen_theme(idx), self.theme_of_server(idx)) {
             (Some(name), _) if name == self.settings.config.theme.name_for(self.mode) => {
@@ -569,7 +580,20 @@ impl App {
             }
             (Some(name), _) => theme::resolve(&name, &self.settings.user_themes).0,
             (None, Some(theirs)) => theirs.clone(),
-            (None, None) => return self.theme.clone(),
+            (None, None) => {
+                let Some(session) = self.panels[idx].location.session() else {
+                    return self.theme.clone();
+                };
+                if self.awaiting_server_home(session) {
+                    return self.theme.clone();
+                }
+                theme::pick_remote_os_theme(
+                    session.os_theme_key(),
+                    &self.settings.remote_theme,
+                    &self.theme,
+                    &self.settings.user_themes,
+                )
+            }
         };
         if self.truecolor { t } else { t.to_256() }
     }
