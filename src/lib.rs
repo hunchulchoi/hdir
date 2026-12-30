@@ -172,6 +172,7 @@ pub mod portable;
 pub mod ports;
 pub mod ports_remote;
 pub mod ports_view;
+pub mod ports_windows;
 pub mod preview;
 pub mod preview_hook;
 pub mod preview_sched;
@@ -251,6 +252,7 @@ pub mod viewer;
 pub mod watch;
 pub mod wiki;
 pub mod wiki_io;
+pub mod wiki_sftp;
 pub mod wiki_view;
 pub mod zoxide;
 

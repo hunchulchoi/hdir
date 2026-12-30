@@ -3,7 +3,7 @@
 //! Two tabs (`[` / `]` or mouse click):
 //! - **Body (본문)**: full sanitized Markdown of the active or pinned page
 //!   (`m` raw toggle, `/` in-text search + `n`/`N`, vertical/horizontal scroll),
-//!   or clear diagnostics when wiki is disabled, SFTP-only, scanning (including
+//!   or clear diagnostics when wiki is disabled, scanning (including
 //!   a slow/unresponsive drive), denied, failed to read, or missing for the
 //!   current folder.
 //! - **TOC (목차)**: `WikiIndex::entries()` list with `/` live filter, `Enter`
@@ -75,7 +75,6 @@ pub enum WikiBodyState {
     Disabled {
         reason: String,
     },
-    SftpOnly,
     Denied {
         wiki_dir: PathBuf,
         reason: String,
@@ -1202,18 +1201,6 @@ impl WikiPane {
                     Line::styled(t("위키를 표시할 수 없습니다.", "Wiki is unavailable."), dim),
                     Line::styled(clean(reason), dim),
                 ];
-                frame.render_widget(Paragraph::new(lines).style(base), area);
-            }
-            WikiBodyState::SftpOnly => {
-                self.pending_width = None;
-                self.active_body = None;
-                let lines = vec![Line::styled(
-                    t(
-                        "SFTP 전용 서버(sh 없음)에서는 공용 위키를 사용할 수 없습니다.",
-                        "Shared wiki is not available on SFTP-only servers (requires sh).",
-                    ),
-                    dim,
-                )];
                 frame.render_widget(Paragraph::new(lines).style(base), area);
             }
             WikiBodyState::Denied { wiki_dir, reason } => {

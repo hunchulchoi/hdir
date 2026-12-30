@@ -130,7 +130,7 @@ enum Stage {
 pub(super) struct ShellPane {
     stage: Stage,
     /// The server it is on.
-    server: Option<Arc<RemoteSession>>,
+    pub(super) server: Option<Arc<RemoteSession>>,
     /// The program's name, for the title; that of the server for one there.
     name: String,
     /// What was started here (for a server's: `ssh`).
@@ -1355,7 +1355,7 @@ impl App {
             return;
         };
         let lead = self.settings.leader.keys.first().copied().unwrap_or('\\');
-        let theme = self.theme.clone();
+        let theme = self.shell_theme();
         let Some(p) = self.shell_pane.as_mut() else {
             return;
         };
@@ -1431,7 +1431,9 @@ impl App {
                         format!(" {shell}: {} · {keys}", p.title())
                     }
                 };
-                let style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+                let style = Style::default()
+                    .fg(self.theme.status_fg)
+                    .bg(self.theme.status_bg);
                 let text = ui::fit_width(&text, usize::from(row.width));
                 frame.render_widget(Paragraph::new(text).style(style), row);
             }

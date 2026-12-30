@@ -630,11 +630,22 @@ pub fn run_streamed_tail(
     cap: usize,
     tail: usize,
 ) -> Result<CmdOutput, String> {
-    use std::io::Read;
     if closed.load(Ordering::SeqCst) {
         return Err(crate::session::cancelled_msg().to_string());
     }
     let stream = session.follow_stream(script).map_err(|e| e.message())?;
+    collect(stream, closed, timeout, cap, tail)
+}
+
+/// Wait for the end of `stream` as [`run_streamed_tail`] does.
+pub(crate) fn collect(
+    stream: crate::session::Stream,
+    closed: &AtomicBool,
+    timeout: Duration,
+    cap: usize,
+    tail: usize,
+) -> Result<CmdOutput, String> {
+    use std::io::Read;
     // each reader hands over what it has read so far as it goes, so a
     // pipe held open after the end costs at most the grace
     let read = |mut r: Box<dyn Read + Send>, tail: usize| {

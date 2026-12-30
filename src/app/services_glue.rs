@@ -33,15 +33,16 @@ impl App {
         if self.tool_toggles(Kind::Services) {
             return;
         }
-        let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
-            Location::Remote(session) => {
+        let session = self.panels[self.active].location.session().cloned();
+        let transport: Arc<dyn Transport> = match session.as_ref() {
+            Some(session) => {
                 let cwd = self.active_panel().cwd.clone();
                 Arc::new(RemoteTransport::new(
                     Arc::clone(session),
                     crate::platform::remote_bytes(cwd.as_os_str()).into_owned(),
                 ))
             }
-            _ => self
+            None => self
                 .services_local
                 .clone()
                 .unwrap_or_else(|| Arc::new(LocalTransport::system())),
@@ -52,7 +53,7 @@ impl App {
         let scope = self.settings.services.scope;
         let pane = ServicesPane::open_counted(transport, scope, every, &self.list_readers);
         self.services = Some(pane);
-        self.tool_opened(Kind::Services);
+        self.tool_opened_for(Kind::Services, session);
     }
 
     pub(super) fn handle_services_key(&mut self, key: KeyEvent) {

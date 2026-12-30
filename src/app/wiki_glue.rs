@@ -266,6 +266,9 @@ pub(super) struct PinnedScope {
     /// `(server_name, host, port)` when `scope` is Remote, so reconnecting to
     /// the same server rebinds the pin cleanly.
     remote_id: Option<(String, String, Option<u16>)>,
+    /// Last resolved theme of a pinned remote wiki, kept as a `Theme` (not an
+    /// `Arc<RemoteSession>`) so the colour stays if the server disconnects.
+    pub(super) theme: Option<crate::theme::Theme>,
 }
 
 #[cfg(test)]
@@ -275,6 +278,7 @@ impl PinnedScope {
             scope,
             label,
             remote_id: None,
+            theme: None,
         }
     }
 }
@@ -524,7 +528,7 @@ impl App {
 
     /// Effective wiki scope of panel `idx`, or `None` when wiki is disabled
     /// globally/per-server, when viewing trash/archive/search list, or when a
-    /// remote session is disconnected or SFTP-only (no `sh`).
+    /// remote session is disconnected.
     pub(crate) fn panel_wiki_scope(
         &self,
         idx: usize,
@@ -538,14 +542,8 @@ impl App {
                 let dir = self.settings.wiki_dir.resolve(self.config_dir.as_deref())?;
                 Some((WikiScopeKey::Local(dir), None))
             }
-            Location::Remote(sess) if sess.is_alive() && !sess.is_sftp() => {
-                let dir = crate::servers::wiki_dir_for(
-                    &sess.name,
-                    &sess.target.host,
-                    sess.target.port,
-                    &self.settings.config.servers,
-                    &self.ssh_hosts,
-                )?;
+            Location::Remote(sess) if sess.is_alive() => {
+                let dir = self.wiki_dir_of(sess)?;
                 let key = WikiScopeKey::Remote {
                     session_id: sess.id,
                     server_name: sess.name.clone(),
@@ -557,6 +555,22 @@ impl App {
         }
     }
 
+    /// The wiki folder of the server `s`; `None`: its wiki is off.
+    fn wiki_dir_of(&self, s: &RemoteSession) -> Option<PathBuf> {
+        let dir = match s.sftp_windows() {
+            true => crate::servers::wiki_dir_on_windows,
+            false => crate::servers::wiki_dir_for,
+        };
+        let servers = &self.settings.config.servers;
+        dir(
+            &s.name,
+            &s.target.host,
+            s.target.port,
+            servers,
+            &self.ssh_hosts,
+        )
+    }
+
     /// Resolve a pinned remote scope against currently open panels.
     /// Matches exact `session_id` first, then falls back to a live session of
     /// the same server `(name, host, port)` (e.g. after a reconnect).
@@ -564,25 +578,13 @@ impl App {
         let WikiScopeKey::Remote { session_id, .. } = &pin.scope else {
             return PinRemoteState::NotOpen;
         };
-        let servers = &self.settings.config.servers;
-        let dir_of = |s: &RemoteSession| {
-            crate::servers::wiki_dir_for(
-                &s.name,
-                &s.target.host,
-                s.target.port,
-                servers,
-                &self.ssh_hosts,
-            )
-        };
         if let Some(sess) = self.panels.iter().find_map(|p| match &p.location {
-            Location::Remote(sess)
-                if sess.id == *session_id && sess.is_alive() && !sess.is_sftp() =>
-            {
+            Location::Remote(sess) if sess.id == *session_id && sess.is_alive() => {
                 Some(Arc::clone(sess))
             }
             _ => None,
         }) {
-            if dir_of(&sess).is_none() {
+            if self.wiki_dir_of(&sess).is_none() {
                 return PinRemoteState::Off;
             }
             return PinRemoteState::Live(pin.scope.clone(), sess);
@@ -594,14 +596,13 @@ impl App {
                     if sess.name == *name
                         && sess.target.host == *host
                         && sess.target.port == *port
-                        && sess.is_alive()
-                        && !sess.is_sftp() =>
+                        && sess.is_alive() =>
                 {
                     Some(Arc::clone(sess))
                 }
                 _ => None,
             }) {
-                let Some(dir) = dir_of(&sess) else {
+                let Some(dir) = self.wiki_dir_of(&sess) else {
                     return PinRemoteState::Off;
                 };
                 let new_scope = WikiScopeKey::Remote {
@@ -814,6 +815,17 @@ impl App {
                         changed = true;
                         continue;
                     }
+                    let outcome = match (outcome, self.wiki.scopes.get(&scope)) {
+                        // a whole index is better than less of it; one that
+                        // was cut short itself gives way to what is there now
+                        (
+                            ScanOutcome::Ready(index),
+                            Some(ScopeState::Ready { index: held, .. }),
+                        ) if index.late && !held.late && held.len() >= index.len() => {
+                            ScanOutcome::Denied(crate::session::timeout_msg().into())
+                        }
+                        (outcome, _) => outcome,
+                    };
                     match outcome {
                         ScanOutcome::Ready(index) => {
                             let list_changed = match self.wiki.scopes.get(&scope) {
@@ -1597,9 +1609,6 @@ impl App {
                     },
                 );
             }
-            Location::Remote(sess) if sess.is_sftp() => {
-                return (default_label, WikiBodyState::SftpOnly);
-            }
             Location::Remote(sess) if !sess.is_alive() => {
                 return (
                     default_label,
@@ -1715,12 +1724,48 @@ impl App {
         (default_label, body)
     }
 
+    /// Theme for the wiki window: pinned pages follow their pinned server's
+    /// live theme, falling back to the last saved `Theme` (never holding a
+    /// session) when the server is no longer live; unpinned pages follow the
+    /// active panel's scope.
+    pub(super) fn wiki_displayed_theme(&self) -> crate::theme::Theme {
+        if self
+            .wiki_win
+            .as_ref()
+            .and_then(|p| p.pinned.as_ref())
+            .is_some()
+            && let Some(pin_info) = self.wiki.pinned_scope.as_ref()
+        {
+            return match &pin_info.scope {
+                WikiScopeKey::Local(_) => self.theme.clone(),
+                WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(pin_info) {
+                    PinRemoteState::Live(_, sess) => self.theme_for_session(&sess),
+                    _ => pin_info.theme.clone().unwrap_or_else(|| self.theme.clone()),
+                },
+            };
+        }
+        match self.panels[self.active].location.session() {
+            Some(sess) => self.theme_for_session(sess),
+            None => self.theme.clone(),
+        }
+    }
+
     pub(super) fn draw_wiki(&mut self, frame: &mut Frame, area: ratatui::layout::Rect, hint: &str) {
         self.sync_wiki_toc();
         let (scope_label, body) = self.wiki_body_state();
         let now = (self.mono)();
         let focused = self.wiki_takes_keys();
-        let theme = self.theme.clone();
+        // A pinned page keeps the theme for when its server is not connected any
+        // more; not what stands in for it while the server's own is being read.
+        // (asked before the theme is made: the reading may end in between)
+        let settled = (self.wiki.pinned_scope.as_ref()).is_some_and(|pin| {
+            matches!(self.resolve_pinned_remote(pin),
+                PinRemoteState::Live(_, sess) if !self.awaiting_server_home(&sess))
+        });
+        let theme = self.tool_theme(crate::toolwin::Kind::Wiki);
+        if let Some(pin) = self.wiki.pinned_scope.as_mut().filter(|_| settled) {
+            pin.theme = Some(theme.clone());
+        }
         let wanted = if let Some(pane) = self.wiki_win.as_mut() {
             pane.scope_label = crate::dialog::clean(&scope_label);
             pane.draw(frame, area, &body, &theme, now, focused, hint);
@@ -1870,6 +1915,8 @@ impl App {
                         scope: scope.clone(),
                         label,
                         remote_id,
+                        // (drawing it finds out)
+                        theme: None,
                     });
                     let key = (scope.clone(), entry.rel_file.clone());
                     self.wiki.failed.remove(&key);
@@ -1894,6 +1941,15 @@ impl App {
                     }
                     Location::Remote(sess) => {
                         let sess = Arc::clone(sess);
+                        // (a page of a Windows server names `C:\…`)
+                        let folder = match sess.sftp_windows() {
+                            true => {
+                                let folder = folder.to_string_lossy();
+                                let at = crate::sftp_panel::typed(b"/", b"/", &folder, true);
+                                PathBuf::from(crate::platform::os_from_bytes(at))
+                            }
+                            false => folder,
+                        };
                         self.go_server_dir(&sess, folder);
                     }
                     Location::Archive(_) | Location::List(_) => {}

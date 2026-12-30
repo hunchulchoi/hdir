@@ -390,9 +390,12 @@ impl App {
             crate::spots::note(area, crate::spots::Spot::Turns);
             let pv = whole_preview.as_ref();
             ui::draw_full_preview(frame, area, pv, &self.theme, &said);
-        } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
-            pane.colours = self.settings.log_colors;
-            follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
+        } else if follow_full && self.follow.is_some() {
+            let ft = self.follow_theme();
+            if let Some(pane) = self.follow.as_mut() {
+                pane.colours = self.settings.log_colors;
+                follow_view::render(frame, frame.area(), pane, &ft, &follow_hint);
+            }
         } else if let Some(kind) = window.filter(|_| window_full) {
             self.draw_tool_window(frame, kind, &notice);
         } else if self.shell_full() {
@@ -413,21 +416,27 @@ impl App {
                 colors: (own(set.host_fg), own(set.host_bg)),
             };
             ui::draw_hosted_with_wiki(frame, &view, &top, &self.owners, wiki_marks);
-            if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
-                pane.colours = self.settings.log_colors;
-                ui::cover_side(self.mode, frame.area(), self.active);
-                follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
-                let name = pane.path.file_name().map_or_else(String::new, |n| {
-                    crate::compare_view::sanitize(&n.to_string_lossy())
-                });
-                ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
+            if let Some(rect) = follow_rect
+                && self.follow.is_some()
+            {
+                let ft = self.follow_theme();
+                if let Some(pane) = self.follow.as_mut() {
+                    pane.colours = self.settings.log_colors;
+                    ui::cover_side(self.mode, frame.area(), self.active);
+                    follow_view::render(frame, rect, pane, &ft, &follow_hint);
+                    let name = pane.path.file_name().map_or_else(String::new, |n| {
+                        crate::compare_view::sanitize(&n.to_string_lossy())
+                    });
+                    ui::draw_follow_path(frame, self.mode, self.active, &name, &ft);
+                }
             }
             if self.shell_shown() && !self.no_side() {
+                let st = self.shell_theme();
                 ui::cover_side(self.mode, frame.area(), self.active);
                 self.draw_shell(frame, frame.area(), None);
                 let label = crate::i18n::t("셸", "Shell");
                 let name = self.shell_name();
-                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
+                ui::draw_side_path(frame, self.mode, self.active, label, &name, &st);
             }
             // beside the active panel, or over the one that is shown
             if let Some(kind) = window.filter(|_| !window_full).or(self.tool_beside()) {

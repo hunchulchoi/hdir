@@ -57,9 +57,10 @@ impl App {
         if self.tool_toggles(Kind::Packages) {
             return;
         }
-        let runner: Arc<dyn Runner> = match &self.panels[self.active].location {
-            Location::Remote(session) => Arc::new(RemoteRunner::new(Arc::clone(session))),
-            _ => self
+        let session = self.panels[self.active].location.session().cloned();
+        let runner: Arc<dyn Runner> = match session.as_ref() {
+            Some(session) => Arc::new(RemoteRunner::new(Arc::clone(session))),
+            None => self
                 .packages_local
                 .clone()
                 .unwrap_or_else(|| Arc::new(LocalRunner::system())),
@@ -70,7 +71,7 @@ impl App {
         let offline = self.settings.offline;
         let pane = PackagesPane::open_set(runner, &self.list_readers, consent, offline);
         self.packages = Some(pane);
-        self.tool_opened(Kind::Packages);
+        self.tool_opened_for(Kind::Packages, session);
         // a key of the window before is no part of a paste into this one
         self.packages_last_key = None;
     }

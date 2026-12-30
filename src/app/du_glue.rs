@@ -13,9 +13,10 @@ impl App {
         self.status = None;
         self.close_tools();
         let cwd = self.active_panel().cwd.clone();
+        let session = self.active_panel().location.session().cloned();
         // a remote panel: the same pane, counted by `du` on the server
-        let pane = match self.active_panel().location.session().cloned() {
-            Some(session) => DuPane::open_remote(session, cwd),
+        let pane = match session.as_ref() {
+            Some(s) => DuPane::open_remote(Arc::clone(s), cwd),
             None => DuPane::open(cwd, self.props.count_threads.clone()),
         };
         self.du = Some(pane);

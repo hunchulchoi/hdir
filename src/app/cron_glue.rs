@@ -57,11 +57,12 @@ impl App {
         if self.tool_toggles(Kind::Cron) {
             return;
         }
-        let runner: Arc<dyn Runner> = match &self.panels[self.active].location {
-            Location::Remote(session) => Arc::new(RemoteRunner {
+        let session = self.panels[self.active].location.session().cloned();
+        let runner: Arc<dyn Runner> = match session.as_ref() {
+            Some(session) => Arc::new(RemoteRunner {
                 session: Arc::clone(session),
             }),
-            _ => self
+            None => self
                 .cron_local
                 .clone()
                 .unwrap_or_else(|| Arc::new(LocalRunner::system_one())),
@@ -70,7 +71,7 @@ impl App {
         self.close_tools();
         let pane = CronPane::open(runner, self.cron_backups.clone());
         self.cron = Some(pane);
-        self.tool_opened(Kind::Cron);
+        self.tool_opened_for(Kind::Cron, session);
     }
 
     pub(super) fn handle_cron_key(&mut self, key: KeyEvent) {

@@ -2288,6 +2288,9 @@ pub struct App {
     pub du: Option<DuPane>,
     /// The system monitor window (Alt+M).
     pub monitor: Option<MonitorPane>,
+    /// The remote session that owns the currently open tool window (HDIR-547),
+    /// kept even if the file panel later moves or loses its connection.
+    pub(super) tool_session: Option<Arc<RemoteSession>>,
     /// The tab it had last (a new pane opens on it).
     pub monitor_tab: monitor_view::Tab,
     /// The size each tool window was left in.
@@ -3092,6 +3095,7 @@ impl App {
             follow: None,
             du: None,
             monitor: None,
+            tool_session: None,
             monitor_tab: monitor_view::Tab::default(),
             tool_sizes: Default::default(),
             docker_flat: false,
