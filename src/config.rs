@@ -85,6 +85,8 @@ pub struct Config {
     pub lang: Option<String>,
     /// `auto` (default), `nerd` or `none`; see [`crate::icons`].
     pub icons: Option<String>,
+    /// `auto` (default), `truecolor` or `256` (string or integer `256`); see [`ColorMode`].
+    pub color: Option<toml::Value>,
     /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
     pub clipboard: Option<String>,
     /// Optional IDE command opened at the active panel's folder (e.g. `"code"`).
@@ -915,6 +917,8 @@ pub struct Settings {
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
     pub icons: IconMode,
+    /// The `color` setting: terminal colour depth (`auto`, `truecolor`, `256`).
+    pub color: ColorMode,
     /// The `clipboard` setting.
     pub clipboard: crate::clipboard::Mode,
     /// Configured IDE command (trimmed, non-empty).
@@ -1352,6 +1356,41 @@ pub enum ImagePreview {
     Off,
 }
 
+/// Terminal colour mode from `config.toml`'s `color` setting (HDIR-534).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    /// Follow `COLORTERM` (and Windows default truecolor).
+    #[default]
+    Auto,
+    /// Always emit 24-bit RGB colours (useful over SSH when `COLORTERM` is not forwarded).
+    Truecolor,
+    /// Map RGB colours down to the xterm-256 palette.
+    Color256,
+}
+
+/// Resolve top-level `color = "auto" | "truecolor" | "256"` (also accepts
+/// unquoted integer `256`).
+pub fn resolve_color(value: Option<&toml::Value>) -> Result<ColorMode, String> {
+    match value {
+        None => Ok(ColorMode::Auto),
+        Some(toml::Value::Integer(256)) => Ok(ColorMode::Color256),
+        Some(toml::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(ColorMode::Auto),
+            "truecolor" => Ok(ColorMode::Truecolor),
+            "256" => Ok(ColorMode::Color256),
+            other => Err(crate::tr!(
+                "config: 알 수 없는 color 값 {:?} (\"auto\", \"truecolor\", \"256\" 중 하나), 기본값(\"auto\") 사용",
+                "config: unknown color {:?} (expected \"auto\", \"truecolor\" or \"256\"), using the default (\"auto\")",
+                other
+            )),
+        },
+        Some(_) => Err(crate::tr!(
+            "config: color는 \"auto\", \"truecolor\", \"256\" 중 하나여야 함, 기본값(\"auto\") 사용",
+            "config: color must be \"auto\", \"truecolor\" or \"256\", using the default (\"auto\")"
+        )),
+    }
+}
+
 /// The `image_preview` value.
 fn resolve_image_preview(value: Option<&toml::Value>) -> Result<ImagePreview, String> {
     match value {
@@ -1415,6 +1454,13 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             IconMode::Auto
         }
         None => IconMode::Auto,
+    };
+    let color = match resolve_color(config.color.as_ref()) {
+        Ok(m) => m,
+        Err(w) => {
+            warnings.push(w);
+            ColorMode::Auto
+        }
     };
     let clipboard = match config
         .clipboard
@@ -1627,6 +1673,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         programs,
         lang,
         icons,
+        color,
         clipboard,
         ide,
         terminal,
