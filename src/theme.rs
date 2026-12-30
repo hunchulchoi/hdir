@@ -821,27 +821,110 @@ const REMOTE_FALLBACKS: &[&str] = &[
     "mdir-green",
 ];
 
-/// Pick the default theme for a remote panel of `os`. Compares background
-/// colours (what is drawn), not just names, so a user theme copying a
-/// built-in's background still gets a visually distinct remote theme.
+/// Precomputed remote OS default themes for the current local theme, mode,
+/// and terminal colour depth so drawing never parses themes per frame.
+#[derive(Debug, Clone)]
+pub struct RemoteThemeCache {
+    linux: Theme,
+    windows: Theme,
+    macos: Theme,
+    bsd: Theme,
+    other: Theme,
+}
+
+impl RemoteThemeCache {
+    pub fn build(
+        policy: &RemoteThemePolicy,
+        local: &Theme,
+        user_themes: &[Theme],
+        truecolor: bool,
+    ) -> Self {
+        Self {
+            linux: pick_remote_os_theme_for_depth(
+                RemoteOsThemeKey::Linux,
+                policy,
+                local,
+                user_themes,
+                truecolor,
+            ),
+            windows: pick_remote_os_theme_for_depth(
+                RemoteOsThemeKey::Windows,
+                policy,
+                local,
+                user_themes,
+                truecolor,
+            ),
+            macos: pick_remote_os_theme_for_depth(
+                RemoteOsThemeKey::MacOs,
+                policy,
+                local,
+                user_themes,
+                truecolor,
+            ),
+            bsd: pick_remote_os_theme_for_depth(
+                RemoteOsThemeKey::Bsd,
+                policy,
+                local,
+                user_themes,
+                truecolor,
+            ),
+            other: pick_remote_os_theme_for_depth(
+                RemoteOsThemeKey::Other,
+                policy,
+                local,
+                user_themes,
+                truecolor,
+            ),
+        }
+    }
+
+    pub fn for_os(&self, os: RemoteOsThemeKey) -> &Theme {
+        match os {
+            RemoteOsThemeKey::Linux => &self.linux,
+            RemoteOsThemeKey::Windows => &self.windows,
+            RemoteOsThemeKey::MacOs => &self.macos,
+            RemoteOsThemeKey::Bsd => &self.bsd,
+            RemoteOsThemeKey::Other => &self.other,
+        }
+    }
+}
+
+/// Pick the default theme for a remote panel of `os` (truecolor).
 pub fn pick_remote_os_theme(
     os: RemoteOsThemeKey,
     policy: &RemoteThemePolicy,
     local: &Theme,
     user_themes: &[Theme],
 ) -> Theme {
+    pick_remote_os_theme_for_depth(os, policy, local, user_themes, true)
+}
+
+/// Pick the default theme for a remote panel of `os` at the given colour depth.
+/// Compares the drawn background colour (after `to_256` when `!truecolor`), not
+/// just theme names, so a user theme or a 256-colour collision still gets a
+/// visually distinct remote theme.
+pub fn pick_remote_os_theme_for_depth(
+    os: RemoteOsThemeKey,
+    policy: &RemoteThemePolicy,
+    local: &Theme,
+    user_themes: &[Theme],
+    truecolor: bool,
+) -> Theme {
+    let adapt = |t: Theme| if truecolor { t } else { t.to_256() };
+    let local_drawn = adapt(local.clone());
     let RemoteThemeSlot::Named(name) = policy.for_os(os) else {
-        return local.clone();
+        return local_drawn;
     };
-    let cand = resolve(name, user_themes).0;
-    if cand.bg != local.bg {
+    let cand = adapt(resolve(name, user_themes).0);
+    if cand.bg != local_drawn.bg {
         return cand;
     }
     for &fallback in REMOTE_FALLBACKS {
-        if let Some(t) = builtin(fallback)
-            && t.bg != local.bg
-        {
-            return t;
+        if let Some(t) = builtin(fallback) {
+            let fb = adapt(t);
+            if fb.bg != local_drawn.bg {
+                return fb;
+            }
         }
     }
     cand
@@ -1592,19 +1675,52 @@ mod tests {
     #[test]
     fn remote_default_themes_have_readable_selection_cursor_and_error_contrast() {
         use crate::compare_view::contrast;
-        for name in ["night-owl", "mdir-blue", "dracula"] {
-            let base = builtin(name).unwrap();
-            for (tag, t) in [("rgb", base.clone()), ("256", base.to_256())] {
+        let policy = RemoteThemePolicy::default();
+        let mdir = builtin("mdir").unwrap();
+        for os in [
+            RemoteOsThemeKey::Linux,
+            RemoteOsThemeKey::Windows,
+            RemoteOsThemeKey::MacOs,
+            RemoteOsThemeKey::Bsd,
+            RemoteOsThemeKey::Other,
+        ] {
+            for truecolor in [true, false] {
+                let t = pick_remote_os_theme_for_depth(os, &policy, &mdir, &[], truecolor);
                 let sel = contrast(t.selected, t.bg).unwrap();
                 let cur = contrast(t.cursor_fg, t.cursor_bg).unwrap();
                 let err = contrast(t.error, t.bg).unwrap();
-                assert!(sel >= 3.0, "{name} ({tag}) selected on bg: {sel:.2}");
+                assert!(sel >= 3.0, "{os:?} tc={truecolor} selected on bg: {sel:.2}");
                 assert!(
                     cur >= 3.0,
-                    "{name} ({tag}) cursor_fg on cursor_bg: {cur:.2}"
+                    "{os:?} tc={truecolor} cursor_fg on cursor_bg: {cur:.2}"
                 );
-                assert!(err >= 3.0, "{name} ({tag}) error on bg: {err:.2}");
+                assert!(err >= 3.0, "{os:?} tc={truecolor} error on bg: {err:.2}");
             }
         }
+    }
+
+    #[test]
+    fn remote_os_theme_detects_256_color_background_collision() {
+        let policy = RemoteThemePolicy::default();
+        let night_owl = builtin("night-owl").unwrap();
+        // Shift night-owl's RGB background by 1 bit: distinct in truecolor,
+        // identical after to_256().
+        let Color::Rgb(r, g, b) = night_owl.bg else {
+            panic!("expected RGB bg");
+        };
+        let mut near = night_owl.clone();
+        near.name = "near-owl".into();
+        near.bg = Color::Rgb(r.saturating_add(1), g, b);
+        assert_ne!(near.bg, night_owl.bg);
+        assert_eq!(to_256(near.bg), to_256(night_owl.bg));
+
+        // In truecolor, RGBs differ -> night-owl is kept.
+        let tc = pick_remote_os_theme_for_depth(RemoteOsThemeKey::Linux, &policy, &near, &[], true);
+        assert_eq!(tc.name, "night-owl");
+        // In 256-color, backgrounds collide -> falls back to mdir!
+        let c256 =
+            pick_remote_os_theme_for_depth(RemoteOsThemeKey::Linux, &policy, &near, &[], false);
+        assert_eq!(c256.name, "mdir");
+        assert_ne!(c256.bg, to_256(near.bg));
     }
 }

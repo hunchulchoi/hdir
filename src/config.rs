@@ -1029,8 +1029,15 @@ pub fn resolve_remote_theme(
     };
     let parse_slot = |key: &str, s: &str, warnings: &mut Vec<String>| -> Option<RemoteThemeSlot> {
         let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("same") {
+        if trimmed.eq_ignore_ascii_case("same") {
             return Some(RemoteThemeSlot::Same);
+        }
+        if trimmed.is_empty() {
+            warnings.push(crate::tr!(
+                "{key}: 빈 테마 이름 (기본값 사용; 끄려면 \"same\")",
+                "{key}: empty theme name (using default; use \"same\" to disable)"
+            ));
+            return None;
         }
         let (_, w) = theme::resolve(trimmed, user_themes);
         if !w.is_empty() {
@@ -4328,5 +4335,25 @@ update_zoxide = false
         let (p, w) = parse("[theme]\nremote = 42\n");
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(p, RemoteThemePolicy::default());
+
+        // Empty string warns (must use "same" to disable)
+        let (p, w) = parse("[theme]\nremote = \"\"\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(p, RemoteThemePolicy::default());
+
+        // Saving theme.classic preserves [theme.remote] table intact
+        let dir = tempfile::tempdir().unwrap();
+        let file = config_file(dir.path());
+        let orig =
+            "[theme]\nclassic = \"mdir\"\n\n[theme.remote]\nlinux = \"nord\"\nwindows = \"same\"\n";
+        fs::write(&file, orig).unwrap();
+        save_theme(dir.path(), Mode::Classic, "dracula").unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        let cfg: Config = toml::from_str(&after).unwrap();
+        assert_eq!(cfg.theme.classic, "dracula");
+        let (p, w) = resolve_remote_theme(cfg.theme.remote.as_ref(), &[]);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(p.linux, RemoteThemeSlot::Named("nord".into()));
+        assert_eq!(p.windows, RemoteThemeSlot::Same);
     }
 }

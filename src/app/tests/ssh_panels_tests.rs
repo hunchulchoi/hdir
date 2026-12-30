@@ -4246,6 +4246,7 @@ fn remote_without_theme_rule_uses_the_os_default_or_global_when_same() {
     assert_eq!(app.panel_theme(0).name, "night-owl");
     // `[theme] remote = "same"` restores the global theme
     app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
+    app.apply_theme();
     assert_eq!(app.panel_theme(0).name, app.theme.name);
 }
 

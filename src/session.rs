@@ -1007,6 +1007,8 @@ pub struct RemoteSession {
     host_id: std::sync::OnceLock<Option<String>>,
     /// What hdir has on the server, once read.
     server_home: std::sync::OnceLock<crate::server_home::ServerHome>,
+    /// True only while a background `server_home::read` worker is in flight.
+    server_home_reading: AtomicBool,
     /// Why it could not be asked, until that is in the record of failures.
     server_home_failed: std::sync::Mutex<Option<String>>,
     /// The connection of a server without `sh`; `None` for every other.
@@ -1071,6 +1073,7 @@ impl RemoteSession {
             mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
             server_home: std::sync::OnceLock::new(),
+            server_home_reading: AtomicBool::new(false),
             server_home_failed: std::sync::Mutex::new(None),
             sftp: None,
         }
@@ -1181,7 +1184,8 @@ impl RemoteSession {
     }
 
     /// Which OS category this remote session belongs to, for default remote
-    /// panel themes (HDIR-546).
+    /// panel themes (HDIR-546). Recognizes SFTP Windows and Git Bash / MSYS2 /
+    /// Cygwin `uname -s` strings as Windows.
     pub fn os_theme_key(&self) -> crate::theme::RemoteOsThemeKey {
         if self.sftp_windows() {
             return crate::theme::RemoteOsThemeKey::Windows;
@@ -1192,6 +1196,14 @@ impl RemoteSession {
                 crate::theme::RemoteOsThemeKey::MacOs
             }
             RemoteOs::Bsd => crate::theme::RemoteOsThemeKey::Bsd,
+            RemoteOs::Other(s)
+                if s.starts_with("MINGW64_NT-")
+                    || s.starts_with("MINGW32_NT-")
+                    || s.starts_with("MSYS_NT-")
+                    || s.starts_with("CYGWIN_NT-") =>
+            {
+                crate::theme::RemoteOsThemeKey::Windows
+            }
             RemoteOs::Other(_) => crate::theme::RemoteOsThemeKey::Other,
         }
     }
@@ -1210,6 +1222,23 @@ impl RemoteSession {
     /// What hdir has on the server, once a worker has read it.
     pub fn server_home(&self) -> Option<&crate::server_home::ServerHome> {
         self.server_home.get()
+    }
+
+    /// Claim the single background `server_home::read` slot for this session.
+    pub fn start_server_home_read(&self) -> bool {
+        self.server_home_reading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the `server_home::read` slot once the worker exits or fails to spawn.
+    pub fn finish_server_home_read(&self) {
+        self.server_home_reading.store(false, Ordering::Release);
+    }
+
+    /// Whether a background `server_home::read` worker is currently running.
+    pub fn server_home_reading(&self) -> bool {
+        self.server_home_reading.load(Ordering::Acquire)
     }
 
     pub fn keep_server_home(&self, home: crate::server_home::ServerHome) {

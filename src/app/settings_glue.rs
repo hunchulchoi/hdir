@@ -571,6 +571,12 @@ impl App {
         } else {
             base.to_256()
         };
+        self.remote_theme_cache = theme::RemoteThemeCache::build(
+            &self.settings.remote_theme,
+            base,
+            &self.settings.user_themes,
+            self.truecolor,
+        );
     }
 }
 
