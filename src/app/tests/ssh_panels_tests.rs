@@ -4237,11 +4237,16 @@ fn each_panel_gets_its_server_theme() {
 }
 
 #[test]
-fn remote_without_theme_rule_uses_the_global_theme() {
+fn remote_without_theme_rule_uses_the_os_default_or_global_when_same() {
     let (_t, mut app, _f) = env();
     app.settings.config.servers.clear();
     submit(&mut app, "ssh web:/srv/data");
     wait_remote(&mut app);
+    // HDIR-546: Linux server with no server theme uses the Linux OS default
+    assert_eq!(app.panel_theme(0).name, "night-owl");
+    // `[theme] remote = "same"` restores the global theme
+    app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
+    app.apply_theme();
     assert_eq!(app.panel_theme(0).name, app.theme.name);
 }
 

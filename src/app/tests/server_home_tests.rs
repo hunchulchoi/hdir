@@ -227,12 +227,185 @@ fn the_theme_of_the_server_is_for_its_panel_unless_the_person_set_one() {
     assert_eq!(app.panel_theme(1), theirs.to_256());
     assert_ne!(theirs, theirs.to_256());
     app.truecolor = true;
-    // turned off
+    // turned off: server's own theme ignored, OS default applies (Linux -> night-owl)
     app.settings.server_config = false;
+    assert_eq!(app.panel_theme(1).name, "night-owl");
+    // `[theme] remote = "same"` keeps this computer's theme
+    app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
+    app.apply_theme();
     assert_eq!(app.panel_theme(1).name, app.theme.name);
     press(&mut app, KeyCode::F(11));
     let open = app.menu.as_ref().unwrap();
     assert!(matches!(open.kind, MenuKind::Favorites));
+}
+
+#[test]
+fn remote_os_default_waits_for_server_home_without_flicker_and_respects_256_color() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    // Connect without starting server_home read yet
+    app.reads_server_home = false;
+    connect_prod(&mut app);
+    let sess = app.panels[1].location.session().unwrap().clone();
+    assert!(sess.server_home().is_none());
+
+    // When no background read is actually running, do not wait forever: OS default applies
+    assert!(!sess.server_home_reading());
+    assert_eq!(app.panel_theme(1).name, "night-owl");
+
+    // While a background read IS actually running, stay on local theme to avoid flicker
+    assert!(sess.start_server_home_read());
+    app.settings.server_config = true;
+    assert_eq!(
+        app.panel_theme(1).name,
+        app.theme.name,
+        "no flicker while reading"
+    );
+
+    // Late answer arrives with no theme -> now switches to Linux OS default (night-owl)
+    sess.keep_server_home(crate::server_home::ServerHome::default());
+    sess.finish_server_home_read();
+    let expected = crate::theme::builtin("night-owl").unwrap();
+    assert_eq!(app.panel_theme(1), expected);
+
+    // Under 256-color mode (color = "256"), remote OS default goes through to_256()
+    app.truecolor = false;
+    app.apply_theme();
+    assert_eq!(app.panel_theme(1), expected.to_256());
+    app.truecolor = true;
+    app.apply_theme();
+
+    // If local theme has the same background as night-owl, falls back to mdir first
+    app.settings.classic = expected.clone();
+    app.apply_theme();
+    assert_eq!(app.panel_theme(1).name, "mdir");
+}
+
+#[test]
+fn os_default_theme_colours_only_the_remote_panel_not_status_or_fkey_bar() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    on_server(&mut app);
+    app.active = 1;
+    assert_eq!(app.panel_theme(1).name, "night-owl");
+
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let night_owl = crate::theme::builtin("night-owl").unwrap();
+    let local = app.theme.clone();
+
+    // Active remote panel list (right side) has night-owl background
+    assert_eq!(buf[(75, 8)].bg, night_owl.bg, "remote panel list");
+    // Local panel list (left side) keeps local background
+    assert_eq!(buf[(10, 8)].bg, local.bg, "local panel list");
+    // Top F-key bar keeps local theme, NOT night-owl
+    assert_ne!(local.fkey_label_bg, night_owl.fkey_label_bg);
+    assert!(
+        (0..100).any(|x| buf[(x, 0)].bg == local.fkey_label_bg),
+        "F-key bar has local label bg"
+    );
+    assert!(
+        (0..100).all(|x| buf[(x, 0)].bg != night_owl.fkey_label_bg),
+        "F-key bar must not use remote OS theme"
+    );
+    // Bottom status bar (h-2..h) keeps local theme, NOT night-owl
+    assert_ne!(local.status_bg, night_owl.status_bg);
+    assert!(
+        (28..30).any(|y| (0..100).any(|x| buf[(x, y)].bg == local.status_bg)),
+        "status bar has local bg"
+    );
+    assert!(
+        (28..30).all(|y| (0..100).all(|x| buf[(x, y)].bg != night_owl.status_bg)),
+        "status bar must not use remote OS theme"
+    );
+}
+
+#[test]
+fn os_theme_key_covers_linux_windows_mingw_macos_bsd_and_other() {
+    use crate::remote::{RemoteOs, ScpMode, SshTarget};
+    use crate::session::{Cmd, CmdOutput, RemoteSession};
+    use crate::theme::RemoteOsThemeKey;
+    use std::ffi::OsString;
+
+    struct DummyCmd;
+    impl Cmd for DummyCmd {
+        fn run(&self, _: &[OsString]) -> CmdOutput {
+            CmdOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        }
+        fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
+            self.run(argv)
+        }
+    }
+    let mk = |os: RemoteOs| {
+        RemoteSession::new(
+            "srv".into(),
+            SshTarget {
+                host: "srv".into(),
+                port: None,
+                control_path: PathBuf::from("/tmp/none"),
+            },
+            os,
+            ScpMode::Sftp,
+            Arc::new(DummyCmd),
+        )
+    };
+    assert_eq!(mk(RemoteOs::Linux).os_theme_key(), RemoteOsThemeKey::Linux);
+    assert_eq!(mk(RemoteOs::Bsd).os_theme_key(), RemoteOsThemeKey::Bsd);
+    let mac = mk(RemoteOs::Bsd);
+    mac.mac(|| true);
+    assert_eq!(mac.os_theme_key(), RemoteOsThemeKey::MacOs);
+    for uname in [
+        "MINGW64_NT-10.0-22631",
+        "MINGW32_NT-10.0",
+        "MSYS_NT-10.0",
+        "CYGWIN_NT-10.0",
+    ] {
+        assert_eq!(
+            mk(RemoteOs::Other(uname.into())).os_theme_key(),
+            RemoteOsThemeKey::Windows,
+            "{uname}"
+        );
+    }
+    assert_eq!(
+        mk(RemoteOs::Other("SunOS".into())).os_theme_key(),
+        RemoteOsThemeKey::Other
+    );
+}
+
+#[test]
+fn theme_menu_preview_updates_remote_panel_with_same_policy_and_esc_restores_both() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
+    app.apply_theme();
+    on_server(&mut app);
+
+    let initial = app.theme.name.clone();
+    assert_eq!(app.panel_theme(1).name, initial);
+
+    // Open the theme picker and move the cursor down to preview another theme.
+    app.open_theme_menu();
+    press(&mut app, KeyCode::Down);
+    let previewed = app.theme.name.clone();
+    assert_ne!(previewed, initial, "cursor move previews a different theme");
+    assert_eq!(
+        app.panel_theme(1).name,
+        previewed,
+        "remote panel with 'same' must follow live preview"
+    );
+
+    // Esc cancels the preview and restores both local and remote panel themes.
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme.name, initial);
+    assert_eq!(app.panel_theme(1).name, initial);
 }
 
 /// Its colours may make text unreadable: that must end at its panel.
@@ -272,7 +445,7 @@ fn the_theme_of_the_server_colours_nothing_but_its_panel() {
     }
 }
 
-/// A login that may run no commands is no news at every connection.
+/// A server that cannot be asked is no news at every connection.
 #[test]
 fn a_server_that_refuses_the_question_is_only_in_the_record() {
     let (_t, mut app, fake) = env();

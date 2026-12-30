@@ -44,6 +44,8 @@ pub struct Tree {
     pub hang_write: Option<usize>,
     /// Another program makes this file as the first handle is closed.
     pub appears: Option<String>,
+    /// Once this file is open, nothing about it is answered.
+    pub silent: Option<String>,
     /// How many WRITEs have come.
     pub writes: usize,
     /// Names are found whatever their letter case (Windows).
@@ -386,6 +388,9 @@ impl FakeFs {
         tree.log.push((kind, path.clone()));
         if tree.denied.contains(&path) {
             return status(3);
+        }
+        if by_handle && tree.silent.as_ref() == Some(&path) {
+            return Vec::new();
         }
         let dotted = if path == "." {
             self.home.to_string()

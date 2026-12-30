@@ -2176,6 +2176,9 @@ pub struct App {
     pub perm_delete_hook: Option<crate::job::ChunkHook>,
     /// Effective theme for the current mode (after any color-depth fallback).
     pub theme: Theme,
+    /// Precomputed per-OS remote fallback themes for the current local theme,
+    /// mode, and colour depth (HDIR-546).
+    pub(super) remote_theme_cache: crate::theme::RemoteThemeCache,
     pub mode: Mode,
     /// Directory holding `config.toml` and `themes/`; `None` = defaults only.
     pub config_dir: Option<PathBuf>,
@@ -3023,6 +3026,12 @@ impl App {
             perm_record_hook: None,
             perm_delete_hook: None,
             theme: theme::builtin("mdir").expect("mdir is built in"),
+            remote_theme_cache: theme::RemoteThemeCache::build(
+                &theme::RemoteThemePolicy::default(),
+                &theme::builtin("mdir").expect("mdir is built in"),
+                &[],
+                true,
+            ),
             mode: Mode::Classic,
             config_dir: None,
             wiki: Default::default(),

@@ -64,21 +64,35 @@ impl App {
     pub(super) fn read_server_home(&self, session: &Arc<RemoteSession>) -> bool {
         if !self.reads_server_home
             || !self.settings.server_config
-            // (it has no `sh` to answer)
-            || session.is_sftp()
             || session.server_home().is_some()
         {
             return false;
         }
-        let session = Arc::clone(session);
+        if !session.start_server_home_read() {
+            return false;
+        }
+        let session_bg = Arc::clone(session);
         // (without a thread the panel is as it was before)
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("hdir-server-home".into())
-            .spawn(move || match server_home::read(&session) {
-                Ok(home) => session.keep_server_home(home),
-                Err(why) => session.no_server_home(why),
+            .spawn(move || {
+                struct ReadGuard(Arc<RemoteSession>);
+                impl Drop for ReadGuard {
+                    fn drop(&mut self) {
+                        self.0.finish_server_home_read();
+                    }
+                }
+                let _guard = ReadGuard(Arc::clone(&session_bg));
+                match server_home::read(&session_bg) {
+                    Ok(home) => session_bg.keep_server_home(home),
+                    Err(why) => session_bg.no_server_home(why),
+                }
             })
-            .is_ok()
+            .is_ok();
+        if !spawned {
+            session.finish_server_home_read();
+        }
+        spawned
     }
 
     /// What hdir has on the server that panel `idx` shows.
@@ -102,8 +116,7 @@ impl App {
             let Some(session) = self.panels[idx].location.session().filter(|_| seen) else {
                 continue;
             };
-            // a login that may run no commands is no fault to be told at
-            // every connection: it is only written down
+            // no fault to be told at every connection: it is only written down
             if let Some(why) = session.take_server_home_failure() {
                 let title = t(
                     "서버의 hdir 설정을 읽지 못함",

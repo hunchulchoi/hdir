@@ -45,11 +45,15 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub classic: String,
     pub dev: String,
+    /// Per-OS default theme for remote panels (`[theme.remote]` table or
+    /// `[theme] remote = "same"` / theme name). Read leniently by
+    /// [`resolve_remote_theme`].
+    pub remote: Option<toml::Value>,
 }
 
 impl Default for ThemeConfig {
@@ -57,6 +61,7 @@ impl Default for ThemeConfig {
         Self {
             classic: "mdir".into(),
             dev: "mdir".into(),
+            remote: None,
         }
     }
 }
@@ -178,6 +183,10 @@ pub fn config_dir_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<P
         None => home.map(|h| h.join(".config").join(crate::APP_NAME)),
     }
 }
+
+/// Where that is on Windows, seen from the home folder: for a server, whose
+/// `%APPDATA%` is not known here.
+pub const WINDOWS_CONFIG_BELOW_HOME: &str = "AppData/Roaming/hdir";
 
 /// The real config directory: `%APPDATA%\hdir` on Windows, else see [`config_dir_from`].
 pub fn default_config_dir() -> Option<PathBuf> {
@@ -908,6 +917,8 @@ pub struct Settings {
     pub user_themes: Vec<Theme>,
     pub classic: Theme,
     pub dev: Theme,
+    /// Per-OS default theme policy for remote panels (`[theme.remote]` / `theme.remote`).
+    pub remote_theme: crate::theme::RemoteThemePolicy,
     pub assoc: AssocTable,
     /// The `[[preview]]` hooks (shared with the preview workers).
     pub preview: std::sync::Arc<crate::preview_hook::PreviewHooks>,
@@ -1005,6 +1016,95 @@ impl Settings {
             Mode::Dev => &self.dev,
         }
     }
+}
+
+/// Parse `[theme] remote = "same" | "<name>"` or `[theme.remote]` per-OS table
+/// (`linux`, `windows`, `macos`, `bsd`, `other`). Unknown theme names or keys
+/// warn and fall back to the default for that OS.
+pub fn resolve_remote_theme(
+    raw: Option<&toml::Value>,
+    user_themes: &[Theme],
+) -> (crate::theme::RemoteThemePolicy, Vec<String>) {
+    use crate::theme::{RemoteThemePolicy, RemoteThemeSlot};
+    let mut policy = RemoteThemePolicy::default();
+    let mut warnings = Vec::new();
+    let Some(val) = raw else {
+        return (policy, warnings);
+    };
+    let parse_slot = |key: &str, s: &str, warnings: &mut Vec<String>| -> Option<RemoteThemeSlot> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("same") {
+            return Some(RemoteThemeSlot::Same);
+        }
+        if trimmed.is_empty() {
+            warnings.push(crate::tr!(
+                "{key}: 빈 테마 이름 (기본값 사용; 끄려면 \"same\")",
+                "{key}: empty theme name (using default; use \"same\" to disable)"
+            ));
+            return None;
+        }
+        let (_, w) = theme::resolve(trimmed, user_themes);
+        if !w.is_empty() {
+            warnings.push(crate::tr!(
+                "{key}: 알 수 없는 테마 \"{trimmed}\" (기본값 사용)",
+                "{key}: unknown theme \"{trimmed}\" (using default)"
+            ));
+            return None;
+        }
+        Some(RemoteThemeSlot::Named(trimmed.to_string()))
+    };
+    match val {
+        toml::Value::String(s) => {
+            if let Some(slot) = parse_slot("theme.remote", s, &mut warnings) {
+                policy = match slot {
+                    RemoteThemeSlot::Same => RemoteThemePolicy::all_same(),
+                    RemoteThemeSlot::Named(name) => RemoteThemePolicy::all_named(name),
+                };
+            }
+        }
+        toml::Value::Table(tbl) => {
+            for (k, v) in tbl {
+                let target = match k.as_str() {
+                    "linux" => &mut policy.linux,
+                    "windows" => &mut policy.windows,
+                    "macos" => &mut policy.macos,
+                    "bsd" => &mut policy.bsd,
+                    "other" => &mut policy.other,
+                    other => {
+                        warnings.push(crate::tr!(
+                            "theme.remote.{other}: 알 수 없는 OS 키 (무시함)",
+                            "theme.remote.{other}: unknown OS key (ignored)"
+                        ));
+                        continue;
+                    }
+                };
+                match v.as_str() {
+                    Some(s) => {
+                        let key = format!("theme.remote.{k}");
+                        if let Some(slot) = parse_slot(&key, s, &mut warnings) {
+                            *target = slot;
+                        }
+                    }
+                    None => {
+                        warnings.push(crate::tr!(
+                            "theme.remote.{k}: 문자열 테마 이름 또는 \"same\"이어야 함 (기본값 사용)",
+                            "theme.remote.{k}: must be a theme name string or \"same\" (using default)"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            warnings.push(
+                crate::i18n::t(
+                    "theme.remote: 문자열(\"same\"·테마 이름) 또는 [theme.remote] 표여야 함 (기본값 사용)",
+                    "theme.remote: must be a string (\"same\" or theme name) or [theme.remote] table (using default)",
+                )
+                .into(),
+            );
+        }
+    }
+    (policy, warnings)
 }
 
 /// The `panel_follows_shell` value, read like `confirm_quit`; off unless set.
@@ -1630,6 +1730,8 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         theme::resolve(&config.theme.dev, &user_themes)
     };
     warnings.extend(w);
+    let (remote_theme, w) = resolve_remote_theme(config.theme.remote.as_ref(), &user_themes);
+    warnings.extend(w);
     let (assoc, w) = AssocTable::from_rules(config.assoc.clone());
     warnings.extend(w);
     let (preview, w) = crate::preview_hook::resolve(config.preview.as_ref());
@@ -1674,6 +1776,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         user_themes,
         classic,
         dev,
+        remote_theme,
         assoc,
         preview,
         programs,
@@ -2310,6 +2413,20 @@ mod tests {
         write("servers = [\n  { host = \"a\" },\n  { host = \"b\" },\n]\n");
         let (c, _) = load_config(Some(d.path()));
         assert_eq!(c.servers.iter().map(|s| s.line).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_windows_server_is_looked_at_where_hdir_on_windows_keeps_its_files() {
+        let home = dirs::home_dir().unwrap();
+        // (it may have been moved on this computer)
+        if !dirs::config_dir().unwrap().starts_with(&home) {
+            return;
+        }
+        assert_eq!(
+            default_config_dir().unwrap(),
+            home.join(WINDOWS_CONFIG_BELOW_HOME.replace('/', "\\"))
+        );
     }
 
     #[test]
@@ -4191,5 +4308,70 @@ update_zoxide = false
         assert!(write_atomic_bytes_as(&file, b"A=1\n", heir, true, || true).unwrap());
         let made = fs::metadata(&file).unwrap();
         assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
+    }
+
+    #[test]
+    fn resolve_remote_theme_parses_same_single_table_and_warns_on_invalid() {
+        use crate::theme::{RemoteThemePolicy, RemoteThemeSlot};
+        let parse = |toml_str: &str| {
+            let cfg: Config = toml::from_str(toml_str).unwrap();
+            resolve_remote_theme(cfg.theme.remote.as_ref(), &[])
+        };
+
+        // Default when omitted
+        let (p, w) = parse("");
+        assert!(w.is_empty());
+        assert_eq!(p, RemoteThemePolicy::default());
+
+        // One-line off switch
+        let (p, w) = parse("[theme]\nremote = \"same\"\n");
+        assert!(w.is_empty());
+        assert_eq!(p, RemoteThemePolicy::all_same());
+
+        // Single theme name for all remote OSes
+        let (p, w) = parse("[theme]\nremote = \"nord\"\n");
+        assert!(w.is_empty());
+        assert_eq!(p, RemoteThemePolicy::all_named("nord".into()));
+
+        // Per-OS table overriding individual entries
+        let (p, w) = parse("[theme.remote]\nlinux = \"gruvbox-dark\"\nwindows = \"same\"\n");
+        assert!(w.is_empty());
+        assert_eq!(p.linux, RemoteThemeSlot::Named("gruvbox-dark".into()));
+        assert_eq!(p.windows, RemoteThemeSlot::Same);
+        assert_eq!(p.macos, RemoteThemeSlot::Named("dracula".into()));
+
+        // Unknown theme warns and keeps default
+        let (p, w) = parse("[theme.remote]\nlinux = \"no-such-theme\"\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(p.linux, RemoteThemeSlot::Named("night-owl".into()));
+
+        // Unknown OS key warns
+        let (_, w) = parse("[theme.remote]\nsolaris = \"nord\"\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+
+        // Wrong type warns and falls back to default
+        let (p, w) = parse("[theme]\nremote = 42\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(p, RemoteThemePolicy::default());
+
+        // Empty string warns (must use "same" to disable)
+        let (p, w) = parse("[theme]\nremote = \"\"\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(p, RemoteThemePolicy::default());
+
+        // Saving theme.classic preserves [theme.remote] table intact
+        let dir = tempfile::tempdir().unwrap();
+        let file = config_file(dir.path());
+        let orig =
+            "[theme]\nclassic = \"mdir\"\n\n[theme.remote]\nlinux = \"nord\"\nwindows = \"same\"\n";
+        fs::write(&file, orig).unwrap();
+        save_theme(dir.path(), Mode::Classic, "dracula").unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        let cfg: Config = toml::from_str(&after).unwrap();
+        assert_eq!(cfg.theme.classic, "dracula");
+        let (p, w) = resolve_remote_theme(cfg.theme.remote.as_ref(), &[]);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(p.linux, RemoteThemeSlot::Named("nord".into()));
+        assert_eq!(p.windows, RemoteThemeSlot::Same);
     }
 }

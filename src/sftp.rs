@@ -1029,6 +1029,11 @@ impl Sftp {
         self.done(Request::Close { handle: &handle.0 }, cancel)
     }
 
+    /// [`Sftp::close`] without waiting for the server.
+    pub fn close_later(&self, handle: Handle) {
+        drop(CloseOnDrop(self, handle));
+    }
+
     pub fn remove(&self, path: &[u8], cancel: &AtomicBool) -> Result<(), SftpError> {
         self.done(Request::Remove { path }, cancel)
     }

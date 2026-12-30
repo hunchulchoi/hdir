@@ -3,11 +3,14 @@
 //! the panel that shows that server. It is only read, once after connecting.
 //!
 //! Building the command ([`read_cmd`]) and reading what it prints
-//! ([`parse`]) are pure; [`read`] runs it and blocks: a worker only.
+//! ([`parse`]) are pure; [`read`] runs it and blocks: a worker only. A server
+//! without `sh` is asked over SFTP ([`sftp`]).
 //!
 //! The files are another computer's: names are made harmless before they are
 //! shown, a file that is too long or cannot be read is left out with a line
 //! that says so, and nothing in them runs or changes anything here.
+
+mod sftp;
 
 use crate::config::Mode;
 use crate::session::RemoteSession;
@@ -36,11 +39,16 @@ const MAX_PATH: usize = 4096;
 /// The name of a file in `themes`, and its text or why there is none.
 type ThemeFile = (String, Result<String, String>);
 
+/// The bytes of a file ([`FILE_CAP`] and one more at most), or why there are
+/// none.
+type Read = Result<Vec<u8>, String>;
+
 /// A folder of the server in one of the lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub label: Option<String>,
-    /// As the server's file has it, `~` written out.
+    /// As the server's file has it, `~` written out; a folder on a drive of
+    /// a Windows server as its panel has it (`/C:/…`).
     pub path: String,
     /// The other folder of a pair.
     pub beside: Option<String>,
@@ -110,32 +118,51 @@ pub fn parse(out: &[u8]) -> ServerHome {
     // what follows the last NUL is nothing, or a file that was cut
     parts.pop();
     let mut parts = parts.into_iter();
-    let mut home = ServerHome::default();
     let Some(at) = parts.next() else {
-        return home;
+        return ServerHome::default();
     };
     // (a home folder whose name cannot be written here: `~` stays, which
     // opens nothing, and not another folder)
     let at = std::str::from_utf8(at).unwrap_or("~");
-    let at = at.trim_end_matches('/').to_string();
+    let files = std::iter::from_fn(|| {
+        let (name, bytes) = (parts.next()?, parts.next()?);
+        let name = String::from_utf8_lossy(name).into_owned();
+        Some(match name.strip_prefix('!') {
+            Some(name) => (name.to_string(), Err(denied())),
+            None => (name, Ok(bytes.to_vec())),
+        })
+    });
+    gather(at.trim_end_matches('/'), false, files)
+}
+
+fn denied() -> String {
+    crate::i18n::t("읽을 권한이 없음", "no permission to read it").into()
+}
+
+/// What the files of the login with the home folder `at` say; `windows`: they
+/// were written there.
+fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) -> ServerHome {
+    let mut home = ServerHome::default();
     let mut themes: Vec<ThemeFile> = Vec::new();
     let mut config = None;
+    // why not all of the themes could be read
+    let mut themes_cut = None;
     // what was asked for beside the themes, each once ("hdir" is the folder)
-    let mut asked = vec!["hdir", "config.toml", "favorites.toml", "visits.toml"];
-    while let (Some(name), Some(bytes)) = (parts.next(), parts.next()) {
-        let name = String::from_utf8_lossy(name).into_owned();
-        let (name, denied) = match name.strip_prefix('!') {
-            Some(name) => (name.to_string(), true),
-            None => (name, false),
-        };
-        let text = if denied {
-            Err(crate::i18n::t("읽을 권한이 없음", "no permission to read it").to_string())
-        } else if bytes.len() > FILE_CAP {
-            Err(crate::i18n::t("너무 김", "too long").to_string())
-        } else {
-            String::from_utf8(bytes.to_vec())
+    let mut asked = vec![
+        "hdir",
+        "themes",
+        "config.toml",
+        "favorites.toml",
+        "visits.toml",
+    ];
+    for (name, bytes) in files {
+        let text = bytes.and_then(|bytes| {
+            if bytes.len() > FILE_CAP {
+                return Err(crate::i18n::t("너무 김", "too long").to_string());
+            }
+            String::from_utf8(bytes)
                 .map_err(|_| crate::i18n::t("UTF-8이 아님", "not UTF-8").to_string())
-        };
+        });
         if let Some(file) = name.strip_prefix("themes/") {
             // (the server may send more than it was asked for)
             if themes.len() < THEME_FILES {
@@ -148,13 +175,15 @@ pub fn parse(out: &[u8]) -> ServerHome {
         };
         asked.remove(at_asked);
         let used = text.and_then(|text| match name.as_str() {
-            "favorites.toml" => favorites(&text, &at).map(|list| home.favorites = list),
-            "visits.toml" => recent(&text).map(|list| home.recent = list),
+            "favorites.toml" => favorites(&text, at, windows).map(|list| home.favorites = list),
+            "visits.toml" => recent(&text, windows).map(|list| home.recent = list),
             "config.toml" => table(&text).map(|t| config = Some(t)),
             _ => Ok(()),
         });
-        if let Err(why) = used {
-            home.notes.push(note(&name, &why));
+        match used {
+            Err(why) if name == "themes" => themes_cut = Some(why),
+            Err(why) => home.notes.push(note(&name, &why)),
+            Ok(()) => {}
         }
     }
     if let Some(config) = config {
@@ -169,6 +198,8 @@ pub fn parse(out: &[u8]) -> ServerHome {
             // a built-in one takes its place
             if let Some(why) = theme_file_failed(&themes, name) {
                 home.notes.push(why);
+            } else if let Some(why) = &themes_cut {
+                home.notes.push(note("themes", why));
             } else if found.is_none() {
                 let why = crate::tr!("테마 {name} 없음", "no theme {name}");
                 home.notes.push(note("config.toml", &why));
@@ -231,10 +262,32 @@ fn at_home(path: &str, home: &str) -> String {
     }
 }
 
-fn favorites(text: &str, home: &str) -> Result<Vec<Place>, String> {
+/// The folder `path` of a file of the server as its panel has it.
+fn there(path: &str, home: &str, windows: bool) -> String {
+    if !windows {
+        return at_home(path, home);
+    }
+    let slashes = path.replace('\\', "/");
+    match slashes.as_bytes() {
+        [b'~'] | [b'~', b'/', ..] => at_home(&slashes, home),
+        [d, b':'] | [d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
+            format!("/{}", slashes.trim_end_matches('/'))
+        }
+        [b'/', d, b':'] | [b'/', d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
+            slashes.trim_end_matches('/').into()
+        }
+        // a share of the network, or the drive hdir was on: neither is a
+        // folder of the panel, and `/` in front would make it one
+        [b'/', ..] => slashes.replace('/', "\\"),
+        // (another server)
+        _ => path.into(),
+    }
+}
+
+fn favorites(text: &str, home: &str, windows: bool) -> Result<Vec<Place>, String> {
     use crate::places::HotEntry;
     table(text)?;
-    let expand = |p: &str| PathBuf::from(at_home(p, home));
+    let expand = |p: &str| PathBuf::from(there(p, home, windows));
     let loaded = crate::places::parse_favorites_at(text, &expand, LOOK_AT);
     if loaded.broken {
         return Err(loaded.warnings.into_iter().next().unwrap_or_default());
@@ -266,12 +319,12 @@ fn favorites(text: &str, home: &str) -> Result<Vec<Place>, String> {
 
 /// The folders of `visits.toml`, by the last visit. (Not by the module that
 /// counts them: which names are the same is this computer's rule there.)
-fn recent(text: &str) -> Result<Vec<Place>, String> {
+fn recent(text: &str, windows: bool) -> Result<Vec<Place>, String> {
     let table = table(text)?;
     let rows = table.get("dirs").and_then(toml::Value::as_array);
-    let mut found: Vec<(i64, &str)> = (rows.into_iter().flatten())
+    let mut found: Vec<(i64, String)> = (rows.into_iter().flatten())
         .filter_map(|row| {
-            let path = row.get("path")?.as_str()?;
+            let path = there(row.get("path")?.as_str()?, "~", windows);
             let last = row.get("last").and_then(toml::Value::as_integer);
             (path.starts_with('/') && path.len() <= MAX_PATH)
                 .then_some((last.unwrap_or_default(), path))
@@ -283,7 +336,7 @@ fn recent(text: &str) -> Result<Vec<Place>, String> {
         .take(MAX_RECENT)
         .map(|(_, path)| Place {
             label: None,
-            path: path.into(),
+            path,
             beside: None,
         })
         .collect())
@@ -292,6 +345,9 @@ fn recent(text: &str) -> Result<Vec<Place>, String> {
 /// Ask the server. Blocks: a worker only. An error is that it did not
 /// answer; the connection is as it was.
 pub fn read(session: &Arc<RemoteSession>) -> Result<ServerHome, String> {
+    if session.is_sftp() {
+        return sftp::read(session, TIMEOUT);
+    }
     let never = AtomicBool::new(false);
     let start = Instant::now();
     // (the server may send more than it was asked for)

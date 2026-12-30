@@ -122,7 +122,7 @@ fn no_setting_is_missing_from_the_window() {
     use crate::sysmon::MonitorConfig;
     use crate::update::UpdateConfig;
     let tables = [
-        ("theme", fields!(ThemeConfig: classic dev)),
+        ("theme", fields!(ThemeConfig: classic dev remote)),
         (
             "dir_jump",
             fields!(DirJumpConfig: zoxide update_zoxide history),

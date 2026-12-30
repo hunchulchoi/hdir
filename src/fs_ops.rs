@@ -844,7 +844,7 @@ fn unusable_name() -> &'static str {
 /// Windows file-name rules: no `:` (drive-relative paths, alternate data
 /// streams), no `<>"|?*`, no control chars, no trailing `.`/space, no reserved
 /// device names (also with an extension). Pure, so it is testable everywhere.
-fn windows_name_ok(name: &str) -> bool {
+pub(crate) fn windows_name_ok(name: &str) -> bool {
     if name
         .chars()
         .any(|c| c.is_control() || ":<>\"|?*".contains(c))
