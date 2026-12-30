@@ -366,7 +366,7 @@ impl App {
 
     pub(super) fn preview_theme(&mut self, name: &str) {
         let (t, _) = theme::resolve(name, &self.settings.user_themes);
-        self.theme = if self.truecolor { t } else { t.to_256() };
+        self.set_active_theme(&t);
     }
 
     /// Adopt `name` for the current mode and write it to config.toml.
@@ -564,13 +564,23 @@ impl App {
         }
     }
 
-    pub(super) fn apply_theme(&mut self) {
-        let base = self.settings.theme_for(self.mode);
+    fn set_active_theme(&mut self, base: &Theme) {
         self.theme = if self.truecolor {
             base.clone()
         } else {
             base.to_256()
         };
+        self.remote_theme_cache = theme::RemoteThemeCache::build(
+            &self.settings.remote_theme,
+            base,
+            &self.settings.user_themes,
+            self.truecolor,
+        );
+    }
+
+    pub(super) fn apply_theme(&mut self) {
+        let base = self.settings.theme_for(self.mode).clone();
+        self.set_active_theme(&base);
     }
 }
 
