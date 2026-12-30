@@ -70,26 +70,27 @@ def bottles(name, version, files):
 def main(path, version, url, sha256, *files):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         no(f"not a version: {version}")
-    if not re.fullmatch(URL, url):
-        no(f"not a url: {url!r}")
+    if not re.fullmatch(URL, url) or not re.search(rf"[v-]{re.escape(version)}\.tar\.gz$", url):
+        no(f"not a url of {version}: {url!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", sha256):
         no(f"not a sha256: {sha256!r}")
     file = os.path.basename(path)
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    text = re.sub(r"\n  bottle do\n.*?\n  end\n", "", text, count=1, flags=re.S)
+    text = re.sub(r"\n  bottle do\n(?:    [^\n]*\n)*  end\n", "", text, count=1)
     text = re.sub(r"^  revision [0-9]+\n", "", text, flags=re.M)
     lines = text.split("\n")
 
-    def only(start):
-        found = [i for i, line in enumerate(lines) if line.startswith(start)]
-        if len(found) != 1:
-            no(f"{file}: {len(found)} lines with {start.strip()!r}")
-        return found[0]
+    def only(shape, count=1):
+        found = [i for i, line in enumerate(lines) if re.fullmatch(shape, line)]
+        if len(found) != count:
+            no(f"{file}: {len(found)} lines like {shape!r}")
+        return found[0] if found else None
 
-    lines[only('  url "')] = f'  url "{url}"'
-    lines[only('  sha256 "')] = f'  sha256 "{sha256}"'
-    after = only("  license ") + 1
+    only(r"\s*bottle do.*", 0)
+    lines[only(r'  url "[^"]*"')] = f'  url "{url}"'
+    lines[only(r'  sha256 "[^"]*"')] = f'  sha256 "{sha256}"'
+    after = only(r"  license .*") + 1
     lines[after:after] = bottles(file.removesuffix(".rb"), version, files)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))

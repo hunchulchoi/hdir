@@ -287,13 +287,9 @@ jobs:
   # is not there, as the old version is taken away first. Not needed by
   # `publish`.
   bottles:
-    strategy:
-      fail-fast: false
-      matrix:
-        # the oldest hosted macOS of each kind: brew takes its bottle on newer
-        # ones too
-        runner: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    # the oldest hosted macOS: brew takes its bottle on newer ones too. Not for
+    # Intel: Homebrew ended its support in September 2026 and has no Rust there.
+    runs-on: macos-15
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -319,7 +315,7 @@ jobs:
             "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version" out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bottles-${{ matrix.runner }}
+          name: bottles
           path: out/*
           if-no-files-found: error
           overwrite: true
@@ -473,11 +469,10 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # As `zip`. One kind of Mac without a bottle does not stop the other: brew
-  # builds from the source there.
+  # As `zip`.
   bottles-release:
     needs: [publish, bottles]
-    if: ${{ !cancelled() && github.ref_type == 'tag' }}
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.bottles.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -485,15 +480,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bottles-*
-          merge-multiple: true
+          name: bottles
           path: built
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          if ! names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name'); then
+          # (an upload that broke off is there too, in another state)
+          if ! names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | select(.state == "uploaded") | .name'); then
             echo "no release $TAG: \`publish\` did not get as far as making it" >&2
             exit 1
           fi
@@ -508,5 +503,5 @@ jobs:
             fi
             # the bottle last: it is what the line above asks for
             gh release upload "$TAG" "$json" --clobber -R "$GITHUB_REPOSITORY"
-            gh release upload "$TAG" "$bottle" -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "$bottle" --clobber -R "$GITHUB_REPOSITORY"
           done

@@ -1,7 +1,7 @@
 //! HDIR-532: `scripts/brew-formula.py` writes the version and the bottles of a
 //! release into a formula of the tap. It touches files of the test only.
 
-#![cfg(target_os = "macos")]
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,13 @@ end
 
 struct Files {
     dir: tempfile::TempDir,
+}
+
+/// The computers of the release have Python; a bare Linux may not.
+fn no_python() -> bool {
+    let none = Command::new("python3").arg("--version").output().is_err();
+    assert!(!none || std::env::var_os("GITHUB_ACTIONS").is_none());
+    none
 }
 
 impl Files {
@@ -89,6 +96,9 @@ impl Files {
 
 #[test]
 fn a_new_version_without_bottles_changes_two_lines() {
+    if no_python() {
+        return;
+    }
     let f = Files::new(FORMULA);
     f.write(&[]);
     let want = FORMULA
@@ -99,6 +109,9 @@ fn a_new_version_without_bottles_changes_two_lines() {
 
 #[test]
 fn bottles_are_written_after_the_license() {
+    if no_python() {
+        return;
+    }
     let f = Files::new(FORMULA);
     let (a, b) = ("a".repeat(64), "b".repeat(64));
     let arm = f.json("hdir", "arm64_sequoia", "any_skip_relocation", &a);
@@ -116,6 +129,9 @@ fn bottles_are_written_after_the_license() {
 /// The bottles of the version before are not left for the new one.
 #[test]
 fn old_bottles_and_a_revision_go() {
+    if no_python() {
+        return;
+    }
     let f =
         Files::new(&FORMULA.replace("  license \"MIT\"\n", "  license \"MIT\"\n  revision 2\n"));
     let arm = f.json("hdir", "arm64_sequoia", "any", &"a".repeat(64));
@@ -134,6 +150,9 @@ fn old_bottles_and_a_revision_go() {
 
 #[test]
 fn what_does_not_belong_together_is_refused() {
+    if no_python() {
+        return;
+    }
     let f = Files::new(FORMULA);
     let sum = "a".repeat(64);
     let gui = f.json("hdir-gui", "arm64_sequoia", "any", &sum);
@@ -143,12 +162,15 @@ fn what_does_not_belong_together_is_refused() {
     f.refuses(&f.run("1.2.3", URL, SUM, &[&arm, &arm]), "twice");
     f.refuses(&f.run("1.2.3", URL, "abc", &[]), "sha256");
     f.refuses(&f.run("1.2", URL, SUM, &[]), "version");
+    f.refuses(&f.run("1.2.4", URL, SUM, &[]), "url");
     f.refuses(&f.run("1.2.3", "https://x/\"; system \"x", SUM, &[]), "url");
     let odd = f.json("hdir", "arm64_sequoia", "x\\\"; system \\\"x", &sum);
     f.refuses(&f.run("1.2.3", URL, SUM, &[&odd]), "cellar");
     assert_eq!(f.text(), FORMULA, "nothing was written");
-    // a formula of another shape: no line, or two of them
+    // a formula of another shape: no line, two of them, or more in the line
     for other in [
+        FORMULA.replace("v1.2.2.tar.gz\"", "v1.2.2.tar.gz\", using: :curl"),
+        FORMULA.replace("  license", "  sha256 \"2\"\n  license"),
         FORMULA.replace("  sha256 ", "  sha512 "),
         FORMULA.replace("  license \"MIT\"\n", ""),
     ] {
@@ -156,4 +178,19 @@ fn what_does_not_belong_together_is_refused() {
         f.refuses(&f.run("1.2.3", URL, SUM, &[]), "hdir.rb");
         assert_eq!(f.text(), other);
     }
+}
+
+/// Only the block itself goes, also one that was written by hand.
+#[test]
+fn what_follows_the_old_bottles_stays() {
+    if no_python() {
+        return;
+    }
+    let odd = FORMULA.replace(
+        "  license \"MIT\"\n",
+        "  license \"MIT\"\n\n  bottle do\n    root_url \"x\"\nend\n",
+    );
+    let f = Files::new(&odd);
+    f.refuses(&f.run("1.2.3", URL, SUM, &[]), "bottle");
+    assert_eq!(f.text(), odd);
 }

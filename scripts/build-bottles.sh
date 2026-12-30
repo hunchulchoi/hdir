@@ -27,7 +27,8 @@ export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALY
 brew --version
 brew tap hunchulchoi/tap
 # (older versions of brew do not ask)
-if brew commands --quiet | grep -qx trust; then brew trust --tap hunchulchoi/tap; fi
+commands=$(brew commands --quiet)
+if grep -qx trust <<< "$commands"; then brew trust --tap hunchulchoi/tap; fi
 tap=$(brew --repository hunchulchoi/tap)
 formula() { python3 -I "$here/brew-formula.py" "$tap/Formula/$1.rb" "$version" "$url" "$sha256" "${@:2}"; }
 
@@ -68,7 +69,8 @@ PY
     [ "$poured" = True ] || { echo "$0: $name was built from the source" >&2; exit 1; }
     brew test "hunchulchoi/tap/$name"
 done
-# (the test of the formula looks at the app only when there is one)
+# The formula installs without the app too, and 0.1.42 went out so: here it has
+# to be there.
 app=$(brew --prefix hunchulchoi/tap/hdir-gui)/hdir.app
 /usr/bin/codesign --verify --strict --verbose "$app"
 [ "$("$app/Contents/MacOS/hdir-gui" --version)" = "hdir $version" ]
