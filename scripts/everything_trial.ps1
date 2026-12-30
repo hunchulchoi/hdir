@@ -9,7 +9,7 @@
 # it first. (ASCII only: Windows PowerShell 5.1 reads this file.)
 param([Parameter(Mandatory = $true)][string]$Everything)
 $ErrorActionPreference = 'Stop'
-if (Get-Process Everything -ErrorAction SilentlyContinue |
+if (Get-Process Everything* -ErrorAction SilentlyContinue |
         Where-Object SessionId -eq (Get-Process -Id $PID).SessionId) {
     throw 'An Everything runs in this session: close it first.'
 }
@@ -43,10 +43,7 @@ try {
     $code = $LASTEXITCODE
 } finally {
     if (-not $ev.HasExited) { $ev.Kill(); $ev.WaitForExit() }
-    Remove-Item -LiteralPath $ini, $db -ErrorAction SilentlyContinue
-    foreach ($n in $names) { [IO.File]::Delete((Join-Path $dir $n)) }
-    [IO.Directory]::Delete((Join-Path $dir 'folder f'))
-    [IO.Directory]::Delete($dir)
-    "left: $base ($(@(Get-ChildItem -LiteralPath $base -Force).Count) of Everything's own)"
+    # (made above, under a new name: nothing in it is anybody else's)
+    [IO.Directory]::Delete($base, $true)
 }
 exit $code

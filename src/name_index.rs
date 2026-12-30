@@ -431,8 +431,8 @@ fn search(
     let said = ask_system(job, &send, kill, &stopped, seen, sum);
     said.map_err(|why| match silent {
         true => crate::tr!(
-            "Everything이 답하지 않음 · {why}",
-            "Everything did not answer · {why}"
+            "Everything은 답하지 못함 · {why}",
+            "Everything could not answer · {why}"
         ),
         false => why,
     })
@@ -449,9 +449,17 @@ fn ask_everything(
     sum: &mut Summary,
 ) -> Result<(), No> {
     let text = everything::question(&job.name.globs());
+    if text.is_empty() {
+        send(Msg::Tool("Everything"));
+        return Ok(());
+    }
     let mut from = 0;
     loop {
-        let page = ask(&text, from, everything::PAGE, stopped)?;
+        let page = ask(&text, from, everything::PAGE, stopped).map_err(|no| match no {
+            // it was there a moment ago
+            No::Away if from > 0 => No::Silent,
+            no => no,
+        })?;
         if from == 0 {
             // (without the rights for a drive it runs, and knows nothing)
             if page.total == 0 && ask("\"*\"", 0, 0, stopped)?.total == 0 {
@@ -478,7 +486,11 @@ fn ask_everything(
             }
         }
         from = from.saturating_add(page.count);
-        if sum.capped || page.count == 0 || from >= page.total {
+        let last = page.count == 0 || from >= page.total;
+        if page.count > everything::AGAIN {
+            from -= everything::AGAIN;
+        }
+        if sum.capped || last {
             // (network drives are not in it unless somebody adds them)
             sum.indexed_only = true;
             return Ok(());
@@ -1109,7 +1121,14 @@ mod tests {
         let (empty, _) = knows(Vec::new(), 9, 9);
         // (it knows of three names, and ends after the first)
         let (half, _) = knows(vec![at.join("ab"); 3], 1, 1);
+        // (and here it is closed after the first)
+        let (one, _) = knows(vec![at.join("ab"); 3], 1, 9);
+        let closed: everything::Ask = Arc::new(move |t, from, n, stop| match from {
+            0 => one(t, from, n, stop),
+            _ => Err(No::Away),
+        });
         for (ask, silent, before) in [
+            (closed, true, 1),
             (no(No::Away), false, 0),
             (no(No::Silent), true, 0),
             (empty, true, 0),
@@ -1128,14 +1147,45 @@ mod tests {
         let off = |_: &[String]| fail(1, "hdir:off");
         let (_, end, _, _) = heard_with(Some(no(No::Silent)), windows_search(), "a", true, off);
         let why = end.unwrap_err();
-        assert!(why.contains("Everything이 답하지 않음"), "{why}");
+        assert!(why.contains("Everything은 답하지 못함"), "{why}");
         assert!(why.contains("서비스가 꺼져 있음"), "{why}");
         let (_, end, _, _) = heard_with(Some(no(No::Away)), windows_search(), "a", true, off);
         let why = end.unwrap_err();
         assert!(
-            !why.contains("답하지 않음") && why.contains("Everything을 켜"),
+            !why.contains("답하지 못함") && why.contains("Everything을 켜"),
             "{why}"
         );
+    }
+
+    /// Between two parts files come and go, and the places in the list move.
+    #[test]
+    fn a_name_is_not_missed_when_the_list_gets_shorter() {
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap();
+        let page = everything::PAGE as usize;
+        let mut names: Vec<_> = (0..page + 50).map(|n| at.join(format!("x{n}"))).collect();
+        let kept = names[page + 2].clone();
+        std::fs::write(&kept, "").unwrap();
+        let (before, _) = knows(names.clone(), page, 9);
+        names.drain(..5);
+        let (after, asked) = knows(names, page, 9);
+        let ask: everything::Ask = Arc::new(move |t, from, n, stop| match from {
+            0 => before(t, from, n, stop),
+            _ => after(t, from, n, stop),
+        });
+        let (hits, end, ..) = heard_with(Some(ask), locate(), "x", true, |_| fail(1, ""));
+        assert_eq!(hits.iter().map(|h| &h.rel).collect::<Vec<_>>(), [&kept]);
+        assert_eq!(end.unwrap().found, 1);
+        assert_eq!(asked.lock().unwrap().len(), 1, "and it ends");
+    }
+
+    #[test]
+    fn what_no_name_can_have_is_not_asked() {
+        let ask: everything::Ask = Arc::new(|_, _, _, _| panic!("asked"));
+        let none = |_: &[String]| fail(1, "");
+        let (hits, end, _, tools) = heard_with(Some(ask), locate(), "//", true, none);
+        assert_eq!((hits.len(), end.unwrap().found), (0, 0));
+        assert_eq!(tools, ["Everything"]);
     }
 
     #[test]

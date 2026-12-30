@@ -1003,8 +1003,8 @@ impl SearchView {
                 }
                 if s.everything_silent {
                     out.push_str(crate::i18n::t(
-                        " · Everything은 답하지 않음",
-                        " · Everything did not answer",
+                        " · Everything은 답하지 못함",
+                        " · Everything could not answer",
                     ));
                 }
                 if s.index_days > 0 {
@@ -2116,7 +2116,7 @@ mod tests {
         });
         assert_eq!(
             v.status(),
-            "1 found · in the indexed folders only · Everything did not answer"
+            "1 found · in the indexed folders only · Everything could not answer"
         );
         v.state = State::Done(Summary {
             found: 1,

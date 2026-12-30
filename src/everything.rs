@@ -11,6 +11,10 @@ use std::sync::Arc;
 /// question for one letter may have a million.)
 pub const PAGE: u32 = 10_000;
 
+/// Names at the end of a part that are asked for again with the next one: as
+/// many may be gone meanwhile without one being missed.
+pub const AGAIN: u32 = 100;
+
 /// A part of the answer to a question.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Page {
@@ -39,6 +43,8 @@ pub type Ask = Arc<dyn Fn(&str, u32, u32, &dyn Fn() -> bool) -> Result<Page, No>
 /// In quotes nothing else has a meaning (measured with 1.4.1: `!`, `|`,
 /// `ext:`, `%TEMP%`, `&amp;`), and a `\` would ask for whole paths. Accents
 /// count for nothing, so that the answer may have more than was asked for.
+/// Empty when no name can fit: a glob of signs that no name has would
+/// otherwise ask for every file.
 pub fn question(globs: &[String]) -> String {
     use unicode_normalization::UnicodeNormalization;
     let mut all = Vec::new();
@@ -49,10 +55,10 @@ pub fn question(globs: &[String]) -> String {
         all.push(g.clone());
     }
     let quoted = |g: &String| {
-        let g = crate::name_index::with_wildcards(g, "*\"\\/:", '*');
-        format!("\"{g}\"")
+        let g = crate::name_index::with_wildcards(g, "*\"\\/", '*');
+        (g != "*").then(|| format!("\"{g}\""))
     };
-    all.iter().map(quoted).collect::<Vec<_>>().join("|")
+    all.iter().filter_map(quoted).collect::<Vec<_>>().join("|")
 }
 
 /// `EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME`.
@@ -346,9 +352,12 @@ pub(crate) mod tests {
     #[test]
     fn a_name_cannot_leave_its_quotes() {
         for (typed, text) in [
-            ("a\" | c:\\ \"b", "\"*a* | c* *b*\""),
-            ("!x <y> ext:md", "\"*!x <y> ext*md*\""),
+            ("a\" | c:\\ \"b", "\"*a* | c:* *b*\""),
+            ("!x <y> ext:md", "\"*!x <y> ext:md*\""),
             ("50% [a](1)&amp;", "\"*50% [a](1)&amp*\""),
+            // no name has one of these: not a question for every file there is
+            ("//;x", "\"*x*\""),
+            ("//", ""),
             ("a\nb", "\"*a*b*\""),
             // no letter comes back from its capital
             ("ΟΔΟΣ", "\"*οδο*\""),
@@ -447,9 +456,15 @@ pub(crate) mod tests {
             thread: Option<std::thread::JoinHandle<()>>,
         }
 
+        struct State {
+            how: How,
+            seen: Seen,
+            /// The window that waits, and its mark.
+            to: Option<(u32, u32)>,
+        }
+
         thread_local! {
-            static STATE: RefCell<Option<(How, Seen, Option<(u32, u32)>)>> =
-                const { RefCell::new(None) };
+            static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
         }
 
         fn z(text: &str) -> Vec<u16> {
@@ -474,7 +489,7 @@ pub(crate) mod tests {
         }
 
         unsafe extern "system" fn serve(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            let how = STATE.with_borrow(|s| s.as_ref().map(|s| s.0));
+            let how = STATE.with_borrow(|s| s.as_ref().map(|s| s.how));
             match (m, how) {
                 (WM_USER, Some(how)) if wp == 401 => return (how != How::Loading) as LRESULT,
                 (WM_COPYDATA, Some(how)) => {
@@ -484,7 +499,10 @@ pub(crate) mod tests {
                     // SAFETY: the system gives a copy that lives for this call
                     let bytes = unsafe {
                         let data = &*(lp as *const COPYDATASTRUCT);
-                        assert_eq!(data.dwData, 18);
+                        // (a panic here would end all the tests)
+                        if data.dwData != 18 || data.cbData < 30 {
+                            return 0;
+                        }
                         std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)
                     };
                     let word = |c: &[u8]| u32::from_le_bytes(c.try_into().unwrap());
@@ -494,15 +512,15 @@ pub(crate) mod tests {
                     let text = String::from_utf16(&text).unwrap();
                     STATE.with_borrow_mut(|s| {
                         let s = s.as_mut().unwrap();
-                        s.2 = Some((n[0], n[1]));
-                        s.1.lock().unwrap().push((n, text));
+                        s.to = Some((n[0], n[1]));
+                        s.seen.lock().unwrap().push((n, text));
                     });
                     // SAFETY: a message to this window
                     unsafe { PostMessageW(w, WM_APP, 0, 0) };
                     return 1;
                 }
                 (WM_APP, Some(how)) => {
-                    let to = STATE.with_borrow_mut(|s| s.as_mut().unwrap().2.take());
+                    let to = STATE.with_borrow_mut(|s| s.as_mut().unwrap().to.take());
                     if let (Some((to, mark)), How::Answers) = (to, how) {
                         reply(to, mark.wrapping_add(1), &answer(1, &[r"C:\not asked"]));
                         reply(to, mark, &answer(3, &[r"C:\보고서.txt", r"D:\x"]));
@@ -536,7 +554,12 @@ pub(crate) mod tests {
             let (tx, rx) = mpsc::channel();
             let (name, log) = (z(&class), Arc::clone(&seen));
             let thread = std::thread::spawn(move || {
-                STATE.with_borrow_mut(|s| *s = Some((how, log, None)));
+                let state = State {
+                    how,
+                    seen: log,
+                    to: None,
+                };
+                STATE.set(Some(state));
                 // SAFETY: a hidden window of this thread, and its loop
                 unsafe {
                     let own = WNDCLASSEXW {

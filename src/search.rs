@@ -212,7 +212,8 @@ pub struct Summary {
     pub indexed_only: bool,
     /// The age in days of the index that was asked, when it is known.
     pub index_days: u64,
-    /// Everything runs and gave no (whole) answer: another index was asked.
+    /// Everything runs and could not answer (to the end): another index was
+    /// asked.
     pub everything_silent: bool,
 }
 
