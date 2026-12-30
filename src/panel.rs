@@ -309,6 +309,8 @@ pub struct Panel {
     pub focus_missed: Option<OsString>,
     /// `(available, total)` bytes where a local listing came from.
     pub space: Option<(u64, u64)>,
+    /// [`Listed::env_file`] of the listing.
+    pub env_file: Option<bool>,
     /// How the list is ordered; kept across folders.
     pub sort: Sort,
     /// Id of the load whose listing is shown: a disk space answer for an
@@ -353,6 +355,7 @@ impl Panel {
             reload_after_load: false,
             focus_missed: None,
             space: None,
+            env_file: None,
             shown_load: None,
             col_set: 0,
             marks: Default::default(),
@@ -516,13 +519,19 @@ impl Panel {
         self.cursor = next.min(self.last_index());
     }
 
-    fn apply_listing(&mut self, listing: (Vec<Entry>, usize)) {
+    fn apply_listing(&mut self, listing: Listed) {
         self.apply_listing_sorted(listing, Sort::default());
     }
 
     /// Show `entries`, which are in `sorted` order (by name when read here;
     /// a background load sorts on its worker).
-    fn apply_listing_sorted(&mut self, (mut entries, skipped): (Vec<Entry>, usize), sorted: Sort) {
+    fn apply_listing_sorted(&mut self, listed: Listed, sorted: Sort) {
+        let Listed {
+            mut entries,
+            skipped,
+            env_file,
+        } = listed;
+        self.env_file = env_file;
         if sorted != self.sort {
             sort_entries(&mut entries, self.sort);
         }
@@ -557,6 +566,7 @@ impl Panel {
         self.reload_after_load = false;
         // maybe another disk: its own figure comes with its listing
         self.space = None;
+        self.env_file = None;
         self.shown_load = None;
         self.removed = None;
     }
@@ -1540,9 +1550,31 @@ fn parent_only(cwd: &Path) -> Vec<Entry> {
     cwd.parent().map(|_| parent_entry()).into_iter().collect()
 }
 
-/// Entries (with `..` first) plus the number of items skipped due to errors,
-/// or an error message when the directory itself is unreadable.
-pub fn read_listing(cwd: &Path, show_hidden: bool) -> Result<(Vec<Entry>, usize), String> {
+/// What reading a folder gave.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    /// `..` first.
+    pub entries: Vec<Entry>,
+    /// How many items are left out because of an error.
+    pub skipped: usize,
+    /// Is there a file for the `.env` window (shown here or not)? `None`:
+    /// not looked for, as on a server.
+    pub env_file: Option<bool>,
+}
+
+impl Listed {
+    pub fn new(entries: Vec<Entry>, skipped: usize) -> Self {
+        Listed {
+            entries,
+            skipped,
+            env_file: None,
+        }
+    }
+}
+
+/// The folder `cwd` of this computer, or an error message when it is
+/// unreadable.
+pub fn read_listing(cwd: &Path, show_hidden: bool) -> Result<Listed, String> {
     let at = crate::platform::exact(cwd);
     let rd = fs::read_dir(&at).map_err(|e| format!("{}: {}", crate::platform::shown(cwd), e))?;
     let names = rd.map(|r| r.map(|de| de.file_name()));
@@ -1555,7 +1587,7 @@ fn build_listing(
     cwd: &Path,
     names: impl Iterator<Item = io::Result<OsString>>,
     show_hidden: bool,
-) -> (Vec<Entry>, usize) {
+) -> Listed {
     build_listing_with(cwd, names, show_hidden, &|p| fs::symlink_metadata(p))
 }
 
@@ -1565,8 +1597,9 @@ fn build_listing_with(
     names: impl Iterator<Item = io::Result<OsString>>,
     show_hidden: bool,
     stat: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
-) -> (Vec<Entry>, usize) {
+) -> Listed {
     let mut skipped = 0;
+    let mut env_file = false;
     let mut items: Vec<Entry> = Vec::new();
     for r in names {
         let Ok(os_name) = r else {
@@ -1574,6 +1607,7 @@ fn build_listing_with(
             continue;
         };
         let name = os_name.to_string_lossy().into_owned();
+        env_file = env_file || crate::env_guard::is_env_file(cwd, &os_name);
         // Dot-prefixed names are hidden everywhere: skip them before any stat.
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -1593,7 +1627,11 @@ fn build_listing_with(
         items.push(entry_from_meta(&path, name, os_name, &meta, hidden));
     }
 
-    (finish_listing(cwd, items), skipped)
+    Listed {
+        entries: finish_listing(cwd, items),
+        skipped,
+        env_file: Some(env_file),
+    }
 }
 
 /// The entry for `path`, whose `lstat` is `meta`.
@@ -1774,7 +1812,7 @@ mod tests {
         let mut perm = original.clone();
         perm.set_readonly(true);
         fs::set_permissions(&f, perm).unwrap();
-        let (entries, _) = read_listing(t.path(), true).unwrap();
+        let entries = read_listing(t.path(), true).unwrap().entries;
         let e = entries.iter().find(|e| e.name == "ro.txt").unwrap();
         assert_ne!(e.extra.attrs & 0x1, 0, "read-only bit");
         assert!(crate::classic::perm_text(e).starts_with('R'));
@@ -2386,7 +2424,9 @@ mod tests {
             Err(io::Error::other("iter fail")),
             Ok("vanished".into()), // metadata fails: no such file
         ];
-        let (entries, skipped) = build_listing(t.path(), items.into_iter(), false);
+        let Listed {
+            entries, skipped, ..
+        } = build_listing(t.path(), items.into_iter(), false);
         assert_eq!(skipped, 2);
         let n: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(n, vec!["..", "ok"]);
@@ -2403,11 +2443,11 @@ mod tests {
             fs::symlink_metadata(p)
         };
         let items = || vec![Ok(OsString::from(".h")), Ok(OsString::from("v"))].into_iter();
-        let (entries, _) = build_listing_with(t.path(), items(), false, &stat);
+        let entries = build_listing_with(t.path(), items(), false, &stat).entries;
         assert_eq!(*calls.borrow(), vec![t.path().join("v")]);
         assert!(entries.iter().all(|e| e.name != ".h"));
         calls.borrow_mut().clear();
-        let (entries, _) = build_listing_with(t.path(), items(), true, &stat);
+        let entries = build_listing_with(t.path(), items(), true, &stat).entries;
         assert_eq!(calls.borrow().len(), 2);
         assert!(entries.iter().any(|e| e.name == ".h"));
     }
@@ -2416,9 +2456,9 @@ mod tests {
     fn apply_listing_sets_partial_error_message() {
         let t = tempfile::tempdir().unwrap();
         let mut p = Panel::new(t.path());
-        p.apply_listing((Vec::new(), 3));
+        p.apply_listing(Listed::new(Vec::new(), 3));
         assert_eq!(p.error.as_deref(), Some("3개 항목을 읽지 못함"));
-        p.apply_listing((Vec::new(), 0));
+        p.apply_listing(Listed::new(Vec::new(), 0));
         assert!(p.error.is_none());
     }
 
@@ -2809,10 +2849,10 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
-        let (shown, _) = read_listing(t.path(), false).unwrap();
+        let shown = read_listing(t.path(), false).unwrap().entries;
         let shown: Vec<_> = shown.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(shown, vec!["..", "plain.txt"]);
-        let (all, _) = read_listing(t.path(), true).unwrap();
+        let all = read_listing(t.path(), true).unwrap().entries;
         let hidden = |n: &str| all.iter().find(|e| e.name == n).unwrap().hidden;
         assert!(hidden("secret.txt") && hidden(".dot") && !hidden("plain.txt"));
     }

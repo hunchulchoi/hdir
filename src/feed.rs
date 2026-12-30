@@ -89,7 +89,7 @@ impl Vfs for ListVfs {
             }
         }
         sort_entries(&mut items, Sort::default());
-        Ok((items, skipped))
+        Ok(crate::panel::Listed::new(items, skipped))
     }
 
     fn display_path(&self, _dir: &Path) -> String {
@@ -560,7 +560,11 @@ mod tests {
             root: t.path().to_path_buf(),
             rels: rels.clone(),
         };
-        let (got, skipped) = vfs.list(t.path(), false).unwrap();
+        let crate::panel::Listed {
+            entries: got,
+            skipped,
+            ..
+        } = vfs.list(t.path(), false).unwrap();
         assert_eq!(skipped, 0, "a vanished file is not an error");
         assert_eq!(got.len(), 2);
         let sizes: Vec<(OsString, u64, String)> = got
@@ -585,7 +589,7 @@ mod tests {
             root: t.path().to_path_buf(),
             rels: Vec::new(),
         };
-        assert!(vfs.list(t.path(), true).unwrap().0.is_empty());
+        assert!(vfs.list(t.path(), true).unwrap().entries.is_empty());
     }
 
     #[test]
@@ -601,7 +605,7 @@ mod tests {
         let names: Vec<String> = vfs
             .list(t.path(), false)
             .unwrap()
-            .0
+            .entries
             .into_iter()
             .map(|e| e.name)
             .collect();

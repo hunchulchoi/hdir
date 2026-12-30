@@ -113,6 +113,9 @@ mod picture_app;
 #[path = "companion_tests.rs"]
 mod companion;
 
+#[path = "env_there_tests.rs"]
+mod env_there;
+
 #[path = "env_switch_tests.rs"]
 mod env_switch;
 

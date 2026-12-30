@@ -302,12 +302,20 @@ impl App {
                 )
                 .into(),
             ),
-            Env => (!matches!(here.location, Location::Local)).then(|| {
+            Env if !matches!(here.location, Location::Local) => Some(
                 t(
                     "이 컴퓨터의 폴더에서만 됩니다 (서버·압축·목록 패널은 안 됨)",
                     "Only in a folder of this computer (no server, archive or list)",
                 )
-                .into()
+                .into(),
+            ),
+            // (read with the listing, also when hidden files are not shown)
+            Env => (here.env_file == Some(false)).then(|| {
+                let none = t("이 폴더에 .env 파일이 없음", "No .env file in this folder");
+                match self.label_for(Context::Panel, NewFile) {
+                    Some(key) => crate::tr!("{none} (새 파일: {key})", "{none} (new file: {key})"),
+                    None => none.into(),
+                }
             }),
             Plugins if self.tool_only_toggles(Kind::Plugin) => None,
             Plugins => self.why_no_plugins(),
