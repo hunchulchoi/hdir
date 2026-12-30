@@ -88,6 +88,8 @@ pub struct MonitorPane {
     pub full: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
+    /// See [`MonitorPane::look_only`].
+    look_only: bool,
     /// The last sample was an error and the data on screen is the one
     /// before it.
     stale_error: Option<String>,
@@ -141,6 +143,9 @@ impl MonitorPane {
         every: Duration,
         readers: &Arc<()>,
     ) -> Self {
+        if session.is_sftp() {
+            return Self::open_windows(&session, tab, every, readers);
+        }
         let guard = monitor_remote::CloseGuard::new();
         let sampler =
             monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag()).counted(readers);
@@ -173,6 +178,49 @@ impl MonitorPane {
         pane
     }
 
+    /// The monitor of a Windows server: the overview and the processes; the
+    /// other tabs and the keys that need `sh` say so.
+    fn open_windows(
+        session: &Arc<RemoteSession>,
+        tab: Tab,
+        every: Duration,
+        readers: &Arc<()>,
+    ) -> Self {
+        use crate::monitor_windows::{WindowsSampler, not_yet_msg};
+        let guard = monitor_remote::CloseGuard::new();
+        let sampler = WindowsSampler::new(Arc::clone(session), guard.flag(), readers);
+        let worker = Worker::spawn(move || Box::new(sampler), every, tab.wants_procs());
+        let refused = || {
+            let source = || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = tx.send(crate::ports::Snapshot {
+                    rows: Vec::new(),
+                    notes: vec![not_yet_msg().into()],
+                });
+                rx
+            };
+            let runner = Arc::new(SystemRunner::default());
+            PortsPane::deferred(Box::new(source), runner, Platform::Windows)
+        };
+        let net = NetPane::new(Box::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Err(not_yet_msg().into()));
+            rx
+        }));
+        let mut pane = Self::with_parts(worker, refused(), tab)
+            .with_conns(refused())
+            .with_net(net);
+        pane.host = Some(session.name.clone());
+        pane.look_only = true;
+        pane._guard = Some(guard);
+        pane
+    }
+
+    /// Nothing can be ended here and no folder be gone to (a Windows server).
+    pub fn look_only(&self) -> bool {
+        self.look_only
+    }
+
     /// A pane over a worker and a ports pane of the caller's.
     pub fn with_parts(worker: Worker, ports: PortsPane, tab: Tab) -> Self {
         let mut pane = Self {
@@ -192,6 +240,7 @@ impl MonitorPane {
             page: 10,
             full: false,
             host: None,
+            look_only: false,
             stale_error: None,
             _guard: None,
         };
@@ -511,6 +560,7 @@ impl MonitorPane {
     /// The files go to the folder it works in.
     fn folder_request(&self) -> Outcome {
         match self.selected() {
+            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
             Some(p) => self.ports.cwd_outcome(Some(p.pid)),
             None => Outcome::None,
         }
@@ -518,6 +568,7 @@ impl MonitorPane {
 
     fn kill_request(&self) -> Outcome {
         match self.selected() {
+            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
             Some(p) => self.ports.kill_outcome(Some(p.pid), &p.name, None),
             None => Outcome::None,
         }
@@ -604,7 +655,8 @@ fn lookup(key: &KeyEvent, km: &Keymap) -> Option<Action> {
 /// useful items left out.
 /// `beside`: the pane stands beside the files, which Tab goes to.
 /// `to_files`: the key that goes to the files, when it stands beside them.
-pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
+/// `look_only`: [`MonitorPane::look_only`].
+pub fn hint(width: usize, tab: Tab, to_files: Option<&str>, look_only: bool) -> String {
     let view = ("f".to_string(), t("전체", "full"));
     let close = ("Esc".to_string(), t("닫기", "close"));
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
@@ -638,6 +690,9 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
             ("r".into(), t("새로고침", "refresh")),
         ],
     };
+    if look_only {
+        items.retain(|(k, _)| !matches!(k.as_str(), "d" | "Enter"));
+    }
     if let Some(key) = to_files {
         items.insert(1, (key.to_string(), t("파일", "files")));
     }
@@ -1310,7 +1365,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let area = f.area();
-            let hint = hint(usize::from(w), pane.tab(), None);
+            let hint = hint(usize::from(w), pane.tab(), None, pane.look_only());
             render(f, area, pane, &th(), &hint);
         })
         .unwrap();
@@ -2094,19 +2149,19 @@ mod tests {
     fn the_hint_names_the_keys_of_the_tab_and_fits_its_width() {
         for tab in Tab::ALL {
             for w in [10, 30, 60, 120] {
-                let h = hint(w, tab, (w % 4 == 0).then_some("Tab"));
+                let h = hint(w, tab, (w % 4 == 0).then_some("Tab"), false);
                 assert!(h.width() <= w, "{tab:?} {w}: {h}");
             }
         }
-        let p = hint(200, Tab::Processes, None);
+        let p = hint(200, Tab::Processes, None, false);
         assert!(
             p.contains("d ") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
         assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
-        let o = hint(200, Tab::Overview, None);
+        let o = hint(200, Tab::Overview, None, false);
         assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
-        assert!(hint(200, Tab::Ports, None).contains("[ ]"));
+        assert!(hint(200, Tab::Ports, None, false).contains("[ ]"));
     }
 
     struct Fake(Arc<AtomicUsize>);
@@ -2375,12 +2430,12 @@ mod tests {
             (crate::i18n::Lang::En, ["filter", "values", "refresh"]),
         ] {
             crate::i18n::with_lang(lang, || {
-                let h = hint(120, Tab::Network, None);
+                let h = hint(120, Tab::Network, None, false);
                 for w in want {
                     assert!(h.contains(w), "{w}: {h}");
                 }
                 assert!(!h.contains("!/F8"), "{h}");
-                assert!(hint(20, Tab::Network, None).width() <= 20);
+                assert!(hint(20, Tab::Network, None, false).width() <= 20);
             });
         }
     }
@@ -2508,6 +2563,41 @@ mod tests {
                     assert!(s.contains("Esc"), "{s}");
                 }
             });
+        }
+    }
+
+    #[test]
+    fn a_windows_server_shows_two_tabs_and_the_others_say_so() {
+        use crate::sftp_fake::{FakeFs, Node};
+        let cmd = crate::testutil::FakeStreamCmd::new();
+        let child = cmd.child();
+        let fs = FakeFs::new("/C:/u", &[("/C:/u/a", Node::File(Vec::new()))]);
+        let session = crate::testutil::sftp_session_on(cmd, &fs);
+        let mut pane = MonitorPane::open_remote(session, Tab::Processes);
+        child.stdout("@@hdir:clock\n5\n@@hdir:ps\n7\t1\t2\t\u{202e}한글\n@@hdir:end\n".as_bytes());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while pane.snapshot().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no sample");
+            pane.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let shown = draw(&mut pane, 78, 20);
+        assert!(
+            shown.contains("한글") && !shown.contains('\u{202e}'),
+            "{shown}"
+        );
+        assert!(shown.contains(t("거르기", "filter")), "{shown}");
+        assert!(!shown.contains(t("작업 폴더", "cwd")), "{shown}");
+        let start: String = crate::monitor_windows::not_yet_msg()
+            .chars()
+            .take(12)
+            .collect();
+        for tab in [Tab::Ports, Tab::Connections, Tab::Network] {
+            pane.tab = tab;
+            pane.enter_tab();
+            pane.tick();
+            let shown = draw(&mut pane, 78, 20);
+            assert!(shown.contains(&start), "{tab:?}: {shown}");
         }
     }
 }

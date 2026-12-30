@@ -22,7 +22,9 @@ impl App {
         if self.tool_toggles(Kind::Monitor) {
             return;
         }
-        if server.as_ref().is_some_and(|s| s.is_sftp()) {
+        // (PowerShell is asked on a Windows server)
+        let no_shell = |s: &Arc<RemoteSession>| s.is_sftp() && !s.sftp_windows();
+        if server.as_ref().is_some_and(no_shell) {
             self.status = Some(crate::session::no_sh_msg().into());
             return;
         }

@@ -1250,6 +1250,20 @@ impl RemoteSession {
             .map_err(SessionError::Spawn)
     }
 
+    /// Start `command` on a Windows server, as [`follow_stream`]
+    /// (Self::follow_stream) does on one with `sh`; every other refuses.
+    pub fn windows_stream(&self, command: &str) -> Result<Stream, SessionError> {
+        if !self.sftp_windows() {
+            return Err(SessionError::Spawn(no_sh_msg().into()));
+        }
+        if !self.is_alive() {
+            return Err(SessionError::Disconnected);
+        }
+        self.cmd
+            .spawn_stream(&crate::remote::windows_argv(&self.target, command))
+            .map_err(SessionError::Spawn)
+    }
+
     /// Like [`exec`](Self::exec) for a command that reads or writes a whole
     /// file (checksum, in-place copy): limited like a transfer, not by
     /// [`CMD_TIMEOUT`].

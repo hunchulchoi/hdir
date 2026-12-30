@@ -652,9 +652,10 @@ impl App {
                 du_view::hint(km, width, self.du.as_ref().is_some_and(DuPane::inside))
             }
             Kind::Monitor => {
-                let tab = self.monitor.as_ref().map(MonitorPane::tab);
-                let tab = tab.unwrap_or(self.monitor_tab);
-                monitor_view::hint(width, tab, None)
+                let pane = self.monitor.as_ref();
+                let tab = pane.map_or(self.monitor_tab, MonitorPane::tab);
+                let look_only = pane.is_some_and(MonitorPane::look_only);
+                monitor_view::hint(width, tab, None, look_only)
             }
             Kind::Docker if self.docker.as_ref().is_some_and(|p| p.inspect.is_some()) => {
                 crate::fold_view::hint(width)
@@ -725,7 +726,7 @@ impl App {
             return self.tool_hint(kind, width);
         };
         if let (Kind::Monitor, Some(p)) = (kind, &self.monitor) {
-            return monitor_view::hint(width, p.tab(), Some(&tab));
+            return monitor_view::hint(width, p.tab(), Some(&tab), p.look_only());
         }
         let tab = format!("{tab} {}", crate::i18n::t("파일", "files"));
         let hint = self.tool_hint(kind, width.saturating_sub(tab.width() + 3));

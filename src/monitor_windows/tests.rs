@@ -1,0 +1,411 @@
+use super::*;
+use crate::session::Cmd;
+use crate::sftp_fake::{FakeFs, Node};
+use crate::testutil::{FakeStreamCmd, sftp_session_on};
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// A made-up server: two cores, four processes, one of them without its CPU
+/// time. `step`: how many seconds later (core 0 busy all the time, core 1
+/// idle; `worker` uses half a core).
+fn sample(step: u64) -> String {
+    let s = step * 10_000_000;
+    let (at, idle0, idle1) = (134_000_000_000_000_000 + s, 50_000_000_u64, 70_000_000 + s);
+    let worker = 90_000_000 + s / 2;
+    let (rx, tx) = (1000 + step * 300, 2000 + step * 50);
+    [
+        "@@hdir:clock".into(),
+        format!("{}.5", 90_061 + step),
+        "@@hdir:cpu".into(),
+        format!("1\t{idle1}\t{at}"),
+        format!("0\t{idle0}\t{at}"),
+        "@@hdir:mem".into(),
+        "8000000000\t3000000000".into(),
+        "@@hdir:swap".into(),
+        "100\t1000\t4096".into(),
+        "@@hdir:disk".into(),
+        "C:\\\t1000\t400\t시스템".into(),
+        "D:\\\t0\t0\t".into(),
+        "E:\\\t500\t500\t".into(),
+        "@@hdir:net".into(),
+        format!("{rx}\t{tx}\t이더넷 2"),
+        "@@hdir:ps".into(),
+        "4\t700\t1000\tSystem".into(),
+        format!("10\t{worker}\t5000\tworker"),
+        "11\t\t6000\tguarded one".into(),
+        "12\t5\t7000\t한글 이름".into(),
+        "@@hdir:end\n".into(),
+    ]
+    .join("\n")
+}
+
+fn session(cmd: &Arc<FakeStreamCmd>, home: &'static str) -> Arc<RemoteSession> {
+    let fs = FakeFs::new(home, &[("/C:/Users/me/a.txt", Node::File(Vec::new()))]);
+    sftp_session_on(Arc::clone(cmd) as Arc<dyn Cmd>, &fs)
+}
+
+fn sampler(cmd: &Arc<FakeStreamCmd>, closed: &Arc<AtomicBool>, again: Duration) -> WindowsSampler {
+    let session = session(cmd, "/C:/Users/me");
+    WindowsSampler::new(session, Arc::clone(closed), &Arc::default()).with_limits(LONG, LONG, again)
+}
+
+fn open() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+#[test]
+fn the_command_reads_the_same_in_cmd_and_in_powershell_and_fits_into_cmds_line() {
+    let c = sample_cmd();
+    let code = c
+        .strip_prefix("powershell -NoProfile -NonInteractive -EncodedCommand ")
+        .unwrap();
+    assert!(
+        code.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+        "{code}"
+    );
+    // cmd takes 8191; sshd puts its own `cmd.exe /c "…"` around it
+    assert!(c.len() < 7900, "{}", c.len());
+    // the same from a checkout with CRs
+    assert_eq!(encoded("a\r\nb"), encoded("a\nb"));
+    assert!(encoded("a").ends_with(" YQA="), "UTF-16, little end first");
+}
+
+#[test]
+fn the_script_only_reads() {
+    // (it ends itself, and nothing else)
+    let own_end = "[diagnostics.process]::getcurrentprocess().kill()";
+    let s = SCRIPT.to_lowercase();
+    assert_eq!(s.matches(own_end).count(), 1);
+    let s = s.replace(own_end, "");
+    for bad in [
+        "set-", "remove-", "stop-", "start-", "new-", "out-", "add-", "invoke-", "kill", "delete",
+        "write-", ">", "import-", "install-", "io.file", "registry",
+    ] {
+        assert!(!s.contains(bad), "{bad}");
+    }
+    // Windows PowerShell 5.1 reads a script without a mark in the code page
+    // of the computer
+    assert!(SCRIPT.is_ascii());
+}
+
+#[test]
+fn a_sample_is_read_and_its_cores_are_in_order() {
+    let s = parse(sample(0).as_bytes()).unwrap();
+    let raw = &s.raw;
+    assert_eq!((raw.uptime, raw.clock), (90_061, Some(90_061.5)));
+    assert_eq!(
+        (raw.mem_total, raw.mem_used),
+        (8_000_000_000, 5_000_000_000)
+    );
+    assert_eq!((raw.swap_total, raw.swap_used), (4_096_000, 409_600));
+    assert_eq!(raw.cpu.len(), 3, "all, then each");
+    let idle: Vec<u64> = raw.cpu.iter().map(|c| c.total - c.busy).collect();
+    assert_eq!(idle, [60_000_000, 50_000_000, 70_000_000]);
+    let disks: Vec<_> = raw
+        .disks
+        .iter()
+        .map(|d| (d.mount.as_str(), d.name.as_str(), d.used, d.total))
+        .collect();
+    assert_eq!(disks, [("C:\\", "시스템", 600, 1000), ("E:\\", "", 0, 500)]);
+    assert_eq!(raw.nets[0].name, "이더넷 2");
+    let procs: Vec<_> = raw
+        .procs
+        .iter()
+        .map(|p| (p.pid, p.name.as_str(), p.mem))
+        .collect();
+    assert_eq!(
+        procs,
+        [
+            (4, "System", 1000),
+            (10, "worker", 5000),
+            (11, "guarded one", 6000),
+            (12, "한글 이름", 7000)
+        ]
+    );
+    assert_eq!(s.ticks, [Some(700), Some(90_000_000), None, Some(5)]);
+    assert_eq!(raw.notes.len(), 1, "{:?}", raw.notes);
+    assert!(raw.notes[0].contains('1'), "{:?}", raw.notes);
+}
+
+#[test]
+fn what_a_login_may_not_read_is_a_note_and_the_rest_shows() {
+    let out = "@@hdir:clock\n5\n@@hdir:cpu\n@@hdir:failed-cpu\n@@hdir:mem\n10\t4\n\
+@@hdir:disk\n@@hdir:failed-disk\n@@hdir:net\n1\t2\tnic\n@@hdir:ps\n8\t1\t2\ta\n@@hdir:end\n";
+    let s = parse(out.as_bytes()).unwrap();
+    assert_eq!(s.raw.mem_used, 6);
+    assert_eq!(
+        s.raw.notes,
+        [note_missing("CPU", "CPU"), note_missing("디스크", "disks")]
+    );
+    let snap = to_snapshot(&s, None);
+    assert!(snap.error.is_none() && snap.cpu_cores.is_empty());
+}
+
+#[test]
+fn an_answer_without_numbers_is_an_error_not_a_panic() {
+    for out in [
+        &b""[..],
+        b"Welcome!\n@@hdir:end\n",
+        b"@@hdir:clock\n\xff\xfe\n@@hdir:cpu\n\t\t\n@@hdir:ps\nx\n@@hdir:mem\n1\n@@hdir:end\n",
+        b"@@hdir:clock\nNaN\n@@hdir:end\n",
+        b"@@hdir:clock\n-1\n@@hdir:end\n",
+    ] {
+        assert!(parse(out).is_err(), "{out:?}");
+    }
+    // numbers beyond the ends
+    let max = u64::MAX;
+    let wild = format!(
+        "@@hdir:clock\n1\n@@hdir:cpu\n0\t{max}\t1\n1\t{max}\t{max}\n@@hdir:mem\n1\t{max}\n\
+@@hdir:swap\n{max}\t{max}\t{max}\n@@hdir:disk\nC:\\\t1\t{max}\n@@hdir:end\n"
+    );
+    let s = parse(wild.as_bytes()).unwrap();
+    to_snapshot(&s, Some((&s, 0.0)));
+}
+
+#[test]
+fn two_samples_of_one_powershell_give_the_percentages() {
+    let cmd = FakeStreamCmd::new();
+    let child = cmd.child();
+    let mut s = sampler(&cmd, &open(), LONG);
+    child.stdout(sample(0).as_bytes());
+    let first = s.sample(true);
+    assert!(first.error.is_none() && !first.measured, "{first:?}");
+    assert_eq!(first.procs.len(), 4);
+    child.stdout(sample(2).as_bytes());
+    let snap = s.sample(true);
+    assert!(snap.measured, "{snap:?}");
+    assert_eq!(snap.cpu_cores, [100.0, 0.0], "busy, idle");
+    assert_eq!(snap.cpu_total, 50.0);
+    let cpu: Vec<f32> = snap.procs.iter().map(|p| p.cpu).collect();
+    assert_eq!(cpu, [0.0, 50.0, 0.0, 0.0]);
+    assert_eq!(snap.net_total(), (300, 50), "a second");
+    // the overview needs no list
+    child.stdout(sample(4).as_bytes());
+    let snap = s.sample(false);
+    assert!(snap.procs_skipped && snap.procs.is_empty() && snap.measured);
+    let argvs = cmd.argvs.lock().unwrap().clone();
+    assert_eq!(argvs.len(), 1, "one login for all of them");
+    assert_eq!(argvs[0].last().unwrap(), &sample_cmd());
+    assert!(argvs[0].contains(&"BatchMode=yes".to_string()));
+    assert!(!argvs[0].contains(&"-s".to_string()));
+    // the window closes: the ssh ends, and with its stdin the PowerShell
+    assert!(!child.killed());
+    drop(s);
+    child.wait_killed();
+}
+
+#[test]
+fn another_process_with_the_number_of_an_old_one_starts_at_zero() {
+    let row = |name: &str, ticks: u64| {
+        let out = format!("@@hdir:clock\n1\n@@hdir:ps\n7\t{ticks}\t1\t{name}\n");
+        parse(out.as_bytes()).unwrap()
+    };
+    let old = row("old", 10);
+    let cpu = |now: &Sample| to_snapshot(now, Some((&old, 1.0))).procs[0].cpu;
+    assert_eq!(cpu(&row("new", 20_000_000)), 0.0);
+    assert_eq!(cpu(&row("old", 10_000_010)), 100.0);
+    assert_eq!(cpu(&row("old", 5)), 0.0, "its time went back");
+}
+
+/// What `read_samples` leaves of `parts`, each a read of its own.
+fn inbox(parts: &[&[u8]], cap: usize) -> Inbox {
+    struct Parts<'a>(std::collections::VecDeque<&'a [u8]>);
+    impl Read for Parts<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let part = self.0.pop_front().unwrap_or_default();
+            buf[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        }
+    }
+    let shared = Shared::default();
+    read_samples(Parts(parts.iter().copied().collect()), &shared, cap);
+    std::mem::take(&mut *lock(&shared))
+}
+
+#[test]
+fn a_sample_is_whole_however_it_arrives_and_the_newest_counts() {
+    let text = format!("{}{}@@hdir:clock\n9", sample(0), sample(2)).replace('\n', "\r\n");
+    let bytes = text.as_bytes();
+    for size in [1, 7, 4096] {
+        let parts: Vec<&[u8]> = bytes.chunks(size).collect();
+        let got = inbox(&parts, OUTPUT_CAP);
+        let newest = parse(&got.newest.unwrap()).unwrap();
+        assert_eq!(newest, parse(sample(2).as_bytes()).unwrap(), "{size}");
+        assert_eq!(got.ended, Some(None), "the end of the output");
+    }
+    // half a sample is none
+    assert!(inbox(&[b"@@hdir:clock\n9\n"], 100).newest.is_none());
+}
+
+#[test]
+fn an_answer_without_an_end_is_cut() {
+    let line = [b'x'; 60];
+    let got = inbox(&[&line, &line, &line], 100);
+    assert_eq!(got.ended, Some(Some(crate::monitor_remote::cut_note())));
+    // a sample under it is not
+    let one: &[u8] = b"@@hdir:clock\n9\n@@hdir:end\n";
+    let got = inbox(&[one, one, one, one, one], 60);
+    assert_eq!((got.newest.as_deref(), got.ended), (Some(one), Some(None)));
+}
+
+#[test]
+fn a_powershell_that_nobody_listens_to_ends_and_another_starts_when_asked() {
+    let cmd = FakeStreamCmd::new();
+    let mut s = sampler(&cmd, &open(), LONG);
+    let child = cmd.child();
+    child.stdout(sample(0).as_bytes());
+    assert!(s.sample(true).error.is_none());
+    for step in 1..=u64::from(LEFT_ALONE) {
+        child.stdout(sample(step).as_bytes());
+    }
+    assert!(
+        !child.killed(),
+        "one of them is new, the others passed over"
+    );
+    child.stdout(sample(99).as_bytes());
+    child.wait_killed();
+    let child = cmd.child();
+    child.stdout(sample(200).as_bytes());
+    let snap = s.sample(true);
+    assert!(snap.error.is_none() && !snap.measured, "{snap:?}");
+    assert_eq!(snap.uptime, 90_261, "of the new one");
+    drop(child);
+}
+
+#[test]
+fn a_failure_says_why_and_another_start_waits() {
+    let cmd = FakeStreamCmd::new();
+    let mut s = sampler(&cmd, &open(), LONG);
+    let child = cmd.child();
+    child.stderr(b"'powershell'\xc0\xba(\xb4\xc2) \xb3\xbb\xba\xce");
+    child.end(Some(9009));
+    let why = s.sample(true).error.unwrap();
+    assert!(why.contains("9009") && !why.contains('\u{fffd}'), "{why}");
+    let next = cmd.child();
+    assert_eq!(s.sample(true).error, Some(why), "the same, at once");
+    assert_eq!(cmd.argvs.lock().unwrap().len(), 1, "nothing started");
+    drop(next);
+
+    // with the wait over it starts again, and the next sample is a first one
+    let cmd = FakeStreamCmd::new();
+    let mut s = sampler(&cmd, &open(), Duration::ZERO);
+    let child = cmd.child();
+    child.stdout(sample(0).as_bytes());
+    assert!(s.sample(true).error.is_none());
+    child.end(Some(0));
+    assert!(s.sample(true).error.is_some());
+    let child = cmd.child();
+    child.stdout(sample(2).as_bytes());
+    let back = s.sample(true);
+    assert!(back.error.is_none() && !back.measured, "{back:?}");
+    // ssh's own failure
+    child.end(Some(255));
+    let lost = crate::session::disconnected_msg().to_string();
+    assert_eq!(s.sample(true).error, Some(lost));
+}
+
+#[test]
+fn a_server_that_says_nothing_is_given_up_and_a_closed_window_at_once() {
+    let cmd = FakeStreamCmd::new();
+    let child = cmd.child();
+    let soon = Duration::from_millis(30);
+    let mut s = sampler(&cmd, &open(), LONG).with_limits(soon, LONG, LONG);
+    let timeout = crate::session::timeout_msg().to_string();
+    assert_eq!(s.sample(true).error, Some(timeout));
+    child.wait_killed();
+
+    let (cmd, closed) = (FakeStreamCmd::new(), open());
+    let child = cmd.child();
+    let started = cmd.entered();
+    let mut s = sampler(&cmd, &closed, LONG);
+    let run = std::thread::spawn(move || s.sample(true).error);
+    started.recv_timeout(LONG).unwrap();
+    closed.store(true, Ordering::SeqCst);
+    let cancelled = crate::session::cancelled_msg().to_string();
+    assert_eq!(run.join().unwrap(), Some(cancelled));
+    child.wait_killed();
+}
+
+#[test]
+fn only_a_windows_server_is_asked() {
+    let cmd = FakeStreamCmd::new();
+    let refused = |s: &RemoteSession| s.windows_stream("powershell").err().unwrap().message();
+    let no_sh = crate::session::no_sh_msg();
+    assert_eq!(refused(&session(&cmd, "/srv")), no_sh, "an SFTP account");
+    assert_eq!(refused(&cmd.session()), no_sh, "one with sh");
+    let windows = session(&cmd, "/C:/Users/me");
+    windows.set_alive(false);
+    assert_eq!(refused(&windows), crate::session::disconnected_msg());
+    assert!(cmd.argvs.lock().unwrap().is_empty());
+}
+
+/// The script itself, in this computer's Windows PowerShell: it answers what
+/// the parser reads, and it is gone once its stdin closes, even when the
+/// reading hangs.
+#[cfg(windows)]
+#[test]
+fn windows_powershell_answers_the_script_and_ends_with_its_stdin() {
+    let (out, ended) = run_here(SCRIPT, "@@hdir:end");
+    assert!(ended, "it goes on without a stdin");
+    let text = String::from_utf8(out.clone()).expect("UTF-8");
+    assert!(!text.contains("@@hdir:failed"), "{text}");
+    let s = parse(&out).unwrap();
+    assert!(s.raw.mem_total > s.raw.mem_used && s.raw.mem_used > 0);
+    assert!(s.raw.cpu.len() > 1 && s.raw.uptime > 0, "{:?}", s.raw.cpu);
+    let system = std::env::var("SystemDrive").unwrap();
+    assert!(s.raw.disks.iter().any(|d| d.mount.starts_with(&system)));
+    // this process, and one that a plain login may not open
+    for pid in [std::process::id(), 4] {
+        let at = s.raw.procs.iter().position(|p| p.pid == pid).unwrap();
+        assert!(s.ticks[at].is_some(), "{pid}");
+    }
+
+    let read = "S 'cpu' {";
+    assert_eq!(SCRIPT.matches(read).count(), 1);
+    let hangs = format!("$o.Flush();{read}[Threading.Thread]::Sleep(-1);");
+    let (_, ended) = run_here(&SCRIPT.replace(read, &hangs), "@@hdir:clock");
+    assert!(ended, "a read that hangs keeps it");
+}
+
+/// Run `script` until it says the line `until`, then close its stdin: what it
+/// said, and whether it ended.
+#[cfg(windows)]
+fn run_here(script: &str, until: &str) -> (Vec<u8>, bool) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let command = encoded(script);
+    let mut words = command.split(' ');
+    let mut child = Command::new(words.next().unwrap())
+        .args(words)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    let (said, heard) = std::sync::mpsc::channel();
+    let until = until.to_string();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        while lines.read_until(b'\n', &mut out).is_ok_and(|n| n > 0) {
+            if out.trim_ascii_end().ends_with(until.as_bytes()) {
+                break;
+            }
+        }
+        let _ = said.send(out);
+        // (its output stays open and is read until it ends)
+        let _ = std::io::copy(&mut lines, &mut std::io::sink());
+    });
+    let out = heard.recv_timeout(Duration::from_secs(180));
+    drop(child.stdin.take());
+    let deadline = Instant::now() + LONG;
+    let mut ended = false;
+    while !ended && Instant::now() < deadline {
+        ended = child.try_wait().unwrap().is_some();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    (out.expect("it said nothing"), ended)
+}

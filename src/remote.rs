@@ -537,6 +537,20 @@ pub fn sftp_argv(t: &SshTarget) -> Vec<OsString> {
     v
 }
 
+/// `ssh` argv that runs `command` on a Windows server, whatever its login
+/// shell is: the command must be one that cmd and PowerShell read alike (see
+/// [`crate::monitor_windows::sample_cmd`]). Not [`exec_argv`], whose wrapper
+/// is for a server with `sh`.
+pub fn windows_argv(t: &SshTarget, command: &str) -> Vec<OsString> {
+    let mut v = sftp_argv(t);
+    // `-s -- host sftp`
+    let at = v.len() - 4;
+    v.remove(at);
+    v.pop();
+    v.push(os(command));
+    v
+}
+
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
@@ -2120,6 +2134,16 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             want.splice(at..at, ["-o", "ControlMaster=no"].map(OsString::from));
             want.extend(["-s", "--", "prod", "sftp"].map(OsString::from));
             assert_eq!(sftp_argv(&target), want);
+        }
+    }
+
+    #[test]
+    fn windows_argv_is_sftp_argv_with_a_command_in_place_of_the_subsystem() {
+        for target in [t(None), t(Some(2200))] {
+            let mut want = sftp_argv(&target);
+            want.truncate(want.len() - 4);
+            want.extend(["--", "prod", "powershell -x"].map(OsString::from));
+            assert_eq!(windows_argv(&target, "powershell -x"), want);
         }
     }
 

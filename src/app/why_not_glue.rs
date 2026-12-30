@@ -43,6 +43,8 @@ enum OnSftp {
     NoSh,
     /// A window that needs one; its key still closes it.
     Window(Kind),
+    /// The monitor: such a window, but on a Windows server it asks PowerShell.
+    Monitor,
 }
 
 /// No wildcard: a new `Action` does not compile until it is decided here.
@@ -56,7 +58,7 @@ fn on_sftp(action: Action) -> OnSftp {
         Subshell | PanelShell | FollowLog | FindFiles | FindComputer | SystemMonitor | Checksum
         | CompareChecksum | OpenTerminal | OpenIde => OnSftp::NoSh,
         DiskUsage => OnSftp::Window(Kind::DiskUsage),
-        Monitor => OnSftp::Window(Kind::Monitor),
+        Monitor => OnSftp::Monitor,
         Docker => OnSftp::Window(Kind::Docker),
         Services => OnSftp::Window(Kind::Services),
         Packages => OnSftp::Window(Kind::Packages),
@@ -483,6 +485,12 @@ impl App {
                 (here && !elsewhere).then(no_sh)
             }
             OnSftp::Window(kind) => (here && !self.tool_only_toggles(kind)).then(no_sh),
+            OnSftp::Monitor => {
+                let session = self.active_panel().location.session();
+                let works = session.is_some_and(|s| s.sftp_windows())
+                    || self.tool_only_toggles(Kind::Monitor);
+                (here && !works).then(no_sh)
+            }
         }
     }
 

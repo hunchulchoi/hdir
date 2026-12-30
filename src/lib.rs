@@ -129,6 +129,7 @@ pub mod menu;
 pub mod monitor;
 pub mod monitor_remote;
 pub mod monitor_view;
+pub mod monitor_windows;
 pub mod name_index;
 pub mod ndjson;
 #[cfg(all(test, unix))]

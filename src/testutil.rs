@@ -1009,6 +1009,11 @@ pub fn sftp_server() -> Option<PathBuf> {
 pub fn sftp_session(cmd: Arc<FakeCmd>, fs: &crate::sftp_fake::FakeFs) -> Arc<RemoteSession> {
     let again = fs.clone();
     cmd.serve_sftp(move || again.connect());
+    sftp_session_on(cmd, fs)
+}
+
+/// The same over any runner (it opens no other connection by itself).
+pub fn sftp_session_on(cmd: Arc<dyn Cmd>, fs: &crate::sftp_fake::FakeFs) -> Arc<RemoteSession> {
     let home = fs.home.as_bytes().to_vec();
     let windows = fs.home.as_bytes().get(2) == Some(&b':');
     let target = session(FakeCmd::new(|_| ok(""))).target.clone();
