@@ -296,6 +296,7 @@ impl Table {
             path: row.and_then(|r| r.path.clone()),
             files: Vec::new(),
             confirmed: None,
+            answers: Vec::new(),
         }
     }
 

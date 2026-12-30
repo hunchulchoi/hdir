@@ -40,7 +40,10 @@ impl App {
             self.alias_view.is_some(),
             self.props.open.is_some(),
             self.server_ui.form.is_some(),
-            self.cron_form.is_some() || self.env_form.is_some() || self.git_write.form.is_some(),
+            self.cron_form.is_some()
+                || self.env_form.is_some()
+                || self.git_write.form.is_some()
+                || self.plugin_acts.form.is_some(),
         ]
         .iter()
         .rev()

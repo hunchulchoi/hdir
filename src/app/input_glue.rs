@@ -224,6 +224,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -368,6 +369,10 @@ impl App {
         }
         if self.git_write.form.is_some() {
             self.handle_commit_form_key(key);
+            return;
+        }
+        if self.plugin_acts.form.is_some() {
+            self.handle_plugin_form_key(key);
             return;
         }
         if self.cron_form.is_some() {

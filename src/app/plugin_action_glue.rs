@@ -26,15 +26,15 @@ use crate::preview_hook::{Captured, RunError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     /// The window it was chosen in.
-    serial: u64,
+    pub(super) serial: u64,
     /// The plugin's title.
     plugin: String,
-    job: Job,
-    order: Order,
+    pub(super) job: Job,
+    pub(super) order: Order,
 }
 
 impl Pending {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("{}: {}", self.plugin, self.order.action.title)
     }
 
@@ -63,12 +63,14 @@ enum Held {
     Confirm(Pending, Vec<OsString>),
     Screen(Pending, Command),
     View(Pending, Captured),
+    /// The form again, and why the command took nothing of it.
+    Form(Pending, String),
 }
 
 impl Held {
     fn pending(&self) -> &Pending {
         match self {
-            Held::Confirm(p, _) | Held::Screen(p, _) | Held::View(p, _) => p,
+            Held::Confirm(p, _) | Held::Screen(p, _) | Held::View(p, _) | Held::Form(p, _) => p,
         }
     }
 }
@@ -87,6 +89,9 @@ pub(super) struct State {
     last_id: u64,
     /// The key that chose the last action: held down, it is one press.
     pub(super) key: Option<HeldAnswer>,
+    /// What an action asks for first is being filled in.
+    pub(super) form: Option<plugin_form_glue::Open>,
+    pub(super) drafts: plugin_form_glue::Drafts,
     running: Option<Running>,
     held: Option<Held>,
     pub(super) screen: Option<ScreenRun>,
@@ -136,6 +141,11 @@ impl State {
         self.titles = titles;
         self.looking = None;
     }
+}
+
+/// The title of the box and of the record.
+fn action_failed() -> &'static str {
+    t("플러그인 동작 실패", "A plugin's action failed")
 }
 
 impl App {
@@ -197,7 +207,10 @@ impl App {
             order,
         };
         self.status = None;
-        self.run_plugin_worker(pending);
+        match pending.order.action.fields.is_empty() {
+            true => self.run_plugin_worker(pending),
+            false => self.open_plugin_form(pending, None),
+        }
     }
 
     /// What `{files}` stands for: the marked entries of the panel, else the
@@ -224,7 +237,7 @@ impl App {
         }
     }
 
-    fn run_plugin_worker(&mut self, pending: Pending) {
+    pub(super) fn run_plugin_worker(&mut self, pending: Pending) {
         let runner: Arc<dyn run::Runner> = self
             .plugin_runner
             .clone()
@@ -300,13 +313,20 @@ impl App {
         }
     }
 
-    fn plugin_window_is(&self, serial: u64) -> bool {
+    pub(super) fn plugin_window_is(&self, serial: u64) -> bool {
         self.plugin.as_ref().is_some_and(|p| p.serial == serial)
+    }
+
+    /// So is the table that `pending` is of.
+    fn plugin_table_is(&self, pending: &Pending) -> bool {
+        self.plugin_window_is(pending.serial)
+            && (self.plugin.as_ref()).is_some_and(|p| p.shows(&pending.job.plugin_dir))
     }
 
     /// The workers of the actions, and what waits for its turn.
     pub(super) fn tick_plugin_actions(&mut self) -> bool {
-        let mut changed = self.tick_plugin_running();
+        let mut changed = self.tick_plugin_form();
+        changed |= self.tick_plugin_running();
         changed |= self.tick_plugin_held();
         changed |= self.tick_plugin_place();
         changed |= self.tick_plugin_titles();
@@ -400,11 +420,26 @@ impl App {
             }
             Acted::Failed(why) => {
                 self.status = Some(why.clone());
-                self.tell_failure(Failure::new(
-                    t("플러그인 동작 실패", "A plugin's action failed"),
-                    name,
-                    vec![why],
-                ));
+                let title = action_failed();
+                let answered = !pending.order.answers.is_empty();
+                // (a command may repeat a token it was given)
+                let kept = match answered {
+                    true => t(
+                        "적은 값이 들어 있을 수 있어 이유를 남기지 않음",
+                        "the reason is not kept: it may have what was typed in it",
+                    )
+                    .to_string(),
+                    false => why.clone(),
+                };
+                let record = Failure::new(title, name.clone(), vec![kept]);
+                // what was typed is there to be corrected, with the reason
+                if answered && !pending.changes() && self.plugin_table_is(&pending) {
+                    self.record_failure(&record);
+                    self.plugin_acts.held = Some(Held::Form(pending, why));
+                    return;
+                }
+                let failure = Failure::new(title, name, vec![why]);
+                self.tell_failure_as(failure, &record);
                 if pending.changes() {
                     self.reload_local_panels();
                     if let Some(pane) = self.plugin.as_mut() {
@@ -419,8 +454,18 @@ impl App {
         let Some(held) = &self.plugin_acts.held else {
             return false;
         };
-        if !self.plugin_window_is(held.pending().serial) {
-            self.plugin_acts.held = None;
+        let gone = match held {
+            // (it would stand over the table of another plugin)
+            Held::Form(pending, _) => !self.plugin_table_is(pending),
+            _ => !self.plugin_window_is(held.pending().serial),
+        };
+        if gone {
+            // (it is in the log already, without the reason)
+            if let Some(Held::Form(pending, why)) = self.plugin_acts.held.take() {
+                let mut failure = Failure::new(action_failed(), pending.name(), vec![why]);
+                failure.printed = Some(Vec::new());
+                self.fail_box.push(failure, (self.mono)());
+            }
             return true;
         }
         if !self.plugin_may_ask() {
@@ -437,6 +482,7 @@ impl App {
                 });
             }
             Some(Held::View(pending, out)) => self.show_plugin_output(&pending, &out),
+            Some(Held::Form(pending, why)) => self.open_plugin_form(pending, Some(why)),
             None => return false,
         }
         true
@@ -460,6 +506,11 @@ impl App {
         if let Some(names) = names {
             cut.push(message.len());
             message.extend(names);
+        }
+        let (asked, answers) = (&pending.order.action.fields, &pending.order.answers);
+        if let Some(given) = crate::plugin::fields::drawn(asked, answers) {
+            cut.push(message.len());
+            message.push(crate::tr!("입력: {given}", "Filled in: {given}"));
         }
         message.push(crate::tr!("폴더: {folder}", "Folder: {folder}"));
         let action = &pending.order.action;
