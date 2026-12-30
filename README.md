@@ -41,7 +41,7 @@ Windows는 이름이 점이나 공백으로 끝나는 항목(`foo.`, `a.txt.`, `
 
 ## 설치
 
-Homebrew (macOS, Linux; 소스에서 빌드하므로 몇 분 걸립니다):
+Homebrew (macOS, Linux; v0.1.61부터 macOS 15 이상의 Apple 실리콘은 미리 만든 것을 받고, 그 밖에는 소스에서 빌드하므로 몇 분 걸립니다):
 
 ```sh
 brew install hunchulchoi/tap/hdir
@@ -1996,7 +1996,7 @@ On a server without `sh` (a Windows server whose SSH shell is PowerShell or cmd,
 
 같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 기본 빌드와 apt·dnf 패키지, 설치 스크립트에는 들어 있지 않고 `gui` 기능을 켜야 빌드됩니다. 창 제목에 현재 버전(`hdir v<버전>`)이 표시되고, Windows에서는 창·작업 표시줄·`hdir-gui.exe` 파일에, Linux X11에서는 창에 hdir 아이콘이 보입니다. macOS의 [`hdir.app`](#macos-앱-hdirapp)에는 아이콘이 들어 있습니다(Wayland는 아직). 글자는 GPU 없이 CPU로 그려서 창이 쓰는 메모리가 작습니다.
 
-Homebrew (macOS 전용, v0.1.10부터; 소스에서 빌드하므로 몇 분 걸립니다):
+Homebrew (macOS 전용, v0.1.10부터; v0.1.61부터 macOS 15 이상의 Apple 실리콘은 미리 만든 것을 받고, 그 밖에는 소스에서 빌드하므로 몇 분 걸립니다):
 
 ```sh
 brew install hunchulchoi/tap/hdir-gui

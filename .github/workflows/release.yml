@@ -4,16 +4,18 @@
 # is added to the release, and the winget manifests are written for it (artifact
 # `winget`), to be sent to microsoft/winget-pkgs by hand. Run again (all of it,
 # or the failed jobs), a zip that is on the release already stays, and is what
-# winget is tried with. Run by hand on a branch, or for a pull request that
-# changes the packaging, it only builds and installs the packages. The
-# Homebrew formula lives in hunchulchoi/homebrew-tap.
+# winget is tried with. The same goes for the Homebrew bottles (macOS): the
+# formulas live in hunchulchoi/homebrew-tap, and scripts/brew-formula.py writes
+# the release into them once it was looked at. Run by hand on a branch, or for
+# a pull request that changes the packaging, it only builds and installs the
+# packages.
 name: release
 
 on:
   push:
     tags: ["v[0-9]*"]
   pull_request:
-    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/check-rpm-signed.sh, scripts/build-zip.ps1, scripts/winget-manifest.sh, shell/hdir.ps1, LICENSE, themes/THIRD_PARTY_LICENSES.md, "assets/fonts/*"]
+    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh", scripts/check-rpm-signed.sh, scripts/build-zip.ps1, scripts/winget-manifest.sh, scripts/brew-formula.py, shell/hdir.ps1, LICENSE, themes/THIRD_PARTY_LICENSES.md, "assets/fonts/*"]
   workflow_dispatch:
 
 permissions:
@@ -281,6 +283,43 @@ jobs:
               foreach ($d in $links, $package) { Remove-Item "$d\curl.exe" -ErrorAction Ignore }
           }
 
+  # Without them brew builds from the source: some minutes in which the command
+  # is not there, as the old version is taken away first. Not needed by
+  # `publish`.
+  bottles:
+    # the oldest hosted macOS: brew takes its bottle on newer ones too. Not for
+    # Intel: Homebrew ended its support in September 2026 and has no Rust there.
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build and install
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          source="$RUNNER_TEMP/hdir-$version.tar.gz"
+          if [ "$REF_TYPE" = tag ]; then
+            [ "$REF_NAME" = "v$version" ] || { echo "tag $REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+            # the address in the formula is kept in the bottle
+            url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$REF_NAME.tar.gz"
+            curl --proto '=https' -fsSL --retry 5 -o "$source" "$url"
+          else
+            git archive --prefix="hdir-$version/" -o "$source" HEAD
+            url="file://$source"
+          fi
+          scripts/build-bottles.sh "$version" "$url" "$(shasum -a 256 < "$source" | cut -d ' ' -f 1)" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottles
+          path: out/*
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     needs: [deb, rpm]
     if: github.ref_type == 'tag'
@@ -429,3 +468,40 @@ jobs:
           path: winget
           if-no-files-found: error
           overwrite: true
+
+  # As `zip`.
+  bottles-release:
+    needs: [publish, bottles]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.bottles.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bottles
+          path: built
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # (an upload that broke off is there too, in another state)
+          if ! names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | select(.state == "uploaded") | .name'); then
+            echo "no release $TAG: \`publish\` did not get as far as making it" >&2
+            exit 1
+          fi
+          cd built
+          for bottle in *.bottle.tar.gz; do
+            json=${bottle%.tar.gz}.json
+            # the formula has its checksum, and one built again has another:
+            # a bottle that is out stays, with the file that describes it
+            if printf '%s\n' "$names" | grep -Fxq -- "$bottle"; then
+              echo "$bottle is on the release already"
+              continue
+            fi
+            # the bottle last: it is what the line above asks for
+            gh release upload "$TAG" "$json" --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "$bottle" --clobber -R "$GITHUB_REPOSITORY"
+          done
