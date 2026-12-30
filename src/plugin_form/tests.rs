@@ -276,10 +276,13 @@ fn a_low_screen_takes_rows_from_the_texts_and_keeps_the_field_in_view() {
         f.at = f.run_button();
         assert!(drawn(&mut f, 80, 5).contains("[ 실행 ]"));
     });
-    for (w, h) in [(20, 5), (1, 1), (40, 3), (3, 30)] {
-        for at in 0..6 {
-            f.at = at;
-            drawn(&mut f, w, h);
+    for error in [None, Some("주소: 틀림".to_string())] {
+        f.error = error;
+        for (w, h) in [(20, 5), (1, 1), (40, 3), (3, 30)] {
+            for at in 0..6 {
+                f.at = at;
+                drawn(&mut f, w, h);
+            }
         }
     }
     assert_eq!(fit(vec![4, 6], 7, 30), [4, 6]);

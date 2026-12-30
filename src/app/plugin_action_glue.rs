@@ -410,15 +410,25 @@ impl App {
             Acted::Failed(why) => {
                 self.status = Some(why.clone());
                 let title = t("플러그인 동작 실패", "A plugin's action failed");
-                let failure = Failure::new(title, name, vec![why.clone()]);
+                let answered = !pending.order.answers.is_empty();
+                // (a command may repeat a token it was given)
+                let kept = match answered {
+                    true => t(
+                        "적은 값이 들어 있을 수 있어 이유를 남기지 않음",
+                        "the reason is not kept: it may have what was typed in it",
+                    )
+                    .to_string(),
+                    false => why.clone(),
+                };
+                let record = Failure::new(title, name.clone(), vec![kept]);
                 // what was typed is there to be corrected, with the reason
-                let form = !pending.order.answers.is_empty() && !pending.changes();
-                if form && self.plugin_window_is(pending.serial) {
-                    self.record_failure(&failure);
+                if answered && !pending.changes() && self.plugin_window_is(pending.serial) {
+                    self.record_failure(&record);
                     self.plugin_acts.held = Some(Held::Form(pending, why));
                     return;
                 }
-                self.tell_failure(failure);
+                let failure = Failure::new(title, name, vec![why]);
+                self.tell_failure_as(failure, &record);
                 if pending.changes() {
                     self.reload_local_panels();
                     if let Some(pane) = self.plugin.as_mut() {

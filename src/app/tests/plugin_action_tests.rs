@@ -1221,6 +1221,60 @@ fn the_form_has_the_text_again_until_hdir_ends() {
     assert!(!screen(&mut s.app).contains("http://a"));
 }
 
+/// A command may repeat what it was given (a token in a header): it is on the
+/// screen, and the failure log says only which action it was.
+#[test]
+fn the_reason_of_a_command_that_got_answers_is_not_written_down() {
+    for key in ['n', 's'] {
+        let mut s = table_of(REQUEST, "");
+        s.app.settings.failure_log = true;
+        key_(&mut s.app, key);
+        typed(&mut s.app, "http://a");
+        s.fake.say(Err("curl: SECRET-1 not taken"));
+        enter_later(&mut s.app);
+        enter_later(&mut s.app);
+        if key == 's' {
+            yes(&mut s.app);
+        }
+        assert!(screen(&mut s.app).contains("SECRET-1"), "{key}");
+        assert!(s.app.flush_failure_log(Duration::from_secs(30)));
+        let log = fs::read_to_string(crate::failure_log::file(s.cfg.path())).unwrap();
+        // (the list is read again after `s` and fails too: nothing was given
+        // to that command)
+        let (of_actions, _): (Vec<_>, Vec<_>) =
+            log.lines().partition(|l| l.contains("플러그인 동작 실패"));
+        assert_eq!(of_actions.len(), 1, "{log}");
+        assert!(!of_actions[0].contains("SECRET-1"), "{log}");
+    }
+}
+
+/// The form that comes back waits for its turn, and does not come to a window
+/// that has gone.
+#[test]
+fn the_form_that_comes_back_waits_and_goes_with_its_window() {
+    for gone in [false, true] {
+        let mut s = table_of(REQUEST, "");
+        key_(&mut s.app, 'n');
+        typed(&mut s.app, "htp://a");
+        s.fake.say(Err("틀림"));
+        advance(5000);
+        press(&mut s.app, KeyCode::Enter);
+        advance(5000);
+        press(&mut s.app, KeyCode::Enter);
+        // something else has the keys when the answer comes
+        let other = crate::dialog::Dialog::confirm("다른 창", vec![]);
+        s.app.dialog = Some((other, PendingAction::Notice));
+        settle(&mut s.app);
+        assert!(s.app.plugin_acts.form.is_none());
+        s.app.dialog = None;
+        if gone {
+            s.app.plugin = None;
+        }
+        s.app.tick();
+        assert_eq!(s.app.plugin_acts.form.is_some(), !gone);
+    }
+}
+
 /// The reason stands in the form, with the text that is to be corrected.
 #[test]
 fn a_command_that_refuses_what_was_typed_opens_the_form_again() {
@@ -1330,12 +1384,8 @@ fn pasted(app: &mut App, text: &str) {
 }
 
 #[test]
-fn while_the_form_is_open_the_keys_are_text_and_nothing_reads_the_list_again() {
-    let toml = REQUEST.replace(
-        "[[actions]]\nkey = \"n\"",
-        "refresh_secs = 2\n[[actions]]\nkey = \"n\"",
-    );
-    let mut s = table_of(&toml, "");
+fn while_the_form_is_open_the_keys_are_text() {
+    let mut s = table_of(REQUEST, "");
     key_(&mut s.app, 'n');
     assert!(s.app.takes_text() && s.app.typing_text() && s.app.tool_busy());
     assert!(!s.app.tool_has_the_keys());

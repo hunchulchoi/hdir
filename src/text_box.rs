@@ -141,6 +141,7 @@ impl TextBox {
     pub fn lines(&self, rows: usize, focused: bool, base: Style) -> (Vec<Line<'static>>, usize) {
         let all = self.rows();
         let at = self.row(&all);
+        let rows = rows.max(1);
         let first = (at + 1).saturating_sub(rows);
         let part = |a: usize, b: usize| self.text[a..b].iter().collect::<String>();
         let line = |i: usize| {

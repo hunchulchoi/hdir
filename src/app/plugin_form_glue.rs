@@ -28,6 +28,9 @@ fn draft_of(pending: &Pending) -> (PathBuf, String) {
 impl App {
     /// `why`: the command did not take what was filled in the last time.
     pub(super) fn open_plugin_form(&mut self, pending: Pending, why: Option<String>) {
+        if self.plugin_acts.form.is_some() {
+            return;
+        }
         let last = self.plugin_acts.drafts.get(&draft_of(&pending));
         let mut form = PluginForm::new(
             pending.name(),

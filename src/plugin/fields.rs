@@ -43,12 +43,19 @@ impl Field {
 
     /// `text` as this field can hold it: no controls but the line breaks of a
     /// field with lines.
+    /// `text` as the field takes it: what is given to the command is what is
+    /// seen.
     pub fn clean(&self, text: &str) -> String {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let blanks = if self.many_lines() { "    " } else { " " };
         let text = text.replace('\t', blanks);
         text.chars()
-            .filter(|c| !c.is_control() || (*c == '\n' && self.many_lines()))
+            .filter(|&c| match c {
+                '\n' => self.many_lines(),
+                // (they join letters, and the parts of an emoji)
+                '\u{200C}' | '\u{200D}' => true,
+                _ => !crate::search_view::is_unsafe(c),
+            })
             .collect()
     }
 }
@@ -372,6 +379,18 @@ lines = 6
             "[[fields]]\nname = \"a\"\nlabel = \"A\"\nlines = 2\ndefault = \"x\\r\\n\\ty\\u0007\"",
         );
         assert_eq!(got.unwrap()[0].default, "x\n    y");
+    }
+
+    /// What is seen is what the command gets: a web page's zero-width blank
+    /// in a token, or a mark that turns the text round, does not go unseen.
+    #[test]
+    fn marks_that_cannot_be_seen_are_taken_out() {
+        let field = &ok(FORM)[1];
+        assert_eq!(field.clean("a\u{200b}b\u{feff}\u{202e}c\u{2066}d"), "abcd");
+        // (those that join letters and emoji stay)
+        let joined = "👩\u{200d}💻 می\u{200c}خواهم 한글 é";
+        assert_eq!(field.clean(joined), joined);
+        assert!(check(&ok(FORM), &texts(["GET", "http://a\u{202e}b", ""])).is_err());
     }
 
     fn texts(answers: [&str; 3]) -> Vec<String> {
