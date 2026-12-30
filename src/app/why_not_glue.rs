@@ -504,7 +504,6 @@ impl App {
         }
     }
 
-    /// The active panel's server is gone.
     /// How to leave the server panel `idx` shows, for a line that has room for
     /// more; `None` on this computer.
     pub(super) fn way_out_of_server(&self, idx: usize) -> Option<String> {
@@ -516,6 +515,7 @@ impl App {
         })
     }
 
+    /// The active panel's server is gone.
     fn why_disconnected(&self) -> Option<String> {
         let session = self.active_panel().location.session()?;
         (!session.is_alive()).then(|| disconnected_msg().into())

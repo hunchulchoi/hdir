@@ -96,8 +96,8 @@ fn it_is_in_the_leader_menu_the_f9_menu_and_the_file_menu() {
     }
 }
 
-/// The file menu has it on every row: a panel in the top folder of a server
-/// has no `..` row.
+/// The file menu has it on every row, as a panel in the top folder of a server
+/// has no `..` row; not in the menu for several selected files.
 #[test]
 fn the_file_menu_has_it_on_a_server_only() {
     with_lang(Lang::En, || {

@@ -991,6 +991,7 @@ impl Panel {
         self.space = None;
         self.shown_load = None;
         self.removed = None;
+        self.env_file = None;
     }
 
     /// The selection key of `path` in this panel: its name in a folder, its

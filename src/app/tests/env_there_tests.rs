@@ -142,3 +142,35 @@ fn the_leader_menu_shows_it_dim() {
         }
     });
 }
+
+/// A file that came by another program, where nobody watches the folder (a
+/// network drive): the key that was refused has the folder read again.
+#[test]
+fn a_file_made_elsewhere_is_there_at_the_next_press() {
+    for way in [App::toggle_env, |app: &mut App| {
+        app.panel_action(Action::Env)
+    }] {
+        let (t, mut app) = in_folder(&["x.txt"]);
+        app.panels[0].selected.insert("x.txt".into());
+        fs::write(t.path().join(".env"), "A=1\n").unwrap();
+        way(&mut app);
+        let said = app.status.clone().expect("a reason");
+        assert!(said.contains(".env") && app.env.is_none(), "{said}");
+        settle(&mut app);
+        // (the reason stays to be read, and so does what was selected)
+        assert_eq!(app.status, Some(said));
+        assert_eq!(app.panels[0].selected.len(), 1);
+        way(&mut app);
+        assert!(app.env.is_some());
+    }
+}
+
+/// A list of found files has none: what was read says nothing of it.
+#[test]
+fn nothing_is_claimed_of_a_list_of_found_files() {
+    let (t, mut app) = in_folder(&["x.txt"]);
+    assert_eq!(app.panels[0].env_file, Some(false));
+    let found = crate::feed::ListSession::new(t.path().into(), "*".into(), false, None);
+    app.panels[0].feed_list(Arc::new(found), Vec::new());
+    assert_eq!(app.panels[0].env_file, None);
+}

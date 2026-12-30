@@ -27,6 +27,9 @@ impl App {
         // what the menus show dim, with the reason they give
         if let Some(why) = self.why_not(Context::Panel, action) {
             self.status = Some(why);
+            if action == Action::Env {
+                self.look_for_env_file();
+            }
             return;
         }
         let page = self.page_height.max(1);
