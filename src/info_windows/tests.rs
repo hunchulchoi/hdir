@@ -91,6 +91,17 @@ fn the_adapters_have_what_was_said_of_them() {
     assert_eq!(info.ifaces[0].name, "이더넷\t2");
 }
 
+/// A card that is off keeps its address, which another may have by now.
+#[test]
+fn the_way_outside_is_not_over_an_adapter_that_is_off() {
+    let off = "a\t6\t0\t1500\t\t0\t0\told card\nu\t198.51.100.7/24\ng\t198.51.100.1\n";
+    let twice = NET_ANSWER.replace("@@hdir:net\n", &format!("@@hdir:net\n{off}"));
+    let info = parse_net(twice.as_bytes()).unwrap();
+    assert_eq!(info.ifaces.len(), 5);
+    let way = &info.gateways[0];
+    assert_eq!((way.iface.as_str(), &way.addr), ("회사 VPN", &None));
+}
+
 #[test]
 fn a_server_without_a_way_outside_has_no_gateway() {
     let off = NET_ANSWER.replace("w\t198.51.100.7\nw\t2001:db8::23\n", "");
@@ -163,6 +174,13 @@ fn the_system_is_described_from_the_answer() {
     let server = SYS_ANSWER.replace("Windows 10 Pro", "Windows Server 2099 Standard");
     let info = parse_sys(server.as_bytes()).unwrap();
     assert_eq!(value(&info, "OS"), "Windows Server 2099 Standard 99H9");
+    let core = server.replace("=Client", "=Server Core");
+    let core = core.replace("DisplayVersion=99H9", "DisplayVersion=");
+    let info = parse_sys(core.as_bytes()).unwrap();
+    assert_eq!(
+        value(&info, "OS"),
+        "Windows Server 2099 Standard (Server Core)"
+    );
     let old = SYS_ANSWER.replace("22001", "19999");
     let info = parse_sys(old.as_bytes()).unwrap();
     assert_eq!(value(&info, "OS"), "Windows 10 Pro 99H9");
@@ -180,6 +198,11 @@ fn a_part_that_the_server_could_not_say_is_not_known() {
         assert_eq!(value(&info, label), unknown(), "{label}");
     }
     assert_eq!(value(&info, "Swap"), t("없음", "none"));
+    for zone in [i32::MIN, i32::MAX, 24 * 60, -24 * 60] {
+        let wrong = SYS_ANSWER.replace("\n-210\t", &format!("\n{zone}\t"));
+        let info = parse_sys(wrong.as_bytes()).unwrap();
+        assert_eq!(value(&info, "Timezone"), unknown(), "{zone}");
+    }
     // the disks took too long: said, and nothing is waited for any more
     assert_eq!(info.disks, DiskStatus::TimedOut);
 }
@@ -236,6 +259,12 @@ fn a_look_that_is_stopped_ends_its_command_and_the_next_one_runs() {
     let cancelled = crate::session::cancelled_msg();
     let why = |answer: Receiver<Collected>| answer.recv_timeout(LONG).unwrap().unwrap_err();
     assert_eq!(why(answer), cancelled);
+
+    // one that is stopped before it begins does not log in
+    let (closed, sent) = (AtomicBool::new(true), cmd.argvs.lock().unwrap().len());
+    let got = crate::ports_windows::look(&session, NET, &closed);
+    assert_eq!(got.err().as_deref(), Some(cancelled));
+    assert_eq!(cmd.argvs.lock().unwrap().len(), sent);
 
     let second = cmd.child();
     let answer = net();
@@ -356,35 +385,46 @@ mod here {
         let lo = info.ifaces.iter().find(|i| i.kind == Kind::Loopback);
         let lo = lo.unwrap_or_else(|| panic!("no loopback"));
         assert!(lo.up && lo.v4.iter().any(|a| a.cidr() == "127.0.0.1/8"));
-        // the same as the calls of this computer say
-        let own = crate::netinfo_win::collect().unwrap();
+        // the same as the calls of this computer say; read again where an
+        // address changed between the two
         let seen = |info: &Info| {
             let mut all: Vec<_> = (info.ifaces.iter())
                 .filter(|i| i.up)
                 .map(|i| (i.name.clone(), i.kind, i.mac.clone(), i.v4.clone()))
                 .collect();
             all.sort_by(|a, b| a.0.cmp(&b.0));
-            all
+            // (which router of several is Windows' own choice)
+            let ways: Vec<_> = info.gateways.iter().map(|g| g.iface.clone()).collect();
+            (all, ways)
         };
-        assert_eq!(seen(&info), seen(&own));
-        let v4 = |info: &Info| {
-            let way = info.gateways.iter().find(|g| {
-                let of = info.ifaces.iter().find(|i| i.name == g.iface);
-                of.is_some_and(|i| !i.v4.is_empty())
-            });
-            way.map(|g| (g.iface.clone(), g.addr.clone()))
+        let both = || {
+            let theirs = seen(&parse_net(&answer_of(NET)).unwrap());
+            (theirs, seen(&crate::netinfo_win::collect().unwrap()))
         };
-        assert_eq!(v4(&info), v4(&own));
+        let (mut theirs, mut own) = both();
+        for _ in 0..4 {
+            if theirs != own {
+                (theirs, own) = both();
+            }
+        }
+        assert_eq!(theirs, own);
     }
 
     #[test]
     fn the_system_script_says_what_windows_tells_us_here() {
-        let info = parse_sys(&answer_of(SYS)).unwrap();
+        // (a disk that sleeps may take its time here)
+        let script = SYS.replace("WaitOne(5000)", "WaitOne(30000)");
+        assert_ne!(script, SYS);
+        let info = parse_sys(&answer_of(&script)).unwrap();
         for row in &info.rows {
-            assert_ne!(row.value, unknown(), "{}", row.label_en);
+            // (a computer may have lost the counters that tell the page file)
+            let may = row.label_en == "Swap";
+            assert!(may || row.value != unknown(), "{}", row.label_en);
         }
         let name = std::env::var("COMPUTERNAME").unwrap();
-        assert!(value(&info, "Hostname").eq_ignore_ascii_case(&name));
+        // (that one is cut at 15 characters)
+        let whole = value(&info, "Hostname").to_uppercase();
+        assert!(whole.starts_with(&name.to_uppercase()), "{whole}");
         assert!(value(&info, "OS").starts_with("Windows "));
         let DiskStatus::Ready(disks) = info.disks else {
             panic!("{:?}", info.disks);

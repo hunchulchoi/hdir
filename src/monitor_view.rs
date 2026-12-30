@@ -2695,11 +2695,20 @@ mod tests {
         asked(4);
         assert!(pane.tab == Tab::Network && pane.net.loading());
         // left before it answered: what runs on the server ends
-        let system = cmd.child();
+        let left_too = cmd.child();
         pane.step_tab(1);
         left.wait_killed();
         asked(5);
         assert!(pane.tab == Tab::SystemInfo && !pane.net.loading());
+        // so does the system's, and coming back asks again
+        let overview = Tab::SystemInfo.step(1);
+        pane.step_tab(1);
+        left_too.wait_killed();
+        assert!(pane.tab == overview && !pane.sysinfo.loading());
+        let system = cmd.child();
+        pane.step_tab(-1);
+        asked(6);
+        assert!(pane.sysinfo.loading());
         system.stdout(SYS_ANSWER.as_bytes());
         system.end(Some(0));
         let again = cmd.child();
@@ -2714,7 +2723,7 @@ mod tests {
         }
         // and back: it is asked again
         pane.step_tab(-1);
-        asked(6);
+        asked(7);
         again.stdout(NET_ANSWER.as_bytes());
         again.end(Some(0));
         while pane.net.loading() {
@@ -2730,7 +2739,7 @@ mod tests {
         // the window closes while one runs
         let last = cmd.child();
         pane.net.refresh();
-        asked(7);
+        asked(8);
         drop(pane);
         last.wait_killed();
     }

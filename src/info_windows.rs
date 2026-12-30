@@ -177,7 +177,8 @@ fn parse_net(out: &[u8]) -> Result<Info, String> {
     }
     let way = |v6: bool| -> Option<WayOut> {
         let from = ways.iter().find(|ip| ip.is_ipv6() == v6)?;
-        let at = (all.iter()).position(|a| a.iface.addrs().any(|u| u.ip == *from))?;
+        // (one that is off keeps its addresses)
+        let at = (all.iter()).position(|a| a.iface.up && a.iface.addrs().any(|u| u.ip == *from))?;
         Some((at as u32, routers[at][usize::from(v6)].clone()))
     };
     let (way4, way6) = (way(false), way(true));
@@ -218,10 +219,11 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
     let build = of_os("CurrentBuild");
     let os = of_os("ProductName").map(|p| {
         let name = windows_name(p, build.and_then(|b| b.parse().ok()).unwrap_or(0));
-        match of_os("DisplayVersion") {
-            Some(v) => format!("{name} {v}"),
-            None => name,
-        }
+        // (Server 2016 has no such version; most are not a Server Core)
+        let version = of_os("DisplayVersion").map(|v| format!(" {v}"));
+        let core = of_os("InstallationType").filter(|i| *i == "Server Core");
+        let core = core.map(|c| format!(" ({c})"));
+        [name, version.unwrap_or_default(), core.unwrap_or_default()].concat()
     });
     let kernel = build.map(|b| match of_os("UBR") {
         Some(ubr) => format!("Windows NT 10.0.{b}.{ubr}"),
@@ -229,7 +231,7 @@ fn parse_sys(out: &[u8]) -> Result<SysInfo, String> {
     });
     let zone = fields("zone");
     let zone = (zone.first().and_then(|m| m.parse::<i32>().ok()))
-        .filter(|m| m.abs() < 24 * 60)
+        .filter(|m| m.unsigned_abs() < 24 * 60)
         .map(|m| {
             let sign = if m < 0 { '-' } else { '+' };
             let (h, min) = (m.abs() / 60, m.abs() % 60);

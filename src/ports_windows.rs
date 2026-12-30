@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,6 +72,10 @@ fn run(
     closed: &AtomicBool,
     limit: Duration,
 ) -> Result<CmdOutput, String> {
+    // stopped before it began: no login for nothing
+    if closed.load(Ordering::SeqCst) {
+        return Err(crate::session::cancelled_msg().into());
+    }
     let stream = (session.windows_stream(&encoded(script))).map_err(|e| e.message())?;
     let out = crate::monitor_remote::collect(stream, closed, limit, OUTPUT_CAP, 0)?;
     match out.code {
