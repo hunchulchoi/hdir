@@ -6,6 +6,22 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.62
+ko: 서버 패널이 서버의 OS에 따라 다른 색으로 나옵니다 (Linux: night-owl, Windows: mdir-blue, macOS 등: dracula).
+en: A server panel has other colours by the server's system (Linux: night-owl, Windows: mdir-blue, others: dracula).
+ko: 그 색을 끄려면 config.toml의 [theme]에 remote = "same"을 적습니다.
+en: To turn those colours off, write remote = "same" under [theme] in config.toml.
+ko: 서버에서 연 도구 창(모니터, Docker, 디스크 사용량, 로그 따라가기 등)도 그 서버 패널의 색을 따릅니다.
+en: Tool windows of a server (monitor, Docker, disk usage, followed logs and more) take the colours of its panel.
+ko: Windows 서버의 패널에서도 시스템 모니터(Alt+M, \ x m)가 열립니다. 프로세스를 끝내고 포트와 연결도 볼 수 있습니다.
+en: The system monitor (Alt+M, \ x m) opens on a Windows server too: processes, which you can end, ports and connections.
+ko: Windows 서버에 있는 hdir의 테마, 즐겨찾기, 최근 폴더, 위키를 그 서버의 패널에서 씁니다 (위키는 읽기만).
+en: The theme, favorites, recent folders and wiki of hdir on a Windows server are used in its panel (the wiki read-only).
+ko: 시스템 모니터에 시스템 탭이 생겼습니다: OS, 커널, CPU, 메모리, 디스크, 실행 환경.
+en: The monitor has a System tab: system, kernel, processor, memory, disks and where it runs.
+ko: icons를 켜면 왼쪽 위 컴퓨터 이름 앞에 OS 아이콘이 나옵니다.
+en: With icons on, the computer's name at the top left starts with the icon of its system.
+
 ## 0.1.61
 ko: 새 버전 안내 창에 바뀐 내용이 나옵니다. 업데이트한 뒤 처음 켰을 때도 한 번 보여 줍니다.
 en: The window about a new version lists what is new. It is shown once more after the update.
