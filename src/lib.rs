@@ -224,6 +224,8 @@ pub mod startup;
 pub mod subshell;
 pub mod sudo_delete;
 pub mod sudoedit;
+pub mod sysinfo_tab;
+pub mod sysinfo_view;
 pub mod sysmon;
 pub mod tasks;
 pub mod term;

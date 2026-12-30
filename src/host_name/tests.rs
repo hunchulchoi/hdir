@@ -56,6 +56,10 @@ fn panel(owner: Option<&str>) -> Panel {
 }
 
 fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
+    screen_with_icons(p, host, theme, w, false)
+}
+
+fn screen_with_icons(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16, icons: bool) -> Buffer {
     let d = Columns::default_set();
     let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
     let view = View {
@@ -81,7 +85,7 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         cmdline: None,
         now: None,
         update: None,
-        icons: false,
+        icons,
     };
     let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
     let top = Top {
@@ -193,6 +197,98 @@ fn the_top_line_names_the_computer_and_keeps_every_key_label() {
 fn without_a_host_the_top_line_is_the_old_one() {
     let b = screen(&panel(None), None, &mdir(), 80);
     assert!(row(&b, 0).starts_with('2'), "{}", row(&b, 0));
+}
+
+#[test]
+fn host_badge_shows_os_icon_when_icons_on_and_is_byte_identical_when_off() {
+    let k = english();
+    let h = mac();
+    // icons off: byte-for-byte identical to plain cells
+    assert_eq!(
+        cells_with_icons(Some(&h), |_| 0, 120, &k, false)
+            .0
+            .as_deref(),
+        Some(" macOS macbook ")
+    );
+    // icons on: apple glyph + space before OS name
+    assert_eq!(
+        cells_with_icons(Some(&h), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f179} macOS macbook ")
+    );
+
+    // Linux distro via ID / ID_LIKE, unknown -> generic penguin
+    let ubuntu =
+        Host::from_os_release("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n", "srv01").unwrap();
+    assert_eq!(
+        cells_with_icons(Some(&ubuntu), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f31b} Ubuntu srv01 ")
+    );
+    let custom = Host::from_os_release("NAME=\"MyLinux\"\nID=mylinux\n", "srv02").unwrap();
+    assert_eq!(
+        cells_with_icons(Some(&custom), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f17c} MyLinux srv02 ")
+    );
+
+    // Rendered top bar with icons on keeps every key label and exact width
+    let p = panel(None);
+    let theme = mdir();
+    let b_off = screen_with_icons(&p, Some(&h), &theme, 100, false);
+    assert!(row(&b_off, 0).starts_with(" macOS macbook │2"));
+    let b_on = screen_with_icons(&p, Some(&h), &theme, 100, true);
+    let top_on = row(&b_on, 0);
+    assert!(top_on.starts_with(" \u{f179} macOS macbook │2"), "{top_on}");
+    assert_eq!(top_on.width(), 100, "{top_on}");
+}
+
+#[test]
+fn narrowing_column_by_column_keeps_every_key_label_with_icons_on_and_off() {
+    let k = english();
+    let h = mac();
+    let p = panel(None);
+    let theme = mdir();
+    let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
+    for icons in [false, true] {
+        let mut saw_long = false;
+        let mut saw_short = false;
+        let mut saw_none = false;
+        let mut saw_short_icon = false;
+        for w in (50usize..=100).rev() {
+            let (badge, _) = cells_with_icons(Some(&h), |_| 0, w, &k, icons);
+            match badge.as_deref() {
+                Some(s) if s.contains("macOS") && s.contains("macbook") => {
+                    saw_long = true;
+                    assert_eq!(s.contains('\u{f179}'), icons, "w={w}: {s:?}");
+                }
+                Some(s) if s.contains('\u{f179}') && s.contains("macbook") => {
+                    assert!(icons, "w={w}: icon should not appear when icons=false");
+                    saw_short_icon = true;
+                }
+                Some(" macbook ") => saw_short = true,
+                None => saw_none = true,
+                other => panic!("unexpected badge at w={w} icons={icons}: {other:?}"),
+            }
+            // Rendered screen at widths where all key labels fit on their own (>= 64)
+            if w >= 64 {
+                let b = screen_with_icons(&p, Some(&h), &theme, w as u16, icons);
+                let top = row(&b, 0);
+                assert_eq!(top.width(), w, "w={w} icons={icons}: {top}");
+                for (key, label) in &bar[1..9] {
+                    assert!(
+                        top.contains(&format!("{key}{label}")),
+                        "w={w} icons={icons} missing {key}{label}: {top}"
+                    );
+                }
+            }
+        }
+        assert!(saw_long && saw_short && saw_none, "icons={icons}");
+        assert_eq!(saw_short_icon, icons);
+    }
 }
 
 #[test]
