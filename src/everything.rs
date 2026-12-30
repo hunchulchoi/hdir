@@ -11,8 +11,8 @@ use std::sync::Arc;
 /// question for one letter may have a million.)
 pub const PAGE: u32 = 10_000;
 
-/// Names at the end of a part that are asked for again with the next one: as
-/// many may be gone meanwhile without one being missed.
+/// Names at the end of a part that are asked for again with the next one: up
+/// to so many may be gone meanwhile without another being missed.
 pub const AGAIN: u32 = 100;
 
 /// A part of the answer to a question.

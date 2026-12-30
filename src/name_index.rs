@@ -1165,7 +1165,10 @@ mod tests {
         let page = everything::PAGE as usize;
         let mut names: Vec<_> = (0..page + 50).map(|n| at.join(format!("x{n}"))).collect();
         let kept = names[page + 2].clone();
+        // (in the end of the first part, which is asked for again)
+        let twice = names[page - 20].clone();
         std::fs::write(&kept, "").unwrap();
+        std::fs::write(&twice, "").unwrap();
         let (before, _) = knows(names.clone(), page, 9);
         names.drain(..5);
         let (after, asked) = knows(names, page, 9);
@@ -1174,9 +1177,13 @@ mod tests {
             _ => after(t, from, n, stop),
         });
         let (hits, end, ..) = heard_with(Some(ask), locate(), "x", true, |_| fail(1, ""));
-        assert_eq!(hits.iter().map(|h| &h.rel).collect::<Vec<_>>(), [&kept]);
-        assert_eq!(end.unwrap().found, 1);
-        assert_eq!(asked.lock().unwrap().len(), 1, "and it ends");
+        assert_eq!(
+            hits.iter().map(|h| &h.rel).collect::<Vec<_>>(),
+            [&twice, &kept]
+        );
+        assert_eq!(end.unwrap().found, 2);
+        let asked: Vec<u32> = asked.lock().unwrap().iter().map(|a| a.1).collect();
+        assert_eq!(asked, [everything::PAGE - everything::AGAIN], "and it ends");
     }
 
     #[test]
