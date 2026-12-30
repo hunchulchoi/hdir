@@ -6,6 +6,20 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.64
+ko: 시스템 모니터(Alt+M)의 시스템 탭이 개요 다음에 있고, 그 컴퓨터(서버 패널이면 서버)의 시간이 흐르며 나옵니다.
+en: The system tab of the monitor (Alt+M) is next to the overview, with the running clock of that computer or server.
+ko: 모니터에서 지금 보는 탭이 색이 뒤집혀 눈에 띕니다.
+en: The tab on screen stands out in the monitor's title.
+ko: Windows 서버의 시스템·포트·연결·네트워크 탭이 2초쯤 빨리 나옵니다.
+en: On a Windows server the system, ports, connections and network tabs are there about two seconds sooner.
+ko: curl 플러그인에서 n을 누르면 메서드·주소·헤더·본문을 적어 바로 보냅니다 (\ x +에서 u로 플러그인을 업데이트하세요).
+en: In the curl plugin, n asks for method, address, headers and body and sends them (update the plugin: \ x +, then u).
+ko: 플러그인의 동작이 실행 전에 값을 물을 수 있습니다. 적은 값은 명령줄에 나오지 않고 파일에 남지 않습니다.
+en: A plugin's action may ask for values first. They are on no command line and in no file.
+ko: hdir-gui 창에서 Cmd+V(Ctrl+Shift+V)가 이름, 명령줄, 거르기, 커밋 메시지 등 글을 적는 모든 칸에서 됩니다.
+en: In the hdir-gui window Cmd+V (Ctrl+Shift+V) works in every text field: names, command line, filters, commit message.
+
 ## 0.1.63
 ko: 왼쪽 위 이름 칸이 활성 패널의 컴퓨터를 따라갑니다. 서버 패널이면 그 서버의 OS와 이름이 나옵니다.
 en: The name at the top left follows the active panel: in a server's panel it is that server's system and name.
