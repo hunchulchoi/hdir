@@ -16,6 +16,7 @@ fn with_index(
         cmd: Arc::<FakeCmd>::clone(&cmd),
         databases: Vec::new(),
         marked: |_| false,
+        everything: None,
     };
     (t, app, cmd)
 }
@@ -107,6 +108,7 @@ fn listed(far: &Path) -> (TempDir, App, Fake) {
         cmd: FakeCmd::new(move |_| ok(&said)),
         databases: Vec::new(),
         marked: |_| false,
+        everything: None,
     };
     app.panels[0].show_hidden = true;
     app.panels[0].reload();
