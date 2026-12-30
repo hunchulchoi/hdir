@@ -349,6 +349,10 @@ impl App {
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
         };
+        // reading on is no answer, and no key that the ones below wait for
+        if dlg.scroll_key(&key) {
+            return;
+        }
         // a question nobody asked for: what is typed as it comes is no answer
         if let Some(ready) = self.purge_ready
             && matches!(act, PendingAction::DeletePermanent { .. })
@@ -363,6 +367,7 @@ impl App {
             PendingAction::NewVersion(new) => Some((&mut new.guard, update_glue::LETTERS)),
             PendingAction::OfflineMode(guard) => Some((guard, offline_offer_glue::LETTERS)),
             PendingAction::Space(ask) => Some((&mut ask.guard, space_glue::LETTERS)),
+            PendingAction::News(guard) => Some((guard, news_glue::LETTERS)),
             _ => None,
         };
         if let Some((guard, letters)) = unasked
