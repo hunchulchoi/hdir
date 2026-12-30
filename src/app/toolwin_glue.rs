@@ -159,6 +159,10 @@ impl App {
             Kind::Plugin => self.plugin = None,
         }
         self.window_jump = None;
+        // (it would keep the connection to the server)
+        if self.tool_open().is_none() {
+            self.tool_session = None;
+        }
     }
 
     /// The window of `kind` was asked to close. Esc in full screen goes back
@@ -172,20 +176,18 @@ impl App {
             return;
         }
         self.close_tool(kind);
-        if self.tool_window().is_none() {
-            self.tool_session = None;
-        }
     }
 
     /// The window of `kind` has just been opened for `session` (if remote).
     pub(super) fn tool_opened_for(&mut self, kind: Kind, session: Option<Arc<RemoteSession>>) {
-        self.tool_session = session;
         self.tool_opened(kind);
+        self.tool_session = session;
     }
 
     /// The window of `kind` has just been opened: it has the keys, in the size
     /// it was left in.
     pub(super) fn tool_opened(&mut self, kind: Kind) {
+        self.tool_session = None;
         self.tool_away = false;
         self.tool_at = self.tool_place();
         let full = self.tool_sizes.full(kind);

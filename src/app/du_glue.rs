@@ -20,7 +20,7 @@ impl App {
             None => DuPane::open(cwd, self.props.count_threads.clone()),
         };
         self.du = Some(pane);
-        self.tool_opened_for(Kind::DiskUsage, session);
+        self.tool_opened(Kind::DiskUsage);
     }
 
     /// A job or an undo changed the disk: disk usage counts again, and Git

@@ -1431,7 +1431,9 @@ impl App {
                         format!(" {shell}: {} · {keys}", p.title())
                     }
                 };
-                let style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+                let style = Style::default()
+                    .fg(self.theme.status_fg)
+                    .bg(self.theme.status_bg);
                 let text = ui::fit_width(&text, usize::from(row.width));
                 frame.render_widget(Paragraph::new(text).style(style), row);
             }

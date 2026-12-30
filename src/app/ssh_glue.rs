@@ -618,21 +618,11 @@ impl App {
             | Kind::Plugin
             | Kind::Git
             | Kind::Env => self.theme.clone(),
-            Kind::Wiki => match self.wiki_displayed_session() {
-                Some(sess) => self.theme_for_session(&sess),
+            Kind::Wiki => self.wiki_displayed_theme(),
+            Kind::DiskUsage => match self.du.as_ref().and_then(|p| p.session()) {
+                Some(s) => self.theme_for_session(s),
                 None => self.theme.clone(),
             },
-            Kind::DiskUsage => {
-                let sess = self
-                    .du
-                    .as_ref()
-                    .and_then(|p| p.session())
-                    .or(self.tool_session.as_ref());
-                match sess {
-                    Some(s) => self.theme_for_session(s),
-                    None => self.theme.clone(),
-                }
-            }
             Kind::Monitor | Kind::Docker | Kind::Services | Kind::Cron | Kind::Packages => {
                 match self.tool_session.as_ref() {
                     Some(s) => self.theme_for_session(s),

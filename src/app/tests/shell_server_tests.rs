@@ -361,20 +361,25 @@ fn remote_panel_shell_colours_frame_only_and_keeps_inner_pty_cells_default() {
     assert_eq!(app.shell_theme().name, "night-owl");
     let night_owl = crate::theme::builtin("night-owl").unwrap();
     let local = app.theme.clone();
+    assert_ne!(night_owl.border_active, local.border_active);
+    assert_ne!(night_owl.status_bg, local.status_bg);
 
     let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     let buf = term.backend().buffer().clone();
 
     // Shell pane opens beside panel 1 (on the left half, x in 0..60).
-    // Its border uses the remote theme's border_active/border, NOT local border.
-    assert_ne!(night_owl.border_active, local.border_active);
-    let has_remote_border = (0..60)
-        .flat_map(|x| (1..28).map(move |y| (x, y)))
-        .any(|(x, y)| buf[(x, y)].fg == night_owl.border_active);
-    assert!(
-        has_remote_border,
-        "remote panel shell border uses remote theme"
+    // Pin exact side path row cell (row 1, left half) -> remote theme bg/title, NOT local bg.
+    assert_eq!(
+        buf[(50, 1)].bg,
+        night_owl.status_bg,
+        "side path row of remote panel shell must use remote theme bg"
+    );
+    // Pin exact border corner cell (0, 3), below the rule -> remote border_active.
+    assert_eq!(
+        buf[(0, 3)].fg,
+        night_owl.border_active,
+        "remote panel shell border corner must use remote border_active"
     );
 
     // Inner PTY cells keep default background (Color::Reset), not painted with remote bg.
@@ -388,5 +393,26 @@ fn remote_panel_shell_colours_frame_only_and_keeps_inner_pty_cells_default() {
     assert!(
         (0..120).all(|x| buf[(x, 0)].bg != night_owl.fkey_label_bg),
         "F-key bar stays local"
+    );
+
+    // Full-screen shell (\ f): its bottom status row keeps local status colours,
+    // while inner PTY cells still keep Color::Reset.
+    keys(&mut app, "\\f");
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(
+        buf[(10, 29)].bg,
+        local.status_bg,
+        "full-screen shell status row must keep local status_bg"
+    );
+    assert_eq!(
+        buf[(10, 29)].fg,
+        local.status_fg,
+        "full-screen shell status row must keep local status_fg"
+    );
+    assert_eq!(
+        buf[(10, 10)].bg,
+        Color::Reset,
+        "full-screen inner PTY cells must keep Color::Reset"
     );
 }

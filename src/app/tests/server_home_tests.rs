@@ -455,6 +455,27 @@ fn remote_tool_windows_follow_their_server_theme_and_keep_it_across_focus_and_di
     assert_eq!(app.follow_theme().name, app.theme.name);
 }
 
+/// Whether a cell of `area` that a terminal draws has the background `bg`.
+/// The second cell of a wide letter is not drawn: it has what was there.
+fn shows(
+    buf: &ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    bg: ratatui::style::Color,
+) -> bool {
+    use unicode_width::UnicodeWidthStr;
+    (area.top()..area.bottom()).any(|y| {
+        let mut x = area.left();
+        while x < area.right() {
+            let cell = &buf[(x, y)];
+            if cell.bg == bg {
+                return true;
+            }
+            x += (cell.symbol().width() as u16).max(1);
+        }
+        false
+    })
+}
+
 #[test]
 fn remote_monitor_beside_and_fullscreen_use_remote_theme_while_chrome_stays_local() {
     let (_t, mut app, fake) = env();
@@ -463,6 +484,8 @@ fn remote_monitor_beside_and_fullscreen_use_remote_theme_while_chrome_stays_loca
     on_server(&mut app);
     app.active = 1;
     assert_eq!(app.panel_theme(1).name, "night-owl");
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
     app.toggle_monitor();
     assert!(app.monitor.is_some());
     assert_eq!(
@@ -474,16 +497,34 @@ fn remote_monitor_beside_and_fullscreen_use_remote_theme_while_chrome_stays_loca
     let local = app.theme.clone();
     assert_ne!(local.fkey_label_bg, night_owl.fkey_label_bg);
     assert_ne!(local.status_bg, night_owl.status_bg);
+    assert_ne!(local.bg, night_owl.bg);
+    assert_ne!(local.bg, night_owl.preview_bg);
 
-    // Beside-panel mode: monitor occupies left half (beside active panel 1)
-    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    // Beside-panel mode: monitor occupies `follow_area` (left half beside panel 1)
     term.draw(|f| app.draw(f)).unwrap();
+    let area = crate::ui::follow_area(app.mode, ratatui::layout::Rect::new(0, 0, 120, 30), 1);
     let buf = term.backend().buffer().clone();
+    // Exact cells: side path row (row 1, behind its text: the second cell of a
+    // wide letter has no colour), title row (area.y), and body cell use night-owl,
+    // and local.bg never appears anywhere inside `area`.
+    assert_eq!(
+        buf[(area.x + 40, 1)].bg,
+        night_owl.status_bg,
+        "beside monitor side path row uses remote theme"
+    );
+    assert_eq!(
+        buf[(area.x + 10, area.y)].bg,
+        night_owl.preview_bg,
+        "beside monitor title/border row uses remote theme"
+    );
     assert!(
-        (2..58)
-            .flat_map(|x| (4..24).map(move |y| (x, y)))
-            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
-        "beside-panel remote monitor uses remote theme background"
+        buf[(area.x + 10, area.y + 5)].bg == night_owl.preview_bg
+            || buf[(area.x + 10, area.y + 5)].bg == night_owl.bg,
+        "beside monitor body cell uses remote theme"
+    );
+    assert!(
+        !shows(&buf, area, local.bg),
+        "local.bg must not appear inside the remote monitor pane"
     );
     assert!(
         (0..120).all(|x| buf[(x, 0)].bg != night_owl.fkey_label_bg),
@@ -494,22 +535,280 @@ fn remote_monitor_beside_and_fullscreen_use_remote_theme_while_chrome_stays_loca
         "status bar stays local in beside mode"
     );
 
+    // Connection lost while the panel stays on the server: monitor keeps its remote theme.
+    app.panels[1].error = Some(crate::session::disconnected_msg().into());
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(buf[(area.x + 10, area.y)].bg, night_owl.preview_bg);
+    assert!(
+        !shows(&buf, area, local.bg),
+        "local.bg must not appear after connection is lost"
+    );
+
     // Full-screen mode: monitor covers the whole screen with the same remote theme
     app.monitor.as_mut().unwrap().full = true;
     term.draw(|f| app.draw(f)).unwrap();
     let buf = term.backend().buffer().clone();
     assert!(
-        (2..58)
-            .flat_map(|x| (4..24).map(move |y| (x, y)))
-            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
-        "full-screen remote monitor left half uses remote theme background"
+        buf[(10, 10)].bg == night_owl.preview_bg || buf[(10, 10)].bg == night_owl.bg,
+        "full-screen remote monitor left body cell uses remote theme"
     );
     assert!(
-        (62..118)
-            .flat_map(|x| (4..24).map(move |y| (x, y)))
-            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
-        "full-screen remote monitor right half uses remote theme background"
+        buf[(100, 10)].bg == night_owl.preview_bg || buf[(100, 10)].bg == night_owl.bg,
+        "full-screen remote monitor right body cell uses remote theme"
     );
+    assert!(
+        !shows(&buf, buf.area, local.bg),
+        "local.bg must not appear inside full-screen remote monitor"
+    );
+}
+
+#[test]
+fn tool_session_is_released_on_every_close_path() {
+    use crate::toolwin::Kind;
+
+    let wait_released = |weak: &std::sync::Weak<crate::session::RemoteSession>, why: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(weak.upgrade().is_none(), "{why}");
+    };
+
+    let open_and_weak = || {
+        let (t, mut app, fake) = env();
+        has(&fake, &[]);
+        app.settings.config.servers[0].theme = None;
+        on_server(&mut app);
+        app.active = 1;
+        app.toggle_monitor();
+        assert!(app.monitor.is_some());
+        let weak = Arc::downgrade(app.panels[1].location.session().unwrap());
+        (t, app, weak)
+    };
+
+    // 1. Toggle key closes it
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        app.toggle_monitor();
+        assert!(app.monitor.is_none());
+        assert!(app.tool_session.is_none());
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        wait_released(&weak, "toggle key must release session");
+    }
+
+    // 2. Esc closes it
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        press(&mut app, KeyCode::Esc);
+        assert!(app.monitor.is_none());
+        assert!(app.tool_session.is_none());
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        wait_released(&weak, "Esc must release session");
+    }
+
+    // 3. Closing from files side (leave_tool + close_tool)
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        app.leave_tool();
+        app.close_tool(Kind::Monitor);
+        assert!(app.monitor.is_none());
+        assert!(app.tool_session.is_none());
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        wait_released(&weak, "close_tool must release session");
+    }
+
+    // 4. Opening another (local) tool window via close_tools + tool_opened
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        app.close_tools();
+        app.tool_opened(Kind::Settings);
+        assert!(app.tool_session.is_none());
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        wait_released(
+            &weak,
+            "opening a local window must release previous tool_session",
+        );
+    }
+
+    // 5. Hand-over to the other panel closes the window and releases session
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        app.tool_hands_over(Kind::Monitor, 0);
+        assert!(app.monitor.is_none());
+        assert!(app.tool_session.is_none());
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        wait_released(&weak, "tool_hands_over closing window must release session");
+    }
+
+    // 6. Panel leaves server first (window keeps theme while open), then window closes -> released
+    {
+        let (_t, mut app, weak) = open_and_weak();
+        app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+        assert_eq!(app.tool_theme(Kind::Monitor).name, "night-owl");
+        app.close_tool(Kind::Monitor);
+        assert!(app.tool_session.is_none());
+        wait_released(
+            &weak,
+            "closing after panel left server must release session",
+        );
+    }
+}
+
+#[test]
+fn closing_a_window_that_is_not_open_leaves_the_open_one_its_theme() {
+    use crate::toolwin::Kind;
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    on_server(&mut app);
+    app.active = 1;
+    app.toggle_monitor();
+    // the files beside it have the keys
+    app.leave_tool();
+    app.close_tool(Kind::Docker);
+    assert!(app.monitor.is_some());
+    assert_eq!(app.tool_theme(Kind::Monitor).name, "night-owl");
+}
+
+#[test]
+fn pinned_remote_wiki_keeps_last_theme_after_disconnect_without_holding_session() {
+    use crate::toolwin::Kind;
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    on_server(&mut app);
+    app.active = 1;
+    let sess = app.panels[1].location.session().unwrap().clone();
+    let weak = Arc::downgrade(&sess);
+    let remote_theme = app.theme_for_session(&sess);
+    assert_eq!(remote_theme.name, "night-owl");
+
+    // Simulate a pinned remote wiki page holding only the Theme, not the session
+    let mut pane = crate::wiki_view::WikiPane::new("prod".into());
+    pane.pinned = Some(crate::wiki::WikiEntry {
+        folder: "/srv".into(),
+        rel_file: PathBuf::from("pages/srv.md"),
+    });
+    app.wiki_win = Some(pane);
+    let mut ps = wiki_glue::PinnedScope::new_for_test(
+        wiki_glue::WikiScopeKey::Remote {
+            session_id: sess.id,
+            server_name: sess.name.clone(),
+            wiki_dir: "/srv/wiki".into(),
+        },
+        "prod".into(),
+    );
+    ps.theme = Some(remote_theme);
+    app.wiki.pinned_scope = Some(ps);
+    drop(sess);
+
+    // Panel leaves the server: session is fully dropped, yet pinned wiki keeps night-owl
+    app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+    assert!(
+        weak.upgrade().is_none(),
+        "pinned wiki must not keep the remote session alive"
+    );
+    assert_eq!(
+        app.tool_theme(Kind::Wiki).name,
+        "night-owl",
+        "pinned wiki must keep its last remote theme after disconnect"
+    );
+}
+
+#[test]
+fn remote_follow_log_docker_and_disk_usage_render_with_remote_theme_and_no_local_bg() {
+    use crate::toolwin::Kind;
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    on_server(&mut app);
+    app.active = 1;
+    let sess = app.panels[1].location.session().unwrap().clone();
+    let night_owl = crate::theme::builtin("night-owl").unwrap();
+    let local = app.theme.clone();
+    assert_ne!(local.bg, night_owl.bg);
+    assert_ne!(local.bg, night_owl.preview_bg);
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let area = crate::ui::follow_area(app.mode, ratatui::layout::Rect::new(0, 0, 120, 30), 1);
+
+    // 1. FollowLog on remote session
+    app.follow = Some(crate::follow_view::FollowPane::open_on(
+        Some(Arc::clone(&sess)),
+        PathBuf::from("/var/log/app.log"),
+    ));
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(
+        buf[(area.x + 10, area.y)].bg,
+        night_owl.preview_bg,
+        "FollowLog border"
+    );
+    assert_eq!(
+        buf[(area.x + 10, area.y + 5)].bg,
+        night_owl.preview_bg,
+        "FollowLog body"
+    );
+    assert!(
+        !shows(&buf, area, local.bg),
+        "FollowLog must not contain local.bg"
+    );
+    app.follow = None;
+
+    // 2. Docker on remote session
+    app.toggle_docker();
+    assert!(app.docker.is_some());
+    assert_eq!(app.tool_theme(Kind::Docker).name, "night-owl");
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(
+        buf[(area.x + 10, area.y)].bg,
+        night_owl.preview_bg,
+        "Docker border"
+    );
+    assert!(
+        buf[(area.x + 10, area.y + 5)].bg == night_owl.preview_bg
+            || buf[(area.x + 10, area.y + 5)].bg == night_owl.bg,
+        "Docker body"
+    );
+    assert!(
+        !shows(&buf, area, local.bg),
+        "Docker must not contain local.bg"
+    );
+    app.close_tool(Kind::Docker);
+
+    // 3. DiskUsage on remote session (uses du.session() directly, not tool_session)
+    app.toggle_du();
+    assert!(app.du.is_some());
+    assert_eq!(app.tool_theme(Kind::DiskUsage).name, "night-owl");
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(
+        buf[(area.x + 10, area.y)].bg,
+        night_owl.preview_bg,
+        "DiskUsage border"
+    );
+    assert!(
+        buf[(area.x + 10, area.y + 5)].bg == night_owl.preview_bg
+            || buf[(area.x + 10, area.y + 5)].bg == night_owl.bg,
+        "DiskUsage body"
+    );
+    assert!(
+        !shows(&buf, area, local.bg),
+        "DiskUsage must not contain local.bg"
+    );
+    app.close_tool(Kind::DiskUsage);
+
+    // Local DiskUsage ignores any unrelated tool_session
+    app.active = 0;
+    app.toggle_du();
+    app.tool_session = Some(sess);
+    assert_eq!(
+        app.tool_theme(Kind::DiskUsage).name,
+        local.name,
+        "local DiskUsage must ignore tool_session"
+    );
+    app.close_tool(Kind::DiskUsage);
 }
 
 /// Its colours may make text unreadable: that must end at its panel.
