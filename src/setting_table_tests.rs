@@ -134,7 +134,7 @@ fn no_setting_is_missing_from_the_window() {
         (
             "ui",
             fields!(UiConfig: keyboard_enhancement third_column third_column_min_width
-                git_status show_host show_load host_fg host_bg single_panel_width
+                git_status show_host show_load host_fg host_bg host_remote single_panel_width
                 idle_rest_minutes),
         ),
         ("monitor", fields!(MonitorConfig: command remote_command)),

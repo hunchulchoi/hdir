@@ -1003,6 +1003,8 @@ pub struct RemoteSession {
     acl_tidy: std::sync::OnceLock<bool>,
     /// Whether the server runs macOS, once asked.
     mac: std::sync::OnceLock<bool>,
+    /// What the server's `uname -s` said at the connection.
+    system: std::sync::OnceLock<String>,
     /// This boot of the server ([`crate::transfer::HOST_ID_CMD`]), once asked.
     host_id: std::sync::OnceLock<Option<String>>,
     /// What hdir has on the server, once read.
@@ -1073,6 +1075,7 @@ impl RemoteSession {
             tar_xattrs: std::sync::OnceLock::new(),
             acl_tidy: std::sync::OnceLock::new(),
             mac: std::sync::OnceLock::new(),
+            system: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
             server_home: std::sync::OnceLock::new(),
             server_home_reading: AtomicBool::new(false),
@@ -1222,6 +1225,22 @@ impl RemoteSession {
             }
             RemoteOs::Other(_) => crate::theme::RemoteOsThemeKey::Other,
         }
+    }
+
+    /// Keep what `uname -s` said.
+    pub(crate) fn note_system(&self, uname: &str) {
+        let first = uname.lines().next().unwrap_or_default().trim();
+        if first == "Darwin" {
+            let _ = self.mac.set(true);
+        }
+        // (a server may say anything, and this is looked at in every picture)
+        let _ = self.system.set(first.chars().take(64).collect());
+    }
+
+    /// The name the server's system gives itself (`FreeBSD`); empty where it
+    /// was not asked (SFTP only).
+    pub fn system_name(&self) -> &str {
+        self.system.get().map_or("", String::as_str)
     }
 
     /// Like [`tar_acls`](Self::tar_acls), for whether this is a Mac
@@ -2209,9 +2228,7 @@ fn establish_sh(
         scp_mode_from_version(&version),
         Arc::clone(cmd),
     ));
-    if uname_s.trim() == "Darwin" {
-        let _ = session.mac.set(true);
-    }
+    session.note_system(&uname_s);
     let out = session
         .exec(&start_path_cmd(start_path.unwrap_or("")))
         .map_err(|e| e.message())?;
@@ -3752,6 +3769,8 @@ mod tests {
         let cmd: Arc<dyn Cmd> = f;
         let e = establish(&cmd, "mac", target(), Some("~/src")).unwrap();
         assert_eq!(e.session.os, RemoteOs::Bsd);
+        assert!(e.session.mac(|| panic!("it is known")));
+        assert_eq!(e.session.system_name(), "Darwin");
         assert_eq!(e.session.scp_mode, ScpMode::Sftp);
     }
 

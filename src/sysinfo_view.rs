@@ -92,6 +92,13 @@ impl SysInfoPane {
         self.loading = true;
     }
 
+    /// The collection that runs is not waited for any more; the next
+    /// [`refresh`](Self::refresh) starts another.
+    pub fn forget(&mut self) {
+        self.active_rx = None;
+        self.loading = false;
+    }
+
     /// Poll the active worker channel; returns `true` if visible state changed.
     pub fn tick(&mut self) -> bool {
         let Some((id, rx)) = self.active_rx.take() else {

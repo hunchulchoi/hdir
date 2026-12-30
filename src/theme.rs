@@ -734,6 +734,14 @@ pub fn to_256(c: Color) -> Color {
     }
 }
 
+/// [`to_256`] for every cell of a picture that is ready to go out.
+pub fn cells_to_256(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        cell.fg = to_256(cell.fg);
+        cell.bg = to_256(cell.bg);
+    }
+}
+
 /// Which OS a remote server runs, used to pick the default remote panel theme
 /// when neither a per-server theme nor the server's own theme is set (HDIR-546).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

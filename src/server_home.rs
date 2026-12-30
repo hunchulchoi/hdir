@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// The longest file that is read.
 const FILE_CAP: usize = 256 * 1024;
+/// So much of the server's `os-release` is read.
+const RELEASE_CAP: usize = 8 * 1024;
 /// So many theme files are looked at.
 const THEME_FILES: usize = 40;
 /// All that is taken from a server.
@@ -68,6 +70,8 @@ pub struct ServerHome {
     pub recent: Vec<Place>,
     classic: Option<Theme>,
     dev: Option<Theme>,
+    /// The server's `/etc/os-release`: the name of its distribution.
+    pub os_release: Option<String>,
     /// What could not be used, a line for each.
     pub notes: Vec<String>,
 }
@@ -91,10 +95,16 @@ impl ServerHome {
 
 /// Prints the home folder, then name and text of each file, all ended by a
 /// NUL; a file that may not be read has a `!` before its name, and no text.
+/// The server's `os-release` is the first of them.
 /// The folder is where hdir itself looks on unix (a relative
 /// `XDG_CONFIG_HOME` counts for nothing: it would be another folder in each
 /// one). It only reads.
 pub fn read_cmd() -> Vec<u8> {
+    read_cmd_of("/etc/os-release /usr/lib/os-release")
+}
+
+/// The first file of `releases` (words of the shell) is the `os-release`.
+fn read_cmd_of(releases: &str) -> Vec<u8> {
     let cap = FILE_CAP + 1;
     let script = format!(
         "LC_ALL=C; export LC_ALL; case $XDG_CONFIG_HOME in /*) d=$XDG_CONFIG_HOME;; *) d=$HOME/.config;; esac; d=$d/hdir; \
@@ -102,6 +112,8 @@ pub fn read_cmd() -> Vec<u8> {
          [ -r \"$d/$1\" ] || {{ printf '!%s\\0\\0' \"$1\"; return 0; }}; \
          printf '%s\\0' \"$1\"; head -c {cap} \"$d/$1\" | tr -d '\\000'; printf '\\0'; }}; \
          {{ printf '%s\\0' \"$HOME\"; \
+         for f in {releases}; do [ -f \"$f\" ] && [ -r \"$f\" ] || continue; \
+         printf 'os-release\\0'; head -c {RELEASE_CAP} \"$f\" | tr -d '\\000'; printf '\\0'; break; done; \
          if [ -d \"$d\" ]; then [ -x \"$d\" ] || printf '!hdir\\0\\0'; one config.toml; one favorites.toml; one visits.toml; n=0; \
          for f in \"$d\"/themes/*.toml \"$d\"/themes/*.json; do \
          [ $n -lt {THEME_FILES} ] || break; n=$((n+1)); one \"themes/${{f##*/}}\"; done; fi; \
@@ -150,6 +162,7 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
     // what was asked for beside the themes, each once ("hdir" is the folder)
     let mut asked = vec![
         "hdir",
+        "os-release",
         "themes",
         "config.toml",
         "favorites.toml",
@@ -174,6 +187,11 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
             continue;
         };
         asked.remove(at_asked);
+        // (nothing is said about one that cannot be read: it is no file of hdir)
+        if name == "os-release" {
+            home.os_release = text.ok();
+            continue;
+        }
         let used = text.and_then(|text| match name.as_str() {
             "favorites.toml" => favorites(&text, at, windows).map(|list| home.favorites = list),
             "visits.toml" => recent(&text, windows).map(|list| home.recent = list),
@@ -563,8 +581,13 @@ mod tests {
     /// something is a failure, not a test without an end.
     #[cfg(unix)]
     fn asked(home: &std::path::Path, xdg: Option<&std::ffi::OsStr>) -> Vec<u8> {
+        answer(read_cmd(), home, xdg)
+    }
+
+    #[cfg(unix)]
+    fn answer(cmd: Vec<u8>, home: &std::path::Path, xdg: Option<&std::ffi::OsStr>) -> Vec<u8> {
         let mut sh = std::process::Command::new("sh");
-        sh.arg("-c").arg(String::from_utf8(read_cmd()).unwrap());
+        sh.arg("-c").arg(String::from_utf8(cmd).unwrap());
         sh.env("HOME", home).stdin(std::process::Stdio::null());
         match xdg {
             Some(dir) => sh.env("XDG_CONFIG_HOME", dir),
@@ -601,6 +624,39 @@ mod tests {
             let got = found(xdg.map(std::ffi::OsStr::new));
             assert_eq!(got.as_deref(), Some("/home"), "{xdg:?}");
         }
+    }
+
+    /// HDIR-549: the first `os-release` that is a file, with the files of
+    /// hdir after it, or without any of them.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_brings_the_name_of_the_distribution() {
+        use std::fs;
+        let t = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let at = t.path().join(name);
+            fs::write(&at, text).unwrap();
+            String::from_utf8(crate::remote::sh_quote(at.to_str().unwrap().as_bytes())).unwrap()
+        };
+        let one = file("o 'n'", "NAME=\"하나\"\n");
+        let two = file("two", "NAME=Two\n");
+        let long = file("long", &"x".repeat(RELEASE_CAP * 2));
+        // (no file: a folder here, a pipe would do the same)
+        let dir = t.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.display();
+        let of = |list: String| {
+            let home = parse(&answer(read_cmd_of(&list), t.path(), None));
+            (home.os_release, home.favorites.len(), home.notes)
+        };
+        let is = |text: &str, n: usize| (Some(text.to_string()), n, vec![]);
+        assert_eq!(of(format!("{one} {two}")), is("NAME=\"하나\"\n", 0));
+        assert_eq!(of(format!("{dir}/none {dir} {two}")), is("NAME=Two\n", 0));
+        assert_eq!(of(format!("{dir}/none")), (None, 0, vec![]));
+        assert_eq!(of(long).0.unwrap().len(), RELEASE_CAP);
+        fs::create_dir_all(t.path().join(".config/hdir")).unwrap();
+        file(".config/hdir/favorites.toml", "paths = [\"/a\"]\n");
+        assert_eq!(of(two), is("NAME=Two\n", 1));
     }
 
     /// The command as the server's shell runs it, on folders made here.
