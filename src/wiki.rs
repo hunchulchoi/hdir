@@ -20,7 +20,7 @@ pub const MAX_WIKI_PAGES: usize = 2_000;
 /// Maximum directory depth scanned inside `wiki_dir`.
 pub const MAX_SCAN_DEPTH: usize = 12;
 /// Maximum filename bytes on standard filesystems (ext4, APFS, XFS, NTFS UTF-8).
-const MAX_COMPONENT_BYTES: usize = 255;
+pub(crate) const MAX_COMPONENT_BYTES: usize = 255;
 /// Maximum cached terminal widths per [`WikiDoc`].
 const MAX_CACHED_WIDTHS: usize = 4;
 /// Prefix cap for non-scrolling info-column rendering (keeps even a 256 KiB
@@ -67,7 +67,7 @@ impl ResolvedWiki {
 
 /// Check that a single path segment is non-empty, not `.` or `..`, has no
 /// path separators or control characters, and fits within `max_bytes`.
-fn valid_segment(seg: &str, max_bytes: usize, windows: bool) -> bool {
+pub(crate) fn valid_segment(seg: &str, max_bytes: usize, windows: bool) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." || seg.len() > max_bytes {
         return false;
     }
@@ -244,10 +244,6 @@ pub fn rel_to_folder(rel: &Path, windows: bool) -> Option<PathBuf> {
     let mut segments = Vec::with_capacity(page_parts.len());
     for (i, &seg) in page_parts.iter().enumerate() {
         let s = if i + 1 == page_parts.len() { stem } else { seg };
-        // a device, a stream or a name Windows would shorten
-        if windows && !(crate::fs_ops::windows_name_ok(seg) && crate::fs_ops::windows_name_ok(s)) {
-            return None;
-        }
         if !valid_segment(s, MAX_COMPONENT_BYTES, windows) {
             return None;
         }

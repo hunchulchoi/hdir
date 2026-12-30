@@ -11,8 +11,11 @@ use crate::sftp::{Sftp, SftpError};
 use crate::sftp_panel::{
     DIR, FILE, LINK, NotRead, kind_of, on_conn, open_file, plain_folder, typed, wire, within,
 };
-use crate::wiki::{MAX_SCAN_DEPTH, MAX_WIKI_BYTES, MAX_WIKI_PAGES, WikiIndex, rel_to_folder};
-use crate::wiki_io::{ReadOutcome, ScanOutcome, WIKI_REMOTE_TIMEOUT, decode_doc_bytes};
+use crate::wiki::{
+    MAX_COMPONENT_BYTES, MAX_SCAN_DEPTH, MAX_WIKI_BYTES, MAX_WIKI_PAGES, WikiIndex, rel_to_folder,
+    valid_segment,
+};
+use crate::wiki_io::{ReadOutcome, ScanOutcome, WIKI_REMOTE_TIMEOUT, decode_windows_doc};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +43,17 @@ fn below(dir: &[u8], name: &str) -> Vec<u8> {
     [dir, b"/", name.as_bytes()].concat()
 }
 
+/// A page that may be opened: on Windows none that stands for a device or a
+/// stream, or for a folder whose name Windows would shorten.
+fn may_open(rel: &Path, windows: bool) -> bool {
+    let plain = |name: &str| {
+        let stem = name.strip_suffix(".md").unwrap_or(name);
+        [name, stem].into_iter().all(crate::fs_ops::windows_name_ok)
+    };
+    let names = rel.to_string_lossy().replace('\\', "/");
+    rel_to_folder(rel, windows).is_some() && (!windows || names.split('/').all(plain))
+}
+
 /// The pages of `wiki_dir`.
 pub fn scan(s: &RemoteSession, wiki_dir: &Path, cancel: &AtomicBool) -> ScanOutcome {
     scan_within(s, wiki_dir, cancel, WIKI_REMOTE_TIMEOUT)
@@ -56,7 +70,8 @@ fn scan_within(
         on_conn(s, |sftp| walk(sftp, &at, windows, over))
     });
     match found {
-        Ok(index) => ScanOutcome::Ready(index),
+        Ok((index, false)) => ScanOutcome::Ready(index),
+        Ok((index, true)) => ScanOutcome::Partly(index),
         Err(NotRead::Sftp(SftpError::Cancelled)) => {
             ScanOutcome::Denied(crate::session::timeout_msg().into())
         }
@@ -68,12 +83,17 @@ fn scan_within(
 }
 
 /// A folder that cannot be read, or a limit, leaves the rest of the index;
-/// only the wiki folder itself is an error.
-fn walk(sftp: &Sftp, root: &[u8], windows: bool, over: &AtomicBool) -> Result<WikiIndex, NotRead> {
+/// only the wiki folder itself is an error. `true`: the time was up.
+fn walk(
+    sftp: &Sftp,
+    root: &[u8],
+    windows: bool,
+    over: &AtomicBool,
+) -> Result<(WikiIndex, bool), NotRead> {
     let empty = WikiIndex::new(windows, rule(windows));
     // most servers have none: that is one question
     let mut attrs = match sftp.lstat(root, over) {
-        Err(SftpError::NoSuchFile) => return Ok(empty),
+        Err(SftpError::NoSuchFile) => return Ok((empty, false)),
         a => a?,
     };
     if kind_of(&attrs) == LINK {
@@ -85,22 +105,22 @@ fn walk(sftp: &Sftp, root: &[u8], windows: bool, over: &AtomicBool) -> Result<Wi
     if kind_of(&attrs) != DIR {
         return Err(NotRead::Folder);
     }
-    let (top, _) = sftp.read_dir(root, MAX_NAMES, over)?;
-    let has = |name: &[u8], kind| (top.iter()).any(|e| e.name == name && kind_of(&e.attrs) == kind);
+    // (asked by name: the server knows whether the case of a letter counts)
+    let has = |name: &str, kind| match sftp.lstat(&below(root, name), over) {
+        Ok(attrs) => Ok(kind_of(&attrs) == kind),
+        Err(SftpError::NoSuchFile) => Ok(false),
+        Err(e) => Err(e),
+    };
     let mut pages = Vec::new();
-    if has(b"index.md", FILE) {
+    if has("index.md", FILE)? {
         pages.push(PathBuf::from("index.md"));
     }
     let mut folders = VecDeque::new();
-    if has(b"pages", DIR) {
+    if has("pages", DIR)? {
         folders.push_back(("pages".to_string(), 1));
     }
-    let (mut truncated, mut errors, mut seen) = (false, 0, 0);
-    while let Some((rel, depth)) = folders.pop_front() {
-        if seen == MAX_FOLDERS || pages.len() == MAX_WIKI_PAGES {
-            truncated = true;
-            break;
-        }
+    let (mut truncated, mut late, mut errors, mut seen) = (false, false, 0, 0);
+    'folders: while let Some((rel, depth)) = folders.pop_front() {
         seen += 1;
         let at = below(root, &rel);
         let listed = plain_folder(sftp, &at, windows, over).and_then(|plain| match plain {
@@ -114,7 +134,7 @@ fn walk(sftp: &Sftp, root: &[u8], windows: bool, over: &AtomicBool) -> Result<Wi
                 list
             }
             Err(SftpError::Cancelled) => {
-                truncated = true;
+                (truncated, late) = (true, true);
                 break;
             }
             Err(e) if !sftp.is_alive() => return Err(e.into()),
@@ -128,24 +148,30 @@ fn walk(sftp: &Sftp, root: &[u8], windows: bool, over: &AtomicBool) -> Result<Wi
             let Ok(name) = String::from_utf8(e.name) else {
                 continue;
             };
-            if name.contains(['/', '\\']) {
+            // (a long name would be kept once for each folder in it)
+            if !valid_segment(&name, MAX_COMPONENT_BYTES, windows) {
                 continue;
             }
             let rel = format!("{rel}/{name}");
             match kind_of(&e.attrs) {
                 DIR if depth < MAX_SCAN_DEPTH => {
-                    if !windows || crate::fs_ops::windows_name_ok(&name) {
-                        folders.push_back((rel, depth + 1));
+                    if windows && !crate::fs_ops::windows_name_ok(&name) {
+                        continue;
                     }
+                    if seen + folders.len() == MAX_FOLDERS {
+                        truncated = true;
+                        continue;
+                    }
+                    folders.push_back((rel, depth + 1));
                 }
                 FILE if name.ends_with(".md") => {
                     let rel = PathBuf::from(rel);
-                    if rel_to_folder(&rel, windows).is_none() {
+                    if !may_open(&rel, windows) {
                         continue;
                     }
                     if pages.len() == MAX_WIKI_PAGES {
                         truncated = true;
-                        break;
+                        break 'folders;
                     }
                     pages.push(rel);
                 }
@@ -156,7 +182,7 @@ fn walk(sftp: &Sftp, root: &[u8], windows: bool, over: &AtomicBool) -> Result<Wi
     let mut index = WikiIndex::from_rel_files(pages, windows, rule(windows));
     index.truncated = truncated;
     index.scan_errors = errors;
-    Ok(index)
+    Ok((index, late))
 }
 
 /// One page of `wiki_dir`; no link or junction below it is gone through.
@@ -167,7 +193,7 @@ pub fn read(
     cancel: &AtomicBool,
 ) -> ReadOutcome {
     let (at, windows) = (root(s, wiki_dir), s.sftp_windows());
-    if rel_to_folder(rel_file, windows).is_none() {
+    if !may_open(rel_file, windows) {
         return ReadOutcome::Error(t("잘못된 위키 경로", "Invalid wiki path").into());
     }
     let rel = rel_file.to_string_lossy().replace('\\', "/");
@@ -175,7 +201,7 @@ pub fn read(
         on_conn(s, |sftp| page(sftp, &at, &rel, windows, over))
     });
     match bytes {
-        Ok(Some(bytes)) => decode_doc_bytes(&bytes),
+        Ok(Some(bytes)) => decode_windows_doc(&bytes),
         Ok(None) => ReadOutcome::Error(
             t(
                 "위키 안의 심볼릭 링크는 읽지 않음",
@@ -253,6 +279,7 @@ mod tests {
         let never = AtomicBool::new(false);
         match scan_within(s, Path::new(DIR_OF), &never, LONG) {
             ScanOutcome::Ready(index) => index,
+            ScanOutcome::Partly(_) => panic!("cut short"),
             ScanOutcome::Denied(why) => panic!("{why}"),
         }
     }
@@ -331,16 +358,16 @@ mod tests {
 
     #[test]
     fn names_that_windows_takes_for_something_else_are_never_opened() {
-        let (fs, s) = server(&[
+        let nodes = [
             ("pages/C/ok.md", text("# ok\n")),
             ("pages/C/CON.md", text("x")),
             ("pages/C/com1/a.md", text("x")),
             ("pages/C/a:b.md", text("x")),
             ("pages/C/dot./a.md", text("x")),
             ("pages/C/end .md", text("x")),
-        ]);
-        assert_eq!(files(&index(&s)), ["pages/C/ok.md"]);
-        fs.tree.lock().unwrap().log.clear();
+        ];
+        assert_eq!(files(&index(&server(&nodes).1)), ["pages/C/ok.md"]);
+        let (fs, s) = server(&nodes);
         for rel in ["CON.md", "com1/a.md", "a:b.md", "dot./a.md", "end .md"] {
             assert!(page_of(&s, &format!("pages/C/{rel}")).is_err(), "{rel}");
         }
@@ -353,6 +380,12 @@ mod tests {
         fs.tree.lock().unwrap().denied.push(format!("{AT}/pages/C"));
         let part = index(&s);
         assert_eq!((files(&part).len(), part.scan_errors), (1, 1));
+        // also where the answer is that the path is not there
+        fs.tree.lock().unwrap().denied.clear();
+        fs.tree.lock().unwrap().too_long = Some(format!("{AT}/pages/D"));
+        let part = index(&s);
+        assert_eq!((files(&part).len(), part.scan_errors), (1, 1));
+        assert_eq!(page_of(&s, "pages/D/b.md"), Err("missing".into()));
         // the wiki folder itself is an error
         fs.tree.lock().unwrap().denied.push(AT.into());
         let never = AtomicBool::new(false);
@@ -366,6 +399,67 @@ mod tests {
         let (_fs, s) = server(&many);
         let all = index(&s);
         assert_eq!((all.len(), all.truncated), (MAX_WIKI_PAGES, true));
+
+        // so many folders with `pages` and `C`, and no more
+        for (more, truncated) in [(0, false), (1, true)] {
+            let many: Vec<String> = (0..MAX_FOLDERS - 2 + more)
+                .map(|n| format!("pages/C/{n}"))
+                .collect();
+            let many: Vec<(&str, Node)> = many.iter().map(|at| (at.as_str(), Node::Dir)).collect();
+            assert_eq!(index(&server(&many).1).truncated, truncated, "{more}");
+        }
+        let deep = |n: usize| format!("pages/C/{}a.md", "d/".repeat(n - 2));
+        let (last, over) = (deep(MAX_SCAN_DEPTH), deep(MAX_SCAN_DEPTH + 1));
+        let (_fs, s) = server(&[(&last, text("x")), (&over, text("x"))]);
+        assert_eq!(files(&index(&s)), [last.as_str()]);
+    }
+
+    /// The names of folders are kept: one that no folder of a panel can have
+    /// is not.
+    #[test]
+    fn a_name_that_is_too_long_or_not_plain_text_is_left_out() {
+        let long = format!("pages/C/{}/a.md", "x".repeat(300));
+        let odd = "pages/C/a\u{1b}[31m/a.md";
+        let (fs, s) = server(&[
+            (&long, text("x")),
+            (odd, text("x")),
+            ("pages/C/a.md", text("x")),
+        ]);
+        assert_eq!(files(&index(&s)), ["pages/C/a.md"]);
+        let log = &fs.tree.lock().unwrap().log;
+        assert!(
+            !log.iter()
+                .any(|(_, at)| at.contains("xxx") || at.contains('\u{1b}'))
+        );
+    }
+
+    #[test]
+    fn a_page_over_the_limit_is_cut_and_read_no_further() {
+        let (_fs, s) = server(&[("index.md", text(&"가 ".repeat(MAX_WIKI_BYTES)))]);
+        let shown = page_of(&s, "index.md").unwrap();
+        assert!(shown.len() <= MAX_WIKI_BYTES && shown.len() > MAX_WIKI_BYTES / 2);
+    }
+
+    /// The wiki folder itself may be a link; one to nowhere, or a file, is told.
+    #[test]
+    fn the_wiki_folder_may_be_a_link() {
+        let of = |node: Node| {
+            let nodes = [
+                ("/C:/else/pages/C/a.md", text("# a\n")),
+                ("/C:/Users/me/x", Node::Dir),
+                (AT, node),
+            ];
+            let fs = FakeFs::new("/C:/Users/me", &nodes);
+            let s = sftp_session(FakeCmd::new(|_| ok("")), &fs);
+            let never = AtomicBool::new(false);
+            match scan_within(&s, Path::new(DIR_OF), &never, LONG) {
+                ScanOutcome::Ready(index) => Ok(files(&index)),
+                _ => Err(()),
+            }
+        };
+        assert_eq!(of(Node::Link("/C:/else")), Ok(vec!["pages/C/a.md".into()]));
+        assert_eq!(of(Node::Link("/C:/gone")), Err(()));
+        assert_eq!(of(text("x")), Err(()));
     }
 
     /// A listing the person asks for does not wait for the end of the index.
@@ -387,8 +481,9 @@ mod tests {
             let still = !index.is_finished();
             stop.store(true, Ordering::SeqCst);
             assert!(!list.is_empty() && still, "it waited for the whole index");
-            // and the index ends when the panel leaves
-            assert!(index.join().is_ok());
+            // and the index ends when the panel leaves, with what it has
+            let part = index.join().unwrap();
+            assert!(matches!(part, ScanOutcome::Partly(i) if i.truncated && i.len() < 900));
         });
         assert!(s.is_alive());
     }

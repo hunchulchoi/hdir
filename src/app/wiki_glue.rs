@@ -811,7 +811,20 @@ impl App {
                         changed = true;
                         continue;
                     }
+                    let outcome = match outcome {
+                        // what is held is better than less of it
+                        ScanOutcome::Partly(index) => match self.wiki.scopes.get(&scope) {
+                            Some(ScopeState::Ready { index: held, .. })
+                                if held.len() >= index.len() =>
+                            {
+                                ScanOutcome::Denied(crate::session::timeout_msg().into())
+                            }
+                            _ => ScanOutcome::Ready(index),
+                        },
+                        other => other,
+                    };
                     match outcome {
+                        ScanOutcome::Partly(_) => {}
                         ScanOutcome::Ready(index) => {
                             let list_changed = match self.wiki.scopes.get(&scope) {
                                 Some(ScopeState::Ready { index: prev, .. }) => prev != &index,

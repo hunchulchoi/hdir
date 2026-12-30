@@ -901,6 +901,8 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
 
     let fail_scan = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_worker = Arc::clone(&fail_scan);
+    let cut_scan = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cut_worker = Arc::clone(&cut_scan);
     let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let scans_worker = Arc::clone(&scans);
 
@@ -910,6 +912,9 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
     app.settings.wiki_dir = LocalWikiDir::Custom(wiki_dir);
     app.wiki.local_scanner = Arc::new(move |dir| {
         scans_worker.fetch_add(1, Ordering::SeqCst);
+        if cut_worker.load(Ordering::SeqCst) {
+            return crate::wiki_io::ScanOutcome::Partly(crate::wiki::WikiIndex::default());
+        }
         if fail_worker.load(Ordering::SeqCst) {
             return crate::wiki_io::ScanOutcome::Denied("timed out".into());
         }
@@ -954,11 +959,25 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
         "failed refresh must use its own wording, got {note:?}"
     );
 
-    // Next refresh succeeds -> partial_note clears!
-    fail_scan.store(false, Ordering::SeqCst);
+    // So does one that the time cut short with less than what is held.
+    cut_scan.store(true, Ordering::SeqCst);
     CLOCK1.with(|c| c.set(610));
     let deadline = Instant::now() + Duration::from_secs(10);
     while scans.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < deadline, "cut scan never ran");
+        let _ = app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle_wiki(&mut app);
+    let third = app.active_third_wiki().expect("page must remain visible");
+    assert!(third.partial_note.is_some());
+
+    // Next refresh succeeds -> partial_note clears!
+    cut_scan.store(false, Ordering::SeqCst);
+    fail_scan.store(false, Ordering::SeqCst);
+    CLOCK1.with(|c| c.set(915));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scans.load(Ordering::SeqCst) < 4 {
         assert!(Instant::now() < deadline, "recovery scan never ran");
         let _ = app.tick();
         std::thread::sleep(Duration::from_millis(5));

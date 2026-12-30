@@ -456,9 +456,10 @@ fn valid_remote_wiki_dir(s: &str) -> bool {
     !s.chars().any(char::is_control) && (s.starts_with('/') || s == "~" || s.starts_with("~/"))
 }
 
-/// `C:\…` or `C:/…`, for a Windows server.
+/// `C:\…`, `C:/…` or, as the panel says it, `/C:/…`, for a Windows server.
 fn on_a_drive(s: &str) -> bool {
-    let drive = matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let at = s.strip_prefix('/').unwrap_or(s);
+    let drive = matches!(at.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
     drive && !s.chars().any(char::is_control)
 }
 
@@ -1040,6 +1041,7 @@ mod tests {
         );
         assert_eq!(of(Some("D:\\wiki")), (some("D:\\wiki"), None));
         assert_eq!(of(Some("D:/wiki")), (some("D:/wiki"), None));
+        assert_eq!(of(Some("/D:/wiki")).0, some("/D:/wiki"));
         assert_eq!(of(Some("~/w")), (some("~/w"), some("~/w")));
         assert_eq!(of(Some("/srv/w")), (None, some("/srv/w")));
         for off in ["", "wiki", "D:wiki", "D:\\a\u{7}"] {

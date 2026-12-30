@@ -373,10 +373,22 @@ fn sftp_server_shows_its_own_favorites_and_theme() {
             start: "/C:/Users/me".into(),
         },
     );
+    // as long as it is read the panel looks as it did, and then as the
+    // server's: no other theme comes between (HDIR-546)
+    let ours = app.theme.name.clone();
+    let looks = |app: &App| {
+        let theme = app.panel_theme(0).name;
+        assert!(theme == ours || theme == "nord", "{theme}");
+    };
+    {
+        let _waits = fs.tree.lock().unwrap();
+        looks(&app);
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     while !app.server_home_seen[0] {
         assert!(Instant::now() < deadline, "not read");
         app.tick();
+        looks(&app);
         std::thread::sleep(Duration::from_millis(2));
     }
     let status = app.status.clone().unwrap_or_default();
@@ -851,12 +863,21 @@ fn windows_server_shows_its_wiki_and_writes_nothing() {
             let why = app.wiki_why_not(crate::leader::Cmd::Key(key)).unwrap();
             assert!(why.contains("F4"), "{why}");
         }
-        for key in ['a', 'e', 'd'] {
-            press(&mut app, KeyCode::Char(key));
-            assert!(app.dialog.is_none() && app.waiting_wiki_edit.is_none());
+        // of the page on screen, and of one pinned in the index
+        for pinned in [false, true] {
+            if pinned {
+                press(&mut app, KeyCode::Char(']'));
+                press(&mut app, KeyCode::Enter);
+                assert!(app.wiki.pinned_scope.is_some());
+            }
+            for key in ['a', 'e', 'd'] {
+                press(&mut app, KeyCode::Char(key));
+                assert!(app.dialog.is_none() && app.waiting_wiki_edit.is_none());
+                assert!(app.wiki.preparing.is_empty(), "{key}: a worker started");
+                let screen = screen_text(&mut app);
+                assert!(screen.contains("읽기만"), "{key} {pinned}: {screen}");
+            }
         }
-        let screen = screen_text(&mut app);
-        assert!(screen.contains("읽기만"), "{screen}");
         let writes = |kind: u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20 | 200);
         assert!(!asked(&fs).iter().any(|(kind, _)| writes(*kind)));
         assert!(started(&cmd).is_empty(), "no command");

@@ -46,6 +46,8 @@ pub struct Tree {
     pub appears: Option<String>,
     /// So long the server takes for each request.
     pub slow: std::time::Duration,
+    /// `readlink` does not find this folder (its path is too long).
+    pub too_long: Option<String>,
     /// Once this file is open, nothing about it is answered.
     pub silent: Option<String>,
     /// How many WRITEs have come.
@@ -480,6 +482,7 @@ impl FakeFs {
                 }
             }
             // readlink
+            19 if tree.too_long.as_ref() == Some(&dotted) => status(2),
             19 => match tree.nodes.get(&dotted) {
                 Some(Node::Link(t)) => {
                     names(vec![((*t).to_string(), 0_u32.to_be_bytes().to_vec())])

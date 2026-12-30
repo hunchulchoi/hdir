@@ -381,26 +381,25 @@ pub(crate) fn within<T>(
 
 /// Whether the folder at `at`, as `lstat` or a listing showed it, is a plain
 /// one: a Windows junction looks like it, and only `FAILURE` to `readlink`
-/// tells (docs/sftp.md section 6).
+/// tells (docs/sftp.md section 6). Any answer but those of a link and of a
+/// junction is an error: a path that is too long, for one, "is not there".
 pub(crate) fn plain_folder(
     sftp: &Sftp,
     at: &[u8],
     windows: bool,
     cancel: &AtomicBool,
 ) -> Result<bool, SftpError> {
-    use crate::sftp::proto::FAILURE;
+    use crate::sftp::proto::{BAD_MESSAGE, FAILURE};
     if !windows {
         return Ok(true);
     }
     match sftp.readlink(&wire(at, windows), cancel) {
         Err(SftpError::Failure { code: FAILURE, .. }) => Ok(true),
-        Err(
-            e @ (SftpError::Cancelled
-            | SftpError::Disconnected(_)
-            | SftpError::TimedOut
-            | SftpError::Denied),
-        ) => Err(e),
-        _ => Ok(false),
+        Ok(_)
+        | Err(SftpError::Failure {
+            code: BAD_MESSAGE, ..
+        }) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

@@ -60,6 +60,8 @@ pub const EXIT_CHANGED_AFTER_SAVE: i32 = 40;
 pub enum ScanOutcome {
     /// Scanned (or `wiki_dir` does not exist -> empty index, no error).
     Ready(WikiIndex),
+    /// The time was up: only what was found by then.
+    Partly(WikiIndex),
     /// `wiki_dir` could not be accessed (e.g. permission denied, broken link,
     /// not a directory, or connection error).
     Denied(String),
@@ -280,14 +282,24 @@ pub fn decode_doc_bytes(bytes: &[u8]) -> ReadOutcome {
     };
     let slice = slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(slice);
     let text = String::from_utf8_lossy(slice);
-    if let std::borrow::Cow::Owned(text) = &text {
-        // a damaged character or two is shown, a page in another encoding not
-        let odd = text.matches('\u{FFFD}').count();
-        if odd * 50 > text.chars().count() {
-            return not_utf8(t("UTF-8이 아님", "not UTF-8"));
-        }
-    }
     ReadOutcome::Doc(Arc::new(WikiDoc::parse(&text, truncated)))
+}
+
+/// [`decode_doc_bytes`] for a page that Windows programs may have written: one
+/// in the code page of the computer is told instead of shown.
+pub(crate) fn decode_windows_doc(bytes: &[u8]) -> ReadOutcome {
+    let kept = &bytes[..bytes.len().min(MAX_WIKI_BYTES)];
+    // (a damaged character or two is no reason to hide the page; one that the
+    // limit cuts is no fault)
+    let odd = kept
+        .utf8_chunks()
+        .filter(|c| !c.invalid().is_empty())
+        .count();
+    let utf16 = bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff");
+    if odd > 3 && !utf16 {
+        return not_utf8(t("UTF-8이 아님", "not UTF-8"));
+    }
+    decode_doc_bytes(bytes)
 }
 
 fn not_utf8(what: &str) -> ReadOutcome {
@@ -2129,7 +2141,7 @@ mod tests {
 
     #[test]
     fn text_of_windows_programs_is_read_or_told() {
-        let told = |bytes: &[u8]| match decode_doc_bytes(bytes) {
+        let told = |bytes: &[u8]| match decode_windows_doc(bytes) {
             ReadOutcome::Doc(doc) => Ok(doc.clean_source.clone()),
             ReadOutcome::Error(why) => Err(why),
             ReadOutcome::Missing => unreachable!(),
@@ -2138,11 +2150,18 @@ mod tests {
         assert!(told(b"\xff\xfe#\0 \0a\0").unwrap_err().contains("UTF-16"));
         assert!(told(b"\xfe\xff\0#\0 \0a").unwrap_err().contains("UTF-16"));
         // `# 제목` in the code page of a Korean Windows
-        assert!(told(b"# \xc1\xa6\xb8\xf1\n").unwrap_err().contains("UTF-8"));
+        let korean = b"# \xc1\xa6\xb8\xf1\n";
+        assert!(told(korean).unwrap_err().contains("UTF-8"));
+        // also where nearly all of it is ASCII
+        let long = [&b"command --option\n".repeat(300)[..], korean].concat();
+        assert!(told(&long).unwrap_err().contains("UTF-8"));
         // one damaged character in a page is no reason to hide the page
         let mut page = "내용 ".repeat(100).into_bytes();
         page.push(0xc1);
         assert!(told(&page).is_ok());
+        // other servers and this computer show what they did
+        let shown = decode_doc_bytes(korean);
+        assert!(matches!(shown, ReadOutcome::Doc(_)));
     }
 
     #[cfg(unix)]
