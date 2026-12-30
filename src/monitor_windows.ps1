@@ -9,6 +9,7 @@ $o.WriteLine("@@hdir:$name")
 try{& $body|%{$o.WriteLine(($_ -replace '[\x00-\x08\x0a-\x1f\x7f]',' '))}}catch{$o.WriteLine("@@hdir:failed-$name")}
 }
 function K($n){$c::new($n).ReadCategory()}
+$g=@{}
 $w=[PowerShell]::Create().AddScript({
 while([Console]::OpenStandardInput().Read([byte[]]::new(64),0,64)){}
 [Diagnostics.Process]::GetCurrentProcess().Kill()})
@@ -26,11 +27,20 @@ S 'clock' {[Diagnostics.Stopwatch]::GetTimestamp()/[double][Diagnostics.Stopwatc
 S 'net' {foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.OperationalStatus -eq 'Up' -and "$($n.GetPhysicalAddress())"){$s=$n.GetIPStatistics();"$($s.BytesReceived)$t$($s.BytesSent)$t$($n.Name)"}}}
 S 'ps' {
 $u=@{}
-try{$k=K 'Process';$i=$k['id process'];foreach($v in $k['% processor time'].Values){$n=$v.InstanceName;$u[[int]$i[$n].RawValue]=$v.RawValue}}catch{}
+$l=@{}
+$w=@{}
+try{$k=K 'Process';$i=$k['id process'];$j=$k['creating process id'];foreach($v in $k['% processor time'].Values){$n=$v.InstanceName;$d=[int]$i[$n].RawValue;$u[$d]=$v.RawValue;$w[$d]=[int]$j[$n].RawValue}}catch{}
+$global:own=for($d=$PID;$d;$d=$x){$d;$x=$w[$d];$w.Remove($d)}
 foreach($p in [Diagnostics.Process]::GetProcesses()){if($p.Id){
 $x=$u[$p.Id]
 if($null -eq $x){$x=$p.TotalProcessorTime.Ticks}
-"$($p.Id)$t$x$t$($p.WorkingSet64)$t$($p.ProcessName)"}}}
+$k="$($p.Id) $($p.ProcessName)"
+$z=$g[$k]
+if($null -eq $z){$z=try{$p.get_StartTime().ToFileTimeUtc()}catch{''}}
+$l[$k]=$z
+"$($p.Id)$t$x$t$($p.WorkingSet64)$t$($p.ProcessName)$t$z"}}
+$global:g=$l}
+S 'own' {$own}
 $o.WriteLine('@@hdir:end')
 $o.Flush()
 [Threading.Thread]::Sleep(2000)

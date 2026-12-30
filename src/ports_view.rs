@@ -66,6 +66,15 @@ type Source = Box<dyn Fn() -> Receiver<Snapshot> + Send>;
 pub trait ProcOps: Send + Sync {
     /// Ask `pid` (listed as `name`) to end, if it is still that process.
     fn kill(&self, pid: u32, name: &str) -> Result<(), String>;
+    /// Why the process is not to be asked about; `None`: it may be ended, and
+    /// `kill` is about the one that the list has now.
+    fn refusal(&self, _pid: u32, _name: &str) -> Option<String> {
+        None
+    }
+    /// It ends at once, without a chance to save.
+    fn forced(&self) -> bool {
+        false
+    }
     /// The working folder of `pid`.
     fn cwd(&self, pid: u32) -> Result<PathBuf, String>;
 }
@@ -413,7 +422,8 @@ impl PortsPane {
         match self.selected() {
             Some(row) => {
                 let port = (!self.conns).then_some(row.port);
-                self.kill_outcome(row.pid, &row.name, port)
+                let out = self.kill_outcome(row.pid, &row.name, port);
+                refused(self.ops.as_deref(), out)
             }
             None => Outcome::None,
         }
@@ -447,6 +457,17 @@ impl PortsPane {
                 port,
             },
         }
+    }
+}
+
+/// The question of `out`, unless `ops` says why not to ask it.
+pub(crate) fn refused(ops: Option<&dyn ProcOps>, out: Outcome) -> Outcome {
+    match (&out, ops) {
+        (Outcome::Kill { pid, name, .. }, Some(ops)) => match ops.refusal(*pid, name) {
+            Some(why) => Outcome::Notice(why),
+            None => out,
+        },
+        _ => out,
     }
 }
 

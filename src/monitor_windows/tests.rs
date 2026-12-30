@@ -30,11 +30,11 @@ fn sample(step: u64) -> String {
         "@@hdir:net".into(),
         format!("{rx}\t{tx}\t이더넷 2"),
         "@@hdir:ps".into(),
-        "4\t700\t1000\tSystem".into(),
-        format!("10\t{worker}\t5000\tworker"),
+        "4\t700\t1000\tSystem\t".into(),
+        format!("10\t{worker}\t5000\tworker\t77"),
         "11\t\t6000\tguarded one".into(),
         "12\t5\t7000\t한글 이름".into(),
-        "@@hdir:end\n".into(),
+        "@@hdir:own\n12\n10\n@@hdir:end\n".into(),
     ]
     .join("\n")
 }
@@ -46,7 +46,13 @@ fn session(cmd: &Arc<FakeStreamCmd>, home: &'static str) -> Arc<RemoteSession> {
 
 fn sampler(cmd: &Arc<FakeStreamCmd>, closed: &Arc<AtomicBool>, again: Duration) -> WindowsSampler {
     let session = session(cmd, "/C:/Users/me");
-    WindowsSampler::new(session, Arc::clone(closed), &Arc::default()).with_limits(LONG, LONG, again)
+    WindowsSampler::new(
+        session,
+        Arc::clone(closed),
+        &Arc::default(),
+        &SharedList::default(),
+    )
+    .with_limits(LONG, LONG, again)
 }
 
 fn open() -> Arc<AtomicBool> {
@@ -124,6 +130,13 @@ fn a_sample_is_read_and_its_cores_are_in_order() {
         ]
     );
     assert_eq!(s.ticks, [Some(700), Some(90_000_000), None, Some(5)]);
+    let list = s.list();
+    let worker = Listed {
+        name: "worker".into(),
+        start: Some(77),
+    };
+    assert_eq!((&list.procs[&10], &list.own), (&worker, &vec![12, 10]));
+    assert_eq!(list.procs[&4].start, None);
     assert_eq!(raw.notes.len(), 1, "{:?}", raw.notes);
     assert!(raw.notes[0].contains('1'), "{:?}", raw.notes);
 }
@@ -394,7 +407,13 @@ fn windows_powershell_answers_the_script_and_ends_with_its_stdin() {
     for pid in [std::process::id(), 4] {
         let at = s.raw.procs.iter().position(|p| p.pid == pid).unwrap();
         assert!(s.ticks[at].is_some(), "{pid}");
+        if pid != 4 {
+            assert!(s.starts[at].is_some());
+        }
     }
+
+    // the PowerShell was started by this process
+    assert!(s.own.len() > 1 && s.own[1..].contains(&std::process::id()));
 
     let read = "S 'net' {";
     assert_eq!(SCRIPT.matches(read).count(), 1);

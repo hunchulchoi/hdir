@@ -1,5 +1,6 @@
 //! HDIR-505: a panel on a server without `sh`.
 
+use super::git_pane::later;
 use super::*;
 use crate::sftp_fake::{FakeFs, Node};
 use crate::testutil::{FakeCmd, ok, sftp_session};
@@ -787,9 +788,9 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
     }
     app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some(), "{:?}", app.status);
-    // its keys that end or go somewhere ask nothing
     child.stdout(
-        "@@hdir:clock\n5\n@@hdir:mem\n10\t4\n@@hdir:ps\n7\t1\t2\tworker\n@@hdir:end\n".as_bytes(),
+        "@@hdir:clock\n5\n@@hdir:mem\n10\t4\n@@hdir:ps\n7\t1\t9\tworker\t5\n8\t1\t2\tlsass\t5\n@@hdir:end\n"
+            .as_bytes(),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     while (app.monitor.as_ref().unwrap().snapshot()).is_none_or(|s| s.procs.is_empty()) {
@@ -798,17 +799,33 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
         std::thread::sleep(Duration::from_millis(2));
     }
     press(&mut app, KeyCode::Char(']'));
-    for key in [
-        KeyCode::Char('d'),
-        KeyCode::F(8),
-        KeyCode::Enter,
-        KeyCode::Char('o'),
-    ] {
-        app.status = None;
-        press(&mut app, key);
-        let not_yet = crate::monitor_windows::not_yet_msg();
-        assert_eq!(app.status.as_deref(), Some(not_yet), "{key:?}");
-        assert!(app.dialog.is_none(), "{key:?}");
+    press(&mut app, KeyCode::Char('>'));
+    // one that Windows needs is not asked about
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.dialog.is_none() && app.status.is_some());
+    // the other: by force, and a bare Enter leaves it alone
+    press(&mut app, KeyCode::Home);
+    for ends in [false, true] {
+        press(&mut app, KeyCode::Char('d'));
+        let screen = screen_text(&mut app);
+        assert!(screen.contains("강제로 끝냅니다"), "{screen}");
+        later(&mut app);
+        if ends {
+            let end = cmd.child();
+            end.stdout(b"@@hdir:ended\n");
+            end.end(Some(0));
+            press(&mut app, KeyCode::Left);
+            later(&mut app);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        while app.monitor.as_ref().unwrap().busy() {
+            assert!(Instant::now() < deadline, "no answer");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cmd.argvs.lock().unwrap().len(), 1 + usize::from(ends));
     }
     press(&mut app, KeyCode::Char('q'));
     assert!(app.monitor.is_none());

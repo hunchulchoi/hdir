@@ -88,8 +88,9 @@ pub struct MonitorPane {
     pub full: bool,
     /// The server this pane is about (none: this computer).
     host: Option<String>,
-    /// Nothing can be ended here and no folder be gone to (a Windows server).
-    look_only: bool,
+    /// What ending a process of the process list means, where that list is
+    /// not one of this computer or of a server with `sh`.
+    proc_ops: Option<Arc<dyn ports_view::ProcOps>>,
     /// The last sample was an error and the data on screen is the one
     /// before it.
     stale_error: Option<String>,
@@ -178,8 +179,7 @@ impl MonitorPane {
         pane
     }
 
-    /// The monitor of a Windows server: the overview and the processes; the
-    /// other tabs and the keys that need `sh` say so.
+    /// The monitor of a Windows server; only the network tab is missing.
     fn open_windows(
         session: &Arc<RemoteSession>,
         tab: Tab,
@@ -187,33 +187,43 @@ impl MonitorPane {
         readers: &Arc<()>,
     ) -> Self {
         use crate::monitor_windows::{WindowsSampler, not_yet_msg};
+        use crate::ports_windows::{SharedList, WindowsOps, conns_source, ports_source};
         let guard = monitor_remote::CloseGuard::new();
-        let sampler = WindowsSampler::new(Arc::clone(session), guard.flag(), readers);
+        // each tab ends what its own list shows
+        let lists = [(); 3].map(|()| SharedList::default());
+        let ops = WindowsOps::new(session, &lists[0]);
+        let sampler = WindowsSampler::new(Arc::clone(session), guard.flag(), readers, &lists[0]);
         let worker = Worker::spawn(move || Box::new(sampler), every, tab.wants_procs());
-        let refused = || {
-            let source = || {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let _ = tx.send(crate::ports::Snapshot {
-                    rows: Vec::new(),
-                    notes: vec![not_yet_msg().into()],
-                });
-                rx
-            };
+        let pane = |source, list| {
             let runner = Arc::new(SystemRunner::default());
-            PortsPane::deferred(Box::new(source), runner, Platform::Windows)
+            PortsPane::deferred(source, runner, Platform::Windows)
+                .with_ops(Arc::new(ops.beside(list)))
         };
+        let ports = pane(
+            ports_source(session, guard.flag(), readers, &lists[1]),
+            &lists[1],
+        );
+        let conns = pane(
+            conns_source(session, guard.flag(), readers, &lists[2]),
+            &lists[2],
+        );
         let net = NetPane::new(Box::new(|| {
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = tx.send(Err(not_yet_msg().into()));
             rx
         }));
-        let mut pane = Self::with_parts(worker, refused(), tab)
-            .with_conns(refused())
+        let mut pane = Self::with_parts(worker, ports, tab)
+            .with_conns(conns)
             .with_net(net);
         pane.host = Some(session.name.clone());
-        pane.look_only = true;
+        pane.proc_ops = Some(Arc::new(ops));
         pane._guard = Some(guard);
         pane
+    }
+
+    /// Ending a process gives it no chance to save (a Windows server).
+    pub fn ends_by_force(&self) -> bool {
+        self.proc_ops.as_ref().is_some_and(|ops| ops.forced())
     }
 
     /// A pane over a worker and a ports pane of the caller's.
@@ -235,7 +245,7 @@ impl MonitorPane {
             page: 10,
             full: false,
             host: None,
-            look_only: false,
+            proc_ops: None,
             stale_error: None,
             _guard: None,
         };
@@ -555,7 +565,6 @@ impl MonitorPane {
     /// The files go to the folder it works in.
     fn folder_request(&self) -> Outcome {
         match self.selected() {
-            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
             Some(p) => self.ports.cwd_outcome(Some(p.pid)),
             None => Outcome::None,
         }
@@ -563,8 +572,10 @@ impl MonitorPane {
 
     fn kill_request(&self) -> Outcome {
         match self.selected() {
-            _ if self.look_only => Outcome::Notice(crate::monitor_windows::not_yet_msg().into()),
-            Some(p) => self.ports.kill_outcome(Some(p.pid), &p.name, None),
+            Some(p) => {
+                let out = self.ports.kill_outcome(Some(p.pid), &p.name, None);
+                ports_view::refused(self.proc_ops.as_deref(), out)
+            }
             None => Outcome::None,
         }
     }
@@ -2564,12 +2575,12 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_server_shows_two_tabs_and_the_others_say_so() {
+    fn a_windows_server_shows_its_processes_and_ports_but_no_network() {
         use crate::sftp_fake::{FakeFs, Node};
         let cmd = crate::testutil::FakeStreamCmd::new();
         let child = cmd.child();
         let fs = FakeFs::new("/C:/u", &[("/C:/u/a", Node::File(Vec::new()))]);
-        let session = crate::testutil::sftp_session_on(cmd, &fs);
+        let session = crate::testutil::sftp_session_on(cmd.clone(), &fs);
         let mut pane = MonitorPane::open_remote(session, Tab::Processes);
         child.stdout("@@hdir:clock\n5\n@@hdir:ps\n7\t1\t2\t\u{202e}한글\n@@hdir:end\n".as_bytes());
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2584,16 +2595,29 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains(t("거르기", "filter")), "{shown}");
+        let ports = cmd.child();
+        ports.stdout(
+            "@@hdir:names\n7\tweb\t5\n@@hdir:netstat\n TCP 0.0.0.0:8080 0.0.0.0:0 X 7\n@@hdir:end\n"
+                .as_bytes(),
+        );
+        ports.end(Some(0));
+        pane.step_tab(1);
+        assert_eq!(pane.tab, Tab::Ports);
+        while pane.ports.loading() {
+            assert!(std::time::Instant::now() < deadline, "no ports");
+            pane.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let shown = draw(&mut pane, 78, 20);
+        assert!(shown.contains("8080") && shown.contains("web"), "{shown}");
+        pane.tab = Tab::Network;
+        pane.enter_tab();
+        pane.tick();
         let start: String = crate::monitor_windows::not_yet_msg()
             .chars()
             .take(12)
             .collect();
-        for tab in [Tab::Ports, Tab::Connections, Tab::Network] {
-            pane.tab = tab;
-            pane.enter_tab();
-            pane.tick();
-            let shown = draw(&mut pane, 78, 20);
-            assert!(shown.contains(&start), "{tab:?}: {shown}");
-        }
+        let shown = draw(&mut pane, 78, 20);
+        assert!(shown.contains(&start), "{shown}");
     }
 }

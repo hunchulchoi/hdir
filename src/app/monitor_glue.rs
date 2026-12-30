@@ -74,7 +74,13 @@ impl App {
     /// The two-button question before a process is asked to end: a bare
     /// Enter cancels.
     pub(super) fn ask_kill(&mut self, pid: u32, name: &str, port: Option<u16>) {
-        let signal = if cfg!(windows) {
+        let pane = self.monitor.as_ref();
+        let signal = if pane.is_some_and(MonitorPane::ends_by_force) {
+            crate::i18n::t(
+                "강제로 끝냅니다: 저장하지 않은 내용은 사라집니다",
+                "Ends it by force: what it has not saved is lost",
+            )
+        } else if cfg!(windows) && pane.is_none_or(|p| p.host().is_none()) {
             crate::i18n::t(
                 "taskkill로 종료를 요청합니다",
                 "Asks it to end with taskkill",
@@ -82,8 +88,10 @@ impl App {
         } else {
             crate::i18n::t("SIGTERM을 보냅니다", "Sends SIGTERM")
         };
+        // (a server may say anything)
+        let short: String = name.chars().take(80).collect();
         let msg = vec![
-            crate::compare_view::sanitize(name),
+            crate::compare_view::sanitize(&short),
             match port {
                 Some(port) => crate::tr!("PID {pid} · 포트 {port}", "PID {pid} · port {port}"),
                 None => format!("PID {pid}"),
