@@ -332,9 +332,9 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | F1 | 도움말 | F2 / Shift+F6 | 이름 바꾸기 |
 | F3 | 보기 | F4 | 편집 (`$EDITOR`) |
 | F5 | 복사 | F6 | 이동 |
-| F7 | 새 폴더 | F8 | 삭제 (휴지통) |
+| F7 | 새 폴더 | F8 / Delete | 삭제 (휴지통) |
 | Shift+F7 | 새 파일 (빈 파일, 이미 있는 이름은 덮어쓰지 않음; Ctrl+Z는 아직 비어 있을 때만 지움) | | |
-| Alt+F8 | 휴지통 보기 (F5/Enter 복원 · F7 비우기 · F8 영구 삭제 · Esc/Backspace 이전 폴더로) | F9 | 메뉴 |
+| Alt+F8 | 휴지통 보기 (F5/Enter 복원 · F7 비우기 · F8/Delete 영구 삭제 · Esc/Backspace 이전 폴더로) | F9 | 메뉴 |
 | `+` (휴지통 보기) | 오래된 항목 선택 (N일 이상, 기본 30) | Ctrl+S / Alt+S (휴지통 보기) | 최신순 / 크기순 |
 | F10 / `q` | 종료 (cd) | Shift+F10 / Ctrl+X | 종료 (cd 없음) |
 | Tab | 패널 전환 | Space / Insert | 선택 |

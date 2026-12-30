@@ -619,7 +619,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Mkdir, &["F7", "Alt+7"]),
     (A::NewFile, &["Shift+F7"]),
     (A::Rename, &["F2", "Shift+F6", "Alt+2"]),
-    (A::Delete, &["F8", "Alt+8"]),
+    (A::Delete, &["F8", "Alt+8", "Delete"]),
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::TrashView, &["Alt+F8"]),
     (A::Menu, &["F9", "Alt+9"]),
@@ -740,7 +740,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::End, &["End"]),
     (A::Enter, &["Enter"]),
     (A::Copy, &["F5"]),
-    (A::Delete, &["F8"]),
+    (A::Delete, &["F8", "Delete"]),
     (A::EmptyTrash, &["F7"]),
     (A::SelectAll, &["Ctrl+A"]),
     // a plain sign: no multiplexer takes it and no input method composes it
@@ -2678,8 +2678,14 @@ view        = []
                 look(&km, Context::Trash, KeyCode::F(8), NONE),
                 Some(Action::Delete)
             );
-            // a bare Delete is not bound in the panel: it is not the new key either
-            assert_eq!(look(&km, Context::Panel, KeyCode::Delete, NONE), None);
+            // a bare Delete is F8: to the trash, and in the trash view the purge
+            for ctx in [Context::Panel, Context::Trash] {
+                assert_eq!(
+                    look(&km, ctx, KeyCode::Delete, NONE),
+                    Some(Action::Delete),
+                    "{preset} {ctx:?}"
+                );
+            }
             // other modifiers of the same keys are other keys
             for mods in [CTRL, ALT, CTRL | SHIFT] {
                 assert_ne!(

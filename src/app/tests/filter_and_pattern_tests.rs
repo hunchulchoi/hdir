@@ -951,3 +951,40 @@ fn middle_file_replacement_closes_completion_and_hangul_mid_cursor_keeps_tail() 
     assert_eq!(app.filter_input.as_ref().unwrap().value, "fo_1.txt");
     assert_eq!(app.filter_input.as_ref().unwrap().cursor, 2);
 }
+
+/// HDIR-526: Delete deletes a file in the panel, and only text while there is
+/// a field for text, also at the end of it and when it is empty.
+#[test]
+fn delete_asks_for_the_file_only_when_no_field_has_the_keys() {
+    let (tmp, mut app, _fake) = fixture_trash();
+    cursor_to(&mut app, "f.txt");
+    for filter in [false, true] {
+        match filter {
+            true => ctrl_f(&mut app),
+            false => press(&mut app, KeyCode::Char(':')),
+        }
+        type_str(&mut app, "f.");
+        press(&mut app, KeyCode::Home);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Delete);
+        }
+        let line = app.cmdline.as_ref().map(|l| &l.value);
+        let text = line.or(app.filter_input.as_ref().map(|f| &f.value));
+        assert_eq!(text.map(String::as_str), Some(""), "{filter}");
+        assert!(app.dialog.is_none(), "{filter}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.cmdline.is_none() && app.filter_input.is_none());
+    }
+    cursor_to(&mut app, "f.txt");
+    press(&mut app, KeyCode::Delete);
+    let Some((_, PendingAction::Trash { paths })) = &app.dialog else {
+        panic!("no question: {:?}", app.status);
+    };
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].ends_with("f.txt"));
+    // held, it is no answer
+    press(&mut app, KeyCode::Delete);
+    assert!(app.dialog.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none() && tmp.path().join("f.txt").exists());
+}
