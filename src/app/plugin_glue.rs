@@ -270,7 +270,8 @@ impl App {
             return acted;
         }
         self.tell_plugin_where();
-        let may_refresh = self.dialog.is_none() && !self.rests() && !self.plugin_acts.acting();
+        let asked = self.dialog.is_some() || self.plugin_acts.form.is_some();
+        let may_refresh = !asked && !self.rests() && !self.plugin_acts.acting();
         let now = (self.mono)();
         let running = self.plugin_acts.running_title();
         let Some(pane) = self.plugin.as_mut() else {

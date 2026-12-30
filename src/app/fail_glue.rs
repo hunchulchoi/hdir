@@ -20,10 +20,13 @@ impl App {
         self.tell_failure_as(failure, &record);
     }
 
-    /// The same, with `record` for the disk: the box shows what is not to be
-    /// kept.
-    pub(super) fn tell_failure_as(&mut self, failure: Failure, record: &Failure) {
+    /// The same, with `record` for the disk and for what is printed at exit:
+    /// the box shows what is not to be kept.
+    pub(super) fn tell_failure_as(&mut self, mut failure: Failure, record: &Failure) {
         self.record_failure(record);
+        if failure.details != record.details {
+            failure.printed = Some(record.details.clone());
+        }
         let now = (self.mono)();
         self.fail_box.push(failure, now);
     }
@@ -201,7 +204,8 @@ impl App {
         let safe = crate::compare_view::sanitize;
         for f in boxes.iter().filter(|f| !f.said_at_exit) {
             let _ = writeln!(err, "hdir: {}: {}", safe(&f.title), safe(&f.summary));
-            say_rows(err, f.details.iter().flat_map(|d| d.lines()));
+            let details = f.printed.as_ref().unwrap_or(&f.details);
+            say_rows(err, details.iter().flat_map(|d| d.lines()));
             if let Some(note) = &f.note {
                 let _ = writeln!(err, "  {}", safe(note));
             }
