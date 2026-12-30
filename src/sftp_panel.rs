@@ -34,9 +34,9 @@ const READS_AHEAD: usize = 8;
 const LINK_HOPS: usize = 40;
 
 const TYPE: u32 = 0o170000;
-const DIR: u32 = 0o040000;
-const FILE: u32 = 0o100000;
-const LINK: u32 = 0o120000;
+pub(crate) const DIR: u32 = 0o040000;
+pub(crate) const FILE: u32 = 0o100000;
+pub(crate) const LINK: u32 = 0o120000;
 
 /// Said for what SFTP panels do not do yet.
 pub fn not_yet_msg() -> &'static str {
@@ -143,7 +143,7 @@ pub fn typed(cwd: &[u8], home: &[u8], target: &str, windows: bool) -> Vec<u8> {
     }
 }
 
-fn kind_of(attrs: &Attrs) -> u32 {
+pub(crate) fn kind_of(attrs: &Attrs) -> u32 {
     attrs.mode.unwrap_or(0) & TYPE
 }
 
@@ -329,7 +329,7 @@ impl NotRead {
 }
 
 /// [`RemoteSession::with_sftp`] for work that may fail for other reasons too.
-fn on_conn<T>(
+pub(crate) fn on_conn<T>(
     s: &RemoteSession,
     f: impl FnOnce(&Sftp) -> Result<T, NotRead>,
 ) -> Result<T, NotRead> {
@@ -377,6 +377,30 @@ pub(crate) fn within<T>(
         });
         f(&over)
     })
+}
+
+/// Whether the folder at `at`, as `lstat` or a listing showed it, is a plain
+/// one: a Windows junction looks like it, and only `FAILURE` to `readlink`
+/// tells (docs/sftp.md section 6). Any answer but those of a link and of a
+/// junction is an error: a path that is too long, for one, "is not there".
+pub(crate) fn plain_folder(
+    sftp: &Sftp,
+    at: &[u8],
+    windows: bool,
+    cancel: &AtomicBool,
+) -> Result<bool, SftpError> {
+    use crate::sftp::proto::{BAD_MESSAGE, FAILURE};
+    if !windows {
+        return Ok(true);
+    }
+    match sftp.readlink(&wire(at, windows), cancel) {
+        Err(SftpError::Failure { code: FAILURE, .. }) => Ok(true),
+        Ok(_)
+        | Err(SftpError::Failure {
+            code: BAD_MESSAGE, ..
+        }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where the bytes of a file go.

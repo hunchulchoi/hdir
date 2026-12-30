@@ -252,6 +252,7 @@ pub mod viewer;
 pub mod watch;
 pub mod wiki;
 pub mod wiki_io;
+pub mod wiki_sftp;
 pub mod wiki_view;
 pub mod zoxide;
 

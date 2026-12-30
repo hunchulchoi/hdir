@@ -263,6 +263,15 @@ fn root_draft_suffix(draft_file: &Path) -> &'static str {
     }
 }
 
+/// Why nothing is written into the wiki of a server without `sh`
+/// (docs/wiki-write.md), and what to do instead.
+fn read_only_msg() -> &'static str {
+    t(
+        "sh가 없는 서버의 위키는 읽기만 합니다: 위키 폴더의 .md를 패널에서 편집(F4)하세요",
+        "The wiki of a server without sh is read-only: edit the .md in its folder (F4 in the panel)",
+    )
+}
+
 impl App {
     /// Whether any background wiki save or delete is currently in flight.
     pub fn has_wiki_writes(&self) -> bool {
@@ -432,11 +441,7 @@ impl App {
                 .into());
             }
             Location::Remote(sess) if sess.is_sftp() => {
-                return Err(t(
-                    "SFTP 전용 서버에서는 위키를 편집할 수 없습니다.",
-                    "Wiki cannot be edited on SFTP-only servers.",
-                )
-                .into());
+                return Err(read_only_msg().into());
             }
             Location::Remote(sess) if !sess.is_alive() => {
                 return Err(t("서버 연결이 끊어졌습니다.", "Server is disconnected.").into());
@@ -487,6 +492,9 @@ impl App {
             let (scope, session) = match &pin_info.scope {
                 WikiScopeKey::Local(_) => (pin_info.scope.clone(), None),
                 WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(&pin_info) {
+                    PinRemoteState::Live(_, sess) if sess.is_sftp() => {
+                        return Err(read_only_msg().into());
+                    }
                     PinRemoteState::Live(resolved, sess) => (resolved, Some(sess)),
                     gone => return Err(gone.why_not().unwrap_or_default().into()),
                 },
