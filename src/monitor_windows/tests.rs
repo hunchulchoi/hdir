@@ -232,6 +232,24 @@ fn another_process_with_the_number_of_an_old_one_starts_at_zero() {
     assert_eq!(cpu(&row("old", 5)), 0.0, "its time went back");
 }
 
+/// The process tab keeps its rows while another tab is open, and the list
+/// for the ending says what they show.
+#[test]
+fn a_sample_without_the_processes_leaves_the_list_of_the_rows_on_screen() {
+    let (cmd, list) = (FakeStreamCmd::new(), SharedList::default());
+    let child = cmd.child();
+    let session = session(&cmd, "/C:/Users/me");
+    let mut s = WindowsSampler::new(session, open(), &Arc::default(), &list);
+    let start = || list.lock().unwrap().procs[&10].start;
+    for (new, procs, listed) in [(77, true, 77), (78, false, 77), (79, true, 79)] {
+        let one = sample(new - 77);
+        assert_eq!(one.matches("\t77\n").count(), 1);
+        child.stdout(one.replace("\t77\n", &format!("\t{new}\n")).as_bytes());
+        assert!(s.sample(procs).error.is_none());
+        assert_eq!(start(), Some(listed), "{new}");
+    }
+}
+
 /// What `read_samples` leaves of `parts`, each a read of its own.
 fn inbox(parts: &[&[u8]], cap: usize) -> Inbox {
     struct Parts<'a>(std::collections::VecDeque<&'a [u8]>);

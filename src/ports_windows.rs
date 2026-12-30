@@ -257,8 +257,8 @@ pub fn refusal(pid: u32, name: &str, list: &List, own: &[u32]) -> Option<String>
     if own.is_empty() {
         return Some(
             t(
-                "이 접속이 쓰는 프로세스를 아직 알 수 없어 종료하지 않음",
-                "Not known yet which processes this connection uses: not ended",
+                "이 접속이 쓰는 프로세스가 무엇인지 알 수 없어 종료하지 않음",
+                "Not known which processes this connection uses: not ended",
             )
             .into(),
         );

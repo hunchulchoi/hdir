@@ -43,7 +43,7 @@ $h[$p.Id]=$z
 "$($p.Id)$t$x$t$($p.WorkingSet64)$t$($p.ProcessName)$t$z"}}
 $global:g=$l
 $global:own=if($w[$PID]){for($d=$PID;$d;$d=$x){$d;$x=$w[$d];$w.Remove($d)
-if(!$x -or !$h.ContainsKey($x) -or ($h[$x] -and $h[$d] -and $h[$x] -gt $h[$d])){$x=0}}}}
+if(!$x -or !$h[$d] -or !$h.ContainsKey($x) -or $h[$x] -gt $h[$d]){$x=0}}}}
 S 'own' {$own}
 $o.WriteLine('@@hdir:end')
 $o.Flush()
