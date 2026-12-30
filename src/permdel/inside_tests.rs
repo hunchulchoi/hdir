@@ -1,0 +1,378 @@
+//! What happens inside a folder while it is deleted: the count, the cancel
+//! and the threads of a network drive.
+
+use super::walk::Watch;
+use super::*;
+use std::cell::Cell;
+use tempfile::{TempDir, tempdir};
+
+fn target(path: &Path, kind: Kind) -> Target {
+    Target {
+        path: path.to_path_buf(),
+        kind,
+        record: record_of(path, &Probe::real()).map_err(|e| Some(e.to_string())),
+        listing_stale: false,
+    }
+}
+
+/// `n` files in `d`.
+fn files(d: &Path, n: usize) {
+    fs::create_dir_all(d).unwrap();
+    for i in 0..n {
+        fs::write(d.join(format!("파일 '{i}\".txt").replace('"', "`")), "x").unwrap();
+    }
+}
+
+fn left(d: &Path) -> usize {
+    fs::read_dir(d).unwrap().count()
+}
+
+/// Delete with a home elsewhere; `seen` gets every count told.
+fn run_counting(
+    targets: &[Target],
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, &Path),
+    inside: &mut dyn FnMut(u64),
+) -> (Report, TempDir) {
+    let home = tempdir().unwrap();
+    let r = delete_all_held(
+        targets,
+        Some(home.path()),
+        &[],
+        &[],
+        cancel,
+        progress,
+        inside,
+        &mut |_, _| {},
+        &mut |_| None,
+    );
+    (r, home)
+}
+
+#[test]
+fn what_is_gone_inside_a_folder_is_counted() {
+    let t = tempdir().unwrap();
+    let d = t.path().join("d");
+    files(&d, 5);
+    files(&d.join("sub dir"), 3);
+    let mut seen = Vec::new();
+    let (r, _h) = run_counting(
+        &[target(&d, Kind::Dir)],
+        &|| false,
+        &mut |_, _| {},
+        &mut |n| seen.push(n),
+    );
+    assert_eq!(r.deleted, std::slice::from_ref(&d), "{r:?}");
+    assert!(!d.exists());
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    // 5 files, the folder in it and its 3 files
+    assert_eq!(seen.last(), Some(&9), "{seen:?}");
+}
+
+#[test]
+fn a_cancel_part_way_leaves_the_rest_and_says_so() {
+    let t = tempdir().unwrap();
+    let d = t.path().join("d");
+    files(&d, 20);
+    let other = t.path().join("other");
+    fs::write(&other, "x").unwrap();
+    let stop = Cell::new(false);
+    let (r, _h) = run_counting(
+        &[target(&d, Kind::Dir), target(&other, Kind::File)],
+        &|| stop.get(),
+        &mut |_, _| {},
+        &mut |n| {
+            if n >= 3 {
+                stop.set(true);
+            }
+        },
+    );
+    assert!(r.cancelled, "{r:?}");
+    assert_eq!((r.partial, r.untouched), (1, 1), "{r:?}");
+    assert!(r.deleted.is_empty());
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(r.failed[0].0, d);
+    let why = &r.failed[0].1;
+    assert!(why.ends_with(partly_note()), "{why}");
+    assert!(why.len() > partly_note().len(), "{why}");
+    assert_eq!(left(&d), 17);
+    assert!(other.exists());
+}
+
+#[test]
+fn a_cancel_before_anything_inside_goes_is_not_partly() {
+    let t = tempdir().unwrap();
+    let d = t.path().join("d");
+    files(&d, 3);
+    let stop = Cell::new(false);
+    let (r, _h) = run_counting(
+        &[target(&d, Kind::Dir)],
+        &|| stop.get(),
+        &mut |_, _| stop.set(true),
+        &mut |_| {},
+    );
+    assert!(r.cancelled);
+    assert_eq!((r.partial, r.untouched), (0, 1), "{r:?}");
+    assert!(r.failed.is_empty());
+    assert_eq!(left(&d), 3);
+}
+
+fn make_dir_link(l: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, l).unwrap();
+    #[cfg(windows)]
+    {
+        let o = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(l)
+            .arg(to)
+            .output()
+            .expect("cmd.exe runs");
+        assert!(o.status.success(), "mklink /J failed: {o:?}");
+    }
+}
+
+/// Remove the folder `d` as the worker of a network drive would.
+fn remove_with(d: &Path, watch: &mut Watch<'_>) -> Result<(), RemoveAt> {
+    let rec = record_of(d, &Probe::real()).unwrap();
+    remove_folder_at(&rec.parent, d.file_name().unwrap(), rec.id, watch)
+}
+
+#[test]
+fn several_at_once_remove_a_whole_tree_and_nothing_a_link_leads_to() {
+    let t = tempdir().unwrap();
+    let outside = t.path().join("outside");
+    files(&outside, 4);
+    let d = t.path().join("d");
+    files(&d, 100);
+    files(&d.join("a b"), 50);
+    make_dir_link(&d.join("a b").join("링크"), &outside);
+    let mut deep = d.clone();
+    for i in 0..60 {
+        deep = deep.join(format!("l{i}"));
+        files(&deep, 2);
+    }
+    let mut last = 0;
+    let never = || false;
+    let mut tick = |n| last = n;
+    let mut watch = Watch::new(&never, &mut tick);
+    watch.threads = Some(8);
+    remove_with(&d, &mut watch).unwrap();
+    assert!(!d.exists());
+    assert_eq!(left(&outside), 4);
+    // 100 + (the folder + 50 + the link) + 60 folders of 2 files
+    assert_eq!(last, 100 + 52 + 60 * 3);
+}
+
+#[test]
+fn a_cancel_stops_the_threads_part_way() {
+    let t = tempdir().unwrap();
+    let d = t.path().join("d");
+    // folders: after the one being emptied, no other is entered
+    for i in 0..5 {
+        files(&d.join(format!("s{i}")), 100);
+    }
+    let stop = Cell::new(false);
+    let cancel = || stop.get();
+    let mut tick = |n| {
+        if n >= 10 {
+            stop.set(true);
+        }
+    };
+    let mut watch = Watch::new(&cancel, &mut tick);
+    watch.threads = Some(8);
+    let r = remove_with(&d, &mut watch);
+    assert!(matches!(r, Err(RemoveAt::Cancelled)), "{r:?}");
+    let folders = left(&d);
+    assert!(folders >= 4, "{folders}");
+    let files_left: usize = fs::read_dir(&d)
+        .unwrap()
+        .map(|e| left(&e.unwrap().path()))
+        .sum();
+    assert_eq!((folders + files_left) as u64 + watch.count(), 505);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_became_a_folder_after_the_listing_goes_as_a_folder() {
+    for threads in [1, 8] {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        files(&d, 3);
+        let x = d.join("x");
+        fs::write(&x, "x").unwrap();
+        let swap = x.clone();
+        by_fd::after_listing(move || {
+            if swap.is_file() {
+                fs::remove_file(&swap).unwrap();
+                files(&swap, 2);
+            }
+        });
+        let mut last = 0;
+        let never = || false;
+        let mut tick = |n| last = n;
+        let mut watch = Watch::new(&never, &mut tick);
+        watch.threads = Some(threads);
+        let r = remove_with(&d, &mut watch);
+        by_fd::after_listing(|| {});
+        assert!(r.is_ok(), "{threads}: {r:?}");
+        assert!(!d.exists());
+        // 3 files, x and the 2 in it
+        assert_eq!(last, 6, "{threads}");
+    }
+}
+
+#[cfg(windows)]
+mod old_disposition {
+    //! A file system without POSIX delete (FAT, many servers).
+    use super::*;
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn set_readonly(p: &Path, on: bool) {
+        let mut m = fs::metadata(p).unwrap().permissions();
+        m.set_readonly(on);
+        fs::set_permissions(p, m).unwrap();
+    }
+
+    #[test]
+    fn read_only_files_and_folders_go_too() {
+        for threads in [1, 8] {
+            let t = tempdir().unwrap();
+            let d = t.path().join("d");
+            files(&d, 20);
+            files(&d.join("sub"), 2);
+            for e in fs::read_dir(&d).unwrap() {
+                set_readonly(&e.unwrap().path(), true);
+            }
+            set_readonly(&d, true);
+            let never = || false;
+            let mut tick = |_| {};
+            let mut watch = Watch::new(&never, &mut tick);
+            watch.threads = Some(threads);
+            watch.old_disposition = true;
+            remove_with(&d, &mut watch).unwrap();
+            assert!(!d.exists(), "{threads}");
+        }
+    }
+
+    #[test]
+    fn read_only_is_put_back_when_the_delete_fails_anyway() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        files(&d, 1);
+        set_readonly(&d, true);
+        // a folder that is not empty does not go
+        let e = win::delete_path(&d, true).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(145), "{e}");
+        assert!(fs::metadata(&d).unwrap().permissions().readonly());
+        set_readonly(&d, false);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_the_confirmed_one_stays_as_it_is() {
+        let t = tempdir().unwrap();
+        let (d, other) = (t.path().join("d"), t.path().join("other"));
+        files(&d, 1);
+        files(&other, 1);
+        let rec = record_of(&other, &Probe::real()).unwrap();
+        let never = || false;
+        let mut tick = |_| {};
+        let mut watch = Watch::new(&never, &mut tick);
+        let r = remove_folder_at(&rec.parent, d.file_name().unwrap(), rec.id, &mut watch);
+        assert!(matches!(r, Err(RemoveAt::Changed)), "{r:?}");
+        assert_eq!((left(&d), left(&other)), (1, 1));
+        // a junction in the confirmed item's place
+        let j = t.path().join("j");
+        make_dir_link(&j, &other);
+        let id = file_id(&j, false).unwrap();
+        let r = remove_folder_at(&rec.parent, j.file_name().unwrap(), id, &mut watch);
+        assert!(matches!(r, Err(RemoveAt::Changed)), "{r:?}");
+        assert_eq!(left(&other), 1);
+    }
+}
+
+#[cfg(windows)]
+mod cloud_folders {
+    //! A folder with a reparse point that is no link, as OneDrive's are: it
+    //! is a folder, and what is in it goes with it.
+    use super::*;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+
+    /// A tag of nobody's own that a folder with entries may carry, not a
+    /// name surrogate.
+    const TAG: u32 = 0x1000_0042;
+
+    fn mark(d: &Path) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(d)
+            .unwrap();
+        // tag, data length, reserved, a GUID, the data
+        let mut buf = Vec::new();
+        buf.extend(TAG.to_le_bytes());
+        buf.extend(4u16.to_le_bytes());
+        buf.extend(0u16.to_le_bytes());
+        buf.extend([7u8; 16]);
+        buf.extend([1u8; 4]);
+        let mut got = 0;
+        // SAFETY: a live handle and a buffer of the given length
+        let ok = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(ok != 0, "{}", io::Error::last_os_error());
+        let m = fs::symlink_metadata(d).unwrap();
+        assert!(m.file_attributes() & 0x400 != 0);
+        assert_eq!(Kind::of_meta(&m), Kind::Dir);
+    }
+
+    #[test]
+    fn a_cloud_folder_is_deleted_with_what_is_in_it() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        files(&d, 3);
+        files(&d.join("sub"), 2);
+        mark(&d);
+        let mut seen = 0;
+        let (r, _h) = run_counting(
+            &[target(&d, Kind::Dir)],
+            &|| false,
+            &mut |_, _| {},
+            &mut |n| seen = n,
+        );
+        assert_eq!(r.deleted, std::slice::from_ref(&d), "{r:?}");
+        assert!(!d.exists());
+        assert_eq!(seen, 6);
+    }
+
+    #[test]
+    fn a_cloud_folder_inside_is_entered() {
+        for threads in [1, 8] {
+            let t = tempdir().unwrap();
+            let d = t.path().join("d");
+            files(&d.join("sub"), 3);
+            mark(&d.join("sub"));
+            let never = || false;
+            let mut tick = |_| {};
+            let mut watch = Watch::new(&never, &mut tick);
+            watch.threads = Some(threads);
+            remove_with(&d, &mut watch).unwrap();
+            assert!(!d.exists(), "{threads}");
+        }
+    }
+}

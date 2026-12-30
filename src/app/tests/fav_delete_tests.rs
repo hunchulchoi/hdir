@@ -550,6 +550,47 @@ fn a_missing_favorite_in_a_folder_the_trash_refused_stays() {
 }
 
 #[test]
+fn a_folder_cancelled_part_way_loses_the_favorites_that_went() {
+    use crate::fs_ops::{OpOutcome, OpReport};
+    use std::sync::atomic::AtomicBool;
+    let mut e = env();
+    e.favorite("adir/sub", None);
+    e.favorite("adir/deep/er", None);
+    e.save();
+    // the job is held, and its end is told by hand: a cancel cannot be
+    // timed to land inside a folder from here
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (at, go) = (entered.clone(), release.clone());
+    e.app.perm_delete_hook = Some(Arc::new(move |_: &Path| {
+        at.store(true, Ordering::SeqCst);
+        while !go.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    cursor_to(&mut e.app, "adir");
+    shift(&mut e.app, KeyCode::F(8));
+    wait_until("the records", || {
+        e.app.tick();
+        e.app.perm_ready()
+    });
+    agree(&mut e.app);
+    wait_until("the folder", || entered.load(Ordering::SeqCst));
+    press(&mut e.app, KeyCode::Esc);
+    fs::remove_dir_all(e.root.join("adir/sub")).unwrap();
+    let mut report = OpReport::failed("");
+    report.outcome = OpOutcome::Cancelled;
+    report.partial = 1;
+    report.warnings = vec!["adir: 취소함".into()];
+    e.app.finish_job(report);
+    release.store(true, Ordering::SeqCst);
+    let left = e.at(&["adir/deep/er"]);
+    until(&mut e.app, &left);
+    done(&mut e.app);
+    assert_eq!(e.on_disk(), left);
+}
+
+#[test]
 fn a_cancelled_delete_takes_out_only_what_it_had_done() {
     use std::sync::atomic::AtomicBool;
     // Cancelled while adir-2 is at hand: Windows removes a folder in one

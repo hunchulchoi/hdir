@@ -1085,6 +1085,17 @@ fn the_summary_covers_every_ending() {
     part.partial = 1;
     let s = delete_summary(&part);
     assert!(s.contains("일부만 지워진 폴더 1개"), "{s}");
+    // a folder cancelled part way is partly gone for good
+    let mut part = report(0, &["d: 취소함"], 0, true);
+    part.partial = 1;
+    assert_eq!(
+        delete_summary(&part),
+        "취소됨: 삭제 0개, 실패 1개, 남은 0개 (되돌릴 수 없음): d: 취소함 · 일부만 지워진 폴더 1개"
+    );
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let s = delete_summary(&part);
+        assert!(s.contains(" (cannot be undone)"), "{s}");
+    });
     // a long reason is cut
     let long = "x".repeat(300);
     assert!(
