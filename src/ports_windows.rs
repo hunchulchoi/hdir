@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::i18n::t;
 use crate::monitor_remote::{OUTPUT_CAP, sections};
@@ -41,7 +41,8 @@ pub struct Listed {
 #[derive(Debug, Default)]
 pub struct List {
     pub procs: HashMap<u32, Listed>,
-    /// The PowerShell of hdir on the server, and what started it.
+    /// The PowerShell of hdir on the server, and what started it. Only the
+    /// list of the monitor has it; none: not known.
     pub own: Vec<u32>,
 }
 
@@ -53,6 +54,15 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub fn keep(shared: &SharedList, list: List) {
     *lock(shared) = list;
+}
+
+/// The list of a sample of the monitor. `shown`: its processes are the rows
+/// on screen from now on; what is ended is what a row showed.
+pub fn keep_sample(shared: &SharedList, list: List, shown: bool) {
+    match shown {
+        true => keep(shared, list),
+        false => lock(shared).own = list.own,
+    }
 }
 
 /// Runs `script` to its end. `closed` stops the waiting for it.
@@ -89,6 +99,9 @@ fn parse_list(out: &[u8]) -> Result<(String, List), String> {
             "Cannot read what the server's PowerShell answered",
         )
         .into());
+    }
+    if sec.contains_key("failed-netstat") {
+        return Err(t("서버의 netstat가 실패함", "netstat failed on the server").into());
     }
     let mut list = List::default();
     for line in sec.get("names").into_iter().flatten() {
@@ -171,7 +184,14 @@ fn source(
         let alive = Arc::clone(&readers);
         std::thread::spawn(move || {
             let _alive = alive;
-            let got = run(&session, PORTS, &closed, LIST_TIMEOUT);
+            let begun = Instant::now();
+            let got = run(&session, PORTS, &closed, LIST_TIMEOUT).map_err(|why| {
+                // (it says that something may have been done)
+                match begun.elapsed() < LIST_TIMEOUT {
+                    true => why,
+                    false => crate::session::timeout_msg().into(),
+                }
+            });
             let snap = match got.and_then(|out| parse_list(&out.stdout)) {
                 Ok((netstat, new)) => {
                     let snap = rows(&netstat, &new);
@@ -213,8 +233,9 @@ const NEEDED: [&str; 17] = [
     "logonui",
 ];
 
-/// Why the process of the list must not be ended from here.
-pub fn refusal(pid: u32, name: &str, list: &List) -> Option<String> {
+/// Why the process of the list must not be ended from here. `own`: see
+/// [`List::own`].
+pub fn refusal(pid: u32, name: &str, list: &List, own: &[u32]) -> Option<String> {
     // (no process here is hdir's own: see `RemoteOps`)
     if let Some(why) = crate::ports::kill_refusal(pid, u32::MAX) {
         return Some(why.into());
@@ -224,7 +245,7 @@ pub fn refusal(pid: u32, name: &str, list: &List) -> Option<String> {
     if pid == 4 || NEEDED.contains(&plain) {
         return Some(needed_msg());
     }
-    if plain.starts_with("sshd") || list.own.contains(&pid) {
+    if plain.starts_with("sshd") || plain == "sftp-server" || own.contains(&pid) {
         return Some(
             t(
                 "이 접속이 쓰는 프로세스라 종료하지 않음",
@@ -233,9 +254,21 @@ pub fn refusal(pid: u32, name: &str, list: &List) -> Option<String> {
             .into(),
         );
     }
+    if own.is_empty() {
+        return Some(
+            t(
+                "이 접속이 쓰는 프로세스를 아직 알 수 없어 종료하지 않음",
+                "Not known yet which processes this connection uses: not ended",
+            )
+            .into(),
+        );
+    }
     match list.procs.get(&pid) {
         Some(p) if p.name != name => Some(changed_msg(pid)),
-        None => Some(gone_msg(pid)),
+        None => Some(crate::tr!(
+            "PID {pid}가 지금 목록에 없어 종료하지 않음",
+            "PID {pid} is not in the list now: not ended"
+        )),
         Some(Listed { start: None, .. }) => Some(
             t(
                 "이 로그인으로는 다룰 수 없는 프로세스라 종료하지 않음",
@@ -312,16 +345,20 @@ fn ended(pid: u32, out: &[u8]) -> Result<(), String> {
 pub struct WindowsOps {
     session: Arc<RemoteSession>,
     list: SharedList,
+    /// The list of the monitor, for [`List::own`].
+    monitor: SharedList,
     /// The process the question is about, as the list had it then: a later
     /// list may have another one with its number. Shared by the tabs.
     asked: Arc<Mutex<Option<(u32, Listed)>>>,
 }
 
 impl WindowsOps {
+    /// `list`: the one of the monitor.
     pub fn new(session: &Arc<RemoteSession>, list: &SharedList) -> Self {
         Self {
             session: Arc::clone(session),
             list: Arc::clone(list),
+            monitor: Arc::clone(list),
             asked: Arc::default(),
         }
     }
@@ -331,6 +368,7 @@ impl WindowsOps {
         Self {
             session: Arc::clone(&self.session),
             list: Arc::clone(list),
+            monitor: Arc::clone(&self.monitor),
             asked: Arc::clone(&self.asked),
         }
     }
@@ -338,8 +376,9 @@ impl WindowsOps {
 
 impl ProcOps for WindowsOps {
     fn refusal(&self, pid: u32, name: &str) -> Option<String> {
+        let own = lock(&self.monitor).own.clone();
         let list = lock(&self.list);
-        let why = refusal(pid, name, &list);
+        let why = refusal(pid, name, &list, &own);
         *lock(&self.asked) = match why {
             None => list.procs.get(&pid).map(|p| (pid, p.clone())),
             Some(_) => None,

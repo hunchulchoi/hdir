@@ -161,7 +161,9 @@ impl App {
                             why,
                         );
                     }
+                    let forced = (self.monitor.as_ref()).is_some_and(MonitorPane::ends_by_force);
                     self.status = Some(match result {
+                        Ok(()) if forced => crate::tr!("PID {pid} 종료됨", "PID {pid} has ended"),
                         Ok(()) => crate::tr!("PID {pid}에 종료를 요청함", "Asked PID {pid} to end"),
                         Err(why) => crate::compare_view::sanitize(&why),
                     });

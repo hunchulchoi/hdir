@@ -789,7 +789,7 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
     app.panel_action(Action::Monitor);
     assert!(app.monitor.is_some(), "{:?}", app.status);
     child.stdout(
-        "@@hdir:clock\n5\n@@hdir:mem\n10\t4\n@@hdir:ps\n7\t1\t9\tworker\t5\n8\t1\t2\tlsass\t5\n@@hdir:end\n"
+        "@@hdir:clock\n5\n@@hdir:mem\n10\t4\n@@hdir:ps\n7\t1\t9\tworker\t5\n8\t1\t2\tlsass\t5\n@@hdir:own\n3\n@@hdir:end\n"
             .as_bytes(),
     );
     let deadline = Instant::now() + Duration::from_secs(30);

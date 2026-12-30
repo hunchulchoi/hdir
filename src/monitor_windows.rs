@@ -445,7 +445,7 @@ impl WindowsSampler {
         self
     }
 
-    fn run(&mut self) -> Result<Snapshot, String> {
+    fn run(&mut self, procs: bool) -> Result<Snapshot, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(crate::session::cancelled_msg().into());
         }
@@ -466,7 +466,8 @@ impl WindowsSampler {
             self.first
         };
         let sample = parse(&running.newest(&self.closed, limit)?)?;
-        crate::ports_windows::keep(&self.list, sample.list());
+        // (without `procs` the rows on screen stay older ones)
+        crate::ports_windows::keep_sample(&self.list, sample.list(), procs);
         let now = Instant::now();
         let snap = match &self.prev {
             Some((p, at)) => {
@@ -496,7 +497,7 @@ impl Sampler for WindowsSampler {
             return error(why.clone());
         }
         self.failed = None;
-        match self.run() {
+        match self.run(procs) {
             Ok(mut snap) => {
                 if !procs {
                     snap.procs.clear();

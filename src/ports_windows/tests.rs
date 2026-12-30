@@ -94,6 +94,9 @@ fn a_cut_answer_shows_no_rows_as_if_they_were_all() {
     let cut = ANSWER.rsplit_once("@@hdir:end").unwrap().0;
     assert!(parse_list(cut.as_bytes()).is_err());
     assert!(parse_list(b"").is_err());
+    // nor is a netstat that failed an empty list
+    let failed = ANSWER.replace("@@hdir:end", "@@hdir:failed-netstat\r\n@@hdir:end");
+    assert!(parse_list(failed.as_bytes()).is_err());
 }
 
 #[test]
@@ -126,12 +129,13 @@ fn what_windows_or_the_connection_needs_is_refused_before_the_question() {
         "smss",
         "sshd",
         "sshd-session",
+        "sftp-server",
         "Memory Compression",
         "dwm.exe",
     ];
     for name in names {
         let list = shared(&[(50, name, known)], &[]);
-        assert!(refusal(50, name, &lock(&list)).is_some(), "{name}");
+        assert!(refusal(50, name, &lock(&list), &[1]).is_some(), "{name}");
     }
     let list = shared(
         &[
@@ -143,17 +147,22 @@ fn what_windows_or_the_connection_needs_is_refused_before_the_question() {
             (80, "worker", known),
             (81, "sshfs", known),
         ],
-        &[60, 61],
+        &[],
     );
-    let list = lock(&list);
+    let (list, own) = (lock(&list), [60, 61]);
     for (pid, name) in [(0, "a"), (4, "a"), (60, "powershell"), (61, "cmd")] {
-        assert!(refusal(pid, name, &list).is_some(), "{pid}");
+        assert!(refusal(pid, name, &list, &own).is_some(), "{pid}");
     }
-    assert!(refusal(70, "guarded", &list).is_some(), "no start time");
-    assert_eq!(refusal(80, "other", &list), Some(changed_msg(80)));
-    assert_eq!(refusal(99, "worker", &list), Some(gone_msg(99)));
-    assert_eq!(refusal(80, "worker", &list), None);
-    assert_eq!(refusal(81, "sshfs", &list), None);
+    assert!(
+        refusal(70, "guarded", &list, &own).is_some(),
+        "no start time"
+    );
+    assert_eq!(refusal(80, "other", &list, &own), Some(changed_msg(80)));
+    assert!(refusal(99, "worker", &list, &own).is_some());
+    assert_eq!(refusal(80, "worker", &list, &own), None);
+    assert_eq!(refusal(81, "sshfs", &list, &own), None);
+    // what the connection uses is not known (yet): nothing is ended
+    assert!(refusal(80, "worker", &list, &[]).is_some());
 }
 
 #[test]
@@ -176,7 +185,7 @@ fn the_name_is_never_a_part_of_the_script() {
 fn the_process_the_question_was_about_is_ended_and_no_later_one() {
     let cmd = FakeStreamCmd::new();
     let session = session(&cmd);
-    let list = shared(&[(700, "worker", Some(5))], &[]);
+    let list = shared(&[(700, "worker", Some(5))], &[1]);
     let ops = WindowsOps::new(&session, &list);
     // not without a question
     assert_eq!(ops.kill(700, "worker"), Err(changed_msg(700)));
@@ -184,7 +193,7 @@ fn the_process_the_question_was_about_is_ended_and_no_later_one() {
     // a list that comes while the question is open has another one
     let later = List {
         procs: [(700, listed("worker", Some(6)))].into(),
-        own: Vec::new(),
+        own: vec![1],
     };
     keep(&list, later);
     answer(&cmd.child(), "@@hdir:ended\n");
@@ -201,11 +210,28 @@ fn the_process_the_question_was_about_is_ended_and_no_later_one() {
     assert!(ops.refusal(700, "other").is_some());
     assert!(ops.kill(700, "worker").is_err());
     // the tabs have lists of their own and one question
-    let other = ops.beside(&shared(&[(800, "db", Some(1))], &[]));
+    let other = ops.beside(&shared(&[(800, "db", Some(1)), (1, "ssh", Some(1))], &[]));
+    assert!(other.refusal(1, "ssh").is_some(), "of the monitor's list");
     assert_eq!(other.refusal(800, "db"), None);
     answer(&cmd.child(), "@@hdir:gone\n");
     assert_eq!(ops.kill(800, "db"), Err(gone_msg(800)));
     assert_eq!(cmd.argvs.lock().unwrap().len(), 2);
+}
+
+/// The rows of the process tab stay while another tab is open: `d` is about
+/// what they showed.
+#[test]
+fn a_sample_for_another_tab_leaves_the_processes_that_are_on_screen() {
+    let list = shared(&[(700, "worker", Some(5))], &[1]);
+    let newer = || List {
+        procs: [(700, listed("worker", Some(6)))].into(),
+        own: vec![1, 2],
+    };
+    keep_sample(&list, newer(), false);
+    assert_eq!(lock(&list).procs[&700].start, Some(5));
+    assert_eq!(lock(&list).own, [1, 2]);
+    keep_sample(&list, newer(), true);
+    assert_eq!(lock(&list).procs[&700].start, Some(6));
 }
 
 #[test]
@@ -285,6 +311,8 @@ mod here {
         for (is, other, why) in [
             ("-ne 0}", "-eq 0}", needed_msg()),
             (",29,$i,4,", ",29,$i,3,", ended(pid, b"").unwrap_err()),
+            // (the number of its handles: what Windows answers does arrive)
+            (",29,$i,4,", ",20,$i,4,", needed_msg()),
         ] {
             let script = end_script(pid, &name, start);
             assert_eq!(script.matches(is).count(), 1, "{is}");

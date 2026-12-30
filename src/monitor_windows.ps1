@@ -28,18 +28,20 @@ S 'net' {foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkI
 S 'ps' {
 $u=@{}
 $l=@{}
+$h=@{}
 $w=@{}
 try{$k=K 'Process';$i=$k['id process'];$j=$k['creating process id'];foreach($v in $k['% processor time'].Values){$n=$v.InstanceName;$d=[int]$i[$n].RawValue;$u[$d]=$v.RawValue;$w[$d]=[int]$j[$n].RawValue}}catch{}
-$global:own=for($d=$PID;$d;$d=$x){$d;$x=$w[$d];$w.Remove($d)}
 foreach($p in [Diagnostics.Process]::GetProcesses()){if($p.Id){
 $x=$u[$p.Id]
 if($null -eq $x){$x=$p.TotalProcessorTime.Ticks}
 $k="$($p.Id) $($p.ProcessName)"
-$z=$g[$k]
-if($null -eq $z){$z=try{$p.get_StartTime().ToFileTimeUtc()}catch{''}}
-$l[$k]=$z
+$z=''
+if($g[$k]){$l[$k]=1}else{try{$z=$p.get_StartTime().ToFileTimeUtc()}catch{$l[$k]=1}}
+$h[$p.Id]=$z
 "$($p.Id)$t$x$t$($p.WorkingSet64)$t$($p.ProcessName)$t$z"}}
-$global:g=$l}
+$global:g=$l
+$global:own=if($w[$PID]){for($d=$PID;$d;$d=$x){$d;$x=$w[$d];$w.Remove($d)
+if(!$x -or !$h.ContainsKey($x) -or ($h[$x] -and $h[$d] -and $h[$x] -gt $h[$d])){$x=0}}}}
 S 'own' {$own}
 $o.WriteLine('@@hdir:end')
 $o.Flush()
