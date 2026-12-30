@@ -60,8 +60,6 @@ pub const EXIT_CHANGED_AFTER_SAVE: i32 = 40;
 pub enum ScanOutcome {
     /// Scanned (or `wiki_dir` does not exist -> empty index, no error).
     Ready(WikiIndex),
-    /// The time was up: only what was found by then.
-    Partly(WikiIndex),
     /// `wiki_dir` could not be accessed (e.g. permission denied, broken link,
     /// not a directory, or connection error).
     Denied(String),

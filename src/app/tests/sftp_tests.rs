@@ -878,6 +878,17 @@ fn windows_server_shows_its_wiki_and_writes_nothing() {
                 assert!(screen.contains("읽기만"), "{key} {pinned}: {screen}");
             }
         }
+        // from the index to the folder of a page
+        app.panels[0].cwd = "/C:/Users/me".into();
+        app.reload_panel(0, None);
+        settle_loads(&mut app);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char('o'));
+        while app.panels[0].cwd != Path::new("/C:/Work") {
+            assert!(Instant::now() < deadline, "not gone to: {:?}", app.status);
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let writes = |kind: u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20 | 200);
         assert!(!asked(&fs).iter().any(|(kind, _)| writes(*kind)));
         assert!(started(&cmd).is_empty(), "no command");

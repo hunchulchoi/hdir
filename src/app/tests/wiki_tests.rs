@@ -913,7 +913,10 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
     app.wiki.local_scanner = Arc::new(move |dir| {
         scans_worker.fetch_add(1, Ordering::SeqCst);
         if cut_worker.load(Ordering::SeqCst) {
-            return crate::wiki_io::ScanOutcome::Partly(crate::wiki::WikiIndex::default());
+            let rule = crate::dircmp::NameRule::EXACT;
+            let mut index = crate::wiki::WikiIndex::new(false, rule);
+            index.late = true;
+            return crate::wiki_io::ScanOutcome::Ready(index);
         }
         if fail_worker.load(Ordering::SeqCst) {
             return crate::wiki_io::ScanOutcome::Denied("timed out".into());
@@ -984,6 +987,48 @@ fn failed_toc_refresh_keeps_good_index_and_shows_partial_note() {
     }
     settle_wiki(&mut app);
     assert!(app.active_third_wiki().unwrap().partial_note.is_none());
+}
+
+/// An index that the time cut short is shown where there is nothing better,
+/// and the next one takes its place also with less in it.
+#[test]
+fn an_index_cut_short_is_shown_until_the_next_one() {
+    thread_local! {
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    static BEGUN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BEGUN.get_or_init(Instant::now);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&scans);
+    let mut app = App::new(root.clone(), root.clone());
+    app.enable_wiki();
+    app.mono = || *BEGUN.get().unwrap() + Duration::from_secs(NOW.with(|c| c.get()));
+    app.settings.wiki_dir = LocalWikiDir::Custom(root.join("wiki"));
+    app.wiki.local_scanner = Arc::new(move |_| {
+        let step = counted.fetch_add(1, Ordering::SeqCst);
+        let pages = ["index.md", "pages/C/a.md", "pages/C/b.md"];
+        let pages = pages[..[2, 1, 3][step.min(2)]].iter().map(Into::into);
+        let rule = crate::dircmp::NameRule::EXACT;
+        let mut index = crate::wiki::WikiIndex::from_rel_files(pages, true, rule);
+        index.late = true;
+        crate::wiki_io::ScanOutcome::Ready(index)
+    });
+    for (step, pages) in [2, 1, 3].into_iter().enumerate() {
+        NOW.with(|c| c.set(305 * step as u64));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while scans.load(Ordering::SeqCst) <= step {
+            assert!(Instant::now() < deadline, "scan {step} never ran");
+            let _ = app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle_wiki(&mut app);
+        let held: Vec<usize> = (app.wiki.scopes.values())
+            .filter_map(|s| s.index().map(|i| i.len()))
+            .collect();
+        assert_eq!(held, [pages], "{step}");
+    }
 }
 
 #[test]

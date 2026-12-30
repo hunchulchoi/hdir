@@ -811,20 +811,18 @@ impl App {
                         changed = true;
                         continue;
                     }
-                    let outcome = match outcome {
-                        // what is held is better than less of it
-                        ScanOutcome::Partly(index) => match self.wiki.scopes.get(&scope) {
-                            Some(ScopeState::Ready { index: held, .. })
-                                if held.len() >= index.len() =>
-                            {
-                                ScanOutcome::Denied(crate::session::timeout_msg().into())
-                            }
-                            _ => ScanOutcome::Ready(index),
-                        },
-                        other => other,
+                    let outcome = match (outcome, self.wiki.scopes.get(&scope)) {
+                        // a whole index is better than less of it; one that
+                        // was cut short itself gives way to what is there now
+                        (
+                            ScanOutcome::Ready(index),
+                            Some(ScopeState::Ready { index: held, .. }),
+                        ) if index.late && !held.late && held.len() >= index.len() => {
+                            ScanOutcome::Denied(crate::session::timeout_msg().into())
+                        }
+                        (outcome, _) => outcome,
                     };
                     match outcome {
-                        ScanOutcome::Partly(_) => {}
                         ScanOutcome::Ready(index) => {
                             let list_changed = match self.wiki.scopes.get(&scope) {
                                 Some(ScopeState::Ready { index: prev, .. }) => prev != &index,

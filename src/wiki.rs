@@ -280,6 +280,8 @@ pub struct WikiIndex {
     names: NameRule,
     /// True when scanning hit [`MAX_WIKI_PAGES`] and stopped early.
     pub truncated: bool,
+    /// Only what was found before the time was up.
+    pub late: bool,
     /// Subdirectory scan errors encountered (e.g. unreadable subfolder).
     pub scan_errors: usize,
 }
@@ -297,6 +299,7 @@ impl WikiIndex {
             windows,
             names,
             truncated: false,
+            late: false,
             scan_errors: 0,
         }
     }
