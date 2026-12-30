@@ -202,9 +202,7 @@ impl CommitForm {
                 return;
             }
         };
-        let text: String = (text.chars())
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
+        let text = crate::search_view::only_seen(&text);
         if self.title.len() + self.body.bytes() + text.len() > MOST {
             self.error = Some(too_long());
             return;

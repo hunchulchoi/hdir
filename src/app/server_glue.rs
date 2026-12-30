@@ -188,8 +188,10 @@ impl App {
             self.open_server_actions(row);
             return true;
         }
-        // (a backslash after other text narrows: a path of Windows has one)
-        if query.is_empty() && self.open_leader(key, Context::Locations) {
+        // (a backslash after other text narrows, and so does a pasted one: a
+        // path of Windows has one, a share begins with two)
+        let first = query.is_empty() && !self.key_is_pasted();
+        if first && self.open_leader(key, Context::Locations) {
             return true;
         }
         // a character is always text, whatever the user bound it to

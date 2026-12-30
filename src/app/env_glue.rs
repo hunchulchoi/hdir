@@ -298,6 +298,19 @@ impl App {
         }
     }
 
+    /// `false`: the form is not open.
+    pub(super) fn paste_into_env_form(&mut self, text: &str) -> bool {
+        let fits = env_view::form_fits(self.term_width, self.term_height);
+        let Some(form) = self.env_form.as_mut() else {
+            return false;
+        };
+        match fits {
+            true => form.paste(text),
+            false => self.status = Some(form_too_large()),
+        }
+        true
+    }
+
     pub(super) fn handle_env_form_key(&mut self, key: KeyEvent) {
         // an Enter that was pasted does not save, from either field
         if self.key_is_pasted() && key.code == KeyCode::Enter {

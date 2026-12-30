@@ -55,8 +55,13 @@ fn the_command_line_and_the_filters_take_it_and_run_nothing() {
     assert_eq!(line.value, "a b");
     press(&mut app, KeyCode::Esc);
     app.panel_action(Action::Filter);
+    let all = app.panels[0].entries.len();
+    keys(&mut app, "*z");
+    press(&mut app, KeyCode::Left);
     paste(&mut app);
-    assert_eq!(app.filter_input.as_ref().unwrap().value, "a b");
+    keys(&mut app, "c");
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "*a bcz");
+    assert!(app.panels[0].entries.len() < all, "it filters");
     press(&mut app, KeyCode::Esc);
     // (a text that is in the name of no command)
     app.clip_reader = Arc::new(|| Ok("zzqq\nzz".into()));
@@ -76,6 +81,32 @@ fn no_letter_of_it_is_a_command() {
     assert!(app.running && app.leader.is_none());
 }
 
+/// The first letter would open the menu of the list. A share begins so.
+#[test]
+fn a_backslash_at_the_start_narrows_the_drives_and_opens_no_menu() {
+    let (_t, mut app) = with("\\\\nas\\x");
+    app.panel_action(Action::Locations);
+    paste(&mut app);
+    assert!(app.leader.is_none());
+    match &app.menu.as_ref().expect("the list is open").kind {
+        MenuKind::Location { query, .. } => assert_eq!(query, "\\\\nas\\x"),
+        _ => panic!("another menu"),
+    }
+}
+
+/// Its filter takes Hangul as text, so also the window's paste.
+#[test]
+fn the_filter_of_the_env_comparison_takes_it() {
+    let (_a, _b, mut app) = super::env_compare::opened();
+    app.mono = fake_mono;
+    app.clip_reader = Arc::new(|| Ok("한글\n".into()));
+    assert!(!app.takes_clipboard(), "its list takes no text");
+    press(&mut app, KeyCode::Char('/'));
+    paste(&mut app);
+    assert!(app.env_compare.as_ref().unwrap().typing());
+    assert!(screen_text(&mut app).contains("한글"));
+}
+
 #[test]
 fn a_late_clipboard_goes_into_no_other_field() {
     let (_t, mut app) = with("");
@@ -92,19 +123,39 @@ fn a_late_clipboard_goes_into_no_other_field() {
     go.send(()).unwrap();
     tick_until(&mut app, "the clipboard", |a| a.clip_read.is_none());
     assert_eq!(app.cmdline.as_ref().unwrap().value, "");
+    // nor from one list into another
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::Locations);
+    assert!(app.paste_from_clipboard());
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::CommandPalette);
+    go.send(()).unwrap();
+    tick_until(&mut app, "the clipboard", |a| a.clip_read.is_none());
+    assert!(!screen_text(&mut app).contains("LATE"));
 }
 
 #[test]
 fn a_text_that_is_too_long_is_refused_whole_and_said() {
     let (_t, mut app) = with("");
-    app.clip_reader = Arc::new(|| Ok("가".repeat(2_001)));
+    app.clip_reader = Arc::new(|| Ok("가".repeat(4_001)));
     app.panel_action(Action::Mkdir);
     paste(&mut app);
     assert_eq!(asked(&app), "");
-    assert!(app.status.as_deref().unwrap().contains("2000"));
-    app.clip_reader = Arc::new(|| Ok("가".repeat(2_000)));
+    assert!(app.status.as_deref().unwrap().contains("4000"));
+    app.clip_reader = Arc::new(|| Ok("가".repeat(4_000)));
     paste(&mut app);
-    assert_eq!(asked(&app).chars().count(), 2_000);
+    assert_eq!(asked(&app).chars().count(), 4_000);
+    // a list is looked through for each letter
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::Filter);
+    paste(&mut app);
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "");
+    app.clip_reader = Arc::new(|| Ok("가".repeat(255)));
+    paste(&mut app);
+    assert_eq!(
+        app.filter_input.as_ref().unwrap().value.chars().count(),
+        255
+    );
 }
 
 /// A value may be as long as a key in one line. (The text is made up.)
@@ -116,9 +167,11 @@ fn a_value_of_an_env_file_may_be_long_and_is_not_saved_by_its_line_end() {
     super::env_window::settle_env(&mut app);
     press(&mut app, KeyCode::Char('e'));
     app.clip_reader = Arc::new(|| Ok("k".repeat(8_000) + "\n"));
+    press(&mut app, KeyCode::Left);
     paste(&mut app);
+    press(&mut app, KeyCode::Char('x'));
     let form = app.env_form.as_ref().expect("the form is open");
-    assert_eq!(form.value.len(), 8_001);
+    assert_eq!(form.value, "k".repeat(8_000) + "x1");
     let disk = fs::read_to_string(t.path().join(".env")).unwrap();
     assert_eq!(disk, "A=1\n");
 }

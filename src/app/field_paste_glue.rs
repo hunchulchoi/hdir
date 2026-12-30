@@ -4,11 +4,12 @@
 
 use super::*;
 
-/// The most characters for a field of one line: each is typed, and a filter
-/// looks through its list for each.
-const MOST: usize = 2_000;
-/// The same for the value of an `.env` entry, which nothing looks through:
-/// a key or a certificate in one line is longer than a name.
+/// The most characters for a filter or a search: each is typed, and the whole
+/// list is looked through for each. (No name of a file is longer.)
+const MOST_TO_FIND: usize = 255;
+/// For a command, a path or a name, where nothing is looked through.
+const MOST_OF_LINE: usize = 4_000;
+/// For the value of an `.env` entry: a key or a certificate in one line.
 const MOST_OF_VALUE: usize = 16_000;
 
 /// What the text of the clipboard was asked for, to know it again by.
@@ -23,24 +24,21 @@ pub(super) enum PasteTo {
 /// Where the field is that takes the letters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FieldAt {
+    /// [`App::windows_in_the_way`].
+    windows: u32,
     dialog: Option<std::mem::Discriminant<PendingAction>>,
-    cmdline: bool,
-    filter: bool,
-    forms: [bool; 4],
-    page: bool,
-    viewer: bool,
+    /// They have one bit there.
+    forms: [bool; 3],
     tool: Option<crate::toolwin::Kind>,
     panel: usize,
 }
 
-/// `text` as one line: the ends of its lines and its tabs part words, and it
-/// has no other control characters.
+/// `text` as one line: the ends of its lines and its tabs part words, and
+/// nothing is in it that does not show.
 fn one_line(text: &str) -> String {
     let text = text.trim_matches(['\r', '\n']).replace("\r\n", "\n");
     let blank = |c| matches!(c, '\n' | '\r' | '\t');
-    (text.chars().map(|c| if blank(c) { ' ' } else { c }))
-        .filter(|c| !c.is_control())
-        .collect()
+    crate::search_view::only_seen(&text.replace(blank, " "))
 }
 
 impl App {
@@ -59,20 +57,32 @@ impl App {
             return None;
         }
         Some(PasteTo::Field(FieldAt {
+            windows: self.windows_in_the_way(),
             dialog: (self.dialog.as_ref()).map(|(_, p)| std::mem::discriminant(p)),
-            cmdline: self.cmdline.is_some(),
-            filter: self.filter_input.is_some(),
             forms: [
                 self.git_write.form.is_some(),
-                self.server_ui.form.is_some(),
                 self.cron_form.is_some(),
                 self.env_form.is_some(),
             ],
-            page: self.palette.is_some() || self.screen.is_some(),
-            viewer: self.viewer.is_some(),
             tool: self.tool_open(),
             panel: self.active,
         }))
+    }
+
+    pub(super) fn most_to_paste(&self) -> usize {
+        if self.cmdline.is_some() {
+            MOST_OF_LINE
+        } else if self.filter_input.is_some() {
+            MOST_TO_FIND
+        } else if self.dialog.is_some() {
+            MOST_OF_LINE
+        } else if self.env_form.is_some() {
+            MOST_OF_VALUE
+        } else if self.cron_form.is_some() || self.server_ui.form.is_some() {
+            MOST_OF_LINE
+        } else {
+            MOST_TO_FIND
+        }
     }
 
     /// The text goes into the field that has the keys.
@@ -80,20 +90,26 @@ impl App {
         let now = self.mono_ms();
         if let Some(open) = self.git_write.form.as_mut()
             && self.dialog.is_none()
+            && self.cmdline.is_none()
+            && self.filter_input.is_none()
         {
             open.form.paste(text, now);
             return true;
         }
         let text = one_line(text);
-        let most = match self.env_form.is_some() && self.dialog.is_none() {
-            true => MOST_OF_VALUE,
-            false => MOST,
-        };
+        let most = self.most_to_paste();
         if text.chars().count() > most {
             self.status = Some(crate::tr!(
                 "붙여넣을 글이 너무 김: {most}자까지",
                 "The text to paste is too long: {most} characters at the most"
             ));
+            return true;
+        }
+        // (in one step what is long, or looked through a long list for)
+        if self.cmdline.is_none()
+            && self.dialog.is_none()
+            && (self.paste_into_filter(&text) || self.paste_into_env_form(&text))
+        {
             return true;
         }
         for event in crate::dropin::keys(&text) {
@@ -118,5 +134,7 @@ mod tests {
         assert_eq!(one_line("\n한글\tb\r\nc\rd\ne\n\n"), "한글 b c d e");
         assert_eq!(one_line("a\u{1b}[31mb\u{7f}\0c"), "a[31mbc");
         assert_eq!(one_line("  a "), "  a ");
+        // (a command that shows other than it runs)
+        assert_eq!(one_line("rm \u{202e}txt.a\u{200b}\u{2066}"), "rm txt.a");
     }
 }
