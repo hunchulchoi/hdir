@@ -226,7 +226,7 @@ pub(super) fn means_gone(code: u32) -> bool {
 #[cfg(any(windows, test))]
 pub(super) fn folder_gone(state: io::Result<(bool, u32)>) -> io::Result<()> {
     match state {
-        Ok((true, _) | (_, 0)) => Ok(()),
+        Ok((true, _)) => Ok(()),
         Err(e) if e.raw_os_error().is_some_and(|c| means_gone(c as u32)) => Ok(()),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -392,7 +392,10 @@ mod tests {
     #[test]
     fn a_folder_that_is_not_found_is_gone_only_when_its_handle_says_so() {
         assert!(folder_gone(Ok((true, 1))).is_ok(), "marked for deletion");
-        assert!(folder_gone(Ok((false, 0))).is_ok(), "no name left");
+        // (a folder somebody else deleted is marked too, by either way)
+        assert!(folder_gone(Ok((true, 0))).is_ok(), "gone");
+        // a server that counts no names of folders
+        assert!(folder_gone(Ok((false, 0))).is_err());
         let answer = |code| Err(io::Error::from_raw_os_error(code));
         assert!(folder_gone(answer(303)).is_ok(), "delete pending");
         // moved by somebody else on the server: it is there under another name
