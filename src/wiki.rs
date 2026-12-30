@@ -20,7 +20,7 @@ pub const MAX_WIKI_PAGES: usize = 2_000;
 /// Maximum directory depth scanned inside `wiki_dir`.
 pub const MAX_SCAN_DEPTH: usize = 12;
 /// Maximum filename bytes on standard filesystems (ext4, APFS, XFS, NTFS UTF-8).
-const MAX_COMPONENT_BYTES: usize = 255;
+pub(crate) const MAX_COMPONENT_BYTES: usize = 255;
 /// Maximum cached terminal widths per [`WikiDoc`].
 const MAX_CACHED_WIDTHS: usize = 4;
 /// Prefix cap for non-scrolling info-column rendering (keeps even a 256 KiB
@@ -67,7 +67,7 @@ impl ResolvedWiki {
 
 /// Check that a single path segment is non-empty, not `.` or `..`, has no
 /// path separators or control characters, and fits within `max_bytes`.
-fn valid_segment(seg: &str, max_bytes: usize, windows: bool) -> bool {
+pub(crate) fn valid_segment(seg: &str, max_bytes: usize, windows: bool) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." || seg.len() > max_bytes {
         return false;
     }
@@ -98,6 +98,11 @@ fn split_folder_segments(folder: &Path, windows: bool) -> Option<Vec<String>> {
         folder.to_path_buf()
     };
     let raw = shown.to_str()?;
+    // (the panel of a Windows server says `/C:/…`)
+    let raw = match raw.as_bytes() {
+        [b'/', d, b':', ..] if windows && d.is_ascii_alphabetic() => &raw[1..],
+        _ => raw,
+    };
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
@@ -275,6 +280,8 @@ pub struct WikiIndex {
     names: NameRule,
     /// True when scanning hit [`MAX_WIKI_PAGES`] and stopped early.
     pub truncated: bool,
+    /// Only what was found before the time was up.
+    pub late: bool,
     /// Subdirectory scan errors encountered (e.g. unreadable subfolder).
     pub scan_errors: usize,
 }
@@ -292,6 +299,7 @@ impl WikiIndex {
             windows,
             names,
             truncated: false,
+            late: false,
             scan_errors: 0,
         }
     }

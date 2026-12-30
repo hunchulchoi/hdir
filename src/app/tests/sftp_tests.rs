@@ -374,10 +374,22 @@ fn sftp_server_shows_its_own_favorites_and_theme() {
             start: "/C:/Users/me".into(),
         },
     );
+    // as long as it is read the panel looks as it did, and then as the
+    // server's: no other theme comes between (HDIR-546)
+    let ours = app.theme.name.clone();
+    let looks = |app: &App| {
+        let theme = app.panel_theme(0).name;
+        assert!(theme == ours || theme == "nord", "{theme}");
+    };
+    {
+        let _waits = fs.tree.lock().unwrap();
+        looks(&app);
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     while !app.server_home_seen[0] {
         assert!(Instant::now() < deadline, "not read");
         app.tick();
+        looks(&app);
         std::thread::sleep(Duration::from_millis(2));
     }
     let status = app.status.clone().unwrap_or_default();
@@ -797,6 +809,91 @@ fn tree_of_an_sftp_server_shows_its_drives_and_goes_into_them() {
     settle_loads(&mut app);
     assert_eq!(app.active_panel().cwd, Path::new("/D:"));
     assert!(app.active_panel().entries.iter().any(|e| e.name == "data"));
+}
+
+/// The wiki of a Windows server is shown in its panel (HDIR-544) and only
+/// read; the keys that write say what to do instead.
+#[test]
+fn windows_server_shows_its_wiki_and_writes_nothing() {
+    let at = "/C:/Users/me/AppData/Roaming/hdir/wiki";
+    let text = |text: &str| Node::File(text.as_bytes().to_vec());
+    let page = format!("{at}/pages/C/Work.md");
+    let with = FakeFs::new(
+        "/C:/Users/me",
+        &[("/C:/Work/a.txt", text("x")), (&page, text("# 배포안내\n"))],
+    );
+    let without = FakeFs::new(
+        "/C:/Users/me",
+        &[("/C:/Work/a.txt", text("x")), ("/C:/Work/b/c", text("x"))],
+    );
+    for (fs, there) in [(with, true), (without, false)] {
+        let (_t, mut app) = fixture();
+        let cmd = FakeCmd::new(|_| ok(""));
+        app.cmd = cmd.clone();
+        app.enable_wiki();
+        app.panels[0].location = Location::Remote(sftp_session(cmd.clone(), &fs));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for cwd in ["/C:/Work", "/C:/Users/me", "/C:/Work"] {
+            app.panels[0].cwd = cwd.into();
+            app.reload_panel(0, None);
+            settle_loads(&mut app);
+            loop {
+                app.tick();
+                let read = app.active_third_wiki().is_some();
+                let scanned = (app.wiki.scopes.values()).any(|s| s.index().is_some());
+                if scanned && (read || !there || cwd != "/C:/Work") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no wiki in {cwd}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let asked = |fs: &FakeFs| {
+            let tree = fs.tree.lock().unwrap();
+            let log = tree.log.iter().filter(|(_, p)| p.starts_with(at));
+            log.cloned().collect::<Vec<_>>()
+        };
+        if !there {
+            assert_eq!(asked(&fs).len(), 1, "one question, not one a folder");
+            continue;
+        }
+        let wiki = app.active_third_wiki().unwrap();
+        assert!(wiki.doc.clean_source.contains("배포안내"));
+        app.toggle_wiki();
+        for key in [4, 7, 8] {
+            let why = app.wiki_why_not(crate::leader::Cmd::Key(key)).unwrap();
+            assert!(why.contains("F4"), "{why}");
+        }
+        // of the page on screen, and of one pinned in the index
+        for pinned in [false, true] {
+            if pinned {
+                press(&mut app, KeyCode::Char(']'));
+                press(&mut app, KeyCode::Enter);
+                assert!(app.wiki.pinned_scope.is_some());
+            }
+            for key in ['a', 'e', 'd'] {
+                press(&mut app, KeyCode::Char(key));
+                assert!(app.dialog.is_none() && app.waiting_wiki_edit.is_none());
+                assert!(app.wiki.preparing.is_empty(), "{key}: a worker started");
+                let screen = screen_text(&mut app);
+                assert!(screen.contains("읽기만"), "{key} {pinned}: {screen}");
+            }
+        }
+        // from the index to the folder of a page
+        app.panels[0].cwd = "/C:/Users/me".into();
+        app.reload_panel(0, None);
+        settle_loads(&mut app);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char('o'));
+        while app.panels[0].cwd != Path::new("/C:/Work") {
+            assert!(Instant::now() < deadline, "not gone to: {:?}", app.status);
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let writes = |kind: u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20 | 200);
+        assert!(!asked(&fs).iter().any(|(kind, _)| writes(*kind)));
+        assert!(started(&cmd).is_empty(), "no command");
+    }
 }
 
 /// HDIR-541: a Windows server has PowerShell for the monitor, and nothing for
