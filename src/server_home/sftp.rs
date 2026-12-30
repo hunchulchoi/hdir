@@ -81,7 +81,9 @@ fn files(
     };
     names.retain(|n| {
         let theme = n.ends_with(b".toml") || n.ends_with(b".json");
-        theme && !n.starts_with(b".") && !n.iter().any(|b| b"/\\\0".contains(b))
+        // (what Windows takes for a device could hang it)
+        let plain = !windows || crate::fs_ops::windows_name_ok(&String::from_utf8_lossy(n));
+        theme && plain && !n.starts_with(b".") && !n.iter().any(|b| b"/\\\0".contains(b))
     });
     // in the order in which the shell of another server names them
     names.sort_by_key(|n| (n.ends_with(b".json"), n.clone()));
@@ -169,6 +171,7 @@ mod tests {
                 "name = \"mine\"\nbase = \"mdir\"\n[colors]\nbg = \"#010203\"\n",
             ),
             ("themes/readme.md", "x"),
+            ("themes/NUL.toml", "x"),
         ]);
         let home = read_from(&fs, LIMIT).unwrap();
         assert_eq!(home.notes, Vec::<String>::new());
@@ -192,7 +195,11 @@ mod tests {
         assert_eq!(home.theme(Mode::Classic).unwrap().name, "mine");
         assert_eq!(home.theme(Mode::Dev).unwrap().name, "nord");
         let tree = fs.tree.lock().unwrap();
-        assert!(tree.log.iter().all(|(_, at)| !at.contains("readme")));
+        assert!(
+            tree.log
+                .iter()
+                .all(|(_, at)| !at.contains("readme") && !at.contains("NUL"))
+        );
         // nothing is written, made, renamed or taken away
         let writes = |kind: &u8| matches!(kind, 6 | 9 | 10 | 13 | 14 | 15 | 18 | 20);
         assert!(!tree.log.iter().any(|(kind, _)| writes(kind)));
@@ -262,9 +269,12 @@ mod tests {
         // (the lock keeps the server from answering)
         let session = sftp_session(FakeCmd::new(|_| ok("")), &files);
         let held = files.tree.lock().unwrap();
+        let begun = std::time::Instant::now();
         let why = read(&session, Duration::from_millis(50)).unwrap_err();
         drop(held);
         assert_eq!(why, crate::session::timeout_msg());
+        // (each request has a longer limit of its own)
+        assert!(begun.elapsed() < Duration::from_secs(30));
         assert!(session.is_alive(), "the panel goes on");
     }
 }
