@@ -645,6 +645,29 @@ pub(crate) fn collect(
     cap: usize,
     tail: usize,
 ) -> Result<CmdOutput, String> {
+    collect_to(stream, closed, timeout, cap, tail, "")
+}
+
+/// Whether the last line of `out` is `last`, and is here as a whole.
+fn ends_with_line(out: &[u8], last: &str) -> bool {
+    let Some(out) = out.strip_suffix(b"\n") else {
+        return false;
+    };
+    let out = out.strip_suffix(b"\r").unwrap_or(out);
+    out.strip_suffix(last.as_bytes())
+        .is_some_and(|before| before.is_empty() || before.ends_with(b"\n"))
+}
+
+/// The same, but an output whose last line is `last` is whole and a success:
+/// the end of the session is not waited for. Empty: there is no such line.
+pub(crate) fn collect_to(
+    stream: crate::session::Stream,
+    closed: &AtomicBool,
+    timeout: Duration,
+    cap: usize,
+    tail: usize,
+    last: &str,
+) -> Result<CmdOutput, String> {
     use std::io::Read;
     // each reader hands over what it has read so far as it goes, so a
     // pipe held open after the end costs at most the grace
@@ -672,9 +695,17 @@ pub(crate) fn collect(
     };
     let (out, err) = (read(stream.stdout, 0), read(stream.stderr, tail));
     let deadline = Instant::now() + timeout;
-    let code = loop {
+    let whole = || {
+        !last.is_empty() && ends_with_line(&out.0.lock().unwrap_or_else(|e| e.into_inner()), last)
+    };
+    let (code, grace) = loop {
         if let Some(code) = stream.handle.wait_for(Duration::from_millis(20)) {
-            break code;
+            break (code, READ_GRACE);
+        }
+        if whole() {
+            stream.handle.kill();
+            // (a shared connection holds the pipes until the session ends)
+            break (Some(0), Duration::ZERO);
         }
         let why = if closed.load(Ordering::SeqCst) {
             Some(crate::session::cancelled_msg().to_string())
@@ -693,7 +724,7 @@ pub(crate) fn collect(
             return Err(why);
         }
     };
-    let until = Instant::now() + READ_GRACE;
+    let until = Instant::now() + grace;
     let take = |(got, done): (
         Arc<std::sync::Mutex<Vec<u8>>>,
         std::sync::mpsc::Receiver<()>,
@@ -794,6 +825,24 @@ impl Sampler for RemoteSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_last_line_that_is_here_as_a_whole_ends_an_answer() {
+        for whole in ["@@end\n", "a\n@@end\n", "a\r\n@@end\r\n"] {
+            assert!(ends_with_line(whole.as_bytes(), "@@end"), "{whole:?}");
+        }
+        for not in [
+            "",
+            "\n",
+            "@@end",
+            "a@@end\n",
+            "@@end\nb\n",
+            "@@end\n\n",
+            "@@en\n",
+        ] {
+            assert!(!ends_with_line(not.as_bytes(), "@@end"), "{not:?}");
+        }
+    }
 
     #[test]
     fn a_streamed_run_gives_the_output_and_a_late_one_is_stopped_on_the_server() {

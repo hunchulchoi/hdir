@@ -498,3 +498,31 @@ mod here {
         }
     }
 }
+
+/// Windows' sshd ends a session two seconds after its program has: an answer
+/// that is here as a whole is not held up by that, nor is the clock in it.
+#[test]
+fn an_answer_that_is_whole_does_not_wait_for_the_end_of_the_session() {
+    let cmd = FakeStreamCmd::new();
+    let (session, looks, readers) = (session(&cmd), Looks::default(), Arc::default());
+    let mut sys = sys_source(&session, &looks, &readers);
+    let (most, rest) = SYS_ANSWER.split_at(SYS_ANSWER.len() - "end\n".len());
+    // (on a busy computer one of them may be late for another reason)
+    let quick = (0..5).any(|_| {
+        let child = cmd.child();
+        // as the connection that several sessions share does
+        child.hold_stderr();
+        child.stdout(most.as_bytes());
+        let got = sys();
+        assert!(got.recv_timeout(Duration::from_millis(150)).is_err());
+        let begun = std::time::Instant::now();
+        child.stdout(rest.replace('\n', "\r\n").as_bytes());
+        let SysInfoMsg::Base(Ok(info)) = got.recv_timeout(LONG).unwrap() else {
+            panic!("no answer");
+        };
+        assert_eq!(value(&info, "User"), "demo");
+        child.wait_killed();
+        begun.elapsed() < Duration::from_secs(1)
+    });
+    assert!(quick);
+}
