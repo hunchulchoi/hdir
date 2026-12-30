@@ -181,6 +181,17 @@ pub const GROUPS: &[Group] = &[
                 now: |s| text(&s.dev.name),
             },
             Row {
+                key: Key::of("theme", "remote"),
+                name: ("원격 패널 기본 테마", "Default theme for remote panels"),
+                about: (
+                    "서버에 테마가 없을 때 OS별 기본 테마 (`\"same\"`이면 이 컴퓨터와 같게)",
+                    "Default theme by server OS when a server has none (`\"same\"` keeps this computer's)",
+                ),
+                kind: Kind::Shown,
+                when: When::Now,
+                now: |_| Bool(false),
+            },
+            Row {
                 key: Key::top("icons"),
                 name: ("파일 아이콘", "File icons"),
                 about: (

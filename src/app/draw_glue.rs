@@ -142,10 +142,11 @@ impl App {
                 user: self.panel_count,
             },
             trash: [self.trash_views[0].as_ref(), self.trash_views[1].as_ref()],
-            // (a server's own is for its panel: it might hide the rest)
-            theme: match self.theme_of_server(self.active) {
-                Some(_) => &self.theme,
-                None => &themes[self.active],
+            // (only a theme the user explicitly chose for the server colours
+            // the chrome; server_home and OS defaults are for the panel only)
+            theme: match self.chosen_theme(self.active) {
+                Some(_) => &themes[self.active],
+                None => &self.theme,
             },
             panel_themes: [&themes[0], &themes[1]],
             fkeys: &fkeys,
