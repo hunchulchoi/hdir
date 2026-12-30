@@ -65,19 +65,21 @@ pub fn keep_sample(shared: &SharedList, list: List, shown: bool) {
     }
 }
 
-/// Runs `script` to its end. `closed` stops the waiting for it.
+/// Runs `script` to its end, or to the line `last` (see
+/// [`crate::monitor_remote::collect_to`]). `closed` stops the waiting for it.
 fn run(
     session: &Arc<RemoteSession>,
     script: &str,
     closed: &AtomicBool,
     limit: Duration,
+    last: &str,
 ) -> Result<CmdOutput, String> {
     // stopped before it began: no login for nothing
     if closed.load(Ordering::SeqCst) {
         return Err(crate::session::cancelled_msg().into());
     }
     let stream = (session.windows_stream(&encoded(script))).map_err(|e| e.message())?;
-    let out = crate::monitor_remote::collect(stream, closed, limit, OUTPUT_CAP, 0)?;
+    let out = crate::monitor_remote::collect_to(stream, closed, limit, OUTPUT_CAP, 0, last)?;
     match out.code {
         Some(0) => Ok(out),
         Some(255) => Err(crate::session::disconnected_msg().into()),
@@ -85,14 +87,15 @@ fn run(
     }
 }
 
-/// [`run`] for a script that only reads.
+/// [`run`] for a script that only reads and says when it has said all: sshd
+/// on Windows ends a session two seconds after its program has.
 pub(crate) fn look(
     session: &Arc<RemoteSession>,
     script: &str,
     closed: &AtomicBool,
 ) -> Result<CmdOutput, String> {
     let begun = Instant::now();
-    run(session, script, closed, LIST_TIMEOUT).map_err(|why| {
+    run(session, script, closed, LIST_TIMEOUT, "@@hdir:end").map_err(|why| {
         // (it says that something may have been done)
         match begun.elapsed() < LIST_TIMEOUT {
             true => why,
@@ -410,7 +413,7 @@ impl ProcOps for WindowsOps {
         let script = end_script(pid, name, start);
         ended(
             pid,
-            &run(&self.session, &script, &never, END_TIMEOUT)?.stdout,
+            &run(&self.session, &script, &never, END_TIMEOUT, "")?.stdout,
         )
     }
 

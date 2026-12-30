@@ -1,8 +1,9 @@
-//! The monitor pane: tabs (overview, processes, listening ports,
+//! The monitor pane: tabs (overview, system, processes, listening ports,
 //! connections, network) over the samples of [`crate::monitor`], two ports
 //! panes (listening ports, connections) and the network pane.
 
 use crate::spots;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::netinfo_view::{self, NetPane};
 use crate::ports::{self, Platform, SystemRunner};
 use crate::ports_view::{self, Outcome, PortsPane, Reply};
 use crate::session::RemoteSession;
-use crate::sysinfo_tab;
+use crate::sysinfo_tab::{self, MachineClock};
 use crate::sysinfo_view::{self, SysInfoPane};
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size};
@@ -33,21 +34,21 @@ use crate::ui::{fit_width, human_size};
 pub enum Tab {
     #[default]
     Overview,
+    SystemInfo,
     Processes,
     Ports,
     Connections,
     Network,
-    SystemInfo,
 }
 
 impl Tab {
     pub const ALL: [Tab; 6] = [
         Tab::Overview,
+        Tab::SystemInfo,
         Tab::Processes,
         Tab::Ports,
         Tab::Connections,
         Tab::Network,
-        Tab::SystemInfo,
     ];
 
     pub fn label(self) -> &'static str {
@@ -398,7 +399,11 @@ impl MonitorPane {
             self.rebuild(keep);
             changed = true;
         }
-        changed | self.ports.tick() | self.conns.tick() | self.net.tick() | self.sysinfo.tick()
+        changed |= self.ports.tick() | self.conns.tick() | self.net.tick() | self.sysinfo.tick();
+        if self.tab == Tab::SystemInfo {
+            changed |= self.sysinfo.run_clock(MachineClock::now());
+        }
+        changed
     }
 
     fn enter_tab(&mut self) {
@@ -1026,18 +1031,19 @@ fn proc_line(p: Option<&ProcSnap>, measured: bool, marks: [&str; 5], w: usize) -
     fit_width(&format!(" {pid:>7}{user} {cpu:>6} {mem:>9} {cmd}"), w)
 }
 
-fn title_text(pane: &MonitorPane, width: usize) -> String {
-    let tabs = Tab::ALL
-        .iter()
-        .map(|&t| {
-            if t == pane.tab {
-                format!("[{}]", t.label())
-            } else {
-                t.label().to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+/// The title, and where in it the tab on screen is.
+fn title_text(pane: &MonitorPane, width: usize) -> (String, Range<usize>) {
+    let shown = format!("[{}]", pane.tab.label());
+    let names = |tabs: &[Tab]| -> Vec<&str> { tabs.iter().map(|t| t.label()).collect() };
+    let at = Tab::ALL.iter().position(|&t| t == pane.tab).unwrap_or(0);
+    let mut before = names(&Tab::ALL[..at]).join(" ");
+    let mut after = names(&Tab::ALL[at + 1..]).join(" ");
+    if !before.is_empty() {
+        before.push(' ');
+    }
+    if !after.is_empty() {
+        after.insert(0, ' ');
+    }
     let extra = match pane.tab {
         Tab::Overview => String::new(),
         Tab::Processes => {
@@ -1063,22 +1069,25 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
         .map_or_else(String::new, |h| format!(" @{}", sanitize(h)));
     // a narrow window: first without the word, then with the shown tab only,
     // so the tab and what it counts are not cut off
-    let at = Tab::ALL.iter().position(|&t| t == pane.tab).unwrap_or(0) + 1;
     let word = t("모니터", "Monitor");
+    let of = format!(" {}/{}{extra}", at + 1, Tab::ALL.len());
+    let after = format!("{after}{extra}");
     let choices = [
-        format!(" {word}{host}: {tabs}{extra} "),
-        format!("{host} {tabs}{extra} "),
-        format!(
-            "{host} [{}] {at}/{}{extra} ",
-            pane.tab.label(),
-            Tab::ALL.len()
-        ),
+        (format!(" {word}{host}: {before}"), &after),
+        (format!("{host} {before}"), &after),
+        (format!("{host} "), &of),
     ];
-    let title = choices
+    let wide = |(a, b): &(String, &String)| a.width() + shown.width() + b.width();
+    let (head, tail) = choices
         .iter()
-        .find(|c| c.trim_end().width() <= width)
+        .find(|c| wide(c) <= width)
         .unwrap_or(&choices[2]);
-    fit_width(title.trim_end(), width)
+    let title = fit_width(&format!("{head}{shown}{tail}"), width);
+    let title = title.trim_end().to_string();
+    // (cut off in a very narrow window)
+    let end = |n: usize| title.floor_char_boundary(n.min(title.len()));
+    let place = end(head.len())..end(head.len() + shown.len());
+    (title, place)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &Theme, hint: &str) {
@@ -1088,11 +1097,18 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
     }
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let border_style = base.fg(theme.border_active).add_modifier(Modifier::BOLD);
-    let title = title_text(pane, usize::from(area.width).saturating_sub(2));
+    let (title, tab) = title_text(pane, usize::from(area.width).saturating_sub(2));
+    // (the colours of the title turned round: they stand apart in any theme)
+    let mark = border_style.add_modifier(Modifier::REVERSED);
+    let title = Line::from(vec![
+        Span::raw(title[..tab.start].to_string()),
+        Span::styled(title[tab.clone()].to_string(), mark),
+        Span::raw(title[tab.end..].to_string()),
+    ]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(title.trim_end().to_string())
+        .title(title)
         .style(base);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1559,6 +1575,39 @@ mod tests {
 
     // ------------------------------------------------------------ tabs
 
+    /// HDIR-551: only the tab on screen stands out, whatever the width.
+    #[test]
+    fn the_tab_on_screen_is_marked_by_its_colour() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                for tab in Tab::ALL {
+                    for (host, w) in [(None, 100u16), (None, 60), (Some("[srv] 한글"), 60)] {
+                        let mut r = rig(tab);
+                        r.pane.host = host.map(String::from);
+                        let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
+                        t.draw(|f| render(f, f.area(), &mut r.pane, &th(), ""))
+                            .unwrap();
+                        let buf = t.backend().buffer();
+                        let marked: String = (0..w)
+                            .filter(|&x| buf[(x, 0)].modifier.contains(Modifier::REVERSED))
+                            .map(|x| buf[(x, 0)].symbol().to_string())
+                            .collect();
+                        let marked = marked.replace(' ', "");
+                        assert_eq!(marked, tab_name(tab).replace(' ', ""), "{w} {host:?}");
+                    }
+                }
+            });
+        }
+        // too narrow for all of it: cut, and nothing breaks
+        for w in 0..24 {
+            let mut r = rig(Tab::Connections);
+            r.pane.host = Some("한글-서버".into());
+            let mut t = Terminal::new(TestBackend::new(w, 5)).unwrap();
+            t.draw(|f| render(f, f.area(), &mut r.pane, &th(), ""))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn the_title_shows_the_tab_and_the_bracket_keys_go_round() {
         let mut r = rig(Tab::Overview);
@@ -1576,6 +1625,9 @@ mod tests {
             title(&mut r)
         );
         r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::SystemInfo);
+        assert!(title(&mut r).contains(&tab_name(Tab::SystemInfo)));
+        r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Processes);
         assert!(title(&mut r).contains(&tab_name(Tab::Processes)));
         r.key(KeyCode::Char(']'));
@@ -1588,12 +1640,7 @@ mod tests {
         assert_eq!(r.pane.tab(), Tab::Network);
         assert!(title(&mut r).contains(&tab_name(Tab::Network)));
         r.key(KeyCode::Char(']'));
-        assert_eq!(r.pane.tab(), Tab::SystemInfo);
-        assert!(title(&mut r).contains(&tab_name(Tab::SystemInfo)));
-        r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Overview, "it goes round");
-        r.key(KeyCode::Char('['));
-        assert_eq!(r.pane.tab(), Tab::SystemInfo);
         r.key(KeyCode::Char('['));
         assert_eq!(r.pane.tab(), Tab::Network);
         r.key(KeyCode::Char('['));
@@ -1650,6 +1697,7 @@ mod tests {
             r.feed(snap(true));
         }
         assert_eq!(r.collected(), 0, "not with every sample");
+        r.key(KeyCode::Char(']'));
         r.key(KeyCode::Char(']'));
         r.key(KeyCode::Char(']'));
         assert_eq!(r.pane.tab(), Tab::Ports);
@@ -1714,6 +1762,7 @@ mod tests {
         let s = draw(&mut r.pane, 100, 40);
         assert!(s.contains(crate::i18n::t("측정 중…", "measuring…")), "{s}");
         assert!(!s.contains("37.5%"), "{s}");
+        r.key(KeyCode::Char(']'));
         r.key(KeyCode::Char(']'));
         let s = draw(&mut r.pane, 100, 20);
         assert!(s.contains('…'), "{s}");
@@ -2441,8 +2490,9 @@ mod tests {
             r.feed(snap(true));
         }
         assert_eq!(asked(), 0);
-        r.key(KeyCode::Char('['));
+        r.key(KeyCode::Char(']'));
         assert_eq!((r.pane.tab(), asked()), (Tab::SystemInfo, 0));
+        r.key(KeyCode::Char('['));
         r.key(KeyCode::Char('['));
         assert_eq!((r.pane.tab(), asked()), (Tab::Network, 1));
         r.pane.tick();
@@ -2487,7 +2537,7 @@ mod tests {
         r.key(KeyCode::Enter);
         assert!(r.pane.net().box_open());
         r.key(KeyCode::Char(']'));
-        assert_eq!(r.pane.tab(), Tab::SystemInfo);
+        assert_eq!(r.pane.tab(), Tab::Overview);
         assert!(!r.pane.net().box_open());
         r.key(KeyCode::Char('['));
         r.pane.tick();
@@ -2537,16 +2587,16 @@ mod tests {
     }
 
     #[test]
-    fn the_connections_tab_is_between_the_ports_and_the_network() {
+    fn the_system_comes_after_the_overview_and_the_connections_after_the_ports() {
         assert_eq!(
             Tab::ALL,
             [
                 Tab::Overview,
+                Tab::SystemInfo,
                 Tab::Processes,
                 Tab::Ports,
                 Tab::Connections,
                 Tab::Network,
-                Tab::SystemInfo,
             ]
         );
     }
@@ -2695,18 +2745,19 @@ mod tests {
         asked(4);
         assert!(pane.tab == Tab::Network && pane.net.loading());
         // left before it answered: what runs on the server ends
-        let left_too = cmd.child();
         pane.step_tab(1);
         left.wait_killed();
-        asked(5);
-        assert!(pane.tab == Tab::SystemInfo && !pane.net.loading());
+        assert!(pane.tab == Tab::Overview && !pane.net.loading());
         // so does the system's, and coming back asks again
-        let overview = Tab::SystemInfo.step(1);
+        let left_too = cmd.child();
         pane.step_tab(1);
-        left_too.wait_killed();
-        assert!(pane.tab == overview && !pane.sysinfo.loading());
-        let system = cmd.child();
+        asked(5);
+        assert!(pane.tab == Tab::SystemInfo && pane.sysinfo.loading());
         pane.step_tab(-1);
+        left_too.wait_killed();
+        assert!(pane.tab == Tab::Overview && !pane.sysinfo.loading());
+        let system = cmd.child();
+        pane.step_tab(1);
         asked(6);
         assert!(pane.sysinfo.loading());
         system.stdout(SYS_ANSWER.as_bytes());
@@ -2718,11 +2769,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let shown = draw(&mut pane, 78, 40);
-        for part in ["SRV-DEMO", "Windows 11 Pro", "NTFS"] {
+        for part in ["SRV-DEMO", "Windows 11 Pro", "NTFS", "2026-12-30 23:41:"] {
             assert!(shown.contains(part), "{part}: {shown}");
         }
         // and back: it is asked again
-        pane.step_tab(-1);
+        pane.step_tab(-2);
+        assert_eq!(pane.tab, Tab::Network);
         asked(7);
         again.stdout(NET_ANSWER.as_bytes());
         again.end(Some(0));
@@ -2759,12 +2811,13 @@ mod tests {
                     SysInfoRow::new(Section::HostOs, "호스트명", "Hostname", "srv-demo"),
                     SysInfoRow::new(Section::Cpu, "모델", "Model", "ExampleCPU"),
                 ],
+                clock: Some(crate::sysinfo_tab::MachineClock::Here),
                 disks: DiskStatus::Ready(Vec::new()),
                 notes: Vec::new(),
             })));
             rx
         }));
-        let mut r = rig(Tab::Network);
+        let mut r = rig(Tab::Overview);
         r.pane = r.pane.with_sysinfo(sysinfo);
         assert_eq!(
             asked.load(Ordering::SeqCst),

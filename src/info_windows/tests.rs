@@ -47,6 +47,7 @@ InstallationType=Client\n\
 @@hdir:locale\nko-KR\n\
 @@hdir:swap\n256\t1024\t4096\n\
 @@hdir:disk\nC:\\\t1000\t400\tNTFS\t시스템\nD:\\\t0\t0\t\t\n\
+@@hdir:clock\n2026-12-30T23:41:07\n\
 @@hdir:end\n";
 
 fn session(cmd: &Arc<FakeStreamCmd>) -> Arc<RemoteSession> {
@@ -159,6 +160,7 @@ fn the_system_is_described_from_the_answer() {
         ("Architecture", "AMD64"),
         ("Uptime", &format_uptime(273_900)),
         ("Timezone", "시험 표준시 -0330"),
+        ("System time", "2026-12-30 23:41:07 (수)"),
         ("Model", "Example CPU 100"),
         ("Frequency", "2400 MHz"),
         ("RAM", "6.0G / 8.0G"),
@@ -170,6 +172,10 @@ fn the_system_is_described_from_the_answer() {
         assert_eq!(value(&info, label), want, "{label}");
     }
     assert!(value(&info, "Cores").starts_with('8'));
+    assert!(matches!(
+        info.clock,
+        Some(crate::sysinfo_tab::MachineClock::Ahead(_))
+    ));
     let DiskStatus::Ready(disks) = info.disks else {
         panic!("{:?}", info.disks);
     };
@@ -199,7 +205,14 @@ fn a_part_that_the_server_could_not_say_is_not_known() {
     let info = parse_sys(few.as_bytes()).unwrap();
     assert_eq!(value(&info, "Hostname"), "SRV");
     for label in [
-        "OS", "Kernel", "Uptime", "Timezone", "Cores", "RAM", "Shell",
+        "OS",
+        "Kernel",
+        "Uptime",
+        "System time",
+        "Timezone",
+        "Cores",
+        "RAM",
+        "Shell",
     ] {
         assert_eq!(value(&info, label), unknown(), "{label}");
     }
@@ -484,4 +497,34 @@ mod here {
             assert!(ended, "it goes on for ever");
         }
     }
+}
+
+/// Windows' sshd ends a session two seconds after its program has: an answer
+/// that is here as a whole is not held up by that, nor is the clock in it.
+#[test]
+fn an_answer_that_is_whole_does_not_wait_for_the_end_of_the_session() {
+    let cmd = FakeStreamCmd::new();
+    let (session, looks, readers) = (session(&cmd), Looks::default(), Arc::default());
+    let mut sys = sys_source(&session, &looks, &readers);
+    let (most, rest) = SYS_ANSWER.split_at(SYS_ANSWER.len() - "end\n".len());
+    // (on a busy computer one of them may be late for another reason)
+    let quick = (0..5).any(|_| {
+        let child = cmd.child();
+        // as the connection that several sessions share does
+        child.hold_stderr();
+        child.stdout(most.as_bytes());
+        let got = sys();
+        assert!(got.recv_timeout(Duration::from_millis(150)).is_err());
+        let begun = std::time::Instant::now();
+        child.stdout(rest.replace('\n', "\r\n").as_bytes());
+        let SysInfoMsg::Base(Ok(info)) = got.recv_timeout(LONG).unwrap() else {
+            panic!("no answer");
+        };
+        assert_eq!(value(&info, "User"), "demo");
+        child.wait_killed();
+        let quick = begun.elapsed() < Duration::from_secs(1);
+        assert!(child.reaped(), "a killed ssh is left as a zombie");
+        quick
+    });
+    assert!(quick);
 }
