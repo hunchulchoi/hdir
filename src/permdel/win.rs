@@ -32,10 +32,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdBothDirectoryInfo,
-    FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileStandardInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -207,12 +208,37 @@ fn empty(top: File, threads: usize, watch: &mut Watch<'_>) -> Result<(), RemoveA
         // take a moment to leave it.
         let removed =
             remove_retrying(&frame.dir, &[], ERROR_DIR_NOT_EMPTY, old).map_err(RemoveAt::Io)?;
+        if !removed && stack.len() == 1 {
+            // nothing above it fails when it is there after all
+            return walk::folder_gone(state(&stack[0].dir)).map_err(RemoveAt::Io);
+        }
         stack.pop();
         if removed && !stack.is_empty() {
             watch.one_gone();
         }
     }
     Ok(())
+}
+
+/// Whether what `f` is open on is marked for deletion, and how many names it
+/// has.
+pub(super) fn state(f: &File) -> io::Result<(bool, u32)> {
+    // SAFETY: plain data, filled in by the call
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: a live handle, and the struct of this class with its size
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileStandardInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok((info.DeletePending, info.NumberOfLinks))
+    }
 }
 
 type Names = Vec<Vec<u16>>;
@@ -348,10 +374,9 @@ fn remove_entry(parent: &File, name: &[u16], old: bool) -> io::Result<bool> {
 }
 
 /// Without POSIX delete a read-only item is refused: clear the attribute and
-/// try once more, and put it back: the item is still there if that fails too,
-/// and the file may have another name (a hard link) if not. `first` is the
-/// answer when it is not read-only, or is a link (never touched beyond its
-/// removal).
+/// try once more, and put it back if that fails too (the item is still there)
+/// or the file has another name (a hard link). `first` is the answer when it
+/// is not read-only, or is a link (never touched beyond its removal).
 fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) -> io::Result<bool> {
     let access = SYNCHRONIZE | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
     let f = match open_relative(parent, name, access, FILE_SYNCHRONOUS_IO_NONALERT) {
@@ -375,9 +400,12 @@ fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) ->
     }
     #[cfg(test)]
     CLEARED.with(|c| c.set(c.get() + 1));
+    // asked before: a name marked for deletion may not be counted any more
+    let other_names = !matches!(state(&f), Ok((_, 0 | 1)));
     let result = dispose(&f, old);
-    // (looked at only when an item is marked for deletion, not when it goes)
-    let _ = set_attributes(&f, was);
+    if result.is_err() || other_names {
+        let _ = set_attributes(&f, was);
+    }
     result.map(|()| true)
 }
 

@@ -219,6 +219,26 @@ pub(super) fn means_gone(code: u32) -> bool {
     matches!(code, FILE_NOT_FOUND | PATH_NOT_FOUND | DELETE_PENDING)
 }
 
+/// Whether the folder that is emptied is gone, after opening it once more
+/// said so: `state` is what the handle held on it tells (marked for deletion,
+/// number of names). A server may look the folder up by its path: moved by
+/// somebody else it is "not found" there, with all that is in it.
+#[cfg(any(windows, test))]
+pub(super) fn folder_gone(state: io::Result<(bool, u32)>) -> io::Result<()> {
+    match state {
+        Ok((true, _) | (_, 0)) => Ok(()),
+        Err(e) if e.raw_os_error().is_some_and(|c| means_gone(c as u32)) => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::tr!(
+                "지우는 동안 폴더가 옮겨짐",
+                "the folder was moved while it was deleted"
+            ),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +387,22 @@ mod tests {
         for code in [53, 59, 64, 67, 1236, 5] {
             assert!(!means_gone(code), "{code}");
         }
+    }
+
+    #[test]
+    fn a_folder_that_is_not_found_is_gone_only_when_its_handle_says_so() {
+        assert!(folder_gone(Ok((true, 1))).is_ok(), "marked for deletion");
+        assert!(folder_gone(Ok((false, 0))).is_ok(), "no name left");
+        let answer = |code| Err(io::Error::from_raw_os_error(code));
+        assert!(folder_gone(answer(303)).is_ok(), "delete pending");
+        // moved by somebody else on the server: it is there under another name
+        let e = folder_gone(Ok((false, 1))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        // the share is not reached
+        assert_eq!(
+            folder_gone(answer(64)).unwrap_err().raw_os_error(),
+            Some(64)
+        );
     }
 
     #[test]

@@ -327,6 +327,32 @@ mod old_disposition {
         assert!(kept);
     }
 
+    /// What the handle on a folder tells, there and gone by either way.
+    #[test]
+    fn the_handle_of_a_folder_tells_that_it_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempdir().unwrap();
+        for old in [false, true] {
+            let d = t.path().join(format!("d{old}"));
+            fs::create_dir(&d).unwrap();
+            let held = fs::OpenOptions::new()
+                .access_mode(0x80) // FILE_READ_ATTRIBUTES
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(&d)
+                .unwrap();
+            assert!(walk::folder_gone(win::state(&held)).is_err(), "{old}");
+            fs::rename(&d, t.path().join("moved")).unwrap();
+            assert!(
+                walk::folder_gone(win::state(&held)).is_err(),
+                "{old}: moved"
+            );
+            win::delete_path(&t.path().join("moved"), old).unwrap();
+            let state = win::state(&held);
+            println!("old {old}: {state:?}");
+            assert!(walk::folder_gone(state).is_ok(), "{old}: gone");
+        }
+    }
+
     #[test]
     fn a_folder_that_is_not_the_confirmed_one_stays_as_it_is() {
         let t = tempdir().unwrap();
