@@ -185,7 +185,8 @@ impl App {
         sync: bool,
     ) {
         self.config_dir = config_dir;
-        self.truecolor = theme::supports_truecolor(colorterm);
+        self.env_truecolor = theme::supports_truecolor(colorterm);
+        self.sync_truecolor();
         let until = Instant::now() + wait;
         let began = std::time::SystemTime::now();
         let mut files = Files::default();
@@ -210,6 +211,7 @@ impl App {
             // on by default, but the user may have turned it off
             self.settings.dir_jump.zoxide = false;
         }
+        self.sync_truecolor();
         self.apply_theme();
         self.apply_lang();
         self.resolve_start_icons(until, sync);

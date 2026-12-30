@@ -817,6 +817,7 @@ impl App {
                         p.col_set = 0;
                     }
                 }
+                self.sync_truecolor();
                 self.apply_theme();
                 self.apply_lang();
                 // after the language: the pages are written in it
