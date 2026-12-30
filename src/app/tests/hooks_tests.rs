@@ -87,6 +87,54 @@ fn classic_quick_view_shows_the_hook_output_in_colour() {
     assert_eq!(buf[(x, y)].fg, ratatui::style::Color::Red);
 }
 
+/// HDIR-538: what a command prints in 24-bit colours is drawn in the nearest
+/// of the 256 where the terminal has no more, also over the whole screen.
+#[test]
+fn rgb_of_a_hook_is_mapped_where_the_terminal_has_256_colours() {
+    use ratatui::style::Color;
+    let (t, mut app) = dev_app();
+    fs::write(t.path().join("a.json"), "{}").unwrap();
+    app.active_panel_mut().reload();
+    let (_sd, _c) = with_hook(
+        &mut app,
+        "printf '\\033[38;2;250;128;10;48;2;3;60;90mRGBHOOK\\033[0m\\n'\n",
+    );
+    show(&mut app, "a.json");
+    let rgb = (Color::Rgb(250, 128, 10), Color::Rgb(3, 60, 90));
+    let near = (theme::to_256(rgb.0), theme::to_256(rgb.1));
+    let colours = |app: &mut App| {
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let at = |x: u16, y| {
+            "RGBHOOK"
+                .chars()
+                .zip(x..)
+                .all(|(c, x)| x < 120 && buf[(x, y)].symbol() == c.to_string())
+        };
+        let (x, y) = (0..30)
+            .flat_map(|y| (0..120).map(move |x| (x, y)))
+            .find(|&(x, y)| at(x, y))
+            .expect("the hook text is on screen");
+        let any = buf
+            .content
+            .iter()
+            .any(|c| matches!(c.fg, Color::Rgb(..)) || matches!(c.bg, Color::Rgb(..)));
+        ((buf[(x, y)].fg, buf[(x, y)].bg), any)
+    };
+    for full in [false, true] {
+        if full {
+            app.panel_action(Action::PreviewFull);
+        }
+        app.settings.color = config::ColorMode::Truecolor;
+        app.sync_truecolor();
+        assert_eq!(colours(&mut app).0, rgb, "full {full}");
+        app.settings.color = config::ColorMode::Color256;
+        app.sync_truecolor();
+        assert_eq!(colours(&mut app), (near, false), "full {full}");
+    }
+}
+
 #[test]
 fn a_file_no_rule_matches_keeps_the_built_in_preview() {
     let (t, mut app) = dev_app();

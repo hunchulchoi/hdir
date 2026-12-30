@@ -19,6 +19,12 @@ impl App {
         self.picture_shown = crate::picture_layer::finish(frame.buffer_mut())
             .filter(|_| self.settings.image_preview == ImagePreview::On);
         self.mouse.moved = false;
+        // The theme is mapped already; what a preview command or a program in
+        // the panel's shell prints is not (HDIR-538). Last of all: what is
+        // above compares the colours of cells with those they were drawn in.
+        if !self.truecolor {
+            crate::theme::cells_to_256(frame.buffer_mut());
+        }
     }
 
     fn draw_all(&mut self, frame: &mut Frame) {

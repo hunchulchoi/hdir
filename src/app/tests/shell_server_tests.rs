@@ -416,3 +416,33 @@ fn remote_panel_shell_colours_frame_only_and_keeps_inner_pty_cells_default() {
         "full-screen inner PTY cells must keep Color::Reset"
     );
 }
+
+/// HDIR-538: a program that prints 24-bit colours whatever `COLORTERM` says.
+#[test]
+fn rgb_of_a_program_in_the_shell_is_mapped_to_256_colours() {
+    use ratatui::style::Color;
+    let (_tmp, mut app, shells) = app_of();
+    open_on(&mut app, 1);
+    shells.seen(0).says("\x1b[38;2;250;128;10mRGBSHELL");
+    let rgb = Color::Rgb(250, 128, 10);
+    for (color, want) in [
+        (config::ColorMode::Truecolor, rgb),
+        (config::ColorMode::Color256, crate::theme::to_256(rgb)),
+    ] {
+        app.settings.color = color;
+        app.sync_truecolor();
+        app.tick();
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let at = cells
+            .windows(8)
+            .position(|w| {
+                w.iter()
+                    .map(|c| c.symbol())
+                    .eq("RGBSHELL".split("").filter(|s| !s.is_empty()))
+            })
+            .expect("the text is on screen");
+        assert_eq!(cells[at].fg, want, "{color:?}");
+    }
+}
