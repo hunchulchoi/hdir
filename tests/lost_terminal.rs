@@ -920,6 +920,9 @@ fn orphaned_hdir_ends(home: &Home, type_a_key: bool) {
         // the panel shows it at once
         put_file(&home.path("work"), "새 파일", "x");
     }
+    if home.path("terminate").exists() && hdir.running() {
+        signal_stray(&hdir, libc::SIGTERM);
+    }
     let before = flags(&settings(master));
     if type_a_key {
         // crossterm spins on the EIO this gives
@@ -990,6 +993,17 @@ fn an_orphaned_hdir_that_draws_under_tostop_gives_the_screen_back() {
     put_file(home.0.path(), "default-ttou", "");
     put_file(home.0.path(), "tostop", "");
     put_file(home.0.path(), "new-file", "");
+    orphaned_hdir_ends(&home, false);
+}
+
+/// And one that is told to end before it knows that it was left behind: what
+/// it undoes in the ordinary way is refused too.
+#[test]
+fn an_orphaned_hdir_ended_by_a_signal_under_tostop_gives_the_screen_back() {
+    let home = Home::new();
+    put_file(home.0.path(), "default-ttou", "");
+    put_file(home.0.path(), "tostop", "");
+    put_file(home.0.path(), "terminate", "");
     orphaned_hdir_ends(&home, false);
 }
 

@@ -342,27 +342,31 @@ mod imp {
         LOST.store(true, Ordering::SeqCst);
     }
 
-    /// Is hdir in the background of its terminal?
-    fn in_background(g: &Guard) -> bool {
-        // SAFETY: only ask about this process and a descriptor
-        let (front, own) = unsafe { (libc::tcgetpgrp(g.stdin.as_raw_fd()), libc::getpgrp()) };
-        front > 0 && front != own
+    /// Was a write that failed with `error` refused because the group `own` is
+    /// not the one in front of the terminal? The kernel says so only to a
+    /// group that nothing brings back (another one is stopped until it is),
+    /// and only under `stty tostop`.
+    pub fn refused(error: Option<i32>, front: libc::pid_t, own: libc::pid_t) -> bool {
+        error == Some(libc::EIO) && front > 0 && front != own
     }
 
-    /// Was a write to the terminal refused with `error` because hdir is in the
-    /// background there? The kernel says so only to a group that nothing
-    /// brings back (another one is stopped until it is), and only under
-    /// `stty tostop`. Then this waits until hdir is in front all the same or
-    /// the terminal is given up, and says `true`: that is no error.
+    /// After a frame failed with `error`: when it was only [`refused`], this
+    /// waits until hdir is in front all the same or is to end (the terminal
+    /// was given up, a signal came), and says `true`: that is no error.
     pub fn wait_refused(error: &io::Error) -> bool {
-        let Some(g) = GUARD.get() else {
+        let Some(g) = GUARD.get().filter(|g| g.tty[1]) else {
             return false;
         };
-        if error.raw_os_error() != Some(libc::EIO) || !in_background(g) {
+        let still = || {
+            // SAFETY: only ask about this process and a descriptor
+            let (front, own) = unsafe { (libc::tcgetpgrp(g.stdin.as_raw_fd()), libc::getpgrp()) };
+            refused(error.raw_os_error(), front, own)
+        };
+        if !still() {
             return false;
         }
         let since = Instant::now();
-        while in_background(g) && !gone() && !crate::term::terminate_signalled() {
+        while still() && !gone() && !crate::term::termination_requested() {
             if since.elapsed() >= REFUSED_MAX {
                 abandon(g);
             }
@@ -418,13 +422,21 @@ mod imp {
     }
 
     /// The reading is over: give stdin back and swap nothing more. Call it
-    /// on the reading thread.
+    /// on the reading thread, before the terminal is restored.
+    ///
+    /// An hdir that ends before the watchdog has made up its mind (a signal
+    /// came) gives a terminal that is not its any more up here: to restore it
+    /// in the ordinary way may be refused (`stty tostop`).
     pub fn close() {
         SWAP.close();
-        if gone()
-            && let Some(g) = GUARD.get()
-        {
+        let Some(g) = GUARD.get() else {
+            return;
+        };
+        if gone() {
             silence(g);
+        } else if crate::orphan::judge_now(g.stdin.as_raw_fd()) == crate::orphan::Verdict::Abandoned
+        {
+            abandon(g);
         }
     }
 }
@@ -464,10 +476,19 @@ pub fn poll(f: impl FnOnce() -> std::io::Result<bool>) -> std::io::Result<bool> 
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::imp::{Swap, line_is_dead, must_rescue};
+    use super::imp::{Swap, line_is_dead, must_rescue, refused};
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::time::Duration;
+
+    #[test]
+    fn only_an_io_error_in_the_background_is_a_refusal() {
+        assert!(refused(Some(libc::EIO), 7, 8));
+        assert!(!refused(Some(libc::EIO), 8, 8), "in front");
+        assert!(!refused(Some(libc::EIO), -1, 8), "no terminal of its own");
+        assert!(!refused(Some(libc::EAGAIN), 7, 8));
+        assert!(!refused(None, 7, 8));
+    }
 
     /// A `Swap` over a descriptor of the test's own instead of stdin: the
     /// "terminal" is a pipe with a byte in it, the stand-in an empty one.
