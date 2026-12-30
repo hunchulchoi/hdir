@@ -212,6 +212,9 @@ pub struct Summary {
     pub indexed_only: bool,
     /// The age in days of the index that was asked, when it is known.
     pub index_days: u64,
+    /// Everything runs and could not answer (to the end): another index was
+    /// asked.
+    pub everything_silent: bool,
 }
 
 /// Longest stretch of a line read at once; a longer line is read in parts
