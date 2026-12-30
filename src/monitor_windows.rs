@@ -5,7 +5,9 @@
 //!
 //! It stays because its first look at the performance counters costs seconds
 //! and each start another login. It ends when its stdin closes, which is what
-//! killing the `ssh` on this side does. It only reads.
+//! killing the `ssh` on this side does, or after a time ([`LIFE`]): before
+//! that the sampler starts the next one, which takes over with its first
+//! sample. It only reads.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +40,7 @@ pub const NEXT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const TRY_AGAIN: Duration = Duration::from_secs(10);
 /// How long a PowerShell lives at most: one that is left over on a server
 /// is seen by nobody.
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 const LIFE: Duration = Duration::from_secs(15 * 60);
 /// When the next one is started, to take over with its first sample.
 const RENEW: Duration = Duration::from_secs(13 * 60);
@@ -441,7 +443,7 @@ impl WindowsSampler {
             match coming.has_sample() {
                 Some(true) => {
                     self.running = Some(coming);
-                    self.renew_at = now + self.renew;
+                    self.renew_at = since + self.renew;
                 }
                 Some(false) if since.elapsed() < self.first => {
                     self.coming = Some((coming, since));
@@ -452,6 +454,31 @@ impl WindowsSampler {
             match self.session.windows_stream(&sample_cmd()) {
                 Ok(stream) => self.coming = Some((Running::start(stream), now)),
                 Err(_) => self.renew_at = now + self.again,
+            }
+        }
+    }
+
+    /// The newest sample of the one that runs, or of the next one where that
+    /// has failed.
+    fn newest(&mut self) -> Result<Vec<u8>, String> {
+        loop {
+            let Some(running) = &mut self.running else {
+                return Err(crate::session::cancelled_msg().into());
+            };
+            let limit = match running.answered {
+                true => self.next,
+                false => self.first,
+            };
+            let why = match running.newest(&self.closed, limit) {
+                Err(why) if !self.closed.load(Ordering::SeqCst) => why,
+                got => return got,
+            };
+            match self.coming.take() {
+                Some((coming, since)) if coming.has_sample().is_some() => {
+                    self.running = Some(coming);
+                    self.renew_at = since + self.renew;
+                }
+                _ => return Err(why),
             }
         }
     }
@@ -474,13 +501,15 @@ impl WindowsSampler {
                 Running::start(stream.map_err(|e| e.message())?)
             }
         };
-        let running = self.running.insert(running);
-        let limit = if running.answered {
-            self.next
-        } else {
-            self.first
-        };
-        let sample = parse(&running.newest(&self.closed, limit)?)?;
+        self.running = Some(running);
+        let mut sample = parse(&self.newest()?)?;
+        // the first one after a change may be older than the last one before
+        if let Some((prev, _)) = &self.prev
+            && let (Some(a), Some(b)) = (prev.raw.clock, sample.raw.clock)
+            && b <= a
+        {
+            sample = parse(&self.newest()?)?;
+        }
         let now = Instant::now();
         let snap = match &self.prev {
             Some((p, at)) => {

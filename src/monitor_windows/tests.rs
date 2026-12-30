@@ -348,26 +348,50 @@ fn the_next_powershell_takes_over_with_its_first_sample() {
         assert_eq!(s.sample(true).uptime, 90_061 + step, "still the old one");
     }
     assert_eq!(started(), 3);
-    new.stdout(sample(9).as_bytes());
+    // its first one is older than what is on screen: the one after it counts
+    new.stdout(sample(5).as_bytes());
     let deadline = Instant::now() + LONG;
     while s.coming.as_ref().unwrap().0.has_sample() != Some(true) {
         assert!(Instant::now() < deadline, "no sample");
         std::thread::sleep(Duration::from_millis(2));
     }
-    let snap = s.sample(true);
+    let shared = Arc::clone(&s.coming.as_ref().unwrap().0.shared);
+    let snap = std::thread::scope(|scope| {
+        let run = scope.spawn(|| s.sample(true));
+        while lock(&shared).newest.is_some() {
+            assert!(Instant::now() < deadline, "not taken");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        new.stdout(sample(9).as_bytes());
+        run.join().unwrap()
+    });
     assert!(snap.error.is_none() && snap.measured, "{snap:?}");
     assert_eq!(snap.uptime, 90_070, "the new one");
     old.wait_killed();
 
-    // a window that closes while there are two ends both
+    // the old one ends before the next has a sample: that is waited for
     s.renew_at = Instant::now();
     let third = cmd.child();
     new.stdout(sample(10).as_bytes());
     assert_eq!(s.sample(true).uptime, 90_071);
-    assert!(s.coming.is_some() && started() == 4);
+    new.end(Some(0));
+    let snap = std::thread::scope(|scope| {
+        let run = scope.spawn(|| s.sample(true));
+        new.wait_killed();
+        third.stdout(sample(12).as_bytes());
+        run.join().unwrap()
+    });
+    assert!(snap.error.is_none() && snap.uptime == 90_073, "{snap:?}");
+
+    // a window that closes while there are two ends both
+    s.renew_at = Instant::now();
+    let fourth = cmd.child();
+    third.stdout(sample(14).as_bytes());
+    assert_eq!(s.sample(true).uptime, 90_075);
+    assert!(s.coming.is_some() && started() == 5);
     drop(s);
-    new.wait_killed();
     third.wait_killed();
+    fourth.wait_killed();
 }
 
 #[test]
