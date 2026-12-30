@@ -43,7 +43,7 @@ fn a_clipboard_that_cannot_be_read_opens_the_window_to_paste_into() {
     // (who can paste needs no tool)
     assert!(!text.contains("xclip"), "{text}");
     assert_eq!(app.status, None);
-    assert!(app.wants_paste());
+    assert!(app.wants_paste() && app.takes_clipboard());
 
     app.handle_event(Event::Paste(NIGHT.into()));
     settle_task(&mut app);
@@ -93,7 +93,7 @@ fn a_theme_can_be_pasted_onto_the_list_of_themes() {
     // the list shows the theme under its cursor
     press(&mut app, KeyCode::Down);
     assert_ne!(app.theme.name, "mdir");
-    assert!(app.wants_paste());
+    assert!(app.wants_paste() && app.takes_clipboard());
     app.handle_event(Event::Paste("no theme".into()));
     assert!(app.menu.is_none());
     settle_task(&mut app);

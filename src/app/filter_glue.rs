@@ -151,6 +151,21 @@ impl App {
         }
     }
 
+    /// The quick filter gets `text` where its cursor is, and looks through the
+    /// list once. `false`: it is not open.
+    pub(super) fn paste_into_filter(&mut self, text: &str) -> bool {
+        let Some((panel, value, cursor)) = self.filter_text_state(false) else {
+            return false;
+        };
+        self.status = None;
+        self.filter_complete = None;
+        let before: String = value.chars().take(cursor).collect();
+        let after = &value[before.len()..];
+        let cursor = cursor + text.chars().count();
+        self.set_filter_text(false, panel, format!("{before}{text}{after}"), cursor);
+        true
+    }
+
     fn set_filter_text(
         &mut self,
         select_mode: bool,

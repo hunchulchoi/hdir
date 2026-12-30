@@ -1424,7 +1424,7 @@ fn a_whole_paste_goes_into_the_field_and_a_late_one_into_no_other_form() {
     let mut s = table_of(REQUEST, "");
     assert!(!s.app.wants_paste());
     key_(&mut s.app, 'n');
-    assert!(s.app.wants_paste());
+    assert!(s.app.wants_paste() && s.app.takes_clipboard());
     s.app.handle_event(Event::Paste("http://a\n".into()));
     let url = |app: &App| app.plugin_acts.form.as_ref().unwrap().form.answers()[1].clone();
     assert_eq!(url(&s.app), "http://a");

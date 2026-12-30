@@ -1141,6 +1141,29 @@ pub(crate) fn escaped(s: &str) -> String {
     out
 }
 
+/// `text` without the characters that do not show, for what somebody pastes:
+/// it is to be what is seen. Ends of lines stay, and a joiner between letters
+/// that it can join (some scripts, the parts of an emoji); in a token or an
+/// address, which are ASCII, it would only not be seen.
+pub(crate) fn only_seen(text: &str) -> String {
+    let joins = |c: char| !c.is_ascii() && !is_unsafe(c);
+    let mut before = ' ';
+    let mut letters = text.chars().peekable();
+    let mut seen = String::with_capacity(text.len());
+    while let Some(c) = letters.next() {
+        let keep = match c {
+            '\n' => true,
+            '\u{200C}' | '\u{200D}' => joins(before) && letters.peek().copied().is_some_and(joins),
+            _ => !is_unsafe(c),
+        };
+        if keep {
+            before = c;
+            seen.push(c);
+        }
+    }
+    seen
+}
+
 /// Path text with unsafe characters made harmless; a folder ends in the
 /// separator.
 fn name_text(h: &Hit) -> String {

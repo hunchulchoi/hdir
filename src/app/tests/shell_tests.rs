@@ -3,6 +3,7 @@
 
 use super::job_window::{advance, fake_mono};
 use super::*;
+use crate::app::field_paste_glue::PasteTo;
 use crate::i18n::{Lang, with_lang};
 use crate::shellpane::pty::{Front, Pty};
 use crate::shellpane::screen::Screen;
@@ -353,7 +354,7 @@ fn a_paste_is_one_piece_and_asked_for_only_while_the_shell_is_typed_into() {
     // (a paste that comes all the same is nobody's)
     app.handle_event(Event::Paste("rm x\n".into()));
     open(&mut app);
-    assert!(app.wants_paste());
+    assert!(app.wants_paste() && app.takes_clipboard());
     app.handle_event(Event::Paste("a\\*.rs\nb".into()));
     assert_eq!(seen.take_sent(), "a\\*.rs\rb");
     seen.says("\x1b[?2004h");
@@ -416,7 +417,10 @@ fn the_window_pastes_from_the_clipboard_into_the_shell_only() {
     // another shell has them by then
     press(&mut app, KeyCode::Tab);
     assert!(app.paste_from_clipboard());
-    app.clip_read.as_mut().unwrap().0 -= Duration::from_secs(1);
+    let PasteTo::Whole(began) = &mut app.clip_read.as_mut().unwrap().0 else {
+        panic!("not for the shell");
+    };
+    *began -= Duration::from_secs(1);
     until(&mut app, |a| a.clip_read.is_none());
     assert_eq!(seen.take_sent(), "");
 }

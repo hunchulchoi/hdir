@@ -413,6 +413,18 @@ impl EnvForm {
         }
     }
 
+    /// `text` (one line) in one step: a value may be long.
+    pub fn paste(&mut self, text: &str) {
+        if self.saving {
+            return;
+        }
+        let (buf, cur) = self.active_mut();
+        let at = (buf.char_indices().nth(*cur)).map_or(buf.len(), |(b, _)| b);
+        buf.insert_str(at, text);
+        *cur += text.chars().count();
+        self.error = None;
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> FormEvent {
         if self.saving {
             return if key.code == KeyCode::Esc {
