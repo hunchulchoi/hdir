@@ -379,6 +379,35 @@ fn os_theme_key_covers_linux_windows_mingw_macos_bsd_and_other() {
     );
 }
 
+#[test]
+fn theme_menu_preview_updates_remote_panel_with_same_policy_and_esc_restores_both() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    app.settings.remote_theme = crate::theme::RemoteThemePolicy::all_same();
+    app.apply_theme();
+    on_server(&mut app);
+
+    let initial = app.theme.name.clone();
+    assert_eq!(app.panel_theme(1).name, initial);
+
+    // Open the theme picker and move the cursor down to preview another theme.
+    app.open_theme_menu();
+    press(&mut app, KeyCode::Down);
+    let previewed = app.theme.name.clone();
+    assert_ne!(previewed, initial, "cursor move previews a different theme");
+    assert_eq!(
+        app.panel_theme(1).name,
+        previewed,
+        "remote panel with 'same' must follow live preview"
+    );
+
+    // Esc cancels the preview and restores both local and remote panel themes.
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme.name, initial);
+    assert_eq!(app.panel_theme(1).name, initial);
+}
+
 /// Its colours may make text unreadable: that must end at its panel.
 #[test]
 fn the_theme_of_the_server_colours_nothing_but_its_panel() {
