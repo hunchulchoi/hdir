@@ -691,7 +691,7 @@ impl Gui<'_> {
                         cfg!(target_os = "macos"),
                     )
                     && let Some(app) = self.session.app()
-                    && app.wants_paste()
+                    && app.takes_clipboard()
                 {
                     // (a held key pastes once)
                     if state == input::KeyState::Pressed {

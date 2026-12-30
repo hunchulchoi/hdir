@@ -5,6 +5,7 @@
 //! There is one for this computer and one for each server (HDIR-406). One of
 //! them has the place, the others go on behind it.
 
+use super::field_paste_glue::PasteTo;
 use super::*;
 use crate::shellpane::keys;
 use crate::shellpane::pty::{self, Front, Pty};
@@ -692,7 +693,7 @@ impl App {
     }
 
     /// When what is typed into now began, to know it again by.
-    fn typed_into_since(&self) -> Option<Instant> {
+    pub(super) fn typed_into_since(&self) -> Option<Instant> {
         if self.plugin_form_has_keys() {
             return self.plugin_form_began();
         }
@@ -713,15 +714,15 @@ impl App {
         true
     }
 
-    /// The window's paste key: the clipboard's text for the shell or the form,
-    /// read on a worker. True when it was asked for.
+    /// The window's paste key: the clipboard's text for the shell, a form or a
+    /// text field, read on a worker. True when it was asked for.
     pub fn paste_from_clipboard(&mut self) -> bool {
         if self.takes_theme() {
             self.close_theme_list();
             self.read_theme_from_clipboard();
             return true;
         }
-        let Some(began) = self.typed_into_since().filter(|_| self.wants_paste()) else {
+        let Some(to) = self.paste_to() else {
             return false;
         };
         if self.clip_read.is_some() {
@@ -733,19 +734,19 @@ impl App {
             .name("clipboard-read".into())
             .spawn(move || drop(tx.send(read())));
         match started {
-            Ok(_) => self.clip_read = Some((began, rx)),
+            Ok(_) => self.clip_read = Some((to, rx)),
             Err(e) => self.status = Some(e.to_string()),
         }
         true
     }
 
-    /// The clipboard's text came: it is typed if the shell it was asked for
-    /// still has the keys, and into no other.
+    /// The clipboard's text came: it is typed if what it was asked for still
+    /// has the keys, and into no other.
     fn take_clipboard(&mut self) -> bool {
-        let Some((began, rx)) = &self.clip_read else {
+        let Some((to, rx)) = &self.clip_read else {
             return false;
         };
-        let same = self.typed_into_since() == Some(*began);
+        let to = *to;
         let read = match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Ok(String::new()),
@@ -753,7 +754,8 @@ impl App {
         };
         self.clip_read = None;
         match read {
-            Ok(text) if text.is_empty() || !same => false,
+            Ok(text) if text.is_empty() || self.paste_to() != Some(to) => false,
+            Ok(text) if matches!(to, PasteTo::Field(_)) => self.paste_into_field(&text),
             Ok(text) if self.box_is_open() => self.box_paste(&text),
             Ok(text) if self.plugin_form_has_keys() => self.paste_into_plugin_form(&text),
             Ok(text) => self.shell_paste(&text),

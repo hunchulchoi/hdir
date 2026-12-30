@@ -291,6 +291,9 @@ mod sort_filter;
 #[path = "space_tests.rs"]
 mod space_tests;
 
+#[path = "field_paste_tests.rs"]
+mod field_paste;
+
 #[path = "pasted_tests.rs"]
 mod pasted;
 

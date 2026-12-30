@@ -186,6 +186,40 @@ impl CommitForm {
         Event::Commit
     }
 
+    /// A paste in one piece: in the title it is one line.
+    pub fn paste(&mut self, text: &str, now: u64) {
+        self.last_ms = now;
+        let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = match self.field {
+            Field::Title => lines.trim_matches('\n').replace(['\n', '\t'], " "),
+            Field::Body => lines.replace('\t', "    "),
+            _ => {
+                let why = t(
+                    "글을 적는 칸이 아님: Tab으로 옮겨서 붙여넣기",
+                    "Not a field for text: go to one with Tab, then paste",
+                );
+                self.error = Some(why.into());
+                return;
+            }
+        };
+        let text: String = (text.chars())
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        if self.title.len() + self.body.bytes() + text.len() > MOST {
+            self.error = Some(too_long());
+            return;
+        }
+        if self.field == Field::Body {
+            self.body.insert_all(&text);
+        } else {
+            let mut at = self.title.char_indices().map(|(i, _)| i);
+            let at = at.nth(self.cursor).unwrap_or(self.title.len());
+            self.title.insert_str(at, &text);
+            self.cursor += text.chars().count();
+        }
+        self.error = None;
+    }
+
     pub fn key(&mut self, key: KeyEvent, now: u64) -> Event {
         // (a clock that went back is one that was changed)
         let settled = now < self.last_ms || now - self.last_ms >= SETTLE_MS;
@@ -197,13 +231,7 @@ impl CommitForm {
             _ => 0,
         };
         if on_text && more > 0 && self.title.len() + self.body.bytes() + more > MOST {
-            self.error = Some(
-                t(
-                    "글은 64 KiB까지입니다",
-                    "The message can have 64 KiB at the most",
-                )
-                .into(),
-            );
+            self.error = Some(too_long());
             return Event::None;
         }
         match (key.code, self.field) {
@@ -242,6 +270,14 @@ impl CommitForm {
         }
         Event::None
     }
+}
+
+fn too_long() -> String {
+    t(
+        "글은 64 KiB까지입니다",
+        "The message can have 64 KiB at the most",
+    )
+    .into()
 }
 
 const WIDTH: u16 = 76;
