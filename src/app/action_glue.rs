@@ -27,6 +27,9 @@ impl App {
         // what the menus show dim, with the reason they give
         if let Some(why) = self.why_not(Context::Panel, action) {
             self.status = Some(why);
+            if action == Action::Env {
+                self.look_for_env_file();
+            }
             return;
         }
         let page = self.page_height.max(1);
@@ -191,6 +194,7 @@ impl App {
             }
             Action::ConnectLeft => self.connect_side(0),
             Action::ConnectRight => self.connect_side(1),
+            Action::LeaveServer => self.switch_local(self.active),
             Action::Locations => self.open_location_menu(self.active),
             Action::OpenWith => self.open_with_menu(),
             Action::Menu => self.open_main_menu(),

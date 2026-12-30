@@ -7,14 +7,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use crate::owner::{OwnerName, OwnerNames};
-use crate::panel::Entry;
+use crate::panel::Listed;
 use crate::vfs::{LocalVfs, Vfs};
 
 /// Global cap on concurrent reader threads.
 pub const MAX_READERS: usize = 4;
 
-/// Listing plus the number of items skipped due to errors, or an error message.
-pub type Listing = Result<(Vec<Entry>, usize), String>;
+/// What a folder holds, or an error message.
+pub type Listing = Result<Listed, String>;
 
 /// Reads one directory; replaceable so tests can slow it down deterministically.
 pub type Reader = Arc<dyn Fn(&Path, bool) -> Listing + Send + Sync>;
@@ -275,7 +275,7 @@ fn pump(inner: &Arc<Inner>) {
                 };
                 if req.source == 0
                     && inner.want_owner.load(Ordering::Relaxed)
-                    && let Ok((entries, _)) = listing.as_mut()
+                    && let Ok(Listed { entries, .. }) = listing.as_mut()
                 {
                     let mut seen: HashMap<u32, OwnerName> = HashMap::new();
                     for e in entries.iter_mut() {
@@ -286,7 +286,7 @@ fn pump(inner: &Arc<Inner>) {
                     }
                 }
                 // listings come by name already
-                if let Ok((entries, _)) = listing.as_mut()
+                if let Ok(Listed { entries, .. }) = listing.as_mut()
                     && req.sort != crate::panel::Sort::default()
                 {
                     crate::panel::sort_entries(entries, req.sort);
@@ -375,7 +375,7 @@ mod tests {
         loader.set_want_owner(true);
         loader.request(0, 1, t.path().to_path_buf(), false);
         let got = wait_for(&loader, 1);
-        let (entries, _) = got[0].result.as_ref().unwrap();
+        let entries = &got[0].result.as_ref().unwrap().entries;
         let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
         let file = by("한글 \"q\" 'a'.sh");
         assert_eq!(crate::classic::perm_text(file), "rwxr-x---");
@@ -403,14 +403,14 @@ mod tests {
         }));
         loader.request(0, 1, t.path().to_path_buf(), false);
         let got = wait_for(&loader, 1);
-        let (entries, _) = got[0].result.as_ref().unwrap();
+        let entries = &got[0].result.as_ref().unwrap().entries;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no set shows owner");
         assert!(entries.iter().all(|e| e.extra.owner.is_none()));
         assert!(entries.iter().any(|e| e.extra.uid.is_some()));
         loader.set_want_owner(true);
         loader.request(0, 2, t.path().to_path_buf(), false);
         let got = wait_for(&loader, 1);
-        let (entries, _) = got[0].result.as_ref().unwrap();
+        let entries = &got[0].result.as_ref().unwrap().entries;
         // one id owns every file: one lookup
         let a = entries.iter().find(|e| e.name == "a").unwrap();
         assert_eq!(&*named(a), "bob");
@@ -436,7 +436,7 @@ mod tests {
         let start = Instant::now();
         let got = wait_for(&loader, 1);
         assert!(start.elapsed() < Duration::from_secs(20), "it waited");
-        let (entries, _) = got[0].result.as_ref().unwrap();
+        let entries = &got[0].result.as_ref().unwrap().entries;
         let a = entries.iter().find(|e| e.name == "a").unwrap();
         assert_eq!(a.extra.owner_name(), None);
         release.send(()).unwrap();
@@ -453,7 +453,9 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id, 7);
         assert_eq!(got[0].dir, t.path());
-        let (entries, skipped) = got[0].result.as_ref().unwrap();
+        let Listed {
+            entries, skipped, ..
+        } = got[0].result.as_ref().unwrap();
         assert_eq!(*skipped, 0);
         assert!(entries.iter().any(|e| e.name == "한글 file.txt"));
         let start = Instant::now();
@@ -469,7 +471,7 @@ mod tests {
     struct RemoteLike;
     impl Vfs for RemoteLike {
         fn list(&self, _dir: &Path, _hidden: bool) -> Listing {
-            Ok((Vec::new(), 0))
+            Ok(Listed::new(Vec::new(), 0))
         }
         fn display_path(&self, dir: &Path) -> String {
             dir.display().to_string()
@@ -590,7 +592,7 @@ mod tests {
         let mut got = wait_for(&loader, 2);
         got.sort_by_key(|r| r.id);
         let names = |r: &LoadResult| -> Vec<String> {
-            let (v, _) = r.result.as_ref().unwrap();
+            let v = &r.result.as_ref().unwrap().entries;
             v.iter()
                 .filter(|e| e.name != "..")
                 .map(|e| e.name.clone())

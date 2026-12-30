@@ -265,8 +265,9 @@ fn preserves_existing_0640_permissions_and_creates_new_secret_env_0600() {
         & 0o777;
     assert_eq!(mode1, 0o640, "existing 0640 must be preserved");
 
-    // 2. Brand-new .env created in an empty folder gets 0600
-    let (t2, mut app2) = setup_local_env(&[]);
+    // 2. One made anew (it went away after the folder was read) gets 0600
+    let (t2, mut app2) = setup_local_env(&[(".env", "")]);
+    fs::remove_file(t2.path().join(".env")).unwrap();
     app2.panel_action(Action::Env);
     settle_env(&mut app2);
     press(&mut app2, KeyCode::Char('a'));
@@ -384,7 +385,7 @@ impl crate::env_run::EnvRunner for Gated {
 
 /// An app over a fake disk with one `.env`, its window open.
 fn fake_env(text: &str) -> (TempDir, App, std::sync::Arc<crate::env_run::fake::Fake>) {
-    let (t, mut app) = setup_local_env(&[]);
+    let (t, mut app) = setup_local_env(&[(".env", "")]);
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", text)]);
     app.env_local = Some(fake.clone());
     app.panel_action(Action::Env);
@@ -394,7 +395,7 @@ fn fake_env(text: &str) -> (TempDir, App, std::sync::Arc<crate::env_run::fake::F
 
 #[test]
 fn a_form_left_open_over_an_old_document_closes_when_the_old_save_arrives() {
-    let (_t, mut app) = setup_local_env(&[]);
+    let (_t, mut app) = setup_local_env(&[(".env", "")]);
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\nB=2\n")]);
     let (go, gate) = std::sync::mpsc::channel();
     app.env_local = Some(std::sync::Arc::new(Gated {
@@ -428,7 +429,7 @@ fn a_form_left_open_over_an_old_document_closes_when_the_old_save_arrives() {
 
 #[test]
 fn a_save_that_ends_over_another_folder_names_its_file() {
-    let (t, mut app) = setup_local_env(&[]);
+    let (t, mut app) = setup_local_env(&[(".env", "")]);
     fs::create_dir(t.path().join("sub")).unwrap();
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
     let (go, gate) = std::sync::mpsc::channel();
@@ -612,7 +613,7 @@ fn a_writer_that_dies_leaves_the_form_with_an_error() {
             self.0.disk()
         }
     }
-    let (_t, mut app) = setup_local_env(&[]);
+    let (_t, mut app) = setup_local_env(&[(".env", "")]);
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
     app.env_local = Some(std::sync::Arc::new(Dies(fake)));
     app.panel_action(Action::Env);
@@ -1020,7 +1021,7 @@ fn the_warnings_stand_whole_in_38_and_80_columns_in_both_languages() {
 
 #[test]
 fn s_i_and_p_wait_for_a_save_and_for_a_reload() {
-    let (_t, mut app) = setup_local_env(&[]);
+    let (_t, mut app) = setup_local_env(&[(".env", "")]);
     let fake = crate::env_run::fake::Fake::with(&app.panels[0].cwd, &[(".env", "A=1\n")]);
     fake.set_mode(&app.panels[0].cwd.join(".env"), 0o644);
     let (go, gate) = std::sync::mpsc::channel();
@@ -1119,6 +1120,8 @@ fn the_question_of_p_on_a_link_names_the_file_it_leads_to() {
     let link = t.path().join(".env");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    app.reload_panel(0, None);
+    settle(&mut app);
     app.panel_action(Action::Env);
     settle_env(&mut app);
     press(&mut app, KeyCode::Char('P'));

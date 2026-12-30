@@ -89,7 +89,7 @@ impl Vfs for ListVfs {
             }
         }
         sort_entries(&mut items, Sort::default());
-        Ok((items, skipped))
+        Ok(crate::panel::Listed::new(items, skipped))
     }
 
     fn display_path(&self, _dir: &Path) -> String {
@@ -285,21 +285,21 @@ fn when_here(action: Action) -> Option<ListBlock> {
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename
         | MultiRename | Delete | Menu | Help | Quit | QuitNoCd | Restart | Undo | CommandLine
-        | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith | Favorites | History
-        | Tree | FindFiles | FindComputer | FileJump | DirJump | CommandPalette | Aliases
-        | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | CompareFiles | QuickView | PreviewFull | ThirdColumn | PanelCount
-        | ToggleMouse | FollowLog | FollowPause | FollowFilter | FollowFull | CycleColumns
-        | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal | Subshell
-        | PanelShell | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson
-        | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel
-        | CopyPathMenu | ContextMenu | ToggleExec | Chmod | Chown | Unpack => None,
+        | ToggleMode | ConnectLeft | ConnectRight | LeaveServer | Locations | OpenWith
+        | Favorites | History | Tree | FindFiles | FindComputer | FileJump | DirJump
+        | CommandPalette | Aliases | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort
+        | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | UnselectSameExt | Properties | CompareFiles | QuickView | PreviewFull | ThirdColumn
+        | PanelCount | ToggleMouse | FollowLog | FollowPause | FollowFilter | FollowFull
+        | CycleColumns | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal
+        | Subshell | PanelShell | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
+        | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob
+        | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
+        | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm
+        | Cancel | CopyPathMenu | ContextMenu | ToggleExec | Chmod | Chown | Unpack => None,
     }
 }
 
@@ -312,10 +312,10 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | PageDown | Home | End | Enter | Parent | SwitchPanel | FocusLeft | FocusRight
         | ToggleSelect | ToggleHidden | View | Edit | Mkdir | NewFile | Rename | Delete
         | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd | Restart | Undo
-        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | Locations | OpenWith
-        | Favorites | History | Tree | FindFiles | FindComputer | FileJump | DirJump | Aliases
-        | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | LeaveServer | Locations
+        | OpenWith | Favorites | History | Tree | FindFiles | FindComputer | FileJump | DirJump
+        | Aliases | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort
+        | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
         | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | PreviewFull
         | ThirdColumn | PanelCount | ToggleMouse | FollowLog | DiskUsage | Monitor
         | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools | Wiki
@@ -560,7 +560,11 @@ mod tests {
             root: t.path().to_path_buf(),
             rels: rels.clone(),
         };
-        let (got, skipped) = vfs.list(t.path(), false).unwrap();
+        let crate::panel::Listed {
+            entries: got,
+            skipped,
+            ..
+        } = vfs.list(t.path(), false).unwrap();
         assert_eq!(skipped, 0, "a vanished file is not an error");
         assert_eq!(got.len(), 2);
         let sizes: Vec<(OsString, u64, String)> = got
@@ -585,7 +589,7 @@ mod tests {
             root: t.path().to_path_buf(),
             rels: Vec::new(),
         };
-        assert!(vfs.list(t.path(), true).unwrap().0.is_empty());
+        assert!(vfs.list(t.path(), true).unwrap().entries.is_empty());
     }
 
     #[test]
@@ -601,7 +605,7 @@ mod tests {
         let names: Vec<String> = vfs
             .list(t.path(), false)
             .unwrap()
-            .0
+            .entries
             .into_iter()
             .map(|e| e.name)
             .collect();

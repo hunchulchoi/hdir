@@ -3167,6 +3167,7 @@ mod tests {
             reload_after_load: false,
             focus_missed: None,
             space: None,
+            env_file: None,
             shown_load: None,
             col_set: 0,
             marks: Default::default(),

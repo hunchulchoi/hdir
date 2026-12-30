@@ -11,6 +11,7 @@ pub mod archive;
 pub mod archive_io;
 pub mod assoc;
 pub mod burst;
+pub mod changes;
 pub mod checksum;
 pub mod classic;
 pub mod cleanup;

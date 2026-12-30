@@ -4509,7 +4509,7 @@ fn stamps(
     dir: &Path,
     names: &std::collections::HashSet<OsString>,
 ) -> Option<std::collections::HashMap<OsString, Option<(u64, u64)>>> {
-    let (entries, _) = match side {
+    let crate::panel::Listed { entries, .. } = match side {
         Side::Local => crate::panel::read_listing(dir, true),
         Side::Remote(s) => s.list(dir, true),
     }

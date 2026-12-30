@@ -84,6 +84,13 @@ impl App {
         if self.press_leaves_context_menu(&event) {
             return true;
         }
+        if let Some(down) = turn_of(event.kind)
+            && !self.fail_box_visible()
+            && let Some((dialog, _)) = &mut self.dialog
+            && dialog.scroll_by(if down { 3 } else { -3 })
+        {
+            return true;
+        }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         let now = (self.mono)();
         if self.tool_window() == Some(crate::toolwin::Kind::Wiki)
@@ -171,6 +178,7 @@ impl App {
                         dialog,
                         PendingAction::NewVersion(_)
                         | PendingAction::OfflineMode(_)
+                        | PendingAction::News(_)
                         | PendingAction::Space(_),
                     )) => {
                         dialog.choose(before, of);
