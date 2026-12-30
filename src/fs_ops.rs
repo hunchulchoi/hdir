@@ -844,7 +844,7 @@ fn unusable_name() -> &'static str {
 /// Windows file-name rules: no `:` (drive-relative paths, alternate data
 /// streams), no `<>"|?*`, no control chars, no trailing `.`/space, no reserved
 /// device names (also with an extension). Pure, so it is testable everywhere.
-fn windows_name_ok(name: &str) -> bool {
+pub(crate) fn windows_name_ok(name: &str) -> bool {
     if name
         .chars()
         .any(|c| c.is_control() || ":<>\"|?*".contains(c))
@@ -855,10 +855,15 @@ fn windows_name_ok(name: &str) -> bool {
     }
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
     let up = stem.to_ascii_uppercase();
-    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((up.starts_with("COM") || up.starts_with("LPT"))
-            && up.len() == 4
-            && matches!(up.as_bytes()[3], b'1'..=b'9'));
+    let port = up.strip_prefix("COM").or_else(|| up.strip_prefix("LPT"));
+    let mut number = port.unwrap_or_default().chars();
+    let reserved = matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        (number.next(), number.next()),
+        (Some('1'..='9' | '¹' | '²' | '³'), None)
+    );
     !reserved
 }
 
@@ -5367,12 +5372,16 @@ mod tests {
             "LPT1",
             "lpt9.tar.gz",
             "NUL .txt",
+            "com¹",
+            "LPT³.md",
+            "conin$",
+            "CONOUT$",
         ] {
             assert!(!windows_name_ok(n), "{n:?} must be rejected");
         }
         for n in [
-            "a", "한글", ".hidden", "console", "COM0", "COM10", "LPT", "nul2", "x.nul", "a b",
-            "file.txt",
+            "a", "한글", ".hidden", "console", "COM0", "COM10", "LPT", "COM12", "com¹¹", "nul2",
+            "x.nul", "a b", "file.txt",
         ] {
             assert!(windows_name_ok(n), "{n:?} must be accepted");
         }

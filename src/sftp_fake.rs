@@ -44,6 +44,12 @@ pub struct Tree {
     pub hang_write: Option<usize>,
     /// Another program makes this file as the first handle is closed.
     pub appears: Option<String>,
+    /// So long the server takes for each request.
+    pub slow: std::time::Duration,
+    /// `readlink` does not find this folder (its path is too long).
+    pub too_long: Option<String>,
+    /// Once this file is open, nothing about it is answered.
+    pub silent: Option<String>,
     /// How many WRITEs have come.
     pub writes: usize,
     /// Names are found whatever their letter case (Windows).
@@ -327,7 +333,9 @@ impl FakeFs {
                         continue;
                     }
                 }
+                let slow = tree.slow;
                 drop(tree);
+                std::thread::sleep(slow);
                 self.answer(kind, id, b, &mut handles, &mut next)
             };
             if self.tree.lock().unwrap().cut {
@@ -386,6 +394,9 @@ impl FakeFs {
         tree.log.push((kind, path.clone()));
         if tree.denied.contains(&path) {
             return status(3);
+        }
+        if by_handle && tree.silent.as_ref() == Some(&path) {
+            return Vec::new();
         }
         let dotted = if path == "." {
             self.home.to_string()
@@ -471,6 +482,7 @@ impl FakeFs {
                 }
             }
             // readlink
+            19 if tree.too_long.as_ref() == Some(&dotted) => status(2),
             19 => match tree.nodes.get(&dotted) {
                 Some(Node::Link(t)) => {
                     names(vec![((*t).to_string(), 0_u32.to_be_bytes().to_vec())])

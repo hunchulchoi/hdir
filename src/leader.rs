@@ -4490,6 +4490,12 @@ mod tests {
                 &[(A::Monitor, "closes the pane, as Esc does")]
             ),
             screen!(
+                "sysinfo_view.rs",
+                Context::Panel,
+                &[],
+                &[(A::Monitor, "closes the pane, as Esc does")]
+            ),
+            screen!(
                 "du_view.rs",
                 Context::Panel,
                 &[],

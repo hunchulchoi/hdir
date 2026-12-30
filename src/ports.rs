@@ -589,7 +589,7 @@ pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
 }
 
 /// The TCP connections of `netstat -ano`, without the names of the processes.
-fn parse_netstat_conns(out: &str) -> Vec<PortRow> {
+pub(crate) fn parse_netstat_conns(out: &str) -> Vec<PortRow> {
     let mut rows = Vec::new();
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
