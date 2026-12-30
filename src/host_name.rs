@@ -61,6 +61,37 @@ impl Host {
         })
     }
 
+    /// The computer that a panel on `server` shows: its system as far as the
+    /// connection and the worker that looks at the server have told it, and
+    /// the name that the path line has.
+    pub fn of_server(server: &crate::session::RemoteSession) -> Option<Host> {
+        use crate::icons::{os_icon, os_icon_from_release};
+        use crate::theme::RemoteOsThemeKey as Os;
+        let release = || server.server_home()?.os_release.as_deref();
+        let (os, icon) = match server.os_theme_key() {
+            Os::Windows => ("Windows".to_string(), os_icon("windows")),
+            Os::MacOs => ("macOS".to_string(), os_icon("macos")),
+            Os::Linux => match release() {
+                Some(text) => (linux_name(text), Some(os_icon_from_release(text))),
+                None => ("Linux".to_string(), os_icon("linux")),
+            },
+            Os::Bsd | Os::Other => {
+                let system = server.system_name();
+                let os = match (system.is_empty(), server.is_sftp()) {
+                    (false, _) => system,
+                    (true, true) => "SFTP",
+                    (true, false) => "Unix",
+                };
+                (os.to_string(), os_icon(system))
+            }
+        };
+        Some(Host {
+            os: label(&os, NAME_MAX)?,
+            name: label(&server.name, NAME_MAX)?,
+            icon,
+        })
+    }
+
     /// The computer hdir runs on. Reads a file and asks the system: once, at
     /// start-up.
     pub fn this() -> Option<Host> {
@@ -127,6 +158,66 @@ fn keys_fit(width: usize, taken: usize, keys: &[(String, String)]) -> bool {
     keys.iter()
         .zip(today.zip(left))
         .all(|((k, l), (today, left))| (k.width() + l.width()).min(today) <= left)
+}
+
+/// The background of a server's name by its system; `None`: the colours of
+/// this computer's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerColors {
+    pub linux: Option<Color>,
+    pub windows: Option<Color>,
+    pub macos: Option<Color>,
+    pub bsd: Option<Color>,
+    pub other: Option<Color>,
+}
+
+impl Default for ServerColors {
+    fn default() -> Self {
+        ServerColors {
+            linux: Some(Color::Rgb(0xF5, 0xC0, 0x4A)),
+            windows: Some(Color::Rgb(0x00, 0x67, 0xC0)),
+            macos: Some(Color::Rgb(0xBD, 0x93, 0xF9)),
+            bsd: Some(Color::Rgb(0xB8, 0x4E, 0x14)),
+            other: Some(Color::Rgb(0x5F, 0x6B, 0x7A)),
+        }
+    }
+}
+
+impl ServerColors {
+    /// One for every system.
+    pub fn all(color: Option<Color>) -> Self {
+        ServerColors {
+            linux: color,
+            windows: color,
+            macos: color,
+            bsd: color,
+            other: color,
+        }
+    }
+
+    /// Text and background of the name of a server that runs `os`.
+    pub fn of(&self, os: crate::theme::RemoteOsThemeKey) -> Option<(Color, Color)> {
+        use crate::theme::RemoteOsThemeKey as Os;
+        let back = match os {
+            Os::Linux => self.linux,
+            Os::Windows => self.windows,
+            Os::MacOs => self.macos,
+            Os::Bsd => self.bsd,
+            Os::Other => self.other,
+        }?;
+        Some((text_on(back), back))
+    }
+}
+
+/// Black or white, whichever is easier to read on `back`.
+fn text_on(back: Color) -> Color {
+    use crate::compare_view::contrast;
+    let (black, white) = (Color::Rgb(0, 0, 0), Color::Rgb(0xFF, 0xFF, 0xFF));
+    match (contrast(black, back), contrast(white, back)) {
+        (Some(b), Some(w)) if b >= w => black,
+        (Some(_), Some(_)) => white,
+        _ => Color::Reset,
+    }
 }
 
 /// What stands in front of the F-key bar.

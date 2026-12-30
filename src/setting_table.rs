@@ -399,6 +399,17 @@ pub const GROUPS: &[Group] = &[
                 now: |s| colour(s, "host_bg"),
             },
             Row {
+                key: Key::of("ui", "host_remote"),
+                name: ("서버 이름의 바탕색", "Server names: background"),
+                about: (
+                    "서버 패널에서 이름 칸의 바탕색. OS별로 정하거나, `\"same\"`이면 이 컴퓨터와 같게",
+                    "Behind the name in a server's panel, by its OS (`\"same\"`: as this computer's)",
+                ),
+                kind: Kind::Shown,
+                when: When::Now,
+                now: |_| Bool(false),
+            },
+            Row {
                 key: Key::of("ui", "idle_rest_minutes"),
                 name: ("쉬는 시간(분)", "Rest after (minutes)"),
                 about: (

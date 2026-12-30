@@ -913,6 +913,10 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
     app.reload_panel(0, None);
     settle_loads(&mut app);
     on(&mut app, "a");
+    app.set_host(crate::host_name::Host::new("macOS", "macbook"));
+    let top = draw_app(&mut app, 120, 30).remove(0);
+    assert!(top.starts_with(" Windows "), "{top}");
+    app.set_host(None);
     assert_eq!(why(&app, Action::Monitor), None);
     for a in [Action::SystemMonitor, Action::Docker, Action::Services] {
         assert_eq!(why(&app, a).as_deref(), Some(NO_SH), "{a:?}");

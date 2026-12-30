@@ -807,3 +807,77 @@ fn a_program_that_gives_the_terminal_back_ends_the_rest() {
     app.terminal_returned();
     assert!(load_goes_on(&mut app));
 }
+
+/// A session with a server whose `uname -s` says `uname`; `release`: what the
+/// worker brings of it.
+fn server(name: &str, uname: &str, release: Option<&str>) -> crate::session::RemoteSession {
+    use crate::remote::{ScpMode, SshTarget, parse_uname};
+    let target = SshTarget {
+        host: "192.0.2.7".into(),
+        port: None,
+        control_path: "/tmp/none".into(),
+    };
+    let cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+    let s = crate::session::RemoteSession::new(
+        name.into(),
+        target,
+        parse_uname(uname),
+        ScpMode::Sftp,
+        cmd,
+    );
+    s.note_system(uname);
+    if let Some(text) = release {
+        let out = [b"/home/me\0os-release\0", text.as_bytes(), b"\0"].concat();
+        s.keep_server_home(crate::server_home::parse(&out));
+    }
+    s
+}
+
+#[test]
+fn a_server_is_named_as_in_its_path_line_with_its_own_system() {
+    let named = |name: &str, uname: &str, release| {
+        let h = Host::of_server(&server(name, uname, release)).unwrap();
+        (h.os, h.name, h.icon)
+    };
+    let icon = crate::icons::os_icon;
+    let ubuntu = "NAME=\"Ubuntu\"\nID=ubuntu\n";
+    for (uname, release, os, picture) in [
+        ("Linux", None, "Linux", "linux"),
+        ("Linux", Some(ubuntu), "Ubuntu", "ubuntu"),
+        ("Linux", Some(""), "Linux", "linux"),
+        ("Darwin", None, "macOS", "macos"),
+        ("FreeBSD\n", None, "FreeBSD", "freebsd"),
+        ("MINGW64_NT-10.0-22631", None, "Windows", "windows"),
+    ] {
+        let want = (os.to_string(), "web".to_string(), icon(picture));
+        assert_eq!(named("web", uname, release), want, "{uname} {release:?}");
+    }
+    assert_eq!(named("web", "SunOS", None).0, "SunOS");
+    assert_eq!(named("web", "", None).0, "Unix");
+    // an alias stays whole: `path` shows it so
+    assert_eq!(named("web.example.com", "Linux", None).1, "web.example.com");
+    // another computer's words: no escapes, no line without an end
+    let long = format!("NAME=\"\x1b[31m{}\"\n", "한".repeat(200));
+    let (os, ..) = named("a\x1b[2Jb", "Linux", Some(&long));
+    assert!(!os.contains('\x1b') && os.width() <= NAME_MAX, "{os:?}");
+    assert_eq!(named("a\x1b[2Jb", "Linux", None).1, "a?[2Jb");
+}
+
+#[test]
+fn a_name_on_the_colour_of_a_system_can_be_read() {
+    use crate::compare_view::contrast;
+    use crate::theme::{RemoteOsThemeKey as Os, to_256};
+    let colors = ServerColors::default();
+    let all = [Os::Linux, Os::Windows, Os::MacOs, Os::Bsd, Os::Other];
+    let mut seen = Vec::new();
+    for os in all {
+        let (text, back) = colors.of(os).unwrap();
+        for (text, back) in [(text, back), (to_256(text), to_256(back))] {
+            let ratio = contrast(text, back).unwrap();
+            assert!(ratio >= 4.5, "{os:?} {back:?}: {ratio}");
+            assert!(!seen.contains(&back), "{os:?}: as another one's");
+            seen.push(back);
+        }
+        assert_eq!(ServerColors::all(None).of(os), None);
+    }
+}
