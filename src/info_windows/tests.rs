@@ -522,7 +522,9 @@ fn an_answer_that_is_whole_does_not_wait_for_the_end_of_the_session() {
         };
         assert_eq!(value(&info, "User"), "demo");
         child.wait_killed();
-        begun.elapsed() < Duration::from_secs(1)
+        let quick = begun.elapsed() < Duration::from_secs(1);
+        assert!(child.reaped(), "a killed ssh is left as a zombie");
+        quick
     });
     assert!(quick);
 }

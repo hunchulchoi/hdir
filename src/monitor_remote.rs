@@ -703,7 +703,9 @@ pub(crate) fn collect_to(
             break (code, READ_GRACE);
         }
         if whole() {
+            // (the last line is printed by a script that got to its end)
             stream.handle.kill();
+            let _ = stream.handle.wait_for(READ_GRACE);
             // (a shared connection holds the pipes until the session ends)
             break (Some(0), Duration::ZERO);
         }
