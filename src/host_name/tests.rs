@@ -247,6 +247,51 @@ fn host_badge_shows_os_icon_when_icons_on_and_is_byte_identical_when_off() {
 }
 
 #[test]
+fn narrowing_column_by_column_keeps_every_key_label_with_icons_on_and_off() {
+    let k = english();
+    let h = mac();
+    let p = panel(None);
+    let theme = mdir();
+    let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
+    for icons in [false, true] {
+        let mut saw_long = false;
+        let mut saw_short = false;
+        let mut saw_none = false;
+        let mut saw_short_icon = false;
+        for w in (50usize..=100).rev() {
+            let (badge, _) = cells_with_icons(Some(&h), |_| 0, w, &k, icons);
+            match badge.as_deref() {
+                Some(s) if s.contains("macOS") && s.contains("macbook") => {
+                    saw_long = true;
+                    assert_eq!(s.contains('\u{f179}'), icons, "w={w}: {s:?}");
+                }
+                Some(s) if s.contains('\u{f179}') && s.contains("macbook") => {
+                    assert!(icons, "w={w}: icon should not appear when icons=false");
+                    saw_short_icon = true;
+                }
+                Some(" macbook ") => saw_short = true,
+                None => saw_none = true,
+                other => panic!("unexpected badge at w={w} icons={icons}: {other:?}"),
+            }
+            // Rendered screen at widths where all key labels fit on their own (>= 64)
+            if w >= 64 {
+                let b = screen_with_icons(&p, Some(&h), &theme, w as u16, icons);
+                let top = row(&b, 0);
+                assert_eq!(top.width(), w, "w={w} icons={icons}: {top}");
+                for (key, label) in &bar[1..9] {
+                    assert!(
+                        top.contains(&format!("{key}{label}")),
+                        "w={w} icons={icons} missing {key}{label}: {top}"
+                    );
+                }
+            }
+        }
+        assert!(saw_long && saw_short && saw_none, "icons={icons}");
+        assert_eq!(saw_short_icon, icons);
+    }
+}
+
+#[test]
 fn the_owner_follows_the_permissions() {
     let theme = mdir();
     let b = screen(&panel(Some("choi")), None, &theme, 80);

@@ -142,6 +142,7 @@ pub struct Top<'a> {
 /// text of the name's, and the form of the load's. The first of the list that
 /// leaves the keys all they show: the load rather than the OS, and the OS
 /// again where there is room for it but not for a load.
+#[cfg(test)]
 pub fn cells(
     host: Option<&Host>,
     load: impl Fn(Form) -> usize,
