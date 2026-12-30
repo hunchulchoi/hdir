@@ -92,7 +92,10 @@ fn every_command_logs_in_on_its_own() {
         .to_string();
     assert!(dir.starts_with('/') && !dir.contains('\n'));
     let _cleanup = RemoteDir(Arc::clone(&cmd), target.clone(), dir.clone());
-    let (entries, _) = s.list(std::path::Path::new(&dir), true).expect("list");
+    let entries = s
+        .list(std::path::Path::new(&dir), true)
+        .expect("list")
+        .entries;
     assert_eq!(entries.len(), 1, "only .. in a fresh folder");
 
     let local = tempfile::tempdir().unwrap();

@@ -70,7 +70,9 @@ fn controlmaster_connect_list_and_exit() {
         est.session.os, est.session.scp_mode
     );
 
-    let (entries, skipped) = est
+    let hdir::panel::Listed {
+        entries, skipped, ..
+    } = est
         .session
         .list(&est.start, true)
         .expect("list /tmp over ssh");
@@ -177,7 +179,9 @@ fn lists_real_remote_files_with_odd_names() {
     );
     assert_eq!(remote(&cmd, &target, script.as_bytes()).code, Some(0));
 
-    let (entries, skipped) = est
+    let hdir::panel::Listed {
+        entries, skipped, ..
+    } = est
         .session
         .list(std::path::Path::new(&dir), true)
         .expect("list temp dir");

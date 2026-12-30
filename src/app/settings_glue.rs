@@ -544,6 +544,26 @@ impl App {
         crate::i18n::set_lang(self.settings.lang.unwrap_or(self.base_lang));
     }
 
+    /// Compute `self.truecolor` from `(in_window, settings.color, env_truecolor)`
+    /// in one place and propagate it to any open viewer (`viewer`, `viewer_back`).
+    pub(super) fn sync_truecolor(&mut self) {
+        self.truecolor = if self.in_window {
+            true
+        } else {
+            match self.settings.color {
+                config::ColorMode::Auto => self.env_truecolor,
+                config::ColorMode::Truecolor => true,
+                config::ColorMode::Color256 => false,
+            }
+        };
+        if let Some(v) = self.viewer.as_mut() {
+            v.truecolor = self.truecolor;
+        }
+        if let Some(back) = self.viewer_back.as_mut() {
+            back.viewer.truecolor = self.truecolor;
+        }
+    }
+
     pub(super) fn apply_theme(&mut self) {
         let base = self.settings.theme_for(self.mode);
         self.theme = if self.truecolor {

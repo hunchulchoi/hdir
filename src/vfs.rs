@@ -125,14 +125,18 @@ mod tests {
         std::fs::write(t.path().join("a.txt"), "x").unwrap();
         std::fs::create_dir(t.path().join("sub")).unwrap();
         std::fs::write(t.path().join(".h"), "x").unwrap();
-        let (got, skipped) = LocalVfs.list(t.path(), false).unwrap();
-        let (want, _) = crate::panel::read_listing(t.path(), false).unwrap();
+        let crate::panel::Listed {
+            entries: got,
+            skipped,
+            ..
+        } = LocalVfs.list(t.path(), false).unwrap();
+        let want = crate::panel::read_listing(t.path(), false).unwrap().entries;
         let names =
             |v: &[crate::panel::Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&got), names(&want));
         assert_eq!(names(&got), vec!["..", "sub", "a.txt"]);
         assert_eq!(skipped, 0);
-        let (hidden, _) = LocalVfs.list(t.path(), true).unwrap();
+        let hidden = LocalVfs.list(t.path(), true).unwrap().entries;
         assert!(hidden.iter().any(|e| e.name == ".h"));
     }
 

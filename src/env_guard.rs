@@ -3,6 +3,7 @@
 //! No IO lives here: only filename/path classification (used by preview,
 //! viewer, and the upcoming `.env` tool window) and pure safety checks.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 /// Suffixes that mark a non-secret template/schema file rather than a live
@@ -30,6 +31,16 @@ fn is_template_token(tok: &str) -> bool {
 pub fn is_env_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env" || lower == ".envrc" || lower.starts_with(".env.") || lower.ends_with(".env")
+}
+
+/// Whether the `.env` tool window lists `name` of the folder `dir`: a file of
+/// that kind, or a link to one (a folder named `.env` is a Python
+/// environment), and not the half written file of a save.
+pub fn is_env_file(dir: &Path, name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    is_env_filename(&text)
+        && !text.starts_with(".hdir-tmp-")
+        && std::fs::metadata(crate::platform::join_exact(dir, name)).is_ok_and(|m| m.is_file())
 }
 
 pub fn is_secret_env_name(name: &str) -> bool {

@@ -121,7 +121,7 @@ impl Vfs for ArchiveVfs {
         };
         let index = self.session.index()?;
         match list_entries(&index, &inner, show_hidden) {
-            Some(rows) => Ok((rows, 0)),
+            Some(rows) => Ok(crate::panel::Listed::new(rows, 0)),
             None => Err(crate::tr!(
                 "압축 파일에 없는 폴더: {}",
                 "No such folder in the archive: {}",
@@ -2751,11 +2751,15 @@ mod tests {
         zip_with(&p, &sample());
         let s = Arc::new(ArchiveSession::new(p.clone(), Kind::Zip));
         let vfs = ArchiveVfs { session: s.clone() };
-        let (root, skipped) = vfs.list(&p, true).unwrap();
+        let crate::panel::Listed {
+            entries: root,
+            skipped,
+            ..
+        } = vfs.list(&p, true).unwrap();
         assert_eq!(skipped, 0);
         let names: Vec<_> = root.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "docs", "top 파일.txt"]);
-        let (sub, _) = vfs.list(&p.join("docs").join("sub"), true).unwrap();
+        let sub = vfs.list(&p.join("docs").join("sub"), true).unwrap().entries;
         let names: Vec<_> = sub.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "deep", "한글.txt"]);
         assert!(vfs.list(&p.join("nope"), true).is_err());
