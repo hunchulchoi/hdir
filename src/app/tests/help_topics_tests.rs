@@ -235,7 +235,8 @@ fn no_match_here_says_that_the_other_set_has_some() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = fixture();
         help(&mut app);
-        type_text(&mut app, "\\ x a");
+        // (sorting by name is a line of the leader's menu only)
+        type_text(&mut app, "\\ s n");
         let text = draw_text(&mut app, 120, 40);
         assert_eq!(page(&app).match_count(), Some(0));
         assert!(text.contains("일치하는 항목 없음"), "{text}");

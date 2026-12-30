@@ -725,6 +725,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
     use Action as A;
     Some(match a {
         A::FindFiles => ("찾기", "Find"),
+        A::LeaveServer => ("서버에서 나오기", "Leave the server"),
         A::FindComputer => ("전체 찾기", "Find all"),
         A::Filter => ("필터", "Filter"),
         A::FileJump => ("파일 점프", "Jump to file"),
@@ -1027,6 +1028,8 @@ fn panel_menu() -> Group {
                     "오른쪽 패널에 연결",
                     "Connect right panel",
                 ),
+                // as `x` leaves the trash, the viewer and the search
+                act('x', A::LeaveServer),
             ],
         ),
     ])
@@ -2646,6 +2649,7 @@ mod tests {
             sub("R"),
             act("Rl", A::ConnectLeft),
             act("Rr", A::ConnectRight),
+            act("Rx", A::LeaveServer),
         ];
         assert_eq!(entries(&panel()), want);
         // how each looks: `ko|en` (`-`: the command's own name), `F` for an
@@ -2772,6 +2776,7 @@ mod tests {
             "R 원격|Remote > 원격|Remote",
             "Rl 왼쪽 패널에 연결|Connect left panel",
             "Rr 오른쪽 패널에 연결|Connect right panel",
+            "Rx 서버에서 나오기|Leave the server",
         ];
         assert_eq!(looks(&panel()), looks_want);
         // the text of those that go by the command's own name
@@ -3382,7 +3387,7 @@ mod tests {
 
     #[test]
     fn removing_the_last_entry_of_a_group_removes_the_group() {
-        let c = cfg("[keys.leader.R]\nl = \"none\"\nr = \"none\"\n");
+        let c = cfg("[keys.leader.R]\nl = \"none\"\nr = \"none\"\nx = \"none\"\n");
         let (l, _) = build(&c);
         assert_eq!(l.panel.get('R'), None);
     }

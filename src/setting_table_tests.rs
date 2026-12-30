@@ -148,7 +148,7 @@ fn no_setting_is_missing_from_the_window() {
         ),
     ];
     let mut want: Vec<String> = fields!(Config: theme keys assoc preview programs servers
-        lang icons clipboard ide terminal confirm_quit job_window server_config
+        lang icons color clipboard ide terminal confirm_quit job_window server_config
         panel_follows_shell panel_shell panel_shell_lines auto_refresh
         auto_refresh_network auto_refresh_network_seconds mouse splash
         hangul_notice log_colors mask_env image_preview restore failure_log
@@ -170,12 +170,13 @@ fn no_setting_is_missing_from_the_window() {
 
 #[test]
 fn a_value_written_another_way_is_shown_as_what_it_means() {
-    let file = "lang = \" KO \"\nclipboard = \"\"\n[ui]\nshow_load = \"cat\"\n\
+    let file = "lang = \" KO \"\nclipboard = \"\"\ncolor = 256\n[ui]\nshow_load = \"cat\"\n\
                 [services]\nscope = \"User\"\n";
     let report = Report::of(file, Vec::new()).unwrap();
     for (key, value) in [
         (Key::top("lang"), "ko"),
         (Key::top("clipboard"), "auto"),
+        (Key::top("color"), "256"),
         (Key::of("ui", "show_load"), "spinner"),
         (Key::of("services", "scope"), "user"),
     ] {
@@ -183,6 +184,20 @@ fn a_value_written_another_way_is_shown_as_what_it_means() {
         assert_eq!(state.value, Some(text(value)), "{key}");
         assert!(matches!(state.from, Origin::File(_)), "{key}");
     }
+    let tc = Report::of("color = \" TRUECOLOR \"\n", Vec::new()).unwrap();
+    let state = tc.state(Key::top("color")).unwrap();
+    assert_eq!(state.value, Some(text("truecolor")));
+    assert!(matches!(state.from, Origin::File(_)));
+
+    let empty_color = Report::of("color = \"\"\n", Vec::new()).unwrap();
+    let state = empty_color.state(Key::top("color")).unwrap();
+    assert_eq!(state.value, Some(text("auto")));
+    assert!(matches!(state.from, Origin::File(_)));
+
+    let bad_color = Report::of("color = \"16\"\n", Vec::new()).unwrap();
+    let state = bad_color.state(Key::top("color")).unwrap();
+    assert_eq!(state.value, Some(text("auto")));
+    assert!(matches!(state.from, Origin::Wrong(1, _)));
 }
 
 #[test]

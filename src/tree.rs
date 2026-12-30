@@ -1582,7 +1582,7 @@ pub fn read_server_subdirs(
     hidden: bool,
 ) -> Result<Vec<Sub>, String> {
     use crate::panel::EntryKind;
-    let (entries, _) = session.list(dir, hidden)?;
+    let entries = session.list(dir, hidden)?.entries;
     let mut out: Vec<Sub> = entries
         .into_iter()
         .filter_map(|e| {

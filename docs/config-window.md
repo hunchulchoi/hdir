@@ -35,6 +35,7 @@
 | `lang` | **`"auto"`** `"ko"` `"en"` |
 | `theme.classic`, `theme.dev` | **`"mdir"`**, 내장 테마와 `themes/`의 테마 이름 |
 | `icons` | **`"auto"`** `"nerd"` `"none"` |
+| `color` | **`"auto"`** `"truecolor"` `"256"` |
 | `clipboard` | **`"auto"`** `"osc52"` `"off"` |
 | `image_preview` | **`true`** `"blocks"` `false` |
 | `restore` | **`"gui"`** `true` `false` |

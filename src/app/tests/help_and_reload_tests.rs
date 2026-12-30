@@ -180,6 +180,31 @@ fn help_is_generated_from_the_current_keymap() {
 }
 
 #[test]
+fn the_help_finds_the_theme_and_every_row_that_only_the_menu_has() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(1));
+    type_text(&mut app, "테마");
+    let shown = app.screen.as_ref().unwrap().shown().join("\n");
+    assert!(shown.contains("[단축키 없는 명령]"), "{shown}");
+    assert!(shown.contains("테마 선택 (메뉴에서)"), "{shown}");
+    let all = page_text(&app);
+    for name in crate::screen::menu_only() {
+        assert!(all.contains(&format!("{name} (메뉴에서)")), "{name}: {all}");
+    }
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    app.open_main_menu();
+    let rows = &app.menu.as_ref().unwrap().menu.items;
+    let own: Vec<&str> = (rows.iter().enumerate())
+        // (the job list is an action, never dim)
+        .filter(|(i, _)| *i != menu_glue::MENU_JOBS)
+        .filter(|(i, _)| menu_glue::main_menu_action_for_tests(*i).is_none())
+        .map(|(_, r)| r.as_str())
+        .collect();
+    assert_eq!(own, crate::screen::menu_only());
+}
+
+#[test]
 fn key_settings_view_shows_path_and_bindings() {
     let cfg = config_with("[keys.bind]\ncopy = [\"c\"]\n");
     let (_t, mut app) = fixture();

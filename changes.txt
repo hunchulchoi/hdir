@@ -1,0 +1,19 @@
+# What is new in each version, as hdir shows it in the window about a new
+# version and after an update. hdir has this file inside; a release puts it
+# beside latest.txt on the Pages site, where an older hdir reads it.
+#
+# The newest version first. Each change is one line that starts with "ko: " and
+# the same one in English with "en: ". Only what a user notices, short.
+# (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
+
+## 0.1.61
+ko: 새 버전 안내 창에 바뀐 내용이 나옵니다. 업데이트한 뒤 처음 켰을 때도 한 번 보여 줍니다.
+en: The window about a new version lists what is new. It is shown once more after the update.
+ko: Homebrew: 애플 실리콘(macOS 15 이상)은 미리 만든 파일을 받아 몇 초 만에 설치합니다.
+en: Homebrew: on Apple silicon (macOS 15 or later) a ready-made file is installed in seconds.
+
+## 0.1.60
+ko: Windows: 네트워크 드라이브에서 영구 삭제(Shift+F8)가 빨라졌습니다.
+en: Windows: deleting for good (Shift+F8) on a network drive is faster.
+ko: 폴더를 지우는 동안 진행이 보이고, Esc를 누르면 폴더 안에서도 바로 멈춥니다.
+en: Deleting a folder shows its progress, and Esc stops it inside the folder too.

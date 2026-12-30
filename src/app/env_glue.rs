@@ -35,6 +35,16 @@ impl App {
         self.env.as_ref().is_some_and(EnvPane::busy) || !self.env_orphans.is_empty()
     }
 
+    /// The folder was said to have no such file: read it again, for the next
+    /// press. One may have come by another program, and a folder on a network
+    /// is not watched.
+    pub(super) fn look_for_env_file(&mut self) {
+        let panel = self.active_panel();
+        if panel.env_file == Some(false) && panel.loading.is_none() {
+            self.reload_panel_quiet(self.active);
+        }
+    }
+
     /// Open the `.env` window beside the files for the active local folder,
     /// focus it, or close it.
     pub(super) fn toggle_env(&mut self) {
@@ -43,6 +53,7 @@ impl App {
         }
         if let Some(why) = self.why_not(Context::Panel, Action::Env) {
             self.status = Some(why);
+            self.look_for_env_file();
             return;
         }
         let dir = self.active_panel().cwd.clone();

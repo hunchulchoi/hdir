@@ -5,7 +5,7 @@
 
 use toml::Value::{self, Boolean as Bool};
 
-use crate::config::{ImagePreview, KeyboardMode, Settings, ThirdColumn};
+use crate::config::{ColorMode, ImagePreview, KeyboardMode, Settings, ThirdColumn};
 use crate::i18n::{Lang, t};
 use crate::icons::IconMode;
 use crate::keymap::Keymap;
@@ -209,6 +209,37 @@ pub const GROUPS: &[Group] = &[
                     IconMode::Auto => text("auto"),
                     IconMode::Nerd => text("nerd"),
                     IconMode::None => text("none"),
+                },
+            },
+            Row {
+                key: Key::top("color"),
+                name: ("터미널 색", "Terminal colours"),
+                about: (
+                    "터미널의 색 수. hdir-gui에서는 늘 24비트로 그립니다",
+                    "Terminal colour depth. In hdir-gui it is always 24-bit",
+                ),
+                kind: Kind::Choice(&[
+                    Choice {
+                        value: V::Str("auto"),
+                        ko: "자동 (COLORTERM)",
+                        en: "auto (COLORTERM)",
+                    },
+                    Choice {
+                        value: V::Str("truecolor"),
+                        ko: "트루컬러 (24비트)",
+                        en: "truecolor (24-bit)",
+                    },
+                    Choice {
+                        value: V::Str("256"),
+                        ko: "256색",
+                        en: "256 colours",
+                    },
+                ]),
+                when: When::Now,
+                now: |s| match s.color {
+                    ColorMode::Auto => text("auto"),
+                    ColorMode::Truecolor => text("truecolor"),
+                    ColorMode::Color256 => text("256"),
                 },
             },
             Row {
