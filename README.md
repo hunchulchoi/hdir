@@ -546,6 +546,8 @@ An old letter that is free now, such as `\ c` or `\ t`, says in the status line 
 | 글자 | 검색 |
 | Esc | 검색어 지우기, 없으면 닫기. F1과 표에서의 Enter도 닫기 |
 
+`단축키 없는 명령` 주제에는 키가 따로 없는 명령(Docker, Git, 설정, 권한 변경 등)과 여는 방법(`\ F` 같은 리더 키 경로, 없으면 명령 팔레트)이 나옵니다. 테마 선택처럼 F9 메뉴에만 있는 것도 여기 있습니다. `[keys.bind]`로 키를 주면 그 명령은 패널 표로 옮겨 갑니다.
+
 마우스로는 주제와 탭을 누르고 휠로 넘깁니다. 상자 안이 60칸보다 좁으면 목록 없이 표만 나오고 화살표는 표에서 움직입니다. 리더 키를 껐으면 탭이 없습니다.
 
 내용은 테두리를 두른 표이며, 구역마다 이름이 테두리에 적히고 키와 뜻이 각자의 칸에 놓입니다. 넓은 상자에는 두세 쌍이 나란히 놓이고, 긴 글은 칸 안에서 다음 줄로 이어지며, 상자 안쪽이 30칸보다 좁으면 표 없이 목록으로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 키와 뜻에서 대소문자 구분 없이 찾아(키 이름 `ctrl+g`·`F7`, 한글도 됨) 맞은 항목만 남긴 표를 다시 짜고, 맞은 글자는 색으로, 맞은 개수는 탭마다 표시합니다. 목록에는 맞은 것이 있는 주제만 남고, 커서는 처음 맞은 항목에 놓입니다. 지금 탭에 맞은 것이 없으면 다른 탭에 몇 개 있는지 알려 줍니다. 구역 이름이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지웁니다. 한 화면에 다 들어가지 않으면 아래 테두리에 `38/292`처럼 보이는 마지막 줄 / 전체 줄 수가 나옵니다. 도움말 안에서 `F2` 또는 `Ctrl+R`을 누르면 내장 마크다운 뷰어로 번들 `README.md`를 바로 읽을 수 있고(오프라인 가능, 읽기 전용. 뷰어에서 열었으면 닫을 때 보던 파일로 돌아감), `F3` 또는 `Ctrl+O`를 누르면 기본 브라우저로 GitHub README 페이지를 엽니다(`hdir-gui`에서는 위 테두리의 `[F2 README]`·`[F3 웹]` 배지를 마우스로 눌러도 됩니다). F키가 안 되는 터미널에서는 패널에서 `\ z ?`를 누르면 내장 README가 열립니다. 키 설정 보기도 같은 표를 검색 없이 전체 화면으로 보여 줍니다.
@@ -561,6 +563,8 @@ The help box (F1, in the viewer too) has a list of topics on the left and the ta
 | PageUp/PageDown | Turn the table, from the list too |
 | Letters | Search |
 | Esc | Clear the search, or close the box when there is none. F1, and Enter in the table, close it too |
+
+The topic `Commands without a key` has the commands no key is bound to (Docker, Git, settings, permissions and more) and the way to each: the path of the leader key, such as `\ F`, or the command palette. What only the F9 menu has, such as choosing a theme, is there too. A command you give a key in `[keys.bind]` moves to the tables of the panel.
 
 A mouse press picks a topic or the other tab, the wheel turns the list or the table. A box with less than 60 columns inside has no list, and the arrows move in the table. Without a leader key there are no tabs.
 
