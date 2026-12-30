@@ -145,7 +145,8 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
     let mut home = ServerHome::default();
     let mut themes: Vec<ThemeFile> = Vec::new();
     let mut config = None;
-    let mut themes_missing = false;
+    // why not all of the themes could be read
+    let mut themes_cut = None;
     // what was asked for beside the themes, each once ("hdir" is the folder)
     let mut asked = vec![
         "hdir",
@@ -179,9 +180,10 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
             "config.toml" => table(&text).map(|t| config = Some(t)),
             _ => Ok(()),
         });
-        if let Err(why) = used {
-            themes_missing |= name == "themes";
-            home.notes.push(note(&name, &why));
+        match used {
+            Err(why) if name == "themes" => themes_cut = Some(why),
+            Err(why) => home.notes.push(note(&name, &why)),
+            Ok(()) => {}
         }
     }
     if let Some(config) = config {
@@ -196,7 +198,9 @@ fn gather(at: &str, windows: bool, files: impl Iterator<Item = (String, Read)>) 
             // a built-in one takes its place
             if let Some(why) = theme_file_failed(&themes, name) {
                 home.notes.push(why);
-            } else if found.is_none() && !themes_missing {
+            } else if let Some(why) = &themes_cut {
+                home.notes.push(note("themes", why));
+            } else if found.is_none() {
                 let why = crate::tr!("테마 {name} 없음", "no theme {name}");
                 home.notes.push(note("config.toml", &why));
             }

@@ -2,6 +2,7 @@
 //! Windows hdir keeps them in the roaming application data of the login.
 
 use super::{FILE_CAP, OUTPUT_CAP, Read, ServerHome, THEME_FILES, gather, table};
+use crate::config::Mode;
 use crate::session::RemoteSession;
 use crate::sftp::{Sftp, SftpError};
 use crate::sftp_panel::{NotRead, open_file, within};
@@ -85,9 +86,10 @@ fn theme_files(
     let config = config
         .and_then(|(_, read)| std::str::from_utf8(read.as_ref().ok()?).ok())
         .and_then(|text| table(text).ok());
-    let Some(named) = config.as_ref().and_then(|c| c.get("theme")?.as_table()) else {
+    let Some(theme) = config.as_ref().and_then(|c| c.get("theme")?.as_table()) else {
         return Ok(());
     };
+    let named = [Mode::Classic, Mode::Dev].map(|mode| theme.get(mode.key())?.as_str());
     let themes = [dir, b"/themes"].concat();
     let mut names: Vec<Vec<u8>> = match sftp.read_dir(&themes, NAMES, late) {
         Ok((list, _)) => list.into_iter().map(|e| e.name).collect(),
@@ -105,9 +107,7 @@ fn theme_files(
     // files called as the themes that are named first
     let wanted = |n: &[u8]| {
         let stem = &n[..n.len() - b".toml".len()];
-        named
-            .values()
-            .any(|v| v.as_str().is_some_and(|v| v.as_bytes() == stem))
+        named.iter().flatten().any(|name| name.as_bytes() == stem)
     };
     names.sort_by_key(|n| (!wanted(n), n.ends_with(b".json"), n.clone()));
     let size = |read: &Read| read.as_ref().map_or(0, Vec::len);
@@ -147,7 +147,6 @@ fn one(sftp: &Sftp, at: &[u8], late: &AtomicBool) -> Result<Option<Read>, SftpEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Mode;
     use crate::sftp_fake::{FakeFs, Node};
     use crate::testutil::{FakeCmd, ok, sftp_session};
 
@@ -309,13 +308,20 @@ mod tests {
     /// A slow line loses the themes, not the favorites that were read before.
     #[test]
     fn what_was_read_before_the_time_was_up_is_kept() {
+        for (silent, told) in [("mine", true), ("a", false)] {
+            kept_before(silent, told);
+        }
+    }
+
+    /// The server goes silent on a theme file; `told`: a theme is lost by it.
+    fn kept_before(silent: &str, told: bool) {
         let fs = windows(&[
             ("config.toml", "[theme]\nclassic = \"mine\"\n"),
             ("favorites.toml", "paths = ['C:\\a']\n"),
             ("themes/a.toml", "base = \"dark\"\n"),
             ("themes/mine.toml", "base = \"dark\"\n"),
         ]);
-        let stuck = format!("{AT}/themes/mine.toml");
+        let stuck = format!("{AT}/themes/{silent}.toml");
         fs.tree.lock().unwrap().silent = Some(stuck.clone());
         let session = sftp_session(FakeCmd::new(|_| ok("")), &fs);
         let late = AtomicBool::new(false);
@@ -336,10 +342,12 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(40));
         let home = gather("/C:/Users/me", true, found.unwrap().into_iter());
         assert_eq!(home.favorites.len(), 1);
-        assert_eq!(home.notes.len(), 1, "{:?}", home.notes);
-        assert!(home.notes[0].contains("themes"), "{:?}", home.notes);
+        assert_eq!(home.notes.len(), usize::from(told), "{:?}", home.notes);
+        assert!(home.notes.iter().all(|note| note.contains("themes")));
+        assert_eq!(home.theme(Mode::Classic).is_none(), told);
+        // the theme that is named is asked for first
         let log = &fs.tree.lock().unwrap().log;
-        assert!(log.iter().all(|(_, at)| !at.ends_with("/a.toml")));
+        assert_eq!(told, log.iter().all(|(_, at)| !at.ends_with("/a.toml")));
     }
 
     #[test]

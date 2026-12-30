@@ -2320,6 +2320,10 @@ mod tests {
     #[cfg(windows)]
     fn a_windows_server_is_looked_at_where_hdir_on_windows_keeps_its_files() {
         let home = dirs::home_dir().unwrap();
+        // (it may have been moved on this computer)
+        if !dirs::config_dir().unwrap().starts_with(&home) {
+            return;
+        }
         assert_eq!(
             default_config_dir().unwrap(),
             home.join(WINDOWS_CONFIG_BELOW_HOME.replace('/', "\\"))
