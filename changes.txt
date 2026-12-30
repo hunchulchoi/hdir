@@ -9,6 +9,14 @@
 ## 0.1.61
 ko: 새 버전 안내 창에 바뀐 내용이 나옵니다. 업데이트한 뒤 처음 켰을 때도 한 번 보여 줍니다.
 en: The window about a new version lists what is new. It is shown once more after the update.
+ko: 서버 패널에서 나오기: \ R x, F9 메뉴나 파일 메뉴(|), 또는 명령줄에서 exit.
+en: Leaving a server panel: \ R x, the F9 or the file menu (|), or exit on the command line.
+ko: .env 관리는 .env 파일이 있는 폴더에서만 열립니다. 없으면 메뉴에 흐리게 나옵니다.
+en: The .env window opens only in a folder with a .env file. Elsewhere it is dim in the menu.
+ko: 도움말(F1)에 단축키 없는 명령과 여는 방법도 나옵니다 (테마 선택, Docker, Git, 설정 등).
+en: The help (F1) also lists the commands without a key and how to open them (theme, Docker, Git, settings).
+ko: 설정 color: SSH로 접속한 곳에서 색이 줄어들면 "truecolor"로 정할 수 있습니다.
+en: The setting color: "truecolor" keeps all colours where SSH does not pass them on.
 ko: Homebrew: 애플 실리콘(macOS 15 이상)은 미리 만든 파일을 받아 몇 초 만에 설치합니다.
 en: Homebrew: on Apple silicon (macOS 15 or later) a ready-made file is installed in seconds.
 
