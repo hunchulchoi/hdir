@@ -106,15 +106,17 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
         .collect();
     cores.sort_unstable();
     if !cores.is_empty() {
-        let mean = |of: fn(&((u64, u64), u64, u64)) -> u64| {
-            (cores.iter().map(|c| u128::from(of(c))).sum::<u128>() / cores.len() as u128) as u64
+        let all: Vec<(u64, u64)> = cores.iter().map(|c| (c.1, c.2)).collect();
+        let mean = |of: fn(&(u64, u64)) -> u64| {
+            (all.iter().map(|c| u128::from(of(c))).sum::<u128>() / all.len() as u128) as u64
         };
         let times = |idle: u64, total: u64| CpuTimes {
             busy: total.saturating_sub(idle),
             total,
         };
-        raw.cpu.push(times(mean(|c| c.1), mean(|c| c.2)));
-        raw.cpu.extend(cores.iter().map(|c| times(c.1, c.2)));
+        raw.cpu.push(times(mean(|c| c.0), mean(|c| c.1)));
+        raw.cpu
+            .extend(all.iter().map(|&(idle, total)| times(idle, total)));
     }
     if let Some((total, free)) = rows("mem")
         .first()
