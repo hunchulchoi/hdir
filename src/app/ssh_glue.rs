@@ -568,22 +568,23 @@ impl App {
             && session.server_home().is_none()
     }
 
-    /// Theme used to draw panel `idx`:
+    /// Theme used to draw any panel or tool window belonging to `session`:
     /// 1. per-server theme chosen by the user (`[[servers]]`),
     /// 2. the server's own theme (`server_home`),
     /// 3. precomputed per-OS remote default theme (once `server_home` is not reading),
     /// 4. this computer's current mode theme.
-    pub fn panel_theme(&self, idx: usize) -> Theme {
-        let t = match (self.chosen_theme(idx), self.theme_of_server(idx)) {
+    pub fn theme_for_session(&self, session: &RemoteSession) -> Theme {
+        let chosen = self.chosen_theme_for_session(session);
+        let theirs = (chosen.is_none() && self.settings.server_config)
+            .then(|| session.server_home()?.theme(self.mode))
+            .flatten();
+        let t = match (chosen, theirs) {
             (Some(name), _) if name == self.settings.config.theme.name_for(self.mode) => {
                 return self.theme.clone();
             }
             (Some(name), _) => theme::resolve(&name, &self.settings.user_themes).0,
             (None, Some(theirs)) => theirs.clone(),
             (None, None) => {
-                let Some(session) = self.panels[idx].location.session() else {
-                    return self.theme.clone();
-                };
                 if self.awaiting_server_home(session) {
                     return self.theme.clone();
                 }
@@ -596,6 +597,69 @@ impl App {
         if self.truecolor { t } else { t.to_256() }
     }
 
+    /// Theme used to draw panel `idx`.
+    pub fn panel_theme(&self, idx: usize) -> Theme {
+        match self.panels[idx].location.session() {
+            Some(session) => self.theme_for_session(session),
+            None => self.theme.clone(),
+        }
+    }
+
+    /// Theme used to draw the tool window of `kind` (HDIR-547): remote-capable
+    /// windows follow their own server's theme (never `self.active` unless the
+    /// window itself follows the active panel like unpinned Wiki); local/global
+    /// windows always keep this computer's theme.
+    pub fn tool_theme(&self, kind: crate::toolwin::Kind) -> Theme {
+        use crate::toolwin::Kind;
+        match kind {
+            Kind::Settings
+            | Kind::FailureLog
+            | Kind::Companion
+            | Kind::Plugin
+            | Kind::Git
+            | Kind::Env => self.theme.clone(),
+            Kind::Wiki => match self.wiki_displayed_session() {
+                Some(sess) => self.theme_for_session(&sess),
+                None => self.theme.clone(),
+            },
+            Kind::DiskUsage => {
+                let sess = self
+                    .du
+                    .as_ref()
+                    .and_then(|p| p.session())
+                    .or(self.tool_session.as_ref());
+                match sess {
+                    Some(s) => self.theme_for_session(s),
+                    None => self.theme.clone(),
+                }
+            }
+            Kind::Monitor | Kind::Docker | Kind::Services | Kind::Cron | Kind::Packages => {
+                match self.tool_session.as_ref() {
+                    Some(s) => self.theme_for_session(s),
+                    None => self.theme.clone(),
+                }
+            }
+        }
+    }
+
+    /// Theme used to draw `FollowLog` (`self.follow`): follows its remote
+    /// file's server theme when remote, else local.
+    pub fn follow_theme(&self) -> Theme {
+        match self.follow.as_ref().and_then(|f| f.session.as_ref()) {
+            Some(s) => self.theme_for_session(s),
+            None => self.theme.clone(),
+        }
+    }
+
+    /// Theme used for the frame and side path bar of `PanelShell`: follows its
+    /// remote server theme when remote, else local (inner PTY cells stay untouched).
+    pub fn shell_theme(&self) -> Theme {
+        match self.shell_pane.as_ref().and_then(|p| p.server.as_ref()) {
+            Some(s) => self.theme_for_session(s),
+            None => self.theme.clone(),
+        }
+    }
+
     /// The theme that came from the server of panel `idx`, where it is used:
     /// for the panel, never for what is around it.
     pub(super) fn theme_of_server(&self, idx: usize) -> Option<&Theme> {
@@ -606,6 +670,10 @@ impl App {
     /// The name of the theme the person set for the server of panel `idx`.
     pub(super) fn chosen_theme(&self, idx: usize) -> Option<String> {
         let sess = self.panels[idx].location.session()?;
+        self.chosen_theme_for_session(sess)
+    }
+
+    fn chosen_theme_for_session(&self, sess: &RemoteSession) -> Option<String> {
         let server = Server {
             name: sess.name.clone(),
             host: sess.target.host.clone(),

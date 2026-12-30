@@ -1689,12 +1689,27 @@ mod tests {
                 let sel = contrast(t.selected, t.bg).unwrap();
                 let cur = contrast(t.cursor_fg, t.cursor_bg).unwrap();
                 let err = contrast(t.error, t.bg).unwrap();
+                let err_prev = contrast(t.error, t.preview_bg).unwrap();
+                let warn_prev = contrast(t.selected, t.preview_bg).unwrap();
+                let danger = contrast(t.danger_fg, t.danger_bg).unwrap();
                 assert!(sel >= 3.0, "{os:?} tc={truecolor} selected on bg: {sel:.2}");
                 assert!(
                     cur >= 3.0,
                     "{os:?} tc={truecolor} cursor_fg on cursor_bg: {cur:.2}"
                 );
                 assert!(err >= 3.0, "{os:?} tc={truecolor} error on bg: {err:.2}");
+                assert!(
+                    err_prev >= 3.0,
+                    "{os:?} tc={truecolor} error on preview_bg: {err_prev:.2}"
+                );
+                assert!(
+                    warn_prev >= 3.0,
+                    "{os:?} tc={truecolor} warning/selected on preview_bg: {warn_prev:.2}"
+                );
+                assert!(
+                    danger >= 3.0,
+                    "{os:?} tc={truecolor} danger_fg on danger_bg: {danger:.2}"
+                );
             }
         }
     }

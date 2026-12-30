@@ -1715,12 +1715,33 @@ impl App {
         (default_label, body)
     }
 
+    /// Remote session of the wiki scope currently shown in the wiki window
+    /// (pinned page's server if pinned, else the active panel's server).
+    pub(super) fn wiki_displayed_session(&self) -> Option<Arc<RemoteSession>> {
+        if self
+            .wiki_win
+            .as_ref()
+            .and_then(|p| p.pinned.as_ref())
+            .is_some()
+            && let Some(pin_info) = self.wiki.pinned_scope.as_ref()
+        {
+            return match &pin_info.scope {
+                WikiScopeKey::Local(_) => None,
+                WikiScopeKey::Remote { .. } => match self.resolve_pinned_remote(pin_info) {
+                    PinRemoteState::Live(_, sess) => Some(sess),
+                    _ => None,
+                },
+            };
+        }
+        self.panels[self.active].location.session().cloned()
+    }
+
     pub(super) fn draw_wiki(&mut self, frame: &mut Frame, area: ratatui::layout::Rect, hint: &str) {
         self.sync_wiki_toc();
         let (scope_label, body) = self.wiki_body_state();
         let now = (self.mono)();
         let focused = self.wiki_takes_keys();
-        let theme = self.theme.clone();
+        let theme = self.tool_theme(crate::toolwin::Kind::Wiki);
         let wanted = if let Some(pane) = self.wiki_win.as_mut() {
             pane.scope_label = crate::dialog::clean(&scope_label);
             pane.draw(frame, area, &body, &theme, now, focused, hint);

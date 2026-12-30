@@ -172,6 +172,15 @@ impl App {
             return;
         }
         self.close_tool(kind);
+        if self.tool_window().is_none() {
+            self.tool_session = None;
+        }
+    }
+
+    /// The window of `kind` has just been opened for `session` (if remote).
+    pub(super) fn tool_opened_for(&mut self, kind: Kind, session: Option<Arc<RemoteSession>>) {
+        self.tool_session = session;
+        self.tool_opened(kind);
     }
 
     /// The window of `kind` has just been opened: it has the keys, in the size
@@ -741,11 +750,12 @@ impl App {
         crate::dialog::clear_place(frame, area);
         ui::cover_side(self.mode, frame.area(), self.active);
         self.render_tool(frame, area, kind, &hint);
+        let side_theme = self.tool_theme(kind);
         if !has_keys {
-            toolwin::quiet_frame(frame.buffer_mut(), area, &self.theme);
+            toolwin::quiet_frame(frame.buffer_mut(), area, &side_theme);
         }
         let name = self.tool_name(kind);
-        ui::draw_side_path(frame, self.mode, self.active, &name, "", &self.theme);
+        ui::draw_side_path(frame, self.mode, self.active, &name, "", &side_theme);
     }
 
     pub(super) fn draw_tool_window(
@@ -783,7 +793,8 @@ impl App {
             self.draw_setting_win(frame, area, hint);
             return;
         }
-        let theme = &self.theme;
+        let resolved = self.tool_theme(kind);
+        let theme = &resolved;
         match kind {
             Kind::DiskUsage => {
                 if let Some(p) = self.du.as_mut() {

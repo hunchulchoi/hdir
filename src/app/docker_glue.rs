@@ -42,8 +42,9 @@ impl App {
         if self.tool_toggles(Kind::Docker) {
             return;
         }
-        let transport: Arc<dyn Transport> = match &self.panels[self.active].location {
-            Location::Remote(session) => {
+        let session = self.panels[self.active].location.session().cloned();
+        let transport: Arc<dyn Transport> = match session.as_ref() {
+            Some(session) => {
                 let cwd = self.active_panel().cwd.clone();
                 Arc::new(RemoteTransport::new(
                     Arc::clone(session),
@@ -51,7 +52,7 @@ impl App {
                     crate::platform::remote_bytes(cwd.as_os_str()).into_owned(),
                 ))
             }
-            _ => self
+            None => self
                 .docker_local
                 .clone()
                 .unwrap_or_else(|| Arc::new(LocalTransport::system(self.settings.docker.clone()))),
@@ -62,7 +63,7 @@ impl App {
         let mut pane = DockerPane::open_counted(transport, every, &self.list_readers);
         pane.by_stack = !self.docker_flat;
         self.docker = Some(pane);
-        self.tool_opened(Kind::Docker);
+        self.tool_opened_for(Kind::Docker, session);
     }
 
     pub(super) fn handle_docker_key(&mut self, key: KeyEvent) {

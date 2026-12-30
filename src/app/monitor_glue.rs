@@ -28,9 +28,9 @@ impl App {
         }
         self.status = None;
         self.close_tools();
-        let pane = match server {
+        let pane = match server.as_ref() {
             Some(session) => MonitorPane::open_remote_counted(
-                session,
+                Arc::clone(session),
                 self.monitor_tab,
                 crate::monitor_remote::REMOTE_EVERY,
                 &self.list_readers,
@@ -38,7 +38,7 @@ impl App {
             None => MonitorPane::open(self.monitor_tab),
         };
         self.monitor = Some(pane);
-        self.tool_opened(Kind::Monitor);
+        self.tool_opened_for(Kind::Monitor, server);
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {

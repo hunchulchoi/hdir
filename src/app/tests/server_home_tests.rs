@@ -408,6 +408,110 @@ fn theme_menu_preview_updates_remote_panel_with_same_policy_and_esc_restores_bot
     assert_eq!(app.panel_theme(1).name, initial);
 }
 
+#[test]
+fn remote_tool_windows_follow_their_server_theme_and_keep_it_across_focus_and_disconnect() {
+    use crate::toolwin::Kind;
+    let (_t, mut app, fake) = env();
+    all(&fake);
+    on_server(&mut app);
+    // Panel 1 is on remote server with `[[servers]]` theme = mdir-red
+    assert_eq!(app.panel_theme(1).name, "mdir-red");
+    assert_eq!(app.panel_theme(0).name, app.theme.name);
+
+    // Open Monitor from remote panel 1
+    app.active = 1;
+    let sess = app.panels[1].location.session().unwrap().clone();
+    app.tool_opened_for(Kind::Monitor, Some(Arc::clone(&sess)));
+    assert_eq!(app.tool_theme(Kind::Monitor).name, "mdir-red");
+
+    // Moving focus to local panel 0 keeps the remote monitor's theme unchanged
+    app.active = 0;
+    assert_eq!(app.tool_theme(Kind::Monitor).name, "mdir-red");
+
+    // Even if panel 1 leaves the server (connection gone), the open window keeps its theme
+    app.panels[1].set_location(Location::Local, PathBuf::from("/tmp"));
+    assert_eq!(app.tool_theme(Kind::Monitor).name, "mdir-red");
+
+    // Local/global tool windows always keep this computer's theme even when remote panel is active
+    app.panels[1].set_location(
+        Location::Remote(Arc::clone(&sess)),
+        PathBuf::from("/home/u"),
+    );
+    app.active = 1;
+    assert_eq!(app.tool_theme(Kind::Settings).name, app.theme.name);
+    assert_eq!(app.tool_theme(Kind::FailureLog).name, app.theme.name);
+    assert_eq!(app.tool_theme(Kind::Companion).name, app.theme.name);
+    assert_eq!(app.tool_theme(Kind::Plugin).name, app.theme.name);
+
+    // FollowLog opened on a remote session follows that server's theme
+    app.follow = Some(crate::follow_view::FollowPane::open_on(
+        Some(Arc::clone(&sess)),
+        PathBuf::from("/var/log/app.log"),
+    ));
+    assert_eq!(app.follow_theme().name, "mdir-red");
+    app.active = 0;
+    assert_eq!(app.follow_theme().name, "mdir-red");
+    app.follow = None;
+    assert_eq!(app.follow_theme().name, app.theme.name);
+}
+
+#[test]
+fn remote_monitor_beside_and_fullscreen_use_remote_theme_while_chrome_stays_local() {
+    let (_t, mut app, fake) = env();
+    has(&fake, &[]);
+    app.settings.config.servers[0].theme = None;
+    on_server(&mut app);
+    app.active = 1;
+    assert_eq!(app.panel_theme(1).name, "night-owl");
+    app.toggle_monitor();
+    assert!(app.monitor.is_some());
+    assert_eq!(
+        app.tool_theme(crate::toolwin::Kind::Monitor).name,
+        "night-owl"
+    );
+
+    let night_owl = crate::theme::builtin("night-owl").unwrap();
+    let local = app.theme.clone();
+    assert_ne!(local.fkey_label_bg, night_owl.fkey_label_bg);
+    assert_ne!(local.status_bg, night_owl.status_bg);
+
+    // Beside-panel mode: monitor occupies left half (beside active panel 1)
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert!(
+        (2..58)
+            .flat_map(|x| (4..24).map(move |y| (x, y)))
+            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
+        "beside-panel remote monitor uses remote theme background"
+    );
+    assert!(
+        (0..120).all(|x| buf[(x, 0)].bg != night_owl.fkey_label_bg),
+        "F-key bar stays local in beside mode"
+    );
+    assert!(
+        (28..30).all(|y| (0..120).all(|x| buf[(x, y)].bg != night_owl.status_bg)),
+        "status bar stays local in beside mode"
+    );
+
+    // Full-screen mode: monitor covers the whole screen with the same remote theme
+    app.monitor.as_mut().unwrap().full = true;
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert!(
+        (2..58)
+            .flat_map(|x| (4..24).map(move |y| (x, y)))
+            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
+        "full-screen remote monitor left half uses remote theme background"
+    );
+    assert!(
+        (62..118)
+            .flat_map(|x| (4..24).map(move |y| (x, y)))
+            .any(|(x, y)| buf[(x, y)].bg == night_owl.preview_bg || buf[(x, y)].bg == night_owl.bg),
+        "full-screen remote monitor right half uses remote theme background"
+    );
+}
+
 /// Its colours may make text unreadable: that must end at its panel.
 #[test]
 fn the_theme_of_the_server_colours_nothing_but_its_panel() {
