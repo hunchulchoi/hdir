@@ -29,11 +29,16 @@ pub struct NetSnap {
     pub tx: u64,
 }
 
+/// In place of a CPU percentage that the system does not tell (sorted below
+/// every real one).
+pub const UNKNOWN: f32 = -1.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcSnap {
     pub pid: u32,
     pub user: String,
-    /// Percent of one core (above 100 with several busy threads).
+    /// Percent of one core (above 100 with several busy threads), or
+    /// [`UNKNOWN`].
     pub cpu: f32,
     /// Resident memory, bytes.
     pub mem: u64,
@@ -63,6 +68,7 @@ impl ProcSnap {
 pub struct Snapshot {
     /// CPU and rates need two samples: false for the first.
     pub measured: bool,
+    /// Or [`UNKNOWN`].
     pub cpu_total: f32,
     pub cpu_cores: Vec<f32>,
     /// Load average (1, 5, 15 minutes); unix only.

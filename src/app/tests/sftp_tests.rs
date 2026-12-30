@@ -797,3 +797,54 @@ fn tree_of_an_sftp_server_shows_its_drives_and_goes_into_them() {
     assert_eq!(app.active_panel().cwd, Path::new("/D:"));
     assert!(app.active_panel().entries.iter().any(|e| e.name == "data"));
 }
+
+/// HDIR-541: a Windows server has PowerShell for the monitor, and nothing for
+/// the other windows.
+#[test]
+fn windows_server_opens_the_monitor_and_no_other_window() {
+    let (_t, mut app, _) = on_sftp(0);
+    let cmd = crate::testutil::FakeStreamCmd::new();
+    let child = cmd.child();
+    let fs = FakeFs::new(
+        "/C:/Users/me",
+        &[("/C:/Users/me/a", Node::File(Vec::new()))],
+    );
+    let session = crate::testutil::sftp_session_on(cmd.clone(), &fs);
+    app.panels[0].location = Location::Remote(session);
+    app.panels[0].cwd = "/C:/Users/me".into();
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    on(&mut app, "a");
+    assert_eq!(why(&app, Action::Monitor), None);
+    for a in [Action::SystemMonitor, Action::Docker, Action::Services] {
+        assert_eq!(why(&app, a).as_deref(), Some(NO_SH), "{a:?}");
+    }
+    app.panel_action(Action::Monitor);
+    assert!(app.monitor.is_some(), "{:?}", app.status);
+    // its keys that end or go somewhere ask nothing
+    child.stdout(
+        "@@hdir:clock\n5\n@@hdir:mem\n10\t4\n@@hdir:ps\n7\t1\t2\tworker\n@@hdir:end\n".as_bytes(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (app.monitor.as_ref().unwrap().snapshot()).is_none_or(|s| s.procs.is_empty()) {
+        assert!(Instant::now() < deadline, "no sample");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut app, KeyCode::Char(']'));
+    for key in [
+        KeyCode::Char('d'),
+        KeyCode::F(8),
+        KeyCode::Enter,
+        KeyCode::Char('o'),
+    ] {
+        app.status = None;
+        press(&mut app, key);
+        let not_yet = crate::monitor_windows::not_yet_msg();
+        assert_eq!(app.status.as_deref(), Some(not_yet), "{key:?}");
+        assert!(app.dialog.is_none(), "{key:?}");
+    }
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.monitor.is_none());
+    child.wait_killed();
+}

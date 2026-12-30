@@ -356,7 +356,7 @@ fn parse_vm_stat(lines: &[&str]) -> Option<u64> {
     Some(pages_used.saturating_mul(size))
 }
 
-fn note_missing(what_ko: &str, what_en: &str) -> String {
+pub(crate) fn note_missing(what_ko: &str, what_en: &str) -> String {
     crate::tr!(
         "{what_ko}: 이 서버에서 알 수 없음",
         "{what_en}: not available on this server"
