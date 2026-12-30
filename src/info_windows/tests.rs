@@ -381,7 +381,12 @@ mod here {
 
     #[test]
     fn the_network_script_says_what_windows_tells_us_here() {
-        let info = parse_net(&answer_of(NET)).unwrap();
+        let out = answer_of(NET);
+        let info = parse_net(&out).unwrap();
+        // (a VPN may have its router in the routes only)
+        let routed =
+            (crate::netinfo_win::collect().unwrap().gateways.iter()).any(|g| g.addr.is_some());
+        assert!(!routed || out.windows(3).any(|w| w == b"\ng\t"));
         let lo = info.ifaces.iter().find(|i| i.kind == Kind::Loopback);
         let lo = lo.unwrap_or_else(|| panic!("no loopback"));
         assert!(lo.up && lo.v4.iter().any(|a| a.cidr() == "127.0.0.1/8"));

@@ -14,7 +14,7 @@ $o.NewLine="`n"
 $t="`t"
 function S($n,$b){try{$v=@(& $b);$o.WriteLine("@@hdir:$n");foreach($l in $v){$o.WriteLine(($l -replace '[\x00-\x08\x0a-\x1f\x7f]',' '))}}catch{}}
 $r=[Microsoft.Win32.Registry]::LocalMachine
-S 'host' {$n=$r.OpenSubKey('SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').GetValue('Hostname');if($n){$n}else{[Environment]::MachineName}}
+S 'host' {$n=try{$r.OpenSubKey('SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').GetValue('Hostname')}catch{};if($n){$n}else{[Environment]::MachineName}}
 S 'os' {$v=$r.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
 foreach($n in 'ProductName','DisplayVersion','CurrentBuild','UBR','InstallationType'){"$n=$($v.GetValue($n))"}}
 S 'arch' {$r.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment').GetValue('PROCESSOR_ARCHITECTURE')}
