@@ -1944,6 +1944,7 @@ fn top_cells(
     width: usize,
     keys: &[(String, String)],
     theme: &Theme,
+    icons: bool,
 ) -> (Vec<Span<'static>>, Option<std::ops::Range<usize>>) {
     let own = Style::default()
         .fg(top.colors.0.unwrap_or(theme.bg))
@@ -1958,7 +1959,7 @@ fn top_cells(
             .map_or_else(Vec::new, |(load, style)| load.pieces(style, form))
     };
     let room = |form| pieces(form).iter().map(|(t, _)| t.width()).sum();
-    let (name, form) = crate::host_name::cells(top.host, room, width, keys);
+    let (name, form) = crate::host_name::cells_with_icons(top.host, room, width, keys, icons);
     let mut spans = Vec::new();
     let mut used = 0;
     if let Some(name) = name {
@@ -2126,7 +2127,7 @@ fn draw_classic(
     let w = area.width as usize;
 
     let top: Vec<(String, String)> = view.fkeys.iter().skip(1).take(8).cloned().collect();
-    let (mut named, load) = top_cells(ahead, w, &top, theme);
+    let (mut named, load) = top_cells(ahead, w, &top, theme, view.icons);
     if let (Some(at), Some((shown, _))) = (load, ahead.load) {
         shown.note_seen();
         let at = Rect {

@@ -87,6 +87,98 @@ const BOOK: &str = "\u{f02d} "; // nf-fa-book
 const LICENSE: &str = "\u{f0a3} "; // nf-fa-certificate
 const GIT: &str = "\u{e702} "; // nf-dev-git
 
+// OS icons for the top-left host badge (HDIR-545), each ending with one space.
+const OS_MACOS: &str = "\u{f179} "; // nf-fa-apple
+const OS_WINDOWS: &str = "\u{f17a} "; // nf-fa-windows
+const OS_UBUNTU: &str = "\u{f31b} "; // nf-linux-ubuntu
+const OS_DEBIAN: &str = "\u{f306} "; // nf-linux-debian
+const OS_FEDORA: &str = "\u{f30a} "; // nf-linux-fedora
+const OS_ROCKY: &str = "\u{f32b} "; // nf-linux-rocky_linux
+const OS_REDHAT: &str = "\u{f316} "; // nf-linux-redhat
+const OS_CENTOS: &str = "\u{f304} "; // nf-linux-centos
+const OS_ARCH: &str = "\u{f303} "; // nf-linux-archlinux
+const OS_ALPINE: &str = "\u{f300} "; // nf-linux-alpine
+const OS_OPENSUSE: &str = "\u{f314} "; // nf-linux-opensuse
+const OS_NIXOS: &str = "\u{f313} "; // nf-linux-nixos
+const OS_MINT: &str = "\u{f30e} "; // nf-linux-linuxmint
+const OS_MANJARO: &str = "\u{f312} "; // nf-linux-manjaro
+const OS_GENTOO: &str = "\u{f30d} "; // nf-linux-gentoo
+const OS_KALI: &str = "\u{f327} "; // nf-linux-kali_linux
+const OS_FREEBSD: &str = "\u{f30c} "; // nf-linux-freebsd
+const OS_LINUX: &str = "\u{f17c} "; // nf-fa-linux
+
+/// Every OS icon glyph (each followed by a trailing space) for font coverage tests.
+pub const ALL_OS_ICONS: &[&str] = &[
+    OS_MACOS,
+    OS_WINDOWS,
+    OS_UBUNTU,
+    OS_DEBIAN,
+    OS_FEDORA,
+    OS_ROCKY,
+    OS_REDHAT,
+    OS_CENTOS,
+    OS_ARCH,
+    OS_ALPINE,
+    OS_OPENSUSE,
+    OS_NIXOS,
+    OS_MINT,
+    OS_MANJARO,
+    OS_GENTOO,
+    OS_KALI,
+    OS_FREEBSD,
+    OS_LINUX,
+];
+
+/// Map a normalized OS / Linux distro id (or display name) to its Nerd Font icon.
+pub fn os_icon(id: &str) -> Option<&'static str> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => Some(OS_MACOS),
+        "windows" => Some(OS_WINDOWS),
+        "ubuntu" => Some(OS_UBUNTU),
+        "debian" => Some(OS_DEBIAN),
+        "fedora" => Some(OS_FEDORA),
+        "rocky" | "rocky linux" => Some(OS_ROCKY),
+        "rhel" | "redhat" | "red hat" | "red hat enterprise linux" => Some(OS_REDHAT),
+        "centos" | "centos linux" | "centos stream" => Some(OS_CENTOS),
+        "arch" | "archlinux" | "arch linux" => Some(OS_ARCH),
+        "alpine" | "alpine linux" => Some(OS_ALPINE),
+        "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "sles" | "suse" => Some(OS_OPENSUSE),
+        "nixos" => Some(OS_NIXOS),
+        "linuxmint" | "mint" | "linux mint" => Some(OS_MINT),
+        "manjaro" => Some(OS_MANJARO),
+        "gentoo" => Some(OS_GENTOO),
+        "kali" | "kali gnu/linux" => Some(OS_KALI),
+        "freebsd" => Some(OS_FREEBSD),
+        "linux" => Some(OS_LINUX),
+        _ => None,
+    }
+}
+
+/// Resolve the Linux distribution icon from `/etc/os-release` (`ID` first, then
+/// each token of `ID_LIKE`, falling back to the generic penguin).
+pub fn os_icon_from_release(os_release: &str) -> &'static str {
+    let field = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| v.trim().trim_matches(['"', '\'']))
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(id) = field("ID=")
+        && let Some(icon) = os_icon(id)
+    {
+        return icon;
+    }
+    if let Some(like) = field("ID_LIKE=") {
+        for tok in like.split_whitespace() {
+            if let Some(icon) = os_icon(tok) {
+                return icon;
+            }
+        }
+    }
+    OS_LINUX
+}
+
 /// Icon for a folder name that is special by itself.
 fn dir_by_name(name: &str) -> Option<&'static str> {
     name.eq_ignore_ascii_case(".git").then_some(FOLDER_GIT)
@@ -390,5 +482,33 @@ mod tests {
                 assert!(i.ends_with(' '), "{k:?} {n}");
             }
         }
+    }
+
+    #[test]
+    fn os_icons_are_two_cells_wide_and_resolve_id_then_id_like() {
+        for icon in ALL_OS_ICONS {
+            assert_eq!(icon.width(), ICON_CELLS, "{icon:?}");
+            assert!(icon.ends_with(' '), "{icon:?}");
+        }
+        assert_eq!(os_icon("macOS"), Some(OS_MACOS));
+        assert_eq!(os_icon("Windows"), Some(OS_WINDOWS));
+        assert_eq!(
+            os_icon_from_release("ID=ubuntu\nID_LIKE=debian\n"),
+            OS_UBUNTU
+        );
+        assert_eq!(
+            os_icon_from_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"),
+            OS_ROCKY
+        );
+        assert_eq!(
+            os_icon_from_release("ID=almalinux\nID_LIKE=\"rhel centos fedora\"\n"),
+            OS_REDHAT
+        );
+        assert_eq!(
+            os_icon_from_release("ID=pop\nID_LIKE=\"ubuntu debian\"\n"),
+            OS_UBUNTU
+        );
+        assert_eq!(os_icon_from_release("ID=customos\n"), OS_LINUX);
+        assert_eq!(os_icon_from_release(""), OS_LINUX);
     }
 }

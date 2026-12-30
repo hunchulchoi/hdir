@@ -1315,4 +1315,18 @@ mod tests {
         assert_eq!(s.rescale(0), None);
         assert_eq!(s.cell_size(), CellSize { w: 24, h: 40 });
     }
+
+    #[test]
+    fn embedded_font_has_every_os_icon() {
+        let face = ttf_parser::Face::parse(REGULAR, 0).expect("embedded regular font");
+        for icon in crate::icons::ALL_OS_ICONS {
+            let ch = icon.chars().next().expect("icon char");
+            let gid = face.glyph_index(ch);
+            assert!(
+                gid.is_some_and(|g| g.0 != 0),
+                "missing glyph U+{:04X} ({icon:?}) in embedded font",
+                ch as u32
+            );
+        }
+    }
 }
