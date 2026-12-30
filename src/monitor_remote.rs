@@ -356,7 +356,7 @@ fn parse_vm_stat(lines: &[&str]) -> Option<u64> {
     Some(pages_used.saturating_mul(size))
 }
 
-fn note_missing(what_ko: &str, what_en: &str) -> String {
+pub(crate) fn note_missing(what_ko: &str, what_en: &str) -> String {
     crate::tr!(
         "{what_ko}: 이 서버에서 알 수 없음",
         "{what_en}: not available on this server"
@@ -630,11 +630,22 @@ pub fn run_streamed_tail(
     cap: usize,
     tail: usize,
 ) -> Result<CmdOutput, String> {
-    use std::io::Read;
     if closed.load(Ordering::SeqCst) {
         return Err(crate::session::cancelled_msg().to_string());
     }
     let stream = session.follow_stream(script).map_err(|e| e.message())?;
+    collect(stream, closed, timeout, cap, tail)
+}
+
+/// Wait for the end of `stream` as [`run_streamed_tail`] does.
+pub(crate) fn collect(
+    stream: crate::session::Stream,
+    closed: &AtomicBool,
+    timeout: Duration,
+    cap: usize,
+    tail: usize,
+) -> Result<CmdOutput, String> {
+    use std::io::Read;
     // each reader hands over what it has read so far as it goes, so a
     // pipe held open after the end costs at most the grace
     let read = |mut r: Box<dyn Read + Send>, tail: usize| {
