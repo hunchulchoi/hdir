@@ -546,7 +546,7 @@ An old letter that is free now, such as `\ c` or `\ t`, says in the status line 
 | 글자 | 검색 |
 | Esc | 검색어 지우기, 없으면 닫기. F1과 표에서의 Enter도 닫기 |
 
-`단축키 없는 명령` 주제에는 키가 따로 없는 명령(Docker, Git, 설정, 권한 변경 등)과 여는 방법(`\ F` 같은 리더 키 경로, 없으면 명령 팔레트)이 나옵니다. 테마 선택처럼 F9 메뉴에만 있는 것도 여기 있습니다. `[keys.bind]`로 키를 주면 그 명령은 패널 표로 옮겨 갑니다.
+`단축키 없는 명령` 주제에는 키가 따로 없는 명령(Docker, Git, 설정, 권한 변경 등)과 여는 방법(`\ F` 같은 리더 키 경로, 없으면 명령 팔레트)이 나옵니다. F9 메뉴에서 고르는 테마 선택, 키 설정 보기, 설정 다시 읽기, 설정 경고 보기도 여기 있습니다. `[keys.bind]`로 키를 주면 그 명령은 패널 표로 옮겨 갑니다.
 
 마우스로는 주제와 탭을 누르고 휠로 넘깁니다. 상자 안이 60칸보다 좁으면 목록 없이 표만 나오고 화살표는 표에서 움직입니다. 리더 키를 껐으면 탭이 없습니다.
 
@@ -564,7 +564,7 @@ The help box (F1, in the viewer too) has a list of topics on the left and the ta
 | Letters | Search |
 | Esc | Clear the search, or close the box when there is none. F1, and Enter in the table, close it too |
 
-The topic `Commands without a key` has the commands no key is bound to (Docker, Git, settings, permissions and more) and the way to each: the path of the leader key, such as `\ F`, or the command palette. What only the F9 menu has, such as choosing a theme, is there too. A command you give a key in `[keys.bind]` moves to the tables of the panel.
+The topic `Commands without a key` has the commands no key is bound to (Docker, Git, settings, permissions and more) and the way to each: the path of the leader key, such as `\ F`, or the command palette. So are four entries of the F9 menu: choose theme, view key settings, reload config and view config warnings. A command you give a key in `[keys.bind]` moves to the tables of the panel.
 
 A mouse press picks a topic or the other tab, the wheel turns the list or the table. A box with less than 60 columns inside has no list, and the arrows move in the table. Without a leader key there are no tabs.
 

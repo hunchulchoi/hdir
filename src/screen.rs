@@ -1068,8 +1068,8 @@ fn grouped_panel(km: &Keymap, off: Off) -> Vec<Section> {
     groups.into_iter().filter(|g| !g.rows.is_empty()).collect()
 }
 
-/// The rows of the F9 menu that no action stands for, in its order: they are
-/// only there.
+/// The rows of the F9 menu that no action stands for, in its order: no key can
+/// be bound to them.
 pub(crate) fn menu_only() -> [&'static str; 4] {
     [
         t("테마 선택", "Choose theme"),
@@ -1080,7 +1080,7 @@ pub(crate) fn menu_only() -> [&'static str; 4] {
 }
 
 /// What a panel can do and has no key for, with the way to it: the leader
-/// key's path, else the command palette; then what only the F9 menu has.
+/// key's path, else the command palette; then the rows of [`menu_only`].
 fn keyless_section(km: &Keymap, leader: &Leader, off: Off) -> Section {
     use crate::palette::{ORDER, Offer, offer};
     let ctx = Context::Panel;
@@ -1101,8 +1101,25 @@ fn keyless_section(km: &Keymap, leader: &Leader, off: Off) -> Section {
             .then(|| format!("{first}1-9"))
     });
     let together = together.flatten();
+    let menu: Vec<String> = (leader.label_for(km, ctx, Action::Menu).into_iter())
+        .chain(leader.path_text(ctx, Action::Menu))
+        .collect();
+    // (without a plain key the first is the path already)
+    let menu = match &menu[..] {
+        [] => None,
+        [a, b] if a == b => Some(a.clone()),
+        all => Some(all.join(", ")),
+    };
+    // each of the two opens the other
+    let palette = leader.label_for(km, ctx, Action::CommandPalette);
+    let by_palette = palette.clone().or(menu.clone()).unwrap_or_default();
+    let by_menu = menu.or(palette).unwrap_or_default();
+    let in_menu = |name: &str| crate::tr!("{name} (메뉴에서)", "{name} (in the menu)");
     let mut rows = Vec::new();
-    let offered = ORDER.iter().filter(|a| offer(**a) != Offer::No);
+    // (the palette does not list itself)
+    let offered = (ORDER.iter())
+        .filter(|a| offer(**a) != Offer::No)
+        .chain([&Action::CommandPalette]);
     for &a in offered.filter(|a| keyless(a)) {
         let dim = off(ctx, a);
         match (a.hotlist_number(), &together) {
@@ -1117,28 +1134,18 @@ fn keyless_section(km: &Keymap, leader: &Leader, off: Off) -> Section {
         let name = action_label(a);
         rows.push(match leader.label_for(km, ctx, a) {
             Some(way) => pair(way, name.into(), dim),
+            None if a == Action::CommandPalette => pair(by_menu.clone(), in_menu(name), dim),
             None => {
-                let key = leader.label_for(km, ctx, Action::CommandPalette);
                 let text = crate::tr!("{name} (명령 팔레트에서)", "{name} (in the palette)");
-                pair(key.unwrap_or_default(), text, dim)
+                pair(by_palette.clone(), text, dim)
             }
         });
     }
-    let menu: Vec<String> = (leader.label_for(km, ctx, Action::Menu).into_iter())
-        .chain(leader.path_text(ctx, Action::Menu))
-        .collect();
-    // (without a plain key the first is the path already)
-    let menu = match &menu[..] {
-        [a, b] if a == b => a.clone(),
-        all => all.join(", "),
-    };
-    rows.extend(menu_only().map(|name| {
-        let text = crate::tr!("{name} (메뉴에서)", "{name} (in the menu)");
-        pair(menu.clone(), text, false)
-    }));
+    rows.extend(menu_only().map(|name| pair(by_menu.clone(), in_menu(name), false)));
     Section {
         title: t("단축키 없는 명령", "Commands without a key").to_string(),
-        whole_by: None,
+        // a search for "key" or "command" must not bring all of it
+        whole_by: Some(String::new()),
         rows,
     }
 }
@@ -2398,8 +2405,8 @@ mod tests {
             ..Leader::default()
         };
         let rows = keyless(&mdir, &none);
-        let palette = format!("{} (명령 팔레트에서)", action_label(Action::Docker));
-        has(&rows, "Ctrl+E", &palette);
+        let docker = format!("{} (명령 팔레트에서)", action_label(Action::Docker));
+        has(&rows, "Ctrl+E", &docker);
         has(&rows, "F9", "테마 선택 (메뉴에서)");
         // a key of one's own takes it from here
         let own = keyless(
@@ -2409,6 +2416,41 @@ mod tests {
         let name = |a| own.iter().any(|(_, t)| t == action_label(a));
         assert!(!name(Action::Docker) && !name(Action::Hotlist3), "{own:?}");
         assert!(name(Action::Hotlist1) && name(Action::Hotlist9), "{own:?}");
+        // the palette and the menu open each other
+        let palette = keyless(&km("[bind]\ncommand_palette = []\n"), &none);
+        let itself = format!("{} (메뉴에서)", action_label(Action::CommandPalette));
+        has(&palette, "F9", &itself);
+        has(&palette, "F9", &docker);
+        let menu = keyless(&km("[bind]\nmenu = []\n"), &none);
+        has(&menu, "Ctrl+E", "테마 선택 (메뉴에서)");
+    }
+
+    #[test]
+    fn what_has_no_key_is_dim_where_it_does_nothing() {
+        let km = Keymap::preset("mdir").unwrap();
+        let off = |_, a| matches!(a, Action::Chmod | Action::Hotlist1);
+        let rows = keyless_section(&km, &Leader::default(), &off).rows;
+        let dim: Vec<&str> = (rows.iter())
+            .filter_map(|r| match r {
+                Row::Pair { text, off, .. } => off.then_some(text.as_str()),
+                Row::Note(_) => None,
+            })
+            .collect();
+        assert_eq!(dim, [action_label(Action::Chmod), "즐겨찾기 1~9번으로"]);
+    }
+
+    #[test]
+    fn a_common_word_does_not_bring_every_command_without_a_key() {
+        let km = Keymap::preset("mdir").unwrap();
+        let all = [keyless_section(&km, &Leader::default(), &|_, _| false)];
+        for word in ["단축키", "명령"] {
+            let (found, n) = help_table::filter(&all, word);
+            let rows = found.iter().flat_map(|s| &s.rows);
+            assert!(n < 5, "{word}: {n}");
+            for r in rows {
+                assert!(matches!(r, Row::Pair { text, .. } if text.contains(word)));
+            }
+        }
     }
 
     /// With a key it stands in the panel's tables, without one here.
