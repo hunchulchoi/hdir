@@ -6,6 +6,7 @@
 //! What a server answers is untrusted: only the three numbers of a strict
 //! `N.N.N` ([`Version`]) ever leave the parsers.
 
+use crate::changes::Release;
 use crate::net_fails::{Failure, NetFails};
 use crate::portable::NewCopy;
 use std::ffi::OsString;
@@ -158,7 +159,16 @@ impl Source {
 /// The request: https only (also after a redirect), bounded in time and size,
 /// no user config (`-q` must come first) and nothing about this computer.
 pub fn curl_argv(source: Source) -> Vec<OsString> {
-    let size = source.limit().to_string();
+    argv_of(source.url(), source.limit())
+}
+
+/// The request for what is new, as strict as the one for the version.
+fn changes_argv() -> Vec<OsString> {
+    argv_of(crate::changes::URL, LIMIT)
+}
+
+fn argv_of(url: &str, limit: usize) -> Vec<OsString> {
+    let size = limit.to_string();
     [
         "curl",
         "-q",
@@ -180,7 +190,7 @@ pub fn curl_argv(source: Source) -> Vec<OsString> {
         "--user-agent",
         "hdir",
         "--",
-        source.url(),
+        url,
     ]
     .map(OsString::from)
     .to_vec()
@@ -691,6 +701,8 @@ pub struct Env {
     /// The Downloads folder, where a new version can be unpacked: on a
     /// Windows that a release has a zip for. Blocking.
     pub downloads: Option<FindFolder>,
+    /// What is new in this version and those before it.
+    pub own_changes: &'static str,
 }
 
 pub type FindFolder = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -734,6 +746,7 @@ impl Env {
             downloads: (cfg!(all(windows, target_arch = "x86_64"))
                 && !crate::platform::with_raised_rights())
             .then(|| Arc::new(crate::cleanup::downloads_dir) as FindFolder),
+            own_changes: crate::changes::OWN,
         }
     }
 
@@ -779,6 +792,24 @@ fn read_kept(path: &Path, source: Source) -> Option<Kept> {
     (words.next()? == source.name()).then_some(())?;
     let latest = Version::parse(words.next()?);
     Some(Kept { checked, latest })
+}
+
+/// Whether an hdir of any installation checked before `began` (unix seconds):
+/// so one was here before the program that began then.
+pub(crate) fn checked_before(state: &Path, began: u64) -> bool {
+    let all = [
+        Source::Site,
+        Source::Formula,
+        Source::GuiFormula,
+        Source::Winget,
+    ];
+    (all.into_iter()).any(|s| read_kept(&kept_path(state, s), s).is_some_and(|k| k.checked < began))
+}
+
+/// Whether the running program is a build of a developer.
+pub(crate) fn is_dev(env: &Env) -> bool {
+    let by_path = |e: &Path| installed_by_path(&resolved(e), env.cargo_bin.as_deref());
+    env.exe.as_deref().and_then(by_path) == Some(Installed::Dev)
 }
 
 /// Best effort: a check that cannot be kept is made again next time.
@@ -949,6 +980,8 @@ pub struct Report {
     pub downloads: Option<PathBuf>,
     /// The internet was not reached again: see [`NetFails::should_offer`].
     pub offer_offline: bool,
+    /// What is new in the newer version; empty when that could not be read.
+    pub changes: Vec<Release>,
 }
 
 /// One check at `now` (unix seconds). `force`: the person asked, so neither
@@ -970,6 +1003,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
             quiet_file: None,
             downloads: None,
             offer_offline: false,
+            changes: Vec::new(),
         };
     }
     let source = match by_path {
@@ -1032,6 +1066,13 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         };
         link.unwrap_or_else(|| installed_program(e, how))
     });
+    // (a version is told all the same without it: neither a failure of the
+    // check nor of the internet)
+    let changes = (newer.is_some())
+        .then(|| env.system.run(&changes_argv(), LIMIT).ok())
+        .flatten()
+        .map(|body| crate::changes::parse(&String::from_utf8_lossy(&body)))
+        .unwrap_or_default();
     let quiet_file = env.state.as_deref().map(|p| quiet_path(p, source));
     let downloads = (env.downloads.as_ref())
         .filter(|_| newer.is_some_and(|(_, how)| how == Installed::Other))
@@ -1046,6 +1087,7 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
         quiet_file,
         downloads,
         offer_offline,
+        changes,
     }
 }
 

@@ -1,7 +1,9 @@
 //! The new version check in the app (HDIR-268): when it runs, the notice and
 //! the mark, the question and the commands. The check is [`crate::update`].
 
+use super::news_glue::News;
 use super::*;
+use crate::changes::Release;
 use crate::update::{
     CLAIM_SECS, Env, Installed, LATER_SECS, Notify, Plan, Quiet, RETRY_SECS, Report, Version, shown,
 };
@@ -131,6 +133,11 @@ pub(super) struct Updates {
     pub(super) installed: Option<go_on_glue::NewProgram>,
     /// The Downloads folder, where a newer version can be unpacked.
     downloads: Option<PathBuf>,
+    /// What is new in the newer version.
+    changes: Vec<Release>,
+    /// The window after an update, and when this program began (Unix seconds).
+    pub(super) news: News,
+    pub(super) began: u64,
 }
 
 fn check_failed_msg() -> String {
@@ -170,6 +177,7 @@ impl App {
     }
 
     pub fn enable_updates(&mut self, env: Env) {
+        let began = self.unix_now();
         self.update = Some(Box::new(Updates {
             env: Arc::new(env),
             rx: None,
@@ -184,6 +192,9 @@ impl App {
             asked: None,
             installed: None,
             downloads: None,
+            changes: Vec::new(),
+            news: News::New,
+            began,
         }));
     }
 
@@ -339,7 +350,11 @@ impl App {
             u.quiet = Some(q);
         }
         u.quiet_file = report.quiet_file;
-        if report.newer.is_some() {
+        if let Some((version, _)) = report.newer {
+            // (kept when a later check cannot read them)
+            if !report.changes.is_empty() || u.known.is_none_or(|(v, _)| v != version) {
+                u.changes = report.changes;
+            }
             u.known = report.newer;
             u.program = report.program;
             u.downloads = report.downloads;
@@ -366,10 +381,7 @@ impl App {
                 if keys == self.keys_seen && self.calm() && self.leader.is_none() {
                     self.status = None;
                     self.ask_update(v, how);
-                    // nothing typed or pasted just before answers it
-                    let now = Instant::now();
-                    self.palette_ran_at = Some(now);
-                    self.palette_guard_until = Some(now + self.palette_settle);
+                    self.guard_answer_of_check();
                 } else {
                     self.status = Some(crate::tr!(
                         "새 버전 {v}: 업데이트를 다시 실행하세요 ({})",
@@ -379,6 +391,10 @@ impl App {
                 }
             }
             None if report.ok => {
+                let free = keys == self.keys_seen && self.calm() && self.leader.is_none();
+                if free && self.show_own_changes(current) {
+                    return;
+                }
                 self.status = Some(crate::tr!(
                     "hdir {current}: 최신 버전",
                     "hdir {current} is up to date"
@@ -390,8 +406,16 @@ impl App {
         }
     }
 
+    /// A window that the answer of a check opened: nothing typed or pasted
+    /// just before answers it.
+    pub(super) fn guard_answer_of_check(&mut self) {
+        let now = Instant::now();
+        self.palette_ran_at = Some(now);
+        self.palette_guard_until = Some(now + self.palette_settle);
+    }
+
     /// Where the action is: the leader menu's way to it (`\ U`), or the palette.
-    fn update_way(&self) -> String {
+    pub(super) fn update_way(&self) -> String {
         let leader = &self.settings.leader;
         leader
             .path_text(Context::Panel, Action::Update)
@@ -440,8 +464,9 @@ impl App {
         }
         self.hush(version, now.saturating_add(LATER_SECS));
         let t = crate::i18n::t;
+        let changes = self.changes_to(version);
         let mut lines = offer.lines;
-        if !lines.iter().any(|l| l == crate::update::RELEASES_URL) {
+        if changes.is_empty() && !lines.iter().any(|l| l == crate::update::RELEASES_URL) {
             lines.push(crate::tr!(
                 "바뀐 점: {}/tag/v{version}",
                 "What is new: {}/tag/v{version}",
@@ -460,7 +485,8 @@ impl App {
         let title = t("새 버전", "New version");
         let dialog = Dialog::choice_with_default(title, lines, options, usize::from(runs))
             .cut_lines(vec![0])
-            .exact_lines(offer.commands.collect());
+            .exact_lines(offer.commands.collect())
+            .with_list(changes);
         let new = NewVersion {
             version,
             job: offer.job,
@@ -699,19 +725,40 @@ impl App {
         if quiet.is_none_or(|q| q.version != version || q.until != u64::MAX) {
             self.hush(version, self.unix_now().saturating_add(LATER_SECS));
         }
-        let title = crate::i18n::t("업데이트", "Update hdir");
-        let commands = Dialog::confirm(title, offer.lines.clone()).wrapped();
-        self.dialog = Some(match offer.job {
-            None => (commands, PendingAction::Notice),
-            Some(way @ Way::Commands(_)) => (commands, PendingAction::Update(way)),
-            Some(way @ Way::Download(_)) => {
-                let t = crate::i18n::t;
-                let options = [t("받기(y)", "Yes"), t("취소(n)", "No")].map(String::from);
-                let ask = Dialog::choice_with_default(title, offer.lines, options.to_vec(), 1)
-                    .exact_lines(offer.commands.collect());
-                (ask, PendingAction::Update(way))
+        let t = crate::i18n::t;
+        let title = t("업데이트", "Update hdir");
+        let changes = self.changes_to(version);
+        // with a list the first button is the yes that Enter was without one
+        let (options, chosen) = match &offer.job {
+            Some(Way::Download(_)) => (vec![t("받기(y)", "Yes"), t("취소(n)", "No")], 1),
+            _ if changes.is_empty() => {
+                let commands = Dialog::confirm(title, offer.lines).wrapped();
+                let action = offer
+                    .job
+                    .map_or(PendingAction::Notice, PendingAction::Update);
+                self.dialog = Some((commands, action));
+                return;
             }
-        });
+            Some(Way::Commands(_)) => (vec![t("업데이트(y)", "Yes"), t("취소(n)", "No")], 0),
+            None => (vec![t("닫기(c)", "Close")], 0),
+        };
+        let options = options.into_iter().map(String::from).collect();
+        let mut ask = Dialog::choice_with_default(title, offer.lines, options, chosen)
+            .exact_lines(offer.commands.collect());
+        if !changes.is_empty() {
+            ask = ask.cut_lines(vec![0]).with_list(changes);
+        }
+        let action = offer
+            .job
+            .map_or(PendingAction::Notice, PendingAction::Update);
+        self.dialog = Some((ask, action));
+    }
+
+    /// What is new from the running version up to `version`.
+    fn changes_to(&self, version: Version) -> Vec<String> {
+        self.update.as_ref().map_or_else(Vec::new, |u| {
+            crate::changes::lines(&u.changes, Some(u.env.current), version)
+        })
     }
 
     fn update_offer(&self, version: Version, how: Installed) -> Option<Offer> {

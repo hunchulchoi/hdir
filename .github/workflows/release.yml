@@ -339,7 +339,11 @@ jobs:
       - name: newest version
         env:
           TAG: ${{ github.ref_name }}
-        run: printf '%s\n' "${TAG#v}" > site/latest.txt
+        run: |
+          # (what the window about it lists: src/changes.rs)
+          grep -Fxq "## ${TAG#v}" changes.txt
+          cp changes.txt site/changes.txt
+          printf '%s\n' "${TAG#v}" > site/latest.txt
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -270,6 +270,8 @@ pub enum PendingAction {
     NewVersion(update_glue::NewVersion),
     /// Whether this computer is to be in the offline mode (HDIR-491).
     OfflineMode(update_glue::Unasked),
+    /// What is new after an update: read, nothing to do.
+    News(update_glue::Unasked),
     /// The window that tells that Downloads, the trash or the disk is full
     /// (HDIR-528).
     Space(space_glue::SpaceAsk),
@@ -3765,6 +3767,7 @@ mod monitor_glue;
 mod mouse_glue;
 mod new_copy_glue;
 mod new_name_glue;
+mod news_glue;
 mod offline_offer_glue;
 mod open_glue;
 mod open_in_glue;
