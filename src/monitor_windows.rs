@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::i18n::t;
 use crate::monitor::{DiskSnap, ProcSnap, Sampler, Snapshot, UNKNOWN};
 use crate::monitor_remote::{CpuTimes, NetCount, OUTPUT_CAP, Raw, note_missing, sections};
+use crate::ports_windows::{List, Listed, SharedList};
 use crate::session::{RemoteSession, Stream, StreamHandle};
 
 /// In the language of Windows PowerShell 5.1, which Windows has since 10 and
@@ -50,11 +51,11 @@ const LEFT_ALONE: u32 = 30;
 /// How long the end of the ssh is waited for once its output has ended.
 const END_GRACE: Duration = Duration::from_secs(2);
 
-/// What a Windows server cannot do in this window.
+/// What this window cannot show of a Windows server.
 pub fn not_yet_msg() -> &'static str {
     t(
-        "Windows 서버에서는 아직 안 됨 (개요와 프로세스 보기만)",
-        "Not on a Windows server yet (only the overview and the process list)",
+        "Windows 서버에서는 네트워크 탭과 시스템 탭이 아직 안 됨",
+        "The network and system tabs do not work on a Windows server yet",
     )
 }
 
@@ -64,7 +65,7 @@ pub fn sample_cmd() -> String {
     encoded(SCRIPT)
 }
 
-fn encoded(script: &str) -> String {
+pub(crate) fn encoded(script: &str) -> String {
     // (a checkout on Windows may have put CRs in)
     let utf16: Vec<u8> = script
         .replace('\r', "")
@@ -85,6 +86,27 @@ pub struct Sample {
     /// For each of `raw.procs`, in units of 100 ns; `None`: the login may not
     /// read it.
     pub ticks: Vec<Option<u64>>,
+    /// When each of them started; `None`: the login may not read it.
+    pub starts: Vec<Option<u64>>,
+    /// The PowerShell itself, and what started it.
+    pub own: Vec<u32>,
+}
+
+impl Sample {
+    /// What ending a process compares with.
+    fn list(&self) -> List {
+        let procs = (self.raw.procs.iter())
+            .zip(&self.starts)
+            .map(|(p, start)| {
+                let (name, start) = (p.name.clone(), *start);
+                (p.pid, Listed { name, start })
+            })
+            .collect();
+        List {
+            procs,
+            own: self.own.clone(),
+        }
+    }
 }
 
 pub fn parse(out: &[u8]) -> Result<Sample, String> {
@@ -165,7 +187,7 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
             raw.nets.push(NetCount { name, rx, tx });
         }
     }
-    let mut ticks = Vec::new();
+    let (mut ticks, mut starts) = (Vec::new(), Vec::new());
     for r in rows("ps") {
         let pid = r[0].trim().parse::<u32>().ok();
         if let (Some(pid), Some(mem), Some(name)) = (pid, num(&r, 2), r.get(3)) {
@@ -179,6 +201,7 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
                 String::new(),
             ));
             ticks.push(num(&r, 1));
+            starts.push(num(&r, 4));
         }
     }
     if raw.clock.is_none() && raw.mem_total == 0 && raw.procs.is_empty() {
@@ -209,7 +232,15 @@ pub fn parse(out: &[u8]) -> Result<Sample, String> {
             "CPU of {unknown} processes: this login may not read it"
         ));
     }
-    Ok(Sample { raw, ticks })
+    let own = (rows("own").iter())
+        .filter_map(|r| r[0].trim().parse().ok())
+        .collect();
+    Ok(Sample {
+        raw,
+        ticks,
+        starts,
+        own,
+    })
 }
 
 /// The screen's numbers of `cur`; `prev` is the sample before it and the
@@ -405,12 +436,19 @@ pub struct WindowsSampler {
     prev: Option<(Sample, Instant)>,
     /// Why the last one failed, and until when no other is started.
     failed: Option<(String, Instant)>,
+    /// Where the newest list of processes goes.
+    list: SharedList,
     /// Held as long as the worker that owns the sampler lives.
     _reader: Arc<()>,
 }
 
 impl WindowsSampler {
-    pub fn new(session: Arc<RemoteSession>, closed: Arc<AtomicBool>, readers: &Arc<()>) -> Self {
+    pub fn new(
+        session: Arc<RemoteSession>,
+        closed: Arc<AtomicBool>,
+        readers: &Arc<()>,
+        list: &SharedList,
+    ) -> Self {
         Self {
             session,
             closed,
@@ -423,6 +461,7 @@ impl WindowsSampler {
             coming: None,
             prev: None,
             failed: None,
+            list: Arc::clone(list),
             _reader: Arc::clone(readers),
         }
     }
@@ -483,7 +522,7 @@ impl WindowsSampler {
         }
     }
 
-    fn run(&mut self) -> Result<Snapshot, String> {
+    fn run(&mut self, procs: bool) -> Result<Snapshot, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(crate::session::cancelled_msg().into());
         }
@@ -510,6 +549,8 @@ impl WindowsSampler {
         {
             sample = parse(&self.newest()?)?;
         }
+        // (without `procs` the rows on screen stay older ones)
+        crate::ports_windows::keep_sample(&self.list, sample.list(), procs);
         let now = Instant::now();
         let snap = match &self.prev {
             Some((p, at)) => {
@@ -539,7 +580,7 @@ impl Sampler for WindowsSampler {
             return error(why.clone());
         }
         self.failed = None;
-        match self.run() {
+        match self.run(procs) {
             Ok(mut snap) => {
                 if !procs {
                     snap.procs.clear();
