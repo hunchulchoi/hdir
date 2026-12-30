@@ -18,6 +18,7 @@ const OWNER_MAX: usize = 12;
 pub struct Host {
     os: String,
     name: String,
+    icon: Option<&'static str>,
 }
 
 /// `s` with unsafe characters replaced, cut with `…` to `max` columns;
@@ -35,6 +36,19 @@ impl Host {
     /// `None` for a computer without a name. Only the first label of the
     /// host name is kept (`macbook.local` is `macbook`).
     pub fn new(os: &str, host_name: &str) -> Option<Host> {
+        let icon = crate::icons::os_icon(os);
+        Self::with_icon(os, host_name, icon)
+    }
+
+    /// Build a Linux host from `/etc/os-release`, choosing the distribution
+    /// icon from `ID` / `ID_LIKE` (generic penguin for unknown distributions).
+    pub fn from_os_release(os_release: &str, host_name: &str) -> Option<Host> {
+        let os = linux_name(os_release);
+        let icon = Some(crate::icons::os_icon_from_release(os_release));
+        Self::with_icon(&os, host_name, icon)
+    }
+
+    fn with_icon(os: &str, host_name: &str, icon: Option<&'static str>) -> Option<Host> {
         // (an address used as a name stays whole)
         let first = match host_name.trim().parse::<std::net::IpAddr>() {
             Ok(_) => host_name.trim(),
@@ -43,23 +57,26 @@ impl Host {
         Some(Host {
             os: label(os, NAME_MAX)?,
             name: label(first, NAME_MAX)?,
+            icon,
         })
     }
 
     /// The computer hdir runs on. Reads a file and asks the system: once, at
     /// start-up.
     pub fn this() -> Option<Host> {
-        Host::new(&os_name(), &computer_name())
+        #[cfg(target_os = "linux")]
+        {
+            let text = ["/etc/os-release", "/usr/lib/os-release"]
+                .iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            Host::from_os_release(&text, &computer_name())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Host::new(&os_name(), &computer_name())
+        }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn os_name() -> String {
-    let text = ["/etc/os-release", "/usr/lib/os-release"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
-    linux_name(&text)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -131,26 +148,59 @@ pub fn cells(
     width: usize,
     keys: &[(String, String)],
 ) -> (Option<String>, Option<Form>) {
-    let long = host.map(|h| format!(" {} {} ", h.os, h.name));
+    cells_with_icons(host, load, width, keys, false)
+}
+
+/// Like [`cells`], prefixing the OS Nerd Font icon when `icons` is true.
+/// When `icons` is false, the output is byte-for-byte identical to plain text.
+pub fn cells_with_icons(
+    host: Option<&Host>,
+    load: impl Fn(Form) -> usize,
+    width: usize,
+    keys: &[(String, String)],
+    icons: bool,
+) -> (Option<String>, Option<Form>) {
+    let icon = host
+        .and_then(|h| icons.then_some(h.icon).flatten())
+        .unwrap_or("");
+    let long = host.map(|h| format!(" {icon}{} {} ", h.os, h.name));
+    let short_icon = host
+        .filter(|_| !icon.is_empty())
+        .map(|h| format!(" {icon}{} ", h.name));
     let short = host.map(|h| format!(" {} ", h.name));
     let (full, small) = (Some(Form::Full), Some(Form::Small));
     let loads = |form| load(form) > 0;
-    [
-        (&long, full),
-        (&short, full),
-        (&long, small),
-        (&short, small),
-        (&long, None),
-        (&short, None),
-    ]
-    .into_iter()
-    .filter(|(_, form)| form.is_none_or(loads))
-    .find(|(name, form)| {
-        // one more column for each divider
-        let name = name.as_ref().map_or(0, |t| t.width() + 1);
-        keys_fit(width, name + form.map_or(0, |f| load(f) + 1), keys)
-    })
-    .map_or((None, None), |(name, form)| (name.clone(), form))
+    let choices: Vec<(&Option<String>, Option<Form>)> = if short_icon.is_some() {
+        vec![
+            (&long, full),
+            (&short_icon, full),
+            (&short, full),
+            (&long, small),
+            (&short_icon, small),
+            (&short, small),
+            (&long, None),
+            (&short_icon, None),
+            (&short, None),
+        ]
+    } else {
+        vec![
+            (&long, full),
+            (&short, full),
+            (&long, small),
+            (&short, small),
+            (&long, None),
+            (&short, None),
+        ]
+    };
+    choices
+        .into_iter()
+        .filter(|(_, form)| form.is_none_or(loads))
+        .find(|(name, form)| {
+            // one more column for each divider
+            let name = name.as_ref().map_or(0, |t| t.width() + 1);
+            keys_fit(width, name + form.map_or(0, |f| load(f) + 1), keys)
+        })
+        .map_or((None, None), |(name, form)| (name.clone(), form))
 }
 
 /// An owner name as the bottom bar shows it.

@@ -56,6 +56,10 @@ fn panel(owner: Option<&str>) -> Panel {
 }
 
 fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
+    screen_with_icons(p, host, theme, w, false)
+}
+
+fn screen_with_icons(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16, icons: bool) -> Buffer {
     let d = Columns::default_set();
     let bar = fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel);
     let view = View {
@@ -81,7 +85,7 @@ fn screen(p: &Panel, host: Option<&Host>, theme: &Theme, w: u16) -> Buffer {
         cmdline: None,
         now: None,
         update: None,
-        icons: false,
+        icons,
     };
     let mut t = Terminal::new(TestBackend::new(w, 12)).unwrap();
     let top = Top {
@@ -193,6 +197,53 @@ fn the_top_line_names_the_computer_and_keeps_every_key_label() {
 fn without_a_host_the_top_line_is_the_old_one() {
     let b = screen(&panel(None), None, &mdir(), 80);
     assert!(row(&b, 0).starts_with('2'), "{}", row(&b, 0));
+}
+
+#[test]
+fn host_badge_shows_os_icon_when_icons_on_and_is_byte_identical_when_off() {
+    let k = english();
+    let h = mac();
+    // icons off: byte-for-byte identical to plain cells
+    assert_eq!(
+        cells_with_icons(Some(&h), |_| 0, 120, &k, false)
+            .0
+            .as_deref(),
+        Some(" macOS macbook ")
+    );
+    // icons on: apple glyph + space before OS name
+    assert_eq!(
+        cells_with_icons(Some(&h), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f179} macOS macbook ")
+    );
+
+    // Linux distro via ID / ID_LIKE, unknown -> generic penguin
+    let ubuntu =
+        Host::from_os_release("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n", "srv01").unwrap();
+    assert_eq!(
+        cells_with_icons(Some(&ubuntu), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f31b} Ubuntu srv01 ")
+    );
+    let custom = Host::from_os_release("NAME=\"MyLinux\"\nID=mylinux\n", "srv02").unwrap();
+    assert_eq!(
+        cells_with_icons(Some(&custom), |_| 0, 120, &k, true)
+            .0
+            .as_deref(),
+        Some(" \u{f17c} MyLinux srv02 ")
+    );
+
+    // Rendered top bar with icons on keeps every key label and exact width
+    let p = panel(None);
+    let theme = mdir();
+    let b_off = screen_with_icons(&p, Some(&h), &theme, 100, false);
+    assert!(row(&b_off, 0).starts_with(" macOS macbook │2"));
+    let b_on = screen_with_icons(&p, Some(&h), &theme, 100, true);
+    let top_on = row(&b_on, 0);
+    assert!(top_on.starts_with(" \u{f179} macOS macbook │2"), "{top_on}");
+    assert_eq!(top_on.width(), 100, "{top_on}");
 }
 
 #[test]
