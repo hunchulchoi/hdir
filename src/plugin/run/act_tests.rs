@@ -76,6 +76,7 @@ fn order(s: &Setup, n: usize, id: &str) -> Order {
         files: Vec::new(),
         path: Some(s.job.config_dir.join("a 'b'")),
         confirmed: None,
+        answers: Vec::new(),
     }
 }
 
@@ -427,4 +428,62 @@ fn a_place_means_nothing_to_a_plugin_that_has_none_any_more() {
     let fake = Fake::default();
     assert!(matches!(go(&s, &order, &fake), Acted::Changed));
     assert_eq!(fake.count(), 0);
+}
+
+/// HDIR-550: what the fields of an action are filled in with.
+#[test]
+fn an_action_with_fields_runs_with_all_of_its_answers_or_not_at_all() {
+    let s = setup();
+    let form = r#"
+[[actions]]
+title = "form"
+run = ["./list.sh"]
+show = "view"
+[[actions.fields]]
+name = "how"
+label = "How"
+choices = ["a", "b"]
+[[actions.fields]]
+name = "text"
+label = "Text"
+lines = 3
+"#;
+    fs::write(
+        s.job.plugin_dir.join("plugin.toml"),
+        format!("{TOML}{form}"),
+    )
+    .unwrap();
+    allow(&s);
+    let fake = Fake::answering("done");
+    let mut order = order(&s, 3, "a");
+    let texts = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    for bad in [&[][..], &["a"], &["c", ""], &["a", "\0"], &["a", "", ""]] {
+        order.answers = texts(bad);
+        let got = go(&s, &order, &fake);
+        assert!(matches!(got, Acted::Failed(_)), "{bad:?}: {got:?}");
+    }
+    assert_eq!(fake.count(), 0);
+    order.answers = texts(&["b", "-x\n$(y)"]);
+    assert!(matches!(go(&s, &order, &fake), Acted::Ran(_)));
+    let ran = fake.last();
+    assert_eq!(ran.argv.len(), 1, "nothing of it is on the command line");
+    let value = |name: &str| {
+        let mut all = ran.env.iter().filter(|(n, _)| n == name);
+        let (_, value) = all.next().unwrap();
+        assert!(all.next().is_none());
+        value.clone().unwrap()
+    };
+    assert_eq!(value("HDIR_FIELD_HOW"), "b");
+    assert_eq!(value("HDIR_FIELD_TEXT"), "-x\n$(y)");
+    // the same action, but other fields than the form had
+    let other = form.replace("Text", "Other");
+    fs::write(
+        s.job.plugin_dir.join("plugin.toml"),
+        format!("{TOML}{other}"),
+    )
+    .unwrap();
+    assert!(matches!(go(&s, &order, &fake), Acted::Ask { .. }));
+    allow(&s);
+    assert!(matches!(go(&s, &order, &fake), Acted::Changed));
+    assert_eq!(fake.count(), 1);
 }

@@ -1115,3 +1115,247 @@ fn a_command_that_waits_for_the_terminal_holds_its_plugin() {
     settle(&mut s.app);
     assert!(taken_alone(&s));
 }
+
+// --- what an action asks for first (HDIR-550) ---
+
+const REQUEST: &str = r#"api = 1
+title = "요청"
+list = ["./list.sh"]
+[[actions]]
+key = "n"
+title = "보내기"
+run = ["./list.sh", "ask"]
+show = "view"
+[[actions.fields]]
+name = "method"
+label = "메서드"
+choices = ["GET", "POST"]
+[[actions.fields]]
+name = "url"
+label = "주소"
+required = true
+[[actions.fields]]
+name = "body"
+label = "본문"
+lines = 4
+[[actions]]
+key = "s"
+title = "저장"
+run = ["./list.sh", "save"]
+show = "quiet"
+[[actions.fields]]
+name = "note"
+label = "메모"
+"#;
+
+/// What the fields of the command that ran last were.
+fn given(fake: &Fake) -> Vec<(String, String)> {
+    let env = fake.last().env;
+    let text = |s: &std::ffi::OsString| s.to_str().unwrap().to_string();
+    env.iter()
+        .filter(|(n, _)| text(n).starts_with("HDIR_FIELD_"))
+        .map(|(n, v)| (text(n), v.as_ref().map(text).unwrap()))
+        .collect()
+}
+
+fn enter_later(app: &mut App) {
+    advance(1000);
+    press(app, KeyCode::Enter);
+    settle(app);
+}
+
+#[test]
+fn what_is_typed_in_the_form_goes_into_the_environment_and_not_into_the_command() {
+    // (a list of nothing: the action needs no row)
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 'n');
+    // (a cell of a wide letter that the form has cut is no matter here)
+    let shown = screen(&mut s.app);
+    for want in ["보내기", "메서드 │ < GET >", ">주소", "본문", "[ 실행 ]"] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+    assert_eq!(s.fake.count(), 1, "nothing runs before it is filled in");
+    // letters that are keys of the window, and the leader, are text here
+    typed(&mut s.app, "http://a/q\\n?r");
+    enter_later(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+    enter_later(&mut s.app);
+    assert_eq!(ran(&s.fake).last().unwrap(), &["ask"]);
+    let pair = |n: &str, v: &str| (format!("HDIR_FIELD_{n}"), v.to_string());
+    let want = [
+        pair("METHOD", "GET"),
+        pair("URL", "http://a/q\\n?r"),
+        pair("BODY", ""),
+    ];
+    assert_eq!(given(&s.fake), want);
+    assert!(s.app.plugin_acts.form.is_none());
+}
+
+#[test]
+fn the_form_has_the_text_again_until_hdir_ends() {
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 'n');
+    typed(&mut s.app, "http://a");
+    press(&mut s.app, KeyCode::Esc);
+    settle(&mut s.app);
+    assert!(s.app.plugin_acts.form.is_none() && s.app.plugin.is_some());
+    assert_eq!(s.fake.count(), 1, "nothing ran");
+    assert!(s.app.status.as_ref().is_some_and(|m| m.contains("쓴 글")));
+    // no file has it
+    let mut files = vec![s.cfg.path().to_path_buf()];
+    while let Some(at) = files.pop() {
+        if at.is_dir() {
+            files.extend(fs::read_dir(&at).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let text = fs::read(&at).unwrap();
+            assert!(!String::from_utf8_lossy(&text).contains("http://a"));
+        }
+    }
+    advance(5000);
+    key_(&mut s.app, 'n');
+    assert!(screen(&mut s.app).contains("http://a"));
+    // the other action has its own
+    press(&mut s.app, KeyCode::Esc);
+    advance(5000);
+    key_(&mut s.app, 's');
+    assert!(!screen(&mut s.app).contains("http://a"));
+}
+
+/// The reason stands in the form, with the text that is to be corrected.
+#[test]
+fn a_command_that_refuses_what_was_typed_opens_the_form_again() {
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 'n');
+    typed(&mut s.app, "htp://a");
+    s.fake.say(Err("주소: 틀림"));
+    enter_later(&mut s.app);
+    enter_later(&mut s.app);
+    let shown = screen(&mut s.app);
+    assert!(
+        shown.contains("htp://a") && shown.contains("주소: 틀림"),
+        "{shown}"
+    );
+    assert!(s.app.fail_box.is_empty(), "no second box over it");
+    let ran = s.fake.count();
+    // the reason goes with the next letter
+    typed(&mut s.app, "x");
+    assert!(!screen(&mut s.app).contains("주소: 틀림"));
+    // Enters that were pressed too often do not send it again
+    for _ in 0..3 {
+        press(&mut s.app, KeyCode::Enter);
+        settle(&mut s.app);
+    }
+    assert_eq!(s.fake.count(), ran);
+    // what changes something says it in a box, as ever
+    press(&mut s.app, KeyCode::Esc);
+    advance(5000);
+    key_(&mut s.app, 's');
+    enter_later(&mut s.app);
+    enter_later(&mut s.app);
+    yes(&mut s.app);
+    assert!(s.app.plugin_acts.form.is_none() && !s.app.fail_box.is_empty());
+}
+
+/// A command that changes something is still shown first, with what was
+/// filled in.
+#[test]
+fn the_question_after_the_form_shows_the_answers() {
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 's');
+    typed(&mut s.app, "한글 메모");
+    enter_later(&mut s.app);
+    enter_later(&mut s.app);
+    let message = asked(&s.app).join("\n");
+    assert!(message.contains("입력: 메모 한글 메모"), "{message}");
+    assert_eq!(s.fake.count(), 1);
+    yes(&mut s.app);
+    assert_eq!(ran(&s.fake).iter().filter(|a| a[..] == ["save"]).count(), 1);
+}
+
+#[test]
+fn a_pasted_end_of_line_does_not_send() {
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 'n');
+    pasted(&mut s.app, "http://a\r\r\r");
+    settle(&mut s.app);
+    assert_eq!(s.fake.count(), 1);
+    // lines and tabs of a pasted text are text
+    advance(1000);
+    press(&mut s.app, KeyCode::Tab);
+    pasted(&mut s.app, "{\r\t\"a\": 1\r}\r");
+    advance(1000);
+    press(&mut s.app, KeyCode::Tab);
+    enter_later(&mut s.app);
+    let answers: Vec<String> = given(&s.fake).into_iter().map(|(_, a)| a).collect();
+    assert_eq!(answers, ["GET", "http://a", "{\n    \"a\": 1\n}\n"]);
+}
+
+/// The terminal hands it over whole, and the window has it from the clipboard.
+#[test]
+fn a_whole_paste_goes_into_the_field_and_a_late_one_into_no_other_form() {
+    let mut s = table_of(REQUEST, "");
+    assert!(!s.app.wants_paste());
+    key_(&mut s.app, 'n');
+    assert!(s.app.wants_paste());
+    s.app.handle_event(Event::Paste("http://a\n".into()));
+    let url = |app: &App| app.plugin_acts.form.as_ref().unwrap().form.answers()[1].clone();
+    assert_eq!(url(&s.app), "http://a");
+    assert!(s.app.take_replay().is_empty(), "nothing is left to be keys");
+    s.app.clip_reader = Arc::new(|| Ok("/b".into()));
+    assert!(s.app.paste_from_clipboard());
+    tick_until(&mut s.app, "the clipboard", |a| url(a) == "http://a/b");
+    // asked for in this form, there when it is another
+    let (let_go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    s.app.clip_reader = Arc::new(move || {
+        let _ = wait.lock().unwrap().recv();
+        Ok("LATE".into())
+    });
+    assert!(s.app.paste_from_clipboard());
+    press(&mut s.app, KeyCode::Esc);
+    advance(5000);
+    key_(&mut s.app, 'n');
+    let_go.send(()).unwrap();
+    tick_until(&mut s.app, "the clipboard", |a| a.clip_read.is_none());
+    assert_eq!(url(&s.app), "http://a/b");
+}
+
+/// As a terminal without bracketed paste gives it: keys, all at once.
+fn pasted(app: &mut App, text: &str) {
+    app.burst = true;
+    for event in crate::dropin::keys(text) {
+        app.handle_event(event);
+    }
+    app.burst = false;
+}
+
+#[test]
+fn while_the_form_is_open_the_keys_are_text_and_nothing_reads_the_list_again() {
+    let toml = REQUEST.replace(
+        "[[actions]]\nkey = \"n\"",
+        "refresh_secs = 2\n[[actions]]\nkey = \"n\"",
+    );
+    let mut s = table_of(&toml, "");
+    key_(&mut s.app, 'n');
+    assert!(s.app.takes_text() && s.app.typing_text() && s.app.tool_busy());
+    assert!(!s.app.tool_has_the_keys());
+    assert_eq!(s.app.leader_view(), None);
+    assert_eq!(s.app.dispatch_context(), None);
+    press(&mut s.app, KeyCode::Char('\\'));
+    assert!(s.app.leader.is_none());
+}
+
+#[test]
+fn a_form_goes_with_its_window() {
+    let mut s = table_of(REQUEST, "");
+    key_(&mut s.app, 'n');
+    s.app.plugin = None;
+    s.app.tick();
+    assert!(s.app.plugin_acts.form.is_none());
+    assert!(
+        s.app
+            .status
+            .as_ref()
+            .is_some_and(|m| m.contains("실행하지 않음"))
+    );
+}

@@ -430,6 +430,7 @@ impl App {
                 || self.cron_form.is_some()
                 || self.env_form.is_some()
                 || self.git_write.form.is_some()
+                || self.plugin_acts.form.is_some()
                 || self.dialog.is_some())
     }
 
@@ -441,6 +442,7 @@ impl App {
             && self.cron_form.is_none()
             && self.env_form.is_none()
             && self.git_write.form.is_none()
+            && self.plugin_acts.form.is_none()
             && !self.quit_block.is_open()
             && self.palette.is_none()
             && self.job_list.is_none()

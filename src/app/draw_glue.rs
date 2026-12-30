@@ -511,6 +511,9 @@ impl App {
         if let Some(open) = self.git_write.form.as_mut() {
             crate::git_forms::render(frame, &mut open.form, &self.theme);
         }
+        if let Some(open) = self.plugin_acts.form.as_mut() {
+            crate::plugin_form::render(frame, &mut open.form, &self.theme);
+        }
         let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {
             let mut keys = crate::alias_view::Keys::of(&self.settings.keymap);

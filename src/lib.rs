@@ -168,6 +168,7 @@ pub mod picture_term;
 pub mod places;
 pub mod platform;
 pub mod plugin;
+pub mod plugin_form;
 pub mod plugin_view;
 pub mod portable;
 pub mod ports;
@@ -234,6 +235,7 @@ pub mod term;
 pub mod term_mouse;
 #[cfg(test)]
 pub mod testutil;
+pub mod text_box;
 pub mod theme;
 pub mod theme_wt;
 pub mod third;

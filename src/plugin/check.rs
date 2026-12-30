@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use super::fields::Field;
 use super::manifest::{Action, Show};
 use super::{find, run, trust};
 use crate::i18n::t;
@@ -64,6 +65,12 @@ pub fn check(dir: &Path) -> Report {
             for (command, action) in commands.iter().skip(1).zip(&manifest.actions) {
                 lines.push(format!("  {command}"));
                 lines.push(format!("    {}", how(action)));
+                lines.extend(
+                    action
+                        .fields
+                        .iter()
+                        .map(|f| format!("    {}", asked_for(f))),
+                );
             }
         }
     }
@@ -74,6 +81,25 @@ pub fn check(dir: &Path) -> Report {
 
 fn warning(why: &str) -> String {
     crate::tr!("경고: {why}", "Warning: {why}")
+}
+
+/// A field of the form before the action.
+fn asked_for(field: &Field) -> String {
+    let what = match (field.choices.is_empty(), field.many_lines()) {
+        (false, _) => escaped(&field.choices.join(", ")),
+        (true, true) => t("여러 줄", "several lines").into(),
+        (true, false) => t("한 줄", "one line").into(),
+    };
+    let must = if field.required {
+        t(" · 필수", " · required")
+    } else {
+        ""
+    };
+    let (label, name) = (escaped(&field.label), field.variable());
+    crate::tr!(
+        "입력 칸: {label} · {name} · {what}{must}",
+        "Field: {label} · {name} · {what}{must}"
+    )
 }
 
 /// Key, how it is shown and whether it is asked about.

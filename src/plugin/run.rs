@@ -13,7 +13,7 @@ use super::find::{self, Plugin};
 use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
-use super::{API, approval, data, drawable, install};
+use super::{API, approval, data, drawable, fields, install};
 use crate::companion::check_windows_path;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner as _};
@@ -269,6 +269,8 @@ pub struct Order {
     pub files: Vec<PathBuf>,
     /// The command the user has just said yes to.
     pub confirmed: Option<Vec<OsString>>,
+    /// What was filled in, for the fields of the action.
+    pub answers: Vec<String>,
 }
 
 /// What became of an [`Order`].
@@ -327,6 +329,9 @@ fn perform(
         files: &order.files,
     };
     let mut command = command(&job, manifest, &action.run, values)?;
+    fields::check(&action.fields, &order.answers).map_err(|(_, why)| why)?;
+    let answers = fields::environment(&action.fields, &order.answers);
+    command.env.extend(answers);
     if action.show == Show::Quiet {
         command.timeout = action.timeout.unwrap_or(QUIET_TIMEOUT);
         command.to_the_end = true;

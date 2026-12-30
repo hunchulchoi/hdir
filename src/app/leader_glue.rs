@@ -56,6 +56,7 @@ impl App {
             || self.cron_form.is_some()
             || self.env_form.is_some()
             || self.git_write.form.is_some()
+            || self.plugin_acts.form.is_some()
         {
             return None;
         }

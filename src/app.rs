@@ -3797,6 +3797,7 @@ mod pasted_glue;
 mod perm_glue;
 mod place_glue;
 mod plugin_action_glue;
+mod plugin_form_glue;
 mod plugin_glue;
 mod plugin_repo_glue;
 mod preview_full_glue;
