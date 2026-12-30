@@ -2766,6 +2766,8 @@ mod tests {
             ensure_control_dir(&sock).unwrap();
             assert_eq!(mode(), left, "{open:o}");
         }
+        // (a folder that may not be written cannot be cleared away)
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A socket of another user would be trusted.
