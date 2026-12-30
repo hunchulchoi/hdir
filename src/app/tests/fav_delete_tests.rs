@@ -581,7 +581,7 @@ fn a_folder_cancelled_part_way_loses_the_favorites_that_went() {
     let mut report = OpReport::failed("");
     report.outcome = OpOutcome::Cancelled;
     report.partial = 1;
-    report.warnings = vec!["adir: 취소함".into()];
+    report.skipped = 1;
     e.app.finish_job(report);
     release.store(true, Ordering::SeqCst);
     let left = e.at(&["adir/deep/er"]);

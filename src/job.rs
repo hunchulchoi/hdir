@@ -391,9 +391,11 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
 }
 
 /// The delete job's report: `copied` deleted items, `done_sources` their
-/// paths, `skipped` items never started because of a cancel, and one
-/// `warnings` entry (`name: reason`) per item that was not deleted. The
-/// outcome is `Cancelled` or `Done`, which is also the case when some failed.
+/// paths, `skipped` items a cancel left (never started, or a folder stopped
+/// part way), and one
+/// `warnings` entry (`name: reason`) per item that was not deleted (but none
+/// for a folder a cancel stopped part way: it counts in `skipped` and
+/// `partial`). The outcome is `Cancelled` or `Done`, which is also the case when some failed.
 fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> OpReport {
     let _ = w.events.send(JobEvent::Started {
         totals: fs_ops::Totals {
@@ -493,7 +495,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     report
 }
 
-/// `(deleted, failed, never started)` of a delete job's report.
+/// `(deleted, failed, left by a cancel)` of a delete job's report.
 pub fn delete_counts(report: &OpReport) -> (usize, usize, usize) {
     (report.copied, report.warnings.len(), report.skipped)
 }

@@ -1081,21 +1081,34 @@ fn the_summary_covers_every_ending() {
         delete_summary(&report(0, &[], 3, true)),
         "취소됨: 삭제 0개, 남은 3개"
     );
-    let mut part = report(1, &["d: boom · 일부는 이미 지워졌을 수 있음"], 0, false);
+    let why = format!("d: boom{}", crate::permdel::partly_note());
+    let mut part = report(1, &[&why], 0, false);
     part.partial = 1;
     let s = delete_summary(&part);
     assert!(s.contains("일부만 지워진 폴더 1개"), "{s}");
-    // a folder cancelled part way is partly gone for good
-    let mut part = report(0, &["d: 취소함"], 0, true);
+    // a folder cancelled part way is left, partly gone for good, and no failure
+    let mut part = report(0, &[], 1, true);
     part.partial = 1;
     assert_eq!(
         delete_summary(&part),
-        "취소됨: 삭제 0개, 실패 1개, 남은 0개 (되돌릴 수 없음): d: 취소함 · 일부만 지워진 폴더 1개"
+        "취소됨: 삭제 0개, 남은 1개 (되돌릴 수 없음) · 일부만 지워진 폴더 1개"
     );
     crate::i18n::with_lang(crate::i18n::Lang::En, || {
-        let s = delete_summary(&part);
-        assert!(s.contains(" (cannot be undone)"), "{s}");
+        assert_eq!(
+            delete_summary(&part),
+            "Cancelled: 0 deleted, 1 left (cannot be undone) · 1 folders partly deleted"
+        );
     });
+    // beside one that did fail
+    let why = format!("d: boom{}", crate::permdel::partly_note());
+    let mut both = report(0, &[&why], 1, true);
+    both.partial = 2;
+    assert_eq!(
+        delete_summary(&both),
+        format!(
+            "취소됨: 삭제 0개, 실패 1개, 남은 1개 (되돌릴 수 없음): {why} · 일부만 지워진 폴더 2개"
+        )
+    );
     // a long reason is cut
     let long = "x".repeat(300);
     assert!(

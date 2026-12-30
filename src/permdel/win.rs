@@ -8,13 +8,13 @@
 //! handle of the folder it is in, never following a reparse point.
 
 use super::walk::{self, Watch};
-use super::{FileId, RemoveAt};
+use super::{FileId, RemoveAt, listing};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
-use std::ptr::{addr_of, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -22,9 +22,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_DELETE_PENDING, ERROR_DIR_NOT_EMPTY,
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, OBJ_DONT_REPARSE,
-    RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+    STATUS_DELETE_PENDING, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -43,8 +43,19 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 /// How often a delete is tried again while something is about to let go.
 const MAX_RETRIES: usize = 50;
 
-/// Names of this many bytes are listed at once (in `u64`s for alignment).
+/// The size of the listing buffer, in `u64`s for alignment.
 const BUFFER: usize = 8192;
+
+// the listing is read by these offsets
+const _: () = {
+    use std::mem::offset_of;
+    type E = FILE_ID_BOTH_DIR_INFO;
+    assert!(offset_of!(E, NextEntryOffset) == listing::NEXT_ENTRY_OFFSET);
+    assert!(offset_of!(E, FileAttributes) == listing::FILE_ATTRIBUTES);
+    assert!(offset_of!(E, FileNameLength) == listing::FILE_NAME_LENGTH);
+    assert!(offset_of!(E, EaSize) == listing::EA_SIZE);
+    assert!(offset_of!(E, FileName) == listing::FILE_NAME);
+};
 
 /// Remove the folder at `path` and all in it, if it is still `expect`.
 pub(super) fn remove_folder(
@@ -88,6 +99,26 @@ fn reparse_tag(f: &File, attributes: u32) -> io::Result<u32> {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return Ok(0);
     }
+    tag_info(f).map(|info| info.ReparseTag)
+}
+
+/// The attributes and reparse tag of what `f` is open on, in one query. A
+/// file system without that query is asked for the attributes alone, which
+/// will do when there is no reparse point.
+fn attributes_and_tag(f: &File) -> io::Result<(u32, u32)> {
+    match tag_info(f) {
+        Ok(info) => Ok((info.FileAttributes, info.ReparseTag)),
+        Err(e) => {
+            let attributes = by_handle(f)?.dwFileAttributes;
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(e);
+            }
+            Ok((attributes, 0))
+        }
+    }
+}
+
+fn tag_info(f: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     // SAFETY: plain data, filled in by the call
     let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: a live handle, and the struct of this class with its size
@@ -102,7 +133,7 @@ fn reparse_tag(f: &File, attributes: u32) -> io::Result<u32> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(info.ReparseTag)
+        Ok(info)
     }
 }
 
@@ -139,8 +170,7 @@ fn empty(top: File, threads: usize, watch: &mut Watch<'_>) -> Result<(), RemoveA
             else {
                 continue;
             };
-            let attributes = by_handle(&sub).map_err(RemoveAt::Io)?.dwFileAttributes;
-            let tag = reparse_tag(&sub, attributes).map_err(RemoveAt::Io)?;
+            let (attributes, tag) = attributes_and_tag(&sub).map_err(RemoveAt::Io)?;
             if is_real_folder(attributes, tag) {
                 stack.push(Frame::new(sub));
             } else {
@@ -195,57 +225,36 @@ fn list(dir: &File, buffer: &mut [u64], restart: bool) -> io::Result<Option<(Nam
     } else {
         FileIdBothDirectoryInfo
     };
-    let bytes = u32::try_from(size_of_val(buffer)).unwrap_or(u32::MAX);
-    // SAFETY: a live handle, and `buffer` holds `bytes` bytes
+    // how much is filled in is not told: nothing of the call before stays
+    buffer.fill(0);
+    let bytes = size_of_val(buffer);
+    let room = u32::try_from(bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: a live handle, and `buffer` holds `room` bytes
     let ok = unsafe {
-        GetFileInformationByHandleEx(
-            dir.as_raw_handle(),
-            class,
-            buffer.as_mut_ptr().cast(),
-            bytes,
-        )
+        GetFileInformationByHandleEx(dir.as_raw_handle(), class, buffer.as_mut_ptr().cast(), room)
     };
     if ok == 0 {
         let e = io::Error::last_os_error();
-        return if code(&e) == Some(ERROR_NO_MORE_FILES) {
-            Ok(None)
-        } else {
-            Err(e)
+        return match code(&e) {
+            Some(c) if listing::ended(c, restart) => Ok(None),
+            _ => Err(e),
         };
     }
+    // SAFETY: the same memory as bytes, all of it initialized
+    let filled = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes) };
     let (mut files, mut folders) = (Vec::new(), Vec::new());
-    let mut at = buffer.as_ptr().cast::<u8>();
-    loop {
-        let entry = at.cast::<FILE_ID_BOTH_DIR_INFO>();
-        // SAFETY: the call filled the buffer with entries, each 8-aligned and
-        // `NextEntryOffset` from the one before, with `FileNameLength` bytes
-        // of name. Fields are read through raw pointers: the last entry may
-        // be shorter than the struct.
-        // (`EaSize` holds the reparse tag of a reparse point)
-        let (next, attributes, tag, name) = unsafe {
-            let len = addr_of!((*entry).FileNameLength).read() as usize / 2;
-            let name = addr_of!((*entry).FileName).cast::<u16>();
-            (
-                addr_of!((*entry).NextEntryOffset).read(),
-                addr_of!((*entry).FileAttributes).read(),
-                addr_of!((*entry).EaSize).read(),
-                std::slice::from_raw_parts(name, len),
-            )
-        };
-        let dot = u16::from(b'.');
-        if name != [dot] && name != [dot, dot] {
-            if is_real_folder(attributes, tag) {
-                folders.push(name.to_vec());
-            } else {
-                files.push(name.to_vec());
-            }
+    let dot = u16::from(b'.');
+    for entry in listing::parse(filled)? {
+        if entry.name == [dot] || entry.name == [dot, dot] {
+            continue;
         }
-        if next == 0 {
-            return Ok(Some((files, folders)));
+        if is_real_folder(entry.attributes, entry.tag) {
+            folders.push(entry.name);
+        } else {
+            files.push(entry.name);
         }
-        // SAFETY: the next entry is inside the buffer
-        at = unsafe { at.add(next as usize) };
     }
+    Ok(Some((files, folders)))
 }
 
 /// `name` in the folder `parent`, never followed if it is a reparse point
@@ -349,11 +358,7 @@ fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) ->
         Ok(None) => return Ok(false),
         Err(_) => return Err(first),
     };
-    let Ok(info) = by_handle(&f) else {
-        return Err(first);
-    };
-    let was = info.dwFileAttributes;
-    let Ok(tag) = reparse_tag(&f, was) else {
+    let Ok((was, tag)) = attributes_and_tag(&f) else {
         return Err(first);
     };
     if walk::is_link(was, tag) || was & FILE_ATTRIBUTE_READONLY == 0 {
@@ -367,6 +372,8 @@ fn remove_read_only(parent: &File, name: &[u16], old: bool, first: io::Error) ->
     if set_attributes(&f, cleared).is_err() {
         return Err(first);
     }
+    #[cfg(test)]
+    CLEARED.with(|c| c.set(c.get() + 1));
     dispose(&f, old).map(|()| true).inspect_err(|_| {
         // still there: as read-only as it was
         let _ = set_attributes(&f, was);
@@ -430,6 +437,17 @@ fn by_handle(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         }
         Ok(info)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLEARED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread cleared a read-only attribute since the last call.
+#[cfg(test)]
+pub(super) fn take_cleared() -> u32 {
+    CLEARED.with(|c| c.replace(0))
 }
 
 /// [`remove_entry`] by path, for the tests.

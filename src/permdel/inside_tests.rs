@@ -3,7 +3,7 @@
 
 use super::walk::Watch;
 use super::*;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use tempfile::{TempDir, tempdir};
 
 fn target(path: &Path, kind: Kind) -> Target {
@@ -30,7 +30,7 @@ fn left(d: &Path) -> usize {
 /// Delete with a home elsewhere; `seen` gets every count told.
 fn run_counting(
     targets: &[Target],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, &Path),
     inside: &mut dyn FnMut(u64),
 ) -> (Report, TempDir) {
@@ -76,25 +76,23 @@ fn a_cancel_part_way_leaves_the_rest_and_says_so() {
     files(&d, 20);
     let other = t.path().join("other");
     fs::write(&other, "x").unwrap();
-    let stop = Cell::new(false);
+    let stop = AtomicBool::new(false);
     let (r, _h) = run_counting(
         &[target(&d, Kind::Dir), target(&other, Kind::File)],
-        &|| stop.get(),
+        &|| stop.load(SeqCst),
         &mut |_, _| {},
         &mut |n| {
             if n >= 3 {
-                stop.set(true);
+                stop.store(true, SeqCst);
             }
         },
     );
     assert!(r.cancelled, "{r:?}");
-    assert_eq!((r.partial, r.untouched), (1, 1), "{r:?}");
+    // the folder stopped part way is left too, with the one not started
+    assert_eq!((r.partial, r.untouched), (1, 2), "{r:?}");
     assert!(r.deleted.is_empty());
-    assert_eq!(r.failed.len(), 1);
-    assert_eq!(r.failed[0].0, d);
-    let why = &r.failed[0].1;
-    assert!(why.ends_with(partly_note()), "{why}");
-    assert!(why.len() > partly_note().len(), "{why}");
+    // the person's own cancel is no failure
+    assert!(r.failed.is_empty(), "{r:?}");
     assert_eq!(left(&d), 17);
     assert!(other.exists());
 }
@@ -104,11 +102,11 @@ fn a_cancel_before_anything_inside_goes_is_not_partly() {
     let t = tempdir().unwrap();
     let d = t.path().join("d");
     files(&d, 3);
-    let stop = Cell::new(false);
+    let stop = AtomicBool::new(false);
     let (r, _h) = run_counting(
         &[target(&d, Kind::Dir)],
-        &|| stop.get(),
-        &mut |_, _| stop.set(true),
+        &|| stop.load(SeqCst),
+        &mut |_, _| stop.store(true, SeqCst),
         &mut |_| {},
     );
     assert!(r.cancelled);
@@ -129,6 +127,18 @@ fn make_dir_link(l: &Path, to: &Path) {
             .output()
             .expect("cmd.exe runs");
         assert!(o.status.success(), "mklink /J failed: {o:?}");
+    }
+}
+
+/// As on a network drive, `n` files at a time (Unix always takes one).
+fn at_once(watch: &mut Watch<'_>, n: usize) {
+    #[cfg(windows)]
+    {
+        watch.threads = Some(n);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (watch, n);
     }
 }
 
@@ -156,7 +166,7 @@ fn several_at_once_remove_a_whole_tree_and_nothing_a_link_leads_to() {
     let never = || false;
     let mut tick = |n| last = n;
     let mut watch = Watch::new(&never, &mut tick);
-    watch.threads = Some(8);
+    at_once(&mut watch, 8);
     remove_with(&d, &mut watch).unwrap();
     assert!(!d.exists());
     assert_eq!(left(&outside), 4);
@@ -172,15 +182,15 @@ fn a_cancel_stops_the_threads_part_way() {
     for i in 0..5 {
         files(&d.join(format!("s{i}")), 100);
     }
-    let stop = Cell::new(false);
-    let cancel = || stop.get();
+    let stop = AtomicBool::new(false);
+    let cancel = || stop.load(SeqCst);
     let mut tick = |n| {
         if n >= 10 {
-            stop.set(true);
+            stop.store(true, SeqCst);
         }
     };
     let mut watch = Watch::new(&cancel, &mut tick);
-    watch.threads = Some(8);
+    at_once(&mut watch, 8);
     let r = remove_with(&d, &mut watch);
     assert!(matches!(r, Err(RemoveAt::Cancelled)), "{r:?}");
     let folders = left(&d);
@@ -195,31 +205,31 @@ fn a_cancel_stops_the_threads_part_way() {
 #[cfg(unix)]
 #[test]
 fn a_file_that_became_a_folder_after_the_listing_goes_as_a_folder() {
-    for threads in [1, 8] {
-        let t = tempdir().unwrap();
-        let d = t.path().join("d");
-        files(&d, 3);
-        let x = d.join("x");
-        fs::write(&x, "x").unwrap();
-        let swap = x.clone();
-        by_fd::after_listing(move || {
-            if swap.is_file() {
-                fs::remove_file(&swap).unwrap();
-                files(&swap, 2);
-            }
-        });
-        let mut last = 0;
-        let never = || false;
-        let mut tick = |n| last = n;
-        let mut watch = Watch::new(&never, &mut tick);
-        watch.threads = Some(threads);
-        let r = remove_with(&d, &mut watch);
-        by_fd::after_listing(|| {});
-        assert!(r.is_ok(), "{threads}: {r:?}");
-        assert!(!d.exists());
-        // 3 files, x and the 2 in it
-        assert_eq!(last, 6, "{threads}");
-    }
+    let t = tempdir().unwrap();
+    let d = t.path().join("d");
+    files(&d, 3);
+    let x = d.join("x");
+    fs::write(&x, "x").unwrap();
+    let swap = x.clone();
+    by_fd::after_listing(move || {
+        if swap.is_file() {
+            fs::remove_file(&swap).unwrap();
+            files(&swap, 2);
+        }
+    });
+    let mut last = 0;
+    let never = || false;
+    let mut tick = |n| last = n;
+    let mut watch = Watch::new(&never, &mut tick);
+    by_fd::take_shortcuts();
+    let r = remove_with(&d, &mut watch);
+    by_fd::after_listing(|| {});
+    assert!(r.is_ok(), "{r:?}");
+    // every plain file (3, and the 2 in x) went without a look first
+    assert_eq!(by_fd::take_shortcuts(), 5);
+    assert!(!d.exists());
+    // 3 files, x and the 2 in it
+    assert_eq!(last, 6);
 }
 
 #[cfg(windows)]
@@ -248,24 +258,43 @@ mod old_disposition {
             let never = || false;
             let mut tick = |_| {};
             let mut watch = Watch::new(&never, &mut tick);
-            watch.threads = Some(threads);
+            at_once(&mut watch, threads);
             watch.old_disposition = true;
             remove_with(&d, &mut watch).unwrap();
             assert!(!d.exists(), "{threads}");
         }
     }
 
+    /// A running program can be opened for deletion but not deleted, so the
+    /// delete fails after the attribute was cleared, too.
     #[test]
     fn read_only_is_put_back_when_the_delete_fails_anyway() {
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let t = tempdir().unwrap();
-        let d = t.path().join("d");
-        files(&d, 1);
-        set_readonly(&d, true);
-        // a folder that is not empty does not go
-        let e = win::delete_path(&d, true).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(145), "{e}");
-        assert!(fs::metadata(&d).unwrap().permissions().readonly());
-        set_readonly(&d, false);
+        let exe = t.path().join("busy 한글.exe");
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        fs::copy(Path::new(&windows).join(r"System32\PING.EXE"), &exe).unwrap();
+        set_readonly(&exe, true);
+        let running = Running(
+            std::process::Command::new(&exe)
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        win::take_cleared();
+        let e = win::delete_path(&exe, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(win::take_cleared(), 1, "the attribute was cleared");
+        assert!(fs::metadata(&exe).unwrap().permissions().readonly());
+        drop(running);
+        set_readonly(&exe, false);
     }
 
     #[test]
@@ -370,7 +399,7 @@ mod cloud_folders {
             let never = || false;
             let mut tick = |_| {};
             let mut watch = Watch::new(&never, &mut tick);
-            watch.threads = Some(threads);
+            at_once(&mut watch, threads);
             remove_with(&d, &mut watch).unwrap();
             assert!(!d.exists(), "{threads}");
         }

@@ -1,30 +1,41 @@
 //! The walk inside a folder being deleted: what is counted, how it is
 //! cancelled, and the few threads that take a batch of files on a network
-//! drive. No system calls here: the callers give the work.
+//! drive (Windows). No system calls here: the callers give the work.
 
+#[cfg(any(windows, test))]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// How many deletes are in flight at once on a network drive: each file is a
-/// few round trips to the server.
+/// How many deletes are in flight at once on a network drive (Windows): each
+/// file is a few round trips to the server.
+#[cfg(windows)]
 pub(crate) const THREADS: usize = 8;
 
 /// Run `op` on every item with up to `threads` at a time, the calling thread
-/// being one of them. `between` runs on the calling thread before each item it
-/// takes. Nothing more is taken once `stop` is set or an `op` failed (those
+/// being one of them. Every thread looks at `cancel` before it takes an item;
+/// `between` runs on the calling thread before each it takes. Nothing more is
+/// taken once `stop` is set (a cancel, a failed or a panicking `op`; those
 /// running finish). The first failure is returned with the item's index.
+#[cfg(any(windows, test))]
 pub(crate) fn split<T: Sync, E: Send>(
     items: &[T],
     threads: usize,
     stop: &AtomicBool,
+    cancel: &(dyn Fn() -> bool + Sync),
     between: &mut dyn FnMut(),
     op: &(dyn Fn(&T) -> Result<(), E> + Sync),
 ) -> Result<(), (usize, E)> {
     let next = AtomicUsize::new(0);
     let first: Mutex<Option<(usize, E)>> = Mutex::new(None);
     let run = |between: &mut dyn FnMut()| {
+        let _guard = StopOnPanic(stop);
         while next.load(Ordering::Relaxed) < items.len() {
             between();
+            if cancel() {
+                stop.store(true, Ordering::Relaxed);
+            }
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -52,13 +63,28 @@ pub(crate) fn split<T: Sync, E: Send>(
     }
 }
 
+/// A thread of [`split`] that unwinds stops the others: its own panic is
+/// passed on once they are done.
+#[cfg(any(windows, test))]
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+#[cfg(any(windows, test))]
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// What the walk inside one target tells and is told.
 pub(crate) struct Watch<'a> {
-    cancel: &'a dyn Fn() -> bool,
+    cancel: &'a (dyn Fn() -> bool + Sync),
     tick: &'a mut dyn FnMut(u64),
     /// Entries removed inside the target (not the target itself).
     removed: AtomicU64,
     /// Instead of asking whether the drive is remote (tests).
+    #[cfg(windows)]
     pub(crate) threads: Option<usize>,
     /// As on a file system without POSIX delete (tests).
     #[cfg(windows)]
@@ -66,18 +92,19 @@ pub(crate) struct Watch<'a> {
 }
 
 impl<'a> Watch<'a> {
-    pub(crate) fn new(cancel: &'a dyn Fn() -> bool, tick: &'a mut dyn FnMut(u64)) -> Self {
+    pub(crate) fn new(cancel: &'a (dyn Fn() -> bool + Sync), tick: &'a mut dyn FnMut(u64)) -> Self {
         Watch {
             cancel,
             tick,
             removed: AtomicU64::new(0),
+            #[cfg(windows)]
             threads: None,
             #[cfg(windows)]
             old_disposition: false,
         }
     }
 
-    pub(crate) fn cancel_fn(&self) -> &'a dyn Fn() -> bool {
+    pub(crate) fn cancel_fn(&self) -> &'a (dyn Fn() -> bool + Sync) {
         self.cancel
     }
 
@@ -95,8 +122,9 @@ impl<'a> Watch<'a> {
         (self.tick)(n);
     }
 
-    /// [`split`] that looks at the cancel and tells the count as it goes;
+    /// [`split`] that stops on the cancel and tells the count as it goes;
     /// `op` adds what it removed to the counter. `Ok(true)`: cancelled.
+    #[cfg(any(windows, test))]
     pub(crate) fn batch<T: Sync, E: Send>(
         &mut self,
         items: &[T],
@@ -119,31 +147,13 @@ impl<'a> Watch<'a> {
             items,
             threads,
             &stop,
-            &mut || {
-                tick(removed.load(Ordering::Relaxed));
-                if cancel() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            },
+            *cancel,
+            &mut || tick(removed.load(Ordering::Relaxed)),
             &|item| op(item, removed),
         );
         tick(removed.load(Ordering::Relaxed));
         result.map(|()| stop.load(Ordering::Relaxed))
     }
-}
-
-/// Whether several deletes are sent at once on a Linux file system of this
-/// `statfs` type: a network one, or FUSE (sshfs and the like).
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn fans_out_magic(magic: u32) -> bool {
-    const FUSE: u32 = 0x6573_5546;
-    crate::watch::network_fs_magic(magic) || magic == FUSE
-}
-
-/// As [`fans_out_magic`], by the `f_fstypename` of macOS.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn fans_out_name(name: &[u8]) -> bool {
-    crate::watch::network_fs_name(name) || matches!(name, b"macfuse" | b"osxfuse")
 }
 
 /// Windows: whether an entry with these attributes and reparse tag stands for
@@ -161,7 +171,6 @@ pub(crate) fn is_link(attributes: u32, tag: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use std::sync::atomic::Ordering::SeqCst;
 
     #[test]
@@ -170,10 +179,11 @@ mod tests {
             let items: Vec<usize> = (0..100).collect();
             let done: Vec<AtomicUsize> = (0..100).map(|_| AtomicUsize::new(0)).collect();
             let stop = AtomicBool::new(false);
-            let r: Result<(), (usize, ())> = split(&items, threads, &stop, &mut || {}, &|&i| {
-                done[i].fetch_add(1, SeqCst);
-                Ok(())
-            });
+            let r: Result<(), (usize, ())> =
+                split(&items, threads, &stop, &|| false, &mut || {}, &|&i| {
+                    done[i].fetch_add(1, SeqCst);
+                    Ok(())
+                });
             assert_eq!(r, Ok(()));
             assert!(done.iter().all(|d| d.load(SeqCst) == 1), "{threads}");
         }
@@ -185,7 +195,7 @@ mod tests {
             let items: Vec<usize> = (0..1000).collect();
             let done = AtomicUsize::new(0);
             let stop = AtomicBool::new(false);
-            let r = split(&items, threads, &stop, &mut || {}, &|&i| {
+            let r = split(&items, threads, &stop, &|| false, &mut || {}, &|&i| {
                 if i == 3 {
                     return Err("no");
                 }
@@ -204,13 +214,14 @@ mod tests {
             let items: Vec<usize> = (0..1000).collect();
             let done = AtomicUsize::new(0);
             let stop = AtomicBool::new(false);
-            let r: Result<(), (usize, ())> = split(&items, threads, &stop, &mut || {}, &|_| {
-                if done.fetch_add(1, SeqCst) == 9 {
-                    stop.store(true, SeqCst);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                Ok(())
-            });
+            let r: Result<(), (usize, ())> =
+                split(&items, threads, &stop, &|| false, &mut || {}, &|_| {
+                    if done.fetch_add(1, SeqCst) == 9 {
+                        stop.store(true, SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    Ok(())
+                });
             assert_eq!(r, Ok(()));
             let done = done.load(SeqCst);
             assert!((10..100).contains(&done), "{threads}: {done}");
@@ -218,14 +229,70 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_is_seen_by_every_thread_while_the_caller_is_busy() {
+        let caller = std::thread::current().id();
+        let items: Vec<usize> = (0..200).collect();
+        let (stop, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
+        let taken = AtomicUsize::new(0);
+        // all four hold their first item here, twice: before and after the
+        // cancel is set
+        let gate = std::sync::Barrier::new(4);
+        let seen_while_busy = Mutex::new(0);
+        let r: Result<(), (usize, ())> = split(
+            &items,
+            4,
+            &stop,
+            &|| cancel.load(SeqCst),
+            &mut || {},
+            &|&i| {
+                taken.fetch_add(1, SeqCst);
+                if i < 4 {
+                    gate.wait();
+                    let mine = std::thread::current().id() == caller;
+                    if mine {
+                        cancel.store(true, SeqCst);
+                    }
+                    gate.wait();
+                    if mine {
+                        // busy: nothing of the calling thread looks
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        *seen_while_busy.lock().unwrap() = taken.load(SeqCst);
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(*seen_while_busy.lock().unwrap(), 4);
+        assert_eq!(taken.load(SeqCst), 4);
+    }
+
+    #[test]
+    fn a_thread_that_panics_stops_the_others() {
+        let items: Vec<usize> = (0..400).collect();
+        let done = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            split(&items, 4, &stop, &|| false, &mut || {}, &|&i| {
+                assert!(i != 3, "made to panic");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                done.fetch_add(1, SeqCst);
+                Ok::<(), ()>(())
+            })
+        }));
+        assert!(r.is_err());
+        assert!(done.load(SeqCst) < 200, "{}", done.load(SeqCst));
+    }
+
+    #[test]
     fn a_batch_is_cancelled_between_items_and_tells_the_count() {
-        let stop = Cell::new(false);
+        let stop = AtomicBool::new(false);
         let mut seen = Vec::new();
-        let cancel = || stop.get();
+        let cancel = || stop.load(SeqCst);
         let mut tick = |n: u64| {
             seen.push(n);
             if n >= 3 {
-                stop.set(true);
+                stop.store(true, SeqCst);
             }
         };
         let mut watch = Watch::new(&cancel, &mut tick);
@@ -256,31 +323,6 @@ mod tests {
         // no reparse point: what is in the tag's place is something else
         for tag in [0, 0xA000_000C] {
             assert!(!is_link(DIRECTORY, tag), "{tag:#x}");
-        }
-    }
-
-    #[test]
-    fn several_deletes_at_once_on_network_and_fuse_file_systems() {
-        // NFS, SMB, CIFS, SMB2, FUSE, 9p
-        for yes in [
-            0x6969,
-            0x517B,
-            0xFF53_4D42,
-            0xFE53_4D42,
-            0x6573_5546,
-            0x0102_1997,
-        ] {
-            assert!(fans_out_magic(yes), "{yes:#x}");
-        }
-        // ext4, btrfs, xfs, tmpfs, overlay
-        for no in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994, 0x794C_7630] {
-            assert!(!fans_out_magic(no), "{no:#x}");
-        }
-        for yes in ["smbfs", "nfs", "afpfs", "webdav", "macfuse", "osxfuse"] {
-            assert!(fans_out_name(yes.as_bytes()), "{yes}");
-        }
-        for no in ["apfs", "hfs", "exfat", "msdos", "devfs", ""] {
-            assert!(!fans_out_name(no.as_bytes()), "{no}");
         }
     }
 }
