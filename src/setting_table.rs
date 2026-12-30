@@ -12,6 +12,7 @@ use crate::keymap::Keymap;
 use crate::services::Scope;
 use crate::setting_text::{Broken, Key, Text};
 use crate::shellpane::screen::MAX_SCROLLBACK;
+use crate::space::{MAX_GB, MAX_PERCENT};
 use crate::top_load::LoadStyle;
 use crate::update::Notify;
 use crate::{clipboard, restore};
@@ -644,6 +645,86 @@ pub const GROUPS: &[Group] = &[
                 kind: Kind::Choice(ON_OFF),
                 when: When::Now,
                 now: |s| Bool(s.dir_jump.update_zoxide),
+            },
+        ],
+    },
+    Group {
+        name: ("용량 알림", "Space notices"),
+        rows: &[
+            Row {
+                key: Key::of("space_notice", "downloads"),
+                name: ("다운로드가 크면 알림", "Tell of a big Downloads"),
+                about: (
+                    "하루에 한 번 재서 기준을 넘으면 창으로 알림. 지우지는 않음",
+                    "Looked at once a day; a window tells it, nothing is deleted",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.space.downloads),
+            },
+            Row {
+                key: Key::of("space_notice", "downloads_gb"),
+                name: ("다운로드 기준(GB)", "Downloads: from (GB)"),
+                about: (
+                    "다운로드 폴더가 이만큼 되면 알림",
+                    "Tells once the Downloads folder is this big",
+                ),
+                kind: Kind::Number {
+                    min: 1,
+                    max: MAX_GB as i64,
+                },
+                when: When::Now,
+                now: |s| number(s.space.downloads_gb),
+            },
+            Row {
+                key: Key::of("space_notice", "trash"),
+                name: ("휴지통이 크면 알림", "Tell of a big trash"),
+                about: (
+                    "macOS에서는 터미널에 전체 디스크 접근을 준 때만 잴 수 있음",
+                    "On macOS only with full disk access for the terminal",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.space.trash),
+            },
+            Row {
+                key: Key::of("space_notice", "trash_gb"),
+                name: ("휴지통 기준(GB)", "Trash: from (GB)"),
+                about: (
+                    "휴지통이 이만큼 되면 알림",
+                    "Tells once the trash is this big",
+                ),
+                kind: Kind::Number {
+                    min: 1,
+                    max: MAX_GB as i64,
+                },
+                when: When::Now,
+                now: |s| number(s.space.trash_gb),
+            },
+            Row {
+                key: Key::of("space_notice", "disk"),
+                name: ("디스크가 차면 알림", "Tell of a full disk"),
+                about: (
+                    "홈 폴더가 있는 디스크. 100GB 넘게 남았으면 알리지 않음",
+                    "The disk with the home folder; not while 100 GB are free",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.space.disk),
+            },
+            Row {
+                key: Key::of("space_notice", "disk_free_percent"),
+                name: ("남은 용량 기준(%)", "Disk: free below (%)"),
+                about: (
+                    "디스크의 남은 용량이 이보다 적으면 알림",
+                    "Tells when less than this share of the disk is free",
+                ),
+                kind: Kind::Number {
+                    min: 1,
+                    max: MAX_PERCENT as i64,
+                },
+                when: When::Now,
+                now: |s| number(s.space.disk_free_percent),
             },
         ],
     },

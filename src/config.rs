@@ -164,6 +164,8 @@ pub struct Config {
     pub update: Option<toml::Value>,
     /// `[plugins]`, read leniently by [`crate::plugin::prefs::resolve_plugins`].
     pub plugins: Option<toml::Value>,
+    /// `[space_notice]`, read leniently by [`crate::space::resolve_space`].
+    pub space_notice: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -836,6 +838,36 @@ pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, 
 
 #[cfg(test)]
 #[test]
+fn the_space_notice_is_read_turned_off_and_silent_with_a_broken_config() {
+    use crate::space::{SpaceConfig, What};
+    let t = tempfile::tempdir().unwrap();
+    let settings = || load_settings(Some(t.path()));
+    assert_eq!(settings().space, SpaceConfig::default());
+    save_space_off(t.path(), &[What::Trash]).unwrap();
+    assert!(!settings().space.trash && settings().space.downloads);
+    let text = "# 내 것\nlang = \"ko\"\n[space_notice]\ndownloads_gb = 3 # 셋\n";
+    std::fs::write(config_file(t.path()), text).unwrap();
+    save_space_off(t.path(), &[What::Downloads, What::Disk]).unwrap();
+    let s = settings();
+    assert_eq!(s.warnings, Vec::<String>::new());
+    let want = SpaceConfig {
+        downloads: false,
+        downloads_gb: 3,
+        disk: false,
+        ..SpaceConfig::default()
+    };
+    assert_eq!(s.space, want);
+    let now = std::fs::read_to_string(config_file(t.path())).unwrap();
+    assert!(now.starts_with(text), "{now}");
+    std::fs::write(config_file(t.path()), "[space_notice]\nsurprise = 1\n").unwrap();
+    assert!(settings().warnings.iter().any(|w| w.contains("surprise")));
+    // (it may be turned off in there)
+    std::fs::write(config_file(t.path()), "a = \n").unwrap();
+    assert!(!settings().space.any());
+}
+
+#[cfg(test)]
+#[test]
 fn the_plugins_table_is_read_and_a_broken_config_looks_up_nothing() {
     let t = tempfile::tempdir().unwrap();
     let settings = || load_settings(Some(t.path()));
@@ -950,6 +982,8 @@ pub struct Settings {
     pub services: crate::services::ServicesConfig,
     /// The new version check (`[update]`).
     pub update: crate::update::UpdateConfig,
+    /// When Downloads, the trash or the disk is spoken of (`[space_notice]`).
+    pub space: crate::space::SpaceConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
     /// The file is there, but could not be read (not: not be parsed).
@@ -1566,7 +1600,12 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     let (mut plugins, w) = crate::plugin::prefs::resolve_plugins(config.plugins.as_ref());
     warnings.extend(w);
     let (mut update, w) = resolve_update(config.update.as_ref());
+    let (mut space, odd) = crate::space::resolve_space(config.space_notice.as_ref());
+    warnings.extend(odd);
     // (it may be turned off in there)
+    if broken {
+        space = crate::space::SpaceConfig::off();
+    }
     update.check &= !broken;
     plugins.check_updates &= !broken;
     if broken {
@@ -1616,6 +1655,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         docker,
         services,
         update,
+        space,
         warnings,
         unread,
         kept_note: None,
@@ -2110,6 +2150,16 @@ pub fn save_value(dir: &Path, change: &crate::setting_view::Change) -> Result<()
         return set(&read_text(dir)?).map(drop);
     }
     save_setting(dir, set)
+}
+
+/// Turn off the notices about `whats` in `[space_notice]`.
+pub fn save_space_off(dir: &Path, whats: &[crate::space::What]) -> Result<(), String> {
+    let off = toml::Value::Boolean(false);
+    save_setting(dir, |text| {
+        whats.iter().try_fold(text.to_string(), |text, what| {
+            setting_text::changed(&text, Key::of("space_notice", what.key()), Some(&off))
+        })
+    })
 }
 
 /// The text of `<dir>/config.toml`, empty where there is no file.
