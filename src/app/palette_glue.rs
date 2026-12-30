@@ -119,7 +119,10 @@ impl App {
         let answers = match self.dialog {
             // "delete⏎y" pasted: no key within a few ms of the Enter that ran
             // the command was typed by a person, so none answers its question
-            Some((Dialog::Confirm { .. }, _)) if key.code != KeyCode::Esc => self.palette_ran_at,
+            // (that of an update is a choice where it lists what is new)
+            Some(
+                (Dialog::Confirm { .. }, _) | (Dialog::Choice { .. }, PendingAction::Update(_)),
+            ) if key.code != KeyCode::Esc => self.palette_ran_at,
             // `\yx⏎` pasted: `x` went into the target that was filled in
             Some((Dialog::Input { .. }, _)) if key.code == KeyCode::Enter => self.filled_input_at,
             _ => None,

@@ -164,6 +164,31 @@ fn a_screen_without_the_commands_is_not_answered_with_yes() {
     assert!(t.app.pending_update.is_some());
 }
 
+/// The palette ran it, and the `y` came with its Enter: pasted, no yes, also
+/// where the question lists what is new and is another dialog for that.
+#[test]
+fn a_letter_pasted_after_the_enter_of_the_palette_is_no_yes() {
+    for (server, listed) in [
+        (Fake::answering(&formula("0.1.3")), false),
+        (with_changes(&formula("0.1.3"), SERVER), true),
+    ] {
+        let mut t = setup_with(BREW, server, "", |_| {});
+        settle(&mut t.app);
+        ask(&mut t.app);
+        let list = matches!(t.app.dialog, Some((Dialog::Choice { .. }, _)));
+        assert_eq!(list, listed);
+        screen(&mut t.app, 80, 24);
+        t.app.palette_paste_gap = Duration::from_secs(3600);
+        t.app.palette_ran_at = Some(Instant::now());
+        press(&mut t.app, 'y');
+        assert!(t.app.dialog.is_some(), "listed: {listed}");
+        assert!(t.app.pending_update.is_none(), "listed: {listed}");
+        t.app.palette_paste_gap = Duration::ZERO;
+        press(&mut t.app, 'y');
+        assert!(t.app.pending_update.is_some(), "listed: {listed}");
+    }
+}
+
 /// An installation with nothing to run: the page, and what is new.
 #[test]
 fn an_unknown_installation_is_told_what_is_new_as_well() {
