@@ -190,6 +190,11 @@ fn run(
                     if ttyguard::gone() {
                         continue;
                     }
+                    if ttyguard::wait_refused(&e) {
+                        // what is on the screen now is another program's
+                        let _ = terminal.clear();
+                        continue;
+                    }
                     return Err(e.into());
                 }
             }

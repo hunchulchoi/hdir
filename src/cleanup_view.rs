@@ -114,6 +114,11 @@ impl CleanupView {
         }
     }
 
+    /// The folder whose list is shown.
+    pub fn read(&self) -> Option<&Path> {
+        self.report.as_ref().and(self.root.as_deref())
+    }
+
     pub fn scanning(&self) -> bool {
         self.scan.is_some()
     }

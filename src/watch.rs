@@ -203,7 +203,7 @@ fn maybe_network(error: &std::io::Error) -> bool {
 
 /// Whether `path` is on the network. Asking may hang on a dead mount: watch
 /// threads only.
-fn is_network_path(path: &Path) -> bool {
+pub(crate) fn is_network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use poll_backend::{RootKind, drive_is_remote, root_kind};

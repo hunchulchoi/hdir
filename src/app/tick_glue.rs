@@ -92,6 +92,7 @@ impl App {
             | self.tick_update()
             | self.tell_arrival()
             | self.tick_offline_offer()
+            | self.tick_space()
             | self.tick_hints()
             | self.tick_shell()
             | self.tick_drop()
@@ -760,6 +761,7 @@ impl App {
                 self.mouse_setting(settings.mouse);
                 self.settings = *settings;
                 self.keep_offline_over_reload();
+                self.keep_space_over_reload();
                 if wiki_changed {
                     self.reset_wiki();
                 }

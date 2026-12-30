@@ -270,6 +270,9 @@ pub enum PendingAction {
     NewVersion(update_glue::NewVersion),
     /// Whether this computer is to be in the offline mode (HDIR-491).
     OfflineMode(update_glue::Unasked),
+    /// The window that tells that Downloads, the trash or the disk is full
+    /// (HDIR-528).
+    Space(space_glue::SpaceAsk),
     /// Run the commands that change packages (HDIR-340).
     Packages(Box<packages_glue::PackagesJob>),
     /// The folder to unpack `archives` into (one), or below (several).
@@ -2379,6 +2382,9 @@ pub struct App {
     /// it on ([`App::enable_update_check`]), so tests never have one.
     update: Option<Box<update_glue::Updates>>,
     offline_offer: offline_offer_glue::OfflineOffer,
+    /// The look at Downloads, the trash and the disk (HDIR-528); `None` until
+    /// real start-up turns it on, as `update`.
+    space: Option<Box<space_glue::SpaceNotice>>,
     /// Update commands waiting for the terminal.
     pending_update: Option<update_glue::UpdateJob>,
     /// The version whose update started this process, until it was said.
@@ -3119,6 +3125,7 @@ impl App {
             pending_run: None,
             update: None,
             offline_offer: Default::default(),
+            space: None,
             pending_update: None,
             updated_from: None,
             pending_packages: None,
@@ -3783,6 +3790,7 @@ mod services_glue;
 mod setting_glue;
 mod settings_glue;
 mod shell_glue;
+mod space_glue;
 mod ssh_glue;
 mod start_glue;
 mod subshell_glue;
