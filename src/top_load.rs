@@ -164,8 +164,10 @@ impl TopLoad {
     }
 
     /// While it rests nothing is measured and nothing moves, also when the
-    /// picture is drawn for something else. After it, both go on without
-    /// waiting for a picture: the input may have changed nothing on the screen.
+    /// picture is drawn for something else, and no number is shown: one from
+    /// a busy minute would stand there for hours. After it, all goes on
+    /// without waiting for a picture: the input may have changed nothing on
+    /// the screen.
     pub(crate) fn rest(&mut self, rests: bool) {
         self.rests = rests;
         self.seen.store(self.pictured && !rests, Ordering::Relaxed);
@@ -173,6 +175,11 @@ impl TopLoad {
 
     pub(crate) fn rests(&self) -> bool {
         self.rests
+    }
+
+    /// The cell is in the last picture.
+    pub(crate) fn pictured(&self) -> bool {
+        self.pictured
     }
 
     /// Somebody sees the cell: what it shows is to be measured.
@@ -199,10 +206,6 @@ impl TopLoad {
     /// be drawn again without need (a key that comes meanwhile would not
     /// count as an answer to it).
     pub(crate) fn tick(&mut self, now: Instant, style: LoadStyle, still: bool) -> bool {
-        // (what was measured last is told after the rest)
-        if self.rests {
-            return false;
-        }
         let before = self.numbers();
         let mut gone = false;
         while let Some(news) = &self.news {
@@ -221,7 +224,11 @@ impl TopLoad {
         if gone {
             return true;
         }
-        if still || style == LoadStyle::Off || !self.seen.load(Ordering::Relaxed) {
+        if self.rests {
+            // (with what was being measured when it began)
+            self.forget();
+        }
+        if still || style == LoadStyle::Off || !self.pictured {
             return false;
         }
         let mut changed = self.numbers() != before;

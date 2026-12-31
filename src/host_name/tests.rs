@@ -693,12 +693,19 @@ fn untouched_app(config: &str) -> (AppDirs, std::sync::mpsc::Sender<Load>, crate
     (dirs, tx, app)
 }
 
-/// It moves and is measured, or neither.
+/// It is measured and moves (as soon as there are numbers), or neither.
 fn load_goes_on(app: &mut crate::app::App) -> bool {
     pass(1);
     let moves = app.tick_top_load();
-    assert_eq!(moves, app.top_load.measures());
-    moves
+    let unknown = app.top_load.numbers().0 == [" --%", " --%"];
+    let goes_on = app.top_load.measures();
+    if goes_on {
+        assert_eq!(moves, !unknown);
+    } else {
+        // (the old numbers went, with one picture)
+        assert!(unknown && !app.tick_top_load());
+    }
+    goes_on
 }
 
 #[test]
@@ -711,16 +718,22 @@ fn the_load_rests_after_five_minutes_without_input() {
     // the clock below draws the screen every minute
     picture(&mut app, 120);
     assert!(!app.top_load.measures());
-    tx.send(Load {
-        cpu: 50.0,
-        mem: 41.0,
-    })
-    .unwrap();
-    assert!(!load_goes_on(&mut app));
+    let row_of = |app: &mut crate::app::App| row(&picture(app, 120), 0);
+    assert!(row_of(&mut app).contains("CPU  --% RAM  --%"));
     // all else goes on
     app.spawn_tx.send("Run: x".into()).unwrap();
     assert!(app.tick() && !app.only_the_load_changed());
     assert_eq!(app.status.as_deref(), Some("Run: x"));
+    // somebody is back
+    app.note_input();
+    assert!(load_goes_on(&mut app));
+    tx.send(Load {
+        cpu: 4.0,
+        mem: 41.0,
+    })
+    .unwrap();
+    assert!(app.tick_top_load());
+    assert!(row_of(&mut app).contains("CPU   4% RAM  41%"));
 }
 
 #[test]
@@ -733,7 +746,8 @@ fn the_key_that_ends_the_rest_does_its_work() {
     assert!(app.handle_event(Event::Key(KeyEvent::from(KeyCode::Down))));
     assert_eq!(app.panels[app.active].cursor, before + 1);
     // (no picture was drawn yet)
-    assert!(app.tick_top_load() && app.top_load.measures());
+    app.tick_top_load();
+    assert!(app.top_load.measures());
     // and the time starts over
     pass(297);
     assert!(load_goes_on(&mut app));

@@ -120,18 +120,22 @@ impl ServerLoad {
                 self.take(answer.unwrap_or(Answer::Later), now);
             }
         }
-        let shown = style != LoadStyle::Off && self.top.measures();
-        // numbers from before a rest or another panel are not of now (while
-        // it rests they stay, as this computer's do)
+        let shown = style != LoadStyle::Off && self.top.pictured();
+        // numbers from before another panel are not of now
         let old = |(_, at): &(Raw, Instant)| now.saturating_duration_since(*at) > EVERY * 2;
         if !connected {
             // (asked at once when it is back, whatever it said before)
             (self.due, self.tells, self.told) = (None, true, false);
             self.start_over();
-        } else if !self.top.rests() && self.last.as_ref().is_some_and(old) {
+        } else if self.top.rests() {
+            // (asked at once when somebody is back)
+            self.due = None;
+            self.start_over();
+        } else if self.last.as_ref().is_some_and(old) {
             self.start_over();
         }
-        let wanted = connected && shown && self.tells && self.asked.is_none();
+        let measures = shown && self.top.measures();
+        let wanted = connected && measures && self.tells && self.asked.is_none();
         if wanted && self.due.is_none_or(|due| now >= due) {
             self.ask(now, alive);
         }
