@@ -273,11 +273,11 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 | `\` `n` | 패널에서 고른 파일(없으면 커서의 파일)의 이름을 셸의 커서 자리에 넣기. 실행하지 않음 |
 | `\` `c` | 패널의 폴더로 가는 `cd` 명령을 넣기. Enter를 누르면 이동 |
 | `\` `g` | 패널을 셸이 있는 폴더로 |
-| `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
+| `\` `q` | 닫기. 앞에서나 백그라운드에서 도는 프로그램이 있으면 먼저 묻고, 백그라운드의 것은 이름도 보여 줌. 셸에서 `exit`를 쳐도 됨 |
 
 - 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste. zsh, fish, 새 bash) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다. 구분하지 못하면(macOS의 `/bin/bash`·`sh`, Windows의 PowerShell·cmd 등) 터미널에서처럼 줄마다 실행됩니다.
 - 화면이 좁아 패널이 하나만 보일 때는 셸이 화면 전체를 쓰고, `\` Tab으로 파일 패널과 번갈아 봅니다.
-- 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
+- 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. `&`로 백그라운드에 돌리거나 Ctrl+Z로 멈춰 둔 것도 셸과 함께 끝나므로 이름을 보여 주고 묻습니다. 남기려면 `nohup`이나 tmux를 쓰세요(`nohup`이나 `disown`으로 띄운 것은 묻기는 해도 끝나지 않습니다). 파이프(`a | b &`)에서 첫 프로그램이 먼저 끝난 것은 알지 못합니다.
 - 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
 - 셸에 있는 동안 생긴 작업의 질문과 실패 창은 파일 패널로 돌아온 뒤에 뜹니다.
 - 리더 키를 바꾸면(`leader_key`) 그 키를 씁니다. 리더 키를 껐어도 여기서는 `\`가 돌아오는 키입니다. 메뉴는 `[keys.leader_shell]`로 바꿉니다.
@@ -308,11 +308,11 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `\` `n` | Insert the names of the selected files (or the one under the cursor) at the shell's cursor; nothing is run |
 | `\` `c` | Type the `cd` to the panel's folder; Enter goes there |
 | `\` `g` | The panel goes to the shell's folder |
-| `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
+| `\` `q` | Close it. With a program in front or in the background it asks first, and names those in the background; `exit` in the shell does it too |
 
 - A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste (zsh, fish, a recent bash), several lines go in as one piece and are not run at once. Where it does not (`/bin/bash` and `sh` on macOS, PowerShell and cmd on Windows), each line runs, as in any terminal.
 - With room for one panel only, the shell takes the whole screen and `\` Tab changes between it and the files.
-- While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
+- While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. What you put in the background with `&`, or stopped with Ctrl+Z, ends with the shell as well, so it is named and asked about too. Use `nohup` or tmux to keep it (what was started with `nohup` or `disown` is asked about, but does not end). A pipeline (`a | b &`) whose first program is over already is not seen.
 - It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
 - A job's question and the failure box wait until you are back in the files.
 - With another `leader_key` it is that key. With the leader key turned off, `\` is still the way back here. `[keys.leader_shell]` changes the menu.
@@ -471,7 +471,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 플러그인 창 | `0` 닫기 | `e` 열기(Enter와 같음), `a` 동작 목록, `/` 거르기, `<` `>` 앞/다음 열로 정렬, `=` 거꾸로 정렬, `y` 복사, `o` 패널에서 보기, `r` 새로고침, `h` 실패 기록, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `n` clone, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
-| 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
+| 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 닫기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |

@@ -1,6 +1,6 @@
 //! The shell on a server (HDIR-406): `ssh` runs on the local terminal, and
 //! what only the server knows, whether a program stands in front of the shell
-//! and which folder it is in, is asked over the same connection beside it.
+//! or behind it and which folder it is in, is asked over the same connection beside it.
 //!
 //! The shell's process number comes with its first output ([`report_script`]).
 //! It is asked about once things are quiet after something that may have
@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::jobs::Job;
 use super::pty::{Front, Pty};
 use super::screen::{Report, Screen};
 
@@ -38,16 +39,26 @@ pub fn report_script() -> &'static [u8] {
 }
 
 /// The question about the shell `pid`: a line with its process group and the
-/// one in front on its terminal, then its folder.
+/// one in front on its terminal, then its folder. Behind the numbers stands
+/// what it has in the background ([`super::jobs`]): for each a tab, the letter
+/// of its state and its name.
 pub fn question(pid: u32) -> Vec<u8> {
     // (the name in `stat` may hold spaces and brackets: behind the last one)
-    format!(
-        "p={pid}; if [ -r /proc/$p/stat ]; then s=$(cat /proc/$p/stat); set -- ${{s##*)}}; \
-         echo \"$3 $6\"; readlink /proc/$p/cwd; \
-         else ps -o pgid= -o tpgid= -p $p; \
-         lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi"
-    )
-    .into_bytes()
+    let proc = r#"s=$(cat /proc/$p/stat); set -- ${s##*)}; f=$6; o="$3 $6"
+for c in $(cat /proc/$p/task/*/children 2>/dev/null); do
+{ read -r s </proc/$c/stat; } 2>/dev/null || continue
+set -- ${s##*)}
+[ "$3" = "$c" ] && [ "$3" != "$f" ] && [ "$1" != Z ] || continue
+n=${s%)*}; o="$o$t$1${n#*(}"
+done
+printf '%s\n' "$o"; readlink /proc/$p/cwd"#;
+    let ps = r#"set -- $(ps -o pgid= -o tpgid= -p $p); printf '%s %s' "$1" "$2"
+ps -A -o pid= -o ppid= -o pgid= -o stat= -o comm= | awk -v p="$p" -v f="$2" '
+$2 == p && $1 == $3 && $3 != f && $4 !~ /^Z/ {
+s = substr($4, 1, 1); sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +/, ""); sub(/.*\//, ""); printf "\t%s%s", s, $0 }'
+echo; lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'"#;
+    format!("p={pid}; t=$(printf '\\t'); if [ -r /proc/$p/stat ]; then {proc}\nelse {ps}\nfi")
+        .into_bytes()
 }
 
 /// What the server says of the shell.
@@ -55,13 +66,16 @@ pub fn question(pid: u32) -> Vec<u8> {
 pub struct Answer {
     /// A program is in front of it.
     pub program: bool,
+    pub jobs: Vec<Job>,
     pub folder: Option<PathBuf>,
 }
 
 /// Reads the answer to [`question`].
 pub fn parse_answer(out: &[u8]) -> Option<Answer> {
     let end = out.iter().position(|&b| b == b'\n')?;
-    let mut numbers = std::str::from_utf8(&out[..end]).ok()?.split_whitespace();
+    let first = String::from_utf8_lossy(&out[..end]);
+    let mut first = first.split('\t');
+    let mut numbers = first.next()?.split_whitespace();
     let mut number = || numbers.next()?.parse::<i64>().ok().filter(|n| *n > 0);
     let (own, front) = (number()?, number()?);
     // (a folder's name may hold a newline: only the last one is not its own)
@@ -70,7 +84,18 @@ pub fn parse_answer(out: &[u8]) -> Option<Answer> {
     let known = folder.starts_with(b"/") && !folder.ends_with(b" (deleted)");
     Some(Answer {
         program: own != front,
+        jobs: first.filter_map(read_job).collect(),
         folder: known.then(|| PathBuf::from(crate::platform::os_from_bytes(folder.to_vec()))),
+    })
+}
+
+/// `Svim`: the letter of its state and its name.
+fn read_job(text: &str) -> Option<Job> {
+    let state = text.chars().next()?;
+    let name = &text[state.len_utf8()..];
+    (!name.is_empty()).then(|| Job {
+        name: name.into(),
+        stopped: state == 'T',
     })
 }
 
@@ -255,6 +280,11 @@ impl Pty for ServerPty {
             Some(_) if !self.stale => Front::Shell,
             _ => Front::Unknown,
         }
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        let answer = self.answer.as_ref().filter(|_| !self.stale);
+        answer.map_or_else(Vec::new, |a| a.jobs.clone())
     }
 
     fn look(&mut self) {

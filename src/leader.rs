@@ -1257,7 +1257,7 @@ fn shell_menu() -> Group {
         ),
         act('w', A::JobList),
         act('?', A::Help),
-        letter('q', "셸 끝내기", "End the shell"),
+        letter('q', "닫기", "Close"),
     ])
 }
 
