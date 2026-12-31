@@ -73,6 +73,8 @@ pub fn probe_args(dir: &Path) -> Vec<OsString> {
             "--is-inside-work-tree",
             "--show-prefix",
             "--show-toplevel",
+            // last: see [`parse_probe`]
+            "--absolute-git-dir",
         ]
         .map(OsString::from),
     );
@@ -392,6 +394,8 @@ pub struct Probe {
     pub prefix: String,
     /// The top of the work tree.
     pub root: PathBuf,
+    /// Git's own folder of this work tree.
+    pub git_dir: Option<PathBuf>,
 }
 
 /// The answer of the probe, or `None` when the folder is not in a work tree.
@@ -402,10 +406,19 @@ pub fn parse_probe(out: &[u8]) -> Option<Probe> {
         return None;
     }
     let prefix = lines.next()?.to_string();
-    let root = lines.next()?.trim_end_matches('\n');
+    let rest = lines.next()?.trim_end_matches('\n');
+    // from the end: the top may have a line break in its name. The folder of
+    // git then has one too, and what is left of it is no absolute path: it
+    // would be looked for below hdir's own folder
+    let (root, git_dir) = match rest.rsplit_once('\n') {
+        Some((root, git_dir)) => (root, Some(PathBuf::from(git_dir))),
+        None => (rest, None),
+    };
+    let git_dir = git_dir.filter(|d| d.is_absolute());
     (!root.is_empty()).then(|| Probe {
         prefix,
         root: PathBuf::from(root),
+        git_dir,
     })
 }
 
@@ -413,8 +426,120 @@ pub fn parse_probe(out: &[u8]) -> Option<Probe> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub branch: Option<String>,
+    /// HEAD is on a commit, not on a branch.
+    pub detached: bool,
     /// Entry name (in the folder asked about) to its badge.
     pub badges: HashMap<OsString, Badge>,
+    pub counts: Counts,
+}
+
+/// What the title of a panel counts: files of the folder asked about and
+/// below, and commits of the branch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub ahead: u32,
+    pub behind: u32,
+    /// The upstream branch is not there any more.
+    pub gone: bool,
+    pub staged: u32,
+    pub changed: u32,
+    pub untracked: u32,
+    pub conflicts: u32,
+}
+
+impl Counts {
+    /// Count one entry of status `xy`; a file staged and changed again is
+    /// both.
+    fn add(&mut self, x: u8, y: u8) {
+        match classify(x, y) {
+            None | Some(Badge::Ignored) => {}
+            Some(Badge::Untracked) => self.untracked += 1,
+            Some(Badge::Conflicted) => self.conflicts += 1,
+            _ => {
+                self.staged += u32::from(x != b' ');
+                self.changed += u32::from(y != b' ');
+            }
+        }
+    }
+}
+
+/// `[ahead 2, behind 1]` or `[gone]` at the end of a `## ` header.
+fn read_upstream(head: &[u8], counts: &mut Counts) {
+    let head = String::from_utf8_lossy(head);
+    // (no branch name holds a space)
+    let Some((_, inside)) = head
+        .strip_suffix(']')
+        .and_then(|head| head.rsplit_once(" ["))
+    else {
+        return;
+    };
+    for part in inside.split(", ") {
+        match part.split_once(' ') {
+            Some(("ahead", n)) => counts.ahead = n.parse().unwrap_or(0),
+            Some(("behind", n)) => counts.behind = n.parse().unwrap_or(0),
+            _ => counts.gone |= part == "gone",
+        }
+    }
+}
+
+/// The operation under way in the work tree of `git_dir`, by the files git
+/// leaves there.
+pub fn operation(git_dir: &Path) -> Option<&'static str> {
+    // a rebase that stopped may leave the files of a merge or a pick too
+    [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(file, _)| git_dir.join(file).symlink_metadata().is_ok())
+    .map(|(_, name)| name)
+}
+
+/// The first letters of the commit that `HEAD` in `git_dir` is detached on.
+fn detached_sha(git_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let head = git_dir.join("HEAD");
+    // opening a pipe would wait for its writer
+    if !head.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    let file = std::fs::File::open(head).ok()?;
+    file.take(128).read_to_string(&mut text).ok()?;
+    let sha = text.trim_end();
+    (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha[..7].to_string())
+}
+
+/// The pieces of the title's git part, the most important first: `head` (the
+/// branch), the operation, then the counts that are not zero.
+pub fn title_pieces(head: &str, operation: Option<&str>, counts: &Counts) -> Vec<String> {
+    let mut pieces = vec![head.to_string()];
+    pieces.extend(operation.map(str::to_string));
+    let marked = [
+        ('⇡', counts.ahead),
+        ('⇣', counts.behind),
+        ('+', counts.staged),
+        ('!', counts.changed),
+        ('?', counts.untracked),
+        ('~', counts.conflicts),
+    ];
+    let there = marked.into_iter().filter(|(_, n)| *n > 0);
+    pieces.extend(there.map(|(mark, n)| format!("{mark}{n}")));
+    pieces
+}
+
+/// [`title_pieces`] of what status said, with what the folder of git adds.
+fn pieces_of(status: &Status, git_dir: Option<&Path>) -> Vec<String> {
+    let Some(branch) = &status.branch else {
+        return Vec::new();
+    };
+    let sha = git_dir.filter(|_| status.detached).and_then(detached_sha);
+    let head = sha.map_or_else(|| branch.clone(), |sha| format!("@{sha}"));
+    title_pieces(&head, git_dir.and_then(operation), &status.counts)
 }
 
 /// Read the `-z` output for a folder at `prefix` (see [`parse_probe`]).
@@ -424,6 +549,8 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
     while let Some(r) = records.next() {
         if let Some(head) = r.strip_prefix(b"## ") {
             st.branch = parse_branch(head);
+            st.detached = head == b"HEAD (no branch)";
+            read_upstream(head, &mut st.counts);
             continue;
         }
         if r.len() < 4 || r[2] != b' ' {
@@ -434,6 +561,8 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             records.next();
         }
+        // (every record: git was asked about this folder and below only)
+        st.counts.add(x, y);
         let Some(rest) = r[3..].strip_prefix(prefix.as_bytes()) else {
             continue;
         };
@@ -1112,11 +1241,13 @@ impl Git {
             out.truncate(out.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1));
         }
         let parsed = parse_status(&out, &probe.prefix);
+        let pieces = pieces_of(&parsed, probe.git_dir.as_deref());
         let fetched = Fetched {
             notes: parsed.badges.into_iter().collect(),
             complete: true,
             active: true,
             label: parsed.branch,
+            pieces,
             note: note(left_out.len(), r.truncated),
         };
         if st.last.len() >= 64 {
@@ -1362,11 +1493,30 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_also_gives_the_folder_of_git() {
+        let args = probe_args(Path::new("/d"));
+        assert!(args.iter().any(|a| a == "--absolute-git-dir"), "{args:?}");
+        let top = if cfg!(windows) {
+            "C:/top dir"
+        } else {
+            "/top dir"
+        };
+        let out = format!("true\nsub/\n{top}\n{top}/.git\n");
+        let p = parse_probe(out.as_bytes()).unwrap();
+        assert_eq!(p.root, PathBuf::from(top));
+        assert_eq!(p.git_dir, Some(PathBuf::from(format!("{top}/.git"))));
+        assert_eq!(parse_probe(b"true\n\n/top\n").unwrap().git_dir, None);
+        let odd = parse_probe(b"true\n\n/a\nb\n/a\nb/.git\n").unwrap();
+        assert_eq!(odd.git_dir, None, "not below the folder of hdir");
+    }
+
+    #[test]
     fn the_probe_gives_the_path_inside_the_work_tree() {
         let p = |prefix: &str, root: &str| {
             Some(Probe {
                 prefix: prefix.into(),
                 root: PathBuf::from(root),
+                git_dir: None,
             })
         };
         assert_eq!(
@@ -1485,6 +1635,218 @@ mod tests {
             );
         }
         assert_eq!(parse_status(&z(&[" M a"]), "").branch, None);
+    }
+
+    #[test]
+    fn ahead_behind_and_a_gone_upstream_are_read_from_the_header() {
+        for (head, ahead, behind, gone) in [
+            ("## main", 0, 0, false),
+            ("## main...origin/main", 0, 0, false),
+            ("## main...origin/main [ahead 2]", 2, 0, false),
+            ("## main...origin/main [behind 13]", 0, 13, false),
+            ("## feat/x...origin/feat/x [ahead 2, behind 1]", 2, 1, false),
+            ("## main...origin/main [gone]", 0, 0, true),
+            ("## No commits yet on main...origin/main [gone]", 0, 0, true),
+            ("## HEAD (no branch)", 0, 0, false),
+        ] {
+            let c = parse_status(&z(&[head]), "").counts;
+            assert_eq!((c.ahead, c.behind, c.gone), (ahead, behind, gone), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_detached_head_is_told_from_a_branch() {
+        assert!(parse_status(&z(&["## HEAD (no branch)"]), "").detached);
+        assert!(!parse_status(&z(&["## main"]), "").detached);
+        assert!(!parse_status(&z(&["## HEADY...origin/HEADY"]), "").detached);
+    }
+
+    #[test]
+    fn each_status_code_is_counted() {
+        // (staged, changed, untracked, conflicts)
+        for (code, want) in [
+            ("M ", (1, 0, 0, 0)),
+            ("A ", (1, 0, 0, 0)),
+            ("D ", (1, 0, 0, 0)),
+            ("T ", (1, 0, 0, 0)),
+            (" M", (0, 1, 0, 0)),
+            (" D", (0, 1, 0, 0)),
+            (" A", (0, 1, 0, 0)),
+            (" T", (0, 1, 0, 0)),
+            ("MM", (1, 1, 0, 0)),
+            ("AM", (1, 1, 0, 0)),
+            ("??", (0, 0, 1, 0)),
+            ("!!", (0, 0, 0, 0)),
+            ("UU", (0, 0, 0, 1)),
+            ("AA", (0, 0, 0, 1)),
+            ("DD", (0, 0, 0, 1)),
+            ("AU", (0, 0, 0, 1)),
+            ("UD", (0, 0, 0, 1)),
+            ("DU", (0, 0, 0, 1)),
+        ] {
+            let c = parse_status(&z(&[&format!("{code} f")]), "").counts;
+            assert_eq!(
+                (c.staged, c.changed, c.untracked, c.conflicts),
+                want,
+                "{code:?}"
+            );
+        }
+        for code in ["R ", "C ", "RM"] {
+            let st = parse_status(&z(&[&format!("{code} new"), "old"]), "");
+            assert_eq!(st.counts.staged, 1, "{code}");
+            assert_eq!(st.counts.changed, u32::from(code == "RM"), "{code}");
+        }
+    }
+
+    #[test]
+    fn every_file_below_is_counted_not_one_per_name() {
+        let out = z(&[
+            "## main",
+            " M sub/a",
+            " M sub/b c.txt",
+            "M  sub/deep/한글 \"q\"",
+            "?? sub/new/",
+            "!! sub/x.log",
+        ]);
+        let st = parse_status(&out, "sub/");
+        assert_eq!(st.badges.len(), 5, "a, b c.txt, deep, new, x.log");
+        let c = st.counts;
+        assert_eq!((c.staged, c.changed, c.untracked), (1, 2, 1));
+        // the folder itself is new: that is one untracked entry
+        let st = parse_status(&z(&["?? sub/"]), "sub/");
+        assert_eq!(st.counts.untracked, 1);
+    }
+
+    #[test]
+    fn the_title_pieces_name_only_what_is_there() {
+        let none = Counts::default();
+        assert_eq!(title_pieces("main", None, &none), ["main"]);
+        assert_eq!(title_pieces("@abc1234", None, &none), ["@abc1234"]);
+        let all = Counts {
+            ahead: 2,
+            behind: 1,
+            gone: false,
+            staged: 3,
+            changed: 2,
+            untracked: 1,
+            conflicts: 4,
+        };
+        assert_eq!(
+            title_pieces("main", Some("merge"), &all).join(" "),
+            "main merge ⇡2 ⇣1 +3 !2 ?1 ~4"
+        );
+        let some = Counts {
+            gone: true,
+            changed: 5,
+            ..none
+        };
+        assert_eq!(title_pieces("main", None, &some), ["main", "!5"]);
+    }
+
+    #[test]
+    fn the_operation_under_way_is_told_by_the_files_of_git() {
+        for (made, folder, want) in [
+            ("MERGE_HEAD", false, "merge"),
+            ("rebase-merge", true, "rebase"),
+            ("rebase-apply", true, "rebase"),
+            ("CHERRY_PICK_HEAD", false, "cherry-pick"),
+            ("REVERT_HEAD", false, "revert"),
+            ("BISECT_LOG", false, "bisect"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            assert_eq!(operation(tmp.path()), None);
+            let at = tmp.path().join(made);
+            if folder {
+                std::fs::create_dir(at).unwrap();
+            } else {
+                std::fs::write(at, "x").unwrap();
+            }
+            assert_eq!(operation(tmp.path()), Some(want), "{made}");
+        }
+        // a rebase that stopped in a merge or a pick is still a rebase
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("rebase-merge")).unwrap();
+        std::fs::write(tmp.path().join("MERGE_HEAD"), "x").unwrap();
+        std::fs::write(tmp.path().join("CHERRY_PICK_HEAD"), "x").unwrap();
+        assert_eq!(operation(tmp.path()), Some("rebase"));
+    }
+
+    #[test]
+    fn the_commit_of_a_detached_head_is_read_from_its_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        assert_eq!(detached_sha(d), None);
+        let head = d.join("HEAD");
+        std::fs::write(&head, format!("abc1234{}\n", "0".repeat(33))).unwrap();
+        assert_eq!(detached_sha(d).as_deref(), Some("abc1234"));
+        for other in ["ref: refs/heads/main\n", "abc\n", "", "zzzzzzzzzz"] {
+            std::fs::write(&head, other).unwrap();
+            assert_eq!(detached_sha(d), None, "{other:?}");
+        }
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir(&head).unwrap();
+        assert_eq!(detached_sha(d), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_repository_tells_counts_upstream_and_operation() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, d) = (tmp.path().join("up.git"), tmp.path().join("work dir 한글"));
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+        let commit = |name: &str, text: &str| {
+            std::fs::write(d.join(name), text).unwrap();
+            git(&d, &["add", "."]);
+            git(&d, &["commit", "-q", "-m", text]);
+        };
+        let pieces = || badges(&d).pieces.join(" ");
+        git(&d, &["init", "-q", "-b", "main"]);
+        commit("a", "1");
+        commit("b", "1");
+        git(&d, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&d, &["push", "-q", "-u", "origin", "main"]);
+        assert_eq!(pieces(), "main");
+        git(&d, &["reset", "-q", "--hard", "HEAD~1"]);
+        commit("c", "1");
+        commit("d", "1");
+        std::fs::write(d.join("a"), "2").unwrap();
+        git(&d, &["add", "a"]);
+        std::fs::write(d.join("c"), "2").unwrap();
+        std::fs::write(d.join("it's new"), "x").unwrap();
+        assert_eq!(pieces(), "main ⇡2 ⇣1 +1 !1 ?1");
+        // a merge that stops at a conflict
+        git(&d, &["reset", "-q", "--hard"]);
+        std::fs::remove_file(d.join("it's new")).unwrap();
+        git(&d, &["checkout", "-q", "-b", "side"]);
+        commit("a", "side");
+        git(&d, &["checkout", "-q", "main"]);
+        commit("a", "main");
+        let st = std::process::Command::new("git")
+            .envs(super::testgit::alone())
+            .arg("-C")
+            .arg(&d)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "side",
+            ])
+            .output()
+            .unwrap();
+        assert!(!st.status.success(), "a conflict is wanted");
+        assert_eq!(pieces(), "main merge ⇡3 ⇣1 ~1");
+        git(&d, &["merge", "--abort"]);
+        git(&d, &["checkout", "-q", "--detach"]);
+        let got = pieces();
+        assert!(got.starts_with('@') && got.len() == 8, "{got}");
     }
 
     #[test]

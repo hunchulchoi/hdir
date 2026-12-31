@@ -208,6 +208,7 @@ fn a_git_badge_keeps_its_column_and_color_beside_the_star() {
             complete: true,
             active: true,
             label: Some("main".into()),
+            pieces: Vec::new(),
             note: None,
         },
     });

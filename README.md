@@ -1313,7 +1313,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 ### Git 상태 표시
 
-패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all --no-renames -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 패널 새로 고침)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
+패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 브랜치와 상태 요약(아래 "제목의 git 요약")이 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all --no-renames -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 패널 새로 고침)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
 
 | 표시 | 뜻 |
 |---|---|
@@ -1342,6 +1342,29 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
   - macOS에서는 자동으로 실행하는 git이 파일을 내려받지 못하게 시스템 설정(`setiopolicy_np`)으로 한 번 더 막습니다.
   - 확인하지 않는 것: git 객체의 낱개 파일, 추적하지 않는 하위 폴더의 목록과 그 안의 `.gitignore`·`.gitattributes`, `alternates`가 가리키는 저장소, 저장소 설정이 `include`로 부르는 파일, `origin`이 아닌 원격의 브랜치 정보. 클라우드라는 표식이 없는 예전 방식의 `~/Dropbox`·`~/OneDrive`는 알아보지 못합니다. Linux에는 내려받지 않은 파일의 표식이 없어 확인하지 않습니다.
 - 끄기: `[ui] git_status = false`(기본 `true`). 끄면 git을 전혀 실행하지 않습니다.
+
+#### 제목의 git 요약
+
+패널 제목의 경로 뒤에 zsh(oh-my-zsh, powerlevel10k)처럼 `(main ⇡2 ⇣1 +3 !2 ?1 ~1)`, 병합 중이면 `(main merge ~2)`처럼 적습니다. 깨끗하면 `(main)`만 나옵니다. Classic과 dev(Ctrl+T) 화면이 같습니다.
+
+| 요약 | 뜻 |
+|---|---|
+| `main` / `@abc1234` | 브랜치 / 브랜치에서 떨어진(detached) 커밋의 앞 7자 |
+| `merge` `rebase` `cherry-pick` `revert` `bisect` | 그 작업이 진행 중 (`git am` 중에도 `rebase`) |
+| `⇡N` / `⇣N` | upstream보다 앞선 / 뒤처진 커밋 수 (upstream이 없거나 지워졌으면 없음) |
+| `+N` | stage 된 파일 수 |
+| `!N` | 바뀌었지만 stage 안 한 파일 수 |
+| `?N` | 추적하지 않는 항목 수 |
+| `~N` | 충돌 파일 수 |
+
+- 줄 끝의 표시와 글자가 다릅니다: 제목의 `!`는 수정됨이고 충돌은 `~`이지만, 목록의 `!`는 충돌입니다.
+- 파일 수는 **지금 폴더와 그 아래만** 셉니다(`git status … -- .`, 큰 저장소에서 빠르도록). `⇡` `⇣`와 진행 중인 작업은 브랜치·작업 트리 전체의 것입니다.
+- stage 한 뒤 또 고친 파일은 `+`와 `!` 양쪽에 셉니다. 추적하지 않는 폴더는 안의 파일 수와 상관없이 한 개이고, 무시된 파일은 세지 않습니다.
+- 자리가 좁으면 경로를 앞에서부터 줄이되 제목 폭의 절반(12칸 이상)은 경로에 남기고, 그래도 안 들어가는 것은 뒤에서부터 하나씩 뺍니다(`~` `?` `!` `+`, `⇣` `⇡`, 진행 중인 작업). 브랜치 이름은 남고, 긴 이름은 `…`로 줄입니다.
+- upstream이 지워진 브랜치(`gone`)는 따로 표시하지 않습니다(`⇡` `⇣`가 없을 뿐입니다).
+- 요약은 표시와 함께 폴더를 다시 읽을 때 새로 가져옵니다. `[ui] git_status = false`면 함께 꺼집니다.
+
+(In English: the title of a panel in a repository reads like a zsh git prompt, e.g. `(main ⇡2 ⇣1 +3 !2 ?1 ~1)`, or `(main merge ~2)`; a clean repository shows `(main)`. `⇡N` / `⇣N` are the commits ahead of / behind the upstream (nothing without one; an upstream that is gone is not marked either), `+N` staged files, `!N` changed and not staged, `?N` untracked, `~N` conflicts, `@abc1234` a detached HEAD, and `merge`, `rebase` (`git am` too), `cherry-pick`, `revert` or `bisect` an operation under way. Note that in the rows of the list `!` marks a conflict. The file counts cover this folder and below only, like the badges; ahead/behind and the operation are those of the whole branch and work tree. A file staged and changed again counts in `+` and `!`; an untracked folder counts as one; ignored files do not count. When the title is narrow the path is cut from the left, keeping half of the title (12 cells at least), and what still does not fit is dropped from the end (counts, then `⇣` `⇡`, then the operation); the branch name stays, shortened with `…`. `[ui] git_status = false` turns it off with the badges.)
 
 ### 실패 기록
 
