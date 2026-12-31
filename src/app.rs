@@ -2204,6 +2204,8 @@ pub struct App {
     pub(crate) host: Option<crate::host_name::Host>,
     /// How busy it is, beside the name.
     pub(crate) top_load: crate::top_load::TopLoad,
+    /// How busy the servers of the panels are, once their names stood there.
+    pub(crate) server_loads: Vec<crate::server_load::ServerLoad>,
     /// See [`App::only_the_load_changed`].
     pub(crate) load_only: bool,
     /// Owner names for the bottom bar, none asked for until then either.
@@ -2339,7 +2341,7 @@ pub struct App {
     /// server's monitor) still alive, and once by an open services window or
     /// server's monitor, for the readers it starts later. The windows are
     /// dropped before the count is read.
-    list_readers: Arc<()>,
+    pub(crate) list_readers: Arc<()>,
     /// The longest quitting waits for those readers. A test sets its own, so
     /// that what it asserts does not race a loaded machine.
     reader_stop: Duration,
@@ -3055,6 +3057,7 @@ impl App {
             icons_on: false,
             host: None,
             top_load: Default::default(),
+            server_loads: Vec::new(),
             load_only: false,
             owners: Default::default(),
             // Tests never look at the real terminal: only a forced `nerd` is on.

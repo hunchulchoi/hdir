@@ -200,6 +200,7 @@ pub mod search_view;
 mod select;
 pub mod server_form;
 pub mod server_home;
+pub mod server_load;
 pub mod servers;
 pub mod services;
 pub mod services_logs;

@@ -12,6 +12,9 @@ impl App {
         crate::picture_layer::begin(self.cell);
         self.draw_all(frame);
         self.top_load.end_picture();
+        for load in &mut self.server_loads {
+            load.end_picture();
+        }
         let now = (self.mono)();
         self.mouse.spots = crate::spots::take().following(&self.mouse.spots, now);
         self.draw_chosen(frame);
@@ -416,18 +419,20 @@ impl App {
                 true => c,
                 false => c.map(crate::theme::to_256),
             };
-            // The computer of the active panel. The load is this computer's:
-            // beside a server's name it would be read as that server's.
+            // The computer of the active panel, and the load of the same one.
             let server = (self.panels[self.active].location.session())
                 .filter(|_| self.trash_views[self.active].is_none());
             // (names are shown at all: `enable_host_info`)
             let there = (server.filter(|_| self.host.is_some()))
                 .and_then(|s| crate::host_name::Host::of_server(s));
             let load = (self.top_load.runs()).then_some((&self.top_load, set.show_load));
+            let theirs = (self.named_server())
+                .and_then(|s| self.server_loads.iter().find(|load| load.is_of(s)))
+                .and_then(|load| load.cell(set.show_load));
             let (host, load, colors) = match server {
                 Some(s) => (
                     there.as_ref(),
-                    None,
+                    theirs,
                     set.host_remote.of(s.os_theme_key()).unzip(),
                 ),
                 None => (self.host.as_ref(), load, (None, None)),

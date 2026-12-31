@@ -19,7 +19,7 @@ pub(super) struct FakeSsh {
     list_gate: Mutex<()>,
     tree: HashMap<&'static str, Vec<(&'static str, &'static str)>>,
     /// Every ssh/scp argv that is not a master check or `ssh -V`.
-    calls: Mutex<Vec<Vec<String>>>,
+    pub(super) calls: Mutex<Vec<Vec<String>>>,
     /// Tests script answers here; `None` falls through to the defaults.
     hook: Mutex<Option<Hook>>,
     /// What `printf "$HOME"` answers.

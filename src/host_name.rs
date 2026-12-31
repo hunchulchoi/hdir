@@ -4,6 +4,7 @@
 
 use crate::owner::{OwnerName, OwnerNames};
 use crate::panel::Entry;
+use crate::session::RemoteSession;
 use crate::top_load::{Form, LoadStyle, TopLoad};
 use crate::ui::{fit_width, fkey_bodies};
 use ratatui::style::Color;
@@ -389,7 +390,38 @@ impl crate::app::App {
         self.top_load.rest(self.rests());
         let still = !self.files_take_presses();
         let now = (self.mono)();
-        self.top_load.tick(now, self.settings.ui.show_load, still)
+        let server = self.tick_server_loads(now, still);
+        self.top_load.tick(now, self.settings.ui.show_load, still) || server
+    }
+
+    /// The server that is named in the top row.
+    pub(crate) fn named_server(&self) -> Option<&std::sync::Arc<RemoteSession>> {
+        let session = self.panels[self.active].location.session();
+        // (names are shown at all: `enable_host_info`)
+        session.filter(|_| {
+            self.mode == crate::config::Mode::Classic
+                && self.trash_views[self.active].is_none()
+                && self.host.is_some()
+                && self.settings.ui.show_host
+        })
+    }
+
+    /// The loads of the servers: only the one whose name stands in the top
+    /// row is asked for.
+    fn tick_server_loads(&mut self, now: std::time::Instant, still: bool) -> bool {
+        use crate::server_load::ServerLoad;
+        let (rests, style) = (self.rests(), self.settings.ui.show_load);
+        self.server_loads.retain(ServerLoad::is_needed);
+        let named = self.named_server().filter(|_| style != LoadStyle::Off);
+        let known = |s| self.server_loads.iter().any(|load| load.is_of(s));
+        let new = named.filter(|s| !known(s)).and_then(ServerLoad::of);
+        let mut news = new.is_some() && !still;
+        self.server_loads.extend(new);
+        for load in &mut self.server_loads {
+            load.rest(rests);
+            news |= load.tick(now, style, still, &self.list_readers);
+        }
+        news
     }
 
     /// Replace the computer named in front of the F-key bar.
