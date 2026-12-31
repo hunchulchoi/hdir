@@ -1219,13 +1219,16 @@ pub(crate) mod testgit {
     /// whoever runs the tests.
     fn not_led_elsewhere() {
         // (the last ones: the `-c` settings of a git that runs the tests, as
-        // `core.hooksPath`, and what a new repository is filled with)
+        // `core.hooksPath`, what a new repository is filled with, and an ssh
+        // that is started whatever the settings of the test say)
         let set: Vec<&str> = LEAD_ELSEWHERE
             .into_iter()
             .chain([
                 "GIT_CONFIG_PARAMETERS",
                 "GIT_CONFIG_COUNT",
                 "GIT_TEMPLATE_DIR",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
             ])
             .filter(|n| std::env::var_os(n).is_some())
             .collect();

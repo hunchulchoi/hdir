@@ -1058,3 +1058,16 @@ pub fn sftp_session_on(cmd: Arc<dyn Cmd>, fs: &crate::sftp_fake::FakeFs) -> Arc<
         home,
     ))
 }
+
+/// Who connects to `server`; `None`: nobody within a minute.
+pub(crate) fn accepted(server: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+    server.set_nonblocking(true).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < end {
+        if let Ok((client, _)) = server.accept() {
+            return Some(client);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}

@@ -173,6 +173,8 @@ impl App {
             Outcome::AskTrust(refused) => self.ask_git_trust(refused),
             Outcome::Write(_) if self.pasted_key_refused() => {}
             Outcome::Write(order) => self.start_git_write(*order),
+            Outcome::AskClone if self.pasted_key_refused() => {}
+            Outcome::AskClone => self.ask_git_clone(),
             Outcome::AskBranch(from) => self.ask_git_branch(&from),
             Outcome::AskStash(new) => self.ask_git_stash(new),
             Outcome::AskDrop(stash) => self.ask_git_drop(*stash),
