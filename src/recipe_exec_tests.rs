@@ -179,7 +179,9 @@ mod commands {
             let (c, b) = (Arc::clone(&cancel), beat.clone());
             let later = std::thread::spawn(move || {
                 let until = Instant::now() + Duration::from_secs(20);
-                while !b.exists() && Instant::now() < until {
+                // (`>>` makes the file before anything is in it)
+                let empty = || std::fs::metadata(&b).map_or(0, |m| m.len()) == 0;
+                while empty() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 c.store(true, Ordering::Relaxed);
@@ -315,8 +317,9 @@ mod commands {
         };
         let ok = || Fake::new(|_| crate::testutil::ok(""));
         assert_eq!(go(ok().as_root(Some(true))), Went::Done);
-        let argv = ["sudo", "systemctl", "restart", "--", "app.service"];
-        let argv = argv.map(String::from).to_vec();
+        // for the server's terminal: bare, it would be this computer's service
+        let argv = "fake-tty sudo systemctl restart -- app.service";
+        let argv = argv.split(' ').map(OsString::from).collect();
         assert_eq!(go(ok().as_root(Some(false))), Went::Terminal(argv));
         let failing = Fake::new(|_| crate::testutil::fail(5, "Unit app.service not found."));
         assert!(why(go(failing.as_root(Some(true)))).contains("app.service"));

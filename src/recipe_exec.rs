@@ -90,7 +90,7 @@ pub enum Went {
     Failed(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
-    Terminal(Vec<String>),
+    Terminal(Vec<OsString>),
     /// A copy or a log: not for a worker.
     NotHere,
 }
@@ -457,7 +457,11 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
                     }
                     Went::Done
                 }
-                Ok(Answer::NeedsTerminal(argv)) => Went::Terminal(argv),
+                // (what the answer has is a command for the server)
+                Ok(Answer::NeedsTerminal(argv)) => match hands.services.tty_argv(&argv) {
+                    Ok(argv) => Went::Terminal(argv),
+                    Err(why) => Went::Failed(why),
+                },
                 Err(why) => Went::Failed(why),
             }
         }

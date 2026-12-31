@@ -1140,6 +1140,22 @@ impl RemoteSession {
         self.sftp.is_some()
     }
 
+    /// `user@host:port` as `ssh -G` names them; if it does not, what ssh was
+    /// told. Blocking.
+    pub fn address(&self) -> String {
+        let out = self
+            .cmd
+            .run_within(&crate::remote::config_argv(&self.target), QUICK_CHECK);
+        let named = (out.code == Some(0)).then(|| address_in(&out.stdout));
+        named.flatten().unwrap_or_else(|| {
+            let port = self
+                .target
+                .port
+                .map_or_else(String::new, |p| format!(":{p}"));
+            format!("{}{port}", self.target.host)
+        })
+    }
+
     /// A connection for one job, so that a big copy does not hold up the
     /// listing on the panel's. Blocking.
     pub fn open_sftp_for_job(&self) -> Result<Sftp, SftpError> {
@@ -2284,8 +2300,36 @@ fn establish_sh(
     Ok(Established { session, start })
 }
 
+/// `user@host:port` out of what `ssh -G` prints.
+fn address_in(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let value = |key: &str| {
+        let mut lines = text.lines().filter_map(|l| l.split_once(' '));
+        let (_, value) = lines.find(|(k, _)| *k == key)?;
+        Some(value.trim()).filter(|v| !v.is_empty())
+    };
+    let host = value("hostname")?;
+    // (an address with colons of its own)
+    let host = match host.contains(':') {
+        true => format!("[{host}]"),
+        false => host.to_string(),
+    };
+    Some(format!("{}@{host}:{}", value("user")?, value("port")?))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_address_is_what_ssh_says() {
+        let said = b"host web-1\nuser deploy\nhostname web.example.com\nport 2222\n";
+        let is = |out: &[u8]| super::address_in(out);
+        assert_eq!(is(said).as_deref(), Some("deploy@web.example.com:2222"));
+        let six = b"user a\nhostname 2001:db8::1\nport 22\n";
+        assert_eq!(is(six).as_deref(), Some("a@[2001:db8::1]:22"));
+        assert_eq!(is(b"user a\nport 22\n"), None);
+        assert_eq!(is(b""), None);
+    }
+
     use super::*;
     use crate::remote::{check_argv, exec_argv, master_argv};
     use std::sync::Mutex;

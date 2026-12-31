@@ -415,6 +415,10 @@ pub enum PendingAction {
         path: PathBuf,
         mode: u32,
     },
+    /// Run the recipe that the window shows.
+    RecipeStart,
+    /// End the step of the recipe that runs.
+    RecipeEnd,
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Allow the plugin with these files to run.
@@ -1096,6 +1100,8 @@ struct MonitorJob {
     failed: Option<String>,
     /// How many items it deletes for good (`sudo` delete).
     deletes: Option<usize>,
+    /// A step of a deploy recipe, which waits for as long as this lives.
+    recipe: Option<Arc<()>>,
 }
 
 /// An in-flight text-or-not decision for a file without a rule.
@@ -1299,6 +1305,8 @@ pub struct ConfigEdit {
     /// No file was there when the edit was asked for: it is made as the
     /// editor starts.
     pub create: bool,
+    /// It is `recipes.toml` beside it: the settings stay as they are.
+    pub recipes: bool,
 }
 
 /// The background job that runs now (the queue holds the ones that wait).
@@ -2007,6 +2015,10 @@ pub struct App {
     theme_chosen: Option<Instant>,
     /// The window of the failure log (`app/faillog_glue.rs`).
     pub(crate) faillog: Option<crate::fail_view::FailPane>,
+    /// The window of the deploy recipes.
+    pub(crate) recipes: Option<crate::recipe_view::RecipePane>,
+    /// The one that runs.
+    recipe: recipe_glue::State,
     /// The settings window (`app/setting_glue.rs`).
     pub(crate) setting_win: Option<crate::setting_view::SettingsPane>,
     setting_threads: Arc<std::sync::atomic::AtomicUsize>,
@@ -2971,6 +2983,8 @@ impl App {
             setting_threads: Default::default(),
             setting_left: Vec::new(),
             faillog: None,
+            recipes: None,
+            recipe: Default::default(),
             faillog_threads: Default::default(),
             launch_failures: Default::default(),
             failure_log: Default::default(),
@@ -3830,6 +3844,7 @@ mod preview_glue;
 mod queue_glue;
 mod quit_glue;
 mod quit_jobs_glue;
+mod recipe_glue;
 mod rename_glue;
 mod server_glue;
 mod server_home_glue;

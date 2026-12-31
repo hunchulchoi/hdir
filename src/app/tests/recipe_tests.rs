@@ -1,0 +1,961 @@
+//! The deploy recipes in the app (HDIR-571): from the window to the end of a
+//! run. The server is a stand-in or this computer, in folders of the test's
+//! own; no real `systemctl`, no `recipes.toml` of a person.
+
+use super::super::recipe_glue::Running;
+use super::*;
+use crate::remote::RemoteOs;
+use crate::testutil::{FakeCmd, fail, ok, session};
+use crate::toolwin::Kind;
+
+struct Env {
+    _tmp: TempDir,
+    cfg: TempDir,
+    app: App,
+}
+
+fn later(app: &mut App) {
+    thread_local! {
+        static BASE: Instant = Instant::now();
+        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
+    }
+    fn mono() -> Instant {
+        BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+    }
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    MS.with(|m| m.set(m.get() + 1000));
+}
+
+/// `recipes` in the config folder, and no server beside the files.
+fn alone(config: &str, recipes: &str) -> Env {
+    let (tmp, cfg, mut app) = app_with_dir(config);
+    if !recipes.is_empty() {
+        fs::write(cfg.path().join("recipes.toml"), recipes).unwrap();
+    }
+    app.palette_settle = Duration::ZERO;
+    later(&mut app);
+    draw_text(&mut app, 120, 30);
+    let _tmp = tmp;
+    Env { _tmp, cfg, app }
+}
+
+/// The same with `session` in the other panel.
+fn with(session: Arc<RemoteSession>, config: &str, recipes: &str) -> Env {
+    let mut e = alone(config, recipes);
+    e.app.panels[1].location = Location::Remote(session);
+    e.app.panels[1].cwd = PathBuf::from("/srv");
+    e
+}
+
+/// A server that answers `systemctl` with `code`, to a user who is `uid`.
+fn server(uid: &'static str, code: i32) -> Arc<FakeCmd> {
+    FakeCmd::new(move |a| {
+        if a.get(1).is_some_and(|a| a == "-G") {
+            return ok("user deploy\nhostname web.example.com\nport 22\n");
+        }
+        let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
+        if cmd.contains("'id' '-u'") {
+            ok(&format!("{uid}\n"))
+        } else if code != 0 && cmd.contains("'restart'") {
+            fail(code, "Job for app.service failed\n")
+        } else {
+            ok("")
+        }
+    })
+}
+
+fn until(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        if start.elapsed() > Duration::from_secs(60) {
+            let screen = draw_text(app, 120, 30);
+            panic!("{what}: {:?}\n{screen}", app.status);
+        }
+        app.tick();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn until_shown(app: &mut App, text: &str) {
+    until(app, text, |a| draw_text(a, 120, 30).contains(text));
+}
+
+/// The window, on the preview of its first recipe.
+fn preview(app: &mut App) {
+    app.panel_action(Action::Recipes);
+    until(app, "the list", |a| {
+        a.recipes.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(app, KeyCode::Enter);
+    planned(app);
+}
+
+fn planned(app: &mut App) {
+    until(app, "the plan", |a| {
+        let shown = a.recipes.as_ref().and_then(|p| p.preview());
+        shown.is_some_and(|p| p.plan().is_some())
+    });
+}
+
+/// Whether a bare Enter cancels the open question.
+#[track_caller]
+fn red(app: &App) -> bool {
+    match &app.dialog {
+        Some((Dialog::Choice { selected, .. }, _)) => *selected == 1,
+        other => panic!("no question: {other:?}"),
+    }
+}
+
+/// Enter in the preview and "run" to the question.
+fn run(app: &mut App) {
+    later(app);
+    press(app, KeyCode::Enter);
+    assert!(app.dialog.is_some(), "{:?}", app.status);
+    later(app);
+    if red(app) {
+        press(app, KeyCode::Left);
+        later(app);
+    }
+    press(app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert!(app.recipe_blocker().is_some(), "{:?}", app.status);
+}
+
+fn over(app: &mut App) {
+    until(app, "the run is over", |a| a.recipe_blocker().is_none());
+}
+
+fn asks(app: &mut App) {
+    until(app, "a step has failed", |a| {
+        a.recipe_blocker().is_some_and(|(_, _, asking)| asking)
+    });
+}
+
+fn recipe(steps: &[&str]) -> String {
+    let steps: String = (steps.iter())
+        .map(|s| format!("[[recipes.steps]]\n{s}\n"))
+        .collect();
+    format!("[[recipes]]\nname = \"app\"\nserver = \"prod-web\"\n{steps}")
+}
+
+const RESTART: &str = "service = \"app\"\naction = \"restart\"";
+const SAYS: &str = "run = \"echo built\"\nwhere = \"local\"\ntimeout = \"60s\"";
+const FAILS: &str = "run = \"echo secret-output; exit 3\"\nwhere = \"local\"\ntimeout = \"60s\"";
+
+fn long() -> String {
+    let sleep = if cfg!(windows) {
+        "Start-Sleep 60"
+    } else {
+        "sleep 60"
+    };
+    format!("run = \"{sleep}\"\nwhere = \"local\"\ntimeout = \"90s\"")
+}
+
+fn restarts(cmd: &FakeCmd) -> usize {
+    let sent = cmd.remote_cmds();
+    sent.iter().filter(|c| c.contains("'restart'")).count()
+}
+
+#[test]
+fn the_leader_the_palette_and_f9_open_the_window_and_its_key_closes_it() {
+    let mut e = alone("", &recipe(&[SAYS]));
+    for c in ['\\', 'x', 'D'] {
+        press(&mut e.app, KeyCode::Char(c));
+    }
+    assert_eq!(e.app.tool_window(), Some(Kind::Recipes));
+    until_shown(&mut e.app, "prod-web");
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none() && e.app.running);
+    press(&mut e.app, KeyCode::F(9));
+    pick(&mut e.app, "배포 레시피");
+    assert_eq!(e.app.tool_window(), Some(Kind::Recipes));
+    e.app.panel_action(Action::Recipes);
+    assert!(e.app.recipes.is_none());
+    assert!(crate::palette::ORDER.contains(&Action::Recipes));
+}
+
+/// What the stand-in editor was called with.
+type Opened = Arc<Mutex<Vec<Vec<String>>>>;
+
+fn editor(app: &mut App, writes: Option<String>) -> Opened {
+    let opened = Opened::default();
+    let o = Arc::clone(&opened);
+    app.editor_vars = (None, Some("vi".into()));
+    app.editor_runner = Arc::new(move |argv: &[OsString]| {
+        let argv: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into()).collect();
+        let file = argv.last().unwrap().clone();
+        o.lock().unwrap().push(argv);
+        if let Some(text) = &writes {
+            fs::write(file, text).unwrap();
+        }
+        Ok(())
+    });
+    opened
+}
+
+#[test]
+fn e_opens_the_file_at_the_recipe_and_reads_it_again() {
+    let mut e = alone("", &format!("# mine\n{}", recipe(&[SAYS])));
+    let now = recipe(&[SAYS]).replace("\"app\"", "\"other\"");
+    let opened = editor(&mut e.app, Some(now));
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "prod-web");
+    press(&mut e.app, KeyCode::Char('e'));
+    assert!(e.app.has_pending_edit(), "{:?}", e.app.status);
+    e.app.run_edit(|f| Ok(f()));
+    let argv = opened.lock().unwrap()[0].clone();
+    assert!(argv.contains(&"+2".to_string()), "{argv:?}");
+    assert!(argv.last().unwrap().ends_with("recipes.toml"), "{argv:?}");
+    until_shown(&mut e.app, "other");
+    assert_eq!(e.app.tool_window(), Some(Kind::Recipes));
+}
+
+#[test]
+fn without_a_file_enter_makes_one_that_is_all_comments() {
+    let mut e = alone("", "");
+    let opened = editor(&mut e.app, None);
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "아직 없음");
+    let file = e.cfg.path().join("recipes.toml");
+    press(&mut e.app, KeyCode::Enter);
+    assert!(!file.exists(), "made as the editor starts");
+    e.app.run_edit(|f| Ok(f()));
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(text, crate::recipe_text::starter());
+    until_shown(&mut e.app, "레시피가 없음");
+    // the settings were not touched
+    assert_eq!(
+        fs::read_to_string(e.cfg.path().join("config.toml")).unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn a_recipe_runs_to_its_end_after_a_yes() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains("deploy@web.example.com:22"), "{s}");
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    let text = format!("{:?}", e.app.dialog);
+    assert!(text.contains("deploy@web.example.com:22"), "{text}");
+    // no is no
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+    assert_eq!(restarts(&cmd), 0);
+    run(&mut e.app);
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains("완료") && !s.contains("실패"), "{s}");
+    assert!(e.app.fail_box.is_empty());
+    // back to the list, where it can be run again
+    press(&mut e.app, KeyCode::Esc);
+    // the run that is over is not shown once more
+    press(&mut e.app, KeyCode::Esc);
+    e.app.panel_action(Action::Recipes);
+    until(&mut e.app, "the list", |a| {
+        a.recipes.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut e.app, KeyCode::Enter);
+    planned(&mut e.app);
+}
+
+#[test]
+fn a_production_server_is_asked_about_in_red_with_cancel_first() {
+    let cmd = server("0", 0);
+    let config = "[[servers]]\nname = \"live\"\nhost = \"prod-web\"\nprod = true\n";
+    let text = recipe(&[RESTART]).replace("server =", "confirm = \"prod\"\nserver =");
+    let mut e = with(session(Arc::clone(&cmd)), config, &text);
+    preview(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(red(&e.app));
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.recipe_blocker().is_none());
+    assert_eq!(restarts(&cmd), 0);
+    // the same recipe on a server that is none: no question
+    let mut e = with(session(Arc::clone(&cmd)), "", &text);
+    preview(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_some());
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+}
+
+#[test]
+fn a_key_out_of_a_paste_starts_nothing() {
+    let cmd = server("0", 0);
+    let text = recipe(&[RESTART]).replace("server =", "confirm = \"prod\"\nserver =");
+    let mut e = with(session(Arc::clone(&cmd)), "", &text);
+    preview(&mut e.app);
+    later(&mut e.app);
+    e.app.burst = true;
+    press(&mut e.app, KeyCode::Enter);
+    e.app.burst = false;
+    assert!(e.app.recipe_blocker().is_none() && e.app.dialog.is_none());
+}
+
+#[test]
+fn only_a_panel_on_the_very_server_will_do() {
+    for (name, port, there) in [
+        ("prod-web", None, true),
+        ("prod-web", Some(2222), false),
+        ("root@prod-web", None, false),
+        ("prod-web2", None, false),
+    ] {
+        let mut s = RemoteSession::new(
+            "prod-web".into(),
+            session(server("0", 0)).target.clone(),
+            RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            server("0", 0),
+        );
+        (s.target.host, s.target.port) = (name.into(), port);
+        let mut e = with(Arc::new(s), "", &recipe(&[RESTART]));
+        preview(&mut e.app);
+        let shown = e.app.recipes.as_ref().and_then(|p| p.preview()).unwrap();
+        assert_eq!(shown.server.is_some(), there, "{name} {port:?}");
+    }
+}
+
+#[test]
+fn the_preview_goes_on_by_itself_when_the_server_is_there() {
+    let mut e = alone("", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains("연결되어 있지 않음"), "{s}");
+    // (what Enter would start is a real ssh: only the panel it is for)
+    e.app.panels[1].location = Location::Remote(session(server("0", 0)));
+    until_shown(&mut e.app, "deploy@web.example.com:22");
+    let shown = e.app.recipes.as_ref().and_then(|p| p.preview()).unwrap();
+    assert!(shown.server.is_some());
+}
+
+#[test]
+fn the_values_are_asked_for_first_and_a_bad_one_again() {
+    let cmd = server("0", 0);
+    let step = "run = 'echo \"$HDIR_VERSION\"'\nwhere = \"local\"\ntimeout = \"60s\"";
+    let text = recipe(&[step]).replace("server =", "ask = { version = \"버전\" }\nserver =");
+    let mut e = with(session(cmd), "", &text);
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "prod-web");
+    press(&mut e.app, KeyCode::Enter);
+    until_shown(&mut e.app, "버전");
+    assert!(e.app.plugin_acts.form.is_some());
+    // it leads to the preview, and runs nothing
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains("[ 미리보기 ]") && !s.contains("[ 실행 ]"), "{s}");
+    assert!(s.contains("Enter 미리보기 버튼으로"), "{s}");
+    // nothing typed: the form stays
+    press(&mut e.app, KeyCode::Enter);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.plugin_acts.form.is_some());
+    type_str(&mut e.app, "1.2.3");
+    for _ in 0..3 {
+        if e.app.plugin_acts.form.is_some() {
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Enter);
+        }
+    }
+    assert!(e.app.plugin_acts.form.is_none());
+    planned(&mut e.app);
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains("1.2.3"), "{s}");
+    run(&mut e.app);
+    until_shown(&mut e.app, "1.2.3");
+    over(&mut e.app);
+    // the next time they are there already
+    press(&mut e.app, KeyCode::Esc);
+    press(&mut e.app, KeyCode::Enter);
+    until_shown(&mut e.app, "1.2.3");
+    assert!(e.app.plugin_acts.form.is_some());
+}
+
+#[test]
+fn a_form_goes_with_its_window() {
+    let text = recipe(&[SAYS]).replace("server =", "ask = { version = \"버전\" }\nserver =");
+    let mut e = alone("", &text);
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "prod-web");
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.plugin_acts.form.is_some());
+    e.app.recipes = None;
+    e.app.tick();
+    assert!(e.app.plugin_acts.form.is_none());
+}
+
+fn logged(e: &mut Env) -> String {
+    let file = crate::failure_log::file(e.cfg.path());
+    let start = Instant::now();
+    loop {
+        match fs::read_to_string(&file) {
+            Ok(text) if text.contains("배포 레시피") => return text,
+            other => assert!(start.elapsed() < Duration::from_secs(30), "{other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn times_logged(e: &mut Env) -> usize {
+    assert!(e.app.failure_log.flush(Duration::from_secs(30)));
+    logged(e).matches("배포 레시피 실패").count()
+}
+
+#[test]
+fn a_failed_step_waits_for_an_answer_and_is_written_down_without_its_output() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(
+        s.contains("secret-output") && s.contains("종료 코드 3"),
+        "{s}"
+    );
+    assert_eq!(restarts(&cmd), 0);
+    // the window says it: no box over it
+    assert!(e.app.fail_box.is_empty());
+    let text = logged(&mut e);
+    assert!(text.contains("prod-web"), "{text}");
+    for no in ["secret-output", "exit 3", "echo"] {
+        assert!(!text.contains(no), "{no}: {text}");
+    }
+    // once more, then past it
+    press(&mut e.app, KeyCode::Char('r'));
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('n'));
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+}
+
+#[test]
+fn stopping_at_a_failed_step_does_nothing_of_the_rest() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    until(&mut e.app, "it is said", |a| a.status.is_some());
+    assert_eq!(restarts(&cmd), 0);
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("1단계에서 멈춤"), "{said}");
+    assert_eq!(times_logged(&mut e), 1);
+}
+
+#[test]
+fn a_run_goes_on_without_its_window_and_a_failure_gets_a_box() {
+    let cmd = server("0", 1);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none());
+    asks(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+    assert!(!e.app.fail_box.is_empty());
+    until_shown(&mut e.app, "배포 레시피 실패");
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.fail_box.is_empty());
+    // the window shows it again, not the list
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "app.service");
+    press(&mut e.app, KeyCode::Char('n'));
+    over(&mut e.app);
+}
+
+#[test]
+fn a_run_that_ends_with_nobody_looking_leaves_the_list_behind() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    over(&mut e.app);
+    let said = e.app.status.clone().unwrap();
+    assert!(
+        said.contains("app") && said.contains("2단계 끝남"),
+        "{said}"
+    );
+    e.app.panel_action(Action::Recipes);
+    until(&mut e.app, "the list", |a| {
+        a.recipes.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut e.app, KeyCode::Enter);
+    planned(&mut e.app);
+}
+
+#[test]
+fn s_stops_after_the_step_and_once_more_asks_to_end_it() {
+    let cmd = server("0", 0);
+    let steps = [long(), RESTART.into()];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&steps));
+    preview(&mut e.app);
+    run(&mut e.app);
+    e.app.tick();
+    press(&mut e.app, KeyCode::Char('s'));
+    assert!(e.app.dialog.is_none());
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('s'));
+    assert!(red(&e.app));
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Left);
+    later(&mut e.app);
+    let began = Instant::now();
+    press(&mut e.app, KeyCode::Enter);
+    over(&mut e.app);
+    assert!(began.elapsed() < Duration::from_secs(30), "it was ended");
+    assert_eq!(restarts(&cmd), 0);
+    assert!(e.app.fail_box.is_empty(), "the person ended it");
+}
+
+/// Stopping was asked for, failing was not.
+#[test]
+fn a_step_that_fails_after_s_is_written_down_all_the_same() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    // (the step has begun; how it went is read by the next tick)
+    e.app.tick();
+    press(&mut e.app, KeyCode::Char('s'));
+    over(&mut e.app);
+    assert!(logged(&mut e).contains("종료 코드 3"));
+    assert!(e.app.fail_box.is_empty(), "the window says it");
+    // and so is one that was tried once more
+    let mut e = with(session(server("0", 0)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('r'));
+    e.app.tick();
+    press(&mut e.app, KeyCode::Char('s'));
+    over(&mut e.app);
+    assert_eq!(times_logged(&mut e), 2);
+}
+
+#[test]
+fn a_step_that_was_ended_is_no_failure() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[&long()]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    e.app.tick();
+    press(&mut e.app, KeyCode::Esc);
+    e.app.end_recipe();
+    over(&mut e.app);
+    assert!(e.app.fail_box.is_empty());
+    e.app.failure_log.flush(Duration::from_secs(10));
+    let text = fs::read_to_string(crate::failure_log::file(e.cfg.path()));
+    assert!(!text.unwrap_or_default().contains("배포 레시피"));
+}
+
+#[test]
+fn the_status_line_tells_of_a_run_without_its_window() {
+    let steps = [SAYS.to_string(), long()];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let mut e = with(session(server("0", 0)), "", &recipe(&steps));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    until(&mut e.app, "the status", |a| {
+        let said = a.status.as_deref().unwrap_or_default();
+        said.starts_with("app → prod-web: ")
+    });
+    e.app.end_recipe();
+    over(&mut e.app);
+}
+
+/// It comes between two ticks, from a thread of its own.
+#[test]
+fn what_a_step_writes_is_drawn_while_it_runs() {
+    let sleep = if cfg!(windows) {
+        "Start-Sleep 60"
+    } else {
+        "sleep 60"
+    };
+    let step = format!("run = \"echo so-far; {sleep}\"\nwhere = \"local\"\ntimeout = \"90s\"");
+    let mut e = with(session(server("0", 0)), "", &recipe(&[&step]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    e.app.tick_recipes();
+    while e.app.tick_recipes() {}
+    let start = Instant::now();
+    let running = e.app.recipe.running.as_ref().unwrap();
+    while running.job.output().count() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(e.app.tick_recipes(), "there is something new to draw");
+    assert!(!e.app.tick_recipes(), "and now there is not");
+    assert!(draw_text(&mut e.app, 120, 30).contains("so-far"));
+    e.app.end_recipe();
+    over(&mut e.app);
+}
+
+#[test]
+fn a_connection_that_dropped_after_the_preview_runs_nothing() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    later(&mut e.app);
+    e.app.panels[1].location.session().unwrap().set_alive(false);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("연결되어 있지 않음"), "{said}");
+}
+
+#[test]
+fn a_value_that_cannot_be_one_is_asked_for_again() {
+    let text = recipe(&[SAYS]).replace("server =", "ask = { version = \"버전\" }\nserver =");
+    let mut e = alone("", &text);
+    e.app.panel_action(Action::Recipes);
+    until_shown(&mut e.app, "prod-web");
+    press(&mut e.app, KeyCode::Enter);
+    let open = e.app.plugin_acts.form.take().unwrap();
+    let super::super::plugin_form_glue::For::Recipe(name, recipe) = open.of else {
+        panic!("not the form of a recipe")
+    };
+    let typed = vec![("version".into(), "1\0".into())];
+    e.app.recipe_values(name, recipe, typed);
+    assert!(e.app.plugin_acts.form.is_some());
+    assert!(e.app.recipes.as_ref().unwrap().preview().is_none());
+}
+
+#[test]
+fn quitting_waits_for_a_recipe_and_can_end_it() {
+    let cmd = server("0", 0);
+    let mut e = with(session(cmd), "", &recipe(&[&long()]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    press(&mut e.app, KeyCode::F(10));
+    assert!(e.app.running && e.app.quit_block.is_open());
+    until_shown(&mut e.app, "배포 레시피");
+    e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+    until(&mut e.app, "hdir ends", |a| !a.running);
+}
+
+#[test]
+fn quitting_does_not_wait_for_an_answer_once_all_is_to_end() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+    until(&mut e.app, "hdir ends", |a| !a.running);
+}
+
+/// The name may lead to another server by now; the question was about this one.
+#[test]
+fn a_recipe_goes_on_only_where_it_began() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[FAILS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    e.app.panels[1].location.session().unwrap().set_alive(false);
+    let other = server("0", 0);
+    let mut s = Arc::into_inner(session(Arc::clone(&other))).unwrap();
+    s.target.host = "elsewhere".into();
+    e.app.panels[1].location = Location::Remote(Arc::new(s));
+    let config = "[[servers]]\nname = \"prod-web\"\nhost = \"elsewhere\"\n";
+    fs::write(e.cfg.path().join("config.toml"), config).unwrap();
+    e.app.settings.config = crate::config::load_config(Some(e.cfg.path())).0;
+    press(&mut e.app, KeyCode::Char('n'));
+    assert!(e.app.recipe_blocker().is_some_and(|(_, _, asking)| asking));
+    assert_eq!(restarts(&other), 0);
+    // the one it began on
+    e.app.panels[1].location = Location::Remote(session(Arc::clone(&cmd)));
+    press(&mut e.app, KeyCode::Char('n'));
+    over(&mut e.app);
+    assert_eq!((restarts(&cmd), restarts(&other)), (1, 0));
+}
+
+/// The terminal: takes what it is to run and answers with a code.
+struct Tty(Mutex<Vec<String>>, Result<i32, String>);
+
+impl crate::launcher::Launcher for Tty {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("the terminal job uses run_shell")
+    }
+    fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("sudo owns the terminal")
+    }
+    fn wait_key(&self) {}
+    fn run_shell(&self, argv: &[OsString], _: &Path) -> Result<i32, String> {
+        let argv: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
+        self.0.lock().unwrap().push(argv.join(" "));
+        self.1.clone()
+    }
+    fn wait_key_after(&self, _: i32) {}
+}
+
+#[test]
+fn a_service_of_the_system_asks_for_the_password_on_the_terminal() {
+    for (code, good) in [(0, true), (1, false)] {
+        let cmd = server("1000", 0);
+        let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[RESTART, SAYS]));
+        let tty = Arc::new(Tty(Mutex::default(), Ok(code)));
+        e.app.launcher = tty.clone();
+        preview(&mut e.app);
+        run(&mut e.app);
+        until(&mut e.app, "sudo", |a| a.has_pending_monitor());
+        e.app.run_monitor(|f| Ok(f()));
+        let ran = tty.0.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        // on the server, never on this computer
+        assert!(
+            ran[0].starts_with("ssh ") && ran[0].contains(" -t ") && ran[0].contains("prod-web"),
+            "{ran:?}"
+        );
+        assert!(
+            ran[0].contains("sudo") && ran[0].contains("restart"),
+            "{ran:?}"
+        );
+        if good {
+            over(&mut e.app);
+        } else {
+            asks(&mut e.app);
+        }
+        assert!(e.app.fail_box.is_empty(), "the window says it");
+    }
+}
+
+#[test]
+fn a_terminal_job_that_is_thrown_away_fails_the_step() {
+    let mut e = with(session(server("1000", 0)), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "sudo", |a| a.pending_monitor.is_some());
+    e.app.pending_monitor = None;
+    asks(&mut e.app);
+}
+
+#[test]
+fn the_password_waits_for_what_has_the_terminal() {
+    let mut e = with(session(server("1000", 0)), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    e.app.pending_monitor = Some(MonitorJob {
+        label: "another".into(),
+        ..Default::default()
+    });
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(500) {
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(e.app.pending_monitor.as_ref().unwrap().label, "another");
+    e.app.pending_monitor = None;
+    until(&mut e.app, "sudo", |a| {
+        let job = a.pending_monitor.as_ref();
+        job.is_some_and(|j| j.label.contains("prod-web"))
+    });
+}
+
+#[test]
+fn what_still_waits_for_the_terminal_can_be_ended() {
+    let mut e = with(session(server("1000", 0)), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "sudo", |a| a.pending_monitor.is_some());
+    e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+    until(&mut e.app, "hdir ends", |a| !a.running);
+    assert!(e.app.pending_monitor.is_none(), "it never runs");
+    // behind that of another: only its own is taken back
+    let mut e = with(session(server("1000", 0)), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    e.app.pending_monitor = Some(MonitorJob {
+        label: "another".into(),
+        ..Default::default()
+    });
+    until(&mut e.app, "its turn", |a| {
+        a.recipe
+            .running
+            .as_ref()
+            .is_some_and(Running::waits_in_line)
+    });
+    e.app.end_recipe();
+    over(&mut e.app);
+    assert_eq!(e.app.pending_monitor.as_ref().unwrap().label, "another");
+}
+
+#[test]
+fn a_job_that_runs_comes_first() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    let from = e.app.panels[0].cwd.join("f.txt");
+    let to = e.app.panels[0].cwd.join("adir");
+    let expect = vec![(from.clone(), SrcKind::File)];
+    e.app.put_local(JobKind::Copy, vec![from], to, expect);
+    assert!(e.app.job.is_some());
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+    wait_job(&mut e.app);
+    run(&mut e.app);
+    over(&mut e.app);
+}
+
+#[test]
+fn the_last_step_opens_the_log_beside_the_files() {
+    let log = "log = { path = \"/var/log/app.log\" }";
+    let mut e = with(session(server("0", 0)), "", &recipe(&[SAYS, log]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "the log", |a| a.follow.is_some());
+    over(&mut e.app);
+    assert!(e.app.recipes.is_none());
+    let f = e.app.follow.as_ref().unwrap();
+    assert!(f.focused && f.path == Path::new("/var/log/app.log"));
+    // the keys stay where they are
+    let mut e = with(session(server("0", 0)), "", &recipe(&[SAYS, log]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Tab);
+    until(&mut e.app, "the log", |a| a.follow.is_some());
+    assert!(!e.app.follow.as_ref().unwrap().focused);
+    // with the window closed nothing takes the place of what is there
+    let mut e = with(session(server("0", 0)), "", &recipe(&[SAYS, log]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    over(&mut e.app);
+    assert!(e.app.follow.is_none());
+}
+
+/// Real `sh`, tar and files; the server is a folder of this computer.
+#[cfg(unix)]
+mod copies {
+    use super::*;
+
+    /// The app, and the folder that a copy goes to.
+    fn here(steps: impl Fn(&str) -> Vec<String>) -> (Env, TempDir, PathBuf) {
+        let there = tempfile::tempdir().unwrap();
+        let to = there.path().join("releases");
+        fs::create_dir(&to).unwrap();
+        let steps = steps(to.to_str().unwrap());
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        let session = crate::testutil::local_session(there.path());
+        let mut e = with(session, "", &recipe(&steps));
+        e.app.panels[1].cwd = to.clone();
+        fs::write(e.cfg.path().join("app-1.jar"), "new").unwrap();
+        (e, there, to)
+    }
+
+    fn copy(to: &str) -> String {
+        format!("copy = \"app-*.jar\"\nto = \"{to}\"")
+    }
+
+    fn link(to: &str) -> String {
+        let command = format!("cd \"{to}\" && ln -s \"$HDIR_FILE\" app.jar");
+        format!("run = '{command}'\nwhere = \"remote\"\ntimeout = \"60s\"")
+    }
+
+    #[test]
+    fn the_file_is_sent_and_the_next_step_knows_its_name() {
+        let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);
+        preview(&mut e.app);
+        run(&mut e.app);
+        over(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app.jar")).unwrap(), "new");
+        assert!(e.app.fail_box.is_empty(), "{:?}", e.app.status);
+    }
+
+    #[test]
+    fn a_file_that_is_skipped_stops_the_recipe() {
+        let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);
+        fs::write(to.join("app-1.jar"), "old").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('s'));
+        asks(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "old");
+        assert!(!to.join("app.jar").exists(), "the next step did not run");
+        // the second time it is overwritten, and the recipe goes on
+        press(&mut e.app, KeyCode::Char('r'));
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('o'));
+        over(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app.jar")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_copy_that_is_cancelled_in_the_job_list_fails_the_step() {
+        let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);
+        fs::write(to.join("app-1.jar"), "old").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        e.app.dialog = None;
+        let id = e.app.job.as_ref().unwrap().id;
+        e.app.cancel_job_by_id(id);
+        asks(&mut e.app);
+        assert!(!to.join("app.jar").exists());
+    }
+
+    #[test]
+    fn ending_the_step_ends_its_copy() {
+        let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);
+        fs::write(to.join("app-1.jar"), "old").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        e.app.dialog = None;
+        e.app.end_recipe();
+        over(&mut e.app);
+        assert!(e.app.job.is_none(), "the copy is over too");
+        assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "old");
+        assert!(!to.join("app.jar").exists());
+    }
+
+    #[test]
+    fn a_file_that_is_no_more_what_was_shown_is_not_sent() {
+        let (mut e, _t, to) = here(|to| vec![copy(to)]);
+        preview(&mut e.app);
+        fs::write(e.cfg.path().join("app-1.jar"), "another one").unwrap();
+        run(&mut e.app);
+        asks(&mut e.app);
+        assert!(!to.join("app-1.jar").exists());
+    }
+
+    #[test]
+    fn a_dropped_connection_is_taken_up_again_for_the_next_try() {
+        let (mut e, t, to) = here(|to| {
+            let once = "run = 'test -e there || { touch there; exit 1; }'";
+            vec![
+                format!("{once}\nwhere = \"remote\"\ntimeout = \"60s\""),
+                copy(to),
+            ]
+        });
+        preview(&mut e.app);
+        run(&mut e.app);
+        asks(&mut e.app);
+        let old = e.app.panels[1].location.session().unwrap().clone();
+        old.set_alive(false);
+        press(&mut e.app, KeyCode::Char('r'));
+        assert!(e.app.recipe_blocker().unwrap().2, "it still waits");
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("연결"), "{said}");
+        let new = crate::testutil::local_session(t.path());
+        e.app.panels[1].location = Location::Remote(new);
+        press(&mut e.app, KeyCode::Char('r'));
+        over(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "new");
+    }
+}

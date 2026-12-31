@@ -304,6 +304,14 @@ impl Run {
         }
     }
 
+    pub fn recipe(&self) -> &Recipe {
+        &self.recipe
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.end.is_some()
+    }
+
     pub fn states(&self) -> &[State] {
         &self.states
     }
