@@ -171,6 +171,10 @@ impl TopLoad {
         self.seen.store(self.pictured && !rests, Ordering::Relaxed);
     }
 
+    pub(crate) fn rests(&self) -> bool {
+        self.rests
+    }
+
     /// Somebody sees the cell: what it shows is to be measured.
     pub(crate) fn measures(&self) -> bool {
         self.seen.load(Ordering::Relaxed)

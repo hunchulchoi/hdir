@@ -57,9 +57,12 @@ impl ServerLoad {
         if session.is_sftp() || !crate::remote::uses_master(&session.target) {
             return None;
         }
+        let mut top = TopLoad::default();
+        // (asked only once its cell has found room in a picture)
+        top.end_picture();
         Some(ServerLoad {
             session: Arc::downgrade(session),
-            top: TopLoad::default(),
+            top,
             tells: true,
             asked: None,
             last: None,
@@ -118,13 +121,14 @@ impl ServerLoad {
             }
         }
         let shown = style != LoadStyle::Off && self.top.measures();
-        // numbers from before a rest or another panel are not of now
+        // numbers from before a rest or another panel are not of now (while
+        // it rests they stay, as this computer's do)
         let old = |(_, at): &(Raw, Instant)| now.saturating_duration_since(*at) > EVERY * 2;
         if !connected {
-            // (asked at once when it is back)
-            self.due = None;
+            // (asked at once when it is back, whatever it said before)
+            (self.due, self.tells, self.told) = (None, true, false);
             self.start_over();
-        } else if shown && self.last.as_ref().is_some_and(old) {
+        } else if !self.top.rests() && self.last.as_ref().is_some_and(old) {
             self.start_over();
         }
         let wanted = connected && shown && self.tells && self.asked.is_none();
@@ -186,8 +190,8 @@ impl ServerLoad {
 
 /// Ask once. Blocks: a worker only.
 fn look(session: &Arc<RemoteSession>, closed: &AtomicBool) -> Answer {
-    // (else it would be a login: one a minute, and where a password is asked
-    // for one that fails)
+    // (without it ssh would log in: once a minute, and where a password is
+    // asked for in vain. What ends in the moment after this is one try.)
     if !session.is_shared_now() {
         return Answer::Later;
     }

@@ -86,7 +86,7 @@ const BSD_LOAD: &str = "\
 echo '@@hdir:ncpu'; sysctl -n hw.ncpu 2>/dev/null; \
 echo '@@hdir:memsize'; { sysctl -n hw.memsize || sysctl -n hw.physmem; } 2>/dev/null; \
 echo '@@hdir:vmstat'; vm_stat 2>/dev/null; \
-echo '@@hdir:ps'; ps -axo 'pcpu=' 2>/dev/null | awk '{ s += $1 } END { print 1, s + 0, 0, \"all\", \"all\" }'; ";
+echo '@@hdir:ps'; ps -axo 'pcpu=' 2>/dev/null | awk '{ s += $1 } END { if (NR) print 1, s + 0, 0, \"all\", \"all\" }'; ";
 
 /// `ss`, `lsof` and `sysctl` live in `/usr/sbin` or `/sbin`, which a user's
 /// PATH on RHEL-family servers often lacks.
@@ -1040,6 +1040,7 @@ mod tests {
         for os in [RemoteOs::Linux, RemoteOs::Bsd, RemoteOs::Other("x".into())] {
             let c = String::from_utf8(load_cmd(&os)).unwrap();
             assert!(c.starts_with("sh -c '") && c.contains("PATH=/usr/sbin:/sbin"));
+            assert!(c.contains("| head -c 65536;"), "{c}");
             for no in [
                 "df",
                 "netstat",
@@ -1076,6 +1077,24 @@ mod tests {
                 true => assert!(raw.cpu.len() == 1 && raw.cpu[0].total > 0, "{raw:?}"),
                 false => assert!(raw.cpu_hint.is_some_and(|c| c <= 100.0), "{raw:?}"),
             }
+        }
+    }
+
+    /// Without `ps` the use is not known, which is not the same as none.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_without_ps_does_not_say_that_nothing_is_used() {
+        let script = script_of(&String::from_utf8(load_cmd(&RemoteOs::Bsd)).unwrap());
+        for (ps, some) in [
+            ("ps() { echo 150.0; echo 50.0; }", true),
+            ("ps() { :; }", false),
+        ] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("sysctl() {{ echo 4; }}; {ps}; {script}")])
+                .output()
+                .unwrap();
+            let raw = parse_sample(&out.stdout, false).unwrap();
+            assert_eq!(raw.cpu_hint, some.then_some(50.0), "{out:?}");
         }
     }
 

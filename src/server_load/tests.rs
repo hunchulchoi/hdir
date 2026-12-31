@@ -56,13 +56,28 @@ fn trial(answers: Vec<CmdOutput>) -> Trial {
 
 fn trial_with(cmd: Arc<FakeCmd>) -> Trial {
     let session = session(cmd.clone());
-    Trial {
+    let mut t = Trial {
         load: ServerLoad::of(&session).expect("it can be asked"),
         cmd,
         now: Instant::now(),
         alive: Arc::default(),
         session,
+    };
+    // nothing is asked for a cell that found no room
+    t.tick();
+    t.load.end_picture();
+    t.tick();
+    assert_eq!(t.asked(), 0);
+    seen(&mut t.load);
+    t
+}
+
+/// A picture with the cell.
+fn seen(load: &mut ServerLoad) {
+    if let Some((top, _)) = load.cell(LoadStyle::Numbers) {
+        top.note_seen();
     }
+    load.end_picture();
 }
 
 impl Trial {
@@ -143,11 +158,7 @@ fn it_is_asked_only_while_its_cell_is_on_the_screen_and_somebody_is_there() {
     t.load.end_picture();
     t.later(70);
     assert_eq!(t.asked(), 2);
-    let seen = |t: &mut Trial| {
-        t.load.cell(LoadStyle::Numbers).unwrap().0.note_seen();
-        t.load.end_picture();
-    };
-    seen(&mut t);
+    seen(&mut t.load);
     // back within two minutes: the old answer still counts
     assert!(t.shown().unwrap().contains("50%"));
     t.tick();
@@ -247,6 +258,18 @@ fn a_server_that_does_not_tell_is_not_asked_again_and_shows_nothing() {
         t.later(600);
         assert_eq!((t.asked(), t.shown()), (1, None), "{said}");
     }
+    // another connection may be another server's answer
+    let mut t = trial(vec![fail(1, "no"), answer(100, 1000), answer(150, 1100)]);
+    t.tick();
+    assert_eq!(t.shown(), None);
+    t.session.set_alive(false);
+    t.later(1);
+    t.session.set_alive(true);
+    t.later(1);
+    seen(&mut t.load);
+    t.later(1);
+    t.later(3);
+    assert_eq!(t.shown().unwrap(), " CPU  50% RAM  40% ");
     // one that has told before is only too busy
     let mut t = trial(vec![
         answer(100, 1000),
@@ -283,6 +306,20 @@ fn a_shared_connection_that_is_gone_is_no_reason_to_log_in() {
     up.store(true, Ordering::SeqCst);
     t.later(60);
     assert_eq!(t.asked(), 3);
+}
+
+/// The first picture after a time on another panel has no old numbers.
+#[test]
+fn numbers_that_are_out_of_sight_go_when_they_are_old() {
+    let mut t = trial(vec![answer(100, 1000), answer(150, 1100)]);
+    t.tick();
+    t.later(3);
+    t.load.end_picture();
+    t.later(100);
+    assert!(t.shown().unwrap().contains("50%"));
+    assert!(!t.later(30), "nothing to draw");
+    assert_eq!(t.shown().unwrap(), " CPU  --% RAM  --% ");
+    assert_eq!(t.asked(), 2);
 }
 
 /// An answer that comes while nobody is there is old when somebody is back.
@@ -356,6 +393,7 @@ fn the_next_look_waits_for_an_answer_that_is_not_there_yet() {
     });
     let session = session(cmd.clone());
     let mut load = ServerLoad::of(&session).unwrap();
+    seen(&mut load);
     let alive = Arc::default();
     let start = Instant::now();
     for secs in [0, 3, 60, 200] {

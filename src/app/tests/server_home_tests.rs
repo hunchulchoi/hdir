@@ -13,6 +13,11 @@ const FAVORITES: &str = "[[entries]]\npath = \"~/일감\"\nlabel = \"일 \\u001b
 const VISITS: &str = "[[dirs]]\npath = \"/old\"\nlast = 1\n[[dirs]]\npath = \"/new\"\nlast = 2\n";
 const CONFIG: &str = "[theme]\nclassic = \"nord\"\ndev = \"nord\"\n";
 
+/// The question of the top row (the monitor asks for more).
+fn is_look(cmd: &str) -> bool {
+    cmd.contains("/proc/stat") && !cmd.contains("/proc/loadavg")
+}
+
 /// The server has these files of hdir, and every folder that is asked for
 /// (nothing is in it). Its processor is half busy, from one look at it to the
 /// next.
@@ -20,7 +25,7 @@ fn has(fake: &FakeSsh, files: &'static [(&'static str, &'static str)]) {
     let looks = std::sync::atomic::AtomicU64::new(0);
     script(fake, move |a| {
         let cmd = crate::testutil::remote_cmd(a)?;
-        if cmd.contains("/proc/stat") {
+        if is_look(cmd) {
             let n = 50 * looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Some(out(
                 0,
@@ -1161,7 +1166,7 @@ fn the_top_row_has_the_colours_of_the_servers_system_and_not_this_load() {
 fn looks(fake: &FakeSsh) -> usize {
     let calls = fake.calls.lock().unwrap();
     let asked = calls.iter().filter_map(|a| crate::testutil::remote_cmd(a));
-    asked.filter(|c| c.contains("/proc/stat")).count()
+    asked.filter(|c| is_look(c)).count()
 }
 
 /// Ticks and pictures until the server was asked `n` times and the answer of
@@ -1257,7 +1262,7 @@ fn a_server_is_not_asked_for_a_load_that_is_not_shown() {
                 "{why}: {row}"
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(app.server_loads.iter().all(|l| !l.waits()), "{why}");
         assert_eq!(looks(&fake), 0, "{why}");
     }
 }
@@ -1266,9 +1271,28 @@ fn a_server_is_not_asked_for_a_load_that_is_not_shown() {
 #[test]
 fn quitting_ends_the_question_to_a_server() {
     let (_t, mut app, fake) = shows_a_server();
-    top_after(&mut app, &fake, 1);
-    app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let (held, g) = (gate.lock().unwrap(), std::sync::Arc::clone(&gate));
+    script(&fake, move |a| {
+        if crate::testutil::remote_cmd(a).is_some_and(is_look) {
+            drop(g.lock());
+        }
+        None
+    });
+    let start = Instant::now();
+    while looks(&fake) == 0 {
+        app.tick();
+        draw_app(&mut app, 160, 30);
+        assert!(start.elapsed() < Duration::from_secs(30), "not asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.server_loads[0].waits());
+    app.reader_stop = Duration::from_secs(8);
+    app.quit_jobs(Duration::from_secs(8), &mut Vec::new());
     assert!(app.server_loads.is_empty());
+    let left = std::sync::Arc::strong_count(&app.list_readers) - 1;
+    assert_eq!(left, 0, "the thread was told to stop");
+    drop(held);
 }
 
 /// The numbers are the server's, and so is the monitor behind them.
