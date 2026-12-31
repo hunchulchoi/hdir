@@ -71,6 +71,7 @@ pub fn lines(what: What, trash: bool, fits: impl Fn(Act) -> bool) -> Vec<Option<
                 Run(A::Enter),
                 Run(A::OpenWith),
                 Run(A::View),
+                Run(A::FollowLog),
                 Run(A::Edit),
                 Run(A::ShowFolder),
             ],
