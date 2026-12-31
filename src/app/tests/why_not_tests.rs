@@ -536,7 +536,9 @@ fn archives_and_links_are_suggested_here_while_the_other_folder_is_covered() {
         }
     }
     cursor_to(&mut app, "f.txt");
-    for action in [Action::Pack, Action::MakeSymlink] {
+    // (a panel makes no links on Windows)
+    let link = cfg!(unix).then_some(Action::MakeSymlink);
+    for action in [Action::Pack].into_iter().chain(link) {
         app.quick_view = false;
         assert_eq!(suggested(&mut app, action), other, "{action:?}");
         app.quick_view = true;
