@@ -1,6 +1,7 @@
 use super::*;
 use crate::recipe_plan::Values;
 use crate::recipe_run::{Server, State, preview};
+use crate::recipe_secret::Secrets;
 use crate::services_run::fake::Fake;
 use std::fs;
 use std::path::Path;
@@ -27,7 +28,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         file: None,
         date: "20270101-000000".into(),
         ask: Vec::new(),
-        secrets: Default::default(),
+        secrets: Secrets::read(&recipe.steps, |_| Some("q7-secret".into())),
     };
     let plan = preview(&recipe, &values, LINUX, &AtomicBool::new(false));
     let session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
@@ -388,6 +389,18 @@ fn a_service_did_something_only_if_it_got_the_terminal() {
     assert!(matches!(want(&mut j), Want::Terminal(_)));
     j.ran(Ok(1));
     assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
+}
+
+/// Why a step failed goes into the journal and the record of failures.
+#[test]
+fn a_failure_does_not_tell_a_secret_of_any_step() {
+    let t = tempfile::tempdir().unwrap();
+    let first = local("echo \"$TOKEN\"") + "secret = [\"TOKEN\"]\n";
+    let mut j = job(t.path(), &joined(&[&first, RESTART]));
+    assert!(matches!(want(&mut j), Want::Terminal(_)));
+    j.ran(Err("no q7-secret here".into()));
+    assert_eq!(why(&j), "no *** here");
+    assert_eq!(fates(&j)[1], Fate::Nothing("no *** here".into()));
 }
 
 /// The jobs know better than their end what of a copy is on the server.

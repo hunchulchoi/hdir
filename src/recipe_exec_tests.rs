@@ -135,7 +135,7 @@ mod commands {
         }
     }
 
-    fn secret(place: Place, command: &str, values: &'static [(&str, &str)]) -> Do {
+    fn secret(place: Place, command: &str, values: &[(&str, &str)]) -> Do {
         let step = crate::recipes::Step::Run {
             command: command.into(),
             place,
@@ -184,21 +184,24 @@ mod commands {
     /// Everybody on a computer sees the command lines of all of it.
     #[test]
     fn a_secret_is_on_no_command_line() {
-        let t = tempfile::tempdir().unwrap();
+        // (of no other run of these tests)
+        let own = format!("{}-{:?}", std::process::id(), Instant::now());
+        let own: String = own.chars().filter(|c| c.is_ascii_digit()).collect();
         for place in BOTH {
-            // (its own command line, and those above it)
-            let command = "echo \"${#TOKEN}\"; ps -A -ww -o args= | grep -c 'q7-secret' || true";
-            let what = secret(place, command, &[("TOKEN", "q7-secret-of-this-test")]);
+            let t = tempfile::tempdir().unwrap();
+            let seen = t.path().join("seen");
+            let at = crate::clipboard::quote_for_shell(&seen.to_string_lossy(), false);
+            let command = format!("echo \"${{#TOKEN}}\"; ps -A -ww -o args= > {at}; : mark-{own}");
+            let value = format!("value-{own}");
+            let what = secret(place, &command, &[("TOKEN", &value)]);
             let (went, lines) = go(t.path(), &what);
             assert_eq!(went, Went::Done, "{lines:?}");
-            assert_eq!(lines[0], "22", "{place:?} {lines:?}");
-            // the `grep` itself is one, the shell with this command another
-            let n: usize = lines[1].parse().unwrap();
-            let shown = {
-                let what = secret(place, command, &[("TOKEN", "another-value-of-it!!!")]);
-                go(t.path(), &what).1[1].parse::<usize>().unwrap()
-            };
-            assert_eq!(n, shown, "{place:?}");
+            assert_eq!(lines, [value.len().to_string()], "{place:?}");
+            let seen = std::fs::read(&seen).unwrap();
+            let seen = String::from_utf8_lossy(&seen);
+            // the shell with this command was among them
+            assert!(seen.contains(&format!("mark-{own}")), "{place:?}");
+            assert!(!seen.contains(&value), "{place:?}");
         }
     }
 
@@ -248,6 +251,25 @@ mod commands {
             assert_eq!(lines[..2], ["got ***", "a***"], "{place:?}");
             assert!(!lines[2].contains("q7"), "{:?}", lines[2].trim());
         }
+    }
+
+    /// What is taken out of a line to show it may be in the value itself.
+    #[test]
+    fn a_secret_with_odd_letters_in_it_is_blotted_out_too() {
+        let step = crate::recipes::Step::Run {
+            command: String::new(),
+            place: Place::Local,
+            timeout: LONG,
+            secret: vec!["A".into(), "B".into()],
+        };
+        let value = |name: &str| match name {
+            "A" => Some("q7\u{1b}[1m-first".into()),
+            _ => Some("q7-one\rq7-other".into()),
+        };
+        let out = Output::without(Secrets::read(&[step], value));
+        out.push("a q7\u{1b}[1m-first".as_bytes());
+        out.push(b"b q7-one\rq7-other");
+        assert_eq!(out.lines(), ["a ***", "b ***"]);
     }
 
     /// Else `sudo` would write "Password:" over hdir's screen, by way of

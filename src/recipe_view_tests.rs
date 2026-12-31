@@ -733,6 +733,7 @@ mod here {
         let s = e.screen();
         let row = s.lines().find(|l| l.contains(told)).expect(&s);
         assert!(row.contains("DEPLOY_TOKEN, OTHER"), "{s}");
+        assert_eq!(row.matches("DEPLOY_TOKEN").count(), 1, "{s}");
     }
 
     /// Letters that some terminals (and the count of a whole line) take for
