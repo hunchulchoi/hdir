@@ -946,6 +946,13 @@ impl App {
                 self.run_env_permissions(path, mode)
             }
             (PendingAction::EnvPermissions { .. }, _) => {}
+            (PendingAction::RecipeStart, DialogResult::Chosen(0)) => self.run_recipe(),
+            (PendingAction::RecipeStart, _) => {}
+            (PendingAction::RecipeEnd, DialogResult::Chosen(0)) => self.end_recipe(),
+            (PendingAction::RecipeEnd, _) => {}
+            (PendingAction::RecipeSudo, answer) => {
+                self.recipe_may_ask(answer == DialogResult::Chosen(0))
+            }
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
                 self.clear_failures(seen)
             }

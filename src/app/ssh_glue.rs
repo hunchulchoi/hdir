@@ -77,7 +77,7 @@ impl App {
         self.connect_server(idx, server, path);
     }
 
-    fn server_named(&self, host: &str) -> Server {
+    pub(super) fn server_named(&self, host: &str) -> Server {
         self.servers()
             .into_iter()
             .find(|s| s.name == host)
@@ -615,6 +615,7 @@ impl App {
             Kind::Settings
             | Kind::FailureLog
             | Kind::Companion
+            | Kind::Recipes
             | Kind::Plugin
             | Kind::Git
             | Kind::Env => self.theme.clone(),

@@ -66,6 +66,7 @@ mod commands {
             services: Arc::new(Unavailable),
             base,
             shell: "/bin/sh".into(),
+            address: String::new(),
         }
     }
 
@@ -114,12 +115,60 @@ mod commands {
             let (went, mut lines) = go(t.path(), &run(place, command, LONG));
             assert_eq!(went, Went::Done, "{lines:?}");
             let pwd = t.path().canonicalize().unwrap().join(dir);
-            assert_eq!(lines.remove(0), pwd.to_string_lossy());
-            // (the two outputs of a command here are two pipes)
-            lines.sort();
-            assert_eq!(lines, ["", "a 'b' $(touch hacked)", "err"], "{place:?}");
+            // (the two outputs of a command here are two pipes: "err" may be
+            // read before the rest)
+            let err = lines.iter().position(|l| l == "err").expect("err");
+            lines.remove(err);
+            let pwd = pwd.to_string_lossy();
+            assert_eq!(lines, [&pwd, "a 'b' $(touch hacked)", ""], "{place:?}");
             assert_eq!(std::fs::read_dir(t.path().join(dir)).unwrap().count(), 0);
         }
+    }
+
+    /// Else `sudo` would write "Password:" over hdir's screen, by way of
+    /// `/dev/tty`, and stop there.
+    #[test]
+    fn a_command_here_has_a_session_of_its_own_without_the_terminal() {
+        let t = tempfile::tempdir().unwrap();
+        let (hands, out) = (hands(t.path()), Output::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (out, cancel) = (out.clone(), Arc::clone(&cancel));
+            let what = run(Place::Local, "echo $$; sleep 60", LONG);
+            std::thread::spawn(move || perform(&what, &hands, &cancel, &out))
+        };
+        let start = Instant::now();
+        let pid: i32 = loop {
+            match out.lines().first().and_then(|l| l.parse().ok()) {
+                Some(pid) => break pid,
+                None => assert!(start.elapsed() < LONG, "{:?}", out.lines()),
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        };
+        // SAFETY: only asks, about the process that was just started.
+        let session = unsafe { libc::getsid(pid) };
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(session, pid);
+    }
+
+    /// The name leads elsewhere since the person was asked.
+    #[test]
+    fn a_server_that_moved_is_told_from_one_that_did_not() {
+        let t = tempfile::tempdir().unwrap();
+        let mut hands = hands(t.path());
+        assert_eq!(hands.moved(), None, "nobody was told where it is");
+        hands.address = hands.session.address().unwrap();
+        assert_eq!(hands.moved(), None);
+        hands.address = "deploy@elsewhere:22".into();
+        let why = hands.moved().unwrap();
+        assert!(why.contains("deploy@elsewhere:22"), "{why}");
+        assert!(why.contains(&hands.session.address().unwrap()), "{why}");
+        // ssh does not say: nothing goes there either
+        hands.session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+            crate::testutil::fail(1, "no")
+        }));
+        assert_eq!(hands.moved().unwrap(), crate::recipe_text::no_address());
     }
 
     #[test]
@@ -179,7 +228,9 @@ mod commands {
             let (c, b) = (Arc::clone(&cancel), beat.clone());
             let later = std::thread::spawn(move || {
                 let until = Instant::now() + Duration::from_secs(20);
-                while !b.exists() && Instant::now() < until {
+                // (`>>` makes the file before anything is in it)
+                let empty = || std::fs::metadata(&b).map_or(0, |m| m.len()) == 0;
+                while empty() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 c.store(true, Ordering::Relaxed);
@@ -315,8 +366,9 @@ mod commands {
         };
         let ok = || Fake::new(|_| crate::testutil::ok(""));
         assert_eq!(go(ok().as_root(Some(true))), Went::Done);
-        let argv = ["sudo", "systemctl", "restart", "--", "app.service"];
-        let argv = argv.map(String::from).to_vec();
+        // for the server's terminal: bare, it would be this computer's service
+        let argv = "fake-tty sudo systemctl restart -- app.service";
+        let argv = argv.split(' ').map(OsString::from).collect();
         assert_eq!(go(ok().as_root(Some(false))), Went::Terminal(argv));
         let failing = Fake::new(|_| crate::testutil::fail(5, "Unit app.service not found."));
         assert!(why(go(failing.as_root(Some(true)))).contains("app.service"));
@@ -346,6 +398,7 @@ mod windows {
             services: Arc::new(crate::services_run::Unavailable),
             base: dir.to_path_buf(),
             shell: "powershell".into(),
+            address: String::new(),
         };
         let what = Do::Run {
             command: command.into(),

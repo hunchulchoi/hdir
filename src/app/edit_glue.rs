@@ -50,7 +50,11 @@ impl App {
         let local = !self.active_panel().location.is_remote();
         if let Some(job) = self.pending_edit.as_mut() {
             job.listed &= local;
-            job.config = Some(ConfigEdit { dir, create });
+            job.config = Some(ConfigEdit {
+                dir,
+                create,
+                recipes: false,
+            });
         }
     }
 
@@ -282,7 +286,14 @@ impl App {
                     hands.discard();
                 }
                 let made = match &job.config {
-                    Some(ConfigEdit { dir, create: true }) => match config::create_starter(dir) {
+                    Some(ConfigEdit {
+                        dir,
+                        create: true,
+                        recipes,
+                    }) => match match recipes {
+                        true => config::create_recipes(dir),
+                        false => config::create_starter(dir),
+                    } {
                         Ok(made) => made,
                         // (the editor was not started)
                         Err(why) => return (Err(why), None),
@@ -311,11 +322,15 @@ impl App {
                 };
                 // read again after an editor that ran, whether or not the
                 // screen came back: it may have saved
+                let recipes = job.config.as_ref().is_some_and(|edit| edit.recipes);
                 let after = (job.config.as_ref().zip(ran))
                     .map(|(edit, made)| (config::config_file(&edit.dir), made));
                 let failed = came.as_ref().and_then(|r| r.clone().err());
                 let unrestored = left.as_ref().err().map(restore_failed);
                 app.edited(job, remote, &from, left.map(|()| or_not_run(came)));
+                if recipes {
+                    return app.recipes_edited();
+                }
                 let Some((path, made)) = after else {
                     return;
                 };

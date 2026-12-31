@@ -476,6 +476,9 @@ impl Cmd for LocalSh {
                 Err(e) => fail(1, &format!("scp: {e}\n")),
             };
         }
+        if a.get(1).is_some_and(|a| a == "-G") {
+            return ok("user deploy\nhostname prod-web\nport 22\n");
+        }
         // a command of this side (a look at what arrived)
         if a[0] == "sh" {
             return done(

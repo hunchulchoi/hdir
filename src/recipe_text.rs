@@ -1,0 +1,340 @@
+//! What a recipe is shown as (HDIR-571, docs/recipes.md §3 and §6): the steps
+//! in a line each, and all of the preview. No drawing.
+
+use crate::compare_view::{sanitize, sanitize_upto};
+use crate::i18n::t;
+use crate::recipe_plan::{Found, Look, Values};
+use crate::recipe_run::{Do, Planned};
+use crate::recipes::{Check, Log, Part, Place, Recipe, Step, Template, Var, time_text};
+use crate::services::Scope;
+
+/// Why nothing is run on a server: nobody can tell where it is.
+pub fn no_address() -> &'static str {
+    t(
+        "서버의 주소를 확인하지 못함",
+        "the address of the server could not be found out",
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// A step, or a name.
+    Head,
+    Dim,
+    /// Why it cannot run, a production server.
+    Red,
+}
+
+pub type Row = (Tone, String);
+
+/// What the example in [`starter`] stands behind.
+const COMMENT: &str = "#  ";
+
+const EXAMPLE: &str = r#"[[recipes]]
+name = "app"
+server = "web-1"
+base = "~/work/app"
+ask = { version = "version" }
+
+[[recipes.steps]]
+run = "./gradlew bootJar"
+where = "local"
+timeout = "5m"
+
+[[recipes.steps]]
+copy = "build/libs/app-*.jar"
+to = "/opt/app/releases"
+
+[[recipes.steps]]
+run = 'ln -sfn "/opt/app/releases/$HDIR_FILE" /opt/app/app.jar'
+where = "remote"
+timeout = "30s"
+
+[[recipes.steps]]
+service = "app.service"
+action = "restart"
+
+[[recipes.steps]]
+check = { url = "http://127.0.0.1:8080/health" }
+timeout = "60s"
+
+[[recipes.steps]]
+log = { unit = "app.service" }
+"#;
+
+/// The recipe's file before there is one: an example, all of it a comment.
+pub fn starter() -> String {
+    let head = t(
+        "# hdir 배포 레시피. 아래 예에서 쓸 줄의 맨 앞 \"#  \"를 지우고 고쳐 쓰세요.\n\
+         # server는 ~/.ssh/config의 별칭이나 [[servers]]의 name입니다.\n\
+         # 명령에서 값은 \"$HDIR_VERSION\", \"$HDIR_FILE\", \"$HDIR_DATE\"로 읽습니다.\n#\n",
+        "# hdir deploy recipes. Take the \"#  \" off the lines you want to use, and change them.\n\
+         # server is an alias of ~/.ssh/config or the name of a [[servers]] entry.\n\
+         # A command reads the values as \"$HDIR_VERSION\", \"$HDIR_FILE\", \"$HDIR_DATE\".\n#\n",
+    );
+    let mut out = head.to_string();
+    for line in EXAMPLE.lines() {
+        out.push_str(format!("{COMMENT}{line}").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Where the recipe runs, as the preview says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// `user@host:port`, as ssh says it.
+    /// Empty: ssh did not say.
+    pub address: String,
+    pub prod: bool,
+}
+
+/// `text` as it is written in the file.
+fn written(text: &Template) -> String {
+    let part = |p: &Part| match p {
+        Part::Text(text) => text.clone(),
+        Part::Var(Var::File) => "{file}".into(),
+        Part::Var(Var::Date) => "{date}".into(),
+        Part::Var(Var::Ask(name)) => format!("{{{name}}}"),
+    };
+    text.0.iter().map(part).collect()
+}
+
+/// The first line of a command.
+fn first_line(command: &str) -> String {
+    let mut lines = command.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    match lines.next() {
+        Some(_) => format!("{first} …"),
+        None => first.into(),
+    }
+}
+
+fn place(place: Place) -> &'static str {
+    match place {
+        Place::Local => t("이 컴퓨터에서 실행", "run here"),
+        Place::Remote => t("서버에서 실행", "run on the server"),
+    }
+}
+
+/// The names of `files`, a few of them.
+fn names(files: &[Found]) -> String {
+    const NAMED: usize = 3;
+    let name = |f: &Found| f.path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let some: Vec<String> = files.iter().take(NAMED).filter_map(name).collect();
+    match files.len().saturating_sub(NAMED) {
+        0 => some.join(", "),
+        more => crate::tr!("{} 외 {more}개", "{} and {more} more", some.join(", ")),
+    }
+}
+
+/// What kind of step it is: nothing of what is written in it.
+pub fn step_word(step: &Step) -> &'static str {
+    match step {
+        Step::Copy { .. } => t("올리기", "send"),
+        Step::Run { place: at, .. } => place(*at),
+        Step::Service { .. } => t("서비스", "service"),
+        Step::Check { .. } => t("확인", "check"),
+        Step::Log(..) => t("로그", "log"),
+    }
+}
+
+/// `step` in one line, with the values where they are known.
+pub fn step_line(step: &Step, planned: Option<&Planned>) -> String {
+    let known = planned.and_then(|p| p.what.as_ref().ok());
+    let text = match step {
+        Step::Copy { from, to, .. } => {
+            let (from, to) = match known {
+                Some(Do::Copy { to, shown, .. }) => {
+                    let files = shown.as_deref().map(names);
+                    let to = to.to_string_lossy().into_owned();
+                    (files.unwrap_or_else(|| written(from)), to)
+                }
+                _ => (written(from), written(to)),
+            };
+            format!("{} {from} → {to}", t("올리기", "send"))
+        }
+        Step::Run {
+            command, place: at, ..
+        } => format!("{}: {}", place(*at), first_line(command)),
+        Step::Service { unit, op, .. } => {
+            let unit = match known {
+                Some(Do::Service { unit, .. }) => unit.clone(),
+                _ => written(unit),
+            };
+            format!("{} {unit} {}", t("서비스", "service"), op.word())
+        }
+        Step::Check { check, .. } => {
+            let what = match (check, known) {
+                (_, Some(Do::CheckUrl { url, .. })) => url.clone(),
+                (Check::Url(url), _) => written(url),
+                (Check::Port(port), _) => crate::tr!("포트 {port}", "port {port}"),
+                (Check::Command(command), _) => first_line(command),
+            };
+            format!("{} {what}", t("확인", "check"))
+        }
+        Step::Log(log) => {
+            let what = match (log, known) {
+                (_, Some(Do::LogUnit { unit, .. })) => unit.clone(),
+                (_, Some(Do::LogPath(path))) => path.to_string_lossy().into_owned(),
+                (Log::Unit { unit, .. }, _) => written(unit),
+                (Log::Path(path), _) => written(path),
+            };
+            format!("{} {what}", t("로그 따라가기", "follow the log"))
+        }
+    };
+    sanitize(&text)
+}
+
+/// A file with what tells it from another of the same name.
+fn file_row(f: &Found) -> String {
+    let name = f.path.file_name().unwrap_or_default().to_string_lossy();
+    let size = crate::ui::human_size(f.len);
+    let when = (f.modified)
+        .and_then(|m| crate::clock::local(crate::clock::unix_secs(m)))
+        .map(|at| format!(" · {} {}", at.short_date(), at.short_time()));
+    format!("{name} · {}{}", size.trim(), when.unwrap_or_default())
+}
+
+/// How many files of a copy are named.
+const FILES: usize = 20;
+
+fn files_rows(look: &Look, out: &mut Vec<Row>) {
+    for f in look.files.iter().take(FILES) {
+        out.push((Tone::Plain, sanitize(&format!("     {}", file_row(f)))));
+    }
+    if let more @ 1.. = look.files.len().saturating_sub(FILES) {
+        out.push((
+            Tone::Dim,
+            crate::tr!("     외 {more}개", "     and {more} more"),
+        ));
+    }
+}
+
+/// What stands below the line of a step.
+fn step_rows(step: &Step, planned: Option<&Planned>, out: &mut Vec<Row>) {
+    let whole = |command: &str, out: &mut Vec<Row>| {
+        // (a command of one line stands in the line of the step)
+        let lines: Vec<&str> = command.lines().collect();
+        if lines.len() > 1 {
+            let row = |l: &&str| (Tone::Plain, sanitize(&format!("     {l}")));
+            out.extend(lines.iter().map(row));
+        }
+    };
+    let limit = |text: String, out: &mut Vec<Row>| out.push((Tone::Dim, format!("     {text}")));
+    match step {
+        Step::Copy { .. } => {
+            let what = planned.and_then(|p| p.what.as_ref().ok());
+            if matches!(what, Some(Do::Copy { shown: None, .. }))
+                && planned.is_some_and(|p| p.stop.is_none())
+            {
+                let later = t("실행할 때 찾음", "looked for when it runs");
+                let now = t("지금 있는 것", "there now");
+                let is_any = planned
+                    .and_then(|p| p.found.as_ref())
+                    .is_some_and(|l| !l.files.is_empty());
+                let text = match is_any {
+                    true => format!("{later} · {now}:"),
+                    false => later.to_string(),
+                };
+                limit(text, out);
+            }
+            if let Some(look) = planned.and_then(|p| p.found.as_ref()) {
+                files_rows(look, out);
+            }
+        }
+        Step::Run {
+            command, timeout, ..
+        } => {
+            whole(command, out);
+            let time = time_text(*timeout);
+            limit(crate::tr!("길어도 {time}", "{time} at most"), out);
+        }
+        Step::Service { scope, .. } => {
+            if *scope == Scope::User {
+                limit(t("사용자 서비스", "a user service").into(), out);
+            }
+        }
+        Step::Check {
+            check,
+            timeout,
+            every,
+        } => {
+            if let Check::Command(command) = check {
+                whole(command, out);
+            }
+            let (time, every) = (time_text(*timeout), time_text(*every));
+            let text = crate::tr!(
+                "{every}마다, 길어도 {time}",
+                "every {every}, {time} at most"
+            );
+            limit(text, out);
+        }
+        Step::Log(_) => {}
+    }
+}
+
+/// All that is shown before the run. `target`: `None` when the server is not
+/// connected.
+pub fn preview_rows(
+    recipe: &Recipe,
+    target: Option<&Target>,
+    values: &Values,
+    plan: &[Planned],
+) -> Vec<Row> {
+    let mut out = Vec::new();
+    let named = |name: &str, text: &str| sanitize(&format!(" {name}: {text}"));
+    let server = match target {
+        Some(at) if at.address.is_empty() => format!("{} ({})", recipe.server, no_address()),
+        Some(at) => format!("{} ({})", recipe.server, at.address),
+        None => {
+            let not = t("연결되어 있지 않음", "not connected");
+            format!("{} ({not})", recipe.server)
+        }
+    };
+    out.push((Tone::Head, named(t("서버", "Server"), &server)));
+    if target.is_some_and(|at| at.prod) {
+        let text = t(
+            " 운영 서버 (prod = true)",
+            " A production server (prod = true)",
+        );
+        out.push((Tone::Red, text.into()));
+    }
+    let base = crate::ui::tilde_path(&recipe.base);
+    out.push((Tone::Plain, named(t("폴더", "Folder"), &base)));
+    for (i, step) in recipe.steps.iter().enumerate() {
+        let planned = plan.get(i);
+        let line = step_line(step, planned);
+        out.push((Tone::Head, format!(" {}. {line}", i + 1)));
+        step_rows(step, planned, &mut out);
+        if let Some(why) = planned.and_then(|p| p.stop.as_ref()) {
+            out.push((Tone::Red, format!("     {}", sanitize(why))));
+        }
+    }
+    let head = t(
+        " 명령이 읽는 값 (환경 변수)",
+        " What the commands read (environment)",
+    );
+    out.push((Tone::Head, head.into()));
+    for (name, value) in values.env() {
+        if name != Var::File.env() {
+            let value = sanitize_upto(&value.to_string_lossy(), 200);
+            out.push((Tone::Plain, format!("     {name} = {value}")));
+        }
+    }
+    if recipe
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Copy { many: false, .. }))
+    {
+        let what = t("올린 파일의 이름", "the name of the file sent");
+        let text = format!("     {} = {what}", Var::File.env());
+        out.push((Tone::Dim, text));
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "recipe_text_tests.rs"]
+mod tests;
