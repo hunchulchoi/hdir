@@ -599,6 +599,20 @@ mod here {
         assert_eq!(chosen(&mut e.pane).1.server, "web-1");
     }
 
+    /// In a window too low for the whole list.
+    #[test]
+    fn the_heading_is_back_with_the_first_recipe() {
+        let mut e = env(Some(TWO), Some(HERE));
+        let low = |e: &mut Env| screen(&mut e.pane, None, 100, 6);
+        assert!(low(&mut e).contains(FOLDER_FILE));
+        press(&mut e.pane, KeyCode::End);
+        let s = low(&mut e);
+        assert!(!s.contains(FOLDER_FILE) && s.contains("broken"), "{s}");
+        press(&mut e.pane, KeyCode::Home);
+        let s = low(&mut e);
+        assert!(s.contains(FOLDER_FILE) && s.contains("web-2"), "{s}");
+    }
+
     #[test]
     fn nothing_of_the_folder_runs_before_its_file_was_read_and_allowed() {
         let mut e = env(None, Some(HERE));

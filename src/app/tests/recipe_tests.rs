@@ -2003,6 +2003,19 @@ mod of_a_folder {
         listed(&mut e.app);
         assert!(!draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
         press(&mut e.app, KeyCode::Esc);
+        // two folders of this computer: that of the panel in use
+        let there = e.app.panels[1].location.clone();
+        e.app.panels[1].location = Location::Local;
+        e.app.panels[1].cwd = here.clone();
+        for (active, has) in [(0, false), (1, true)] {
+            e.app.active = active;
+            e.app.panel_action(Action::Recipes);
+            listed(&mut e.app);
+            let s = draw_text(&mut e.app, 120, 30);
+            assert_eq!(s.contains(FOLDER_FILE), has, "{active}\n{s}");
+            press(&mut e.app, KeyCode::Esc);
+        }
+        e.app.panels[1].location = there;
         // two servers: none
         let there = e.app.panels[1].location.clone();
         (e.app.panels[0].cwd, e.app.panels[0].location) = (here, there);
