@@ -35,6 +35,12 @@ pub enum Do {
         op: Op,
         scope: Scope,
     },
+    Docker {
+        name: String,
+        op: crate::docker::Op,
+    },
+    /// The text of the question.
+    Confirm(String),
     CheckUrl {
         url: String,
         timeout: Duration,
@@ -127,6 +133,11 @@ fn resolve(step: &Step, values: &Values, shown: Option<&Vec<Found>>) -> Result<D
             op: *op,
             scope: *scope,
         },
+        Step::Docker { name, op } => Do::Docker {
+            name: values.container(name)?,
+            op: *op,
+        },
+        Step::Confirm(text) => Do::Confirm(values.said(text)?),
         Step::Check {
             check,
             timeout,
@@ -163,7 +174,7 @@ fn resolve(step: &Step, values: &Values, shown: Option<&Vec<Found>>) -> Result<D
 /// Why `step` cannot be done on `server`.
 fn cannot(step: &Step, server: Server) -> Option<String> {
     let systemd = matches!(step, Step::Service { .. } | Step::Log(Log::Unit { .. }));
-    let here = Step::is_local(step) || matches!(step, Step::Copy { .. });
+    let here = Step::is_local(step) || matches!(step, Step::Copy { .. } | Step::Confirm(_));
     if !server.sh && !here {
         Some(crate::session::no_sh_msg().into())
     } else if systemd && !server.linux {
@@ -409,6 +420,15 @@ impl Run {
     pub fn give_up(&mut self) {
         if self.failed() {
             self.end = Some(End::Stopped(self.at));
+        }
+    }
+
+    /// The person does not want the step under way, a question, to go on: the
+    /// run is over before it.
+    pub fn refuse(&mut self) {
+        if self.states.get(self.at) == Some(&State::Running) {
+            self.states[self.at] = State::Waiting;
+            self.stopping = true;
         }
     }
 

@@ -33,6 +33,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         crate::testutil::fail(1, "not here")
     }));
     let hands = Hands {
+        docker: Arc::new(crate::docker_run::Unavailable),
         session,
         services,
         base,
@@ -418,6 +419,89 @@ fn a_run_that_was_stopped_does_not_say_that_hdir_ended() {
     assert_eq!(fates(&j), [Fate::Partly(why)]);
 }
 
+const ASKS: &str = "confirm = \"go on?\"\n";
+
+#[test]
+fn a_question_is_asked_once_and_nothing_goes_on_without_an_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), &joined(&[ASKS, &local("echo after")]));
+    assert!(!job.is_asking());
+    job.answered(true);
+    assert_eq!(want(&mut job), Want::Question("go on?".into()));
+    assert!(job.is_asking());
+    // what answers for the terminal or a copy is no answer to it
+    job.ran(Ok(0));
+    job.copied(Ok(()));
+    job.look_again();
+    for _ in 0..20 {
+        assert_eq!(job.tick(), None);
+    }
+    assert_eq!(job.run.states()[0], State::Running);
+    job.answered(true);
+    assert!(!job.is_asking());
+    assert_eq!(want(&mut job), Want::Over(End::Done));
+    assert_eq!(job.output().lines(), ["after"]);
+    assert_eq!(fates(&job), [Fate::Done, Fate::Done]);
+}
+
+#[test]
+fn a_no_ends_the_run_and_is_no_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = joined(&[&local("echo one"), ASKS, &local("echo two")]);
+    let mut job = job(t.path(), &steps);
+    assert_eq!(want(&mut job), Want::Question("go on?".into()));
+    job.answered(false);
+    assert!(!job.is_asking());
+    assert_eq!(want(&mut job), Want::Over(End::Stopped(1)));
+    let states = [State::Done, State::Waiting, State::Waiting];
+    assert_eq!(job.run.states(), states);
+    let none = Fate::Nothing(t2("시작하지 않음", "not started"));
+    assert_eq!(fates(&job), [Fate::Done, none.clone(), none]);
+}
+
 fn t2(ko: &'static str, en: &'static str) -> String {
     crate::i18n::t(ko, en).into()
+}
+
+/// A late answer must not end, or pass over, a command that runs.
+#[test]
+fn an_answer_to_no_question_changes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    for yes in [true, false] {
+        let mut job = job(t.path(), &joined(&[&local("exit 3"), ASKS]));
+        assert_eq!(job.tick(), None);
+        job.answered(yes);
+        assert_eq!(job.run.states()[0], State::Running);
+        assert_eq!(want(&mut job), Want::Asks);
+        job.answered(yes);
+        assert!(why(&job).contains('3'));
+    }
+}
+
+#[test]
+fn a_run_that_was_to_stop_does_so_after_the_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), &joined(&[ASKS, &local("echo two")]));
+    want(&mut job);
+    job.stop_after();
+    assert_eq!(job.tick(), None);
+    job.answered(true);
+    assert_eq!(want(&mut job), Want::Over(End::Stopped(1)));
+}
+
+#[test]
+fn a_container_that_failed_may_have_done_something() {
+    use crate::docker_run::fake::Fake as Docker;
+    let t = tempfile::tempdir().unwrap();
+    let list = "{\"ID\":\"0123456789ab\",\"Names\":\"web\"}\n";
+    for (list, partly) in [(list, true), ("", false)] {
+        let mut job = job(t.path(), "docker = \"web\"\naction = \"restart\"\n");
+        job.hands.docker = Docker::new(move |a| match a[0].as_str() {
+            "ps" => crate::testutil::ok(list),
+            _ => crate::testutil::fail(1, "no"),
+        });
+        assert_eq!(want(&mut job), Want::Asks);
+        let got = fates(&job);
+        assert_eq!(matches!(got[0], Fate::Partly(_)), partly, "{got:?}");
+    }
 }

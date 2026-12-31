@@ -920,8 +920,14 @@ impl App {
         if let Some(u) = self.under_quit.take() {
             self.dialog = u.dialog;
             let now = self.mono_ms();
-            if let Some((dialog, _)) = &mut self.dialog {
+            if let Some((dialog, act)) = &mut self.dialog {
                 dialog.shown_again(now);
+                // (it comes by itself once more)
+                if let PendingAction::RecipeConfirm(Some(guard))
+                | PendingAction::RecipeSudo(guard) = act
+                {
+                    *guard = update_glue::Unasked::new(now);
+                }
             }
             self.cmdline = u.cmdline;
             self.filter_input = u.filter;
