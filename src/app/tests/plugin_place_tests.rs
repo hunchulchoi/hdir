@@ -487,7 +487,7 @@ fn y_copies_copy_or_else_the_place_and_the_id() {
     into_bkt(&mut s);
     let clip = Arc::new(Clip::default());
     s.app.clip_runner = clip.clone();
-    s.app.clip_env.os = crate::clipboard::os_command(Platform::Mac, false, false, |_| true);
+    s.app.clip_env.os = crate::clipboard::os_commands(Platform::Mac, false, false, |_| true);
     for n in 1..=2 {
         press(&mut s.app, KeyCode::Char('y'));
         tick_until(&mut s.app, "the clipboard", |a| {

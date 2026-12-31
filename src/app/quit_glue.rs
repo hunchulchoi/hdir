@@ -243,8 +243,11 @@ impl App {
             out.push(b);
         }
         if let Some(stopping) = self.git_write.stopping() {
-            let name = t("git 저장소 바꾸기", "git changing the repository");
-            let mut b = row(BlockId::Git, name.into());
+            let name = match self.git_write.clones() {
+                Some(name) => format!("git clone ({})", crate::compare_view::sanitize(name)),
+                None => t("git 저장소 바꾸기", "git changing the repository").into(),
+            };
+            let mut b = row(BlockId::Git, name);
             b.cancellable = true;
             b.cancelling = stopping;
             out.push(b);

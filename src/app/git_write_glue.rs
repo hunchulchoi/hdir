@@ -89,6 +89,12 @@ impl Writing {
         self.job.as_ref().is_some_and(|job| !reads(&job.order))
     }
 
+    /// The folder that a repository is put into from its address.
+    pub(super) fn clones(&self) -> Option<&str> {
+        let wanted = self.job.as_ref()?.order.clone.as_ref()?;
+        Some(&wanted.name)
+    }
+
     /// `None`: [no git changes anything](Self::writes); else whether it was
     /// asked to stop.
     pub(super) fn stopping(&self) -> Option<bool> {
@@ -145,6 +151,7 @@ fn failed_title(verb: Verb) -> &'static str {
         Verb::Push => t("push하지 못함", "Not pushed"),
         Verb::Fetch => t("받지 못함", "Not fetched"),
         Verb::Merge => t("합치지 못함", "Not merged"),
+        Verb::Clone => t("clone하지 못함", "Not cloned"),
     }
 }
 
@@ -314,6 +321,12 @@ fn after_it(text: &str, why: &str) -> String {
     )
 }
 
+/// Is the pane still the one `order` was given in? (A clone is for no
+/// repository of the pane's: any will do.)
+fn is_for(pane: Option<&GitPane>, order: &Order, top: &Path) -> bool {
+    pane.is_some_and(|pane| order.clone.is_some() || pane.top().is_some_and(|t| t == top))
+}
+
 impl App {
     /// Have `order` done by a worker, for the repository of the pane.
     pub(super) fn start_git_write(&mut self, mut order: Order) {
@@ -332,7 +345,8 @@ impl App {
         let Some(pane) = self.git.as_mut() else {
             return;
         };
-        let Some(top) = pane.top().cloned() else {
+        let into = order.clone.as_ref().map(|wanted| wanted.into.clone());
+        let Some(top) = into.or_else(|| pane.top().cloned()) else {
             return;
         };
         if self.git_write.running() {
@@ -410,15 +424,19 @@ impl App {
     }
 
     pub(super) fn ask_git_stop(&mut self) {
+        let what = match self.git_write.clones() {
+            Some(_) => t(
+                "git clone을 멈출까요? 받은 만큼도 쓸 수 없습니다.",
+                "Stop git clone? What came so far cannot be used.",
+            ),
+            None => t(
+                "저장소를 바꾸는 git을 멈출까요? 실행 중인 훅과 필터도 멈춥니다.",
+                "Stop the git that changes the repository? Its hooks and filters stop too.",
+            ),
+        };
         let dialog = Dialog::danger_choice(
             t("git 멈추기", "Stop git"),
-            vec![
-                t(
-                    "저장소를 바꾸는 git을 멈출까요? 실행 중인 훅과 필터도 멈춥니다.",
-                    "Stop the git that changes the repository? Its hooks and filters stop too.",
-                )
-                .into(),
-            ],
+            vec![what.into()],
             t("멈추기", "Stop"),
             t("계속", "Go on"),
         )
@@ -476,10 +494,14 @@ impl App {
                 (_, Verb::Push) => t("push하는 중", "pushing"),
                 (_, Verb::Fetch) => t("받는 중", "fetching"),
                 (_, Verb::Merge) => t("합치는 중", "merging"),
+                (_, Verb::Clone) => t("clone하는 중", "cloning"),
             };
             // (what git says of a remote may have a login in it, and that is
             // only known at the end)
-            let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push);
+            let talks = matches!(job.order.verb, Verb::Fetch | Verb::Push | Verb::Clone);
+            let alone = self.batch_login || job.order.verb == Verb::Clone;
+            let stage = (job.order.clone.as_ref())
+                .and_then(|_| crate::git_clone::stage(&job.progress.line()));
             let line = match talks {
                 _ if slow => t(
                     "Finder의 답을 기다리는 중(암호·오류 창이 가려져 있을 수 있음)",
@@ -488,11 +510,10 @@ impl App {
                 .into(),
                 false => job.progress.line(),
                 true if job.stopping() => String::new(),
-                true => may_wait(
-                    cfg!(windows) && self.batch_login && !reads(&job.order),
-                    took,
-                )
-                .into(),
+                true => stage.unwrap_or_else(|| {
+                    let alone = cfg!(windows) && alone && !reads(&job.order);
+                    may_wait(alone, took).into()
+                }),
             };
             let gap = if line.is_empty() { "" } else { " · " };
             format!("{doing} · {}{gap}{line}", age(took))
@@ -504,8 +525,8 @@ impl App {
             changed = true;
         }
         // another tool window is over the pane: it waits until that is closed
-        let elsewhere = self.git_write.asks.as_ref().is_some_and(|(_, top, _)| {
-            !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top)
+        let elsewhere = self.git_write.asks.as_ref().is_some_and(|(order, top, _)| {
+            !self.git_takes_keys() && is_for(self.git.as_ref(), order, top)
         });
         self.git_question_waits();
         if self.git_write.asks.is_some()
@@ -516,7 +537,7 @@ impl App {
             let (mut order, top, end) = self.git_write.asks.take().expect("it is there");
             match end {
                 // (closed, or open on another one now)
-                _ if self.git.as_ref().and_then(GitPane::top) != Some(&top) => {
+                _ if !is_for(self.git.as_ref(), &order, &top) => {
                     self.status = Some(
                         t(
                             "Git 창이 바뀌어 바꾸지 않음",
@@ -538,6 +559,7 @@ impl App {
                         Verb::Push => t("push하지 않음", "Not pushed"),
                         Verb::Fetch => t("받지 않음", "Not fetched"),
                         Verb::Merge => t("합치지 않음", "Not merged"),
+                        Verb::Clone => t("clone하지 않음", "Not cloned"),
                     };
                     let mut status = crate::tr!(
                         "{what}: 물을 것이 있는데 다른 창이 열려 있었음. 다시 하세요",
@@ -572,11 +594,10 @@ impl App {
     /// A question of git that waits while another window is open is not asked
     /// later. (After each key too: one may open and close between two ticks.)
     pub(super) fn git_question_waits(&mut self) {
-        let Some((_, top, _)) = &self.git_write.asks else {
+        let Some((order, top, _)) = &self.git_write.asks else {
             return;
         };
-        let elsewhere =
-            !self.git_takes_keys() && self.git.as_ref().and_then(GitPane::top) == Some(top);
+        let elsewhere = !self.git_takes_keys() && is_for(self.git.as_ref(), order, top);
         // (a filter that is typed in the pane, or its menu, is no other window)
         if elsewhere || self.windows_in_the_way() != 0 && !self.git_typing() {
             self.git_write.late = true;
@@ -590,7 +611,7 @@ impl App {
     /// Make the commit that is signed with the terminal: all is looked at
     /// again there, nobody can type anything else meanwhile.
     pub(super) fn signed_work(&mut self, order: Order, top: PathBuf) -> Option<Work> {
-        let here = self.git.as_ref().and_then(GitPane::top) == Some(&top);
+        let here = is_for(self.git.as_ref(), &order, &top);
         let Some(work) = self.git_work(&order).filter(|_| here) else {
             let gone = match order.verb {
                 Verb::Fetch => t(
@@ -600,6 +621,10 @@ impl App {
                 Verb::Push => t(
                     "Git 창이 바뀌어 push하지 않음",
                     "Not pushed: the Git pane is no longer there",
+                ),
+                Verb::Clone => t(
+                    "Git 창이 닫혀 clone하지 않음",
+                    "Not cloned: the Git pane is no longer there",
                 ),
                 _ => t(
                     "Git 창이 바뀌어 커밋하지 않음",
@@ -613,6 +638,7 @@ impl App {
         let title = match order.verb {
             Verb::Fetch => t("git: 받기", "git: fetch"),
             Verb::Push => t("git: push", "git: push"),
+            Verb::Clone => "git: clone",
             _ => t("git: 커밋", "git: commit"),
         };
         let work = Work::new(
@@ -672,7 +698,7 @@ impl App {
                 }
                 let well = matches!(&end, End::Committed(made) if made.clean)
                     || matches!(&end, End::Pushed(done) if done.ill.is_none())
-                    || matches!(&end, End::Fetched(_));
+                    || matches!(&end, End::Fetched(_) | End::Cloned(_));
                 let never = not_made(&order);
                 let told = self.git_write_ended(order, top, end);
                 if ending {
@@ -699,6 +725,7 @@ impl App {
     ) -> Option<Option<String>> {
         // nobody could answer it there: git is asked again in the box
         if order.was_alone()
+            && order.clone.is_none()
             && let End::Failed { said, .. } = &end
             && git_push::wants_an_answer(&said.join("\n"))
         {
@@ -747,6 +774,10 @@ impl App {
             }
             pane.reload();
         }
+        // (one that was stopped or failed may have left its folder)
+        if order.clone.is_some() && !matches!(end, End::Cloned(_)) {
+            self.reload_both();
+        }
         if matches!(
             order.verb,
             Verb::Switch | Verb::Stash | Verb::Discard | Verb::Merge
@@ -783,6 +814,10 @@ impl App {
             | End::Form(_)
             | End::Sign => return None,
             End::Fetched(done) => (fetched(&done, order), None),
+            End::Cloned(done) => {
+                self.show_cloned(&top, &done);
+                (super::git_clone_glue::cloned(&done), None)
+            }
             End::Merged(done) => {
                 title = t("pull한 뒤", "After the pull");
                 with_ill(title, merged(&done), done.ill, &mut kept)
@@ -1373,13 +1408,17 @@ impl App {
         let clean = crate::compare_view::sanitize;
         let (remote, host) = (clean(&share.remote), clean(&share.host));
         let mut message = Vec::new();
-        message.extend(crate::dialog::wrap_line(
-            &crate::tr!(
+        let what = match order.clone.is_some() {
+            true => crate::tr!(
+                "다른 컴퓨터 {host}의 공유 폴더에 있는 저장소입니다:",
+                "The repository is in a shared folder of another computer, {host}:"
+            ),
+            false => crate::tr!(
                 "원격 {remote}은(는) 다른 컴퓨터 {host}의 공유 폴더입니다:",
                 "The remote {remote} is a shared folder of another computer, {host}:"
             ),
-            width,
-        ));
+        };
+        message.extend(crate::dialog::wrap_line(&what, width));
         message.extend(crate::dialog::wrap_exact(
             &format!("  {}", clean(&share.shown)),
             width,
@@ -1398,6 +1437,14 @@ impl App {
         }
         // the frame, the buttons, the keys, and a blank line before both
         if usize::from(self.term_height) < message.len() + 6 {
+            if order.clone.is_some() {
+                let why = t(
+                    "clone하지 않음: 터미널이 너무 작아 어디에 접속하는지 다 보일 수 없음. 창을 키우고 n",
+                    "Not cloned: the terminal is too small to show where it would connect. Make it bigger, then n",
+                );
+                self.status = Some(why.into());
+                return;
+            }
             self.status = Some(
                 t(
                     "받지 않음: 터미널이 너무 작아 어디에 접속하는지 다 보일 수 없음. 창을 키우고 m",
@@ -1600,6 +1647,7 @@ impl App {
                 order.commit.is_some()
                     || order.fetch.is_some()
                     || order.merge.is_some()
+                    || order.clone.is_some()
                     || order.push.is_some() && !reads(order)
             };
             let waits = waits.or(asks.map(|(order, ..)| order).filter(given));
@@ -1700,6 +1748,8 @@ impl App {
             )
             .into(),
             Some(_) if job.order.merge.is_some() => not_made(&job.order).into(),
+            // (that it was stopped, and what is left of it)
+            Some(End::Refused(why)) if job.order.clone.is_some() => why,
             // (it may have come after a part was done)
             Some(End::Trouble(why)) if !matches!(why, crate::git_run::Trouble::Stopped) => {
                 format!("{}: {}", failed_title(job.order.verb), why.text())
@@ -1713,6 +1763,11 @@ impl App {
             None if job.order.verb == Verb::Push => t(
                 "push가 제시간에 멈추지 않음: 됐는지 원격을 확인하세요",
                 "The push did not stop in time: look at the remote whether it is there",
+            )
+            .into(),
+            None if job.order.verb == Verb::Clone => t(
+                "git clone이 제시간에 멈추지 않음: 받다 만 폴더가 남을 수 있음",
+                "git clone did not stop in time: the unfinished folder may be left",
             )
             .into(),
             None if job.order.verb == Verb::Discard => t(
@@ -1806,6 +1861,7 @@ fn not_made(order: &Order) -> &'static str {
     match order.verb {
         Verb::Push => t("멈춤: push하지 않음", "Stopped: nothing was pushed"),
         Verb::Fetch => t("멈춤: 받지 않음", "Stopped: nothing was fetched"),
+        Verb::Clone => t("멈춤: clone하지 않음", "Stopped: not cloned"),
         Verb::Merge => t(
             "멈춤: 받았지만 합치지 않음",
             "Stopped: fetched, but not merged",

@@ -457,8 +457,9 @@ fn a_long_id_that_fits_is_shown_whole_and_can_be_answered() {
         // the box of the question only: the panel cuts its own path
         let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("  │")).collect();
         let inside = rows.iter().filter_map(|l| l.split('│').nth(1));
-        let shown = inside.map(str::trim).collect::<String>();
-        assert!(shown.contains(&format!("-- {id}")), "{key}:\n{text}");
+        // (where a line ends depends on the length of the temporary folder)
+        let shown = inside.map(str::trim).collect::<String>().replace(' ', "");
+        assert!(shown.contains(&format!("--{id}")), "{key}:\n{text}");
         yes(&mut s.app);
         assert_eq!(ran(&s.fake)[1][2], id, "{key}");
     }
@@ -805,7 +806,7 @@ fn y_copies_the_id_of_the_row() {
     let mut s = table();
     let clip = Arc::new(Clip::default());
     s.app.clip_runner = clip.clone();
-    s.app.clip_env.os = crate::clipboard::os_command(Platform::Mac, false, false, |_| true);
+    s.app.clip_env.os = crate::clipboard::os_commands(Platform::Mac, false, false, |_| true);
     press(&mut s.app, KeyCode::Down);
     press(&mut s.app, KeyCode::Down);
     press(&mut s.app, KeyCode::Char('y'));

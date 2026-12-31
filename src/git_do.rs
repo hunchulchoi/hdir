@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::git::{self, Item, Section, Status};
+use crate::git_clone;
 use crate::git_commit::{self, Place};
 use crate::git_discard;
 use crate::git_fetch;
@@ -46,6 +47,8 @@ pub enum Verb {
     Fetch,
     /// See [`Order::merge`].
     Merge,
+    /// See [`Order::clone`]; there is no repository yet.
+    Clone,
 }
 
 /// A file as it was when the list was read, or where a link led: another
@@ -112,6 +115,8 @@ pub struct Order {
     pub share: Option<git_fetch::Share>,
     /// What to go on to, with [`Verb::Merge`].
     pub merge: Option<git_fetch::Merge>,
+    /// What to get and where to, with [`Verb::Clone`].
+    pub clone: Option<git_clone::Wanted>,
 }
 
 impl Order {
@@ -126,12 +131,16 @@ impl Order {
         if let Some(fetch) = self.fetch.as_mut() {
             fetch.place = place;
         }
+        if let Some(clone) = self.clone.as_mut() {
+            clone.place = place;
+        }
     }
 
     /// git ran where nobody could answer it.
     pub(crate) fn was_alone(&self) -> bool {
         let push = self.push.as_ref().map(|p| p.place);
         let place = push.or(self.fetch.as_ref().map(|f| f.place));
+        let place = place.or(self.clone.as_ref().map(|c| c.place));
         place == Some(Place::NoTerminal)
     }
 
@@ -161,12 +170,14 @@ impl Order {
             fetch: None,
             share: None,
             merge: None,
+            clone: None,
         }
     }
 }
 
 /// How it ended. Nothing was written unless it is `Done`, `Committed`,
-/// `Switched`, `Stashed`, `Discarded`, `Pushed`, `Fetched`, `Merged`, `Failed` or `Stopped`.
+/// `Switched`, `Stashed`, `Discarded`, `Pushed`, `Fetched`, `Merged`,
+/// `Cloned`, `Failed` or `Stopped`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     /// So many files.
@@ -191,6 +202,7 @@ pub enum End {
     Pushed(Box<git_push::Pushed>),
     Fetched(Box<git_fetch::Fetched>),
     Merged(Box<git_fetch::Merged>),
+    Cloned(Box<git_clone::Cloned>),
     /// Ask whether this may run.
     AskRun(Box<Consent>),
     /// Ask whether all of these are meant.
@@ -317,6 +329,13 @@ impl Writer {
         }
     }
 
+    /// The same with this in the environment of git.
+    #[cfg(test)]
+    pub fn with_env(mut self, name: &str, value: impl Into<OsString>) -> Writer {
+        self.envs.push((name.into(), value.into()));
+        self
+    }
+
     /// Do what `order` says in the repository that `open` opens, if all is
     /// as the user saw it. Looks at everything anew, last at what would run.
     pub fn carry_out(
@@ -344,6 +363,9 @@ impl Writer {
         progress: &Progress,
         stop: Stop,
     ) -> Result<End, Trouble> {
+        if let Some(wanted) = &order.clone {
+            return self.try_clone_of(reader, wanted, allowed, progress, stop);
+        }
         let repo = open(stop)?;
         match order.verb {
             Verb::Commit => {
@@ -367,6 +389,7 @@ impl Writer {
             Verb::Merge => {
                 return self.try_merge(reader, &repo, order, allowed, progress, stop);
             }
+            Verb::Clone => return Ok(End::Refused("?".into())),
             Verb::Stage | Verb::Unstage => {}
         }
         let (status, left_out) = reader.status(&repo, stop)?;

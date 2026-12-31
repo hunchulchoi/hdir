@@ -99,19 +99,16 @@ pub(super) fn clip_reader() -> Arc<ClipReader> {
 #[cfg(not(windows))]
 fn from_command() -> Arc<ClipReader> {
     use crate::clipboard as clip;
-    let command = || {
-        clip::ClipEnv::detect()
-            .os
-            .as_ref()
-            .and_then(clip::read_command)
-    };
-    Arc::new(move || match command() {
-        Some(cmd) => clip::read(&cmd, clip::OS_TIMEOUT),
-        None => Err(crate::i18n::t(
-            "클립보드를 읽을 프로그램이 없음",
-            "No program to read the clipboard with",
-        )
-        .into()),
+    Arc::new(|| {
+        let cmds = clip::read_commands(&clip::ClipEnv::detect().os);
+        if cmds.is_empty() {
+            return Err(crate::i18n::t(
+                "클립보드를 읽을 프로그램이 없음",
+                "No program to read the clipboard with",
+            )
+            .into());
+        }
+        clip::read_first(&cmds, clip::OS_TIMEOUT)
     })
 }
 

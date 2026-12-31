@@ -811,7 +811,7 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-fn validate_name(name: &str) -> io::Result<()> {
+pub(crate) fn validate_name(name: &str) -> io::Result<()> {
     // `\` separates components on Windows only; on unix it is an ordinary name character.
     let sep = cfg!(windows) && name.contains('\\');
     if name.is_empty()

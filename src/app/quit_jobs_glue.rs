@@ -501,13 +501,17 @@ impl App {
             ));
         }
         if self.git_write.writes() {
-            lines.push(
-                crate::i18n::t(
+            let what = match self.git_write.clones() {
+                Some(_) => crate::i18n::t(
+                    "git clone이 받는 중입니다. 끝내면 멈추고 최대 5초 기다립니다.",
+                    "git clone is downloading. Quitting stops it and waits up to 5 seconds.",
+                ),
+                None => crate::i18n::t(
                     "git이 저장소를 바꾸는 중입니다. 끝내면 멈추고 최대 5초 기다립니다.",
                     "git is changing the repository. Quitting stops it and waits up to 5 seconds.",
-                )
-                .into(),
-            );
+                ),
+            };
+            lines.push(what.into());
         }
         if self.cron_writing() {
             lines.push(

@@ -18,6 +18,10 @@ pub const MAX_BASE64: usize = 74994;
 /// How long an OS clipboard command may run before it is killed.
 pub const OS_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The same for the ones of Wayland, which may wait for good (see
+/// [`misses_xclip`]), when there is another behind: what works is done at once.
+const SOON: Duration = Duration::from_secs(1);
+
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 (RFC 4648) with `=` padding.
@@ -166,15 +170,16 @@ pub struct OsCommand {
     pub unset: &'static [&'static str],
 }
 
-/// The command for `platform`; `have` says whether a program is installed.
-/// On Linux a tool counts only with its display (`wayland`, `x11`): without
-/// one it is installed but can only fail.
-pub fn os_command(
+/// The commands for `platform`, the best first; `have` says whether a program
+/// is installed. On Linux a tool counts only with its display (`wayland`,
+/// `x11`): without one it is installed but can only fail. In WSL the
+/// clipboard is that of Windows, whose own program is on the PATH there.
+pub fn os_commands(
     platform: Platform,
     wayland: bool,
     x11: bool,
     have: impl Fn(&str) -> bool,
-) -> Option<OsCommand> {
+) -> Vec<OsCommand> {
     let utf8 = |program, args| OsCommand {
         program,
         args,
@@ -182,39 +187,75 @@ pub fn os_command(
         env: &[],
         unset: &[],
     };
-    match platform {
+    let windows = OsCommand {
+        encoding: Encoding::Utf16Le,
+        ..utf8("clip.exe", &[])
+    };
+    let all = match platform {
         // pbcopy decodes stdin by the locale; with none (launchd, `env -i`)
         // Hangul turns into mojibake, and LC_ALL would win over LC_CTYPE.
-        Platform::Mac => have("pbcopy").then_some(OsCommand {
-            program: "pbcopy",
-            args: &[],
-            encoding: Encoding::Utf8,
+        Platform::Mac => vec![OsCommand {
             env: &[("LC_CTYPE", "UTF-8")],
             unset: &["LC_ALL"],
-        }),
-        Platform::Windows => have("clip.exe").then_some(OsCommand {
-            program: "clip.exe",
-            args: &[],
-            encoding: Encoding::Utf16Le,
-            env: &[],
-            unset: &[],
-        }),
+            ..utf8("pbcopy", &[])
+        }],
+        Platform::Windows => vec![windows],
         Platform::Linux => {
-            if wayland && have("wl-copy") {
-                Some(utf8("wl-copy", &[]))
-            } else if x11 && have("xclip") {
-                Some(utf8("xclip", &["-selection", "clipboard"]))
-            } else if x11 && have("xsel") {
-                Some(utf8("xsel", &["--clipboard", "--input"]))
-            } else {
-                None
+            let mut all = vec![windows];
+            if wayland {
+                all.push(utf8("wl-copy", &[]));
             }
+            if x11 {
+                all.push(utf8("xclip", &["-selection", "clipboard"]));
+                all.push(utf8("xsel", &["--clipboard", "--input"]));
+            }
+            all
+        }
+    };
+    all.into_iter().filter(|c| have(c.program)).collect()
+}
+
+/// Would xclip help? `wl-copy` alone is here, which waits for good where the
+/// desktop gives it no focus (GNOME), and there is a display for xclip.
+pub fn misses_xclip(cmds: &[OsCommand], x11: bool) -> bool {
+    x11 && matches!(cmds, [one] if one.program == "wl-copy")
+}
+
+/// The programs that did not answer, while hdir runs.
+pub type Slow = std::sync::Mutex<Vec<&'static str>>;
+
+/// Copy with the first of `cmds` that does it. One that failed is asked last
+/// from then on. Blocking.
+pub fn copy(
+    runner: &dyn ClipRunner,
+    cmds: &[OsCommand],
+    text: &str,
+    slow: &Slow,
+) -> Result<(), String> {
+    let failed = |program| slow.lock().unwrap().contains(&program);
+    let mut cmds: Vec<_> = cmds.iter().collect();
+    cmds.sort_by_key(|cmd| failed(cmd.program));
+    let mut why = Vec::new();
+    for (i, cmd) in cmds.iter().enumerate() {
+        let data = encode_stdin(cmd.encoding, text);
+        let last = i + 1 == cmds.len();
+        let done = match cmd.program == "wl-copy" && !last {
+            true => runner.run_soon(cmd, data),
+            false => runner.run(cmd, data),
+        };
+        let Err(e) = done else {
+            return Ok(());
+        };
+        why.push(e);
+        if !failed(cmd.program) {
+            slow.lock().unwrap().push(cmd.program);
         }
     }
+    Err(why.join(", "))
 }
 
 /// The command that writes what is on the clipboard to stdout, where `copy`
-/// (see [`os_command`]) puts it there. None on Windows: `read_system`.
+/// (see [`os_commands`]) puts it there. None on Windows: `read_system`.
 pub fn read_command(copy: &OsCommand) -> Option<OsCommand> {
     let (program, args): (_, &'static [&'static str]) = match copy.program {
         "pbcopy" => ("pbpaste", &[]),
@@ -298,22 +339,52 @@ pub fn read_text(timeout: Duration) -> Result<String, String> {
     #[cfg(not(windows))]
     {
         let env = ClipEnv::detect();
-        let copy = env.os.as_ref().ok_or_else(|| {
-            crate::i18n::t(
+        if env.os.is_empty() {
+            return Err(crate::i18n::t(
                 "클립보드 도구를 찾을 수 없음 (wl-paste·xclip·xsel 중 하나를 설치하세요)",
                 "No clipboard tool found (install wl-paste, xclip, or xsel)",
             )
-            .to_string()
-        })?;
-        let cmd = read_command(copy).ok_or_else(|| {
-            crate::i18n::t(
+            .into());
+        }
+        let cmds = read_commands(&env.os);
+        if cmds.is_empty() {
+            return Err(crate::i18n::t(
                 "클립보드 읽기를 지원하지 않는 환경임",
                 "Clipboard read is not supported here",
             )
-            .to_string()
-        })?;
-        read(&cmd, timeout)
+            .into());
+        }
+        read_first(&cmds, timeout)
     }
+}
+
+/// [`read_command`] of each that has one.
+pub fn read_commands(copy: &[OsCommand]) -> Vec<OsCommand> {
+    copy.iter().filter_map(read_command).collect()
+}
+
+/// How long `program` may take. `last`: there is none behind it.
+fn read_time(program: &str, last: bool, timeout: Duration) -> Duration {
+    match program == "wl-paste" && !last {
+        true => timeout.min(SOON),
+        false => timeout,
+    }
+}
+
+/// [`read`] with the first of `cmds` that has text. (Nothing there and a tool
+/// that cannot read here look the same.)
+pub fn read_first(cmds: &[OsCommand], timeout: Duration) -> Result<String, String> {
+    let mut came = Err("?".into());
+    for (i, cmd) in cmds.iter().enumerate() {
+        let last = i + 1 == cmds.len();
+        match read(cmd, read_time(cmd.program, last, timeout)) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            // (it is empty, whatever the next one fails at)
+            Err(_) if came.is_ok() => {}
+            other => came = other,
+        }
+    }
+    came
 }
 
 /// The most text taken from the clipboard at once.
@@ -377,12 +448,15 @@ pub fn on_path(program: &str, path: Option<&OsStr>) -> bool {
 }
 
 /// The facts the choice of method depends on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipEnv {
     /// hdir itself runs inside an SSH session.
     pub ssh: bool,
     pub tmux: bool,
-    pub os: Option<OsCommand>,
+    /// The best first; the others are for when it does not answer.
+    pub os: Vec<OsCommand>,
+    /// See [`misses_xclip`].
+    pub misses_xclip: bool,
 }
 
 impl ClipEnv {
@@ -390,42 +464,42 @@ impl ClipEnv {
         let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
         let platform = Platform::current();
         let path = std::env::var_os("PATH");
+        let x11 = set("DISPLAY");
+        let os = os_commands(platform, set("WAYLAND_DISPLAY"), x11, |p| {
+            on_path(p, path.as_deref())
+        });
         ClipEnv {
             ssh: set("SSH_TTY") || set("SSH_CONNECTION"),
             tmux: set("TMUX"),
-            os: os_command(platform, set("WAYLAND_DISPLAY"), set("DISPLAY"), |p| {
-                on_path(p, path.as_deref())
-            }),
+            misses_xclip: misses_xclip(&os, x11),
+            os,
         }
     }
 }
 
 /// Whether the clipboard hdir can read here is not the user's: over ssh it
-/// is the server's own. (On Linux a tool counts only with a display, and in
-/// an ssh session that is the user's, forwarded.)
+/// is the server's own. (On Linux a tool that reads counts only with a
+/// display, and in an ssh session that is the user's, forwarded.)
 pub fn is_the_servers(env: &ClipEnv, platform: Platform) -> bool {
-    env.ssh && !(platform == Platform::Linux && env.os.is_some())
+    env.ssh && (platform != Platform::Linux || read_commands(&env.os).is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     Osc52(Wrap),
-    Os(OsCommand),
+    Os(Vec<OsCommand>),
     /// `off` (or `auto` with nothing else) and no OS command.
     Unavailable,
 }
 
 pub fn decide(mode: Mode, env: &ClipEnv) -> Method {
     let wrap = if env.tmux { Wrap::Tmux } else { Wrap::Plain };
-    let os = || env.os.clone().map_or(Method::Unavailable, Method::Os);
-    match mode {
-        Mode::Off => os(),
-        Mode::Osc52 => Method::Osc52(wrap),
-        Mode::Auto if env.ssh => Method::Osc52(wrap),
-        Mode::Auto => match env.os.clone() {
-            Some(c) => Method::Os(c),
-            None => Method::Osc52(wrap),
-        },
+    match (mode, &env.os[..]) {
+        (Mode::Off, []) => Method::Unavailable,
+        (Mode::Off, os) => Method::Os(os.to_vec()),
+        (Mode::Osc52, _) | (_, []) => Method::Osc52(wrap),
+        (Mode::Auto, _) if env.ssh => Method::Osc52(wrap),
+        (Mode::Auto, os) => Method::Os(os.to_vec()),
     }
 }
 
@@ -631,6 +705,11 @@ pub fn join_paths(paths: &[PathBuf]) -> Result<String, BadPath> {
 /// Runs an OS clipboard command. Blocking; call it off the UI thread.
 pub trait ClipRunner: Send + Sync {
     fn run(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String>;
+
+    /// The same, and not waited for long: there is another behind it.
+    fn run_soon(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+        self.run(cmd, stdin)
+    }
 }
 
 /// Spawns the command directly (no shell), stdout/stderr discarded.
@@ -639,6 +718,11 @@ pub struct RealRunner {
 }
 
 impl ClipRunner for RealRunner {
+    fn run_soon(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+        let timeout = self.timeout.min(SOON);
+        RealRunner { timeout }.run(cmd, stdin)
+    }
+
     fn run(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
         use std::process::{Command, Stdio};
         let mut command = Command::new(cmd.program);
@@ -679,12 +763,13 @@ impl ClipRunner for RealRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn what_is_copied_is_read_back_with_the_partner_of_the_command() {
         let of = |platform, wayland, x11, tool: &'static str| {
-            let copy = os_command(platform, wayland, x11, |p| p == tool).unwrap();
-            read_command(&copy).map(|c| (c.program, c.args.join(" "), c.env))
+            let copy = os_commands(platform, wayland, x11, |p| p == tool);
+            read_command(&copy[0]).map(|c| (c.program, c.args.join(" "), c.env))
         };
         let utf8: &[_] = &[("LC_CTYPE", "UTF-8")];
         let none: &[_] = &[];
@@ -805,7 +890,7 @@ mod tests {
     }
 
     fn pbcopy() -> OsCommand {
-        os_command(Platform::Mac, false, false, |_| true).unwrap()
+        os_commands(Platform::Mac, false, false, |_| true).remove(0)
     }
 
     #[test]
@@ -814,20 +899,21 @@ mod tests {
         for mode in [Mode::Auto, Mode::Osc52, Mode::Off] {
             for ssh in [false, true] {
                 for tmux in [false, true] {
-                    for os in [None, Some(pbcopy())] {
+                    for os in [vec![], vec![pbcopy()]] {
                         let env = ClipEnv {
                             ssh,
                             tmux,
                             os: os.clone(),
+                            ..Default::default()
                         };
                         let wrap = if tmux { Wrap::Tmux } else { Wrap::Plain };
-                        let want = match (mode, ssh, &os) {
-                            (Mode::Off, _, None) => Method::Unavailable,
-                            (Mode::Off, _, Some(c)) => Method::Os(c.clone()),
+                        let want = match (mode, ssh, os.is_empty()) {
+                            (Mode::Off, _, true) => Method::Unavailable,
+                            (Mode::Off, _, false) => Method::Os(os),
                             (Mode::Osc52, _, _) => Method::Osc52(wrap),
                             (Mode::Auto, true, _) => Method::Osc52(wrap),
-                            (Mode::Auto, false, Some(c)) => Method::Os(c.clone()),
-                            (Mode::Auto, false, None) => Method::Osc52(wrap),
+                            (Mode::Auto, false, false) => Method::Os(os),
+                            (Mode::Auto, false, true) => Method::Osc52(wrap),
                         };
                         assert_eq!(decide(mode, &env), want, "{mode:?} ssh={ssh} tmux={tmux}");
                         rows += 1;
@@ -838,10 +924,14 @@ mod tests {
         assert_eq!(rows, 24);
     }
 
+    fn programs(cmds: &[OsCommand]) -> Vec<&'static str> {
+        cmds.iter().map(|c| c.program).collect()
+    }
+
     #[test]
     fn os_commands_per_platform() {
         let all = |_: &str| true;
-        let c = os_command(Platform::Mac, false, false, all).unwrap();
+        let c = pbcopy();
         assert_eq!(
             (c.program, c.args, c.encoding),
             ("pbcopy", &[][..], Encoding::Utf8)
@@ -850,45 +940,145 @@ mod tests {
         // mojibake, and LC_ALL would win over LC_CTYPE
         assert_eq!(c.env, &[("LC_CTYPE", "UTF-8")][..]);
         assert_eq!(c.unset, &["LC_ALL"][..]);
-        let c = os_command(Platform::Windows, false, false, all).unwrap();
+        let c = &os_commands(Platform::Windows, false, false, all)[0];
         assert_eq!((c.program, c.encoding), ("clip.exe", Encoding::Utf16Le));
         assert!(c.env.is_empty() && c.unset.is_empty());
-        let c = os_command(Platform::Linux, true, true, all).unwrap();
-        assert_eq!(c.program, "wl-copy");
-        let c = os_command(Platform::Linux, false, true, all).unwrap();
+        // each is there for when the one before does not answer
+        let linux = |p: &str| p != "clip.exe";
         assert_eq!(
-            (c.program, c.args),
-            ("xclip", &["-selection", "clipboard"][..])
+            programs(&os_commands(Platform::Linux, true, true, linux)),
+            ["wl-copy", "xclip", "xsel"]
         );
-        let c = os_command(Platform::Linux, true, true, |p| p != "wl-copy").unwrap();
-        assert_eq!(c.program, "xclip", "wayland without wl-copy");
-        let c = os_command(Platform::Linux, false, true, |p| p == "xsel").unwrap();
-        assert_eq!(
-            (c.program, c.args),
-            ("xsel", &["--clipboard", "--input"][..])
-        );
-        assert_eq!(os_command(Platform::Linux, false, true, |_| false), None);
-        assert_eq!(os_command(Platform::Mac, false, false, |_| false), None);
-        assert_eq!(os_command(Platform::Windows, false, false, |_| false), None);
+        let x11 = os_commands(Platform::Linux, false, true, linux);
+        assert_eq!(programs(&x11), ["xclip", "xsel"]);
+        assert_eq!(x11[0].args, ["-selection", "clipboard"]);
+        assert_eq!(x11[1].args, ["--clipboard", "--input"]);
+        for platform in [Platform::Linux, Platform::Mac, Platform::Windows] {
+            assert!(os_commands(platform, true, true, |_| false).is_empty());
+        }
+    }
+
+    /// Linux on Windows (WSL): the clipboard is that of Windows, which its
+    /// own program always reaches, with a display or without.
+    #[test]
+    fn in_wsl_the_program_of_windows_comes_first() {
+        let wsl = os_commands(Platform::Linux, true, true, |_| true);
+        assert_eq!(programs(&wsl), ["clip.exe", "wl-copy", "xclip", "xsel"]);
+        assert_eq!(wsl[0].encoding, Encoding::Utf16Le);
+        let bare = os_commands(Platform::Linux, false, false, |_| true);
+        assert_eq!(programs(&bare), ["clip.exe"]);
     }
 
     /// A console or a bare tmux has no display: xclip is installed but can
     /// only fail there, so it is not a clipboard.
     #[test]
     fn linux_without_a_display_has_no_os_command() {
-        let all = |_: &str| true;
-        assert_eq!(os_command(Platform::Linux, false, false, all), None);
+        let linux = |p: &str| p != "clip.exe";
+        assert!(os_commands(Platform::Linux, false, false, linux).is_empty());
         // wayland only: wl-copy, never the X11 tools
         assert_eq!(
-            os_command(Platform::Linux, true, false, |p| p != "wl-copy"),
-            None
+            programs(&os_commands(Platform::Linux, true, false, linux)),
+            ["wl-copy"]
         );
+    }
+
+    /// xclip helps where wl-copy may wait for good, and only with a display.
+    #[test]
+    fn xclip_is_missed_only_where_it_would_help() {
+        let wl_copy = |p: &str| p == "wl-copy";
+        assert!(misses_xclip(
+            &os_commands(Platform::Linux, true, true, wl_copy),
+            true
+        ));
+        assert!(!misses_xclip(
+            &os_commands(Platform::Linux, true, false, wl_copy),
+            false
+        ));
+        let both = os_commands(Platform::Linux, true, true, |p| p != "clip.exe");
+        assert!(!misses_xclip(&both, true));
+        assert!(!misses_xclip(&[pbcopy()], true) && !misses_xclip(&[], true));
+    }
+
+    /// Those named in `fail` do not answer.
+    struct Known {
+        fail: Vec<&'static str>,
+        asked: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    impl ClipRunner for Known {
+        fn run(&self, cmd: &OsCommand, _: Vec<u8>) -> Result<(), String> {
+            self.asked.lock().unwrap().push((cmd.program, false));
+            match self.fail.contains(&cmd.program) {
+                true => Err(format!("{}: timeout", cmd.program)),
+                false => Ok(()),
+            }
+        }
+
+        fn run_soon(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+            let done = self.run(cmd, stdin);
+            self.asked.lock().unwrap().last_mut().unwrap().1 = true;
+            done
+        }
+    }
+
+    #[test]
+    fn the_next_command_copies_when_one_does_not_answer() {
+        let cmds = os_commands(Platform::Linux, true, true, |p| p != "clip.exe");
+        let slow = Slow::default();
+        let mut with = Known {
+            fail: vec!["wl-copy"],
+            asked: Mutex::default(),
+        };
+        let asked = |with: &Known| std::mem::take(&mut *with.asked.lock().unwrap());
+        assert_eq!(copy(&with, &cmds, "x", &slow), Ok(()));
+        // (nobody waits long for the one that may never answer)
+        assert_eq!(asked(&with), [("wl-copy", true), ("xclip", false)]);
+        // it is not asked first again
+        assert_eq!(copy(&with, &cmds, "x", &slow), Ok(()));
+        assert_eq!(asked(&with), [("xclip", false)]);
+        // and all are asked before it is given up
+        with.fail = vec!["wl-copy", "xclip", "xsel"];
+        let why = copy(&with, &cmds, "x", &slow).unwrap_err();
+        let last = [("xclip", false), ("xsel", false), ("wl-copy", false)];
+        assert_eq!(asked(&with), last);
+        assert_eq!(why, "xclip: timeout, xsel: timeout, wl-copy: timeout");
+        assert!(copy(&with, &[], "x", &slow).is_err());
+        // that of Windows may need a while to start from Linux
+        let wsl = os_commands(Platform::Linux, true, true, |_| true);
+        with.fail = vec!["clip.exe"];
+        assert_eq!(copy(&with, &wsl, "x", &Slow::default()), Ok(()));
+        assert_eq!(asked(&with), [("clip.exe", false), ("wl-copy", true)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_goes_on_to_the_next_command_too() {
+        let sh = |script: &'static str| OsCommand {
+            program: "sh",
+            args: Box::leak(Box::new(["-c", script])),
+            encoding: Encoding::Utf8,
+            env: &[],
+            unset: &[],
+        };
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(300));
+        let cmds = [sh("exec sleep 50"), sh("printf b"), sh("printf c")];
+        assert_eq!(read_first(&cmds, short).as_deref(), Ok("b"));
+        // one that has nothing may be one that cannot read here
+        let none = || sh("exit 1");
         assert_eq!(
-            os_command(Platform::Linux, true, false, all)
-                .unwrap()
-                .program,
-            "wl-copy"
+            read_first(&[none(), sh("printf c")], long).as_deref(),
+            Ok("c")
         );
+        assert_eq!(read_first(&[none(), none()], long).as_deref(), Ok(""));
+        let cmds = [none(), sh("exec sleep 50")];
+        assert_eq!(read_first(&cmds, short).as_deref(), Ok(""));
+        let why = read_first(&[sh("exec sleep 50")], short).unwrap_err();
+        assert!(why.contains("timeout"), "{why}");
+        // only the one of Wayland may never answer
+        assert_eq!(read_time("wl-paste", false, long), SOON);
+        assert_eq!(read_time("wl-paste", true, long), long);
+        assert_eq!(read_time("xclip", false, long), long);
+        assert_eq!(read_time("wl-paste", false, short), short);
     }
 
     /// In tmux the passthrough form (needs `allow-passthrough`) is followed
@@ -1021,6 +1211,13 @@ mod tests {
         let e = slow.run(&cmd(&["-c", "sleep 5"]), Vec::new()).unwrap_err();
         assert!(e.contains("timeout"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(3));
+        let long = RealRunner {
+            timeout: Duration::from_secs(60),
+        };
+        let start = Instant::now();
+        let e = long.run_soon(&cmd(&["-c", "exec sleep 50"]), Vec::new());
+        assert!(e.unwrap_err().contains("timeout"));
+        assert!(start.elapsed() < Duration::from_secs(30));
         assert!(
             RealRunner {
                 timeout: Duration::from_secs(1)

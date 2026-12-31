@@ -48,6 +48,8 @@ pub enum Outcome {
     AskTrust(Refused),
     /// Do this to the repository.
     Write(Box<Order>),
+    /// Ask for the address of a repository to get.
+    AskClone,
     /// Ask for the name of a new branch, which starts at the one named here.
     AskBranch(String),
     /// Ask for the message of a new stash; `true`: there are files that are
@@ -993,6 +995,23 @@ impl GitPane {
         self.stage(changed, true)
     }
 
+    /// The folder is in no repository: there is nothing to list.
+    pub fn has_no_repository(&self) -> bool {
+        matches!(self.why(), Some(Trouble::NotRepo))
+    }
+
+    /// `n`: a repository from an address. Also where there is none yet.
+    fn clone_one(&self) -> Outcome {
+        match self.why() {
+            _ if self.writing.is_some() => notice(
+                "앞의 일이 아직 끝나지 않음 (Esc 멈춤)",
+                "The one before has not ended (Esc stops it)",
+            ),
+            Some(why @ Trouble::NoGit) => Outcome::Notice(why.text()),
+            _ => Outcome::AskClone,
+        }
+    }
+
     /// `m`: something with the remote.
     fn talk(&self) -> Outcome {
         self.not_now().unwrap_or(Outcome::AskTalk)
@@ -1331,6 +1350,7 @@ impl GitPane {
             KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
             KeyCode::Char('c') => Out(self.commit()),
             KeyCode::Char('m') => Out(self.talk()),
+            KeyCode::Char('n') => Out(self.clone_one()),
             _ => return None,
         })
     }
@@ -1348,7 +1368,11 @@ impl GitPane {
         match taken {
             // as the app shows it
             Taken::Out(Outcome::Notice(why)) => Some(sanitize(&why)),
-            Taken::Out(Outcome::Write(_)) | Taken::Stage { .. } | Taken::Discard(_) if git_runs => {
+            Taken::Out(Outcome::Write(_) | Outcome::AskClone)
+            | Taken::Stage { .. }
+            | Taken::Discard(_)
+                if git_runs =>
+            {
                 Some(before_runs().into())
             }
             _ => None,
@@ -1420,7 +1444,7 @@ impl GitPane {
                 Outcome::None
             }
             KeyCode::Char('q') => Outcome::Close,
-            code @ (KeyCode::Char('o' | 't' | ' ' | 'a' | 'u' | 'd' | 'c' | 'm')
+            code @ (KeyCode::Char('o' | 't' | ' ' | 'a' | 'u' | 'd' | 'c' | 'm' | 'n')
             | KeyCode::F(2 | 7 | 8)) => {
                 return self.line_key(code).map(|k| self.carry(k));
             }
@@ -1651,6 +1675,13 @@ impl GitPane {
                 said.push((true, text.into()));
             }
         }
+        if self.has_no_repository() {
+            let text = t(
+                "n: 주소에서 저장소 받기 (clone)",
+                "n: get a repository from an address (clone)",
+            );
+            said.push((false, text.into()));
+        }
         if let Some(why) = &self.unsaved {
             said.push((
                 false,
@@ -1679,6 +1710,14 @@ impl GitPane {
         let changes = *what == What::Changes;
         // (the rank, the key, what it does)
         let mut items: Vec<(u8, &str, &str)> = Vec::new();
+        if self.has_no_repository() {
+            items.extend([
+                (1, "n", "clone"),
+                (8, "f", t("전체", "full")),
+                (14, "r", t("새로고침", "reload")),
+            ]);
+            return self.hint_of(items, width, menu);
+        }
         match what {
             // nothing is written before the repository is trusted
             _ if asks => {}
@@ -1722,6 +1761,12 @@ impl GitPane {
         }
         items.push((13, "/", t("거르기", "filter")));
         items.push((14, "r", t("새로고침", "reload")));
+        items.push((15, "n", "clone"));
+        self.hint_of(items, width, menu)
+    }
+
+    /// `items`, the menu's key first and the way out last.
+    fn hint_of(&self, items: Vec<(u8, &str, &str)>, width: usize, menu: Option<char>) -> String {
         let mut items: Vec<_> = (items.into_iter())
             .map(|(rank, key, what)| (rank, key.to_string(), what))
             .collect();

@@ -1020,6 +1020,10 @@ impl App {
                 self.status =
                     Some(crate::i18n::t("취소: 받지 않음", "Cancelled: not fetched").into());
             }
+            (PendingAction::GitPush(order, _), _) if order.clone.is_some() => {
+                self.status =
+                    Some(crate::i18n::t("취소: clone하지 않음", "Cancelled: not cloned").into());
+            }
             (PendingAction::GitPush(..), _) => {
                 self.status =
                     Some(crate::i18n::t("취소: push하지 않음", "Cancelled: not pushed").into());
@@ -1037,6 +1041,13 @@ impl App {
                 self.status =
                     Some(crate::i18n::t("취소: 바꾸지 않음", "Cancelled: not changed").into());
             }
+            (PendingAction::GitCloneFrom { into }, DialogResult::Submitted(typed)) => {
+                self.clone_from(typed, into);
+            }
+            (PendingAction::GitCloneTo { address, into }, DialogResult::Submitted(name)) => {
+                self.clone_to(address, into, name);
+            }
+            (PendingAction::GitCloneFrom { .. } | PendingAction::GitCloneTo { .. }, _) => {}
             (PendingAction::GitBranch(top), DialogResult::Submitted(name)) => {
                 self.make_git_branch(&top, name);
             }

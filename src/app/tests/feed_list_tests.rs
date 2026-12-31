@@ -623,15 +623,14 @@ fn copy_path_copies_the_real_path_of_each_entry() {
     let mut f = fx();
     feed(&mut f, "*.txt");
     f.app.clip_env = ClipEnv {
-        ssh: false,
-        tmux: false,
-        os: Some(OsCommand {
+        os: vec![OsCommand {
             program: "fakeclip",
             args: &[],
             encoding: Encoding::Utf8,
             env: &[],
             unset: &[],
-        }),
+        }],
+        ..Default::default()
     };
     let clip = Arc::new(Clip::default());
     f.app.clip_runner = clip.clone();
