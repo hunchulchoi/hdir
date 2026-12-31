@@ -150,8 +150,9 @@ fn key_is_inert(key: &str) -> bool {
         ("gpg", None, v) => v == "format",
         ("gpg", Some("ssh"), v) => v == "allowedsignersfile",
         ("extensions", None, v) => matches!(v, "worktreeconfig" | "objectformat"),
-        // (what is read here is told each of them on the command line, or has
-        // a form they do not touch)
+        // (untracked files are named on the command line; the porcelain forms
+        // that are read do not know the others, but for a `# stash` line that
+        // the Git pane skips)
         ("status", None, v) => matches!(
             v,
             "showuntrackedfiles"
@@ -2799,6 +2800,9 @@ mod tests {
             "core.whitespace",
             "status.showUntrackedFiles",
             "status.relativePaths",
+            "status.short",
+            "status.branch",
+            "status.showStash",
             "status.aheadBehind",
         ];
         for k in ok {
