@@ -527,7 +527,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 패키지 창 | `8` 삭제, `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인·새 버전, `i` 검색, `I` 설치, `x` 닫기 |
 | 동반 도구 창 | `5` 새로고침, `0` 닫기 | `e` 실행/설치, `i` 설치, `r` 새로고침, `x` 닫기 |
 | 플러그인 창 | `8` 플러그인 제거, `0` 닫기 | `e` 열기(Enter와 같음), `a` 동작 목록, `/` 거르기, `<` `>` 앞/다음 열로 정렬, `=` 거꾸로 정렬, `y` 복사, `o` 패널에서 보기, `r` 새로고침, `i` 저장소에서 설치, `u` 업데이트, `d` 플러그인 제거, `h` 실패 기록, `x` 닫기 |
-| 작업 저널 창 (F키 메뉴 없음) | | Enter 보기, `o` 있는 곳으로, `/` 거르기, `t` 오늘/이번 주/전부, `y`/`Y` 복사, `d` 기록 지우기, `c` 전부 지우기, `r` 다시 읽기, `f` 전체 화면, `q`/Esc 닫기 |
+| 작업 저널 창 (F키 메뉴 없음) | | Enter 보기, `o` 있는 곳으로, `/` 거르기, `[` `]` 오늘/이번 주/전부, `y`/`Y` 복사, `d` 기록 지우기, `c` 전부 지우기, `r` 다시 읽기, `f` 전체 화면, `q`/Esc 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `n` clone, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | `.env` 창 | `2` 주석 전환, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 주석 전환, `d` 삭제, `/` 거르기, `r` 새로고침, `u` 이 파일을 `.env`로, `S` `.env.example` 맞추기, `I` `.gitignore`에 추가, `P` 나만 보게(권한), `x` 닫기 |
@@ -1507,17 +1507,19 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 
 | 키 | 하는 일 |
 |---|---|
-| Enter | 그 건의 내용: 항목마다 됨/실패(이유). ↑↓로 항목 선택, Esc로 목록 |
-| `o` | 그 항목이 지금 있는 폴더로 활성 패널 이동. 복사·이동은 대상, 이름 변경은 그 폴더, 휴지통은 휴지통 보기(없는 OS는 알림). 서버의 것은 그 서버를 연 패널이 있을 때 그 패널에서 열고, 없으면 그 서버에 있다고 알립니다. 없어졌으면 그렇게 알립니다. 영구 삭제는 갈 곳이 없다고 알립니다 |
+| Enter | 그 건의 내용: 항목마다 됨/일부/실패(이유). ↑↓로 항목 선택, Esc로 목록 |
+| `o` | 그 항목이 지금 있는 폴더로 활성 패널 이동. 복사·이동은 대상, 이름 변경은 그 폴더, 지우지 못한 항목은 원래 폴더, 휴지통은 휴지통 보기(없는 OS는 알림). 서버의 것은 그 서버를 연 패널이 있을 때 그 패널에서 열고, 없으면 그 서버에 있다고 알립니다. 없어졌으면 그렇게 알립니다. 지운 항목은 갈 곳이 없다고 알립니다 |
 | `/` | 거르기 (이름, 폴더, 서버, 작업) |
-| `t` | 오늘 / 이번 주 / 전부 |
+| `[` `]` | 오늘 / 이번 주 / 전부 (다른 창의 탭과 같은 키) |
 | `y` / `Y` | 커서의 한 줄 / 보이는 줄 전부를 클립보드에 복사 (내용 화면의 `y`는 그 건 전체) |
 | `d`, Delete, F8 | 기록 한 건 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
 | `c` | 모든 기록 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
 | `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
-- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 나머지는 개수만 셉니다.
-- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 항목이 전부 실패한 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 실패하면 양쪽에 남습니다. 서버의 삭제가 실패하면(취소는 제외) 무엇이 지워졌는지 알 수 없어 저널에는 적지 않습니다.
+- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 나머지는 개수만 셉니다.
+- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
+- **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)는 취소할 수 없고, 실패하면 무엇이 지워졌는지 알 수 없어 저널에 적지 않습니다. 그 삭제 중에 hdir을 끝내면 모든 항목을 `일부`로 적습니다.
+- **식별값은 참고용**: 크기·수정 시각·파일 식별값은 작업이 끝난 뒤에 읽은 것이라, 그 뒤에 다른 프로그램이 바꿨을 수 있습니다. 합쳐진 폴더에는 적지 않습니다. 되돌리기에 쓸 때는 파일을 다시 확인해야 합니다.
 - **위치**: 설정 폴더의 `log/journal.jsonl`, 한 줄에 JSON 객체 하나. 파일은 사용자만 읽을 수 있고(macOS·Linux: 파일 0600, `log` 폴더 0700) 심볼릭 링크는 따라가지 않습니다. `sudo hdir`로 실행했고 설정 폴더(또는 그 위)가 다른 사용자의 것이거나 남이 쓸 수 있으면 적지 않습니다. 쓰지 못해도 작업은 막거나 실패시키지 않습니다. 여러 hdir을 함께 켜도 같은 파일에 적습니다.
 - **한도**: 30일(`journal_keep_days`, 1~3650), 최대 5000건 또는 8MB. 넘으면 오래된 것부터 지웁니다.
 - **끄기**: `config.toml`에 `journal = false`(기본 `true`). 이미 적은 것은 지우지 않고 창에서 계속 볼 수 있습니다.
@@ -1530,17 +1532,19 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 
 | Key | Does |
 |---|---|
-| Enter | The record's items, each ok or failed with why; Up/Down choose an item; Esc goes back |
-| `o` | Moves the active panel to the folder where the item is now: the destination of a copy or move, the folder of a rename, the trash view for the trash (said where there is none). A server's item opens in a panel connected to that server, else it says where it is. Says when it is gone, and that a permanent delete leads nowhere |
+| Enter | The record's items, each ok, partly or failed with why; Up/Down choose an item; Esc goes back |
+| `o` | Moves the active panel to the folder where the item is now: the destination of a copy or move, the folder of a rename, where it was for one that was not deleted, the trash view for the trash (said where there is none). A server's item opens in a panel connected to that server, else it says where it is. Says when it is gone, and that a deleted item leads nowhere |
 | `/` | Filter (names, folders, server, operation) |
-| `t` | Today / this week / all |
+| `[` `]` | Today / this week / all (the tab keys of the other windows) |
 | `y` / `Y` | Copy the line under the cursor / all visible lines (`y` inside copies the whole record) |
 | `d`, Delete, F8 | Remove one record (red question, Cancel is the default). No file is touched |
 | `c` | Clear all records (red question). No file is touched |
 | `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
 
-- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), the server's name and both folders, and the hdir version. Past 1000 items the rest are counted.
-- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where every item failed is in the failure log only; a partial one is in both. A failed delete on a server (not a cancelled one) is not recorded, since what went is not known.
+- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items the rest are counted.
+- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
+- **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) a delete cannot be cancelled, and one that fails is not recorded, since what went is not known; if hdir quits during it, every item is recorded as `partly`.
+- **Identity is a hint**: size, modified time and file identity are read after the operation, so another program may have changed the file since; a merged folder has none. Whatever reverses an operation has to look at the file again.
 - **Place**: `log/journal.jsonl` in the config folder, one JSON object a line, readable by you alone (macOS, Linux: file 0600, folder 0700); links are not followed, and under `sudo hdir` nothing is written in a folder owned or writable by someone else. A failed write never blocks or fails the operation. Several hdir at once write to the same file.
 - **Limits**: 30 days (`journal_keep_days`, 1 to 3650), at most 5000 records or 8 MB; the oldest go first.
 - **Off**: `journal = false` in `config.toml` (default `true`). What is there stays and can still be read in the window.

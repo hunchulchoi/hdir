@@ -4470,8 +4470,11 @@ fn journal_records_an_upload_with_where_it_went() {
     app.journal_job = App::journal_plan(7, &What::Transfer { spec, expect });
     let mut report = crate::fs_ops::OpReport::failed("boom");
     report.done_sources = vec![t.path().join("f.txt")];
-    assert!(app.journal_job_end(7, &report, (0, 0)).is_some());
-    assert!(app.journal_job_end(7, &report, (0, 0)).is_none(), "once");
+    assert!(app.journal_job_end(7, &report, (0, 0), true).is_some());
+    assert!(
+        app.journal_job_end(7, &report, (0, 0), true).is_none(),
+        "once"
+    );
     let got = journal_of(&mut app, &cfg);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].op, crate::journal::Op::Move);
@@ -4542,4 +4545,56 @@ fn journal_o_on_a_server_that_no_panel_has_says_where_it_is() {
     let said = app.status.clone().unwrap_or_default();
     assert!(said.contains("다른 서버"), "{said}");
     assert_eq!(cmds(&f).len(), before, "nothing is sent");
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_o_on_a_server_keeps_a_name_that_is_no_text() {
+    use crate::journal;
+    use std::os::unix::ffi::OsStrExt;
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let raw = std::ffi::OsStr::from_bytes(b"a\xff");
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(Some("prod"), Path::new("/srv/data")));
+    record.items.push(journal::Item::new(raw, None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    let sent = all_cmds(&f).join("\n");
+    assert!(!sent.contains('\u{fffd}'), "{sent}");
+    assert_eq!(app.active_panel().cwd, PathBuf::from("/srv/data"));
+}
+
+#[test]
+fn journal_o_on_a_local_record_from_a_server_panel_says_so() {
+    use crate::journal;
+    let (t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(None, t.path()));
+    record.items.push(journal::Item::new("f.txt", None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    assert!(app.panels[app.active].location.is_remote());
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    let before = cmds(&f).len();
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.journal_win.is_some());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("이 컴퓨터의 항목"), "{said}");
+    assert_eq!(cmds(&f).len(), before);
 }

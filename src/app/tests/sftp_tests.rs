@@ -978,3 +978,103 @@ fn windows_server_opens_the_monitor_and_no_other_window() {
     assert!(app.monitor.is_none());
     child.wait_killed();
 }
+
+// ---- HDIR-568: a delete over SFTP in the journal ----
+
+/// `/srv` with an empty folder `edir` and a file `zz.txt` more; `edir`,
+/// `f.txt` and `zz.txt` are selected.
+fn three_to_delete() -> (TempDir, App, FakeFs, TempDir) {
+    let (t, mut app, fs) = writing();
+    {
+        let mut tree = fs.tree.lock().unwrap();
+        tree.nodes.insert("/srv/edir".into(), Node::Dir);
+        tree.nodes
+            .insert("/srv/zz.txt".into(), Node::File(Vec::new()));
+    }
+    app.reload_panel(0, None);
+    settle_loads(&mut app);
+    for name in ["edir", "f.txt", "zz.txt"] {
+        on(&mut app, name);
+        press(&mut app, KeyCode::Char(' '));
+    }
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    (t, app, fs, cfg)
+}
+
+/// Each item of the one record, with its result.
+fn deleted(app: &mut App, cfg: &TempDir) -> Vec<(String, String)> {
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    let got = crate::journal::read_report(cfg.path(), 30, now).entries;
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert_eq!(got[0].op, crate::journal::Op::Delete);
+    let mut items: Vec<_> = got[0]
+        .items
+        .iter()
+        .map(|i| (i.name.shown(), i.result.clone()))
+        .collect();
+    items.sort();
+    items
+}
+
+fn results(of: [&str; 3]) -> Vec<(String, String)> {
+    ["edir", "f.txt", "zz.txt"]
+        .iter()
+        .zip(of)
+        .map(|(n, r)| (n.to_string(), r.to_string()))
+        .collect()
+}
+
+/// Press delete and wait until the server holds the REMOVE unanswered.
+fn delete_and_hang(app: &mut App, fs: &FakeFs) {
+    fs.tree.lock().unwrap().hang_remove = true;
+    press(app, KeyCode::F(8));
+    answer_delete(app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs.asked(13).is_empty() {
+        assert!(Instant::now() < deadline, "never asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn journal_a_delete_over_sftp_stopped_by_esc_is_recorded() {
+    let (_t, mut app, fs, cfg) = three_to_delete();
+    delete_and_hang(&mut app, &fs);
+    press(&mut app, KeyCode::Esc);
+    settle_loads(&mut app);
+    assert_eq!(
+        deleted(&mut app, &cfg),
+        results(["ok", "partial", "failed"])
+    );
+}
+
+#[test]
+fn journal_a_delete_over_sftp_still_running_at_quit_is_recorded() {
+    let (_t, mut app, fs, cfg) = three_to_delete();
+    delete_and_hang(&mut app, &fs);
+    app.terminate();
+    app.quit_jobs(Duration::from_millis(100), &mut Vec::new());
+    assert_eq!(
+        deleted(&mut app, &cfg),
+        results(["ok", "partial", "failed"])
+    );
+}
+
+#[test]
+fn journal_a_delete_over_sftp_that_failed_records_what_is_gone() {
+    let (_t, mut app, fs, cfg) = three_to_delete();
+    {
+        // one of the two files in the folder can not be removed
+        let mut tree = fs.tree.lock().unwrap();
+        for name in ["/srv/edir/gone", "/srv/edir/held"] {
+            tree.nodes.insert(name.into(), Node::File(Vec::new()));
+        }
+        tree.denied.push("/srv/edir/held".into());
+    }
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    settle_loads(&mut app);
+    assert_eq!(deleted(&mut app, &cfg), results(["partial", "ok", "ok"]));
+}

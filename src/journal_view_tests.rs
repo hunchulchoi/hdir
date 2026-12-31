@@ -202,15 +202,17 @@ fn journal_view_slash_filters_by_name_folder_server_and_op() {
 }
 
 #[test]
-fn journal_view_t_goes_through_today_this_week_and_all() {
+fn journal_view_brackets_go_through_today_this_week_and_all() {
     let mut p = pane();
     let mut got = Vec::new();
-    for _ in 0..3 {
-        press(&mut p, KeyCode::Char('t'));
+    for key in [']', ']', ']', '[', '[', '['] {
+        press(&mut p, KeyCode::Char(key));
         got.push(p.shown.len());
     }
-    assert_eq!(got, [1, 3, 4]);
+    assert_eq!(got, [1, 3, 4, 3, 1, 4]);
     press(&mut p, KeyCode::Char('t'));
+    assert_eq!(p.shown.len(), 4, "t does nothing");
+    press(&mut p, KeyCode::Char(']'));
     let screen = draw(&mut p, 80, 12);
     assert!(screen[1].contains("[오늘만]"), "{screen:#?}");
 }
@@ -226,7 +228,7 @@ fn journal_view_copy_remove_and_clear() {
         "{one}"
     );
     assert_eq!(one.lines().count(), 1);
-    press(&mut p, KeyCode::Char('t'));
+    press(&mut p, KeyCode::Char(']'));
     let Outcome::Copy(all) = press(&mut p, KeyCode::Char('Y')) else {
         panic!("Y")
     };
@@ -261,4 +263,50 @@ fn journal_view_where_o_leads() {
     assert_eq!(goto_of(&e, &e.items[0]), Goto::Trash);
     e.op = Op::Delete;
     assert_eq!(goto_of(&e, &e.items[0]), Goto::Deleted);
+}
+
+#[test]
+fn journal_view_a_partial_item_is_said_to_be_partial() {
+    let mut e = record(1, "2026-12-31T00:00:00+09:00", Op::Move, &[("half", true)]);
+    e.items[0].result = crate::journal::PARTIAL.to_string();
+    let text = detail(&e, today_is()).join("\n");
+    assert!(text.contains("일부  half"), "{text}");
+}
+
+#[test]
+fn journal_view_o_goes_where_each_item_is() {
+    let folder = |host: Option<&str>, dir: &str, name: &str| Goto::Folder {
+        host: host.map(str::to_string),
+        dir: dir.into(),
+        name: name.into(),
+    };
+    // what was not deleted is where it was
+    for result in [crate::journal::FAILED, crate::journal::PARTIAL] {
+        let mut e = record(1, "2026-12-31T00:00:00+09:00", Op::Delete, &[("d", true)]);
+        e.items[0].result = result.to_string();
+        assert_eq!(goto_of(&e, &e.items[0]), folder(None, "/home/me/from", "d"));
+    }
+    // a rename goes to the folder it went to
+    let mut e = record(
+        1,
+        "2026-12-31T00:00:00+09:00",
+        Op::BatchRename,
+        &[("old", true)],
+    );
+    e.items[0].to = Some(crate::journal::Stored::of("new"));
+    e.items[0].to_dir = Some(crate::journal::Stored::of("/home/me/other"));
+    assert_eq!(
+        goto_of(&e, &e.items[0]),
+        folder(None, "/home/me/other", "new")
+    );
+    // a partial move is at the destination
+    let mut e = record(1, "2026-12-31T00:00:00+09:00", Op::Move, &[("x", true)]);
+    e.items[0].result = crate::journal::PARTIAL.to_string();
+    assert_eq!(
+        goto_of(&e, &e.items[0]),
+        folder(Some("prod"), "/srv/to", "x")
+    );
+    // a server's place without its name is not this computer's
+    e.dst.as_mut().unwrap().host = None;
+    assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
 }

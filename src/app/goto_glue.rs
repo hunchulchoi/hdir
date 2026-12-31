@@ -632,6 +632,37 @@ impl App {
         });
     }
 
+    /// Show the folder `dir` of the server with the cursor on `name`, without
+    /// asking the server about them first: a name that is no text can not be
+    /// put into what is asked.
+    pub(super) fn goto_remote_entry(
+        &mut self,
+        session: Arc<RemoteSession>,
+        dir: PathBuf,
+        name: OsString,
+    ) {
+        if !session.is_alive() {
+            self.status = Some(disconnected_msg().into());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(busy_note().into());
+            return;
+        }
+        let kind = BgKind::RemoteCd {
+            panel: self.active,
+            session,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || {
+            BgResult::RemoteCd(Ok(remote_ops::Goto {
+                dir,
+                focus: Some(name),
+                missing: false,
+            }))
+        });
+    }
+
     /// The worker answered: show the folder (with the cursor on the file).
     pub(super) fn finish_remote_goto(
         &mut self,

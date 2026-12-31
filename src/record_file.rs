@@ -224,12 +224,25 @@ pub fn clear_seen(
     lock_name: &str,
     seen: &Snapshot,
     whole: impl Fn(&[u8]) -> bool,
+    keep: impl Fn(&[u8]) -> bool,
 ) -> io::Result<bool> {
     let mut other = false;
     rewrite(config_dir, name, lock_name, |file| {
         if file.metadata()?.len() < seen.len || print_of(file, seen.len)? != *seen {
             other = true;
             return Ok(None);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut before = Vec::new();
+        std::io::Read::by_ref(file)
+            .take(seen.len)
+            .read_to_end(&mut before)?;
+        let mut left: Vec<u8> = Vec::new();
+        for line in byte_lines(&before).filter(|l| keep(l)) {
+            left.extend_from_slice(line);
+            if !line.ends_with(b"\n") {
+                left.push(b'\n');
+            }
         }
         file.seek(SeekFrom::Start(seen.len))?;
         let mut rest = Vec::new();
@@ -238,7 +251,8 @@ pub fn clear_seen(
         if !rest.contains(&b'\n') && !whole(&rest) {
             rest.clear();
         }
-        Ok(Some(rest))
+        left.append(&mut rest);
+        Ok(Some(left))
     })?;
     Ok(!other)
 }

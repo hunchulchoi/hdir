@@ -516,11 +516,12 @@ impl App {
             self.status = Some(why);
             return;
         }
-        self.journal_deleting(&session.name, &paths);
         let dir = cwd.clone();
         // only the delete over SFTP has a way to stop part-way
         let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
         let flag = stop.clone();
+        let ends = stop.is_some().then(journal_glue::Ends::default);
+        self.journal_deleting(&session.name, &paths, ends.clone());
         self.task = Some(BgTask::spawn(
             BgKind::RemoteDelete {
                 panel,
@@ -530,7 +531,10 @@ impl App {
             },
             move || {
                 BgResult::RemoteDelete(match flag {
-                    Some(flag) => crate::sftp_ops::delete(&session, &dir, &names, &flag),
+                    Some(flag) => {
+                        let ends = ends.unwrap_or_default();
+                        crate::sftp_ops::delete_telling(&session, &dir, &names, &flag, &ends)
+                    }
                     None => remote_ops::delete(&session, &dir, &names),
                 })
             },

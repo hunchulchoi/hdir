@@ -5,7 +5,21 @@
 //! Names and paths are kept exactly (undo and `o` need them); only the reason
 //! of a failure is masked. The text shown is built when the record is read.
 //! The file is only appended to and cut back: lines of an operation this
-//! version does not know (an undo, later) are passed over and kept.
+//! version does not know (an undo, later) are passed over and kept, also by a
+//! clear of the list, until they are too old.
+//!
+//! An item is `ok`, `partial` (some of it was done) or `failed`; an operation
+//! with nothing done is not written (the failure log has it).
+//!
+//! **Identity** (`dev`, `ino`, `size`, `mtime`) is a hint: what was seen
+//! after the operation, by the writing thread or in the job's own marks (a
+//! move). Another program may have changed the file since. What reverses an
+//! operation from a record (part 1b) has to look at the file again and must
+//! not act on the record alone. A folder that was merged into one that was
+//! there has none.
+//!
+//! **Known limit:** looking at a file on a mount that hangs blocks the writing
+//! thread; the records behind it wait, and are lost if hdir ends first.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -26,6 +40,8 @@ pub const KEEP_DAYS: u32 = 30;
 pub const MAX_ENTRIES: usize = 5000;
 /// How far the file may run over before it is cut back.
 const SLACK: usize = 100;
+/// Lines looked at for the oldest time.
+const OLDEST_LINES: usize = 100;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// A file over [`MAX_BYTES`] is cut back to this.
 const TRIM_TO: usize = 7 * 1024 * 1024;
@@ -131,6 +147,8 @@ impl Place {
 
 pub const OK: &str = "ok";
 pub const FAILED: &str = "failed";
+/// Some of it was done and some not.
+pub const PARTIAL: &str = "partial";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
@@ -144,7 +162,7 @@ pub struct Item {
     /// Where it went, when that is not [`Entry::dst`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_dir: Option<Stored>,
-    /// [`OK`] or [`FAILED`].
+    /// [`OK`], [`PARTIAL`] or [`FAILED`].
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -166,6 +184,12 @@ pub struct Item {
     /// Of a folder that was copied, where the copy counted them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<u64>,
+    /// A folder that went into one that was there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
+    /// It replaced a file that was there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwritten: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
 }
@@ -184,6 +208,11 @@ impl Item {
 
     pub fn ok(&self) -> bool {
         self.result == OK
+    }
+
+    /// Something of it was done.
+    pub fn did(&self) -> bool {
+        self.ok() || self.result == PARTIAL
     }
 }
 
@@ -257,6 +286,11 @@ impl Entry {
         self.items.len() + self.items_truncated
     }
 
+    /// Something was done: such a record is written.
+    pub fn wrote(&self) -> bool {
+        self.items.iter().any(Item::did)
+    }
+
     pub fn failed_some(&self) -> bool {
         self.items.iter().any(|i| !i.ok())
     }
@@ -311,7 +345,7 @@ impl Draft {
                 }
             }
         }
-        if !entry.items.iter().any(Item::ok) {
+        if !entry.wrote() {
             return None;
         }
         entry.cap();
@@ -340,6 +374,12 @@ fn new_id(now: SystemTime) -> String {
     format!("{nanos:x}-{:08x}", salt as u32)
 }
 
+/// A time as [`Item::mtime`] keeps it.
+pub fn nanos(t: SystemTime) -> Option<i64> {
+    let since = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_nanos()).ok()
+}
+
 /// Size, time and identity of what is at `path` (no link followed).
 /// Blocking.
 pub fn look_at(item: &mut Item, path: &Path) {
@@ -351,11 +391,7 @@ pub fn look_at(item: &mut Item, path: &Path) {
         (item.files, item.bytes) = (None, None);
     }
     item.size = meta.is_file().then_some(meta.len());
-    item.mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_nanos()).ok());
+    item.mtime = meta.modified().ok().and_then(nanos);
     if let Ok(id) = crate::permdel::file_id(path, false) {
         (item.dev, item.ino) = (Some(id.0), Some(id.1));
     }
@@ -454,15 +490,19 @@ fn append_with(
     counted: &mut Counted,
 ) -> io::Result<()> {
     let cutoff = cutoff(keep_days, now);
-    // the oldest is the first: looked at alone, and with a day of slack
+    // the oldest come first: the first time told is looked at, with a day of
+    // slack
     let stale = |file: &mut std::fs::File| {
         use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-        let mut first = Vec::new();
-        file.seek(SeekFrom::Start(0)).is_ok()
-            && BufReader::new(file.take(MAX_BYTES))
-                .read_until(b'\n', &mut first)
-                .is_ok()
-            && time_on(&first).is_some_and(|t| t < cutoff - DAY)
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        BufReader::new(file.take(MAX_BYTES))
+            .split(b'\n')
+            .take(OLDEST_LINES)
+            .map_while(Result::ok)
+            .find_map(|line| time_on(&line))
+            .is_some_and(|t| t < cutoff - DAY)
     };
     let rules = Rules {
         file: FILE,
@@ -535,9 +575,16 @@ pub fn remove(config_dir: &Path, id: &str) -> io::Result<bool> {
 
 /// Throw away what was in the file at the look `seen`. Blocking.
 pub fn clear_seen(config_dir: &Path, seen: &Snapshot) -> io::Result<bool> {
-    record_file::clear_seen(config_dir, FILE, LOCK, seen, |l| {
-        !matches!(read_line(&String::from_utf8_lossy(l)), Line::Damaged)
-    })
+    let read = |l: &[u8]| read_line(String::from_utf8_lossy(l).trim_end());
+    record_file::clear_seen(
+        config_dir,
+        FILE,
+        LOCK,
+        seen,
+        |l| !matches!(read(l), Line::Damaged),
+        // (what this version does not know, another may need)
+        |l| matches!(read(l), Line::Other),
+    )
 }
 
 /// A record on its way to the file: where, what and how long to keep.

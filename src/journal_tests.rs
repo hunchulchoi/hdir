@@ -276,3 +276,67 @@ fn journal_a_file_keeps_no_folder_counts() {
     look_at(&mut folder, t.path());
     assert_eq!((folder.files, folder.bytes), (Some(1), Some(3)));
 }
+
+#[test]
+fn journal_a_first_line_without_a_time_does_not_stop_the_age_cut() {
+    let t = tempdir().unwrap();
+    fs::create_dir(record_file::folder(t.path())).unwrap();
+    let old = line(&sample(1, NOW - 40 * DAY));
+    fs::write(file(t.path()), format!("{{\"op\":\"later\"}}\n{old}")).unwrap();
+    append(t.path(), &sample(2, NOW), KEEP_DAYS, NOW).unwrap();
+    let text = fs::read_to_string(file(t.path())).unwrap();
+    assert!(!text.contains("id1") && text.contains("id2"), "{text}");
+}
+
+#[test]
+fn journal_clearing_keeps_the_ops_it_does_not_know() {
+    let t = tempdir().unwrap();
+    append(t.path(), &sample(1, NOW - 9), KEEP_DAYS, NOW).unwrap();
+    let mut text = fs::read_to_string(file(t.path())).unwrap();
+    text.push_str("{\"op\":\"undo\",\"undoes\":\"id1\"}\nbroken\n");
+    fs::write(file(t.path()), text).unwrap();
+    let seen = read(t.path()).seen;
+    assert!(clear_seen(t.path(), &seen).unwrap());
+    let left = fs::read_to_string(file(t.path())).unwrap();
+    assert_eq!(left, "{\"op\":\"undo\",\"undoes\":\"id1\"}\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_a_linked_log_folder_is_not_followed() {
+    let t = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), record_file::folder(t.path())).unwrap();
+    assert!(append(t.path(), &sample(1, NOW), KEEP_DAYS, NOW).is_err());
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_a_trimmed_file_is_still_the_users_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempdir().unwrap();
+    fs::create_dir(record_file::folder(t.path())).unwrap();
+    fs::write(file(t.path()), line(&sample(1, NOW - 40 * DAY))).unwrap();
+    fs::set_permissions(file(t.path()), fs::Permissions::from_mode(0o644)).unwrap();
+    append(t.path(), &sample(2, NOW), KEEP_DAYS, NOW).unwrap();
+    assert!(!fs::read_to_string(file(t.path())).unwrap().contains("id1"));
+    let mode = fs::metadata(file(t.path())).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn journal_removing_one_keeps_what_is_written_meanwhile() {
+    let t = tempdir().unwrap();
+    append(t.path(), &sample(0, NOW), KEEP_DAYS, NOW).unwrap();
+    let dir = t.path().to_path_buf();
+    let writer = std::thread::spawn(move || {
+        for n in 1..=50 {
+            append(&dir, &sample(n, NOW), KEEP_DAYS, NOW).unwrap();
+        }
+    });
+    while !remove(t.path(), "id0").unwrap() {}
+    writer.join().unwrap();
+    let report = read(t.path());
+    assert_eq!((report.entries.len(), report.damaged), (50, 0));
+}

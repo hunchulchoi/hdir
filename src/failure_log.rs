@@ -584,7 +584,8 @@ pub fn remove(config_dir: &Path, entry: &Entry) -> io::Result<bool> {
 /// stays. `false`: the file was rewritten in between, so nothing is taken.
 /// Blocking.
 pub fn clear_seen(config_dir: &Path, seen: &Snapshot) -> io::Result<bool> {
-    record_file::clear_seen(config_dir, FILE, LOCK, seen, |l| entry_on(l).is_some())
+    let whole = |l: &[u8]| entry_on(l).is_some();
+    record_file::clear_seen(config_dir, FILE, LOCK, seen, whole, |_| false)
 }
 
 /// Held while the file is changed; let go when it is dropped.

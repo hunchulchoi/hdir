@@ -59,25 +59,35 @@ pub enum Goto {
     Trash,
     /// Deleted for good.
     Deleted,
+    /// A server's, and the record does not say which.
+    Unknown,
 }
 
 /// Where `item` of `entry` is now, as far as the record tells.
 pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
     match entry.op {
-        Op::Delete => return Goto::Deleted,
+        // (what was not deleted is still where it was)
+        Op::Delete if item.ok() => return Goto::Deleted,
         Op::Trash if item.ok() => return Goto::Trash,
         _ => {}
     }
-    // (one that failed is still where it was)
-    let renames = matches!(entry.op, Op::Rename | Op::BatchRename);
-    let arrived = item.ok() && entry.dst.is_some();
+    let renames = matches!(entry.op, Op::Rename | Op::BatchRename) && item.ok();
+    let arrived = item.did() && entry.dst.is_some();
     let (place, dir) = if arrived {
         (entry.dst.as_ref(), item.to_dir.as_ref())
+    } else if renames {
+        (
+            entry.src.as_ref(),
+            item.to_dir.as_ref().or(item.dir.as_ref()),
+        )
     } else {
         (entry.src.as_ref().or(entry.dst.as_ref()), item.dir.as_ref())
     };
+    if place.is_some_and(|p| p.kind == "remote" && p.host.is_none()) {
+        return Goto::Unknown;
+    }
     let name = match &item.to {
-        Some(to) if renames && item.ok() => to,
+        Some(to) if renames => to,
         _ => &item.name,
     };
     let dir = dir.or(place.map(|p| &p.dir));
@@ -349,7 +359,7 @@ impl JournalPane {
         let e = self.current()?;
         let item = match self.inside {
             true => e.items.get(self.item),
-            false => e.items.iter().find(|i| i.ok()).or(e.items.first()),
+            false => e.items.iter().find(|i| i.did()).or(e.items.first()),
         };
         item.map(|item| goto_of(e, item))
     }
@@ -415,11 +425,12 @@ impl JournalPane {
                 }
             }
             KeyCode::Char('o') if !chord => self.goto().map_or(Outcome::None, Outcome::Go),
-            KeyCode::Char('t') if !chord && !self.inside => {
-                self.period = match self.period {
-                    Period::All => Period::Today,
-                    Period::Today => Period::Week,
-                    Period::Week => Period::All,
+            // (the tabs of the other windows)
+            KeyCode::Char(c @ ('[' | ']')) if !chord && !self.inside => {
+                self.period = match (self.period, c) {
+                    (Period::All, ']') | (Period::Week, '[') => Period::Today,
+                    (Period::Today, ']') | (Period::All, '[') => Period::Week,
+                    _ => Period::All,
                 };
                 self.refilter();
                 (self.cursor, self.top) = (0, 0);
@@ -593,11 +604,14 @@ fn item_line(e: &Entry, i: &Item) -> String {
     } else if let (Some(to), Op::Copy | Op::Move) = (&i.to_dir, e.op) {
         name.push_str(&format!(" → {}", to.shown()));
     }
-    let mut out = if i.ok() {
-        format!("{}  {name}", t("됨  ", "ok    "))
+    let result = if i.ok() {
+        t("됨  ", "ok    ")
+    } else if i.did() {
+        t("일부", "partly")
     } else {
-        format!("{}  {name}", t("실패", "failed"))
+        t("실패", "failed")
     };
+    let mut out = format!("{result}  {name}");
     if let Some(size) = i.size.or(i.bytes) {
         out.push_str(&format!("  {}", crate::ui::human_size(size)));
     }
@@ -736,7 +750,7 @@ pub fn hint(width: usize, inside: bool) -> String {
             (2, "Enter", t("보기", "view")),
             (1, "o", t("가기", "go")),
             (3, "/", t("거르기", "filter")),
-            (4, "t", t("기간", "period")),
+            (4, "[ ]", t("기간", "period")),
             (5, "y", t("복사", "copy")),
             (8, "Y", t("전부", "all")),
             (6, "d", t("지우기", "remove")),

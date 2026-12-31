@@ -463,6 +463,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     report.copied = done.deleted.len();
     report.skipped = done.untouched;
     report.partial = done.partial;
+    report.tops.partly = done.partly;
     // the items share one folder, so the name says which; the reason follows
     report.warnings = done
         .failed
@@ -637,6 +638,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             total.warnings.extend(r.warnings);
             total.not_on_disk |= r.not_on_disk;
             total.done_sources.extend(r.done_sources);
+            total.tops.extend(r.tops);
             for line in r.unfinished {
                 note_left(&mut total.unfinished, line);
             }

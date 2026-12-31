@@ -461,7 +461,7 @@ impl App {
                     self.panels[1 - panel].list_moved(&paths);
                     self.follow_favorites(paths);
                     let planned: Vec<_> = group.paths().collect();
-                    let id = self.journal_batch(&group.dir, &planned, |_| true, "");
+                    let id = self.journal_batch(&group.dir, &planned, |_| true, "", true);
                     let crate::rename::Group { dir, pairs } = group;
                     self.undo.push_with_id(
                         UndoOp::BatchRename {
@@ -507,7 +507,7 @@ impl App {
                     // read again whatever it shows)
                     let dir = self.panels[1 - panel].cwd.clone();
                     let n = paths.len();
-                    let id = self.journal_batch(&root, &paths, |_| true, "");
+                    let id = self.journal_batch(&root, &paths, |_| true, "", true);
                     self.follow_favorites(paths);
                     self.undo.push_with_id(
                         UndoOp::BatchRenameIn {

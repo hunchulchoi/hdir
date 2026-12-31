@@ -1547,7 +1547,7 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
             ),
         ),
         (
-            "o t y Y d c r",
+            "o [ ] y Y d c r",
             t(
                 "작업 저널: 가기·기간·복사·지움·비움·다시",
                 "journal: go, period, copy, del, clear, reread",

@@ -732,6 +732,27 @@ pub fn delete(
     names: &[OsString],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    delete_telling(s, cwd, names, cancel, &Default::default())
+}
+
+/// What became of one name of a delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Gone,
+    /// Some of it may be gone.
+    Partly,
+    Left,
+}
+
+/// [`delete`], telling in `ends` what became of each name, in order, as it
+/// goes; a name it did not get to is not told.
+pub fn delete_telling(
+    s: &RemoteSession,
+    cwd: &Path,
+    names: &[OsString],
+    cancel: &AtomicBool,
+    ends: &std::sync::Mutex<Vec<End>>,
+) -> Result<(), String> {
     let (base, names) = crate::remote_ops::delete_args(cwd, names)?;
     let conn = s.open_sftp_for_job().map_err(|e| s.sftp_why(&e))?;
     let windows = s.sftp_windows();
@@ -773,8 +794,17 @@ pub fn delete(
     let (mut gone, mut inside) = (0, 0);
     let mut stopped = None;
     for name in &names {
-        let before = walk.removed;
-        match walk.entry(&child(&base, name), &shown(name), 0) {
+        let (before, unsure) = (walk.removed, walk.unsure);
+        let result = walk.entry(&child(&base, name), &shown(name), 0);
+        let end = match result {
+            Ok(true) => End::Gone,
+            _ if walk.removed > before || walk.unsure > unsure => End::Partly,
+            _ => End::Left,
+        };
+        if let Ok(mut ends) = ends.lock() {
+            ends.push(end);
+        }
+        match result {
             Ok(true) => gone += 1,
             Ok(false) => inside += walk.removed - before,
             Err(Stop(e)) => {
