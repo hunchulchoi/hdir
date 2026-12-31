@@ -345,8 +345,12 @@ fn a_half_sent_key_on_a_living_terminal_is_waited_for() {
     p.send(b"\x1b[");
     p.drain(Duration::from_secs(4));
     assert!(p.running(), "ended by itself on a living terminal");
-    // the rest of the arrow, then quit
+    // the rest of the arrow, then quit once the cursor is seen on the file:
+    // on a machine that stands still for a moment both would be read together,
+    // and a `q` that comes with other keys is refused as pasted
+    p.seen.clear();
     p.send(b"B");
+    p.wait_text(DRAWN);
     p.drain(Duration::from_millis(300));
     p.send(b"q");
     p.ended_cleanly(&home);
