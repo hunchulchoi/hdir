@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::time::Duration;
 use tempfile::tempdir;
 
 /// 2026-12-31T12:00:00+00:00
@@ -397,4 +398,35 @@ fn journal_in_a_hurry_the_files_are_not_looked_at() {
     let e = draft.finish(&AtomicBool::new(true)).unwrap();
     assert_eq!((e.items[0].size, e.items[0].ino), (None, None));
     assert!(e.items[0].ok() && !e.items[1].ok());
+}
+
+#[test]
+fn journal_the_end_of_hdir_hurries_the_writer() {
+    let cfg = tempdir().unwrap();
+    let record = |w: &mut Writer| {
+        let there = cfg.path().join("there");
+        fs::write(&there, "x").unwrap();
+        let mut draft = Draft {
+            entry: Entry::new(Op::Copy),
+            look: Vec::new(),
+        };
+        draft.add(Item::new("there", None), Look::At(there));
+        w.record(cfg.path(), draft, KEEP_DAYS);
+    };
+    const LONG: Duration = Duration::from_secs(600);
+    let size = || {
+        let now = crate::clock::unix_secs(SystemTime::now());
+        read_report(cfg.path(), KEEP_DAYS, now).entries[0].items[0].size
+    };
+    let mut w = Writer::default();
+    record(&mut w);
+    assert!(w.flush_last(LONG));
+    assert_eq!(size(), Some(1));
+    // half of the time is over and something still waits
+    w.pending.fetch_add(1, Ordering::SeqCst);
+    assert!(!w.flush_last(Duration::from_millis(20)));
+    w.pending.fetch_sub(1, Ordering::SeqCst);
+    record(&mut w);
+    assert!(w.flush(LONG));
+    assert_eq!(size(), None);
 }

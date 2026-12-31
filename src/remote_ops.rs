@@ -18,7 +18,7 @@ use crate::remote::{
     stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
-use crate::session::{CmdOutput, RemoteSession, SessionError, cd_cmd, first_line, goto_cmd};
+use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
 use crate::sftp_ops::End;
 
 /// Resolve `target` (as typed after `cd`) against `cwd` on the host.
@@ -469,8 +469,9 @@ fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), NotDeleted> {
     let refused = |why: String| NotDeleted { why, began: false };
     let there = s.is_alive();
     let out = s.exec(cmd).map_err(|e| NotDeleted {
-        // (the connection may have ended while it ran)
-        began: there && matches!(e, SessionError::Disconnected),
+        // (what ended may be the `ssh` here alone, as when it takes too long:
+        // the server goes on)
+        began: there,
         why: e.message(),
     })?;
     match out.code {

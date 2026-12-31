@@ -514,14 +514,13 @@ pub fn op_word(op: Op) -> &'static str {
 
 /// What the user should know of a record, in words; empty: nothing.
 fn state(e: &Entry) -> String {
-    let mut words = Vec::new();
-    if e.op == Op::Delete {
-        words.push(t("영구 삭제", "cannot undo"));
-    }
-    if e.failed_some() {
-        words.push(t("일부 실패", "partly failed"));
-    }
+    let forever = (e.op == Op::Delete).then(|| t("영구 삭제", "cannot undo"));
+    let words: Vec<_> = forever.into_iter().chain(failure(e)).collect();
     words.join(" · ")
+}
+
+fn failure(e: &Entry) -> Option<&'static str> {
+    e.failed_some().then(|| t("일부 실패", "partly failed"))
 }
 
 fn count(n: usize) -> String {
@@ -566,8 +565,18 @@ fn whither(e: &Entry) -> (&'static str, String) {
     }
 }
 
+/// The columns below which a folder says nothing.
+const PLACE_MIN: usize = 8;
+
+/// The columns [`story`] needs to say what a record is about.
+fn story_needs(e: &Entry) -> usize {
+    let ((name, more), (sign, place)) = (what(e), whither(e));
+    name.width().min(24) + more.width() + sign.width() + place.width().min(PLACE_MIN)
+}
+
 /// [`what`] and [`whither`] in at most `room` columns, as far as that goes:
-/// both are cut in their middle, and the name is given the better half.
+/// both are cut in their middle, the name is given the better half, and the
+/// place is left out where next to nothing of it would be seen.
 fn story(e: &Entry, room: usize) -> String {
     let ((name, more), (sign, place)) = (what(e), whither(e));
     // (of several renamed ones the first is shown with its new name)
@@ -577,9 +586,15 @@ fn story(e: &Entry, room: usize) -> String {
     };
     let left = room.saturating_sub(more.width() + sign.width() + tail.width());
     let for_name = left.saturating_sub(place.width()).max(left - left / 2);
-    let name = crate::dialog::middle(&name, for_name.max(1));
-    let place = crate::dialog::middle(&place, left.saturating_sub(name.width()).max(1));
-    format!("{name}{more}{sign}{place}{tail}")
+    let cut = crate::dialog::middle(&name, for_name.max(1));
+    let for_place = left.saturating_sub(cut.width());
+    if for_place < place.width().min(PLACE_MIN) {
+        let left = room.saturating_sub(more.width() + tail.width());
+        let name = crate::dialog::middle(&name, left.max(1));
+        return format!("{name}{more}{tail}");
+    }
+    let place = crate::dialog::middle(&place, for_place);
+    format!("{cut}{more}{sign}{place}{tail}")
 }
 
 /// `HH:MM` of the time as it was written.
@@ -727,11 +742,17 @@ fn detail(e: &Entry, today: i64) -> Vec<String> {
 
 fn row(e: &Entry, width: usize) -> String {
     let head = format!(" {} {} ", clock(&e.ts), op_word(e.op));
-    let mut state = state(e);
-    if !state.is_empty() {
-        state = format!("  [{state}]");
+    let in_brackets = |words: &str| match words {
+        "" => String::new(),
+        _ => format!("  [{words}]"),
+    };
+    let mut state = in_brackets(&state(e));
+    let room_beside = |state: &str| width.saturating_sub(head.width() + state.width());
+    // (that a delete is for good, the word for it says already)
+    if room_beside(&state) < story_needs(e) {
+        state = in_brackets(failure(e).unwrap_or_default());
     }
-    let room = width.saturating_sub(head.width() + state.width());
+    let room = room_beside(&state);
     let story = fit_width(&story(e, room), room);
     fit_width(&format!("{head}{}{state}", story.trim_end()), width)
 }

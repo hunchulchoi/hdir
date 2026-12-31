@@ -13,6 +13,7 @@
 //!   server: their arms of `tick_task`;
 //! - delete with sudo: `sudo_delete_ran`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -150,6 +151,18 @@ fn names_in<'a>(line: &'a str, mut tell: impl FnMut(&'a str)) {
     }
 }
 
+/// How a line may tell of `path`: by its name, in full, or by a long name
+/// without its middle.
+fn told_as(path: &Path) -> [Cow<'_, str>; 3] {
+    let name = name_of(path).to_string_lossy();
+    let short = match name.len() {
+        // (a name is never wider than it has bytes)
+        0..=80 => name.clone(),
+        _ => crate::fs_ops::short_name(&name).into(),
+    };
+    [name, crate::platform::shown(path).into(), short]
+}
+
 /// Why each item is not among what a report says was done: the lines of the
 /// report by the names they tell of, read once.
 pub(super) struct Reasons<'a> {
@@ -192,10 +205,8 @@ impl<'a> Reasons<'a> {
                 named.entry(name).or_insert(why);
             });
             if !at.is_empty() {
-                stopped_at = items.into_iter().position(|path| {
-                    at.contains(&*name_of(path).to_string_lossy())
-                        || at.contains(crate::platform::shown(path).as_str())
-                });
+                stopped_at = (items.into_iter())
+                    .position(|path| told_as(path).iter().any(|name| at.contains(&**name)));
             }
         }
         Reasons {
@@ -210,13 +221,9 @@ impl<'a> Reasons<'a> {
     /// Why the item `at` of the job, `path`, was not done.
     pub(super) fn of(&self, at: usize, path: &Path) -> String {
         looked();
-        let name = name_of(path).to_string_lossy();
-        let shown = crate::platform::shown(path);
-        let line = self
-            .named
-            .get(&*name)
-            .or_else(|| self.named.get(shown.as_str()))
-            .or_else(|| self.after.get(&*name));
+        let names = told_as(path);
+        let line = (names.iter().find_map(|name| self.named.get(&**name)))
+            .or_else(|| self.after.get(&*names[0]));
         let skipped = || t("건너뜀", "skipped").to_string();
         match (line, &self.report.outcome) {
             (Some(line), _) => line.to_string(),
@@ -731,17 +738,16 @@ impl App {
         if !self.journal_on() || targets.is_empty() {
             return None;
         }
-        let (named, more) = journal::named(targets.len(), |_| true);
+        // (all of them: which are gone the writer finds out, and leaves out
+        // the rest; a command line holds no more than a few thousand)
         let mut draft = record_of(
             Op::Delete,
             None,
             None,
-            named.iter().map(|&i| {
-                let p = &targets[i];
-                (p.as_path(), None, None, Look::Gone(p.clone()))
-            }),
+            targets
+                .iter()
+                .map(|p| (p.as_path(), None, None, Look::Gone(p.clone()))),
         );
-        draft.entry.items_truncated = more;
         for item in &mut draft.entry.items {
             item.reason = None;
         }

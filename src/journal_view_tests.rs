@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{Lang, with_lang};
 use crate::journal::{Entry, Item, Op, Place, Report};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -123,7 +124,8 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
 fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
-    assert!(copy.contains("[일부 실패]") && copy.contains('…'), "{copy}");
+    // (no room for the folder)
+    assert!(copy.contains("a b.txt 외 1개  [일부 실패]"), "{copy}");
     // the name is what one looks for: of a long one both ends are kept, and
     // the folder gives way
     let mut p = pane();
@@ -417,4 +419,36 @@ fn journal_view_paths_are_written_as_their_computer_writes_them() {
     e.src = Some(Place::new(Some("prod"), Path::new("/srv")));
     e.items[0].dir = Some(crate::journal::Stored::of("/srv/other"));
     assert_eq!(item_line(&e, &e.items[0]), "됨    /srv/other/a");
+}
+
+/// The name is what a line is for: the words of the state and the folder give
+/// way to it.
+#[test]
+fn journal_view_a_narrow_line_keeps_the_name() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::Delete,
+        &[("gone", false), ("half", false), ("c", false)],
+    );
+    for i in &mut e.items {
+        i.result = crate::journal::PARTIAL.into();
+    }
+    e.src = Some(Place::new(Some("web-1"), Path::new("/srv/t")));
+    with_lang(Lang::En, || {
+        let wide = row(&e, 100);
+        assert!(wide.contains("gone and 2 more · web-1:/srv/t"), "{wide}");
+        assert!(wide.contains("[cannot undo · partly failed]"), "{wide}");
+        for width in [58, 50, 46] {
+            let line = row(&e, width);
+            assert!(line.contains("gone and 2 more"), "{width}: {line}");
+            assert!(line.contains("partly failed"), "{width}: {line}");
+            assert!(line.width() <= width, "{width}: {line}");
+        }
+        // no folder that is nothing but a `…`
+        for width in 20..100 {
+            let line = row(&e, width);
+            assert!(!line.contains("· …"), "{width}: {line}");
+        }
+    });
 }

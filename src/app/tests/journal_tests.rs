@@ -1072,3 +1072,46 @@ fn journal_of_a_delete_whose_worker_died_all_may_be_partly_done() {
     );
     assert!(got.items.iter().all(|i| i.result == PARTIAL), "{got:?}");
 }
+
+/// Which of them went is known only once the writer has looked: none is left
+/// out before.
+#[test]
+fn journal_sudo_delete_looks_at_all_of_many() {
+    let mut e = env();
+    let mut targets: Vec<_> = (0..=journal::MAX_ITEMS)
+        .map(|i| e.src.path().join(format!("gone{i}")))
+        .collect();
+    targets.push(e.src.path().join("a b.txt"));
+    let n = targets.len();
+    e.app.sudo_deleting = targets;
+    assert!(e.app.sudo_delete_ran(n, 4));
+    let got = one(&mut e);
+    assert_eq!((got.items.len(), got.count()), (journal::MAX_ITEMS, n));
+    assert!(got.failed_some());
+    let last = got.items.last().unwrap();
+    assert!(last.name.shown() == "a b.txt" && !last.ok(), "{last:?}");
+}
+
+/// A failure shortens a long name; the item is found by it all the same.
+#[test]
+fn journal_the_job_stopped_at_an_item_with_a_long_name() {
+    let long = "긴 이름 ".repeat(12);
+    let long = long.trim();
+    let mut e = env();
+    let mut report = done(&[]);
+    let top = e.src.path().join(long);
+    let denied = std::io::Error::other("권한 없음");
+    let why = crate::fs_ops::failed_why(&denied, None, &top);
+    assert!(!why.contains(long), "{why}");
+    report.outcome = OpOutcome::Failed(why.clone());
+    report.done_sources = vec![e.src.path().join("a")];
+    end_of(
+        &mut e,
+        crate::job::JobKind::Copy,
+        &["a", long, "c"],
+        &report,
+    );
+    let got = one(&mut e);
+    let whys: Vec<_> = got.items.iter().map(|i| i.reason.as_deref()).collect();
+    assert_eq!(whys, [None, Some(&*why), Some("시작하지 않음")]);
+}

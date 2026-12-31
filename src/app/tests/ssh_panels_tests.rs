@@ -4601,16 +4601,16 @@ fn journal_o_on_a_local_record_from_a_server_panel_says_so() {
 
 #[test]
 fn journal_a_delete_that_failed_on_a_server_may_be_partly_done() {
-    let deleted = |code: i32| {
+    let deleted = |code: Option<i32>, says: &'static str| {
         let (_t, mut app, f) = env();
         let cfg = tempfile::tempdir().unwrap();
         app.config_dir = Some(cfg.path().to_path_buf());
         script(&f, move |a| {
             let c = crate::testutil::remote_cmd(a)?;
             c.contains("rm -rf --").then(|| CmdOutput {
-                code: Some(code),
+                code,
                 stdout: Vec::new(),
-                stderr: b"rm: cannot remove 'x': Permission denied".to_vec(),
+                stderr: says.as_bytes().to_vec(),
             })
         });
         connect_prod(&mut app);
@@ -4623,13 +4623,23 @@ fn journal_a_delete_that_failed_on_a_server_may_be_partly_done() {
         wait_idle(&mut app);
         journal_of(&mut app, &cfg)
     };
-    let got = deleted(1);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].items.len(), 2);
-    for item in &got[0].items {
-        assert_eq!(item.result, crate::journal::PARTIAL, "{item:?}");
-        let why = item.reason.as_deref().unwrap_or_default();
-        assert!(why.contains("Permission denied"), "{why}");
+    let denied = "rm: cannot remove 'x': Permission denied";
+    // (one that takes too long: only the `ssh` here is ended, the server may
+    // go on deleting)
+    let late = crate::session::timeout_msg();
+    for (code, says, reason) in [
+        (Some(1), denied, denied),
+        (None, late, late),
+        (Some(255), "", crate::session::disconnected_msg()),
+    ] {
+        let got = deleted(code, says);
+        assert_eq!(got.len(), 1, "{code:?} {got:?}");
+        assert_eq!(got[0].items.len(), 2);
+        for item in &got[0].items {
+            assert_eq!(item.result, crate::journal::PARTIAL, "{item:?}");
+            let why = item.reason.as_deref().unwrap_or_default();
+            assert!(why.contains(reason), "{why}");
+        }
     }
     // refused before anything went
     for code in [
@@ -4637,7 +4647,7 @@ fn journal_a_delete_that_failed_on_a_server_may_be_partly_done() {
         crate::remote::DELETE_NO_HOME,
         crate::remote::DELETE_NO_CWD,
     ] {
-        assert_eq!(deleted(code), [], "{code}");
+        assert_eq!(deleted(Some(code), ""), [], "{code}");
     }
 }
 
