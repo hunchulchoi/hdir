@@ -794,6 +794,27 @@ fn sftp_save_whose_restore_fails_too_keeps_both() {
     assert_eq!(kept_original(&err), b"old content");
 }
 
+/// The old content that is left behind is for this user only.
+#[cfg(windows)]
+#[test]
+fn sftp_save_keeps_the_old_content_closed() {
+    use crate::platform::test_lets_everyone_in as everyone;
+    let t = tempfile::tempdir().unwrap();
+    let temp = t.path().join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    crate::testutil::open_to_everyone(&temp);
+    let e = unix(&[("/home/u/f", file("old content"))]);
+    let copy = edited(&e, "/home/u/f", "new content");
+    e.set(|t| t.fail_writes = Some(("/home/u/f".into(), 2)));
+    let to = p("/home/u/f");
+    super::upload_in(&e.s, &copy.local, &to, &copy.remote, &temp).unwrap_err();
+    let kept: Vec<_> = std::fs::read_dir(&temp).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    let old = kept[0].path().join("original");
+    assert!(!everyone(&kept[0].path()) && !everyone(&old));
+    assert_eq!(std::fs::read(&old).unwrap(), b"old content");
+}
+
 // ---- the real sftp-server of this computer, in a temp folder
 
 #[cfg(unix)]

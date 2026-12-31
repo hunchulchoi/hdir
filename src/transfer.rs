@@ -2527,29 +2527,12 @@ fn scan(
 }
 
 /// A local staging directory only this user can look into.
-#[cfg(not(windows))]
-pub(crate) type LocalStage = tempfile::TempDir;
-#[cfg(windows)]
-pub(crate) type LocalStage = crate::platform::PrivateDir;
+pub(crate) type LocalStage = crate::temp_copy::Folder;
 
 /// A new [`LocalStage`] in `dir`: private while it fills, so others cannot
 /// list, open or change what lands.
 pub(crate) fn local_stage(dir: &Path) -> std::io::Result<LocalStage> {
-    #[cfg(windows)]
-    {
-        LocalStage::create_in(STAGE_PREFIX, dir)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut b = tempfile::Builder::new();
-        b.prefix(STAGE_PREFIX);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            b.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        b.tempdir_in(dir)
-    }
+    crate::temp_copy::folder(STAGE_PREFIX, dir)
 }
 
 /// A staging directory inside the destination.

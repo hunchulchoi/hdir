@@ -34,6 +34,7 @@ impl App {
             stamp,
             remote: remote_st,
         } = copy;
+        let open_copy = !crate::temp_copy::is_private(&dir);
         let (tx, rx) = mpsc::channel();
         let abandon = Arc::new(AtomicBool::new(false));
         let (s2, r2, l2) = (Arc::clone(&session), remote.clone(), local.clone());
@@ -84,6 +85,7 @@ impl App {
             abandon,
             edited,
             editor_status,
+            open_copy,
             hold,
         });
     }
@@ -178,9 +180,10 @@ impl App {
                 remote,
                 edited,
                 editor_status,
+                open_copy,
                 ..
             } = u;
-            self.status = Some(match &d.result {
+            let told = match &d.result {
                 Ok(()) if d.unchanged && edited => crate::tr!(
                     "편집 완료: {name} (변경 없음)",
                     "Edited: {name} (unchanged)"
@@ -240,7 +243,8 @@ impl App {
                         "Upload failed: {name}: {e}{kept}"
                     )
                 }
-            });
+            };
+            self.status = Some(crate::temp_copy::with_note(told, open_copy));
             let dir = remote.parent().map(Path::to_path_buf).unwrap_or_default();
             for i in 0..2 {
                 let same = self.panels[i]
@@ -351,6 +355,7 @@ impl App {
             abandon: Arc::new(AtomicBool::new(false)),
             edited: true,
             editor_status: String::new(),
+            open_copy: false,
             hold: None,
         });
     }

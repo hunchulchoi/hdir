@@ -125,7 +125,7 @@ fn a_local_edit_goes_ahead_while_a_downloaded_one_waits() {
 /// An editor on a downloaded copy, as a server's answer leaves it; returns
 /// the copy. No server is needed, so these run on every platform.
 fn plant_waiting_edit(app: &mut App) -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::temp_copy::folder("hdir-test-", &std::env::temp_dir()).unwrap();
     let local = dir.path().join("here 한글's.txt");
     fs::write(&local, "x").unwrap();
     app.waiting_edit = Some(WaitingEdit {
@@ -364,5 +364,122 @@ fn a_late_editor_leaves_the_cursor_of_a_panel_that_moved_on() {
             .focus
             .clone();
         assert_eq!(focus, (!moved).then(|| OsString::from("a.txt")));
+    }
+}
+
+/// Copies in a folder that is not closed to others (FAT): the end of the run
+/// or the save says so, and one that is closed says nothing.
+#[cfg(windows)]
+mod open_copies {
+    use super::super::*;
+    use crate::assoc::AssocRule;
+    use crate::remote_ops::{EditCopy, FileStamp};
+    use crate::temp_copy;
+
+    struct Quiet;
+
+    impl crate::launcher::Launcher for Quiet {
+        fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_watched(
+            &self,
+            _: &[OsString],
+            _: &Path,
+            on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
+        ) -> Result<(), String> {
+            on_exit(Some(0));
+            Ok(())
+        }
+        fn wait_key(&self) {}
+    }
+
+    fn rule(mode: &str) -> AssocRule {
+        let text = format!("ext = [\"txt\"]\ncmd = \"type {{}}\"\n{mode} = true\n");
+        toml::from_str(&text).unwrap()
+    }
+
+    /// As a worker brings it; `open`: where no rules are kept.
+    fn arrives(app: &mut App, temp: &Path, purpose: FetchPurpose, open: bool) {
+        temp_copy::NO_RULES.set(open);
+        let dir = temp_copy::folder(temp_copy::COPY, temp).unwrap();
+        temp_copy::NO_RULES.set(false);
+        let local = dir.path().join("a b.txt");
+        fs::write(&local, "x").unwrap();
+        let copy = EditCopy {
+            stamp: Some(FileStamp::of(&local).unwrap()),
+            remote: Vec::new(),
+            dir,
+            local,
+        };
+        let failing = crate::testutil::FakeCmd::new(|_| crate::testutil::fail(1, "no"));
+        let session = crate::testutil::session(failing);
+        app.finish_fetch(0, session, "/srv/a b.txt".into(), purpose, Ok(copy));
+    }
+
+    fn status_of(app: &mut App) -> String {
+        let start = Instant::now();
+        while app.status.is_none() || app.has_uploads() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no word");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.status.take().unwrap()
+    }
+
+    fn check(status: &str, begins: &str, open: bool) {
+        assert!(status.starts_with(begins), "{status}");
+        assert_eq!(status.contains(temp_copy::open_msg()), open, "{status}");
+    }
+
+    #[test]
+    fn a_program_on_an_open_copy_says_so_at_its_end() {
+        for open in [true, false] {
+            let (t, mut app) = fixture();
+            app.launcher = Arc::new(Quiet);
+            arrives(&mut app, t.path(), FetchPurpose::Rule(rule("wait")), open);
+            app.run_pending(|f| Ok(f()));
+            check(&status_of(&mut app), "실행 완료: a b.txt", open);
+            app.status = None;
+            let purpose = FetchPurpose::Rule(rule("background"));
+            arrives(&mut app, t.path(), purpose, open);
+            check(&status_of(&mut app), "실행: a b.txt", open);
+            app.status = None;
+            // (a local file is no such copy)
+            let local = app.panels[0].cwd.join("f.txt");
+            app.run_rule(&rule("background"), local);
+            check(&status_of(&mut app), "실행: f.txt", false);
+        }
+    }
+
+    #[test]
+    fn an_edit_of_an_open_copy_says_so_however_it_ends() {
+        for open in [true, false] {
+            for (text, begins) in [
+                (None, "편집 완료: a b.txt (변경 없음)"),
+                (Some("new"), "업로드 실패: a b.txt"),
+            ] {
+                let (t, mut app) = fixture();
+                app.editor_vars = (None, Some("ed".into()));
+                app.editor_runner = Arc::new(move |argv: &[OsString]| {
+                    if let Some(text) = text {
+                        fs::write(argv.last().unwrap(), text).unwrap();
+                    }
+                    Ok(())
+                });
+                arrives(&mut app, t.path(), FetchPurpose::Edit, open);
+                app.run_edit(|f| Ok(f()));
+                let start = Instant::now();
+                while app.has_uploads() {
+                    assert!(start.elapsed() < Duration::from_secs(30), "upload");
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                check(&status_of(&mut app), begins, open);
+            }
+        }
     }
 }

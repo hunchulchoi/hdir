@@ -2080,8 +2080,8 @@ pub use private_win::test_lets_everyone_in;
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
 pub use private_win::{
-    ItemId, PrivateDir, Shared, emptied_rules, has_own_rules, inherit_from_folder,
-    is_emptied_rules, make_private,
+    ItemId, PrivateDir, Shared, close_folder_of, emptied_rules, has_own_rules, inherit_from_folder,
+    is_emptied_rules, make_private, own_sids,
 };
 
 /// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
@@ -2268,21 +2268,14 @@ mod private_win {
             .map_err(|e| io::Error::other(e.to_string()))
     }
 
-    /// Whether the rules of `f` let in someone besides this user, the item's
-    /// owner, SYSTEM and Administrators (who could take it anyway): into the
-    /// item, and for a folder (`dir`) also into what is in it.
-    fn lets_others_in(f: &fs::File, dir: bool) -> io::Result<bool> {
-        use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, OWNER_SECURITY_INFORMATION};
-        let me = me()?;
-        let (_sd, acl) = dacl_of(f)?;
-        if acl.is_null() {
-            return Ok(true);
-        }
+    /// The SID of the item's owner as text; `None` when it cannot be told.
+    fn owner_of(f: &fs::File) -> Option<String> {
+        use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
         let mut owner: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut osd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a live handle and valid out pointers; `owner` points into
         // `osd`, freed when `_osd` drops.
-        let owner = unsafe {
+        unsafe {
             let ok = GetSecurityInfo(
                 f.as_raw_handle(),
                 SE_FILE_OBJECT,
@@ -2299,7 +2292,40 @@ mod private_win {
             } else {
                 None
             }
-        };
+        }
+    }
+
+    /// The SIDs that own what this program makes, `made` being such an item:
+    /// this user, or Administrators for a program run as one.
+    pub fn own_sids(made: &Path) -> io::Result<Vec<String>> {
+        let f = open_item(made, FILE_READ_ATTRIBUTES | READ_CONTROL)?;
+        Ok(owner_of(&f).into_iter().chain([me()?.into()]).collect())
+    }
+
+    /// [`make_private`] of the folder at `path` if one of `owners` has it and
+    /// it was not cut off from its folder yet; whether it was done. Asked and
+    /// changed through one handle, so that nothing can take its place between.
+    pub fn close_folder_of(path: &Path, owners: &[String]) -> io::Result<bool> {
+        let f = open_for_dacl(path)?;
+        let m = f.metadata()?;
+        let ours = owner_of(&f).is_some_and(|o| owners.contains(&o));
+        if !m.is_dir() || !ours || is_protected(&f)? {
+            return Ok(false);
+        }
+        make_private_open(&f).map(|()| true)
+    }
+
+    /// Whether the rules of `f` let in someone besides this user, the item's
+    /// owner, SYSTEM and Administrators (who could take it anyway): into the
+    /// item, and for a folder (`dir`) also into what is in it.
+    fn lets_others_in(f: &fs::File, dir: bool) -> io::Result<bool> {
+        use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
+        let me = me()?;
+        let (_sd, acl) = dacl_of(f)?;
+        if acl.is_null() {
+            return Ok(true);
+        }
+        let owner = owner_of(f);
         // SAFETY: as in `lets_someone_in`; an allowed entry is an
         // ACCESS_ALLOWED_ACE whose SID starts at SidStart.
         unsafe {
@@ -2904,6 +2930,12 @@ mod private_win {
 
         pub fn close(mut self) -> io::Result<()> {
             self.remove()
+        }
+
+        /// Not removed, nor held in its place any longer; its rules stay.
+        pub fn keep(mut self) -> PathBuf {
+            self.hold = None;
+            std::mem::take(&mut self.path)
         }
     }
 

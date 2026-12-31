@@ -1051,6 +1051,17 @@ pub(crate) fn take_left(s: &RemoteSession, remote: &Path) -> Option<String> {
 /// file (hard links, access rules, owner): only after the new content is
 /// whole beside it, and only when the file still reads as `expect` says.
 pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> Result<(), String> {
+    upload_in(s, local, remote, expect, &std::env::temp_dir())
+}
+
+/// [`upload`] with the old content in a new folder of `temp` meanwhile.
+fn upload_in(
+    s: &RemoteSession,
+    local: &Path,
+    remote: &Path,
+    expect: &[u8],
+    temp: &Path,
+) -> Result<(), String> {
     let windows = s.sftp_windows();
     let conn = s.open_sftp_for_job().map_err(|e| s.sftp_why(&e))?;
     let sftp = &conn;
@@ -1074,10 +1085,7 @@ pub fn upload(s: &RemoteSession, local: &Path, remote: &Path, expect: &[u8]) -> 
     }
 
     // the content as it is now, kept until the new one is in place
-    let kept = tempfile::Builder::new()
-        .prefix("hdir-original-")
-        .tempdir()
-        .map_err(here)?;
+    let kept = crate::temp_copy::folder(crate::temp_copy::ORIGINAL, temp).map_err(here)?;
     let kept_at = kept.path().join("original");
     let mut old = fs::OpenOptions::new()
         .read(true)
