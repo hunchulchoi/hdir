@@ -52,6 +52,14 @@ impl Mark {
     }
 }
 
+/// What a mark says of its file, for the journal.
+pub struct Seen {
+    pub id: crate::permdel::FileId,
+    pub dir: bool,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
 /// What was moved or renamed, by its new path (see [`Mark`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks(HashMap<PathBuf, Mark>);
@@ -62,6 +70,16 @@ impl Marks {
         if let Some(mark) = Mark::of(path) {
             self.0.insert(path.to_path_buf(), mark);
         }
+    }
+
+    /// What was noted at `path`.
+    pub fn seen(&self, path: &Path) -> Option<Seen> {
+        self.0.get(path).map(|m| Seen {
+            id: m.id,
+            dir: m.dir,
+            len: m.len,
+            modified: m.modified,
+        })
     }
 
     /// What was at `path` has gone on.

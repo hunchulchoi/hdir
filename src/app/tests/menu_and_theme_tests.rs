@@ -42,6 +42,7 @@ fn f9_opens_the_menu_with_the_listed_items_and_esc_or_f9_closes() {
             "패널 새로 고침 (\\ z r)",
             "서버에서 나오기 (\\ R x)",
             "배포 레시피 (\\ x D)",
+            "작업 저널 (\\ x J)",
             "설정 (\\ z o)",
         ]
     );

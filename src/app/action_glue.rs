@@ -21,6 +21,7 @@ impl App {
             )
         {
             self.faillog = None;
+            self.journal_win = None;
             self.leave_setting_win();
         }
         self.before_command(Some(action));
@@ -241,6 +242,7 @@ impl App {
             Action::Recipes => self.toggle_recipes(),
             Action::Wiki => self.toggle_wiki(),
             Action::FailureLog => self.toggle_faillog(),
+            Action::Journal => self.toggle_journal(),
             Action::Settings => self.toggle_settings(),
             Action::Plugins => self.toggle_plugins(),
             Action::Readme => self.open_bundled_readme(),

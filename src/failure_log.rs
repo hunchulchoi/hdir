@@ -9,19 +9,25 @@
 //! Damaged lines are passed over and stay until the file is cut back or
 //! cleared.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{LocalTime, civil_to_unix};
 use crate::fail_box::Failure;
-use crate::file_lock::FileLock;
+#[cfg(all(test, unix))]
+use crate::record_file::may_write_below;
+use crate::record_file::{self, Counted, Message, Rules, wait_for};
+pub use crate::record_file::{Snapshot, folder, may_record};
 
 /// Entries kept, about.
 pub const MAX_ENTRIES: usize = 500;
@@ -40,6 +46,7 @@ const TRIM_TO: usize = 1024 * 1024;
 /// The most that is read of the file, its end.
 const MAX_READ: u64 = 4 * 1024 * 1024;
 const FILE: &str = "failures.jsonl";
+const LOCK: &str = "failures.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Entries waiting to be written.
 const QUEUE: usize = 128;
@@ -63,11 +70,6 @@ pub struct Entry {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
-}
-
-/// The folder of the record, in the config folder.
-pub fn folder(config_dir: &Path) -> PathBuf {
-    config_dir.join("log")
 }
 
 pub fn file(config_dir: &Path) -> PathBuf {
@@ -524,114 +526,9 @@ pub fn parse(text: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// The end of `file`, at most [`MAX_READ`] of it, from the start of a line.
-fn tail(file: &mut File) -> io::Result<Vec<u8>> {
-    let len = file.metadata()?.len();
-    tail_to(file, len)
-}
-
-/// [`tail`] of the first `len` bytes.
-fn tail_to(file: &mut File, len: u64) -> io::Result<Vec<u8>> {
-    let from = len.saturating_sub(MAX_READ);
-    file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.take(len - from).read_to_end(&mut bytes)?;
-    let skip = match bytes.iter().position(|&b| b == b'\n') {
-        Some(at) if from > 0 => at + 1,
-        _ if from > 0 => bytes.len(),
-        _ => 0,
-    };
-    bytes.drain(..skip);
-    Ok(bytes)
-}
-
-/// The lines of `bytes`, each with its line break: they are written back as
-/// they are, text or not.
-fn byte_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
-    bytes.split_inclusive(|&b| b == b'\n')
-}
-
 /// The entry on `line`, if it holds one.
 fn entry_on(line: &[u8]) -> Option<Entry> {
     parse_line(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']))
-}
-
-/// The folder of the record, when it is a folder of its own: not a link.
-fn own_folder(config_dir: &Path) -> io::Result<PathBuf> {
-    let base = crate::config::real_dir(config_dir).map_err(io::Error::other)?;
-    let dir = folder(&base);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if !m.is_dir() => Err(io::Error::other("not a folder")),
-        _ => Ok(dir),
-    }
-}
-
-/// [`own_folder`] to change what is in it.
-fn folder_to_write(config_dir: &Path) -> io::Result<PathBuf> {
-    let dir = own_folder(config_dir)?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    #[cfg(unix)]
-    may_write_below(&dir, unsafe { libc::geteuid() }, |folder| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(folder).map(|m| (m.uid(), m.mode()))
-    })?;
-    Ok(dir)
-}
-
-/// How much of the file a look took in, and how to tell that it is still the
-/// same file.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Snapshot {
-    /// Bytes up to the end of the last whole line.
-    len: u64,
-    head: u64,
-    tail: u64,
-    /// The inode (unix): a rewrite makes a new one.
-    id: u64,
-}
-
-/// The bytes a look at the beginning and the end compares.
-const PRINT: u64 = 64 * 1024;
-
-fn hash_at(file: &mut File, from: u64, len: u64) -> io::Result<u64> {
-    use std::hash::{DefaultHasher, Hasher};
-    file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.take(len).read_to_end(&mut bytes)?;
-    let mut h = DefaultHasher::new();
-    h.write(&bytes);
-    Ok(h.finish())
-}
-
-/// The first `len` bytes of `file`.
-fn print_of(file: &mut File, len: u64) -> io::Result<Snapshot> {
-    #[cfg(unix)]
-    let id = std::os::unix::fs::MetadataExt::ino(&file.metadata()?);
-    // Windows has no inode here: a file rewritten by another hdir is only
-    // told by its length and its two ends.
-    #[cfg(not(unix))]
-    let id = 0;
-    let part = len.min(PRINT);
-    Ok(Snapshot {
-        len,
-        head: hash_at(file, 0, part)?,
-        tail: hash_at(file, len - part, part)?,
-        id,
-    })
-}
-
-fn snapshot(file: &mut File, len: u64) -> io::Result<Snapshot> {
-    let from = len.saturating_sub(PRINT);
-    file.seek(SeekFrom::Start(from))?;
-    let mut end = Vec::new();
-    file.take(len - from).read_to_end(&mut end)?;
-    let whole = match end.iter().rposition(|&b| b == b'\n') {
-        Some(at) => from + at as u64 + 1,
-        // one unfinished line, or one longer than this looks
-        None if from == 0 => 0,
-        None => len,
-    };
-    print_of(file, whole)
 }
 
 /// The record as it could be read.
@@ -656,20 +553,7 @@ pub fn read(config_dir: &Path) -> Vec<Entry> {
 
 /// [`read`] with what was wrong with the file. Blocking.
 pub fn read_report(config_dir: &Path) -> Report {
-    let read = own_folder(config_dir)
-        .and_then(|dir| crate::platform::open_source(&dir.join(FILE)))
-        .and_then(|f| {
-            let mut f = f.ok_or_else(|| io::Error::other("a link"))?;
-            if !f.metadata()?.is_file() {
-                return Err(io::Error::other("not a file"));
-            }
-            // (first: what is written meanwhile must not count as seen)
-            let len = f.metadata()?.len();
-            let seen = snapshot(&mut f, len)?;
-            let bytes = tail_to(&mut f, len)?;
-            Ok((seen, String::from_utf8_lossy(&bytes).into_owned()))
-        });
-    match read {
+    match record_file::read_text(config_dir, FILE, MAX_READ) {
         Ok((seen, text)) => {
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
             let total = lines.iter().filter(|l| parse_line(l).is_some()).count();
@@ -689,49 +573,10 @@ pub fn read_report(config_dir: &Path) -> Report {
     }
 }
 
-/// Change the record with other hdir held off: `change` gives the new text,
-/// or `None` to leave the file as it is. The file is never deleted (Windows
-/// keeps a deleted file that someone has open in the way). Blocking.
-fn rewrite(
-    config_dir: &Path,
-    change: impl FnOnce(&mut File) -> io::Result<Option<Vec<u8>>>,
-) -> io::Result<bool> {
-    let dir = folder_to_write(config_dir)?;
-    if !dir.is_dir() {
-        return Ok(false);
-    }
-    let _lock = lock(&dir, LOCK_WAIT)?;
-    let path = dir.join(FILE);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    }
-    let mut file = open_own(&path, OpenOptions::new().read(true).write(true))?;
-    let text = change(&mut file)?;
-    drop(file);
-    let Some(text) = text else {
-        return Ok(false);
-    };
-    crate::config::write_atomic_bytes(&path, &text).map_err(io::Error::other)?;
-    Ok(true)
-}
-
 /// Take one entry out; `false`: it was not there. Blocking.
 pub fn remove(config_dir: &Path, entry: &Entry) -> io::Result<bool> {
-    rewrite(config_dir, |file| {
-        // the whole file: what is not read for the list stays too
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let mut lines: Vec<&[u8]> = byte_lines(&bytes).collect();
-        let Some(at) = lines
-            .iter()
-            .rposition(|l| entry_on(l).as_ref() == Some(entry))
-        else {
-            return Ok(None);
-        };
-        lines.remove(at);
-        Ok(Some(lines.concat()))
+    record_file::remove_line(config_dir, FILE, LOCK, |l| {
+        entry_on(l).as_ref() == Some(entry)
     })
 }
 
@@ -739,171 +584,30 @@ pub fn remove(config_dir: &Path, entry: &Entry) -> io::Result<bool> {
 /// stays. `false`: the file was rewritten in between, so nothing is taken.
 /// Blocking.
 pub fn clear_seen(config_dir: &Path, seen: &Snapshot) -> io::Result<bool> {
-    let mut other = false;
-    rewrite(config_dir, |file| {
-        if file.metadata()?.len() < seen.len || print_of(file, seen.len)? != *seen {
-            other = true;
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(seen.len))?;
-        let mut rest = Vec::new();
-        file.read_to_end(&mut rest)?;
-        // what a crash left (nobody is writing: the lock is held)
-        if !rest.contains(&b'\n') && entry_on(&rest).is_none() {
-            rest.clear();
-        }
-        Ok(Some(rest))
-    })?;
-    Ok(!other)
-}
-
-/// Open a plain file of this user's alone, made if it is not there; a link
-/// is not followed.
-fn open_own(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.create(true).open(path)?;
-    let meta = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("a link"));
-        }
-    }
-    if !meta.is_file() {
-        return Err(io::Error::other("not a file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    Ok(file)
+    let whole = |l: &[u8]| entry_on(l).is_some();
+    record_file::clear_seen(config_dir, FILE, LOCK, seen, whole, |_| false)
 }
 
 /// Held while the file is changed; let go when it is dropped.
-fn lock(dir: &Path, wait: Duration) -> io::Result<FileLock> {
-    let file = FileLock::new(open_own(
-        &dir.join("failures.lock"),
-        OpenOptions::new().read(true).write(true),
-    )?);
-    let begun = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) if begun.elapsed() >= wait => {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
-        }
-    }
+#[cfg(all(test, unix))]
+fn lock(dir: &Path, wait: Duration) -> io::Result<crate::file_lock::FileLock> {
+    record_file::lock(dir, LOCK, wait)
 }
 
-/// Whether hdir of user `euid` writes the record, given the owner and mode
-/// of its folder and every folder above. Root (`sudo hdir` with the user's
-/// home) only does where nobody else can swap a folder for a link: all are
-/// root's, and others may not write there unless the folder is sticky. (The
-/// user could not append to what root left in theirs, either.)
-pub fn may_record(euid: u32, folders: impl IntoIterator<Item = (u32, u32)>) -> bool {
-    euid != 0
-        || folders
-            .into_iter()
-            .all(|(owner, mode)| owner == 0 && (mode & 0o022 == 0 || mode & 0o1000 != 0))
-}
-
-/// [`may_record`] for `config_dir`, as `stat` tells its folders' owner and
-/// mode.
-#[cfg(unix)]
-fn may_write_below(
-    config_dir: &Path,
-    euid: u32,
-    stat: impl Fn(&Path) -> io::Result<(u32, u32)>,
-) -> io::Result<()> {
-    let mut folders = Vec::new();
-    for folder in std::path::absolute(config_dir)?.ancestors() {
-        match stat(folder) {
-            Ok(f) => folders.push(f),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    if !may_record(euid, folders) {
-        return Err(io::Error::other("a folder others can write in"));
-    }
-    Ok(())
-}
-
-/// The folder, made for this user alone.
-fn make_folder(config_dir: &Path) -> io::Result<PathBuf> {
-    let dir = folder_to_write(config_dir)?;
-    crate::config::make_cache_dir(&dir).map_err(io::Error::other)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&dir)?;
-        if opened.metadata()?.permissions().mode() & 0o777 != 0o700 {
-            opened.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(dir)
+/// The end of the first `len` bytes of `file`.
+#[cfg(test)]
+fn tail_to(file: &mut std::fs::File, len: u64) -> io::Result<Vec<u8>> {
+    record_file::tail_to(file, len, MAX_READ)
 }
 
 /// The newest lines of `bytes` that are kept when it is cut back.
 fn trimmed(bytes: &[u8]) -> Vec<u8> {
-    let mut size = 0;
-    let mut kept: Vec<&[u8]> = byte_lines(bytes)
-        .rev()
-        .filter(|l| entry_on(l).is_some())
-        .take(MAX_ENTRIES)
-        .take_while(|l| {
-            size += l.len() + usize::from(!l.ends_with(b"\n"));
-            size <= TRIM_TO
-        })
-        .collect();
-    kept.reverse();
-    let mut out = Vec::new();
-    for line in kept {
-        out.extend_from_slice(line);
-        if !line.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-    }
-    out
+    record_file::newest(bytes, |l| entry_on(l).is_some(), MAX_ENTRIES, TRIM_TO)
 }
 
 /// Add `entry`, with other hdir doing the same. Blocking.
 pub fn append(config_dir: &Path, entry: &Entry) -> io::Result<()> {
     append_with(config_dir, entry, LOCK_WAIT, &mut Counted::default())
-}
-
-/// The lines the file had at the size it was left with: while the size is
-/// that, nobody else wrote and they need not be counted.
-#[derive(Default)]
-struct Counted {
-    size: u64,
-    lines: usize,
-    /// Times the file was read to count.
-    #[cfg(test)]
-    reads: usize,
 }
 
 fn append_with(
@@ -912,45 +616,16 @@ fn append_with(
     wait: Duration,
     counted: &mut Counted,
 ) -> io::Result<()> {
-    let dir = make_folder(config_dir)?;
-    let _lock = lock(&dir, wait)?;
-    let path = dir.join(FILE);
-    let mut file = open_own(&path, OpenOptions::new().read(true).append(true))?;
-    let before = file.metadata()?.len();
-    let mut text = line(entry);
-    // a line cut off by a crash must not take this one with it
-    if before > 0 {
-        let mut last = [0];
-        file.seek(SeekFrom::End(-1))?;
-        file.read_exact(&mut last)?;
-        if last != *b"\n" {
-            text.insert(0, '\n');
-        }
-    }
-    file.write_all(text.as_bytes())?;
-    let size = file.metadata()?.len();
-    let mut lines = if before == 0 {
-        1
-    } else if before == counted.size {
-        counted.lines + 1
-    } else {
-        #[cfg(test)]
-        {
-            counted.reads += 1;
-        }
-        // what a crash in the middle of a cut left
-        crate::restore::sweep_folder(&dir, FILE, SystemTime::now());
-        byte_lines(&tail(&mut file)?).count()
+    let rules = Rules {
+        file: FILE,
+        lock: LOCK,
+        max_lines: MAX_ENTRIES + SLACK,
+        max_size: TRIM_AT,
+        max_read: MAX_READ,
+        stale: &|_| false,
+        trim: &|bytes| trimmed(bytes),
     };
-    let mut left = size;
-    if size > TRIM_AT || lines > MAX_ENTRIES + SLACK {
-        let kept = trimmed(&tail(&mut file)?);
-        drop(file);
-        crate::config::write_atomic_bytes(&path, &kept).map_err(io::Error::other)?;
-        (left, lines) = (kept.len() as u64, byte_lines(&kept).count());
-    }
-    (counted.size, counted.lines) = (left, lines);
-    Ok(())
+    record_file::append(config_dir, &rules, &line(entry), wait, counted)
 }
 
 /// A failure on its way to the writing thread.
@@ -995,30 +670,26 @@ impl Writer {
         &self,
         mut append: impl FnMut(&Path, &Entry) + Send + 'static,
     ) -> Option<SyncSender<Job>> {
-        let (send, receive) = mpsc::sync_channel::<Job>(QUEUE);
-        let pending = Arc::clone(&self.pending);
-        let dropped = Arc::clone(&self.dropped);
-        std::thread::Builder::new()
-            .name("hdir-failure-log".into())
-            .spawn(move || {
-                let mut next = receive.recv().ok();
-                while let Some((dir, failure, program, at)) = next {
+        // the last entry's folder and program, for what did not fit
+        let mut last = None;
+        record_file::worker(
+            "hdir-failure-log",
+            QUEUE,
+            &self.pending,
+            &self.dropped,
+            move |message: Message<Job>| match message {
+                Message::Job((dir, failure, program, at)) => {
                     let entry = entry(&failure, program, at);
                     append(&dir, &entry);
-                    next = receive.try_recv().ok();
-                    // there is room again: say what did not fit
-                    if next.is_none() {
-                        let n = dropped.swap(0, Ordering::SeqCst);
-                        if n > 0 {
-                            append(&dir, &left_out(n, &entry.program));
-                        }
-                    }
-                    pending.fetch_sub(1, Ordering::SeqCst);
-                    next = next.or_else(|| receive.recv().ok());
+                    last = Some((dir, entry.program));
                 }
-            })
-            .ok()?;
-        Some(send)
+                Message::Dropped(n) => {
+                    if let Some((dir, program)) = &last {
+                        append(dir, &left_out(n, program));
+                    }
+                }
+            },
+        )
     }
 
     /// Send `failure` to be written; a failure to write says nothing.
@@ -1033,12 +704,7 @@ impl Writer {
             self.program,
             now(),
         );
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        // (a full queue: the folder does not answer, this one is only counted)
-        if send.try_send(job).is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-            self.pending.fetch_sub(1, Ordering::SeqCst);
-        }
+        record_file::send(send, job, &self.pending, &self.dropped);
     }
 
     /// Wait (at most `max`) for what was sent; `false`: not all of it.
@@ -1053,17 +719,6 @@ impl Writer {
             wait_for(&pending, max);
         }
     }
-}
-
-fn wait_for(pending: &AtomicUsize, max: Duration) -> bool {
-    let begun = Instant::now();
-    while pending.load(Ordering::SeqCst) > 0 {
-        if begun.elapsed() >= max {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    true
 }
 
 #[cfg(test)]

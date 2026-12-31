@@ -39,6 +39,8 @@ impl App {
             Some(Kind::DiskUsage)
         } else if self.faillog.is_some() {
             Some(Kind::FailureLog)
+        } else if self.journal_win.is_some() {
+            Some(Kind::Journal)
         } else if self.setting_win.is_some() {
             Some(Kind::Settings)
         } else if self.monitor.is_some() {
@@ -126,7 +128,7 @@ impl App {
         let (of, dir) = &self.tool_at;
         let within = |top: &Path| cwd.starts_with(top);
         match kind {
-            Kind::FailureLog | Kind::Settings | Kind::Recipes => true,
+            Kind::FailureLog | Kind::Journal | Kind::Settings | Kind::Recipes => true,
             Kind::DiskUsage => host == *of && within(dir),
             Kind::Env => host == *of && cwd == *dir,
             Kind::Git => {
@@ -159,6 +161,7 @@ impl App {
             Kind::Wiki => self.close_wiki(),
             Kind::Git => self.git = None,
             Kind::FailureLog => self.faillog = None,
+            Kind::Journal => self.journal_win = None,
             Kind::Settings => self.leave_setting_win(),
             Kind::Plugin => self.plugin = None,
             Kind::Recipes => self.recipes = None,
@@ -371,6 +374,7 @@ impl App {
             Kind::Wiki => self.wiki_win.as_mut().map(|p| &mut p.full),
             Kind::Git => self.git.as_mut().map(|p| &mut p.full),
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
+            Kind::Journal => self.journal_win.as_mut().map(|p| &mut p.full),
             Kind::Settings => self.setting_win.as_mut().map(|p| &mut p.full),
             Kind::Plugin => self.plugin.as_mut().map(|p| &mut p.full),
             Kind::Recipes => self.recipes.as_mut().map(|p| &mut p.full),
@@ -391,6 +395,7 @@ impl App {
             Kind::Wiki => self.wiki_win.as_ref().is_some_and(|p| p.full),
             Kind::Git => self.git.as_ref().is_some_and(|p| p.full),
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
+            Kind::Journal => self.journal_win.as_ref().is_some_and(|p| p.full),
             Kind::Settings => self.setting_win.as_ref().is_some_and(|p| p.full),
             Kind::Plugin => self.plugin.as_ref().is_some_and(|p| p.full),
             Kind::Recipes => self.recipes.as_ref().is_some_and(|p| p.full),
@@ -510,6 +515,7 @@ impl App {
                             Kind::DiskUsage
                                 | Kind::Monitor
                                 | Kind::FailureLog
+                                | Kind::Journal
                                 | Kind::Settings
                                 | Kind::Recipes
                         )
@@ -658,6 +664,7 @@ impl App {
             Kind::Wiki => self.handle_wiki_key(key),
             Kind::Git => self.handle_git_key(key),
             Kind::FailureLog => self.handle_faillog_key(key),
+            Kind::Journal => self.handle_journal_key(key),
             Kind::Settings => self.handle_setting_key(key),
             Kind::Plugin => self.handle_plugin_key(key),
             Kind::Recipes => self.handle_recipes_key(key),
@@ -711,6 +718,10 @@ impl App {
                 .map_or_else(String::new, |p| p.hint(width, menu)),
             Kind::FailureLog => {
                 crate::fail_view::hint(width, self.faillog.as_ref().is_some_and(|p| p.inside()))
+            }
+            Kind::Journal => {
+                let inside = self.journal_win.as_ref().is_some_and(|p| p.inside());
+                crate::journal_view::hint(width, inside)
             }
             Kind::Plugin => self
                 .plugin
@@ -808,6 +819,10 @@ impl App {
             self.draw_faillog(frame, area, hint);
             return;
         }
+        if kind == Kind::Journal {
+            self.draw_journal(frame, area, hint);
+            return;
+        }
         if kind == Kind::Settings {
             self.draw_setting_win(frame, area, hint);
             return;
@@ -884,7 +899,7 @@ impl App {
                 }
             }
             Kind::Recipes => self.draw_recipes(frame, area, hint),
-            Kind::FailureLog | Kind::Settings => {}
+            Kind::FailureLog | Kind::Journal | Kind::Settings => {}
         }
     }
 

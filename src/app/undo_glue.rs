@@ -36,9 +36,11 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let Some(op) = self.undo.pop() else {
+        let Some((op, id)) = self.undo.pop_with_id() else {
             return;
         };
+        // (an undo to be tried again keeps it)
+        self.undone_id = id;
         // saying that nothing brings a permanent delete back is no failure
         self.undo_refused = matches!(op, UndoOp::PermanentDelete { .. });
         self.undone_rename = match &op {

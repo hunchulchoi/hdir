@@ -3689,7 +3689,11 @@ fn item<'a>(
                 }
             }
             match ctl.on_conflict(&dest) {
-                ConflictAction::Overwrite => overwrite = true,
+                ConflictAction::Overwrite => {
+                    overwrite = true;
+                    // (a folder is never overwritten or merged here)
+                    r.tops.replaced.push(src.clone());
+                }
                 ConflictAction::Skip => return Step::Skipped(None),
                 ConflictAction::Cancel => return Step::Stop(OpOutcome::Cancelled),
             }
@@ -4796,11 +4800,21 @@ fn try_rsync_with_bin(
             ctl.on_line(Mark::Failed, s);
         }
     }
-    match outcome {
+    // Of an item rsync named and did not get through, some may have arrived.
+    let cut = matches!(outcome, RunOutcome::Partial { .. } | RunOutcome::Cancelled);
+    let partly: Vec<PathBuf> = spec
+        .names
+        .iter()
+        .zip(&sources)
+        .filter(|(n, _)| cut && !completed.contains(*n) && seen.tops.contains(n))
+        .map(|(_, s)| s.clone())
+        .collect();
+    let report = match outcome {
         RunOutcome::Done { .. } => Some(OpReport {
             outcome: OpOutcome::Done,
             unfinished: Vec::new(),
             denied: None,
+            tops: Default::default(),
             moved: Vec::new(),
             marks: Default::default(),
             overwritten: 0,
@@ -4817,6 +4831,7 @@ fn try_rsync_with_bin(
             outcome: OpOutcome::Done,
             unfinished: Vec::new(),
             denied: None,
+            tops: Default::default(),
             moved: Vec::new(),
             marks: Default::default(),
             overwritten: 0,
@@ -4833,6 +4848,7 @@ fn try_rsync_with_bin(
             outcome: OpOutcome::Done,
             unfinished: Vec::new(),
             denied: None,
+            tops: Default::default(),
             moved: Vec::new(),
             marks: Default::default(),
             overwritten: 0,
@@ -4849,6 +4865,7 @@ fn try_rsync_with_bin(
             outcome: OpOutcome::Cancelled,
             unfinished: Vec::new(),
             denied: None,
+            tops: Default::default(),
             moved: Vec::new(),
             marks: Default::default(),
             overwritten: 0,
@@ -4876,7 +4893,11 @@ fn try_rsync_with_bin(
             )))
         }
         RunOutcome::Failed { message, .. } => Some(OpReport::failed(message)),
-    }
+    };
+    report.map(|mut r| {
+        r.tops.partly = partly;
+        r
+    })
 }
 
 // ---- received files and the disk ----
@@ -5474,6 +5495,7 @@ fn delete_sent(
             // told in one line at the end
             server.kept += 1;
             r.partial += 1;
+            r.tops.partly.push(src.clone());
             ctl.on_line(Mark::Failed, &src);
             continue;
         } else if w.replaced {
@@ -5561,6 +5583,7 @@ fn tally(src: PathBuf, step: Step, ctl: &mut dyn TransferCtl, r: &mut OpReport) 
         Step::Partial(w) => {
             ctl.on_line(Mark::Failed, &src);
             r.partial += 1;
+            r.tops.partly.push(src);
             r.warnings.push(w);
         }
         Step::Stop(o) => {
@@ -16064,6 +16087,28 @@ mod rsync_transfer_tests {
         .unwrap();
         assert!(rep.done_sources.is_empty());
         assert_eq!((rep.copied, rep.partial), (0, 2));
+    }
+
+    #[test]
+    fn what_rsync_named_and_did_not_finish_is_told_as_partly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let rep = download(
+            tmp.path(),
+            &dst,
+            &["a.txt", "dir", "never"],
+            "touch \"$d/a.txt\"; mkdir \"$d/dir\"; echo a.txt; echo dir/; echo dir/x; exit 23",
+            |line| match line.contains("find .") {
+                true => said(255, ""),
+                false => said(0, "1:2"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rep.tops.partly,
+            [PathBuf::from("/srv/a.txt"), PathBuf::from("/srv/dir")]
+        );
     }
 
     #[test]

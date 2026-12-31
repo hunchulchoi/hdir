@@ -52,6 +52,25 @@ pub(super) fn one_line(said: &str) -> String {
     crate::compare_view::sanitize(&line)
 }
 
+/// Where `name` of the folder `dir` is now; blocking.
+fn recorded_landing(dir: PathBuf, name: OsString) -> Result<Landing, String> {
+    if std::fs::symlink_metadata(dir.join(&name)).is_ok() {
+        return crate::goto::landing(crate::cmdline::Reached::Entry { dir, name });
+    }
+    if !dir.is_dir() {
+        return Err(crate::tr!(
+            "폴더가 없음: {}",
+            "The folder is gone: {}",
+            crate::platform::shown(&dir)
+        ));
+    }
+    Ok(Landing::Missing {
+        dir,
+        name,
+        err: String::new(),
+    })
+}
+
 impl App {
     pub(super) fn spot(&self, idx: usize) -> Spot {
         let p = &self.panels[idx];
@@ -488,6 +507,18 @@ impl App {
         }
     }
 
+    /// Go to the folder `dir` with the cursor on `name`, looked up on a
+    /// worker (the journal's `o`).
+    pub(super) fn go_to_recorded(&mut self, dir: PathBuf, name: OsString) {
+        let kind = BgKind::LocalGoto {
+            panel: self.active,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || {
+            BgResult::LocalGoto(recorded_landing(dir, name))
+        });
+    }
+
     /// The worker found where the typed path is: go there.
     pub(super) fn finish_local_goto(
         &mut self,
@@ -598,6 +629,37 @@ impl App {
             BgResult::RemoteCd(remote_ops::resolve_goto_any(
                 &sess, &cwd, &forms, missing_ok,
             ))
+        });
+    }
+
+    /// Show the folder `dir` of the server with the cursor on `name`, without
+    /// asking the server about them first: a name that is no text can not be
+    /// put into what is asked.
+    pub(super) fn goto_remote_entry(
+        &mut self,
+        session: Arc<RemoteSession>,
+        dir: PathBuf,
+        name: OsString,
+    ) {
+        if !session.is_alive() {
+            self.status = Some(disconnected_msg().into());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(busy_note().into());
+            return;
+        }
+        let kind = BgKind::RemoteCd {
+            panel: self.active,
+            session,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || {
+            BgResult::RemoteCd(Ok(remote_ops::Goto {
+                dir,
+                focus: Some(name),
+                missing: false,
+            }))
         });
     }
 

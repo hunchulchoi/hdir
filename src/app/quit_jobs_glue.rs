@@ -313,13 +313,16 @@ impl App {
                 };
                 let _ = writeln!(err, "hdir: {why}");
                 self.record_quit_running(id, &why);
+                self.journal_job_unheard(id);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut clean = true;
+        let copied = (job.view.files_total, job.view.bytes_total);
         for ev in job.handle.try_events() {
             if let JobEvent::Finished { report } = ev {
+                self.journal_job_end(id, &report, copied, false);
                 let (lines, ok) = quit_report(&report, kind);
                 clean &= ok;
                 for l in lines {
@@ -740,6 +743,13 @@ impl App {
                 return true;
             }
             if std::time::Instant::now() >= end {
+                let why = journal_glue::hdir_ended();
+                if self.remote_deleting() {
+                    self.journal_delete_unheard(why);
+                }
+                if let Some(id) = self.task_job.filter(|_| self.task.is_some()) {
+                    self.journal_trash_unheard(id, why);
+                }
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));

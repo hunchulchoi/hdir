@@ -182,6 +182,7 @@ impl App {
             || self.git_typing()
             || self.env.as_ref().is_some_and(EnvPane::typing)
             || self.faillog.as_ref().is_some_and(|p| p.typing())
+            || self.journal_win.as_ref().is_some_and(|p| p.typing())
             || self.setting_win.as_ref().is_some_and(|p| p.typing())
             || self.plugin.as_ref().is_some_and(|p| p.typing())
             || (self.packages_takes_keys()

@@ -4393,3 +4393,316 @@ fn exit_cwd_ignores_remote_panels() {
     assert_eq!(app.exit_cwd(), Some(local.as_path()));
     assert!(app.preview_target().is_none());
 }
+
+// ---- HDIR-568: what is done on a server is recorded ----
+
+/// The journal of a config folder given to `app`, the newest first.
+fn journal_of(app: &mut App, cfg: &TempDir) -> Vec<crate::journal::Entry> {
+    wait_idle(app);
+    wait_remote(app);
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    crate::journal::read_report(cfg.path(), 30, now).entries
+}
+
+#[test]
+fn journal_records_new_folder_new_file_rename_and_delete_on_a_server() {
+    use crate::journal::Op;
+    let (_t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    press(&mut app, KeyCode::F(7));
+    type_str(&mut app, "새 it's");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    app.panel_action(Action::NewFile);
+    type_str(&mut app, "new file");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    rename_to(&mut app, "b.txt");
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    perm_delete::use_fake_time(&mut app);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Char('y'));
+    perm_delete::later(crate::dialog::SETTLE_MS);
+    press(&mut app, KeyCode::Enter);
+    let got = journal_of(&mut app, &cfg);
+    let ops: Vec<Op> = got.iter().map(|g| g.op).collect();
+    assert_eq!(ops, [Op::Delete, Op::Rename, Op::NewFile, Op::Mkdir]);
+    for entry in &got {
+        let place = entry.src.as_ref().or(entry.dst.as_ref()).unwrap();
+        assert_eq!(
+            (place.kind.as_str(), place.host.as_deref()),
+            ("remote", Some("prod"))
+        );
+        assert_eq!(place.dir.shown(), "/srv/data");
+    }
+    assert_eq!(got[0].items[0].name.shown(), "a.txt");
+    assert_eq!(got[1].items[0].to.as_ref().unwrap().shown(), "b.txt");
+    assert_eq!(got[3].items[0].name.shown(), "새 it's");
+}
+
+#[test]
+fn journal_records_an_upload_with_where_it_went() {
+    use crate::job::JobKind;
+    let (t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    let spec = crate::transfer::TransferSpec {
+        kind: JobKind::Move,
+        src: crate::transfer::Side::Local,
+        src_dir: t.path().to_path_buf(),
+        names: vec!["f.txt".into(), "adir".into()],
+        dst: crate::transfer::Side::Remote(session),
+        dest_dir: "/srv/data".into(),
+        trash: Arc::new(FakeTrash::new()),
+        rsync: Default::default(),
+    };
+    let expect = Vec::new();
+    app.journal_job = App::journal_plan(7, &What::Transfer { spec, expect });
+    let mut report = crate::fs_ops::OpReport::failed("boom");
+    report.done_sources = vec![t.path().join("f.txt")];
+    assert!(app.journal_job_end(7, &report, (0, 0), true).is_some());
+    assert!(
+        app.journal_job_end(7, &report, (0, 0), true).is_none(),
+        "once"
+    );
+    let got = journal_of(&mut app, &cfg);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].op, crate::journal::Op::Move);
+    let dst = got[0].dst.as_ref().unwrap();
+    assert_eq!(
+        (dst.host.as_deref(), dst.dir.shown().as_str()),
+        (Some("prod"), "/srv/data")
+    );
+    let ok: Vec<bool> = got[0].items.iter().map(|i| i.ok()).collect();
+    assert_eq!(ok, [true, false]);
+    assert_eq!(got[0].items[1].reason.as_deref(), Some("boom"));
+    assert!(got[0].items[0].ino.is_none(), "not looked at: it is there");
+}
+
+#[test]
+fn journal_records_an_f5_upload_and_o_goes_to_the_panel_of_that_server() {
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    remote_has(&f, &[]);
+    connect_prod(&mut app);
+    press(&mut app, KeyCode::Tab);
+    cursor_to(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    wait_job(&mut app);
+    let got = journal_of(&mut app, &cfg);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert_eq!(got[0].op, crate::journal::Op::Copy);
+    assert_eq!(got[0].items[0].name.shown(), "f.txt");
+    assert!(got[0].items[0].ok());
+    let (src, dst) = (got[0].src.as_ref().unwrap(), got[0].dst.as_ref().unwrap());
+    assert_eq!((src.kind.as_str(), dst.kind.as_str()), ("local", "remote"));
+    assert_eq!(dst.host.as_deref(), Some("prod"));
+    assert_eq!(dst.dir.shown(), "/srv/data");
+
+    assert_eq!(app.active, 0);
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    assert!(app.journal_win.is_none(), "{:?}", app.status);
+    assert_eq!(app.active, 1, "the panel that is on prod");
+    assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+}
+
+#[test]
+fn journal_o_on_a_server_that_no_panel_has_says_where_it_is() {
+    use crate::journal;
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(Some("다른 서버"), Path::new("/srv")));
+    record.items.push(journal::Item::new("a b.txt", None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    let before = cmds(&f).len();
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.journal_win.is_some());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("다른 서버"), "{said}");
+    assert_eq!(cmds(&f).len(), before, "nothing is sent");
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_o_on_a_server_keeps_a_name_that_is_no_text() {
+    use crate::journal;
+    use std::os::unix::ffi::OsStrExt;
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let raw = std::ffi::OsStr::from_bytes(b"a\xff");
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(Some("prod"), Path::new("/srv/data")));
+    record.items.push(journal::Item::new(raw, None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    let sent = all_cmds(&f).join("\n");
+    assert!(!sent.contains('\u{fffd}'), "{sent}");
+    assert_eq!(app.active_panel().cwd, PathBuf::from("/srv/data"));
+}
+
+#[test]
+fn journal_o_on_a_local_record_from_a_server_panel_says_so() {
+    use crate::journal;
+    let (t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(None, t.path()));
+    record.items.push(journal::Item::new("f.txt", None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    assert!(app.panels[app.active].location.is_remote());
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    let before = cmds(&f).len();
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.journal_win.is_some());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("이 컴퓨터의 항목"), "{said}");
+    assert_eq!(cmds(&f).len(), before);
+}
+
+#[test]
+fn journal_a_delete_that_failed_on_a_server_may_be_partly_done() {
+    let deleted = |code: Option<i32>, says: &'static str| {
+        let (_t, mut app, f) = env();
+        let cfg = tempfile::tempdir().unwrap();
+        app.config_dir = Some(cfg.path().to_path_buf());
+        script(&f, move |a| {
+            let c = crate::testutil::remote_cmd(a)?;
+            c.contains("rm -rf --").then(|| CmdOutput {
+                code,
+                stdout: Vec::new(),
+                stderr: says.as_bytes().to_vec(),
+            })
+        });
+        connect_prod(&mut app);
+        for name in ["a.txt", "한글 b.txt"] {
+            cursor_to(&mut app, name);
+            press(&mut app, KeyCode::Char(' '));
+        }
+        press(&mut app, KeyCode::F(8));
+        answer_delete(&mut app);
+        wait_idle(&mut app);
+        journal_of(&mut app, &cfg)
+    };
+    let denied = "rm: cannot remove 'x': Permission denied";
+    // (one that takes too long: only the `ssh` here is ended, the server may
+    // go on deleting)
+    let late = crate::session::timeout_msg();
+    for (code, says, reason) in [
+        (Some(1), denied, denied),
+        (None, late, late),
+        (Some(255), "", crate::session::disconnected_msg()),
+    ] {
+        let got = deleted(code, says);
+        assert_eq!(got.len(), 1, "{code:?} {got:?}");
+        assert_eq!(got[0].items.len(), 2);
+        for item in &got[0].items {
+            assert_eq!(item.result, crate::journal::PARTIAL, "{item:?}");
+            let why = item.reason.as_deref().unwrap_or_default();
+            assert!(why.contains(reason), "{why}");
+        }
+    }
+    // refused before anything went
+    for code in [
+        crate::remote::DELETE_PROTECTED,
+        crate::remote::DELETE_NO_HOME,
+        crate::remote::DELETE_NO_CWD,
+    ] {
+        assert_eq!(deleted(Some(code), ""), [], "{code}");
+    }
+}
+
+#[test]
+fn journal_o_on_a_folder_of_a_server_puts_the_cursor_on_it() {
+    use crate::journal;
+    let (_t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let mut record = journal::Entry::new(journal::Op::Mkdir);
+    record.dst = Some(journal::Place::new(Some("prod"), Path::new("/srv/data")));
+    record.items.push(journal::Item::new("sub", None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    let panel = app.active_panel();
+    assert_eq!(panel.cwd, PathBuf::from("/srv/data"));
+    assert_eq!(panel.current().map(|e| e.name.as_str()), Some("sub"));
+}
+
+#[test]
+fn journal_a_delete_on_a_server_still_running_as_hdir_ends_is_recorded() {
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    script(&f, move |a| {
+        let c = crate::testutil::remote_cmd(a)?;
+        c.contains("rm -rf --").then(|| {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(600));
+            out(0, "")
+        })
+    });
+    connect_prod(&mut app);
+    for name in ["a.txt", "한글 b.txt"] {
+        cursor_to(&mut app, name);
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    app.terminate();
+    app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    let got = crate::journal::read_report(cfg.path(), 30, now).entries;
+    drop(release);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let results: Vec<_> = got[0].items.iter().map(|i| i.result.as_str()).collect();
+    assert_eq!(results, [crate::journal::PARTIAL; 2]);
+}

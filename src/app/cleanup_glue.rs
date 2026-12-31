@@ -69,6 +69,7 @@ impl CleanupJob {
         self,
         trash: &dyn TrashBackend,
         blockers: &tasks::Blockers,
+        look: Option<&journal_glue::Trashed>,
     ) -> trash::TrackedDelete {
         let paths: Vec<PathBuf> = self.items.iter().map(|c| c.path.clone()).collect();
         // links and `..` are resolved here, off the UI thread
@@ -98,6 +99,9 @@ impl CleanupJob {
                     Some(why) => left.push(why),
                     None => {
                         let one = std::slice::from_ref(&c.path);
+                        if let Some(look) = look {
+                            journal_glue::look_before_trash(look, one);
+                        }
                         results.extend(trash.delete_watched(one, &mut load, &self.watch))
                     }
                 }

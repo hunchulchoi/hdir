@@ -1637,3 +1637,21 @@ fn why_not_a_dim_cleanup_entry_only_says_why_and_a_bright_one_works() {
     press(&mut app, KeyCode::Char('a'));
     assert!(!selected(&app).is_empty(), "the group is selected");
 }
+
+#[test]
+fn journal_what_a_cleanup_moved_has_its_size_and_identity() {
+    let (_t, _d, mut app, fake) = opened();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    start_delete_of_two(&mut app);
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 2);
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    let got = crate::journal::read_report(cfg.path(), 30, now).entries;
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert_eq!(got[0].items.len(), 2);
+    for item in &got[0].items {
+        assert!(item.size.is_some() && item.ino.is_some(), "{item:?}");
+    }
+}

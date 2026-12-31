@@ -854,6 +854,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "실패 기록 (보기·복사·비우기)",
             "Failure log (read, copy, clear)",
         ),
+        Action::Journal => ("작업 저널 (한 일 기록)", "Journal (what was done)"),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
@@ -1030,9 +1031,9 @@ fn panel_group(a: Action) -> usize {
         | CompareDirs | QuickView | PreviewFull | FollowLog | Checksum | CompareChecksum => 3,
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
-        | Packages | Cron | FailureLog | Settings | Plugins | Git | Env | CompanionTools
-        | Recipes | Wiki | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases | Update
-        | EditConfig => 4,
+        | Packages | Cron | FailureLog | Journal | Settings | Plugins | Git | Env
+        | CompanionTools | Recipes | Wiki | OpenIde | OpenTerminal | Subshell | PanelShell
+        | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | LeaveServer | Locations | Favorites | History | Tree
         | DirJump | GoHome | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
@@ -1505,7 +1506,7 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
         "Docker·서비스: 로그 (f 크기, 필터 &{by_menu})",
         "Docker, services: log (f size; filter &{by_menu})"
     );
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
         (
             "d",
             t(
@@ -1547,6 +1548,13 @@ pub(crate) fn pane_section(leader: &Leader) -> Section {
             t(
                 "실패 기록: 복사·전부·지움·비움·다시",
                 "failure log: copy, all, del, clear, reread",
+            ),
+        ),
+        (
+            "o [ ] y Y d c r",
+            t(
+                "작업 저널: 가기·기간·복사·지움·비움·다시",
+                "journal: go, period, copy, del, clear, reread",
             ),
         ),
         (

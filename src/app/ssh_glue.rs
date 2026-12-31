@@ -614,6 +614,7 @@ impl App {
         match kind {
             Kind::Settings
             | Kind::FailureLog
+            | Kind::Journal
             | Kind::Companion
             | Kind::Recipes
             | Kind::Plugin

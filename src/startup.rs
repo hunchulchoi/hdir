@@ -496,6 +496,7 @@ fn longest_config_wait() -> Duration {
         crate::restore::SAVE_WAIT,
         WRITE_WAIT, // favorites again, after the jobs (a move that ended)
         WRITE_WAIT, // failures
+        WRITE_WAIT, // the journal
     ]
     .into_iter()
     .fold(Duration::ZERO, |spent, normal| {
@@ -586,6 +587,8 @@ fn notices(q: &mut Quit) {
 fn failures(q: &mut Quit) {
     let wait = q.config_wait(WRITE_WAIT);
     q.app.flush_failure_log(wait);
+    let wait = q.config_wait(WRITE_WAIT);
+    q.app.flush_journal_last(wait);
 }
 
 /// An edited remote file may still be uploading; what does not arrive in
@@ -674,6 +677,25 @@ pub fn finish_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_is_counted_in_the_longest_wait() {
+        let began = Instant::now();
+        let steps = [
+            WRITE_WAIT,
+            WRITE_WAIT,
+            crate::aliases::SAVE_WAIT,
+            WRITE_WAIT,
+            crate::restore::SAVE_WAIT,
+            WRITE_WAIT,
+            WRITE_WAIT, // failures
+            WRITE_WAIT, // journal
+        ];
+        let all = steps.into_iter().fold(Duration::ZERO, |spent, normal| {
+            spent + config_wait(began, began + spent, normal)
+        });
+        assert_eq!(longest_config_wait(), all);
+    }
 
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
@@ -909,10 +931,11 @@ mod tests {
     fn the_longest_end_wait_adds_the_shared_config_wait_once() {
         let none = longest_end_wait(false, false, false);
         assert_eq!(none, Duration::ZERO);
-        // visits 2 + favorites 2 (the 4 s they share), then five floors
-        // (aliases, settings, place, favorites after the jobs, failures)
+        // visits 2 + favorites 2 (the 4 s they share), then six floors
+        // (aliases, settings, place, favorites after the jobs, failures, the
+        // journal)
         let config = longest_end_wait(true, false, false);
-        assert_eq!(config, Duration::from_millis(5500));
+        assert_eq!(config, Duration::from_millis(5800));
         assert_eq!(longest_end_wait(false, true, false), CWD_WAIT);
         assert_eq!(longest_end_wait(false, false, true), ZOXIDE_WAIT);
         assert_eq!(

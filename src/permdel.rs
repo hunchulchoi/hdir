@@ -555,6 +555,8 @@ pub struct Report {
     /// The others of `failed` failed before anything was touched (refused,
     /// changed, missing) or were a single file or link.
     pub partial: usize,
+    /// The targets counted in `partial`.
+    pub partly: Vec<PathBuf>,
     /// `(folder, path inside it)`: what stopped a removal part way.
     pub inside: Vec<(PathBuf, PathBuf)>,
     /// Still there because the batch was cancelled: those whose turn never
@@ -863,6 +865,7 @@ pub(crate) fn run_all(
             }
             Err(Stop::FailedPartly(why, inside, for_rights)) => {
                 report.partial += 1;
+                report.partly.push(t.path.clone());
                 if for_rights {
                     report.denied.push(t.path.clone());
                     report.denied_partly = true;
@@ -883,6 +886,7 @@ pub(crate) fn run_all(
                 report.cancelled = true;
                 report.untouched = targets.len() - i;
                 report.partial += 1;
+                report.partly.push(t.path.clone());
                 after(&t.path, Ended::Partly);
                 break;
             }

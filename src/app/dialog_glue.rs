@@ -961,6 +961,12 @@ impl App {
                 self.remove_failure(entry)
             }
             (PendingAction::FailLogRemove(_), _) => {}
+            (PendingAction::JournalClear(seen), DialogResult::Chosen(0)) => {
+                self.clear_journal(seen)
+            }
+            (PendingAction::JournalClear(_), _) => {}
+            (PendingAction::JournalRemove(id), DialogResult::Chosen(0)) => self.remove_record(id),
+            (PendingAction::JournalRemove(_), _) => {}
             (PendingAction::PluginStop(id), answer) => {
                 self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
             }

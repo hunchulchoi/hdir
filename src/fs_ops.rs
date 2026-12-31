@@ -61,6 +61,25 @@ pub enum OpOutcome {
     Failed(String),
 }
 
+/// What became of particular top-level sources, for the journal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tops {
+    /// Some of it arrived, or is gone, and not all.
+    pub partly: Vec<PathBuf>,
+    /// A folder that went into one that was there.
+    pub merged: Vec<PathBuf>,
+    /// It replaced a file (or a link) that was there.
+    pub replaced: Vec<PathBuf>,
+}
+
+impl Tops {
+    pub fn extend(&mut self, more: Tops) {
+        self.partly.extend(more.partly);
+        self.merged.extend(more.merged);
+        self.replaced.extend(more.replaced);
+    }
+}
+
 /// What a copy/move did, even when it did not finish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpReport {
@@ -94,6 +113,7 @@ pub struct OpReport {
     /// What a permanent delete could not delete for lack of rights
     /// (HDIR-429).
     pub denied: Option<Box<crate::sudo_delete::Denied>>,
+    pub tops: Tops,
 }
 
 impl OpReport {
@@ -113,6 +133,7 @@ impl OpReport {
             unfinished: vec![],
             denied: None,
             not_on_disk: false,
+            tops: Tops::default(),
         }
     }
 }
@@ -134,6 +155,10 @@ struct Acc {
     /// when rolling back).
     created: Vec<PathBuf>,
     done_sources: Vec<PathBuf>,
+    tops: Tops,
+    /// Entries that have arrived so far: files, links, folders made and
+    /// items renamed.
+    landed: usize,
     /// The innermost source an error came from.
     failed_at: Option<PathBuf>,
     /// See [`OpReport::unfinished`].
@@ -761,6 +786,7 @@ impl Acc {
     /// copy to another drive is a new file.
     fn moved(&mut self, src: &Path, dest: &Path) {
         self.marks.note(dest);
+        self.landed += 1;
         self.moved.push((src.to_path_buf(), dest.to_path_buf()));
     }
 
@@ -776,6 +802,7 @@ impl Acc {
             removed_dirs: self.removed_dirs,
             warnings: self.warnings,
             done_sources: self.done_sources,
+            tops: self.tops,
             unfinished: self.unfinished,
             denied: None,
             changed: 0,
@@ -1091,6 +1118,7 @@ fn copy_file_in(
             let step = place(&tmp, dest, approved, held.as_ref(), ctl, acc)?;
             if step == Step::Done {
                 acc.unflushed.file(dest, held.as_ref(), meta.len());
+                acc.landed += 1;
                 // a file that grew or shrank under the copy no longer matches
                 acc.copied(src, dest, || {
                     Was::File(Stamp {
@@ -1299,6 +1327,7 @@ fn copy_symlink_with(
     let step = place(&tmp, dest, approved, None, ctl, acc)?;
     if step == Step::Done {
         acc.unflushed.entry(dest);
+        acc.landed += 1;
         if let Some(seen) = seen {
             acc.copied(src, dest, || Was::Link(seen));
         }
@@ -1351,6 +1380,8 @@ fn copy_dir(
     }
     let mut backup = None;
     let created;
+    // what a restore of the replaced file takes back
+    let landed_before = acc.landed;
     loop {
         if approved && exists(dest) {
             if is_real_dir(dest) {
@@ -1366,6 +1397,7 @@ fn copy_dir(
         match crate::apple_double::spare_new(dest).and_then(|()| create_private_dir(dest)) {
             Ok(()) => {
                 acc.created.push(dest.to_path_buf());
+                acc.landed += 1;
                 acc.unflushed.folder(dest);
                 created = true;
                 break;
@@ -1455,6 +1487,7 @@ fn copy_dir(
             let _ = remove_source(dest);
             acc.created.retain(|c| c != dest);
             restore_backup(&b, dest, acc)?;
+            acc.landed = landed_before;
             acc.warnings.push(crate::tr!(
                 "{}: 일부 항목을 건너뛰어 복사하지 않고 원본 파일을 유지함",
                 "{}: some items were skipped, so the original was kept and not replaced",
@@ -1470,11 +1503,13 @@ fn copy_dir(
                 }
                 not => {
                     restore_backup(&b, dest, acc)?;
+                    acc.landed = landed_before;
                     res = not.map(|_| Step::Cancelled);
                 }
             }
         } else {
             restore_backup(&b, dest, acc)?;
+            acc.landed = landed_before;
         }
     }
     res
@@ -1496,7 +1531,7 @@ fn copy_entry(
 
 /// Why the top-level source `top` failed, with the item that did: one inside
 /// it, or `top` itself.
-fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
+pub(crate) fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
     let why = e.to_string();
     let at = failed_at.unwrap_or(top);
     let base = top.parent().unwrap_or(top);
@@ -1505,8 +1540,12 @@ fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
     if e.get_ref().is_some_and(says_it) {
         return why;
     }
-    let inside = crate::dialog::middle(&inside.display().to_string(), 80);
-    format!("{inside}: {why}")
+    format!("{}: {why}", short_name(&inside.display().to_string()))
+}
+
+/// A name or path as a failure tells it: a long one without its middle.
+pub(crate) fn short_name(name: &str) -> String {
+    crate::dialog::middle(name, 80)
 }
 
 /// [`copy_entry`] with `src` reached through its open folder `parent` (only
@@ -1650,6 +1689,39 @@ impl CopyRun {
     }
 }
 
+/// What was at an item's place before it was copied or moved there.
+struct Before {
+    there: bool,
+    folders: bool,
+    landed: usize,
+}
+
+impl Before {
+    fn of(src: &Path, dest: &Path, acc: &Acc) -> Before {
+        let there = exists(dest);
+        Before {
+            there,
+            folders: there && is_real_dir(dest) && is_real_dir(src),
+            landed: acc.landed,
+        }
+    }
+
+    /// Note in [`Acc::tops`] what became of `src`; `done`: all of it did,
+    /// `some`: something of it arrived.
+    fn note(&self, src: &Path, done: bool, some: bool, acc: &mut Acc) {
+        let partly = !done && some;
+        if partly {
+            acc.tops.partly.push(src.to_path_buf());
+        }
+        if !done && !partly {
+        } else if self.folders {
+            acc.tops.merged.push(src.to_path_buf());
+        } else if self.there {
+            acc.tops.replaced.push(src.to_path_buf());
+        }
+    }
+}
+
 fn copy_loop(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -1661,15 +1733,19 @@ fn copy_loop(
         let skipped_before = acc.skipped;
         let named_before = acc.unfinished.len();
         acc.top = Some(src.clone());
+        let before = Before::of(src, dest, acc);
         let step = match copy_entry(src, dest, ctl, true, false, acc) {
             Ok(step) => step,
             Err(e) => {
+                before.note(src, false, acc.landed > before.landed, acc);
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
                 let why = failed_why(&e, acc.failed_at.as_deref(), src);
                 return Ok(OpOutcome::Failed(why));
             }
         };
         let named = acc.unfinished.len() != named_before;
+        let done = step == Step::Done && acc.skipped == skipped_before;
+        before.note(src, done, acc.landed > before.landed, acc);
         match step {
             Step::Cancelled => return Ok(OpOutcome::Cancelled),
             // A directory whose children were skipped is incomplete.
@@ -1805,6 +1881,8 @@ fn move_loop(
     let mut outcome = OpOutcome::Done;
     let order = crate::apple_double::pairs_together(sources);
     let mut went: Option<&Path> = None;
+    // each item of which something arrived, with what was there before
+    let mut arrived: Vec<(&PathBuf, Before)> = Vec::new();
     for (at, &i) in order.iter().enumerate() {
         let (src, dest) = (&sources[i], &dests[i]);
         let named_before = acc.unfinished.len();
@@ -1814,7 +1892,12 @@ fn move_loop(
             ctl.on_item_done(src);
             continue;
         }
-        let step = match move_entry(src, dest, ctl, r, acc) {
+        let before = Before::of(src, dest, acc);
+        let moved = move_entry(src, dest, ctl, r, acc);
+        if acc.landed > before.landed || matches!(moved, Ok(Step::Done)) {
+            arrived.push((src, before));
+        }
+        let step = match moved {
             Ok(step) => step,
             Err(e) => {
                 ctl.on_line(Mark::Failed, acc.failed_at.as_deref().unwrap_or(src));
@@ -1869,6 +1952,15 @@ fn move_loop(
             Step::Skipped | Step::Cancelled => {}
         }
     }
+    // (now that the sources of a move to another disk are gone, or are not)
+    let done: HashSet<&PathBuf> = acc.done_sources.iter().collect();
+    let ended: Vec<_> = arrived
+        .into_iter()
+        .map(|(src, before)| (src, before, done.contains(src)))
+        .collect();
+    for (src, before, done) in ended {
+        before.note(src, done, true, acc);
+    }
     Ok(outcome)
 }
 
@@ -1903,6 +1995,7 @@ fn move_one(
     }
     let mut replaced = false;
     let mut backup = None;
+    let landed_before = acc.landed;
     if exists(dest) {
         match ctl.on_conflict(dest) {
             ConflictAction::Skip => {
@@ -2022,6 +2115,7 @@ fn move_one(
         // Failure, cancel or an incomplete move: put the original file back.
         other => {
             restore_backup(&b, dest, acc)?;
+            acc.landed = landed_before;
             match other {
                 Ok(Step::Partial) => Ok(Step::Skipped),
                 o => o,
@@ -4280,6 +4374,7 @@ mod tests {
         assert_eq!(r.outcome, OpOutcome::Cancelled);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[cfg(unix)]
@@ -4297,6 +4392,7 @@ mod tests {
         assert!(matches!(r.outcome, OpOutcome::Failed(_)));
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[test]

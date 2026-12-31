@@ -1,0 +1,687 @@
+//! The record of what was done (HDIR-568): one JSON line for each file
+//! operation in `log/journal.jsonl` of the config folder, written when the
+//! operation ends. It never leaves this computer.
+//!
+//! Names and paths are kept exactly (undo and `o` need them); only the reason
+//! of a failure is masked. The text shown is built when the record is read.
+//! The file is only appended to and cut back: lines of an operation this
+//! version does not know (an undo, later) are passed over and kept, also by a
+//! clear of the list, until they are too old.
+//!
+//! An item is `ok`, `partial` (some of it was done) or `failed`; an operation
+//! with nothing done is not written (the failure log has it).
+//!
+//! **Identity** (`dev`, `ino`, `size`, `mtime`) is a hint: what was seen
+//! after the operation, by the writing thread or in the job's own marks (a
+//! move). Another program may have changed the file since. What reverses an
+//! operation from a record (part 1b) has to look at the file again and must
+//! not act on the record alone. A folder that was merged into one that was
+//! there has none.
+//!
+//! **Known limit:** looking at a file on a mount that hangs blocks the writing
+//! thread; the records behind it wait, and are lost if hdir ends first or more
+//! than [`QUEUE`] of them wait.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::clock::civil_to_unix;
+use crate::record_file::{self, Counted, Message, Rules, Snapshot, wait_for};
+
+/// Days a record is kept (`journal_keep_days`).
+pub const KEEP_DAYS: u32 = 30;
+/// Records kept.
+pub const MAX_ENTRIES: usize = 5000;
+/// How far the file may run over before it is cut back.
+const SLACK: usize = 100;
+/// Lines looked at for the oldest time.
+const OLDEST_LINES: usize = 100;
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// A file over [`MAX_BYTES`] is cut back to this.
+const TRIM_TO: usize = 7 * 1024 * 1024;
+const MAX_READ: u64 = 16 * 1024 * 1024;
+/// Items named in one record; the rest are counted.
+pub const MAX_ITEMS: usize = 1000;
+const FILE: &str = "journal.jsonl";
+const LOCK: &str = "journal.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// Operations waiting to be written.
+const QUEUE: usize = 1024;
+const DAY: i64 = 86_400;
+
+/// A name or a path as it is, also one that is no text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Stored {
+    Text(String),
+    /// Unix: the bytes of one that is not UTF-8.
+    Bytes {
+        bytes: Vec<u8>,
+    },
+    /// Windows: the units of one that is not UTF-16.
+    Wide {
+        wide: Vec<u16>,
+    },
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        Stored::Text(String::new())
+    }
+}
+
+impl Stored {
+    pub fn of(s: impl AsRef<OsStr>) -> Stored {
+        let s = s.as_ref();
+        if let Some(text) = s.to_str() {
+            return Stored::Text(text.to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Stored::Bytes {
+                bytes: s.as_bytes().to_vec(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            Stored::Wide {
+                wide: s.encode_wide().collect(),
+            }
+        }
+    }
+
+    pub fn os(&self) -> OsString {
+        match self {
+            Stored::Text(t) => t.into(),
+            #[cfg(unix)]
+            Stored::Bytes { bytes } => {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(bytes.clone())
+            }
+            #[cfg(windows)]
+            Stored::Wide { wide } => {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(wide)
+            }
+            // (written on the other system: as near as it can be told)
+            #[cfg(not(unix))]
+            Stored::Bytes { bytes } => String::from_utf8_lossy(bytes).into_owned().into(),
+            #[cfg(not(windows))]
+            Stored::Wide { wide } => String::from_utf16_lossy(wide).into(),
+        }
+    }
+
+    /// As one harmless line.
+    pub fn shown(&self) -> String {
+        crate::compare_view::sanitize(&self.os().to_string_lossy().replace(['\r', '\n'], " "))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// `local` or `remote`.
+    pub kind: String,
+    /// The server's name, as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub dir: Stored,
+}
+
+impl Place {
+    pub fn new(host: Option<&str>, dir: &Path) -> Place {
+        Place {
+            kind: if host.is_some() { "remote" } else { "local" }.to_string(),
+            host: host.map(str::to_string),
+            dir: Stored::of(dir),
+        }
+    }
+}
+
+pub const OK: &str = "ok";
+pub const FAILED: &str = "failed";
+/// Some of it was done and some not.
+pub const PARTIAL: &str = "partial";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub name: Stored,
+    /// The new name, of a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Stored>,
+    /// Where it was, when that is not [`Entry::src`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<Stored>,
+    /// Where it went, when that is not [`Entry::dst`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_dir: Option<Stored>,
+    /// [`OK`], [`PARTIAL`] or [`FAILED`].
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Which file it is: device and inode, or volume serial and file index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    /// Modified, in unix nanoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    /// The entry of the trash ([`crate::trash::TrashedItem`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_id: Option<Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at: Option<i64>,
+    /// Of a folder that was copied, where the copy counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// A folder that went into one that was there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
+    /// It replaced a file that was there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwritten: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
+impl Item {
+    pub fn new(name: impl AsRef<OsStr>, failed: Option<&str>) -> Item {
+        Item {
+            name: Stored::of(name),
+            result: if failed.is_some() { FAILED } else { OK }.to_string(),
+            reason: failed
+                .filter(|r| !r.is_empty())
+                .map(crate::failure_log::mask),
+            ..Item::default()
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        self.result == OK
+    }
+
+    /// Something of it was done.
+    pub fn did(&self) -> bool {
+        self.ok() || self.result == PARTIAL
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    #[default]
+    Copy,
+    Move,
+    Trash,
+    Delete,
+    Rename,
+    BatchRename,
+    Mkdir,
+    NewFile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    /// Local time with its offset, `2026-12-31T10:20:30+09:00`.
+    pub ts: String,
+    #[serde(default)]
+    pub version: String,
+    pub op: Op,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<Place>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst: Option<Place>,
+    #[serde(default)]
+    pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub items_truncated: usize,
+    /// The entry of the undo stack that reverses this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl Entry {
+    /// A record of `op` made now.
+    pub fn new(op: Op) -> Entry {
+        let now = SystemTime::now();
+        let ts = crate::clock::unix_secs(now);
+        Entry {
+            id: new_id(now),
+            ts: crate::failure_log::stamp(ts, crate::clock::local(ts)),
+            version: crate::VERSION.to_string(),
+            op,
+            ..Entry::default()
+        }
+    }
+
+    /// At most [`MAX_ITEMS`] items, chosen as [`named`] does.
+    pub fn cap(&mut self) {
+        let (named, more) = named(self.items.len(), |i| self.items[i].ok());
+        if more > 0 {
+            self.items_truncated += more;
+            self.items = named
+                .into_iter()
+                .map(|i| std::mem::take(&mut self.items[i]))
+                .collect();
+        }
+    }
+
+    /// How many items it is about.
+    pub fn count(&self) -> usize {
+        self.items.len() + self.items_truncated
+    }
+
+    /// Something was done: such a record is written.
+    pub fn wrote(&self) -> bool {
+        self.items.iter().any(Item::did)
+    }
+
+    pub fn failed_some(&self) -> bool {
+        self.items.iter().any(|i| !i.ok())
+    }
+}
+
+/// Which of `n` items a record names, in their order, and how many it only
+/// counts. Where there are more than [`MAX_ITEMS`], half of the room is for
+/// those that are not `ok`, so that what went wrong is told, and half for the
+/// others, so that what was done is; what one half does not need the other
+/// gets.
+pub fn named(n: usize, ok: impl Fn(usize) -> bool) -> (Vec<usize>, usize) {
+    if n <= MAX_ITEMS {
+        return ((0..n).collect(), 0);
+    }
+    let good = (0..n).filter(|&i| ok(i)).count();
+    let mut bad_room = (n - good).min(MAX_ITEMS.saturating_sub(good).max(MAX_ITEMS / 2));
+    let mut good_room = MAX_ITEMS - bad_room;
+    let has_room = |&i: &usize| {
+        let room = if ok(i) { &mut good_room } else { &mut bad_room };
+        let has = *room > 0;
+        *room -= usize::from(has);
+        has
+    };
+    ((0..n).filter(has_room).collect(), n - MAX_ITEMS)
+}
+
+/// What the writing thread still has to look up about an item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Look {
+    #[default]
+    No,
+    /// Size, time and identity of what is there.
+    At(PathBuf),
+    /// It was to go: ok when nothing is there, else failed.
+    Gone(PathBuf),
+}
+
+/// A record on its way to the writing thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub entry: Entry,
+    /// For each item of the entry, in order; may be shorter.
+    pub look: Vec<Look>,
+}
+
+impl Draft {
+    pub fn add(&mut self, item: Item, look: Look) {
+        self.look.resize(self.entry.items.len(), Look::No);
+        self.look.push(look);
+        self.entry.items.push(item);
+    }
+
+    /// The entry with what was looked up, capped; `None`: nothing was done.
+    /// `hurry`: hdir ends, the record itself matters more than the identity of
+    /// its items. Blocking.
+    pub fn finish(self, hurry: &AtomicBool) -> Option<Entry> {
+        let Draft { mut entry, look } = self;
+        for (item, look) in entry.items.iter_mut().zip(look) {
+            match look {
+                Look::No => {}
+                Look::At(path) if !hurry.load(Ordering::Relaxed) => look_at(item, &path),
+                Look::At(_) => {}
+                Look::Gone(path) => {
+                    let gone = matches!(
+                        std::fs::symlink_metadata(&path),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound
+                    );
+                    item.result = if gone { OK } else { FAILED }.to_string();
+                }
+            }
+        }
+        if !entry.wrote() {
+            return None;
+        }
+        entry.cap();
+        Some(entry)
+    }
+}
+
+pub fn file(config_dir: &Path) -> PathBuf {
+    record_file::folder(config_dir).join(FILE)
+}
+
+/// Records from before this are gone at `now`.
+fn cutoff(keep_days: u32, now: i64) -> i64 {
+    now - i64::from(keep_days) * DAY
+}
+
+/// Unique enough: the time, the process and a count.
+fn new_id(now: SystemTime) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let nanos = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let salt = RandomState::new().hash_one((std::process::id(), n));
+    format!("{nanos:x}-{:08x}", salt as u32)
+}
+
+/// A time as [`Item::mtime`] keeps it.
+pub fn nanos(t: SystemTime) -> Option<i64> {
+    let since = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_nanos()).ok()
+}
+
+/// Size, time and identity of what is at `path` (no link followed).
+/// Blocking.
+pub fn look_at(item: &mut Item, path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // the counts of a copy are those of a folder
+    if !meta.is_dir() {
+        (item.files, item.bytes) = (None, None);
+    }
+    item.size = meta.is_file().then_some(meta.len());
+    item.mtime = meta.modified().ok().and_then(nanos);
+    if let Ok(id) = crate::permdel::file_id(path, false) {
+        (item.dev, item.ino) = (Some(id.0), Some(id.1));
+    }
+}
+
+/// The unix seconds of a stamp [`crate::failure_log::stamp`] wrote; `None` for
+/// anything else, as a stamp is shown and copied as it is.
+pub fn parse_stamp(ts: &str) -> Option<i64> {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00+00:00";
+    let fits = |(c, shape): (u8, &u8)| match shape {
+        b'0' => c.is_ascii_digit(),
+        b'+' => matches!(c, b'+' | b'-'),
+        _ => c == *shape,
+    };
+    if ts.len() != SHAPE.len() || !ts.bytes().zip(SHAPE).all(fits) {
+        return None;
+    }
+    let number = |at: std::ops::Range<usize>| ts.get(at)?.parse::<i64>().ok();
+    let wall = civil_to_unix(
+        number(0..4)?,
+        number(5..7)?,
+        number(8..10)?,
+        number(11..13)?,
+        number(14..16)?,
+        number(17..19)?,
+    );
+    let sign = match ts.get(19..20)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    Some(wall - sign * (number(20..22)? * 3600 + number(23..25)? * 60))
+}
+
+/// One line of the file, with its line break.
+pub fn line(entry: &Entry) -> String {
+    // (strings, numbers and lists of them: it cannot fail)
+    let mut line = serde_json::to_string(entry).unwrap_or_default();
+    line.push('\n');
+    line
+}
+
+/// What a line of the file is.
+enum Line {
+    Entry(Box<Entry>),
+    /// A sound line that is not listed: an operation this version does not
+    /// know.
+    Other,
+    Damaged,
+}
+
+/// The time on the line, if it tells one.
+fn time_on(line: &[u8]) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct Stamp {
+        ts: String,
+    }
+    parse_stamp(&serde_json::from_slice::<Stamp>(line).ok()?.ts)
+}
+
+fn read_line(line: &str) -> Line {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Line::Damaged;
+    };
+    let Some(op) = value.get("op").and_then(|op| op.as_str()) else {
+        return Line::Damaged;
+    };
+    if serde_json::from_value::<Op>(op.into()).is_err() {
+        return Line::Other;
+    }
+    match serde_json::from_value::<Entry>(value) {
+        Ok(entry) if parse_stamp(&entry.ts).is_some() => Line::Entry(Box::new(entry)),
+        _ => Line::Damaged,
+    }
+}
+
+/// What is kept of `bytes` when the file is cut back: the newest lines that
+/// are JSON objects with a sound time, not from before `cutoff`.
+pub fn trimmed(bytes: &[u8], cutoff: i64, lines: usize, size: usize) -> Vec<u8> {
+    let keep = |l: &[u8]| {
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(l).is_ok()
+            && time_on(l).is_some_and(|t| t >= cutoff)
+    };
+    record_file::newest(bytes, keep, lines, size)
+}
+
+/// Add `entry`, with other hdir doing the same, and throw away what is too
+/// old at `now`. Blocking.
+pub fn append(config_dir: &Path, entry: &Entry, keep_days: u32, now: i64) -> io::Result<()> {
+    append_with(
+        config_dir,
+        entry,
+        keep_days,
+        now,
+        LOCK_WAIT,
+        &mut Counted::default(),
+    )
+}
+
+fn append_with(
+    config_dir: &Path,
+    entry: &Entry,
+    keep_days: u32,
+    now: i64,
+    wait: Duration,
+    counted: &mut Counted,
+) -> io::Result<()> {
+    let cutoff = cutoff(keep_days, now);
+    // the oldest come first: the first time told is looked at, with a day of
+    // slack
+    let stale = |file: &mut std::fs::File| {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        BufReader::new(file.take(MAX_BYTES))
+            .split(b'\n')
+            .take(OLDEST_LINES)
+            .map_while(Result::ok)
+            .find_map(|line| time_on(&line))
+            .is_some_and(|t| t < cutoff - DAY)
+    };
+    let rules = Rules {
+        file: FILE,
+        lock: LOCK,
+        max_lines: MAX_ENTRIES + SLACK,
+        max_size: MAX_BYTES,
+        max_read: MAX_READ,
+        stale: &stale,
+        trim: &|bytes| trimmed(bytes, cutoff, MAX_ENTRIES, TRIM_TO),
+    };
+    record_file::append(config_dir, &rules, &line(entry), wait, counted)
+}
+
+/// The record as it could be read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The newest first, at most [`MAX_ENTRIES`].
+    pub entries: Vec<Entry>,
+    /// Lines that are no entry.
+    pub damaged: usize,
+    /// What a clear after this look may take.
+    pub seen: Snapshot,
+    /// Why the file could not be read.
+    pub problem: Option<String>,
+}
+
+/// The record in `config_dir` not older than `keep_days` at `now`, the newest
+/// first. Blocking.
+pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
+    match record_file::read_text(config_dir, FILE, MAX_READ) {
+        Ok((seen, text)) => {
+            let cutoff = cutoff(keep_days, now);
+            let mut report = Report {
+                seen,
+                ..Report::default()
+            };
+            for line in text.lines().rev().filter(|l| !l.trim().is_empty()) {
+                match read_line(line) {
+                    Line::Entry(e) => {
+                        if report.entries.len() < MAX_ENTRIES
+                            && parse_stamp(&e.ts).is_some_and(|t| t >= cutoff)
+                        {
+                            report.entries.push(*e);
+                        }
+                    }
+                    Line::Other => {}
+                    Line::Damaged => report.damaged += 1,
+                }
+            }
+            report
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Report::default(),
+        Err(e) => Report {
+            problem: Some(crate::compare_view::sanitize(&e.to_string())),
+            ..Report::default()
+        },
+    }
+}
+
+/// Take the record `id` out; `false`: it was not there. The files it is about
+/// are not touched. Blocking.
+pub fn remove(config_dir: &Path, id: &str) -> io::Result<bool> {
+    record_file::remove_line(
+        config_dir,
+        FILE,
+        LOCK,
+        |l| matches!(read_line(String::from_utf8_lossy(l).trim_end()), Line::Entry(e) if e.id == id),
+    )
+}
+
+/// Throw away what was in the file at the look `seen`. Blocking.
+pub fn clear_seen(config_dir: &Path, seen: &Snapshot) -> io::Result<bool> {
+    let read = |l: &[u8]| read_line(String::from_utf8_lossy(l).trim_end());
+    record_file::clear_seen(
+        config_dir,
+        FILE,
+        LOCK,
+        seen,
+        |l| !matches!(read(l), Line::Damaged),
+        // (what this version does not know, another may need)
+        |l| matches!(read(l), Line::Other),
+    )
+}
+
+/// A record on its way to the file: where, what and how long to keep.
+type Job = (PathBuf, Draft, u32);
+
+/// Writes records off the UI thread, in order.
+#[derive(Default)]
+pub struct Writer {
+    send: Option<SyncSender<Job>>,
+    pending: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    hurry: Arc<AtomicBool>,
+}
+
+impl Writer {
+    /// Send `draft` to be written; a failure to write says nothing.
+    pub fn record(&mut self, config_dir: &Path, draft: Draft, keep_days: u32) {
+        if self.send.is_none() {
+            let mut counted = Counted::default();
+            let hurry = Arc::clone(&self.hurry);
+            self.send = record_file::worker(
+                "hdir-journal",
+                QUEUE,
+                &self.pending,
+                &self.dropped,
+                move |message: Message<Job>| {
+                    // (more waiting than [`QUEUE`]: the folder does not answer)
+                    let Message::Job((dir, draft, keep_days)) = message else {
+                        return;
+                    };
+                    if let Some(entry) = draft.finish(&hurry) {
+                        let now = crate::clock::unix_secs(SystemTime::now());
+                        // silent: it never gets in the way of the operation
+                        let _ = append_with(&dir, &entry, keep_days, now, LOCK_WAIT, &mut counted);
+                    }
+                },
+            );
+        }
+        if let Some(send) = &self.send {
+            let job = (config_dir.to_path_buf(), draft, keep_days);
+            record_file::send(send, job, &self.pending, &self.dropped);
+        }
+    }
+
+    /// Wait (at most `max`) for what was sent; `false`: not all of it.
+    pub fn flush(&self, max: Duration) -> bool {
+        wait_for(&self.pending, max)
+    }
+
+    /// [`Self::flush`] as hdir ends: once half of `max` is over, files are no
+    /// longer looked at (a thousand on a slow drive), so that what was done is
+    /// at least written.
+    pub fn flush_last(&self, max: Duration) -> bool {
+        let done = self.flush(max / 2);
+        if !done {
+            self.hurry.store(true, Ordering::Relaxed);
+        }
+        done || self.flush(max / 2)
+    }
+
+    /// [`Self::flush`] for another thread to do.
+    pub fn waiter(&self, max: Duration) -> impl FnOnce() + Send + 'static {
+        let pending = Arc::clone(&self.pending);
+        move || {
+            wait_for(&pending, max);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod journal_tests;

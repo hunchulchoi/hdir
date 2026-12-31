@@ -458,6 +458,7 @@ impl Cmd {
                     | A::Wiki
                     | A::Git
                     | A::FailureLog
+                    | A::Journal
                     | A::Plugins
                     | A::JobList
                     | A::Help
@@ -754,6 +755,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Wiki => ("위키", "Wiki"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
+        A::Journal => ("작업 저널", "Journal"),
         A::Plugins => ("플러그인", "Plugins"),
         A::EditConfig => ("설정 파일 편집", "Edit config file"),
         A::Settings => ("설정", "Settings"),
@@ -996,6 +998,7 @@ fn panel_menu() -> Group {
                 act('E', A::Env),
                 act('g', A::Git),
                 act('h', A::FailureLog),
+                act('J', A::Journal),
                 act('l', A::FollowLog),
                 act('c', A::CompareFiles),
                 act('r', A::CompareDirs),
@@ -1257,6 +1260,7 @@ fn shell_menu() -> Group {
                 act('E', A::Env),
                 act('g', A::Git),
                 act('h', A::FailureLog),
+                act('J', A::Journal),
                 act('D', A::Recipes),
                 act('+', A::Plugins),
             ],
@@ -2638,6 +2642,7 @@ mod tests {
             act("xE", A::Env),
             act("xg", A::Git),
             act("xh", A::FailureLog),
+            act("xJ", A::Journal),
             act("xl", A::FollowLog),
             act("xc", A::CompareFiles),
             act("xr", A::CompareDirs),
@@ -2766,6 +2771,7 @@ mod tests {
             "xE .env 관리|.env manager",
             "xg Git|Git",
             "xh 실패 기록|Failure log",
+            "xJ 작업 저널|Journal",
             "xl 로그 따라가기|Follow log",
             "xc 파일 비교|Compare files",
             "xr 폴더 비교|Compare folders",
@@ -4183,14 +4189,20 @@ mod tests {
     }
 
     #[test]
-    fn a_60x18_screen_drops_the_row_lines_then_the_table() {
+    fn a_small_screen_drops_the_row_lines_then_the_table() {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         with_lang(Lang::Ko, || {
-            // 28 tools in two columns: the table, without row lines
-            let text = screen(&l, Context::Panel, "x", 60, 18);
-            assert_eq!(box_lines(&text), 15 + 2, "{text}");
+            // 31 tools in two columns: the table, without row lines
+            let text = screen(&l, Context::Panel, "x", 60, 19);
+            assert_eq!(box_lines(&text), 16 + 2, "{text}");
             assert!(text.contains('\u{252c}'), "{text}");
+            // one row less: the compact list, with every tool in it
+            let text = screen(&l, Context::Panel, "x", 60, 18);
+            assert!(!text.contains('\u{252c}'), "{text}");
+            for name in ["m 모니터", "J 작업 저널", "D 배포 레시피", "+ 플러그인"] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
             // the main menu is too long even so: the compact list
             let text = screen(&l, Context::Panel, "", 60, 18);
             assert!(!text.contains('\u{253c}'), "{text}");
@@ -4523,6 +4535,12 @@ mod tests {
                 Context::Panel,
                 &[(8, "`d`")],
                 &[(A::FailureLog, "closes the window, as Esc does")]
+            ),
+            screen!(
+                "journal_view.rs",
+                Context::Panel,
+                &[(8, "`d`")],
+                &[(A::Journal, "closes the window, as Esc does")]
             ),
             screen!(
                 "plugin_view.rs",
