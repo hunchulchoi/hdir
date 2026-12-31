@@ -604,6 +604,9 @@ fn f8_in_a_remote_pane_asks_the_permanent_delete_question_and_recounts_after() {
     delete.end(Some(0));
     MS.with(|m| m.set(m.get() + 1000));
     press(&mut app, KeyCode::Enter);
+    // (Esc closes the window: it is not the key that stops the delete here)
+    let said = app.status.as_deref();
+    assert_eq!(said, Some("영구 삭제 중… (취소: 창을 닫고 Esc)"));
     wait_idle(&mut app);
     let delete = cmd.remote_cmds().remove(before);
     assert!(delete.contains("rm -rf -- '-rf'"), "{delete}");

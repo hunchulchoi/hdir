@@ -27,6 +27,8 @@ pub struct FakeCmd {
     sftp: Mutex<Option<SftpOpener>>,
     /// The argvs of `open_sftp`.
     pub sftp_opens: Mutex<Vec<Vec<String>>>,
+    /// [`FakeCmd::streams_of`]
+    streams: Mutex<Option<(&'static str, Arc<FakeStreamCmd>)>>,
 }
 
 impl FakeCmd {
@@ -39,6 +41,7 @@ impl FakeCmd {
             respond: Box::new(respond),
             sftp: Mutex::new(None),
             sftp_opens: Mutex::new(Vec::new()),
+            streams: Mutex::new(None),
         })
     }
 
@@ -131,6 +134,14 @@ pub fn strs(argv: &[OsString]) -> Vec<String> {
         .collect()
 }
 
+impl FakeCmd {
+    /// A stream whose command contains `part` is one of `streams`: it ends
+    /// when the test says so.
+    pub fn streams_of(&self, part: &'static str, streams: Arc<FakeStreamCmd>) {
+        *self.streams.lock().unwrap() = Some((part, streams));
+    }
+}
+
 impl Cmd for FakeCmd {
     fn open_sftp(&self, argv: &[OsString], _limit: Duration) -> Result<Sftp, SftpError> {
         self.sftp_opens.lock().unwrap().push(strs(argv));
@@ -181,6 +192,13 @@ impl Cmd for FakeCmd {
     /// A stream is answered as a run that has already ended: what `run`
     /// answers, then its exit code (an action that ends by itself).
     fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        let streams = self.streams.lock().unwrap().clone();
+        if let Some((part, streams)) = streams
+            && remote_cmd(&strs(argv)).is_some_and(|c| c.contains(part))
+        {
+            self.log.lock().unwrap().push(strs(argv));
+            return streams.spawn_stream(argv);
+        }
         Ok(ended_stream(self.run(argv)))
     }
     /// A pipe is answered as one argv: `["pipe", <from...>, "|", <to...>]`;

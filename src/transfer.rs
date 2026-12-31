@@ -4363,7 +4363,18 @@ fn delete_remote_source(
         };
         return keep(put_back(s, spec, &qdir, name, why, lost));
     }
-    if let Err(e) = remote_ops::delete(s, &qdir, std::slice::from_ref(name)) {
+    let ends = std::sync::Mutex::new(Vec::new());
+    if let Err(e) = remote_ops::delete_telling(s, &qdir, std::slice::from_ref(name), cancel, &ends)
+    {
+        // Half of a folder under its old name would pass for the whole.
+        if cancelled() && ends.lock().is_ok_and(|ends| !ends.is_empty()) {
+            return keep(crate::tr!(
+                "취소함: {} · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: {}",
+                "Cancelled: {} · it was copied, and its source may be partly or wholly gone · what is left of it: {}",
+                lossy(name),
+                qdir.join(name).to_string_lossy()
+            ));
+        }
         let why = crate::tr!(
             "원본을 지우지 못함: {} ({e})",
             "Cannot delete the source: {} ({e})",
@@ -11637,6 +11648,51 @@ mod tests {
             run_q(b"other").status.success(),
             "an unrelated folder is fine"
         );
+    }
+
+    /// It may take hours. What is left is not put back: half of a folder
+    /// under its old name would pass for the whole.
+    #[test]
+    fn the_delete_of_a_remote_source_is_stopped_by_esc() {
+        let t = tempfile::tempdir().unwrap();
+        let f = host(&[], &[], "0\x000\x00");
+        let streams = crate::testutil::FakeStreamCmd::new();
+        let (entered, child) = (streams.entered(), streams.child());
+        f.streams_of("rm -rf", streams);
+        let s = spec(
+            JobKind::Move,
+            Side::Remote(session(Arc::clone(&f))),
+            &p("/srv"),
+            &["a"],
+            Side::Local,
+            t.path(),
+        );
+        let mut ctl = Ctl::new();
+        let cancel = Arc::clone(&ctl.cancel);
+        let esc = std::thread::spawn(move || {
+            let limit = std::time::Duration::from_secs(20);
+            entered.recv_timeout(limit).expect("the delete began");
+            cancel.store(true, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while !child.killed() && start.elapsed() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let killed = child.killed();
+            // (else the transfer would wait for it)
+            child.end(Some(0));
+            killed
+        });
+        let r = run(&s, &mut ctl);
+        assert!(esc.join().unwrap(), "the delete was not stopped");
+        assert_eq!((r.copied, r.partial), (0, 1), "{:?}", r.warnings);
+        let w = &r.warnings[0];
+        assert_eq!(
+            w,
+            "취소함: a · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: /srv/.hdir-del.Q1/a"
+        );
+        let cmds = f.remote_cmds();
+        let back = |c: &String| c.starts_with("if [ -e '/srv/a' ]");
+        assert!(!cmds.iter().any(back), "{cmds:?}");
     }
 
     #[test]

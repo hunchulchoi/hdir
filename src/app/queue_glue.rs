@@ -534,13 +534,18 @@ impl App {
                 ))
             },
         ));
-        self.status = Some(
-            crate::i18n::t(
+        // (Esc closes a tool window that has the keys)
+        let said = match self.tool_window() {
+            None => crate::i18n::t(
                 "영구 삭제 중… (Esc 취소)",
                 "Deleting permanently… (Esc to cancel)",
-            )
-            .into(),
-        );
+            ),
+            Some(_) => crate::i18n::t(
+                "영구 삭제 중… (취소: 창을 닫고 Esc)",
+                "Deleting permanently… (to cancel: close the window, then Esc)",
+            ),
+        };
+        self.status = Some(said.into());
     }
 
     /// Put a confirmed job in the line; it starts now when nothing is ahead.

@@ -810,7 +810,8 @@ pub fn delete_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
         .join(&b' ');
     cat(&[
         &delete_check_cmd(cwd, names),
-        b"cd -- \"$c\" || exit 1\n",
+        // (not 1: that is `rm`'s, and may mean that some of it is gone)
+        b"cd -- \"$c\" || exit 41\n",
         &until_stdin_closes(&cat(&[b"rm -rf -- ", &list])),
     ])
 }
@@ -2889,7 +2890,9 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert!(c.contains("case \"$h/\" in \"$t\"/*)"), "{c}");
         assert!(c.contains("exit 42"), "{c}");
         assert!(
-            c.contains("cd -- \"$c\" || exit 1\nexec 3<&0; ( exec rm -rf -- 'a b' '-r' 'x\ny' ) &"),
+            c.contains(
+                "cd -- \"$c\" || exit 41\nexec 3<&0; ( exec rm -rf -- 'a b' '-r' 'x\ny' ) &"
+            ),
             "{c}"
         );
         let rm = c.find("rm -rf").unwrap();
