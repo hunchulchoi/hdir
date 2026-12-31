@@ -317,6 +317,7 @@ impl App {
                 };
                 let _ = writeln!(err, "hdir: {why}");
                 self.record_quit_running(id, &why);
+                self.journal_job_unheard(id);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -749,8 +750,12 @@ impl App {
                 return true;
             }
             if std::time::Instant::now() >= end {
+                let why = journal_glue::hdir_ended();
                 if self.remote_deleting() {
-                    self.journal_delete_unheard();
+                    self.journal_delete_unheard(why);
+                }
+                if let Some(id) = self.task_job.filter(|_| self.task.is_some()) {
+                    self.journal_trash_unheard(id, why);
                 }
                 return false;
             }

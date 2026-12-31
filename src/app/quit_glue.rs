@@ -33,6 +33,8 @@ pub(super) enum BlockId {
     Box,
     /// An action of a plugin that changes something.
     Plugin,
+    /// A deploy recipe.
+    Recipe,
 }
 
 /// One piece of work that quitting would cut short.
@@ -285,6 +287,14 @@ impl App {
             b.cancelling = stopping;
             out.push(b);
         }
+        if let Some((what, stopping, asking)) = self.recipe_blocker() {
+            let name = t("배포 레시피", "A deploy recipe");
+            let mut b = row(BlockId::Recipe, format!("{name} ({what})"));
+            b.cancellable = true;
+            b.cancelling = stopping;
+            b.asking = asking;
+            out.push(b);
+        }
         if let Some(title) = self.boxed_program() {
             let name = t("실행 중인 프로그램", "A running program");
             out.push(row(BlockId::Box, format!("{name} ({title})")));
@@ -496,6 +506,7 @@ impl App {
         self.stop_finder();
         self.stop_git_write();
         self.stop_plugin_action();
+        self.end_recipe();
         self.end_busy_shells();
         let left = self.blockers();
         if left.is_empty() {

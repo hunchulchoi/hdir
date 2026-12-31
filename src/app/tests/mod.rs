@@ -321,6 +321,9 @@ mod quick_view;
 #[path = "quit_tests.rs"]
 mod quit_blocked;
 
+#[path = "recipe_tests.rs"]
+mod recipes;
+
 #[path = "restart_tests.rs"]
 mod restart;
 

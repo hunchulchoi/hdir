@@ -1313,7 +1313,10 @@ fn a_form_that_is_open_is_not_replaced_and_its_table_is_not_read_again() {
     }
     assert_eq!(s.fake.count(), 2);
     let open = s.app.plugin_acts.form.take().unwrap();
-    let pending = open.pending.clone();
+    let super::super::plugin_form_glue::For::Action(pending) = &open.of else {
+        panic!("not the form of an action")
+    };
+    let pending = (**pending).clone();
     s.app.plugin_acts.form = Some(open);
     let began = s.app.plugin_form_began();
     advance(5000);

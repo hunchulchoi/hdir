@@ -1078,3 +1078,31 @@ fn journal_a_delete_over_sftp_that_failed_records_what_is_gone() {
     settle_loads(&mut app);
     assert_eq!(deleted(&mut app, &cfg), results(["partial", "ok", "ok"]));
 }
+
+#[test]
+fn journal_records_once_what_is_made_and_renamed_over_sftp() {
+    use crate::journal::Op;
+    let (_t, mut app, _fs) = writing();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    press(&mut app, KeyCode::F(7));
+    typed(&mut app, "새 폴더");
+    press_mods(&mut app, KeyCode::F(7), KeyModifiers::SHIFT);
+    typed(&mut app, "빈 파일");
+    on(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(2));
+    typed(&mut app, "g.txt");
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    let got = crate::journal::read_report(cfg.path(), 30, now).entries;
+    let ops: Vec<Op> = got.iter().map(|g| g.op).collect();
+    assert_eq!(ops, [Op::Rename, Op::NewFile, Op::Mkdir], "{got:#?}");
+    for entry in &got {
+        let place = entry.src.as_ref().or(entry.dst.as_ref()).unwrap();
+        assert_eq!(
+            (place.kind.as_str(), place.dir.shown().as_str()),
+            ("remote", "/srv")
+        );
+        assert!(place.host.is_some());
+    }
+}

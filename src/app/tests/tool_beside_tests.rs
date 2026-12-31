@@ -258,6 +258,7 @@ fn what_opens_from_the_files_takes_its_place() {
                 e.app.git.is_some(),
                 e.app.plugin.is_some(),
                 e.app.wiki_win.is_some(),
+                e.app.recipes.is_some(),
             ];
             assert_eq!(open.iter().filter(|o| **o).count(), 1, "{kind:?} {other:?}");
             press(&mut e.app, KeyCode::Tab);
@@ -294,7 +295,7 @@ fn from_files_where_it_cannot_open_its_key_says_why() {
         // these are about no panel
         if matches!(
             kind,
-            Kind::Monitor | Kind::FailureLog | Kind::Journal | Kind::Settings
+            Kind::Monitor | Kind::FailureLog | Kind::Journal | Kind::Settings | Kind::Recipes
         ) {
             return;
         }

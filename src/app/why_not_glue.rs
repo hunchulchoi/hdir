@@ -75,7 +75,7 @@ fn on_sftp(action: Action) -> OnSftp {
         | CleanDownloads | CancelJob | JobList | Confirm | Cancel | EditConfig | Reload
         | Properties | View | OpenWith | ShowFolder | CompareFiles | CompareDirs | GoHome
         | ToggleHidden | CopyPath | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder
-        | Git | Env | CompanionTools | Wiki | QuickView | PreviewFull | ToggleMouse
+        | Git | Env | CompanionTools | Recipes | Wiki | QuickView | PreviewFull | ToggleMouse
         | ThirdColumn | CycleColumns | Undo | Update | Hotlist1 | Hotlist2 | Hotlist3
         | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | EmptyTrash
         | SelectOlder | FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter
@@ -460,8 +460,8 @@ impl App {
             | QuitNoCd | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight
             | Locations | Favorites | History | DirJump | CommandPalette | Aliases | Sort
             | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount
-            | Monitor | ContextMenu | FailureLog | Journal | Settings | Readme | GoToPath
-            | CleanDownloads | CancelJob | JobList | Confirm | Cancel => None,
+            | Monitor | ContextMenu | Recipes | FailureLog | Journal | Settings | Readme
+            | GoToPath | CleanDownloads | CancelJob | JobList | Confirm | Cancel => None,
 
             // keys of other screens
             FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull

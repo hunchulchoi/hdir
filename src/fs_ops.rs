@@ -1503,11 +1503,13 @@ fn copy_dir(
                 }
                 not => {
                     restore_backup(&b, dest, acc)?;
+                    acc.landed = landed_before;
                     res = not.map(|_| Step::Cancelled);
                 }
             }
         } else {
             restore_backup(&b, dest, acc)?;
+            acc.landed = landed_before;
         }
     }
     res
@@ -1529,7 +1531,7 @@ fn copy_entry(
 
 /// Why the top-level source `top` failed, with the item that did: one inside
 /// it, or `top` itself.
-fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
+pub(crate) fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
     let why = e.to_string();
     let at = failed_at.unwrap_or(top);
     let base = top.parent().unwrap_or(top);
@@ -1538,8 +1540,12 @@ fn failed_why(e: &io::Error, failed_at: Option<&Path>, top: &Path) -> String {
     if e.get_ref().is_some_and(says_it) {
         return why;
     }
-    let inside = crate::dialog::middle(&inside.display().to_string(), 80);
-    format!("{inside}: {why}")
+    format!("{}: {why}", short_name(&inside.display().to_string()))
+}
+
+/// A name or path as a failure tells it: a long one without its middle.
+pub(crate) fn short_name(name: &str) -> String {
+    crate::dialog::middle(name, 80)
 }
 
 /// [`copy_entry`] with `src` reached through its open folder `parent` (only
@@ -4368,6 +4374,7 @@ mod tests {
         assert_eq!(r.outcome, OpOutcome::Cancelled);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[cfg(unix)]
@@ -4385,6 +4392,7 @@ mod tests {
         assert!(matches!(r.outcome, OpOutcome::Failed(_)));
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[test]

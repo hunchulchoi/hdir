@@ -297,3 +297,27 @@ fn journal_undo_the_states_of_the_list() {
     assert_eq!(state(&bin, true), State::CanUndo);
     assert_eq!(state(&bin, false), State::Cannot);
 }
+
+/// What did not get to its end is recorded as partly done, every item of it: a
+/// job hdir did not wait for, or a batch rename that stopped, which leaves a
+/// file under a temporary name. None of it is undone.
+#[test]
+fn journal_undo_skips_what_did_not_get_to_its_end() {
+    let found = file(1, 1);
+    let mut unheard = Item::new("a", Some("hdir ended"));
+    unheard.result = PARTIAL.to_string();
+    let e = record(Op::Move, vec![unheard]);
+    assert_eq!(state(&e, true), State::Cannot);
+    assert_eq!(planned(&e, &Fake::default()), [Some(Why::Partial)]);
+
+    let mut half = item("a", &found);
+    half.result = PARTIAL.to_string();
+    half.to = Some(Stored::of(".hdir-rename-a.tmp"));
+    let e = record(Op::BatchRename, vec![half]);
+    let disk = Fake(HashMap::from([(
+        p("from").join(".hdir-rename-a.tmp"),
+        found,
+    )]));
+    assert_eq!(state(&e, true), State::Cannot);
+    assert_eq!(planned(&e, &disk), [Some(Why::Partial)]);
+}

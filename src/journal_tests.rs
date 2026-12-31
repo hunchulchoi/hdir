@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::time::Duration;
 use tempfile::tempdir;
 
 /// 2026-12-31T12:00:00+00:00
@@ -61,7 +62,10 @@ fn journal_broken_lines_unknown_ops_and_fields_are_tolerated() {
     append(t.path(), &sample(1, NOW - 9), KEEP_DAYS, NOW).unwrap();
     let mut text = fs::read_to_string(file(t.path())).unwrap();
     text.push_str("not json\n{}\n\n");
-    text.push_str("{\"op\":\"later\",\"undoes\":\"id1\"}\n");
+    text.push_str(&format!(
+        "{{\"op\":\"later\",\"ts\":\"{}\",\"undoes\":\"id1\"}}\n",
+        at(NOW)
+    ));
     text.push_str(&format!(
         "{{\"id\":\"new\",\"ts\":\"{}\",\"op\":\"mkdir\",\"later\":[1],\"items\":[{{\"name\":\"d\",\"result\":\"ok\",\"x\":1}}]}}\n",
         at(NOW)
@@ -98,6 +102,16 @@ fn journal_stamps_are_read_with_their_offset() {
     assert_eq!(parse_stamp("2026-12-31T08:30:00-03:30"), Some(NOW));
     assert_eq!(parse_stamp("2026-12-31T12:00:00+00:00"), Some(NOW));
     assert_eq!(parse_stamp("어제"), None);
+    // exactly as it is written, or a line could bring anything to the screen
+    for odd in [
+        "2026-12-31T21:00:00+09:00\u{1b}[2J",
+        "2026\u{1b}12-31T21:00:00+09:00",
+        "2026-12-31 21:00:00+09:00",
+        "2026-12-31T21:00:00+09.00",
+        "2026-12-31T21:+1:00+09:00",
+    ] {
+        assert_eq!(parse_stamp(odd), None, "{odd:?}");
+    }
     assert_eq!(parse_stamp(""), None);
 }
 
@@ -235,7 +249,7 @@ fn journal_the_writer_looks_at_the_files_and_drops_what_did_nothing() {
     draft.add(Item::new("d", None), Look::At(dir_at));
     draft.add(Item::new("gone", None), Look::Gone(t.path().join("gone")));
     draft.add(Item::new("stays", None), Look::Gone(file_at.clone()));
-    let e = draft.finish().unwrap();
+    let e = draft.finish(&AtomicBool::new(false)).unwrap();
     assert_eq!(e.items[0].size, Some(5));
     assert!(e.items[0].ino.is_some() && e.items[0].dev.is_some());
     assert!(e.items[0].mtime.is_some());
@@ -248,7 +262,7 @@ fn journal_the_writer_looks_at_the_files_and_drops_what_did_nothing() {
     };
     draft.entry.items.clear();
     draft.add(Item::new("stays", None), Look::Gone(file_at));
-    assert_eq!(draft.finish(), None);
+    assert_eq!(draft.finish(&AtomicBool::new(false)), None);
 
     let mut w = Writer::default();
     let mut draft = Draft {
@@ -494,4 +508,92 @@ fn journal_an_undo_line_of_another_shape_is_passed_over_and_kept() {
     assert_eq!((got.entries.len(), got.damaged), (1, 0));
     assert!(clear_seen(dir.path(), &got.seen).unwrap());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), odd);
+}
+
+#[test]
+fn journal_a_line_without_a_sound_time_is_damaged_and_goes_with_the_next_cut() {
+    let t = tempdir().unwrap();
+    append(t.path(), &sample(1, NOW), KEEP_DAYS, NOW).unwrap();
+    let mut odd = sample(2, NOW);
+    odd.ts = "2026-12-31T21:00:00+09:00\u{1b}[2J".into();
+    let mut text = fs::read_to_string(file(t.path())).unwrap();
+    text.push_str(&line(&odd));
+    fs::write(file(t.path()), &text).unwrap();
+    let got = read(t.path());
+    assert_eq!((got.entries.len(), got.damaged), (1, 1));
+    let kept = trimmed(text.as_bytes(), 0, MAX_ENTRIES, TRIM_TO);
+    assert_eq!(kept, line(&sample(1, NOW)).into_bytes());
+}
+
+#[test]
+fn journal_the_done_ones_stay_beside_many_failures() {
+    let mut e = sample(1, NOW);
+    e.items = (0..MAX_ITEMS + 50)
+        .map(|n| Item::new(format!("{n}"), (n >= 20).then_some("no")))
+        .collect();
+    e.cap();
+    assert_eq!((e.items.len(), e.items_truncated), (MAX_ITEMS, 50));
+    assert_eq!(e.items.iter().filter(|i| i.ok()).count(), 20);
+    assert!(e.wrote() && e.failed_some());
+}
+
+/// As hdir ends the record matters more than what its files look like; what
+/// decides whether something went is looked at all the same.
+#[test]
+fn journal_in_a_hurry_the_files_are_not_looked_at() {
+    let t = tempdir().unwrap();
+    let there = t.path().join("there");
+    fs::write(&there, "x").unwrap();
+    let mut draft = Draft {
+        entry: Entry::new(Op::Copy),
+        look: Vec::new(),
+    };
+    draft.add(Item::new("there", None), Look::At(there.clone()));
+    draft.add(Item::new("there", None), Look::Gone(there));
+    let e = draft.finish(&AtomicBool::new(true)).unwrap();
+    assert_eq!((e.items[0].size, e.items[0].ino), (None, None));
+    assert!(e.items[0].ok() && !e.items[1].ok());
+}
+
+#[test]
+fn journal_the_end_of_hdir_hurries_the_writer() {
+    let cfg = tempdir().unwrap();
+    let record = |w: &mut Writer| {
+        let there = cfg.path().join("there");
+        fs::write(&there, "x").unwrap();
+        let mut draft = Draft {
+            entry: Entry::new(Op::Copy),
+            look: Vec::new(),
+        };
+        draft.add(Item::new("there", None), Look::At(there));
+        w.record(cfg.path(), draft, KEEP_DAYS);
+    };
+    const LONG: Duration = Duration::from_secs(600);
+    let size = || {
+        let now = crate::clock::unix_secs(SystemTime::now());
+        read_report(cfg.path(), KEEP_DAYS, now).entries[0].items[0].size
+    };
+    let mut w = Writer::default();
+    record(&mut w);
+    assert!(w.flush_last(LONG));
+    assert_eq!(size(), Some(1));
+    // half of the time is over and something still waits
+    w.pending.fetch_add(1, Ordering::SeqCst);
+    assert!(!w.flush_last(Duration::from_millis(20)));
+    w.pending.fetch_sub(1, Ordering::SeqCst);
+    record(&mut w);
+    assert!(w.flush(LONG));
+    assert_eq!(size(), None);
+}
+
+/// A line without a sound time goes with the next cut: an undo line has one,
+/// else its record could be undone again.
+#[test]
+fn journal_an_undo_line_stays_when_the_file_is_cut_back() {
+    let t = tempdir().unwrap();
+    let e = moved_record(&["a"]);
+    add(t.path(), &e);
+    add_undo(t.path(), &UndoLine::new(&e.id, Vec::new(), true));
+    let text = fs::read(file(t.path())).unwrap();
+    assert_eq!(trimmed(&text, 0, MAX_ENTRIES, TRIM_TO), text);
 }

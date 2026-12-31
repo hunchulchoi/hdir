@@ -520,7 +520,7 @@ fn journal_the_window_never_panics_in_a_small_screen() {
 
 // ---- review: partly done, identity, reasons, undo ids ----
 
-use crate::app::journal_glue::{LOOKS, Reasons, made_of, recorded_remote_path};
+use crate::app::journal_glue::{LOOKS, Reasons, made_of};
 use crate::journal::PARTIAL;
 
 /// Answer the overwrite questions of the running job in turn.
@@ -745,9 +745,9 @@ fn journal_reasons_are_found_in_one_pass() {
     let mut report = done(&[]);
     report.warnings = (0..N).map(|i| format!("f{i}: no {i}")).collect();
     LOOKS.set(0);
-    let reasons = Reasons::new(&report);
+    let reasons = Reasons::new(&report, []);
     for i in (0..N).rev() {
-        let why = reasons.of(&Path::new("/s").join(format!("f{i}")));
+        let why = reasons.of(i, &Path::new("/s").join(format!("f{i}")));
         assert!(why.ends_with(&format!("no {i}")), "{i}: {why}");
         assert!(LOOKS.get() <= 3 * N, "{} looks", LOOKS.get());
     }
@@ -839,10 +839,287 @@ fn journal_a_retried_undo_keeps_its_id() {
     assert_eq!(e.app.undo.last_id(), Some(got.id.as_str()));
 }
 
+// ---- second review ----
+
 #[test]
-fn journal_the_path_on_a_server_is_joined_with_a_slash() {
-    let at = recorded_remote_path(Path::new("/srv/data"), "a b".as_ref());
-    assert_eq!(at.to_str(), Some("/srv/data/a b"));
+fn journal_a_file_left_under_a_temporary_name_is_partial_and_says_where() {
+    // a and b change names by way of a third: the batch stopped half way
+    let mut e = env();
+    let at = |n: &str| e.src.path().join(n);
+    let planned = [(at("a"), at("b")), (at("b"), at("a")), (at("c"), at("d"))];
+    let failed = crate::rename::BatchError {
+        message: "stopped".into(),
+        cause: "stopped".into(),
+        rolled_back: false,
+        stranded: Vec::new(),
+        moved: vec![(at("a"), at(".hdir-rename-a.tmp"))],
+    };
+    e.app.journal_batch_failed(&failed, &planned);
+    let got = one(&mut e);
+    let told: Vec<_> = (got.items.iter())
+        .map(|i| (i.result.as_str(), i.to.as_ref().unwrap().shown()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (PARTIAL, ".hdir-rename-a.tmp".to_string()),
+            (journal::FAILED, "a".to_string()),
+            (journal::FAILED, "d".to_string())
+        ]
+    );
+    assert_eq!(got.items[0].reason.as_deref(), Some("stopped"));
+}
+
+/// A worker that stands still until the sender is dropped, and whether it
+/// has begun.
+type Held = (
+    Arc<dyn Fn(&Path) + Send + Sync>,
+    mpsc::Sender<()>,
+    Arc<AtomicBool>,
+);
+
+fn held() -> Held {
+    let (release, wait) = mpsc::channel::<()>();
+    let (wait, begun) = (
+        std::sync::Mutex::new(wait),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let inside = Arc::clone(&begun);
+    let hook = move |_: &Path| {
+        inside.store(true, Ordering::SeqCst);
+        let _ = wait.lock().unwrap().recv_timeout(LONG);
+    };
+    (Arc::new(hook), release, begun)
+}
+
+fn quit_at_once(e: &mut Env) -> Vec<Entry> {
+    e.app.terminate();
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    assert!(e.app.flush_journal(LONG));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::read_report(e.cfg.path(), 30, now).entries
+}
+
+#[test]
+fn journal_a_copy_still_running_as_hdir_ends_is_recorded_as_partial() {
+    let mut e = env();
+    let (hook, release, begun) = held();
+    e.app.copy_hook = Some(hook);
+    cursor_to(&mut e.app, "a b.txt");
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    let start = Instant::now();
+    while !begun.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < LONG, "never began");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let got = quit_at_once(&mut e);
+    drop(release);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].op, got[0].items.len()), (Op::Copy, 1));
+    let item = &got[0].items[0];
+    assert_eq!((item.result.as_str(), item.ino), (PARTIAL, None));
+    let why = item.reason.as_deref().unwrap_or_default();
+    assert!(why.contains("hdir을 끝냄"), "{why}");
+}
+
+#[test]
+fn journal_a_trash_still_running_as_hdir_ends_is_recorded_as_partial() {
+    let mut e = env();
+    cursor_to(&mut e.app, "a b.txt");
+    press(&mut e.app, KeyCode::F(8));
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.task_job.is_some(), "{:?}", e.app.dialog);
+    // (its end is never heard of, however long this takes)
+    let (_never, rx) = mpsc::channel();
+    e.app.task.as_mut().expect("the delete runs").rx = rx;
+    let got = quit_at_once(&mut e);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].op, names(&got[0])),
+        (Op::Trash, vec!["a b.txt".into()])
+    );
+    assert_eq!(got[0].items[0].result, PARTIAL);
+}
+
+#[test]
+fn journal_of_a_worker_that_died_all_may_be_partly_done() {
+    for kind in [crate::job::JobKind::Copy, crate::job::JobKind::Move] {
+        let mut e = env();
+        end_of(
+            &mut e,
+            kind,
+            &["x", "y"],
+            &OpReport::failed("worker panicked"),
+        );
+        let got = one(&mut e);
+        assert!(got.items.iter().all(|i| i.result == PARTIAL), "{got:?}");
+    }
+    // one that was refused before it began did nothing
+    let mut e = env();
+    let kind = crate::job::JobKind::Copy;
+    end_of(&mut e, kind, &["x"], &OpReport::failed("대상 폴더 없음"));
+    assert_eq!(recorded(&mut e), []);
+}
+
+#[test]
+fn journal_what_was_not_begun_does_not_take_the_reason_of_another() {
+    let mut e = env();
+    let mut report = done(&[e.src.path().join("a")]);
+    report.outcome = OpOutcome::Failed("b: 권한 없음".into());
+    let kind = crate::job::JobKind::Copy;
+    end_of(&mut e, kind, &["a", "b", "c"], &report);
+    let got = one(&mut e);
+    let why: Vec<_> = got.items.iter().map(|i| i.reason.as_deref()).collect();
+    assert_eq!(why, [None, Some("b: 권한 없음"), Some("시작하지 않음")]);
+    // a reason that names none of them is that of all
+    let mut e = env();
+    let mut report = done(&[e.src.path().join("a")]);
+    report.outcome = OpOutcome::Failed("디스크가 가득 참".into());
+    end_of(&mut e, kind, &["a", "b"], &report);
+    let why = one(&mut e).items[1].reason.clone();
+    assert_eq!(why.as_deref(), Some("디스크가 가득 참"));
+}
+
+/// The UI thread makes the record: it must not go through every item in
+/// detail, and what was done stays in it beside many failures.
+#[test]
+fn journal_a_huge_operation_is_cut_before_it_is_worked_out() {
+    const N: usize = 50_000;
+    let mut e = env();
+    let names: Vec<String> = (0..N).map(|i| format!("f{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut report = done(&[e.src.path().join("f49999"), e.src.path().join("f7")]);
+    report.outcome = OpOutcome::Cancelled;
+    LOOKS.set(0);
+    end_of(&mut e, crate::job::JobKind::Move, &names, &report);
+    assert!(LOOKS.get() <= 2 * journal::MAX_ITEMS, "{}", LOOKS.get());
+    let got = one(&mut e);
+    assert_eq!((got.items.len(), got.count()), (journal::MAX_ITEMS, N));
+    let ok: Vec<String> = (got.items.iter().filter(|i| i.ok()))
+        .map(|i| i.name.shown())
+        .collect();
+    assert_eq!(ok, ["f7", "f49999"]);
+}
+
+#[test]
+fn journal_is_written_before_hdir_ends() {
+    let mut e = env();
+    press(&mut e.app, KeyCode::F(7));
+    type_str(&mut e.app, "d");
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    e.app.terminate();
+    crate::startup::finish(&mut e.app, None, Ok(()));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    assert_eq!(journal::read_report(e.cfg.path(), 30, now).entries.len(), 1);
+}
+
+/// The text to filter by is made by the worker that reads the file.
+#[test]
+fn journal_the_window_works_out_nothing_on_the_ui_thread() {
+    let mut e = env();
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    for i in 0..20 {
+        let mut entry = Entry::new(Op::Copy);
+        entry
+            .items
+            .push(journal::Item::new(format!("name{i}"), None));
+        journal::append(e.cfg.path(), &entry, 30, now).unwrap();
+    }
+    crate::journal_view::TEXTS.set(0);
+    e.app.panel_action(Action::Journal);
+    let start = Instant::now();
+    while e.app.journal_win.as_ref().unwrap().loading() {
+        assert!(start.elapsed() < LONG);
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(crate::journal_view::TEXTS.get(), 0);
+    press(&mut e.app, KeyCode::Char('/'));
+    type_str(&mut e.app, "복사");
+    let pane = e.app.journal_win.as_ref().unwrap();
+    assert!(pane.current().is_some(), "found by the word for copy");
+}
+
+#[test]
+fn journal_of_a_delete_whose_worker_died_all_may_be_partly_done() {
+    let dead = || mpsc::channel().1;
+    // to the trash
+    let mut e = env();
+    cursor_to(&mut e.app, "a b.txt");
+    press(&mut e.app, KeyCode::F(8));
+    press(&mut e.app, KeyCode::Enter);
+    e.app.task.as_mut().expect("the delete runs").rx = dead();
+    e.app.tick();
+    let got = one(&mut e);
+    assert_eq!((got.op, names(&got)), (Op::Trash, vec!["a b.txt".into()]));
+    assert_eq!(got.items[0].result, PARTIAL);
+    assert_eq!(got.items[0].reason.as_deref(), Some("작업이 중단됨"));
+    // on a server
+    let mut e = env();
+    let paths = vec!["/srv/x".into(), "/srv/y".into()];
+    let ends = Default::default();
+    e.app.journal_deleting("prod", &paths, &ends, false);
+    e.app.task = Some(BgTask {
+        rx: dead(),
+        kind: BgKind::RemoteDelete {
+            panel: 0,
+            cwd: "/srv".into(),
+            paths,
+            stop: None,
+        },
+    });
+    e.app.tick();
+    let got = one(&mut e);
+    assert_eq!(
+        (got.op, names(&got)),
+        (Op::Delete, vec!["x".into(), "y".into()])
+    );
+    assert!(got.items.iter().all(|i| i.result == PARTIAL), "{got:?}");
+}
+
+/// Which of them went is known only once the writer has looked: none is left
+/// out before.
+#[test]
+fn journal_sudo_delete_looks_at_all_of_many() {
+    let mut e = env();
+    let mut targets: Vec<_> = (0..=journal::MAX_ITEMS)
+        .map(|i| e.src.path().join(format!("gone{i}")))
+        .collect();
+    targets.push(e.src.path().join("a b.txt"));
+    let n = targets.len();
+    e.app.sudo_deleting = targets;
+    assert!(e.app.sudo_delete_ran(n, 4));
+    let got = one(&mut e);
+    assert_eq!((got.items.len(), got.count()), (journal::MAX_ITEMS, n));
+    assert!(got.failed_some());
+    let last = got.items.last().unwrap();
+    assert!(last.name.shown() == "a b.txt" && !last.ok(), "{last:?}");
+}
+
+/// A failure shortens a long name; the item is found by it all the same.
+#[test]
+fn journal_the_job_stopped_at_an_item_with_a_long_name() {
+    let long = "긴 이름 ".repeat(12);
+    let long = long.trim();
+    let mut e = env();
+    let mut report = done(&[]);
+    let top = e.src.path().join(long);
+    let denied = std::io::Error::other("권한 없음");
+    let why = crate::fs_ops::failed_why(&denied, None, &top);
+    assert!(!why.contains(long), "{why}");
+    report.outcome = OpOutcome::Failed(why.clone());
+    report.done_sources = vec![e.src.path().join("a")];
+    end_of(
+        &mut e,
+        crate::job::JobKind::Copy,
+        &["a", long, "c"],
+        &report,
+    );
+    let got = one(&mut e);
+    let whys: Vec<_> = got.items.iter().map(|i| i.reason.as_deref()).collect();
+    assert_eq!(whys, [None, Some(&*why), Some("시작하지 않음")]);
 }
 
 #[path = "journal_undo_tests.rs"]

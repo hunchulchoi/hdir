@@ -121,6 +121,7 @@ fn action(kind: Kind) -> Action {
         Kind::Settings => Action::Settings,
         Kind::Plugin => Action::Plugins,
         Kind::Wiki => Action::Wiki,
+        Kind::Recipes => Action::Recipes,
     }
 }
 
@@ -137,6 +138,7 @@ fn loading(app: &App) -> bool {
         || app.journal_win.as_ref().is_some_and(|p| p.loading())
         || app.setting_win.as_ref().is_some_and(|p| p.loading())
         || app.plugin.as_ref().is_some_and(|p| p.busy())
+        || app.recipes.as_ref().is_some_and(|p| p.loading())
 }
 
 fn settle(app: &mut App) {
@@ -157,7 +159,7 @@ fn open_at(kind: Kind, w: u16, h: u16) -> Env {
 fn has_filter(kind: Kind) -> bool {
     !matches!(
         kind,
-        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki
+        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki | Kind::Recipes
     )
 }
 
@@ -193,7 +195,9 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
             press(&mut e.app, KeyCode::Enter);
             settle(&mut e.app);
         }
-        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki => return false,
+        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki | Kind::Recipes => {
+            return false;
+        }
     }
     assert!(inside(e, kind), "{kind:?}: no inner view");
     true
@@ -213,7 +217,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::Journal => e.app.journal_win.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Plugin => e.app.plugin.as_ref().is_some_and(|p| p.title().is_some()),
-        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki => false,
+        Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki | Kind::Recipes => false,
     }
 }
 
@@ -228,7 +232,12 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
         Kind::Journal => app.journal_win.as_ref().unwrap().filter().to_string(),
         Kind::Settings => app.setting_win.as_ref().unwrap().filter().to_string(),
-        Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki => String::new(),
+        Kind::Cron
+        | Kind::DiskUsage
+        | Kind::Companion
+        | Kind::Plugin
+        | Kind::Wiki
+        | Kind::Recipes => String::new(),
     }
 }
 
@@ -943,6 +952,7 @@ fn toolwin_table_the_esc_hint_says_up_inside_and_close_at_the_top() {
                         | Kind::Monitor
                         | Kind::Settings
                         | Kind::Wiki
+                        | Kind::Recipes
                 ) {
                     continue;
                 }

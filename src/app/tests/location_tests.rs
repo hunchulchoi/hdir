@@ -95,17 +95,17 @@ fn the_leader_opens_the_list_for_the_active_panel() {
 fn the_f9_menu_and_the_palette_open_it_too() {
     let (_t, mut app) = fixture();
     press(&mut app, KeyCode::F(9));
-    // the sixth from the end: "open a shell here", "reload", "leave the
-    // server", the journal and the settings are below it
+    // the seventh from the end: "open a shell here", "reload", "leave the
+    // server", the recipes, the journal and the settings are below it
     press(&mut app, KeyCode::End);
-    for _ in 0..5 {
+    for _ in 0..6 {
         press(&mut app, KeyCode::Up);
     }
     assert!(
         items(&app)
             .iter()
             .rev()
-            .nth(5)
+            .nth(6)
             .unwrap()
             .contains("드라이브·서버")
     );

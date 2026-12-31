@@ -5,6 +5,10 @@
 //! days old, so [`plan`] looks at every item, and [`run`] looks again right
 //! before it acts. What is moved, renamed and restored goes through
 //! [`UndoStack::apply_with_store`]; a new folder or file goes to the trash.
+//!
+//! **Known limit:** the undo line is written once, when a run ends. If hdir is
+//! killed while one runs, no line is written: the record still says it can be
+//! undone, and only the checks of each item keep it from being done again.
 
 use std::collections::HashSet;
 use std::io;

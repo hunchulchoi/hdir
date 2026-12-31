@@ -239,6 +239,7 @@ impl App {
             Action::Cron => self.toggle_cron(),
             Action::Env => self.toggle_env(),
             Action::CompanionTools => self.toggle_companion(),
+            Action::Recipes => self.toggle_recipes(),
             Action::Wiki => self.toggle_wiki(),
             Action::FailureLog => self.toggle_faillog(),
             Action::Journal => self.toggle_journal(),

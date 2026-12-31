@@ -65,10 +65,12 @@ pub(super) const MENU_REFRESH: usize = 29;
 
 pub(super) const MENU_LEAVE: usize = 30;
 
-pub(super) const MENU_JOURNAL: usize = 31;
+pub(super) const MENU_RECIPES: usize = 31;
+
+pub(super) const MENU_JOURNAL: usize = 32;
 
 /// Kept last.
-pub(super) const MENU_SETTINGS: usize = 32;
+pub(super) const MENU_SETTINGS: usize = 33;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -102,6 +104,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_SETTINGS => Action::Settings,
         MENU_COMPANION => Action::CompanionTools,
         MENU_PLUGINS => Action::Plugins,
+        MENU_RECIPES => Action::Recipes,
         _ => return None,
     })
 }
@@ -205,6 +208,7 @@ impl App {
                     t("서버에서 나오기", "Leave the server"),
                     of(Action::LeaveServer),
                 ),
+                (t("배포 레시피", "Deploy recipes"), of(Action::Recipes)),
                 (t("작업 저널", "Journal"), of(Action::Journal)),
                 (t("설정", "Settings"), of(Action::Settings)),
             ]

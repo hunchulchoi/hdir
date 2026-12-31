@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::journal::{self, Entry, Item, Op, Place, Report};
-use crate::journal_undo;
+use crate::journal_undo::{self, State};
 use crate::keymap::{Action, Context, Keymap};
 use crate::record_file::Snapshot;
 use crate::record_reads::Reads;
@@ -62,7 +62,7 @@ pub enum Goto {
     Trash,
     /// Deleted for good.
     Deleted,
-    /// A server's, and the record does not say which.
+    /// The record does not say: a server's without its name, or no folder.
     Unknown,
 }
 
@@ -74,7 +74,7 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         Op::Trash if item.ok() => return Goto::Trash,
         _ => {}
     }
-    let renames = matches!(entry.op, Op::Rename | Op::BatchRename) && item.ok();
+    let renames = matches!(entry.op, Op::Rename | Op::BatchRename) && item.did();
     let arrived = item.did() && entry.dst.is_some();
     let (place, dir) = if arrived {
         (entry.dst.as_ref(), item.to_dir.as_ref())
@@ -93,11 +93,13 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         Some(to) if renames => to,
         _ => &item.name,
     };
-    let dir = dir.or(place.map(|p| &p.dir));
-    Goto::Folder {
-        host: place.and_then(|p| p.host.clone()),
-        dir: dir.map_or_else(PathBuf::new, |d| d.os().into()),
-        name: name.os(),
+    match dir.or(place.map(|p| &p.dir)).map(journal::Stored::os) {
+        Some(dir) if !dir.is_empty() => Goto::Folder {
+            host: place.and_then(|p| p.host.clone()),
+            dir: dir.into(),
+            name: name.os(),
+        },
+        _ => Goto::Unknown,
     }
 }
 
@@ -117,8 +119,24 @@ pub enum Change {
     Clear(Snapshot),
 }
 
-pub struct Done {
+/// What was read, with the text of each entry in lower case, to filter by:
+/// made by the worker, the file may be megabytes.
+#[derive(Default)]
+pub(crate) struct Listed {
     report: Report,
+    texts: Vec<String>,
+}
+
+impl From<Report> for Listed {
+    fn from(report: Report) -> Self {
+        let text = |e: &Entry| search_text(e).to_lowercase();
+        let texts = report.entries.iter().map(text).collect();
+        Listed { report, texts }
+    }
+}
+
+pub struct Done {
+    listed: Listed,
     failed: Option<String>,
 }
 
@@ -233,8 +251,9 @@ impl JournalPane {
                 },
             };
             let now = crate::clock::unix_secs(SystemTime::now());
+            let report = journal::read_report(&dir, keep_days, now);
             Done {
-                report: journal::read_report(&dir, keep_days, now),
+                listed: report.into(),
                 failed,
             }
         };
@@ -271,30 +290,26 @@ impl JournalPane {
     pub fn tick(&mut self) -> Option<Option<String>> {
         let done = self.reads.take()?.unwrap_or_else(|| {
             let why: String = t("읽기 중단", "Reading stopped").into();
+            let report = Report {
+                problem: Some(why.clone()),
+                ..Report::default()
+            };
             Done {
-                report: Report {
-                    problem: Some(why.clone()),
-                    ..Report::default()
-                },
+                listed: report.into(),
                 failed: Some(why),
             }
         });
         self.today = today();
-        self.show(done.report);
+        self.show(done.listed);
         Some(done.failed)
     }
 
-    /// List `report`; the cursor stays on its record.
-    pub(crate) fn show(&mut self, report: Report) {
+    /// List what was read; the cursor stays on its record.
+    pub(crate) fn show(&mut self, listed: impl Into<Listed>) {
+        let Listed { report, texts } = listed.into();
         let on = self.current().map(|e| e.id.clone());
         self.read = report.problem.is_none();
-        self.report = report;
-        self.texts = self
-            .report
-            .entries
-            .iter()
-            .map(|e| search_text(e).to_lowercase())
-            .collect();
+        (self.report, self.texts) = (report, texts);
         self.refilter();
         let at = on.and_then(|on| {
             let entries = &self.report.entries;
@@ -509,15 +524,17 @@ pub fn op_word(op: Op) -> &'static str {
 
 /// Whether a record can be undone and how it ended, in words.
 fn state(e: &Entry, trash_view: bool) -> String {
-    let mut words = Vec::new();
-    if e.op == Op::Delete {
-        words.push(t("영구 삭제", "deleted for good"));
-    }
-    words.push(journal_undo::state(e, trash_view).word());
-    if e.failed_some() {
-        words.push(t("일부 실패", "partly failed"));
-    }
+    let forever = (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"));
+    let undo = journal_undo::state(e, trash_view).word();
+    let words: Vec<_> = (forever.into_iter())
+        .chain([undo])
+        .chain(failure(e))
+        .collect();
     words.join(" · ")
+}
+
+fn failure(e: &Entry) -> Option<&'static str> {
+    e.failed_some().then(|| t("일부 실패", "partly failed"))
 }
 
 fn count(n: usize) -> String {
@@ -535,29 +552,63 @@ fn folder(place: &Place, dir: Option<&journal::Stored>) -> String {
     }
 }
 
-/// Where from and where to, each in at most `width` columns.
-fn route(e: &Entry, width: usize) -> String {
-    let short = |s: String| crate::dialog::middle(&s, width.max(1));
+/// What it was done to: the first item, and how many more there are.
+fn what(e: &Entry) -> (String, String) {
+    let Some(first) = e.items.first() else {
+        return (count(e.count()), String::new());
+    };
+    let more = match e.count() - 1 {
+        0 => String::new(),
+        n => crate::tr!(" 외 {n}개", " and {n} more"),
+    };
+    (first.name.shown(), more)
+}
+
+/// Where it led: the new name, the folder it went to, or the one it was in;
+/// with what stands before it.
+fn whither(e: &Entry) -> (&'static str, String) {
     let first = e.items.first();
-    let src = e.src.as_ref().map(|p| short(folder(p, None)));
-    let dst = e
-        .dst
-        .as_ref()
-        .map(|p| short(folder(p, first.and_then(|i| i.to_dir.as_ref()))));
-    let name = |s: &journal::Stored| short(s.shown());
-    match (e.op, first) {
-        (Op::Rename, Some(i)) => {
-            let to = i.to.as_ref().map(name).unwrap_or_default();
-            format!("{} → {to}", name(&i.name))
-        }
-        (Op::Mkdir | Op::NewFile, Some(i)) => {
-            format!("{} · {}", name(&i.name), dst.unwrap_or_default())
-        }
-        _ => match (src, dst) {
-            (Some(src), Some(dst)) => format!("{src} → {dst}"),
-            (one, other) => one.or(other).unwrap_or_default(),
-        },
+    if let (Op::Rename | Op::BatchRename, Some(to)) = (e.op, first.and_then(|i| i.to.as_ref())) {
+        return (" → ", to.shown());
     }
+    let to_dir = first.and_then(|i| i.to_dir.as_ref());
+    match (e.op, &e.dst, &e.src) {
+        (Op::Copy | Op::Move, Some(dst), _) => (" → ", folder(dst, to_dir)),
+        (_, Some(at), _) | (_, None, Some(at)) => (" · ", folder(at, None)),
+        _ => ("", String::new()),
+    }
+}
+
+/// The columns below which a folder says nothing.
+const PLACE_MIN: usize = 8;
+
+/// The columns [`story`] needs to say what a record is about.
+fn story_needs(e: &Entry) -> usize {
+    let ((name, more), (sign, place)) = (what(e), whither(e));
+    name.width().min(24) + more.width() + sign.width() + place.width().min(PLACE_MIN)
+}
+
+/// [`what`] and [`whither`] in at most `room` columns, as far as that goes:
+/// both are cut in their middle, the name is given the better half, and the
+/// place is left out where next to nothing of it would be seen.
+fn story(e: &Entry, room: usize) -> String {
+    let ((name, more), (sign, place)) = (what(e), whither(e));
+    // (of several renamed ones the first is shown with its new name)
+    let (more, tail) = match e.op {
+        Op::BatchRename => (String::new(), more),
+        _ => (more, String::new()),
+    };
+    let left = room.saturating_sub(more.width() + sign.width() + tail.width());
+    let for_name = left.saturating_sub(place.width()).max(left - left / 2);
+    let cut = crate::dialog::middle(&name, for_name.max(1));
+    let for_place = left.saturating_sub(cut.width());
+    if for_place < place.width().min(PLACE_MIN) {
+        let left = room.saturating_sub(more.width() + tail.width());
+        let name = crate::dialog::middle(&name, left.max(1));
+        return format!("{name}{more}{tail}");
+    }
+    let place = crate::dialog::middle(&place, for_place);
+    format!("{cut}{more}{sign}{place}{tail}")
 }
 
 /// `HH:MM` of the time as it was written.
@@ -568,17 +619,31 @@ fn clock(ts: &str) -> &str {
 /// A record as one line of text, to copy.
 pub fn one_line(e: &Entry, trash_view: bool) -> String {
     let mut out = format!(
-        "{} {} {} {}",
+        "{} {} {}",
         e.ts.replacen('T', " ", 1),
         op_word(e.op),
-        count(e.count()),
-        route(e, usize::MAX)
+        match (e.op, &e.src, &e.dst) {
+            // where from as well: there is room for it
+            (Op::Copy | Op::Move, Some(src), Some(_)) => {
+                let ((name, more), (sign, place)) = (what(e), whither(e));
+                format!("{name}{more} {}{sign}{place}", folder(src, None))
+            }
+            _ => story(e, usize::MAX),
+        }
     );
     out.push_str(&format!(" [{}]", state(e, trash_view)));
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many texts this thread made.
+    pub(crate) static TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn search_text(e: &Entry) -> String {
+    #[cfg(test)]
+    TEXTS.with(|n| n.set(n.get() + 1));
     let mut out = vec![op_word(e.op).to_string()];
     for place in [&e.src, &e.dst].into_iter().flatten() {
         out.push(folder(place, None));
@@ -603,9 +668,14 @@ fn day_heading(day: Option<i64>, today: i64) -> String {
 
 /// How one item ended.
 fn item_line(e: &Entry, i: &Item) -> String {
+    let remote = e.src.as_ref().is_some_and(|p| p.kind == "remote");
     let mut name = i.dir.as_ref().map_or_else(
         || i.name.shown(),
-        |d| format!("{}/{}", d.shown(), i.name.shown()),
+        |d| {
+            let dir: PathBuf = d.os().into();
+            let path = crate::clipboard::full_path(&dir, &i.name.os(), remote);
+            journal::Stored::of(path).shown()
+        },
     );
     if let Some(to) = &i.to {
         name.push_str(&format!(" → {}", to.shown()));
@@ -625,6 +695,12 @@ fn item_line(e: &Entry, i: &Item) -> String {
     }
     if let Some(files) = i.files {
         out.push_str(&crate::tr!("  파일 {files}개", "  {files} files"));
+    }
+    if i.overwritten {
+        out.push_str(t("  있던 파일을 덮어씀", "  replaced a file"));
+    }
+    if i.merged {
+        out.push_str(t("  있던 폴더에 합침", "  merged into a folder"));
     }
     if let Some(reason) = &i.reason {
         out.push_str(&format!(
@@ -674,19 +750,30 @@ fn detail(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
 }
 
 fn row(e: &Entry, width: usize, trash_view: bool) -> String {
-    let mut state = format!("  [{}]", state(e, trash_view));
-    let mut head = format!(" {} {} {}  ", clock(&e.ts), op_word(e.op), count(e.count()));
-    // (the state matters more than the count)
-    if head.width() + state.width() > width {
-        head = format!(" {} {}  ", clock(&e.ts), op_word(e.op));
+    let head = format!(" {} {} ", clock(&e.ts), op_word(e.op));
+    let in_brackets = |words: &str| match words {
+        "" => String::new(),
+        _ => format!("  [{words}]"),
+    };
+    let mut state = in_brackets(&state(e, trash_view));
+    let room_beside = |state: &str| width.saturating_sub(head.width() + state.width());
+    let undo = journal_undo::state(e, trash_view);
+    // (that a delete is for good, the word for it says already)
+    if room_beside(&state) < story_needs(e) && e.op == Op::Delete {
+        let words: Vec<_> = [undo.word()].into_iter().chain(failure(e)).collect();
+        state = in_brackets(&words.join(" · "));
     }
-    if head.width() + state.width() > width {
-        state = state.replace(" · ", "·");
+    // (one word: of what cannot be undone, that it failed says more)
+    if room_beside(&state) < story_needs(e) {
+        let word = match undo {
+            State::Cannot => failure(e).or((e.op != Op::Delete).then(|| undo.word())),
+            _ => Some(undo.word()),
+        };
+        state = in_brackets(word.unwrap_or_default());
     }
-    let room = width.saturating_sub(head.width() + state.width());
-    // two folders and the arrow share the room
-    let route = fit_width(&route(e, room.saturating_sub(3) / 2), room);
-    fit_width(&format!("{head}{}{state}", route.trim_end()), width)
+    let room = room_beside(&state);
+    let story = fit_width(&story(e, room), room);
+    fit_width(&format!("{head}{}{state}", story.trim_end()), width)
 }
 
 /// The lines above the list: what the user should know of the file.

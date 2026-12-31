@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{Lang, with_lang};
 use crate::journal::{Entry, Item, Op, Place, Report};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -106,17 +107,17 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
     assert!(screen[0].contains("작업 저널 1/4"), "{screen:#?}");
     assert!(screen[1].contains("오늘 1건 · 이번 주 3건"), "{screen:#?}");
     let at = |what: &str| screen.iter().position(|l| l.contains(what)).unwrap();
-    assert!(at("── 오늘 ──") < at("10:20 복사 2개"));
+    assert!(at("── 오늘 ──") < at("10:20 복사 a b.txt 외 1개"));
     assert!(at("10:20") < at("── 어제 ──"));
-    assert!(at("── 2026-12-28 ──") < at("08:00 휴지통 1개"));
-    assert!(at("── 2026-12-20 ──") < at("07:00 이동 1개"));
+    assert!(at("── 2026-12-28 ──") < at("08:00 휴지통 한's.txt"));
+    assert!(at("── 2026-12-20 ──") < at("07:00 이동 x → prod:/srv/to"));
     let copy = line(&screen, "10:20");
     assert!(
-        copy.contains("/home/me/from → prod:/srv/to")
-            && copy.contains("[되돌릴 수 없음 · 일부 실패]"),
+        copy.contains("외 1개 → prod:/srv/to") && copy.contains("[되돌릴 수 없음 · 일부 실패]"),
         "{copy}"
     );
-    assert!(line(&screen, "09:00").contains("[영구 삭제 · 되돌릴 수 없음]"));
+    let gone = line(&screen, "09:00 삭제 old.log · /home/me/from");
+    assert!(gone.contains("[영구 삭제 · 되돌릴 수 없음]"), "{gone}");
     assert!(
         line(&screen, "08:00").contains("[되돌릴 수 없음]"),
         "no trash view here"
@@ -127,7 +128,26 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
 fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
-    assert!(copy.contains("일부 실패]") && copy.contains('…'), "{copy}");
+    // (no room for the folder)
+    assert!(copy.contains("a b.txt 외 1개  [일부 실패]"), "{copy}");
+    // the name is what one looks for: of a long one both ends are kept, and
+    // the folder gives way
+    let mut p = pane();
+    let long = format!("{}끝.txt", "아주 긴 이름 ".repeat(9));
+    let mut e = record(9, "2026-12-31T11:00:00+09:00", Op::Move, &[(&long, true)]);
+    e.dst = Some(Place::new(
+        None,
+        Path::new("/a/very/long/way/to/the/folder"),
+    ));
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let screen = draw(&mut p, 64, 8);
+    let moved = line(&screen, "11:00 이동 아주");
+    assert!(moved.contains("끝.txt → /"), "{moved}");
+    assert!(moved.contains("folder  [되돌릴 수 없음]"), "{moved}");
+    assert!(moved.width() <= 64, "{moved}");
     for w in 0..40 {
         for h in 0..8 {
             draw(&mut pane(), w.max(1), h.max(1));
@@ -229,7 +249,9 @@ fn journal_view_copy_remove_and_clear() {
         panic!("y")
     };
     assert!(
-        one.starts_with("2026-12-31 10:20:30+09:00 복사 2개 "),
+        one.starts_with(
+            "2026-12-31 10:20:30+09:00 복사 a b.txt 외 1개 /home/me/from → prod:/srv/to"
+        ),
         "{one}"
     );
     assert_eq!(one.lines().count(), 1);
@@ -429,4 +451,132 @@ fn journal_view_what_cannot_be_undone_is_greyed() {
     };
     assert!(dim("12:00"), "the copy");
     assert!(!dim("11:00") && !dim("13:00"));
+}
+
+#[test]
+fn journal_view_each_kind_of_record_names_its_item() {
+    let row_of = |op: Op, items: &[(&str, bool)], to: Option<&str>| {
+        let mut e = record(1, "2026-12-31T10:20:30+09:00", op, items);
+        if matches!(op, Op::Mkdir | Op::NewFile) {
+            e.dst = e.src.take();
+        }
+        if let (Some(to), Some(i)) = (to, e.items.first_mut()) {
+            i.to = Some(crate::journal::Stored::of(to));
+        }
+        // (the words of the state are told by another test)
+        let line = row(&e, 90, false);
+        line.split("  [")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let one = &[("a", true)][..];
+    let two = &[("a", true), ("b", true)][..];
+    assert_eq!(row_of(Op::Rename, one, Some("z")), "10:20 이름 변경 a → z");
+    assert_eq!(
+        row_of(Op::BatchRename, two, Some("z")),
+        "10:20 일괄 이름 변경 a → z 외 1개"
+    );
+    let made = "10:20 새 폴더 a · /home/me/from";
+    assert_eq!(row_of(Op::Mkdir, one, None), made);
+    assert_eq!(
+        row_of(Op::Trash, two, None),
+        "10:20 휴지통 a 외 1개 · /home/me/from"
+    );
+    // a line of the file that names nothing
+    assert_eq!(row_of(Op::Copy, &[], None), "10:20 복사 0개 → prod:/srv/to");
+}
+
+#[test]
+fn journal_view_the_detail_says_what_was_replaced_or_merged() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::Copy,
+        &[("a", true), ("b", true), ("c", true)],
+    );
+    e.items[0].overwritten = true;
+    e.items[1].merged = true;
+    let lines: Vec<String> = e.items.iter().map(|i| item_line(&e, i)).collect();
+    assert_eq!(lines[0], "됨    a  있던 파일을 덮어씀");
+    assert_eq!(lines[1], "됨    b  있던 폴더에 합침");
+    assert_eq!(lines[2], "됨    c");
+}
+
+#[test]
+fn journal_view_a_record_that_names_no_folder_leads_nowhere() {
+    let e = Entry {
+        items: vec![Item::new("x", None)],
+        ..Entry::default()
+    };
+    assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+    // (a folder without a name is that of hdir itself)
+    let mut e = e;
+    e.src = Some(Place::new(None, Path::new("")));
+    assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+}
+
+#[test]
+fn journal_view_a_file_left_half_renamed_is_found_under_the_name_it_has() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::BatchRename,
+        &[("a", false)],
+    );
+    e.items[0].result = crate::journal::PARTIAL.into();
+    e.items[0].to = Some(crate::journal::Stored::of(".hdir-rename-a.tmp"));
+    let Goto::Folder { dir, name, .. } = goto_of(&e, &e.items[0]) else {
+        panic!("nowhere")
+    };
+    assert_eq!(dir, Path::new("/home/me/from"));
+    assert_eq!(name, ".hdir-rename-a.tmp");
+}
+
+#[test]
+fn journal_view_paths_are_written_as_their_computer_writes_them() {
+    let mut e = record(1, "2026-12-31T10:20:30+09:00", Op::Trash, &[("a", true)]);
+    let other = Path::new("/home/me").join("other");
+    e.items[0].dir = Some(crate::journal::Stored::of(&other));
+    let here = other.join("a").display().to_string();
+    assert_eq!(item_line(&e, &e.items[0]), format!("됨    {here}"));
+    e.src = Some(Place::new(Some("prod"), Path::new("/srv")));
+    e.items[0].dir = Some(crate::journal::Stored::of("/srv/other"));
+    assert_eq!(item_line(&e, &e.items[0]), "됨    /srv/other/a");
+}
+
+/// The name is what a line is for: the words of the state and the folder give
+/// way to it.
+#[test]
+fn journal_view_a_narrow_line_keeps_the_name() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::Delete,
+        &[("gone", false), ("half", false), ("c", false)],
+    );
+    for i in &mut e.items {
+        i.result = crate::journal::PARTIAL.into();
+    }
+    e.src = Some(Place::new(Some("web-1"), Path::new("/srv/t")));
+    with_lang(Lang::En, || {
+        let wide = row(&e, 100, false);
+        assert!(wide.contains("gone and 2 more · web-1:/srv/t"), "{wide}");
+        assert!(
+            wide.contains("[deleted for good · cannot undo · partly failed]"),
+            "{wide}"
+        );
+        for width in [58, 50, 46] {
+            let line = row(&e, width, false);
+            assert!(line.contains("gone and 2 more"), "{width}: {line}");
+            assert!(line.contains("partly failed"), "{width}: {line}");
+            assert!(line.width() <= width, "{width}: {line}");
+        }
+        // no folder that is nothing but a `…`
+        for width in 20..100 {
+            let line = row(&e, width, false);
+            assert!(!line.contains("· …"), "{width}: {line}");
+        }
+    });
 }

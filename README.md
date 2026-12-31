@@ -495,7 +495,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `W` | [다시 시작](#hdir-다시-시작) | `F` | 컴퓨터 전체에서 찾기 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, 대문자 `N` `S` `D` `E`는 반대로, `r` 뒤집기, `x` 기본으로 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `o` 설정, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `J` 작업 저널, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown), `b` 외부 시스템 모니터(btop), `k` Docker, `u` 서비스, `e` 예약 작업, `E` `.env` 관리, `g` Git, `h` 실패 기록, `W` 위키, `z` 동반 도구, `+` 플러그인 | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `J` 작업 저널, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown), `b` 외부 시스템 모니터(btop), `k` Docker, `u` 서비스, `e` 예약 작업, `E` `.env` 관리, `g` Git, `h` 실패 기록, `W` 위키, `z` 동반 도구, `D` 배포 레시피, `+` 플러그인 | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
 
@@ -1168,6 +1168,69 @@ Companion tools (`\ x z`, command palette `Companion tools`, F9 menu, `[keys.bin
 - Installing (`Enter` or `i`) queries the active system package manager (`brew`, `apt`, `dnf`, `winget`) before prompting through the packages confirmation dialog (Cancel default, `sudo`, `offline_mode` respected). If the package is not in active repos, the official install guide URL is shown instead (and on Rocky/RHEL without EPEL, it notes EPEL availability without enabling repos).
 - **User programs (`[[programs]]`)**: register up to 50 frequently used programs in `config.toml` to show them at the top of the companion tools window. `program` accepts a bare executable name, an absolute path, or a `~/` path (other relative paths are skipped with a warning) and runs directly without a shell. `args` supports single-pass `{dir}` (active local folder), `{file}` (full path of the cursor item), `{name}` (stem without extension; refused if it starts with `-`), and `{{`/`}}` literals. Set `background = true` to launch detached, `wait = true` to wait for a key after exit, or omit both for foreground execution.
 
+### 배포 레시피
+
+배포 레시피 창(리더 키 `\ x D`, F9 메뉴와 명령 팔레트의 `배포 레시피`, `[keys.bind]`의 `recipes`): 파일 올리기, 명령, 서비스 재시작, 확인, 로그 보기를 순서대로 적어 두고 확인 한 번으로 실행합니다. 작은 서버와 폐쇄망에서 손으로 하던 순서를 묶는 기능이고 CI/CD를 대신하지 않습니다.
+
+레시피는 설정 폴더의 `recipes.toml`에 적습니다. 파일이 없으면 창에서 Enter를 눌러 예가 든 파일을 만들 수 있습니다.
+
+```toml
+[[recipes]]
+name = "app 배포"
+server = "web-1"              # ~/.ssh/config의 별칭 또는 [[servers]]의 name
+base = "~/work/app"           # 이 컴퓨터의 기준 폴더. 없으면 recipes.toml의 폴더
+ask = { version = "버전" }    # 실행 전에 묻는 값
+
+[[recipes.steps]]
+run = "./gradlew bootJar"
+where = "local"               # 이 컴퓨터에서. "remote"는 서버에서
+timeout = "5m"
+
+[[recipes.steps]]
+copy = "build/libs/app-*.jar" # 꼭 하나를 찾아야 함
+to = "/opt/app/releases"
+
+[[recipes.steps]]
+run = 'ln -sfn "/opt/app/releases/$HDIR_FILE" /opt/app/app.jar'
+where = "remote"
+timeout = "30s"
+
+[[recipes.steps]]
+service = "app.service"
+action = "restart"
+
+[[recipes.steps]]
+check = { url = "http://127.0.0.1:8080/health" }
+timeout = "60s"
+
+[[recipes.steps]]
+log = { unit = "app.service" }
+```
+
+- **미리보기**: 레시피를 고르면 아무것도 실행하지 않고, 접속할 주소(`user@host:port`), 올라갈 파일의 이름·크기·시각, 실행할 명령과 값을 먼저 보여 줍니다. 파일이 없거나 여럿이면 이유를 알리고 실행하지 않습니다. 그 사이에 파일이 바뀌면 그 단계가 실패합니다.
+- **확인**: 실행 전에 묻습니다. `confirm = "prod"`로 적으면 운영 서버일 때만 묻습니다. `[[servers]]`에 `prod = true`인 서버는 언제나 빨간 창으로 묻고 기본 단추는 취소입니다.
+- **값**: `$HDIR_FILE`(앞에서 올린 파일의 이름), `$HDIR_DATE`, `ask`의 값(`$HDIR_VERSION`처럼 대문자)은 환경 변수로 넘어가므로 명령으로 해석되지 않습니다. 명령에서는 `"$HDIR_FILE"`처럼 큰따옴표로 감싸세요. 경로, 주소, 서비스 이름에는 `{file}`, `{date}`, `{version}`으로 씁니다.
+- **실패**: 단계가 실패하면 멈추고 물어봅니다. `r` 다시 시도, `n` 건너뛰고 다음, `x` 여기서 중단. 같은 이름의 파일을 덮어쓰지 않고 건너뛰어도 그 단계는 실패입니다. 끝난 단계를 되돌리지는 않습니다.
+- **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속됩니다. 실행 중에 hdir를 끝내려 하면 먼저 묻고, 업데이트는 끝난 뒤에만 할 수 있습니다.
+- 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`와 이 컴퓨터에서 실행하는 단계(`where = "local"`)만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있고, 그때 다른 일을 하고 있으면 먼저 알립니다.
+- 실패는 [실패 기록](#실패-기록)에 남기고, 명령과 그 출력은 적지 않습니다(올릴 파일의 이름과 `systemctl`이 말한 이유는 적습니다). 비밀 값은 `recipes.toml`에 적지 마세요.
+- 자세한 규칙(모든 단계와 키, 시간, PowerShell)은 [docs/recipes.md](docs/recipes.md)에 있습니다.
+
+### Deploy recipes
+
+The deploy recipes window (`\ x D`, the F9 menu and the command palette `Deploy recipes`; bind `recipes` under `[keys.bind]`) runs a saved list of steps after one confirmation: copy a file to the server, run commands here or there, restart a service, check that it answers, follow its log. It bundles what is done by hand on small servers; it does not replace CI/CD.
+
+Recipes are kept in `recipes.toml` in the config folder (see the example above; without a file, Enter in the window makes one with an example).
+
+- **Preview**: choosing a recipe runs nothing. It shows the address (`user@host:port`), the file to be sent with its size and time, the commands and the values. No file, or more than one, stops it there; a file that changes after the preview fails its step.
+- **Confirmation**: asked before every run; with `confirm = "prod"` only for a production server. A server with `prod = true` under `[[servers]]` always gets the red question with Cancel as the default.
+- **Values**: `$HDIR_FILE` (the file just sent), `$HDIR_DATE` and the values of `ask` (`$HDIR_VERSION`) are environment variables, never part of a command; put them in double quotes. Paths, addresses and service names take `{file}`, `{date}`, `{version}`.
+- **Failure**: a failed step stops the run and waits: `r` try again, `n` skip it, `x` stop here. Skipping a file in the overwrite question fails the step too. Nothing that was done is undone.
+- **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc). Quitting hdir meanwhile asks first; an update has to wait.
+- The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` and the steps that run here (`where = "local"`), `service` needs Linux. Only `service` can ask for a `sudo` password, and hdir says so first when you are busy elsewhere.
+- Failures go to the [failure log](#failure-log) without the commands and their output (the names of files to send and the reason `systemctl` gives are there). Do not write secrets into `recipes.toml`.
+- All steps and keys: [docs/recipes.md](docs/recipes.md) (Korean).
+
 ### 패키지 창
 
 패키지 창(리더 키 `\ x a`, 명령 팔레트 `설치된 패키지`, `[keys.bind]`의 `packages`로 키를 정할 수 있고 기본 키는 없음): 도구 창에 설치된 패키지(brew, apt, dnf, npm 전역 패키지, pipx, uv, Windows에서는 winget)를 보여 줍니다. 업그레이드, 삭제, 색인 새로 받기, 검색해서 설치를 할 수 있습니다. winget은 패키지마다 한 명령씩 실행하며, 하나가 실패해도 나머지를 계속하고 끝에 실패한 것을 모아 보여 줍니다(Ctrl-C는 전부 멈춤). 활성 패널이 서버(ssh) 패널이면 이미 열린 접속으로 그 서버의 것을, 아니면 이 컴퓨터의 것을 읽습니다. 창을 열 때, `r`, `m`을 눌렀을 때, 그리고 바꾼 뒤에만 작업 스레드에서 읽으며 저절로 다시 읽지 않습니다. 창을 닫으면 읽기도 멈춥니다.
@@ -1503,11 +1566,11 @@ With the log switched off the window says how to switch it on, and old entries s
 
 hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴더와 파일)을 기록합니다. 작업 하나가 끝날 때마다 이 컴퓨터의 파일에 한 줄이 남습니다. 어디에도 보내지 않습니다.
 
-**작업 저널 창**(리더 키 `\ x J`(대문자), F9 메뉴, 명령 팔레트 `작업 저널`, `[keys.bind]`의 `journal`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 날짜(오늘, 어제, 그 앞은 날짜)별로, 시각·작업·개수·어디에서 어디로·상태를 보여 주고, 위에는 오늘과 이번 주(월요일부터)의 건수가 나옵니다. 상태는 말로 적습니다: `되돌리기 가능`, `일부만 가능`, `되돌림 완료`, `일부 되돌림`, `되돌릴 수 없음`, 그리고 `영구 삭제`와 `일부 실패`. 목록은 파일을 하나씩 확인하지 않으므로 `되돌리기 가능`은 그 종류의 작업을 되돌릴 수 있다는 뜻이고, 실제 확인은 `u`의 미리보기에서 합니다.
+**작업 저널 창**(리더 키 `\ x J`(대문자), F9 메뉴, 명령 팔레트 `작업 저널`, `[keys.bind]`의 `journal`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 날짜(오늘, 어제, 그 앞은 날짜)별로, 시각·작업·항목 이름(여럿이면 첫 이름과 `외 N개`)·간 곳(지운 것과 만든 것은 그 폴더)·상태를 보여 주고, 위에는 오늘과 이번 주(월요일부터)의 건수가 나옵니다. 상태는 말로 적습니다: `되돌리기 가능`, `일부만 가능`, `되돌림 완료`, `일부 되돌림`, `되돌릴 수 없음`, 그리고 `영구 삭제`와 `일부 실패`. 좁은 화면에서는 항목 이름을 남기려고 상태의 말을 하나만 남기며(실패가 있고 되돌릴 수 없는 줄은 `일부 실패`), 되돌릴 수 없는 줄은 흐리게 보입니다. 목록은 파일을 하나씩 확인하지 않으므로 `되돌리기 가능`은 그 종류의 작업을 되돌릴 수 있다는 뜻이고, 실제 확인은 `u`의 미리보기에서 합니다.
 
 | 키 | 하는 일 |
 |---|---|
-| Enter | 그 건의 내용: 항목마다 됨/일부/실패(이유). ↑↓로 항목 선택, Esc로 목록 |
+| Enter | 그 건의 내용: 원래 폴더와 대상, 항목마다 됨/일부/실패(이유), 덮어썼거나 합쳤는지. ↑↓로 항목 선택, Esc로 목록 |
 | `o` | 그 항목이 지금 있는 폴더로 활성 패널 이동. 복사·이동은 대상, 이름 변경은 그 폴더, 지우지 못한 항목은 원래 폴더, 휴지통은 휴지통 보기(없는 OS는 알림). 서버의 것은 그 서버를 연 패널이 있을 때 그 패널에서 열고, 없으면 그 서버에 있다고 알립니다. 없어졌으면 그렇게 알립니다. 지운 항목은 갈 곳이 없다고 알립니다 |
 | `u` | 그 작업 전체 되돌리기 (먼저 [미리보기](#저널에서-되돌리기)를 묻고, 기본은 취소) |
 | `/` | 거르기 (이름, 폴더, 서버, 작업) |
@@ -1517,10 +1580,11 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | `c` | 모든 기록 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
 | `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
-- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 나머지는 개수만 셉니다.
-- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 휴지통 안의 복원·영구 삭제. 되돌리기(Ctrl+Z, 저널의 `u`)는 새 기록이 아니라 그 기록에 "되돌렸다"는 줄을 덧붙입니다. 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
-- **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)는 취소할 수 없고, 실패하면 무엇이 지워졌는지 알 수 없어 저널에 적지 않습니다. 그 삭제 중에 hdir을 끝내면 모든 항목을 `일부`로 적습니다.
-- **식별값은 참고용**: 크기·수정 시각·파일 식별값은 작업이 끝난 뒤에 읽은 것이라, 그 뒤에 다른 프로그램이 바꿨을 수 있습니다. 합쳐진 폴더에는 적지 않습니다. 되돌리기에 쓸 때는 파일을 다시 확인해야 합니다.
+- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 된 것과 안 된 것을 골고루 1000개까지 이름으로 적고 나머지는 개수만 셉니다.
+- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 심볼릭 링크 만들기, 휴지통 안의 복원·영구 삭제. 되돌리기(Ctrl+Z, 저널의 `u`)는 새 기록이 아니라 그 기록에 "되돌렸다"는 줄을 덧붙입니다. 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
+- **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)는 취소할 수 없고, 실패하거나 30초를 넘기면 무엇이 지워졌는지 알 수 없어 이유와 함께 `일부`로 적습니다(이름이 아주 많아 명령을 여러 번에 나눴으면 그 명령의 항목만). 시작하기 전에 거부된 것은 적지 않습니다.
+- **끝을 모르는 작업**: hdir을 끝낼 때 기다리는 시간(최대 5초) 안에 멈추지 않은 복사·이동·삭제와, 하던 중에 끊긴 작업은 어디까지 됐는지 알 수 없어 모든 항목을 `일부`로 적습니다(서버의 삭제는 위와 같음).
+- **식별값은 참고용**: 크기·수정 시각·파일 식별값은 작업이 끝난 뒤에 읽은 것이라, 그 뒤에 다른 프로그램이 바꿨을 수 있습니다. 합쳐진 폴더에는 적지 않고, 느린 디스크에서 작업하자마자 hdir을 끝내면 빠질 수 있습니다. 되돌리기에 쓸 때는 파일을 다시 확인해야 합니다.
 - **위치**: 설정 폴더의 `log/journal.jsonl`, 한 줄에 JSON 객체 하나. 파일은 사용자만 읽을 수 있고(macOS·Linux: 파일 0600, `log` 폴더 0700) 심볼릭 링크는 따라가지 않습니다. `sudo hdir`로 실행했고 설정 폴더(또는 그 위)가 다른 사용자의 것이거나 남이 쓸 수 있으면 적지 않습니다. 쓰지 못해도 작업은 막거나 실패시키지 않습니다. 여러 hdir을 함께 켜도 같은 파일에 적습니다.
 - **한도**: 30일(`journal_keep_days`, 1~3650), 최대 5000건 또는 8MB. 넘으면 오래된 것부터 지웁니다.
 - **끄기**: `config.toml`에 `journal = false`(기본 `true`). 이미 적은 것은 지우지 않고 창에서 계속 볼 수 있습니다. 꺼 둔 동안에도 이미 있는 기록을 되돌리면 그 표시 줄은 덧붙입니다(같은 작업을 두 번 되돌리지 않기 위해).
@@ -1547,11 +1611,11 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 
 hdir keeps a record of what you do: each file operation done in hdir adds one line to a file on this computer when it ends. It is never sent anywhere.
 
-**The journal window** (leader `\ x J` with a capital J, the F9 menu, the command palette `Journal`; bind `journal` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first under its day (today, yesterday, then dates): time, operation, item count, from → to and a state in words: `can undo`, `partly`, `undone`, `partly undone`, `cannot undo`, and also `deleted for good` and `partly failed`. The list does not look at each file, so `can undo` means the kind of operation can be undone; the real check is the preview of `u`. The top line counts today's and this week's (from Monday).
+**The journal window** (leader `\ x J` with a capital J, the F9 menu, the command palette `Journal`; bind `journal` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first under its day (today, yesterday, then dates): time, operation, the item (the first one and how many more), where it went (for a deleted or new one its folder) and a state in words: `can undo`, `partly`, `undone`, `partly undone`, `cannot undo`, and also `deleted for good` and `partly failed`. On a narrow screen one word of the state is kept, so that the name stays (`partly failed` for a failed line that cannot be undone), and what cannot be undone is greyed. The list does not look at each file, so `can undo` means the kind of operation can be undone; the real check is the preview of `u`. The top line counts today's and this week's (from Monday).
 
 | Key | Does |
 |---|---|
-| Enter | The record's items, each ok, partly or failed with why; Up/Down choose an item; Esc goes back |
+| Enter | The record in full: from and to, each item ok, partly or failed with why, and whether it replaced a file or was merged into a folder; Up/Down choose an item; Esc goes back |
 | `o` | Moves the active panel to the folder where the item is now: the destination of a copy or move, the folder of a rename, where it was for one that was not deleted, the trash view for the trash (said where there is none). A server's item opens in a panel connected to that server, else it says where it is. Says when it is gone, and that a deleted item leads nowhere |
 | `u` | Undo the whole operation ([preview](#undo-from-the-journal) first; Cancel is the default) |
 | `/` | Filter (names, folders, server, operation) |
@@ -1561,10 +1625,11 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | `c` | Clear all records (red question). No file is touched |
 | `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
 
-- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items the rest are counted.
-- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; restoring and deleting inside the trash view. An undo (Ctrl+Z, or `u` here) is not a record of its own: it adds a line that says the record was undone. An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
-- **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) a delete cannot be cancelled, and one that fails is not recorded, since what went is not known; if hdir quits during it, every item is recorded as `partly`.
-- **Identity is a hint**: size, modified time and file identity are read after the operation, so another program may have changed the file since; a merged folder has none. Whatever reverses an operation has to look at the file again.
+- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items, a thousand are named, some of those that were done and some of those that were not, and the rest are counted.
+- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; making symbolic links; restoring and deleting inside the trash view. An undo (Ctrl+Z, or `u` here) is not a record of its own: it adds a line that says the record was undone. An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
+- **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) a delete cannot be cancelled, and when it fails or takes more than 30 seconds what went is not known: its items are recorded as `partly` with the reason (of very many names, sent in several commands, those of the command that failed). One that was refused before it began is not recorded.
+- **When the end is not known**: a copy, move or delete that does not stop while hdir waits as it quits (5 seconds at most), or that broke off, has every item recorded as `partly` (a delete on a server: as above).
+- **Identity is a hint**: size, modified time and file identity are read after the operation, so another program may have changed the file since; a merged folder has none, and it may be missing when hdir quits right after an operation on a slow drive. Whatever reverses an operation has to look at the file again.
 - **Place**: `log/journal.jsonl` in the config folder, one JSON object a line, readable by you alone (macOS, Linux: file 0600, folder 0700); links are not followed, and under `sudo hdir` nothing is written in a folder owned or writable by someone else. A failed write never blocks or fails the operation. Several hdir at once write to the same file.
 - **Limits**: 30 days (`journal_keep_days`, 1 to 3650), at most 5000 records or 8 MB; the oldest go first.
 - **Off**: `journal = false` in `config.toml` (default `true`). What is there stays and can still be read in the window. Undoing a record that is there still adds its undo line, so that nothing is undone twice.
@@ -2045,6 +2110,7 @@ host = "deploy@prod.example.com"   # ssh 대상 (별칭 또는 user@host)
 port = 22
 path = "/srv/app"                  # 연결 직후 열 폴더 (없으면 홈)
 theme = "mdir-red"                 # 이 서버를 보는 패널의 테마
+prod = true                        # 운영 서버: 배포 레시피가 항상 빨간 창으로 묻는다
 wiki_dir = "/srv/hdir-wiki"        # 공용 위키 폴더 (기본 /var/lib/hdir/wiki, Windows 서버는 그 PC의 hdir 위키, ""이면 끔)
 
 [[servers]]
@@ -2192,6 +2258,10 @@ Windows의 OpenSSH는 연결 유지(ControlMaster)를 지원하지 않아 명령
 Windows로 받은 항목은 대상 폴더의 권한을 따릅니다. 다만 서버에서 다른 사용자가 읽을 수 없던 파일·폴더(예: `0600`, `0640`, `0700`)는 현재 사용자(와 시스템·관리자)만 쓸 수 있게 받습니다. 항목 자신의 권한만 보고, 서버에서 그 위 폴더가 막혀 있었는지는 보지 않습니다. 권한을 다 확인하지 못하면 항목 전체를 현재 사용자 전용으로 받고, FAT·exFAT 디스크나 권한 변경을 막는 네트워크 폴더처럼 권한을 지정할 수 없는 곳에서는 대상 폴더를 따르며, 두 경우 모두 알려 줍니다. `sh`가 없어 SFTP로 연 서버에서 받을 때도 같습니다. 다만 Windows 서버가 SFTP로 알려 주는 권한은 실제 권한이 아니어서, 그때는 대상 폴더의 권한을 따릅니다.
 
 Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 풀립니다. SFTP로 연 서버(Windows 서버 제외)에는 파일 0600, 폴더 0700으로 올라갑니다. 이 PC에서 권한을 따로 정해 둔(폴더 권한 상속을 끊은) 항목이 들어 있으면 올린 뒤 알려 주니, 필요하면 서버에서 `chmod`로 막으세요. 링크·정션 뒤는 보내지 않으므로 보지 않습니다.
+
+Windows에서 hdir가 임시 폴더에 두는 것(편집하거나 다른 프로그램으로 여는 서버 파일의 사본, 업로드 꾸러미, 위키 초안, 커밋 글, 실행용 스크립트, git과 ssh가 쓰는 파일)은 임시 폴더가 다른 사용자에게 열려 있어도 현재 사용자(와 시스템·관리자)만 볼 수 있습니다. FAT처럼 권한이 없는 디스크에서는 임시 폴더의 권한을 따릅니다.
+
+On Windows, what hdir puts in the temp folder (copies of a server's files to edit or open, upload packages, wiki drafts, commit texts, start scripts, files for git and ssh) is for you only (and SYSTEM and administrators), even if the temp folder is open to other users. On a disk without permissions (FAT) it follows the temp folder.
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 

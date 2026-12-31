@@ -1,0 +1,486 @@
+use super::*;
+use crate::recipe_exec::Hands;
+use crate::recipe_run::Run;
+use crate::testutil::{FakeCmd, fail, session};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::fs;
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
+
+const LINUX: Server = Server {
+    linux: true,
+    sh: true,
+    prod: false,
+};
+
+const TWO: &str = r#"[[recipes]]
+name = "앱 배포"
+server = "web-1"
+[[recipes.steps]]
+copy = "*.jar"
+to = "/opt/app"
+[[recipes.steps]]
+service = "app"
+action = "restart"
+
+[[recipes]]
+name = "broken"
+server = "web-1"
+[[recipes.steps]]
+move = "x"
+"#;
+
+fn waited(pane: &mut RecipePane, what: &str, ok: impl Fn(&RecipePane) -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ok(pane) {
+        assert!(Instant::now() < until, "{what}");
+        pane.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A pane on a folder of its own with `text` as its file.
+fn open(text: Option<&str>) -> (tempfile::TempDir, RecipePane) {
+    let t = tempfile::tempdir().unwrap();
+    if let Some(text) = text {
+        fs::write(t.path().join(FILE), text).unwrap();
+    }
+    let dir = Some(t.path().to_path_buf());
+    let mut pane = RecipePane::open(dir, None, false);
+    waited(&mut pane, "the list", |p| !p.loading());
+    (t, pane)
+}
+
+fn press(pane: &mut RecipePane, code: KeyCode) -> Outcome {
+    press_with(pane, code, None)
+}
+
+fn press_with(pane: &mut RecipePane, code: KeyCode, job: Option<&Job>) -> Outcome {
+    pane.key(KeyEvent::from(code), &Keymap::preset("mdir").unwrap(), job)
+}
+
+fn screen(pane: &mut RecipePane, job: Option<&Job>, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let theme = crate::theme::builtin("mdir").unwrap();
+    let foot = hint(usize::from(w).saturating_sub(3), pane, job);
+    t.draw(|f| render(f, f.area(), pane, job, &theme, &foot))
+        .unwrap();
+    let buf = t.backend().buffer().clone();
+    let row = |y: u16| -> String {
+        let (mut row, mut x) = (String::new(), 0);
+        while x < w {
+            let sym = buf[(x, y)].symbol();
+            row.push_str(sym);
+            x += sym.width().max(1) as u16;
+        }
+        row
+    };
+    (0..h).map(row).collect::<Vec<_>>().join("\n")
+}
+
+fn chosen(pane: &mut RecipePane) -> (String, Arc<Recipe>) {
+    match press(pane, KeyCode::Enter) {
+        Outcome::Choose(name, recipe) => (name, recipe),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn values() -> Values {
+    Values {
+        file: None,
+        date: "20270101-093000".into(),
+        ask: Vec::new(),
+    }
+}
+
+fn shown(pane: &mut RecipePane, server: Option<Server>) {
+    shown_at(pane, server, "deploy@web.example.com:22");
+}
+
+fn shown_at(pane: &mut RecipePane, server: Option<Server>, address: &'static str) {
+    let (name, recipe) = chosen(pane);
+    let address = || address.to_string();
+    pane.show(Preview::new(name, recipe, values(), server, address));
+    waited(pane, "the plan", |p| {
+        p.preview().is_some_and(|p| p.plan().is_some())
+    });
+}
+
+#[test]
+fn the_list_has_every_recipe_and_why_one_cannot_be_used() {
+    let (_t, mut pane) = open(Some(TWO));
+    let s = screen(&mut pane, None, 100, 20);
+    for has in ["앱 배포", "web-1", "broken", "14"] {
+        assert!(s.contains(has), "{has}\n{s}");
+    }
+    assert_eq!(chosen(&mut pane).0, "앱 배포");
+    press(&mut pane, KeyCode::Down);
+    let Outcome::Notice(why) = press(&mut pane, KeyCode::Enter) else {
+        panic!("a broken recipe is not chosen")
+    };
+    assert!(why.contains("14"), "{why}");
+    // the editor opens where the cursor is
+    assert_eq!(press(&mut pane, KeyCode::Char('e')), Outcome::Edit(14));
+    press(&mut pane, KeyCode::Up);
+    assert_eq!(press(&mut pane, KeyCode::Char('e')), Outcome::Edit(1));
+    assert_eq!(press(&mut pane, KeyCode::Esc), Outcome::Close);
+    assert_eq!(press(&mut pane, KeyCode::Char('q')), Outcome::Close);
+}
+
+#[test]
+fn without_a_file_the_window_offers_one_and_a_broken_file_says_why() {
+    let (t, mut pane) = open(None);
+    let s = screen(&mut pane, None, 100, 20);
+    assert!(s.contains(FILE), "{s}");
+    assert_eq!(press(&mut pane, KeyCode::Enter), Outcome::Create);
+    assert_eq!(press(&mut pane, KeyCode::Char('e')), Outcome::Create);
+    fs::write(t.path().join(FILE), "[[recipes]]\nname = \n").unwrap();
+    press(&mut pane, KeyCode::Char('r'));
+    waited(&mut pane, "read again", |p| !p.loading());
+    let s = screen(&mut pane, None, 100, 20);
+    assert!(s.contains("TOML") && s.contains('2'), "{s}");
+    assert_eq!(press(&mut pane, KeyCode::Char('e')), Outcome::Edit(2));
+    // only comments: nothing to run, and how to go on
+    fs::write(t.path().join(FILE), crate::recipe_text::starter()).unwrap();
+    press(&mut pane, KeyCode::Char('r'));
+    waited(&mut pane, "read once more", |p| !p.loading());
+    let s = screen(&mut pane, None, 100, 20);
+    assert!(
+        s.contains(crate::i18n::t("레시피가 없음", "No recipes")),
+        "{s}"
+    );
+    assert_eq!(press(&mut pane, KeyCode::Enter), Outcome::Edit(0));
+}
+
+#[test]
+fn the_cursor_stays_on_its_recipe_when_the_file_is_read_again() {
+    let (t, mut pane) = open(Some(TWO));
+    press(&mut pane, KeyCode::End);
+    let more = "[[recipes]]\nname = \"new\"\nserver = \"s\"\n[[recipes.steps]]\ncopy = \"a\"\nto = \"/x\"\n";
+    fs::write(t.path().join(FILE), format!("{more}{TWO}")).unwrap();
+    press(&mut pane, KeyCode::F(5));
+    waited(&mut pane, "read again", |p| !p.loading());
+    assert!(matches!(
+        press(&mut pane, KeyCode::Enter),
+        Outcome::Notice(_)
+    ));
+    press(&mut pane, KeyCode::Home);
+    assert_eq!(chosen(&mut pane).0, "new");
+}
+
+#[test]
+fn a_recipe_is_run_only_from_its_whole_preview() {
+    let (t, mut pane) = open(Some(TWO));
+    fs::write(t.path().join("app-1.jar"), "x").unwrap();
+    let (name, recipe) = chosen(&mut pane);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let slow = move || {
+        let _ = rx.recv();
+        "deploy@web.example.com:22".to_string()
+    };
+    pane.show(Preview::new(name, recipe, values(), Some(LINUX), slow));
+    // it is not known yet what would be done
+    assert!(matches!(
+        press(&mut pane, KeyCode::Enter),
+        Outcome::Notice(_)
+    ));
+    screen(&mut pane, None, 80, 20);
+    tx.send(()).unwrap();
+    waited(&mut pane, "the plan", |p| {
+        p.preview().is_some_and(|p| p.plan().is_some())
+    });
+    let s = screen(&mut pane, None, 100, 24);
+    for has in [
+        "앱 배포",
+        "deploy@web.example.com:22",
+        "app-1.jar",
+        "restart",
+    ] {
+        assert!(s.contains(has), "{has}\n{s}");
+    }
+    assert_eq!(press(&mut pane, KeyCode::Enter), Outcome::Start);
+    // back to the list, not out of the window
+    assert_eq!(press(&mut pane, KeyCode::Esc), Outcome::None);
+    assert!(pane.preview().is_none());
+    assert_eq!(press(&mut pane, KeyCode::Esc), Outcome::Close);
+}
+
+#[test]
+fn what_cannot_be_run_says_why_and_a_missing_connection_is_offered() {
+    let (_t, mut pane) = open(Some(TWO));
+    // no file to send
+    shown(&mut pane, Some(LINUX));
+    let Outcome::Notice(why) = press(&mut pane, KeyCode::Enter) else {
+        panic!("it was run")
+    };
+    assert!(why.contains('1'), "the step is named: {why}");
+    press(&mut pane, KeyCode::Esc);
+    shown(&mut pane, None);
+    let s = screen(&mut pane, None, 100, 24);
+    assert!(
+        s.contains(crate::i18n::t("연결되어 있지 않음", "not connected")),
+        "{s}"
+    );
+    let wants = Outcome::Connect("web-1".into());
+    assert_eq!(press(&mut pane, KeyCode::Enter), wants);
+}
+
+/// A job of the first recipe's kind that has just begun, or has failed.
+fn job(dir: &Path, steps: &str) -> Job {
+    let text = format!("[[recipes]]\nname = \"a\"\nserver = \"s\"\n{steps}");
+    let mut all = crate::recipes::parse(&text, dir, None).unwrap();
+    let recipe = Arc::new(all.remove(0).recipe.unwrap());
+    let plan = preview(&recipe, &values(), LINUX, &AtomicBool::new(false));
+    let hands = Hands {
+        session: session(FakeCmd::new(|_| fail(1, "no"))),
+        services: crate::services_run::fake::Fake::new(|_| crate::testutil::ok("")),
+        base: dir.to_path_buf(),
+        shell: crate::recipe_exec::local_shell(),
+        address: String::new(),
+    };
+    let run = Run::new(recipe, values(), &plan);
+    Job::new("a".into(), "s".into(), run, hands)
+}
+
+fn until(job: &mut Job, want: &crate::recipe_job::Want) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while job.tick().as_ref() != Some(want) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const FAILS: &str = "[[recipes.steps]]\nrun = \"echo said; exit 3\"\nwhere = \"local\"\ntimeout = \"60s\"\n[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
+
+#[test]
+fn a_failed_step_shows_its_output_and_what_can_be_done() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut job = job(t.path(), FAILS);
+    until(&mut job, &crate::recipe_job::Want::Asks);
+    let s = screen(&mut pane, Some(&job), 100, 24);
+    for has in ["said", "3", "app restart"] {
+        assert!(s.contains(has), "{has}\n{s}");
+    }
+    let mut key = |code| press_with(&mut pane, code, Some(&job));
+    // a bare Enter does nothing to a server
+    assert_eq!(key(KeyCode::Enter), Outcome::None);
+    assert_eq!(key(KeyCode::Char('r')), Outcome::Retry);
+    assert_eq!(key(KeyCode::Char('n')), Outcome::Skip);
+    assert_eq!(key(KeyCode::Char('x')), Outcome::GiveUp);
+    // leaving the window decides nothing
+    assert_eq!(key(KeyCode::Esc), Outcome::Close);
+}
+
+#[test]
+fn while_a_step_runs_only_a_stop_can_be_asked_for() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let sleep = if cfg!(windows) {
+        "Start-Sleep 60"
+    } else {
+        "sleep 60"
+    };
+    let mut job = job(t.path(), &FAILS.replace("echo said; exit 3", sleep));
+    assert_eq!(job.tick(), None);
+    let mut key = |code| press_with(&mut pane, code, Some(&job));
+    assert_eq!(key(KeyCode::Char('s')), Outcome::Stop);
+    for no in ['r', 'n', 'x'] {
+        assert!(matches!(key(KeyCode::Char(no)), Outcome::Notice(_)), "{no}");
+    }
+    assert_eq!(key(KeyCode::Esc), Outcome::Close);
+    // what the key does next is what the bottom line says
+    assert!(screen(&mut pane, Some(&job), 100, 24).contains("이 단계 뒤에 멈춤"));
+    job.stop_after();
+    let s = screen(&mut pane, Some(&job), 100, 24);
+    assert!(s.contains("지금 끝내기"), "{s}");
+}
+
+#[test]
+fn after_a_run_the_window_goes_back_to_the_list() {
+    let (t, mut pane) = open(Some(TWO));
+    let mut job = job(t.path(), FAILS);
+    pane.show_run();
+    until(&mut job, &crate::recipe_job::Want::Asks);
+    job.give_up();
+    let over = crate::recipe_job::Want::Over(crate::recipe_run::End::Stopped(0));
+    until(&mut job, &over);
+    screen(&mut pane, Some(&job), 100, 24);
+    assert_eq!(
+        press_with(&mut pane, KeyCode::Esc, Some(&job)),
+        Outcome::None
+    );
+    let s = screen(&mut pane, Some(&job), 100, 24);
+    assert!(s.contains("broken"), "{s}");
+    // a run that is gone altogether leaves nothing to look at
+    pane.show_run();
+    assert!(screen(&mut pane, None, 100, 24).contains("broken"));
+}
+
+#[test]
+fn it_is_drawn_in_every_size() {
+    let (t, mut pane) = open(Some(TWO));
+    let mut job = job(t.path(), FAILS);
+    until(&mut job, &crate::recipe_job::Want::Asks);
+    for stage in 0..3 {
+        match stage {
+            0 => {}
+            1 => shown(&mut pane, Some(LINUX)),
+            _ => pane.show_run(),
+        }
+        for (w, h) in [
+            (0, 0),
+            (1, 1),
+            (3, 3),
+            (10, 4),
+            (38, 12),
+            (60, 18),
+            (200, 60),
+        ] {
+            let mut t = Terminal::new(TestBackend::new(w.max(1), h.max(1))).unwrap();
+            let theme = crate::theme::builtin("mdir").unwrap();
+            let area = Rect::new(0, 0, w, h);
+            t.draw(|f| render(f, area, &mut pane, Some(&job), &theme, "Esc"))
+                .unwrap();
+        }
+    }
+}
+
+/// What is run is on the screen to its last character, in any width.
+#[test]
+fn nothing_of_a_command_is_cut_off_the_preview() {
+    let words = "'x' \"$HDIR_DATE\" /srv/".to_string() + &"가나다abc/".repeat(24) + "END";
+    let text = format!(
+        "[[recipes]]\nname = \"a\"\nserver = \"s\"\n[[recipes.steps]]\nrun = \"\"\"{words}\"\"\"\nwhere = \"remote\"\ntimeout = \"1m\"\n"
+    );
+    let bare = |s: &str| -> String {
+        let s = s.chars().filter(|c| !c.is_whitespace() && *c != '│');
+        s.collect()
+    };
+    for w in [40, 41, 60, 79, 100, 131] {
+        let (_t, mut pane) = open(Some(&text));
+        shown(&mut pane, Some(LINUX));
+        let s = screen(&mut pane, None, w, 40);
+        assert!(bare(&s).contains(&bare(&words)), "{w}\n{s}");
+    }
+}
+
+#[test]
+fn a_long_preview_is_scrolled_and_the_list_pages() {
+    let (_t, mut pane) = open(Some(TWO));
+    shown(&mut pane, Some(LINUX));
+    let first = screen(&mut pane, None, 60, 8);
+    press(&mut pane, KeyCode::PageDown);
+    let next = screen(&mut pane, None, 60, 8);
+    assert_ne!(first, next);
+    // that there is more of it is on the screen
+    let all = screen(&mut pane, None, 60, 40);
+    assert!(!all.contains('↓') && !all.contains('↑'), "{all}");
+    // (the last row is that of the keys)
+    let row = |l: &&str| l.starts_with('│') && !l.trim_matches(['│', ' ']).is_empty();
+    let n = all.lines().filter(row).count() - 1;
+    assert!(first.contains(&format!("↑↓ 1-5/{n} ")), "{n}\n{first}");
+    assert!(next.contains(&format!("-{n}/{n} ")), "{n}\n{next}");
+    press(&mut pane, KeyCode::End);
+    let end = screen(&mut pane, None, 60, 8);
+    assert!(end.contains("HDIR_FILE"), "{end}");
+    press(&mut pane, KeyCode::Home);
+    assert_eq!(screen(&mut pane, None, 60, 8), first);
+    // the mouse's window for it is the whole of it
+    press(&mut pane, KeyCode::Char('f'));
+    assert!(pane.full);
+}
+
+#[test]
+fn a_server_whose_address_nobody_knows_gets_nothing() {
+    let (_t, mut pane) = open(Some(TWO));
+    shown_at(&mut pane, Some(LINUX), "");
+    let s = screen(&mut pane, None, 100, 24);
+    assert!(s.contains(crate::recipe_text::no_address()), "{s}");
+    let Outcome::Notice(said) = press(&mut pane, KeyCode::Enter) else {
+        panic!("it was run")
+    };
+    assert!(said.contains(crate::recipe_text::no_address()), "{said}");
+}
+
+/// Up and Down go on from what is on the screen, wherever that is.
+#[test]
+fn scrolling_begins_at_the_step_under_way() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let step = "[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
+    let mut job = job(t.path(), &format!("{FAILS}{}", step.repeat(29)));
+    until(&mut job, &crate::recipe_job::Want::Asks);
+    let first = |s: &str| {
+        let row = s.lines().nth(2).unwrap().to_string();
+        let words: Vec<&str> = row.split_whitespace().collect();
+        words
+            .get(2)
+            .and_then(|w| w.trim_end_matches('.').parse::<u32>().ok())
+    };
+    assert_eq!(first(&screen(&mut pane, Some(&job), 100, 12)), Some(1));
+    press_with(&mut pane, KeyCode::PageDown, Some(&job));
+    let there = first(&screen(&mut pane, Some(&job), 100, 12)).unwrap();
+    assert!((5..12).contains(&there), "{there}");
+    press_with(&mut pane, KeyCode::Up, Some(&job));
+    let up = first(&screen(&mut pane, Some(&job), 100, 12)).unwrap();
+    assert_eq!(up, there - 1);
+}
+
+/// Thirteen steps; the last failed for a reason of several lines.
+fn failed_far_down(dir: &Path) -> Job {
+    let step = "[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
+    let mut job = job(dir, &step.repeat(13));
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut n = 0;
+    while n < 13 {
+        assert!(Instant::now() < until);
+        if let Some(crate::recipe_job::Want::Terminal(_)) = job.tick() {
+            n += 1;
+            let why = format!("{}the-very-end", "why it went wrong ".repeat(8));
+            job.ran(if n < 13 { Ok(0) } else { Err(why) });
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(job.tick(), Some(crate::recipe_job::Want::Asks));
+    job
+}
+
+/// What the answer to a failure hangs on is all there: which step, and why.
+#[test]
+fn a_failure_is_seen_whole_however_long_and_far_down() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let job = failed_far_down(t.path());
+    for (w, h) in [(60, 18), (80, 24), (45, 12)] {
+        let s = screen(&mut pane, Some(&job), w, h);
+        assert!(s.contains("the-very-end"), "{w}x{h}\n{s}");
+        assert!(s.contains(" 13. "), "{w}x{h}\n{s}");
+    }
+}
+
+#[test]
+fn the_steps_of_a_long_run_can_be_scrolled() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let job = failed_far_down(t.path());
+    let s = screen(&mut pane, Some(&job), 60, 12);
+    assert!(!s.contains(" 1. ") && s.contains("↑↓"), "{s}");
+    let mut key = |code| {
+        assert_eq!(press_with(&mut pane, code, Some(&job)), Outcome::None);
+        screen(&mut pane, Some(&job), 60, 12)
+    };
+    assert!(!key(KeyCode::Up).contains("the-very-end"));
+    assert!(key(KeyCode::Home).contains(" 1. "));
+    // down to the end it follows the run again
+    assert!(key(KeyCode::PageDown).contains(" 9. "));
+    for _ in 0..5 {
+        key(KeyCode::PageDown);
+    }
+    assert!(key(KeyCode::Down).contains("the-very-end"));
+    assert!(pane.follows_run());
+    // all of it is there: nothing to scroll
+    let s = screen(&mut pane, Some(&job), 100, 40);
+    assert!(!s.contains("↑↓"), "{s}");
+}

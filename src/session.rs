@@ -739,18 +739,27 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
 }
 
 /// A program on this computer that is given nothing to read, off hdir's own
-/// console: `command` has its arguments, folder and variables. What stops it
-/// stops all that it started; what it leaves running when it ends by itself
-/// stays.
+/// console or terminal: `command` has its arguments, folder and variables.
+/// What stops it stops all that it started; what it leaves running when it
+/// ends by itself stays.
 pub(crate) fn stream_alone(mut command: Command) -> Result<Stream, String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // (gpg would ask there, over the screen)
+        .env_remove("GPG_TTY");
+    // A session of its own, whose number is that of its group and the pid:
+    // what asks on `/dev/tty` (sudo, ssh) fails at once, instead of writing
+    // its question over the screen and stopping there.
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+    // SAFETY: `setsid` may be called between fork and exec, and nothing else
+    // is done there.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::setsid();
+            Ok(())
+        });
     }
     stream_of(command, true, true)
 }
@@ -1147,6 +1156,14 @@ impl RemoteSession {
 
     pub fn is_sftp(&self) -> bool {
         self.sftp.is_some()
+    }
+
+    /// `user@host:port` as `ssh -G` names them, if it does (in time). Blocking.
+    pub fn address(&self) -> Option<String> {
+        let out = self
+            .cmd
+            .run_within(&crate::remote::config_argv(&self.target), QUICK_CHECK);
+        (out.code == Some(0)).then(|| address_in(&out.stdout))?
     }
 
     /// A connection for one job, so that a big copy does not hold up the
@@ -2293,8 +2310,36 @@ fn establish_sh(
     Ok(Established { session, start })
 }
 
+/// `user@host:port` out of what `ssh -G` prints.
+fn address_in(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let value = |key: &str| {
+        let mut lines = text.lines().filter_map(|l| l.split_once(' '));
+        let (_, value) = lines.find(|(k, _)| *k == key)?;
+        Some(value.trim()).filter(|v| !v.is_empty())
+    };
+    let host = value("hostname")?;
+    // (an address with colons of its own)
+    let host = match host.contains(':') {
+        true => format!("[{host}]"),
+        false => host.to_string(),
+    };
+    Some(format!("{}@{host}:{}", value("user")?, value("port")?))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_address_is_what_ssh_says() {
+        let said = b"host web-1\nuser deploy\nhostname web.example.com\nport 2222\n";
+        let is = |out: &[u8]| super::address_in(out);
+        assert_eq!(is(said).as_deref(), Some("deploy@web.example.com:2222"));
+        let six = b"user a\nhostname 2001:db8::1\nport 22\n";
+        assert_eq!(is(six).as_deref(), Some("a@[2001:db8::1]:22"));
+        assert_eq!(is(b"user a\nport 22\n"), None);
+        assert_eq!(is(b""), None);
+    }
+
     use super::*;
     use crate::remote::{check_argv, exec_argv, master_argv};
     use std::sync::Mutex;

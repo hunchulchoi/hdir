@@ -1,6 +1,7 @@
 //! The form before an action of a plugin that asks for something (HDIR-550,
 //! docs/plugins.md 3.4). What was typed is kept until hdir ends, in memory
-//! only: it may hold a token.
+//! only: it may hold a token. The values of a deploy recipe are asked for in
+//! the same form (HDIR-571).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,11 +9,19 @@ use std::path::PathBuf;
 use super::plugin_action_glue::Pending;
 use super::*;
 use crate::i18n::t;
+use crate::plugin::fields::Field;
 use crate::plugin_form::{Event, PluginForm};
+use crate::recipes::Recipe;
+
+/// What the form is for.
+pub(super) enum For {
+    Action(Box<Pending>),
+    Recipe(String, Arc<Recipe>),
+}
 
 pub(super) struct Open {
     pub(super) form: PluginForm,
-    pub(super) pending: Pending,
+    pub(super) of: For,
     /// To know it again by, when the clipboard has been read.
     began: Instant,
 }
@@ -45,7 +54,31 @@ impl App {
         form.error = why;
         self.plugin_acts.form = Some(Open {
             form,
-            pending,
+            of: For::Action(Box::new(pending)),
+            began: (self.mono)(),
+        });
+    }
+
+    /// The same for what the recipe `name` asks for; `last`: what was typed
+    /// before.
+    pub(super) fn open_recipe_form(
+        &mut self,
+        name: String,
+        recipe: Arc<Recipe>,
+        fields: Vec<Field>,
+        last: &[(String, String)],
+        why: Option<String>,
+    ) {
+        if self.plugin_acts.form.is_some() {
+            return;
+        }
+        let title = crate::compare_view::sanitize(&name);
+        let mut form = PluginForm::new(title, fields, last, self.mono_ms());
+        form.error = why;
+        form.verb = t("미리보기", "Preview");
+        self.plugin_acts.form = Some(Open {
+            form,
+            of: For::Recipe(name, recipe),
             began: (self.mono)(),
         });
     }
@@ -92,11 +125,19 @@ impl App {
         if event == Event::None {
             return;
         }
-        let Some(Open {
-            form, mut pending, ..
-        }) = self.plugin_acts.form.take()
-        else {
+        let Some(Open { form, of, .. }) = self.plugin_acts.form.take() else {
             return;
+        };
+        let mut pending = match of {
+            For::Action(pending) => *pending,
+            For::Recipe(name, recipe) => {
+                if event == Event::Run {
+                    let names = recipe.ask.iter().map(|a| a.name.clone());
+                    let typed = names.zip(form.answers()).collect();
+                    self.recipe_values(name, recipe, typed);
+                }
+                return;
+            }
         };
         let typed = form.typed();
         let kept = !typed.is_empty();
@@ -121,7 +162,11 @@ impl App {
         let Some(open) = &self.plugin_acts.form else {
             return false;
         };
-        if self.plugin_window_is(open.pending.serial) {
+        let there = match &open.of {
+            For::Action(pending) => self.plugin_window_is(pending.serial),
+            For::Recipe(..) => self.recipes.is_some(),
+        };
+        if there {
             return false;
         }
         self.plugin_acts.form = None;

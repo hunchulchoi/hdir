@@ -80,6 +80,7 @@ impl App {
             | self.tick_env()
             | self.tick_companion()
             | self.tick_faillog()
+            | self.tick_recipes()
             | self.tick_journal()
             | self.tick_setting_win()
             | self.tick_plugins()
@@ -461,7 +462,7 @@ impl App {
                     self.panels[1 - panel].list_moved(&paths);
                     self.follow_favorites(paths);
                     let planned: Vec<_> = group.paths().collect();
-                    let id = self.journal_batch(&group.dir, &planned, |_| true, "", true);
+                    let id = self.journal_batch(&group.dir, &planned);
                     let crate::rename::Group { dir, pairs } = group;
                     self.undo.push_with_id(
                         UndoOp::BatchRename {
@@ -507,7 +508,7 @@ impl App {
                     // read again whatever it shows)
                     let dir = self.panels[1 - panel].cwd.clone();
                     let n = paths.len();
-                    let id = self.journal_batch(&root, &paths, |_| true, "", true);
+                    let id = self.journal_batch(&root, &paths);
                     self.follow_favorites(paths);
                     self.undo.push_with_id(
                         UndoOp::BatchRenameIn {
@@ -983,7 +984,9 @@ impl App {
                 self.config_telling = None;
                 let mut msg =
                     crate::i18n::t("오류: 작업이 중단됨", "Error: operation aborted").to_string();
+                self.journal_delete_unheard(journal_glue::broke_off());
                 if let Some(id) = queued {
+                    self.journal_trash_unheard(id, journal_glue::broke_off());
                     // a delete's worker died: some items may be gone, some not
                     msg = crate::i18n::t(
                         "삭제 작업이 중단됨: 일부만 지워졌을 수 있으니 목록을 확인하세요",
