@@ -164,13 +164,15 @@ fn it_is_asked_only_while_its_cell_is_on_the_screen_and_somebody_is_there() {
     t.tick();
     assert_eq!(t.asked(), 3);
     assert!(t.shown().unwrap().contains("50%"));
-    // nobody touches hdir
+    // nobody touches hdir: no question, and no old numbers either
     t.load.rest(true);
-    t.later(3600);
+    assert!(t.later(1), "one picture without them");
+    assert_eq!(t.shown().unwrap(), " CPU  --% RAM  --% ");
+    assert!(!t.later(1) && !t.later(3600), "and then none");
     assert_eq!(t.asked(), 3);
+    // somebody is back
     t.load.rest(false);
-    // what was an hour ago says nothing now
-    assert!(t.tick(), "the old numbers go");
+    t.tick();
     assert_eq!(
         (t.asked(), t.shown().unwrap()),
         (4, " CPU  --% RAM  --% ".into())
@@ -341,6 +343,28 @@ fn an_answer_from_before_a_long_rest_is_not_shown_after_it() {
     t.load.rest(false);
     t.tick();
     assert_eq!(t.shown().unwrap(), " CPU  --% RAM  --% ");
+}
+
+/// Who comes back does not wait for the end of the minute.
+#[test]
+fn after_a_short_rest_it_is_asked_at_once() {
+    let mut t = trial(vec![
+        answer(100, 1000),
+        answer(150, 1100),
+        answer(200, 1200),
+        answer(230, 1300),
+    ]);
+    t.tick();
+    t.later(3);
+    assert_eq!(t.asked(), 2);
+    t.load.rest(true);
+    t.later(1);
+    t.load.rest(false);
+    t.later(1);
+    assert_eq!(t.asked(), 3);
+    assert_eq!(t.shown().unwrap(), " CPU  --% RAM  --% ");
+    assert!(t.later(3));
+    assert!(t.shown().unwrap().contains("30%"), "{:?}", t.shown());
 }
 
 #[test]

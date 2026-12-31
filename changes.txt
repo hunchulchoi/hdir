@@ -6,6 +6,22 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.69
+ko: 패널 제목에 git 상태가 zsh 프롬프트처럼 나옵니다: (main ⇡2 ⇣1 +3 !2 ?1 ~1). 병합·리베이스 중인지도 보입니다.
+en: The panel's title tells the git state like a zsh prompt: (main ⇡2 ⇣1 +3 !2 ?1 ~1), also a merge or rebase under way.
+ko: 예약 작업·Git·패키지·플러그인 창에서도 F8과 Delete가 d처럼 묻고 지웁니다. 거르기 글자를 치는 중에는 입력만 끝냅니다.
+en: F8 and Delete ask to remove, as d does, in the cron, Git, packages and plugin windows too; in a typed filter they only end the typing.
+ko: Windows: SFTP로 받은 파일도, 서버에서 다른 사용자가 읽을 수 없던 것은 나만 쓸 수 있게 받습니다.
+en: Windows: files that others could not read on the server are kept to you when received over SFTP too.
+
+## 0.1.68
+ko: 모니터 개요에 OS 업데이트 수(보안 업데이트 포함)와 휴지통·다운로드 크기가 나옵니다. 맥과 Windows는 u를 눌렀을 때만 확인합니다.
+en: The monitor's overview tells waiting OS updates and the size of trash and Downloads. macOS and Windows are asked only with u.
+ko: 5분 동안 입력이 없어 쉴 때 맨 윗줄의 CPU·메모리가 옛 숫자에 멈춰 있지 않고 --%로 보입니다. 다시 쓰면 바로 잽니다.
+en: While hdir rests (5 minutes without input) the top row shows --% instead of old CPU and memory numbers, and measures at the first key.
+ko: 파일 메뉴(|, 오른쪽 단추): 로그 파일에서 "로그 따라가기"를 고를 수 있습니다.
+en: The file menu (|, right button) has "Follow log" on log files.
+
 ## 0.1.67
 ko: 서버 패널에서는 맨 윗줄의 CPU·메모리가 그 서버의 값입니다. 1분에 한 번만 묻고, 누르면 그 서버의 모니터가 열립니다.
 en: In a server's panel the processor and memory in the top row are that server's, asked once a minute; a click opens its monitor.

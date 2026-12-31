@@ -352,6 +352,7 @@ impl Cmd {
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2..=6 | 8),
             (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
+            (Context::Packages | Context::Plugin, Cmd::Key(n)) => *n == 8,
             (Context::Packages, Cmd::Letter(c)) => {
                 matches!(
                     c,
@@ -1181,6 +1182,7 @@ fn services_menu() -> Group {
 fn packages_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(8, "삭제", "Remove"),
         f('0', A::Quit, "닫기", "Close"),
         named('l', A::Enter, "자세히", "Details"),
         letter('/', "거르기", "Filter"),
@@ -1317,6 +1319,7 @@ fn wiki_menu() -> Group {
 fn plugin_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(8, "플러그인 제거", "Remove the plugin"),
         f('0', A::Quit, "닫기", "Close"),
         named('e', A::Enter, "열기", "Open"),
         letter('a', "동작 목록", "Actions"),
@@ -4530,7 +4533,7 @@ mod tests {
             screen!(
                 "plugin_view.rs",
                 Context::Panel,
-                &[],
+                &[(8, "`d`")],
                 &[(A::Plugins, "closes the window, as Esc and `q` do")]
             ),
             screen!(
@@ -4704,6 +4707,8 @@ mod tests {
             (Context::Docker, "6", Some(Cmd::Key(6))),
             (Context::Docker, "8", Some(Cmd::Key(8))),
             (Context::Docker, "0", act(A::Quit)),
+            (Context::Packages, "8", Some(Cmd::Key(8))),
+            (Context::Plugin, "8", Some(Cmd::Key(8))),
             (Context::Services, "2", Some(Cmd::Key(2))),
             (Context::Services, "6", Some(Cmd::Key(6))),
             (Context::Favorites, "2", act(A::Rename)),
@@ -4865,6 +4870,70 @@ d = "none"
                 let lines = crate::help_table::to_lines(&sections);
                 assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
             });
+        }
+    }
+
+    /// The README's tables of the menus name every key there is: an entry
+    /// that is added has to be added there too.
+    #[test]
+    fn the_readme_names_every_key_of_the_menus() {
+        let readme = crate::BUNDLED_README;
+        let named = |place: &str, text: &str, g: &Group| {
+            // (the panel's digits stand there as ranges: F1~F10, `1`~`9`)
+            let digits = place != "panel" && !place.contains('▸');
+            for i in (g.items.iter()).filter(|i| digits || !i.key.is_ascii_digit()) {
+                let key = format!("`{}`", i.key);
+                assert!(text.contains(&key), "{place}: README does not name {key}");
+            }
+        };
+        let row = |start: &str| {
+            let found = readme.lines().find(|l| l.starts_with(start));
+            found.unwrap_or_else(|| panic!("README has no line {start}"))
+        };
+        for (ctx, start) in [
+            (Context::Search, "| 파일 찾기 결과 |"),
+            (Context::Cleanup, "| 다운로드 정리 |"),
+            (Context::Docker, "| Docker 창 |"),
+            (Context::Services, "| 서비스 창 |"),
+            (Context::Packages, "| 패키지 창 |"),
+            (Context::Companion, "| 동반 도구 창 |"),
+            (Context::Plugin, "| 플러그인 창 |"),
+            (Context::Cron, "| 예약 작업 창 |"),
+            (Context::Git, "| Git 창 |"),
+            (Context::Env, "| `.env` 창 |"),
+            (Context::Wiki, "| 위키 창 |"),
+            (Context::Shell, "| 패널 셸 |"),
+            (Context::Favorites, "| 즐겨찾기 목록 |"),
+            (Context::Aliases, "| 별칭 목록 |"),
+            (Context::Locations, "| 드라이브·서버 목록 "),
+        ] {
+            let menu = Leader::default_menu(ctx).expect("a menu");
+            named(start, row(start), &menu);
+        }
+        let (trash, viewer) = row("휴지통 보기: `5`").split_once("뷰어:").unwrap();
+        named(
+            "trash",
+            trash,
+            &Leader::default_menu(Context::Trash).unwrap(),
+        );
+        named(
+            "viewer",
+            viewer,
+            &Leader::default_menu(Context::Viewer).unwrap(),
+        );
+
+        let panel = Leader::default_menu(Context::Panel).unwrap();
+        let table = readme.split_once("패널 메뉴의 기본값:").unwrap().1;
+        let table: Vec<&str> = (table.lines().skip(2))
+            .take_while(|l| l.starts_with('|'))
+            .collect();
+        named("panel", &table.join("\n"), &panel);
+        for i in &panel.items {
+            let Node::Group(g) = &i.node else { continue };
+            let start = format!("| `{}` ▸ ", i.key);
+            let cell = table.iter().find_map(|l| l.split_once(&start));
+            let cell = cell.unwrap_or_else(|| panic!("README has no {start}")).1;
+            named(&start, cell.split(" | ").nth(1).unwrap(), g);
         }
     }
 }

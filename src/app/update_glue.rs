@@ -172,6 +172,7 @@ impl App {
                 self.enable_space_notice(env);
             }
         }
+        self.enable_monitor_checks();
         // (it asks nothing while the settings are not known)
         self.enable_plugin_registry(crate::plugin::catalog::Source::real());
     }

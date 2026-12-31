@@ -5,8 +5,33 @@
 //! `ports` and `netinfo`.
 
 use super::*;
+use crate::monitor_extra::{Extra, Memory};
 use crate::ports_view::{self, Outcome, Reply};
 use crate::toolwin::Kind;
+
+/// The lines for a server, or for this computer.
+type MakeExtra = dyn Fn(Option<&Arc<RemoteSession>>) -> Extra + Send + Sync;
+
+/// How the monitor's checks are made, and what they answered.
+pub(super) struct MonitorChecks {
+    pub(super) memory: Memory,
+    /// Tests give their own.
+    pub(super) make: Arc<MakeExtra>,
+}
+
+impl MonitorChecks {
+    pub(super) fn real() -> Self {
+        MonitorChecks {
+            memory: Memory::default(),
+            make: Arc::new(|server| server.map_or_else(Extra::local, Extra::server)),
+        }
+    }
+}
+
+/// Which computer an answer is about.
+fn monitor_key(server: Option<&Arc<RemoteSession>>) -> String {
+    server.map_or_else(String::new, |s| format!("{:?}", s.target))
+}
 
 impl App {
     /// Alt+M: the monitor, on the tab it had last. ([`App::tool_toggles`]: when
@@ -39,8 +64,30 @@ impl App {
             ),
             None => MonitorPane::open(self.monitor_tab),
         };
+        let pane = match &self.monitor_checks {
+            Some(checks) => {
+                let extra = self.monitor_extra(server.as_ref(), checks);
+                pane.with_extra(extra)
+            }
+            None => pane,
+        };
         self.monitor = Some(pane);
         self.tool_opened_for(Kind::Monitor, server);
+    }
+
+    /// Ask the system about updates and folder sizes in the monitor; `new`
+    /// leaves it off, so tests read nothing of this computer.
+    pub fn enable_monitor_checks(&mut self) {
+        self.monitor_checks = Some(MonitorChecks::real());
+    }
+
+    /// The overview's lines about the monitor's computer.
+    fn monitor_extra(&self, server: Option<&Arc<RemoteSession>>, checks: &MonitorChecks) -> Extra {
+        (checks.make)(server)
+            .remembering(&checks.memory, monitor_key(server))
+            .offline(self.settings.offline)
+            .blind(self.starts_blind())
+            .counted(&self.list_readers)
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {

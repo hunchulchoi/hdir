@@ -176,13 +176,14 @@ pub fn no_such_key_nor_filter(c: char) -> String {
 
 /// A key that is no text while a filter is typed ends the typing (what was
 /// typed stays applied). `true`: the press is used up by that. A function key
-/// never acts in the same press; the others go on to do their job.
+/// never acts in the same press, nor does Delete, which is F8 in the windows;
+/// the others go on to do their job.
 pub fn end_typing(typing: &mut bool, code: KeyCode) -> bool {
     if !*typing || !ends_typing(code) {
         return false;
     }
     *typing = false;
-    matches!(code, KeyCode::F(_))
+    matches!(code, KeyCode::F(_) | KeyCode::Delete)
 }
 
 /// The keys that move or act.
@@ -242,6 +243,21 @@ mod tests {
             assert_eq!(hint_line(&keys, width, tight), want, "{width} {tight}");
         }
         assert_eq!(hint_line(&[], 10, true), "");
+    }
+
+    #[test]
+    fn toolwin_f8_and_delete_only_end_the_typing_of_a_filter() {
+        for (code, used) in [
+            (KeyCode::F(8), true),
+            (KeyCode::Delete, true),
+            (KeyCode::Down, false),
+            (KeyCode::Tab, false),
+        ] {
+            let mut typing = true;
+            assert_eq!(end_typing(&mut typing, code), used, "{code}");
+            assert!(!typing, "{code}");
+            assert!(!end_typing(&mut typing, code), "nothing is typed: {code}");
+        }
     }
 
     #[test]

@@ -490,10 +490,13 @@ fn title_with(panel: &Panel, width: usize, keys: ClearKeys) -> (String, Vec<Stri
         return (title_of(panel, width, &[]), Vec::new());
     }
     let cells = |marks: &[String]| marks.iter().map(|m| m.width() + 1).sum::<usize>();
-    // the branch and the like stand beside the place too
-    let branch = (panel.marks.label()).filter(|_| panel.marks.active());
-    let beside = state_of(panel).width() + branch.map_or(0, |b| b.width() + 3);
-    let whole = title_of(panel, 10_000, &[]).width();
+    // the branch and the like stand beside the place too (the counts give
+    // way before anything else does)
+    let git = git_pieces(panel);
+    let branch = git.first().map_or(0, |b| b.width() + 3);
+    let counts = git.iter().skip(1).map(|p| p.width() + 1).sum::<usize>();
+    let beside = state_of(panel).width() + branch;
+    let whole = title_of(panel, 10_000, &[]).width().saturating_sub(counts);
     let place = |cells: usize| beside + whole.saturating_sub(beside).min(cells);
     // the whole place counts more than the words beside a key, and the key
     // of the filter more than that of the order, which a menu names too
@@ -576,6 +579,26 @@ fn state_of(panel: &Panel) -> String {
     state
 }
 
+/// What the title says of the repository, the most important first.
+fn git_pieces(panel: &Panel) -> Vec<&str> {
+    if !panel.marks.active() {
+        return Vec::new();
+    }
+    match panel.marks.pieces() {
+        [] => panel.marks.label().into_iter().collect(),
+        pieces => pieces.iter().map(String::as_str).collect(),
+    }
+}
+
+/// ` (a, b)`, or nothing.
+fn in_parentheses(parts: &[&str]) -> String {
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 fn title_of(panel: &Panel, width: usize, marks: &[String]) -> String {
     // what follows the place: the order, the filter, a load under way
     let mut tail = String::new();
@@ -584,18 +607,7 @@ fn title_of(panel: &Panel, width: usize, marks: &[String]) -> String {
         tail.push_str(mark);
     }
     tail.push_str(&state_of(panel));
-    let git = |parts: &[Option<&str>]| {
-        let parts: Vec<&str> = parts.iter().copied().flatten().collect();
-        let show = panel.marks.active() && !parts.is_empty();
-        if show {
-            format!(" ({})", parts.join(", "))
-        } else {
-            String::new()
-        }
-    };
-    let branch = panel.marks.label();
-    let noted = format!("{tail}{}", git(&[branch, panel.marks.note()]));
-    tail.push_str(&git(&[branch]));
+    let pieces = git_pieces(panel);
     let place = match &panel.location {
         Location::Local | Location::Archive(_) => tilde(&panel.cwd),
         Location::List(list) => {
@@ -616,12 +628,49 @@ fn title_of(panel: &Panel, width: usize, marks: &[String]) -> String {
             t
         }
     };
+    let note = panel.marks.note().filter(|_| panel.marks.active());
+    git_title(&place, &tail, &pieces, note, width)
+}
+
+/// `place`, `tail` and what git says within `width` cells. Git has the room
+/// the place does not need: cut from the left, the place keeps half of the
+/// width ([`PLACE_CELLS`] at least). Pieces that do not fit then go from the
+/// end, and the first (the branch) stays, shortened if need be.
+fn git_title(place: &str, tail: &str, pieces: &[&str], note: Option<&str>, width: usize) -> String {
+    let whole = |parts: &[&str]| format!("{place}{tail}{}", in_parentheses(parts));
     // what git left out is told where there is room beside the whole path
-    let noted = format!("{place}{noted}");
-    if unicode_width::UnicodeWidthStr::width(noted.as_str()) <= width {
+    let joined = pieces.join(" ");
+    let head = (!pieces.is_empty()).then_some(joined.as_str());
+    let noted: Vec<&str> = head.into_iter().chain(note).collect();
+    let noted = whole(&noted);
+    if noted.width() <= width {
         return noted;
     }
-    tail_width(&format!("{place}{tail}"), width)
+    let Some(branch) = pieces.first() else {
+        return tail_width(&whole(&[]), width);
+    };
+    let least = place.width().min(PLACE_CELLS.max(width / 2)) + tail.width();
+    let fits = |shown: &str| least + in_parentheses(&[shown]).width() <= width;
+    // the note says that not all was counted: where it gives way, `…` does
+    let more = if note.is_some() { "…" } else { "" };
+    for n in (2..=pieces.len()).rev() {
+        let shown = format!("{}{more}", pieces[..n].join(" "));
+        if fits(&shown) {
+            return tail_width(&whole(&[&shown]), width);
+        }
+    }
+    if !more.is_empty() {
+        let shown = format!("{branch} {more}");
+        if fits(&shown) {
+            return tail_width(&whole(&[&shown]), width);
+        }
+    }
+    // (3: the space and the parentheses)
+    let room = width.saturating_sub(least + 3);
+    if branch.width() > room && room >= PLACE_CELLS_LESS {
+        return tail_width(&whole(&[&tail_width(branch, room)]), width);
+    }
+    tail_width(&whole(&[branch]), width)
 }
 
 /// The Classic path line of a panel: its title and column-set marker, cut
@@ -3248,6 +3297,7 @@ mod tests {
                 complete: true,
                 active: true,
                 label: Some("main".into()),
+                pieces: Vec::new(),
                 note: None,
             },
         });
@@ -3410,6 +3460,175 @@ mod tests {
         );
     }
 
+    fn with_pieces(p: Panel, pieces: &[&str]) -> Panel {
+        use crate::fetcher::{FetchResult, Fetched};
+        let mut p = p;
+        p.marks.plan(&p.cwd, 1, &[]);
+        p.marks.apply(FetchResult {
+            key: 0,
+            dir: p.cwd.clone(),
+            generation: 1,
+            fetched: Fetched {
+                notes: Vec::new(),
+                complete: true,
+                active: true,
+                label: Some("main".into()),
+                pieces: pieces.iter().map(|s| s.to_string()).collect(),
+                note: None,
+            },
+        });
+        p
+    }
+
+    const BUSY: [&str; 7] = ["main", "⇡2", "⇣1", "+3", "!2", "?1", "~1"];
+
+    #[test]
+    fn the_title_shows_the_git_pieces_in_both_modes() {
+        let (pa, pb) = badge_panels();
+        let pa = with_pieces(pa, &BUSY);
+        for mode in [Mode::Classic, BOXED] {
+            let buf = render_in(mode, &pa, &pb, 0, None, 100, 14);
+            let y = row_with(&buf, "(main");
+            assert!(
+                row(&buf, y).contains("/tmp/a (main ⇡2 ⇣1 +3 !2 ?1 ~1)"),
+                "{}",
+                row(&buf, y)
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_repository_names_the_branch_and_nothing_else() {
+        let (pa, pb) = badge_panels();
+        let pa = with_pieces(pa, &["main"]);
+        for mode in [Mode::Classic, BOXED] {
+            let buf = render_in(mode, &pa, &pb, 0, None, 100, 14);
+            let y = row_with(&buf, "(main");
+            let row = row(&buf, y);
+            assert!(row.contains("/tmp/a (main)"), "{row}");
+            assert!(!row.contains(['⇡', '⇣', '+', '!', '?', '~']), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_title_drops_the_pieces_from_the_end() {
+        let (pa, _) = badge_panels();
+        let pa = with_pieces(pa, &BUSY);
+        for n in (1..=BUSY.len()).rev() {
+            let want = format!("/tmp/a ({})", BUSY[..n].join(" "));
+            assert_eq!(title_for(&pa, want.width()), want);
+            if n > 1 {
+                let less = format!("/tmp/a ({})", BUSY[..n - 1].join(" "));
+                assert_eq!(title_for(&pa, want.width() - 1), less);
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_panel_keeps_the_branch_and_the_commits() {
+        let (pa, pb) = badge_panels();
+        let pa = with_pieces(pa, &BUSY);
+        for mode in [Mode::Classic, BOXED] {
+            // the screen narrows until the last count is gone
+            let shown = (20..=100u16).rev().find_map(|w| {
+                let buf = render_in(mode, &pa, &pb, 0, None, w, 14);
+                let y = row_with(&buf, "(main");
+                let line = row(&buf, y);
+                (!line.contains("~1")).then_some(line)
+            });
+            let line = shown.expect("a width without the last count");
+            assert!(line.contains("(main ⇡2 ⇣1 +3 !2 ?1)"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_long_place_keeps_half_of_a_narrow_title() {
+        let (mut pa, pb) = badge_panels();
+        pa.cwd = PathBuf::from("/srv/a-rather-long/folder/with/a/long/name/here");
+        let pa = with_pieces(pa, &BUSY);
+        // half of 40 is left to the path: `?1` and `~1` do not fit
+        let got = title_for(&pa, 40);
+        let git = " (main ⇡2 ⇣1 +3 !2)";
+        assert!(got.starts_with('…') && got.ends_with(git), "{got}");
+        assert_eq!(got.width(), 40);
+        assert!(got.width() - git.width() >= 20, "{got}");
+        // two panels of 40 columns each
+        let buf = render_in(BOXED, &pa, &pb, 0, None, 80, 14);
+        let line = row(&buf, row_with(&buf, "(main"));
+        assert!(line.contains("name/here (main ⇡2 ⇣1 +3)"), "{line}");
+    }
+
+    #[test]
+    fn a_long_place_is_cut_before_the_counts_are_dropped() {
+        let (mut pa, _) = badge_panels();
+        pa.cwd = PathBuf::from("/srv/a-rather-long/folder/name/here");
+        let pa = with_pieces(pa, &BUSY);
+        let git = format!(" ({})", BUSY.join(" "));
+        // the narrowest title whose half is left beside all of it
+        let width = 2 * git.width() - 1;
+        let got = title_for(&pa, width);
+        assert!(got.starts_with('…') && got.ends_with(&git), "{got}");
+        assert_eq!(got.width(), width);
+        // one cell less and the last count goes, not more of the place
+        let got = title_for(&pa, width - 1);
+        assert!(got.ends_with(" ?1)"), "{got}");
+    }
+
+    #[test]
+    fn counts_that_are_partial_are_marked_where_the_note_does_not_fit() {
+        let (pa, _) = badge_panels();
+        let mut pa = with_pieces(pa, &["main", "?52113"]);
+        pa.marks.apply(crate::fetcher::FetchResult {
+            key: 0,
+            dir: pa.cwd.clone(),
+            generation: 1,
+            fetched: crate::fetcher::Fetched {
+                notes: Vec::new(),
+                complete: true,
+                active: true,
+                label: Some("main".into()),
+                pieces: vec!["main".into(), "?52113".into()],
+                note: Some("3개 제외".into()),
+            },
+        });
+        let full = "/tmp/a (main ?52113, 3개 제외)";
+        assert_eq!(title_for(&pa, full.width()), full);
+        let marked = "/tmp/a (main ?52113…)";
+        assert_eq!(title_for(&pa, full.width() - 1), marked);
+        assert_eq!(title_for(&pa, marked.width()), marked);
+        // the count gives way: that there is more is still told
+        assert_eq!(title_for(&pa, marked.width() - 1), "/tmp/a (main …)");
+    }
+
+    #[test]
+    fn a_long_branch_is_shortened_and_stays() {
+        let (pa, _) = badge_panels();
+        let pa = with_pieces(pa, &["feature/very-long-branch-name", "+1"]);
+        assert_eq!(title_for(&pa, 20), "/tmp/a (…ranch-name)");
+    }
+
+    #[test]
+    fn no_width_makes_a_git_title_too_wide() {
+        let (mut pa, pb) = badge_panels();
+        pa.sort = crate::panel::Sort {
+            key: crate::panel::SortKey::Size,
+            ..Default::default()
+        };
+        pa.set_filter("a");
+        let pa = with_pieces(pa, &BUSY);
+        for width in 0..=80 {
+            let t = title_for(&pa, width);
+            assert!(t.width() <= width, "{width}: {t}");
+            let (t, _) = classic_title(&pa, width, ClearKeys::default());
+            assert!(t.width() <= width, "{width}: {t}");
+        }
+        for width in 0..=90 {
+            for mode in [Mode::Classic, BOXED] {
+                render_in(mode, &pa, &pb, 0, None, width, 14);
+            }
+        }
+    }
+
     #[test]
     fn the_title_tells_what_git_left_out_and_gives_it_up_before_the_path() {
         use crate::fetcher::{FetchResult, Fetched};
@@ -3427,6 +3646,7 @@ mod tests {
                     complete: true,
                     active: true,
                     label: label.map(str::to_string),
+                    pieces: Vec::new(),
                     note: Some(note.to_string()),
                 },
             });
@@ -3434,7 +3654,7 @@ mod tests {
         };
         let cells = |s: &str| unicode_width::UnicodeWidthStr::width(s);
         for (label, note, full, short) in [
-            (Some("main"), "3개 제외", " (main, 3개 제외)", " (main)"),
+            (Some("main"), "3개 제외", " (main, 3개 제외)", " (main …)"),
             (
                 None,
                 "git: 확인할 파일이 많음",

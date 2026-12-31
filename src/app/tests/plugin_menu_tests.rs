@@ -162,6 +162,11 @@ fn what_does_nothing_now_says_why() {
         assert_eq!(why(&s, c), None, "{c}");
     }
     assert!(why(&s, 'o').is_some_and(|w| w.contains("경로가 없음")));
+    // a plugin is removed from the list of them, not from its own rows
+    let f8 = s.app.why_not_cmd(Context::Plugin, Cmd::Key(8));
+    assert!(f8.is_some() && f8 == why(&s, 'd'), "{f8:?}");
+    menu(&mut s, "8");
+    assert!(said(&s).contains("플러그인 목록에서만"), "{}", said(&s));
     // no row
     s.tree.set("bkt/", &[]);
     hit(&mut s.app, KeyCode::Down);

@@ -19,6 +19,7 @@ use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::monitor::{self, ProcSnap, Snapshot, SortKey, Worker};
+use crate::monitor_extra::Extra;
 use crate::monitor_remote;
 use crate::netinfo;
 use crate::netinfo_view::{self, NetPane};
@@ -104,6 +105,9 @@ pub struct MonitorPane {
     /// What the network and system tabs ask a Windows server ends when the
     /// tab is left.
     looks: Option<crate::info_windows::Looks>,
+    /// The overview's lines about updates and folder sizes (none in a pane
+    /// that was given none).
+    extra: Option<Extra>,
     /// Closing the pane tells a server's running commands to stop.
     _guard: Option<monitor_remote::CloseGuard>,
 }
@@ -267,6 +271,7 @@ impl MonitorPane {
             proc_ops: None,
             stale_error: None,
             looks: None,
+            extra: None,
             _guard: None,
         };
         pane.enter_tab();
@@ -368,9 +373,32 @@ impl MonitorPane {
         self
     }
 
+    /// Show the lines of `extra` in the overview.
+    pub fn with_extra(mut self, extra: Extra) -> Self {
+        self.extra = Some(extra);
+        if self.tab == Tab::Overview {
+            self.enter_tab();
+        }
+        self
+    }
+
+    /// The settings came.
+    pub fn set_blind(&mut self, blind: bool) {
+        if let Some(extra) = &mut self.extra {
+            extra.set_blind(blind);
+        }
+    }
+
+    /// `offline_mode` was changed while the window is open.
+    pub fn set_offline(&mut self, offline: bool) {
+        if let Some(extra) = &mut self.extra {
+            extra.set_offline(offline);
+        }
+    }
+
     /// Take what the workers sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.extra.as_mut().is_some_and(Extra::tick);
         if let Some(mut s) = self.worker.latest() {
             let keep = self.selected().map(|p| p.pid);
             // a failed sample of a server after good ones: the data stays,
@@ -415,7 +443,12 @@ impl MonitorPane {
             Tab::Connections => self.conns.refresh(),
             Tab::Network => self.net.refresh(),
             Tab::SystemInfo => self.sysinfo.refresh(),
-            Tab::Overview | Tab::Processes => {}
+            Tab::Overview => {
+                if let Some(extra) = &mut self.extra {
+                    extra.enter();
+                }
+            }
+            Tab::Processes => {}
         }
     }
 
@@ -479,6 +512,20 @@ impl MonitorPane {
                     return Outcome::None;
                 }
                 KeyCode::Char('q') => return Outcome::Close,
+                KeyCode::Char('u') if self.tab == Tab::Overview && self.extra.is_some() => {
+                    let why = self.extra.as_mut().and_then(Extra::ask);
+                    return why.map_or(Outcome::None, Outcome::Notice);
+                }
+                KeyCode::Char('r') if self.tab == Tab::Overview && self.extra.is_some() => {
+                    if let Some(extra) = &mut self.extra {
+                        extra.count();
+                    }
+                    let again = t(
+                        "휴지통·다운로드를 다시 셈",
+                        "Counting trash and Downloads again",
+                    );
+                    return Outcome::Notice(again.into());
+                }
                 KeyCode::Char('r') if matches!(self.tab, Tab::Overview | Tab::Processes) => {
                     let each = t("1초마다 새로 읽는 중", "It is read again every second");
                     return Outcome::Notice(each.into());
@@ -716,7 +763,13 @@ pub fn hint(width: usize, tab: Tab, to_files: Option<&str>) -> String {
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
     // most important first
     let mut items: Vec<(String, &str)> = match tab {
-        Tab::Overview => vec![close, tabs, view],
+        Tab::Overview => vec![
+            close,
+            tabs,
+            view,
+            ("u".into(), t("업데이트 확인", "check updates")),
+            ("r".into(), t("크기 다시", "recount")),
+        ],
         Tab::Processes => vec![
             close,
             tabs,
@@ -878,7 +931,13 @@ fn rate(n: u64) -> String {
     format!("{}/s", human_size(n))
 }
 
-fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// `extra`: the lines of [`Extra::lines`].
+fn overview_lines(
+    snap: &Snapshot,
+    extra: Vec<String>,
+    w: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let head = base.add_modifier(Modifier::BOLD);
     let plain = |s: String| Line::styled(fit_width(&s, w), base);
@@ -940,6 +999,7 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
     } else {
         format!("Net  {wait}")
     }));
+    out.extend(extra.into_iter().map(plain));
     if snap.measured {
         out.extend(
             core_rows(&snap.cpu_cores, w)
@@ -1146,7 +1206,10 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
             return;
         }
         Tab::Overview => match &pane.snap {
-            Some(s) => overview_lines(s, w, theme),
+            Some(s) => {
+                let extra = pane.extra.as_ref().map_or_else(Vec::new, |x| x.lines(w));
+                overview_lines(s, extra, w, theme)
+            }
             None => vec![Line::styled(
                 fit_width(&format!(" {}", t("측정 중…", "measuring…")), w),
                 base,
@@ -2847,5 +2910,148 @@ mod tests {
         assert!(hint(20, Tab::SystemInfo, None).width() <= 20);
         let drawn = draw(&mut r.pane, 80, 16);
         assert!(drawn.contains(&tab_name(Tab::SystemInfo)), "{drawn}");
+    }
+
+    // --------------------------------- OS updates and folder sizes
+
+    use crate::folder_sizes::{Folder, Sizes};
+    use crate::monitor_extra::{Extra, Updates};
+    use crate::os_updates::Found;
+    use std::sync::atomic::AtomicBool;
+
+    fn some_sizes(partial: bool) -> Sizes {
+        let size = |bytes, count| Folder::Size {
+            bytes,
+            count,
+            partial,
+            away: false,
+        };
+        Sizes {
+            trash: size(3 << 29, 340),
+            downloads: size(5 << 30, 1203),
+        }
+    }
+
+    fn counted_extra(partial: bool) -> (Extra, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let found = Found {
+            count: 12,
+            security: Some(3),
+            index: None,
+        };
+        let extra = Extra::new(
+            Updates::Auto(Arc::new(move |_: &AtomicBool| Ok(found.clone()))),
+            Arc::new(move |_: &AtomicBool| {
+                c.fetch_add(1, Ordering::SeqCst);
+                some_sizes(partial)
+            }),
+        );
+        (extra, calls)
+    }
+
+    fn ticked(r: &mut Rig, w: u16, h: u16, want: &str) -> String {
+        let mut s = String::new();
+        wait_until(want, || {
+            r.pane.tick();
+            s = draw(&mut r.pane, w, h);
+            s.contains(want)
+        });
+        s
+    }
+
+    fn with_extra(extra: Extra) -> Rig {
+        let mut r = rig(Tab::Overview);
+        r.pane = r.pane.with_extra(extra);
+        r.feed(snap(true));
+        r
+    }
+
+    #[test]
+    fn the_overview_shows_updates_and_folder_sizes_in_a_normal_window() {
+        let mut r = with_extra(counted_extra(false).0);
+        ticked(&mut r, 80, 24, "1,203");
+        // (the updates come on a worker of their own)
+        let mut s = String::new();
+        wait_until("the security count", || {
+            r.pane.tick();
+            s = draw(&mut r.pane, 80, 24);
+            s.contains("(3 security)") || s.contains("보안 3개")
+        });
+        assert!(s.contains("340"), "{s}");
+        assert!(
+            s.contains(&size(3 << 29)) && s.contains(&size(5 << 30)),
+            "{s}"
+        );
+        assert!(!s.contains('≥'), "{s}");
+        for (w, h) in [(5, 3), (20, 8), (30, 24), (44, 24), (80, 10)] {
+            for line in draw(&mut r.pane, w, h).lines() {
+                assert!(line.width() <= usize::from(w), "{line}");
+            }
+        }
+        let mut r = with_extra(counted_extra(true).0);
+        let s = ticked(&mut r, 80, 24, "1,203");
+        assert!(
+            s.contains('≥') && (s.contains("partial") || s.contains("일부")),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn checking_offline_and_unknown_show_in_the_overview() {
+        let (go, gone) = mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let slow = Updates::Asked(Arc::new(move |_: &AtomicBool| {
+            let _ = gone.lock().unwrap().recv();
+            Err("까닭".into())
+        }));
+        let sizes = |_: &AtomicBool| some_sizes(false);
+        let mut r = with_extra(Extra::new(slow, Arc::new(sizes)));
+        let s = ticked(&mut r, 80, 24, "1,203");
+        assert!(s.contains("u를") || s.contains("press u"), "{s}");
+        r.key(KeyCode::Char('u'));
+        let s = draw(&mut r.pane, 80, 24);
+        assert!(s.contains("확인 중") || s.contains("checking"), "{s}");
+        go.send(()).unwrap();
+        let s = ticked(&mut r, 80, 24, "까닭");
+        assert!(s.contains("알 수 없음") || s.contains("unknown"), "{s}");
+        let asked = Updates::Asked(Arc::new(|_: &AtomicBool| Err("x".into())));
+        let mut r = with_extra(Extra::new(asked, Arc::new(sizes)).offline(true));
+        let s = draw(&mut r.pane, 80, 24);
+        assert!(s.contains("오프라인") || s.contains("offline"), "{s}");
+        assert!(
+            matches!(r.key(KeyCode::Char('u')), Outcome::Notice(w) if w.contains("offline_mode"))
+        );
+    }
+
+    #[test]
+    fn the_overview_keys_u_and_r_and_the_hint() {
+        let o = hint(200, Tab::Overview, None);
+        assert!(o.contains("u ") && o.contains("r "), "{o}");
+        assert!(!hint(200, Tab::Processes, None).contains("u "));
+        let (extra, counted) = counted_extra(false);
+        let mut r = with_extra(extra);
+        ticked(&mut r, 80, 24, "1,203");
+        // leaving and coming back does not ask again
+        r.key(KeyCode::Char(']'));
+        r.key(KeyCode::Char('['));
+        assert_eq!(counted.load(Ordering::SeqCst), 1);
+        assert_eq!(r.key(KeyCode::Char('u')), Outcome::None);
+        assert!(matches!(r.key(KeyCode::Char('r')), Outcome::Notice(_)));
+        wait_until("counted again", || counted.load(Ordering::SeqCst) == 2);
+    }
+
+    #[test]
+    fn nothing_is_asked_before_the_overview_is_shown() {
+        let (extra, counted) = counted_extra(false);
+        let mut r = rig(Tab::Ports);
+        r.pane = r.pane.with_extra(extra);
+        r.pane.tick();
+        assert_eq!(counted.load(Ordering::SeqCst), 0);
+        r.key(KeyCode::Char('['));
+        r.key(KeyCode::Char('['));
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::Overview);
+        wait_until("counted", || counted.load(Ordering::SeqCst) == 1);
     }
 }

@@ -191,18 +191,46 @@ fn a_rest_ends_the_measuring_also_when_a_picture_is_drawn() {
     assert!(!top.measures());
     drawn(&mut top);
     assert!(!top.measures(), "a picture does not end it");
-    tx.send(load(7.0)).unwrap();
-    assert!(!top.tick(t0, LoadStyle::Numbers, false));
     top.rest(false);
     assert!(top.measures(), "without another picture");
-    // (what came meanwhile is not lost: the screen still shows the old one)
-    assert!(top.tick(t0, LoadStyle::Numbers, false));
-    assert!(text(&top, LoadStyle::Numbers, Form::Small).contains("  7%"));
     // out of sight it is not measured after a rest either
     top.end_picture();
     top.rest(true);
     top.rest(false);
     assert!(!top.measures());
+}
+
+/// The number of a busy minute would stand there for hours, on a computer that
+/// has long had nothing to do.
+#[test]
+fn a_rest_shows_no_old_numbers() {
+    let (tx, mut top) = fed();
+    let t0 = Instant::now();
+    let numbers = |top: &TopLoad| text(top, LoadStyle::Numbers, Form::Small);
+    let tick = |top: &mut TopLoad| top.tick(t0, LoadStyle::Numbers, false);
+    let load = |cpu| Load { cpu, mem: 95.0 };
+    tx.send(load(100.0)).unwrap();
+    assert!(tick(&mut top));
+    assert_eq!(numbers(&top), " 100%  95% ");
+    top.rest(true);
+    assert!(tick(&mut top), "one picture without them");
+    assert_eq!(numbers(&top), "  --%  --% ");
+    assert_eq!(hot(&top), [false, false], "and without an alarm");
+    // what was being measured when it began
+    tx.send(load(99.0)).unwrap();
+    assert!(!tick(&mut top) && !tick(&mut top), "and then none");
+    // somebody is back
+    top.rest(false);
+    assert!(!tick(&mut top));
+    assert_eq!(numbers(&top), "  --%  --% ");
+    tx.send(load(4.0)).unwrap();
+    assert!(tick(&mut top));
+    assert_eq!(numbers(&top), "   4%  95% ");
+    // under a question they go without a picture, and the dots stand
+    top.rest(true);
+    assert!(!top.tick(t0, LoadStyle::Spinner, true));
+    assert_eq!(numbers(&top), "  --%  --% ");
+    assert!(!top.tick(t0, LoadStyle::Spinner, false));
 }
 
 #[test]
