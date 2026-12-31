@@ -479,6 +479,11 @@ mod open_copies {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 check(&status_of(&mut app), begins, open);
+                // a copy that stays there is told of again when hdir ends
+                assert_eq!(app.failed_copies.len(), usize::from(text.is_some()));
+                for told in &app.failed_copies {
+                    check(told, "업로드 실패: a b.txt", open);
+                }
             }
         }
     }
