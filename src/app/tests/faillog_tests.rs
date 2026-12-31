@@ -59,7 +59,7 @@ fn env_with(entries: &[Entry]) -> Env {
     app.mono = fake_mono;
     let clip = Arc::new(Clip::default());
     app.clip_runner = clip.clone();
-    app.clip_env.os = crate::clipboard::os_command(Platform::Mac, false, false, |_| true);
+    app.clip_env.os = crate::clipboard::os_commands(Platform::Mac, false, false, |_| true);
     app.palette_settle = Duration::ZERO;
     app.palette_paste_gap = Duration::ZERO;
     Env {

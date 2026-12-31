@@ -238,15 +238,14 @@ fn no_value_reaches_the_status_the_logs_debug_or_the_clipboard() {
     let clip = Arc::new(Clip::default());
     app.clip_runner = clip.clone();
     app.clip_env = ClipEnv {
-        ssh: false,
-        tmux: false,
-        os: Some(OsCommand {
+        os: vec![OsCommand {
             program: "fakeclip",
             args: &[],
             encoding: Encoding::Utf8,
             env: &[],
             unset: &[],
-        }),
+        }],
+        ..Default::default()
     };
     point(&mut app, ".env", ".env");
     ctrl_k(&mut app);

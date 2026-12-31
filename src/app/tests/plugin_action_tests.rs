@@ -806,7 +806,7 @@ fn y_copies_the_id_of_the_row() {
     let mut s = table();
     let clip = Arc::new(Clip::default());
     s.app.clip_runner = clip.clone();
-    s.app.clip_env.os = crate::clipboard::os_command(Platform::Mac, false, false, |_| true);
+    s.app.clip_env.os = crate::clipboard::os_commands(Platform::Mac, false, false, |_| true);
     press(&mut s.app, KeyCode::Down);
     press(&mut s.app, KeyCode::Down);
     press(&mut s.app, KeyCode::Char('y'));
