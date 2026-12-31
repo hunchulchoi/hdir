@@ -207,6 +207,9 @@ mod follow_log;
 #[path = "git_tests.rs"]
 mod git_pane;
 
+#[path = "git_clone_tests.rs"]
+mod git_pane_clone;
+
 #[path = "git_list_tests.rs"]
 mod git_pane_lists;
 

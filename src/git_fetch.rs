@@ -140,12 +140,27 @@ fn names_a_strategy(settings: &[Setting], branch: &str) -> bool {
 /// Before Windows connects to another computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
+    /// Empty for an address that is no remote's yet.
     pub remote: String,
     /// The computer.
     pub host: String,
     /// The address, to show.
     pub shown: String,
     pub seal: Seal,
+}
+
+impl Share {
+    /// For a new repository in `into`; `None`: it is no shared folder.
+    pub(crate) fn of(address: &str, into: &Path) -> Option<Share> {
+        let host = on_a_server(address, into)?;
+        Some(Share {
+            remote: String::new(),
+            host,
+            // (a share has no login in its address)
+            shown: git_push::without_login(address)?,
+            seal: Seal::of_address(address),
+        })
+    }
 }
 
 /// `%2F` is `/` in the address of a `file://`.

@@ -450,6 +450,15 @@ pub enum PendingAction {
     GitRemote(Box<crate::git_do::Order>, Vec<String>),
     /// Fetch, pull or push.
     GitTalk,
+    /// The address of a repository that is to go into this folder.
+    GitCloneFrom {
+        into: PathBuf,
+    },
+    /// The name of its folder.
+    GitCloneTo {
+        address: String,
+        into: PathBuf,
+    },
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -3765,6 +3774,7 @@ mod find_glue;
 mod finder_glue;
 mod follow_glue;
 mod gather_glue;
+mod git_clone_glue;
 mod git_glue;
 mod git_write_glue;
 mod go_on_glue;
