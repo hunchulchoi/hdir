@@ -117,6 +117,8 @@ impl App {
         self.stop_git_write();
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_job(left, err);
+        // (how much of its copy is there is known now)
+        self.journal_recipe();
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_pack(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());
@@ -313,7 +315,8 @@ impl App {
                 };
                 let _ = writeln!(err, "hdir: {why}");
                 self.record_quit_running(id, &why);
-                self.journal_job_unheard(id);
+                let noted = self.journal_job_unheard(id);
+                self.recipe_copy_noted(id, noted);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -322,7 +325,8 @@ impl App {
         let copied = (job.view.files_total, job.view.bytes_total);
         for ev in job.handle.try_events() {
             if let JobEvent::Finished { report } = ev {
-                self.journal_job_end(id, &report, copied, false);
+                let record = self.journal_job_end(id, &report, copied, false);
+                self.recipe_copy_noted(id, record.is_some());
                 let (lines, ok) = quit_report(&report, kind);
                 clean &= ok;
                 for l in lines {

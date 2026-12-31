@@ -1213,7 +1213,7 @@ log = { unit = "app.service" }
 - **실패**: 단계가 실패하면 멈추고 물어봅니다. `r` 다시 시도, `n` 건너뛰고 다음, `x` 여기서 중단. 같은 이름의 파일을 덮어쓰지 않고 건너뛰어도 그 단계는 실패입니다. 끝난 단계를 되돌리지는 않습니다.
 - **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속됩니다. 실행 중에 hdir를 끝내려 하면 먼저 묻고, 업데이트는 끝난 뒤에만 할 수 있습니다.
 - 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`와 이 컴퓨터에서 실행하는 단계(`where = "local"`)만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있고, 그때 다른 일을 하고 있으면 먼저 알립니다.
-- 실패는 [실패 기록](#실패-기록)에 남기고, 명령과 그 출력은 적지 않습니다(올릴 파일의 이름과 `systemctl`이 말한 이유는 적습니다). 비밀 값은 `recipes.toml`에 적지 마세요.
+- 실패는 [실패 기록](#실패-기록)에 남기고, 명령과 그 출력은 적지 않습니다(올릴 파일의 이름과 `systemctl`이 말한 이유는 적습니다). 실행한 것은 [작업 저널](#작업-저널)에 단계별 결과와 함께 남습니다. 비밀 값은 `recipes.toml`에 적지 마세요.
 - 자세한 규칙(모든 단계와 키, 시간, PowerShell)은 [docs/recipes.md](docs/recipes.md)에 있습니다.
 
 ### Deploy recipes
@@ -1228,7 +1228,7 @@ Recipes are kept in `recipes.toml` in the config folder (see the example above; 
 - **Failure**: a failed step stops the run and waits: `r` try again, `n` skip it, `x` stop here. Skipping a file in the overwrite question fails the step too. Nothing that was done is undone.
 - **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc). Quitting hdir meanwhile asks first; an update has to wait.
 - The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` and the steps that run here (`where = "local"`), `service` needs Linux. Only `service` can ask for a `sudo` password, and hdir says so first when you are busy elsewhere.
-- Failures go to the [failure log](#failure-log) without the commands and their output (the names of files to send and the reason `systemctl` gives are there). Do not write secrets into `recipes.toml`.
+- Failures go to the [failure log](#failure-log) without the commands and their output (the names of files to send and the reason `systemctl` gives are there). A run is in the [journal](#journal) with the result of each step. Do not write secrets into `recipes.toml`.
 - All steps and keys: [docs/recipes.md](docs/recipes.md) (Korean).
 
 ### 패키지 창
@@ -1580,6 +1580,7 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
 - **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 된 것과 안 된 것을 골고루 1000개까지 이름으로 적고 나머지는 개수만 셉니다.
+- **배포 레시피**: 실행 한 번이 한 건입니다. 레시피 이름, 서버, 단계마다 종류(`2단계 서비스`)와 결과를 적고, 명령과 출력, 물어서 받은 값은 적지 않습니다. 실패한 단계의 이유는 [실패 기록](#실패-기록)과 같아서, 파일이나 서비스의 이름에 넣은 값은 이유에 보일 수 있습니다. 명령과 서비스 단계에는 `되돌릴 수 없음`이 붙습니다. 도중에 실패한 명령은 어디까지 했는지 알 수 없어 `일부`로 적습니다. 올린 파일은 복사로 따로 한 건이 남습니다.
 - **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 심볼릭 링크 만들기, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
 - **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)에서 취소했거나 실패하면 무엇이 지워졌는지 알 수 없어 이유와 함께 `일부`로 적습니다(이름이 아주 많아 명령을 여러 번에 나눴으면 그 명령의 항목만). 시작하기 전에 거부된 것은 적지 않습니다.
 - **끝을 모르는 작업**: hdir을 끝낼 때 기다리는 시간(최대 5초) 안에 멈추지 않은 복사·이동·삭제와, 하던 중에 끊긴 작업은 어디까지 됐는지 알 수 없어 모든 항목을 `일부`로 적습니다(서버의 삭제는 위와 같음).
@@ -1606,6 +1607,7 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
 
 - **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items, a thousand are named, some of those that were done and some of those that were not, and the rest are counted.
+- **Deploy recipes**: one run is one record: the name of the recipe, the server, and of each step its kind (`step 2, service`) and how it ended. Commands, their output and the values you were asked for are not in it. Why a step failed is told as in the [failure log](#failure-log): a value that is part of the name of a file or a service may show there. Commands and services are marked `cannot undo`. A command that failed is `partly`: how far it came is not known. The files that were sent have a copy record of their own.
 - **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; making symbolic links; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
 - **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) what went is not known after a cancel or a failure: its items are recorded as `partly` with the reason (of very many names, sent in several commands, those of the command that failed). One that was refused before it began is not recorded.
 - **When the end is not known**: a copy, move or delete that does not stop while hdir waits as it quits (5 seconds at most), or that broke off, has every item recorded as `partly` (a delete on a server: as above).

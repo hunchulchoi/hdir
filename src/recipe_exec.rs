@@ -18,8 +18,9 @@ use crate::ports::Proto;
 use crate::recipe_plan::{end_of, remote_script, url_command};
 use crate::recipe_run::Do;
 use crate::recipes::{Place, time_text};
-use crate::services_run::{self, Answer, Transport};
-use crate::session::{RemoteSession, Stream, StreamHandle};
+use crate::services::Plan;
+use crate::services_run::{self, Transport};
+use crate::session::{RemoteSession, SessionError, Stream, StreamHandle};
 
 /// How many lines of the output are kept.
 pub const MAX_LINES: usize = 200;
@@ -111,6 +112,8 @@ impl Hands {
 pub enum Went {
     Done,
     Failed(String),
+    /// It could not be started: nothing was done.
+    NotRun(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
     Terminal(Vec<OsString>),
@@ -469,23 +472,31 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             };
             match ended.map(|e| failure(e, *timeout)) {
                 Ok(None) => Went::Done,
-                Ok(Some(why)) | Err(why) => Went::Failed(why),
+                Ok(Some(why)) => Went::Failed(why),
+                Err(why) => Went::NotRun(why),
             }
         }
         Do::Service { unit, op, scope } => {
-            match services_run::run_op(&*hands.services, *op, *scope, unit, cancel) {
-                Ok(Answer::Done(said)) => {
-                    if !said.is_empty() {
-                        out.push(said.as_bytes());
+            if !hands.session.is_alive() {
+                return Went::NotRun(SessionError::Disconnected.message());
+            }
+            let services = &*hands.services;
+            match services_run::prepare(services, *op, *scope, unit, cancel) {
+                Ok(Plan::Worker(argv)) => match services_run::carry_out(services, &argv, cancel) {
+                    Ok(said) => {
+                        if !said.is_empty() {
+                            out.push(said.as_bytes());
+                        }
+                        Went::Done
                     }
-                    Went::Done
-                }
-                // (what the answer has is a command for the server)
-                Ok(Answer::NeedsTerminal(argv)) => match hands.services.tty_argv(&argv) {
-                    Ok(argv) => Went::Terminal(argv),
                     Err(why) => Went::Failed(why),
                 },
-                Err(why) => Went::Failed(why),
+                // (it is a command for the server)
+                Ok(Plan::Terminal(argv)) => match services.tty_argv(&argv) {
+                    Ok(argv) => Went::Terminal(argv),
+                    Err(why) => Went::NotRun(why),
+                },
+                Err(why) => Went::NotRun(why),
             }
         }
         Do::CheckCommand {

@@ -270,6 +270,7 @@ impl App {
             job.kind == JobKind::Delete && (report.copied > 0 || report.partial > 0 || died);
         let pushed = undoes_move || undoes_delete;
         let record = self.journal_job_end(job.id, &report, copied, pushed);
+        self.recipe_copy_noted(job.id, record.is_some());
         // Partial moves are undoable whatever the outcome.
         if undoes_move {
             let op = UndoOp::Move {

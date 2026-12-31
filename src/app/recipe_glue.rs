@@ -8,14 +8,15 @@ use std::sync::Weak;
 use super::*;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
+use crate::journal::{Draft, Entry, Item, PARTIAL, Place, Stored};
 use crate::plugin::fields::Field;
 use crate::recipe_exec::Hands;
-use crate::recipe_job::{Batch, Job, Want};
+use crate::recipe_job::{Batch, Fate, Job, Want};
 use crate::recipe_plan::{Values, answer, date};
-use crate::recipe_run::{Do, Run, Server as Can, State as Step, asks};
-use crate::recipe_text::step_word;
+use crate::recipe_run::{Do, Run, Server as Can, State as Stands, asks};
+use crate::recipe_text::{step_key, step_word};
 use crate::recipe_view::{self, Outcome, Preview, RecipePane};
-use crate::recipes::{FILE, Recipe};
+use crate::recipes::{FILE, Recipe, Step};
 use crate::remote::RemoteOs;
 use crate::services_run::RemoteTransport;
 use crate::toolwin::Kind;
@@ -47,6 +48,8 @@ pub(super) struct Running {
     address: String,
     /// `sudo` may have the terminal though the keys are elsewhere.
     may_ask: bool,
+    /// It is in the journal.
+    noted: bool,
 }
 
 /// What of the step is the app's to do.
@@ -64,7 +67,7 @@ impl Running {
     fn failed(&self) -> Option<(usize, &str)> {
         let run = self.job.run();
         match run.states().get(run.at()) {
-            Some(Step::Failed(why)) => Some((run.at(), why)),
+            Some(Stands::Failed(why)) => Some((run.at(), why)),
             _ => None,
         }
     }
@@ -129,6 +132,7 @@ impl App {
         // back at the list: the run that is over is done with
         let left = was && !pane.shows_run();
         if left && job.is_some_and(|j| j.run().is_over()) {
+            self.journal_recipe();
             self.recipe.running = None;
         }
         self.status = None;
@@ -411,6 +415,7 @@ impl App {
             seen: 0,
             address,
             may_ask: false,
+            noted: false,
         });
         if let Some(pane) = self.recipes.as_mut() {
             pane.show_run();
@@ -652,6 +657,7 @@ impl App {
                 if !r.ending && !r.told {
                     self.recipe_failed(r);
                 }
+                self.journal_recipe_of(r);
                 let said = sanitize(&r.job.run().summary());
                 self.status = Some(format!("{}: {said}", r.name()));
                 self.reload_both();
@@ -692,6 +698,17 @@ impl App {
         let full = |app: &App| app.status.clone().unwrap_or_default();
         self.enqueue(plan.without_source_folder())
             .ok_or_else(|| full(self))
+    }
+
+    /// The job `id` ended. `noted`: it has a record in the journal, so
+    /// something of it was done.
+    pub(super) fn recipe_copy_noted(&mut self, id: JobId, noted: bool) {
+        if noted
+            && let Some(r) = self.recipe.running.as_mut()
+            && matches!(r.hand, Hand::Copy(of) if of == id)
+        {
+            r.job.sent_some();
+        }
     }
 
     /// How the copy went, once it is over. All of it, or it failed: what
@@ -792,6 +809,21 @@ impl App {
         Ok(())
     }
 
+    /// The recipe under way, or the one that is over, into the journal, if it
+    /// is not there yet: before it is dropped, and as hdir ends.
+    pub(super) fn journal_recipe(&mut self) {
+        if let Some(mut r) = self.recipe.running.take() {
+            self.journal_recipe_of(&mut r);
+            self.recipe.running = Some(r);
+        }
+    }
+
+    fn journal_recipe_of(&mut self, r: &mut Running) {
+        if !std::mem::replace(&mut r.noted, true) {
+            self.journal_record(recipe_record(&r.job));
+        }
+    }
+
     /// A step failed: into the failure log, without the command, the values
     /// and the output; in a box too when the window is not there to say it.
     fn recipe_failed(&mut self, r: &mut Running) {
@@ -819,6 +851,36 @@ impl App {
             "{what} failed: {}",
             sanitize(why)
         ));
+    }
+}
+
+/// The record of a run: the kind of each step and what became of it, nothing
+/// of what is written in it.
+fn recipe_record(job: &Job) -> Draft {
+    let steps = &job.run().recipe().steps;
+    let mut entry = Entry::new(crate::journal::Op::Recipe);
+    entry.title = Some(Stored::of(&job.name));
+    entry.dst = Some(Place::new(Some(&job.server), Path::new("")));
+    let fates = job.fates(super::journal_glue::hdir_ended());
+    let item = |(i, (step, fate)): (usize, (&Step, Fate))| {
+        let (why, partly) = match &fate {
+            Fate::Done => (None, false),
+            Fate::Partly(why) => (Some(why.as_str()), true),
+            Fate::Nothing(why) => (Some(why.as_str()), false),
+        };
+        let mut item = Item::new(step_key(step), why);
+        if partly {
+            item.result = PARTIAL.into();
+        }
+        item.step = Some(i + 1);
+        item.no_undo = item.did() && matches!(step, Step::Run { .. } | Step::Service { .. });
+        item
+    };
+    entry.items = steps.iter().zip(fates).enumerate().map(item).collect();
+    entry.cap();
+    Draft {
+        entry,
+        ..Draft::default()
     }
 }
 
