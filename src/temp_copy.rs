@@ -58,6 +58,37 @@ pub fn folder(prefix: &str, parent: &Path) -> io::Result<Folder> {
     }
 }
 
+/// A folder that stays when this goes. Until then it is held in its place
+/// (Windows), as a [`Folder`] is: closed to others is not enough where they may
+/// move it away and put theirs there. It cannot be removed before.
+#[derive(Debug)]
+pub struct Held {
+    open: bool,
+    /// (Windows)
+    _hold: Option<std::fs::File>,
+}
+
+impl Held {
+    pub fn new(folder: Folder) -> (std::path::PathBuf, Held) {
+        let open = !is_private(&folder);
+        #[cfg(windows)]
+        let (path, _hold) = folder.keep_held();
+        #[cfg(not(windows))]
+        let (path, _hold) = (folder.keep(), None);
+        (path, Held { open, _hold })
+    }
+
+    /// Whether it is not closed to others.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+}
+
 /// Whether `folder` really is closed to others.
 pub fn is_private(folder: &Folder) -> bool {
     #[cfg(windows)]

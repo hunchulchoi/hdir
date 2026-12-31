@@ -23,6 +23,7 @@ use crate::i18n::t;
 use crate::platform::remote_bytes;
 use crate::remote::{RemoteOs, sh_quote};
 use crate::session::RemoteSession;
+use crate::temp_copy::Held;
 use crate::wiki::{
     MAX_SCAN_DEPTH, MAX_WIKI_BYTES, MAX_WIKI_PAGES, WikiDoc, WikiIndex, rel_to_folder,
 };
@@ -628,11 +629,12 @@ pub fn local_wiki_stamp(bytes: &[u8]) -> Vec<u8> {
 /// Create a persistent private (`0700` dir, `0600` file) local draft copy in
 /// `std::env::temp_dir()` that survives crashes and hdir exit (no `TempDir`
 /// dropped on unwind). On Windows it is closed to other users, too, where a
-/// folder can be. Returns `(draft_dir, draft_file, whether it is not closed)`.
+/// folder can be, and stays in its place while the returned hold lives. Returns
+/// `(draft_dir, draft_file, hold)`.
 pub fn create_wiki_draft(
     slug: &str,
     bytes: &[u8],
-) -> Result<(PathBuf, PathBuf, bool), WikiWriteError> {
+) -> Result<(PathBuf, PathBuf, Held), WikiWriteError> {
     create_wiki_draft_in(&std::env::temp_dir(), slug, bytes)
 }
 
@@ -645,7 +647,7 @@ pub fn create_wiki_draft_in(
     base_dir: &Path,
     slug: &str,
     bytes: &[u8],
-) -> Result<(PathBuf, PathBuf, bool), WikiWriteError> {
+) -> Result<(PathBuf, PathBuf, Held), WikiWriteError> {
     let heir = crate::platform::Heir::of(base_dir);
     let dir = crate::temp_copy::folder(crate::temp_copy::WIKI, base_dir)
         .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
@@ -656,8 +658,7 @@ pub fn create_wiki_draft_in(
             .map_err(|e| WikiWriteError::Permission(crate::dialog::clean(&e.to_string())))?;
     }
     crate::temp_copy::close_old_once(&dir);
-    let open = !crate::temp_copy::is_private(&dir);
-    let dir_path = dir.keep();
+    let (dir_path, held) = Held::new(dir);
     #[cfg(unix)]
     give_dir_to_heir(&dir_path, &heir);
     let safe_slug: String = slug
@@ -684,7 +685,7 @@ pub fn create_wiki_draft_in(
     heir.give(&f);
     f.write_all(bytes)
         .map_err(|e| WikiWriteError::Other(crate::dialog::clean(&e.to_string())))?;
-    Ok((dir_path, file_path, open))
+    Ok((dir_path, file_path, held))
 }
 
 #[cfg(unix)]
@@ -2071,14 +2072,17 @@ mod tests {
     fn a_draft_is_closed_and_stays() {
         use crate::platform::test_lets_everyone_in as everyone;
         let (_t, temp) = crate::temp_copy::tests::open_temp();
-        let (dir, file, open) = create_wiki_draft_in(&temp, "a", b"# draft").unwrap();
-        assert!(!open && !everyone(&dir) && !everyone(&file));
+        let (dir, file, held) = create_wiki_draft_in(&temp, "a", b"# draft").unwrap();
+        assert!(!held.is_open() && !everyone(&dir) && !everyone(&file));
+        assert!(fs::rename(&dir, temp.join("away")).is_err(), "held");
+        drop(held);
+        assert!(!everyone(&dir) && !everyone(&file));
         assert_eq!(fs::read(&file).unwrap(), b"# draft");
         crate::temp_copy::NO_RULES.set(true);
         let made = create_wiki_draft_in(&temp, "a", b"# draft");
         crate::temp_copy::NO_RULES.set(false);
-        let (_, file, open) = made.unwrap();
-        assert!(open && everyone(&file));
+        let (_, file, held) = made.unwrap();
+        assert!(held.is_open() && everyone(&file));
     }
 
     #[test]
@@ -2547,9 +2551,10 @@ head -c {} -- \"$f\"",
         );
 
         // 8. Persistent draft survives without any TempDir drop (rooted in test tempdir!)
-        let (draft_dir, draft_file, open) =
+        let (draft_dir, draft_file, held) =
             create_wiki_draft_in(&root, "etc-nginx", b"# Unsaved\n").unwrap();
-        assert!(!open);
+        assert!(!held.is_open());
+        drop(held);
         assert!(draft_file.exists());
         assert_eq!(fs::read(&draft_file).unwrap(), b"# Unsaved\n");
         let _ = fs::remove_dir_all(&draft_dir);

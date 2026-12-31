@@ -320,12 +320,30 @@ impl Scripts {
     }
 
     fn write(&self, text: &str) -> std::io::Result<PathBuf> {
-        use std::io::Write as _;
         let mut folder = self.folder.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = match &mut *folder {
+        match self.write_in(&mut folder, text) {
+            // a temp folder that cannot hold it (a share, a RAM disk) was emptied
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && folder.is_some() => {
+                *folder = None;
+                self.write_in(&mut folder, text)
+            }
+            done => done,
+        }
+    }
+
+    fn write_in(
+        &self,
+        folder: &mut Option<crate::temp_copy::Folder>,
+        text: &str,
+    ) -> std::io::Result<PathBuf> {
+        use std::io::Write as _;
+        let dir = match folder {
             Some(dir) => dir,
             none => {
-                remove_empty(&self.temp, Duration::from_secs(60));
+                // (tests change nothing in the real one)
+                if !(cfg!(test) && self.temp == std::env::temp_dir()) {
+                    remove_empty(&self.temp, Duration::from_secs(60));
+                }
                 let new = crate::temp_copy::folder(crate::temp_copy::SCRIPTS, &self.temp)?;
                 let open = !crate::temp_copy::is_private(&new);
                 self.open.store(open, Ordering::Relaxed);
@@ -1500,6 +1518,18 @@ name = "build"
             let left = std::fs::read_dir(t.path()).unwrap().count();
             assert_eq!(left, usize::from(!read));
         }
+    }
+
+    /// (Windows holds it, on a disk of its own.)
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_scripts_that_was_taken_away_is_made_again() {
+        let t = tempfile::tempdir().unwrap();
+        let scripts = Scripts::new(t.path().to_path_buf());
+        let first = scripts.write("a").unwrap();
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        let next = scripts.write("b").unwrap();
+        assert_eq!(std::fs::read_to_string(next).unwrap(), "b");
     }
 
     #[test]

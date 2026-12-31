@@ -2932,6 +2932,11 @@ mod private_win {
             self.remove()
         }
 
+        /// Not removed, but held in its place as long as the file lives.
+        pub fn keep_held(mut self) -> (PathBuf, Option<fs::File>) {
+            (std::mem::take(&mut self.path), self.hold.take())
+        }
+
         /// Not removed, nor held in its place any longer; its rules stay.
         pub fn keep(mut self) -> PathBuf {
             self.hold = None;
