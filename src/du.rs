@@ -108,7 +108,7 @@ pub fn entry_size(md: &Metadata) -> u64 {
 /// What an entry that is no folder takes. A Windows placeholder that is not
 /// downloaded takes what is on disk (nothing when that is not told), not its
 /// length.
-fn file_size(path: &Path, md: &Metadata) -> u64 {
+pub(crate) fn file_size(path: &Path, md: &Metadata) -> u64 {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

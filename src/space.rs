@@ -265,13 +265,19 @@ fn folder_size(folder: &Path, cancel: &AtomicBool) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn trash_size(cancel: &AtomicBool) -> Option<u64> {
+    let folders = own_trash_folders();
+    let sizes = (folders.iter()).filter_map(|f| folder_size(&f.join("files"), cancel));
+    Some(sizes.fold(0, u64::saturating_add))
+}
+
+/// The user's trash folders that are there, at home and on local disks.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_trash_folders() -> Vec<PathBuf> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
     let disks = crate::drives::linux_local_disks(&table);
-    let folders = trash_folders(dirs::data_dir().map(|d| d.join("Trash")), &disks, uid);
-    let sizes = (folders.iter()).filter_map(|f| folder_size(&f.join("files"), cancel));
-    Some(sizes.fold(0, u64::saturating_add))
+    trash_folders(dirs::data_dir().map(|d| d.join("Trash")), &disks, uid)
 }
 
 /// The trash folders that are there: `home`, and on each of `disks` those of
@@ -308,6 +314,13 @@ fn trash_size(cancel: &AtomicBool) -> Option<u64> {
 /// The bins of all drives together, as Windows counts them.
 #[cfg(windows)]
 fn trash_size(_: &AtomicBool) -> Option<u64> {
+    let (got, bytes, _) = recycle_bin();
+    (got == 0).then(|| u64::try_from(bytes).ok())?
+}
+
+/// `SHQueryRecycleBinW` of all drives: its result, the bytes and the items.
+#[cfg(windows)]
+pub(crate) fn recycle_bin() -> (i32, i64, i64) {
     use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
     let mut info = SHQUERYRBINFO {
         cbSize: size_of::<SHQUERYRBINFO>() as u32,
@@ -316,7 +329,7 @@ fn trash_size(_: &AtomicBool) -> Option<u64> {
     };
     // SAFETY: no path is asked for (all drives), and `info` says its size.
     let got = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
-    (got == 0).then(|| u64::try_from(info.i64Size).ok())?
+    (got, info.i64Size, info.i64NumItems)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

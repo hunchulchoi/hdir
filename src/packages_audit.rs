@@ -197,16 +197,22 @@ pub fn parse_brew_vulns(out: &[u8]) -> Option<(Audit, Vec<String>)> {
     Some((audit, unseen))
 }
 
+/// Whether a line of `apt list --upgradable` offers it from a security suite:
+/// `name/noble-updates,noble-security version arch [upgradable from: …]`.
+pub fn apt_secure_line(line: &str) -> bool {
+    let suites = line.split_once('/').and_then(|(_, r)| r.split(' ').next());
+    suites.is_some_and(|s| s.split(',').any(|s| s.ends_with("-security")))
+}
+
 /// Of `installed`, those the answer of `apt list --upgradable` offers a newer
 /// version of from a security suite; and the lines not understood.
 pub fn apt_security(installed: &[Package], out: &[u8]) -> (Vec<Package>, usize) {
-    // `name/noble-updates,noble-security version arch [upgradable from: …]`
-    let secure = |line: &&String| {
-        let suites = line.split_once('/').and_then(|(_, r)| r.split(' ').next());
-        suites.is_some_and(|s| s.split(',').any(|s| s.ends_with("-security")))
-    };
     let all = lines(out);
-    let kept: Vec<&str> = all.iter().filter(secure).map(String::as_str).collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|l| apt_secure_line(l))
+        .collect();
     let mut packages = installed.to_vec();
     mark_apt_upgradable(&mut packages, kept.join("\n").as_bytes());
     // counted over all of them: a shape that changed may hide its suite
