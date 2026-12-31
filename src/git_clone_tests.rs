@@ -120,7 +120,10 @@ fn the_folder_is_named_as_git_would_name_it() {
         ("me@example.invalid:", ""),
         ("/", ""),
         ("..", ""),
-        ("/x/.git/.git", ".git"),
+        // its files would be the settings of a repository around it
+        ("/x/.git/.git", ""),
+        ("git@[fe80::1]:repo.git", "repo"),
+        ("[::1]:me/x", "x"),
     ] {
         assert_eq!(name_of(address), name, "{address}");
     }
@@ -183,8 +186,38 @@ fn a_repository_comes_from_its_address() {
     assert!(done.path.join("a.txt").exists());
 }
 
-/// From a folder as from a server: nothing of it is shared, and what its
-/// settings say runs nothing.
+/// The settings of the folder it comes from start no program. (`git` reads
+/// this one from those of the user alone.)
+#[cfg(unix)]
+#[test]
+fn the_settings_of_the_folder_it_came_from_run_nothing() {
+    let Some((from, into)) = from_and_into() else {
+        return;
+    };
+    let mark = into.path().join("mark");
+    let bait = into.path().join("bait");
+    let script = format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", text(&mark));
+    std::fs::write(&bait, script).unwrap();
+    crate::testutil::make_script(&bait);
+    git(
+        from.path(),
+        &["config", "uploadpack.packObjectsHook", text(&bait)],
+    );
+    let address = text(from.path());
+    cloned(carry(address, into.path(), "x"));
+    cloned(carry(&format!("file://{address}"), into.path(), "y"));
+    assert!(!mark.exists());
+    // it is a bait: the same in the settings of the user runs
+    let user = into.path().join("user");
+    let set = format!("[uploadpack]\n\tpackObjectsHook = \"{}\"\n", text(&bait));
+    std::fs::write(&user, set).unwrap();
+    let writer = writer().with_env("GIT_CONFIG_GLOBAL", &user);
+    let wanted = wanted(address, into.path(), "z");
+    cloned(carry_with(&writer, wanted, &Progress::default()));
+    assert!(mark.exists());
+}
+
+/// From a folder as from a server: nothing of it is shared.
 #[test]
 fn nothing_is_shared_with_the_folder_it_came_from() {
     let Some((from, into)) = from_and_into() else {
@@ -192,10 +225,7 @@ fn nothing_is_shared_with_the_folder_it_came_from() {
     };
     let done = cloned(carry(text(from.path()), into.path(), "x"));
     let all = ask(&done.path, &["count-objects", "-v"]);
-    assert!(
-        all.contains("packs: 1") || all.contains("count: 3"),
-        "{all}"
-    );
+    assert!(all.contains("in-pack: 3"), "{all}");
     assert!(!done.path.join(".git/objects/info/alternates").exists());
     #[cfg(unix)]
     {
@@ -259,6 +289,12 @@ fn what_is_there_is_left_alone() {
         );
     }
     assert!(!d.join("a").exists() && !d.parent().unwrap().join("x").exists());
+    // the files of a stranger would be the settings of a repository here
+    for name in [".git", ".Git"] {
+        let end = carry(text(from.path()), d, name);
+        assert!(matches!(end, End::Refused(_)), "{end:?}");
+        assert!(!d.join(name).exists());
+    }
 }
 
 #[test]
@@ -303,23 +339,21 @@ fn a_submodule_is_told_and_not_fetched() {
     assert_eq!(std::fs::read_dir(done.path.join("sub")).unwrap().count(), 0);
 }
 
-/// An address on this computer where nobody listens.
-fn nobody() -> String {
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    server.local_addr().unwrap().to_string()
-}
-
 #[test]
 fn a_failure_says_why_without_the_login_and_leaves_nothing() {
     let Some((_from, into)) = from_and_into() else {
         return;
     };
-    let address = format!("http://me:geheim@{}/x.git", nobody());
-    let end = carry(&address, into.path(), "x");
+    // (nobody listens there. With that variable git tells the whole address)
+    let address = "http://me:geheim@127.0.0.1:1/x.git";
+    let writer = writer().with_env("GIT_TRACE", "1");
+    let wanted = wanted(address, into.path(), "x");
+    let end = carry_with(&writer, wanted, &Progress::default());
     let End::Failed { why, said, record } = end else {
         panic!("{end:?}");
     };
     assert!(why.contains("127.0.0.1"), "{why}");
+    assert!(said.iter().any(|l| l.contains("trace:")), "{said:?}");
     let all = format!("{why} {said:?} {record}");
     assert!(!all.contains("geheim"), "{all}");
     assert!(!record.contains("127.0.0.1"), "{record}");
@@ -349,9 +383,11 @@ fn a_folder_that_git_leaves_behind_is_named() {
     let writer = writer().with_env("GIT_CONFIG_GLOBAL", &user);
     let wanted = wanted(text(from.path()), into.path(), "x");
     let end = carry_with(&writer, wanted, &Progress::default());
-    let End::Failed { said, .. } = end else {
+    let End::Failed { why, said, .. } = end else {
         panic!("{end:?}");
     };
+    // (the one line is all that is told on the way out of hdir)
+    assert!(why.contains("남아 있음"), "{why}");
     let there = into.path().join("x").exists();
     assert!(there, "git leaves it: {said:?}");
     let last = said.last().unwrap();
@@ -360,35 +396,22 @@ fn a_folder_that_git_leaves_behind_is_named() {
     assert!(!said.iter().any(|l| l.contains("% (")), "{said:?}");
 }
 
-/// One that takes a request and never answers it.
-fn silent() -> (String, std::sync::mpsc::Receiver<()>) {
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = format!("http://{}/x", server.local_addr().unwrap());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for client in server.incoming() {
-            held.push(client);
-            if tx.send(()).is_err() {
-                break;
-            }
-        }
-    });
-    (at, rx)
-}
-
 #[test]
 fn one_that_is_stopped_leaves_nothing_or_says_so() {
     let Some((_from, into)) = from_and_into() else {
         return;
     };
-    let (at, asked) = silent();
+    // it takes the request and never answers
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}/x", server.local_addr().unwrap());
     let progress = Progress::default();
     let end = std::thread::scope(|s| {
         let run = s.spawn(|| carry_with(&writer(), wanted(&at, into.path(), "x"), &progress));
-        asked.recv_timeout(Duration::from_secs(60)).unwrap();
+        let asked = crate::testutil::accepted(&server);
         progress.stop.store(true, Ordering::SeqCst);
-        run.join().unwrap()
+        let end = run.join().unwrap();
+        assert!(asked.is_some(), "{end:?}");
+        end
     });
     let End::Refused(why) = end else {
         panic!("{end:?}");
@@ -398,6 +421,22 @@ fn one_that_is_stopped_leaves_nothing_or_says_so() {
     assert_eq!(why.contains("남아 있음"), there, "{why}");
     // (git takes it away when it is asked to end; Windows cannot ask)
     assert!(cfg!(windows) || !there);
+}
+
+#[test]
+fn one_that_is_stopped_before_git_starts_says_the_same() {
+    let Some((from, into)) = from_and_into() else {
+        return;
+    };
+    let progress = Progress::default();
+    progress.stop.store(true, Ordering::SeqCst);
+    let wanted = wanted(text(from.path()), into.path(), "x");
+    let end = carry_with(&writer(), wanted, &progress);
+    let End::Refused(why) = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(why, "멈춤: clone하지 않음");
+    assert!(!into.path().join("x").exists());
 }
 
 /// The folder it goes into may be in a repository of somebody: its settings

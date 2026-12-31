@@ -266,10 +266,8 @@ fn a_failure_is_told_without_the_login_of_the_address() {
     let Some((_tmp, _at, mut app)) = beside() else {
         return;
     };
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let nobody = server.local_addr().unwrap();
-    drop(server);
-    clone(&mut app, &format!("http://me:geheim@{nobody}/x.git"));
+    // (nobody listens there)
+    clone(&mut app, "http://me:geheim@127.0.0.1:1/x.git");
     done(&mut app);
     let (boxes, _) = app.fail_box.take();
     assert_eq!(boxes.len(), 1);
@@ -288,7 +286,7 @@ fn a_clone_goes_on_without_the_pane_and_can_be_stopped() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}/x", server.local_addr().unwrap());
     clone(&mut app, &at);
-    let (_held, _) = server.accept().unwrap();
+    let _held = crate::testutil::accepted(&server).expect("git asks");
     later(&mut app);
     app.tick();
     shows(&mut app, 120, 24, "clone하는 중");

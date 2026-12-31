@@ -94,7 +94,12 @@ pub fn name_of(address: &str) -> String {
     let path = match address.split_once("://") {
         // (before the first `/` there is the server, and a login)
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
-        None if server => address.split_once(':').map_or("", |(_, path)| path),
+        None if server => {
+            // (`me@[fe80::1]:path`)
+            let host = address.split_once('@').map_or(address, |(_, host)| host);
+            let end = if host.starts_with('[') { "]:" } else { ":" };
+            host.split_once(end).map_or("", |(_, path)| path)
+        }
         None => address,
     };
     // (a folder may have these in its name)
@@ -107,24 +112,39 @@ pub fn name_of(address: &str) -> String {
     let last = path.rsplit(slash).next().unwrap_or_default();
     let name = last.strip_suffix(".git").filter(|name| !name.is_empty());
     let name = name.unwrap_or(last);
-    match fs_ops::validate_name(name) {
-        Ok(()) => name.into(),
-        Err(_) => String::new(),
+    match why_no_name(name) {
+        None => name.into(),
+        Some(_) => String::new(),
     }
+}
+
+fn why_no_name(name: &str) -> Option<String> {
+    // (what a stranger put in the repository would be the settings and hooks
+    // of one around it)
+    if name.eq_ignore_ascii_case(".git") {
+        let why = t(
+            ".git은 git이 쓰는 이름이라 쓸 수 없음",
+            ".git is a name that git uses itself",
+        );
+        return Some(why.into());
+    }
+    fs_ops::validate_name(name).err().map(|e| e.to_string())
 }
 
 /// Why no folder `name` can be made in `into`. Blocking.
 fn why_no_folder(into: &Path, name: &str) -> Option<String> {
+    if let Some(why) = why_no_name(name) {
+        return Some(why);
+    }
     let path = into.join(name);
-    let e = match (fs_ops::validate_name(name), path.symlink_metadata()) {
-        (Err(e), _) => e,
+    let e = match path.symlink_metadata() {
         // (git would write into an empty folder; it is somebody's)
-        (_, Ok(_)) => {
+        Ok(_) => {
             let name = crate::compare_view::sanitize(name);
             return Some(crate::tr!("이미 있음: {name}", "Already there: {name}"));
         }
-        (_, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => e,
-        _ => crate::apple_double::spare_new(&path).err()?,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => e,
+        Err(_) => crate::apple_double::spare_new(&path).err()?,
     };
     Some(e.to_string())
 }
@@ -199,7 +219,11 @@ impl Writer {
             return Ok(End::Refused(why));
         }
         // (a proxy with a login, and the commands of filters)
-        let set = reader.ok(&gitstat::settings_args(into), PLAIN, stop)?;
+        let not_cloned = t("멈춤: clone하지 않음", "Stopped: not cloned");
+        let set = match reader.ok(&gitstat::settings_args(into), PLAIN, stop) {
+            Err(Trouble::Stopped) => return Ok(End::Refused(not_cloned.into())),
+            set => set?,
+        };
         let commands = git_write::commands(&gitstat::settings(&set.out), into);
         let mut args: Vec<OsString> = vec!["-C".into(), into.into(), "clone".into()];
         if *place != Place::Terminal {
@@ -232,10 +256,10 @@ impl Writer {
             )
         });
         if ran.stopped || !ran.started {
-            let why = t("멈춤: clone하지 않음", "Stopped: not cloned");
-            let gap = if there { " · " } else { "" };
-            let left = left.unwrap_or_default();
-            return Ok(End::Refused(format!("{why}{gap}{left}")));
+            let why = [Some(not_cloned.to_string()), left];
+            return Ok(End::Refused(
+                Vec::from_iter(why.into_iter().flatten()).join(" · "),
+            ));
         }
         ran.rewrite(without_numbers);
         let hidden: Vec<_> = secrets
@@ -244,13 +268,16 @@ impl Writer {
             .collect();
         ran.hide(&hidden);
         let mut end = git_push::no_talk(ran, &commands);
-        if let End::Failed { said, .. } = &mut end {
+        if let End::Failed { why, said, .. } = &mut end {
             // (with a folder there, as when a filter could not log in, git
             // would not do it again)
             if *place != Place::Terminal && !there && git_push::wants_an_answer(&said.join("\n")) {
                 return Ok(End::Sign);
             }
-            said.extend(left);
+            if let Some(left) = left {
+                *why = format!("{why} · {left}");
+                said.push(left);
+            }
         }
         Ok(end)
     }

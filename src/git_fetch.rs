@@ -155,9 +155,8 @@ impl Share {
         let host = on_a_server(address, into)?;
         Some(Share {
             remote: String::new(),
+            shown: git_push::without_login(address).unwrap_or_else(|| host.clone()),
             host,
-            // (a share has no login in its address)
-            shown: git_push::without_login(address)?,
             seal: Seal::of_address(address),
         })
     }
@@ -866,6 +865,9 @@ mod tests {
         assert_eq!(on_a_server("//wsl.localhost/Ubuntu/x", here), None);
         let want = cfg!(windows).then(|| "srv".to_string());
         assert_eq!(on_a_server("//srv/b", here), want);
+        // also where it is not clear what in the address is a login
+        let share = Share::of("//srv/a://b@c", here);
+        assert_eq!(share.map(|share| share.host), want);
     }
 
     // ---- with git: the remote is a bare repository in a temp folder ----
