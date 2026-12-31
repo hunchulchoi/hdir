@@ -80,6 +80,7 @@ impl App {
             | self.tick_env()
             | self.tick_companion()
             | self.tick_faillog()
+            | self.tick_recipes()
             | self.tick_journal()
             | self.tick_setting_win()
             | self.tick_plugins()

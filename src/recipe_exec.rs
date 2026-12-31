@@ -81,6 +81,29 @@ pub struct Hands {
     pub base: PathBuf,
     /// What runs it.
     pub shell: OsString,
+    /// Where the server was when the person was asked; empty: not known.
+    pub address: String,
+}
+
+impl Hands {
+    /// Why nothing more may go to the server: its name leads elsewhere now
+    /// (`~/.ssh/config` was changed). ssh itself would just go there.
+    /// Blocking.
+    pub fn moved(&self) -> Option<String> {
+        if self.address.is_empty() {
+            return None;
+        }
+        let was = &self.address;
+        let Some(now) = self.session.address() else {
+            return Some(crate::recipe_text::no_address().into());
+        };
+        (now != *was).then(|| {
+            crate::tr!(
+                "서버의 주소가 확인한 것과 다름: {now} (확인한 주소: {was})",
+                "the server is not where it was when you were asked: {now} (was {was})"
+            )
+        })
+    }
 }
 
 /// How a step went.
@@ -90,7 +113,7 @@ pub enum Went {
     Failed(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
-    Terminal(Vec<String>),
+    Terminal(Vec<OsString>),
     /// A copy or a log: not for a worker.
     NotHere,
 }
@@ -457,7 +480,11 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
                     }
                     Went::Done
                 }
-                Ok(Answer::NeedsTerminal(argv)) => Went::Terminal(argv),
+                // (what the answer has is a command for the server)
+                Ok(Answer::NeedsTerminal(argv)) => match hands.services.tty_argv(&argv) {
+                    Ok(argv) => Went::Terminal(argv),
+                    Err(why) => Went::Failed(why),
+                },
                 Err(why) => Went::Failed(why),
             }
         }

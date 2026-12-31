@@ -276,7 +276,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
         Monitor | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools
-        | Wiki | Git | FailureLog | Journal | Settings | Plugins | Readme | GoToPath
+        | Recipes | Wiki | Git | FailureLog | Journal | Settings | Plugins | Readme | GoToPath
         | CleanDownloads | Update | EditConfig | Reload => None,
         // only the trash view has it
         EmptyTrash | SelectOlder => None,
@@ -318,13 +318,13 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
         | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | PreviewFull
         | ThirdColumn | PanelCount | ToggleMouse | FollowLog | DiskUsage | Monitor
-        | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools | Wiki
-        | Git | FailureLog | Journal | Settings | Plugins | Readme | GoToPath | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | Subshell | PanelShell
-        | CopyPathMenu | ContextMenu | ToggleEqual | ToggleMarkdown | ToggleJson
+        | SystemMonitor | Docker | Services | Packages | Cron | Env | CompanionTools | Recipes
+        | Wiki | Git | FailureLog | Journal | Settings | Plugins | Readme | GoToPath
+        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
+        | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | Subshell
+        | PanelShell | CopyPathMenu | ContextMenu | ToggleEqual | ToggleMarkdown | ToggleJson
         | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
         | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
         | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4

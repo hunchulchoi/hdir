@@ -454,6 +454,7 @@ impl Cmd {
                     | A::Cron
                     | A::Env
                     | A::CompanionTools
+                    | A::Recipes
                     | A::Wiki
                     | A::Git
                     | A::FailureLog
@@ -750,6 +751,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Cron => ("예약 작업", "Scheduled jobs"),
         A::Env => (".env 관리", ".env manager"),
         A::CompanionTools => ("동반 도구", "Companion tools"),
+        A::Recipes => ("배포 레시피", "Deploy recipes"),
         A::Wiki => ("위키", "Wiki"),
         A::Git => ("Git", "Git"),
         A::FailureLog => ("실패 기록", "Failure log"),
@@ -1014,6 +1016,7 @@ fn panel_menu() -> Group {
                 act('w', A::Chown),
                 act('W', A::Wiki),
                 act('z', A::CompanionTools),
+                act('D', A::Recipes),
                 act('+', A::Plugins),
             ],
         ),
@@ -1258,6 +1261,7 @@ fn shell_menu() -> Group {
                 act('g', A::Git),
                 act('h', A::FailureLog),
                 act('J', A::Journal),
+                act('D', A::Recipes),
                 act('+', A::Plugins),
             ],
         ),
@@ -2656,6 +2660,7 @@ mod tests {
             act("xw", A::Chown),
             act("xW", A::Wiki),
             act("xz", A::CompanionTools),
+            act("xD", A::Recipes),
             act("x+", A::Plugins),
             sub("R"),
             act("Rl", A::ConnectLeft),
@@ -2784,6 +2789,7 @@ mod tests {
             "xw 소유자 (chown)|chown",
             "xW 위키|Wiki",
             "xz 동반 도구|Companion tools",
+            "xD 배포 레시피|Deploy recipes",
             "x+ 플러그인|Plugins",
             "R 원격|Remote > 원격|Remote",
             "Rl 왼쪽 패널에 연결|Connect left panel",
@@ -4183,14 +4189,20 @@ mod tests {
     }
 
     #[test]
-    fn a_60x18_screen_drops_the_row_lines_then_the_table() {
+    fn a_small_screen_drops_the_row_lines_then_the_table() {
         use crate::i18n::{Lang, with_lang};
         let l = Leader::default();
         with_lang(Lang::Ko, || {
-            // 28 tools in two columns: the table, without row lines
-            let text = screen(&l, Context::Panel, "x", 60, 18);
-            assert_eq!(box_lines(&text), 15 + 2, "{text}");
+            // 31 tools in two columns: the table, without row lines
+            let text = screen(&l, Context::Panel, "x", 60, 19);
+            assert_eq!(box_lines(&text), 16 + 2, "{text}");
             assert!(text.contains('\u{252c}'), "{text}");
+            // one row less: the compact list, with every tool in it
+            let text = screen(&l, Context::Panel, "x", 60, 18);
+            assert!(!text.contains('\u{252c}'), "{text}");
+            for name in ["m 모니터", "J 작업 저널", "D 배포 레시피", "+ 플러그인"] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
             // the main menu is too long even so: the compact list
             let text = screen(&l, Context::Panel, "", 60, 18);
             assert!(!text.contains('\u{253c}'), "{text}");
@@ -4535,6 +4547,12 @@ mod tests {
                 Context::Panel,
                 &[(8, "`d`")],
                 &[(A::Plugins, "closes the window, as Esc and `q` do")]
+            ),
+            screen!(
+                "recipe_view.rs",
+                Context::Panel,
+                &[(4, "`e`"), (5, "`r`")],
+                &[(A::Recipes, "closes the window, as Esc and `q` do")]
             ),
             screen!(
                 "setting_view.rs",

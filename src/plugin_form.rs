@@ -66,6 +66,8 @@ pub struct PluginForm {
     at: usize,
     /// Why it does not run yet; stays until something changes.
     pub error: Option<String>,
+    /// What the first button says it does.
+    pub verb: &'static str,
     /// When the last key came.
     last_ms: u64,
 }
@@ -85,6 +87,7 @@ impl PluginForm {
             values: fields.iter().map(value).collect(),
             fields,
             error: None,
+            verb: t("실행", "Run"),
             last_ms: now,
         }
     }
@@ -401,11 +404,16 @@ pub fn render(frame: &mut Frame, form: &mut PluginForm, theme: &Theme) {
     let gap = || Span::raw("  ");
     lines.push(Line::from(vec![
         gap(),
-        button(form.run_button(), t("실행", "Run")),
+        button(form.run_button(), form.verb),
         gap(),
         button(form.cancel_button(), t("취소", "Cancel")),
     ]));
 
+    let verb = form.verb;
+    let to_button = crate::tr!(
+        "Enter {verb} 버튼으로 · Tab 다음 칸 · Esc 닫기(글은 남음)",
+        "Enter to the button · Tab next · Esc close (text kept)"
+    );
     let hint = match (form.on_button(), form.on_text()) {
         (true, _) => t(
             "Enter 누르기 · ←→ 다른 버튼 · Esc 닫기(글은 남음)",
@@ -415,10 +423,7 @@ pub fn render(frame: &mut Frame, form: &mut PluginForm, theme: &Theme) {
             "←→ 고르기 · Tab 다음 칸 · Esc 닫기(글은 남음)",
             "←→ choose · Tab next · Esc close (text kept)",
         ),
-        (_, Some(false)) => t(
-            "Enter 실행 버튼으로 · Tab 다음 칸 · Esc 닫기(글은 남음)",
-            "Enter to the button · Tab next · Esc close (text kept)",
-        ),
+        (_, Some(false)) => &to_button,
         (_, Some(true)) => t(
             "Enter 줄바꿈 · Tab 다음 칸 · Esc 닫기(글은 남음)",
             "Enter new line · Tab next · Esc close (text kept)",

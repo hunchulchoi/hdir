@@ -833,6 +833,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "동반 도구 (lazygit·lazydocker 실행 및 CLI 도구 설치)",
             "Companion tools (run lazygit, lazydocker, install CLI tools)",
         ),
+        Action::Recipes => (
+            "배포 레시피 (파일 올리기·서비스 재시작·확인을 순서대로)",
+            "Deploy recipes (copy, restart, check in order)",
+        ),
         Action::Wiki => (
             "공용 위키 (본문·목차 보기 및 폴더 이동)",
             "Shared wiki (read pages, browse index, jump to folder)",
@@ -1028,8 +1032,8 @@ fn panel_group(a: Action) -> usize {
         // tools
         DiskUsage | Monitor | CleanDownloads | CleanFolder | SystemMonitor | Docker | Services
         | Packages | Cron | FailureLog | Journal | Settings | Plugins | Git | Env
-        | CompanionTools | Wiki | OpenIde | OpenTerminal | Subshell | PanelShell | Aliases
-        | Update | EditConfig => 4,
+        | CompanionTools | Recipes | Wiki | OpenIde | OpenTerminal | Subshell | PanelShell
+        | Aliases | Update | EditConfig => 4,
         // places and servers (the hotlist returned above)
         ConnectLeft | ConnectRight | LeaveServer | Locations | Favorites | History | Tree
         | DirJump | GoHome | GoToPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5

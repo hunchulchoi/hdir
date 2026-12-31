@@ -444,13 +444,19 @@ impl App {
     /// May a question nobody asked for open now: one waits, nothing at all
     /// is on top of the panels, and no key has come for [`App::ask_idle`].
     fn paused_for_a_question(&self) -> bool {
+        (self.pending_conflict.is_some() || self.pending_large.is_some())
+            && !self.ask_put_aside
+            && self.person_pauses()
+    }
+
+    /// Nothing at all is on top of the panels, and no key has come for
+    /// [`App::ask_idle`].
+    pub(super) fn person_pauses(&self) -> bool {
         let Some(wait) = self.ask_idle else {
             return false;
         };
-        (self.pending_conflict.is_some() || self.pending_large.is_some())
-            && !self.ask_put_aside
-            // drawn over the panels or taking keys first, though `calm`
-            && self.leader.is_none()
+        // drawn over the panels or taking keys first, though `calm`
+        self.leader.is_none()
             && self.tool_lead.is_none()
             && self.hangul_notice.is_none()
             && self.splash.is_none()

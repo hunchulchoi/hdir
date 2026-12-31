@@ -125,6 +125,15 @@ impl App {
         result: Result<i32, String>,
         outcome: std::io::Result<()>,
     ) {
+        if job.recipe.is_some() {
+            if let Err(e) = outcome {
+                self.status = Some(crate::tr!(
+                    "터미널 복귀 실패: {e}",
+                    "Terminal restore failed: {e}"
+                ));
+            }
+            return self.recipe_ran(result);
+        }
         if job.reload {
             self.reload_both();
         }

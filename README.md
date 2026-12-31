@@ -495,7 +495,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `W` | [다시 시작](#hdir-다시-시작) | `F` | 컴퓨터 전체에서 찾기 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, 대문자 `N` `S` `D` `E`는 반대로, `r` 뒤집기, `x` 기본으로 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `o` 설정, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `J` 작업 저널, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown), `b` 외부 시스템 모니터(btop), `k` Docker, `u` 서비스, `e` 예약 작업, `E` `.env` 관리, `g` Git, `h` 실패 기록, `W` 위키, `z` 동반 도구, `+` 플러그인 | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `J` 작업 저널, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown), `b` 외부 시스템 모니터(btop), `k` Docker, `u` 서비스, `e` 예약 작업, `E` `.env` 관리, `g` Git, `h` 실패 기록, `W` 위키, `z` 동반 도구, `D` 배포 레시피, `+` 플러그인 | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
 
@@ -1167,6 +1167,69 @@ Companion tools (`\ x z`, command palette `Companion tools`, F9 menu, `[keys.bin
 - `ripgrep` (`rg`) and `fd` are standalone CLI tools for command-line use; `zoxide` integrates with `Alt+Z` folder jump.
 - Installing (`Enter` or `i`) queries the active system package manager (`brew`, `apt`, `dnf`, `winget`) before prompting through the packages confirmation dialog (Cancel default, `sudo`, `offline_mode` respected). If the package is not in active repos, the official install guide URL is shown instead (and on Rocky/RHEL without EPEL, it notes EPEL availability without enabling repos).
 - **User programs (`[[programs]]`)**: register up to 50 frequently used programs in `config.toml` to show them at the top of the companion tools window. `program` accepts a bare executable name, an absolute path, or a `~/` path (other relative paths are skipped with a warning) and runs directly without a shell. `args` supports single-pass `{dir}` (active local folder), `{file}` (full path of the cursor item), `{name}` (stem without extension; refused if it starts with `-`), and `{{`/`}}` literals. Set `background = true` to launch detached, `wait = true` to wait for a key after exit, or omit both for foreground execution.
+
+### 배포 레시피
+
+배포 레시피 창(리더 키 `\ x D`, F9 메뉴와 명령 팔레트의 `배포 레시피`, `[keys.bind]`의 `recipes`): 파일 올리기, 명령, 서비스 재시작, 확인, 로그 보기를 순서대로 적어 두고 확인 한 번으로 실행합니다. 작은 서버와 폐쇄망에서 손으로 하던 순서를 묶는 기능이고 CI/CD를 대신하지 않습니다.
+
+레시피는 설정 폴더의 `recipes.toml`에 적습니다. 파일이 없으면 창에서 Enter를 눌러 예가 든 파일을 만들 수 있습니다.
+
+```toml
+[[recipes]]
+name = "app 배포"
+server = "web-1"              # ~/.ssh/config의 별칭 또는 [[servers]]의 name
+base = "~/work/app"           # 이 컴퓨터의 기준 폴더. 없으면 recipes.toml의 폴더
+ask = { version = "버전" }    # 실행 전에 묻는 값
+
+[[recipes.steps]]
+run = "./gradlew bootJar"
+where = "local"               # 이 컴퓨터에서. "remote"는 서버에서
+timeout = "5m"
+
+[[recipes.steps]]
+copy = "build/libs/app-*.jar" # 꼭 하나를 찾아야 함
+to = "/opt/app/releases"
+
+[[recipes.steps]]
+run = 'ln -sfn "/opt/app/releases/$HDIR_FILE" /opt/app/app.jar'
+where = "remote"
+timeout = "30s"
+
+[[recipes.steps]]
+service = "app.service"
+action = "restart"
+
+[[recipes.steps]]
+check = { url = "http://127.0.0.1:8080/health" }
+timeout = "60s"
+
+[[recipes.steps]]
+log = { unit = "app.service" }
+```
+
+- **미리보기**: 레시피를 고르면 아무것도 실행하지 않고, 접속할 주소(`user@host:port`), 올라갈 파일의 이름·크기·시각, 실행할 명령과 값을 먼저 보여 줍니다. 파일이 없거나 여럿이면 이유를 알리고 실행하지 않습니다. 그 사이에 파일이 바뀌면 그 단계가 실패합니다.
+- **확인**: 실행 전에 묻습니다. `confirm = "prod"`로 적으면 운영 서버일 때만 묻습니다. `[[servers]]`에 `prod = true`인 서버는 언제나 빨간 창으로 묻고 기본 단추는 취소입니다.
+- **값**: `$HDIR_FILE`(앞에서 올린 파일의 이름), `$HDIR_DATE`, `ask`의 값(`$HDIR_VERSION`처럼 대문자)은 환경 변수로 넘어가므로 명령으로 해석되지 않습니다. 명령에서는 `"$HDIR_FILE"`처럼 큰따옴표로 감싸세요. 경로, 주소, 서비스 이름에는 `{file}`, `{date}`, `{version}`으로 씁니다.
+- **실패**: 단계가 실패하면 멈추고 물어봅니다. `r` 다시 시도, `n` 건너뛰고 다음, `x` 여기서 중단. 같은 이름의 파일을 덮어쓰지 않고 건너뛰어도 그 단계는 실패입니다. 끝난 단계를 되돌리지는 않습니다.
+- **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속됩니다. 실행 중에 hdir를 끝내려 하면 먼저 묻고, 업데이트는 끝난 뒤에만 할 수 있습니다.
+- 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`와 이 컴퓨터에서 실행하는 단계(`where = "local"`)만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있고, 그때 다른 일을 하고 있으면 먼저 알립니다.
+- 실패는 [실패 기록](#실패-기록)에 남기고, 명령과 그 출력은 적지 않습니다(올릴 파일의 이름과 `systemctl`이 말한 이유는 적습니다). 비밀 값은 `recipes.toml`에 적지 마세요.
+- 자세한 규칙(모든 단계와 키, 시간, PowerShell)은 [docs/recipes.md](docs/recipes.md)에 있습니다.
+
+### Deploy recipes
+
+The deploy recipes window (`\ x D`, the F9 menu and the command palette `Deploy recipes`; bind `recipes` under `[keys.bind]`) runs a saved list of steps after one confirmation: copy a file to the server, run commands here or there, restart a service, check that it answers, follow its log. It bundles what is done by hand on small servers; it does not replace CI/CD.
+
+Recipes are kept in `recipes.toml` in the config folder (see the example above; without a file, Enter in the window makes one with an example).
+
+- **Preview**: choosing a recipe runs nothing. It shows the address (`user@host:port`), the file to be sent with its size and time, the commands and the values. No file, or more than one, stops it there; a file that changes after the preview fails its step.
+- **Confirmation**: asked before every run; with `confirm = "prod"` only for a production server. A server with `prod = true` under `[[servers]]` always gets the red question with Cancel as the default.
+- **Values**: `$HDIR_FILE` (the file just sent), `$HDIR_DATE` and the values of `ask` (`$HDIR_VERSION`) are environment variables, never part of a command; put them in double quotes. Paths, addresses and service names take `{file}`, `{date}`, `{version}`.
+- **Failure**: a failed step stops the run and waits: `r` try again, `n` skip it, `x` stop here. Skipping a file in the overwrite question fails the step too. Nothing that was done is undone.
+- **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc). Quitting hdir meanwhile asks first; an update has to wait.
+- The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` and the steps that run here (`where = "local"`), `service` needs Linux. Only `service` can ask for a `sudo` password, and hdir says so first when you are busy elsewhere.
+- Failures go to the [failure log](#failure-log) without the commands and their output (the names of files to send and the reason `systemctl` gives are there). Do not write secrets into `recipes.toml`.
+- All steps and keys: [docs/recipes.md](docs/recipes.md) (Korean).
 
 ### 패키지 창
 
@@ -2007,6 +2070,7 @@ host = "deploy@prod.example.com"   # ssh 대상 (별칭 또는 user@host)
 port = 22
 path = "/srv/app"                  # 연결 직후 열 폴더 (없으면 홈)
 theme = "mdir-red"                 # 이 서버를 보는 패널의 테마
+prod = true                        # 운영 서버: 배포 레시피가 항상 빨간 창으로 묻는다
 wiki_dir = "/srv/hdir-wiki"        # 공용 위키 폴더 (기본 /var/lib/hdir/wiki, Windows 서버는 그 PC의 hdir 위키, ""이면 끔)
 
 [[servers]]
@@ -2154,6 +2218,10 @@ Windows의 OpenSSH는 연결 유지(ControlMaster)를 지원하지 않아 명령
 Windows로 받은 항목은 대상 폴더의 권한을 따릅니다. 다만 서버에서 다른 사용자가 읽을 수 없던 파일·폴더(예: `0600`, `0640`, `0700`)는 현재 사용자(와 시스템·관리자)만 쓸 수 있게 받습니다. 항목 자신의 권한만 보고, 서버에서 그 위 폴더가 막혀 있었는지는 보지 않습니다. 권한을 다 확인하지 못하면 항목 전체를 현재 사용자 전용으로 받고, FAT·exFAT 디스크나 권한 변경을 막는 네트워크 폴더처럼 권한을 지정할 수 없는 곳에서는 대상 폴더를 따르며, 두 경우 모두 알려 줍니다. `sh`가 없어 SFTP로 연 서버에서 받을 때도 같습니다. 다만 Windows 서버가 SFTP로 알려 주는 권한은 실제 권한이 아니어서, 그때는 대상 폴더의 권한을 따릅니다.
 
 Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 풀립니다. SFTP로 연 서버(Windows 서버 제외)에는 파일 0600, 폴더 0700으로 올라갑니다. 이 PC에서 권한을 따로 정해 둔(폴더 권한 상속을 끊은) 항목이 들어 있으면 올린 뒤 알려 주니, 필요하면 서버에서 `chmod`로 막으세요. 링크·정션 뒤는 보내지 않으므로 보지 않습니다.
+
+Windows에서 hdir가 임시 폴더에 두는 것(편집하거나 다른 프로그램으로 여는 서버 파일의 사본, 업로드 꾸러미, 위키 초안, 커밋 글, 실행용 스크립트, git과 ssh가 쓰는 파일)은 임시 폴더가 다른 사용자에게 열려 있어도 현재 사용자(와 시스템·관리자)만 볼 수 있습니다. FAT처럼 권한이 없는 디스크에서는 임시 폴더의 권한을 따릅니다.
+
+On Windows, what hdir puts in the temp folder (copies of a server's files to edit or open, upload packages, wiki drafts, commit texts, start scripts, files for git and ssh) is for you only (and SYSTEM and administrators), even if the temp folder is open to other users. On a disk without permissions (FAT) it follows the temp folder.
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 

@@ -88,7 +88,7 @@ impl App {
                 .is_some_and(crate::wiki_view::WikiPane::typing),
             Kind::Plugin => self.plugin.as_ref().is_some_and(|p| p.typing()),
             Kind::Monitor => self.monitor.as_ref().is_some_and(|p| p.typing_now()),
-            Kind::Cron | Kind::DiskUsage | Kind::Companion => false,
+            Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Recipes => false,
         }) || self.open_tool_log().is_some_and(FollowPane::typing)
     }
 
