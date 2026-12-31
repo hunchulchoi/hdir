@@ -81,7 +81,21 @@ source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
 source "$(brew --prefix)/share/hdir/shell/hdir.bash"         # Homebrew
 ```
 
-Windows (x64, 0.1.11부터): [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `hdir-<버전>-x86_64-pc-windows-msvc.zip`을 풀면 `hdir.exe`와 창 버전 `hdir-gui.exe`가 있습니다. 다른 설치 파일은 필요 없습니다. `h`를 쓰려면 함께 든 `shell\hdir.ps1`을 PowerShell 프로필에서([셸 통합](#셸-통합)) 불러오세요. 다음 버전부터는 hdir이 받아 풀 수 있습니다([zip으로 쓰는 Windows](#zip으로-쓰는-windows)).
+Windows (x64): winget 등록을 기다리는 동안에는 PowerShell에서 이 한 줄로 설치합니다. 관리자 권한은 필요 없습니다.
+
+```powershell
+irm https://raw.githubusercontent.com/hunchulchoi/hdir/main/scripts/get.ps1 | iex
+```
+
+[`scripts/get.ps1`](scripts/get.ps1)이 최신 릴리스의 zip을 받아 sha256을 비교하고(받다가 깨진 것을 찾을 뿐, 누가 만들었는지를 보증하지는 않습니다), `%LOCALAPPDATA%\Programs\hdir`에 풀어 그 폴더를 사용자 `PATH`에 더합니다. 다른 설정은 바꾸지 않습니다. 같은 줄을 다시 실행하면 새 버전으로 바꿉니다. hdir가 켜져 있으면 아무것도 바꾸지 않고 닫으라고 알립니다. 지울 때(나중에 winget으로 옮길 때도)는 다음 줄을 실행하세요. 스크립트가 넣은 파일과 `PATH`의 그 항목만 지우고, 설정(`%APPDATA%\hdir`)은 그대로 둡니다.
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hunchulchoi/hdir/main/scripts/get.ps1))) -Uninstall
+```
+
+(In English: until winget has hdir, the first line installs it on Windows x64 without an administrator: it takes the zip of the latest release, compares its sha256 (which tells of a damaged download, not of who made it), unpacks it to `%LOCALAPPDATA%\Programs\hdir` and adds that folder to your `PATH`. Run it again to update, with every hdir closed. The second line removes the files it put there and that entry of `PATH`; your settings stay.)
+
+직접 풀어 쓰려면(0.1.11부터) [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `hdir-<버전>-x86_64-pc-windows-msvc.zip`을 풀면 `hdir.exe`와 창 버전 `hdir-gui.exe`가 있습니다. 다른 설치 파일은 필요 없습니다. `h`를 쓰려면 함께 든 `shell\hdir.ps1`을 PowerShell 프로필에서([셸 통합](#셸-통합)) 불러오세요. 다음 버전부터는 hdir이 받아 풀 수 있습니다([zip으로 쓰는 Windows](#zip으로-쓰는-windows)).
 
 소스에서 직접 설치하려면 Rust 1.95 이상이 필요합니다 (`sysinfo` 0.40의 요구) ([rustup](https://rustup.rs)):
 
@@ -120,7 +134,7 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 | `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir`는 `hdir-gui`가 함께 있으면 `--features gui`, `hdir-gui`에서는 `--features gui --bin hdir-gui`로 자신만) |
 | Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. 열린 hdir를 모두 닫은 뒤 실행하세요(`hdir-gui`도 함께 설치했으면 그 창도). |
 | winget (Windows, 등록된 뒤부터) | `winget upgrade --id hunchulchoi.hdir --exact --source winget`. 실행 중인 exe는 바꿀 수 없어 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. winget 심사를 거쳐 올라온 버전만 알립니다(릴리스보다 며칠 늦을 수 있음). 막 올라온 버전은 winget 목록에 나올 때까지 조금 더 걸릴 수 있습니다. |
-| Windows의 zip (x64) | 명령 없이 hdir이 직접 받아 다운로드 폴더에 풉니다. 아래 [zip으로 쓰는 Windows](#zip으로-쓰는-windows)를 보세요. |
+| Windows의 zip (x64), 설치 스크립트 `get.ps1` | 명령 없이 hdir이 직접 받아 다운로드 폴더에 풉니다. `get.ps1`로 설치했으면 hdir를 모두 닫고 스크립트를 다시 실행해도 됩니다. 아래 [zip으로 쓰는 Windows](#zip으로-쓰는-windows)를 보세요. |
 | 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창에서는 [창 안의 작업 상자](#창에서-프로그램-쓰기)에서 실행합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다). 환경 변수를 쓰면 업데이트한 뒤의 창도 뜨지 않습니다.
