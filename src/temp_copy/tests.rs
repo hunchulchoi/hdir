@@ -30,6 +30,32 @@ fn at() -> PathBuf {
     PathBuf::from(format!("/home/u/{NAME}"))
 }
 
+/// `file` is closed to others, and its folder cannot be moved away.
+pub(crate) fn assert_closed(file: &Path) {
+    let dir = file.parent().unwrap();
+    assert!(!everyone(file) && !everyone(dir), "{file:?}");
+    let away = dir.with_file_name("away");
+    assert!(fs::rename(dir, &away).is_err(), "{dir:?} can be moved away");
+}
+
+#[test]
+fn a_file_for_another_program_is_closed_and_goes() {
+    let (_t, temp) = open_temp();
+    let one = file(GIT, &temp, b"text").unwrap();
+    let path = one.to_path_buf();
+    assert_closed(&one);
+    assert_eq!(fs::read(&path).unwrap(), b"text");
+    // (as a program writes to it)
+    fs::write(&path, "new").unwrap();
+    drop(one);
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 1, "the probe");
+    // FAT
+    NO_RULES.set(true);
+    let open = file(GIT, &temp, b"text");
+    NO_RULES.set(false);
+    assert_eq!(fs::read(&*open.unwrap()).unwrap(), b"text");
+}
+
 /// `scp` finds the folder closed before it writes a byte.
 #[test]
 fn a_copy_by_scp_is_closed_before_it_is_there() {

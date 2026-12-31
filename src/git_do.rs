@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -26,6 +25,7 @@ use crate::git_write::{self, Consent};
 use crate::gitstat::{self, RunError};
 use crate::i18n::t;
 use crate::platform::{os_bytes, os_from_bytes};
+use crate::temp_copy;
 use crate::trash::TrashBackend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +273,8 @@ pub struct Writer {
     envs: Vec<(OsString, OsString)>,
     /// How long git may tidy up after it was asked to stop.
     grace: Duration,
+    /// Where the files are that git gets, or writes for hdir.
+    pub(crate) temp: PathBuf,
     /// Where discarded files go. `None`: nothing is discarded.
     pub(crate) trash: Option<Arc<dyn TrashBackend>>,
 }
@@ -283,6 +285,7 @@ impl Writer {
             program: self.program,
             envs: self.envs.clone(),
             grace: self.grace,
+            temp: self.temp.clone(),
             trash: Some(trash),
         }
     }
@@ -292,6 +295,7 @@ impl Writer {
             program: Some(gitstat::git_program),
             envs: Vec::new(),
             grace: Duration::from_secs(5),
+            temp: std::env::temp_dir(),
             trash: None,
         }
     }
@@ -302,6 +306,7 @@ impl Writer {
             program: None,
             envs: Vec::new(),
             grace: Duration::ZERO,
+            temp: std::env::temp_dir(),
             trash: None,
         }
     }
@@ -438,7 +443,7 @@ impl Writer {
         if let Some(end) = locked(&lock) {
             return Ok(end);
         }
-        let list = pathspecs(&paths)
+        let list = pathspecs(&paths, &self.temp)
             .map_err(|e| Trouble::Failed(crate::tr!("임시 파일: {e}", "temporary file: {e}")))?;
         let args = write_args(&repo.top, order.verb, &list);
         let ran = self.run(&args, progress)?;
@@ -539,9 +544,8 @@ impl Writer {
         let mut file = None;
         let argv = match keep {
             true => {
-                let new = tempfile::NamedTempFile::new();
-                let new = new.map_err(|e| RunError::NotStarted(e.to_string()))?;
-                let new = file.insert(new.into_temp_path());
+                let new = temp_copy::file(temp_copy::GIT, &self.temp, b"");
+                let new = file.insert(new.map_err(|e| RunError::NotStarted(e.to_string()))?);
                 into_file(argv, new, &mut set).ok_or_else(|| {
                     let why = t(
                         "명령에 cmd.exe로 넘길 수 없는 글자가 있음",
@@ -554,7 +558,8 @@ impl Writer {
         };
         let code = terminal(argv, &set, &gitstat::LEAD_ELSEWHERE).map_err(RunError::NotStarted)?;
         let mut said = Vec::new();
-        if let Some(mut file) = file.and_then(|file| std::fs::File::open(&file).ok()) {
+        let file = file.as_deref();
+        if let Some(mut file) = file.and_then(|file| std::fs::File::open(file).ok()) {
             let mut part = [0; 8192];
             while let Ok(n @ 1..) = std::io::Read::read(&mut file, &mut part) {
                 self::keep(&mut said, &part[..n]);
@@ -950,17 +955,14 @@ fn write_args(top: &Path, verb: Verb, list: &Path) -> Vec<OsString> {
 
 /// A file with `paths`, each as itself whatever is in its name. (Not with
 /// `--literal-pathspecs`: that would reach the git commands of a hook.)
-fn pathspecs(paths: &[OsString]) -> std::io::Result<tempfile::TempPath> {
-    let mut file = tempfile::NamedTempFile::new()?;
+fn pathspecs(paths: &[OsString], temp: &Path) -> std::io::Result<temp_copy::PrivateFile> {
     let mut text = Vec::new();
     for path in paths {
         text.extend_from_slice(b":(top,literal)");
         text.extend_from_slice(&os_bytes(path));
         text.push(0);
     }
-    file.write_all(&text)?;
-    // closed: Windows does not let git open it otherwise
-    Ok(file.into_temp_path())
+    temp_copy::file(temp_copy::GIT, temp, &text)
 }
 
 pub(crate) fn said_too_much() -> String {
@@ -1827,6 +1829,91 @@ mod tests {
             let given = into_file(vec!["git".into(), word.into()], &file, &mut Vec::new());
             assert_eq!(given.is_none(), cfg!(windows), "{word:?}");
         }
+    }
+
+    /// Git reads the list of the paths while its folder is held, in a temp
+    /// folder that is open to all.
+    #[cfg(windows)]
+    #[test]
+    fn git_stages_by_a_list_that_nobody_else_can_change() {
+        use crate::temp_copy::tests::{assert_closed, open_temp};
+        let Some(tmp) = repo() else { return };
+        let d = tmp.path();
+        let (_t, temp) = open_temp();
+        let names = ["한글 이름 'q'", "b"];
+        for name in names.iter().chain(&["other"]) {
+            write(d, name, "1\n");
+        }
+        let list = pathspecs(&names.map(OsString::from), &temp).unwrap();
+        assert_closed(&list);
+        let writer = Writer {
+            temp: temp.clone(),
+            ..Writer::alone(Duration::from_secs(20))
+        };
+        let args = write_args(d, Verb::Stage, &list);
+        let ran = writer.run(&args, &Progress::default()).unwrap();
+        assert_eq!(ran.code, Some(0), "{}", ran.text());
+        drop(list);
+        assert_eq!(short(d), ["?? other", "A  \"한글 이름 'q'\"", "A  b"]);
+        // all the way
+        let r = reader();
+        let end = writer.carry_out(
+            &r,
+            &|stop| r.open(d, &|_| true, stop),
+            &order(d, Verb::Stage, Section::Untracked, &["other"]),
+            &|_| true,
+            &Progress::default(),
+        );
+        assert_eq!(end, End::Done(1));
+        assert_eq!(temp.read_dir().unwrap().count(), 1, "the probe");
+    }
+
+    /// What git says on a terminal of its own comes by way of a file: git
+    /// writes to it while its folder is held.
+    #[test]
+    fn what_git_says_on_another_terminal_comes_by_a_file_of_ones_own() {
+        let Some(tmp) = repo() else { return };
+        #[cfg(windows)]
+        let (_t, temp) = crate::temp_copy::tests::open_temp();
+        #[cfg(not(windows))]
+        let (_t, temp) = {
+            let t = tempfile::tempdir().unwrap();
+            let temp = t.path().to_path_buf();
+            (t, temp)
+        };
+        let before = temp.read_dir().unwrap().count();
+        let writer = Writer {
+            temp: temp.clone(),
+            ..Writer::alone(Duration::from_secs(20))
+        };
+        let at = temp.clone();
+        let terminal = move |argv: Vec<OsString>, set: &[(OsString, OsString)], _: &[&str]| {
+            let folder = at.read_dir().unwrap().flatten().map(|e| e.path());
+            let folder = folder.filter(|p| p.is_dir()).last().unwrap();
+            let file = folder.join("text");
+            assert_eq!(std::fs::read(&file).unwrap(), b"");
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).envs(set.iter().cloned());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                crate::temp_copy::tests::assert_closed(&file);
+                // (CREATE_NO_WINDOW: a console other than that of the tests)
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.stdout.is_empty(), "{out:?}");
+            Ok::<_, String>(out.status.code())
+        };
+        let progress = Progress {
+            terminal: Some(Arc::new(terminal)),
+            ..Progress::default()
+        };
+        let mut args: Vec<OsString> = vec!["-C".into(), tmp.path().into()];
+        args.extend(["rev-parse", "--sq-quote", "한글", "b"].map(OsString::from));
+        let ran = writer.in_terminal(&args, &progress, true).unwrap();
+        assert_eq!((ran.code, ran.text().trim()), (Some(0), "'한글' 'b'"));
+        assert_eq!(temp.read_dir().unwrap().count(), before);
     }
 
     #[test]

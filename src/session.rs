@@ -882,12 +882,21 @@ pub(crate) fn logged(
     run: &dyn Fn(&[OsString]) -> CmdOutput,
     echo: &mut dyn std::io::Write,
 ) -> CmdOutput {
+    logged_in(&std::env::temp_dir(), argv, run, echo)
+}
+
+/// [`logged`] with the log in a folder of `temp`.
+fn logged_in(
+    temp: &Path,
+    argv: &[OsString],
+    run: &dyn Fn(&[OsString]) -> CmdOutput,
+    echo: &mut dyn std::io::Write,
+) -> CmdOutput {
     // (for this user only, and gone at the end)
-    let log = tempfile::Builder::new().prefix("hdir-ssh-").tempfile();
+    let log = crate::temp_copy::file(crate::temp_copy::SSH_LOG, temp, b"");
     let (Some((ssh, args)), Ok(log)) = (argv.split_first(), log) else {
         return run(argv);
     };
-    let log = log.into_temp_path();
     let mut argv = vec![ssh.clone(), "-E".into(), log.as_os_str().to_owned()];
     argv.extend_from_slice(args);
     let mut out = run(&argv);
@@ -4154,7 +4163,8 @@ mod tests {
         assert!(echo.starts_with("이유\nno\nxx".as_bytes()));
     }
 
-    /// The real ssh, at a port of this computer where nobody listens.
+    /// The real ssh, at a port of this computer where nobody listens. Its log
+    /// is held, in a temp folder that is open to all.
     #[test]
     fn the_real_ssh_says_why_it_could_not_connect() {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4175,11 +4185,23 @@ mod tests {
             "exit 0",
         ]
         .map(OsString::from);
-        let out = SystemCmd.run_logged(&argv);
-        assert_eq!(out.code, Some(255));
-        let why = last_words(&out.stderr).join("\n");
-        // (ssh.exe does not say where)
-        assert!(why.contains("Connection refused"), "{why:?}");
+        let says_why = |out: CmdOutput| {
+            assert_eq!(out.code, Some(255));
+            let why = last_words(&out.stderr).join("\n");
+            // (ssh.exe does not say where)
+            assert!(why.contains("Connection refused"), "{why:?}");
+        };
+        says_why(SystemCmd.run_logged(&argv));
+        #[cfg(windows)]
+        {
+            let (_t, temp) = crate::temp_copy::tests::open_temp();
+            let run = |argv: &[OsString]| {
+                crate::temp_copy::tests::assert_closed(Path::new(&argv[2]));
+                SystemCmd.run_interactive(argv)
+            };
+            says_why(logged_in(&temp, &argv, &run, &mut Vec::new()));
+            assert_eq!(temp.read_dir().unwrap().count(), 1, "the probe");
+        }
     }
 
     #[test]
