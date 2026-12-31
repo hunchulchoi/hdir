@@ -1650,8 +1650,8 @@ enum BgKind {
         panel: usize,
         cwd: PathBuf,
         paths: Vec<PathBuf>,
-        /// Set by Esc: only a delete over SFTP can be stopped.
-        stop: Option<Arc<AtomicBool>>,
+        /// Set by Esc.
+        stop: Arc<AtomicBool>,
     },
     /// Download a remote file to a private temp dir for `purpose`.
     RemoteFetch {

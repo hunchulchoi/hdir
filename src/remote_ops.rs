@@ -18,7 +18,10 @@ use crate::remote::{
     stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
-use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
+use crate::session::{
+    CmdOutput, RemoteSession, TRANSFER_TIMEOUT, cancelled_msg, cd_cmd, disconnected_msg,
+    first_line, goto_cmd,
+};
 use crate::sftp_ops::End;
 
 /// Resolve `target` (as typed after `cd`) against `cwd` on the host.
@@ -409,8 +412,7 @@ pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), S
 }
 
 /// [`delete`], telling in `ends` what became of the names, in order, as far as
-/// it is known; one that is not told of was not touched. `cancel` stops it
-/// over SFTP only.
+/// it is known; one that is not told of was not touched. `cancel` stops it.
 pub fn delete_telling(
     s: &RemoteSession,
     cwd: &Path,
@@ -432,15 +434,32 @@ pub fn delete_telling(
     if runs.len() > 1 {
         // every name checked before any is removed (each run checks again)
         for run in crate::remote::batches(&refs, |r| delete_check_cmd(&base, r)) {
-            delete_run(s, &delete_check_cmd(&base, &run)).map_err(|e| e.why)?;
+            let out = s.exec(&delete_check_cmd(&base, &run));
+            deleted(&out.map_err(|e| e.message())?).map_err(|e| e.why)?;
         }
     }
     let mut gone = 0;
     for run in &runs {
-        if let Err(NotDeleted { why: e, began }) = delete_run(s, &delete_cmd(&base, run)) {
+        if let Err(NotDeleted { why: e, began }) = delete_run(s, &delete_cmd(&base, run), cancel) {
             // (`rm -rf` does not say what went before it failed)
             if began {
                 tell(End::Partly, run.len());
+            }
+            if cancel.load(Ordering::SeqCst) {
+                let told = crate::tr!(
+                    "삭제를 취소함: {}개 중 {}개 지움",
+                    "Delete cancelled: {1} of {0} deleted",
+                    refs.len(),
+                    gone
+                );
+                return Err(match began {
+                    false => told,
+                    true => crate::tr!(
+                        "{told} · 지우던 {}개는 일부나 전부가 지워졌을 수 있음",
+                        "{told} · {} being deleted may be partly or wholly gone",
+                        run.len()
+                    ),
+                });
             }
             return Err(match gone {
                 0 => e,
@@ -465,15 +484,34 @@ struct NotDeleted {
     began: bool,
 }
 
-fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), NotDeleted> {
+/// Run a [`delete_cmd`]: a big folder takes minutes, so it has the time of a
+/// transfer, and `cancel` stops it on the server too.
+fn delete_run(s: &RemoteSession, cmd: &[u8], cancel: &AtomicBool) -> Result<(), NotDeleted> {
+    const SAID_MAX: usize = 64 * 1024;
+    let not_begun = |why: &str| NotDeleted {
+        why: why.to_string(),
+        began: false,
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err(not_begun(cancelled_msg()));
+    }
+    let stream = s.follow_stream(cmd).map_err(|e| not_begun(&e.message()))?;
+    let out = crate::monitor_remote::collect(stream, cancel, TRANSFER_TIMEOUT, SAID_MAX, 0)
+        .map_err(|why| NotDeleted { why, began: true })?;
+    // (255 is ssh's own: `rm` ends with 0 or 1)
+    if out.code == Some(255) {
+        s.set_alive(false);
+        return Err(NotDeleted {
+            why: disconnected_msg().to_string(),
+            began: true,
+        });
+    }
+    deleted(&out)
+}
+
+/// What the end of a [`delete_cmd`] or a [`delete_check_cmd`] says.
+fn deleted(out: &CmdOutput) -> Result<(), NotDeleted> {
     let refused = |why: String| NotDeleted { why, began: false };
-    let there = s.is_alive();
-    let out = s.exec(cmd).map_err(|e| NotDeleted {
-        // (what ended may be the `ssh` here alone, as when it takes too long:
-        // the server goes on)
-        began: there,
-        why: e.message(),
-    })?;
     match out.code {
         Some(0) => Ok(()),
         Some(DELETE_PROTECTED) => Err(refused(crate::tr!(
@@ -970,8 +1008,9 @@ pub fn upload_replace(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::testutil::{FakeCmd, code, fail, ok, session};
+    use crate::testutil::{FakeCmd, FakeStreamCmd, code, fail, ok, session};
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn permission_changes_have_no_short_time_limit_and_stop_when_cancelled() {
@@ -1237,6 +1276,98 @@ mod tests {
         let s = session(Arc::clone(&f));
         delete(&s, &p("/srv/data"), &names[..3]).unwrap();
         assert_eq!(f.remote_cmds().len(), 1);
+    }
+
+    /// A delete of `names` on a worker, as the app does it.
+    struct Deleting {
+        worker: std::thread::JoinHandle<Result<(), String>>,
+        cancel: Arc<AtomicBool>,
+        ends: Arc<std::sync::Mutex<Vec<End>>>,
+    }
+
+    fn deleting(s: &Arc<RemoteSession>, names: &[OsString]) -> Deleting {
+        let (s, names) = (Arc::clone(s), names.to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ends = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (stop, told) = (Arc::clone(&cancel), Arc::clone(&ends));
+        let worker =
+            std::thread::spawn(move || delete_telling(&s, &p("/srv/data"), &names, &stop, &told));
+        Deleting {
+            worker,
+            cancel,
+            ends,
+        }
+    }
+
+    impl Deleting {
+        fn end(self) -> (Result<(), String>, Vec<End>) {
+            let result = self.worker.join().unwrap();
+            let ends = self.ends.lock().unwrap().clone();
+            (result, ends)
+        }
+    }
+
+    /// What [`crate::session::CMD_TIMEOUT`] ends after 30 seconds is `run`; a
+    /// big folder takes longer, and the server went on with it.
+    #[test]
+    fn a_delete_may_take_long_and_can_be_stopped() {
+        let names = ["a", "b"].map(OsString::from);
+        let f = FakeStreamCmd::new();
+        let child = f.child();
+        let s = f.session();
+        let delete = deleting(&s, &names);
+        child.end(Some(0));
+        assert_eq!(delete.end(), (Ok(()), vec![End::Gone; 2]));
+        assert!(f.remote_cmds()[0].contains("rm -rf --"));
+
+        let f = FakeStreamCmd::new();
+        let entered = f.entered();
+        let child = f.child();
+        let s = f.session();
+        let delete = deleting(&s, &names);
+        (entered.recv_timeout(Duration::from_secs(20))).expect("no stream");
+        delete.cancel.store(true, Ordering::SeqCst);
+        child.wait_killed();
+        let (result, ends) = delete.end();
+        let why = result.unwrap_err();
+        assert!(
+            why.contains("삭제를 취소함") && why.contains("지워졌을 수 있음"),
+            "{why}"
+        );
+        assert_eq!(ends, [End::Partly; 2]);
+        assert!(s.is_alive(), "the connection is not lost by it");
+    }
+
+    #[test]
+    fn a_delete_stopped_between_two_commands_leaves_the_rest_alone() {
+        // (as many names as two commands take)
+        let names: Vec<OsString> = (0..4000)
+            .map(|i| OsString::from(format!("{i:04}{}", "한".repeat(20))))
+            .collect();
+        let f = FakeStreamCmd::new();
+        let first = f.child();
+        let s = f.session();
+        let delete = deleting(&s, &names);
+        // it ends well, and by then the user has stopped it
+        delete.cancel.store(true, Ordering::SeqCst);
+        first.end(Some(0));
+        let (result, ends) = delete.end();
+        let why = result.unwrap_err();
+        assert!(why.contains("삭제를 취소함"), "{why}");
+        assert!(f.remote_cmds().len() <= 1, "a second one was started");
+        assert!(ends.len() < names.len());
+    }
+
+    #[test]
+    fn a_delete_whose_connection_ends_marks_the_session_dead() {
+        let f = FakeStreamCmd::new();
+        let child = f.child();
+        let s = f.session();
+        let delete = deleting(&s, &[OsString::from("a")]);
+        child.end(Some(255));
+        let lost = Err(crate::session::disconnected_msg().to_string());
+        assert_eq!(delete.end(), (lost, vec![End::Partly]));
+        assert!(!s.is_alive());
     }
 
     #[test]
