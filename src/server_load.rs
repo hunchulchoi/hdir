@@ -121,7 +121,7 @@ impl ServerLoad {
             }
         }
         let shown = style != LoadStyle::Off && self.top.pictured();
-        // numbers from before another panel are not of now
+        // (after a look at another panel the last answer counts for two rounds)
         let old = |(_, at): &(Raw, Instant)| now.saturating_duration_since(*at) > EVERY * 2;
         if !connected {
             // (asked at once when it is back, whatever it said before)
