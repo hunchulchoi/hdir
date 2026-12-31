@@ -109,6 +109,10 @@ fn serve(pages: Pages) -> String {
                 "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(&body);
+            // (closed with something unread, Windows would cut the answer off)
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
         }
     });
     base
@@ -196,6 +200,16 @@ impl Env {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// What a run left beside the folder.
+    fn left(&self) -> Vec<String> {
+        fs::read_dir(self.base.join(r"local\Programs"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".hdir"))
+            .collect()
+    }
+
     /// As a user does it, `irm <address> | iex`, with what went on after it.
     fn get(&self) -> String {
         self.run("Invoke-RestMethod \"$env:HDIR_GET_TEST_URL/get.ps1\" | Invoke-Expression")
@@ -210,11 +224,24 @@ impl Env {
             c.env("HDIR_GET_TEST_PATH", self.base.join("path.txt"));
         })
     }
+    /// While another one runs: what is left is not to be looked at.
+    fn run_beside(&self) {
+        let get = "Invoke-RestMethod \"$env:HDIR_GET_TEST_URL/get.ps1\" | Invoke-Expression";
+        self.start(get, |c| {
+            c.env("HDIR_GET_TEST_PATH", self.base.join("path.txt"));
+        });
+    }
     fn run_with(&self, command: &str, more: impl Fn(&mut Command)) -> String {
+        let text = self.start(command, more);
+        assert_eq!(self.left(), Vec::<String>::new(), "{text}");
+        text
+    }
+    fn start(&self, command: &str, more: impl Fn(&mut Command)) -> String {
         let command = format!(
-            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; $before = @(Get-Variable).Count; \
+            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Set-Alias word notepad; \
+             $was = @(Get-ChildItem variable:, function: | ForEach-Object Name) + 'LASTEXITCODE', 'was', '_', 'PSItem'; \
              try {{ {command} }} catch {{ \"FAILED $($_.Exception.Message)\" }}; \
-             \"ALIVE $ErrorActionPreference $ProgressPreference $(@(Get-Variable -Name version, dir, zip -ErrorAction Ignore).Count)\"; \
+             \"ALIVE $ErrorActionPreference $ProgressPreference [$(@(Get-ChildItem variable:, function: | ForEach-Object Name | Where-Object {{ $was -notcontains $_ }}))]\"; \
              \"FOUND $(@(Get-Command hdir -CommandType Application -ErrorAction Ignore)[0].Path)\""
         );
         let mut c = powershell(self.host);
@@ -233,13 +260,7 @@ impl Env {
         more(&mut c);
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(text.contains("ALIVE Continue Continue 0"), "{out:?}");
-        let tmp: Vec<_> = fs::read_dir(self.base.join("tmp"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .filter(|n| n.to_string_lossy().starts_with("hdir"))
-            .collect();
-        assert!(tmp.is_empty(), "left in the temp folder: {tmp:?}");
+        assert!(text.contains("ALIVE Continue Continue []"), "{out:?}");
         text
     }
 }
@@ -419,8 +440,8 @@ fn uninstall_never_leaves_its_folder() {
             format!("{text}..\\other.txt\r\n{}\r\n", out_there.display()),
         )
         .unwrap();
-        e.uninstall();
-        assert!(out_there.exists());
+        let out = e.uninstall();
+        assert!(out.contains("Removed") && out_there.exists(), "{out}");
     });
 }
 
@@ -479,19 +500,208 @@ fn the_real_path_keeps_its_kind() {
             c.env_remove("HDIR_GET_TEST_PATH");
         });
         let dir = e.dir().display().to_string();
-        let kind = before
-            .split(' ')
-            .next()
-            .filter(|k| !k.is_empty())
-            .unwrap_or("ExpandString");
-        let now = look();
-        assert!(
-            now.starts_with(kind) && now.ends_with(&dir),
-            "{before:?} -> {now:?}: {out}"
-        );
+        // (a PATH may end with a `;`: it does then, too)
+        let want = match before.as_str() {
+            "" => format!("ExpandString {dir}"),
+            b if b.ends_with(';') => format!("{b}{dir};"),
+            b => format!("{b};{dir}"),
+        };
+        assert_eq!(look(), want, "{out}");
         e.run_with("& ([scriptblock]::Create((Invoke-RestMethod \"$env:HDIR_GET_TEST_URL/get.ps1\"))) -Uninstall", |c| {
             c.env_remove("HDIR_GET_TEST_PATH");
         });
         assert_eq!(look(), before);
     }
+}
+
+#[test]
+fn two_at_the_same_time_do_not_mix() {
+    both(|e| {
+        for version in ["9.9.1", "9.9.2"] {
+            e.release(version, version);
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| e.run_beside());
+                }
+            });
+            // whoever was first: it is whole, and can be used
+            assert!(e.get().contains("already"));
+            assert_eq!(e.version(), format!("hdir {version}"));
+        }
+        assert!(e.uninstall().contains("Removed"));
+        assert!(!e.dir().exists());
+    });
+}
+
+/// Without the right to share it: nobody can move or delete it.
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn an_update_that_fails_half_way_puts_the_old_one_back() {
+    both(|e| {
+        e.get();
+        e.release("9.9.2", "9.9.2");
+        let list = fs::read(e.dir().join("hdir-files.txt")).unwrap();
+        // (the last but one in the order of the names: both programs have moved)
+        let held = hold(&e.dir().join("only-9.9.1.txt"));
+        let out = e.get();
+        drop(held);
+        assert!(
+            out.contains("FAILED") && out.contains("only-9.9.1.txt"),
+            "{out}"
+        );
+        assert_eq!(
+            (e.files(), e.version()),
+            (ALL.map(String::from).to_vec(), "hdir 9.9.1".into())
+        );
+        assert_eq!(fs::read(e.dir().join("hdir-files.txt")).unwrap(), list);
+        assert!(e.get().contains("Installed"));
+        assert_eq!(e.version(), "hdir 9.9.2");
+    });
+}
+
+/// Ctrl+C runs no `catch`, only `finally`.
+#[test]
+fn an_update_that_is_stopped_half_way_puts_the_old_one_back() {
+    both(|e| {
+        e.get();
+        e.release("9.9.2", "9.9.2");
+        let held = hold(&e.dir().join("only-9.9.1.txt"));
+        let out = e.run(
+            "$text = Invoke-RestMethod \"$env:HDIR_GET_TEST_URL/get.ps1\"; \
+             $p = [PowerShell]::Create().AddScript($text); $null = $p.BeginInvoke(); \
+             $exe = \"$env:LOCALAPPDATA\\Programs\\hdir\\hdir.exe\"; \
+             $end = (Get-Date).AddSeconds(60); \
+             while ((Test-Path -LiteralPath $exe) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 20 }; \
+             \"GONE $(-not (Test-Path -LiteralPath $exe))\"; $p.Stop(); \
+             Remove-Variable text, p, exe, end",
+        );
+        drop(held);
+        assert!(out.contains("GONE True"), "{out}");
+        assert_eq!(
+            (e.files(), e.version()),
+            (ALL.map(String::from).to_vec(), "hdir 9.9.1".into()),
+            "{out}"
+        );
+    });
+}
+
+#[test]
+fn a_damaged_list_is_no_dead_end() {
+    both(|e| {
+        for text in ["", "# hdir 9.9.1\r\n"] {
+            e.get();
+            fs::write(e.dir().join("hdir-files.txt"), text).unwrap();
+            e.release("9.9.2", "9.9.2");
+            let out = e.get();
+            assert!(out.contains("Installed"), "{out}");
+            assert_eq!(e.version(), "hdir 9.9.2");
+            fs::write(e.dir().join("hdir-files.txt"), text).unwrap();
+            e.uninstall();
+            assert_eq!(
+                (e.path(), e.dir().join("hdir.exe").exists()),
+                (KEPT.into(), false)
+            );
+            fs::remove_dir_all(e.dir()).unwrap();
+            e.release("9.9.1", "9.9.1");
+        }
+    });
+}
+
+#[test]
+fn an_uninstall_that_failed_can_be_repeated() {
+    both(|e| {
+        e.get();
+        let file = e.base.join("path.txt");
+        let mut mode = fs::metadata(&file).unwrap().permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(&file, mode.clone()).unwrap();
+        assert!(e.uninstall().contains("FAILED"));
+        #[allow(clippy::permissions_set_readonly_false)] // (Windows)
+        mode.set_readonly(false);
+        fs::set_permissions(&file, mode).unwrap();
+        let held = hold(&e.dir().join("only-9.9.1.txt"));
+        let out = e.uninstall();
+        drop(held);
+        assert!(
+            out.contains("FAILED") && out.contains("only-9.9.1.txt"),
+            "{out}"
+        );
+        assert!(e.uninstall().contains("Removed"));
+        assert_eq!((e.path(), e.dir().exists()), (KEPT.into(), false));
+
+        // the folder was deleted by hand: its entry is still to go
+        e.get();
+        fs::remove_dir_all(e.dir()).unwrap();
+        assert!(e.uninstall().contains("Removed"));
+        assert_eq!(e.path(), KEPT);
+    });
+}
+
+#[test]
+fn a_read_only_program_is_not_called_running() {
+    both(|e| {
+        e.get();
+        e.release("9.9.2", "9.9.2");
+        let exe = e.dir().join("hdir.exe");
+        let mut mode = fs::metadata(&exe).unwrap().permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(&exe, mode.clone()).unwrap();
+        let out = e.get();
+        #[allow(clippy::permissions_set_readonly_false)] // (Windows)
+        mode.set_readonly(false);
+        fs::set_permissions(&exe, mode).unwrap();
+        assert!(
+            out.contains("FAILED") && !out.contains("running") && out.contains("hdir.exe"),
+            "{out}"
+        );
+    });
+}
+
+#[test]
+fn other_ways_to_write_the_entry_are_known() {
+    both(|e| {
+        let dir = e.dir().display().to_string();
+        let file = e.base.join("path.txt");
+        for entry in [
+            format!("\"{dir}\""),
+            dir.replace('\\', "/"),
+            dir.replace(r"\Programs", r"\\Programs") + "\\",
+            r"%LOCALAPPDATA%\Programs\HDIR".into(),
+        ] {
+            let text = format!(r"C:\First;{entry};C:\Last;");
+            fs::write(&file, &text).unwrap();
+            e.get();
+            assert_eq!(e.path(), text);
+            e.uninstall();
+            assert_eq!(e.path(), r"C:\First;C:\Last;");
+        }
+        // one that ends with a `;` goes on doing so
+        e.get();
+        assert_eq!(e.path(), format!(r"C:\First;C:\Last;{dir};"));
+    });
+}
+
+/// A run whose window was closed left its folder.
+#[test]
+fn what_a_killed_run_left_is_taken_away() {
+    both(|e| {
+        let left = e.base.join(r"local\Programs\.hdir-get-0123\new");
+        // (`run` looks at what is left)
+        for (run, want) in [
+            (Env::get as fn(&Env) -> String, "Installed"),
+            (Env::uninstall, "Removed"),
+        ] {
+            fs::create_dir_all(&left).unwrap();
+            fs::write(left.join("hdir.exe"), "x").unwrap();
+            assert!(run(&e).contains(want));
+        }
+    });
 }
