@@ -1431,8 +1431,8 @@ impl App {
                 ),
                 // (all of it fits into half of 80 columns)
                 (Place::Side(_), true) => crate::tr!(
-                    "{lead} Tab 파일 · {lead} f 전체 · {lead} q 닫기",
-                    "{lead} Tab files · {lead} f full · {lead} q close"
+                    "{lead} Tab 파일 · {lead} q 닫기 · {lead} f 전체",
+                    "{lead} Tab files · {lead} q close · {lead} f full"
                 ),
                 (Place::Side(_), false) => {
                     crate::i18n::t("Tab 셸로", "Tab to the shell").to_string()
