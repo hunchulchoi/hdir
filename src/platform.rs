@@ -2808,6 +2808,43 @@ mod private_win {
         }
     }
 
+    /// Remove the folder `path` if there is nothing in it: whoever may move
+    /// folders there could have put another in its place.
+    fn remove_empty(path: &Path) {
+        let _ = fs::remove_dir(long_path(path));
+    }
+
+    /// Whether the folder at `path`, held as `f`, is as [`PrivateDir::create`]
+    /// makes a private one. Between making and holding it, somebody who may do
+    /// everything in its parent could move it away, and put there a folder of
+    /// theirs, one of this user's that is open to them, or a link.
+    fn is_as_made(f: &fs::File, path: &Path) -> io::Result<bool> {
+        let m = f.metadata()?;
+        let me = me()?;
+        Ok(m.is_dir()
+            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && owner_of(f).is_some_and(|owner| owns_what_it_makes(&owner, me))
+            && is_protected(f)?
+            && !lets_others_in(f, true)?
+            // (one of this user's is not to be used, nor removed at the end)
+            && fs::read_dir(long_path(path))?.next().is_none())
+    }
+
+    /// Whether what a program of the user `me` makes can have this owner: run
+    /// as an administrator it is that group. (Only they can give an item away.)
+    pub(super) fn owns_what_it_makes(owner: &str, me: &str) -> bool {
+        owner == me || owner == "S-1-5-32-544"
+    }
+
+    #[cfg(test)]
+    type Between = Box<dyn Fn(&Path)>;
+    #[cfg(test)]
+    thread_local! {
+        /// What happens to a new folder before it is held.
+        pub(super) static BETWEEN: std::cell::RefCell<Option<Between>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     /// A temporary folder closed to other users from the moment it exists. It
     /// cannot be renamed or replaced while this lives, nor the folders above.
     /// Removed on drop.
@@ -2847,7 +2884,10 @@ mod private_win {
         ) -> io::Result<Self> {
             let e = match Self::create(prefix, parent, true) {
                 Ok(d) if holds(&d) => return Ok(d),
-                Ok(_) => io::Error::from(io::ErrorKind::PermissionDenied),
+                Ok(d) => {
+                    remove_empty(&d.keep());
+                    io::Error::from(io::ErrorKind::PermissionDenied)
+                }
                 Err(e) => e,
             };
             if may_share() {
@@ -2888,25 +2928,48 @@ mod private_win {
                     return Err(e);
                 }
             };
-            let mut dir = Self {
-                path,
-                private,
-                hold: None,
-            };
+            #[cfg(test)]
+            BETWEEN.with_borrow(|between| {
+                if let Some(between) = between {
+                    between(&path);
+                }
+            });
             // No FILE_SHARE_DELETE: holds the folder in its place. Asking to
             // add files shows that the rules let this user in.
+            let to_look = if private { READ_CONTROL } else { 0 };
             let hold = fs::OpenOptions::new()
                 .access_mode(
                     FILE_LIST_DIRECTORY
                         | FILE_ADD_FILE
                         | FILE_ADD_SUBDIRECTORY
-                        | FILE_READ_ATTRIBUTES,
+                        | FILE_READ_ATTRIBUTES
+                        | to_look,
                 )
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(long_path(&dir.path))?;
-            dir.hold = Some(hold);
-            Ok(dir)
+                .open(long_path(&path));
+            let hold = hold.inspect_err(|_| remove_empty(&path))?;
+            // (a server may give it another owner and other rules: there
+            // `holds_rules` tells)
+            if private
+                && !is_remote(parent)
+                && keeps_rules(&hold)
+                && !is_as_made(&hold, &path).unwrap_or(false)
+            {
+                // not removed: it is not known whose it is
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    crate::i18n::t(
+                        "만든 직후에 다른 폴더로 바뀌어 쓰지 않음",
+                        "not used: another folder took its place right after it was made",
+                    ),
+                ));
+            }
+            Ok(Self {
+                path,
+                private,
+                hold: Some(hold),
+            })
         }
 
         /// Whether it really is closed to others; else it has the rules of
@@ -3136,6 +3199,7 @@ mod dacl_name_tests {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
+    use super::private_win::{BETWEEN, owns_what_it_makes};
     use super::test_sddl as sddl;
 
     /// Names that Win32 would read as another item (`foo.` as `foo`) or as a
@@ -3218,6 +3282,67 @@ mod dacl_name_tests {
         let e = PrivateDir::create_checked("s-", t.path(), &never, &|| false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(count(), 0, "nothing left behind");
+    }
+
+    /// Somebody who may do everything in the parent moves the new folder away
+    /// and puts another in its place, before it is held: that one is not used,
+    /// and nothing in it is touched.
+    #[test]
+    fn a_folder_that_took_the_place_of_a_new_one_is_refused() {
+        type Put = fn(&Path, &Path);
+        let puts: [(&str, Put); 4] = [
+            ("open", |at, _| {
+                fs::create_dir(at).unwrap();
+                crate::testutil::open_to_everyone(at);
+            }),
+            ("one with inherited rules", |at, _| {
+                fs::create_dir(at).unwrap()
+            }),
+            ("a private one of this user, with files", |at, _| {
+                fs::create_dir(at).unwrap();
+                make_private(at).unwrap();
+                fs::write(at.join("mine"), "x").unwrap();
+            }),
+            ("a link", |at, other| {
+                let mut cmd = std::process::Command::new("cmd");
+                let out = cmd.args(["/C", "mklink", "/J"]).arg(at).arg(other);
+                assert!(out.output().unwrap().status.success());
+            }),
+        ];
+        for (what, put) in puts {
+            let t = tempfile::tempdir().unwrap();
+            let (parent, other) = (t.path().join("temp"), t.path().join("other"));
+            fs::create_dir(&parent).unwrap();
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("theirs"), "x").unwrap();
+            let away = t.path().join("away");
+            let to = other.clone();
+            BETWEEN.set(Some(Box::new(move |at| {
+                fs::rename(at, &away).unwrap();
+                put(at, &to);
+            })));
+            let made = PrivateDir::create_in("s-", &parent);
+            BETWEEN.set(None);
+            let e = made.map(|d| d.path().to_path_buf()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{what}");
+            let there = fs::read_dir(&parent).unwrap().next().unwrap().unwrap();
+            if what.contains("files") {
+                assert_eq!(fs::read(there.path().join("mine")).unwrap(), b"x");
+            }
+            assert_eq!(fs::read(other.join("theirs")).unwrap(), b"x", "{what}");
+            // and with nobody in between
+            assert!(PrivateDir::create_in("s-", &parent).unwrap().is_private());
+        }
+    }
+
+    #[test]
+    fn only_this_user_and_the_administrators_make_its_folders() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(owns_what_it_makes(me, me));
+        assert!(owns_what_it_makes("S-1-5-32-544", me));
+        for other in ["S-1-5-21-1-2-3-1002", "S-1-1-0", "S-1-5-32-545", ""] {
+            assert!(!owns_what_it_makes(other, me), "{other}");
+        }
     }
 
     #[test]
