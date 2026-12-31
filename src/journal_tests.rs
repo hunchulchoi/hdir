@@ -61,7 +61,10 @@ fn journal_broken_lines_unknown_ops_and_fields_are_tolerated() {
     append(t.path(), &sample(1, NOW - 9), KEEP_DAYS, NOW).unwrap();
     let mut text = fs::read_to_string(file(t.path())).unwrap();
     text.push_str("not json\n{}\n\n");
-    text.push_str("{\"op\":\"undo\",\"undoes\":\"id1\"}\n");
+    text.push_str(&format!(
+        "{{\"op\":\"undo\",\"ts\":\"{}\",\"undoes\":\"id1\"}}\n",
+        at(NOW)
+    ));
     text.push_str(&format!(
         "{{\"id\":\"new\",\"ts\":\"{}\",\"op\":\"mkdir\",\"later\":[1],\"items\":[{{\"name\":\"d\",\"result\":\"ok\",\"x\":1}}]}}\n",
         at(NOW)
@@ -98,6 +101,16 @@ fn journal_stamps_are_read_with_their_offset() {
     assert_eq!(parse_stamp("2026-12-31T08:30:00-03:30"), Some(NOW));
     assert_eq!(parse_stamp("2026-12-31T12:00:00+00:00"), Some(NOW));
     assert_eq!(parse_stamp("어제"), None);
+    // exactly as it is written, or a line could bring anything to the screen
+    for odd in [
+        "2026-12-31T21:00:00+09:00\u{1b}[2J",
+        "2026\u{1b}12-31T21:00:00+09:00",
+        "2026-12-31 21:00:00+09:00",
+        "2026-12-31T21:00:00+09.00",
+        "2026-12-31T21:+1:00+09:00",
+    ] {
+        assert_eq!(parse_stamp(odd), None, "{odd:?}");
+    }
     assert_eq!(parse_stamp(""), None);
 }
 
@@ -235,7 +248,7 @@ fn journal_the_writer_looks_at_the_files_and_drops_what_did_nothing() {
     draft.add(Item::new("d", None), Look::At(dir_at));
     draft.add(Item::new("gone", None), Look::Gone(t.path().join("gone")));
     draft.add(Item::new("stays", None), Look::Gone(file_at.clone()));
-    let e = draft.finish().unwrap();
+    let e = draft.finish(&AtomicBool::new(false)).unwrap();
     assert_eq!(e.items[0].size, Some(5));
     assert!(e.items[0].ino.is_some() && e.items[0].dev.is_some());
     assert!(e.items[0].mtime.is_some());
@@ -248,7 +261,7 @@ fn journal_the_writer_looks_at_the_files_and_drops_what_did_nothing() {
     };
     draft.entry.items.clear();
     draft.add(Item::new("stays", None), Look::Gone(file_at));
-    assert_eq!(draft.finish(), None);
+    assert_eq!(draft.finish(&AtomicBool::new(false)), None);
 
     let mut w = Writer::default();
     let mut draft = Draft {
@@ -339,4 +352,49 @@ fn journal_removing_one_keeps_what_is_written_meanwhile() {
     writer.join().unwrap();
     let report = read(t.path());
     assert_eq!((report.entries.len(), report.damaged), (50, 0));
+}
+
+#[test]
+fn journal_a_line_without_a_sound_time_is_damaged_and_goes_with_the_next_cut() {
+    let t = tempdir().unwrap();
+    append(t.path(), &sample(1, NOW), KEEP_DAYS, NOW).unwrap();
+    let mut odd = sample(2, NOW);
+    odd.ts = "2026-12-31T21:00:00+09:00\u{1b}[2J".into();
+    let mut text = fs::read_to_string(file(t.path())).unwrap();
+    text.push_str(&line(&odd));
+    fs::write(file(t.path()), &text).unwrap();
+    let got = read(t.path());
+    assert_eq!((got.entries.len(), got.damaged), (1, 1));
+    let kept = trimmed(text.as_bytes(), 0, MAX_ENTRIES, TRIM_TO);
+    assert_eq!(kept, line(&sample(1, NOW)).into_bytes());
+}
+
+#[test]
+fn journal_the_done_ones_stay_beside_many_failures() {
+    let mut e = sample(1, NOW);
+    e.items = (0..MAX_ITEMS + 50)
+        .map(|n| Item::new(format!("{n}"), (n >= 20).then_some("no")))
+        .collect();
+    e.cap();
+    assert_eq!((e.items.len(), e.items_truncated), (MAX_ITEMS, 50));
+    assert_eq!(e.items.iter().filter(|i| i.ok()).count(), 20);
+    assert!(e.wrote() && e.failed_some());
+}
+
+/// As hdir ends the record matters more than what its files look like; what
+/// decides whether something went is looked at all the same.
+#[test]
+fn journal_in_a_hurry_the_files_are_not_looked_at() {
+    let t = tempdir().unwrap();
+    let there = t.path().join("there");
+    fs::write(&there, "x").unwrap();
+    let mut draft = Draft {
+        entry: Entry::new(Op::Copy),
+        look: Vec::new(),
+    };
+    draft.add(Item::new("there", None), Look::At(there.clone()));
+    draft.add(Item::new("there", None), Look::Gone(there));
+    let e = draft.finish(&AtomicBool::new(true)).unwrap();
+    assert_eq!((e.items[0].size, e.items[0].ino), (None, None));
+    assert!(e.items[0].ok() && !e.items[1].ok());
 }

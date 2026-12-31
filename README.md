@@ -1566,11 +1566,11 @@ With the log switched off the window says how to switch it on, and old entries s
 
 hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴더와 파일)을 기록합니다. 작업 하나가 끝날 때마다 이 컴퓨터의 파일에 한 줄이 남습니다. 어디에도 보내지 않습니다.
 
-**작업 저널 창**(리더 키 `\ x J`(대문자), F9 메뉴, 명령 팔레트 `작업 저널`, `[keys.bind]`의 `journal`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 날짜(오늘, 어제, 그 앞은 날짜)별로, 시각·작업·개수·어디에서 어디로·상태를 보여 주고, 위에는 오늘과 이번 주(월요일부터)의 건수가 나옵니다. 상태는 말로 적습니다: 영구 삭제는 `영구 삭제`, 일부가 실패하면 `일부 실패`.
+**작업 저널 창**(리더 키 `\ x J`(대문자), F9 메뉴, 명령 팔레트 `작업 저널`, `[keys.bind]`의 `journal`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 날짜(오늘, 어제, 그 앞은 날짜)별로, 시각·작업·항목 이름(여럿이면 첫 이름과 `외 N개`)·간 곳(지운 것과 만든 것은 그 폴더)·상태를 보여 주고, 위에는 오늘과 이번 주(월요일부터)의 건수가 나옵니다. 상태는 말로 적습니다: 영구 삭제는 `영구 삭제`, 일부가 실패하면 `일부 실패`.
 
 | 키 | 하는 일 |
 |---|---|
-| Enter | 그 건의 내용: 항목마다 됨/일부/실패(이유). ↑↓로 항목 선택, Esc로 목록 |
+| Enter | 그 건의 내용: 원래 폴더와 대상, 항목마다 됨/일부/실패(이유), 덮어썼거나 합쳤는지. ↑↓로 항목 선택, Esc로 목록 |
 | `o` | 그 항목이 지금 있는 폴더로 활성 패널 이동. 복사·이동은 대상, 이름 변경은 그 폴더, 지우지 못한 항목은 원래 폴더, 휴지통은 휴지통 보기(없는 OS는 알림). 서버의 것은 그 서버를 연 패널이 있을 때 그 패널에서 열고, 없으면 그 서버에 있다고 알립니다. 없어졌으면 그렇게 알립니다. 지운 항목은 갈 곳이 없다고 알립니다 |
 | `/` | 거르기 (이름, 폴더, 서버, 작업) |
 | `[` `]` | 오늘 / 이번 주 / 전부 (다른 창의 탭과 같은 키) |
@@ -1579,10 +1579,11 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | `c` | 모든 기록 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
 | `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
-- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 나머지는 개수만 셉니다.
-- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
-- **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)는 취소할 수 없고, 실패하면 무엇이 지워졌는지 알 수 없어 저널에 적지 않습니다. 그 삭제 중에 hdir을 끝내면 모든 항목을 `일부`로 적습니다.
-- **식별값은 참고용**: 크기·수정 시각·파일 식별값은 작업이 끝난 뒤에 읽은 것이라, 그 뒤에 다른 프로그램이 바꿨을 수 있습니다. 합쳐진 폴더에는 적지 않습니다. 되돌리기에 쓸 때는 파일을 다시 확인해야 합니다.
+- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 된 것과 안 된 것을 골고루 1000개까지 이름으로 적고 나머지는 개수만 셉니다.
+- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 심볼릭 링크 만들기, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
+- **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)는 취소할 수 없고, 실패하면 무엇이 지워졌는지 알 수 없어 모든 항목을 이유와 함께 `일부`로 적습니다(시작하기 전에 거부된 것은 적지 않음).
+- **끝을 모르는 작업**: hdir을 끝낼 때 5초 안에 멈추지 않은 복사·이동·삭제와, 하던 중에 끊긴 작업은 어디까지 됐는지 알 수 없어 모든 항목을 `일부`로 적습니다.
+- **식별값은 참고용**: 크기·수정 시각·파일 식별값은 작업이 끝난 뒤에 읽은 것이라, 그 뒤에 다른 프로그램이 바꿨을 수 있습니다. 합쳐진 폴더에는 적지 않고, 느린 디스크에서 작업하자마자 hdir을 끝내면 빠질 수 있습니다. 되돌리기에 쓸 때는 파일을 다시 확인해야 합니다.
 - **위치**: 설정 폴더의 `log/journal.jsonl`, 한 줄에 JSON 객체 하나. 파일은 사용자만 읽을 수 있고(macOS·Linux: 파일 0600, `log` 폴더 0700) 심볼릭 링크는 따라가지 않습니다. `sudo hdir`로 실행했고 설정 폴더(또는 그 위)가 다른 사용자의 것이거나 남이 쓸 수 있으면 적지 않습니다. 쓰지 못해도 작업은 막거나 실패시키지 않습니다. 여러 hdir을 함께 켜도 같은 파일에 적습니다.
 - **한도**: 30일(`journal_keep_days`, 1~3650), 최대 5000건 또는 8MB. 넘으면 오래된 것부터 지웁니다.
 - **끄기**: `config.toml`에 `journal = false`(기본 `true`). 이미 적은 것은 지우지 않고 창에서 계속 볼 수 있습니다.
@@ -1591,11 +1592,11 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 
 hdir keeps a record of what you do: each file operation done in hdir adds one line to a file on this computer when it ends. It is never sent anywhere.
 
-**The journal window** (leader `\ x J` with a capital J, the F9 menu, the command palette `Journal`; bind `journal` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first under its day (today, yesterday, then dates): time, operation, item count, from → to and a state in words (`cannot undo` for a permanent delete, `partly failed`). The top line counts today's and this week's (from Monday).
+**The journal window** (leader `\ x J` with a capital J, the F9 menu, the command palette `Journal`; bind `journal` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first under its day (today, yesterday, then dates): time, operation, the item (the first one and how many more), where it went (for a deleted or new one its folder) and a state in words (`cannot undo` for a permanent delete, `partly failed`). The top line counts today's and this week's (from Monday).
 
 | Key | Does |
 |---|---|
-| Enter | The record's items, each ok, partly or failed with why; Up/Down choose an item; Esc goes back |
+| Enter | The record in full: from and to, each item ok, partly or failed with why, and whether it replaced a file or was merged into a folder; Up/Down choose an item; Esc goes back |
 | `o` | Moves the active panel to the folder where the item is now: the destination of a copy or move, the folder of a rename, where it was for one that was not deleted, the trash view for the trash (said where there is none). A server's item opens in a panel connected to that server, else it says where it is. Says when it is gone, and that a deleted item leads nowhere |
 | `/` | Filter (names, folders, server, operation) |
 | `[` `]` | Today / this week / all (the tab keys of the other windows) |
@@ -1604,10 +1605,11 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | `c` | Clear all records (red question). No file is touched |
 | `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
 
-- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items the rest are counted.
-- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
-- **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) a delete cannot be cancelled, and one that fails is not recorded, since what went is not known; if hdir quits during it, every item is recorded as `partly`.
-- **Identity is a hint**: size, modified time and file identity are read after the operation, so another program may have changed the file since; a merged folder has none. Whatever reverses an operation has to look at the file again.
+- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items, a thousand are named, some of those that were done and some of those that were not, and the rest are counted.
+- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; making symbolic links; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
+- **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) a delete cannot be cancelled, and when it fails what went is not known: every item is recorded as `partly` with the reason (nothing is, when it was refused before it began).
+- **When the end is not known**: a copy, move or delete that does not stop within 5 seconds as hdir quits, or that broke off, has every item recorded as `partly`.
+- **Identity is a hint**: size, modified time and file identity are read after the operation, so another program may have changed the file since; a merged folder has none, and it may be missing when hdir quits right after an operation on a slow drive. Whatever reverses an operation has to look at the file again.
 - **Place**: `log/journal.jsonl` in the config folder, one JSON object a line, readable by you alone (macOS, Linux: file 0600, folder 0700); links are not followed, and under `sudo hdir` nothing is written in a folder owned or writable by someone else. A failed write never blocks or fails the operation. Several hdir at once write to the same file.
 - **Limits**: 30 days (`journal_keep_days`, 1 to 3650), at most 5000 records or 8 MB; the oldest go first.
 - **Off**: `journal = false` in `config.toml` (default `true`). What is there stays and can still be read in the window.

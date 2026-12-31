@@ -1503,11 +1503,13 @@ fn copy_dir(
                 }
                 not => {
                     restore_backup(&b, dest, acc)?;
+                    acc.landed = landed_before;
                     res = not.map(|_| Step::Cancelled);
                 }
             }
         } else {
             restore_backup(&b, dest, acc)?;
+            acc.landed = landed_before;
         }
     }
     res
@@ -4368,6 +4370,7 @@ mod tests {
         assert_eq!(r.outcome, OpOutcome::Cancelled);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[cfg(unix)]
@@ -4385,6 +4388,7 @@ mod tests {
         assert!(matches!(r.outcome, OpOutcome::Failed(_)));
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "ORIGINAL");
         assert_eq!(names(&d), vec!["x"]);
+        assert_eq!(r.tops, Tops::default(), "nothing of it is there");
     }
 
     #[test]

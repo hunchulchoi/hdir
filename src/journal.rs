@@ -19,13 +19,14 @@
 //! there has none.
 //!
 //! **Known limit:** looking at a file on a mount that hangs blocks the writing
-//! thread; the records behind it wait, and are lost if hdir ends first.
+//! thread; the records behind it wait, and are lost if hdir ends first or more
+//! than [`QUEUE`] of them wait.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime};
 
@@ -269,16 +270,16 @@ impl Entry {
         }
     }
 
-    /// At most [`MAX_ITEMS`] items: the failed ones are kept first, so that
-    /// what went wrong is still told.
+    /// At most [`MAX_ITEMS`] items, chosen as [`named`] does.
     pub fn cap(&mut self) {
-        if self.items.len() <= MAX_ITEMS {
-            return;
+        let (named, more) = named(self.items.len(), |i| self.items[i].ok());
+        if more > 0 {
+            self.items_truncated += more;
+            self.items = named
+                .into_iter()
+                .map(|i| std::mem::take(&mut self.items[i]))
+                .collect();
         }
-        self.items_truncated += self.items.len() - MAX_ITEMS;
-        // (stable: each half keeps its order)
-        self.items.sort_by_key(Item::ok);
-        self.items.truncate(MAX_ITEMS);
     }
 
     /// How many items it is about.
@@ -294,6 +295,27 @@ impl Entry {
     pub fn failed_some(&self) -> bool {
         self.items.iter().any(|i| !i.ok())
     }
+}
+
+/// Which of `n` items a record names, in their order, and how many it only
+/// counts. Where there are more than [`MAX_ITEMS`], half of the room is for
+/// those that are not `ok`, so that what went wrong is told, and half for the
+/// others, so that what was done is; what one half does not need the other
+/// gets.
+pub fn named(n: usize, ok: impl Fn(usize) -> bool) -> (Vec<usize>, usize) {
+    if n <= MAX_ITEMS {
+        return ((0..n).collect(), 0);
+    }
+    let good = (0..n).filter(|&i| ok(i)).count();
+    let mut bad_room = (n - good).min(MAX_ITEMS.saturating_sub(good).max(MAX_ITEMS / 2));
+    let mut good_room = MAX_ITEMS - bad_room;
+    let has_room = |&i: &usize| {
+        let room = if ok(i) { &mut good_room } else { &mut bad_room };
+        let has = *room > 0;
+        *room -= usize::from(has);
+        has
+    };
+    ((0..n).filter(has_room).collect(), n - MAX_ITEMS)
 }
 
 /// What the writing thread still has to look up about an item.
@@ -323,18 +345,14 @@ impl Draft {
     }
 
     /// The entry with what was looked up, capped; `None`: nothing was done.
-    /// Blocking.
-    pub fn finish(self) -> Option<Entry> {
+    /// `hurry`: hdir ends, the record itself matters more than the identity of
+    /// its items. Blocking.
+    pub fn finish(self, hurry: &AtomicBool) -> Option<Entry> {
         let Draft { mut entry, look } = self;
-        let mut stats = 0;
         for (item, look) in entry.items.iter_mut().zip(look) {
             match look {
                 Look::No => {}
-                // (no more are named)
-                Look::At(path) if stats < MAX_ITEMS => {
-                    stats += 1;
-                    look_at(item, &path);
-                }
+                Look::At(path) if !hurry.load(Ordering::Relaxed) => look_at(item, &path),
                 Look::At(_) => {}
                 Look::Gone(path) => {
                     let gone = matches!(
@@ -369,7 +387,7 @@ fn new_id(now: SystemTime) -> String {
     let nanos = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let salt = RandomState::new().hash_one((std::process::id(), n));
     format!("{nanos:x}-{:08x}", salt as u32)
 }
@@ -397,8 +415,18 @@ pub fn look_at(item: &mut Item, path: &Path) {
     }
 }
 
-/// The unix seconds of a stamp [`crate::failure_log::stamp`] wrote.
+/// The unix seconds of a stamp [`crate::failure_log::stamp`] wrote; `None` for
+/// anything else, as a stamp is shown and copied as it is.
 pub fn parse_stamp(ts: &str) -> Option<i64> {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00+00:00";
+    let fits = |(c, shape): (u8, &u8)| match shape {
+        b'0' => c.is_ascii_digit(),
+        b'+' => matches!(c, b'+' | b'-'),
+        _ => c == *shape,
+    };
+    if ts.len() != SHAPE.len() || !ts.bytes().zip(SHAPE).all(fits) {
+        return None;
+    }
     let number = |at: std::ops::Range<usize>| ts.get(at)?.parse::<i64>().ok();
     let wall = civil_to_unix(
         number(0..4)?,
@@ -452,18 +480,18 @@ fn read_line(line: &str) -> Line {
     if serde_json::from_value::<Op>(op.into()).is_err() {
         return Line::Other;
     }
-    match serde_json::from_value(value) {
-        Ok(entry) => Line::Entry(Box::new(entry)),
-        Err(_) => Line::Damaged,
+    match serde_json::from_value::<Entry>(value) {
+        Ok(entry) if parse_stamp(&entry.ts).is_some() => Line::Entry(Box::new(entry)),
+        _ => Line::Damaged,
     }
 }
 
 /// What is kept of `bytes` when the file is cut back: the newest lines that
-/// are JSON objects and not from before `cutoff`.
+/// are JSON objects with a sound time, not from before `cutoff`.
 pub fn trimmed(bytes: &[u8], cutoff: i64, lines: usize, size: usize) -> Vec<u8> {
     let keep = |l: &[u8]| {
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(l).is_ok()
-            && time_on(l).is_none_or(|t| t >= cutoff)
+            && time_on(l).is_some_and(|t| t >= cutoff)
     };
     record_file::newest(bytes, keep, lines, size)
 }
@@ -543,7 +571,7 @@ pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
                 match read_line(line) {
                     Line::Entry(e) => {
                         if report.entries.len() < MAX_ENTRIES
-                            && parse_stamp(&e.ts).is_none_or(|t| t >= cutoff)
+                            && parse_stamp(&e.ts).is_some_and(|t| t >= cutoff)
                         {
                             report.entries.push(*e);
                         }
@@ -596,6 +624,7 @@ pub struct Writer {
     send: Option<SyncSender<Job>>,
     pending: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
+    hurry: Arc<AtomicBool>,
 }
 
 impl Writer {
@@ -603,6 +632,7 @@ impl Writer {
     pub fn record(&mut self, config_dir: &Path, draft: Draft, keep_days: u32) {
         if self.send.is_none() {
             let mut counted = Counted::default();
+            let hurry = Arc::clone(&self.hurry);
             self.send = record_file::worker(
                 "hdir-journal",
                 QUEUE,
@@ -613,7 +643,7 @@ impl Writer {
                     let Message::Job((dir, draft, keep_days)) = message else {
                         return;
                     };
-                    if let Some(entry) = draft.finish() {
+                    if let Some(entry) = draft.finish(&hurry) {
                         let now = crate::clock::unix_secs(SystemTime::now());
                         // silent: it never gets in the way of the operation
                         let _ = append_with(&dir, &entry, keep_days, now, LOCK_WAIT, &mut counted);
@@ -630,6 +660,17 @@ impl Writer {
     /// Wait (at most `max`) for what was sent; `false`: not all of it.
     pub fn flush(&self, max: Duration) -> bool {
         wait_for(&self.pending, max)
+    }
+
+    /// [`Self::flush`] as hdir ends: once half of `max` is over, files are no
+    /// longer looked at (a thousand on a slow drive), so that what was done is
+    /// at least written.
+    pub fn flush_last(&self, max: Duration) -> bool {
+        let done = self.flush(max / 2);
+        if !done {
+            self.hurry.store(true, Ordering::Relaxed);
+        }
+        done || self.flush(max / 2)
     }
 
     /// [`Self::flush`] for another thread to do.

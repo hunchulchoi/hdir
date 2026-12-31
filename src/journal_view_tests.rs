@@ -376,3 +376,45 @@ fn journal_view_the_detail_says_what_was_replaced_or_merged() {
     assert_eq!(lines[1], "됨    b  있던 폴더에 합침");
     assert_eq!(lines[2], "됨    c");
 }
+
+#[test]
+fn journal_view_a_record_that_names_no_folder_leads_nowhere() {
+    let e = Entry {
+        items: vec![Item::new("x", None)],
+        ..Entry::default()
+    };
+    assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+    // (a folder without a name is that of hdir itself)
+    let mut e = e;
+    e.src = Some(Place::new(None, Path::new("")));
+    assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+}
+
+#[test]
+fn journal_view_a_file_left_half_renamed_is_found_under_the_name_it_has() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::BatchRename,
+        &[("a", false)],
+    );
+    e.items[0].result = crate::journal::PARTIAL.into();
+    e.items[0].to = Some(crate::journal::Stored::of(".hdir-rename-a.tmp"));
+    let Goto::Folder { dir, name, .. } = goto_of(&e, &e.items[0]) else {
+        panic!("nowhere")
+    };
+    assert_eq!(dir, Path::new("/home/me/from"));
+    assert_eq!(name, ".hdir-rename-a.tmp");
+}
+
+#[test]
+fn journal_view_paths_are_written_as_their_computer_writes_them() {
+    let mut e = record(1, "2026-12-31T10:20:30+09:00", Op::Trash, &[("a", true)]);
+    let other = Path::new("/home/me").join("other");
+    e.items[0].dir = Some(crate::journal::Stored::of(&other));
+    let here = other.join("a").display().to_string();
+    assert_eq!(item_line(&e, &e.items[0]), format!("됨    {here}"));
+    e.src = Some(Place::new(Some("prod"), Path::new("/srv")));
+    e.items[0].dir = Some(crate::journal::Stored::of("/srv/other"));
+    assert_eq!(item_line(&e, &e.items[0]), "됨    /srv/other/a");
+}

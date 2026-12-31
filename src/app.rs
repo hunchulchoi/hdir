@@ -2039,7 +2039,7 @@ pub struct App {
     pub(crate) journal_log: crate::journal::Writer,
     /// What the running job and the delete on a server were confirmed to do.
     journal_job: Option<journal_glue::Plan>,
-    journal_deleting: Option<journal_glue::Plan>,
+    journal_deleting: Option<journal_glue::Deleting>,
     /// What is going to the trash, looked at before it goes.
     journal_trashed_before: journal_glue::Trashed,
     /// The id of the entry the running undo took off the stack.

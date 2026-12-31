@@ -520,8 +520,8 @@ impl App {
         // only the delete over SFTP has a way to stop part-way
         let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
         let flag = stop.clone();
-        let ends = stop.is_some().then(journal_glue::Ends::default);
-        self.journal_deleting(&session.name, &paths, ends.clone());
+        let ends = journal_glue::Ends::default();
+        self.journal_deleting(&session.name, &paths, &ends, stop.is_some());
         self.task = Some(BgTask::spawn(
             BgKind::RemoteDelete {
                 panel,
@@ -530,13 +530,10 @@ impl App {
                 stop,
             },
             move || {
-                BgResult::RemoteDelete(match flag {
-                    Some(flag) => {
-                        let ends = ends.unwrap_or_default();
-                        crate::sftp_ops::delete_telling(&session, &dir, &names, &flag, &ends)
-                    }
-                    None => remote_ops::delete(&session, &dir, &names),
-                })
+                let flag = flag.unwrap_or_default();
+                BgResult::RemoteDelete(remote_ops::delete_telling(
+                    &session, &dir, &names, &flag, &ends,
+                ))
             },
         ));
         self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
@@ -976,8 +973,9 @@ impl App {
                 let trash = Arc::clone(&self.trash);
                 self.task_job = Some(id);
                 self.watch_finder(id, Arc::clone(&job.watch));
+                let look = (self.journal_on()).then(|| Arc::clone(&self.journal_trashed_before));
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
-                    BgResult::Trash(job.run(&*trash, &blockers))
+                    BgResult::Trash(job.run(&*trash, &blockers, look.as_ref()))
                 }));
                 self.status =
                     Some(crate::i18n::t("휴지통으로 이동 중…", "Moving to trash…").into());

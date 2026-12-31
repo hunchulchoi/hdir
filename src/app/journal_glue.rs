@@ -7,6 +7,8 @@
 //! - copy, move and permanent delete (the queue's jobs): [`App::journal_job_end`],
 //!   called by `finish_job` and, for a job that ends while hdir quits, by
 //!   `quit_job`; what was confirmed is kept from `start_queued`;
+//! - what is still running as hdir ends, and what a worker that died did:
+//!   the `…_unheard` functions, every item as `partial`;
 //! - trash, rename, batch rename, new folder, new file and the delete on a
 //!   server: their arms of `tick_task`;
 //! - delete with sudo: `sudo_delete_ran`.
@@ -19,6 +21,7 @@ use crate::i18n::t;
 use crate::journal::{self, Draft, Entry, Item, Look, Op, Place};
 use crate::journal_view::{self, Change, Goto, JournalPane, Outcome};
 use crate::record_file::Snapshot;
+use crate::sftp_ops::End;
 use crate::toolwin::Kind;
 
 /// How long a read waits for what hdir has not written yet.
@@ -33,12 +36,28 @@ pub(super) struct Plan {
     dst_host: Option<String>,
     /// Each source, with the folder it goes into.
     items: Vec<(PathBuf, Option<PathBuf>)>,
-    /// A delete over SFTP: what became of each item so far.
-    ends: Option<Ends>,
 }
 
-/// What a delete over SFTP says of its items, in order, as it goes.
-pub(super) type Ends = Arc<Mutex<Vec<crate::sftp_ops::End>>>;
+/// What a delete on a server says of its items, in order, as it goes; it did
+/// not touch those it does not tell of.
+pub(super) type Ends = Arc<Mutex<Vec<End>>>;
+
+/// A delete on a server.
+pub(super) struct Deleting {
+    plan: Plan,
+    ends: Ends,
+    /// One at a time (over SFTP), so at most one is under way.
+    one_by_one: bool,
+}
+
+/// Why it is not known how far an operation came.
+pub(super) fn hdir_ended() -> &'static str {
+    t("끝나기 전에 hdir을 끝냄", "hdir ended before this did")
+}
+
+pub(super) fn broke_off() -> &'static str {
+    t("작업이 중단됨", "the operation broke off")
+}
 
 /// What was looked up of what goes to the trash, before it went.
 pub(super) type Trashed = Arc<Mutex<HashMap<PathBuf, Item>>>;
@@ -46,7 +65,10 @@ pub(super) type Trashed = Arc<Mutex<HashMap<PathBuf, Item>>>;
 /// Look at `paths` before they go: nothing can be told of them after.
 /// Blocking: the delete's worker does it.
 pub(super) fn look_before_trash(into: &Trashed, paths: &[PathBuf]) {
-    for path in paths.iter().take(journal::MAX_ITEMS) {
+    let room = into
+        .lock()
+        .map_or(0, |i| journal::MAX_ITEMS - i.len().min(journal::MAX_ITEMS));
+    for path in paths.iter().take(room) {
         let mut item = Item::default();
         journal::look_at(&mut item, path);
         if let Ok(mut into) = into.lock() {
@@ -114,10 +136,27 @@ fn looked() {
     LOOKS.with(|n| n.set(n.get() + 1));
 }
 
+/// The names `line` tells of: what stands before a `: ` (a name or a path),
+/// and the top folder of such a path.
+fn names_in<'a>(line: &'a str, mut tell: impl FnMut(&'a str)) {
+    for (at, _) in line.match_indices(": ") {
+        let name = &line[..at];
+        tell(name);
+        if let Some((top, _)) = name.split_once(std::path::MAIN_SEPARATOR)
+            && !top.is_empty()
+        {
+            tell(top);
+        }
+    }
+}
+
 /// Why each item is not among what a report says was done: the lines of the
 /// report by the names they tell of, read once.
 pub(super) struct Reasons<'a> {
     report: &'a OpReport,
+    /// Where the job stopped, when its failure names one of the items: those
+    /// after it were not begun.
+    stopped_at: Option<usize>,
     /// By what stands before a `: ` (a name or a path), and by the top
     /// folder of a path inside it.
     named: HashMap<&'a str, &'a str>,
@@ -127,21 +166,16 @@ pub(super) struct Reasons<'a> {
 }
 
 impl<'a> Reasons<'a> {
-    pub(super) fn new(report: &'a OpReport) -> Self {
+    /// `items`: all of the job, in order.
+    pub(super) fn new<'i>(report: &'a OpReport, items: impl IntoIterator<Item = &'i Path>) -> Self {
         let mut named = HashMap::new();
         let mut after = HashMap::new();
         for line in report.warnings.iter().chain(&report.unfinished) {
             looked();
             let line = line.as_str();
-            for (at, _) in line.match_indices(": ") {
-                let name = &line[..at];
+            names_in(line, |name| {
                 named.entry(name).or_insert(line);
-                if let Some((top, _)) = name.split_once(std::path::MAIN_SEPARATOR)
-                    && !top.is_empty()
-                {
-                    named.entry(top).or_insert(line);
-                }
-            }
+            });
             if let Some((_, name)) = line.rsplit_once(": ") {
                 after.entry(name).or_insert(line);
                 // `…: name (what the server said)`
@@ -150,15 +184,31 @@ impl<'a> Reasons<'a> {
                 }
             }
         }
+        let mut stopped_at = None;
+        if let OpOutcome::Failed(why) = &report.outcome {
+            let mut at = HashSet::new();
+            names_in(why, |name| {
+                at.insert(name);
+                named.entry(name).or_insert(why);
+            });
+            if !at.is_empty() {
+                stopped_at = items.into_iter().position(|path| {
+                    at.contains(&*name_of(path).to_string_lossy())
+                        || at.contains(crate::platform::shown(path).as_str())
+                });
+            }
+        }
         Reasons {
             report,
+            stopped_at,
             named,
             after,
             partly: report.tops.partly.iter().map(PathBuf::as_path).collect(),
         }
     }
 
-    pub(super) fn of(&self, path: &Path) -> String {
+    /// Why the item `at` of the job, `path`, was not done.
+    pub(super) fn of(&self, at: usize, path: &Path) -> String {
         looked();
         let name = name_of(path).to_string_lossy();
         let shown = crate::platform::shown(path);
@@ -167,14 +217,19 @@ impl<'a> Reasons<'a> {
             .get(&*name)
             .or_else(|| self.named.get(shown.as_str()))
             .or_else(|| self.after.get(&*name));
+        let skipped = || t("건너뜀", "skipped").to_string();
         match (line, &self.report.outcome) {
             (Some(line), _) => line.to_string(),
-            (None, OpOutcome::Failed(why)) => why.clone(),
+            (None, OpOutcome::Failed(why)) => match self.stopped_at {
+                None => why.clone(),
+                Some(stop) if at > stop => t("시작하지 않음", "not begun").to_string(),
+                Some(_) => skipped(),
+            },
             (None, OpOutcome::Cancelled) => t("취소함", "cancelled").to_string(),
             (None, OpOutcome::Done) if self.partly.contains(path) => {
                 t("일부만 처리됨", "only partly done").to_string()
             }
-            (None, OpOutcome::Done) => t("건너뜀", "skipped").to_string(),
+            (None, OpOutcome::Done) => skipped(),
         }
     }
 }
@@ -198,11 +253,6 @@ pub(super) fn made_of<'a>(
             by_path.get(path.as_path()).copied()
         })
         .collect()
-}
-
-/// Where an item of a server is, to go there.
-pub(super) fn recorded_remote_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    crate::clipboard::full_path(dir, name, true)
 }
 
 impl App {
@@ -235,6 +285,11 @@ impl App {
         self.journal_log.flush(max)
     }
 
+    /// [`Self::flush_journal`] as hdir ends.
+    pub fn flush_journal_last(&self, max: Duration) -> bool {
+        self.journal_log.flush_last(max)
+    }
+
     /// Keep what the job about to start was confirmed to do. Its sources and
     /// destination are gone once its worker has them.
     pub(super) fn journal_plan(id: JobId, what: &What) -> Option<Plan> {
@@ -250,7 +305,6 @@ impl App {
             src_host: None,
             dst_host: None,
             items: Vec::new(),
-            ends: None,
         };
         match what {
             What::Local { spec, .. } => {
@@ -312,6 +366,9 @@ impl App {
         if !self.journal_on() {
             return None;
         }
+        if matches!(&report.outcome, OpOutcome::Failed(why) if why == crate::job::DIED) {
+            return self.journal_unknown(&plan, broke_off(), pushed);
+        }
         let done: HashSet<&Path> = report.done_sources.iter().map(PathBuf::as_path).collect();
         let set = |of: &'_ [PathBuf]| -> HashSet<PathBuf> { of.iter().cloned().collect() };
         let partly = set(&report.tops.partly);
@@ -324,13 +381,16 @@ impl App {
             .map(|(from, to)| (from.as_path(), to.as_path()))
             .collect();
         let local = plan.dst_host.is_none() && plan.op != Op::Delete;
-        let reasons = Reasons::new(report);
+        let is_done = |i: usize| done.contains(plan.items[i].0.as_path());
+        let (named, more) = journal::named(plan.items.len(), is_done);
+        let reasons = Reasons::new(report, plan.items.iter().map(|(p, _)| p.as_path()));
         let mut draft = record_of(
             plan.op,
             plan.src_host.as_deref(),
             plan.dst_host.as_deref(),
-            plan.items.iter().map(|(path, to)| {
-                let failed = (!done.contains(path.as_path())).then(|| reasons.of(path));
+            named.iter().map(|&i| {
+                let (path, to) = &plan.items[i];
+                let failed = (!is_done(i)).then(|| reasons.of(i, path));
                 let arrived = failed.is_none() || partly.contains(path);
                 // (a move's is taken from the marks; a folder that was there
                 // is not what was copied)
@@ -345,7 +405,9 @@ impl App {
                 (path.as_path(), to.as_deref(), failed, look)
             }),
         );
-        for (item, (path, _)) in draft.entry.items.iter_mut().zip(&plan.items) {
+        draft.entry.items_truncated = more;
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
+            let path = &plan.items[i].0;
             if partly.contains(path) {
                 item.result = journal::PARTIAL.to_string();
             }
@@ -381,6 +443,58 @@ impl App {
         self.journal_record(draft)
     }
 
+    /// How far `plan` came is not known: any of it may be done, or half done.
+    fn journal_unknown(&mut self, plan: &Plan, why: &str, pushed: bool) -> Option<String> {
+        let (named, more) = journal::named(plan.items.len(), |_| true);
+        let mut draft = record_of(
+            plan.op,
+            plan.src_host.as_deref(),
+            plan.dst_host.as_deref(),
+            named.iter().map(|&i| {
+                let (path, to) = &plan.items[i];
+                (
+                    path.as_path(),
+                    to.as_deref(),
+                    Some(why.to_string()),
+                    Look::No,
+                )
+            }),
+        );
+        draft.entry.items_truncated = more;
+        for item in &mut draft.entry.items {
+            item.result = journal::PARTIAL.to_string();
+        }
+        if pushed {
+            draft.entry.undo_id = Some(draft.entry.id.clone());
+        }
+        self.journal_record(draft)
+    }
+
+    /// hdir ends and the job `id` is still running.
+    pub(super) fn journal_job_unheard(&mut self, id: JobId) {
+        if let Some(plan) = self.journal_job.take_if(|p| p.id == id) {
+            self.journal_unknown(&plan, hdir_ended(), false);
+        }
+    }
+
+    /// What became of the delete `id` to the trash is not known.
+    pub(super) fn journal_trash_unheard(&mut self, id: JobId, why: &str) {
+        if let Ok(mut looked) = self.journal_trashed_before.lock() {
+            looked.clear();
+        }
+        let Some(job) = self.queue.get(id) else {
+            return;
+        };
+        let plan = Plan {
+            id,
+            op: Op::Trash,
+            src_host: None,
+            dst_host: None,
+            items: job.meta.paths.iter().map(|p| (p.clone(), None)).collect(),
+        };
+        self.journal_unknown(&plan, why, false);
+    }
+
     /// The trash took `results`; `made` are the entries it can restore.
     pub(super) fn journal_trashed(
         &mut self,
@@ -388,21 +502,20 @@ impl App {
         made: &[crate::trash::TrashedItem],
     ) -> Option<String> {
         let looked = std::mem::take(&mut *self.journal_trashed_before.lock().ok()?);
+        let (named, more) = journal::named(results.len(), |i| results[i].1.is_ok());
         let mut draft = record_of(
             Op::Trash,
             None,
             None,
-            results
-                .iter()
-                .map(|(path, r)| (path.as_path(), None, r.as_ref().err().cloned(), Look::No)),
+            named.iter().map(|&i| {
+                let (path, r) = &results[i];
+                (path.as_path(), None, r.as_ref().err().cloned(), Look::No)
+            }),
         );
+        draft.entry.items_truncated = more;
         let entries = made_of(results, made);
-        for (item, ((path, _), made)) in draft
-            .entry
-            .items
-            .iter_mut()
-            .zip(results.iter().zip(entries))
-        {
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
+            let (path, made) = (&results[i].0, entries[i]);
             if let Some(seen) = looked.get(path) {
                 (item.size, item.mtime) = (seen.size, seen.mtime);
                 (item.dev, item.ino) = (seen.dev, seen.ino);
@@ -440,37 +553,49 @@ impl App {
         self.journal_record(draft)
     }
 
-    /// A batch rename of the `(old, new)` paths below `root`; those for which
-    /// `done` is false stayed as they were.
+    /// A batch rename of the `(old, new)` paths below `root`, all done.
     pub(super) fn journal_batch(
         &mut self,
         root: &Path,
         pairs: &[(PathBuf, PathBuf)],
-        done: impl Fn(&(PathBuf, PathBuf)) -> bool,
+    ) -> Option<String> {
+        self.journal_batch_as(root, pairs, |pair| Some(pair.1.as_path()), "", true)
+    }
+
+    /// A batch rename of the `(old, new)` paths below `root`; `now`: where
+    /// one is, if it is not where it was.
+    fn journal_batch_as<'a>(
+        &mut self,
+        root: &Path,
+        pairs: &'a [(PathBuf, PathBuf)],
+        now: impl Fn(&'a (PathBuf, PathBuf)) -> Option<&'a Path>,
         failed: &str,
         pushed: bool,
     ) -> Option<String> {
+        let done = |pair: &'a (PathBuf, PathBuf)| now(pair) == Some(pair.1.as_path());
+        let (named, more) = journal::named(pairs.len(), |i| done(&pairs[i]));
         let mut draft = record_of(
             Op::BatchRename,
             None,
             None,
-            pairs.iter().map(|pair| {
-                let ok = done(pair);
-                let look = match ok {
-                    true => Look::At(pair.1.clone()),
-                    false => Look::No,
-                };
-                (
-                    pair.0.as_path(),
-                    None,
-                    (!ok).then(|| failed.to_string()),
-                    look,
-                )
+            named.iter().map(|&i| {
+                let pair = &pairs[i];
+                let look = now(pair).map_or(Look::No, |at| Look::At(at.to_path_buf()));
+                let failed = (!done(pair)).then(|| failed.to_string());
+                (pair.0.as_path(), None, failed, look)
             }),
         );
+        draft.entry.items_truncated = more;
         draft.entry.src = Some(Place::new(None, root));
-        for (item, (from, to)) in draft.entry.items.iter_mut().zip(pairs) {
-            item.dir = (parent_of(from) != root).then(|| journal::Stored::of(parent_of(from)));
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
+            let pair = &pairs[i];
+            let from = parent_of(&pair.0);
+            item.dir = (from != root).then(|| journal::Stored::of(from));
+            // (left half way, under a name nobody chose)
+            if now(pair).is_some() && !done(pair) {
+                item.result = journal::PARTIAL.to_string();
+            }
+            let to = now(pair).unwrap_or(&pair.1);
             item.to = Some(journal::Stored::of(name_of(to)));
         }
         if pushed {
@@ -486,13 +611,15 @@ impl App {
         e: &crate::rename::BatchError,
         planned: &[(PathBuf, PathBuf)],
     ) {
-        let moved: std::collections::HashSet<&(PathBuf, PathBuf)> = e.moved.iter().collect();
+        let moved: HashMap<&Path, &Path> = (e.moved.iter())
+            .map(|(from, now)| (from.as_path(), now.as_path()))
+            .collect();
         let Some(root) = planned.first().map(|(from, _)| parent_of(from)) else {
             return;
         };
-        let done = |pair: &(PathBuf, PathBuf)| moved.contains(pair);
+        let now = |pair: &(PathBuf, PathBuf)| moved.get(pair.0.as_path()).copied();
         // (no undo op is pushed for it)
-        self.journal_batch(root, planned, done, &e.message, false);
+        self.journal_batch_as(root, planned, now, &e.message, false);
     }
 
     /// A folder or an empty file was made at `path`, on `host` or here.
@@ -516,84 +643,76 @@ impl App {
         self.journal_record(draft)
     }
 
-    /// `paths` on the server `host` are to be deleted. `ends`: told what
-    /// becomes of each (over SFTP).
-    pub(super) fn journal_deleting(&mut self, host: &str, paths: &[PathBuf], ends: Option<Ends>) {
-        self.journal_deleting = Some(Plan {
-            id: 0,
-            op: Op::Delete,
-            src_host: Some(host.to_string()),
-            dst_host: None,
-            items: paths.iter().map(|p| (p.clone(), None)).collect(),
-            ends,
+    /// `paths` on the server `host` are to be deleted; `ends` is told what
+    /// becomes of them.
+    pub(super) fn journal_deleting(
+        &mut self,
+        host: &str,
+        paths: &[PathBuf],
+        ends: &Ends,
+        one_by_one: bool,
+    ) {
+        self.journal_deleting = Some(Deleting {
+            plan: Plan {
+                id: 0,
+                op: Op::Delete,
+                src_host: Some(host.to_string()),
+                dst_host: None,
+                items: paths.iter().map(|p| (p.clone(), None)).collect(),
+            },
+            ends: Arc::clone(ends),
+            one_by_one,
         });
     }
 
-    /// The delete on the server ended. Over SFTP what became of each item is
-    /// known and recorded. Another one that failed says only so: it is in the
-    /// failure log alone.
+    /// The delete on the server ended.
     pub(super) fn journal_deleted(&mut self, failed: Option<&str>, cancelled: bool) {
-        let Some(plan) = self.journal_deleting.take() else {
+        let Some(Deleting { plan, ends, .. }) = self.journal_deleting.take() else {
             return;
         };
-        if plan.ends.is_none() && failed.is_some() {
-            return;
-        }
         let why = match failed {
             _ if cancelled => t("취소함", "cancelled"),
             Some(e) => e,
             None => "",
         };
-        self.journal_delete_of(plan, why);
+        let ends = ends.lock().map_or_else(|_| Vec::new(), |e| e.clone());
+        self.journal_delete_of(&plan, &ends, why);
     }
 
-    /// hdir quits while the delete on the server is still running: what is
-    /// known so far is recorded.
-    pub(super) fn journal_delete_unheard(&mut self) {
-        let Some(plan) = self.journal_deleting.take() else {
+    /// The delete on the server, if there is one, will not be heard of any
+    /// more: what is known so far is recorded.
+    pub(super) fn journal_delete_unheard(&mut self, why: &str) {
+        let Some(deleting) = self.journal_deleting.take() else {
             return;
         };
-        let why = t(
-            "지우는 중에 hdir을 끝냄",
-            "hdir quit while this was being deleted",
-        );
+        let Deleting { plan, ends, .. } = &deleting;
         // (a copy: the worker may still be writing to its own)
-        let ends = match &plan.ends {
+        let mut ends = ends.lock().map_or_else(|_| Vec::new(), |e| e.clone());
+        match deleting.one_by_one {
             // the one after those told of is being worked on
-            Some(told) => {
-                let mut told = told.lock().map_or_else(|_| Vec::new(), |e| e.clone());
-                told.push(crate::sftp_ops::End::Partly);
-                told
-            }
-            // without SFTP nothing is told of any of them
-            None => vec![crate::sftp_ops::End::Partly; plan.items.len()],
-        };
-        let ends = Some(Arc::new(Mutex::new(ends)));
-        self.journal_delete_of(Plan { ends, ..plan }, why);
+            true => ends.push(End::Partly),
+            // any of the others may be
+            false => ends.resize(plan.items.len(), End::Partly),
+        }
+        self.journal_delete_of(plan, &ends, why);
     }
 
-    /// Record the delete of `plan`: each item as its end says, all gone
-    /// where no ends are told, and `why` for what is not.
-    fn journal_delete_of(&mut self, plan: Plan, why: &str) {
-        use crate::sftp_ops::End;
-        let ends: Option<Vec<End>> = plan
-            .ends
-            .as_ref()
-            .map(|e| e.lock().map_or_else(|_| Vec::new(), |e| e.clone()));
-        let end_of = |i: usize| match &ends {
-            Some(ends) => ends.get(i).copied().unwrap_or(End::Left),
-            None => End::Gone,
-        };
+    /// Record the delete of `plan`: each item as its end says, and `why` for
+    /// what is not gone.
+    fn journal_delete_of(&mut self, plan: &Plan, ends: &[End], why: &str) {
+        let end_of = |i: usize| ends.get(i).copied().unwrap_or(End::Left);
+        let (named, more) = journal::named(plan.items.len(), |i| end_of(i) == End::Gone);
         let mut draft = record_of(
             Op::Delete,
             plan.src_host.as_deref(),
             None,
-            plan.items.iter().enumerate().map(|(i, (p, _))| {
+            named.iter().map(|&i| {
                 let failed = (end_of(i) != End::Gone).then(|| why.to_string());
-                (p.as_path(), None, failed, Look::No)
+                (plan.items[i].0.as_path(), None, failed, Look::No)
             }),
         );
-        for (i, item) in draft.entry.items.iter_mut().enumerate() {
+        draft.entry.items_truncated = more;
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
             if end_of(i) == End::Partly {
                 item.result = journal::PARTIAL.to_string();
             }
@@ -612,14 +731,17 @@ impl App {
         if !self.journal_on() || targets.is_empty() {
             return None;
         }
+        let (named, more) = journal::named(targets.len(), |_| true);
         let mut draft = record_of(
             Op::Delete,
             None,
             None,
-            targets
-                .iter()
-                .map(|p| (p.as_path(), None, None, Look::Gone(p.clone()))),
+            named.iter().map(|&i| {
+                let p = &targets[i];
+                (p.as_path(), None, None, Look::Gone(p.clone()))
+            }),
         );
+        draft.entry.items_truncated = more;
         for item in &mut draft.entry.items {
             item.reason = None;
         }
@@ -751,8 +873,13 @@ impl App {
         }
         match goto {
             Goto::Unknown => {
-                self.status =
-                    Some(t("어느 서버인지 모름", "Which server it is on is not known").into());
+                self.status = Some(
+                    t(
+                        "기록만으로는 어디인지 알 수 없음",
+                        "The record does not say where it is",
+                    )
+                    .into(),
+                );
             }
             Goto::Deleted => {
                 self.status = Some(
@@ -811,13 +938,7 @@ impl App {
                 };
                 self.close_tool(Kind::Journal);
                 self.active = side;
-                match recorded_remote_path(&dir, &name).to_str() {
-                    Some(path) => {
-                        let cwd = self.panels[side].cwd.clone();
-                        self.spawn_remote_goto(session, cwd, vec![path.to_string()], false);
-                    }
-                    None => self.goto_remote_entry(session, dir, name),
-                }
+                self.goto_remote_entry(session, dir, name);
             }
             Goto::Folder {
                 host: None,

@@ -940,6 +940,9 @@ fn note_changed(report: &mut OpReport, gone: Vec<(PathBuf, String)>) {
     report.warnings.extend(gone.into_iter().map(|(_, why)| why));
 }
 
+/// What the report of a worker that died says: how far it came is not known.
+pub const DIED: &str = "worker panicked";
+
 pub struct JobHandle {
     events: coalesce::Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
@@ -1097,7 +1100,7 @@ impl JobHandle {
                 None => job(w),
             };
             let report = catch_unwind(AssertUnwindSafe(|| job(&mut worker)))
-                .unwrap_or_else(|_| OpReport::failed("worker panicked"));
+                .unwrap_or_else(|_| OpReport::failed(DIED));
             let _ = etx.send(JobEvent::Finished { report });
         });
         JobHandle {

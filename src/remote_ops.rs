@@ -18,7 +18,8 @@ use crate::remote::{
     stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
-use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
+use crate::session::{CmdOutput, RemoteSession, SessionError, cd_cmd, first_line, goto_cmd};
+use crate::sftp_ops::End;
 
 /// Resolve `target` (as typed after `cd`) against `cwd` on the host.
 pub fn resolve_cd(s: &RemoteSession, cwd: &Path, target: &str) -> Result<PathBuf, String> {
@@ -404,21 +405,43 @@ pub(crate) fn delete_args(
 /// Many names go in as many scripts as one `ssh` call can carry, each with
 /// the same checks; the first that fails stops the rest.
 pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), String> {
+    delete_telling(s, cwd, names, &AtomicBool::new(false), &Default::default())
+}
+
+/// [`delete`], telling in `ends` what became of the names, in order, as far as
+/// it is known; one that is not told of was not touched. `cancel` stops it
+/// over SFTP only.
+pub fn delete_telling(
+    s: &RemoteSession,
+    cwd: &Path,
+    names: &[OsString],
+    cancel: &AtomicBool,
+    ends: &std::sync::Mutex<Vec<End>>,
+) -> Result<(), String> {
     if s.is_sftp() {
-        return crate::sftp_ops::delete(s, cwd, names, &AtomicBool::new(false));
+        return crate::sftp_ops::delete_telling(s, cwd, names, cancel, ends);
     }
+    let tell = |end: End, n: usize| {
+        if let Ok(mut ends) = ends.lock() {
+            ends.extend(std::iter::repeat_n(end, n));
+        }
+    };
     let (base, names) = delete_args(cwd, names)?;
     let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     let runs = crate::remote::batches(&refs, |r| delete_cmd(&base, r));
     if runs.len() > 1 {
         // every name checked before any is removed (each run checks again)
         for run in crate::remote::batches(&refs, |r| delete_check_cmd(&base, r)) {
-            delete_run(s, &delete_check_cmd(&base, &run))?;
+            delete_run(s, &delete_check_cmd(&base, &run)).map_err(|e| e.why)?;
         }
     }
     let mut gone = 0;
     for run in &runs {
-        if let Err(e) = delete_run(s, &delete_cmd(&base, run)) {
+        if let Err(NotDeleted { why: e, began }) = delete_run(s, &delete_cmd(&base, run)) {
+            // (`rm -rf` does not say what went before it failed)
+            if began {
+                tell(End::Partly, run.len());
+            }
             return Err(match gone {
                 0 => e,
                 _ => crate::tr!(
@@ -431,30 +454,46 @@ pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), S
             });
         }
         gone += run.len();
+        tell(End::Gone, run.len());
     }
     Ok(())
 }
 
-fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), String> {
-    let out = s.exec(cmd).map_err(|e| e.message())?;
+/// Why a [`delete_run`] failed, and whether it may have removed something.
+struct NotDeleted {
+    why: String,
+    began: bool,
+}
+
+fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), NotDeleted> {
+    let refused = |why: String| NotDeleted { why, began: false };
+    let there = s.is_alive();
+    let out = s.exec(cmd).map_err(|e| NotDeleted {
+        // (the connection may have ended while it ran)
+        began: there && matches!(e, SessionError::Disconnected),
+        why: e.message(),
+    })?;
     match out.code {
         Some(0) => Ok(()),
-        Some(DELETE_PROTECTED) => Err(crate::tr!(
+        Some(DELETE_PROTECTED) => Err(refused(crate::tr!(
             "삭제 거부: 원격 홈 디렉터리(또는 상위)는 지울 수 없음",
             "Delete refused: the remote home directory (or above) cannot be deleted"
-        )),
-        Some(DELETE_NO_HOME) => Err(crate::tr!(
+        ))),
+        Some(DELETE_NO_HOME) => Err(refused(crate::tr!(
             "삭제 거부: 원격 홈 디렉터리를 알 수 없음",
             "Delete refused: remote home directory unknown"
-        )),
-        Some(DELETE_NO_CWD) => Err(crate::tr!(
+        ))),
+        Some(DELETE_NO_CWD) => Err(refused(crate::tr!(
             "삭제 거부: 원격 현재 경로를 확인할 수 없음",
             "Delete refused: cannot check the remote current path"
-        )),
-        c => Err(first_line(
-            &out.stderr,
-            &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
-        )),
+        ))),
+        c => Err(NotDeleted {
+            why: first_line(
+                &out.stderr,
+                &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+            ),
+            began: true,
+        }),
     }
 }
 

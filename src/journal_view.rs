@@ -59,7 +59,7 @@ pub enum Goto {
     Trash,
     /// Deleted for good.
     Deleted,
-    /// A server's, and the record does not say which.
+    /// The record does not say: a server's without its name, or no folder.
     Unknown,
 }
 
@@ -71,7 +71,7 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         Op::Trash if item.ok() => return Goto::Trash,
         _ => {}
     }
-    let renames = matches!(entry.op, Op::Rename | Op::BatchRename) && item.ok();
+    let renames = matches!(entry.op, Op::Rename | Op::BatchRename) && item.did();
     let arrived = item.did() && entry.dst.is_some();
     let (place, dir) = if arrived {
         (entry.dst.as_ref(), item.to_dir.as_ref())
@@ -90,11 +90,13 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         Some(to) if renames => to,
         _ => &item.name,
     };
-    let dir = dir.or(place.map(|p| &p.dir));
-    Goto::Folder {
-        host: place.and_then(|p| p.host.clone()),
-        dir: dir.map_or_else(PathBuf::new, |d| d.os().into()),
-        name: name.os(),
+    match dir.or(place.map(|p| &p.dir)).map(journal::Stored::os) {
+        Some(dir) if !dir.is_empty() => Goto::Folder {
+            host: place.and_then(|p| p.host.clone()),
+            dir: dir.into(),
+            name: name.os(),
+        },
+        _ => Goto::Unknown,
     }
 }
 
@@ -114,8 +116,24 @@ pub enum Change {
     Clear(Snapshot),
 }
 
-pub struct Done {
+/// What was read, with the text of each entry in lower case, to filter by:
+/// made by the worker, the file may be megabytes.
+#[derive(Default)]
+pub(crate) struct Listed {
     report: Report,
+    texts: Vec<String>,
+}
+
+impl From<Report> for Listed {
+    fn from(report: Report) -> Self {
+        let text = |e: &Entry| search_text(e).to_lowercase();
+        let texts = report.entries.iter().map(text).collect();
+        Listed { report, texts }
+    }
+}
+
+pub struct Done {
+    listed: Listed,
     failed: Option<String>,
 }
 
@@ -228,8 +246,9 @@ impl JournalPane {
                 },
             };
             let now = crate::clock::unix_secs(SystemTime::now());
+            let report = journal::read_report(&dir, keep_days, now);
             Done {
-                report: journal::read_report(&dir, keep_days, now),
+                listed: report.into(),
                 failed,
             }
         };
@@ -266,30 +285,26 @@ impl JournalPane {
     pub fn tick(&mut self) -> Option<Option<String>> {
         let done = self.reads.take()?.unwrap_or_else(|| {
             let why: String = t("읽기 중단", "Reading stopped").into();
+            let report = Report {
+                problem: Some(why.clone()),
+                ..Report::default()
+            };
             Done {
-                report: Report {
-                    problem: Some(why.clone()),
-                    ..Report::default()
-                },
+                listed: report.into(),
                 failed: Some(why),
             }
         });
         self.today = today();
-        self.show(done.report);
+        self.show(done.listed);
         Some(done.failed)
     }
 
-    /// List `report`; the cursor stays on its record.
-    pub(crate) fn show(&mut self, report: Report) {
+    /// List what was read; the cursor stays on its record.
+    pub(crate) fn show(&mut self, listed: impl Into<Listed>) {
+        let Listed { report, texts } = listed.into();
         let on = self.current().map(|e| e.id.clone());
         self.read = report.problem.is_none();
-        self.report = report;
-        self.texts = self
-            .report
-            .entries
-            .iter()
-            .map(|e| search_text(e).to_lowercase())
-            .collect();
+        (self.report, self.texts) = (report, texts);
         self.refilter();
         let at = on.and_then(|on| {
             let entries = &self.report.entries;
@@ -594,7 +609,15 @@ pub fn one_line(e: &Entry) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many texts this thread made.
+    pub(crate) static TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn search_text(e: &Entry) -> String {
+    #[cfg(test)]
+    TEXTS.with(|n| n.set(n.get() + 1));
     let mut out = vec![op_word(e.op).to_string()];
     for place in [&e.src, &e.dst].into_iter().flatten() {
         out.push(folder(place, None));
@@ -619,9 +642,14 @@ fn day_heading(day: Option<i64>, today: i64) -> String {
 
 /// How one item ended.
 fn item_line(e: &Entry, i: &Item) -> String {
+    let remote = e.src.as_ref().is_some_and(|p| p.kind == "remote");
     let mut name = i.dir.as_ref().map_or_else(
         || i.name.shown(),
-        |d| format!("{}/{}", d.shown(), i.name.shown()),
+        |d| {
+            let dir: PathBuf = d.os().into();
+            let path = crate::clipboard::full_path(&dir, &i.name.os(), remote);
+            journal::Stored::of(path).shown()
+        },
     );
     if let Some(to) = &i.to {
         name.push_str(&format!(" → {}", to.shown()));
