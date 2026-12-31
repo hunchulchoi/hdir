@@ -705,3 +705,27 @@ fn what_a_killed_run_left_is_taken_away() {
         }
     });
 }
+
+/// A 5.1 that a PowerShell 7 started may find that one's modules, and cannot
+/// load them: no hint is worth an error after the installation.
+#[test]
+fn a_module_that_does_not_load_is_no_error() {
+    both(|e| {
+        let module = e.base.join(r"modules\Microsoft.PowerShell.Security");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(
+            module.join("Microsoft.PowerShell.Security.psd1"),
+            "@{ ModuleVersion = '99.0'; PowerShellVersion = '99.0'; CmdletsToExport = 'Get-ExecutionPolicy' }",
+        )
+        .unwrap();
+        let get = "Invoke-RestMethod \"$env:HDIR_GET_TEST_URL/get.ps1\" | Invoke-Expression";
+        let out = e.run_with(get, |c| {
+            c.env("PSModulePath", e.base.join("modules"))
+                .env("HDIR_GET_TEST_PATH", e.base.join("path.txt"));
+        });
+        assert!(
+            out.contains("Installed") && !out.contains("FAILED"),
+            "{out}"
+        );
+    });
+}

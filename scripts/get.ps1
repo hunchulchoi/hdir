@@ -343,7 +343,9 @@
         Write-Host (Get-HdirText '  \uc2e4\ud589: hdir (\ucc3d \ubc84\uc804: hdir-gui). \uc5f4\ub824 \uc788\ub358 \ub2e4\ub978 \ud130\ubbf8\ub110\uc740 \uc0c8\ub85c \uc5f4\uc5b4\uc57c \ud569\ub2c8\ub2e4.' '  Start: hdir (in a window of its own: hdir-gui). Other terminals that are open have to be opened again.')
         Write-Host (Get-HdirText '  \ub05d\ub0bc \ub54c \ubcf4\ub358 \ud3f4\ub354\ub85c \uc62e\uaca8 \uac00\ub294 h\ub97c \uc4f0\ub824\uba74 PowerShell \ud504\ub85c\ud544($PROFILE)\uc5d0 \uc774 \uc904\uc744 \ub123\uc73c\uc138\uc694:' '  For h, which leaves you in the folder you were in, add this line to your PowerShell profile ($PROFILE):')
         Write-Host '    . "$env:LOCALAPPDATA\Programs\hdir\shell\hdir.ps1"'
-        if ((Get-ExecutionPolicy) -in 'Restricted', 'AllSigned') {
+        # (5.1 cannot load that command among the modules of a PowerShell 7)
+        $policy = try { [string](Get-ExecutionPolicy) } catch { '' }
+        if ($policy -in 'Restricted', 'AllSigned') {
             Write-Host (Get-HdirText '  \uc9c0\uae08\uc740 PowerShell\uc774 \ud504\ub85c\ud544\uc744 \uc77d\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \ud55c \ubc88 \uc2e4\ud589\ud558\uc138\uc694: ' '  PowerShell does not read a profile now. Run this once: ') -NoNewline
             Write-Host 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
         }
