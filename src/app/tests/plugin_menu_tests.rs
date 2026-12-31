@@ -236,7 +236,7 @@ fn y_of_the_menu_copies_the_row() {
     let clip = std::sync::Arc::new(Clip::default());
     s.app.clip_runner = clip.clone();
     s.app.clip_env.os =
-        crate::clipboard::os_command(crate::clipboard::Platform::Mac, false, false, |_| true);
+        crate::clipboard::os_commands(crate::clipboard::Platform::Mac, false, false, |_| true);
     menu_now(&mut s, "y");
     super::job_window::tick_until(&mut s.app, "the clipboard", |a| {
         !a.clip_busy.load(std::sync::atomic::Ordering::SeqCst) && !clip.0.lock().unwrap().is_empty()

@@ -72,15 +72,24 @@ fn over_ssh_the_servers_clipboard_is_not_asked() {
 /// With `ssh -X` the clipboard is the user's own.
 #[test]
 fn a_forwarded_display_is_not_the_servers() {
-    use crate::clipboard::{ClipEnv, Platform, is_the_servers, os_command};
+    use crate::clipboard::{ClipEnv, Platform, is_the_servers, os_commands};
     let env = |ssh, x11| ClipEnv {
         ssh,
         tmux: false,
-        os: os_command(Platform::Linux, false, x11, |p| p == "xclip"),
+        os: os_commands(Platform::Linux, false, x11, |p| p == "xclip"),
+        ..Default::default()
     };
     assert!(is_the_servers(&env(true, false), Platform::Linux));
     assert!(!is_the_servers(&env(true, true), Platform::Linux));
     assert!(!is_the_servers(&env(false, false), Platform::Linux));
+    // in WSL the program of Windows is always there, and only copies
+    let wsl = |x11| ClipEnv {
+        ssh: true,
+        os: os_commands(Platform::Linux, false, x11, |p| p != "wl-copy"),
+        ..Default::default()
+    };
+    assert!(is_the_servers(&wsl(false), Platform::Linux));
+    assert!(!is_the_servers(&wsl(true), Platform::Linux));
     // a Mac or Windows PC always has one of its own
     assert!(is_the_servers(&env(true, true), Platform::Mac));
     assert!(is_the_servers(&env(true, true), Platform::Windows));

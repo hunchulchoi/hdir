@@ -219,12 +219,9 @@ impl App {
     /// Show the newest finished background-spawn result.
     pub(super) fn tick_spawn(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((bytes, n)) = self.clip_osc_rx.try_recv() {
+        while let Ok((bytes, said)) = self.clip_osc_rx.try_recv() {
             self.osc_out.push_back(bytes);
-            self.status = Some(crate::tr!(
-                "{n}개 경로를 터미널로 보냄 (OSC 52)",
-                "Sent {n} path(s) to the terminal (OSC 52)"
-            ));
+            self.status = Some(said);
             changed = true;
         }
         while let Ok(msg) = self.spawn_rx.try_recv() {

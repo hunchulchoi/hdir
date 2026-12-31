@@ -1,8 +1,103 @@
 //! Paths and texts to the clipboard.
 
 use super::*;
+use crate::clipboard::{self as clip, Method, Mode, OsCommand, Wrap};
+
+/// What a worker copies with: the programs of the system, and the terminal
+/// when none of them did it.
+struct Copying {
+    cmds: Vec<OsCommand>,
+    runner: Arc<dyn clip::ClipRunner>,
+    slow: Arc<clip::Slow>,
+    /// Not where the setting is to use only programs.
+    terminal: Option<Wrap>,
+    to_terminal: Sender<(Vec<u8>, String)>,
+    misses_xclip: bool,
+    say: Sender<String>,
+}
+
+impl Copying {
+    /// Blocking. Says nothing when it is done.
+    fn copy(&self, text: &str) {
+        let Err(e) = clip::copy(&*self.runner, &self.cmds, text, &self.slow) else {
+            return;
+        };
+        let mut said = crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}");
+        if self.misses_xclip {
+            said += crate::i18n::t(
+                " · xclip을 설치하면 됩니다 (sudo apt install xclip)",
+                " · installing xclip helps (sudo apt install xclip)",
+            );
+        }
+        // (a terminal does not tell whether it took it)
+        let sent = (self.terminal).and_then(|wrap| clip::emit(text.as_bytes(), wrap).ok());
+        let _ = match sent {
+            Some(bytes) => {
+                said += crate::i18n::t(
+                    " · 터미널로도 보냄 (OSC 52)",
+                    " · sent to the terminal too (OSC 52)",
+                );
+                self.to_terminal.send((bytes, said)).is_ok()
+            }
+            None => self.say.send(said).is_ok(),
+        };
+    }
+}
+
+/// Frees the slot however the worker ends.
+struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 impl App {
+    fn copying(&self, cmds: Vec<OsCommand>) -> Copying {
+        let wrap = match self.clip_env.tmux {
+            true => Wrap::Tmux,
+            false => Wrap::Plain,
+        };
+        let too = self.settings.clipboard != Mode::Off;
+        Copying {
+            cmds,
+            runner: Arc::clone(&self.clip_runner),
+            slow: Arc::clone(&self.clip_slow),
+            terminal: too.then_some(wrap),
+            to_terminal: self.clip_osc_tx.clone(),
+            misses_xclip: self.clip_env.misses_xclip,
+            say: self.spawn_tx.clone(),
+        }
+    }
+
+    /// Copy `text` with `cmds` on a worker; `copied` is said at once.
+    fn copy_with(&mut self, cmds: Vec<OsCommand>, text: &str, copied: String) {
+        if self.clip_busy.swap(true, Ordering::SeqCst) {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 클립보드 복사가 아직 진행 중",
+                    "The previous clipboard copy is still running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let busy = Busy(Arc::clone(&self.clip_busy));
+        let (copying, text) = (self.copying(cmds), text.to_string());
+        let started = std::thread::Builder::new()
+            .name("hdir-clipboard".into())
+            .spawn(move || {
+                let _busy = busy;
+                copying.copy(&text);
+            });
+        // a thread that could not start dropped `busy` with its closure
+        self.status = Some(match started {
+            Ok(_) => copied,
+            Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
+        });
+    }
+
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
@@ -10,7 +105,6 @@ impl App {
     }
 
     pub(super) fn copy_raw_text(&mut self, text: &str, ok_status: String) {
-        use crate::clipboard::{self as clip, Method};
         match clip::decide(self.settings.clipboard, &self.clip_env) {
             Method::Unavailable => {
                 self.status = Some(
@@ -36,43 +130,7 @@ impl App {
                     );
                 }
             },
-            Method::Os(cmd) => {
-                if self.clip_busy.swap(true, Ordering::SeqCst) {
-                    self.status = Some(
-                        crate::i18n::t(
-                            "이전 클립보드 복사가 아직 진행 중",
-                            "The previous clipboard copy is still running",
-                        )
-                        .into(),
-                    );
-                    return;
-                }
-                struct Busy(Arc<AtomicBool>);
-                impl Drop for Busy {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
-                    }
-                }
-                let busy = Busy(Arc::clone(&self.clip_busy));
-                let data = clip::encode_stdin(cmd.encoding, text);
-                let runner = Arc::clone(&self.clip_runner);
-                let tx = self.spawn_tx.clone();
-                let started = std::thread::Builder::new()
-                    .name("hdir-clipboard".into())
-                    .spawn(move || {
-                        let _busy = busy;
-                        if let Err(e) = runner.run(&cmd, data) {
-                            let _ = tx.send(crate::tr!(
-                                "클립보드 복사 실패: {e}",
-                                "Clipboard copy failed: {e}"
-                            ));
-                        }
-                    });
-                self.status = Some(match started {
-                    Ok(_) => ok_status,
-                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
-                });
-            }
+            Method::Os(cmds) => self.copy_with(cmds, text, ok_status),
         }
     }
 
@@ -176,21 +234,18 @@ impl App {
                 );
                 return;
             }
-            let runner = Arc::clone(&self.clip_runner);
+            let copying = self.copying(match &method {
+                Method::Os(cmds) => cmds.clone(),
+                _ => Vec::new(),
+            });
             let tx = self.spawn_tx.clone();
             let osc_tx = self.clip_osc_tx.clone();
-            let busy_flag = Arc::clone(&self.clip_busy);
+            let busy = Busy(Arc::clone(&self.clip_busy));
             let n = names.len();
             let started = std::thread::Builder::new()
                 .name("hdir-clipboard".into())
                 .spawn(move || {
-                    struct Busy(Arc<AtomicBool>);
-                    impl Drop for Busy {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    let _busy = Busy(busy_flag);
+                    let _busy = busy;
                     let base = clip::project_root(&cwd).unwrap_or_else(|| cwd.clone());
                     let mut formatted = Vec::with_capacity(names.len());
                     for name in &names {
@@ -232,7 +287,12 @@ impl App {
                         Method::Unavailable => {}
                         Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
                             Ok(bytes) => {
-                                let _ = osc_tx.send((bytes, formatted.len()));
+                                let n = formatted.len();
+                                let said = crate::tr!(
+                                    "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                                    "Sent {n} path(s) to the terminal (OSC 52)"
+                                );
+                                let _ = osc_tx.send((bytes, said));
                             }
                             Err(clip::TooLarge) => {
                                 let _ = tx.send(
@@ -244,23 +304,12 @@ impl App {
                                 );
                             }
                         },
-                        Method::Os(cmd) => {
-                            let data = clip::encode_stdin(cmd.encoding, &text);
-                            if let Err(e) = runner.run(&cmd, data) {
-                                let _ = tx.send(crate::tr!(
-                                    "클립보드 복사 실패: {e}",
-                                    "Clipboard copy failed: {e}"
-                                ));
-                            }
-                        }
+                        Method::Os(_) => copying.copy(&text),
                     }
                 });
             self.status = Some(match started {
                 Ok(_) => crate::tr!("{n}개 경로 복사 중…", "Copying {n} path(s)…"),
-                Err(e) => {
-                    self.clip_busy.store(false, Ordering::SeqCst);
-                    crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}")
-                }
+                Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
             });
             return;
         }
@@ -341,7 +390,6 @@ impl App {
 
     /// Put `text` on the clipboard; `sent` and `copied` say what was done.
     fn put_on_clipboard(&mut self, text: &str, sent: String, copied: String) {
-        use crate::clipboard::{self as clip, Method};
         match clip::decide(self.settings.clipboard, &self.clip_env) {
             Method::Unavailable => {
                 self.status = Some(
@@ -367,45 +415,7 @@ impl App {
                     );
                 }
             },
-            Method::Os(cmd) => {
-                if self.clip_busy.swap(true, Ordering::SeqCst) {
-                    self.status = Some(
-                        crate::i18n::t(
-                            "이전 클립보드 복사가 아직 진행 중",
-                            "The previous clipboard copy is still running",
-                        )
-                        .into(),
-                    );
-                    return;
-                }
-                /// Frees the slot however the worker ends.
-                struct Busy(Arc<AtomicBool>);
-                impl Drop for Busy {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
-                    }
-                }
-                let busy = Busy(Arc::clone(&self.clip_busy));
-                let data = clip::encode_stdin(cmd.encoding, text);
-                let runner = Arc::clone(&self.clip_runner);
-                let tx = self.spawn_tx.clone();
-                let started = std::thread::Builder::new()
-                    .name("hdir-clipboard".into())
-                    .spawn(move || {
-                        let _busy = busy;
-                        if let Err(e) = runner.run(&cmd, data) {
-                            let _ = tx.send(crate::tr!(
-                                "클립보드 복사 실패: {e}",
-                                "Clipboard copy failed: {e}"
-                            ));
-                        }
-                    });
-                // a thread that could not start dropped `busy` with its closure
-                self.status = Some(match started {
-                    Ok(_) => copied,
-                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
-                });
-            }
+            Method::Os(cmds) => self.copy_with(cmds, text, copied),
         }
     }
 }
