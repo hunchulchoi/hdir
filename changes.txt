@@ -6,6 +6,12 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.66
+ko: 패널 셸의 아래 줄에 닫는 키(\ q)가 보이고, 백그라운드에서 도는 프로그램이 있으면 이름을 보여 주고 묻습니다.
+en: The shell in a panel shows the key that closes it (\ q) and asks, with the names, when programs run in its background.
+ko: 반대편이 파일 패널이 아니면(도구 창, 셸, 빠른 보기 등) 복사·이동·비교를 끄고 이유를 알립니다.
+en: Copy, move and compare are off, with the reason, while no file panel is on the other side (a tool window, the shell, the quick view).
+
 ## 0.1.65
 ko: Git 창에서 n을 누르면 주소와 폴더 이름을 묻고 저장소를 받습니다(clone). 진행률이 보이고 Esc로 멈춥니다.
 en: In the Git pane, n asks for an address and a folder name and clones the repository. It shows its percentage; Esc stops it.
