@@ -368,6 +368,23 @@ impl App {
             PendingAction::OfflineMode(guard) => Some((guard, offline_offer_glue::LETTERS)),
             PendingAction::Space(ask) => Some((&mut ask.guard, space_glue::LETTERS)),
             PendingAction::News(guard) => Some((guard, news_glue::LETTERS)),
+            PendingAction::RecipeConfirm(Some(guard)) | PendingAction::RecipeSudo(guard) => {
+                // Tab and the arrows go about the panels, and Enter behind
+                // them opens a folder there. (An arrow picks a button all the
+                // same; Tab does only where the person asked for the question)
+                let letters = recipe_glue::LETTERS;
+                let about = !matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_));
+                if about && key.kind != KeyEventKind::Release {
+                    let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+                    let taken = guard.takes(&key, now_ms, burst, letters) && !tab;
+                    guard.was_for_the_panels(now_ms);
+                    if !taken {
+                        self.status = Some(just_came());
+                        return;
+                    }
+                }
+                (!about).then_some((guard, letters))
+            }
             _ => None,
         };
         if let Some((guard, letters)) = unasked
@@ -950,7 +967,12 @@ impl App {
             (PendingAction::RecipeStart, _) => {}
             (PendingAction::RecipeEnd, DialogResult::Chosen(0)) => self.end_recipe(),
             (PendingAction::RecipeEnd, _) => {}
-            (PendingAction::RecipeSudo, answer) => {
+            (PendingAction::RecipeConfirm(_), answer) => self.recipe_answered(match answer {
+                DialogResult::Chosen(0) => Some(true),
+                DialogResult::Chosen(_) => Some(false),
+                _ => None,
+            }),
+            (PendingAction::RecipeSudo(_), answer) => {
                 self.recipe_may_ask(answer == DialogResult::Chosen(0))
             }
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {

@@ -85,11 +85,18 @@ pub enum Step {
         op: Op,
         scope: Scope,
     },
+    /// A container by its name.
+    Docker {
+        name: Template,
+        op: crate::docker::Op,
+    },
     Check {
         check: Check,
         timeout: Duration,
         every: Duration,
     },
+    /// What the person is asked before the next step.
+    Confirm(Template),
     Log(Log),
 }
 
@@ -278,6 +285,23 @@ pub fn unit_name(name: &str) -> String {
         format!("{name}.service")
     }
 }
+
+/// The actions of a `docker` step: a recipe never removes a container.
+pub const DOCKER_OPS: [(&str, crate::docker::Op); 3] = [
+    ("start", crate::docker::Op::Start),
+    ("stop", crate::docker::Op::Stop),
+    ("restart", crate::docker::Op::Restart),
+];
+
+/// Whether docker could have a container of this name.
+pub fn is_container(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Letters that the question of a `confirm` step may have: more would not be
+/// read, or not fit.
+const MAX_QUESTION: usize = 300;
 
 /// The next `{name}` of `text`: what is before it, the name, what follows.
 fn braces(text: &str) -> Option<(&str, &str, &str)> {
@@ -655,13 +679,16 @@ impl Reading<'_> {
     }
 
     fn step(&self, t: &Table, known: &Known) -> Read<Step> {
-        const KINDS: [(&str, &[&str]); 5] = [
+        const KINDS: [(&str, &[&str]); 7] = [
             ("copy", &["to", "many"]),
             ("run", &["where", "timeout"]),
             ("service", &["action", "scope"]),
+            ("docker", &["action"]),
             ("check", &["timeout", "every"]),
+            ("confirm", &[]),
             ("log", &[]),
         ];
+        let all = KINDS.map(|(k, _)| k).join(", ");
         let here: Vec<_> = (KINDS.iter())
             .filter(|(k, _)| t.0.get(k).is_some())
             .collect();
@@ -673,13 +700,13 @@ impl Reading<'_> {
                 Some((k, _)) => {
                     let k = crate::compare_view::sanitize(k);
                     crate::tr!(
-                        "모르는 단계: {k} (run, copy, service, check, log 가운데 하나)",
-                        "unknown step: {k} (one of run, copy, service, check, log)"
+                        "모르는 단계: {k} ({all} 가운데 하나)",
+                        "unknown step: {k} (one of {all})"
                     )
                 }
                 None => crate::tr!(
-                    "한 단계에는 run, copy, service, check, log 가운데 하나만 있어야 함",
-                    "a step has one of run, copy, service, check and log"
+                    "한 단계에는 하나만 있어야 함: {all}",
+                    "a step has one of these: {all}"
                 ),
             };
             return Err(Problem {
@@ -711,7 +738,27 @@ impl Reading<'_> {
                     scope: self.scope(t.0)?,
                 })
             }
+            "docker" => {
+                let name = self.container(t.0, "docker", known)?;
+                let op = self.word(t.0, "action", &DOCKER_OPS)?;
+                Ok(Step::Docker {
+                    name,
+                    op: op.ok_or_else(|| self.missing(t, "action"))?,
+                })
+            }
             "check" => self.check(t, known),
+            "confirm" => {
+                let text = self.template(t.0, "confirm", known)?;
+                let long = t.0.get("confirm").and_then(Item::as_str);
+                if long.is_some_and(|s| s.chars().count() > MAX_QUESTION) {
+                    let must = crate::tr!(
+                        "너무 긺 ({MAX_QUESTION}자까지)",
+                        "too long ({MAX_QUESTION} characters at most)"
+                    );
+                    return Err(self.no(t.0, "confirm", wrong("confirm", &must)));
+                }
+                Ok(Step::Confirm(text))
+            }
             _ => {
                 let log = self.inner(t.0, "log", &["unit", "scope", "path"])?;
                 let both = (log.get("unit").is_some(), log.get("path").is_some());
@@ -783,6 +830,22 @@ impl Reading<'_> {
             return Err(self.no(t, key, why));
         }
         Ok(unit)
+    }
+
+    fn container(&self, t: &dyn TableLike, key: &str, known: &Known) -> Read<Template> {
+        let name = self.template(t, key, known)?;
+        // (with a value in it, it is looked at when that is known)
+        if let [Part::Text(text)] = &name.0[..]
+            && !is_container(text)
+        {
+            let text = crate::compare_view::sanitize(text);
+            let why = crate::tr!(
+                "컨테이너 이름이 아님: {text}",
+                "not the name of a container: {text}"
+            );
+            return Err(self.no(t, key, why));
+        }
+        Ok(name)
     }
 
     /// An absolute path on the server.

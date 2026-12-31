@@ -420,7 +420,9 @@ pub enum PendingAction {
     /// End the step of the recipe that runs.
     RecipeEnd,
     /// Let `sudo` of a recipe have the terminal.
-    RecipeSudo,
+    RecipeSudo(update_glue::Unasked),
+    /// The question of a step of the recipe that runs.
+    RecipeConfirm(Option<update_glue::Unasked>),
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Throw away the journal as it was read.

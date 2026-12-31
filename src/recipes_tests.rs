@@ -239,6 +239,28 @@ fn what_is_not_known_is_said_with_its_line_and_never_run() {
             "http",
         ),
         (step("check = \"http://a\"\ntimeout = \"5s\""), 8, "check"),
+        (step("docker = \"web\""), 7, "action"),
+        // nothing of a recipe takes a container away
+        (step("docker = \"web\"\naction = \"rm\""), 9, "rm"),
+        (step("docker = \"web\"\naction = \"remove\""), 9, "remove"),
+        (step("docker = \"-f\"\naction = \"stop\""), 8, "-f"),
+        (step("docker = \"a b\"\naction = \"stop\""), 8, "a b"),
+        (step("docker = \"a/b\"\naction = \"stop\""), 8, "a/b"),
+        (
+            step("docker = \"web\"\naction = \"stop\"\nscope = \"user\""),
+            10,
+            "scope",
+        ),
+        (step("confirm = \" \""), 8, "confirm"),
+        (step("confirm = true"), 8, "confirm"),
+        (step("confirm = \"a\\nb\""), 8, "confirm"),
+        (step("confirm = \"{file}?\""), 8, "{file}"),
+        (step("confirm = \"a\"\ntimeout = \"5s\""), 9, "timeout"),
+        (
+            step(&format!("confirm = \"{}\"", "가".repeat(301))),
+            8,
+            "300",
+        ),
         (step("log = { }"), 8, "unit"),
         (step("log = { unit = \"a\", path = \"/x\" }"), 8, "unit"),
         (step("log = { path = \"x.log\" }"), 8, "path"),
@@ -519,5 +541,41 @@ fn a_variable_in_small_letters_is_one_that_nothing_sets() {
             let all = parse(&with(place, good), Path::new("/"), None).unwrap();
             assert!(all[0].recipe.is_ok(), "{good}: {:?}", all[0].recipe);
         }
+    }
+}
+
+#[test]
+fn a_container_and_a_question_are_steps_of_their_own() {
+    use crate::docker::Op as Docker;
+    for (word, op) in [
+        ("start", Docker::Start),
+        ("stop", Docker::Stop),
+        ("restart", Docker::Restart),
+    ] {
+        let got = good(&step(&format!("docker = \"web_1\"\naction = \"{word}\"")));
+        let name = text("web_1");
+        assert_eq!(got, [Step::Docker { name, op }]);
+    }
+    // with a value in it, it is looked at when that is known
+    let got = good(&step("docker = \"web-{version}\"\naction = \"stop\""));
+    assert!(matches!(&got[..], [Step::Docker { name, .. }] if name.0.len() == 2));
+    let got = good(&(step("confirm = \"{version}으로 바꿀까요?\"") + &step(COPY)));
+    let Step::Confirm(said) = &got[0] else {
+        panic!("{got:?}")
+    };
+    let version = Part::Var(Var::Ask("version".into()));
+    assert_eq!(said.0, [version, Part::Text("으로 바꿀까요?".into())]);
+    good(&step(&format!("confirm = \"{}\"", "가".repeat(300))));
+}
+
+#[test]
+fn a_container_has_the_name_that_docker_would_give() {
+    for name in ["web", "app_1.2-x", "0a", "A"] {
+        assert!(is_container(name), "{name}");
+    }
+    for no in [
+        "", "-a", ".a", "_a", "a/b", "a b", "a;b", "$(x)", "웹", "a\n",
+    ] {
+        assert!(!is_container(no), "{no}");
     }
 }

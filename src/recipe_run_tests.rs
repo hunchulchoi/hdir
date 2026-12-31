@@ -38,6 +38,8 @@ const BUILD: &str = "run = \"make\"\nwhere = \"local\"\ntimeout = \"5s\"\n";
 const RESTART: &str = "service = \"app\"\naction = \"restart\"\n";
 const HEALTH: &str = "check = { url = \"http://a/{file}\" }\ntimeout = \"9s\"\nevery = \"3s\"\n";
 const LOG: &str = "log = { unit = \"app\" }\n";
+const ASKS: &str = "confirm = \"{v} 올릴까요?\"\n";
+const DOCKER: &str = "docker = \"web-{v}\"\naction = \"restart\"\n";
 
 fn joined(steps: &[&str]) -> String {
     steps.join("--\n")
@@ -261,6 +263,53 @@ fn a_failure_stops_there_and_the_same_step_is_done_again() {
     assert_eq!(run.states()[0], State::Done, "not from the beginning");
     run.came(1, ok());
     assert_eq!(doing(&mut run).0, 2);
+}
+
+#[test]
+fn a_question_that_is_refused_ends_the_run_before_it() {
+    let (_t, mut run) = started(&[RESTART, ASKS, LOG]);
+    run.refuse();
+    assert_eq!(run.states()[0], State::Waiting, "nothing is under way");
+    doing(&mut run);
+    run.came(0, ok());
+    let (i, what) = doing(&mut run);
+    assert_eq!((i, what), (1, Do::Confirm("1 올릴까요?".into())));
+    run.refuse();
+    assert_eq!(run.advance(), Next::Over(End::Stopped(1)));
+    let states = [State::Done, State::Waiting, State::Waiting];
+    assert_eq!(run.states(), states, "it is no failure");
+    assert_eq!(run.advance(), Next::Over(End::Stopped(1)));
+}
+
+#[test]
+fn a_question_needs_no_server_and_a_container_no_systemd() {
+    let t = folder(&[]);
+    let r = recipe(t.path(), &joined(&[ASKS, DOCKER, RESTART]));
+    let mac = Server {
+        linux: false,
+        ..LINUX
+    };
+    assert_eq!(stops(&plan(&r, mac)), [false, false, true]);
+    let sftp = Server { sh: false, ..mac };
+    assert_eq!(stops(&plan(&r, sftp)), [false, true, true]);
+    let what = plan(&r, LINUX)[1].what.clone();
+    let op = crate::docker::Op::Restart;
+    let name = "web-1".into();
+    assert_eq!(what, Ok(Do::Docker { name, op }));
+}
+
+#[test]
+fn a_value_that_makes_no_name_of_a_container_stops_the_recipe() {
+    let t = folder(&[]);
+    let r = recipe(t.path(), DOCKER);
+    let mut values = values();
+    for bad in ["1 -f", "a/b", "$(x)"] {
+        values.ask = vec![("v".into(), bad.into())];
+        let p = preview(&r, &values, LINUX, &AtomicBool::new(false));
+        let why = p[0].stop.clone().expect(bad);
+        // (it goes into the record of failures)
+        assert!(!why.contains(bad), "{why}");
+    }
 }
 
 #[test]

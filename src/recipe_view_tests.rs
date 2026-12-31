@@ -233,6 +233,7 @@ fn job(dir: &Path, steps: &str) -> Job {
     let recipe = Arc::new(all.remove(0).recipe.unwrap());
     let plan = preview(&recipe, &values(), LINUX, &AtomicBool::new(false));
     let hands = Hands {
+        docker: Arc::new(crate::docker_run::Unavailable),
         session: session(FakeCmd::new(|_| fail(1, "no"))),
         services: crate::services_run::fake::Fake::new(|_| crate::testutil::ok("")),
         base: dir.to_path_buf(),
@@ -270,6 +271,32 @@ fn a_failed_step_shows_its_output_and_what_can_be_done() {
     assert_eq!(key(KeyCode::Char('n')), Outcome::Skip);
     assert_eq!(key(KeyCode::Char('x')), Outcome::GiveUp);
     // leaving the window decides nothing
+    assert_eq!(key(KeyCode::Esc), Outcome::Close);
+}
+
+#[test]
+fn a_question_that_waits_can_be_answered_or_be_the_end() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let steps = "[[recipes.steps]]\nconfirm = \"올릴까요?\"\n";
+    let mut job = job(t.path(), steps);
+    until(
+        &mut job,
+        &crate::recipe_job::Want::Question("올릴까요?".into()),
+    );
+    for w in [100, 60] {
+        let s = screen(&mut pane, Some(&job), w, 24);
+        for has in ["답 대기", "올릴까요?", "Enter", "x"] {
+            assert!(s.contains(has), "{has}\n{s}");
+        }
+        assert!(!s.contains("진행 중 "), "{s}");
+    }
+    let mut key = |code| press_with(&mut pane, code, Some(&job));
+    assert_eq!(key(KeyCode::Enter), Outcome::Ask);
+    assert_eq!(key(KeyCode::Char('x')), Outcome::GiveUp);
+    for no in ['r', 'n', 's', 'y'] {
+        assert!(matches!(key(KeyCode::Char(no)), Outcome::Notice(_)), "{no}");
+    }
     assert_eq!(key(KeyCode::Esc), Outcome::Close);
 }
 

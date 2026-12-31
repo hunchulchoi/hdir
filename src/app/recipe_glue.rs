@@ -5,8 +5,11 @@
 
 use std::sync::Weak;
 
+use unicode_width::UnicodeWidthStr;
+
 use super::*;
 use crate::compare_view::sanitize;
+use crate::docker_run::RemoteTransport as DockerTransport;
 use crate::i18n::t;
 use crate::journal::{Draft, Entry, Item, PARTIAL, Place, Stored};
 use crate::plugin::fields::Field;
@@ -20,6 +23,9 @@ use crate::recipes::{FILE, Recipe, Step};
 use crate::remote::RemoteOs;
 use crate::services_run::RemoteTransport;
 use crate::toolwin::Kind;
+
+/// The letters of the questions that come by themselves.
+pub(super) const LETTERS: &str = "yn";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -48,6 +54,8 @@ pub(super) struct Running {
     address: String,
     /// `sudo` may have the terminal though the keys are elsewhere.
     may_ask: bool,
+    /// The server is one of production.
+    prod: bool,
     /// It is in the journal.
     noted: bool,
 }
@@ -60,6 +68,12 @@ enum Hand {
     Line(Vec<OsString>),
     /// Gone when the terminal's job is, however that ended.
     Terminal(Weak<()>),
+    /// The question of a step.
+    Question {
+        text: String,
+        /// It was on the screen: it does not come back by itself.
+        asked: bool,
+    },
 }
 
 impl Running {
@@ -76,6 +90,12 @@ impl Running {
     #[cfg(test)]
     pub(super) fn waits_in_line(&self) -> bool {
         matches!(self.hand, Hand::Line(_))
+    }
+
+    /// The answer to the question of the step.
+    fn answered(&mut self, yes: bool) {
+        self.hand = Hand::Nothing;
+        self.job.answered(yes);
     }
 
     fn name(&self) -> String {
@@ -153,11 +173,15 @@ impl App {
                 self.status = Some(said.into());
             }
             Outcome::Start => self.start_recipe(key.code),
+            Outcome::Ask => self.ask_recipe_question(key.code),
             Outcome::Retry => self.go_on_with_recipe(true),
             Outcome::Skip => self.go_on_with_recipe(false),
             Outcome::GiveUp => {
                 if let Some(r) = self.recipe.running.as_mut() {
-                    r.job.give_up();
+                    match r.job.is_asking() {
+                        true => r.answered(false),
+                        false => r.job.give_up(),
+                    }
                 }
             }
             Outcome::Stop => self.stop_recipe_step(key.code),
@@ -404,7 +428,8 @@ impl App {
         };
         let run = Run::new(Arc::clone(&p.recipe), p.values.clone(), plan);
         let address = p.address().unwrap_or_default().to_string();
-        let hands = recipe_hands(&session, &p.recipe, &address);
+        let prod = p.target().is_some_and(|at| at.prod);
+        let hands = recipe_hands(&session, &p.recipe, &address, &self.settings.docker);
         let job = Job::new(p.name.clone(), p.recipe.server.clone(), run, hands);
         self.recipe.running = Some(Running {
             job,
@@ -415,6 +440,7 @@ impl App {
             seen: 0,
             address,
             may_ask: false,
+            prod,
             noted: false,
         });
         if let Some(pane) = self.recipes.as_mut() {
@@ -447,12 +473,14 @@ impl App {
                 }
             },
         };
+        let docker = &self.settings.docker;
         let Some(r) = self.recipe.running.as_mut() else {
             return;
         };
         if let Some(session) = session {
-            r.job
-                .set_hands(recipe_hands(&session, r.job.run().recipe(), &r.address));
+            let recipe = r.job.run().recipe();
+            let hands = recipe_hands(&session, recipe, &r.address, docker);
+            r.job.set_hands(hands);
             r.session = session;
         }
         r.told = false;
@@ -520,6 +548,7 @@ impl App {
             Hand::Terminal(_) => {
                 self.pending_monitor.take_if(|job| job.recipe.is_some());
             }
+            Hand::Question { .. } => r.answered(false),
             Hand::Nothing => {}
         }
     }
@@ -541,6 +570,100 @@ impl App {
         }
     }
 
+    /// The answer to the question of a step; `None`: put off.
+    pub(super) fn recipe_answered(&mut self, yes: Option<bool>) {
+        let running = self.recipe.running.as_mut();
+        let Some(r) = running.filter(|r| r.job.is_asking()) else {
+            return;
+        };
+        match yes {
+            Some(yes) => r.answered(yes),
+            None => {
+                let name = r.name();
+                self.status = Some(crate::tr!(
+                    "{name}: 답을 기다림 (배포 레시피 창의 Enter: 다시 묻기)",
+                    "{name}: waits for an answer (Enter in the recipes window asks again)"
+                ));
+            }
+        }
+    }
+
+    /// A run that stands still until the person comes back to it, while its
+    /// window is closed.
+    pub(super) fn recipe_notice(&self) -> Option<String> {
+        let r = self.recipe.running.as_ref()?;
+        let put_off = matches!(r.hand, Hand::Question { asked: true, .. });
+        let waits = !r.job.run().is_over() && (put_off || r.failed().is_some());
+        if self.recipes.is_some() || self.dialog.is_some() || !waits {
+            return None;
+        }
+        let (name, keys) = (r.name(), self.recipes_keys());
+        let told = |name: &str| {
+            crate::tr!(
+                "{name}: 답을 기다림: {keys}",
+                "{name} waits for an answer: {keys}"
+            )
+        };
+        // half of the line is for what else there is to say; the keys stay
+        let room = (usize::from(self.term_width) / 2).saturating_sub(told("").width());
+        if self.term_width == 0 || name.width() <= room {
+            return Some(told(&name));
+        }
+        Some(told(crate::ui::fit_width(&name, room.max(8)).trim_end()))
+    }
+
+    /// The way to the window from the panels.
+    fn recipes_keys(&self) -> String {
+        let settings = &self.settings;
+        let by_leader = (settings.leader).path_text(Context::Panel, Action::Recipes);
+        by_leader.unwrap_or_else(|| t("F9 메뉴", "F9 menu").into())
+    }
+
+    /// The question of the step under way; `code`: the key that opens it, if
+    /// one does.
+    fn put_recipe_question(&mut self, r: &Running, text: &str, code: Option<KeyCode>) {
+        let (name, n) = (r.name(), r.job.run().at() + 1);
+        let lines = vec![
+            crate::tr!("{name}: {n}단계", "{name}: step {n}"),
+            String::new(),
+            sanitize(text),
+        ];
+        let lines = lines.into_iter().chain([
+            String::new(),
+            t("(Esc, n: 나중에 답함)", "(Esc, n: answer later)").into(),
+        ]);
+        let lines = lines.collect();
+        let title = t("계속할지 확인", "Go on?");
+        let (go, stop) = (t("계속", "Go on"), t("여기서 멈춤", "Stop here"));
+        let mut dialog = if r.prod {
+            Dialog::danger_choice(title, lines, go, stop)
+        } else {
+            let buttons = vec![go.into(), stop.into()];
+            let dialog = Dialog::choice_with_default(title, lines, buttons, 1);
+            dialog.yes_by_y().guarded(crate::dialog::SETTLE_MS)
+        };
+        let now = self.mono_ms();
+        dialog.note_key(now);
+        let unasked = code.is_none().then(|| update_glue::Unasked::new(now));
+        self.dialog = Some((dialog, PendingAction::RecipeConfirm(unasked)));
+        self.guard_new_question(code.unwrap_or(KeyCode::Null));
+        // (the button that a bare Enter takes ends the run)
+        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+    }
+
+    /// The question that was put off, once more.
+    fn ask_recipe_question(&mut self, code: KeyCode) {
+        let Some(mut r) = self.recipe.running.take() else {
+            return;
+        };
+        if let Hand::Question { text, asked } = &mut r.hand {
+            *asked = true;
+            let text = text.clone();
+            self.put_recipe_question(&r, &text, Some(code));
+        }
+        self.recipe.running = Some(r);
+    }
+
     /// What quitting would cut short: its name, whether it was asked to end,
     /// whether it waits for an answer.
     pub(super) fn recipe_blocker(&self) -> Option<(String, bool, bool)> {
@@ -550,7 +673,8 @@ impl App {
         if matches!(r.hand, Hand::Line(_)) {
             name = crate::tr!("{name} (sudo를 기다림)", "{name} (waits for sudo)");
         }
-        (!r.job.run().is_over()).then(|| (name, r.ending, r.failed().is_some()))
+        let asks = r.failed().is_some() || r.job.is_asking();
+        (!r.job.run().is_over()).then_some((name, r.ending, asks))
     }
 
     /// How the terminal's job for the step ended.
@@ -621,6 +745,16 @@ impl App {
                 r.job.ran(Err(why.into()));
             }
             hand @ Hand::Terminal(_) => r.hand = hand,
+            Hand::Question { text, mut asked } => {
+                // what is typed for something else must not answer it
+                let looks = self.tool_window() == Some(Kind::Recipes) && self.nothing_on_top();
+                let now = self.staying() && self.calm() && (looks || self.person_pauses());
+                if !asked && now {
+                    asked = true;
+                    self.put_recipe_question(r, &text, None);
+                }
+                r.hand = Hand::Question { text, asked };
+            }
         }
         None
     }
@@ -647,6 +781,16 @@ impl App {
             Want::Follow(what) => {
                 let how = self.recipe_follow(r, what);
                 r.job.ran(how.map(|()| 0));
+            }
+            Want::Question(text) => {
+                r.hand = Hand::Question { text, asked: false };
+                if self.recipes.is_none() {
+                    let name = r.name();
+                    self.status = Some(crate::tr!(
+                        "{name}: 계속할지 물어볼 차례를 기다림",
+                        "{name}: waits to ask whether to go on"
+                    ));
+                }
             }
             Want::Asks => {
                 self.recipe_failed(r);
@@ -775,9 +919,13 @@ impl App {
                 t("지금 실행", "Run it now").into(),
                 t("실행 안 함", "Do not run").into(),
             ],
-        );
-        dialog.note_key(self.mono_ms());
-        self.dialog = Some((dialog, PendingAction::RecipeSudo));
+        )
+        .yes_by_y()
+        .guarded(crate::dialog::SETTLE_MS);
+        let now = self.mono_ms();
+        dialog.note_key(now);
+        let guard = update_glue::Unasked::new(now);
+        self.dialog = Some((dialog, PendingAction::RecipeSudo(guard)));
         // (no key opened it)
         self.guard_new_question(KeyCode::Null);
     }
@@ -793,7 +941,8 @@ impl App {
                 FollowPane::open_on(Some(Arc::clone(&r.session)), PathBuf::from(path))
             }
             Do::LogUnit { unit, scope } => {
-                let hands = recipe_hands(&r.session, r.job.run().recipe(), &r.address);
+                let docker = &self.settings.docker;
+                let hands = recipe_hands(&r.session, r.job.run().recipe(), &r.address, docker);
                 let follower = crate::services_logs::spawn(hands.services, scope, &unit)?;
                 let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
                 FollowPane::with_follower(PathBuf::from(title), follower)
@@ -873,7 +1022,11 @@ fn recipe_record(job: &Job) -> Draft {
             item.result = PARTIAL.into();
         }
         item.step = Some(i + 1);
-        item.no_undo = item.did() && matches!(step, Step::Run { .. } | Step::Service { .. });
+        item.no_undo = item.did()
+            && matches!(
+                step,
+                Step::Run { .. } | Step::Service { .. } | Step::Docker { .. }
+            );
         item
     };
     entry.items = steps.iter().zip(fates).enumerate().map(item).collect();
@@ -885,10 +1038,17 @@ fn recipe_record(job: &Job) -> Draft {
 }
 
 /// What does the steps of `recipe`, on `session` at `address`, and here.
-fn recipe_hands(session: &Arc<RemoteSession>, recipe: &Recipe, address: &str) -> Hands {
+fn recipe_hands(
+    session: &Arc<RemoteSession>,
+    recipe: &Recipe,
+    address: &str,
+    docker: &crate::docker::DockerConfig,
+) -> Hands {
+    let docker = DockerTransport::new(Arc::clone(session), docker, b"/".to_vec());
     Hands {
         session: Arc::clone(session),
         services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
+        docker: Arc::new(docker),
         base: recipe.base.clone(),
         shell: crate::recipe_exec::local_shell(),
         address: address.into(),

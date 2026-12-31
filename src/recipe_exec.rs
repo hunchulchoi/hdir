@@ -78,6 +78,7 @@ impl Output {
 pub struct Hands {
     pub session: Arc<RemoteSession>,
     pub services: Arc<dyn Transport>,
+    pub docker: Arc<dyn crate::docker_run::Transport>,
     /// Where a command on this computer starts.
     pub base: PathBuf,
     /// What runs it.
@@ -456,10 +457,53 @@ fn port_is_open(port: u16, hands: &Hands, left: Duration, cancel: &AtomicBool) -
     }
 }
 
+/// `op` on the container `name`. By its id, as the Docker window does it: the
+/// name is looked up, never given to docker, which would take the beginning
+/// of an id for one too.
+fn container(
+    hands: &Hands,
+    name: &str,
+    op: crate::docker::Op,
+    cancel: &AtomicBool,
+    out: &Output,
+) -> Went {
+    let docker = &*hands.docker;
+    let list = match crate::docker_run::fetch(docker, cancel) {
+        Ok(list) => list,
+        Err(e) => return Went::NotRun(e.message(docker.asked_program().as_deref())),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Went::NotRun(crate::session::cancelled_msg().into());
+    }
+    // (a linked one has several names)
+    let is_it = |c: &&crate::docker::Container| c.name.split(',').any(|n| n.trim() == name);
+    let Some(it) = list.containers.iter().find(is_it) else {
+        // (without the name: a value may be in it, and this is written down)
+        let why = t(
+            "그 이름의 컨테이너가 없음",
+            "there is no container of that name",
+        );
+        return Went::NotRun(why.into());
+    };
+    if !hands.session.is_alive() {
+        return Went::NotRun(SessionError::Disconnected.message());
+    }
+    match crate::docker_run::run_op(docker, op, &it.id, cancel) {
+        Ok(said) => {
+            if !said.is_empty() {
+                out.push(said.as_bytes());
+            }
+            Went::Done
+        }
+        Err(why) => Went::Failed(why),
+    }
+}
+
 /// Do `what`, until `cancel` is set.
 pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> Went {
     match what {
-        Do::Copy { .. } | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
+        Do::Copy { .. } | Do::Confirm(_) | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
+        Do::Docker { name, op } => container(hands, name, *op, cancel, out),
         Do::Run {
             command,
             place,
