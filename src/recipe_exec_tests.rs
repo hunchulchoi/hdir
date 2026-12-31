@@ -469,6 +469,30 @@ mod commands {
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
     }
 
+    /// Nothing was sent: it is not "done in part".
+    #[test]
+    fn a_connection_lost_after_the_look_leaves_the_container_alone() {
+        use crate::docker_run::fake::Fake;
+        let t = tempfile::tempdir().unwrap();
+        let h = hands(t.path());
+        let session = Arc::clone(&h.session);
+        let fake = Fake::new(move |_| {
+            session.set_alive(false);
+            crate::testutil::ok(&ps(&[(WEB, "web")]))
+        });
+        let what = Do::Docker {
+            name: "web".into(),
+            op: crate::docker::Op::Restart,
+        };
+        let h = Hands {
+            docker: fake.clone(),
+            ..h
+        };
+        let went = perform(&what, &h, &AtomicBool::new(false), &Output::default());
+        assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_service_that_could_not_begin_is_told_from_one_that_failed() {
         use crate::services_run::fake::Fake;

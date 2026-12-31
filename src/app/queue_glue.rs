@@ -789,7 +789,8 @@ impl App {
     /// both do not fit); with no message the notice stands alone.
     pub(super) fn status_with_notice(&self, status: Option<&str>) -> Option<String> {
         use unicode_width::UnicodeWidthStr;
-        let Some(notice) = self.ask_notice().or_else(|| self.held_window_notice()) else {
+        let notice = self.ask_notice().or_else(|| self.held_window_notice());
+        let Some(notice) = notice.or_else(|| self.recipe_notice()) else {
             return status.map(str::to_string);
         };
         let Some(msg) = status.filter(|m| !m.is_empty()) else {

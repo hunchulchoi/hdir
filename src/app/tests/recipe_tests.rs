@@ -4,6 +4,7 @@
 
 use super::super::recipe_glue::Running;
 use super::*;
+use crate::i18n::Lang;
 use crate::remote::RemoteOs;
 use crate::testutil::{FakeCmd, fail, ok, session};
 use crate::toolwin::Kind;
@@ -1590,11 +1591,137 @@ fn a_question_does_not_come_over_someone_at_work() {
     press(&mut e.app, KeyCode::Enter);
     to_the_question(&mut e.app);
     later(&mut e.app);
-    press(&mut e.app, KeyCode::Char('y'));
+    // (asked for, so Tab is for its buttons)
+    press(&mut e.app, KeyCode::Tab);
     later(&mut e.app);
     press(&mut e.app, KeyCode::Enter);
     over(&mut e.app);
     assert_eq!(restarts(&cmd), 1);
+}
+
+/// A run with the window closed, up to the question that comes by itself.
+fn unasked(cmd: &Arc<FakeCmd>, config: &str, step: &str, what: &str) -> Env {
+    let steps = recipe(&[&long_enough(), step, RESTART]);
+    let mut e = with(session(Arc::clone(cmd)), config, &steps);
+    e.app.launcher = Arc::new(Tty(Mutex::default(), Ok(0)));
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none());
+    later(&mut e.app);
+    until(&mut e.app, "the question", |a| a.dialog.is_some());
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains(what), "{s}");
+    e
+}
+
+/// Keys that were meant for the panels, `gap` ms after each other.
+fn typed(app: &mut App, keys: &[KeyCode], gap: u64) {
+    for key in keys {
+        press(app, *key);
+        later_by(app, gap);
+    }
+}
+
+fn line(text: &str) -> Vec<KeyCode> {
+    let keys = text.chars().map(KeyCode::Char);
+    keys.chain([KeyCode::Enter]).collect()
+}
+
+const PROD: &str = "[[servers]]\nname = \"prod-web\"\nhost = \"prod-web\"\nprod = true\n";
+
+#[test]
+fn what_is_typed_as_the_question_comes_is_no_answer_to_it() {
+    let tab = vec![KeyCode::Tab, KeyCode::Enter];
+    let both = vec![KeyCode::BackTab, KeyCode::Enter];
+    for config in ["", PROD] {
+        for (keys, gap) in [
+            (line(":cd deploy"), 120),
+            (line(":ls"), 120),
+            (line("y"), 120),
+            (tab.clone(), 500),
+            (both.clone(), 500),
+        ] {
+            // at once, and after a look at something else
+            for wait in [0, 1000] {
+                let cmd = server("0", 0);
+                let mut e = unasked(&cmd, config, ASKS, "DB를 옮겼나요?");
+                later_by(&mut e.app, wait);
+                typed(&mut e.app, &keys, gap);
+                for _ in 0..5 {
+                    e.app.tick();
+                }
+                assert!(
+                    e.app.dialog.is_some() && waiting(&e.app),
+                    "{keys:?} {wait} {config}"
+                );
+                assert_eq!(restarts(&cmd), 0);
+                // then the person reads it
+                later(&mut e.app);
+                press(&mut e.app, KeyCode::Char('y'));
+                later(&mut e.app);
+                press(&mut e.app, KeyCode::Enter);
+                over(&mut e.app);
+                assert_eq!(restarts(&cmd), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_typed_as_sudo_asks_for_the_terminal_is_no_answer_to_it() {
+    let tab = vec![KeyCode::Tab, KeyCode::Enter];
+    for (keys, gap) in [(line(":ls"), 120), (line("run"), 120), (tab, 500)] {
+        for wait in [0, 1000] {
+            for english in [false, true] {
+                let lang = if english { Lang::En } else { Lang::Ko };
+                crate::i18n::with_lang(lang, || {
+                    let cmd = server("1000", 0);
+                    let mut e = unasked(&cmd, "", RESTART, "sudo");
+                    later_by(&mut e.app, wait);
+                    typed(&mut e.app, &keys, gap);
+                    for _ in 0..5 {
+                        e.app.tick();
+                    }
+                    assert!(e.app.dialog.is_some(), "{keys:?} {wait}");
+                    assert!(e.app.pending_monitor.is_none(), "{keys:?} {wait}");
+                });
+            }
+        }
+    }
+}
+
+/// Put off with the window closed, nothing else on the screen tells of it.
+#[test]
+fn the_bottom_line_goes_on_telling_that_a_run_waits() {
+    let cmd = server("0", 0);
+    let mut e = unasked(&cmd, "", ASKS, "DB를 옮겼나요?");
+    later(&mut e.app);
+    // no is Enter: `n` is the same as Esc
+    press(&mut e.app, KeyCode::Char('n'));
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    let told = |app: &mut App| {
+        let s = draw_text(app, 120, 30);
+        s.lines().last().unwrap().to_string() + s.lines().nth(28).unwrap()
+    };
+    for key in [KeyCode::Down, KeyCode::Up, KeyCode::Tab] {
+        press(&mut e.app, key);
+        e.app.tick();
+        let s = told(&mut e.app);
+        assert!(s.contains("app") && s.contains("답을 기다림"), "{s}");
+    }
+    // the window shows it itself
+    e.app.panel_action(Action::Recipes);
+    e.app.status = None;
+    let s = told(&mut e.app);
+    assert!(!s.contains("답을 기다림"), "{s}");
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    press(&mut e.app, KeyCode::Down);
+    let s = told(&mut e.app);
+    assert!(!s.contains("기다림"), "{s}");
 }
 
 fn long_enough() -> String {

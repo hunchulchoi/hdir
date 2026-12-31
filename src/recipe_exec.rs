@@ -461,12 +461,13 @@ fn port_is_open(port: u16, hands: &Hands, left: Duration, cancel: &AtomicBool) -
 /// name is looked up, never given to docker, which would take the beginning
 /// of an id for one too.
 fn container(
-    docker: &dyn crate::docker_run::Transport,
+    hands: &Hands,
     name: &str,
     op: crate::docker::Op,
     cancel: &AtomicBool,
     out: &Output,
 ) -> Went {
+    let docker = &*hands.docker;
     let list = match crate::docker_run::fetch(docker, cancel) {
         Ok(list) => list,
         Err(e) => return Went::NotRun(e.message(docker.asked_program().as_deref())),
@@ -484,6 +485,9 @@ fn container(
         );
         return Went::NotRun(why.into());
     };
+    if !hands.session.is_alive() {
+        return Went::NotRun(SessionError::Disconnected.message());
+    }
     match crate::docker_run::run_op(docker, op, &it.id, cancel) {
         Ok(said) => {
             if !said.is_empty() {
@@ -499,7 +503,7 @@ fn container(
 pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> Went {
     match what {
         Do::Copy { .. } | Do::Confirm(_) | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
-        Do::Docker { name, op } => container(&*hands.docker, name, *op, cancel, out),
+        Do::Docker { name, op } => container(hands, name, *op, cancel, out),
         Do::Run {
             command,
             place,

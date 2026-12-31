@@ -22,6 +22,9 @@ use crate::remote::RemoteOs;
 use crate::services_run::RemoteTransport;
 use crate::toolwin::Kind;
 
+/// The letters of the questions that come by themselves.
+pub(super) const LETTERS: &str = "yn";
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) running: Option<Running>,
@@ -583,6 +586,29 @@ impl App {
         }
     }
 
+    /// A run that stands still until the person comes back to it, while its
+    /// window is closed.
+    pub(super) fn recipe_notice(&self) -> Option<String> {
+        let r = self.recipe.running.as_ref()?;
+        let put_off = matches!(r.hand, Hand::Question { asked: true, .. });
+        let waits = !r.job.run().is_over() && (put_off || r.failed().is_some());
+        if self.recipes.is_some() || self.dialog.is_some() || !waits {
+            return None;
+        }
+        let (name, keys) = (r.name(), self.recipes_keys());
+        Some(crate::tr!(
+            "{name}: 답을 기다림: {keys}",
+            "{name} waits for an answer: {keys}"
+        ))
+    }
+
+    /// The way to the window from the panels.
+    fn recipes_keys(&self) -> String {
+        let settings = &self.settings;
+        let by_leader = (settings.leader).path_text(Context::Panel, Action::Recipes);
+        by_leader.unwrap_or_else(|| t("F9 메뉴", "F9 menu").into())
+    }
+
     /// The question of the step under way; `code`: the key that opens it, if
     /// one does.
     fn put_recipe_question(&mut self, r: &Running, text: &str, code: Option<KeyCode>) {
@@ -592,16 +618,24 @@ impl App {
             String::new(),
             sanitize(text),
         ];
+        let lines = lines.into_iter().chain([
+            String::new(),
+            t("(Esc, n: 나중에 답함)", "(Esc, n: answer later)").into(),
+        ]);
+        let lines = lines.collect();
         let title = t("계속할지 확인", "Go on?");
         let (go, stop) = (t("계속", "Go on"), t("여기서 멈춤", "Stop here"));
         let mut dialog = if r.prod {
             Dialog::danger_choice(title, lines, go, stop)
         } else {
             let buttons = vec![go.into(), stop.into()];
-            Dialog::choice_with_default(title, lines, buttons, 1).yes_by_y()
+            let dialog = Dialog::choice_with_default(title, lines, buttons, 1);
+            dialog.yes_by_y().guarded(crate::dialog::SETTLE_MS)
         };
-        dialog.note_key(self.mono_ms());
-        self.dialog = Some((dialog, PendingAction::RecipeConfirm));
+        let now = self.mono_ms();
+        dialog.note_key(now);
+        let unasked = code.is_none().then(|| update_glue::Unasked::new(now));
+        self.dialog = Some((dialog, PendingAction::RecipeConfirm(unasked)));
         self.guard_new_question(code.unwrap_or(KeyCode::Null));
         // (the button that a bare Enter takes ends the run)
         self.palette_guard_until = Some(Instant::now() + self.palette_settle);
@@ -875,9 +909,13 @@ impl App {
                 t("지금 실행", "Run it now").into(),
                 t("실행 안 함", "Do not run").into(),
             ],
-        );
-        dialog.note_key(self.mono_ms());
-        self.dialog = Some((dialog, PendingAction::RecipeSudo));
+        )
+        .yes_by_y()
+        .guarded(crate::dialog::SETTLE_MS);
+        let now = self.mono_ms();
+        dialog.note_key(now);
+        let guard = update_glue::Unasked::new(now);
+        self.dialog = Some((dialog, PendingAction::RecipeSudo(guard)));
         // (no key opened it)
         self.guard_new_question(KeyCode::Null);
     }

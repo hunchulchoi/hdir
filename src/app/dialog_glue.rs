@@ -368,6 +368,18 @@ impl App {
             PendingAction::OfflineMode(guard) => Some((guard, offline_offer_glue::LETTERS)),
             PendingAction::Space(ask) => Some((&mut ask.guard, space_glue::LETTERS)),
             PendingAction::News(guard) => Some((guard, news_glue::LETTERS)),
+            PendingAction::RecipeConfirm(Some(guard)) | PendingAction::RecipeSudo(guard) => {
+                // (Tab goes to the other panel: it is for this question only
+                // where the person asked for it)
+                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                    if key.kind != KeyEventKind::Release {
+                        guard.was_for_the_panels(now_ms);
+                        self.status = Some(just_came());
+                    }
+                    return;
+                }
+                Some((guard, recipe_glue::LETTERS))
+            }
             _ => None,
         };
         if let Some((guard, letters)) = unasked
@@ -950,12 +962,12 @@ impl App {
             (PendingAction::RecipeStart, _) => {}
             (PendingAction::RecipeEnd, DialogResult::Chosen(0)) => self.end_recipe(),
             (PendingAction::RecipeEnd, _) => {}
-            (PendingAction::RecipeConfirm, answer) => self.recipe_answered(match answer {
+            (PendingAction::RecipeConfirm(_), answer) => self.recipe_answered(match answer {
                 DialogResult::Chosen(0) => Some(true),
                 DialogResult::Chosen(_) => Some(false),
                 _ => None,
             }),
-            (PendingAction::RecipeSudo, answer) => {
+            (PendingAction::RecipeSudo(_), answer) => {
                 self.recipe_may_ask(answer == DialogResult::Chosen(0))
             }
             (PendingAction::FailLogClear(seen), DialogResult::Chosen(0)) => {
