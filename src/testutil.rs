@@ -317,6 +317,18 @@ pub fn fail(c: i32, stderr: &str) -> CmdOutput {
     }
 }
 
+/// Everyone may do everything in the folder `d` of a test, and in what is
+/// made there.
+#[cfg(windows)]
+pub fn open_to_everyone(d: &std::path::Path) {
+    let o = std::process::Command::new("icacls")
+        .arg(d)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(F)"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+}
+
 pub fn session(cmd: Arc<FakeCmd>) -> Arc<RemoteSession> {
     session_mode(cmd, ScpMode::Sftp)
 }
