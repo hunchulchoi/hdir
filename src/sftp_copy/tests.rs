@@ -1523,6 +1523,19 @@ mod closed_on_windows {
         }
     }
 
+    /// Asserts that these have rules of their own, for this user, SYSTEM and
+    /// administrators only.
+    fn own_rules(e: &Env, names: &[&str]) {
+        let model = e.tmp.path().join("model");
+        fs::write(&model, "").unwrap();
+        crate::platform::make_private(&model).unwrap();
+        // (a folder's rules say besides that they are handed down)
+        let rules = |p: &Path| crate::platform::test_sddl(p).replace("OICI", "");
+        for name in names {
+            assert_eq!(rules(&e.here.join(name)), rules(&model), "{name}");
+        }
+    }
+
     /// Asserts who may read each; this user may read all of them.
     fn check(e: &Env, want: &[(&str, bool)]) {
         for (name, open) in want {
@@ -1575,6 +1588,7 @@ mod closed_on_windows {
             done(&r);
             assert!(r.warnings.is_empty(), "{r:?}");
             check(&e, &WANT);
+            own_rules(&e, &["d/key", "d/p", "one"]);
             assert_eq!(e.listing(), ["d", "one", "two"]);
             assert_eq!(fs_.file("/srv/one").is_none(), kind == JobKind::Move);
         }

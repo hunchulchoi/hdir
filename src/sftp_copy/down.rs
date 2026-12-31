@@ -92,6 +92,9 @@ struct Node {
     what: What,
 }
 
+/// (size, mtime) of a file as it was opened.
+type Opened = (u64, Option<u32>);
+
 enum What {
     Folder {
         mode: Option<u32>,
@@ -101,9 +104,9 @@ enum What {
     File {
         size: u64,
         mode: Option<u32>,
-        /// (size, mtime) as it was opened, for a move; `None` also when it
-        /// changed while it was read.
-        read: Option<(u64, Option<u32>)>,
+        /// As it was opened, for a move; `None` also when it changed while
+        /// it was read.
+        read: Option<Opened>,
     },
     Link(Vec<u8>),
 }
@@ -576,7 +579,7 @@ impl Job<'_> {
         at: &[u8],
         path: &Path,
         mode: Option<u32>,
-    ) -> Result<(Option<(u64, Option<u32>)>, bool), Halt> {
+    ) -> Result<(Option<Opened>, bool), Halt> {
         let read = |e: NotRead| match e {
             NotRead::Sftp(e) => Halt::from(e),
             e => Halt::Entry(e.message(session)),
