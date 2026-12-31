@@ -1635,6 +1635,9 @@ const PROD: &str = "[[servers]]\nname = \"prod-web\"\nhost = \"prod-web\"\nprod 
 fn what_is_typed_as_the_question_comes_is_no_answer_to_it() {
     let tab = vec![KeyCode::Tab, KeyCode::Enter];
     let both = vec![KeyCode::BackTab, KeyCode::Enter];
+    // the other panel, and a folder of this one
+    let right = vec![KeyCode::Right, KeyCode::Enter];
+    let down = vec![KeyCode::Down, KeyCode::Enter];
     for config in ["", PROD] {
         for (keys, gap) in [
             (line(":cd deploy"), 120),
@@ -1642,6 +1645,8 @@ fn what_is_typed_as_the_question_comes_is_no_answer_to_it() {
             (line("y"), 120),
             (tab.clone(), 500),
             (both.clone(), 500),
+            (right.clone(), 500),
+            (down.clone(), 500),
         ] {
             // at once, and after a look at something else
             for wait in [0, 1000] {
@@ -1672,7 +1677,13 @@ fn what_is_typed_as_the_question_comes_is_no_answer_to_it() {
 #[test]
 fn what_is_typed_as_sudo_asks_for_the_terminal_is_no_answer_to_it() {
     let tab = vec![KeyCode::Tab, KeyCode::Enter];
-    for (keys, gap) in [(line(":ls"), 120), (line("run"), 120), (tab, 500)] {
+    let down = vec![KeyCode::Down, KeyCode::Enter];
+    for (keys, gap) in [
+        (line(":ls"), 120),
+        (line("run"), 120),
+        (tab, 500),
+        (down, 500),
+    ] {
         for wait in [0, 1000] {
             for english in [false, true] {
                 let lang = if english { Lang::En } else { Lang::Ko };
@@ -1689,6 +1700,56 @@ fn what_is_typed_as_sudo_asks_for_the_terminal_is_no_answer_to_it() {
                 });
             }
         }
+    }
+}
+
+/// The question about quitting was over it: the Enter behind the key that
+/// closed that one is not for this one.
+#[test]
+fn a_question_that_comes_back_waits_again() {
+    for step in [ASKS, RESTART] {
+        let cmd = server("1000", 0);
+        let mut e = unasked(&cmd, "", step, "app");
+        later(&mut e.app);
+        e.app.request_quit();
+        assert!(e.app.under_quit.is_some(), "{:?}", e.app.dialog);
+        until(&mut e.app, "the question is back", |a| {
+            press(a, KeyCode::Esc);
+            a.under_quit.is_none() && a.dialog.is_some()
+        });
+        later_by(&mut e.app, 200);
+        press(&mut e.app, KeyCode::Enter);
+        for _ in 0..5 {
+            e.app.tick();
+        }
+        assert!(e.app.dialog.is_some(), "{step}");
+        assert!(e.app.pending_monitor.is_none(), "{step}");
+    }
+}
+
+/// Its name may be long: what else there is to say has room beside it.
+#[test]
+fn a_run_that_waits_leaves_room_for_other_messages() {
+    let cmd = server("0", 0);
+    let long = "아주 긴 이름의 레시피 ".repeat(4);
+    let steps = recipe(&[&long_enough(), ASKS]).replace("\"app\"", &format!("\"{long}\""));
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    later(&mut e.app);
+    until(&mut e.app, "the question", |a| a.dialog.is_some());
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    for wide in [80, 120] {
+        e.app.status = Some("디스크가 가득 참".into());
+        let s = draw_text(&mut e.app, wide, 24);
+        assert!(s.contains("디스크가 가득 참"), "{s}");
+        assert!(
+            s.contains("아주 긴") && s.contains("답을 기다림: \\ x D"),
+            "{s}"
+        );
     }
 }
 

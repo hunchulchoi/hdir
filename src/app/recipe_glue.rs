@@ -5,6 +5,8 @@
 
 use std::sync::Weak;
 
+use unicode_width::UnicodeWidthStr;
+
 use super::*;
 use crate::compare_view::sanitize;
 use crate::docker_run::RemoteTransport as DockerTransport;
@@ -596,10 +598,18 @@ impl App {
             return None;
         }
         let (name, keys) = (r.name(), self.recipes_keys());
-        Some(crate::tr!(
-            "{name}: 답을 기다림: {keys}",
-            "{name} waits for an answer: {keys}"
-        ))
+        let told = |name: &str| {
+            crate::tr!(
+                "{name}: 답을 기다림: {keys}",
+                "{name} waits for an answer: {keys}"
+            )
+        };
+        // half of the line is for what else there is to say; the keys stay
+        let room = (usize::from(self.term_width) / 2).saturating_sub(told("").width());
+        if self.term_width == 0 || name.width() <= room {
+            return Some(told(&name));
+        }
+        Some(told(crate::ui::fit_width(&name, room.max(8)).trim_end()))
     }
 
     /// The way to the window from the panels.

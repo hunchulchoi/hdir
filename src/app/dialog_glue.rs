@@ -369,16 +369,21 @@ impl App {
             PendingAction::Space(ask) => Some((&mut ask.guard, space_glue::LETTERS)),
             PendingAction::News(guard) => Some((guard, news_glue::LETTERS)),
             PendingAction::RecipeConfirm(Some(guard)) | PendingAction::RecipeSudo(guard) => {
-                // (Tab goes to the other panel: it is for this question only
-                // where the person asked for it)
-                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-                    if key.kind != KeyEventKind::Release {
-                        guard.was_for_the_panels(now_ms);
+                // Tab and the arrows go about the panels, and Enter behind
+                // them opens a folder there. (An arrow picks a button all the
+                // same; Tab does only where the person asked for the question)
+                let letters = recipe_glue::LETTERS;
+                let about = !matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_));
+                if about && key.kind != KeyEventKind::Release {
+                    let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+                    let taken = guard.takes(&key, now_ms, burst, letters) && !tab;
+                    guard.was_for_the_panels(now_ms);
+                    if !taken {
                         self.status = Some(just_came());
+                        return;
                     }
-                    return;
                 }
-                Some((guard, recipe_glue::LETTERS))
+                (!about).then_some((guard, letters))
             }
             _ => None,
         };
