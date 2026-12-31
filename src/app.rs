@@ -423,6 +423,8 @@ pub enum PendingAction {
     RecipeSudo(update_glue::Unasked),
     /// The question of a step of the recipe that runs.
     RecipeConfirm(Option<update_glue::Unasked>),
+    /// May the recipes of a folder run? Its file is in the window.
+    RecipeAllow,
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Throw away the journal as it was read.

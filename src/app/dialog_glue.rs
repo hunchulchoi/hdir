@@ -963,6 +963,8 @@ impl App {
                 self.run_env_permissions(path, mode)
             }
             (PendingAction::EnvPermissions { .. }, _) => {}
+            (PendingAction::RecipeAllow, DialogResult::Chosen(0)) => self.allow_recipes(),
+            (PendingAction::RecipeAllow, _) => {}
             (PendingAction::RecipeStart, DialogResult::Chosen(0)) => self.run_recipe(),
             (PendingAction::RecipeStart, _) => {}
             (PendingAction::RecipeEnd, DialogResult::Chosen(0)) => self.end_recipe(),

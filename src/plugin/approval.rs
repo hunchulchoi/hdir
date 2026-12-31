@@ -94,6 +94,11 @@ impl Book {
         Ok(())
     }
 
+    /// Why no yes in it counts, if none does.
+    pub fn usable(&self, config_dir: &Path) -> Result<(), String> {
+        self.rows(config_dir).map(drop)
+    }
+
     /// Take back the yes for `folder`.
     pub fn forget(&self, config_dir: &Path, folder: &Path) -> Result<(), String> {
         let path = folder.to_string_lossy().into_owned();

@@ -5,11 +5,13 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::checksum::Sha256;
 use crate::dialog::cell_unsafe;
 use crate::i18n::t;
 use crate::plugin::approval::RECIPES;
+use crate::recipes::{Entry, Problem, parse_folder};
 use crate::search_view::is_unsafe;
 
 /// Seen only from the folder that it is in.
@@ -55,6 +57,40 @@ pub fn read(folder: &Path) -> Result<Option<Text>, String> {
         text,
         print: sha.finalize_hex(),
     }))
+}
+
+/// What a folder has, as the window shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Here {
+    /// No file, or no folder to look in.
+    Nothing,
+    /// There is one that cannot be read.
+    Unread(String),
+    File(Found),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub text: Arc<Text>,
+    pub allowed: bool,
+    /// Why no yes counts, not even one that was given.
+    pub distrust: Option<String>,
+    pub entries: Result<Vec<Entry>, Problem>,
+}
+
+/// Read what `folder` has and whether it was allowed.
+pub fn look(folder: &Path, config_dir: &Path) -> Here {
+    let text = match read(folder) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Here::Nothing,
+        Err(why) => return Here::Unread(why),
+    };
+    Here::File(Found {
+        allowed: text.allowed(config_dir),
+        distrust: RECIPES.usable(config_dir).err(),
+        entries: parse_folder(&text.text, folder),
+        text: Arc::new(text),
+    })
 }
 
 impl Text {

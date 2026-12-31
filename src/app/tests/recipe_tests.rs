@@ -1873,3 +1873,196 @@ fn a_container_is_restarted_with_the_program_of_the_settings() {
     assert_eq!(steps_of(&got), ["ok"]);
     assert!(got.items[0].no_undo);
 }
+
+/// The recipes of the folder that a panel shows (docs/recipes.md §7).
+mod of_a_folder {
+    use super::*;
+    use crate::recipe_folder::FOLDER_FILE;
+
+    /// The window over a panel whose folder has `text`.
+    fn window(cmd: &Arc<FakeCmd>, own: &str, text: &str) -> Env {
+        let mut e = with(session(Arc::clone(cmd)), "", own);
+        fs::write(e.app.panels[0].cwd.join(FOLDER_FILE), text).unwrap();
+        e.app.panel_action(Action::Recipes);
+        listed(&mut e.app);
+        e
+    }
+
+    fn listed(app: &mut App) {
+        until(app, "the lists", |a| {
+            a.recipes.as_ref().is_some_and(|p| !p.loading())
+        });
+        draw_text(app, 120, 30);
+    }
+
+    /// Through the file, to the question.
+    fn read_it(app: &mut App) {
+        press(app, KeyCode::Home);
+        press(app, KeyCode::Enter);
+        press(app, KeyCode::End);
+        draw_text(app, 120, 30);
+        later(app);
+        press(app, KeyCode::Char('a'));
+        assert!(app.dialog.is_some(), "{:?}", app.status);
+    }
+
+    fn allow(app: &mut App) {
+        read_it(app);
+        later(app);
+        press(app, KeyCode::Char('y'));
+        later(app);
+        press(app, KeyCode::Enter);
+        listed(app);
+    }
+
+    fn approvals(e: &Env) -> bool {
+        e.cfg.path().join("recipe-approvals.toml").exists()
+    }
+
+    #[test]
+    fn it_runs_once_its_file_was_allowed_and_always_asks() {
+        let cmd = server("0", 0);
+        // (what it says about being asked is not heard)
+        let text = recipe(&[RESTART]).replace("server =", "confirm = \"prod\"\nserver =");
+        let mut e = window(&cmd, &recipe(&[SAYS]), &text);
+        read_it(&mut e.app);
+        assert!(red(&e.app), "a bare Enter does not allow it");
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(s.contains("바뀌면 다시"), "{s}");
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        listed(&mut e.app);
+        assert!(!approvals(&e) && e.app.dialog.is_none());
+        press(&mut e.app, KeyCode::Esc);
+        // text that is pasted into the window allows nothing
+        press(&mut e.app, KeyCode::Enter);
+        draw_text(&mut e.app, 120, 30);
+        e.app.burst = true;
+        press(&mut e.app, KeyCode::Char('a'));
+        assert!(e.app.dialog.is_none());
+        e.app.burst = false;
+        press(&mut e.app, KeyCode::Esc);
+        allow(&mut e.app);
+        assert!(approvals(&e));
+        assert_eq!(restarts(&cmd), 0);
+        press(&mut e.app, KeyCode::Enter);
+        planned(&mut e.app);
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_some(), "it asks");
+        assert_eq!(restarts(&cmd), 0);
+        press(&mut e.app, KeyCode::Esc);
+        run(&mut e.app);
+        over(&mut e.app);
+        assert_eq!(restarts(&cmd), 1);
+        // told from the one of the same name everywhere
+        let got = the_record(&mut e);
+        assert_eq!(got.title.as_ref().unwrap().shown(), "app (이 폴더)");
+    }
+
+    #[test]
+    fn it_works_in_its_folder() {
+        let cmd = server("0", 0);
+        let pwd = if cfg!(windows) {
+            "echo x > made.txt"
+        } else {
+            "touch made.txt"
+        };
+        let step = format!("run = \"{pwd}\"\nwhere = \"local\"\ntimeout = \"60s\"");
+        let mut e = window(&cmd, "", &recipe(&[&step]));
+        allow(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        planned(&mut e.app);
+        run(&mut e.app);
+        over(&mut e.app);
+        assert!(e.app.panels[0].cwd.join("made.txt").exists());
+    }
+
+    #[test]
+    fn it_is_that_of_the_first_panel_with_a_folder_of_this_computer() {
+        let cmd = server("0", 0);
+        let mut e = window(&cmd, "", &recipe(&[RESTART]));
+        assert!(draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
+        press(&mut e.app, KeyCode::Esc);
+        assert!(e.app.recipes.is_none());
+        // from the server's panel: the one beside it
+        e.app.active = 1;
+        e.app.panel_action(Action::Recipes);
+        listed(&mut e.app);
+        assert!(draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
+        // it stays with its folder while the panel goes elsewhere
+        let up = e.app.panels[0].cwd.parent().unwrap().to_path_buf();
+        let here = std::mem::replace(&mut e.app.panels[0].cwd, up);
+        press(&mut e.app, KeyCode::Char('r'));
+        listed(&mut e.app);
+        assert!(draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
+        press(&mut e.app, KeyCode::Esc);
+        // the folder below or above has nothing of it
+        e.app.panels[0].cwd = here.join("adir");
+        e.app.panel_action(Action::Recipes);
+        listed(&mut e.app);
+        assert!(!draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
+        press(&mut e.app, KeyCode::Esc);
+        // two servers: none
+        let there = e.app.panels[1].location.clone();
+        (e.app.panels[0].cwd, e.app.panels[0].location) = (here, there);
+        e.app.panel_action(Action::Recipes);
+        listed(&mut e.app);
+        assert!(!draw_text(&mut e.app, 120, 30).contains(FOLDER_FILE));
+    }
+
+    #[test]
+    fn the_editor_opens_its_file_and_a_change_asks_again() {
+        let cmd = server("0", 0);
+        let mut e = window(&cmd, "", &recipe(&[RESTART]));
+        allow(&mut e.app);
+        let opened = editor(&mut e.app, Some(recipe(&[SAYS, RESTART])));
+        press(&mut e.app, KeyCode::Char('e'));
+        assert!(e.app.has_pending_edit(), "{:?}", e.app.status);
+        e.app.run_edit(|f| Ok(f()));
+        let argv = opened.lock().unwrap()[0].clone();
+        let file = e.app.panels[0].cwd.join(FOLDER_FILE);
+        assert!(argv.iter().any(|a| Path::new(a) == file), "{argv:?}");
+        until_shown(&mut e.app, "허락 안 함");
+        assert!(draw_text(&mut e.app, 120, 30).contains("2단계"));
+    }
+
+    /// What was typed for one's own recipe is not offered to that of a
+    /// folder, or of another folder.
+    #[test]
+    fn values_that_were_typed_stay_with_their_recipe() {
+        let cmd = server("0", 0);
+        let text = recipe(&[SAYS]).replace("server =", "ask = { version = \"버전\" }\nserver =");
+        let mut e = window(&cmd, &text, &text);
+        allow(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        until_shown(&mut e.app, "버전");
+        type_str(&mut e.app, "s3cret");
+        for _ in 0..3 {
+            if e.app.plugin_acts.form.is_some() {
+                later(&mut e.app);
+                press(&mut e.app, KeyCode::Enter);
+            }
+        }
+        planned(&mut e.app);
+        press(&mut e.app, KeyCode::Esc);
+        press(&mut e.app, KeyCode::Esc);
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join(FOLDER_FILE), &text).unwrap();
+        e.app.panels[0].cwd = other.path().to_path_buf();
+        e.app.panel_action(Action::Recipes);
+        listed(&mut e.app);
+        allow(&mut e.app);
+        for down in [false, true] {
+            if down {
+                press(&mut e.app, KeyCode::Down);
+            }
+            press(&mut e.app, KeyCode::Enter);
+            until_shown(&mut e.app, "버전");
+            let s = draw_text(&mut e.app, 120, 30);
+            assert!(!s.contains("s3cret"), "{down}\n{s}");
+            press(&mut e.app, KeyCode::Esc);
+            listed(&mut e.app);
+        }
+    }
+}

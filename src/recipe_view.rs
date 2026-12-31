@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::recipe_folder::{FOLDER_FILE, Found, Here, Text, look};
 use crate::recipe_job::Job;
 use crate::recipe_plan::Values;
 use crate::recipe_run::{Planned, Server, State, preview};
@@ -37,8 +38,13 @@ pub enum Outcome {
     Notice(String),
     /// `recipes.toml` in the editor, at this line (0: none).
     Edit(usize),
+    /// The file of the folder in the editor, at this line (0: none).
+    EditHere(PathBuf, usize),
     /// There is no file yet: ask, then write the example.
     Create,
+    /// All of the folder's file was read: may its recipes run? (Then
+    /// [`RecipePane::allow`].)
+    Allow,
     /// This recipe was chosen: its server, its values, then
     /// [`RecipePane::show`].
     Choose(String, Arc<Recipe>),
@@ -201,15 +207,78 @@ enum Stage {
     Preview(Box<Preview>),
     /// The run of the app, under way or just over.
     Run,
+    /// The file of the folder, before it is allowed or after.
+    Read(Box<ReadPage>),
+}
+
+/// All of the folder's file, for the person to say yes to.
+struct ReadPage {
+    text: Arc<Text>,
+    lines: Vec<(String, bool)>,
+    allowed: bool,
+    distrust: Option<String>,
+    scroll: usize,
+    /// Its end was on the screen.
+    seen: bool,
+}
+
+impl ReadPage {
+    fn new(found: &Found) -> ReadPage {
+        ReadPage {
+            lines: found.text.lines(),
+            text: Arc::clone(&found.text),
+            allowed: found.allowed,
+            distrust: found.distrust.clone(),
+            scroll: 0,
+            seen: false,
+        }
+    }
+
+    /// What is said above it.
+    fn head(&self) -> Vec<Row> {
+        let mut rows = vec![(
+            Tone::Head,
+            format!(" {}", sanitize(&self.text.file().to_string_lossy())),
+        )];
+        if self.lines.iter().any(|(_, odd)| *odd) {
+            let text = t(
+                " 보이지 않는 글자가 있음: 빨간 줄에 \\u{…}로 풀어 적음",
+                " It has letters that are not seen: written as \\u{…} in the red lines",
+            );
+            rows.push((Tone::Red, text.into()));
+        }
+        if let Some(why) = &self.distrust {
+            rows.push((Tone::Red, format!(" {}", sanitize(why))));
+        }
+        let text = match self.allowed {
+            true => t(" 허락한 파일", " Allowed"),
+            false => t(
+                " 이 폴더에 들어 있던 파일입니다. 허락하면 여기 적힌 명령을 이 컴퓨터와 서버에서 실행할 수 있습니다. 부르는 스크립트(./build.sh)의 내용은 여기 나오지 않습니다.",
+                " This file came with the folder. Once allowed, the commands in it can be run on this computer and on the server. What a script that it calls (./build.sh) does is not shown here.",
+            ),
+        };
+        rows.extend([(Tone::Plain, text.into()), (Tone::Plain, String::new())]);
+        rows
+    }
 }
 
 pub struct RecipePane {
     dir: Option<PathBuf>,
     /// What `~` means.
     home: Option<PathBuf>,
+    /// The folder beside the window, and what its own file has.
+    folder: Option<PathBuf>,
+    here: Here,
     listed: Listed,
     rx: Option<Receiver<Listed>>,
+    here_rx: Option<Receiver<Here>>,
+    /// A yes on its way into the file of them, or out of it.
+    yes_rx: Option<Receiver<Result<(), String>>>,
+    said: Option<String>,
+    /// Which of the rows that can be chosen (see [`Pick`]).
     cursor: usize,
+    /// A key was pressed: the cursor is where the person put it.
+    touched: bool,
     top: usize,
     page: usize,
     stage: Stage,
@@ -235,13 +304,25 @@ fn read(dir: &Path, home: Option<&Path>) -> Listed {
 
 impl RecipePane {
     /// The recipes of `dir`, the config folder; `home` is what `~` means.
-    pub fn open(dir: Option<PathBuf>, home: Option<PathBuf>, running: bool) -> RecipePane {
+    /// `folder`: the one beside it whose own file is shown too.
+    pub fn open(
+        dir: Option<PathBuf>,
+        home: Option<PathBuf>,
+        folder: Option<PathBuf>,
+        running: bool,
+    ) -> RecipePane {
         let mut pane = RecipePane {
             dir,
             home,
+            folder,
+            here: Here::Nothing,
             listed: Listed::Reading,
             rx: None,
+            here_rx: None,
+            yes_rx: None,
+            said: None,
             cursor: 0,
+            touched: false,
             top: 0,
             page: 10,
             stage: if running { Stage::Run } else { Stage::List },
@@ -253,8 +334,12 @@ impl RecipePane {
         pane
     }
 
-    /// Read the file again.
+    /// Read the files again.
     pub fn reload(&mut self) {
+        if let (Some(folder), Some(dir)) = (self.folder.clone(), self.dir.clone()) {
+            // (on a worker of its own: a folder on a network may not answer)
+            self.here_rx = on_worker(move || look(&folder, &dir)).ok();
+        }
         let Some(dir) = self.dir.clone() else {
             let why = t("설정 폴더를 알 수 없음", "No config folder");
             let why = why.into();
@@ -262,13 +347,8 @@ impl RecipePane {
             return;
         };
         let home = self.home.clone();
-        let (tx, rx) = sync_channel(1);
-        let work = move || {
-            let _ = tx.send(read(&dir, home.as_deref()));
-        };
-        let thread = std::thread::Builder::new().name("hdir-recipes".into());
-        match thread.spawn(work) {
-            Ok(_) => self.rx = Some(rx),
+        match on_worker(move || read(&dir, home.as_deref())) {
+            Ok(rx) => self.rx = Some(rx),
             Err(e) => {
                 let why = e.to_string();
                 self.listed = Listed::Broken(Problem { line: 0, why });
@@ -277,7 +357,7 @@ impl RecipePane {
     }
 
     pub fn loading(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.here_rx.is_some() || self.yes_rx.is_some()
     }
 
     fn entries(&self) -> &[Entry] {
@@ -287,8 +367,83 @@ impl RecipePane {
         }
     }
 
-    fn current(&self) -> Option<&Entry> {
-        self.entries().get(self.cursor)
+    fn found(&self) -> Option<&Found> {
+        match &self.here {
+            Here::File(found) => Some(found),
+            _ => None,
+        }
+    }
+
+    fn picks(&self) -> Vec<Pick> {
+        let rows = list_rows(self).into_iter();
+        rows.filter_map(|(pick, _)| pick).collect()
+    }
+
+    /// What the cursor is on.
+    fn pick(&self) -> Option<Pick> {
+        self.picks().get(self.cursor).copied()
+    }
+
+    fn entry(&self, pick: Pick) -> Option<&Entry> {
+        match pick {
+            Pick::Here(i) => self.found()?.entries.as_ref().ok()?.get(i),
+            Pick::Own(i) => self.entries().get(i),
+            Pick::HereFile | Pick::OwnFile => None,
+        }
+    }
+
+    /// `pick`, whatever its number is: the group, and the recipe in it.
+    fn known_as(&self, pick: Pick) -> (bool, Option<String>) {
+        let here = matches!(pick, Pick::Here(_) | Pick::HereFile);
+        (here, self.entry(pick).map(|e| e.name.clone()))
+    }
+
+    /// Put in what was read. The cursor stays on its recipe; where nobody has
+    /// moved it, it is on the first.
+    fn take(&mut self, put: impl FnOnce(&mut Self)) {
+        let on = self.pick().map(|p| self.known_as(p));
+        put(self);
+        let picks = self.picks();
+        let same =
+            |on: &(bool, Option<String>)| picks.iter().position(|p| self.known_as(*p) == *on);
+        let at = on.as_ref().and_then(same).unwrap_or(self.cursor);
+        self.cursor = match self.touched {
+            true => at.min(picks.len().saturating_sub(1)),
+            false => 0,
+        };
+    }
+
+    /// The person said yes to the file that is shown: just that text, whatever
+    /// the file has by now.
+    pub fn allow(&mut self) {
+        if let Stage::Read(page) = &self.stage {
+            let text = Arc::clone(&page.text);
+            self.write_yes(move |dir| text.allow(dir));
+        }
+    }
+
+    fn forbid(&mut self) {
+        if let Some(found) = self.found() {
+            let text = Arc::clone(&found.text);
+            self.write_yes(move |dir| text.forbid(dir));
+        }
+    }
+
+    fn write_yes(&mut self, write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        if self.yes_rx.is_some() {
+            return;
+        }
+        if let Some(dir) = self.dir.clone() {
+            match on_worker(move || write(&dir)) {
+                Ok(rx) => self.yes_rx = Some(rx),
+                Err(e) => self.said = Some(e.to_string()),
+            }
+        }
+    }
+
+    /// What there is to say of something that did not work.
+    pub fn take_said(&mut self) -> Option<String> {
+        self.said.take()
     }
 
     /// Take what the workers sent; whether the screen changes.
@@ -307,14 +462,29 @@ impl RecipePane {
                 }
             };
             if let Some(listed) = listed {
-                let on = self.current().map(|e| e.name.clone());
-                (self.rx, self.listed) = (None, listed);
-                // the cursor stays on its recipe
-                let at = on.and_then(|on| self.entries().iter().position(|e| e.name == on));
-                let last = self.entries().len().saturating_sub(1);
-                self.cursor = at.unwrap_or(self.cursor).min(last);
+                self.rx = None;
+                self.take(|pane| pane.listed = listed);
                 changed = true;
             }
+        }
+        let stopped = || t("읽기 중단", "Reading stopped").to_string();
+        if let Some(here) = answer(&mut self.here_rx) {
+            let here = here.unwrap_or_else(|| Here::Unread(stopped()));
+            self.take(|pane| pane.here = here);
+            changed = true;
+        }
+        if let Some(wrote) = answer(&mut self.yes_rx) {
+            match wrote.unwrap_or_else(|| Err(stopped())) {
+                Ok(()) => {
+                    if matches!(self.stage, Stage::Read(_)) {
+                        self.stage = Stage::List;
+                    }
+                    // (what the file has by now is another matter)
+                    self.reload();
+                }
+                Err(why) => self.said = Some(why),
+            }
+            changed = true;
         }
         changed
     }
@@ -340,8 +510,17 @@ impl RecipePane {
         if closes {
             return Outcome::Close;
         }
+        self.touched = true;
         let page = self.page;
         match &mut self.stage {
+            Stage::Read(shown) => {
+                if let Some(to) = step(shown.scroll, page) {
+                    // (the drawing keeps it within what there is)
+                    shown.scroll = to;
+                    return Outcome::None;
+                }
+                self.read_key(key, chord)
+            }
             Stage::Run if job.is_some() => {
                 // (the line at the top stays)
                 if let Some(to) = step(self.run_shown, page.saturating_sub(1).max(1)) {
@@ -370,7 +549,7 @@ impl RecipePane {
             }
             _ => {
                 if let Some(to) = step(self.cursor, page) {
-                    self.cursor = to.min(self.entries().len().saturating_sub(1));
+                    self.cursor = to.min(self.picks().len().saturating_sub(1));
                     return Outcome::None;
                 }
                 self.list_key(key, chord)
@@ -386,28 +565,118 @@ impl RecipePane {
                 Outcome::None
             }
             KeyCode::Char('e') | KeyCode::F(4) if !chord => self.edit(),
-            KeyCode::Enter => match self.current() {
-                None => self.edit(),
-                Some(e) => match &e.recipe {
-                    Ok(r) => Outcome::Choose(e.name.clone(), Arc::new(r.clone())),
-                    Err(p) => Outcome::Notice(problem_text(p)),
-                },
-            },
+            KeyCode::Enter => self.enter(),
+            KeyCode::Char(c @ ('v' | 'X')) if !chord => {
+                let here = matches!(self.pick(), Some(Pick::Here(_) | Pick::HereFile));
+                let Some(found) = self.found().filter(|_| here) else {
+                    let why = crate::tr!(
+                        "{c}: 이 폴더의 레시피에서만 씀",
+                        "{c}: only for the recipes of the folder"
+                    );
+                    return Outcome::Notice(why);
+                };
+                if c == 'v' {
+                    self.stage = Stage::Read(Box::new(ReadPage::new(found)));
+                } else if found.allowed {
+                    self.forbid();
+                } else {
+                    return Outcome::Notice(t("허락한 적이 없음", "It was not allowed").into());
+                }
+                Outcome::None
+            }
             KeyCode::Char(c) if !chord => Outcome::Notice(no_such_key(c)),
             _ => Outcome::None,
         }
     }
 
+    fn enter(&mut self) -> Outcome {
+        let pick = self.pick();
+        let Some((pick, entry)) = pick.and_then(|p| Some((p, self.entry(p)?))) else {
+            return match (pick, &self.here) {
+                (Some(Pick::HereFile), Here::Unread(why)) => Outcome::Notice(sanitize(why)),
+                (Some(Pick::HereFile), Here::File(f)) => match &f.entries {
+                    Err(p) => Outcome::Notice(problem_text(p)),
+                    Ok(_) => self.edit(),
+                },
+                _ => self.edit(),
+            };
+        };
+        let here = matches!(pick, Pick::Here(_));
+        // what somebody may have sent along is read first
+        if let Some(found) = self.found().filter(|f| here && !f.allowed) {
+            self.stage = Stage::Read(Box::new(ReadPage::new(found)));
+            return Outcome::None;
+        }
+        match &entry.recipe {
+            Ok(r) => {
+                let mut name = entry.name.clone();
+                if here {
+                    name = format!("{name} {}", t("(이 폴더)", "(this folder)"));
+                }
+                Outcome::Choose(name, Arc::new(r.clone()))
+            }
+            Err(p) => Outcome::Notice(problem_text(p)),
+        }
+    }
+
     /// The file in the editor, at what the cursor is on.
     fn edit(&self) -> Outcome {
+        let pick = self.pick();
+        let at = pick.and_then(|p| self.entry(p)).map(|e| match &e.recipe {
+            Err(p) if p.line > 0 => p.line,
+            _ => e.line,
+        });
+        if matches!(pick, Some(Pick::Here(_) | Pick::HereFile)) {
+            return match &self.here {
+                Here::File(f) => {
+                    let broken = f.entries.as_ref().err().map(|p| p.line);
+                    Outcome::EditHere(f.text.file(), at.or(broken).unwrap_or(0))
+                }
+                Here::Unread(why) => Outcome::Notice(sanitize(why)),
+                Here::Nothing => Outcome::None,
+            };
+        }
         match &self.listed {
             Listed::Reading => Outcome::Notice(t("읽는 중…", "Loading…").into()),
             Listed::Missing => Outcome::Create,
             Listed::Broken(p) => Outcome::Edit(p.line),
-            Listed::Entries(_) => Outcome::Edit(self.current().map_or(0, |e| match &e.recipe {
-                Err(p) if p.line > 0 => p.line,
-                _ => e.line,
-            })),
+            Listed::Entries(_) => Outcome::Edit(at.unwrap_or(0)),
+        }
+    }
+
+    /// While the folder's file is shown.
+    fn read_key(&mut self, key: KeyEvent, chord: bool) -> Outcome {
+        let Stage::Read(page) = &self.stage else {
+            return Outcome::None;
+        };
+        let (allowed, seen) = (page.allowed, page.seen);
+        match key.code {
+            KeyCode::Esc => {
+                self.stage = Stage::List;
+                Outcome::None
+            }
+            KeyCode::Char('a') if !chord && allowed => Outcome::Notice(
+                t(
+                    "이미 허락함 (X: 거두기)",
+                    "Allowed already (X: take it back)",
+                )
+                .into(),
+            ),
+            KeyCode::Char('a') if !chord && !seen => Outcome::Notice(
+                t(
+                    "끝까지 본 뒤에 허락할 수 있음 (End, PgDn)",
+                    "Read it to the end first (End, PgDn)",
+                )
+                .into(),
+            ),
+            KeyCode::Char('a') if !chord => Outcome::Allow,
+            KeyCode::Char('X') if !chord && allowed => {
+                self.stage = Stage::List;
+                self.forbid();
+                Outcome::None
+            }
+            KeyCode::Char(c) if !chord => Outcome::Notice(no_such_key(c)),
+            _ => Outcome::None,
         }
     }
 
@@ -490,8 +759,105 @@ fn problem_text(p: &Problem) -> String {
     }
 }
 
-/// The rows of the list, one a recipe.
-fn list_rows(pane: &RecipePane) -> Vec<Row> {
+/// `work` on a thread of its own.
+fn on_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Receiver<T>> {
+    let (tx, rx) = sync_channel(1);
+    let thread = std::thread::Builder::new().name("hdir-recipes".into());
+    thread.spawn(move || drop(tx.send(work())))?;
+    Ok(rx)
+}
+
+/// What the worker behind `rx` came to, once; `Some(None)`: it broke.
+fn answer<T>(rx: &mut Option<Receiver<T>>) -> Option<Option<T>> {
+    let got = match rx.as_ref()?.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        got => got.ok(),
+    };
+    *rx = None;
+    Some(got)
+}
+
+/// A row of the list that the cursor can be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// A recipe of the folder.
+    Here(usize),
+    /// Its file, which has none to show.
+    HereFile,
+    Own(usize),
+    OwnFile,
+}
+
+/// The rows of the list: one a recipe, in two groups with their headings
+/// where the folder has a file.
+fn list_rows(pane: &RecipePane) -> Vec<(Option<Pick>, Row)> {
+    let own = pane.entries().iter().enumerate();
+    let own = own.map(|(i, e)| (Some(Pick::Own(i)), entry_row(e)));
+    if pane.here == Here::Nothing {
+        return own.collect();
+    }
+    let head = |text: String| (None, (Tone::Head, format!(" {text}")));
+    let file = |pick, tone, text: String| (Some(pick), (tone, format!("   {text}")));
+    let below = |(pick, (tone, text)): (_, Row)| (pick, (tone, format!("  {text}")));
+    let of_folder = t("이 폴더", "This folder");
+    let mut rows = Vec::new();
+    match &pane.here {
+        Here::Nothing => {}
+        Here::Unread(why) => {
+            rows.push(head(format!("{of_folder} ({FOLDER_FILE})")));
+            let why = sanitize(why);
+            let text = crate::tr!("읽을 수 없음: {why}", "Cannot be read: {why}");
+            rows.push(file(Pick::HereFile, Tone::Red, text));
+        }
+        Here::File(found) => {
+            let mut text = format!("{of_folder} ({FOLDER_FILE})");
+            if !found.allowed {
+                text = format!("{text} · {}", t("허락 안 함", "not allowed"));
+            }
+            rows.push(head(text));
+            if found.distrust.is_some() {
+                let text = t(
+                    "   recipe-approvals.toml을 쓸 수 없어 허락을 세지 않음 (v: 이유)",
+                    "   recipe-approvals.toml cannot be used: no yes counts (v: why)",
+                );
+                rows.push((None, (Tone::Red, text.into())));
+            }
+            match &found.entries {
+                Err(p) => rows.push(file(Pick::HereFile, Tone::Red, problem_text(p))),
+                Ok(all) if all.is_empty() => {
+                    let text = t("레시피가 없음 (e: 적기)", "No recipes (e: write them)");
+                    rows.push(file(Pick::HereFile, Tone::Plain, text.into()));
+                }
+                Ok(all) => {
+                    let all = all.iter().enumerate();
+                    rows.extend(all.map(|(i, e)| below((Some(Pick::Here(i)), entry_row(e)))));
+                }
+            }
+        }
+    }
+    rows.push(head(FILE.into()));
+    let plain = |text: &str| file(Pick::OwnFile, Tone::Plain, text.into());
+    match &pane.listed {
+        Listed::Reading => rows.push((None, (Tone::Dim, t("   읽는 중…", "   Loading…").into()))),
+        Listed::Missing => rows.push(plain(t(
+            "아직 없음 (Enter: 예가 든 파일을 만들어 열기)",
+            "None yet (Enter: make one with an example and open it)",
+        ))),
+        Listed::Broken(p) => rows.push(file(Pick::OwnFile, Tone::Red, problem_text(p))),
+        Listed::Entries(all) if all.is_empty() => {
+            rows.push(plain(t(
+                "레시피가 없음 (e: 적기)",
+                "No recipes (e: write them)",
+            )));
+        }
+        Listed::Entries(_) => rows.extend(own.map(below)),
+    }
+    rows
+}
+
+fn entry_row(e: &Entry) -> Row {
     let row = |e: &Entry| {
         let name = match e.name.is_empty() {
             true => t("(이름 없음)", "(no name)").to_string(),
@@ -509,7 +875,7 @@ fn list_rows(pane: &RecipePane) -> Vec<Row> {
             Err(p) => (Tone::Red, format!(" {name} · {}", problem_text(p))),
         }
     };
-    pane.entries().iter().map(row).collect()
+    row(e)
 }
 
 /// What the list says when there is no recipe in it.
@@ -670,7 +1036,10 @@ pub fn render(
         };
         rows.into_iter().flat_map(line).collect()
     };
-    let list = pane.entries().len();
+    let list = match pane.stage {
+        Stage::List | Stage::Run => list_rows(pane),
+        _ => Vec::new(),
+    };
     let mut lines: Vec<Line> = match (&mut pane.stage, job) {
         (Stage::Run, Some(job)) => {
             let ((tone, head), steps, said) = run_rows(job);
@@ -741,24 +1110,50 @@ pub fn render(
             spots::note(inner, spots::Spot::Turns);
             all.into_iter().skip(p.scroll).take(body).collect()
         }
-        _ if list == 0 => wrapped(empty_rows(pane)).into_iter().take(body).collect(),
-        _ => {
-            if pane.cursor < pane.top {
-                pane.top = pane.cursor;
-            } else if body > 0 && pane.cursor >= pane.top + body {
-                pane.top = pane.cursor + 1 - body;
+        (Stage::Read(page), _) => {
+            let mut all = wrapped(page.head());
+            all.extend(page.lines.iter().enumerate().flat_map(|(i, (text, odd))| {
+                let style = style(if *odd { Tone::Red } else { Tone::Plain });
+                let rows = crate::dialog::wrap_exact(text, w.saturating_sub(6).max(1));
+                rows.into_iter().enumerate().map(move |(nth, row)| {
+                    let row = match nth {
+                        0 => format!("{:>4} {row}", i + 1),
+                        _ => format!("     {row}"),
+                    };
+                    Line::styled(fit_width(&row, w), style)
+                })
+            }));
+            let n = all.len();
+            page.scroll = page.scroll.min(n.saturating_sub(body));
+            let (from, to) = (page.scroll, n.min(page.scroll + body));
+            page.seen |= to == n && body > 0;
+            if n > body {
+                block = block.title_bottom(format!(" ↑↓ {}-{to}/{n} ", from + 1));
+                frame.render_widget(&block, area);
             }
-            spots::note_lines(spots::rows(inner, 0, body), pane.top, pane.cursor, list);
+            spots::note(inner, spots::Spot::Turns);
+            all.into_iter().skip(from).take(body).collect()
+        }
+        _ if list.is_empty() => wrapped(empty_rows(pane)).into_iter().take(body).collect(),
+        _ => {
+            let is_pick = |i: usize| list.get(i).is_some_and(|(pick, _)| pick.is_some());
+            let mut picks = (0..list.len()).filter(|i| is_pick(*i));
+            let on = picks.nth(pane.cursor);
+            // (the headings above the first one are seen too)
+            let at = on.filter(|_| pane.cursor > 0).unwrap_or(0);
+            if at < pane.top {
+                pane.top = at;
+            } else if body > 0 && on.unwrap_or(0) >= pane.top + body {
+                pane.top = on.unwrap_or(0) + 1 - body;
+            }
+            let rows = spots::rows(inner, 0, body);
+            spots::note_stops(rows, pane.top, on.unwrap_or(0), list.len(), is_pick);
             let cursor = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
-            let rows = list_rows(pane).into_iter().enumerate();
+            let rows = list.into_iter().map(|(_, row)| row).enumerate();
             rows.skip(pane.top)
                 .take(body)
                 .map(|(at, (tone, text))| {
-                    let style = if at == pane.cursor {
-                        cursor
-                    } else {
-                        style(tone)
-                    };
+                    let style = if Some(at) == on { cursor } else { style(tone) };
                     Line::styled(fit_width(&text, w), style)
                 })
                 .collect()
@@ -813,6 +1208,33 @@ pub fn hint(width: usize, pane: &RecipePane, job: Option<&Job>) -> String {
             key(2, "r", t("다시 확인", "look again")),
             key(3, "f", full),
         ],
+        (Stage::Read(page), _) => vec![
+            match page.allowed {
+                false => key(0, "a", t("허락", "allow")),
+                true => key(0, "X", t("허락 거두기", "take the yes back")),
+            },
+            key(1, "Esc", t("위로", "up")),
+            key(2, "PgDn", t("아래로", "down")),
+            key(3, "f", full),
+        ],
+        _ if matches!(pane.pick(), Some(Pick::Here(_))) => {
+            let allowed = pane.found().is_some_and(|f| f.allowed);
+            let mut keys = vec![
+                match allowed {
+                    false => key(0, "Enter", t("읽고 허락", "read and allow")),
+                    true => key(0, "Enter", t("미리보기", "preview")),
+                },
+                key(1, "Esc", close),
+                key(2, "e", t("편집", "edit")),
+            ];
+            if allowed {
+                keys.push(key(3, "v", t("파일 보기", "the file")));
+                keys.push(key(4, "X", t("허락 거두기", "take the yes back")));
+            }
+            keys.push(key(5, "r", t("다시 읽기", "read again")));
+            keys.push(key(6, "f", full));
+            keys
+        }
         _ => vec![
             key(0, "Enter", t("미리보기", "preview")),
             key(1, "Esc", close),
