@@ -455,10 +455,7 @@ mod tests {
     fn git_commits_a_message_that_nobody_else_can_change() {
         use std::os::windows::process::CommandExt;
         let (_t, temp) = crate::temp_copy::tests::open_temp();
-        let writer = Writer {
-            temp: temp.clone(),
-            ..Writer::alone(Duration::from_secs(20))
-        };
+        let writer = Writer::alone(Duration::from_secs(20)).with_temp(&temp);
         for place in [Place::Terminal, Place::Worker] {
             let Some(tmp) = staged() else { return };
             let d = tmp.path();
@@ -475,10 +472,8 @@ mod tests {
                 let out = cmd.creation_flags(0x0800_0000).output().unwrap();
                 Ok::<_, String>(out.status.code())
             };
-            let progress = Progress {
-                terminal: Some(std::sync::Arc::new(terminal)),
-                ..Progress::default()
-            };
+            let mut progress = Progress::default();
+            progress.terminal = Some(std::sync::Arc::new(terminal));
             let r = reader();
             let made = made(writer.carry_out(
                 &r,

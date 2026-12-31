@@ -334,6 +334,13 @@ impl Writer {
         }
     }
 
+    /// The same with its files in `temp`.
+    #[cfg(test)]
+    pub fn with_temp(mut self, temp: &Path) -> Writer {
+        self.temp = temp.to_path_buf();
+        self
+    }
+
     /// The same with this in the environment of git.
     #[cfg(test)]
     pub fn with_env(mut self, name: &str, value: impl Into<OsString>) -> Writer {
@@ -1846,10 +1853,7 @@ mod tests {
         }
         let list = pathspecs(&names.map(OsString::from), &temp).unwrap();
         assert_closed(&list);
-        let writer = Writer {
-            temp: temp.clone(),
-            ..Writer::alone(Duration::from_secs(20))
-        };
+        let writer = Writer::alone(Duration::from_secs(20)).with_temp(&temp);
         let args = write_args(d, Verb::Stage, &list);
         let ran = writer.run(&args, &Progress::default()).unwrap();
         assert_eq!(ran.code, Some(0), "{}", ran.text());
@@ -1882,10 +1886,7 @@ mod tests {
             (t, temp)
         };
         let before = temp.read_dir().unwrap().count();
-        let writer = Writer {
-            temp: temp.clone(),
-            ..Writer::alone(Duration::from_secs(20))
-        };
+        let writer = Writer::alone(Duration::from_secs(20)).with_temp(&temp);
         let at = temp.clone();
         let terminal = move |argv: Vec<OsString>, set: &[(OsString, OsString)], _: &[&str]| {
             let folder = at.read_dir().unwrap().flatten().map(|e| e.path());
