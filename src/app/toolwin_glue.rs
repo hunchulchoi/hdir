@@ -61,6 +61,8 @@ impl App {
             Some(Kind::Git)
         } else if self.plugin.is_some() {
             Some(Kind::Plugin)
+        } else if self.recipes.is_some() {
+            Some(Kind::Recipes)
         } else {
             None
         }
@@ -124,7 +126,7 @@ impl App {
         let (of, dir) = &self.tool_at;
         let within = |top: &Path| cwd.starts_with(top);
         match kind {
-            Kind::FailureLog | Kind::Settings => true,
+            Kind::FailureLog | Kind::Settings | Kind::Recipes => true,
             Kind::DiskUsage => host == *of && within(dir),
             Kind::Env => host == *of && cwd == *dir,
             Kind::Git => {
@@ -159,6 +161,7 @@ impl App {
             Kind::FailureLog => self.faillog = None,
             Kind::Settings => self.leave_setting_win(),
             Kind::Plugin => self.plugin = None,
+            Kind::Recipes => self.recipes = None,
         }
         self.window_jump = None;
         // (it would keep the connection to the server)
@@ -370,6 +373,7 @@ impl App {
             Kind::FailureLog => self.faillog.as_mut().map(|p| &mut p.full),
             Kind::Settings => self.setting_win.as_mut().map(|p| &mut p.full),
             Kind::Plugin => self.plugin.as_mut().map(|p| &mut p.full),
+            Kind::Recipes => self.recipes.as_mut().map(|p| &mut p.full),
         }
     }
 
@@ -389,6 +393,7 @@ impl App {
             Kind::FailureLog => self.faillog.as_ref().is_some_and(|p| p.full),
             Kind::Settings => self.setting_win.as_ref().is_some_and(|p| p.full),
             Kind::Plugin => self.plugin.as_ref().is_some_and(|p| p.full),
+            Kind::Recipes => self.recipes.as_ref().is_some_and(|p| p.full),
         }
     }
 
@@ -501,7 +506,13 @@ impl App {
                     || choosing
                     || matches!(
                         self.tool_window(),
-                        Some(Kind::DiskUsage | Kind::Monitor | Kind::FailureLog | Kind::Settings)
+                        Some(
+                            Kind::DiskUsage
+                                | Kind::Monitor
+                                | Kind::FailureLog
+                                | Kind::Settings
+                                | Kind::Recipes
+                        )
                     )
                 {
                     let jobs = self.jobs_keys();
@@ -649,6 +660,7 @@ impl App {
             Kind::FailureLog => self.handle_faillog_key(key),
             Kind::Settings => self.handle_setting_key(key),
             Kind::Plugin => self.handle_plugin_key(key),
+            Kind::Recipes => self.handle_recipes_key(key),
         }
     }
 
@@ -704,6 +716,7 @@ impl App {
                 .plugin
                 .as_ref()
                 .map_or_else(String::new, |p| p.hint(width, menu)),
+            Kind::Recipes => self.recipes_hint(width),
         }
     }
 
@@ -870,6 +883,7 @@ impl App {
                     crate::plugin_view::render(frame, area, p, theme, hint);
                 }
             }
+            Kind::Recipes => self.draw_recipes(frame, area, hint),
             Kind::FailureLog | Kind::Settings => {}
         }
     }

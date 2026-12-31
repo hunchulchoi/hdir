@@ -323,7 +323,7 @@ pub(super) fn say_rows<'a>(err: &mut dyn std::io::Write, rows: impl Iterator<Ite
     }
 }
 
-fn item_failure(title: &str, what: &str, why: &str) -> Failure {
+pub(super) fn item_failure(title: &str, what: &str, why: &str) -> Failure {
     let mut failure = Failure::new(
         title,
         crate::tr!("대상: {what}", "Item: {what}"),

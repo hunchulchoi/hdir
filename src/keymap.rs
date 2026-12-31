@@ -188,6 +188,9 @@ pub enum Action {
     CompanionTools,
     /// Shared server/folder wiki window (read-only Body & TOC tabs) in a tool window (again: close it). No default key: `\ x W` or the palette.
     Wiki,
+    /// The deploy recipes (again: close it). No default key: the leader menu
+    /// `\ x D` or the palette.
+    Recipes,
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,

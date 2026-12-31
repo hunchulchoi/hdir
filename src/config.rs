@@ -2312,10 +2312,26 @@ pub fn create_starter(dir: &Path) -> Result<Option<PathBuf>, String> {
     make_dir(dir)?;
     let real = real_dir(dir)?;
     let heir = crate::platform::Heir::of(&real);
-    create_starter_as(&config_file(&real), heir)
+    create_starter_as(&config_file(&real), heir, &starter_text())
 }
 
-fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<PathBuf>, String> {
+/// The same for the deploy recipes: an example, all of it a comment.
+pub fn create_recipes(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let name = crate::recipes::FILE;
+    if std::fs::symlink_metadata(dir.join(name)).is_ok() {
+        return Ok(None);
+    }
+    make_dir(dir)?;
+    let real = real_dir(dir)?;
+    let heir = crate::platform::Heir::of(&real);
+    create_starter_as(&real.join(name), heir, &crate::recipe_text::starter())
+}
+
+fn create_starter_as(
+    file: &Path,
+    heir: crate::platform::Heir,
+    text: &str,
+) -> Result<Option<PathBuf>, String> {
     use std::io::Write;
     let failed = |e: std::io::Error| {
         crate::tr!(
@@ -2330,7 +2346,7 @@ fn create_starter_as(file: &Path, heir: crate::platform::Heir) -> Result<Option<
         Err(_) if std::fs::symlink_metadata(file).is_ok() => return Ok(None),
         Err(e) => return Err(failed(e)),
     };
-    if let Err(e) = made.write_all(starter_text().as_bytes()) {
+    if let Err(e) = made.write_all(text.as_bytes()) {
         let _ = std::fs::remove_file(file);
         return Err(failed(e));
     }
@@ -3616,7 +3632,7 @@ cmd = "x {}"
         // SAFETY: geteuid has no preconditions and cannot fail.
         let heir = crate::platform::Heir::to(unsafe { libc::geteuid() }, other);
         let file = config_file(d.path());
-        assert_eq!(create_starter_as(&file, heir), Ok(Some(file.clone())));
+        assert_eq!(create_starter_as(&file, heir, "x"), Ok(Some(file.clone())));
         let made = fs::metadata(&file).unwrap();
         assert_eq!((made.gid(), made.mode() & 0o777), (other, 0o600));
     }

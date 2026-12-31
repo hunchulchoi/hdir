@@ -35,10 +35,11 @@ pub enum Kind {
     Settings,
     Plugin,
     Wiki,
+    Recipes,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Git,
         Kind::Cron,
         Kind::Env,
@@ -52,6 +53,7 @@ impl Kind {
         Kind::Settings,
         Kind::Plugin,
         Kind::Wiki,
+        Kind::Recipes,
     ];
 
     /// What it is called where it stands beside the files.
@@ -70,6 +72,7 @@ impl Kind {
             Kind::Settings => t("설정", "Settings"),
             Kind::Plugin => t("플러그인", "Plugins"),
             Kind::Wiki => t("위키", "Wiki"),
+            Kind::Recipes => t("배포 레시피", "Deploy recipes"),
         }
     }
 }
