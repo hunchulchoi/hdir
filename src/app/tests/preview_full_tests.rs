@@ -322,7 +322,7 @@ fn a_panel_reload_keeps_the_full_view() {
 #[test]
 fn any_other_command_goes_back_first_and_is_then_done() {
     type Check = fn(&App) -> bool;
-    let cases: [(&str, KeyCode, KeyModifiers, &str, Check); 8] = [
+    let cases: [(&str, KeyCode, KeyModifiers, &str, Check); 7] = [
         ("delete", KeyCode::F(8), KeyModifiers::NONE, "f.txt", |a| {
             a.dialog.is_some()
         }),
@@ -339,11 +339,10 @@ fn any_other_command_goes_back_first_and_is_then_done() {
         ("rename", KeyCode::F(2), KeyModifiers::NONE, "f.txt", |a| {
             a.dialog.is_some()
         }),
+        // (the quick view stands where the files would go)
         ("copy", KeyCode::F(5), KeyModifiers::NONE, "f.txt", |a| {
-            a.dialog.is_some()
-        }),
-        ("move", KeyCode::F(6), KeyModifiers::NONE, "f.txt", |a| {
-            a.dialog.is_some()
+            let said = a.status.as_deref().unwrap_or_default();
+            a.dialog.is_none() && said.contains("빠른 보기 닫고")
         }),
         // (a folder: nothing is started by a program)
         ("open", KeyCode::Enter, KeyModifiers::NONE, "adir", |a| {

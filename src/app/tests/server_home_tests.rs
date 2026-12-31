@@ -13,11 +13,28 @@ const FAVORITES: &str = "[[entries]]\npath = \"~/일감\"\nlabel = \"일 \\u001b
 const VISITS: &str = "[[dirs]]\npath = \"/old\"\nlast = 1\n[[dirs]]\npath = \"/new\"\nlast = 2\n";
 const CONFIG: &str = "[theme]\nclassic = \"nord\"\ndev = \"nord\"\n";
 
+/// The question of the top row (the monitor asks for more).
+fn is_look(cmd: &str) -> bool {
+    cmd.contains("/proc/stat") && !cmd.contains("/proc/loadavg")
+}
+
 /// The server has these files of hdir, and every folder that is asked for
-/// (nothing is in it).
+/// (nothing is in it). Its processor is half busy, from one look at it to the
+/// next.
 fn has(fake: &FakeSsh, files: &'static [(&'static str, &'static str)]) {
+    let looks = std::sync::atomic::AtomicU64::new(0);
     script(fake, move |a| {
         let cmd = crate::testutil::remote_cmd(a)?;
+        if is_look(cmd) {
+            let n = 50 * looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Some(out(
+                0,
+                &format!(
+                    "@@hdir:cpu\ncpu  {n} 0 0 {n}\n\
+                     @@hdir:mem\nMemTotal: 1000 kB\nMemAvailable: 600 kB\n"
+                ),
+            ));
+        }
         if cmd.contains("visits.toml") {
             let mut text = "/home/choi\0".to_string();
             for (name, body) in files {
@@ -1091,16 +1108,21 @@ fn the_top_row_names_the_computer_of_the_active_panel() {
     assert!(top(&mut app).starts_with(" macOS macbook │"));
 }
 
-/// HDIR-549: a server's name has the colour of its system; the load is this
-/// computer's and stands beside this computer's name only.
+/// HDIR-549: a server's name has the colour of its system; the load of this
+/// computer stands beside this computer's name only.
 #[test]
-fn the_top_row_has_the_colours_of_the_servers_system_and_no_load() {
+fn the_top_row_has_the_colours_of_the_servers_system_and_not_this_load() {
     use ratatui::style::Color::{Black, Rgb, White};
     let (_t, mut app, fake) = env();
     has(&fake, &[("os-release", "NAME=Ubuntu\nID=ubuntu\n")]);
     app.set_host(crate::host_name::Host::new("macOS", "macbook"));
-    let (_tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     app.top_load = crate::top_load::TopLoad::fed(rx);
+    let here = crate::top_load::Load {
+        cpu: 11.0,
+        mem: 22.0,
+    };
+    tx.send(here).unwrap();
     app.settings.ui.host_fg = Some(White);
     app.settings.ui.host_bg = Some(Black);
     on_server(&mut app);
@@ -1113,10 +1135,11 @@ fn the_top_row_has_the_colours_of_the_servers_system_and_no_load() {
         (row, buf[(1, 0)].fg, buf[(1, 0)].bg)
     };
     let (row, fg, bg) = look(&mut app, 0);
-    assert!(row.contains("CPU") && row.contains("RAM"), "{row}");
+    assert!(row.contains("CPU  11% RAM  22%"), "{row}");
     assert_eq!((fg, bg), (White, Black));
     let (row, fg, bg) = look(&mut app, 1);
-    assert!(row.starts_with(" Ubuntu prod │2"), "{row}");
+    assert!(row.starts_with(" Ubuntu prod │"), "{row}");
+    assert!(!row.contains("11%") && !row.contains("⣷"), "{row}");
     assert_eq!((fg, bg), (Rgb(0, 0, 0), Rgb(0xF5, 0xC0, 0x4A)));
     // nothing is measured or drawn for a load that is not there
     assert!(!app.top_load.measures());
@@ -1137,4 +1160,156 @@ fn the_top_row_has_the_colours_of_the_servers_system_and_no_load() {
     app.set_host(None);
     let (row, ..) = look(&mut app, 1);
     assert!(!row.contains("CPU"), "{row}");
+}
+
+/// What the server was asked for the top row.
+fn looks(fake: &FakeSsh) -> usize {
+    let calls = fake.calls.lock().unwrap();
+    let asked = calls.iter().filter_map(|a| crate::testutil::remote_cmd(a));
+    asked.filter(|c| is_look(c)).count()
+}
+
+/// Ticks and pictures until the server was asked `n` times and the answer of
+/// the last is taken; the top row then.
+fn top_after(app: &mut App, fake: &FakeSsh, n: usize) -> String {
+    let start = Instant::now();
+    loop {
+        app.tick();
+        let row = draw_app(app, 160, 30).remove(0);
+        if looks(fake) == n && app.server_loads.iter().all(|l| !l.waits()) {
+            return row;
+        }
+        assert!(looks(fake) <= n, "asked too often");
+        assert!(start.elapsed() < Duration::from_secs(30), "{row}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An app whose right panel is on a server, the active one.
+fn shows_a_server() -> (tempfile::TempDir, App, std::sync::Arc<FakeSsh>) {
+    let (t, mut app, fake) = env();
+    has(&fake, &[("os-release", "NAME=Ubuntu\nID=ubuntu\n")]);
+    app.mono = super::job_window::fake_mono;
+    app.mono_epoch = super::job_window::fake_mono();
+    // (no name, nothing asked)
+    on_server(&mut app);
+    app.set_host(crate::host_name::Host::new("macOS", "macbook"));
+    app.active = 0;
+    app.tick();
+    assert!(looks(&fake) == 0 && app.server_loads.is_empty());
+    app.active = 1;
+    (t, app, fake)
+}
+
+/// HDIR-563: the load of the server whose name stands there, asked seldom.
+#[test]
+fn the_top_row_shows_the_servers_own_load_once_a_minute() {
+    use super::job_window::advance;
+    let (_t, mut app, fake) = shows_a_server();
+    let row = top_after(&mut app, &fake, 1);
+    assert!(
+        row.starts_with(" Ubuntu prod │ CPU  --% RAM  --% │"),
+        "{row}"
+    );
+    advance(3_000);
+    let row = top_after(&mut app, &fake, 2);
+    assert!(
+        row.starts_with(" Ubuntu prod │ CPU  50% RAM  40% │"),
+        "{row}"
+    );
+    for _ in 0..59 {
+        advance(1_000);
+        app.tick();
+        draw_app(&mut app, 160, 30);
+    }
+    assert_eq!(looks(&fake), 2);
+    advance(1_000);
+    top_after(&mut app, &fake, 3);
+    // the other panel shows this computer: nobody looks at the server's
+    app.active = 0;
+    draw_app(&mut app, 160, 30);
+    advance(600_000);
+    app.tick();
+    let row = top_after(&mut app, &fake, 3);
+    assert!(row.starts_with(" macOS macbook │"), "{row}");
+}
+
+#[test]
+fn a_server_is_not_asked_for_a_load_that_is_not_shown() {
+    use super::job_window::advance;
+    type Set = fn(&mut App);
+    let ways: [(&str, Set); 5] = [
+        ("off", |a| {
+            a.settings.ui.show_load = crate::top_load::LoadStyle::Off
+        }),
+        ("no name", |a| a.settings.ui.show_host = false),
+        ("tests and hosts without a name", |a| a.set_host(None)),
+        ("no such row", |a| a.mode = Mode::Dev),
+        ("nobody there", |a| {
+            a.settings.ui.idle_rest_minutes = 1;
+            a.note_input();
+            advance(61_000);
+        }),
+    ];
+    for (why, set) in ways {
+        let (_t, mut app, fake) = shows_a_server();
+        set(&mut app);
+        for _ in 0..5 {
+            app.tick();
+            let row = draw_app(&mut app, 160, 30).remove(0);
+            assert!(
+                why == "nobody there" || !row.contains("CPU"),
+                "{why}: {row}"
+            );
+        }
+        assert!(app.server_loads.iter().all(|l| !l.waits()), "{why}");
+        assert_eq!(looks(&fake), 0, "{why}");
+    }
+}
+
+/// Quitting waits for the thread that asks, and it is told to stop.
+#[test]
+fn quitting_ends_the_question_to_a_server() {
+    let (_t, mut app, fake) = shows_a_server();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let (held, g) = (gate.lock().unwrap(), std::sync::Arc::clone(&gate));
+    script(&fake, move |a| {
+        if crate::testutil::remote_cmd(a).is_some_and(is_look) {
+            drop(g.lock());
+        }
+        None
+    });
+    let start = Instant::now();
+    while looks(&fake) == 0 {
+        app.tick();
+        draw_app(&mut app, 160, 30);
+        assert!(start.elapsed() < Duration::from_secs(30), "not asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.server_loads[0].waits());
+    app.reader_stop = Duration::from_secs(8);
+    app.quit_jobs(Duration::from_secs(8), &mut Vec::new());
+    assert!(app.server_loads.is_empty());
+    let left = std::sync::Arc::strong_count(&app.list_readers) - 1;
+    assert_eq!(left, 0, "the thread was told to stop");
+    drop(held);
+}
+
+/// The numbers are the server's, and so is the monitor behind them.
+#[test]
+fn a_press_on_a_servers_load_opens_the_monitor_of_the_server() {
+    use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_t, mut app, fake) = shows_a_server();
+    let row = top_after(&mut app, &fake, 1);
+    let press = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row.chars().take_while(|c| *c != 'C').count() as u16,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_event(Event::Mouse(press));
+    assert!(app.monitor.is_some());
+    let server = app.panels[1].location.session().unwrap();
+    let of = app.tool_session.as_ref().expect("not this computer's");
+    assert!(std::sync::Arc::ptr_eq(of, server));
 }

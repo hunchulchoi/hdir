@@ -11,7 +11,8 @@ impl App {
         let sources: Vec<PathBuf> = names.iter().map(|n| active.path_of(n)).collect();
         let active_cwd = active.cwd.clone();
         let other = &self.panels[1 - self.active];
-        let dest_dir = if !other.location.is_remote()
+        let dest_dir = if self.why_no_other_files().is_none()
+            && !other.location.is_remote()
             && !other.location.is_archive()
             && !other.location.is_list()
         {
@@ -117,7 +118,7 @@ impl App {
         };
         let side = 1 - self.active;
         let other = &self.panels[side];
-        let base = match (&other.location, &self.trash_views[side]) {
+        let base = match (&other.location, self.why_no_other_files()) {
             (Location::Local, None) => other.cwd.clone(),
             _ => first.parent().map_or_else(PathBuf::new, Path::to_path_buf),
         };

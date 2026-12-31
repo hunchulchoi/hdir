@@ -5,6 +5,7 @@ use super::job_window::{advance, fake_mono};
 use super::*;
 use crate::app::field_paste_glue::PasteTo;
 use crate::i18n::{Lang, with_lang};
+use crate::shellpane::jobs::Job;
 use crate::shellpane::pty::{Front, Pty};
 use crate::shellpane::screen::Screen;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -29,6 +30,8 @@ pub(super) struct Seen {
     full: AtomicBool,
     /// The folder the shell is in.
     pub(super) folder: Mutex<Option<PathBuf>>,
+    /// What it has in the background.
+    pub(super) jobs: Mutex<Vec<Job>>,
 }
 
 impl Seen {
@@ -53,6 +56,7 @@ impl Seen {
             finished: AtomicUsize::new(0),
             full: AtomicBool::new(false),
             folder: Mutex::default(),
+            jobs: Mutex::default(),
         })
     }
 
@@ -115,6 +119,9 @@ impl Pty for Fake {
         } else {
             Front::Shell
         }
+    }
+    fn jobs(&self) -> Vec<Job> {
+        self.0.jobs.lock().unwrap().clone()
     }
     fn folder(&self) -> Option<PathBuf> {
         self.0.folder.lock().unwrap().clone()
@@ -588,6 +595,157 @@ fn the_end_of_the_shell_is_in_its_menu() {
     press(&mut app, KeyCode::Esc);
     assert!(app.shell_is_open() && app.dialog.is_none());
     assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+}
+
+fn jobs(of: &[(&str, bool)]) -> Vec<Job> {
+    let job = |&(name, stopped): &(&str, bool)| Job {
+        name: name.into(),
+        stopped,
+    };
+    of.iter().map(job).collect()
+}
+
+/// HDIR-558: what goes on in the background is told, and the names of it.
+#[test]
+fn closing_asks_about_what_is_in_the_background() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    *seen.jobs.lock().unwrap() = jobs(&[("node", false), ("vim", true), ("node", false)]);
+    keys(&mut app, "\\q");
+    assert!(app.shell_is_open() && app.dialog.is_some());
+    let shot = draw_text(&mut app, 120, 30);
+    for has in [
+        "셸 닫기",
+        "백그라운드",
+        "node",
+        "vim (멈춤)",
+        "[ 닫기 ]",
+        "[ 취소 ]",
+    ] {
+        assert!(shot.contains(has), "{has}\n{shot}");
+    }
+    assert_eq!(shot.matches("node").count(), 1, "{shot}");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.shell_is_open() && app.dialog.is_none());
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 0);
+    keys(&mut app, "\\q");
+    press(&mut app, KeyCode::Char('y'));
+    advance(1000);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.shell_is_open());
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+}
+
+/// The name of a program is text of others.
+#[test]
+fn many_or_strange_names_do_not_break_the_question() {
+    let (_tmp, mut app, seen, _) = app_of(80, 24);
+    open(&mut app);
+    let long = "x".repeat(200);
+    let mut many = vec![("a\u{1b}[31mb", false), (long.as_str(), false)];
+    many.extend(["c1", "c2", "c3", "c4", "c5"].map(|name| (name, false)));
+    *seen.jobs.lock().unwrap() = jobs(&many);
+    keys(&mut app, "\\q");
+    let shot = draw_text(&mut app, 80, 24);
+    assert!(
+        !shot.contains('\u{1b}') && !shot.contains(&"x".repeat(40)),
+        "{shot}"
+    );
+    assert!(shot.contains("외 3") && !shot.contains("c3"), "{shot}");
+    assert!(shot.contains("[ 닫기 ]"), "{shot}");
+}
+
+/// A program in front is asked about as before, with what is behind it.
+#[test]
+fn a_program_in_front_and_one_in_the_background_are_both_told() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    seen.busy.store(true, Ordering::SeqCst);
+    *seen.jobs.lock().unwrap() = jobs(&[("node", false)]);
+    keys(&mut app, "\\q");
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(
+        shot.contains("돌고 있습니다") && shot.contains("node"),
+        "{shot}"
+    );
+}
+
+/// What is in the background ends with hdir as well.
+#[test]
+fn quitting_asks_about_what_is_in_the_background() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Tab);
+    app.settings.confirm_quit = false;
+    *seen.jobs.lock().unwrap() = jobs(&[("node", false)]);
+    app.panel_action(Action::Quit);
+    assert!(app.running, "it would end with hdir");
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(shot.contains("node"), "{shot}");
+    app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+    until(&mut app, |a| !a.running);
+    assert_eq!(seen.ended.load(Ordering::SeqCst), 1);
+}
+
+/// It keeps nobody from typing: the prompt is free.
+#[test]
+fn what_is_in_the_background_does_not_keep_names_out_of_the_line() {
+    let (_tmp, mut app, seen, _) = app_of(120, 30);
+    open(&mut app);
+    *seen.jobs.lock().unwrap() = jobs(&[("node", false)]);
+    app.panels[0].selected = ["a.txt"].iter().map(|&n| n.into()).collect();
+    keys(&mut app, "\\n");
+    assert!(seen.take_sent().contains("a.txt"));
+}
+
+/// HDIR-558: how to close it is on the screen wherever it stands.
+#[test]
+fn how_to_close_it_is_on_the_screen() {
+    let foot = |app: &mut App, w, h| {
+        let shot = draw_text(app, w, h);
+        let has = |l: &&str| l.contains("\\ Tab");
+        shot.lines()
+            .find(has)
+            .unwrap_or_else(|| panic!("{shot}"))
+            .to_string()
+    };
+    // beside the files, in half of the narrowest screen with two panels too
+    for (w, h) in [(120, 30), (80, 24)] {
+        let (_tmp, mut app, _, _) = app_of(w, h);
+        open(&mut app);
+        let line = foot(&mut app, w, h);
+        assert!(line.contains("\\ q 닫기") && !line.contains('…'), "{line}");
+        keys(&mut app, "\\f");
+        let line = foot(&mut app, w, h);
+        assert!(
+            line.contains("\\ q 닫기") && line.contains("되돌리기"),
+            "{line}"
+        );
+    }
+    let (_tmp, mut app, _, _) = app_of(60, 20);
+    open(&mut app);
+    let line = foot(&mut app, 60, 20);
+    assert!(
+        line.contains("\\ q 닫기") && line.contains("숨기기"),
+        "{line}"
+    );
+    // in English as well
+    with_lang(Lang::En, || {
+        let (_tmp, mut app, _, _) = app_of(80, 24);
+        open(&mut app);
+        let line = foot(&mut app, 80, 24);
+        assert!(line.contains("\\ q close") && !line.contains('…'), "{line}");
+    });
+    // and in the menu it is called what it is called elsewhere
+    let (_tmp, mut app, _, _) = app_of(120, 30);
+    open(&mut app);
+    press(&mut app, KeyCode::Char('\\'));
+    let shot = draw_text(&mut app, 120, 30);
+    assert!(
+        shot.contains("닫기") && !shot.contains("셸 끝내기"),
+        "{shot}"
+    );
 }
 
 #[test]

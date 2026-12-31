@@ -148,6 +148,11 @@ impl App {
     fn why_not_panel(&self, action: Action) -> Option<String> {
         use Action::*;
         let (here, other) = (self.active_panel(), self.other_panel());
+        if self.takes_both(action)
+            && let Some(why) = self.why_no_other_files()
+        {
+            return Some(why);
+        }
         if let Some(why) = self.why_not_over_sftp(action) {
             return Some(why);
         }

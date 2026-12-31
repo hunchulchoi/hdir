@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use super::jobs::Job;
 use super::screen::{Screen, clamp_size};
 
 /// The most bytes waiting to be written.
@@ -127,6 +128,11 @@ pub trait Pty: Send {
     /// What stands in front. On Windows: whether something the shell started
     /// runs in its terminal.
     fn front(&self) -> Front;
+    /// What it has in the background, as far as that is known. (On Windows
+    /// [`Pty::front`] counts it.)
+    fn jobs(&self) -> Vec<Job> {
+        Vec::new()
+    }
     /// The user wants something that depends on [`Pty::front`] or
     /// [`Pty::folder`]: where that is unknown it is asked now.
     fn look(&mut self) {}
@@ -631,6 +637,14 @@ impl Pty for LocalPty {
         } else {
             Front::Shell
         }
+    }
+
+    #[cfg(unix)]
+    fn jobs(&self) -> Vec<Job> {
+        // the number of a shell that is gone may be somebody else's
+        let there = lock(&self.shell).poll().is_none();
+        let pid = self.pid.filter(|_| there);
+        pid.map_or_else(Vec::new, |pid| super::jobs::behind(pid, self.foreground()))
     }
 
     fn folder(&self) -> Option<PathBuf> {
@@ -1476,6 +1490,29 @@ mod tests {
             until("busy", || sh.pty.front() == Front::Program);
             type_in(&mut sh.pty, "\x03");
             until("not busy", || sh.pty.front() == Front::Shell);
+        }
+
+        /// (Another file tries the same on a server.)
+        #[test]
+        fn what_is_in_the_background_is_seen_and_what_is_over_is_not() {
+            let mut sh = start(&["-i"]);
+            see(&sh.pty, "$ ");
+            assert_eq!(sh.pty.jobs(), []);
+            type_in(&mut sh.pty, "sleep 30.12 | cat &\r");
+            let job = |stopped| Job {
+                name: "sleep".into(),
+                stopped,
+            };
+            until("the job", || sh.pty.jobs() == [job(false)]);
+            assert!(sh.pty.front() == Front::Shell, "it is not in front");
+            type_in(&mut sh.pty, "kill -STOP %1\r");
+            until("it stopped", || sh.pty.jobs() == [job(true)]);
+            type_in(&mut sh.pty, "kill -KILL %1\r");
+            until("its end", || sh.pty.jobs().is_empty());
+            // what is in front is no job
+            type_in(&mut sh.pty, "sleep 30.13\r");
+            until("busy", || sh.pty.front() == Front::Program);
+            assert_eq!(sh.pty.jobs(), []);
         }
 
         #[test]

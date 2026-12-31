@@ -77,6 +77,17 @@ const BSD_PS: &str = "\
 echo '@@hdir:ps'; ps -axo 'pid=,pcpu=,rss=,user=,comm=' 2>/dev/null \
 | sort -k2,2nr -k3,3nr | head -n 500; ";
 
+const LINUX_LOAD: &str = "\
+echo '@@hdir:cpu'; awk '/^cpu /' /proc/stat 2>/dev/null; \
+echo '@@hdir:mem'; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached):/' /proc/meminfo 2>/dev/null; ";
+
+/// (all the processes as one line of `ps`)
+const BSD_LOAD: &str = "\
+echo '@@hdir:ncpu'; sysctl -n hw.ncpu 2>/dev/null; \
+echo '@@hdir:memsize'; { sysctl -n hw.memsize || sysctl -n hw.physmem; } 2>/dev/null; \
+echo '@@hdir:vmstat'; vm_stat 2>/dev/null; \
+echo '@@hdir:ps'; ps -axo 'pcpu=' 2>/dev/null | awk '{ s += $1 } END { if (NR) print 1, s + 0, 0, \"all\", \"all\" }'; ";
+
 /// `ss`, `lsof` and `sysctl` live in `/usr/sbin` or `/sbin`, which a user's
 /// PATH on RHEL-family servers often lacks.
 pub const SCRIPT_HEAD: &str =
@@ -104,10 +115,39 @@ pub fn sample_cmd(os: &RemoteOs, procs: bool) -> Vec<u8> {
         RemoteOs::Bsd => bsd,
         RemoteOs::Other(_) => format!("if [ -r /proc/stat ]; then {linux}else {bsd}fi; "),
     };
-    let script = format!("{SCRIPT_HEAD}{{ {body}}} | head -c {OUTPUT_CAP}; true");
+    as_command(&body, OUTPUT_CAP)
+}
+
+fn as_command(body: &str, cap: usize) -> Vec<u8> {
+    let script = format!("{SCRIPT_HEAD}{{ {body}}} | head -c {cap}; true");
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(script.as_bytes()));
     cmd
+}
+
+/// The processor and the memory alone, for the top line
+/// ([`crate::server_load`]): nothing that can hang (`df`) and nothing long.
+/// The answer is one of [`sample_cmd`]'s with most sections left out.
+pub fn load_cmd(os: &RemoteOs) -> Vec<u8> {
+    let body = match os {
+        RemoteOs::Linux => LINUX_LOAD.to_string(),
+        RemoteOs::Bsd => BSD_LOAD.to_string(),
+        RemoteOs::Other(_) => {
+            format!("if [ -r /proc/stat ]; then {LINUX_LOAD}else {BSD_LOAD}fi; ")
+        }
+    };
+    as_command(&body, 64 * 1024)
+}
+
+/// The use of the processor between two answers, or the one the server gave
+/// by itself. `None`: another answer is needed (the first one, or a server
+/// that was started anew counts from nothing).
+pub fn cpu_between(cur: &Raw, prev: Option<&Raw>) -> Option<f32> {
+    let Some(&now) = cur.cpu.first() else {
+        return cur.cpu_hint;
+    };
+    let was = *prev?.cpu.first()?;
+    (now.total > was.total).then(|| percent(now, was))
 }
 
 /// The lines of each section, by name.
@@ -993,6 +1033,82 @@ mod tests {
             assert!(c.find("PATH=").unwrap() < c.find("@@hdir").unwrap());
             assert!(c.contains("head -c 4194304"), "{c}");
         }
+    }
+
+    #[test]
+    fn the_top_line_asks_for_nothing_that_is_long_or_can_hang() {
+        for os in [RemoteOs::Linux, RemoteOs::Bsd, RemoteOs::Other("x".into())] {
+            let c = String::from_utf8(load_cmd(&os)).unwrap();
+            assert!(c.starts_with("sh -c '") && c.contains("PATH=/usr/sbin:/sbin"));
+            assert!(c.contains("| head -c 65536;"), "{c}");
+            for no in [
+                "df",
+                "netstat",
+                "/proc/net",
+                "sleep",
+                "comm=",
+                "swap",
+                "Swap",
+            ] {
+                assert!(!c.contains(no), "{no}: {c}");
+            }
+        }
+    }
+
+    /// What the script prints on this computer is understood.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_answer_for_the_top_line_has_a_processor_and_a_memory() {
+        let own = if cfg!(target_os = "linux") {
+            RemoteOs::Linux
+        } else {
+            RemoteOs::Bsd
+        };
+        for os in [own, RemoteOs::Other("x".into())] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(String::from_utf8(load_cmd(&os)).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success() && out.stdout.len() < 4096, "{out:?}");
+            let raw = parse_sample(&out.stdout, false).unwrap();
+            assert!(raw.mem_total > raw.mem_used && raw.mem_used > 0, "{raw:?}");
+            match cfg!(target_os = "linux") {
+                true => assert!(raw.cpu.len() == 1 && raw.cpu[0].total > 0, "{raw:?}"),
+                false => assert!(raw.cpu_hint.is_some_and(|c| c <= 100.0), "{raw:?}"),
+            }
+        }
+    }
+
+    /// Without `ps` the use is not known, which is not the same as none.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_without_ps_does_not_say_that_nothing_is_used() {
+        let script = script_of(&String::from_utf8(load_cmd(&RemoteOs::Bsd)).unwrap());
+        for (ps, some) in [
+            ("ps() { echo 150.0; echo 50.0; }", true),
+            ("ps() { :; }", false),
+        ] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("sysctl() {{ echo 4; }}; {ps}; {script}")])
+                .output()
+                .unwrap();
+            let raw = parse_sample(&out.stdout, false).unwrap();
+            assert_eq!(raw.cpu_hint, some.then_some(50.0), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn the_use_of_a_processor_needs_two_answers_that_go_on() {
+        let at = |busy, total| raw_cpu(vec![times(busy, total)]);
+        assert_eq!(cpu_between(&at(10, 100), None), None);
+        assert_eq!(cpu_between(&at(20, 140), Some(&at(10, 100))), Some(25.0));
+        assert_eq!(cpu_between(&at(20, 100), Some(&at(10, 100))), None);
+        assert_eq!(cpu_between(&at(1, 10), Some(&at(10, 100))), None);
+        assert_eq!(cpu_between(&at(1, 10), Some(&raw_cpu(Vec::new()))), None);
+        let mut told = raw_cpu(Vec::new());
+        told.cpu_hint = Some(7.0);
+        assert_eq!(cpu_between(&told, None), Some(7.0));
     }
 
     #[test]
