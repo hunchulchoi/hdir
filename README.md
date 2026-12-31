@@ -1804,7 +1804,7 @@ git_status = true
 show_host = true
 # 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔). 서버는 늘 숫자만, 1분에 한 번
 show_load = "spinner"
-# 이만큼(분) 키나 마우스 입력이 없으면 그 점과 재는 일이 쉬고 네트워크 폴더도 드물게 살핌: 5(기본), 0(쉬지 않음)
+# 이만큼(분) 키나 마우스 입력이 없으면 그 점과 재는 일이 쉬고(숫자는 --%) 네트워크 폴더도 드물게 살핌: 5(기본), 0(쉬지 않음)
 idle_rest_minutes = 5
 # 이름과 사용량 칸의 글자색과 바탕색(기본: 테마의 색). 컴퓨터마다 다르게 두면 알아보기 쉬움
 # host_fg = "white"
@@ -2005,7 +2005,7 @@ When the check for a new version reaches nobody twice in a row (failures within 
 - **서버의 값**은 이미 열린 SSH 연결로 1분에 한 번만 묻습니다. Linux의 CPU는 앞의 답과 그 사이의 평균이라 처음에는 `--%`이고 3초쯤 뒤에 한 번 더 물어 채웁니다(macOS는 `ps`가 알려 주는 값이라 첫 답에 바로 나옵니다). 지금 재는 값으로 보이지 않게 도는 점 없이 숫자만 나옵니다. 그 서버의 패널이 활성이고 이 칸이 화면에 있을 때만 묻고, 입력이 없어 쉬는 동안에는 묻지 않습니다. 서버에는 `/proc/stat`과 `/proc/meminfo`(macOS는 `sysctl`, `vm_stat`, `ps`)를 읽는 짧은 명령 하나가 돌고 바로 끝납니다. 답이 없거나 연결이 끊기면 다시 `--%`가 됩니다. SFTP만 되는 서버, Windows 서버, 값을 알려 주지 않는 서버, 그리고 연결을 나눠 쓰지 못하는 Windows의 hdir(물을 때마다 새로 로그인하게 됨)에서는 칸이 나오지 않습니다. 자주 바뀌는 값은 시스템 모니터(Alt+M)로 보세요.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
 - 이 컴퓨터의 값은 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
-- 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않습니다. 숫자는 마지막 값이 남습니다. 다음 입력에 바로 다시 돌고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에 나옵니다. [네트워크 폴더](#설정)도 그동안 10분에 한 번만 살핍니다. 작업, 로그 따라가기, 모니터, 셸, 로컬 폴더 감시는 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
+- 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않으며, 옛 숫자가 남지 않게 `--%`로 보입니다(서버의 칸도 같음). 다음 입력에 바로 다시 재고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에(서버는 3초쯤 뒤에) 나옵니다. [네트워크 폴더](#설정)도 그동안 10분에 한 번만 살핍니다. 작업, 로그 따라가기, 모니터, 셸, 로컬 폴더 감시는 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
 - 점은 점자 문자입니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요. 0.1.32의 고양이 대신 나오며, 설정에 적어 둔 `"cat"`은 `"spinner"`와 같습니다.
 
 ### Processor and memory in the top row
@@ -2018,7 +2018,7 @@ Dots that turn and the use of processor and memory stand beside the computer's n
 - **A server** is asked once a minute only, over the SSH connection that is already open. On Linux the use of its processor is the average since the answer before, so it is `--%` at first and filled by a second question about 3 seconds later (on macOS `ps` tells it, with the first answer). The numbers stand without the turning dots, which would look as if they were measured now. It is asked only while its panel is the active one and the cell is on the screen, and not while hdir rests for want of input. A short command reads `/proc/stat` and `/proc/meminfo` there (macOS: `sysctl`, `vm_stat` and `ps`) and ends at once. Without an answer, or with the connection lost, it is `--%` again. The cell is left out for a server with SFTP only, a Windows server, one that does not tell, and in hdir on Windows, where ssh shares no connection and every question would be a login. For numbers that follow closely, use the system monitor (Alt+M).
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
 - This computer is measured every two seconds, and only while it is on the screen.
-- After 5 minutes without a key or the mouse the dots stop and nothing is measured; the last numbers stay. The next input starts both again at once and does its usual work; new numbers follow after about a second. Network folders are looked at only every 10 minutes meanwhile. Jobs, a followed log, the monitor, the shell and the watch on local folders go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).
+- After 5 minutes without a key or the mouse the dots stop, nothing is measured and the cell shows `--%`, so that no old number stays (a server's cell too). The next input starts it again at once and does its usual work; new numbers follow after about a second (a server's after about three). Network folders are looked at only every 10 minutes meanwhile. Jobs, a followed log, the monitor, the shell and the watch on local folders go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).
 - `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of this computer's name and these numbers. `[ui] host_remote` sets the background of a server's name: `"same"` (as this computer's), one colour, or a table `[ui.host_remote]` with `linux`, `windows`, `macos`, `bsd` and `other`; the text is black or white, whichever is easier to read.
 
 ## SSH 원격 패널
