@@ -229,12 +229,14 @@ impl App {
         let all = code == 0;
         self.disk_changed();
         self.look_for_gone_favorites(&targets);
+        let record = self.journal_sudo_deleted(&targets);
         if !matches!(self.undo.last(), Some(UndoOp::PermanentDelete { .. })) {
             // not known from outside when some stayed: no number then
-            self.undo.push(UndoOp::PermanentDelete {
+            let op = UndoOp::PermanentDelete {
                 count: if all { items } else { 0 },
                 partial: 0,
-            });
+            };
+            self.undo.push_with_id(op, record);
         }
         true
     }

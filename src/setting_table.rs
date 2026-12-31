@@ -667,6 +667,31 @@ pub const GROUPS: &[Group] = &[
                 now: |s| Bool(s.failure_log),
             },
             Row {
+                key: Key::top("journal"),
+                name: ("작업 저널", "Journal"),
+                about: (
+                    "파일 작업을 설정 폴더의 log에 기록",
+                    "Records file operations in the config folder",
+                ),
+                kind: Kind::Choice(ON_OFF),
+                when: When::Now,
+                now: |s| Bool(s.journal),
+            },
+            Row {
+                key: Key::top("journal_keep_days"),
+                name: ("저널 보관(일)", "Days the journal keeps"),
+                about: (
+                    "이보다 오래된 작업 기록은 지움",
+                    "Records older than this are thrown away",
+                ),
+                kind: Kind::Number {
+                    min: 1,
+                    max: crate::config::MAX_JOURNAL_DAYS as i64,
+                },
+                when: When::Now,
+                now: |s| number(u64::from(s.journal_keep_days)),
+            },
+            Row {
                 key: Key::of("dir_jump", "history"),
                 name: ("간 폴더 기억", "Remember folders"),
                 about: (

@@ -61,7 +61,7 @@ hdir은 서버 운영까지 한 화면에 넣는 쪽을 택했습니다.
 - [설치](#설치) ([업데이트](#업데이트) · [설치 스크립트](#설치-스크립트))
 - [셸 통합](#셸-통합) ([명령줄 완성](#명령줄-완성-tab) · [패널에서 셸 쓰기](#패널에서-셸-쓰기))
 - [기본 키 (`mdir` 프리셋)](#기본-키-mdir-프리셋) ([키 목록 보기](#키-목록-보기-alt--ctrl-누르고-있기) · [리더 키 (`\`)](#리더-키-))
-- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록))
+- [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정) ([Docker](#docker-컨테이너-창) · [systemd](#systemd-서비스-창) · [패키지](#패키지-창) · [예약 작업](#예약-작업-crontab-창) · [Git](#git-창) · [실패 기록](#실패-기록) · [작업 저널](#작업-저널))
 - [플러그인 (시험판)](#플러그인-시험판)
 - [설정](#설정) ([언어](#언어) · [테마](#테마))
 - [SSH 원격 패널](#ssh-원격-패널)
@@ -427,6 +427,7 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | Ctrl+Insert / Alt+C | 경로 복사 (선택 항목, 없으면 커서 항목, 클립보드) | | |
 | Shift+F8 / Shift+Delete | 영구 삭제 (휴지통 안 거침, 되돌릴 수 없음) | | |
 | `\ x j` | 다운로드 정리 (명령 팔레트에도; "이 폴더 정리"는 팔레트; 기본 키 없음) | | |
+| `\ x J` | 작업 저널: 한 일 기록 (F9 메뉴, 명령 팔레트에도; 기본 키 없음) | | |
 
 (In English: in the file panel, `Home` and `End` — and `g` / `G` in the `vim` preset — step through three stops when both folders and files are shown: top ↔ first file ↔ last entry. When only folders, only files, or a single file is shown, one press goes straight to the end.)
 
@@ -491,7 +492,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `W` | [다시 시작](#hdir-다시-시작) | | |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, 대문자 `N` `S` `D` `E`는 반대로, `r` 뒤집기, `x` 기본으로 | `V` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `z` ▸ 보기 | `q` 빠른 보기, `f` 미리보기 전체 화면, `t` 정보 열, `p` 패널 수(한 개/두 개), `c` 열 전환, `h` 숨김 파일, `r` 패널 새로 고침, `m` 모드, `s` 마우스(터미널), `b` 파일 메뉴, `o` 설정, `e` 설정 파일 편집, `?` 설명서(README) | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `d` 드라이브·서버, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
-| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `J` 작업 저널, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `P` 압축 풀기, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `a` 패키지, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `R` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결, `x` 서버에서 나오기 |
 
 **0.1.42부터 `mdir`와 `vim` 프리셋의 패널 메뉴가 같습니다.** 다른 화면의 메뉴와 숫자는 그대로이고, 메뉴 밖의 패널 키는 프리셋마다 그대로입니다. `vim` 프리셋에서는 `y m d r a e v T u ? :`가 리더 키 없이 눌러도 같은 동작입니다(`\ y` = `y`). 예전 `mdir` 메뉴에 익숙하다면:
 
@@ -523,6 +524,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 패키지 창 | `0` 닫기 | `l` 자세히, `/` 거르기, `s` 정렬, `m` 다음 관리자, `r` 다시 읽기, `a` 의존성, `A` 취약점 검사, `y` 이름 복사, `u` 업그레이드, `U` 전부 업그레이드, `d` 삭제, `R` 색인·새 버전, `i` 검색, `I` 설치, `x` 닫기 |
 | 동반 도구 창 | `5` 새로고침, `0` 닫기 | `e` 실행/설치, `i` 설치, `r` 새로고침, `x` 닫기 |
 | 플러그인 창 | `0` 닫기 | `e` 열기(Enter와 같음), `a` 동작 목록, `/` 거르기, `<` `>` 앞/다음 열로 정렬, `=` 거꾸로 정렬, `y` 복사, `o` 패널에서 보기, `r` 새로고침, `h` 실패 기록, `x` 닫기 |
+| 작업 저널 창 (F키 메뉴 없음) | | Enter 보기, `o` 있는 곳으로, `/` 거르기, `t` 오늘/이번 주/전부, `y`/`Y` 복사, `d` 기록 지우기, `c` 전부 지우기, `r` 다시 읽기, `f` 전체 화면, `q`/Esc 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `n` clone, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
 | 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 닫기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
@@ -579,7 +581,7 @@ z = "f4"                  # Docker·서비스 창의 F키는 "f2"…"f8"로 적�
 
 Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view, the viewer, the search results, the cleanup view, the Docker, services, scheduled jobs and Git panes, the favorites, the aliases and the drives and servers list (while nothing is typed there: `a` add, `e` edit, `d` delete, `o` open in editor), and shows the keys as a table in the middle of the screen (a compact list at the bottom where the screen is too small for it). At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `!` open a shell here, `Q` quit without changing the shell's folder, `W` [restart hdir](#restart-hdir) (the trash view too); `g d` is the drives and servers of the active panel (typing narrows that list); `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. Arrows and Enter work too: nothing is highlighted at first (Enter then does nothing), the first arrow takes the top left entry, Left/Right move along a row, Up/Down go to the closest entry of the row above or below and stop at the ends, Home/End jump to the first and last one. Enter runs the highlighted command or opens a `▸` group (so does Right where nothing is further right), a group opened that way starts on its first entry, and going back returns to the group you left; a group opened by its letter has nothing highlighted, and there Left goes back. A held Enter does not reach what it ran or opened, so Enter within 0.7 seconds of opening a group is ignored (any other key ends that). A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); in a submenu Esc, Backspace and Left (where there is nothing to the left of the highlight) go back a level; at the top level Esc and Backspace close it, Left never does, and `\` closes it from any level; an unknown key closes it and says so. `\` is plain text wherever you type (in the Docker, services and monitor windows only while the filter is being typed: press `/` first to start a filter with it), and in the directory tree it keeps meaning Home. In the other screens the digits are their F keys too: search results `3` view, `4` edit (letters `o` folder, `r` regex, `c` case, `q` quick view); cleanup `1` help, `8` to the trash (`u` undo); Docker `2` start, `3` details, `4` stop, `5` restart, `6` shell, `8` remove (`u s R e d i`, `l` logs, `o` its folder); services `2 4 5`, `6` system/user; Git `2` stage/unstage, `4` edit, `5` reload, `7` stage all, `0` close (`t`, `a` the same, `c` commit, `m` push, `g h b s` the lists, `o` show in panel, `/` filter); favorites and aliases `2` rename or edit, `8` delete (`u` / `n` move). Screens without a menu have plain keys: `!` (F8) in the disk usage and monitor windows, Shift+Tab for F3 in the file jump and for Ctrl+G in the tree search, Tab then `8` for F8 in the folder jump, and Tab to the two boxes plus Space for F5/F6 in batch rename. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`, `leader_search`, `leader_cleanup`, `leader_docker`, `leader_services`, `leader_cron`, `leader_git`, `leader_favorites`, `leader_aliases`, `leader_locations`; a pane's F key is written `"f4"`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
-**Since 0.1.42 the `mdir` and `vim` presets have the same panel menu.** The panel menu is: `y` copy, `m` move, `d` delete, `r` rename, `a` new folder, `e` edit, `v` view (the digits do the same), `/` find, `f` filter, `j` jump to file, `p` command palette, `:` command line, `!` shell here, `;` panel shell, `u` undo, `i` properties, `o` open with, `Y` copy path, `n` batch rename, `T` trash, `A` aliases, `?` help, `w` jobs, `D` delete for good, `U` update, `Q` quit and stay, `W` restart, and the groups `s` sort, `V` select, `z` view, `g` go, `x` tools (`x m` monitor) and `R` remote. The other screens' menus are unchanged, and so are each preset's keys outside the menu; with `preset = "vim"`, `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). If you know the old `mdir` menu:
+**Since 0.1.42 the `mdir` and `vim` presets have the same panel menu.** The panel menu is: `y` copy, `m` move, `d` delete, `r` rename, `a` new folder, `e` edit, `v` view (the digits do the same), `/` find, `f` filter, `j` jump to file, `p` command palette, `:` command line, `!` shell here, `;` panel shell, `u` undo, `i` properties, `o` open with, `Y` copy path, `n` batch rename, `T` trash, `A` aliases, `?` help, `w` jobs, `D` delete for good, `U` update, `Q` quit and stay, `W` restart, and the groups `s` sort, `V` select, `z` view, `g` go, `x` tools (`x m` monitor, `x J` journal) and `R` remote. The other screens' menus are unchanged, and so are each preset's keys outside the menu; with `preset = "vim"`, `y m d r a e v T u ? :` also work without the leader key (`\ y` is `y`). If you know the old `mdir` menu:
 
 | Action | up to 0.1.41 (`mdir`) | Now |
 |---|---|---|
@@ -1007,9 +1009,9 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
-### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록·설정)
+### 도구 창 (Git·예약 작업·Docker·서비스·패키지·디스크 사용량·실패 기록·작업 저널·설정)
 
-여덟 창은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
+이 창들은 시스템 모니터(Alt+M)처럼 반대편(활성이 아닌) 패널 자리에 열립니다. 옆의 파일 패널을 그대로 쓸 수 있습니다. 반대편 자리에는 하나만 서므로, 다른 도구 창·로그 따라가기·셸 패널을 열면 바뀝니다. Docker·서비스의 로그는 그 창 안에 열립니다.
 
 - **파일과 오가기**: 열면 창이 키를 받습니다. Tab이나 파일 쪽을 향한 ←/→가 파일 패널로, 파일 패널의 Tab이나 창 쪽을 향한 ←/→가 다시 창으로 옮깁니다(로그 안에서 ←/→는 옆으로 넘기기라 Tab만). 키가 파일에 있으면 창의 테두리가 흐려지고 아래 줄에 돌아가는 키가 나옵니다. 파일 패널에서 `q`는 창을 먼저 닫습니다.
 - **여는 키를 다시 누르면**: 창에서는 닫고, 파일 패널에서는 그 창으로 갑니다. 파일 패널이 그동안 다른 서버로, 또는 (Git·디스크 사용량은) 창이 보여 주는 폴더 밖으로 옮겨 갔으면 지금 있는 곳의 것으로 새로 엽니다.
@@ -1017,27 +1019,27 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 - **크기**: `f` 키 하나로 반쪽과 전체 화면을 바꾸며(F3, `+`, `\` 메뉴에는 크기 항목이 없음), 창마다 hdir가 떠 있는 동안 기억합니다(저장하지 않음). 80칸보다 좁거나 20줄보다 낮으면 모두 전체 화면이고 `f`는 아무것도 바꾸지 않습니다. 한 패널만 쓸 때(`\ z p`)는 그 위의 가운데 창(화면의 90%, 최대 160×48칸)입니다. 전체 화면과 가운데 창은 닫을 때까지 모든 키를 받습니다.
 - **공통 키**: 모든 도구 창, 시스템 모니터, 로그 따라가기에서 같은 글자는 같은 일을 합니다. `f` 전체 화면, `q` 닫기, `Esc` 한 단계 뒤로, `?`·F1 도움말, `r` 새로고침, `/` 거르기(로그에서는 찾기, 줄 거르기는 `&`), `d`(F8·Delete) 삭제·종료(늘 묻습니다), `t`·Space 켜고 끄기(시작/중지), `R` 재시작, `o` 패널에서 보기, `y` 복사, `< > =` 정렬, `[` `]` 탭. 전체 표는 [docs/keys.md](docs/keys.md)에 있습니다.
-- **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트·연결·네트워크, Git 목록, 실패 기록은 `/`로만 거르기를 시작합니다. 모니터, Docker, 서비스에서는 쓰지 않는 글자를 누르면 상태줄에 알립니다.
+- **거르기**: Docker, 서비스, 패키지, 모니터의 프로세스·포트·연결·네트워크, Git 목록, 실패 기록, 작업 저널은 `/`로만 거르기를 시작합니다. 모니터, Docker, 서비스에서는 쓰지 않는 글자를 누르면 상태줄에 알립니다.
 - **Esc 안내**: 창 안으로 들어간 화면(로그, diff, Git의 목록, 디스크 사용량의 하위 폴더)에서는 아래 줄에 `Esc 위로`, 맨 위에서는 `Esc 닫기`가 나옵니다.
 - **터미널을 쓰는 일**: 도구 창에서 필터·입력 칸을 치거나 확인 질문에 답하는 동안에는 편집기·실행·sudoedit·ssh 로그인이 터미널을 가져가지 않고, 끝난 뒤에 실행합니다. (커밋 폼에서 직접 부른 편집기는 바로 뜹니다.)
-- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, 컨테이너 자세히, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록 한 건의 내용, 패키지의 자세히)에서 나오고, 전체 화면이면 반대편 패널 자리로 돌아가고, 그다음 창을 닫습니다(`q`는 바로 닫음). 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
+- **Esc**: 필터가 있으면 지우고, 없으면 안으로 들어간 화면(Docker·서비스의 로그, 컨테이너 자세히, Git의 목록, 디스크 사용량의 하위 폴더, 실패 기록·작업 저널 한 건의 내용, 패키지의 자세히)에서 나오고, 전체 화면이면 반대편 패널 자리로 돌아가고, 그다음 창을 닫습니다(`q`는 바로 닫음). 예약 작업의 입력 창은 Esc가 입력 창만 닫습니다.
 - **작업 목록**: 도구 창에서도 `\ w`와 Alt+J가 작업 목록(숨긴 작업 창이 있으면 그 창)을 도구 창 위에 엽니다. 닫으면 도구 창으로 돌아옵니다. 필터를 입력하는 동안에는 Alt+J만 되고, 예약 작업의 입력 창에서는 둘 다 안 됩니다.
 - **질문·작업 창**: 덮어쓰기 질문과 작업 창은 도구 창 위에 뜹니다. 필터나 입력 칸에 글자를 치는 동안에는 뜨지 않습니다. 질문이 쓰지 않는 키는 아래 창으로 넘어가지 않습니다.
 
 ### Tool windows
 
-Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log, settings) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
+Tool windows (Git, scheduled jobs, Docker, services, packages, disk usage, failure log, journal, settings) open in the place of the other (inactive) panel, as the system monitor (Alt+M) does, and the files beside them stay in use. One thing has that place: opening another tool window, a followed log or the panel shell replaces it. The Docker and services logs open inside their window.
 
 - **Between the window and the files**: a window has the keys when it opens. Tab, or the arrow towards the files, goes to the file panel; there Tab, or the arrow towards the window, goes back (inside a log the arrows scroll sideways, so only Tab). While the files have the keys the frame of the window is dim and its bottom line names the way back. `q` on the files closes the window first.
 - **The key that opens it**, pressed again, closes it from the window and goes to it from the files. If the files have gone to another server meanwhile, or (Git, disk usage) out of the folder the window shows, it opens anew for where they are.
 - **`o`** (Git, disk usage) shows the file in the panel beside it, with the keys; the window stays (one that covers the panels, in full screen or centred, closes). When a copy, move or delete done beside them ends, Git and disk usage read again.
 
 - **Common keys**: a letter does the same in every tool window, the system monitor and a followed log. `f` full screen, `q` close, `Esc` one step back, `?` or F1 help, `r` refresh, `/` filter (in a log: search; `&` filters its lines), `d` (F8, Delete) delete or end (it always asks), `t` or Space on and off (start/stop), `R` restart, `o` show in the panel, `y` copy, `< > =` sort, `[` `]` tabs. The whole table is in [docs/keys.md](docs/keys.md) (Korean).
-- **Filtering** starts with `/`, and only with it, in Docker, services, packages, the monitor's processes, ports, connections and network, the Git lists and the failure log. In the monitor, Docker and services a letter without a use says so on the status line.
+- **Filtering** starts with `/`, and only with it, in Docker, services, packages, the monitor's processes, ports, connections and network, the Git lists, the failure log and the journal. In the monitor, Docker and services a letter without a use says so on the status line.
 - **Esc hint**: in a view inside a window (logs, a diff, a Git list, a folder gone into in disk usage) the bottom line says `Esc up`; at the top it says `Esc close`.
 - **The terminal**: while you type a filter or in an input field, or answer a confirm question in a tool window, no editor, program, sudoedit or ssh login takes the terminal; it runs afterwards. (The editor the commit form itself asks for starts at once.)
 - **Size**: `f`, and no other key, switches between half and full screen (F3, `+` and the `\` menu have no part in it), and each window remembers it while hdir runs (not saved). Under 80 columns or 20 rows all are full screen and `f` changes nothing. With one panel shown (`\ z p`) it is a centred window over that (90% of the screen, at most 160×48). Full screen and the centred window take every key until closed.
-- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, the details of a container, a Git list, a folder gone into in disk usage, one entry of the failure log, the details of a package); else goes from full screen back beside the files; else closes the window (`q` closes it at once). In the scheduled job form, Esc closes the form.
+- **Esc**: clears the filter; else leaves the inner view (Docker or services logs, the details of a container, a Git list, a folder gone into in disk usage, one entry of the failure log or the journal, the details of a package); else goes from full screen back beside the files; else closes the window (`q` closes it at once). In the scheduled job form, Esc closes the form.
 - **Jobs**: `\ w` and Alt+J open the job list (or a hidden job window) over a tool window, and closing it returns there. While a filter is typed only Alt+J does; in the scheduled job form neither does.
 - **Questions and the job window** open over a tool window, but not while you type a filter or in an input field. A key the question has no use for does not reach the window under it.
 
@@ -1404,7 +1406,7 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 실패 창에 뜨는 것은 이 컴퓨터의 파일 하나에도 남습니다. 어디에도 보내지 않습니다.
 
-**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록설정)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
+**실패 기록 창**(리더 키 `\ x h`, F9 메뉴, 명령 팔레트 `실패 기록`, `[keys.bind]`의 `failure_log`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 시각(기록한 곳의 현지 시각)·작업·이유 첫 줄을 보여 줍니다.
 
 | 키 | 하는 일 |
 |---|---|
@@ -1459,6 +1461,52 @@ With the log switched off the window says how to switch it on, and old entries s
 - What only the terminal is told while quitting (a file job, a permission or owner change, an unfinished upload and the like) is kept too. Failures that show in the status line only are not.
 - Under `sudo hdir`, nothing is written when the config folder (or a folder above it) belongs to another user, or is writable by group or others without the sticky bit.
 - Off: `failure_log = false` in `config.toml` (default `true`). What is there stays. A wrong line elsewhere in `config.toml` does not turn it off; nothing is written while the file cannot be read or parsed at all, since what you asked for is unknown.
+
+### 작업 저널
+
+hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴더와 파일)을 기록합니다. 작업 하나가 끝날 때마다 이 컴퓨터의 파일에 한 줄이 남습니다. 어디에도 보내지 않습니다.
+
+**작업 저널 창**(리더 키 `\ x J`(대문자), F9 메뉴, 명령 팔레트 `작업 저널`, `[keys.bind]`의 `journal`로 키를 정할 수 있고 기본 키 없음)은 [도구 창](#도구-창-git예약-작업docker서비스패키지디스크-사용량실패-기록작업-저널설정)입니다. 최신 것부터 날짜(오늘, 어제, 그 앞은 날짜)별로, 시각·작업·개수·어디에서 어디로·상태를 보여 주고, 위에는 오늘과 이번 주(월요일부터)의 건수가 나옵니다. 상태는 말로 적습니다: 영구 삭제는 `영구 삭제`, 일부가 실패하면 `일부 실패`.
+
+| 키 | 하는 일 |
+|---|---|
+| Enter | 그 건의 내용: 항목마다 됨/실패(이유). ↑↓로 항목 선택, Esc로 목록 |
+| `o` | 그 항목이 지금 있는 폴더로 활성 패널 이동. 복사·이동은 대상, 이름 변경은 그 폴더, 휴지통은 휴지통 보기(없는 OS는 알림). 서버의 것은 그 서버를 연 패널이 있을 때 그 패널에서 열고, 없으면 그 서버에 있다고 알립니다. 없어졌으면 그렇게 알립니다. 영구 삭제는 갈 곳이 없다고 알립니다 |
+| `/` | 거르기 (이름, 폴더, 서버, 작업) |
+| `t` | 오늘 / 이번 주 / 전부 |
+| `y` / `Y` | 커서의 한 줄 / 보이는 줄 전부를 클립보드에 복사 (내용 화면의 `y`는 그 건 전체) |
+| `d`, Delete, F8 | 기록 한 건 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
+| `c` | 모든 기록 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
+| `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
+
+- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 나머지는 개수만 셉니다.
+- **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 권한·소유자 변경, 휴지통 안의 복원·영구 삭제, 되돌리기(Ctrl+Z). 항목이 전부 실패한 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 실패하면 양쪽에 남습니다. 서버의 삭제가 실패하면(취소는 제외) 무엇이 지워졌는지 알 수 없어 저널에는 적지 않습니다.
+- **위치**: 설정 폴더의 `log/journal.jsonl`, 한 줄에 JSON 객체 하나. 파일은 사용자만 읽을 수 있고(macOS·Linux: 파일 0600, `log` 폴더 0700) 심볼릭 링크는 따라가지 않습니다. `sudo hdir`로 실행했고 설정 폴더(또는 그 위)가 다른 사용자의 것이거나 남이 쓸 수 있으면 적지 않습니다. 쓰지 못해도 작업은 막거나 실패시키지 않습니다. 여러 hdir을 함께 켜도 같은 파일에 적습니다.
+- **한도**: 30일(`journal_keep_days`, 1~3650), 최대 5000건 또는 8MB. 넘으면 오래된 것부터 지웁니다.
+- **끄기**: `config.toml`에 `journal = false`(기본 `true`). 이미 적은 것은 지우지 않고 창에서 계속 볼 수 있습니다.
+
+### Journal
+
+hdir keeps a record of what you do: each file operation done in hdir adds one line to a file on this computer when it ends. It is never sent anywhere.
+
+**The journal window** (leader `\ x J` with a capital J, the F9 menu, the command palette `Journal`; bind `journal` under `[keys.bind]`, no default key) is one of the [tool windows](#tool-windows). It lists the newest first under its day (today, yesterday, then dates): time, operation, item count, from → to and a state in words (`cannot undo` for a permanent delete, `partly failed`). The top line counts today's and this week's (from Monday).
+
+| Key | Does |
+|---|---|
+| Enter | The record's items, each ok or failed with why; Up/Down choose an item; Esc goes back |
+| `o` | Moves the active panel to the folder where the item is now: the destination of a copy or move, the folder of a rename, the trash view for the trash (said where there is none). A server's item opens in a panel connected to that server, else it says where it is. Says when it is gone, and that a permanent delete leads nowhere |
+| `/` | Filter (names, folders, server, operation) |
+| `t` | Today / this week / all |
+| `y` / `Y` | Copy the line under the cursor / all visible lines (`y` inside copies the whole record) |
+| `d`, Delete, F8 | Remove one record (red question, Cancel is the default). No file is touched |
+| `c` | Clear all records (red question). No file is touched |
+| `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
+
+- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), the server's name and both folders, and the hdir version. Past 1000 items the rest are counted.
+- **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; permission and owner changes; restoring and deleting inside the trash view; undo (Ctrl+Z). An operation where every item failed is in the failure log only; a partial one is in both. A failed delete on a server (not a cancelled one) is not recorded, since what went is not known.
+- **Place**: `log/journal.jsonl` in the config folder, one JSON object a line, readable by you alone (macOS, Linux: file 0600, folder 0700); links are not followed, and under `sudo hdir` nothing is written in a folder owned or writable by someone else. A failed write never blocks or fails the operation. Several hdir at once write to the same file.
+- **Limits**: 30 days (`journal_keep_days`, 1 to 3650), at most 5000 records or 8 MB; the oldest go first.
+- **Off**: `journal = false` in `config.toml` (default `true`). What is there stays and can still be read in the window.
 
 ### `.env` 값 가리기
 
@@ -1661,6 +1709,8 @@ hdir plugin update --from signed.zip
 
 `confirm_quit`는 종료 전에 확인을 물을지 정합니다. `true`(기본)이면 묻고 `false`이면 종료 키를 누르는 즉시 끝납니다. 작업, 무언가를 바꾸는 백그라운드 작업, 압축 만들기, 업로드가 진행 중이면 이 값과 관계없이 끝낼 수 없습니다(위 "작업 중 종료"). `true`·`false`가 아닌 값은 경고하고 기본값(`true`)을 쓰며, 나머지 설정은 그대로 읽습니다. 설정을 다시 읽으면 바로 적용됩니다. 자세한 동작은 위 "종료 확인"을 보세요.
 
+`journal`은 [작업 저널](#작업-저널)을 남길지 정합니다. `true`(기본) 또는 `false`이고, `journal_keep_days`(기본 30, 1~3650)는 보관 일수입니다. 잘못된 값은 경고하고 기본값을 씁니다. 설정을 다시 읽으면 바로 적용됩니다.
+
 `failure_log`는 실패 기록을 남길지 정합니다. `true`(기본) 또는 `false`이며, 다른 값은 경고하고 `true`를 씁니다. 자세한 것은 위 "실패 기록"을 보세요.
 
 `auto_refresh`는 패널이 보여 주는 로컬 폴더를 감시해, hdir 밖에서 파일이 생기거나 바뀌거나 지워지면 잠시(약 0.2초) 조용해진 뒤 그 패널을 다시 읽습니다. 커서·선택·빠른 필터는 그대로 유지됩니다. 기본은 `true`이고 `false`면 감시하지 않습니다(설정 다시 읽기로 켜고 끌 수 있음). 원격(SSH) 패널, 압축 파일 안, 휴지통 보기는 감시하지 않습니다. 원격 패널은 아래의 패널 새로 고침으로 다시 읽습니다. 압축 파일 안에서의 패널 새로 고침은 들어올 때 읽은 목록을 다시 보여 줄 뿐이고, 휴지통 보기에서는 쓸 수 없습니다. 대화상자·이름 바꾸기·메뉴·뷰어 같은 창이 열려 있는 동안은 닫힐 때까지 미루고, 복사·이동 같은 작업 중에는 재로딩을 1.5초에 한 번 이하로 제한합니다. Windows에서는 감시가 폴더를 붙잡아 두면 그 폴더나 상위 폴더의 이름을 바꿀 수 없으므로, 이벤트 대신 약 1초 간격(훑는 데 매번 오래 걸리는 큰 폴더는 그 시간의 30배, 최대 60초)으로 목록의 이름·종류·크기·수정 시각·속성을 비교해 바뀐 것을 찾습니다. 그래서 다른 프로그램이 쓰는 중인 파일의 크기는 닫힐 때까지 늦게 보일 수 있고, 크기와 시각이 그대로인 덮어쓰기는 알아채지 못합니다. 네트워크 폴더(Windows의 UNC 경로와 매핑된 네트워크 드라이브, Linux의 NFS·SMB/CIFS·9p(WSL2의 `/mnt/c` 등)·Ceph·AFS 마운트, macOS의 NFS·SMB·AFP·WebDAV 마운트)는 다른 컴퓨터의 변경을 알려 주는 이벤트가 없으므로 긴 간격으로 목록을 비교합니다. 기본은 5초이고, 훑는 데 매번 오래 걸리면 그 시간의 30배까지, 읽지 못하면(연결 끊김) 간격을 두 배씩 늘려 최대 120초까지 벌어집니다(훑는 데만 매번 몇 분이 걸리면 그 시간의 3배). 5분 동안 키나 마우스 입력이 없으면(`[ui] idle_rest_minutes`) 10분에 한 번만 살피고, 다음 입력에 바로 한 번 살핍니다. 읽지 못하는 동안에는 메시지를 내지도 다시 읽지도 않고, 다시 읽히게 되면 한 번 새로 고칩니다. 그래서 다른 컴퓨터에서 폴더 자체를 지운 것은 알아채지 못할 수 있습니다. 시작 간격은 `auto_refresh_network_seconds`(2~120), 끄는 것은 `auto_refresh_network = false`입니다(`auto_refresh = false`면 함께 꺼집니다). Linux·macOS의 네트워크 마운트는 끄더라도 이 컴퓨터에서 바꾼 것은 계속 감시합니다. sshfs를 비롯한 FUSE 마운트는 네트워크 폴더로 알아보지 못합니다. Linux에서 감시 개수가 `fs.inotify.max_user_watches`를 넘으면 상태줄에 한 번 알리고 그 폴더는 감시하지 않습니다.
@@ -1733,6 +1783,11 @@ offline_mode = false
 
 # 실패 기록: true(기본) 또는 false. 설정 폴더의 log/failures.jsonl에 남깁니다
 failure_log = true
+
+# 작업 저널: true(기본) 또는 false. 설정 폴더의 log/journal.jsonl에 남깁니다
+journal = true
+# 저널을 보관하는 날수: 1~3650, 기본 30
+journal_keep_days = 30
 
 # 로그의 수준·시각·주소 등을 색으로: true(기본) 또는 false
 log_colors = true
@@ -2286,7 +2341,7 @@ cargo clippy --all-targets --features gui -- -D warnings && cargo test --feature
 
 ## 개인정보
 
-hdir은 **사용자의 정보를 모으지 않습니다.** 사용 통계, 오류 보고, 광고 식별자를 비롯해 어떤 추적도 하지 않고, 파일 이름·경로·폴더 내용·키 입력·명령·서버 주소를 어디에도 보내지 않습니다. 계정도 가입도 없습니다. 실패 기록(`log/failures.jsonl`)과 설정·즐겨찾기·최근 폴더는 모두 이 컴퓨터의 설정 폴더에만 있습니다.
+hdir은 **사용자의 정보를 모으지 않습니다.** 사용 통계, 오류 보고, 광고 식별자를 비롯해 어떤 추적도 하지 않고, 파일 이름·경로·폴더 내용·키 입력·명령·서버 주소를 어디에도 보내지 않습니다. 계정도 가입도 없습니다. 실패 기록(`log/failures.jsonl`), 작업 저널(`log/journal.jsonl`)과 설정·즐겨찾기·최근 폴더는 모두 이 컴퓨터의 설정 폴더에만 있습니다. 작업 저널에는 hdir에서 한 모든 파일 작업의 경로가 들어 있으므로, 설정 폴더를 dotfiles 저장소나 동기화 폴더에 두었다면 [실패 기록](#실패-기록)처럼 `log/`는 빼 두세요.
 
 hdir이 스스로 인터넷에 묻는 일은 아래뿐이고, 모두 시스템의 `curl`로 https만 씁니다(User-Agent는 `hdir`). 식별자·버전·시스템 정보는 보내지 않습니다.
 
@@ -2297,7 +2352,7 @@ hdir이 스스로 인터넷에 묻는 일은 아래뿐이고, 모두 시스템�
 
 SSH 서버, git의 fetch·pull·push·clone, 네트워크 드라이브, Docker, 패키지 관리자처럼 사용자가 고른 곳에 연결하는 일은 그 도구와 그 곳의 설정대로 나갑니다.
 
-**Privacy.** hdir **collects nothing about you**: no usage statistics, crash reports, advertising ids or tracking of any kind, and no file names, paths, folder contents, keys, commands or server addresses are sent anywhere. There is no account. The failure log, the settings, favorites and recent folders stay in the config folder of this computer. hdir itself only asks the internet for a new version (one line, and what is new in it when there is one; `[update] check = false` turns it off) and for the signed plugin list (when the plugin window opens and once a day; `[plugins] check_updates = false`), with the system's `curl`, https only, User-Agent `hdir`, and no id, version or system information. The brew audit (OSV.dev) and the npm check of new versions show what goes where and send only after `y`. In the offline mode (`offline_mode = true`) none of this happens. Connections you make yourself (SSH servers, git fetch/pull/push, network drives, Docker, package managers) go out as those tools and places are set up.
+**Privacy.** hdir **collects nothing about you**: no usage statistics, crash reports, advertising ids or tracking of any kind, and no file names, paths, folder contents, keys, commands or server addresses are sent anywhere. There is no account. The failure log, the journal, the settings, favorites and recent folders stay in the config folder of this computer. The journal holds the paths of every file operation done in hdir, so leave `log/` out of a dotfiles repository or a sync folder, as for the failure log. hdir itself only asks the internet for a new version (one line, and what is new in it when there is one; `[update] check = false` turns it off) and for the signed plugin list (when the plugin window opens and once a day; `[plugins] check_updates = false`), with the system's `curl`, https only, User-Agent `hdir`, and no id, version or system information. The brew audit (OSV.dev) and the npm check of new versions show what goes where and send only after `y`. In the offline mode (`offline_mode = true`) none of this happens. Connections you make yourself (SSH servers, git fetch/pull/push, network drives, Docker, package managers) go out as those tools and places are set up.
 
 ## 감사의 말
 

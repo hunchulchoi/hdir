@@ -417,6 +417,10 @@ pub enum PendingAction {
     },
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
+    /// Throw away the journal as it was read.
+    JournalClear(crate::record_file::Snapshot),
+    /// Remove one record of the journal, by its id.
+    JournalRemove(String),
     /// Allow the plugin with these files to run.
     PluginRun {
         serial: u64,
@@ -2012,6 +2016,18 @@ pub struct App {
     setting_left: Vec<crate::setting_view::SettingsPane>,
     /// Workers on the failure log alive, also of closed windows.
     faillog_threads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The window of the journal (`app/journal_glue.rs`).
+    pub(crate) journal_win: Option<crate::journal_view::JournalPane>,
+    /// Workers on the journal alive, also of closed windows.
+    journal_threads: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) journal_log: crate::journal::Writer,
+    /// What the running job and the delete on a server were confirmed to do.
+    journal_job: Option<journal_glue::Plan>,
+    journal_deleting: Option<journal_glue::Plan>,
+    /// What is going to the trash, looked at before it goes.
+    journal_trashed_before: journal_glue::Trashed,
+    /// The id of the entry the running undo took off the stack.
+    undone_id: Option<String>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
     fail_box: crate::fail_box::FailBox,
     /// The Esc being handled gave up something that was waited for: no filter
@@ -2964,6 +2980,13 @@ impl App {
             setting_left: Vec::new(),
             faillog: None,
             faillog_threads: Default::default(),
+            journal_win: None,
+            journal_threads: Default::default(),
+            journal_log: Default::default(),
+            journal_job: None,
+            journal_deleting: None,
+            journal_trashed_before: Default::default(),
+            undone_id: None,
             launch_failures: Default::default(),
             failure_log: Default::default(),
             undo_refused: false,
@@ -3789,6 +3812,7 @@ mod input_glue;
 mod job_end_glue;
 mod job_list_glue;
 mod jobwin_glue;
+mod journal_glue;
 mod jump_glue;
 mod leader_glue;
 mod load_glue;

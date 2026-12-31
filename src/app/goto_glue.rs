@@ -52,6 +52,25 @@ pub(super) fn one_line(said: &str) -> String {
     crate::compare_view::sanitize(&line)
 }
 
+/// Where `name` of the folder `dir` is now; blocking.
+fn recorded_landing(dir: PathBuf, name: OsString) -> Result<Landing, String> {
+    if std::fs::symlink_metadata(dir.join(&name)).is_ok() {
+        return crate::goto::landing(crate::cmdline::Reached::Entry { dir, name });
+    }
+    if !dir.is_dir() {
+        return Err(crate::tr!(
+            "폴더가 없음: {}",
+            "The folder is gone: {}",
+            crate::platform::shown(&dir)
+        ));
+    }
+    Ok(Landing::Missing {
+        dir,
+        name,
+        err: String::new(),
+    })
+}
+
 impl App {
     pub(super) fn spot(&self, idx: usize) -> Spot {
         let p = &self.panels[idx];
@@ -486,6 +505,18 @@ impl App {
             ) => self.finish_remote_goto(panel, &session, &spot, res),
             _ => {}
         }
+    }
+
+    /// Go to the folder `dir` with the cursor on `name`, looked up on a
+    /// worker (the journal's `o`).
+    pub(super) fn go_to_recorded(&mut self, dir: PathBuf, name: OsString) {
+        let kind = BgKind::LocalGoto {
+            panel: self.active,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || {
+            BgResult::LocalGoto(recorded_landing(dir, name))
+        });
     }
 
     /// The worker found where the typed path is: go there.

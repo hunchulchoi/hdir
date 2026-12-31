@@ -241,6 +241,9 @@ impl App {
         if self.faillog_takes_keys() {
             return !self.faillog.as_ref().is_some_and(|p| p.typing());
         }
+        if self.journal_takes_keys() {
+            return !self.journal_win.as_ref().is_some_and(|p| p.typing());
+        }
         if self.setting_win_takes_keys() {
             return !self.setting_win.as_ref().is_some_and(|p| p.typing());
         }

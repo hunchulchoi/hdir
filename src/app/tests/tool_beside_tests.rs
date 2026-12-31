@@ -246,6 +246,7 @@ fn what_opens_from_the_files_takes_its_place() {
             let open = [
                 e.app.du.is_some(),
                 e.app.faillog.is_some(),
+                e.app.journal_win.is_some(),
                 e.app.setting_win.is_some(),
                 e.app.monitor.is_some(),
                 e.app.docker.is_some(),
@@ -291,7 +292,10 @@ fn what_cannot_open_leaves_it_there_and_says_why() {
 fn from_files_where_it_cannot_open_its_key_says_why() {
     each(|kind, e| {
         // these are about no panel
-        if matches!(kind, Kind::Monitor | Kind::FailureLog | Kind::Settings) {
+        if matches!(
+            kind,
+            Kind::Monitor | Kind::FailureLog | Kind::Journal | Kind::Settings
+        ) {
             return;
         }
         for alive in [false, true] {

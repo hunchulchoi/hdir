@@ -516,6 +516,7 @@ impl App {
             self.status = Some(why);
             return;
         }
+        self.journal_deleting(&session.name, &paths);
         let dir = cwd.clone();
         // only the delete over SFTP has a way to stop part-way
         let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
@@ -914,6 +915,9 @@ impl App {
             src_at,
             ..
         } = q;
+        if let Some(plan) = Self::journal_plan(id, &what) {
+            self.journal_job = Some(plan);
+        }
         let running = |handle: JobHandle| RunningJob {
             finder: finder_glue::FinderWait::new(handle.finder()),
             handle,
@@ -983,6 +987,7 @@ impl App {
                 let expect = if waited { expect } else { Vec::new() };
                 let trash = Arc::clone(&self.trash);
                 self.task_job = Some(id);
+                let look = (self.journal_on()).then(|| Arc::clone(&self.journal_trashed_before));
                 let watch = Arc::new(trash::Watch::default());
                 self.watch_finder(id, Arc::clone(&watch));
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
@@ -995,6 +1000,9 @@ impl App {
                         .filter(|p| !stopped_paths.contains(p))
                         .cloned()
                         .collect();
+                    if let Some(look) = &look {
+                        journal_glue::look_before_trash(look, &live);
+                    }
                     let mut done = trash::delete_checked(&*trash, &live, &expect, &watch);
                     for (p, why) in stopped {
                         done.results.push((p, Err(why)));

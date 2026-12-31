@@ -65,7 +65,10 @@ pub(super) const MENU_REFRESH: usize = 29;
 
 pub(super) const MENU_LEAVE: usize = 30;
 
-pub(super) const MENU_SETTINGS: usize = 31;
+pub(super) const MENU_JOURNAL: usize = 31;
+
+/// Kept last.
+pub(super) const MENU_SETTINGS: usize = 32;
 
 /// The panel action a row of the F9 menu runs; `None` for the rows that open
 /// something of the menu's own.
@@ -89,6 +92,7 @@ fn main_menu_action(row: usize) -> Option<Action> {
         MENU_DIRJUMP => Action::DirJump,
         MENU_ALIASES => Action::Aliases,
         MENU_FAILURES => Action::FailureLog,
+        MENU_JOURNAL => Action::Journal,
         MENU_PALETTE => Action::CommandPalette,
         MENU_PURGE => Action::DeletePermanent,
         MENU_PLACES => Action::Locations,
@@ -201,6 +205,7 @@ impl App {
                     t("서버에서 나오기", "Leave the server"),
                     of(Action::LeaveServer),
                 ),
+                (t("작업 저널", "Journal"), of(Action::Journal)),
                 (t("설정", "Settings"), of(Action::Settings)),
             ]
             .map(|(label, keys)| crate::leader::with_keys(label, keys)),

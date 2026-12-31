@@ -80,6 +80,7 @@ impl App {
             | self.tick_env()
             | self.tick_companion()
             | self.tick_faillog()
+            | self.tick_journal()
             | self.tick_setting_win()
             | self.tick_plugins()
             | self.tick_plugin_repo()
@@ -270,6 +271,7 @@ impl App {
                 self.look_for_gone_favorites(&done);
                 let to_ask = self.note_no_trash(&results, queued);
                 let ok = done.len();
+                let results_seen = results.clone();
                 let first = failed
                     .first()
                     .and_then(|(_, r)| r.as_ref().err())
@@ -301,8 +303,9 @@ impl App {
                 if left > 0 {
                     status += &finder.box_note;
                 }
+                let id = self.journal_trashed(&results_seen, &undo);
                 if !undo.is_empty() {
-                    self.undo.push(UndoOp::Trash { items: undo });
+                    self.undo.push_with_id(UndoOp::Trash { items: undo }, id);
                 }
                 // quitting: no box is seen, `quit_jobs` prints the lines
                 if cancelled && self.running {
@@ -377,7 +380,8 @@ impl App {
                 Some(BgResult::Mkdir(res)),
             ) => match res {
                 Ok(path) => {
-                    self.undo.push(UndoOp::Mkdir { path });
+                    let id = self.journal_made(crate::journal::Op::Mkdir, None, &path);
+                    self.undo.push_with_id(UndoOp::Mkdir { path }, id);
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -409,7 +413,9 @@ impl App {
                     self.panels[1 - panel].list_moved(&moved);
                     self.follow_favorites(moved.to_vec());
                     let [(from, to)] = moved;
-                    self.undo.push(UndoOp::Rename { from, to, marks });
+                    let id = self.journal_renamed(None, &from, &to);
+                    self.undo
+                        .push_with_id(UndoOp::Rename { from, to, marks }, id);
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -454,12 +460,17 @@ impl App {
                     let paths: Vec<_> = group.paths().collect();
                     self.panels[1 - panel].list_moved(&paths);
                     self.follow_favorites(paths);
+                    let planned: Vec<_> = group.paths().collect();
+                    let id = self.journal_batch(&group.dir, &planned, |_| true, "");
                     let crate::rename::Group { dir, pairs } = group;
-                    self.undo.push(UndoOp::BatchRename {
-                        dir: dir.clone(),
-                        pairs,
-                        marks,
-                    });
+                    self.undo.push_with_id(
+                        UndoOp::BatchRename {
+                            dir: dir.clone(),
+                            pairs,
+                            marks,
+                        },
+                        id,
+                    );
                     self.after_fs_op(
                         panel,
                         &dir,
@@ -467,7 +478,12 @@ impl App {
                         crate::tr!("이름 변경: {n}개", "Renamed: {n}"),
                     );
                 }
-                Err(e) => self.batch_rename_failed(e),
+                Err(e) => {
+                    let planned = crate::rename::Group { dir, pairs };
+                    let planned: Vec<_> = planned.paths().collect();
+                    self.journal_batch_failed(&e, &planned);
+                    self.batch_rename_failed(e)
+                }
             },
             (
                 BgKind::MultiRenameIn {
@@ -491,12 +507,16 @@ impl App {
                     // read again whatever it shows)
                     let dir = self.panels[1 - panel].cwd.clone();
                     let n = paths.len();
+                    let id = self.journal_batch(&root, &paths, |_| true, "");
                     self.follow_favorites(paths);
-                    self.undo.push(UndoOp::BatchRenameIn {
-                        root,
-                        groups,
-                        marks,
-                    });
+                    self.undo.push_with_id(
+                        UndoOp::BatchRenameIn {
+                            root,
+                            groups,
+                            marks,
+                        },
+                        id,
+                    );
                     self.after_fs_op(
                         panel,
                         &dir,
@@ -504,7 +524,11 @@ impl App {
                         crate::tr!("이름 변경: {n}개", "Renamed: {n}"),
                     );
                 }
-                Err(e) => self.batch_rename_failed(e),
+                Err(e) => {
+                    let planned: Vec<_> = groups.iter().flat_map(|g| g.paths()).collect();
+                    self.journal_batch_failed(&e, &planned);
+                    self.batch_rename_failed(e)
+                }
             },
             (
                 BgKind::RemoteMkdir {
@@ -516,7 +540,10 @@ impl App {
                 Some(BgResult::RemoteMkdir(res)),
             ) => match res {
                 Ok(path) => {
-                    self.undo.push(UndoOp::RemoteMkdir { session, path });
+                    let host = Some(session.name.as_str());
+                    let id = self.journal_made(crate::journal::Op::Mkdir, host, &path);
+                    self.undo
+                        .push_with_id(UndoOp::RemoteMkdir { session, path }, id);
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -544,10 +571,13 @@ impl App {
                 Some(BgResult::NewFile(res)),
             ) => match res {
                 Ok(path) => {
-                    self.undo.push(match session {
+                    let host = session.as_ref().map(|s| s.name.as_str());
+                    let id = self.journal_made(crate::journal::Op::NewFile, host, &path);
+                    let op = match session {
                         Some(session) => UndoOp::RemoteNewFile { session, path },
                         None => UndoOp::NewFile { path },
-                    });
+                    };
+                    self.undo.push_with_id(op, id);
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -576,7 +606,9 @@ impl App {
             ) => match res {
                 Ok(to) => {
                     let parent = from.parent().map(PathBuf::from).unwrap_or_default();
-                    self.undo.push(UndoOp::RemoteRename { session, from, to });
+                    let id = self.journal_renamed(Some(&session.name), &from, &to);
+                    self.undo
+                        .push_with_id(UndoOp::RemoteRename { session, from, to }, id);
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -604,6 +636,7 @@ impl App {
                 Some(BgResult::RemoteDelete(res)),
             ) => {
                 let cancelled = stop.is_some_and(|s| s.load(Ordering::SeqCst));
+                self.journal_deleted(res.as_ref().err().map(String::as_str), cancelled);
                 self.disk_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
@@ -905,7 +938,8 @@ impl App {
                 self.disk_changed();
                 self.older_undo_back();
                 if let Some(retry) = done.retry {
-                    self.undo.push(retry);
+                    let id = self.undone_id.take();
+                    self.undo.push_with_id(retry, id);
                 }
                 // a list names its entries by path: after a rename was undone
                 // the entry takes its old path, or it would drop out

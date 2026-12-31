@@ -73,6 +73,13 @@ fn env() -> Env {
         let entry = crate::failure_log::entry(&failure, "hdir", "2026-12-24T10:20:30+09:00".into());
         crate::failure_log::append(cfg.path(), &entry).unwrap();
     }
+    for name in ["copy y", "delete b"] {
+        use crate::journal;
+        let mut record = journal::Entry::new(journal::Op::Copy);
+        record.items.push(journal::Item::new(name, None));
+        let now = crate::clock::unix_secs(std::time::SystemTime::now());
+        journal::append(cfg.path(), &record, 30, now).unwrap();
+    }
     super::plugin_tests::allowed(
         cfg.path(),
         "p",
@@ -110,6 +117,7 @@ fn action(kind: Kind) -> Action {
         Kind::Monitor => Action::Monitor,
         Kind::DiskUsage => Action::DiskUsage,
         Kind::FailureLog => Action::FailureLog,
+        Kind::Journal => Action::Journal,
         Kind::Settings => Action::Settings,
         Kind::Plugin => Action::Plugins,
         Kind::Wiki => Action::Wiki,
@@ -126,6 +134,7 @@ fn loading(app: &App) -> bool {
         || app.git.as_ref().is_some_and(|p| p.loading())
         || app.du.as_ref().is_some_and(DuPane::running)
         || app.faillog.as_ref().is_some_and(|p| p.loading())
+        || app.journal_win.as_ref().is_some_and(|p| p.loading())
         || app.setting_win.as_ref().is_some_and(|p| p.loading())
         || app.plugin.as_ref().is_some_and(|p| p.busy())
 }
@@ -178,7 +187,7 @@ fn enter_inner(e: &mut Env, kind: Kind) -> bool {
         }
         Kind::Cron => press(&mut e.app, KeyCode::Char('a')),
         Kind::Env => press(&mut e.app, KeyCode::Char('a')),
-        Kind::FailureLog | Kind::Packages => press(&mut e.app, KeyCode::Enter),
+        Kind::FailureLog | Kind::Journal | Kind::Packages => press(&mut e.app, KeyCode::Enter),
         // the table of a plugin
         Kind::Plugin => {
             press(&mut e.app, KeyCode::Enter);
@@ -201,6 +210,7 @@ fn inside(e: &mut Env, kind: Kind) -> bool {
         Kind::Cron => e.app.cron_form.is_some(),
         Kind::Env => e.app.env_form.is_some(),
         Kind::FailureLog => e.app.faillog.as_ref().is_some_and(|p| p.inside()),
+        Kind::Journal => e.app.journal_win.as_ref().is_some_and(|p| p.inside()),
         Kind::Packages => e.app.packages.as_ref().is_some_and(|p| p.details()),
         Kind::Plugin => e.app.plugin.as_ref().is_some_and(|p| p.title().is_some()),
         Kind::Monitor | Kind::Companion | Kind::Settings | Kind::Wiki => false,
@@ -216,6 +226,7 @@ fn filter_of(app: &App, kind: Kind) -> String {
         Kind::Git => app.git.as_ref().unwrap().filter().to_string(),
         Kind::Env => app.env.as_ref().unwrap().filter.clone(),
         Kind::FailureLog => app.faillog.as_ref().unwrap().filter().to_string(),
+        Kind::Journal => app.journal_win.as_ref().unwrap().filter().to_string(),
         Kind::Settings => app.setting_win.as_ref().unwrap().filter().to_string(),
         Kind::Cron | Kind::DiskUsage | Kind::Companion | Kind::Plugin | Kind::Wiki => String::new(),
     }
@@ -857,6 +868,7 @@ fn toolwin_table_the_hint_says_slash_filters() {
                 (Kind::Monitor, MonitorTab::Processes),
                 (Kind::Monitor, MonitorTab::Ports),
                 (Kind::FailureLog, MonitorTab::Processes),
+                (Kind::Journal, MonitorTab::Processes),
                 (Kind::Settings, MonitorTab::Processes),
             ] {
                 for (w, h) in [(120, 40), (79, 30)] {
@@ -1032,10 +1044,12 @@ fn takes_the_terminal(app: &App) -> [bool; 4] {
 #[test]
 fn toolwin_terminal_work_waits_while_something_is_typed_or_asked_in_it() {
     with_lang(Lang::Ko, || {
-        let cases: [(Kind, &str, KeyCode); 16] = [
+        let cases: [(Kind, &str, KeyCode); 18] = [
             (Kind::Settings, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "filter", KeyCode::Char('/')),
             (Kind::FailureLog, "confirm", KeyCode::Char('c')),
+            (Kind::Journal, "filter", KeyCode::Char('/')),
+            (Kind::Journal, "confirm", KeyCode::Char('c')),
             (Kind::Docker, "filter", KeyCode::Char('/')),
             (Kind::Services, "filter", KeyCode::Char('/')),
             (Kind::Packages, "filter", KeyCode::Char('/')),
@@ -1258,7 +1272,7 @@ fn toolwin_a_password_is_not_asked_for_over_the_trust_screen() {
 }
 
 /// The windows with a filter, and what to type so that rows stay.
-const FILTERS: [(Kind, MonitorTab, &str); 8] = [
+const FILTERS: [(Kind, MonitorTab, &str); 9] = [
     (Kind::Docker, MonitorTab::Processes, "w"),
     (Kind::Services, MonitorTab::Processes, "s"),
     (Kind::Packages, MonitorTab::Processes, "w"),
@@ -1266,6 +1280,7 @@ const FILTERS: [(Kind, MonitorTab, &str); 8] = [
     (Kind::Monitor, MonitorTab::Ports, "1"),
     (Kind::Git, MonitorTab::Processes, "a"),
     (Kind::FailureLog, MonitorTab::Processes, "y"),
+    (Kind::Journal, MonitorTab::Processes, "y"),
     (Kind::Settings, MonitorTab::Processes, "o"),
 ];
 

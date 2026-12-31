@@ -318,8 +318,10 @@ impl App {
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut clean = true;
+        let copied = (job.view.files_total, job.view.bytes_total);
         for ev in job.handle.try_events() {
             if let JobEvent::Finished { report } = ev {
+                self.journal_job_end(id, &report, copied);
                 let (lines, ok) = quit_report(&report, kind);
                 clean &= ok;
                 for l in lines {

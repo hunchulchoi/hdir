@@ -1,4 +1,4 @@
-//! The eight tool windows: which there are, whether each was left in full
+//! The tool windows: which there are, whether each was left in full
 //! screen, and where one goes that has no place beside the files.
 
 use ratatui::buffer::Buffer;
@@ -32,13 +32,14 @@ pub enum Kind {
     Monitor,
     DiskUsage,
     FailureLog,
+    Journal,
     Settings,
     Plugin,
     Wiki,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Git,
         Kind::Cron,
         Kind::Env,
@@ -49,6 +50,7 @@ impl Kind {
         Kind::Monitor,
         Kind::DiskUsage,
         Kind::FailureLog,
+        Kind::Journal,
         Kind::Settings,
         Kind::Plugin,
         Kind::Wiki,
@@ -67,6 +69,7 @@ impl Kind {
             Kind::Monitor => t("모니터", "Monitor"),
             Kind::DiskUsage => t("디스크 사용량", "Disk usage"),
             Kind::FailureLog => t("실패 기록", "Failure log"),
+            Kind::Journal => t("작업 저널", "Journal"),
             Kind::Settings => t("설정", "Settings"),
             Kind::Plugin => t("플러그인", "Plugins"),
             Kind::Wiki => t("위키", "Wiki"),

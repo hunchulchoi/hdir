@@ -6,9 +6,8 @@
 use crate::spots;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,13 +20,11 @@ use crate::compare_view::sanitize;
 use crate::failure_log::{self, Entry, Report, Snapshot};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::record_reads::Reads;
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
-/// A read that takes this long is said to be slow, and `r` starts another.
-pub const SLOW_AFTER: Duration = Duration::from_secs(3);
-/// Workers on the file at once, hung ones included.
-pub const MAX_THREADS: usize = 3;
+pub use crate::record_reads::{MAX_THREADS, SLOW_AFTER};
 
 /// What a key asks of the app.
 #[derive(Debug)]
@@ -60,26 +57,6 @@ struct Done {
     failed: Option<String>,
 }
 
-/// What the worker in `slot` sent, if it did: the slot is free then.
-fn received(slot: &mut Option<(Receiver<Done>, Instant)>) -> Option<Done> {
-    let done = match slot.as_ref()?.0.try_recv() {
-        Ok(done) => done,
-        Err(TryRecvError::Empty) => return None,
-        Err(TryRecvError::Disconnected) => {
-            let why: String = t("읽기 중단", "Reading stopped").into();
-            Done {
-                report: Report {
-                    problem: Some(why.clone()),
-                    ..Report::default()
-                },
-                failed: Some(why),
-            }
-        }
-    };
-    *slot = None;
-    Some(done)
-}
-
 #[derive(Default)]
 pub struct FailPane {
     dir: Option<PathBuf>,
@@ -88,9 +65,6 @@ pub struct FailPane {
     texts: Vec<String>,
     /// The entries the filter lets through.
     shown: Vec<usize>,
-    /// Workers alive, of all panes.
-    threads: Arc<AtomicUsize>,
-    told_slow: bool,
     /// A position among the entries shown.
     cursor: usize,
     top: usize,
@@ -100,16 +74,9 @@ pub struct FailPane {
     /// The entry under the cursor is shown in full.
     inside: bool,
     scroll: usize,
-    /// The read awaited, and when it was started.
-    rx: Option<(Receiver<Done>, Instant)>,
-    /// The change awaited: no other until it is done or slow.
-    write: Option<(Receiver<Done>, Instant)>,
+    reads: Reads<Done>,
     /// The file was read.
     read: bool,
-    /// Nothing was read yet: no worker was free.
-    refused: bool,
-    /// More was written while reading.
-    stale: bool,
     pub full: bool,
 }
 
@@ -118,7 +85,7 @@ impl FailPane {
     pub fn new(config_dir: Option<PathBuf>, threads: Arc<AtomicUsize>) -> Self {
         let mut pane = FailPane {
             dir: config_dir,
-            threads,
+            reads: Reads::new(threads),
             page: 10,
             ..FailPane::default()
         };
@@ -140,23 +107,7 @@ impl FailPane {
             return true;
         };
         let writes = !matches!(change, Change::None);
-        let slow = self.slow(now);
-        if self.write.is_some() && !slow {
-            self.stale = true;
-            return !writes;
-        }
-        if self.rx.is_some() && !writes && !slow {
-            self.stale = true;
-            return true;
-        }
-        if self.threads.load(Ordering::SeqCst) >= MAX_THREADS {
-            self.refused = !self.read;
-            return false;
-        }
-        let (send, receive) = mpsc::channel();
-        let alive = Alive::new(&self.threads);
         let work = move || {
-            let _alive = alive;
             wait();
             let failed = match change {
                 Change::None => None,
@@ -175,71 +126,55 @@ impl FailPane {
                     Err(e) => Some(sanitize(&e.to_string())),
                 },
             };
-            let _ = send.send(Done {
+            Done {
                 report: failure_log::read_report(&dir),
                 failed,
-            });
-        };
-        match std::thread::Builder::new()
-            .name("hdir-failure-view".into())
-            .spawn(work)
-        {
-            Ok(_) => {
-                if writes {
-                    // (a read under way would tell of what was before)
-                    self.write = Some((receive, now));
-                    self.rx = None;
-                } else {
-                    self.rx = Some((receive, now));
-                }
-                self.refused = false;
-                self.told_slow = false;
             }
-            Err(e) => self.report.problem = Some(e.to_string()),
+        };
+        match self
+            .reads
+            .start("hdir-failure-view", writes, self.read, now, work)
+        {
+            Ok(started) => started,
+            Err(e) => {
+                self.report.problem = Some(e);
+                true
+            }
         }
-        true
     }
 
     pub fn loading(&self) -> bool {
-        self.rx.is_some() || self.write.is_some()
-    }
-
-    /// Is a worker awaited for longer than it should take?
-    fn slow(&self, now: Instant) -> bool {
-        [&self.rx, &self.write]
-            .into_iter()
-            .flatten()
-            .any(|(_, since)| now.saturating_duration_since(*since) >= SLOW_AFTER)
+        self.reads.loading()
     }
 
     /// Nothing was read yet for want of a worker, and one is free now.
     pub fn waits_for_a_worker(&self) -> bool {
-        self.refused && self.threads.load(Ordering::SeqCst) < MAX_THREADS
+        self.reads.waits_for_a_worker()
     }
 
     /// `true` once, when a worker becomes slow: the screen changes.
     pub fn turned_slow(&mut self, now: Instant) -> bool {
-        let turned = self.slow(now) && !self.told_slow;
-        self.told_slow |= turned;
-        turned
+        self.reads.turned_slow(now)
     }
 
     /// Something was written since the last read began.
     pub fn take_stale(&mut self) -> bool {
-        !self.loading() && std::mem::take(&mut self.stale)
+        self.reads.take_stale()
     }
 
     /// Take what the worker sent: `None` nothing yet, else why a change
     /// failed, if it did.
     pub fn tick(&mut self) -> Option<Option<String>> {
-        let done = match received(&mut self.write) {
-            Some(done) => {
-                // (begun before the write ended)
-                self.rx = None;
-                done
+        let done = self.reads.take()?.unwrap_or_else(|| {
+            let why: String = t("읽기 중단", "Reading stopped").into();
+            Done {
+                report: Report {
+                    problem: Some(why.clone()),
+                    ..Report::default()
+                },
+                failed: Some(why),
             }
-            None => received(&mut self.rx)?,
-        };
+        });
         // the cursor stays on its entry
         let on = self.current().cloned();
         self.read = done.report.problem.is_none();
@@ -458,7 +393,7 @@ fn row(e: &Entry, width: usize) -> String {
 /// The lines above the list: what the user should know of the file.
 fn notices(pane: &FailPane, off: bool, now: Instant) -> Vec<String> {
     let mut out = Vec::new();
-    if pane.slow(now) {
+    if pane.reads.slow(now) {
         out.push(
             t(
                 "읽기가 오래 걸림 (r: 다시 읽기)",
@@ -519,22 +454,6 @@ pub fn hint(width: usize, inside: bool) -> String {
         .map(|(rank, key, what)| (rank, key.to_string(), what))
         .collect();
     crate::toolwin::hint_line(&items, width, true)
-}
-
-/// Ends the count of a worker however it ends.
-struct Alive(Arc<AtomicUsize>);
-
-impl Alive {
-    fn new(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        Alive(Arc::clone(count))
-    }
-}
-
-impl Drop for Alive {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 /// `off`: the settings keep nothing new.

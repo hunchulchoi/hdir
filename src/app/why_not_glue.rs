@@ -71,19 +71,20 @@ fn on_sftp(action: Action) -> OnSftp {
         | SelectPattern | UnselectPattern | InvertSelect | Menu | Help | Quit | QuitNoCd
         | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight | LeaveServer
         | Locations | Favorites | History | DirJump | CommandPalette | Aliases | Sort | Filter
-        | PanelCount | ContextMenu | FailureLog | Settings | Readme | GoToPath | CleanDownloads
-        | CancelJob | JobList | Confirm | Cancel | EditConfig | Reload | Properties | View
-        | OpenWith | ShowFolder | CompareFiles | CompareDirs | GoHome | ToggleHidden | CopyPath
-        | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder | Git | Env | CompanionTools
-        | Wiki | QuickView | PreviewFull | ToggleMouse | ThirdColumn | CycleColumns | Undo
-        | Update | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-        | Hotlist8 | Hotlist9 | EmptyTrash | SelectOlder | FeedPanel | SearchRegex | SearchCase
-        | FollowPause | FollowFilter | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear
-        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
-        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
-        | ToggleMarkdown | ToggleJson | ToggleEnvMask | Expand | Collapse | ExpandAll
-        | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
-        | Separator | AddLabeled | AddPair | AddPairLabeled => OnSftp::Works,
+        | PanelCount | ContextMenu | FailureLog | Journal | Settings | Readme | GoToPath
+        | CleanDownloads | CancelJob | JobList | Confirm | Cancel | EditConfig | Reload
+        | Properties | View | OpenWith | ShowFolder | CompareFiles | CompareDirs | GoHome
+        | ToggleHidden | CopyPath | CopyPathMenu | TrashView | Tree | FileJump | CleanFolder
+        | Git | Env | CompanionTools | Wiki | QuickView | PreviewFull | ToggleMouse
+        | ThirdColumn | CycleColumns | Undo | Update | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | EmptyTrash
+        | SelectOlder | FeedPanel | SearchRegex | SearchCase | FollowPause | FollowFilter
+        | FollowFull | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
+        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
+        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson
+        | ToggleEnvMask | Expand | Collapse | ExpandAll | CollapseAll | ScrollLeft
+        | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
+        | AddPair | AddPairLabeled => OnSftp::Works,
     }
 }
 
@@ -459,7 +460,7 @@ impl App {
             | QuitNoCd | Restart | CommandLine | ToggleMode | ConnectLeft | ConnectRight
             | Locations | Favorites | History | DirJump | CommandPalette | Aliases | Sort
             | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | PanelCount
-            | Monitor | ContextMenu | FailureLog | Settings | Readme | GoToPath
+            | Monitor | ContextMenu | FailureLog | Journal | Settings | Readme | GoToPath
             | CleanDownloads | CancelJob | JobList | Confirm | Cancel => None,
 
             // keys of other screens

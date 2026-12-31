@@ -191,6 +191,9 @@ pub enum Action {
     /// The window of the failure log (again: close it). No default key: the
     /// leader menu `\ x h` or the palette.
     FailureLog,
+    /// The window of the journal of what was done (again: close it). No
+    /// default key: the leader menu `\ x J` or the palette.
+    Journal,
     /// The settings window (again: close it). No default key: the leader menu
     /// `\ z o` or the palette.
     Settings,

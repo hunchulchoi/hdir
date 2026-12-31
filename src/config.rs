@@ -150,6 +150,11 @@ pub struct Config {
     /// `true` (default) or `false`: keep a record of failures; see
     /// [`crate::failure_log`]. Read like `confirm_quit`.
     pub failure_log: Option<toml::Value>,
+    /// `true` (default) or `false`: keep a journal of what was done; see
+    /// [`crate::journal`]. Read like `confirm_quit`.
+    pub journal: Option<toml::Value>,
+    /// Days the journal keeps a record (default 30).
+    pub journal_keep_days: Option<toml::Value>,
     /// Ask nothing of the internet; see [`resolve_offline_mode`].
     pub offline_mode: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
@@ -961,6 +966,10 @@ pub struct Settings {
     pub panel_shell_lines: usize,
     /// The `failure_log` setting (default on).
     pub failure_log: bool,
+    /// The `journal` setting (default on).
+    pub journal: bool,
+    /// The `journal_keep_days` setting.
+    pub journal_keep_days: u32,
     /// The `auto_refresh_network` and `auto_refresh_network_seconds` settings.
     pub network_refresh: crate::watch::NetworkRefresh,
     /// The `offline_mode` setting (default off): this computer has no
@@ -1275,10 +1284,15 @@ fn resolve_server_config(value: Option<&toml::Value>) -> Result<bool, String> {
 /// `failure_log` of a config that could not be taken whole (a wrong type
 /// elsewhere): off only if it says so, or if nothing of the file can be read.
 fn failure_log_in_broken(dir: &Path) -> bool {
+    on_in_broken(dir, "failure_log")
+}
+
+/// [`failure_log_in_broken`] for the switch `key`.
+fn on_in_broken(dir: &Path, key: &str) -> bool {
     std::fs::read_to_string(config_file(dir))
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-        .is_some_and(|t| t.get("failure_log") != Some(&toml::Value::Boolean(false)))
+        .is_some_and(|t| t.get(key) != Some(&toml::Value::Boolean(false)))
 }
 
 /// The text of a file that need not be UTF-8: UTF-16 where it says so, as
@@ -1353,6 +1367,37 @@ fn resolve_failure_log(value: Option<&toml::Value>) -> Result<bool, String> {
             "config: failure_log must be true or false, using the default (true)"
         )),
     }
+}
+
+/// The `journal` value, read like `confirm_quit`.
+fn resolve_journal(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(crate::tr!(
+            "config: journal은 true 또는 false여야 함, 기본값(true) 사용",
+            "config: journal must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// The most days the journal can be told to keep.
+pub const MAX_JOURNAL_DAYS: u32 = 3650;
+
+/// The `journal_keep_days` value.
+fn resolve_journal_keep_days(value: Option<&toml::Value>) -> Result<u32, String> {
+    let default = crate::journal::KEEP_DAYS;
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let days = value.as_integer().and_then(|n| u32::try_from(n).ok());
+    days.filter(|n| (1..=MAX_JOURNAL_DAYS).contains(n))
+        .ok_or_else(|| {
+            crate::tr!(
+                "config: journal_keep_days는 1~{MAX_JOURNAL_DAYS} 정수여야 함, 기본값({default}) 사용",
+                "config: journal_keep_days must be an integer from 1 to {MAX_JOURNAL_DAYS}, using the default ({default})"
+            )
+        })
 }
 
 /// The `confirm_quit` value: absent means on; anything but a boolean is a
@@ -1716,6 +1761,15 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
             true
         }
     };
+    let mut journal = resolve_journal(config.journal.as_ref()).unwrap_or_else(|w| {
+        warnings.push(w);
+        true
+    });
+    let journal_keep_days = resolve_journal_keep_days(config.journal_keep_days.as_ref())
+        .unwrap_or_else(|w| {
+            warnings.push(w);
+            crate::journal::KEEP_DAYS
+        });
     let splash = match resolve_splash(config.splash.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -1825,6 +1879,7 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
     plugins.check_updates &= !broken;
     if broken {
         failure_log = dir.is_some_and(failure_log_in_broken);
+        journal = dir.is_some_and(|d| on_in_broken(d, "journal"));
         offline = dir.is_some_and(|d| offline_in_broken(d).unwrap_or(true));
     }
     warnings.extend(w);
@@ -1853,6 +1908,8 @@ fn settings_from(dir: Option<&Path>, read: Result<Config, Unread>) -> Settings {
         panel_shell,
         panel_shell_lines,
         failure_log,
+        journal,
+        journal_keep_days,
         network_refresh,
         offline,
         splash,
@@ -3297,6 +3354,45 @@ cmd = "x {}"
     fn the_readme_says_what_the_failure_log_keeps() {
         let readme = include_str!("../README.md");
         for want in ["failure_log = true", "failures.jsonl", "500", "0600"] {
+            assert!(readme.contains(want), "README lacks {want}");
+        }
+    }
+
+    #[test]
+    fn journal_settings_default_are_read_and_bad_ones_warn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            write_cfg(tmp.path(), text);
+            load_settings(Some(tmp.path()))
+        };
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.journal);
+        assert_eq!(s.journal_keep_days, 30);
+        let s = read("journal = false\njournal_keep_days = 7\n");
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!((s.journal, s.journal_keep_days), (false, 7));
+        for bad in ["0", "3651", "\"7\"", "-1"] {
+            let s = read(&format!("journal_keep_days = {bad}\n"));
+            assert_eq!(s.journal_keep_days, 30, "{bad}");
+            assert_eq!(s.warnings.len(), 1, "{bad}: {:?}", s.warnings);
+        }
+        let s = read("journal = \"no\"\n");
+        assert!(s.journal);
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+        // a file that can not be parsed does not turn it back on
+        assert!(!read("journal = false\n]").journal);
+    }
+
+    #[test]
+    fn journal_is_in_the_readme() {
+        let readme = include_str!("../README.md");
+        for want in [
+            "journal = true",
+            "journal_keep_days = 30",
+            "journal.jsonl",
+            "5000",
+            "8MB",
+        ] {
             assert!(readme.contains(want), "README lacks {want}");
         }
     }

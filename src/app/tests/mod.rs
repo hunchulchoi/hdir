@@ -1335,3 +1335,6 @@ type Log2 = Arc<Mutex<Vec<String>>>;
 
 #[path = "sftp_tests.rs"]
 mod sftp_panels;
+
+#[path = "journal_tests.rs"]
+mod journal_tests;

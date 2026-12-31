@@ -260,15 +260,18 @@ impl App {
         self.ask_job = None;
         self.ask_open = None;
         self.ask_put_aside = false;
+        let copied = (job.view.files_total, job.view.bytes_total);
+        let record = self.journal_job_end(job.id, &report, copied);
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
         {
-            self.undo.push(UndoOp::Move {
+            let op = UndoOp::Move {
                 pairs: report.moved.clone(),
                 removed_dirs: report.removed_dirs.clone(),
                 marks: report.marks.clone(),
-            });
+            };
+            self.undo.push_with_id(op, record.clone());
         }
         // Nothing brings a permanent delete back. Undo says so on its next
         // press, instead of undoing an older operation the user did not mean.
@@ -276,14 +279,15 @@ impl App {
         // A worker that died is the same: what it had done is not known.
         let died = matches!(report.outcome, OpOutcome::Failed(_));
         if job.kind == JobKind::Delete && (report.copied > 0 || report.partial > 0 || died) {
-            self.undo.push(UndoOp::PermanentDelete {
+            let op = UndoOp::PermanentDelete {
                 count: report.copied,
                 partial: if died {
                     report.partial.max(1)
                 } else {
                     report.partial
                 },
-            });
+            };
+            self.undo.push_with_id(op, record);
         }
         if job.kind == JobKind::Delete {
             self.cleanup_after_purge();

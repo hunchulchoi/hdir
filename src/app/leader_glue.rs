@@ -97,6 +97,7 @@ impl App {
             || self.du_takes_keys()
             || self.monitor_takes_keys()
             || self.faillog_takes_keys()
+            || self.journal_takes_keys()
             || self.setting_win_takes_keys()
         {
             return None;

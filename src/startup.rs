@@ -586,6 +586,7 @@ fn notices(q: &mut Quit) {
 fn failures(q: &mut Quit) {
     let wait = q.config_wait(WRITE_WAIT);
     q.app.flush_failure_log(wait);
+    q.app.flush_journal(wait);
 }
 
 /// An edited remote file may still be uploading; what does not arrive in

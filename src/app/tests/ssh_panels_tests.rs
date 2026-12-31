@@ -4393,3 +4393,153 @@ fn exit_cwd_ignores_remote_panels() {
     assert_eq!(app.exit_cwd(), Some(local.as_path()));
     assert!(app.preview_target().is_none());
 }
+
+// ---- HDIR-568: what is done on a server is recorded ----
+
+/// The journal of a config folder given to `app`, the newest first.
+fn journal_of(app: &mut App, cfg: &TempDir) -> Vec<crate::journal::Entry> {
+    wait_idle(app);
+    wait_remote(app);
+    assert!(app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    crate::journal::read_report(cfg.path(), 30, now).entries
+}
+
+#[test]
+fn journal_records_new_folder_new_file_rename_and_delete_on_a_server() {
+    use crate::journal::Op;
+    let (_t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    press(&mut app, KeyCode::F(7));
+    type_str(&mut app, "새 it's");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    app.panel_action(Action::NewFile);
+    type_str(&mut app, "new file");
+    press(&mut app, KeyCode::Enter);
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    rename_to(&mut app, "b.txt");
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    cursor_to(&mut app, "a.txt");
+    perm_delete::use_fake_time(&mut app);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Char('y'));
+    perm_delete::later(crate::dialog::SETTLE_MS);
+    press(&mut app, KeyCode::Enter);
+    let got = journal_of(&mut app, &cfg);
+    let ops: Vec<Op> = got.iter().map(|g| g.op).collect();
+    assert_eq!(ops, [Op::Delete, Op::Rename, Op::NewFile, Op::Mkdir]);
+    for entry in &got {
+        let place = entry.src.as_ref().or(entry.dst.as_ref()).unwrap();
+        assert_eq!(
+            (place.kind.as_str(), place.host.as_deref()),
+            ("remote", Some("prod"))
+        );
+        assert_eq!(place.dir.shown(), "/srv/data");
+    }
+    assert_eq!(got[0].items[0].name.shown(), "a.txt");
+    assert_eq!(got[1].items[0].to.as_ref().unwrap().shown(), "b.txt");
+    assert_eq!(got[3].items[0].name.shown(), "새 it's");
+}
+
+#[test]
+fn journal_records_an_upload_with_where_it_went() {
+    use crate::job::JobKind;
+    let (t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    let spec = crate::transfer::TransferSpec {
+        kind: JobKind::Move,
+        src: crate::transfer::Side::Local,
+        src_dir: t.path().to_path_buf(),
+        names: vec!["f.txt".into(), "adir".into()],
+        dst: crate::transfer::Side::Remote(session),
+        dest_dir: "/srv/data".into(),
+        trash: Arc::new(FakeTrash::new()),
+        rsync: Default::default(),
+    };
+    let expect = Vec::new();
+    app.journal_job = App::journal_plan(7, &What::Transfer { spec, expect });
+    let mut report = crate::fs_ops::OpReport::failed("boom");
+    report.done_sources = vec![t.path().join("f.txt")];
+    assert!(app.journal_job_end(7, &report, (0, 0)).is_some());
+    assert!(app.journal_job_end(7, &report, (0, 0)).is_none(), "once");
+    let got = journal_of(&mut app, &cfg);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].op, crate::journal::Op::Move);
+    let dst = got[0].dst.as_ref().unwrap();
+    assert_eq!(
+        (dst.host.as_deref(), dst.dir.shown().as_str()),
+        (Some("prod"), "/srv/data")
+    );
+    let ok: Vec<bool> = got[0].items.iter().map(|i| i.ok()).collect();
+    assert_eq!(ok, [true, false]);
+    assert_eq!(got[0].items[1].reason.as_deref(), Some("boom"));
+    assert!(got[0].items[0].ino.is_none(), "not looked at: it is there");
+}
+
+#[test]
+fn journal_records_an_f5_upload_and_o_goes_to_the_panel_of_that_server() {
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    remote_has(&f, &[]);
+    connect_prod(&mut app);
+    press(&mut app, KeyCode::Tab);
+    cursor_to(&mut app, "f.txt");
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    wait_job(&mut app);
+    let got = journal_of(&mut app, &cfg);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert_eq!(got[0].op, crate::journal::Op::Copy);
+    assert_eq!(got[0].items[0].name.shown(), "f.txt");
+    assert!(got[0].items[0].ok());
+    let (src, dst) = (got[0].src.as_ref().unwrap(), got[0].dst.as_ref().unwrap());
+    assert_eq!((src.kind.as_str(), dst.kind.as_str()), ("local", "remote"));
+    assert_eq!(dst.host.as_deref(), Some("prod"));
+    assert_eq!(dst.dir.shown(), "/srv/data");
+
+    assert_eq!(app.active, 0);
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Char('o'));
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    assert!(app.journal_win.is_none(), "{:?}", app.status);
+    assert_eq!(app.active, 1, "the panel that is on prod");
+    assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+}
+
+#[test]
+fn journal_o_on_a_server_that_no_panel_has_says_where_it_is() {
+    use crate::journal;
+    let (_t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    let mut record = journal::Entry::new(journal::Op::Copy);
+    record.dst = Some(journal::Place::new(Some("다른 서버"), Path::new("/srv")));
+    record.items.push(journal::Item::new("a b.txt", None));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    journal::append(cfg.path(), &record, 30, now).unwrap();
+    app.panel_action(Action::Journal);
+    tick_until(&mut app, |a| {
+        a.journal_win.as_ref().is_some_and(|p| !p.loading())
+    });
+    let before = cmds(&f).len();
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.journal_win.is_some());
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains("다른 서버"), "{said}");
+    assert_eq!(cmds(&f).len(), before, "nothing is sent");
+}

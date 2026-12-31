@@ -118,6 +118,8 @@ impl UndoOp {
 #[derive(Debug)]
 pub struct UndoStack {
     ops: Vec<UndoOp>,
+    /// For each op, the id of its record in the journal, if it has one.
+    ids: Vec<Option<String>>,
     cap: usize,
 }
 
@@ -126,16 +128,29 @@ impl Default for UndoStack {
         Self {
             ops: Vec::new(),
             cap: CAP,
+            ids: Vec::new(),
         }
     }
 }
 
 impl UndoStack {
     pub fn push(&mut self, op: UndoOp) {
+        self.push_with_id(op, None);
+    }
+
+    /// [`Self::push`] with the id of the journal's record of `op`.
+    pub fn push_with_id(&mut self, op: UndoOp, id: Option<String>) {
         self.ops.push(op);
+        self.ids.push(id);
         if self.ops.len() > self.cap {
             self.ops.remove(0);
+            self.ids.remove(0);
         }
+    }
+
+    /// The journal's record of the latest op.
+    pub fn last_id(&self) -> Option<&str> {
+        self.ids.last()?.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -190,13 +205,19 @@ impl UndoStack {
 
     /// Remove and return the latest op without touching the filesystem.
     pub fn pop(&mut self) -> Option<UndoOp> {
-        self.ops.pop()
+        self.pop_with_id().map(|(op, _)| op)
+    }
+
+    /// [`Self::pop`] with the id of the journal's record.
+    pub fn pop_with_id(&mut self) -> Option<(UndoOp, Option<String>)> {
+        let op = self.ops.pop()?;
+        Some((op, self.ids.pop().flatten()))
     }
 
     /// Take the `newer` entries on top.
     pub fn extend(&mut self, newer: UndoStack) {
-        for op in newer.ops {
-            self.push(op);
+        for (op, id) in newer.ops.into_iter().zip(newer.ids) {
+            self.push_with_id(op, id);
         }
     }
 
