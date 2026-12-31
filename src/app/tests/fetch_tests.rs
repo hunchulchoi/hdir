@@ -154,7 +154,8 @@ fn an_answer_for_the_folder_left_behind_is_dropped() {
         }
     });
     // the other panel has nothing to ask for
-    app.panels[1] = Panel::new(tempfile::tempdir().unwrap().keep());
+    let other = tempfile::tempdir().unwrap();
+    app.panels[1] = Panel::new(other.path().to_path_buf());
     app.set_badge_provider(Some(p));
     tick_until(&mut app, |_| !names_for(&calls, &root).is_empty());
     // the root's answer is held in the worker; leave for adir meanwhile
