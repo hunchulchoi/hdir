@@ -12,7 +12,7 @@ use crate::plugin::fields::Field;
 use crate::recipe_exec::Hands;
 use crate::recipe_job::{Batch, Job, Want};
 use crate::recipe_plan::{Values, answer, date};
-use crate::recipe_run::{Do, End, Run, Server as Can, State as Step, asks};
+use crate::recipe_run::{Do, Run, Server as Can, State as Step, asks};
 use crate::recipe_text::step_word;
 use crate::recipe_view::{self, Outcome, Preview, RecipePane};
 use crate::recipes::{FILE, Recipe};
@@ -26,6 +26,9 @@ pub(super) struct State {
     /// What was typed for the values of a recipe, by its name: until hdir
     /// ends, in memory only.
     typed: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// Until then a key may be the one that led to what is on the screen now,
+    /// still held.
+    early: Option<Instant>,
 }
 
 /// The recipe under way.
@@ -40,6 +43,10 @@ pub(super) struct Running {
     /// How much of the output was there when it was last drawn. It comes
     /// between two ticks.
     seen: u64,
+    /// `user@host:port` as the person was asked about it.
+    address: String,
+    /// `sudo` may have the terminal though the keys are elsewhere.
+    may_ask: bool,
 }
 
 /// What of the step is the app's to do.
@@ -134,6 +141,13 @@ impl App {
             Outcome::Choose(name, recipe) => self.choose_recipe(name, recipe),
             Outcome::Connect(server) => self.connect_for_recipe(&server),
             Outcome::Again => self.show_recipe_again(),
+            Outcome::Start | Outcome::Retry | Outcome::Skip if self.recipe_key_early(key.kind) => {
+                let said = t(
+                    "누르고 있던 키로 보여 실행하지 않음: 한 번 더 누르세요",
+                    "Taken for a key still held, not done: press it once more",
+                );
+                self.status = Some(said.into());
+            }
             Outcome::Start => self.start_recipe(key.code),
             Outcome::Retry => self.go_on_with_recipe(true),
             Outcome::Skip => self.go_on_with_recipe(false),
@@ -144,6 +158,24 @@ impl App {
             }
             Outcome::Stop => self.stop_recipe_step(key.code),
         }
+    }
+
+    /// Whether the key may be held since before the screen said what it does
+    /// now: Enter in the list would run a recipe that nobody has read, `n`
+    /// would go past one failure after the other. Most terminals send repeats
+    /// as presses.
+    fn recipe_key_early(&mut self, kind: KeyEventKind) -> bool {
+        let now = (self.mono)();
+        let Some(until) = self.recipe.early.filter(|until| now < *until) else {
+            return kind == KeyEventKind::Repeat;
+        };
+        self.recipe.early = Some(until.max(now + super::leader_glue::HELD_GAP));
+        true
+    }
+
+    /// There is something new to read before a key does anything.
+    fn recipe_shows_new(&mut self) {
+        self.recipe.early = Some((self.mono)() + self.palette_settle);
     }
 
     // ---- the file
@@ -186,7 +218,7 @@ impl App {
     fn ask_recipe_values(&mut self, name: String, recipe: Arc<Recipe>, why: Option<String>) {
         let field = |ask: &crate::recipes::Ask| Field {
             name: ask.name.clone(),
-            label: ask.label.clone(),
+            label: sanitize(&ask.label),
             lines: 1,
             choices: Vec::new(),
             default: String::new(),
@@ -249,10 +281,30 @@ impl App {
         };
         let found = self.recipe_session(&recipe.server);
         let (can, session) = found.unzip();
+        let leads_to = session.as_ref().map(|s| s.target.clone());
         let address = move || session.map_or_else(String::new, |s| s.address());
         if let Some(pane) = self.recipes.as_mut() {
-            pane.show(Preview::new(name, recipe, values, can, address));
+            let mut shown = Preview::new(name, recipe, values, can, address);
+            shown.leads_to = leads_to;
+            pane.show(shown);
         }
+    }
+
+    /// The connection to what the preview shows, or why there is none now: it
+    /// dropped, or the name means another server, or another kind, by now.
+    fn shown_session(&self, shown: &Preview) -> Result<(Can, Arc<RemoteSession>), String> {
+        let server = &shown.recipe.server;
+        let Some((can, session)) = self.recipe_session(server) else {
+            return Err(no_connection(server));
+        };
+        if Some(can) != shown.server || Some(&session.target) != shown.leads_to.as_ref() {
+            let why = t(
+                "서버의 설정이 바뀌어 다시 확인함",
+                "The server's settings have changed: looked again",
+            );
+            return Err(why.into());
+        }
+        Ok((can, session))
     }
 
     fn show_recipe_again(&mut self) {
@@ -300,23 +352,17 @@ impl App {
         let Some(p) = self.recipes.as_ref().and_then(RecipePane::preview) else {
             return;
         };
-        let (name, recipe, shown) = (p.name.clone(), Arc::clone(&p.recipe), p.server);
-        // it may have dropped, or be another kind of server by now
-        let now = self.recipe_session(&recipe.server).map(|(can, _)| can);
-        if now != shown {
-            self.status = Some(match now {
-                None => no_connection(&recipe.server),
-                Some(_) => t(
-                    "서버의 설정이 바뀌어 다시 확인함",
-                    "The server's settings have changed: looked again",
-                )
-                .into(),
-            });
-            return self.show_recipe_again();
-        }
-        let Some(can) = now.filter(|can| asks(&recipe, *can)) else {
-            return self.run_recipe();
+        let (name, recipe) = (p.name.clone(), Arc::clone(&p.recipe));
+        let can = match self.shown_session(p) {
+            Ok((can, _)) => can,
+            Err(why) => {
+                self.status = Some(why);
+                return self.show_recipe_again();
+            }
         };
+        if !asks(&recipe, can) {
+            return self.run_recipe();
+        }
         let address = p.address().unwrap_or_default();
         let (name, server) = (sanitize(&name), sanitize(&recipe.server));
         let n = recipe.steps.len();
@@ -344,12 +390,17 @@ impl App {
             self.status = Some(t("창이 닫혀 실행하지 않음", "The window closed: not run").into());
             return;
         };
-        let Some((_, session)) = self.recipe_session(&p.recipe.server) else {
-            self.status = Some(no_connection(&p.recipe.server));
-            return self.show_recipe_again();
+        // (the question may have been open for long)
+        let session = match self.shown_session(p) {
+            Ok((_, session)) => session,
+            Err(why) => {
+                self.status = Some(why);
+                return self.show_recipe_again();
+            }
         };
         let run = Run::new(Arc::clone(&p.recipe), p.values.clone(), plan);
-        let hands = recipe_hands(&session, &p.recipe);
+        let address = p.address().unwrap_or_default().to_string();
+        let hands = recipe_hands(&session, &p.recipe, &address);
         let job = Job::new(p.name.clone(), p.recipe.server.clone(), run, hands);
         self.recipe.running = Some(Running {
             job,
@@ -358,6 +409,8 @@ impl App {
             ending: false,
             told: false,
             seen: 0,
+            address,
+            may_ask: false,
         });
         if let Some(pane) = self.recipes.as_mut() {
             pane.show_run();
@@ -394,7 +447,7 @@ impl App {
         };
         if let Some(session) = session {
             r.job
-                .set_hands(recipe_hands(&session, r.job.run().recipe()));
+                .set_hands(recipe_hands(&session, r.job.run().recipe(), &r.address));
             r.session = session;
         }
         r.told = false;
@@ -466,6 +519,19 @@ impl App {
         }
     }
 
+    /// The answer to whether `sudo` may have the terminal now.
+    pub(super) fn recipe_may_ask(&mut self, yes: bool) {
+        let Some(r) = self.recipe.running.as_mut() else {
+            return;
+        };
+        r.may_ask = yes;
+        if !yes && matches!(r.hand, Hand::Line(_)) {
+            r.hand = Hand::Nothing;
+            let why = t("터미널에서 실행하지 않음", "not run on the terminal");
+            r.job.ran(Err(why.into()));
+        }
+    }
+
     /// What quitting would cut short: its name, whether it was asked to end,
     /// whether it waits for an answer.
     pub(super) fn recipe_blocker(&self) -> Option<(String, bool, bool)> {
@@ -484,7 +550,15 @@ impl App {
     }
 
     pub(super) fn tick_recipes(&mut self) -> bool {
+        let planned = |app: &App| {
+            let shown = app.recipes.as_ref().and_then(RecipePane::preview);
+            shown.is_some_and(|p| p.plan().is_some())
+        };
+        let was = planned(self);
         let read = self.recipes.as_mut().is_some_and(RecipePane::tick);
+        if !was && planned(self) {
+            self.recipe_shows_new();
+        }
         // the server of the recipe that is shown is there now
         let shown = self.recipes.as_ref().and_then(RecipePane::preview);
         let waits = shown.filter(|p| p.server.is_none() && p.plan().is_some());
@@ -496,6 +570,7 @@ impl App {
             return read | came;
         };
         let before = r.job.run().states().to_vec();
+        let quiet = self.dialog.is_none();
         let want = match self.recipe_hand(&mut r) {
             Some(want) => Some(want),
             None => r.job.tick(),
@@ -512,7 +587,8 @@ impl App {
         if keep {
             self.recipe.running = Some(r);
         }
-        read | came | news | changed | wrote
+        let asked = quiet && self.dialog.is_some();
+        read | came | news | changed | wrote | asked
     }
 
     /// How far the app's part of the step is.
@@ -542,26 +618,33 @@ impl App {
                     r.job.copied(Err(why));
                 }
             },
-            Want::Terminal(argv) => self.recipe_terminal(r, argv),
-            Want::Follow(what) => self.recipe_follow(r, what),
-            Want::Asks => self.recipe_failed(r),
-            Want::Over(end) => {
+            Want::Terminal(argv) => {
+                // (a yes is for one step)
+                r.may_ask = false;
+                self.recipe_terminal(r, argv);
+                if matches!(r.hand, Hand::Line(_)) && self.dialog.is_none() {
+                    let name = r.name();
+                    self.status = Some(crate::tr!(
+                        "{name}: sudo가 터미널을 쓸 차례를 기다림",
+                        "{name}: sudo waits for the terminal"
+                    ));
+                }
+            }
+            Want::Follow(what) => {
+                let how = self.recipe_follow(r, what);
+                r.job.ran(how.map(|()| 0));
+            }
+            Want::Asks => {
+                self.recipe_failed(r);
+                self.recipe_shows_new();
+            }
+            Want::Over(_) => {
                 // (it was to stop after a step that then failed by itself)
                 if !r.ending && !r.told {
                     self.recipe_failed(r);
                 }
-                let name = r.name();
-                let n = r.job.run().recipe().steps.len();
-                self.status = Some(match end {
-                    End::Done => crate::tr!("{name}: {n}단계 끝남", "{name}: {n} steps done"),
-                    End::Stopped(at) => {
-                        let at = at + 1;
-                        crate::tr!(
-                            "{name}: {at}단계에서 멈춤 (전체 {n}단계)",
-                            "{name}: stopped at step {at} of {n}"
-                        )
-                    }
-                });
+                let said = sanitize(&r.job.run().summary());
+                self.status = Some(format!("{}: {said}", r.name()));
                 self.reload_both();
                 return self.recipes.is_some();
             }
@@ -622,10 +705,20 @@ impl App {
         })
     }
 
-    /// `argv` gets the terminal, as soon as nothing else waits for it.
+    /// `argv` gets the terminal, as soon as nothing else waits for it. When
+    /// the keys are not in the window of the recipe it is asked first: what is
+    /// typed for something else would go into the box for the password.
     fn recipe_terminal(&mut self, r: &mut Running, argv: Vec<OsString>) {
-        if self.pending_monitor.is_some() {
+        let looks = self.tool_window() == Some(Kind::Recipes);
+        if self.pending_monitor.is_some() || !(looks || r.may_ask) {
             r.hand = Hand::Line(argv);
+            if self.pending_monitor.is_none()
+                && self.staying()
+                && self.calm()
+                && self.person_pauses()
+            {
+                self.ask_for_sudo(r);
+            }
             return;
         }
         let alive = Arc::new(());
@@ -639,30 +732,47 @@ impl App {
         });
     }
 
+    fn ask_for_sudo(&mut self, r: &Running) {
+        let (name, n) = (r.name(), r.job.run().at() + 1);
+        let lines = vec![
+            crate::tr!("{name}: {n}단계", "{name}: step {n}"),
+            t(
+                "sudo가 터미널에서 암호를 물을 수 있습니다.",
+                "sudo may ask for the password on the terminal.",
+            )
+            .into(),
+        ];
+        let mut dialog = Dialog::choice(
+            t("서비스에 sudo가 필요함", "The service needs sudo"),
+            lines,
+            vec![
+                t("지금 실행", "Run it now").into(),
+                t("실행 안 함", "Do not run").into(),
+            ],
+        );
+        dialog.note_key(self.mono_ms());
+        self.dialog = Some((dialog, PendingAction::RecipeSudo));
+        // (no key opened it)
+        self.guard_new_question(KeyCode::Null);
+    }
+
     /// The log of a recipe beside the files, in the place of the window. One
     /// that nobody looks at does not take the place of something else.
-    fn recipe_follow(&mut self, r: &Running, what: Do) {
+    fn recipe_follow(&mut self, r: &Running, what: Do) -> Result<(), String> {
         if self.recipes.is_none() {
-            return;
+            return Ok(());
         }
         let pane = match what {
             Do::LogPath(path) => {
                 FollowPane::open_on(Some(Arc::clone(&r.session)), PathBuf::from(path))
             }
             Do::LogUnit { unit, scope } => {
-                let transport = recipe_hands(&r.session, r.job.run().recipe()).services;
-                match crate::services_logs::spawn(transport, scope, &unit) {
-                    Ok(follower) => {
-                        let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
-                        FollowPane::with_follower(PathBuf::from(title), follower)
-                    }
-                    Err(why) => {
-                        self.status = Some(why);
-                        return;
-                    }
-                }
+                let hands = recipe_hands(&r.session, r.job.run().recipe(), &r.address);
+                let follower = crate::services_logs::spawn(hands.services, scope, &unit)?;
+                let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
+                FollowPane::with_follower(PathBuf::from(title), follower)
             }
-            _ => return,
+            _ => return Ok(()),
         };
         let keys = self.tool_window() == Some(Kind::Recipes);
         self.close_tools();
@@ -670,6 +780,7 @@ impl App {
         if let Some(f) = self.follow.as_mut() {
             f.focused = keys;
         }
+        Ok(())
     }
 
     /// A step failed: into the failure log, without the command, the values
@@ -702,12 +813,13 @@ impl App {
     }
 }
 
-/// What does the steps of `recipe`, on `session` and here.
-fn recipe_hands(session: &Arc<RemoteSession>, recipe: &Recipe) -> Hands {
+/// What does the steps of `recipe`, on `session` at `address`, and here.
+fn recipe_hands(session: &Arc<RemoteSession>, recipe: &Recipe, address: &str) -> Hands {
     Hands {
         session: Arc::clone(session),
         services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
         base: recipe.base.clone(),
         shell: crate::recipe_exec::local_shell(),
+        address: address.into(),
     }
 }

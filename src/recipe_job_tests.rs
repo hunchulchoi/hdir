@@ -37,6 +37,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         services,
         base,
         shell: crate::recipe_exec::local_shell(),
+        address: String::new(),
     };
     Job::new(
         "a".into(),
@@ -114,6 +115,8 @@ fn the_steps_follow_each_other_and_the_app_does_its_own() {
         panic!()
     };
     assert_eq!(unit, "app.service");
+    assert_eq!(job.tick(), None, "it waits for the log to open");
+    job.ran(Ok(0));
     assert_eq!(want(&mut job), Want::Over(End::Done));
     assert!(job.run.states().iter().all(|s| *s == State::Done));
 }
@@ -179,6 +182,28 @@ fn a_copy_or_a_password_that_failed_fails_the_step() {
     job.copied(Ok(()));
     assert_eq!(job.tick(), None);
     assert_eq!(why(&job), "no terminal");
+}
+
+/// Ended when the worker had just found that it takes `sudo`.
+#[test]
+fn a_step_that_was_ended_does_not_go_on_to_the_terminal() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), RESTART);
+    assert_eq!(job.tick(), None, "the worker has begun");
+    std::thread::sleep(Duration::from_millis(200));
+    job.cancel_step();
+    assert_eq!(want(&mut job), Want::Asks);
+    assert_eq!(why(&job), crate::session::cancelled_msg());
+}
+
+#[test]
+fn a_log_that_does_not_open_is_a_failed_step() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), LOG);
+    assert!(matches!(want(&mut job), Want::Follow(_)));
+    job.ran(Err("no thread".into()));
+    assert_eq!(want(&mut job), Want::Asks);
+    assert_eq!(why(&job), "no thread");
 }
 
 #[test]

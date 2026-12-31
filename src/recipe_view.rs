@@ -23,6 +23,7 @@ use crate::recipe_plan::Values;
 use crate::recipe_run::{Planned, Server, State, preview};
 use crate::recipe_text::{Row, Target, Tone, preview_rows, step_line};
 use crate::recipes::{Entry, FILE, Problem, Recipe};
+use crate::remote::SshTarget;
 use crate::spots;
 use crate::theme::Theme;
 use crate::toolwin::{HintKey, no_such_key};
@@ -77,6 +78,8 @@ pub struct Preview {
     pub values: Values,
     /// `None`: no panel is on its server.
     pub server: Option<Server>,
+    /// What ssh is told of the server.
+    pub leads_to: Option<SshTarget>,
     ready: Option<Ready>,
     rx: Option<Receiver<Ready>>,
     cancel: Arc<AtomicBool>,
@@ -120,6 +123,7 @@ impl Preview {
             recipe,
             values,
             server,
+            leads_to: None,
             ready: None,
             cancel,
             scroll: 0,
@@ -204,6 +208,10 @@ pub struct RecipePane {
     top: usize,
     page: usize,
     stage: Stage,
+    /// The first row of the run to show; `None`: the step under way.
+    run_top: Option<usize>,
+    /// The first row of the run on the screen.
+    run_shown: usize,
     pub full: bool,
 }
 
@@ -232,6 +240,8 @@ impl RecipePane {
             top: 0,
             page: 10,
             stage: if running { Stage::Run } else { Stage::List },
+            run_top: None,
+            run_shown: 0,
             full: false,
         };
         pane.reload();
@@ -327,7 +337,15 @@ impl RecipePane {
         }
         let page = self.page;
         match &mut self.stage {
-            Stage::Run if job.is_some() => self.run_key(key, chord, job),
+            Stage::Run if job.is_some() => {
+                // (the line at the top stays)
+                if let Some(to) = step(self.run_shown, page.saturating_sub(1).max(1)) {
+                    // (the drawing keeps it within what there is)
+                    self.run_top = Some(to);
+                    return Outcome::None;
+                }
+                self.run_key(key, chord, job)
+            }
             Stage::Preview(p) => {
                 if let Some(to) = step(p.scroll, page) {
                     // (the drawing keeps it within what there is)
@@ -411,6 +429,7 @@ impl RecipePane {
 
     pub fn show_run(&mut self) {
         self.stage = Stage::Run;
+        self.run_top = None;
     }
 
     pub fn preview(&self) -> Option<&Preview> {
@@ -418,6 +437,11 @@ impl RecipePane {
             Stage::Preview(p) => Some(p),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    fn follows_run(&self) -> bool {
+        self.run_top.is_none()
     }
 
     pub fn shows_run(&self) -> bool {
@@ -503,11 +527,12 @@ fn empty_rows(pane: &RecipePane) -> Vec<Row> {
     }
 }
 
-/// How a run stands: its steps, then what the last one wrote, as much of the
-/// end as there is `room` for.
-fn run_rows(job: &Job, room: usize) -> Vec<Row> {
+/// How a run stands: a line for all of it, the rows of each step, and what the
+/// last one wrote.
+fn run_rows(job: &Job) -> (Row, Vec<Vec<Row>>, Vec<Row>) {
     let run = job.run();
-    let mut out = vec![(Tone::Head, format!(" {}", sanitize(&run.summary())))];
+    let head = (Tone::Head, format!(" {}", sanitize(&run.summary())));
+    let mut steps = Vec::new();
     for (i, (step, state)) in run.recipe().steps.iter().zip(run.states()).enumerate() {
         let (tone, word) = match state {
             State::Waiting => (Tone::Dim, t("대기", "waiting")),
@@ -518,20 +543,36 @@ fn run_rows(job: &Job, room: usize) -> Vec<Row> {
         };
         let line = step_line(step, None);
         let word = fit_width(word, 8);
-        out.push((tone, format!(" {word} {}. {line}", i + 1)));
+        let mut rows = vec![(tone, format!(" {word} {}. {line}", i + 1))];
         if let State::Failed(why) = state {
-            out.push((Tone::Red, format!("            {}", sanitize(why))));
+            rows.push((Tone::Red, format!("            {}", sanitize(why))));
         }
+        steps.push(rows);
     }
-    let said = job.output().lines();
-    let left = room.saturating_sub(out.len() + 1);
-    if !said.is_empty() && left > 0 {
-        out.push((Tone::Head, t(" 출력", " Output").into()));
-        let from = said.len().saturating_sub(left);
-        let line = |l: &String| (Tone::Plain, format!("  {}", sanitize(l)));
-        out.extend(said[from..].iter().map(line));
+    let line = |l: String| (Tone::Plain, format!("  {}", sanitize(&l)));
+    let mut said: Vec<Row> = job.output().lines().into_iter().map(line).collect();
+    if !said.is_empty() {
+        said.insert(0, (Tone::Head, t(" 출력", " Output").into()));
     }
-    out
+    (head, steps, said)
+}
+
+/// Of a run that is longer than `room`: which rows of its steps are shown, and
+/// how many of the output. There are `all` rows of steps; the one under way
+/// begins at `at`, has `tall` rows, and is there as a whole if it can be.
+fn run_window(
+    room: usize,
+    all: usize,
+    at: usize,
+    tall: usize,
+    said: usize,
+) -> (std::ops::Range<usize>, usize) {
+    let output = said
+        .min((room / 3).max(room.saturating_sub(all)))
+        .min(room - tall.min(room));
+    let size = all.min(room - output);
+    let from = (at + tall).saturating_sub(size).min(at).min(all - size);
+    (from..from + size, room - size)
 }
 
 pub fn render(
@@ -611,10 +652,44 @@ pub fn render(
     let list = pane.entries().len();
     let mut lines: Vec<Line> = match (&mut pane.stage, job) {
         (Stage::Run, Some(job)) => {
-            let rows = run_rows(job, body).into_iter();
-            rows.map(|(tone, text)| Line::styled(fit_width(&text, w), style(tone)))
-                .take(body)
-                .collect()
+            let ((tone, head), steps, said) = run_rows(job);
+            let mut steps: Vec<Vec<Line>> = steps.into_iter().map(&wrapped).collect();
+            let mut said = wrapped(said);
+            let now = job.run().at().min(steps.len().saturating_sub(1));
+            let at = steps.iter().take(now).map(Vec::len).sum();
+            let tall = steps.get(now).map_or(0, Vec::len);
+            let mut steps = steps.drain(..).flatten().collect::<Vec<_>>();
+            let room = body.saturating_sub(1);
+            let n = steps.len() + said.len();
+            let most = n.saturating_sub(room);
+            // down to the end is back to the step under way
+            pane.run_top = pane.run_top.filter(|top| *top < most);
+            pane.run_shown = pane.run_top.unwrap_or(most);
+            if most > 0 {
+                let part = match pane.run_top {
+                    Some(top) => format!(" ↑↓ {}-{}/{n} ", top + 1, top + room),
+                    None => " ↑↓ ".into(),
+                };
+                block = block.title_bottom(part);
+                frame.render_widget(&block, area);
+            }
+            if let Some(top) = pane.run_top {
+                steps.append(&mut said);
+                steps = steps.into_iter().skip(top).take(room).collect();
+            } else if most > 0 {
+                let (shown, output) = run_window(room, steps.len(), at, tall, said.len());
+                steps.truncate(shown.end);
+                steps.drain(..shown.start);
+                // its heading, and the end
+                if output < said.len() {
+                    said.drain(1..said.len() + 1 - output.max(1));
+                    said.truncate(output);
+                }
+            }
+            steps.append(&mut said);
+            steps.insert(0, Line::styled(fit_width(&head, w), style(tone)));
+            steps.truncate(body);
+            steps
         }
         (Stage::Preview(p), _) => {
             let rows = match &p.ready {

@@ -233,6 +233,7 @@ fn job(dir: &Path, steps: &str) -> Job {
         services: crate::services_run::fake::Fake::new(|_| crate::testutil::ok("")),
         base: dir.to_path_buf(),
         shell: crate::recipe_exec::local_shell(),
+        address: String::new(),
     };
     let run = Run::new(recipe, values(), &plan);
     Job::new("a".into(), "s".into(), run, hands)
@@ -385,4 +386,61 @@ fn a_long_preview_is_scrolled_and_the_list_pages() {
     // the mouse's window for it is the whole of it
     press(&mut pane, KeyCode::Char('f'));
     assert!(pane.full);
+}
+
+/// Thirteen steps; the last failed for a reason of several lines.
+fn failed_far_down(dir: &Path) -> Job {
+    let step = "[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
+    let mut job = job(dir, &step.repeat(13));
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut n = 0;
+    while n < 13 {
+        assert!(Instant::now() < until);
+        if let Some(crate::recipe_job::Want::Terminal(_)) = job.tick() {
+            n += 1;
+            let why = format!("{}the-very-end", "why it went wrong ".repeat(8));
+            job.ran(if n < 13 { Ok(0) } else { Err(why) });
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(job.tick(), Some(crate::recipe_job::Want::Asks));
+    job
+}
+
+/// What the answer to a failure hangs on is all there: which step, and why.
+#[test]
+fn a_failure_is_seen_whole_however_long_and_far_down() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let job = failed_far_down(t.path());
+    for (w, h) in [(60, 18), (80, 24), (45, 12)] {
+        let s = screen(&mut pane, Some(&job), w, h);
+        assert!(s.contains("the-very-end"), "{w}x{h}\n{s}");
+        assert!(s.contains(" 13. "), "{w}x{h}\n{s}");
+    }
+}
+
+#[test]
+fn the_steps_of_a_long_run_can_be_scrolled() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let job = failed_far_down(t.path());
+    let s = screen(&mut pane, Some(&job), 60, 12);
+    assert!(!s.contains(" 1. ") && s.contains("↑↓"), "{s}");
+    let mut key = |code| {
+        assert_eq!(press_with(&mut pane, code, Some(&job)), Outcome::None);
+        screen(&mut pane, Some(&job), 60, 12)
+    };
+    assert!(!key(KeyCode::Up).contains("the-very-end"));
+    assert!(key(KeyCode::Home).contains(" 1. "));
+    // down to the end it follows the run again
+    assert!(key(KeyCode::PageDown).contains(" 9. "));
+    for _ in 0..5 {
+        key(KeyCode::PageDown);
+    }
+    assert!(key(KeyCode::Down).contains("the-very-end"));
+    assert!(pane.follows_run());
+    // all of it is there: nothing to scroll
+    let s = screen(&mut pane, Some(&job), 100, 40);
+    assert!(!s.contains("↑↓"), "{s}");
 }

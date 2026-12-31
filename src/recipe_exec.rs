@@ -81,6 +81,27 @@ pub struct Hands {
     pub base: PathBuf,
     /// What runs it.
     pub shell: OsString,
+    /// Where the server was when the person was asked; empty: not known.
+    pub address: String,
+}
+
+impl Hands {
+    /// Why nothing more may go to the server: its name leads elsewhere now
+    /// (`~/.ssh/config` was changed). ssh itself would just go there.
+    /// Blocking.
+    pub fn moved(&self) -> Option<String> {
+        if self.address.is_empty() {
+            return None;
+        }
+        let now = self.session.address();
+        let was = &self.address;
+        (now != *was).then(|| {
+            crate::tr!(
+                "서버의 주소가 확인한 것과 다름: {now} (확인한 주소: {was})",
+                "the server is not where it was when you were asked: {now} (was {was})"
+            )
+        })
+    }
 }
 
 /// How a step went.

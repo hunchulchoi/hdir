@@ -312,6 +312,10 @@ pub fn run_op(
     } else {
         None
     };
+    // (cancelled meanwhile, "not known" is no reason to go for `sudo`)
+    if cancel.load(Ordering::Relaxed) {
+        return Err(crate::session::cancelled_msg().into());
+    }
     match plan(op, scope, unit, root)? {
         Plan::Terminal(argv) => Ok(Answer::NeedsTerminal(argv)),
         Plan::Worker(argv) => {
@@ -592,6 +596,18 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// That it is not known who the user is may be because of the cancel.
+    #[test]
+    fn what_was_cancelled_while_it_asked_who_is_root_goes_nowhere() {
+        for root in [Some(true), Some(false), None] {
+            let f = Fake::new(|_| testutil::ok("")).as_root(root);
+            let cancelled = AtomicBool::new(true);
+            let r = run_op(&*f, Op::Restart, Scope::System, "foo.service", &cancelled);
+            assert!(r.is_err(), "{root:?}: {r:?}");
+            assert!(f.actions().is_empty());
+        }
     }
 
     #[test]

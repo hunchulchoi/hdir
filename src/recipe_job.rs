@@ -31,7 +31,8 @@ pub enum Want {
     Copy(Batch),
     /// Run this on the terminal, then [`Job::ran`].
     Terminal(Vec<OsString>),
-    /// Open the window that follows this log. The step is done with that.
+    /// Open the window that follows this log, then [`Job::ran`]: 0, or why it
+    /// did not open.
     Follow(Do),
     /// The step under way failed: [`Job::retry`], [`Job::skip`] or
     /// [`Job::give_up`].
@@ -51,6 +52,7 @@ enum Waits {
     Worker(Receiver<Did>),
     /// The app, with what is still to be sent after this.
     Copy(VecDeque<Batch>, Option<OsString>),
+    /// The app: the terminal, or the window of a log.
     Terminal,
 }
 
@@ -133,7 +135,7 @@ impl Job {
         self.out = Output::default();
         self.cancel = Arc::default();
         if matches!(what, Do::LogUnit { .. } | Do::LogPath(_)) {
-            self.came(Came::Done { file: None });
+            self.waits = Waits::Terminal;
             return Some(Want::Follow(what));
         }
         let (hands, out) = (self.hands.clone(), self.out.clone());
@@ -141,8 +143,10 @@ impl Job {
         let (tx, rx) = sync_channel(1);
         self.what = Some(what.clone());
         let work = move || {
-            let did = match &what {
-                Do::Copy { .. } => Did::Files(files(&what, &hands, &cancel)),
+            let moved = (!what.is_here()).then(|| hands.moved()).flatten();
+            let did = match (&what, moved) {
+                (_, Some(why)) => Did::Went(Went::Failed(why)),
+                (Do::Copy { .. }, _) => Did::Files(files(&what, &hands, &cancel)),
                 _ => Did::Went(perform(&what, &hands, &cancel, &out)),
             };
             let _ = tx.send(did);
@@ -164,6 +168,10 @@ impl Job {
         match did {
             Did::Went(Went::Done) => self.came(Came::Done { file: None }),
             Did::Went(Went::Failed(why)) | Did::Files(Err(why)) => self.came(Came::Failed(why)),
+            // (ended while the worker was at it: nobody waits for `sudo`)
+            Did::Went(Went::Terminal(_)) if self.cancel.load(Ordering::Relaxed) => {
+                self.came(Came::Failed(crate::session::cancelled_msg().into()));
+            }
             Did::Went(Went::Terminal(argv)) => {
                 self.waits = Waits::Terminal;
                 return Some(Want::Terminal(argv));
@@ -220,6 +228,7 @@ impl Job {
     }
 
     /// The exit code of what was run on the terminal, or why it was not run.
+    /// A log: 0 when its window is open, or why not.
     pub fn ran(&mut self, how: Result<i32, String>) {
         if !matches!(self.waits, Waits::Terminal) {
             return;

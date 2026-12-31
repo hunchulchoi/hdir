@@ -739,18 +739,27 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
 }
 
 /// A program on this computer that is given nothing to read, off hdir's own
-/// console: `command` has its arguments, folder and variables. What stops it
-/// stops all that it started; what it leaves running when it ends by itself
-/// stays.
+/// console or terminal: `command` has its arguments, folder and variables.
+/// What stops it stops all that it started; what it leaves running when it
+/// ends by itself stays.
 pub(crate) fn stream_alone(mut command: Command) -> Result<Stream, String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // (gpg would ask there, over the screen)
+        .env_remove("GPG_TTY");
+    // A session of its own, whose number is that of its group and the pid:
+    // what asks on `/dev/tty` (sudo, ssh) fails at once, instead of writing
+    // its question over the screen and stopping there.
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+    // SAFETY: `setsid` may be called between fork and exec, and nothing else
+    // is done there.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::setsid();
+            Ok(())
+        });
     }
     stream_of(command, true, true)
 }

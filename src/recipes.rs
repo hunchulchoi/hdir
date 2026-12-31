@@ -2,6 +2,7 @@
 //! reading; a recipe with anything unknown or wrong in it is not run at all,
 //! and says why. The others in the file are not touched by that.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -371,7 +372,41 @@ impl Known<'_> {
                 }
             }
         }
-        Ok(())
+        self.small_letters(text)
+    }
+
+    /// `$hdir_version`: nothing in `sh`, and a slip in it is not seen above.
+    /// PowerShell takes both for the same, but the recipe may move. One that
+    /// the command sets itself is written without the `$` somewhere.
+    fn small_letters(&self, text: &str) -> Result<(), String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let small = text.to_ascii_lowercase();
+        let mut used = Vec::new();
+        let mut set = HashSet::new();
+        for (at, _) in small.match_indices("hdir_") {
+            let tail = &text[at..];
+            let name = &tail[..tail.find(|c| !word(c)).unwrap_or(tail.len())];
+            if name.starts_with("HDIR_") || small[..at].ends_with(word) {
+                continue;
+            }
+            match ["$", "${", "$env:", "${env:"]
+                .iter()
+                .any(|s| small[..at].ends_with(s))
+            {
+                true => used.push(name),
+                false => {
+                    set.insert(name);
+                }
+            }
+        }
+        match used.iter().find(|name| !set.contains(*name)) {
+            Some(name) => Err(crate::tr!(
+                "값이 없는 변수: {name} (hdir가 주는 것은 {}처럼 대문자)",
+                "nothing sets {name} (those of hdir are in capitals: {})",
+                name.to_ascii_uppercase()
+            )),
+            None => Ok(()),
+        }
     }
 }
 

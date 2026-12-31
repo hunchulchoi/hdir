@@ -7,6 +7,7 @@ use super::*;
 use crate::remote::RemoteOs;
 use crate::testutil::{FakeCmd, fail, ok, session};
 use crate::toolwin::Kind;
+use std::sync::atomic::AtomicBool;
 
 struct Env {
     _tmp: TempDir,
@@ -15,6 +16,10 @@ struct Env {
 }
 
 fn later(app: &mut App) {
+    later_by(app, 1000);
+}
+
+fn later_by(app: &mut App, ms: u64) {
     thread_local! {
         static BASE: Instant = Instant::now();
         static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(36_000_000) };
@@ -24,7 +29,7 @@ fn later(app: &mut App) {
     }
     app.mono = mono;
     app.mono_epoch = BASE.with(|b| *b);
-    MS.with(|m| m.set(m.get() + 1000));
+    MS.with(|m| m.set(m.get() + ms));
 }
 
 /// `recipes` in the config folder, and no server beside the files.
@@ -436,6 +441,64 @@ fn a_failed_step_waits_for_an_answer_and_is_written_down_without_its_output() {
     press(&mut e.app, KeyCode::Char('n'));
     over(&mut e.app);
     assert_eq!(restarts(&cmd), 1);
+    // not everything was done, and the line says so
+    until(&mut e.app, "it is said", |a| a.status.is_some());
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("건너뜀 1"), "{said}");
+}
+
+/// Enter held since the list would run the recipe unseen, `n` held would go
+/// past every step that fails at once.
+#[test]
+fn a_held_key_neither_starts_a_run_nor_goes_past_a_failure() {
+    let cmd = server("0", 0);
+    let text = recipe(&[FAILS, FAILS, RESTART]);
+    let text = text.replace("server =", "confirm = \"prod\"\nserver =");
+    let mut e = with(session(Arc::clone(&cmd)), "", &text);
+    e.app.palette_settle = Duration::from_millis(700);
+    preview(&mut e.app);
+    let held = |app: &mut App, key: KeyCode| {
+        // the first repeat comes late, the others close together
+        later_by(app, 500);
+        press(app, key);
+        for _ in 0..20 {
+            later_by(app, 40);
+            press(app, key);
+            app.tick();
+        }
+    };
+    held(&mut e.app, KeyCode::Enter);
+    assert!(e.app.recipe_blocker().is_none(), "nobody has read it yet");
+    assert!(e.app.status.is_some(), "it is said");
+    // a terminal that tells repeats apart
+    later(&mut e.app);
+    let mut repeat = KeyEvent::from(KeyCode::Enter);
+    repeat.kind = KeyEventKind::Repeat;
+    e.app.handle_recipes_key(repeat);
+    assert!(e.app.recipe_blocker().is_none());
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    asks(&mut e.app);
+    held(&mut e.app, KeyCode::Char('r'));
+    assert!(e.app.recipe_blocker().is_some_and(|(_, _, asking)| asking));
+    assert_eq!(times_logged(&mut e), 1, "not tried once more");
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('r'));
+    asks(&mut e.app);
+    assert_eq!(times_logged(&mut e), 2);
+    held(&mut e.app, KeyCode::Char('n'));
+    let run = e.app.recipe.running.as_ref().unwrap().job.run();
+    assert_eq!(run.at(), 0);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('n'));
+    until(&mut e.app, "the second fails", |a| {
+        a.recipe.running.as_ref().unwrap().job.run().at() == 1
+            && a.recipe_blocker().is_some_and(|(_, _, asking)| asking)
+    });
+    held(&mut e.app, KeyCode::Char('n'));
+    let run = e.app.recipe.running.as_ref().unwrap().job.run();
+    assert_eq!(run.at(), 1);
+    assert_eq!(restarts(&cmd), 0);
 }
 
 #[test]
@@ -450,7 +513,7 @@ fn stopping_at_a_failed_step_does_nothing_of_the_rest() {
     until(&mut e.app, "it is said", |a| a.status.is_some());
     assert_eq!(restarts(&cmd), 0);
     let said = e.app.status.clone().unwrap();
-    assert!(said.contains("1단계에서 멈춤"), "{said}");
+    assert!(said.contains("1단계 실패"), "{said}");
     assert_eq!(times_logged(&mut e), 1);
 }
 
@@ -486,7 +549,7 @@ fn a_run_that_ends_with_nobody_looking_leaves_the_list_behind() {
     over(&mut e.app);
     let said = e.app.status.clone().unwrap();
     assert!(
-        said.contains("app") && said.contains("2단계 끝남"),
+        said.contains("app") && said.contains("2단계 모두 완료"),
         "{said}"
     );
     e.app.panel_action(Action::Recipes);
@@ -556,7 +619,7 @@ fn a_step_that_was_ended_is_no_failure() {
     e.app.end_recipe();
     over(&mut e.app);
     assert!(e.app.fail_box.is_empty());
-    e.app.failure_log.flush(Duration::from_secs(10));
+    assert!(e.app.failure_log.flush(Duration::from_secs(30)));
     let text = fs::read_to_string(crate::failure_log::file(e.cfg.path()));
     assert!(!text.unwrap_or_default().contains("배포 레시피"));
 }
@@ -580,17 +643,19 @@ fn the_status_line_tells_of_a_run_without_its_window() {
 /// It comes between two ticks, from a thread of its own.
 #[test]
 fn what_a_step_writes_is_drawn_while_it_runs() {
-    let sleep = if cfg!(windows) {
-        "Start-Sleep 60"
+    // it writes only when the test says so
+    let cmd = if cfg!(windows) {
+        "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; echo so-far; Start-Sleep 60"
     } else {
-        "sleep 60"
+        "while [ ! -e go ]; do sleep 0.05; done; echo so-far; sleep 60"
     };
-    let step = format!("run = \"echo so-far; {sleep}\"\nwhere = \"local\"\ntimeout = \"90s\"");
+    let step = format!("run = \"{cmd}\"\nwhere = \"local\"\ntimeout = \"120s\"");
     let mut e = with(session(server("0", 0)), "", &recipe(&[&step]));
     preview(&mut e.app);
     run(&mut e.app);
     e.app.tick_recipes();
     while e.app.tick_recipes() {}
+    fs::write(e.cfg.path().join("go"), "").unwrap();
     let start = Instant::now();
     let running = e.app.recipe.running.as_ref().unwrap();
     while running.job.output().count() == 0 {
@@ -615,6 +680,84 @@ fn a_connection_that_dropped_after_the_preview_runs_nothing() {
     assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
     let said = e.app.status.clone().unwrap();
     assert!(said.contains("연결되어 있지 않음"), "{said}");
+}
+
+/// The panel beside is on `host` now, and that is what `prod-web` means.
+fn moves_to(e: &mut Env, host: &str) -> Arc<FakeCmd> {
+    let other = server("0", 0);
+    let mut s = Arc::into_inner(session(Arc::clone(&other))).unwrap();
+    s.target.host = host.into();
+    e.app.panels[1].location = Location::Remote(Arc::new(s));
+    let config = format!("[[servers]]\nname = \"prod-web\"\nhost = \"{host}\"\n");
+    fs::write(e.cfg.path().join("config.toml"), config).unwrap();
+    e.app.settings.config = crate::config::load_config(Some(e.cfg.path())).0;
+    other
+}
+
+#[test]
+fn a_name_that_means_another_server_since_the_preview_runs_nothing() {
+    // before the question, and while it is open
+    for asked in [false, true] {
+        let cmd = server("0", 0);
+        let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[RESTART]));
+        preview(&mut e.app);
+        later(&mut e.app);
+        if asked {
+            press(&mut e.app, KeyCode::Enter);
+            assert!(e.app.dialog.is_some());
+            later(&mut e.app);
+        }
+        let other = moves_to(&mut e, "elsewhere");
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_none(), "{asked}");
+        assert!(e.app.recipe_blocker().is_none(), "{asked}");
+        assert!(e.app.status.is_some(), "it is said");
+        // it is shown anew, and that can be run
+        planned(&mut e.app);
+        run(&mut e.app);
+        over(&mut e.app);
+        assert_eq!((restarts(&cmd), restarts(&other)), (0, 1), "{asked}");
+    }
+}
+
+/// The alias of `~/.ssh/config` was turned to another host: the session is
+/// the same, its next command would go there.
+#[test]
+fn an_alias_that_leads_elsewhere_since_the_question_gets_nothing() {
+    let moved = Arc::new(AtomicBool::new(false));
+    let m = Arc::clone(&moved);
+    let cmd = FakeCmd::new(move |a| {
+        if a.get(1).is_some_and(|a| a == "-G") {
+            let host = match m.load(Ordering::Relaxed) {
+                true => "other.example.com",
+                false => "web.example.com",
+            };
+            return ok(&format!("user deploy\nhostname {host}\nport 22\n"));
+        }
+        ok("0\n")
+    });
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    moved.store(true, Ordering::Relaxed);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    asks(&mut e.app);
+    let run = e.app.recipe.running.as_ref().unwrap().job.run();
+    assert_eq!(run.at(), 1, "what is done here needs no server");
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(
+        s.contains("other.example.com") && s.contains("web.example.com"),
+        "{s}"
+    );
+    assert_eq!(restarts(&cmd), 0);
+    // turned back
+    moved.store(false, Ordering::Relaxed);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('r'));
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
 }
 
 #[test]
@@ -792,6 +935,101 @@ fn what_still_waits_for_the_terminal_can_be_ended() {
     e.app.end_recipe();
     over(&mut e.app);
     assert_eq!(e.app.pending_monitor.as_ref().unwrap().label, "another");
+}
+
+/// Ended while the server is asked who the user is: "not known" must not lead
+/// to `sudo` on the terminal afterwards.
+#[test]
+fn a_service_that_was_ended_early_never_gets_the_terminal() {
+    for quit in [false, true] {
+        let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        let g = Arc::clone(&gate);
+        let cmd = FakeCmd::new(move |a| {
+            if crate::testutil::remote_cmd(a).is_some_and(|c| c.contains("'id' '-u'")) {
+                g.0.store(true, Ordering::Relaxed);
+                let start = Instant::now();
+                while !g.1.load(Ordering::Relaxed) && start.elapsed().as_secs() < 60 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut ended = fail(1, "");
+                ended.code = None;
+                return ended;
+            }
+            ok("")
+        });
+        let mut e = with(session(cmd), "", &recipe(&[RESTART]));
+        preview(&mut e.app);
+        run(&mut e.app);
+        until(&mut e.app, "id", |_| gate.0.load(Ordering::Relaxed));
+        if quit {
+            e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+        } else {
+            e.app.end_recipe();
+        }
+        gate.1.store(true, Ordering::Relaxed);
+        until(&mut e.app, "the end", |a| {
+            assert!(a.pending_monitor.is_none(), "sudo would run now");
+            a.recipe_blocker().is_none() && (!quit || !a.running)
+        });
+    }
+}
+
+/// What is being typed elsewhere would go into the box for the password.
+#[test]
+fn sudo_takes_the_terminal_from_someone_at_work_only_after_a_yes() {
+    for (leave, yes) in [
+        (KeyCode::Esc, true),
+        (KeyCode::Esc, false),
+        (KeyCode::Tab, true),
+    ] {
+        let cmd = server("1000", 0);
+        let steps = recipe(&[SAYS, RESTART, RESTART]);
+        let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+        e.app.launcher = Arc::new(Tty(Mutex::default(), Ok(0)));
+        e.app.ask_idle = Some(Duration::from_secs(1));
+        preview(&mut e.app);
+        run(&mut e.app);
+        press(&mut e.app, leave);
+        // not over something else that has the keys
+        e.app.cmdline = Some(CmdLine::default());
+        until(&mut e.app, "its turn", |a| {
+            let r = a.recipe.running.as_ref();
+            r.is_some_and(Running::waits_in_line)
+        });
+        let said = e.app.status.clone().unwrap_or_default();
+        assert!(said.contains("sudo"), "{said}");
+        later(&mut e.app);
+        for _ in 0..10 {
+            e.app.tick();
+        }
+        assert!(e.app.dialog.is_none() && e.app.pending_monitor.is_none());
+        e.app.cmdline = None;
+        // nor while keys are coming
+        press(&mut e.app, KeyCode::Down);
+        for _ in 0..10 {
+            e.app.tick();
+        }
+        assert!(e.app.dialog.is_none());
+        later(&mut e.app);
+        until(&mut e.app, "the question", |a| a.dialog.is_some());
+        assert!(e.app.pending_monitor.is_none());
+        assert!(draw_text(&mut e.app, 120, 30).contains("sudo"));
+        later(&mut e.app);
+        if yes {
+            press(&mut e.app, KeyCode::Enter);
+            until(&mut e.app, "sudo", |a| a.pending_monitor.is_some());
+            assert!(e.app.dialog.is_none());
+            // a yes is for one step
+            e.app.run_monitor(|f| Ok(f()));
+            later(&mut e.app);
+            until(&mut e.app, "the next question", |a| a.dialog.is_some());
+            assert!(e.app.pending_monitor.is_none());
+        } else {
+            press(&mut e.app, KeyCode::Esc);
+            asks(&mut e.app);
+            assert!(e.app.pending_monitor.is_none());
+        }
+    }
 }
 
 #[test]

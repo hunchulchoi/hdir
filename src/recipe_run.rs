@@ -58,6 +58,13 @@ pub enum Do {
     LogPath(OsString),
 }
 
+impl Do {
+    /// It needs nothing of the server.
+    pub fn is_here(&self) -> bool {
+        matches!(self, Do::Run { place, .. } if *place == Place::Local)
+    }
+}
+
 /// What is known of the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Server {

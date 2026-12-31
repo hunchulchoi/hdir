@@ -419,6 +419,8 @@ pub enum PendingAction {
     RecipeStart,
     /// End the step of the recipe that runs.
     RecipeEnd,
+    /// Let `sudo` of a recipe have the terminal.
+    RecipeSudo,
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Allow the plugin with these files to run.

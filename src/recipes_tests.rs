@@ -487,3 +487,37 @@ fn an_address_with_a_password_is_refused_without_repeating_it() {
         "check = { url = \"http://a/x@y:z\" }\ntimeout = \"5s\"",
     ));
 }
+
+/// PowerShell does not tell `$hdir_versoin` from `$HDIR_VERSOIN`, `sh` does:
+/// it is nothing in both.
+#[test]
+fn a_variable_in_small_letters_is_one_that_nothing_sets() {
+    let ask = "[[recipes]]\nname = \"a\"\nserver = \"s\"\nask = { version = \"v\" }\n";
+    let with = |place: &str, cmd: &str| {
+        let step = format!("run = '{cmd}'\nwhere = \"{place}\"\ntimeout = \"5s\"");
+        format!("{ask}[[recipes.steps]]\n{step}\n")
+    };
+    for place in ["local", "remote"] {
+        for no in [
+            "rm -r /opt/$hdir_versoin",
+            "rm -r /opt/$Hdir_Version",
+            "rm -r /opt/${hdir_version}",
+            "rm -r C:\\opt\\$env:hdir_versoin",
+            "rm -r C:\\opt\\${env:hdir_date}",
+        ] {
+            let all = parse(&with(place, no), Path::new("/"), None).unwrap();
+            let why = all[0].recipe.as_ref().unwrap_err();
+            assert!(why.why.to_lowercase().contains("hdir_"), "{no}: {why:?}");
+        }
+        for good in [
+            "cp target/hdir_plugins.zip $HDIR_VERSION",
+            "echo ${HDIR_VERSION} $env:HDIR_DATE",
+            // the command's own
+            "hdir_tmp=$(mktemp -d); ls $hdir_tmp",
+            "echo $my_hdir_x",
+        ] {
+            let all = parse(&with(place, good), Path::new("/"), None).unwrap();
+            assert!(all[0].recipe.is_ok(), "{good}: {:?}", all[0].recipe);
+        }
+    }
+}

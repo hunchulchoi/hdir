@@ -1209,9 +1209,9 @@ log = { unit = "app.service" }
 - **확인**: 실행 전에 묻습니다. `confirm = "prod"`로 적으면 운영 서버일 때만 묻습니다. `[[servers]]`에 `prod = true`인 서버는 언제나 빨간 창으로 묻고 기본 단추는 취소입니다.
 - **값**: `$HDIR_FILE`(앞에서 올린 파일의 이름), `$HDIR_DATE`, `ask`의 값(`$HDIR_VERSION`처럼 대문자)은 환경 변수로 넘어가므로 명령으로 해석되지 않습니다. 명령에서는 `"$HDIR_FILE"`처럼 큰따옴표로 감싸세요. 경로, 주소, 서비스 이름에는 `{file}`, `{date}`, `{version}`으로 씁니다.
 - **실패**: 단계가 실패하면 멈추고 물어봅니다. `r` 다시 시도, `n` 건너뛰고 다음, `x` 여기서 중단. 같은 이름의 파일을 덮어쓰지 않고 건너뛰어도 그 단계는 실패입니다. 끝난 단계를 되돌리지는 않습니다.
-- **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속되고, 실행 중에는 hdir를 끝내거나 업데이트할 수 없습니다.
-- 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있습니다.
-- 실패는 [실패 기록](#실패-기록)에 남기고, 명령·값·출력은 적지 않습니다. 비밀 값은 `recipes.toml`에 적지 마세요.
+- **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속됩니다. 실행 중에 hdir를 끝내려 하면 먼저 묻고, 업데이트는 끝난 뒤에만 할 수 있습니다.
+- 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`와 이 컴퓨터에서 실행하는 단계(`where = "local"`)만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있고, 그때 다른 일을 하고 있으면 먼저 알립니다.
+- 실패는 [실패 기록](#실패-기록)에 남기고, 명령과 그 출력은 적지 않습니다(올릴 파일의 이름과 `systemctl`이 말한 이유는 적습니다). 비밀 값은 `recipes.toml`에 적지 마세요.
 - 자세한 규칙(모든 단계와 키, 시간, PowerShell)은 [docs/recipes.md](docs/recipes.md)에 있습니다.
 
 ### Deploy recipes
@@ -1224,9 +1224,9 @@ Recipes are kept in `recipes.toml` in the config folder (see the example above; 
 - **Confirmation**: asked before every run; with `confirm = "prod"` only for a production server. A server with `prod = true` under `[[servers]]` always gets the red question with Cancel as the default.
 - **Values**: `$HDIR_FILE` (the file just sent), `$HDIR_DATE` and the values of `ask` (`$HDIR_VERSION`) are environment variables, never part of a command; put them in double quotes. Paths, addresses and service names take `{file}`, `{date}`, `{version}`.
 - **Failure**: a failed step stops the run and waits: `r` try again, `n` skip it, `x` stop here. Skipping a file in the overwrite question fails the step too. Nothing that was done is undone.
-- **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc); hdir does not quit or update meanwhile.
-- The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` only, `service` needs Linux. Only `service` can ask for a `sudo` password.
-- Failures go to the [failure log](#failure-log) without the command, the values or the output. Do not write secrets into `recipes.toml`.
+- **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc). Quitting hdir meanwhile asks first; an update has to wait.
+- The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` and the steps that run here (`where = "local"`), `service` needs Linux. Only `service` can ask for a `sudo` password, and hdir says so first when you are busy elsewhere.
+- Failures go to the [failure log](#failure-log) without the commands and their output (the names of files to send and the reason `systemctl` gives are there). Do not write secrets into `recipes.toml`.
 - All steps and keys: [docs/recipes.md](docs/recipes.md) (Korean).
 
 ### 패키지 창
@@ -2159,6 +2159,10 @@ Windows의 OpenSSH는 연결 유지(ControlMaster)를 지원하지 않아 명령
 Windows로 받은 항목은 대상 폴더의 권한을 따릅니다. 다만 서버에서 다른 사용자가 읽을 수 없던 파일·폴더(예: `0600`, `0640`, `0700`)는 현재 사용자(와 시스템·관리자)만 쓸 수 있게 받습니다. 항목 자신의 권한만 보고, 서버에서 그 위 폴더가 막혀 있었는지는 보지 않습니다. 권한을 다 확인하지 못하면 항목 전체를 현재 사용자 전용으로 받고, FAT·exFAT 디스크나 권한 변경을 막는 네트워크 폴더처럼 권한을 지정할 수 없는 곳에서는 대상 폴더를 따르며, 두 경우 모두 알려 줍니다. `sh`가 없어 SFTP로 연 서버에서 받을 때도 같습니다. 다만 Windows 서버가 SFTP로 알려 주는 권한은 실제 권한이 아니어서, 그때는 대상 폴더의 권한을 따릅니다.
 
 Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 풀립니다. SFTP로 연 서버(Windows 서버 제외)에는 파일 0600, 폴더 0700으로 올라갑니다. 이 PC에서 권한을 따로 정해 둔(폴더 권한 상속을 끊은) 항목이 들어 있으면 올린 뒤 알려 주니, 필요하면 서버에서 `chmod`로 막으세요. 링크·정션 뒤는 보내지 않으므로 보지 않습니다.
+
+Windows에서 hdir가 임시 폴더에 두는 것(편집하거나 다른 프로그램으로 여는 서버 파일의 사본, 업로드 꾸러미, 위키 초안, 커밋 글, 실행용 스크립트, git과 ssh가 쓰는 파일)은 임시 폴더가 다른 사용자에게 열려 있어도 현재 사용자(와 시스템·관리자)만 볼 수 있습니다. FAT처럼 권한이 없는 디스크에서는 임시 폴더의 권한을 따릅니다.
+
+On Windows, what hdir puts in the temp folder (copies of a server's files to edit or open, upload packages, wiki drafts, commit texts, start scripts, files for git and ssh) is for you only (and SYSTEM and administrators), even if the temp folder is open to other users. On a disk without permissions (FAT) it follows the temp folder.
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 
