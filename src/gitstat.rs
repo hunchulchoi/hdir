@@ -150,6 +150,17 @@ fn key_is_inert(key: &str) -> bool {
         ("gpg", None, v) => v == "format",
         ("gpg", Some("ssh"), v) => v == "allowedsignersfile",
         ("extensions", None, v) => matches!(v, "worktreeconfig" | "objectformat"),
+        // (what is read here is told each of them on the command line, or has
+        // a form they do not touch)
+        ("status", None, v) => matches!(
+            v,
+            "showuntrackedfiles"
+                | "relativepaths"
+                | "short"
+                | "branch"
+                | "showstash"
+                | "aheadbehind"
+        ),
         ("gui", _, _) | ("color", _, _) => true,
         _ => false,
     }
@@ -331,6 +342,10 @@ pub fn status_args(dir: &Path, filters: &[String], left_out: &[OsString]) -> Vec
             "--porcelain=v1",
             "-z",
             "--branch",
+            // whatever `status.showUntrackedFiles` says: with `no` git
+            // refuses the next one, with `all` it lists a new folder file
+            // by file
+            "--untracked-files=normal",
             "--ignored=matching",
             // a submodule has a config of its own, and its status would run
             // the filters in it
@@ -1512,6 +1527,7 @@ mod tests {
                 "--porcelain=v1",
                 "-z",
                 "--branch",
+                "--untracked-files=normal",
                 "--ignored=matching",
                 "--ignore-submodules=all",
                 "--no-renames",
@@ -1519,6 +1535,66 @@ mod tests {
                 "."
             ]
         );
+    }
+
+    /// `no` made git refuse `--ignored`, `all` listed a new folder file by
+    /// file; in the repository's own settings the key was not known.
+    #[test]
+    fn settings_of_the_users_status_change_no_badge_and_no_count() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(repo.join("sub/new")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for f in ["sub/a", "sub/b"] {
+            std::fs::write(repo.join(f), "1").unwrap();
+        }
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "1"]);
+        std::fs::write(repo.join("sub/a"), "22").unwrap();
+        for f in ["sub/x.log", "sub/new/1", "sub/new/2"] {
+            std::fs::write(repo.join(f), "1").unwrap();
+        }
+        let global = tmp.path().join("global");
+        let ask = || {
+            let mut envs = super::testgit::alone();
+            envs.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+            envs.retain(|(name, _)| name != "GIT_CONFIG_GLOBAL");
+            envs.push(("GIT_CONFIG_GLOBAL".into(), global.clone().into()));
+            let runner: Runner = Arc::new(move |args| {
+                run_capture_env(OsStr::new("git"), args, TIMEOUT * 10, OUTPUT_CAP, &envs)
+            });
+            let mut got = Git::new(runner, Arc::new(Instant::now)).fetch(&repo.join("sub"));
+            got.notes.sort_by(|a, b| a.0.cmp(&b.0));
+            (got.active, got.notes, got.pieces)
+        };
+        std::fs::write(&global, "").unwrap();
+        let plain = ask();
+        assert_eq!(plain.2, ["main", "!1", "?1"]);
+        assert_eq!(plain.1.len(), 3, "{:?}", plain.1);
+        for key in [
+            "showUntrackedFiles=no",
+            "showUntrackedFiles=all",
+            "showUntrackedFiles=normal",
+            "relativePaths=false",
+            "relativePaths=true",
+            "short=true",
+            "branch=false",
+            "showStash=true",
+            "aheadBehind=false",
+        ] {
+            let (name, value) = key.split_once('=').unwrap();
+            std::fs::write(&global, format!("[status]\n\t{name} = {value}\n")).unwrap();
+            assert_eq!(ask(), plain, "the user's own {key}");
+            std::fs::write(&global, "").unwrap();
+            let full = format!("status.{name}");
+            git(&repo, &["config", "--local", &full, value]);
+            assert_eq!(ask(), plain, "the repository's {key}");
+            git(&repo, &["config", "--local", "--unset", &full]);
+        }
     }
 
     #[test]
@@ -2721,6 +2797,9 @@ mod tests {
             "core.quotepath",
             "core.abbrev",
             "core.whitespace",
+            "status.showUntrackedFiles",
+            "status.relativePaths",
+            "status.aheadBehind",
         ];
         for k in ok {
             assert!(key_is_inert(k), "{k}");
@@ -2768,7 +2847,8 @@ mod tests {
             "user.x.signingKey",
             // `%gd` of a stash may be a date then
             "log.date",
-            "status.showuntrackedfiles",
+            "status.submodulesummary",
+            "status.x.short",
             "",
         ];
         for k in bad {

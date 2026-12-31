@@ -168,7 +168,7 @@
 
   `core.sshCommand`는 없는 내용을 읽는 `cat-file`이 실행했고, 창의 `cat-file`은 실행하지 않았다. 훅 폴더의 `post-index-change`는 그냥 `git status`가 실행했고, 창의 `status`는 실행하지 않았다. 페이저는 터미널에 쓸 때만 켜져 대조하지 못했으므로 근거로 삼지 않는다.
 
-2b에서 `core.quotepath`, `core.abbrev`, `core.whitespace`를 더했다. 보이는 모양만 바꾸고, 우리가 읽는 출력은 `-z`와 온전한 해시라 같다(측정). `log.date`는 `%gd`를 날짜로 바꿀 수 있고 `status.showUntrackedFiles`는 배지를 바꾸므로 넣지 않았다.
+2b에서 `core.quotepath`, `core.abbrev`, `core.whitespace`를 더했다. 보이는 모양만 바꾸고, 우리가 읽는 출력은 `-z`와 온전한 해시라 같다(측정). `log.date`는 `%gd`를 날짜로 바꿀 수 있어 넣지 않았다. HDIR-577에서 `status.showUntrackedFiles`, `relativePaths`, `short`, `branch`, `showStash`, `aheadBehind`를 더했다. 배지의 명령도 `--untracked-files=normal`을 직접 주므로(전에는 `no`면 git이 `--ignored`를 거절해 표시가 통째로 없었다) 결과가 같다(시험으로 확인).
 
 ### 허용 목록에 걸리는 저장소
 
