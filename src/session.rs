@@ -729,9 +729,36 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
         // (it would keep the folder hdir was started in from being deleted)
         command.current_dir(neutral);
     }
-    let failed = |e: std::io::Error| format!("{}: {e}", prog.to_string_lossy());
     let alone = crate::jump_host::asks_nobody(argv);
     crate::jump_host::nor_ask(&mut command, argv);
+    let mut stream = stream_of(command, off_console, alone)?;
+    if alone {
+        stream.stderr = Box::new(crate::jump_host::WithoutOurWords::new(stream.stderr));
+    }
+    Ok(stream)
+}
+
+/// A program on this computer that is given nothing to read, off hdir's own
+/// console: `command` has its arguments, folder and variables. What stops it
+/// stops all that it started; what it leaves running when it ends by itself
+/// stays.
+pub(crate) fn stream_alone(mut command: Command) -> Result<Stream, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    stream_of(command, true, true)
+}
+
+/// Start `command`, whose pipes are set.
+fn stream_of(mut command: Command, off_console: bool, alone: bool) -> Result<Stream, String> {
+    let prog = command.get_program().to_os_string();
+    let failed = |e: std::io::Error| format!("{}: {e}", prog.to_string_lossy());
     #[cfg(windows)]
     let (mut child, job) = if off_console {
         crate::preview_hook::job::spawn_off_console(&mut command).map_err(failed)?
@@ -741,7 +768,7 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
         (command.spawn().map_err(failed)?, None)
     };
     #[cfg(not(windows))]
-    let _ = off_console;
+    let _ = (off_console, alone);
     #[cfg(not(windows))]
     let mut child = command.spawn().map_err(failed)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -760,10 +787,7 @@ fn spawn_stream(argv: &[OsString], off_console: bool) -> Result<Stream, String> 
     };
     Ok(Stream {
         stdout: Box::new(stdout),
-        stderr: match alone {
-            true => Box::new(crate::jump_host::WithoutOurWords::new(stderr)),
-            false => Box::new(stderr),
-        },
+        stderr: Box::new(stderr),
         handle: Arc::new(handle),
     })
 }
