@@ -442,7 +442,9 @@ fn a_list_of_a_repository_that_must_be_asked_about_is_not_read() {
     git(d, &["config", "strange.key", "1"]);
     go(&mut app, "h");
     let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("strange.key") && !shown.contains("01-"));
+    // (the commits are of February 2001; `01-` alone is also in the dates of
+    // the other panel's files in any January)
+    assert!(shown.contains("strange.key") && !shown.contains("01-02-"));
     // going around does not try to open it, only `r` and a yes do
     press(&mut app, KeyCode::Char('b'));
     assert!(!app.git.as_ref().unwrap().loading());
