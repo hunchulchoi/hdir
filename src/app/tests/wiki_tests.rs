@@ -1382,6 +1382,11 @@ fn late_read_answer_does_not_clear_newer_in_flight_read() {
     // the first read's late message must NOT remove the second read's in_flight!
     let first_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fe = Arc::clone(&first_entered);
+    // (held until no `tick()` runs any more: one that ran just after the read
+    // began took its message at once, and nothing was late)
+    let first_gate = Arc::new(Mutex::new(()));
+    let fg = Arc::clone(&first_gate);
+    let held_first = first_gate.lock().unwrap();
     let second_gate = Arc::new(Mutex::new(()));
     let sg = Arc::clone(&second_gate);
     let call_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1394,7 +1399,7 @@ fn late_read_answer_does_not_clear_newer_in_flight_read() {
         let n = cn.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
             fe.store(true, Ordering::SeqCst);
-            // Return immediately so the message sits in `rx` before `tick()` runs!
+            let _g = fg.lock().unwrap();
             crate::wiki_io::ReadOutcome::Doc(Arc::new(crate::wiki::WikiDoc::parse(
                 "# StaleFirst\n",
                 false,
@@ -1412,7 +1417,8 @@ fn late_read_answer_does_not_clear_newer_in_flight_read() {
         let _ = app.tick();
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Give read #1 a moment to send its WikiMsg::Read into `rx`.
+    // Let read #1 send its WikiMsg::Read into `rx`, where it stays.
+    drop(held_first);
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.wiki.live_local_readers.load(Ordering::Acquire) > 0 {
         assert!(Instant::now() < deadline, "first read never finished");
