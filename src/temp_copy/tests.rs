@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 const NAME: &str = "한글 'a' b.txt";
 
 /// A temp folder that lets everyone in, as the copies' parent.
-fn open_temp() -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn open_temp() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let d = t.path().join("temp");
     fs::create_dir(&d).unwrap();
@@ -116,8 +116,8 @@ fn what_an_older_hdir_left_is_closed_and_not_deleted() {
         fs::write(d.join(NAME), "edit").unwrap();
         d.join(NAME)
     };
-    let ours = [make("hdir-remote-Ab12Cd"), make("hdir-original-Ab12Cd")];
-    let others = [make("hdir-wiki-Ab12Cd"), make("remote")];
+    let ours = ["remote", "original", "wiki", "commit"].map(|n| make(&format!("hdir-{n}-Ab12Cd")));
+    let others = [make("hdir-other-Ab12Cd"), make("remote")];
     fs::write(temp.join("hdir-remote-file"), "").unwrap();
     let outside = t.path().join("outside");
     fs::create_dir(&outside).unwrap();

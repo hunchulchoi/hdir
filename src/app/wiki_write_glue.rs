@@ -111,6 +111,8 @@ pub(super) struct WaitingWikiEdit {
     pub(super) stamp: WikiStamp,
     pub(super) draft_dir: PathBuf,
     pub(super) draft_file: PathBuf,
+    /// The draft is not closed to others.
+    pub(super) draft_open: bool,
     pub(super) initial_hash: [u8; 32],
     pub(super) argv: Vec<OsString>,
 }
@@ -130,6 +132,7 @@ pub(super) struct PreparedWikiEdit {
     stamp: WikiStamp,
     draft_dir: PathBuf,
     draft_file: PathBuf,
+    draft_open: bool,
     initial_hash: [u8; 32],
 }
 
@@ -149,6 +152,7 @@ pub(crate) enum WikiPrepMsg {
 pub(crate) enum WikiWriteKind {
     Save {
         draft_file: PathBuf,
+        draft_open: bool,
         edited: bool,
         editor_status: String,
     },
@@ -239,7 +243,7 @@ fn make_draft(
     base_dir: Option<&Path>,
     slug: &str,
     content: &[u8],
-) -> Result<(PathBuf, PathBuf), WikiWriteError> {
+) -> Result<(PathBuf, PathBuf, bool), WikiWriteError> {
     #[cfg(test)]
     assert!(
         base_dir.is_some(),
@@ -692,7 +696,8 @@ impl App {
                 let template = starter_template(&folder);
                 let initial_hash = sha256_bytes(&template);
                 let slug = draft_slug(&folder);
-                let (draft_dir, draft_file) = make_draft(draft_base.as_deref(), &slug, &template)?;
+                let (draft_dir, draft_file, draft_open) =
+                    make_draft(draft_base.as_deref(), &slug, &template)?;
                 Ok(PreparedWikiEdit {
                     scope,
                     target_id: tid,
@@ -708,6 +713,7 @@ impl App {
                     stamp: WikiStamp::MustNotExist,
                     draft_dir,
                     draft_file,
+                    draft_open,
                     initial_hash,
                 })
             })();
@@ -835,7 +841,7 @@ impl App {
                 };
                 let initial_hash = sha256_bytes(&payload.bytes);
                 let slug = draft_slug(&entry.folder);
-                let (draft_dir, draft_file) =
+                let (draft_dir, draft_file, draft_open) =
                     make_draft(draft_base.as_deref(), &slug, &payload.bytes)?;
                 Ok(PreparedWikiEdit {
                     scope,
@@ -852,6 +858,7 @@ impl App {
                     stamp: payload.stamp,
                     draft_dir,
                     draft_file,
+                    draft_open,
                     initial_hash,
                 })
             })();
@@ -1276,6 +1283,7 @@ impl App {
             scope_label: w.scope_label,
             kind: WikiWriteKind::Save {
                 draft_file: w.draft_file,
+                draft_open: w.draft_open,
                 edited,
                 editor_status,
             },
@@ -1386,6 +1394,7 @@ impl App {
                                         stamp: prep.stamp,
                                         draft_dir: prep.draft_dir,
                                         draft_file: prep.draft_file,
+                                        draft_open: prep.draft_open,
                                         initial_hash: prep.initial_hash,
                                         argv,
                                     };
@@ -1496,6 +1505,14 @@ impl App {
 
     fn apply_wiki_write_done(&mut self, op: WikiWriteOp, res: WikiWriteDone, now: Instant) {
         let folder_clean = dialog::clean(&op.folder.display().to_string());
+        let open = matches!(
+            op.kind,
+            WikiWriteKind::Save {
+                draft_open: true,
+                ..
+            }
+        );
+        let noted = |said| crate::temp_copy::with_note(said, open);
         match res {
             WikiWriteDone::Unchanged => {
                 let msg = match op.kind {
@@ -1506,7 +1523,7 @@ impl App {
                     WikiWriteKind::Save { editor_status, .. } => editor_status,
                     WikiWriteKind::Delete => String::new(),
                 };
-                self.set_wiki_notice(msg);
+                self.set_wiki_notice(noted(msg));
             }
             WikiWriteDone::Saved { doc } | WikiWriteDone::SavedAfterAbandon { doc } => {
                 self.wiki_list_changed(&op.scope);
@@ -1529,10 +1546,10 @@ impl App {
                     index.upsert(entry);
                     *rev = next_rev;
                 }
-                self.set_wiki_notice(crate::tr!(
+                self.set_wiki_notice(noted(crate::tr!(
                     "위키 저장됨: {folder_clean}",
                     "Wiki saved: {folder_clean}"
-                ));
+                )));
             }
             WikiWriteDone::SaveFailed { err, kept } => {
                 let is_conflict = matches!(err, WikiWriteError::Conflict(_));
@@ -1547,10 +1564,10 @@ impl App {
                 );
                 let kept_str = kept.display().to_string();
                 let root_note = root_draft_suffix(&kept);
-                self.set_wiki_notice(crate::tr!(
+                self.set_wiki_notice(noted(crate::tr!(
                     "위키 저장 실패: {err_msg} · 초안: {kept_str}{root_note}",
                     "Wiki save failed: {err_msg} · draft: {kept_str}{root_note}"
-                ));
+                )));
                 if is_conflict {
                     self.wiki.remove_doc(&op.scope, &op.rel_file);
                     self.wiki

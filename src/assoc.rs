@@ -2,6 +2,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -295,41 +298,114 @@ impl From<Vec<OsString>> for Plan {
     }
 }
 
+/// Where the scripts of [`Plan::prepare`] lie: a folder in the temp folder that
+/// only this user can look into and that nobody can move away while hdir runs,
+/// or another user could put a script of theirs in the place of ours before the
+/// shell reads it. One for all: a script deletes itself, but its folder would
+/// stay when hdir ends before the program does.
+#[derive(Debug)]
+pub struct Scripts {
+    temp: PathBuf,
+    folder: Mutex<Option<crate::temp_copy::Folder>>,
+    open: AtomicBool,
+}
+
+impl Scripts {
+    pub fn new(temp: PathBuf) -> Scripts {
+        Scripts {
+            temp,
+            folder: Mutex::new(None),
+            open: AtomicBool::new(false),
+        }
+    }
+
+    fn write(&self, text: &str) -> std::io::Result<PathBuf> {
+        use std::io::Write as _;
+        let mut folder = self.folder.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = match &mut *folder {
+            Some(dir) => dir,
+            none => {
+                remove_empty(&self.temp, Duration::from_secs(60));
+                let new = crate::temp_copy::folder(crate::temp_copy::SCRIPTS, &self.temp)?;
+                let open = !crate::temp_copy::is_private(&new);
+                self.open.store(open, Ordering::Relaxed);
+                none.insert(new)
+            }
+        };
+        let mut f = tempfile::Builder::new()
+            .prefix("run-")
+            .suffix(".ps1")
+            .tempfile_in(dir.path())?;
+        f.write_all(text.as_bytes())?;
+        Ok(f.keep()?.1)
+    }
+
+    /// What to say, once, when a script was written where others may be able to
+    /// change it: a place that keeps no permissions.
+    pub fn note(&self) -> Option<&'static str> {
+        self.open.swap(false, Ordering::Relaxed).then(|| {
+            crate::i18n::t(
+                "임시 폴더에 권한을 지정할 수 없어, 실행용 스크립트는 그 폴더의 권한을 따름",
+                "Permissions cannot be set in the temp folder: the script that starts a program follows that folder's",
+            )
+        })
+    }
+}
+
+impl Drop for Scripts {
+    /// Only an empty folder goes: a program that was just started may not have
+    /// read its script yet.
+    fn drop(&mut self) {
+        let folder = self.folder.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(folder) = folder.take() {
+            let _ = std::fs::remove_dir(folder.keep());
+        }
+    }
+}
+
+/// Remove the empty folders of scripts in `temp` that hdirs left which ended
+/// before their programs, or broke down. One in use cannot be removed (Windows),
+/// and one that is being made is not `old` enough.
+fn remove_empty(temp: &Path, old: Duration) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let ours =
+            (entry.file_name().to_str()).is_some_and(|n| n.starts_with(crate::temp_copy::SCRIPTS));
+        // (not a link: that would be removed)
+        let left = ours
+            && entry.metadata().is_ok_and(|m| {
+                m.is_dir()
+                    && (m.modified().ok()).is_some_and(|t| t.elapsed().is_ok_and(|e| e >= old))
+            });
+        if left {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 impl Plan {
-    #[cfg(test)]
+    /// (There are no scripts.)
+    #[cfg(all(test, unix))]
     fn into_argv(self) -> Result<Vec<OsString>, String> {
-        self.prepare().map(|(argv, _)| argv)
+        self.into_argv_in(&Scripts::new(std::env::temp_dir()))
+    }
+
+    #[cfg(test)]
+    fn into_argv_in(self, scripts: &Scripts) -> Result<Vec<OsString>, String> {
+        self.prepare(scripts).map(|(argv, _)| argv)
     }
 
     /// The argv, and the temporary script written for it, if any. The script
     /// deletes itself when it runs; a program that did not start or a script
     /// with a syntax error leaves it, so [`remove_script`] it at the end.
-    pub fn prepare(self) -> Result<(Vec<OsString>, Option<PathBuf>), String> {
-        use std::io::Write;
+    pub fn prepare(self, scripts: &Scripts) -> Result<(Vec<OsString>, Option<PathBuf>), String> {
         let mut argv = self.argv;
         let Some((at, text)) = self.script else {
             return Ok((argv, None));
         };
-        let mut f = tempfile::Builder::new()
-            .prefix("hdir-assoc-")
-            .suffix(".ps1")
-            .tempfile()
-            .map_err(|e| {
-                crate::tr!(
-                    "임시 스크립트를 만들 수 없음: {e}",
-                    "Could not create temporary script: {e}"
-                )
-            })?;
-        f.write_all(text.as_bytes()).map_err(|e| {
+        let path = scripts.write(&text).map_err(|e| {
             crate::tr!(
-                "임시 스크립트를 쓸 수 없음: {e}",
-                "Could not write temporary script: {e}"
-            )
-        })?;
-        let (_, path) = f.keep().map_err(|e| {
-            crate::tr!(
-                "임시 스크립트를 둘 수 없음: {e}",
-                "Could not keep temporary script: {e}"
+                "임시 스크립트를 만들 수 없음: {e}",
+                "Could not create temporary script: {e}"
             )
         })?;
         argv.insert(at, path.clone().into_os_string());
@@ -1112,6 +1188,8 @@ name = "build"
             r"Set-Content -LiteralPath {dir}\out.txt -Value {name}",
         );
         let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let (_open, temp) = crate::temp_copy::tests::open_temp();
+        let scripts = Scripts::new(temp);
         // planning writes nothing
         assert!(
             plan.script.is_some()
@@ -1120,7 +1198,7 @@ name = "build"
                     .iter()
                     .any(|a| a.to_string_lossy().ends_with(".ps1"))
         );
-        let argv = plan.into_argv().unwrap();
+        let argv = plan.into_argv_in(&scripts).unwrap();
         assert_eq!(
             argv[1..5],
             ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"].map(OsString::from)
@@ -1143,7 +1221,7 @@ name = "build"
         // a redirection without spaces, to a folder from a file name with odd characters
         let r = ext_rule(&["txt"], r"Get-Content -LiteralPath {}>{dir}\copy.txt");
         let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
-        let argv = plan.into_argv().unwrap();
+        let argv = plan.into_argv_in(&scripts).unwrap();
         let run = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .status();
@@ -1176,6 +1254,7 @@ name = "build"
     fn a_batch_file_opens_names_outside_the_code_page() {
         for ps in ["pwsh", "powershell"] {
             let t = tempfile::tempdir().unwrap();
+            let scripts = Scripts::new(t.path().to_path_buf());
             let dir = t.path().join("한글 폴더 é");
             std::fs::create_dir(&dir).unwrap();
             let (tool, got) = (dir.join("도구.cmd"), dir.join("got"));
@@ -1185,7 +1264,7 @@ name = "build"
                 std::fs::write(&file, name).unwrap();
                 let cmd = format!("& '{}' {{}}", tool.display());
                 let (plan, _) = plan_run(&ext_rule(&["txt"], &cmd), &file, &dir, ps).unwrap();
-                let argv = plan.into_argv().unwrap();
+                let argv = plan.into_argv_in(&scripts).unwrap();
                 let o = std::process::Command::new(&argv[0])
                     .args(&argv[1..])
                     .current_dir(&dir)
@@ -1202,6 +1281,7 @@ name = "build"
     fn check_names(ps: &str) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
+        let scripts = Scripts::new(root.to_path_buf());
         // a batch file, and the folder it is in with an odd name
         std::fs::write(root.join("tool.cmd"), "@echo %* > \"%~dp0ran.txt\"\r\n").unwrap();
         let tool = root.join("tool.cmd").display().to_string();
@@ -1212,7 +1292,7 @@ name = "build"
             let file = dir.join(name);
             std::fs::write(&file, "x").unwrap();
             let (plan, _) = plan_run(&ext_rule(&["txt"], cmd), &file, dir, ps).unwrap();
-            let argv = plan.into_argv().unwrap();
+            let argv = plan.into_argv_in(&scripts).unwrap();
             let o = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .current_dir(dir)
@@ -1381,12 +1461,16 @@ name = "build"
     #[test]
     fn a_script_is_written_only_when_the_argv_is_taken() {
         let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(Plan::from(v(&["a"])).into_argv().unwrap(), v(&["a"]));
+        let t = tempfile::tempdir().unwrap();
+        let scripts = Scripts::new(t.path().to_path_buf());
+        let plain = Plan::from(v(&["a"])).into_argv_in(&scripts).unwrap();
+        assert_eq!(plain, v(&["a"]));
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
         let plan = Plan {
             argv: v(&["ps", "-File", "x"]),
             script: Some((2, "body".into())),
         };
-        let argv = plan.into_argv().unwrap();
+        let argv = plan.into_argv_in(&scripts).unwrap();
         assert_eq!(
             (&argv[..2], &argv[3..]),
             (&v(&["ps", "-File"])[..], &v(&["x"])[..])
@@ -1395,6 +1479,89 @@ name = "build"
         assert_eq!(script.extension(), Some(OsStr::new("ps1")));
         assert_eq!(std::fs::read_to_string(script).unwrap(), "body");
         std::fs::remove_file(script).unwrap();
+    }
+
+    /// Two scripts of one hdir lie in one folder. It goes with hdir, unless a
+    /// program has not read its script yet.
+    #[test]
+    fn the_folder_of_the_scripts_goes_at_the_end_when_it_is_empty() {
+        for read in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let scripts = Scripts::new(t.path().to_path_buf());
+            let (a, b) = (scripts.write("a").unwrap(), scripts.write("b").unwrap());
+            assert!(a != b && a.parent() == b.parent());
+            assert_eq!(scripts.note(), None);
+            remove_script(Some(a));
+            if read {
+                remove_script(Some(b.clone()));
+            }
+            drop(scripts);
+            assert_eq!(b.exists(), !read);
+            let left = std::fs::read_dir(t.path()).unwrap().count();
+            assert_eq!(left, usize::from(!read));
+        }
+    }
+
+    #[test]
+    fn only_empty_folders_of_scripts_are_cleared_away() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["hdir-assoc-empty", "hdir-assoc-full", "hdir-other", "empty"] {
+            std::fs::create_dir(t.path().join(d)).unwrap();
+        }
+        std::fs::write(t.path().join("hdir-assoc-full").join("run.ps1"), "x").unwrap();
+        std::fs::write(t.path().join("hdir-assoc-file.ps1"), "x").unwrap();
+        let there = || {
+            let all = std::fs::read_dir(t.path()).unwrap();
+            let mut all: Vec<_> = all.map(|e| e.unwrap().file_name()).collect();
+            all.sort();
+            all
+        };
+        remove_empty(t.path(), Duration::from_secs(3600));
+        assert_eq!(there().len(), 5, "too new");
+        remove_empty(t.path(), Duration::ZERO);
+        let left = [
+            "empty",
+            "hdir-assoc-file.ps1",
+            "hdir-assoc-full",
+            "hdir-other",
+        ];
+        assert_eq!(there(), left);
+        remove_empty(&t.path().join("gone"), Duration::ZERO);
+    }
+
+    /// In a temp folder where everybody may do everything: nobody else can
+    /// change the script, nor put another folder in the place of its own.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_is_closed_and_held_until_hdir_ends() {
+        use crate::platform::test_lets_everyone_in as everyone;
+        let (_t, temp) = crate::temp_copy::tests::open_temp();
+        let scripts = Scripts::new(temp.clone());
+        let script = scripts.write("body").unwrap();
+        let dir = script.parent().unwrap().to_path_buf();
+        assert!(!everyone(&script) && !everyone(&dir));
+        assert!(std::fs::rename(&dir, temp.join("away")).is_err(), "held");
+        remove_script(Some(script));
+        // another hdir clears nothing away that is in use
+        remove_empty(&temp, Duration::ZERO);
+        assert!(dir.exists());
+        assert!(!everyone(&scripts.write("next").unwrap()));
+        assert_eq!(scripts.note(), None);
+    }
+
+    /// FAT: programs start as before, and it is said once.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_that_cannot_be_closed_is_told_once() {
+        let (_t, temp) = crate::temp_copy::tests::open_temp();
+        let scripts = Scripts::new(temp);
+        crate::temp_copy::NO_RULES.set(true);
+        let first = scripts.write("body");
+        crate::temp_copy::NO_RULES.set(false);
+        assert_eq!(std::fs::read_to_string(first.unwrap()).unwrap(), "body");
+        assert!(scripts.note().is_some());
+        scripts.write("next").unwrap();
+        assert_eq!(scripts.note(), None);
     }
 
     #[test]

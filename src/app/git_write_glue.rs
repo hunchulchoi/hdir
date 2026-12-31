@@ -66,7 +66,7 @@ pub(super) struct Writing {
     last: Option<(Option<String>, bool)>,
     /// The folder of the file that an editor has the text of the form in, or
     /// is to get; it goes with this.
-    pub(super) editing: Option<tempfile::TempDir>,
+    pub(super) editing: Option<crate::temp_copy::Folder>,
     /// What was said yes to since hdir started: the file may not take it.
     yes: HashSet<Seal>,
 }
@@ -1015,10 +1015,12 @@ impl App {
             return;
         };
         let (visual, editor) = &self.editor_vars;
-        let queued = text_file(&open.form.draft().message()).and_then(|(dir, file)| {
-            let argv = editor::editor_argv(visual.as_deref(), editor.as_deref(), &file)?;
-            Ok((dir, argv))
-        });
+        let queued = text_file(&open.form.draft().message(), &std::env::temp_dir()).and_then(
+            |(dir, file)| {
+                let argv = editor::editor_argv(visual.as_deref(), editor.as_deref(), &file)?;
+                Ok((dir, argv))
+            },
+        );
         match queued {
             Err(why) => open.form.error = Some(why),
             Ok((dir, argv)) => {
@@ -1038,7 +1040,7 @@ impl App {
     /// of a panel changed: none is read again.)
     pub(super) fn commit_editor_work(
         &mut self,
-        dir: tempfile::TempDir,
+        dir: crate::temp_copy::Folder,
         argv: Vec<OsString>,
     ) -> Work {
         let work = Work::new(
@@ -1049,7 +1051,11 @@ impl App {
         work.holding_interrupts()
     }
 
-    fn commit_text_edited(&mut self, dir: tempfile::TempDir, outcome: std::io::Result<EditResult>) {
+    fn commit_text_edited(
+        &mut self,
+        dir: crate::temp_copy::Folder,
+        outcome: std::io::Result<EditResult>,
+    ) {
         let now = self.mono_ms();
         let Some(open) = self.git_write.form.as_mut() else {
             return;
@@ -1089,6 +1095,13 @@ impl App {
         open.form.edited(text, now);
         if let Some(note) = note {
             open.form.error = Some(note.into());
+        }
+        if !crate::temp_copy::is_private(&dir) {
+            let said = open.form.error.take();
+            let said = said
+                .into_iter()
+                .chain([crate::temp_copy::open_msg().into()]);
+            open.form.error = Some(said.collect::<Vec<_>>().join(" · "));
         }
         // what the form does not have is not thrown away: it may also be in
         // a file that an editor which was killed has beside it
@@ -1791,10 +1804,13 @@ const TEXT_FILE: &str = "COMMIT_EDITMSG";
 
 /// `text` in a file that only the user may read, in a folder of its own: an
 /// editor puts others beside it.
-fn text_file(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
+fn text_file(
+    text: &str,
+    temp: &std::path::Path,
+) -> Result<(crate::temp_copy::Folder, PathBuf), String> {
     use std::io::Write as _;
     let made = || {
-        let dir = tempfile::Builder::new().prefix("hdir-commit-").tempdir()?;
+        let dir = crate::temp_copy::folder(crate::temp_copy::COMMIT, temp)?;
         let path = dir.path().join(TEXT_FILE);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -2070,6 +2086,20 @@ fn left_behind(lock: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closed in a temp folder that is open to all.
+    #[cfg(windows)]
+    #[test]
+    fn the_text_of_a_commit_is_closed_to_others() {
+        use crate::platform::test_lets_everyone_in as everyone;
+        let (_t, temp) = crate::temp_copy::tests::open_temp();
+        let (dir, file) = super::text_file("한글 'text'", &temp).unwrap();
+        assert!(!everyone(dir.path()) && !everyone(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "한글 'text'");
+        let path = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     /// Not said where the terminal is git's, nor of one that is quick.
     #[test]
