@@ -427,7 +427,8 @@ fn the_shell_on_the_other_side_puts_them_off_until_it_is_hidden() {
         assert!(app.why_not(Context::Shell, Action::Copy).is_some());
         press(&mut app, KeyCode::Char('\\'));
         press(&mut app, KeyCode::Tab);
-        off(&mut app, "셸");
+        off(&mut app, "셸 숨기고 하세요 (\\ ; 두 번)");
+        // as it says
         super::shell_tests::keys(&mut app, "\\;");
         super::shell_tests::keys(&mut app, "\\;");
         assert!(app.shell_is_open(), "hidden, not ended");

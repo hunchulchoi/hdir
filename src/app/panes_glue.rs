@@ -53,13 +53,12 @@ impl App {
                 OtherView::QuickView => t("빠른 보기", "the quick view").into(),
                 // (it need not end for this)
                 OtherView::Shell => {
-                    return Some(
-                        t(
-                            "반대편이 파일 패널이 아님: 셸 숨기고 하세요",
-                            "No file panel on the other side: hide the shell first",
-                        )
-                        .into(),
-                    );
+                    // (once goes to the shell, twice hides it)
+                    let lead = self.settings.leader.keys.first().copied().unwrap_or('\\');
+                    return Some(crate::tr!(
+                        "반대편이 파일 패널이 아님: 셸 숨기고 하세요 ({lead} ; 두 번)",
+                        "No file panel on the other side: hide the shell first ({lead} ; twice)"
+                    ));
                 }
             }
         };
