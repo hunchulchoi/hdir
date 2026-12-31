@@ -1,6 +1,7 @@
 //! From the server. Everything it says is untrusted: names are checked,
 //! files are made new in a private folder, links are made after all files and
-//! never followed.
+//! never followed. On Windows, what others could not read on the server stays
+//! private when it leaves that folder.
 
 use super::*;
 use crate::sftp::Cut;
@@ -16,6 +17,36 @@ pub(super) type Id = crate::platform::ItemId;
 thread_local! {
     /// A file system that has no numbers for its files.
     pub(super) static NO_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A disk that keeps no access rules.
+    #[cfg(windows)]
+    pub(super) static NO_RULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn stage_in(dir: &Path) -> std::io::Result<crate::transfer::LocalStage> {
+    #[cfg(all(test, windows))]
+    if NO_RULES.get() {
+        return crate::transfer::LocalStage::create(crate::transfer::STAGE_PREFIX, dir, false);
+    }
+    crate::transfer::local_stage(dir)
+}
+
+/// Whether other users of the server cannot read a file of this mode, or list
+/// and enter such a folder; the same as [`crate::transfer::private_scan_cmd`]
+/// asks a server with `sh`. A server that tells no mode closes nothing.
+pub(super) fn closed(mode: Option<u32>, dir: bool) -> bool {
+    mode.is_some_and(|m| {
+        let all = if dir { 0o005 } else { 0o004 };
+        m & all != all
+    })
+}
+
+/// `list` without what is in a folder that is itself on it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn outermost(mut list: Vec<PathBuf>) -> Vec<PathBuf> {
+    // a folder comes right before all that is in it
+    list.sort();
+    list.dedup_by(|p, folder| p.starts_with(folder));
+    list
 }
 
 fn id_of(path: &Path) -> Option<Id> {
@@ -61,6 +92,9 @@ struct Node {
     what: What,
 }
 
+/// (size, mtime) of a file as it was opened.
+type Opened = (u64, Option<u32>);
+
 enum What {
     Folder {
         mode: Option<u32>,
@@ -70,9 +104,9 @@ enum What {
     File {
         size: u64,
         mode: Option<u32>,
-        /// (size, mtime) as it was opened, for a move; `None` also when it
-        /// changed while it was read.
-        read: Option<(u64, Option<u32>)>,
+        /// As it was opened, for a move; `None` also when it changed while
+        /// it was read.
+        read: Option<Opened>,
     },
     Link(Vec<u8>),
 }
@@ -90,6 +124,11 @@ struct Later {
     links: Vec<(PathBuf, Vec<u8>)>,
     /// (path, mode, mtime)
     folders: Vec<(PathBuf, Option<u32>, Option<u32>)>,
+    /// Windows: what is [`closed`] on the server.
+    closed: Vec<PathBuf>,
+    /// Windows: whether some folder's mode could not be read again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    unsure: bool,
 }
 
 fn bytes_of(node: &Node) -> u64 {
@@ -384,7 +423,7 @@ impl Job<'_> {
                 }
             }
         }
-        let stage = crate::transfer::local_stage(real)?;
+        let stage = stage_in(real)?;
         let staged = stage.path().join(&node.name);
         let mut later = Later::default();
         // what fails here leaves nothing: the stage goes with it
@@ -396,6 +435,8 @@ impl Job<'_> {
         for (path, mode, mtime) in later.folders.into_iter().rev() {
             finish_folder(&path, mode, mtime)?;
         }
+        #[cfg(windows)]
+        self.keep_closed(&stage, &node.name, later.closed, later.unsure)?;
         self.cancelled()?;
         if replace {
             crate::transfer::flush_staged(&*crate::durable::disk(), &staged, &dest)?;
@@ -444,6 +485,38 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Give what is [`closed`] on the server, and lies in `stage` now, rules
+    /// that it keeps when it is put in its place. The stage lets nobody else
+    /// in, so until then all of it is closed.
+    #[cfg(windows)]
+    fn keep_closed(
+        &mut self,
+        stage: &crate::transfer::LocalStage,
+        name: &OsString,
+        closed: Vec<PathBuf>,
+        unsure: bool,
+    ) -> Result<(), Halt> {
+        let list = outermost(closed)
+            .into_iter()
+            .map(|p| p.strip_prefix(stage.path()).map(Path::to_path_buf).ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| !unsure);
+        let told = crate::transfer::keep_private(list, name, stage, self.ctl.cancel_flag());
+        self.cancelled()?;
+        self.r.warnings.extend(told.map_err(Halt::Entry)?);
+        Ok(())
+    }
+
+    /// Whether the folder at `at` is [`closed`] now that it was read; `None`
+    /// when the server does not say.
+    fn closed_now(&self, at: &[u8]) -> Result<Option<bool>, Halt> {
+        match self.look(at) {
+            Ok(Some(a)) if kind(&a) == DIR => Ok(Some(closed(a.mode, true))),
+            Ok(_) | Err(Halt::Entry(_)) => Ok(None),
+            Err(halt) => Err(halt),
+        }
+    }
+
     /// Make `node` at `path`, which is not there yet.
     fn build(
         &mut self,
@@ -468,10 +541,27 @@ impl Job<'_> {
                     let from = child(at, &remote_bytes(&n.name));
                     self.build(session, &from, &below, n, depth + 1, later)?;
                 }
+                // (a Windows server's modes are made up)
+                if cfg!(windows) && !self.windows {
+                    let now = if closed(*mode, true) {
+                        Some(true)
+                    } else {
+                        self.closed_now(at)?
+                    };
+                    match now {
+                        Some(true) => later.closed.push(path.to_path_buf()),
+                        Some(false) => {}
+                        None => later.unsure = true,
+                    }
+                }
             }
             What::Link(target) => later.links.push((path.to_path_buf(), target.clone())),
             What::File { mode, read, .. } => {
-                *read = self.fetch(session, at, path, *mode)?;
+                let shut;
+                (*read, shut) = self.fetch(session, at, path, *mode)?;
+                if cfg!(windows) && shut {
+                    later.closed.push(path.to_path_buf());
+                }
                 if depth > 0 {
                     self.ctl.on_file_done(path);
                 }
@@ -481,14 +571,15 @@ impl Job<'_> {
     }
 
     /// The file at `at` into the new file `path`; its (size, mtime) as it was
-    /// opened, `None` when it changed while it was read.
+    /// opened, `None` when it changed while it was read; and whether it was
+    /// [`closed`] at any time.
     fn fetch(
         &mut self,
         session: &RemoteSession,
         at: &[u8],
         path: &Path,
         mode: Option<u32>,
-    ) -> Result<Option<(u64, Option<u32>)>, Halt> {
+    ) -> Result<(Option<Opened>, bool), Halt> {
         let read = |e: NotRead| match e {
             NotRead::Sftp(e) => Halt::from(e),
             e => Halt::Entry(e.message(session)),
@@ -523,12 +614,16 @@ impl Job<'_> {
         if after.size.is_some_and(|n| n < size) {
             return Err(Halt::Entry(changed_msg()));
         }
+        let shut = !self.windows
+            && [mode, before.mode, after.mode]
+                .into_iter()
+                .any(|m| closed(m, false));
         if after.size != Some(size) || after.times.map(|t| t.1) != mtime {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             self.r.warnings.push(format!("{}: {name}", changed_msg()));
-            return Ok(None);
+            return Ok((None, shut));
         }
-        Ok(Some((size, mtime)))
+        Ok((Some((size, mtime)), shut))
     }
 
     /// Delete on the server what was copied, one entry at a time, each only
