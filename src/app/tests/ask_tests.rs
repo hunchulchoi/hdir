@@ -845,9 +845,10 @@ fn the_focus_moved_to_a_log_follow_holds_a_confirmed_jobs_question() {
         .iter()
         .position(|e| e.name == "b.txt")
         .unwrap();
+    // (nothing is copied beside a log: it opens while the job runs)
+    start_copy(&mut app, &["a.txt"]);
     app.panel_action(Action::FollowLog);
     assert!(!app.follow_takes_keys(), "the panel keeps the keys");
-    start_copy(&mut app, &["a.txt"]);
     press(&mut app, KeyCode::Tab);
     assert!(app.follow_takes_keys());
     tick_until(&mut app, "the job asks", |a| {
