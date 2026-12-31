@@ -2158,10 +2158,16 @@ mod private_win {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Path, PathBuf};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LocalFree,
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -2172,16 +2178,17 @@ mod private_win {
         GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
         GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl, NO_PROPAGATE_INHERIT_ACE,
         OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+        BY_HANDLE_FILE_INFORMATION, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationByHandleW,
-        READ_CONTROL, WRITE_DAC,
+        READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS,
     };
@@ -2196,10 +2203,6 @@ mod private_win {
             // SAFETY: allocated by the call that filled it in.
             unsafe { LocalFree(self.0.cast()) };
         }
-    }
-
-    fn wide(p: &Path) -> Vec<u16> {
-        long_path(p).as_os_str().encode_wide().chain([0]).collect()
     }
 
     fn win_err(code: u32) -> io::Result<()> {
@@ -2814,34 +2817,62 @@ mod private_win {
         let _ = fs::remove_dir(long_path(path));
     }
 
-    /// Whether the folder at `path`, held as `f`, is as [`PrivateDir::create`]
-    /// makes a private one. Between making and holding it, somebody who may do
-    /// everything in its parent could move it away, and put there a folder of
-    /// theirs, one of this user's that is open to them, or a link.
-    fn is_as_made(f: &fs::File, path: &Path) -> io::Result<bool> {
-        let m = f.metadata()?;
-        let me = me()?;
-        Ok(m.is_dir()
-            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && owner_of(f).is_some_and(|owner| owns_what_it_makes(&owner, me))
-            && is_protected(f)?
-            && !lets_others_in(f, true)?
-            // (one of this user's is not to be used, nor removed at the end)
-            && fs::read_dir(long_path(path))?.next().is_none())
-    }
-
-    /// Whether what a program of the user `me` makes can have this owner: run
-    /// as an administrator it is that group. (Only they can give an item away.)
-    pub(super) fn owns_what_it_makes(owner: &str, me: &str) -> bool {
-        owner == me || owner == "S-1-5-32-544"
+    /// Make the folder `name` in `within`, with the rules `sd` or else those it
+    /// inherits, and hold it in its place (no FILE_SHARE_DELETE). In one step:
+    /// between `CreateDirectoryW` and opening it, somebody who may do everything
+    /// in `within` could move it away and put another there.
+    fn create_held(within: &fs::File, name: &str, sd: Option<&Sd>) -> io::Result<fs::File> {
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let name = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: name.as_ptr().cast_mut(),
+        };
+        // SAFETY: plain data; the fields that matter are set below.
+        let mut object: OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
+        object.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
+        object.RootDirectory = within.as_raw_handle();
+        object.ObjectName = &name;
+        object.Attributes = OBJ_CASE_INSENSITIVE;
+        if let Some(sd) = sd {
+            object.SecurityDescriptor = sd.0.cast();
+        }
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: as above.
+        let mut done: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is to a local that outlives the call, or null
+        // where nothing is given; the name is only read; `within` is open.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &object,
+                &mut done,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: no preconditions.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        // SAFETY: a fresh handle that nothing else owns.
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
     }
 
     #[cfg(test)]
-    type Between = Box<dyn Fn(&Path)>;
+    type Then = Box<dyn Fn(&Path)>;
     #[cfg(test)]
     thread_local! {
-        /// What happens to a new folder before it is held.
-        pub(super) static BETWEEN: std::cell::RefCell<Option<Between>> =
+        /// What happens as soon as there is a new folder.
+        pub(super) static JUST_MADE: std::cell::RefCell<Option<Then>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -2905,65 +2936,50 @@ mod private_win {
 
         pub(crate) fn create(prefix: &str, parent: &Path, private: bool) -> io::Result<Self> {
             use std::hash::{BuildHasher, Hasher};
-            let sd = private_sd(true)?;
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0.cast(),
-                bInheritHandle: 0,
+            let sd = if private {
+                Some(private_sd(true)?)
+            } else {
+                None
             };
-            let sa: *const SECURITY_ATTRIBUTES = if private { &sa } else { std::ptr::null() };
+            // (a link to a folder is followed, as for any path in it)
+            let within = fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(long_path(parent))?;
             let mut tries = 0;
-            let path = loop {
+            let (path, hold) = loop {
                 let n = std::collections::hash_map::RandomState::new()
                     .build_hasher()
                     .finish();
-                let path = parent.join(OsString::from(format!("{prefix}{n:016x}")));
-                // SAFETY: a NUL-terminated path; what `sa` points to is alive.
-                if unsafe { CreateDirectoryW(wide(&path).as_ptr(), sa) } != 0 {
-                    break path;
-                }
-                let e = io::Error::last_os_error();
-                tries += 1;
-                if e.kind() != io::ErrorKind::AlreadyExists || tries > 100 {
-                    return Err(e);
+                let name = format!("{prefix}{n:016x}");
+                match create_held(&within, &name, sd.as_ref()) {
+                    Ok(hold) => break (parent.join(name), hold),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+                    Err(e) => return Err(e),
                 }
             };
             #[cfg(test)]
-            BETWEEN.with_borrow(|between| {
-                if let Some(between) = between {
-                    between(&path);
+            JUST_MADE.with_borrow(|then| {
+                if let Some(then) = then {
+                    then(&path);
                 }
             });
-            // No FILE_SHARE_DELETE: holds the folder in its place. Asking to
-            // add files shows that the rules let this user in.
-            let to_look = if private { READ_CONTROL } else { 0 };
-            let hold = fs::OpenOptions::new()
+            // Who makes a folder gets it open whatever its rules say. Asking
+            // to add files shows that they let this user in.
+            let lets_in = fs::OpenOptions::new()
                 .access_mode(
                     FILE_LIST_DIRECTORY
                         | FILE_ADD_FILE
                         | FILE_ADD_SUBDIRECTORY
-                        | FILE_READ_ATTRIBUTES
-                        | to_look,
+                        | FILE_READ_ATTRIBUTES,
                 )
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(long_path(&path));
-            let hold = hold.inspect_err(|_| remove_empty(&path))?;
-            // (a server may give it another owner and other rules: there
-            // `holds_rules` tells)
-            if private
-                && !is_remote(parent)
-                && keeps_rules(&hold)
-                && !is_as_made(&hold, &path).unwrap_or(false)
-            {
-                // not removed: it is not known whose it is
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    crate::i18n::t(
-                        "만든 직후에 다른 폴더로 바뀌어 쓰지 않음",
-                        "not used: another folder took its place right after it was made",
-                    ),
-                ));
+            if let Err(e) = lets_in {
+                drop(hold);
+                remove_empty(&path);
+                return Err(e);
             }
             Ok(Self {
                 path,
@@ -3199,7 +3215,7 @@ mod dacl_name_tests {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    use super::private_win::{BETWEEN, owns_what_it_makes};
+    use super::private_win::JUST_MADE;
     use super::test_sddl as sddl;
 
     /// Names that Win32 would read as another item (`foo.` as `foo`) or as a
@@ -3284,65 +3300,53 @@ mod dacl_name_tests {
         assert_eq!(count(), 0, "nothing left behind");
     }
 
-    /// Somebody who may do everything in the parent moves the new folder away
-    /// and puts another in its place, before it is held: that one is not used,
-    /// and nothing in it is touched.
+    /// Somebody who may do everything in the parent wants to put a folder of
+    /// theirs in the place of a new one: it is held as soon as it is there.
     #[test]
-    fn a_folder_that_took_the_place_of_a_new_one_is_refused() {
-        type Put = fn(&Path, &Path);
-        let puts: [(&str, Put); 4] = [
-            ("open", |at, _| {
-                fs::create_dir(at).unwrap();
-                crate::testutil::open_to_everyone(at);
-            }),
-            ("one with inherited rules", |at, _| {
-                fs::create_dir(at).unwrap()
-            }),
-            ("a private one of this user, with files", |at, _| {
-                fs::create_dir(at).unwrap();
-                make_private(at).unwrap();
-                fs::write(at.join("mine"), "x").unwrap();
-            }),
-            ("a link", |at, other| {
-                let mut cmd = std::process::Command::new("cmd");
-                let out = cmd.args(["/C", "mklink", "/J"]).arg(at).arg(other);
-                assert!(out.output().unwrap().status.success());
-            }),
-        ];
-        for (what, put) in puts {
+    fn a_new_folder_cannot_be_swapped_as_soon_as_it_is_there() {
+        for private in [true, false] {
             let t = tempfile::tempdir().unwrap();
-            let (parent, other) = (t.path().join("temp"), t.path().join("other"));
+            let parent = t.path().join("한글 temp");
             fs::create_dir(&parent).unwrap();
-            fs::create_dir(&other).unwrap();
-            fs::write(other.join("theirs"), "x").unwrap();
+            crate::testutil::open_to_everyone(&parent);
             let away = t.path().join("away");
-            let to = other.clone();
-            BETWEEN.set(Some(Box::new(move |at| {
-                fs::rename(at, &away).unwrap();
-                put(at, &to);
+            let tried = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (count, to) = (tried.clone(), away.clone());
+            JUST_MADE.set(Some(Box::new(move |new| {
+                assert!(new.is_dir());
+                if fs::rename(new, &to).is_ok() {
+                    fs::create_dir(new).unwrap();
+                }
+                count.set(count.get() + 1);
             })));
-            let made = PrivateDir::create_in("s-", &parent);
-            BETWEEN.set(None);
-            let e = made.map(|d| d.path().to_path_buf()).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{what}");
-            let there = fs::read_dir(&parent).unwrap().next().unwrap().unwrap();
-            if what.contains("files") {
-                assert_eq!(fs::read(there.path().join("mine")).unwrap(), b"x");
-            }
-            assert_eq!(fs::read(other.join("theirs")).unwrap(), b"x", "{what}");
-            // and with nobody in between
-            assert!(PrivateDir::create_in("s-", &parent).unwrap().is_private());
+            let made = PrivateDir::create("s-", &parent, private);
+            JUST_MADE.set(None);
+            let made = made.unwrap();
+            assert_eq!(tried.get(), 1);
+            assert!(!away.exists(), "it was moved away");
+            assert_eq!(made.is_private(), private);
+            assert_eq!(test_lets_everyone_in(made.path()), !private);
+            // it is used and goes as ever
+            fs::write(made.path().join("a"), "x").unwrap();
+            assert!(fs::rename(made.path(), &away).is_err());
+            drop(made);
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
         }
     }
 
+    /// In a folder with a long path; and not in one that is not there.
     #[test]
-    fn only_this_user_and_the_administrators_make_its_folders() {
-        let me = "S-1-5-21-1-2-3-1001";
-        assert!(owns_what_it_makes(me, me));
-        assert!(owns_what_it_makes("S-1-5-32-544", me));
-        for other in ["S-1-5-21-1-2-3-1002", "S-1-1-0", "S-1-5-32-545", ""] {
-            assert!(!owns_what_it_makes(other, me), "{other}");
-        }
+    fn a_new_folder_is_made_wherever_its_parent_is() {
+        let t = tempfile::tempdir().unwrap();
+        let long = t.path().join("x".repeat(200)).join("y".repeat(200));
+        fs::create_dir_all(long_path(&long)).unwrap();
+        let made = PrivateDir::create_in("s-", &long).unwrap();
+        fs::write(long_path(&made.path().join("a")), "x").unwrap();
+        assert!(made.is_private());
+        drop(made);
+        assert_eq!(fs::read_dir(long_path(&long)).unwrap().count(), 0);
+        let e = PrivateDir::create_in("s-", &t.path().join("gone")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
