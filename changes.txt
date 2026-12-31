@@ -6,6 +6,14 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.68
+ko: 모니터 개요에 OS 업데이트 수(보안 업데이트 포함)와 휴지통·다운로드 크기가 나옵니다. 맥과 Windows는 u를 눌렀을 때만 확인합니다.
+en: The monitor's overview tells waiting OS updates and the size of trash and Downloads. macOS and Windows are asked only with u.
+ko: 5분 동안 입력이 없어 쉴 때 맨 윗줄의 CPU·메모리가 옛 숫자에 멈춰 있지 않고 --%로 보입니다. 다시 쓰면 바로 잽니다.
+en: While hdir rests (5 minutes without input) the top row shows --% instead of old CPU and memory numbers, and measures at the first key.
+ko: 파일 메뉴(|, 오른쪽 단추): 로그 파일에서 "로그 따라가기"를 고를 수 있습니다.
+en: The file menu (|, right button) has "Follow log" on log files.
+
 ## 0.1.67
 ko: 서버 패널에서는 맨 윗줄의 CPU·메모리가 그 서버의 값입니다. 1분에 한 번만 묻고, 누르면 그 서버의 모니터가 열립니다.
 en: In a server's panel the processor and memory in the top row are that server's, asked once a minute; a click opens its monitor.
