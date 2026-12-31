@@ -171,9 +171,27 @@ impl TopLoad {
         self.seen.store(self.pictured && !rests, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    pub(crate) fn rests(&self) -> bool {
+        self.rests
+    }
+
+    /// Somebody sees the cell: what it shows is to be measured.
     pub(crate) fn measures(&self) -> bool {
         self.seen.load(Ordering::Relaxed)
+    }
+
+    /// What was measured.
+    pub(crate) fn take(&mut self, load: Load) {
+        self.cpu_hot = latch(self.cpu_hot, load.cpu, CPU_HOT);
+        self.mem_hot = latch(self.mem_hot, load.mem, MEM_HOT);
+        self.turns = latch(self.turns, load.cpu, (STARTS, STOPS));
+        self.load = Some(load);
+    }
+
+    /// What was measured is not of now any more.
+    pub(crate) fn forget(&mut self) {
+        (self.cpu_hot, self.mem_hot, self.turns) = (false, false, false);
+        self.load = None;
     }
 
     /// Take what was measured and turn the dots; true when the picture has to
@@ -198,10 +216,7 @@ impl TopLoad {
                     break;
                 }
             };
-            self.cpu_hot = latch(self.cpu_hot, load.cpu, CPU_HOT);
-            self.mem_hot = latch(self.mem_hot, load.mem, MEM_HOT);
-            self.turns = latch(self.turns, load.cpu, (STARTS, STOPS));
-            self.load = Some(load);
+            self.take(load);
         }
         if gone {
             return true;
@@ -225,7 +240,7 @@ impl TopLoad {
     }
 
     /// All of the cell but the dots: the numbers and which are an alarm.
-    fn numbers(&self) -> ([String; 2], bool, bool) {
+    pub(crate) fn numbers(&self) -> ([String; 2], bool, bool) {
         let of = |v: Option<f32>| v.map_or_else(|| " --%".into(), |v| format!("{v:>3.0}%"));
         let both = [self.load.map(|l| l.cpu), self.load.map(|l| l.mem)].map(of);
         (both, self.cpu_hot, self.mem_hot)

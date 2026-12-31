@@ -15,7 +15,7 @@ pub(super) const READER_STOP: Duration = Duration::from_millis(500);
 
 impl App {
     /// Quitting: stop the list readers of the packages, Docker, services and
-    /// (on a server) monitor windows and wait, briefly, until each has killed
+    /// (on a server) monitor windows, and of the top row, and wait, briefly, until each has killed
     /// its command (a `dnf check-update` would go on for minutes, a
     /// `docker ps` for seconds). One wait for all of them, never past `by`;
     /// actions are not waited for, but for a plugin's, which was told to stop.
@@ -26,6 +26,7 @@ impl App {
         self.monitor = None;
         self.plugin = None;
         self.tool_session = None;
+        self.server_loads.clear();
         let end = by.min(Instant::now() + self.reader_stop);
         while Arc::strong_count(&self.list_readers) > 1 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));

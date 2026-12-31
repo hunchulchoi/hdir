@@ -1518,6 +1518,12 @@ impl RemoteSession {
         self.cmd.run_cancellable(argv, cancel)
     }
 
+    /// Whether a command goes over the shared connection now (asked of this
+    /// computer's ssh; blocks: workers only). Without, it is a login.
+    pub fn is_shared_now(&self) -> bool {
+        master_alive(&*self.cmd, &self.target)
+    }
+
     /// Reconnect check: is the master alive again? Flips `alive` accordingly.
     pub fn revive(&self) -> bool {
         if let Some(side) = &self.sftp {

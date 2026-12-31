@@ -138,8 +138,8 @@ impl App {
             }
             Some((Spot::Load, _)) if left && self.files_take_presses() => {
                 self.back_to_files();
-                // (the load is this computer's, also beside a server's panel)
-                self.toggle_monitor_of(None);
+                // (the load is that of the computer in the active panel)
+                self.toggle_monitor();
                 return true;
             }
             // (another window may have come since the picture was drawn)
