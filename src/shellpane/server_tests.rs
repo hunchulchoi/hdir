@@ -81,7 +81,11 @@ fn server() -> (ServerPty, Arc<Seen>, Arc<Mutex<Screen>>) {
 impl Seen {
     fn says(&self, program: bool, folder: &str) {
         let folder = Some(folder.into());
-        *self.answer.lock().unwrap() = Some(Answer { program, folder });
+        *self.answer.lock().unwrap() = Some(Answer {
+            program,
+            jobs: Vec::new(),
+            folder,
+        });
     }
     fn writes(&self, screen: &Mutex<Screen>, text: &str) {
         screen.lock().unwrap().process(text.as_bytes());
@@ -306,7 +310,11 @@ fn the_answer_is_read_and_nonsense_is_not() {
     let read = |s: &str| parse_answer(s.as_bytes());
     let answer = |program, folder: Option<&str>| {
         let folder = folder.map(PathBuf::from);
-        Some(Answer { program, folder })
+        Some(Answer {
+            program,
+            jobs: Vec::new(),
+            folder,
+        })
     };
     assert_eq!(read("70 70\n/srv/a b\n"), answer(false, Some("/srv/a b")));
     // as `ps` writes it
@@ -315,6 +323,20 @@ fn the_answer_is_read_and_nonsense_is_not() {
     assert_eq!(read("70 70\n"), answer(false, None));
     assert_eq!(read("70 70\n/srv (deleted)\n"), answer(false, None));
     assert_eq!(read("70 70\nreadlink: no\n"), answer(false, None));
+    // with what is in the background
+    let jobs = |s: &str| read(s).unwrap().jobs;
+    let job = |name: &str, stopped| Job {
+        name: name.into(),
+        stopped,
+    };
+    let two = [job("tmux: a b", false), job("vim", true)];
+    assert_eq!(jobs("70 70\tStmux: a b\tTvim\n/srv\n"), two);
+    assert_eq!(jobs("70 912\tRnode\n/srv\n"), [job("node", false)]);
+    assert_eq!(jobs("70 70\t\t \n/srv\n"), []);
+    assert_eq!(
+        read("70 70\tSx\n/a\tb\n").unwrap().folder,
+        Some("/a\tb".into())
+    );
     for bad in [
         "",
         "\n/srv\n",
@@ -371,6 +393,22 @@ fn the_scripts_tell_of_a_real_shell() {
     until(&mut pty, "the program", &|p| p.front() == Front::Program);
     pty.send(b"\x03");
     until(&mut pty, "its end", &|p| p.front() == Front::Shell);
+    // in the background, and stopped there
+    pty.send(b"sleep 101 &\r");
+    let has = |p: &ServerPty, stopped: &[bool]| {
+        let jobs = p.jobs();
+        jobs.iter().all(|j| j.name == "sleep")
+            && jobs.iter().map(|j| j.stopped).eq(stopped.iter().copied())
+    };
+    until(&mut pty, "the job", &|p| {
+        p.front() == Front::Shell && has(p, &[false])
+    });
+    pty.send(b"kill -STOP $!\r");
+    until(&mut pty, "it stopped", &|p| has(p, &[true]));
+    pty.send(b"kill -KILL $!\r");
+    until(&mut pty, "it ended", &|p| {
+        p.front() == Front::Shell && has(p, &[])
+    });
     let known = Command::new("lsof").arg("-v").output().is_ok();
     if cfg!(target_os = "linux") || known {
         assert_eq!(pty.folder(), Some(folder));

@@ -7,6 +7,7 @@
 
 use super::field_paste_glue::PasteTo;
 use super::*;
+use crate::shellpane::jobs::Job;
 use crate::shellpane::keys;
 use crate::shellpane::pty::{self, Front, Pty};
 use crate::shellpane::screen::Screen;
@@ -187,6 +188,20 @@ impl ShellPane {
             Front::Program => true,
             Front::Unknown => self.used,
         }
+    }
+
+    /// What it has in the background, as far as that is known.
+    fn jobs(&self) -> Vec<Job> {
+        match &self.stage {
+            Stage::Live(pty) => pty.jobs(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ending it would end something the user started. (A job in the
+    /// background leaves the prompt free: that is not [`ShellPane::is_busy`].)
+    fn holds_work(&self) -> bool {
+        self.is_busy() || !self.jobs().is_empty()
     }
 
     /// For the title: `zsh`, or `web · zsh` for a server's.
@@ -957,38 +972,52 @@ impl App {
                     self.shell_exchange(letter);
                 }
             }
-            // (a typed line: `\q` may have been meant as text of it)
-            'q' if self.shell_busy() || self.shell_line() => {
-                let front = self.shell_pane.as_ref().map(ShellPane::front);
-                let ask = if front == Some(Front::Program) {
-                    crate::i18n::t(
-                        "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
-                        "A program is running in the shell. End it too?",
-                    )
-                } else if front == Some(Front::Unknown) {
-                    crate::i18n::t(
-                        "서버의 셸에서 프로그램이 돌고 있을 수 있습니다. 셸을 끝낼까요?",
-                        "A program may be running in the server's shell. End the shell?",
-                    )
-                } else {
-                    crate::i18n::t(
-                        "치던 명령이 있습니다. 셸을 끝낼까요?",
-                        "A command is half typed. End the shell?",
-                    )
-                };
-                self.dialog = Some((
-                    Dialog::danger_choice(
-                        crate::i18n::t("셸 끝내기", "End the shell"),
-                        vec![ask.to_string()],
-                        crate::i18n::t("끝내기", "End"),
-                        crate::i18n::t("취소", "Cancel"),
-                    ),
-                    PendingAction::EndShell,
-                ));
-            }
-            'q' => self.end_shell(),
+            'q' => self.close_shell(),
             _ => {}
         }
+    }
+
+    /// End the shell, after a question when something would be lost with it.
+    fn close_shell(&mut self) {
+        let Some(p) = self.shell_pane.as_ref() else {
+            return;
+        };
+        let behind = names_of(&p.jobs());
+        let behind = behind.map(|names| {
+            crate::tr!(
+                "백그라운드에서 돌고 있습니다: {names}",
+                "In the background: {names}"
+            )
+        });
+        let ask = match p.front() {
+            Front::Program => crate::i18n::t(
+                "셸에서 프로그램이 돌고 있습니다. 함께 끝낼까요?",
+                "A program is running in the shell. End it too?",
+            ),
+            Front::Unknown if p.is_busy() => crate::i18n::t(
+                "서버의 셸에서 프로그램이 돌고 있을 수 있습니다. 셸을 닫을까요?",
+                "A program may be running in the server's shell. Close the shell?",
+            ),
+            _ if behind.is_some() => crate::i18n::t(
+                "셸을 닫으면 함께 끝납니다 (nohup·disown으로 띄운 것은 남음). 닫을까요?",
+                "It ends with the shell (not what was started with nohup or disown). Close it?",
+            ),
+            // (`\q` may have been meant as text of the line)
+            _ if self.shell_line() => crate::i18n::t(
+                "치던 명령이 있습니다. 셸을 닫을까요?",
+                "A command is half typed. Close the shell?",
+            ),
+            _ => return self.end_shell(),
+        };
+        self.dialog = Some((
+            Dialog::danger_choice(
+                crate::i18n::t("셸 닫기", "Close the shell"),
+                behind.into_iter().chain([ask.to_string()]).collect(),
+                crate::i18n::t("닫기", "Close"),
+                crate::i18n::t("취소", "Cancel"),
+            ),
+            PendingAction::EndShell,
+        ));
     }
 
     /// The commands that need to know what the shell does and where it is.
@@ -1280,11 +1309,11 @@ impl App {
         self.shell_pane.as_ref().is_some_and(ShellPane::is_busy)
     }
 
-    /// [`App::shell_busy`] of any shell: the names of the servers they are
+    /// The shells that would not end alone: the names of the servers they are
     /// on, "" for this computer.
     pub(super) fn busy_shells(&self) -> Vec<String> {
         let all = self.shell_pane.iter().chain(&self.shells_behind);
-        let busy = all.filter(|p| p.is_busy());
+        let busy = all.filter(|p| p.holds_work());
         busy.map(|p| match p.server {
             Some(_) => p.name.clone(),
             None => String::new(),
@@ -1292,19 +1321,25 @@ impl App {
         .collect()
     }
 
+    /// What all the shells have in the background, to read.
+    pub(super) fn shells_background(&self) -> Option<String> {
+        let all = self.shell_pane.iter().chain(&self.shells_behind);
+        names_of(&all.flat_map(ShellPane::jobs).collect::<Vec<_>>())
+    }
+
     /// Go to a shell something runs in.
     pub(super) fn focus_busy_shell(&mut self) {
-        self.bring_shell(ShellPane::is_busy);
+        self.bring_shell(ShellPane::holds_work);
         self.focus_shell();
     }
 
     pub(super) fn end_busy_shells(&mut self) {
-        if self.shell_busy() {
+        if self.shell_pane.as_ref().is_some_and(ShellPane::holds_work) {
             self.end_shell();
         }
         let (busy, idle) = std::mem::take(&mut self.shells_behind)
             .into_iter()
-            .partition(ShellPane::is_busy);
+            .partition(ShellPane::holds_work);
         self.shells_behind = idle;
         self.hang_up(busy);
     }
@@ -1383,20 +1418,21 @@ impl App {
         } else {
             match (place, p.focused) {
                 (Place::Full(_), _) if p.full => crate::tr!(
-                    "{lead} f 되돌리기 · {lead} Tab 파일 · {lead}{lead} = {lead}",
-                    "{lead} f back · {lead} Tab files · {lead}{lead} = {lead}"
+                    "{lead} f 되돌리기 · {lead} Tab 파일 · {lead} q 닫기 · {lead}{lead} = {lead}",
+                    "{lead} f back · {lead} Tab files · {lead} q close · {lead}{lead} = {lead}"
                 ),
                 (Place::Full(_), _) if p.line => crate::tr!(
-                    "{lead} Tab 파일 · {lead}{lead} = {lead}",
-                    "{lead} Tab files · {lead}{lead} = {lead}"
+                    "{lead} Tab 파일 · {lead} q 닫기 · {lead}{lead} = {lead}",
+                    "{lead} Tab files · {lead} q close · {lead}{lead} = {lead}"
                 ),
                 (Place::Full(_), _) => crate::tr!(
-                    "{lead} Tab 파일 · {lead} ; 숨기기 · {lead}{lead} = {lead}",
-                    "{lead} Tab files · {lead} ; hide · {lead}{lead} = {lead}"
+                    "{lead} Tab 파일 · {lead} ; 숨기기 · {lead} q 닫기 · {lead}{lead} = {lead}",
+                    "{lead} Tab files · {lead} ; hide · {lead} q close · {lead}{lead} = {lead}"
                 ),
+                // (all of it fits into half of 80 columns)
                 (Place::Side(_), true) => crate::tr!(
-                    "{lead} Tab 파일 · {lead} f 전체 화면",
-                    "{lead} Tab files · {lead} f full screen"
+                    "{lead} Tab 파일 · {lead} f 전체 · {lead} q 닫기",
+                    "{lead} Tab files · {lead} f full · {lead} q close"
                 ),
                 (Place::Side(_), false) => {
                     crate::i18n::t("Tab 셸로", "Tab to the shell").to_string()
@@ -1467,6 +1503,29 @@ impl App {
     pub(super) fn shell_name(&self) -> String {
         (self.shell_pane.as_ref()).map_or_else(String::new, ShellPane::title)
     }
+}
+
+/// The names of `jobs`, each once and not all of many; `None` without any.
+fn names_of(jobs: &[Job]) -> Option<String> {
+    const SHOWN: usize = 4;
+    let mut names: Vec<String> = Vec::new();
+    for job in jobs {
+        // (a program may give itself any name)
+        let mut name = cut(&crate::compare_view::sanitize(&job.name), 24);
+        if job.stopped {
+            name.push_str(crate::i18n::t(" (멈춤)", " (stopped)"));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    let names = (!names.is_empty()).then(|| names.join(", "))?;
+    Some(match more {
+        0 => names,
+        _ => crate::tr!("{names} 외 {more}개", "{names} and {more} more"),
+    })
 }
 
 /// Is there text on the prompt after `sent`, given whether there was? Yes

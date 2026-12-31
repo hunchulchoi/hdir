@@ -292,6 +292,9 @@ impl App {
                 let at = shells.iter().map(|s| if s.is_empty() { here } else { s });
                 name = format!("{name} ({})", at.collect::<Vec<_>>().join(", "));
             }
+            if let Some(names) = self.shells_background() {
+                name += &crate::tr!(" · 백그라운드: {names}", " · in the background: {names}");
+            }
             let mut b = row(BlockId::Shell, name);
             b.cancellable = true;
             out.push(b);
