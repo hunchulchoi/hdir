@@ -8,9 +8,7 @@ macOS · Linux · Windows, 터미널용 `hdir`과 창 버전 `hdir-gui`.
 
 > Mdir과 함께했던 시간들을 추억하며 최정한님께 바칩니다.
 
-<!-- TODO: 데모 GIF를 넣을 자리입니다. docs/assets/demo.gif (15초: 로컬에서 서버로 복사하고 로그 보기)
 ![hdir 데모: 로컬에서 서버로 파일 복사하고 로그 보기](docs/assets/demo.gif)
--->
 
 ## 빠른 설치
 
@@ -44,11 +42,9 @@ brew install hunchulchoi/tap/hdir        # macOS, Linux
 
 서버 열기: 명령줄(`:`)에서 `ssh 서버이름`. `~/.ssh/config`에 있는 이름 그대로 씁니다.
 
-<!-- TODO: 스크린샷을 넣을 자리입니다.
 ![클래식 화면](docs/assets/classic.png)
 ![서버 패널](docs/assets/server-panel.png)
-![도구 창: Docker와 시스템 모니터](docs/assets/tools.png)
--->
+![서버 로그 따라가기](docs/assets/tools.png)
 
 ## 이런 분께
 
