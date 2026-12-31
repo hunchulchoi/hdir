@@ -204,7 +204,7 @@ impl App {
                         .map(|k| crate::tr!(" · 임시 복사본: {}", " · temp copy: {}", k.display()))
                         .unwrap_or_default();
                     if let Some(k) = &d.kept {
-                        self.failed_copies.push(crate::tr!(
+                        let failed = crate::tr!(
                             "업로드 실패: {}: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
                             "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
                             crate::search_view::clean(&name),
@@ -212,7 +212,10 @@ impl App {
                             crate::search_view::clean(&k.display().to_string()),
                             crate::search_view::clean(&session.target.host),
                             crate::search_view::clean(&remote.display().to_string())
-                        ));
+                        );
+                        // (it stays there: also said at the end)
+                        let failed = crate::temp_copy::with_note(failed, open_copy);
+                        self.failed_copies.push(failed);
                     }
                     let mut details = vec![e.clone()];
                     if let Some(k) = &d.kept {

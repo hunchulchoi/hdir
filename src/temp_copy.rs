@@ -110,6 +110,19 @@ pub fn close_old(parent: &Path, owners: &[String]) {
     }
 }
 
+/// [`close_old`] in `parent`, for the owners of `new`, which was just made
+/// there. If `new` could not be closed, or this user would not have got into it
+/// any more (a file server that does not know them), nothing is: what is in the
+/// older ones would be lost to them.
+#[cfg(windows)]
+fn close_old_like(new: &Folder, parent: &Path) {
+    if is_private(new)
+        && let Ok(owners) = crate::platform::own_sids(new.path())
+    {
+        close_old(parent, &owners);
+    }
+}
+
 /// [`close_old`] in the temp folder, once; `new` is a folder just made there.
 /// It reads the whole temp folder: not for the UI thread.
 pub fn close_old_once(new: &Folder) {
@@ -117,11 +130,7 @@ pub fn close_old_once(new: &Folder) {
     #[cfg(all(windows, not(test)))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            if let Ok(owners) = crate::platform::own_sids(new.path()) {
-                close_old(&std::env::temp_dir(), &owners);
-            }
-        });
+        ONCE.call_once(|| close_old_like(new, &std::env::temp_dir()));
     }
     #[cfg(not(all(windows, not(test))))]
     let _ = new;

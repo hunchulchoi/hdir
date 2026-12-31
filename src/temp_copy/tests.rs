@@ -130,12 +130,17 @@ fn what_an_older_hdir_left_is_closed_and_not_deleted() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     // somebody else's are left alone
-    close_old(&temp, &["S-1-5-18".into()]);
+    close_old(&temp, &["S-1-5-21-1-2-3-1001".into()]);
+    assert!(ours.iter().all(|f| everyone(f)));
+    // nor is anything closed where a new one could not be
+    NO_RULES.set(true);
+    let new = folder(COPY, &temp);
+    NO_RULES.set(false);
+    close_old_like(&new.unwrap(), &temp);
     assert!(ours.iter().all(|f| everyone(f)));
     let new = folder(COPY, &temp).unwrap();
-    let owners = crate::platform::own_sids(new.path()).unwrap();
     for _ in 0..2 {
-        close_old(&temp, &owners);
+        close_old_like(&new, &temp);
         for f in &ours {
             assert!(!everyone(f) && !everyone(f.parent().unwrap()), "{f:?}");
             assert_eq!(fs::read(f).unwrap(), b"edit");
@@ -147,7 +152,7 @@ fn what_an_older_hdir_left_is_closed_and_not_deleted() {
         assert!(everyone(&outside), "not through a link");
         assert!(everyone(&temp));
     }
-    close_old(&temp.join("gone"), &owners);
+    close_old_like(&new, &temp.join("gone"));
 }
 
 /// FAT: the copy is made all the same, and known to be open.
