@@ -305,6 +305,7 @@ impl App {
             let launcher = Arc::clone(&self.launcher);
             let tx = self.spawn_tx.clone();
             let shown = shown_override.unwrap_or_else(|| name.to_string_lossy().into_owned());
+            let open_copy = self.open_copy;
             let err_label = label.clone();
             let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()
@@ -339,7 +340,7 @@ impl App {
                             crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}")
                         }
                     };
-                    let _ = tx.send(msg);
+                    let _ = tx.send(crate::temp_copy::with_note(msg, open_copy));
                 });
             if let Err(e) = spawned {
                 self.tell_not_started(&label, &e.to_string());
@@ -522,10 +523,12 @@ impl App {
         if let Some(why) = not_started {
             self.tell_not_started(&job.label, &why);
         }
-        self.status = Some(match outcome {
+        let told = match outcome {
             Ok(Ok(())) => crate::tr!("실행 완료: {name}", "Finished: {name}"),
             Ok(Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
             Err(e) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
-        });
+        };
+        let open_copy = (job.temp.as_ref()).is_some_and(|d| !crate::temp_copy::is_private(d));
+        self.status = Some(crate::temp_copy::with_note(told, open_copy));
     }
 }

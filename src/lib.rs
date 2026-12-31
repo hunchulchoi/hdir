@@ -240,6 +240,7 @@ pub mod sysinfo_tab;
 pub mod sysinfo_view;
 pub mod sysmon;
 pub mod tasks;
+pub mod temp_copy;
 pub mod term;
 pub mod term_mouse;
 #[cfg(test)]
