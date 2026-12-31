@@ -456,7 +456,15 @@ impl App {
         let Some(wait) = self.ask_idle else {
             return false;
         };
-        // drawn over the panels or taking keys first, though `calm`
+        self.nothing_on_top()
+            && self
+                .last_input
+                .is_none_or(|at| (self.mono)().saturating_duration_since(at) >= wait)
+    }
+
+    /// Nothing is drawn over the panels or takes keys first, though
+    /// [`App::calm`].
+    pub(super) fn nothing_on_top(&self) -> bool {
         self.leader.is_none()
             && self.tool_lead.is_none()
             && self.hangul_notice.is_none()
@@ -464,9 +472,6 @@ impl App {
             && self.fail_box.is_empty()
             // a log follow with the focus keeps its keys
             && !self.follow_takes_keys()
-            && self
-                .last_input
-                .is_none_or(|at| (self.mono)().saturating_duration_since(at) >= wait)
     }
 
     /// The user is back (the window has the focus again, a program gave the

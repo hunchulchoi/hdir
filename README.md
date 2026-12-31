@@ -1170,7 +1170,7 @@ Companion tools (`\ x z`, command palette `Companion tools`, F9 menu, `[keys.bin
 
 ### 배포 레시피
 
-배포 레시피 창(리더 키 `\ x D`, F9 메뉴와 명령 팔레트의 `배포 레시피`, `[keys.bind]`의 `recipes`): 파일 올리기, 명령, 서비스 재시작, 확인, 로그 보기를 순서대로 적어 두고 확인 한 번으로 실행합니다. 작은 서버와 폐쇄망에서 손으로 하던 순서를 묶는 기능이고 CI/CD를 대신하지 않습니다.
+배포 레시피 창(리더 키 `\ x D`, F9 메뉴와 명령 팔레트의 `배포 레시피`, `[keys.bind]`의 `recipes`): 파일 올리기, 명령, 서비스와 컨테이너 재시작, 확인, 로그 보기를 순서대로 적어 두고 확인 한 번으로 실행합니다. 작은 서버와 폐쇄망에서 손으로 하던 순서를 묶는 기능이고 CI/CD를 대신하지 않습니다.
 
 레시피는 설정 폴더의 `recipes.toml`에 적습니다. 파일이 없으면 창에서 Enter를 눌러 예가 든 파일을 만들 수 있습니다.
 
@@ -1209,7 +1209,9 @@ log = { unit = "app.service" }
 
 - **미리보기**: 레시피를 고르면 아무것도 실행하지 않고, 접속할 주소(`user@host:port`), 올라갈 파일의 이름·크기·시각, 실행할 명령과 값을 먼저 보여 줍니다. 파일이 없거나 여럿이면 이유를 알리고 실행하지 않습니다. 그 사이에 파일이 바뀌면 그 단계가 실패합니다.
 - **확인**: 실행 전에 묻습니다. `confirm = "prod"`로 적으면 운영 서버일 때만 묻습니다. `[[servers]]`에 `prod = true`인 서버는 언제나 빨간 창으로 묻고 기본 단추는 취소입니다.
-- **값**: `$HDIR_FILE`(앞에서 올린 파일의 이름), `$HDIR_DATE`, `ask`의 값(`$HDIR_VERSION`처럼 대문자)은 환경 변수로 넘어가므로 명령으로 해석되지 않습니다. 명령에서는 `"$HDIR_FILE"`처럼 큰따옴표로 감싸세요. 경로, 주소, 서비스 이름에는 `{file}`, `{date}`, `{version}`으로 씁니다.
+- **값**: `$HDIR_FILE`(앞에서 올린 파일의 이름), `$HDIR_DATE`, `ask`의 값(`$HDIR_VERSION`처럼 대문자)은 환경 변수로 넘어가므로 명령으로 해석되지 않습니다. 명령에서는 `"$HDIR_FILE"`처럼 큰따옴표로 감싸세요. 경로, 주소, 서비스와 컨테이너 이름, 묻는 글에는 `{file}`, `{date}`, `{version}`으로 씁니다.
+- **컨테이너**: `docker = "web"`과 `action = "restart"`(`start`, `stop`)는 서버에서 이름이 똑같은 컨테이너 하나에 합니다. 지우지는 못합니다. `sudo`는 쓰지 않으므로, 접속한 사용자가 Docker를 쓸 수 있어야 합니다(`[docker] command`로 `podman`도 됨).
+- **중간에 묻기**: `confirm = "DB를 옮겼나요?"` 단계는 창으로 묻고, `계속`을 골라야 다음 단계로 갑니다. 기본 단추는 `여기서 멈춤`입니다. Esc는 답을 미루는 것이고, 배포 레시피 창에서 Enter를 누르면 다시 묻습니다(`x`: 여기서 멈춤). 다른 일을 하는 중이면 손을 멈춘 때에 묻습니다.
 - **실패**: 단계가 실패하면 멈추고 물어봅니다. `r` 다시 시도, `n` 건너뛰고 다음, `x` 여기서 중단. 같은 이름의 파일을 덮어쓰지 않고 건너뛰어도 그 단계는 실패입니다. 끝난 단계를 되돌리지는 않습니다.
 - **멈추기**: `s`는 지금 단계가 끝나면 멈추고, 한 번 더 누르면 지금 단계를 끝낼지 묻습니다. 창을 닫아도(Esc) 실행은 계속됩니다. 실행 중에 hdir를 끝내려 하면 먼저 묻고, 업데이트는 끝난 뒤에만 할 수 있습니다.
 - 서버는 두 패널 가운데 하나에 연결되어 있어야 합니다. 아니면 미리보기에서 Enter로 반대쪽 패널을 연결합니다. SFTP만 되는 서버에는 `copy`와 이 컴퓨터에서 실행하는 단계(`where = "local"`)만, `service`는 Linux 서버에서만 됩니다. `sudo` 암호는 `service` 단계에서만 물을 수 있고, 그때 다른 일을 하고 있으면 먼저 알립니다.
@@ -1218,13 +1220,15 @@ log = { unit = "app.service" }
 
 ### Deploy recipes
 
-The deploy recipes window (`\ x D`, the F9 menu and the command palette `Deploy recipes`; bind `recipes` under `[keys.bind]`) runs a saved list of steps after one confirmation: copy a file to the server, run commands here or there, restart a service, check that it answers, follow its log. It bundles what is done by hand on small servers; it does not replace CI/CD.
+The deploy recipes window (`\ x D`, the F9 menu and the command palette `Deploy recipes`; bind `recipes` under `[keys.bind]`) runs a saved list of steps after one confirmation: copy a file to the server, run commands here or there, restart a service or a container, check that it answers, follow its log. It bundles what is done by hand on small servers; it does not replace CI/CD.
 
 Recipes are kept in `recipes.toml` in the config folder (see the example above; without a file, Enter in the window makes one with an example).
 
 - **Preview**: choosing a recipe runs nothing. It shows the address (`user@host:port`), the file to be sent with its size and time, the commands and the values. No file, or more than one, stops it there; a file that changes after the preview fails its step.
 - **Confirmation**: asked before every run; with `confirm = "prod"` only for a production server. A server with `prod = true` under `[[servers]]` always gets the red question with Cancel as the default.
-- **Values**: `$HDIR_FILE` (the file just sent), `$HDIR_DATE` and the values of `ask` (`$HDIR_VERSION`) are environment variables, never part of a command; put them in double quotes. Paths, addresses and service names take `{file}`, `{date}`, `{version}`.
+- **Values**: `$HDIR_FILE` (the file just sent), `$HDIR_DATE` and the values of `ask` (`$HDIR_VERSION`) are environment variables, never part of a command; put them in double quotes. Paths, addresses, the names of services and containers and the text of a question take `{file}`, `{date}`, `{version}`.
+- **Containers**: `docker = "web"` with `action = "restart"` (`start`, `stop`) acts on the one container of exactly that name on the server. It never removes one, and it does not use `sudo`: your user on the server has to be allowed to use Docker (or `podman`, with `[docker] command`).
+- **Asking in between**: a step `confirm = "Is the database migrated?"` opens a question, and only `Go on` leads to the next step. `Stop here` is the default. Esc puts the answer off; Enter in the recipes window asks again, `x` stops there. While you are busy elsewhere it waits until you pause.
 - **Failure**: a failed step stops the run and waits: `r` try again, `n` skip it, `x` stop here. Skipping a file in the overwrite question fails the step too. Nothing that was done is undone.
 - **Stopping**: `s` stops after the current step, `s` again asks to end it now. The run goes on when the window is closed (Esc). Quitting hdir meanwhile asks first; an update has to wait.
 - The server has to be connected in one of the panels; if it is not, Enter in the preview connects the other one. SFTP-only servers take `copy` and the steps that run here (`where = "local"`), `service` needs Linux. Only `service` can ask for a `sudo` password, and hdir says so first when you are busy elsewhere.

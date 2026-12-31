@@ -62,6 +62,7 @@ mod commands {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&base).unwrap();
         Hands {
+            docker: Arc::new(crate::docker_run::Unavailable),
             session: crate::testutil::local_session(&home),
             services: Arc::new(Unavailable),
             base,
@@ -375,6 +376,99 @@ mod commands {
         assert!(why(go(failing.as_root(Some(true)))).contains("app.service"));
     }
 
+    const WEB: &str = "0123456789ab";
+
+    fn ps(rows: &[(&str, &str)]) -> String {
+        let row = |(id, names): &(&str, &str)| {
+            format!("{{\"ID\":\"{id}\",\"Names\":\"{names}\",\"State\":\"running\"}}\n")
+        };
+        rows.iter().map(row).collect()
+    }
+
+    fn docker(fake: Arc<crate::docker_run::fake::Fake>, name: &str) -> (Went, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        let what = Do::Docker {
+            name: name.into(),
+            op: crate::docker::Op::Restart,
+        };
+        let h = Hands {
+            docker: fake,
+            ..hands(t.path())
+        };
+        let out = Output::default();
+        let went = perform(&what, &h, &AtomicBool::new(false), &out);
+        (went, out.lines())
+    }
+
+    #[test]
+    fn a_container_is_found_by_its_whole_name_and_restarted_by_its_id() {
+        use crate::docker_run::fake::Fake;
+        let list = ps(&[
+            ("aaaaaaaaaaaa", "web-old"),
+            // (a linked one has a second name)
+            (WEB, "db/web,web"),
+            ("bbbbbbbbbbbb", "a-web"),
+        ]);
+        let fake = Fake::listing(&list);
+        assert_eq!(docker(Arc::clone(&fake), "web").0, Went::Done);
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0], crate::docker::ps_args());
+        assert_eq!(calls[1], ["restart", "--", WEB]);
+        for no in ["we", "WEB", "db", "old", WEB] {
+            let fake = Fake::listing(&list);
+            let (went, _) = docker(Arc::clone(&fake), no);
+            // the name may have a value in it, and this is written down
+            assert!(
+                matches!(&went, Went::NotRun(why) if !why.contains(no)),
+                "{went:?}"
+            );
+            assert_eq!(fake.calls.lock().unwrap().len(), 1, "{no}: only looked");
+        }
+    }
+
+    #[test]
+    fn a_container_that_does_not_do_it_fails_and_no_docker_did_nothing() {
+        use crate::docker_run::fake::Fake;
+        let failing = Fake::new(|a| match a[0].as_str() {
+            "ps" => crate::testutil::ok(&ps(&[(WEB, "web")])),
+            _ => crate::testutil::fail(1, "Error response from daemon: port is taken"),
+        });
+        assert!(why(docker(failing, "web").0).contains("port is taken"));
+        for no in [
+            crate::testutil::fail(127, ""),
+            crate::testutil::fail(1, "permission denied while trying to connect"),
+        ] {
+            let fake = Fake::new(move |_| no.clone());
+            let (went, _) = docker(Arc::clone(&fake), "web");
+            assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+            assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_container_is_left_alone_once_the_step_was_ended() {
+        use crate::docker_run::fake::Fake;
+        let t = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&cancel);
+        let fake = Fake::new(move |_| {
+            c.store(true, Ordering::Relaxed);
+            crate::testutil::ok(&ps(&[(WEB, "web")]))
+        });
+        let what = Do::Docker {
+            name: "web".into(),
+            op: crate::docker::Op::Stop,
+        };
+        let h = Hands {
+            docker: fake.clone(),
+            ..hands(t.path())
+        };
+        let went = perform(&what, &h, &cancel, &Output::default());
+        assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_service_that_could_not_begin_is_told_from_one_that_failed() {
         use crate::services_run::fake::Fake;
@@ -427,6 +521,7 @@ mod windows {
 
     fn go(dir: &std::path::Path, command: &str, cancel: &AtomicBool) -> (Went, Vec<String>) {
         let hands = Hands {
+            docker: Arc::new(crate::docker_run::Unavailable),
             session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
                 crate::testutil::fail(1, "not here")
             })),

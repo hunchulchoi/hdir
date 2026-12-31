@@ -48,6 +48,8 @@ pub enum Outcome {
     Again,
     /// Run what is shown (after a question, if one is due).
     Start,
+    /// The question of the step under way, once more.
+    Ask,
     Retry,
     Skip,
     GiveUp,
@@ -417,6 +419,8 @@ impl RecipePane {
                 Outcome::None
             }
             (KeyCode::Esc, _) => Outcome::Close,
+            (KeyCode::Enter, Shown::Question) if !chord => Outcome::Ask,
+            (KeyCode::Char('x'), Shown::Question) if !chord => Outcome::GiveUp,
             (KeyCode::Char('r'), Shown::Asks) if !chord => Outcome::Retry,
             (KeyCode::Char('n'), Shown::Asks) if !chord => Outcome::Skip,
             (KeyCode::Char('x'), Shown::Asks) if !chord => Outcome::GiveUp,
@@ -456,6 +460,8 @@ impl RecipePane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shown {
     Busy,
+    /// The step is a question.
+    Question,
     /// A step failed.
     Asks,
     Over,
@@ -464,6 +470,8 @@ enum Shown {
 fn shown_as(job: &Job) -> Shown {
     if job.run().is_over() {
         Shown::Over
+    } else if job.is_asking() {
+        Shown::Question
     } else if matches!(
         job.run().states().get(job.run().at()),
         Some(State::Failed(_))
@@ -534,11 +542,21 @@ fn empty_rows(pane: &RecipePane) -> Vec<Row> {
 /// last one wrote.
 fn run_rows(job: &Job) -> (Row, Vec<Vec<Row>>, Vec<Row>) {
     let run = job.run();
-    let head = (Tone::Head, format!(" {}", sanitize(&run.summary())));
+    let stands = if job.is_asking() {
+        let (n, all) = (run.at() + 1, run.states().len());
+        crate::tr!(
+            "{n}/{all}단계: 답을 기다림",
+            "step {n} of {all}: waits for an answer"
+        )
+    } else {
+        run.summary()
+    };
+    let head = (Tone::Head, format!(" {}", sanitize(&stands)));
     let mut steps = Vec::new();
     for (i, (step, state)) in run.recipe().steps.iter().zip(run.states()).enumerate() {
         let (tone, word) = match state {
             State::Waiting => (Tone::Dim, t("대기", "waiting")),
+            State::Running if job.is_asking() => (Tone::Head, t("답 대기", "asks")),
             State::Running => (Tone::Head, t("진행 중", "running")),
             State::Done => (Tone::Plain, t("완료", "done")),
             State::Failed(_) => (Tone::Red, t("실패", "failed")),
@@ -769,6 +787,12 @@ pub fn hint(width: usize, pane: &RecipePane, job: Option<&Job>) -> String {
             },
             key(1, "Esc", t("닫기(실행은 계속)", "close (it goes on)")),
             key(2, "f", full),
+        ],
+        (Stage::Run, Some(Shown::Question)) => vec![
+            key(0, "Enter", t("답하기", "answer")),
+            key(1, "x", t("여기서 멈춤", "stop here")),
+            key(2, "Esc", close),
+            key(3, "f", full),
         ],
         (Stage::Run, Some(Shown::Asks)) => vec![
             key(0, "r", t("다시 시도", "try again")),

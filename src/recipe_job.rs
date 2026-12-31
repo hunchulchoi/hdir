@@ -34,6 +34,8 @@ pub enum Want {
     /// Open the window that follows this log, then [`Job::ran`]: 0, or why it
     /// did not open.
     Follow(Do),
+    /// Ask the person this, then [`Job::answered`].
+    Question(String),
     /// The step under way failed: [`Job::retry`], [`Job::skip`] or
     /// [`Job::give_up`].
     Asks,
@@ -64,6 +66,8 @@ enum Waits {
     Copy(VecDeque<Batch>, Option<OsString>),
     /// The app: the terminal, or the window of a log.
     Terminal,
+    /// The person.
+    Answer,
 }
 
 pub struct Job {
@@ -133,10 +137,13 @@ impl Job {
         }
     }
 
-    /// The step is a command or a service: once it began, it may have changed
-    /// something. (Of a copy the app hands back what was sent.)
+    /// The step is a command, a service or a container: once it began, it may
+    /// have changed something. (Of a copy the app hands back what was sent.)
     fn acts(&self) -> bool {
-        matches!(self.what, Some(Do::Run { .. } | Do::Service { .. }))
+        matches!(
+            self.what,
+            Some(Do::Run { .. } | Do::Service { .. } | Do::Docker { .. })
+        )
     }
 
     /// A new connection, say.
@@ -156,7 +163,7 @@ impl Job {
     /// is told once.
     pub fn tick(&mut self) -> Option<Want> {
         match &mut self.waits {
-            Waits::Copy(..) | Waits::Terminal => return None,
+            Waits::Copy(..) | Waits::Terminal | Waits::Answer => return None,
             Waits::Nothing => {}
             Waits::Worker(rx) => {
                 let did = match rx.try_recv() {
@@ -191,6 +198,10 @@ impl Job {
         if matches!(what, Do::LogUnit { .. } | Do::LogPath(_)) {
             self.waits = Waits::Terminal;
             return Some(Want::Follow(what));
+        }
+        if let Do::Confirm(text) = what {
+            self.waits = Waits::Answer;
+            return Some(Want::Question(text));
         }
         let (hands, out) = (self.hands.clone(), self.out.clone());
         let cancel = Arc::clone(&self.cancel);
@@ -309,6 +320,24 @@ impl Job {
             Err(why) => Came::Failed(why),
         };
         self.came(how);
+    }
+
+    /// Whether the person has a question to answer before it goes on.
+    pub fn is_asking(&self) -> bool {
+        matches!(self.waits, Waits::Answer)
+    }
+
+    /// The answer to a [`Want::Question`]; `false`: the run ends before it.
+    pub fn answered(&mut self, yes: bool) {
+        if !self.is_asking() {
+            return;
+        }
+        if yes {
+            self.came(Came::Done { file: None });
+        } else {
+            self.waits = Waits::Nothing;
+            self.run.refuse();
+        }
     }
 
     /// What waits for the terminal is looked at once more by the worker: it

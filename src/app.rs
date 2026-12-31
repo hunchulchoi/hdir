@@ -421,6 +421,8 @@ pub enum PendingAction {
     RecipeEnd,
     /// Let `sudo` of a recipe have the terminal.
     RecipeSudo,
+    /// The question of a step of the recipe that runs.
+    RecipeConfirm,
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Throw away the journal as it was read.

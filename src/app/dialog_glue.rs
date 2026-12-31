@@ -950,6 +950,11 @@ impl App {
             (PendingAction::RecipeStart, _) => {}
             (PendingAction::RecipeEnd, DialogResult::Chosen(0)) => self.end_recipe(),
             (PendingAction::RecipeEnd, _) => {}
+            (PendingAction::RecipeConfirm, answer) => self.recipe_answered(match answer {
+                DialogResult::Chosen(0) => Some(true),
+                DialogResult::Chosen(_) => Some(false),
+                _ => None,
+            }),
             (PendingAction::RecipeSudo, answer) => {
                 self.recipe_may_ask(answer == DialogResult::Chosen(0))
             }

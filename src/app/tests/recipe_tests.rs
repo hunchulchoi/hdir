@@ -1455,3 +1455,233 @@ mod copies {
         assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "new");
     }
 }
+
+const ASKS: &str = "confirm = \"DB를 옮겼나요?\"";
+
+/// Up to the question of a step.
+fn to_the_question(app: &mut App) {
+    until(app, "the question", |a| a.dialog.is_some());
+    let s = draw_text(app, 120, 30);
+    assert!(s.contains("DB를 옮겼나요?"), "{s}");
+    assert!(red(app), "a bare Enter does not go on");
+}
+
+fn waiting(app: &App) -> bool {
+    app.recipe_blocker().is_some_and(|(_, _, asking)| asking)
+}
+
+#[test]
+fn a_question_between_two_steps_waits_for_a_yes() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    assert!(waiting(&e.app));
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert_eq!(restarts(&cmd), 0);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('y'));
+    assert_eq!(restarts(&cmd), 0, "y only moves");
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none());
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+    let got = the_record(&mut e);
+    let want = [("1 confirm", "ok", ""), ("2 service", "ok", "")];
+    assert_eq!(steps(&got), want.map(|(n, r, w)| (n.to_string(), r, w)));
+    let no_undo: Vec<bool> = got.items.iter().map(|i| i.no_undo).collect();
+    assert_eq!(no_undo, [false, true]);
+    // what was asked may have a value in it
+    let text = fs::read_to_string(crate::journal::file(e.cfg.path())).unwrap();
+    assert!(!text.contains("DB"), "{text}");
+}
+
+#[test]
+fn a_no_to_the_question_ends_the_run_and_is_no_failure() {
+    let cmd = server("0", 0);
+    let steps = recipe(&[SAYS, ASKS, RESTART]);
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 0);
+    assert!(e.app.dialog.is_none() && e.app.fail_box.is_empty());
+    let log = fs::read_to_string(e.cfg.path().join("failures.jsonl")).unwrap_or_default();
+    assert_eq!(log, "");
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(!s.contains("실패"), "{s}");
+    let got = the_record(&mut e);
+    let ends: Vec<_> = steps_of(&got);
+    assert_eq!(ends, ["ok", "failed", "failed"]);
+}
+
+fn steps_of(of: &crate::journal::Entry) -> Vec<&str> {
+    ends(of).into_iter().map(|(end, _)| end).collect()
+}
+
+#[test]
+fn a_question_can_be_put_off_and_asked_again() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    let said = e.app.status.clone().unwrap_or_default();
+    assert!(said.contains("Enter"), "{said}");
+    // it does not come back by itself
+    for _ in 0..20 {
+        later(&mut e.app);
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    press(&mut e.app, KeyCode::Enter);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    // or the end of it, without the question
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 0);
+}
+
+/// What is typed for something else would answer it.
+#[test]
+fn a_question_does_not_come_over_someone_at_work() {
+    let cmd = server("0", 0);
+    let steps = recipe(&[&long_enough(), ASKS, RESTART]);
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none());
+    e.app.cmdline = Some(CmdLine::default());
+    until(&mut e.app, "its turn", waits_for_a_word);
+    let said = e.app.status.clone().unwrap_or_default();
+    assert!(said.contains("app"), "{said}");
+    later(&mut e.app);
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none());
+    e.app.cmdline = None;
+    press(&mut e.app, KeyCode::Down);
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none(), "keys are coming");
+    later(&mut e.app);
+    to_the_question(&mut e.app);
+    // put off with the window closed: the window has it
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    e.app.panel_action(Action::Recipes);
+    press(&mut e.app, KeyCode::Enter);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('y'));
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+}
+
+fn long_enough() -> String {
+    SAYS.replace(
+        "echo built",
+        if cfg!(windows) {
+            "Start-Sleep 1"
+        } else {
+            "sleep 0.3"
+        },
+    )
+}
+
+fn waits_for_a_word(app: &mut App) -> bool {
+    waiting(app)
+}
+
+#[test]
+fn quitting_ends_a_run_that_waits_for_its_question() {
+    for put_off in [false, true] {
+        let cmd = server("0", 0);
+        let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+        preview(&mut e.app);
+        run(&mut e.app);
+        to_the_question(&mut e.app);
+        if put_off {
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Esc);
+            press(&mut e.app, KeyCode::Esc);
+            press(&mut e.app, KeyCode::F(10));
+            assert!(e.app.running && e.app.quit_block.is_open());
+            until_shown(&mut e.app, "배포 레시피");
+        }
+        e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+        until(&mut e.app, "hdir ends", |a| !a.running);
+        assert_eq!(restarts(&cmd), 0);
+        // an answer that is late starts nothing
+        e.app.recipe_answered(Some(true));
+        for _ in 0..10 {
+            e.app.tick();
+        }
+        assert_eq!(restarts(&cmd), 0);
+    }
+}
+
+#[test]
+fn the_question_on_a_production_server_is_red() {
+    for (prod, red) in [("", false), ("prod = true\n", true)] {
+        let config = format!("[[servers]]\nname = \"prod-web\"\nhost = \"prod-web\"\n{prod}");
+        let mut e = with(session(server("0", 0)), &config, &recipe(&[ASKS]));
+        preview(&mut e.app);
+        run(&mut e.app);
+        to_the_question(&mut e.app);
+        let Some((Dialog::Choice { danger, .. }, _)) = &e.app.dialog else {
+            panic!()
+        };
+        assert_eq!(*danger, red, "{prod}");
+    }
+}
+
+/// The program of the settings, on the server.
+#[test]
+fn a_container_is_restarted_with_the_program_of_the_settings() {
+    let cmd = FakeCmd::new(|a| {
+        if a.get(1).is_some_and(|a| a == "-G") {
+            return ok("user deploy\nhostname web.example.com\nport 22\n");
+        }
+        let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
+        match cmd.contains("'ps'") {
+            true => ok("{\"ID\":\"0123456789ab\",\"Names\":\"web\"}\n"),
+            false => ok(""),
+        }
+    });
+    let steps = recipe(&["docker = \"web\"\naction = \"restart\""]);
+    let config = "[docker]\ncommand = \"nerdctl\"\n";
+    let mut e = with(session(Arc::clone(&cmd)), config, &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    over(&mut e.app);
+    let sent = cmd.remote_cmds();
+    let did: Vec<_> = sent.iter().filter(|c| c.contains("'restart'")).collect();
+    assert_eq!(did.len(), 1, "{sent:?}");
+    assert!(
+        did[0].contains("nerdctl") && did[0].contains("0123456789ab"),
+        "{did:?}"
+    );
+    let got = the_record(&mut e);
+    assert_eq!(steps_of(&got), ["ok"]);
+    assert!(got.items[0].no_undo);
+}
