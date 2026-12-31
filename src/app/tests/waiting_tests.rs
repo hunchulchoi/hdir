@@ -456,6 +456,18 @@ mod open_copies {
     }
 
     #[test]
+    fn an_open_copy_that_was_not_sent_in_time_is_told_of_at_the_end() {
+        for open in [true, false] {
+            let (_t, mut app) = fixture();
+            app.upload_that_ends_after(Duration::from_secs(60));
+            app.uploads[0].open_copy = open;
+            let report = app.finish_uploads(Duration::ZERO, &mut || None);
+            assert_eq!(report.notes.len(), 1);
+            check(&report.notes[0], "업로드가 끝나지 않음: a b.txt", open);
+        }
+    }
+
+    #[test]
     fn an_edit_of_an_open_copy_says_so_however_it_ends() {
         for open in [true, false] {
             for (text, begins) in [

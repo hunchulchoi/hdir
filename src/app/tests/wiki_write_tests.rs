@@ -165,6 +165,82 @@ fn local_add_creates_draft_before_editor_and_deletes_draft_only_after_saved() {
     );
 }
 
+/// Where everybody may do everything, nobody can put a folder of theirs in the
+/// place of the draft's while the editor is open. What was edited is saved.
+#[cfg(windows)]
+#[test]
+fn a_draft_is_held_in_its_place_while_it_is_edited() {
+    let (tmp, drafts) = crate::temp_copy::tests::open_temp();
+    let (folder, wiki_dir) = (tmp.path().join("app"), tmp.path().join("wiki"));
+    fs::create_dir_all(&folder).unwrap();
+    let page = write_local_page(&wiki_dir, &folder, "# Original\n");
+    let mut app = setup_local_wiki_app(&folder, &wiki_dir, &drafts, Arc::new(FakeTrash::new()));
+    let seen = Arc::new(Mutex::new(None));
+    let to = Arc::clone(&seen);
+    app.editor_runner = Arc::new(move |argv| {
+        let file = PathBuf::from(argv.last().unwrap());
+        let dir = file.parent().unwrap();
+        let moved = fs::rename(dir, dir.with_file_name("away")).is_ok();
+        let open = crate::platform::test_lets_everyone_in(&file);
+        // (as an editor saves that writes a new file)
+        let new = dir.join("new");
+        fs::write(&new, "# Edited\n").unwrap();
+        fs::rename(&new, &file).unwrap();
+        *to.lock().unwrap() = Some((moved, open, dir.to_path_buf()));
+        Ok(())
+    });
+    app.handle_key(key_char('e'));
+    tick_until(&mut app, "edit prepares", App::has_pending_edit);
+    app.run_edit(|f| Ok(f()));
+    tick_until(&mut app, "saved", |a| !a.has_wiki_writes());
+    let (moved, open, dir) = seen.lock().unwrap().take().unwrap();
+    assert!(!moved && !open);
+    assert_eq!(fs::read_to_string(&page).unwrap(), "# Edited\n");
+    assert!(!dir.exists());
+}
+
+/// A draft that could not be closed to others (FAT) is told of, however the
+/// edit ends.
+#[test]
+fn an_open_draft_is_told_of() {
+    type Ends = fn(&[OsString]) -> Result<(), String>;
+    let changed: Ends = |a| {
+        fs::write(a.last().unwrap(), "# New\n").unwrap();
+        Ok(())
+    };
+    let bad: Ends = |a| {
+        fs::write(a.last().unwrap(), b"\xff\xfe").unwrap();
+        Ok(())
+    };
+    let ends = [
+        changed,
+        bad,
+        |_| Ok(()),
+        |_| Err("편집기 실행 실패: missing-ed".into()),
+    ];
+    for (n, end) in ends.into_iter().enumerate() {
+        for open in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let [folder, wiki_dir, drafts] = ["app", "wiki", "drafts"].map(|d| tmp.path().join(d));
+            fs::create_dir_all(&folder).unwrap();
+            fs::create_dir_all(&drafts).unwrap();
+            write_local_page(&wiki_dir, &folder, "# Page\n");
+            let trash = Arc::new(FakeTrash::new());
+            let mut app = setup_local_wiki_app(&folder, &wiki_dir, &drafts, trash);
+            app.editor_runner = Arc::new(end);
+            app.handle_key(key_char('e'));
+            tick_until(&mut app, "edit prepares", App::has_pending_edit);
+            app.waiting_wiki_edit.as_mut().unwrap().held.set_open(open);
+            app.run_edit(|f| Ok(f()));
+            tick_until(&mut app, "ends", |a| !a.has_wiki_writes());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(!status.is_empty(), "{n}");
+            let told = status.contains(crate::temp_copy::open_msg());
+            assert_eq!(told, open, "{n}: {status}");
+        }
+    }
+}
+
 #[test]
 fn local_edit_unchanged_deletes_draft_without_writing() {
     let tmp = TempDir::new().unwrap();

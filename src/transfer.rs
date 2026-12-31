@@ -1478,13 +1478,17 @@ fn closed_here(_: &Path) -> bool {
 }
 
 /// Windows upload (its ssh.exe hangs when fed data on stdin): tar the item
-/// into a local package, scp the package into the stage, unpack it there.
+/// into a local package in a folder of `temp` that is closed to others, scp the
+/// package into the stage, unpack it there. `open`: set when the folder could
+/// not be closed.
 fn send_up_packaged(
     d: &RemoteSession,
     src_dir: &Path,
     name: &OsString,
     stage: &[u8],
+    temp: &Path,
     cancel: &AtomicBool,
+    open: &mut bool,
 ) -> Result<(), String> {
     if !crate::platform::tar_reads(name) {
         return Err(crate::tr!(
@@ -1492,27 +1496,25 @@ fn send_up_packaged(
             "Not sent: this Windows' code page lacks some characters of the name, so another file could be picked. Rename it first"
         ));
     }
-    let pkg = tempfile::Builder::new()
-        .prefix("hdir-pkg-")
-        .suffix(".tar")
-        .tempfile()
-        .map_err(|e| {
-            crate::tr!(
-                "임시 파일을 만들 수 없음: {e}",
-                "Cannot create temp file: {e}"
-            )
-        })?;
-    if !crate::platform::tar_reads(pkg.path().as_os_str()) {
+    let folder = crate::temp_copy::folder(crate::temp_copy::PACKAGE, temp).map_err(|e| {
+        crate::tr!(
+            "임시 파일을 만들 수 없음: {e}",
+            "Cannot create temp file: {e}"
+        )
+    })?;
+    *open = !crate::temp_copy::is_private(&folder);
+    let pkg = folder.path().join("package.tar");
+    if !crate::platform::tar_reads(pkg.as_os_str()) {
         return Err(crate::tr!(
             "임시 폴더 경로에 이 Windows의 코드 페이지에 없는 글자가 있어 보낼 수 없음. TEMP를 영문 경로로 바꾸세요: {}",
             "Cannot send: this Windows' code page lacks some characters of the temp folder's path. Set TEMP to a plain path: {}",
-            pkg.path().display()
+            pkg.display()
         ));
     }
     let mut item = OsString::from("./");
     item.push(name);
     let mut tar: Vec<OsString> = ["tar", "-cf"].map(OsString::from).to_vec();
-    tar.push(pkg.path().as_os_str().to_os_string());
+    tar.push(pkg.as_os_str().to_os_string());
     tar.push("-C".into());
     tar.push(src_dir.as_os_str().to_os_string());
     tar.push(item);
@@ -1537,7 +1539,7 @@ fn send_up_packaged(
     }
     let remote_pkg = cat(&[&into_dir(stage), pkg_name(&os_bytes(name))]);
     let argv = crate::remote::scp_argv(
-        &crate::remote::Endpoint::Local(pkg.path()),
+        &crate::remote::Endpoint::Local(&pkg),
         &crate::remote::Endpoint::Remote(&d.target, &remote_pkg),
         d.scp_mode,
     )?;
@@ -3159,6 +3161,7 @@ fn send(
     xattrs: bool,
     cancel: &AtomicBool,
     left_out: &mut Option<crate::untar::Left>,
+    open: &mut bool,
 ) -> Result<Option<String>, String> {
     let (n, sd) = (os_bytes(name).into_owned(), b(src_dir));
     let plan = match route {
@@ -3223,7 +3226,8 @@ fn send(
     if cfg!(windows) {
         match (route, stage) {
             (Route::Up(d), Stage::Remote(_, _, p)) => {
-                return send_up_packaged(d, src_dir, name, p, cancel).map(|()| None);
+                let temp = std::env::temp_dir();
+                return send_up_packaged(d, src_dir, name, p, &temp, cancel, open).map(|()| None);
             }
             (Route::Between(..), _) => {
                 return Err(crate::tr!(
@@ -3763,6 +3767,7 @@ fn item<'a>(
     // there when it crosses filesystems), then places it like any item, so
     // an existing target is never written over in place.
     let mut left_out = None;
+    let mut open = false;
     let sent = if on_host_move {
         let Stage::Remote(s, _, p) = &stage else {
             return fail(crate::tr!(
@@ -3799,8 +3804,12 @@ fn item<'a>(
             xattrs == XattrPlan::Keep,
             ctl.cancel_flag(),
             &mut left_out,
+            &mut open,
         )
     };
+    if open && !r.warnings.iter().any(|w| w == crate::temp_copy::open_msg()) {
+        r.warnings.push(crate::temp_copy::open_msg().into());
+    }
     // Windows upload: the server unpacks with its own permissions; told
     // when something was shut off from other users here
     let closed = match (&sent, route) {
@@ -13850,7 +13859,12 @@ mod packaged_upload_tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
         let s = session(Arc::clone(f));
-        let r = send_up_packaged(&s, t.path(), &OsString::from("a"), STAGE.as_bytes(), cancel);
+        let (name, st) = (OsString::from("a"), STAGE.as_bytes());
+        let temp = tempfile::tempdir().unwrap();
+        let mut open = false;
+        let r = send_up_packaged(&s, t.path(), &name, st, temp.path(), cancel, &mut open);
+        assert!(!open);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         // tar reads from the source folder
         assert_eq!(f.log.lock().unwrap()[0][4], t.path().to_string_lossy());
         r
@@ -13879,12 +13893,47 @@ mod packaged_upload_tests {
         );
     }
 
+    /// The package holds the user's files: `tar` finds its folder closed
+    /// before it writes a byte, though the temp folder is open to all.
+    #[cfg(windows)]
+    #[test]
+    fn a_package_is_closed_before_it_is_there() {
+        use crate::platform::test_lets_everyone_in as everyone;
+        for rules in [true, false] {
+            let (_t, temp) = crate::temp_copy::tests::open_temp();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let to = Arc::clone(&seen);
+            let f = FakeCmd::new(move |a| {
+                if a[0] == "tar" {
+                    let pkg = Path::new(&a[2]);
+                    to.lock().unwrap().push(everyone(pkg.parent().unwrap()));
+                    fs::write(pkg, "x").unwrap();
+                    to.lock().unwrap().push(everyone(pkg));
+                }
+                ok("")
+            });
+            let (no, mut open) = (AtomicBool::new(false), false);
+            let (s, src) = (session(f), tempfile::tempdir().unwrap());
+            crate::temp_copy::NO_RULES.set(!rules);
+            let st = STAGE.as_bytes();
+            let r = send_up_packaged(&s, src.path(), &"a".into(), st, &temp, &no, &mut open);
+            crate::temp_copy::NO_RULES.set(false);
+            r.unwrap();
+            assert_eq!(*seen.lock().unwrap(), [!rules, !rules]);
+            assert_eq!(open, !rules);
+            let left = fs::read_dir(&temp).unwrap().flatten();
+            assert_eq!(left.filter(|e| e.file_name() != "probe").count(), 0);
+        }
+    }
+
     #[test]
     fn a_crash_of_tar_says_what_to_do() {
         let no = AtomicBool::new(false);
         let t = tempfile::tempdir().unwrap();
         let f = FakeCmd::new(|_| fail(0xC000_0005_u32 as i32, ""));
-        let r = send_up_packaged(&session(f), t.path(), &"a".into(), STAGE.as_bytes(), &no);
+        let (name, st) = ("a".into(), STAGE.as_bytes());
+        let (temp, mut open) = (std::env::temp_dir(), false);
+        let r = send_up_packaged(&session(f), t.path(), &name, st, &temp, &no, &mut open);
         let e = r.unwrap_err();
         assert!(e.contains("tar.exe") && e.contains("이모지"), "{e}");
     }
@@ -14181,7 +14230,8 @@ mod windows_tar_name_tests {
         for n in [NAME, "ab", "xไทยő한", "a＂b한ไ"] {
             let f = FakeCmd::new(|_| ok(""));
             let no = AtomicBool::new(false);
-            let r = send_up_packaged(&session(Arc::clone(&f)), t.path(), &n.into(), b"/st", &no);
+            let (s, temp, mut open) = (session(Arc::clone(&f)), std::env::temp_dir(), false);
+            let r = send_up_packaged(&s, t.path(), &n.into(), b"/st", &temp, &no, &mut open);
             let ran = !f.log.lock().unwrap().is_empty();
             assert_eq!((r.is_ok(), ran), (n == "ab", n == "ab"), "{n}: {r:?}");
         }

@@ -1288,6 +1288,30 @@ fn an_editor_that_failed_or_saved_no_text_changes_nothing() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// Where no rules are kept (FAT) the text is edited all the same, and it is
+/// said that others may read it.
+#[cfg(windows)]
+#[test]
+fn a_commit_text_that_is_open_to_others_is_told_of() {
+    let Some((_tmp, mut app)) = to_commit() else {
+        return;
+    };
+    form(&mut app);
+    let writes = |argv: &[OsString]| {
+        std::fs::write(argv.last().unwrap(), "t\n").unwrap();
+        Ok(())
+    };
+    for open in [true, false] {
+        crate::temp_copy::NO_RULES.set(open);
+        in_the_editor(&mut app, Arc::new(writes));
+        crate::temp_copy::NO_RULES.set(false);
+        assert_eq!(text_of(&app).0, "t");
+        let error = app.git_write.form.as_ref().unwrap().form.error.clone();
+        let told = error.is_some_and(|e| e.contains(crate::temp_copy::open_msg()));
+        assert_eq!(told, open);
+    }
+}
+
 /// A link in the place of the text is not followed: it could name any file.
 #[cfg(unix)]
 #[test]

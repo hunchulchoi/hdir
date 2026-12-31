@@ -1,7 +1,9 @@
-//! The folders for copies of a server's files on this computer: the one an
-//! editor or a program is given, and the old content while a save writes. Only
-//! this user (on Windows SYSTEM and administrators, too) can look into them
-//! from the moment they are there, whoever the temp folder lets in.
+//! The folders for what hdir puts in the temp folder: the copy of a server's
+//! file that an editor or a program is given, the old content while a save
+//! writes, a package to upload, the draft of a wiki page, the text of a commit
+//! and the scripts that programs are started with. Only this user (on Windows
+//! SYSTEM and administrators, too) can look into them from the moment they are
+//! there, whoever the temp folder lets in.
 
 use std::io;
 use std::path::Path;
@@ -10,6 +12,13 @@ use std::path::Path;
 pub const COPY: &str = "hdir-remote-";
 /// What was in a file that a save writes over.
 pub const ORIGINAL: &str = "hdir-original-";
+/// The draft of a wiki page, or the text of a commit, for an editor.
+pub const WIKI: &str = "hdir-wiki-";
+pub const COMMIT: &str = "hdir-commit-";
+/// What `tar` packs for an upload.
+pub const PACKAGE: &str = "hdir-pkg-";
+/// The scripts of [`Scripts`](crate::assoc::Scripts).
+pub const SCRIPTS: &str = "hdir-assoc-";
 
 /// Removed on drop, unless told to `keep()`.
 #[cfg(not(windows))]
@@ -46,6 +55,37 @@ pub fn folder(prefix: &str, parent: &Path) -> io::Result<Folder> {
             b.permissions(std::fs::Permissions::from_mode(0o700));
         }
         b.tempdir_in(parent)
+    }
+}
+
+/// A folder that stays when this goes. Until then it is held in its place
+/// (Windows), as a [`Folder`] is: closed to others is not enough where they may
+/// move it away and put theirs there. It cannot be removed before.
+#[derive(Debug)]
+pub struct Held {
+    open: bool,
+    /// (Windows)
+    _hold: Option<std::fs::File>,
+}
+
+impl Held {
+    pub fn new(folder: Folder) -> (std::path::PathBuf, Held) {
+        let open = !is_private(&folder);
+        #[cfg(windows)]
+        let (path, _hold) = folder.keep_held();
+        #[cfg(not(windows))]
+        let (path, _hold) = (folder.keep(), None);
+        (path, Held { open, _hold })
+    }
+
+    /// Whether it is not closed to others.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open(&mut self, open: bool) {
+        self.open = open;
     }
 }
 
@@ -90,9 +130,11 @@ pub fn close_old(parent: &Path, owners: &[String]) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .is_some_and(|n| n.starts_with(COPY) || n.starts_with(ORIGINAL));
+        let ours = name.to_str().is_some_and(|n| {
+            [COPY, ORIGINAL, WIKI, COMMIT]
+                .iter()
+                .any(|p| n.starts_with(p))
+        });
         if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = crate::platform::close_folder_of(&entry.path(), owners);
         }
@@ -126,4 +168,4 @@ pub fn close_old_once(new: &Folder) {
 }
 
 #[cfg(all(test, windows))]
-mod tests;
+pub(crate) mod tests;

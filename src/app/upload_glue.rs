@@ -209,12 +209,13 @@ impl App {
                             "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
                             crate::search_view::clean(&name),
                             crate::search_view::clean(e),
-                            crate::search_view::clean(&k.display().to_string()),
+                            crate::temp_copy::with_note(
+                                crate::search_view::clean(&k.display().to_string()),
+                                open_copy
+                            ),
                             crate::search_view::clean(&session.target.host),
                             crate::search_view::clean(&remote.display().to_string())
                         );
-                        // (it stays there: also said at the end)
-                        let failed = crate::temp_copy::with_note(failed, open_copy);
                         self.failed_copies.push(failed);
                     }
                     let mut details = vec![e.clone()];
@@ -319,7 +320,10 @@ impl App {
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}{}",
                 crate::search_view::clean(&u.name),
-                crate::search_view::clean(&u.local.display().to_string()),
+                crate::temp_copy::with_note(
+                    crate::search_view::clean(&u.local.display().to_string()),
+                    u.open_copy
+                ),
                 crate::search_view::clean(&u.session.target.host),
                 crate::search_view::clean(&u.remote.display().to_string()),
                 half

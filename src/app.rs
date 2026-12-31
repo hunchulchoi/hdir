@@ -2401,6 +2401,8 @@ pub struct App {
     pub menu: Option<OpenMenu>,
     /// Starts association programs; tests inject a fake.
     pub launcher: SharedLauncher,
+    /// Where the scripts it starts lie.
+    scripts: Arc<crate::assoc::Scripts>,
     /// Text detection for Enter on a file without a rule; tests inject fakes.
     pub text_probe: TextProbe,
     /// Reads plain text from the OS clipboard (injectable for tests).
@@ -3162,6 +3164,7 @@ impl App {
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
             launcher: launcher::system_launcher(),
+            scripts: Arc::new(crate::assoc::Scripts::new(std::env::temp_dir())),
             text_probe: Arc::new(probe_text),
             clipboard_read: crate::clipboard::read_text,
             pending_run: None,
