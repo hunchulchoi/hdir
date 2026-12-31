@@ -17,6 +17,7 @@ use crate::i18n::t;
 use crate::ports::Proto;
 use crate::recipe_plan::{end_of, remote_script, url_command};
 use crate::recipe_run::Do;
+use crate::recipe_secret::Secrets;
 use crate::recipes::{Place, time_text};
 use crate::services::Plan;
 use crate::services_run::{self, Transport};
@@ -27,7 +28,10 @@ pub const MAX_LINES: usize = 200;
 
 /// What the commands of a run write: the last lines, for the screen.
 #[derive(Debug, Clone, Default)]
-pub struct Output(Arc<Mutex<Tail>>);
+pub struct Output {
+    kept: Arc<Mutex<Tail>>,
+    secrets: Arc<Secrets>,
+}
 
 #[derive(Debug, Default)]
 struct Tail {
@@ -40,8 +44,21 @@ struct Tail {
 const MAX_LINE: usize = 1000;
 
 impl Output {
+    /// `secrets` are blotted out of all that is put in.
+    pub fn without(secrets: Secrets) -> Output {
+        Output {
+            kept: Arc::default(),
+            secrets: Arc::new(secrets),
+        }
+    }
+
+    /// `text` as it may be shown and written down.
+    pub fn blot(&self, text: &str) -> String {
+        self.secrets.blot(text)
+    }
+
     fn tail(&self) -> std::sync::MutexGuard<'_, Tail> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -56,8 +73,8 @@ impl Output {
     pub fn push(&self, line: &[u8]) {
         // (a Windows program may write in the code page of its console)
         let line = match std::str::from_utf8(line) {
-            Ok(text) => text.to_string(),
-            Err(_) => crate::ports::decode_output(line),
+            Ok(text) => self.blot(text),
+            Err(_) => self.blot(&crate::ports::decode_output(line)),
         };
         // a line that was written over again and again: how it was in the end
         let last = (line.rsplit('\r')).find(|l| !l.trim().is_empty());
@@ -67,7 +84,9 @@ impl Output {
         if tail.lines.len() >= MAX_LINES {
             tail.lines.pop_front();
         }
-        let line = plain.unwrap_or_default().chars().take(MAX_LINE).collect();
+        // (once more: there may have been colours in it)
+        let line = self.blot(&plain.unwrap_or_default());
+        let line = line.chars().take(MAX_LINE).collect();
         tail.lines.push_back(line);
         tail.count += 1;
     }
@@ -290,27 +309,44 @@ fn new_mark() -> String {
 fn on_the_server(
     command: &str,
     env: &[(String, OsString)],
+    secrets: &Secrets,
     hands: &Hands,
     limit: Duration,
     cancel: &AtomicBool,
     out: &Output,
 ) -> Result<Ended, String> {
     let mark = new_mark();
-    let script = remote_script(command, env, &mark);
+    let script = remote_script(command, env, secrets, &mark);
     let stream = (hands.session.follow_stream(&script)).map_err(|e| e.message())?;
+    if !secrets.is_empty() {
+        // (on a thread: ssh takes them once it is connected. Where it does not
+        // come to that, how it ends tells.)
+        let (handle, lines) = (Arc::clone(&stream.handle), secrets.lines());
+        let feed = std::thread::Builder::new().name("hdir-recipe-secret".into());
+        if let Err(e) = feed.spawn(move || handle.feed(&lines)) {
+            stream.handle.kill();
+            return Err(e.to_string());
+        }
+    }
     Ok(follow(stream, Some(&mark), limit, cancel, out))
 }
 
 /// `command` for `shell`: ended by its first line that fails, as on the
 /// server (of PowerShell only the last one counts), and with the variables
 /// under the names that a recipe has for them.
-fn local_argv(shell: &OsStr, command: &str, env: &[(String, OsString)]) -> Vec<OsString> {
+fn local_argv(
+    shell: &OsStr,
+    command: &str,
+    env: &[(String, OsString)],
+    secrets: &Secrets,
+) -> Vec<OsString> {
     use crate::cmdline::{ShellKind, shell_argv, shell_kind};
     match shell_kind(shell) {
         // `$HDIR_FILE` is a variable of its own there, and nothing would be
         // in it
         ShellKind::PowerShell => {
-            let own = env.iter().map(|(name, _)| format!("${name}=$env:{name};"));
+            let names = env.iter().map(|(name, _)| name.as_str());
+            let own = (names.chain(secrets.names())).map(|name| format!("${name}=$env:{name};"));
             shell_argv(shell, &format!("{}{command}", own.collect::<String>()))
         }
         ShellKind::Posix => {
@@ -324,16 +360,18 @@ fn local_argv(shell: &OsStr, command: &str, env: &[(String, OsString)]) -> Vec<O
 fn here(
     command: &str,
     env: &[(String, OsString)],
+    secrets: &Secrets,
     hands: &Hands,
     limit: Duration,
     cancel: &AtomicBool,
     out: &Output,
 ) -> Result<Ended, String> {
-    let argv = local_argv(&hands.shell, command, env);
+    let argv = local_argv(&hands.shell, command, env, secrets);
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .current_dir(&hands.base)
-        .envs(env.iter().map(|(n, v)| (n, v)));
+        .envs(env.iter().map(|(n, v)| (n, v)))
+        .envs(secrets.vars());
     let stream = crate::session::stream_alone(c)?;
     Ok(follow(stream, None, limit, cancel, out))
 }
@@ -511,10 +549,11 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             place,
             timeout,
             env,
+            secrets,
         } => {
             let ended = match place {
-                Place::Local => here(command, env, hands, *timeout, cancel, out),
-                Place::Remote => on_the_server(command, env, hands, *timeout, cancel, out),
+                Place::Local => here(command, env, secrets, hands, *timeout, cancel, out),
+                Place::Remote => on_the_server(command, env, secrets, hands, *timeout, cancel, out),
             };
             match ended.map(|e| failure(e, *timeout)) {
                 Ok(None) => Went::Done,
@@ -551,7 +590,11 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             every,
             env,
         } => check(*timeout, *every, cancel, |left| {
-            looked(on_the_server(command, env, hands, left, cancel, out), left)
+            let none = Secrets::default();
+            looked(
+                on_the_server(command, env, &none, hands, left, cancel, out),
+                left,
+            )
         }),
         Do::CheckUrl {
             url,
@@ -559,7 +602,7 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             every,
         } => check(*timeout, *every, cancel, |left| {
             let command = url_command(url, left.min(ONE_URL));
-            match on_the_server(&command, &[], hands, left, cancel, out) {
+            match on_the_server(&command, &[], &Secrets::default(), hands, left, cancel, out) {
                 Ok(Ended::Code {
                     code: Some(crate::services::MISSING_CODE),
                     ..

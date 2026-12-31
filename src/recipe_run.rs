@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::recipe_plan::{Found, Look, No, Pattern, Values, look};
+use crate::recipe_secret::Secrets;
 use crate::recipes::{Check, Confirm, Log, Place, Recipe, Step, Var};
 use crate::services::{Op, Scope};
 
@@ -29,6 +30,7 @@ pub enum Do {
         place: Place,
         timeout: Duration,
         env: Vec<(String, OsString)>,
+        secrets: Secrets,
     },
     Service {
         unit: String,
@@ -122,11 +124,13 @@ fn resolve(step: &Step, values: &Values, shown: Option<&Vec<Found>>) -> Result<D
             command,
             place,
             timeout,
+            ..
         } => Do::Run {
             command: command.clone(),
             place: *place,
             timeout: *timeout,
             env: env(command)?,
+            secrets: values.secrets.of(step),
         },
         Step::Service { unit, op, scope } => Do::Service {
             unit: values.unit(unit)?,
@@ -204,7 +208,7 @@ pub fn preview(
         let mut p = Planned {
             what: resolve(step, &values, None),
             found: None,
-            stop: cannot(step, server),
+            stop: cannot(step, server).or_else(|| values.secrets.problem(step)),
         };
         if let Err(No::Never(why)) = &p.what {
             p.stop.get_or_insert(why.clone());
@@ -320,6 +324,10 @@ impl Run {
             stopping: false,
             end: None,
         }
+    }
+
+    pub fn secrets(&self) -> &Secrets {
+        &self.values.secrets
     }
 
     pub fn recipe(&self) -> &Recipe {

@@ -17,6 +17,7 @@ use crate::recipe_exec::Hands;
 use crate::recipe_job::{Batch, Fate, Job, Want};
 use crate::recipe_plan::{Values, answer, date};
 use crate::recipe_run::{Do, Run, Server as Can, State as Stands, asks};
+use crate::recipe_secret::Secrets;
 use crate::recipe_text::{step_key, step_word};
 use crate::recipe_view::{self, Outcome, Preview, RecipePane};
 use crate::recipes::{FILE, Recipe, Step};
@@ -36,6 +37,8 @@ pub(super) struct State {
     /// Until then a key may be the one that led to what is on the screen now,
     /// still held.
     early: Option<Instant>,
+    /// Where the secrets are looked up; `None`: hdir's own environment.
+    pub(super) env: Option<fn(&str) -> Option<OsString>>,
 }
 
 /// The recipe under way.
@@ -357,10 +360,12 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let now = crate::clock::local(secs as i64);
+        let env = self.recipe.env.unwrap_or(|name| std::env::var_os(name));
         let values = Values {
             file: None,
             date: now.map_or_else(String::new, |at| date(&at, (secs % 60) as u32)),
             ask,
+            secrets: Secrets::read(&recipe.steps, env),
         };
         let found = self.recipe_session(&recipe.server);
         let stranger =

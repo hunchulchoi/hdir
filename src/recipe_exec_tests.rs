@@ -34,10 +34,17 @@ fn the_last_lines_are_kept_without_what_moves_the_cursor() {
 #[test]
 fn the_shell_here_stops_at_a_failure_and_knows_the_names() {
     let env = [("HDIR_DATE".to_string(), OsString::from("a'b"))];
-    let argv = |shell: &str| local_argv(OsStr::new(shell), "x \"$HDIR_DATE\"", &env);
+    let step = crate::recipes::Step::Run {
+        command: String::new(),
+        place: crate::recipes::Place::Local,
+        timeout: Duration::ZERO,
+        secret: vec!["TOKEN".into()],
+    };
+    let secrets = Secrets::read(&[step], |_| Some("q7-secret".into()));
+    let argv = |shell: &str| local_argv(OsStr::new(shell), "x \"$HDIR_DATE\"", &env, &secrets);
     assert_eq!(argv("/bin/sh"), ["/bin/sh", "-ec", "x \"$HDIR_DATE\""]);
     // never the value itself
-    let command = "$HDIR_DATE=$env:HDIR_DATE;x \"$HDIR_DATE\"";
+    let command = "$HDIR_DATE=$env:HDIR_DATE;$TOKEN=$env:TOKEN;x \"$HDIR_DATE\"";
     for shell in ["pwsh", "powershell.exe"] {
         assert_eq!(argv(shell), [shell, "-NoProfile", "-Command", command]);
     }
@@ -78,6 +85,7 @@ mod commands {
             place,
             timeout,
             env: vec![("HDIR_VERSION".into(), "a 'b' $(touch hacked)".into())],
+            secrets: Default::default(),
         }
     }
 
@@ -124,6 +132,121 @@ mod commands {
             let pwd = pwd.to_string_lossy();
             assert_eq!(lines, [&pwd, "a 'b' $(touch hacked)", ""], "{place:?}");
             assert_eq!(std::fs::read_dir(t.path().join(dir)).unwrap().count(), 0);
+        }
+    }
+
+    fn secret(place: Place, command: &str, values: &'static [(&str, &str)]) -> Do {
+        let step = crate::recipes::Step::Run {
+            command: command.into(),
+            place,
+            timeout: LONG,
+            secret: values.iter().map(|(n, _)| n.to_string()).collect(),
+        };
+        let find = |name: &str| {
+            let it = values.iter().find(|(n, _)| *n == name);
+            it.map(|(_, v)| OsString::from(v))
+        };
+        let Do::Run {
+            command,
+            place,
+            timeout,
+            env,
+            ..
+        } = run(place, command, LONG)
+        else {
+            unreachable!()
+        };
+        Do::Run {
+            command,
+            place,
+            timeout,
+            env,
+            secrets: Secrets::read(&[step], find),
+        }
+    }
+
+    const ODD: &str = "  a'b \"c\" $(touch hacked) \\n `x` 한글  ";
+
+    #[test]
+    fn a_secret_arrives_as_it_is_and_nothing_is_left_to_read() {
+        let t = tempfile::tempdir().unwrap();
+        for place in BOTH {
+            let command = "printf '<%s>\\n' \"$TOKEN\" \"$OTHER\" \"$HDIR_VERSION\"; cat; env | grep -c '^TOKEN='";
+            let what = secret(place, command, &[("TOKEN", ODD), ("OTHER", "x=y")]);
+            let (went, lines) = go(t.path(), &what);
+            assert_eq!(went, Went::Done, "{lines:?}");
+            let odd = format!("<{ODD}>");
+            let want = [&*odd, "<x=y>", "<a 'b' $(touch hacked)>", "1"];
+            assert_eq!(lines, want, "{place:?}");
+        }
+    }
+
+    /// Everybody on a computer sees the command lines of all of it.
+    #[test]
+    fn a_secret_is_on_no_command_line() {
+        let t = tempfile::tempdir().unwrap();
+        for place in BOTH {
+            // (its own command line, and those above it)
+            let command = "echo \"${#TOKEN}\"; ps -A -ww -o args= | grep -c 'q7-secret' || true";
+            let what = secret(place, command, &[("TOKEN", "q7-secret-of-this-test")]);
+            let (went, lines) = go(t.path(), &what);
+            assert_eq!(went, Went::Done, "{lines:?}");
+            assert_eq!(lines[0], "22", "{place:?} {lines:?}");
+            // the `grep` itself is one, the shell with this command another
+            let n: usize = lines[1].parse().unwrap();
+            let shown = {
+                let what = secret(place, command, &[("TOKEN", "another-value-of-it!!!")]);
+                go(t.path(), &what).1[1].parse::<usize>().unwrap()
+            };
+            assert_eq!(n, shown, "{place:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_with_a_secret_is_ended_like_any_other() {
+        let t = tempfile::tempdir().unwrap();
+        for place in BOTH {
+            let what = secret(
+                place,
+                "echo $TOKEN; sleep 60; echo no",
+                &[("TOKEN", "abcd")],
+            );
+            let (hands, out) = (hands(t.path()), Output::default());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let (out, cancel) = (out.clone(), Arc::clone(&cancel));
+                std::thread::spawn(move || perform(&what, &hands, &cancel, &out))
+            };
+            let start = Instant::now();
+            while out.lines() != ["abcd"] {
+                assert!(start.elapsed() < LONG, "{:?}", out.lines());
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(worker.join().unwrap(), Went::Failed(_)));
+            assert!(start.elapsed() < Duration::from_secs(30), "{place:?}");
+            assert_eq!(out.lines(), ["abcd"]);
+        }
+    }
+
+    #[test]
+    fn what_a_command_writes_of_a_secret_is_blotted_out() {
+        let t = tempfile::tempdir().unwrap();
+        for place in BOTH {
+            let what = secret(
+                place,
+                "echo \"got $TOKEN\"; printf 'a\\033[1mq7-sec\\033[0mret\\n'; printf '%3995s%s\\n' '' \"$TOKEN\"",
+                &[("TOKEN", "q7-secret")],
+            );
+            let Do::Run { secrets, .. } = &what else {
+                unreachable!()
+            };
+            let out = Output::without(secrets.clone());
+            let went = perform(&what, &hands(t.path()), &AtomicBool::new(false), &out);
+            assert_eq!(went, Went::Done);
+            let lines = out.lines();
+            assert_eq!(lines[..2], ["got ***", "a***"], "{place:?}");
+            assert!(!lines[2].contains("q7"), "{:?}", lines[2].trim());
         }
     }
 
@@ -561,6 +684,15 @@ mod windows {
             place: Place::Local,
             timeout: Duration::from_secs(120),
             env: vec![("HDIR_VERSION".into(), "a 'b' $(1+1); 한글".into())],
+            secrets: {
+                let step = crate::recipes::Step::Run {
+                    command: String::new(),
+                    place: Place::Local,
+                    timeout: Duration::ZERO,
+                    secret: vec!["Q7_TOKEN".into()],
+                };
+                Secrets::read(&[step], |_| Some("s3 'x' $(1+1)".into()))
+            },
         };
         let out = Output::default();
         let went = perform(&what, &hands, cancel, &out);
@@ -582,6 +714,10 @@ mod windows {
         let (went, lines) = go(t.path(), "\"<$HDIR_VERSION>\"", &AtomicBool::new(false));
         assert_eq!(went, Went::Done);
         assert!(lines[0].starts_with("<a 'b' $(1+1); "), "{lines:?}");
+        let command = "\"<$Q7_TOKEN>\"; \"<$env:Q7_TOKEN>\"";
+        let (went, lines) = go(t.path(), command, &AtomicBool::new(false));
+        assert_eq!(went, Went::Done);
+        assert_eq!(lines, ["<s3 'x' $(1+1)>"; 2]);
         let (went, lines) = go(t.path(), "'ok'", &AtomicBool::new(false));
         assert_eq!((went, lines), (Went::Done, vec!["ok".into()]));
     }

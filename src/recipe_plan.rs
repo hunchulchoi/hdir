@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use crate::clock::LocalTime;
 use crate::dircmp::NameRule;
 use crate::i18n::t;
+use crate::recipe_secret::Secrets;
 use crate::recipes::{Ask, Part, Template, Var};
 
 /// What the names of a recipe stand for in one run.
@@ -21,6 +22,7 @@ pub struct Values {
     pub date: String,
     /// The names of `ask` and what was typed.
     pub ask: Vec<(String, String)>,
+    pub secrets: Secrets,
 }
 
 /// Why a text has no value.
@@ -513,12 +515,26 @@ pub fn same(shown_then: &[Found], now: &[Found]) -> Result<(), String> {
 ///
 /// What ends the group goes on when the command is gone, and then takes no
 /// signal itself: a child that did not listen to the first one is still there.
-pub fn remote_script(command: &str, env: &[(String, OsString)], mark: &str) -> Vec<u8> {
+///
+/// `secrets`: names whose values are the first lines of its stdin, one each.
+/// Anybody on the server sees a command line; this is not on one.
+pub fn remote_script(
+    command: &str,
+    env: &[(String, OsString)],
+    secrets: &Secrets,
+    mark: &str,
+) -> Vec<u8> {
     let quoted = |b: &[u8]| crate::remote::sh_quote(b);
-    let mut s = b"exec 3<&0 4>&1 2>/dev/null; \
-if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; set -m; fi; \
-( exec $s env"
-        .to_vec();
+    let mut s = b"exec 3<&0 4>&1 2>/dev/null; ".to_vec();
+    for name in secrets.names() {
+        s.extend_from_slice(
+            format!("IFS= read -r {name} <&3 || exit 1; export {name}; ").as_bytes(),
+        );
+    }
+    s.extend_from_slice(
+        b"if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; set -m; fi; \
+( exec $s env",
+    );
     for (name, value) in env {
         s.push(b' ');
         s.extend_from_slice(name.as_bytes());

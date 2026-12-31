@@ -47,6 +47,41 @@ fn text(s: &str) -> Template {
 
 const SECS: fn(u64) -> Duration = Duration::from_secs;
 
+#[test]
+fn a_command_names_the_secrets_it_reads() {
+    let run = |more: &str| {
+        step(&format!(
+            "run = \"x\"\nwhere = \"remote\"\ntimeout = \"5s\"\n{more}"
+        ))
+    };
+    let names = |more: &str| match &good(&run(more))[0] {
+        Step::Run { secret, .. } => secret.join(" "),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(names(""), "");
+    assert_eq!(names("secret = [\"TOKEN\", \"B_2\"]"), "TOKEN B_2");
+    for (wrong, says) in [
+        ("secret = \"TOKEN\"", "[\"DEPLOY_TOKEN\"]"),
+        ("secret = [1]", "[\"DEPLOY_TOKEN\"]"),
+        ("secret = []", "[\"DEPLOY_TOKEN\"]"),
+        ("secret = [\"token\"]", "token"),
+        ("secret = [\"PATH\"]", "PATH"),
+        ("secret = [\"A\", \"A\"]", "A"),
+    ] {
+        let p = bad(&run(wrong));
+        assert!(p.why.contains(says) && p.line == 11, "{wrong}: {p:?}");
+    }
+    // a check is done again and again, and shown as it is
+    let check = "check = { command = \"x\" }\ntimeout = \"5s\"\nsecret = [\"TOKEN\"]";
+    assert!(bad(&step(check)).why.contains("secret"));
+    // nor is there a way to write it into the command
+    assert!(
+        !with(&run("").replace("\"x\"", "\"{TOKEN}\""))
+            .recipe
+            .is_err()
+    );
+}
+
 /// Written with Notepad: a `\r` at the end of a line would be a part of the
 /// command, and of the last name in it.
 #[test]
@@ -95,6 +130,7 @@ fn the_example_of_the_document_is_read() {
                 command: "./gradlew bootJar".into(),
                 place: Place::Local,
                 timeout: SECS(300),
+                secret: vec![],
             },
             Step::Copy {
                 from: text("build/libs/app-*.jar"),
@@ -105,6 +141,7 @@ fn the_example_of_the_document_is_read() {
                 command: "ln -sfn \"/opt/app/releases/$HDIR_FILE\" /opt/app/app.jar".into(),
                 place: Place::Remote,
                 timeout: SECS(30),
+                secret: vec![],
             },
             Step::Service {
                 unit: text("app.service"),

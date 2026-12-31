@@ -27,6 +27,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         file: None,
         date: "20270101-000000".into(),
         ask: Vec::new(),
+        secrets: Default::default(),
     };
     let plan = preview(&recipe, &values, LINUX, &AtomicBool::new(false));
     let session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
