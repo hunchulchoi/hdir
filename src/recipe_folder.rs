@@ -93,6 +93,33 @@ pub fn look(folder: &Path, config_dir: &Path) -> Here {
     })
 }
 
+/// `c` shows nothing, or looks like a space and is none. More than what a
+/// name in a list is cleaned of: an emoji there may have its U+FE0F.
+/// (Unicode's Default_Ignorable_Code_Point and White_Space.)
+fn is_unseen(c: char) -> bool {
+    c.is_whitespace() && c != ' '
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 impl Text {
     pub fn file(&self) -> PathBuf {
         self.folder.join(FOLDER_FILE)
@@ -121,7 +148,7 @@ impl Text {
             for c in line.chars() {
                 if c == '\t' {
                     shown.push_str("    ");
-                } else if is_unsafe(c) || cell_unsafe(c) {
+                } else if is_unsafe(c) || cell_unsafe(c) || is_unseen(c) {
                     shown.extend(c.escape_default());
                     odd = true;
                 } else {

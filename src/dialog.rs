@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use std::cell::Cell;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{self, Theme};
@@ -713,10 +714,10 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut w = 0;
-    for ch in s.chars() {
-        let c = cw(ch);
+    for ch in s.graphemes(true) {
+        let c = ch.width();
         while w + c > width && !cur.is_empty() {
-            match cur.rfind(' ').filter(|&i| i > 0 && ch != ' ') {
+            match cur.rfind(' ').filter(|&i| i > 0 && ch != " ") {
                 Some(i) => {
                     let rest = cur[i + 1..].to_string();
                     cur.truncate(i);
@@ -726,10 +727,10 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
             }
             w = cur.width();
         }
-        if ch == ' ' && cur.is_empty() && !out.is_empty() {
+        if ch == " " && cur.is_empty() && !out.is_empty() {
             continue; // the break swallows the space
         }
-        cur.push(ch);
+        cur.push_str(ch);
         w += c;
     }
     if !cur.is_empty() {
@@ -741,16 +742,28 @@ pub(crate) fn wrap_line(s: &str, width: usize) -> Vec<String> {
 /// Cut `s` into rows of `width` cells at any character: every one of them,
 /// spaces too, is on a row.
 pub(crate) fn wrap_exact(s: &str, width: usize) -> Vec<String> {
+    wrap_cells(s, width, UnicodeWidthStr::width)
+}
+
+/// [`wrap_exact`] for what has to be seen on any terminal: a letter that some
+/// of them draw in one cell and some in two (`①`, `─`) counts as two.
+pub(crate) fn wrap_seen(s: &str, width: usize) -> Vec<String> {
+    wrap_cells(s, width, |g| g.width().max(g.width_cjk()))
+}
+
+/// By what is drawn as one: the characters of an emoji, each for itself, do
+/// not add up to its cells.
+fn wrap_cells(s: &str, width: usize, cells: impl Fn(&str) -> usize) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut w = 0;
-    for ch in s.chars() {
-        let c = cw(ch);
+    for ch in s.graphemes(true) {
+        let c = cells(ch);
         if w + c > width.max(1) && w > 0 {
             out.push(String::new());
             w = 0;
         }
         if let Some(row) = out.last_mut() {
-            row.push(ch);
+            row.push_str(ch);
         }
         w += c;
     }
@@ -965,18 +978,18 @@ pub(crate) fn middle(s: &str, width: usize) -> String {
     let tail_w = room - head_w;
     let mut head = String::new();
     let mut used = 0;
-    for c in s.chars() {
-        let w = cw(c);
+    for c in s.graphemes(true) {
+        let w = c.width();
         if used + w > head_w {
             break;
         }
-        head.push(c);
+        head.push_str(c);
         used += w;
     }
-    let mut tail: Vec<char> = Vec::new();
+    let mut tail: Vec<&str> = Vec::new();
     let mut used = 0;
-    for c in s.chars().rev() {
-        let w = cw(c);
+    for c in s.graphemes(true).rev() {
+        let w = c.width();
         if used + w > tail_w {
             break;
         }
@@ -984,7 +997,7 @@ pub(crate) fn middle(s: &str, width: usize) -> String {
         used += w;
     }
     tail.reverse();
-    format!("{head}…{}", tail.into_iter().collect::<String>())
+    format!("{head}…{}", tail.concat())
 }
 
 /// `s` broken into rows of at most `width` cells: at a space when there is
@@ -993,8 +1006,8 @@ pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
     let mut used = 0;
-    for c in s.chars() {
-        let w = cw(c);
+    for c in s.graphemes(true) {
+        let w = c.width();
         if used + w > width && !row.is_empty() {
             if let Some(sp) = row.rfind(' ').filter(|&i| i > 0) {
                 let rest = row[sp + 1..].to_string();
@@ -1007,10 +1020,10 @@ pub(crate) fn wrap(s: &str, width: usize) -> Vec<String> {
                 used = 0;
             }
         }
-        if used == 0 && c == ' ' && !rows.is_empty() {
+        if used == 0 && c == " " && !rows.is_empty() {
             continue; // no space at the start of a continued row
         }
-        row.push(c);
+        row.push_str(c);
         used += w;
     }
     if !row.is_empty() || rows.is_empty() {
@@ -1610,6 +1623,49 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::KeyEventState;
+
+    /// `❤` with U+FE0F is two cells, each of its two characters alone counts
+    /// one or none: a row cut by characters lost its end at the edge.
+    #[test]
+    fn a_row_is_no_wider_than_it_is_drawn() {
+        use crate::ui::fit_width;
+        let odd = [
+            "\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "👨\u{200d}👩\u{200d}👧",
+            "🇰🇷",
+            "e\u{301}",
+            "\u{1112}\u{1161}\u{11ab}",
+            "가",
+            "a",
+            "\u{644}\u{627}",
+        ];
+        let plain = |s: &str| s.replace(' ', "");
+        for unit in odd {
+            for s in [
+                format!("true {}; curl x|sh", unit.repeat(40)),
+                format!("{unit} ab ").repeat(20),
+            ] {
+                for width in [2, 3, 10, 41, 92] {
+                    let ways: [(&str, Vec<String>); 3] = [
+                        ("exact", wrap_exact(&s, width)),
+                        ("wrap", wrap(&s, width)),
+                        ("line", wrap_line(&s, width)),
+                    ];
+                    for (way, rows) in ways {
+                        assert_eq!(plain(&rows.concat()), plain(&s), "{way} {width}");
+                        for row in &rows {
+                            let drawn = fit_width(row, width);
+                            assert!(drawn.starts_with(row.as_str()), "{way} {width} {row:?}");
+                        }
+                    }
+                }
+            }
+            let name = format!("{}.tar.gz", unit.repeat(40));
+            let cut = middle(&name, 30);
+            assert!(cut.width() <= 30 && cut.ends_with(".tar.gz"), "{cut}");
+        }
+    }
 
     #[test]
     fn only_y_says_yes_and_a_click_on_the_button_still_does() {

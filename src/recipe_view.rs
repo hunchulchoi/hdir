@@ -88,10 +88,19 @@ pub struct Preview {
     pub server: Option<Server>,
     /// What ssh is told of the server.
     pub leads_to: Option<SshTarget>,
+    /// Only the file of a folder names its server: it is not connected for it.
+    pub stranger: bool,
     ready: Option<Ready>,
     rx: Option<Receiver<Ready>>,
     cancel: Arc<AtomicBool>,
     scroll: usize,
+}
+
+fn stranger() -> &'static str {
+    t(
+        "서버 목록에 없는 이름이라 폴더의 레시피로는 연결하지 않음. 믿을 수 있는 서버면 패널에서 직접 연결한 뒤에 실행",
+        "Not one of your servers: the recipe of a folder does not connect it. If you trust it, connect a panel yourself first",
+    )
 }
 
 impl Preview {
@@ -132,6 +141,7 @@ impl Preview {
             values,
             server,
             leads_to: None,
+            stranger: false,
             ready: None,
             cancel,
             scroll: 0,
@@ -158,6 +168,8 @@ impl Preview {
                 None => t("확인하지 못함 (r: 다시)", "Could not look (r: again)"),
             };
             Outcome::Notice(why.into())
+        } else if self.server.is_none() && self.stranger {
+            Outcome::Notice(stranger().into())
         } else if self.server.is_none() {
             Outcome::Connect(self.recipe.server.clone())
         } else if self.address().is_none_or(str::is_empty) {
@@ -423,7 +435,9 @@ impl RecipePane {
     }
 
     fn forbid(&mut self) {
-        if let Some(found) = self.found() {
+        if let Here::File(found) = &mut self.here {
+            // (whether it could be written is seen when it is read again)
+            found.allowed = false;
             let text = Arc::clone(&found.text);
             self.write_yes(move |dir| text.forbid(dir));
         }
@@ -431,6 +445,11 @@ impl RecipePane {
 
     fn write_yes(&mut self, write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
         if self.yes_rx.is_some() {
+            let why = t(
+                "앞의 것을 아직 적는 중: 다시 누르세요",
+                "Still writing the last one: press it again",
+            );
+            self.said = Some(why.into());
             return;
         }
         if let Some(dir) = self.dir.clone() {
@@ -609,9 +628,10 @@ impl RecipePane {
         }
         match &entry.recipe {
             Ok(r) => {
+                // (in front: the end of a long name is cut off)
                 let mut name = entry.name.clone();
                 if here {
-                    name = format!("{name} {}", t("(이 폴더)", "(this folder)"));
+                    name = format!("{} {name}", t("(이 폴더)", "(this folder)"));
                 }
                 Outcome::Choose(name, Arc::new(r.clone()))
             }
@@ -1088,11 +1108,14 @@ pub fn render(
                     let mut rows =
                         preview_rows(&p.recipe, ready.target.as_ref(), &p.values, &ready.plan);
                     if p.server.is_none() {
-                        let text = t(
-                            " Enter: 반대쪽 패널을 이 서버에 연결",
-                            " Enter: connect the other panel to this server",
-                        );
-                        rows.insert(1, (Tone::Red, text.into()));
+                        let text = match p.stranger {
+                            true => stranger(),
+                            false => t(
+                                "Enter: 반대쪽 패널을 이 서버에 연결",
+                                "Enter: connect the other panel to this server",
+                            ),
+                        };
+                        rows.insert(1, (Tone::Red, format!(" {text}")));
                     }
                     rows
                 }
@@ -1114,7 +1137,7 @@ pub fn render(
             let mut all = wrapped(page.head());
             all.extend(page.lines.iter().enumerate().flat_map(|(i, (text, odd))| {
                 let style = style(if *odd { Tone::Red } else { Tone::Plain });
-                let rows = crate::dialog::wrap_exact(text, w.saturating_sub(6).max(1));
+                let rows = crate::dialog::wrap_seen(text, w.saturating_sub(6).max(1));
                 rows.into_iter().enumerate().map(move |(nth, row)| {
                     let row = match nth {
                         0 => format!("{:>4} {row}", i + 1),

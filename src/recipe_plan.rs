@@ -326,13 +326,21 @@ pub struct Look {
     pub files: Vec<Found>,
     /// Things of such a name that are no files: folders, links.
     pub others: usize,
+    /// Folders that were left out: they are outside of the base.
+    pub outside: usize,
 }
 
 /// More than this many files are not sent by one step.
 const MAX_FILES: usize = 10_000;
 
-/// What fits `pattern` below `base`, by name. Blocks: a worker only.
-pub fn look(base: &Path, pattern: &Pattern, cancel: &AtomicBool) -> Result<Look, String> {
+/// What fits `pattern` below `base`, by name. `inside`: a link that leads out
+/// of the base is not followed. Blocks: a worker only.
+pub fn look(
+    base: &Path,
+    inside: bool,
+    pattern: &Pattern,
+    cancel: &AtomicBool,
+) -> Result<Look, String> {
     let failed = |p: &Path, e: std::io::Error| {
         let p = crate::compare_view::sanitize(&crate::platform::shown(p));
         crate::tr!("{p}: 읽을 수 없음: {e}", "{p}: cannot be read: {e}")
@@ -347,6 +355,17 @@ pub fn look(base: &Path, pattern: &Pattern, cancel: &AtomicBool) -> Result<Look,
             "base is not a folder: {base}"
         ));
     }
+    // (what a link in the way means is asked of the system)
+    let home = match inside {
+        true => Some(std::fs::canonicalize(base).map_err(|e| failed(base, e))?),
+        false => None,
+    };
+    let leads_out = |folder: &Path| -> std::io::Result<bool> {
+        match &home {
+            Some(home) => Ok(!std::fs::canonicalize(folder)?.starts_with(home)),
+            None => Ok(false),
+        }
+    };
     let mut out = Look::default();
     let mut folders = vec![base.to_path_buf()];
     for (i, part) in pattern.parts.iter().enumerate() {
@@ -375,7 +394,10 @@ pub fn look(base: &Path, pattern: &Pattern, cancel: &AtomicBool) -> Result<Look,
                 }
                 if !is_last {
                     if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-                        next.push(path);
+                        match leads_out(&path).map_err(|e| failed(&path, e))? {
+                            true => out.outside += 1,
+                            false => next.push(path),
+                        }
                     }
                     continue;
                 }
@@ -415,6 +437,11 @@ impl Look {
         const NAMED: usize = 3;
         let n = self.files.len();
         match n {
+            0 if self.outside > 0 => Err(t(
+                "폴더 밖으로 나가는 링크라 보내지 않음",
+                "a link that leads out of the folder: not sent",
+            )
+            .into()),
             0 if self.others == 0 => Err(t("맞는 파일이 없음", "no file fits").into()),
             0 => Err(crate::tr!(
                 "맞는 파일이 없음 (폴더나 링크만 {}개)",

@@ -363,12 +363,15 @@ impl App {
             ask,
         };
         let found = self.recipe_session(&recipe.server);
+        let stranger =
+            recipe.of_folder && !(self.servers().iter()).any(|s| s.name == recipe.server);
         let (can, session) = found.unzip();
         let leads_to = session.as_ref().map(|s| s.target.clone());
         let address = move || session.map_or_else(String::new, |s| s.address().unwrap_or_default());
         if let Some(pane) = self.recipes.as_mut() {
             let mut shown = Preview::new(name, recipe, values, can, address);
             shown.leads_to = leads_to;
+            shown.stranger = stranger;
             pane.show(shown);
         }
     }
@@ -1108,6 +1111,7 @@ fn recipe_hands(
         services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
         docker: Arc::new(docker),
         base: recipe.base.clone(),
+        of_folder: recipe.of_folder,
         shell: crate::recipe_exec::local_shell(),
         address: address.into(),
     }

@@ -100,6 +100,40 @@ fn a_letter_that_is_not_seen_is_written_out() {
         text(t.path()).lines()[0],
         ("a = \"\\u{3164}\\u{2800}\"".into(), true)
     );
+    // whatever is not seen, or looks like a space and is none
+    let all = [
+        '\u{034f}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{180f}',
+        '\u{2065}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{e0080}',
+        '\u{e01ef}',
+        '\u{e0fff}',
+        '\u{a0}',
+        '\u{1680}',
+        '\u{2003}',
+        '\u{202f}',
+        '\u{205f}',
+        '\u{3000}',
+        '\u{85}',
+        '\u{1160}',
+        '\u{ad}',
+    ];
+    for c in all {
+        let t = folder(&format!("rm{c}x"));
+        let written = format!("rm{}x", c.escape_unicode());
+        assert_eq!(text(t.path()).lines(), [(written, true)]);
+    }
+    // letters that are seen stay: accents, Hangul in parts, an emoji
+    for seen in ["cafe\u{301}", "\u{1112}\u{1161}\u{11ab}", "배포 🚀", "a b"] {
+        let t = folder(seen);
+        assert_eq!(text(t.path()).lines(), [(seen.to_string(), false)]);
+    }
     // an old Mac's end of a line would hide what is before it
     let t = folder("run = \"rm\"\rok = 1\n");
     assert!(text(t.path()).lines()[0].1);

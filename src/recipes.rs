@@ -118,6 +118,10 @@ pub struct Recipe {
     pub server: String,
     /// Where `copy` looks and a local `run` starts.
     pub base: PathBuf,
+    /// From the file of that folder ([`parse_folder`]): maybe somebody
+    /// else's. Nothing from outside of the folder is sent, and no server that
+    /// the person does not know is connected.
+    pub of_folder: bool,
     pub confirm: Confirm,
     pub ask: Vec<Ask>,
     pub steps: Vec<Step>,
@@ -637,6 +641,7 @@ impl Reading<'_> {
         Ok(Recipe {
             server: server.into(),
             base,
+            of_folder: self.own,
             confirm,
             ask,
             steps: out,

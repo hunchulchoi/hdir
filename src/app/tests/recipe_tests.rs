@@ -1957,7 +1957,98 @@ mod of_a_folder {
         assert_eq!(restarts(&cmd), 1);
         // told from the one of the same name everywhere
         let got = the_record(&mut e);
-        assert_eq!(got.title.as_ref().unwrap().shown(), "app (이 폴더)");
+        assert_eq!(got.title.as_ref().unwrap().shown(), "(이 폴더) app");
+    }
+
+    #[test]
+    fn a_server_that_only_its_file_names_is_not_connected() {
+        let of = |server: &str| recipe(&[RESTART]).replace("prod-web", server);
+        let known = "[[servers]]\nname = \"known\"\nhost = \"192.0.2.8\"\n";
+        for (server, own, goes) in [
+            ("root@192.0.2.9", false, false),
+            ("evil.example.com", false, false),
+            ("known", false, true),
+            // whoever writes one's own file may name what they like
+            ("root@192.0.2.9", true, true),
+        ] {
+            let cmd = server_down();
+            let mut e = match own {
+                true => alone(known, &of(server)),
+                false => alone(known, ""),
+            };
+            e.app.cmd = cmd.clone();
+            if own {
+                preview(&mut e.app);
+            } else {
+                fs::write(e.app.panels[0].cwd.join(FOLDER_FILE), of(server)).unwrap();
+                e.app.panel_action(Action::Recipes);
+                listed(&mut e.app);
+                allow(&mut e.app);
+                press(&mut e.app, KeyCode::Enter);
+                planned(&mut e.app);
+            }
+            let s = draw_text(&mut e.app, 120, 30);
+            assert_eq!(s.contains("Enter: 반대쪽 패널을"), goes, "{server}\n{s}");
+            assert_eq!(s.contains("서버 목록에 없는"), !goes, "{server}\n{s}");
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Enter);
+            let started = e.app.connecting.iter().any(Option::is_some);
+            assert_eq!(started, goes, "{server} {:?}", e.app.status);
+            let said = e.app.status.as_deref().unwrap_or("");
+            assert_eq!(said.contains("서버 목록에 없는"), !goes, "{said}");
+        }
+    }
+
+    fn server_down() -> Arc<FakeCmd> {
+        FakeCmd::new(|_| fail(255, "no route\n"))
+    }
+
+    /// A link that came with the folder, or that a step of it made.
+    #[cfg(unix)]
+    #[test]
+    fn what_its_links_lead_to_is_not_sent() {
+        let there = tempfile::tempdir().unwrap();
+        let (to, keys) = (there.path().join("to"), there.path().join("keys"));
+        fs::create_dir(&to).unwrap();
+        fs::create_dir(&keys).unwrap();
+        fs::write(keys.join("id"), "secret").unwrap();
+        let copy = format!("copy = \"keys/id\"\nto = \"{}\"", to.display());
+        let make = format!(
+            "run = 'ln -s \"{}\" keys'\nwhere = \"local\"\ntimeout = \"60s\"",
+            keys.display()
+        );
+        let start = |steps: &[&str]| {
+            let session = crate::testutil::local_session(there.path());
+            let e = with(session, "", "");
+            fs::write(e.app.panels[0].cwd.join(FOLDER_FILE), recipe(steps)).unwrap();
+            e
+        };
+        let open = |e: &mut Env| {
+            e.app.panel_action(Action::Recipes);
+            listed(&mut e.app);
+            allow(&mut e.app);
+            press(&mut e.app, KeyCode::Enter);
+            planned(&mut e.app);
+        };
+        let mut e = start(&[&copy]);
+        std::os::unix::fs::symlink(&keys, e.app.panels[0].cwd.join("keys")).unwrap();
+        open(&mut e);
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(s.contains("폴더 밖"), "{s}");
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+        // (what a step will have made cannot be looked at before)
+        let mut e = start(&[&make, &copy]);
+        open(&mut e);
+        run(&mut e.app);
+        asks(&mut e.app);
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(e.app.panels[0].cwd.join("keys/id").exists(), "{s}");
+        assert!(s.contains("폴더 밖"), "{s}");
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
+        press(&mut e.app, KeyCode::Char('x'));
+        over(&mut e.app);
     }
 
     #[test]

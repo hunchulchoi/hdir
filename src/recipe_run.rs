@@ -217,7 +217,7 @@ pub fn preview(
         }) = &mut p.what
         {
             values.file = None;
-            let looked = look(&recipe.base, pattern, cancel);
+            let looked = look(&recipe.base, recipe.of_folder, pattern, cancel);
             if may_change {
                 p.found = looked.ok();
             } else {

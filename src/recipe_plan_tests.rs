@@ -145,7 +145,7 @@ fn touch(base: &Path, rel: &str) -> PathBuf {
 
 fn names(base: &Path, v: &Values, parts: Vec<Part>) -> Vec<String> {
     let pattern = v.pattern(&Template(parts)).unwrap();
-    let got = look(base, &pattern, &AtomicBool::new(false)).unwrap();
+    let got = look(base, false, &pattern, &AtomicBool::new(false)).unwrap();
     got.files
         .iter()
         .map(|f| {
@@ -193,13 +193,13 @@ fn stars_find_files_of_one_folder() {
     // what is there under the name is a folder
     let pattern = |s: &str| values().pattern(&Template(vec![text(s)])).unwrap();
     let no = AtomicBool::new(false);
-    let dir = look(b, &pattern("app-dir.jar"), &no).unwrap();
+    let dir = look(b, false, &pattern("app-dir.jar"), &no).unwrap();
     assert_eq!((dir.files.len(), dir.others), (0, 1));
-    assert_eq!(look(b, &pattern("app-*"), &no).unwrap().others, 1);
+    assert_eq!(look(b, false, &pattern("app-*"), &no).unwrap().others, 1);
     // a folder that is not there is nothing found; a base that is not is said
     assert_eq!(find("gone/*.jar"), Vec::<String>::new());
-    assert!(look(&b.join("gone"), &pattern("*"), &no).is_err());
-    assert!(look(b, &pattern("*"), &AtomicBool::new(true)).is_err());
+    assert!(look(&b.join("gone"), false, &pattern("*"), &no).is_err());
+    assert!(look(b, false, &pattern("*"), &AtomicBool::new(true)).is_err());
 }
 
 #[test]
@@ -217,6 +217,46 @@ fn a_value_is_no_star() {
     never(saying("..").pattern(&Template(vec![version(), text("/x")])));
 }
 
+/// The file of a folder may have come with links that lead to somebody's keys.
+#[cfg(unix)]
+#[test]
+fn nothing_outside_of_the_folder_is_found_for_its_own_file() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    touch(t.path(), "home/keys/id");
+    touch(t.path(), "app/real/id");
+    let app = t.path().join("app");
+    symlink("../home/keys", app.join("keys")).unwrap();
+    symlink("..", app.join("up")).unwrap();
+    symlink("real", app.join("build")).unwrap();
+    // (a name that only starts like the folder's)
+    touch(t.path(), "app-of-others/id");
+    symlink("../app-of-others", app.join("near")).unwrap();
+    let no = AtomicBool::new(false);
+    let pattern = |s: &str| values().pattern(&Template(vec![text(s)])).unwrap();
+    let found = |base: &Path, inside: bool, s: &str| {
+        let got = look(base, inside, &pattern(s), &no).unwrap();
+        (got.files.len(), got.outside)
+    };
+    for out in ["keys/id", "keys/*", "up/home/keys/id", "near/id"] {
+        assert_eq!(found(&app, true, out), (0, 1), "{out}");
+        // one's own recipe may
+        assert_eq!(found(&app, false, out), (1, 0), "{out}");
+    }
+    assert_eq!(found(&app, true, "build/id"), (1, 0));
+    // (real, build and the way there again; not keys, up, near)
+    assert_eq!(found(&app, true, "*/id"), (2, 3));
+    // the folder itself may be reached by a link
+    let link = t.path().join("link");
+    symlink(&app, &link).unwrap();
+    assert_eq!(found(&link, true, "real/id"), (1, 0));
+    assert_eq!(found(&link, true, "keys/id"), (0, 1));
+    // and it is said
+    let got = look(&app, true, &pattern("keys/id"), &no).unwrap();
+    let why = got.chosen(false).unwrap_err();
+    assert!(why.contains("폴더 밖"), "{why}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_is_not_sent_but_a_folder_may_be_reached_by_one() {
@@ -227,10 +267,13 @@ fn a_link_is_not_sent_but_a_folder_may_be_reached_by_one() {
     std::os::unix::fs::symlink(b.join("real"), b.join("build")).unwrap();
     let no = AtomicBool::new(false);
     let pattern = |s: &str| values().pattern(&Template(vec![text(s)])).unwrap();
-    let link = look(b, &pattern("now.jar"), &no).unwrap();
+    let link = look(b, false, &pattern("now.jar"), &no).unwrap();
     assert_eq!((link.files.len(), link.others), (0, 1));
     assert_eq!(
-        look(b, &pattern("build/*.jar"), &no).unwrap().files.len(),
+        look(b, false, &pattern("build/*.jar"), &no)
+            .unwrap()
+            .files
+            .len(),
         1
     );
 }
@@ -248,6 +291,7 @@ fn exactly_one_file_is_sent_unless_more_were_asked_for() {
     let of = |n: usize, others: usize| Look {
         files: (0..n).map(|i| found(&format!("a{i}.jar"), 1, 1)).collect(),
         others,
+        outside: 0,
     };
     assert_eq!(of(1, 5).chosen(false).unwrap().len(), 1);
     assert_eq!(of(3, 0).chosen(true).unwrap().len(), 3);
