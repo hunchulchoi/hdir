@@ -121,7 +121,21 @@ source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
 source "$(brew --prefix)/share/hdir/shell/hdir.bash"         # Homebrew
 ```
 
-Windows (x64, 0.1.11부터): [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `hdir-<버전>-x86_64-pc-windows-msvc.zip`을 풀면 `hdir.exe`와 창 버전 `hdir-gui.exe`가 있습니다. 다른 설치 파일은 필요 없습니다. `h`를 쓰려면 함께 든 `shell\hdir.ps1`을 PowerShell 프로필에서([셸 통합](#셸-통합)) 불러오세요. 다음 버전부터는 hdir이 받아 풀 수 있습니다([zip으로 쓰는 Windows](#zip으로-쓰는-windows)).
+Windows (x64): winget 등록을 기다리는 동안에는 PowerShell에서 이 한 줄로 설치합니다. 관리자 권한은 필요 없습니다.
+
+```powershell
+irm https://raw.githubusercontent.com/hunchulchoi/hdir/main/scripts/get.ps1 | iex
+```
+
+[`scripts/get.ps1`](scripts/get.ps1)이 최신 릴리스의 zip을 받아 sha256을 비교하고(받다가 깨진 것을 찾을 뿐, 누가 만들었는지를 보증하지는 않습니다), `%LOCALAPPDATA%\Programs\hdir`에 풀어 그 폴더를 사용자 `PATH`에 더합니다. 다른 설정은 바꾸지 않습니다. 같은 줄을 다시 실행하면 새 버전으로 바꿉니다. hdir가 켜져 있으면 아무것도 바꾸지 않고 닫으라고 알립니다. 지울 때(나중에 winget으로 옮길 때도)는 다음 줄을 실행하세요. 스크립트가 넣은 파일과 `PATH`의 그 항목만 지우고, 설정(`%APPDATA%\hdir`)은 그대로 둡니다.
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hunchulchoi/hdir/main/scripts/get.ps1))) -Uninstall
+```
+
+(In English: until winget has hdir, the first line installs it on Windows x64 without an administrator: it takes the zip of the latest release, compares its sha256 (which tells of a damaged download, not of who made it), unpacks it to `%LOCALAPPDATA%\Programs\hdir` and adds that folder to your `PATH`. Run it again to update, with every hdir closed. The second line removes the files it put there and that entry of `PATH`; your settings stay.)
+
+직접 풀어 쓰려면(0.1.11부터) [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases)의 `hdir-<버전>-x86_64-pc-windows-msvc.zip`을 풀면 `hdir.exe`와 창 버전 `hdir-gui.exe`가 있습니다. 다른 설치 파일은 필요 없습니다. `h`를 쓰려면 함께 든 `shell\hdir.ps1`을 PowerShell 프로필에서([셸 통합](#셸-통합)) 불러오세요. 다음 버전부터는 hdir이 받아 풀 수 있습니다([zip으로 쓰는 Windows](#zip으로-쓰는-windows)).
 
 소스에서 직접 설치하려면 Rust 1.95 이상이 필요합니다 (`sysinfo` 0.40의 요구) ([rustup](https://rustup.rs)):
 
@@ -160,7 +174,7 @@ hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 �
 | `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir`는 `hdir-gui`가 함께 있으면 `--features gui`, `hdir-gui`에서는 `--features gui --bin hdir-gui`로 자신만) |
 | Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. 열린 hdir를 모두 닫은 뒤 실행하세요(`hdir-gui`도 함께 설치했으면 그 창도). |
 | winget (Windows, 등록된 뒤부터) | `winget upgrade --id hunchulchoi.hdir --exact --source winget`. 실행 중인 exe는 바꿀 수 없어 명령만 보여 줍니다. hdir와 hdir-gui를 모두 닫은 뒤 실행하세요. winget 심사를 거쳐 올라온 버전만 알립니다(릴리스보다 며칠 늦을 수 있음). 막 올라온 버전은 winget 목록에 나올 때까지 조금 더 걸릴 수 있습니다. |
-| Windows의 zip (x64) | 명령 없이 hdir이 직접 받아 다운로드 폴더에 풉니다. 아래 [zip으로 쓰는 Windows](#zip으로-쓰는-windows)를 보세요. |
+| Windows의 zip (x64), 설치 스크립트 `get.ps1` | 명령 없이 hdir이 직접 받아 다운로드 폴더에 풉니다. `get.ps1`로 설치했으면 hdir를 모두 닫고 스크립트를 다시 실행해도 됩니다. 아래 [zip으로 쓰는 Windows](#zip으로-쓰는-windows)를 보세요. |
 | 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
 
 root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창에서는 [창 안의 작업 상자](#창에서-프로그램-쓰기)에서 실행합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다). 환경 변수를 쓰면 업데이트한 뒤의 창도 뜨지 않습니다.
@@ -313,11 +327,11 @@ In the `:` line, Tab completes the word left of the cursor. No Alt, Ctrl or F ke
 | `\` `n` | 패널에서 고른 파일(없으면 커서의 파일)의 이름을 셸의 커서 자리에 넣기. 실행하지 않음 |
 | `\` `c` | 패널의 폴더로 가는 `cd` 명령을 넣기. Enter를 누르면 이동 |
 | `\` `g` | 패널을 셸이 있는 폴더로 |
-| `\` `q` | 셸 끝내기(프로그램이 돌고 있으면 먼저 물음). 셸에서 `exit`를 쳐도 됨 |
+| `\` `q` | 닫기. 앞에서나 백그라운드에서 도는 프로그램이 있으면 먼저 묻고, 백그라운드의 것은 이름도 보여 줌. 셸에서 `exit`를 쳐도 됨 |
 
 - 붙여 넣은 글의 `\`는 그대로 들어갑니다. 셸이나 편집기가 붙여넣기를 구분하면(bracketed paste. zsh, fish, 새 bash) 여러 줄도 한 덩어리로 들어가 바로 실행되지 않습니다. 구분하지 못하면(macOS의 `/bin/bash`·`sh`, Windows의 PowerShell·cmd 등) 터미널에서처럼 줄마다 실행됩니다.
 - 화면이 좁아 패널이 하나만 보일 때는 셸이 화면 전체를 쓰고, `\` Tab으로 파일 패널과 번갈아 봅니다.
-- 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. 셸에서 `&`로 뒤에 돌린 것은 hdir이 알 수 없어 묻지 않고 함께 끝나므로, 남기려면 `nohup`이나 tmux를 쓰세요.
+- 셸에서 프로그램이 돌고 있으면 hdir은 바로 끝나지 않고 창으로 알립니다: `;` 셸로 가기, `X` 그 프로그램도 함께 끝내기(한 번 더 물음). 놀고 있는 셸은 묻지 않고 닫습니다. `&`로 백그라운드에 돌리거나 Ctrl+Z로 멈춰 둔 것도 셸과 함께 끝나므로 이름을 보여 주고 묻습니다. 남기려면 `nohup`이나 tmux를 쓰세요(`nohup`이나 `disown`으로 띄운 것은 묻기는 해도 끝나지 않습니다). 파이프(`a | b &`)에서 첫 프로그램이 먼저 끝난 것은 알지 못합니다.
 - 로그 따라가기와 같은 자리를 씁니다. 로그를 열면 셸은 뒤에 남고, `\` `;`로 셸을 부르면 로그가 닫힙니다.
 - 셸에 있는 동안 생긴 작업의 질문과 실패 창은 파일 패널로 돌아온 뒤에 뜹니다.
 - 리더 키를 바꾸면(`leader_key`) 그 키를 씁니다. 리더 키를 껐어도 여기서는 `\`가 돌아오는 키입니다. 메뉴는 `[keys.leader_shell]`로 바꿉니다.
@@ -348,11 +362,11 @@ While you are in it hdir keeps one key, `\`. Everything else, F-keys, Tab, Esc a
 | `\` `n` | Insert the names of the selected files (or the one under the cursor) at the shell's cursor; nothing is run |
 | `\` `c` | Type the `cd` to the panel's folder; Enter goes there |
 | `\` `g` | The panel goes to the shell's folder |
-| `\` `q` | End the shell (asked first while a program runs); `exit` in the shell does it too |
+| `\` `q` | Close it. With a program in front or in the background it asks first, and names those in the background; `exit` in the shell does it too |
 
 - A `\` in pasted text is just text. Where the shell or the editor knows bracketed paste (zsh, fish, a recent bash), several lines go in as one piece and are not run at once. Where it does not (`/bin/bash` and `sh` on macOS, PowerShell and cmd on Windows), each line runs, as in any terminal.
 - With room for one panel only, the shell takes the whole screen and `\` Tab changes between it and the files.
-- While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. hdir cannot see what you put in the background with `&`: it ends too, unasked; use `nohup` or tmux to keep it.
+- While a program runs in the shell hdir does not quit at once but says so: `;` goes to the shell, `X` ends the program too (asked once more). An idle shell is closed without a question. What you put in the background with `&`, or stopped with Ctrl+Z, ends with the shell as well, so it is named and asked about too. Use `nohup` or tmux to keep it (what was started with `nohup` or `disown` is asked about, but does not end). A pipeline (`a | b &`) whose first program is over already is not seen.
 - It shares its place with a followed log: with the log open the shell stays behind it, and `\` `;` closes the log for the shell.
 - A job's question and the failure box wait until you are back in the files.
 - With another `leader_key` it is that key. With the leader key turned off, `\` is still the way back here. `[keys.leader_shell]` changes the menu.
@@ -449,9 +463,9 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 - 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터·Docker·서비스·패키지의 필터를 입력하는 동안, 별칭 입력 창)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
 - Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말에서 `Tab`을 누르면 리더 키 전체가 하위 메뉴별로 나옵니다.
 
-**지금 안 되는 기능은 흐리게 나옵니다.** 리더 키 메뉴, F9 메뉴, [파일 메뉴](#파일-메뉴), 명령 팔레트, Alt/Ctrl 키 목록, F키 줄, F1 도움말이 모두 그렇습니다. 예를 들면 커서가 `..`에 있을 때의 복사·이동·삭제, 폴더에 있을 때의 보기·편집, 서버 패널의 파일 점프, 압축 파일 안에서의 이동, 연결이 끊긴 서버의 작업, 등록하지 않은 번호의 즐겨찾기입니다. 메뉴에서 흐린 항목에 커서를 두면 상자 맨 아래 줄에 이유가 나옵니다. 흐린 항목을 고르거나 그 단축키를 누르면 아무것도 실행하지 않고 상태 줄에 같은 이유를 보입니다. 휴지통 보기와 뷰어도 같습니다. 도움말은 연 순간의 상태를 보여 줍니다. Docker·서비스·패키지·예약 작업·Git·`.env` 창과 찾기 결과·다운로드 정리의 리더 키 메뉴도 흐려지며, 흐린 항목의 키는 그 창의 알림 줄에 이유를 보입니다.
+**지금 안 되는 기능은 흐리게 나옵니다.** 리더 키 메뉴, F9 메뉴, [파일 메뉴](#파일-메뉴), 명령 팔레트, Alt/Ctrl 키 목록, F키 줄, F1 도움말이 모두 그렇습니다. 예를 들면 커서가 `..`에 있을 때의 복사·이동·삭제, 반대편에 파일 패널이 아니라 도구 창·셸·로그·빠른 보기·휴지통이 있을 때의 복사·이동과 두 패널 비교(이 패널에서 고른 두 파일의 비교는 됨), 폴더에 있을 때의 보기·편집, 서버 패널의 파일 점프, 압축 파일 안에서의 이동, 연결이 끊긴 서버의 작업, 등록하지 않은 번호의 즐겨찾기입니다. 메뉴에서 흐린 항목에 커서를 두면 상자 맨 아래 줄에 이유가 나옵니다. 흐린 항목을 고르거나 그 단축키를 누르면 아무것도 실행하지 않고 상태 줄에 같은 이유를 보입니다. 휴지통 보기와 뷰어도 같습니다. 도움말은 연 순간의 상태를 보여 줍니다. Docker·서비스·패키지·예약 작업·Git·`.env` 창과 찾기 결과·다운로드 정리의 리더 키 메뉴도 흐려지며, 흐린 항목의 키는 그 창의 알림 줄에 이유를 보입니다.
 
-What does not work where you are now is drawn dim: in the leader menu, the F9 menu, the [file menu](#파일-메뉴), the command palette, the Alt/Ctrl key list, the function-key bar and the F1 help. Examples: copying with the cursor on `..`, viewing a folder, jumping to a file on a server panel, moving out of an archive, a favorite number that is not set. With the cursor on a dim entry the bottom line of the menu says why; choosing it, or pressing its key, runs nothing and gives the same reason in the status line. The trash view and the viewer do the same. The help page shows the moment it was opened. The leader menus of the tool windows (Docker, services, packages, scheduled jobs, Git, `.env`), of the find results and of the download cleanup are dimmed the same way, and the key of a dim entry gives the reason in that window's notice line.
+What does not work where you are now is drawn dim: in the leader menu, the F9 menu, the [file menu](#파일-메뉴), the command palette, the Alt/Ctrl key list, the function-key bar and the F1 help. Examples: copying with the cursor on `..`, copying, moving or comparing the two panels while a tool window, the shell, a log, the quick view or the trash stands on the other side (two selected files of this panel can still be compared), viewing a folder, jumping to a file on a server panel, moving out of an archive, a favorite number that is not set. With the cursor on a dim entry the bottom line of the menu says why; choosing it, or pressing its key, runs nothing and gives the same reason in the status line. The trash view and the viewer do the same. The help page shows the moment it was opened. The leader menus of the tool windows (Docker, services, packages, scheduled jobs, Git, `.env`), of the find results and of the download cleanup are dimmed the same way, and the key of a dim entry gives the reason in that window's notice line.
 
 F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의 **숫자가 F키**입니다(0은 F10). 메뉴에는 `F키`로 따로 묶여 보입니다. 메뉴에서 실행한 명령은 그 키를 눌렀을 때와 똑같이 묻고 거절합니다. 붙여 넣었거나 한꺼번에 들어온 키는 확인 창에 답하지 못하고(Esc와 `n`은 됩니다), 되돌리기·종료·편집기·셸·프로그램 실행처럼 묻지 않고 하는 일도 하지 않으며, 그 키로 열린 입력 칸이나 명령 줄에는 Enter가 듣지 않습니다. 상태 줄이 알려 주면 다시 누르세요.
 
@@ -511,7 +525,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | 플러그인 창 | `0` 닫기 | `e` 열기(Enter와 같음), `a` 동작 목록, `/` 거르기, `<` `>` 앞/다음 열로 정렬, `=` 거꾸로 정렬, `y` 복사, `o` 패널에서 보기, `r` 새로고침, `h` 실패 기록, `x` 닫기 |
 | 예약 작업 창 | `2` 켜기/끄기, `4` 편집, `5` 새로고침, `7` 추가, `8` 삭제, `0` 닫기 | `a` 추가, `e` 편집, `t` 켜기/끄기, `d` 삭제, `r` 새로고침, `x` 닫기 |
 | Git 창 | `2` stage 넣기/빼기, `4` 편집, `5` 새로고침, `7` 모두 stage/추가, `8` 버리기, `0` 닫기 | `t` stage 넣기/빼기, `a` 모두 stage/추가, `c` 커밋, `m` 원격(fetch, pull, push), `n` clone, `u` 전환/꺼내기, `d` 버리기, `g` 변경, `h` 기록, `b` 브랜치, `s` stash, `o` 패널에서 보기, `e` 편집, `/` 거르기, `r` 새로고침, `x` 닫기 |
-| 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 셸 끝내기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
+| 패널 셸 | | `f` 전체 화면·되돌리기, `;` 숨기기, `[` 지난 출력, `x` ▸ 도구, `w` 작업 목록, `?` 도움말, `q` 닫기, Tab 파일 패널로, `\` 셸에 `\` 입력 |
 | 즐겨찾기 목록 | `2` 이름 바꾸기, `8` 삭제, `9` 닫기 | `r` 이름 바꾸기, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 별칭 목록 | `2` 편집, `8` 삭제, `9` 닫기 | `e` 편집, `d` 삭제, `u` 위로, `n` 아래로, `x` 닫기 |
 | 드라이브·서버 목록 (거르기 글자를 치기 전) | `4` 에디터로 열기, `8` 삭제, `9` 닫기 | `a` 추가, `e` 편집, `d` 삭제, `o` 에디터로 열기, `x` 닫기 |
@@ -1780,7 +1794,7 @@ third_column_min_width = 180
 git_status = true
 # 클래식 화면 맨 윗줄 앞의 OS·컴퓨터 이름: true(기본), false
 show_host = true
-# 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔)
+# 그 옆의 CPU·메모리 사용량: "spinner"(기본, CPU가 바쁠수록 빨리 도는 점), "numbers"(숫자만), false(끔). 서버는 늘 숫자만, 1분에 한 번
 show_load = "spinner"
 # 이만큼(분) 키나 마우스 입력이 없으면 그 점과 재는 일이 쉬고 네트워크 폴더도 드물게 살핌: 5(기본), 0(쉬지 않음)
 idle_rest_minutes = 5
@@ -1979,9 +1993,10 @@ When the check for a new version reaches nobody twice in a row (failures within 
 
 - 점은 CPU가 바쁠수록 빨리 돕니다(10%부터 1초에 두 칸, 100%에서 열 칸. 한 바퀴는 여덟 칸). CPU가 한가하면 멈추고, 그때는 화면을 다시 그리지 않습니다. 확인창이나 메뉴, 뷰어처럼 파일 위에 뜬 것이 있는 동안에는 멈춥니다(옆에 선 도구 창과 셸은 상관없습니다).
 - CPU 85%, 메모리 90%부터 그 칸이 경고색으로 바뀌고, 각각 75%, 85% 아래로 내려가면 돌아옵니다.
-- hdir이 도는 컴퓨터의 값입니다. 서버 패널에서는 이름 칸이 그 서버의 OS와 이름으로(Linux는 배포판 이름, `server_config = false`이면 `Linux`, SFTP만 되고 Windows가 아닌 서버는 `SFTP`), 색은 OS별 색(`[ui.host_remote]`)으로 바뀌고, 이 사용량은 서버의 값으로 잘못 읽히지 않게 숨깁니다(서버의 값은 시스템 모니터 Alt+M). `hdir-gui`에서 이 칸을 누르면 이 컴퓨터의 시스템 모니터가 열립니다.
+- hdir이 도는 컴퓨터의 값입니다. 서버 패널에서는 이름 칸이 그 서버의 OS와 이름으로(Linux는 배포판 이름, `server_config = false`이면 `Linux`, SFTP만 되고 Windows가 아닌 서버는 `SFTP`), 색은 OS별 색(`[ui.host_remote]`)으로 바뀌고, 이 칸도 그 서버의 값이 됩니다(아래). `hdir-gui`에서 이 칸을 누르면 활성 패널이 보여 주는 컴퓨터의 시스템 모니터가 열립니다.
+- **서버의 값**은 이미 열린 SSH 연결로 1분에 한 번만 묻습니다. Linux의 CPU는 앞의 답과 그 사이의 평균이라 처음에는 `--%`이고 3초쯤 뒤에 한 번 더 물어 채웁니다(macOS는 `ps`가 알려 주는 값이라 첫 답에 바로 나옵니다). 지금 재는 값으로 보이지 않게 도는 점 없이 숫자만 나옵니다. 그 서버의 패널이 활성이고 이 칸이 화면에 있을 때만 묻고, 입력이 없어 쉬는 동안에는 묻지 않습니다. 서버에는 `/proc/stat`과 `/proc/meminfo`(macOS는 `sysctl`, `vm_stat`, `ps`)를 읽는 짧은 명령 하나가 돌고 바로 끝납니다. 답이 없거나 연결이 끊기면 다시 `--%`가 됩니다. SFTP만 되는 서버, Windows 서버, 값을 알려 주지 않는 서버, 그리고 연결을 나눠 쓰지 못하는 Windows의 hdir(물을 때마다 새로 로그인하게 됨)에서는 칸이 나오지 않습니다. 자주 바뀌는 값은 시스템 모니터(Alt+M)로 보세요.
 - 기능키 줄의 글자는 줄이지 않습니다. 남는 자리에 맞춰 OS 이름이나 숫자를 빼고, 더 좁으면 이름만 보입니다.
-- 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
+- 이 컴퓨터의 값은 2초에 한 번 재고, 칸이 화면에 없으면 재지 않습니다.
 - 5분 동안 키나 마우스 입력이 없으면 점이 멈추고 재지도 않습니다. 숫자는 마지막 값이 남습니다. 다음 입력에 바로 다시 돌고, 그 키는 평소대로 일합니다. 새 숫자는 1초쯤 뒤에 나옵니다. [네트워크 폴더](#설정)도 그동안 10분에 한 번만 살핍니다. 작업, 로그 따라가기, 모니터, 셸, 로컬 폴더 감시는 쉬지 않습니다. 시간은 `[ui] idle_rest_minutes`(분, 0이면 쉬지 않음)로 바꿉니다.
 - 점은 점자 문자입니다. 글꼴에 그 문자가 없어 네모로 보이면 `show_load = "numbers"`로 바꾸세요. 0.1.32의 고양이 대신 나오며, 설정에 적어 둔 `"cat"`은 `"spinner"`와 같습니다.
 
@@ -1991,9 +2006,10 @@ Dots that turn and the use of processor and memory stand beside the computer's n
 
 - The dots turn the faster the busier the processor is (from two steps a second at 10% to ten at 100%; eight make a turn). They stop while there is little to do, and then nothing is drawn for them. They also stop while something is over the files, such as a question, a menu or the viewer (not for a tool window or the shell beside them).
 - From 85% (processor) and 90% (memory) on, the number turns into the warning colours, until it is below 75% and 85%.
-- The numbers are those of the computer hdir runs on. In a server's panel the cell with the name shows that server's OS and name (for Linux the distribution, or `Linux` with `server_config = false`; `SFTP` for a server that has nothing else and is not Windows), in a colour by its OS (`[ui.host_remote]`), and these numbers are hidden so that nobody takes them for the server's (for those: the system monitor, Alt+M). In `hdir-gui` a click on them opens this computer's monitor.
+- The numbers are those of the computer hdir runs on. In a server's panel the cell with the name shows that server's OS and name (for Linux the distribution, or `Linux` with `server_config = false`; `SFTP` for a server that has nothing else and is not Windows), in a colour by its OS (`[ui.host_remote]`), and the numbers are that server's too (see below). In `hdir-gui` a click on them opens the monitor of the computer the active panel shows.
+- **A server** is asked once a minute only, over the SSH connection that is already open. On Linux the use of its processor is the average since the answer before, so it is `--%` at first and filled by a second question about 3 seconds later (on macOS `ps` tells it, with the first answer). The numbers stand without the turning dots, which would look as if they were measured now. It is asked only while its panel is the active one and the cell is on the screen, and not while hdir rests for want of input. A short command reads `/proc/stat` and `/proc/meminfo` there (macOS: `sysctl`, `vm_stat` and `ps`) and ends at once. Without an answer, or with the connection lost, it is `--%` again. The cell is left out for a server with SFTP only, a Windows server, one that does not tell, and in hdir on Windows, where ssh shares no connection and every question would be a login. For numbers that follow closely, use the system monitor (Alt+M).
 - The key bar keeps its labels. In the room that is left the name of the OS or the numbers are dropped, and with still less only the name is shown.
-- It is measured every two seconds, and only while it is on the screen.
+- This computer is measured every two seconds, and only while it is on the screen.
 - After 5 minutes without a key or the mouse the dots stop and nothing is measured; the last numbers stay. The next input starts both again at once and does its usual work; new numbers follow after about a second. Network folders are looked at only every 10 minutes meanwhile. Jobs, a followed log, the monitor, the shell and the watch on local folders go on. `[ui] idle_rest_minutes` sets the time (in minutes; 0: never).
 - `[ui] show_load`: `"spinner"` (default; `"cat"`, the figure of 0.1.32, means the same), `"numbers"` (nothing moves; also for a font without braille characters) or `false`. `[ui] host_fg` and `host_bg` set the colours of this computer's name and these numbers. `[ui] host_remote` sets the background of a server's name: `"same"` (as this computer's), one colour, or a table `[ui.host_remote]` with `linux`, `windows`, `macos`, `bsd` and `other`; the text is black or white, whichever is easier to read.
 
