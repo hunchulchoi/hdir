@@ -352,6 +352,7 @@ impl Cmd {
             (Context::Docker, Cmd::Key(n)) => matches!(n, 2..=6 | 8),
             (Context::Docker, Cmd::Letter(c)) => *c == 'o',
             (Context::Services, Cmd::Key(n)) => matches!(n, 2 | 4 | 5 | 6),
+            (Context::Packages | Context::Plugin, Cmd::Key(n)) => *n == 8,
             (Context::Packages, Cmd::Letter(c)) => {
                 matches!(
                     c,
@@ -1178,6 +1179,7 @@ fn services_menu() -> Group {
 fn packages_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(8, "삭제", "Remove"),
         f('0', A::Quit, "닫기", "Close"),
         named('l', A::Enter, "자세히", "Details"),
         letter('/', "거르기", "Filter"),
@@ -1313,6 +1315,7 @@ fn wiki_menu() -> Group {
 fn plugin_menu() -> Group {
     use Action as A;
     root(vec![
+        fk(8, "플러그인 제거", "Remove the plugin"),
         f('0', A::Quit, "닫기", "Close"),
         named('e', A::Enter, "열기", "Open"),
         letter('a', "동작 목록", "Actions"),
@@ -4518,7 +4521,7 @@ mod tests {
             screen!(
                 "plugin_view.rs",
                 Context::Panel,
-                &[],
+                &[(8, "`d`")],
                 &[(A::Plugins, "closes the window, as Esc and `q` do")]
             ),
             screen!(
@@ -4692,6 +4695,8 @@ mod tests {
             (Context::Docker, "6", Some(Cmd::Key(6))),
             (Context::Docker, "8", Some(Cmd::Key(8))),
             (Context::Docker, "0", act(A::Quit)),
+            (Context::Packages, "8", Some(Cmd::Key(8))),
+            (Context::Plugin, "8", Some(Cmd::Key(8))),
             (Context::Services, "2", Some(Cmd::Key(2))),
             (Context::Services, "6", Some(Cmd::Key(6))),
             (Context::Favorites, "2", act(A::Rename)),
@@ -4862,7 +4867,9 @@ d = "none"
     fn the_readme_names_every_key_of_the_menus() {
         let readme = crate::BUNDLED_README;
         let named = |place: &str, text: &str, g: &Group| {
-            for i in g.items.iter().filter(|i| !i.key.is_ascii_digit()) {
+            // (the panel's digits stand there as ranges: F1~F10, `1`~`9`)
+            let digits = place != "panel" && !place.contains('▸');
+            for i in (g.items.iter()).filter(|i| digits || !i.key.is_ascii_digit()) {
                 let key = format!("`{}`", i.key);
                 assert!(text.contains(&key), "{place}: README does not name {key}");
             }

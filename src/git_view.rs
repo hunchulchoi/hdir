@@ -1347,7 +1347,7 @@ impl GitPane {
                 _ => self.stage_all(),
             },
             KeyCode::Char('u') => Out(self.switch()),
-            KeyCode::Char('d') | KeyCode::F(8) => self.discard(),
+            KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.discard(),
             KeyCode::Char('c') => Out(self.commit()),
             KeyCode::Char('m') => Out(self.talk()),
             KeyCode::Char('n') => Out(self.clone_one()),
@@ -1445,7 +1445,8 @@ impl GitPane {
             }
             KeyCode::Char('q') => Outcome::Close,
             code @ (KeyCode::Char('o' | 't' | ' ' | 'a' | 'u' | 'd' | 'c' | 'm' | 'n')
-            | KeyCode::F(2 | 7 | 8)) => {
+            | KeyCode::F(2 | 7 | 8)
+            | KeyCode::Delete) => {
                 return self.line_key(code).map(|k| self.carry(k));
             }
             KeyCode::Char(c @ ('[' | ']')) => {

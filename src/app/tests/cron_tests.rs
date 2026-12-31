@@ -174,13 +174,15 @@ fn a_job_is_typed_with_a_backslash_percent_and_saved() {
 #[test]
 fn delete_asks_and_a_bare_enter_cancels() {
     let (fake, _t, _b, mut app) = open("1 * * * * secretCMD\n2 * * * * b\n");
-    press(&mut app, KeyCode::Char('d'));
-    let shown = screen(&mut app, 120, 24);
-    assert!(shown.contains("예약 작업 삭제"), "{shown}");
-    later(&mut app);
-    press(&mut app, KeyCode::Enter);
-    assert!(app.dialog.is_none());
-    assert!(!fake.calls().contains(&"install".to_string()));
+    for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
+        press(&mut app, key);
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("예약 작업 삭제"), "{key}: {shown}");
+        later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert!(!fake.calls().contains(&"install".to_string()));
+    }
     press(&mut app, KeyCode::Char('d'));
     later(&mut app);
     press(&mut app, KeyCode::Left);

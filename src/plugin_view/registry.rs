@@ -77,6 +77,8 @@ impl PluginPane {
                 let filter = format!("{}{c}", self.list_filter);
                 self.set_list_filter(filter);
             }
+            // they ask to remove: not in the press that ends the typing
+            KeyCode::F(8) | KeyCode::Delete => self.list_typing = false,
             _ => return false,
         }
         true

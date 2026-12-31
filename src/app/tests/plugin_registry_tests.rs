@@ -597,6 +597,39 @@ fn a_broken_plugin_is_removed_too() {
     assert!(!plugin_folder(&s).exists(), "{}", screen(&mut s.app));
 }
 
+/// The first press only ends the search of the list.
+#[test]
+fn f8_and_delete_ask_nothing_while_the_list_is_searched() {
+    for key in [KeyCode::F(8), KeyCode::Delete] {
+        let mut s = installed();
+        press(&mut s.app, KeyCode::Char('/'));
+        // (the question comes from a thread: both presses are waited for)
+        press(&mut s.app, key);
+        settle(&mut s.app);
+        assert!(s.app.dialog.is_none() && script(&s).is_file(), "{key}");
+        assert!(!s.app.plugin.as_ref().unwrap().typing(), "{key}");
+        press(&mut s.app, key);
+        settle(&mut s.app);
+        assert!(s.app.dialog.is_some(), "the second press asks: {key}");
+    }
+}
+
+#[test]
+fn removing_is_dim_for_a_plugin_that_is_not_there() {
+    use crate::leader::Cmd;
+    let why = |a: &App, c| a.why_not_cmd(Context::Plugin, c);
+    let mut s = setup(&[plugin("alpha", "1")]);
+    open(&mut s.app);
+    for cmd in [Cmd::Letter('d'), Cmd::Key(8)] {
+        let said = why(&s.app, cmd).unwrap_or_default();
+        assert!(said.contains("설치되어 있지 않음"), "{cmd:?}: {said}");
+    }
+    let s = installed();
+    for cmd in [Cmd::Letter('d'), Cmd::Key(8)] {
+        assert_eq!(why(&s.app, cmd), None, "{cmd:?}");
+    }
+}
+
 #[test]
 fn d_is_refused_while_the_registry_is_at_work() {
     let mut s = installed();
@@ -604,12 +637,16 @@ fn d_is_refused_while_the_registry_is_at_work() {
     press(&mut s.app, KeyCode::Char('r'));
     let web = s.web.clone();
     tick_until(&mut s.app, "the fetch", |_| web.waiting() == 1);
-    press(&mut s.app, KeyCode::Char('d'));
-    assert_eq!(
-        s.app.status.as_deref(),
-        Some("플러그인 저장소 작업이 진행 중")
-    );
-    assert!(s.app.dialog.is_none() && script(&s).is_file());
+    for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
+        s.app.status = None;
+        press(&mut s.app, key);
+        assert_eq!(
+            s.app.status.as_deref(),
+            Some("플러그인 저장소 작업이 진행 중"),
+            "{key}"
+        );
+        assert!(s.app.dialog.is_none() && script(&s).is_file());
+    }
     s.web.release();
     settle(&mut s.app);
 }

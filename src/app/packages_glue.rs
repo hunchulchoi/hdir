@@ -204,11 +204,13 @@ impl App {
         let was_checking = pane.checking();
         let out = match cmd {
             Cmd::Action(a) => pane.act(a),
-            Cmd::Letter(c) => pane.key(
-                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
-                &self.settings.keymap,
-            ),
-            _ => return,
+            _ => match cmd.key_code() {
+                Some(key) => pane.key(
+                    KeyEvent::new(key, KeyModifiers::NONE),
+                    &self.settings.keymap,
+                ),
+                None => return,
+            },
         };
         // a check from the menu, as one from a key: a paste that follows
         // drops it (`\u` pasted, whose `\` could not be told from a person's)

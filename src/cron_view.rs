@@ -639,7 +639,7 @@ impl CronPane {
             KeyCode::Char('a') | KeyCode::F(7) => self.add(),
             KeyCode::Char('e') | KeyCode::Enter | KeyCode::F(4) => self.edit(),
             KeyCode::Char('t' | ' ') | KeyCode::F(2) => self.toggle(),
-            KeyCode::Char('d') | KeyCode::F(8) => self.delete(),
+            KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => self.delete(),
             _ => return None,
         })
     }
