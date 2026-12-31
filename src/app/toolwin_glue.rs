@@ -875,7 +875,7 @@ impl App {
 
     /// What the window is called where it stands beside the files: that of a
     /// plugin goes by the plugin's title.
-    fn tool_name(&self, kind: Kind) -> String {
+    pub(super) fn tool_name(&self, kind: Kind) -> String {
         let title = match kind {
             Kind::Plugin => self.plugin.as_ref().and_then(|p| p.title()),
             _ => None,

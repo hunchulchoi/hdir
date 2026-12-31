@@ -38,6 +38,37 @@ impl App {
         }
     }
 
+    /// Why nothing can be done with the files of both panels (HDIR-559):
+    /// something else stands on the other side, and the folder behind it is
+    /// not where the user sees files go. `None` where only the window is too
+    /// narrow for the other panel.
+    pub(super) fn why_no_other_files(&self) -> Option<String> {
+        let t = crate::i18n::t;
+        let there = if self.trash_views[1 - self.active.min(1)].is_some() {
+            t("휴지통", "the trash").to_string()
+        } else {
+            match self.other_view()? {
+                OtherView::Follow => t("로그", "the log").into(),
+                OtherView::Tool => self.tool_name(self.tool_beside()?),
+                OtherView::QuickView => t("빠른 보기", "the quick view").into(),
+                // (it need not end for this)
+                OtherView::Shell => {
+                    return Some(
+                        t(
+                            "반대편이 파일 패널이 아님: 셸 숨기고 하세요",
+                            "No file panel on the other side: hide the shell first",
+                        )
+                        .into(),
+                    );
+                }
+            }
+        };
+        Some(crate::tr!(
+            "반대편이 파일 패널이 아님: {there} 닫고 하세요",
+            "No file panel on the other side: close {there} first"
+        ))
+    }
+
     /// The other panel is not on screen: one panel is shown, or a view (a
     /// trash list too) stands in its place. Decided as the drawing decides.
     pub(super) fn other_panel_hidden(&self) -> bool {
@@ -222,11 +253,12 @@ impl App {
             &self.third_situation(),
             &|a| {
                 let (here, other) = (self.active_panel(), self.other_panel());
+                let to_other = matches!(a, Action::Copy | Action::Move);
                 third_refused(
                     a,
                     (here.location.is_archive(), other.location.is_archive()),
                     (here.is_list(), other.is_list()),
-                )
+                ) || to_other && self.why_no_other_files().is_some()
             },
         )
     }

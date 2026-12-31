@@ -269,17 +269,6 @@ fn checksum_compare_says_which_files_before_it_is_done_in_one_panel_mode() {
 }
 
 #[test]
-fn a_view_over_the_other_panel_puts_the_names_in_the_checksum_status() {
-    let (_t, mut app) = two_folders();
-    screen(&mut app, 100, 20);
-    press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
-    screen(&mut app, 100, 20);
-    app.panel_action(Action::CompareChecksum);
-    let status = app.status.clone().unwrap_or_default();
-    assert!(status.contains("f.txt ↔ inner.txt"), "{status}");
-}
-
-#[test]
 fn a_pair_applied_under_a_quick_view_names_both_folders() {
     let (_t, _cfg, mut app, l, r) = pair_app();
     let root = app.panels[0].cwd.parent().unwrap().to_path_buf();

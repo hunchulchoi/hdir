@@ -335,6 +335,163 @@ fn enter_and_f3_on_a_link_in_an_archive_open_nothing_and_say_why() {
     });
 }
 
+// ---- something else than files on the other side (HDIR-559)
+
+/// What takes the files of both panels.
+const BOTH: [Action; 5] = [
+    Action::Copy,
+    Action::Move,
+    Action::CompareFiles,
+    Action::CompareDirs,
+    Action::CompareChecksum,
+];
+
+/// Two folders with a file of the same name, both cursors on it.
+fn two_folders() -> (TempDir, App) {
+    let (t, mut app) = here();
+    let other = t.path().join("adir").canonicalize().unwrap();
+    fs::write(other.join("f.txt"), "x").unwrap();
+    app.panels[1].cwd = other;
+    app.panels[1].reload();
+    for side in [1, 0] {
+        app.active = side;
+        cursor_to(&mut app, "f.txt");
+    }
+    draw_text(&mut app, 120, 30);
+    (t, app)
+}
+
+fn off(app: &mut App, name: &str) {
+    for action in BOTH {
+        let why = app.why_not(Context::Panel, action).unwrap_or_default();
+        assert!(
+            why.contains("파일 패널이 아님") && why.contains(name),
+            "{name} {action:?}: {why}"
+        );
+        app.status = None;
+        app.panel_action(action);
+        assert_eq!(app.status.as_ref(), Some(&why), "{action:?}");
+        assert!(
+            app.dialog.is_none() && app.compare.is_none(),
+            "{name} {action:?}"
+        );
+    }
+    // what needs this panel alone
+    for action in [Action::Rename, Action::Delete, Action::Mkdir, Action::Pack] {
+        assert_eq!(
+            app.why_not(Context::Panel, action),
+            None,
+            "{name} {action:?}"
+        );
+    }
+}
+
+fn on(app: &App) {
+    for action in BOTH {
+        assert_eq!(app.why_not(Context::Panel, action), None, "{action:?}");
+    }
+}
+
+#[test]
+fn what_takes_both_panels_is_off_while_something_else_stands_there() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = two_folders();
+        on(&app);
+        app.panel_action(Action::QuickView);
+        off(&mut app, "빠른 보기");
+        app.panel_action(Action::QuickView);
+        on(&app);
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let log = app.panels[0].cwd.join("f.txt");
+        let follower = crate::follow_src::Follower::detached(rx);
+        app.follow = Some(crate::follow_view::FollowPane::with_follower(log, follower));
+        off(&mut app, "로그");
+        app.follow = None;
+        on(&app);
+
+        app.active = 1;
+        enter_trash(&mut app);
+        app.active = 0;
+        off(&mut app, "휴지통");
+    });
+}
+
+#[test]
+fn the_shell_on_the_other_side_puts_them_off_until_it_is_hidden() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = two_folders();
+        let (_seen, _) = super::shell_tests::fake_shell(&mut app);
+        super::shell_tests::open(&mut app);
+        // (its own menu has the panel's commands too)
+        assert!(app.why_not(Context::Shell, Action::Copy).is_some());
+        press(&mut app, KeyCode::Char('\\'));
+        press(&mut app, KeyCode::Tab);
+        off(&mut app, "셸");
+        super::shell_tests::keys(&mut app, "\\;");
+        super::shell_tests::keys(&mut app, "\\;");
+        assert!(app.shell_is_open(), "hidden, not ended");
+        on(&app);
+    });
+}
+
+/// Two files of this panel are compared without the other one.
+#[test]
+fn two_selected_files_are_compared_beside_a_quick_view() {
+    let (_t, mut app) = two_folders();
+    app.panel_action(Action::QuickView);
+    app.panels[0].selected = ["f.txt", "g.txt"].iter().map(|&n| n.into()).collect();
+    assert_eq!(app.why_not(Context::Panel, Action::CompareFiles), None);
+}
+
+/// With one panel on the screen the other is still where files go.
+#[test]
+fn one_panel_alone_still_copies_to_the_other() {
+    let (_t, mut app) = two_folders();
+    draw_text(&mut app, 60, 20);
+    assert!(app.one_panel());
+    on(&app);
+}
+
+/// The key bar shows it before the key is pressed.
+#[test]
+fn copy_is_dim_beside_a_quick_view() {
+    with_lang(Lang::En, || {
+        let (_t, mut app) = two_folders();
+        let theme = app.theme.clone();
+        let dim = theme.faded(theme.fkey_label_fg, theme.fkey_label_bg);
+        for (quick, faded) in [(false, false), (true, true)] {
+            app.quick_view = quick;
+            let buf = drawn(&mut app, 120, 30);
+            for name in ["Copy", "Move"] {
+                let inks = inks(&buf, find_text(&buf, name));
+                assert_eq!(inks == [dim], faded, "{name} {quick}");
+            }
+        }
+    });
+}
+
+/// A folder nobody sees is not what is suggested.
+#[test]
+fn archives_and_links_are_suggested_here_while_the_other_folder_is_covered() {
+    let (_t, mut app) = two_folders();
+    let (here, other) = (app.panels[0].cwd.clone(), app.panels[1].cwd.clone());
+    let suggested = |app: &mut App, action| {
+        app.panel_action(action);
+        match app.dialog.take() {
+            Some((_, PendingAction::Pack { dest_dir, .. })) => dest_dir,
+            Some((_, PendingAction::MakeSymlink { dest_dir, .. })) => dest_dir,
+            _ => panic!("{action:?}"),
+        }
+    };
+    for action in [Action::Pack, Action::MakeSymlink] {
+        app.quick_view = false;
+        assert_eq!(suggested(&mut app, action), other, "{action:?}");
+        app.quick_view = true;
+        assert_eq!(suggested(&mut app, action), here, "{action:?}");
+    }
+}
+
 // ---- the trash view and the viewer
 
 #[test]

@@ -104,6 +104,32 @@ fn tab_and_the_arrows_go_between_the_window_and_the_files() {
     });
 }
 
+/// HDIR-559: the folder behind the window is not where files go.
+#[test]
+fn nothing_is_copied_from_the_files_beside_a_window() {
+    each(|kind, e| {
+        press(&mut e.app, KeyCode::Tab);
+        press(&mut e.app, KeyCode::End);
+        for action in [Action::Copy, Action::Move] {
+            e.app.status = None;
+            e.app.panel_action(action);
+            let said = e.app.status.clone().unwrap_or_default();
+            assert!(
+                said.contains("파일 패널이 아님"),
+                "{kind:?} {action:?}: {said}"
+            );
+            assert!(said.contains(kind.name()), "{kind:?}: {said}");
+            assert!(e.app.dialog.is_none(), "{kind:?} {action:?}");
+        }
+        e.app.close_tool(kind);
+        assert_eq!(
+            e.app.why_not(Context::Panel, Action::Copy),
+            None,
+            "{kind:?}"
+        );
+    });
+}
+
 #[test]
 fn a_filter_that_is_typed_ends_with_tab_and_stays() {
     each(|kind, e| {
