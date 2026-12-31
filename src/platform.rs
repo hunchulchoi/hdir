@@ -2873,6 +2873,9 @@ mod private_win {
         /// What happens as soon as there is a new folder.
         pub(super) static JUST_MADE: std::cell::RefCell<Option<Then>> =
             const { std::cell::RefCell::new(None) };
+        /// What happens when one that is to go is no longer held.
+        pub(super) static LET_GO: std::cell::RefCell<Option<Then>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// A temporary folder closed to other users from the moment it exists. It
@@ -2883,6 +2886,7 @@ mod private_win {
         path: PathBuf,
         private: bool,
         hold: Option<fs::File>,
+        id: Option<crate::permdel::FileId>,
     }
 
     impl PrivateDir {
@@ -2983,6 +2987,7 @@ mod private_win {
             Ok(Self {
                 path,
                 private,
+                id: crate::permdel::id_of(&hold),
                 hold: Some(hold),
             })
         }
@@ -2997,17 +3002,29 @@ mod private_win {
             &self.path
         }
 
+        /// By the handle, not the path: as soon as it is let go, somebody who
+        /// may do everything in the parent could put another folder there.
         fn remove(&mut self) -> io::Result<()> {
-            self.hold = None;
-            let path = std::mem::take(&mut self.path);
-            if path.as_os_str().is_empty() {
-                return Ok(());
-            }
-            fs::remove_dir_all(long_path(&path))
+            let Some(hold) = self.hold.take() else {
+                return Ok(()); // it is to stay
+            };
+            crate::permdel::remove_held(hold, &long_path(&self.path), self.id, &|| {
+                #[cfg(test)]
+                LET_GO.with_borrow(|then| {
+                    if let Some(then) = then {
+                        then(&self.path);
+                    }
+                });
+            })
         }
 
         pub fn close(mut self) -> io::Result<()> {
             self.remove()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_hold(&mut self, hold: fs::File) {
+            self.hold = Some(hold);
         }
 
         /// Not removed, but held in its place as long as the file lives.
@@ -3214,7 +3231,7 @@ mod dacl_name_tests {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    use super::private_win::JUST_MADE;
+    use super::private_win::{JUST_MADE, LET_GO};
     use super::test_sddl as sddl;
 
     /// Names that Win32 would read as another item (`foo.` as `foo`) or as a
@@ -3331,6 +3348,80 @@ mod dacl_name_tests {
             drop(made);
             assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
         }
+    }
+
+    /// Somebody who may do everything in the parent puts another folder in the
+    /// place of one that is about to be removed: that one stays, with all in it.
+    #[test]
+    fn what_took_the_place_of_a_folder_is_not_removed_for_it() {
+        for private in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let parent = t.path().join("한글 temp");
+            let (other, outside) = (t.path().join("other"), t.path().join("outside"));
+            for d in [&parent, &other, &outside] {
+                fs::create_dir(d).unwrap();
+                fs::write(d.join("mine"), "x").unwrap();
+            }
+            let made = PrivateDir::create("s-", &parent, private).unwrap();
+            let path = made.path().to_path_buf();
+            fs::create_dir_all(path.join("a b").join("c")).unwrap();
+            fs::write(path.join("a b").join("c").join("f"), "x").unwrap();
+            let fixed = path.join("fixed");
+            fs::write(&fixed, "x").unwrap();
+            let mut rights = fs::metadata(&fixed).unwrap().permissions();
+            rights.set_readonly(true);
+            fs::set_permissions(&fixed, rights).unwrap();
+            let o = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(path.join("link"))
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            let away = t.path().join("away");
+            let to = away.clone();
+            let left = std::rc::Rc::new(std::cell::Cell::new(None));
+            let seen = left.clone();
+            LET_GO.set(Some(Box::new(move |old| {
+                seen.set(Some(fs::read_dir(old).unwrap().count()));
+                fs::rename(old, &to).unwrap();
+                fs::rename(&other, old).unwrap();
+            })));
+            let closed = made.close();
+            LET_GO.set(None);
+            closed.unwrap();
+            assert_eq!(fs::read(path.join("mine")).unwrap(), b"x", "{private}");
+            assert_eq!(fs::read(outside.join("mine")).unwrap(), b"x");
+            assert!(!away.exists(), "the folder itself is gone");
+            assert_eq!(left.get(), Some(0), "held until it was empty");
+        }
+    }
+
+    /// The connection to a file server was lost and is there again: the handle
+    /// is of no use, but the folder still goes, and only that one.
+    #[test]
+    fn a_folder_whose_handle_is_dead_goes_if_it_is_still_the_one() {
+        let dead = || {
+            let thread = std::thread::spawn(|| ());
+            fs::File::from(std::os::windows::io::OwnedHandle::from(thread))
+        };
+        let t = tempfile::tempdir().unwrap();
+        let mut made = PrivateDir::create_in("s-", t.path()).unwrap();
+        let path = made.path().to_path_buf();
+        fs::write(path.join("part"), "x").unwrap();
+        made.set_hold(dead());
+        made.close().unwrap();
+        assert!(!path.exists());
+
+        let mut made = PrivateDir::create_in("s-", t.path()).unwrap();
+        let path = made.path().to_path_buf();
+        made.set_hold(dead());
+        fs::rename(&path, t.path().join("away")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("mine"), "x").unwrap();
+        assert!(made.close().is_err(), "told");
+        assert!(path.join("mine").exists());
+        assert!(t.path().join("away").exists());
     }
 
     /// In a folder with a long path; and not in one that is not there.
