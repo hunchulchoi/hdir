@@ -382,6 +382,13 @@ impl MonitorPane {
         self
     }
 
+    /// The settings came.
+    pub fn set_blind(&mut self, blind: bool) {
+        if let Some(extra) = &mut self.extra {
+            extra.set_blind(blind);
+        }
+    }
+
     /// `offline_mode` was changed while the window is open.
     pub fn set_offline(&mut self, offline: bool) {
         if let Some(extra) = &mut self.extra {
@@ -2917,6 +2924,7 @@ mod tests {
             bytes,
             count,
             partial,
+            away: false,
         };
         Sizes {
             trash: size(3 << 29, 340),
@@ -2962,11 +2970,14 @@ mod tests {
     #[test]
     fn the_overview_shows_updates_and_folder_sizes_in_a_normal_window() {
         let mut r = with_extra(counted_extra(false).0);
-        let s = ticked(&mut r, 80, 24, "1,203");
-        assert!(
-            s.contains("12") && s.contains("security") || s.contains("보안 3"),
-            "{s}"
-        );
+        ticked(&mut r, 80, 24, "1,203");
+        // (the updates come on a worker of their own)
+        let mut s = String::new();
+        wait_until("the security count", || {
+            r.pane.tick();
+            s = draw(&mut r.pane, 80, 24);
+            s.contains("(3 security)") || s.contains("보안 3개")
+        });
         assert!(s.contains("340"), "{s}");
         assert!(
             s.contains(&size(3 << 29)) && s.contains(&size(5 << 30)),

@@ -75,12 +75,20 @@ fn said(out: &[u8]) -> String {
     String::from_utf8_lossy(out).into_owned()
 }
 
-/// Why a command gave no answer: its first line, else its exit code.
+/// Why a command gave no answer: what it says on stderr that is no warning
+/// (apt warns about its command line first), else on stdout, else its exit
+/// code.
 fn why(out: &CmdOutput) -> String {
-    let text = if out.stderr.iter().all(u8::is_ascii_whitespace) {
+    let errors: Vec<String> = said(&out.stderr)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("WARNING:"))
+        .map(str::to_string)
+        .collect();
+    let errors = errors.join("\n");
+    let text = if errors.trim().is_empty() {
         &out.stdout
     } else {
-        &out.stderr
+        errors.as_bytes()
     };
     let code = out.code.map_or_else(|| "?".into(), |c| c.to_string());
     let line =
@@ -275,7 +283,11 @@ pub fn parse_windows(out: &str) -> Result<(usize, usize), String> {
 pub fn check_windows(r: &dyn Runner, cancel: &AtomicBool) -> Result<Found, String> {
     let out = run(r, &windows_argv(), ASK_LIMIT, cancel)?;
     if out.code == Some(LIMITED) {
-        return Err(crate::monitor_windows::not_run(out.code));
+        return Err(t(
+            "이 컴퓨터의 보안 정책이 PowerShell을 제한해서 확인할 수 없음 (제한된 언어 모드)",
+            "this computer's policy limits PowerShell (constrained language mode)",
+        )
+        .into());
     }
     let text = said(&out.stdout);
     if !text.contains("@@hdir:") {
@@ -374,7 +386,13 @@ openssl/noble-security 3.0.13-0ubuntu3.4 amd64 [upgradable from: 3.0.13-0ubuntu3
         assert!(go(check_linux, &no_listing).is_err());
         let failed = Fake::new(vec![
             ("uname", 0, "Linux\n", ""),
-            ("apt list", 100, "", "E: broken sources\n"),
+            (
+                "apt list",
+                100,
+                "",
+                "WARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n\n\
+E: broken sources\n",
+            ),
         ]);
         let why = go(check_linux, &failed).unwrap_err();
         assert!(why.contains("E: broken sources"), "{why}");
@@ -455,6 +473,48 @@ RLSA-2025:0003 Low/Sec.       kernel-core-5.14.0-503.el9.x86_64\n";
         let bare = Fake::new(vec![("uname", 0, "Linux\n", "")]);
         let why = go(check_linux, &bare).unwrap_err();
         assert!(why.contains("apt") && why.contains("dnf"), "{why}");
+    }
+
+    #[test]
+    fn dnf_that_says_there_are_updates_and_names_none_is_unknown() {
+        let r = Fake::new(vec![
+            ("uname", 0, "Linux\n", ""),
+            (
+                "dnf -q --cacheonly check-update",
+                100,
+                "Security: kernel is waiting\n",
+                "",
+            ),
+        ]);
+        assert!(go(check_linux, &r).is_err());
+    }
+
+    /// dnf 5 heads its lists and writes advisories its own way.
+    #[test]
+    fn dnf5_s_updates_and_advisories_are_read() {
+        const UPDATES: &str = "Updating and loading repositories:\nRepositories loaded.\n\
+openssl.aarch64      1:3.2.4-1.fc41    updates\n\
+vim-minimal.aarch64  2:9.1.1000-1.fc41 updates\n\n\
+Obsoleting packages\n  grub2.aarch64 1:2.12-1.fc41 updates\n";
+        const ADVISORIES: &str = "\
+Name                   Type     Severity  Package                           Issued\n\
+FEDORA-2025-1a2b3c4d5e security Important openssl-1:3.2.4-1.fc41.aarch64   2025-01-02 00:11:22\n";
+        let r = Fake::new(vec![
+            ("uname", 0, "Linux\n", ""),
+            ("dnf -q --cacheonly check-update", 100, UPDATES, ""),
+            ("dnf -q --cacheonly updateinfo", 0, ADVISORIES, ""),
+            ("sh -c", 0, "\n1\n", ""),
+        ]);
+        let found = go(check_linux, &r).unwrap();
+        assert_eq!((found.count, found.security), (2, Some(1)));
+    }
+
+    /// The words are about updates, not about the packages window.
+    #[test]
+    fn a_program_that_is_not_there_is_told_by_its_exit_code() {
+        let r = Fake::new(vec![("uname", MISSING_CODE, "", "")]);
+        let why = go(check_linux, &r).unwrap_err();
+        assert!(why.contains(&MISSING_CODE.to_string()), "{why}");
     }
 
     const SONOMA: &str = "Software Update Tool\n\nFinding available software\n\
@@ -564,6 +624,7 @@ Software Update found the following new or updated software:\n\
         let limited = Fake::new(vec![("powershell", 77, "", "")]);
         let why = go(check_windows, &limited).unwrap_err();
         assert!(why.contains("PowerShell"), "{why}");
+        assert!(!why.contains("server") && !why.contains("서버"), "{why}");
     }
 
     /// The real search of this computer (it asks Microsoft; installs nothing).

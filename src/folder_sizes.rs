@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::cloud::Rules;
 use crate::i18n::t;
 use crate::os_updates::Os;
 use crate::packages_run::Runner;
@@ -20,6 +21,8 @@ pub enum Folder {
         bytes: u64,
         count: u64,
         partial: bool,
+        /// Folders that are not downloaded were left out.
+        away: bool,
     },
     /// There is no such folder.
     Missing,
@@ -54,9 +57,32 @@ pub const LIMIT: Limit = Limit {
 };
 
 /// The size on disk of what is below `root`. `root` itself may be a link;
-/// none below it is followed.
+/// none below it is followed, and a folder that is not downloaded is not
+/// listed (that would fetch it).
 pub fn walk(root: &Path, count: Count, limit: Limit, cancel: &AtomicBool) -> Folder {
+    walk_with(root, count, limit, cancel, &Rules::real())
+}
+
+/// [`walk`] with the rules given (tests feed their own).
+pub fn walk_with(
+    root: &Path,
+    count: Count,
+    limit: Limit,
+    cancel: &AtomicBool,
+    rules: &Rules,
+) -> Folder {
+    // (on Windows any look may fetch it, so its path is asked about first)
+    if rules.away_by_path(root)
+        || std::fs::metadata(root).is_ok_and(|md| rules.not_downloaded(root, &md))
+    {
+        let why = t(
+            "내려받지 않은 폴더라 세지 않음",
+            "not downloaded, so not counted",
+        );
+        return Folder::Unknown(why.into());
+    }
     let began = Instant::now();
+    let mut away = false;
     let (mut bytes, mut counted, mut seen) = (0u64, 0u64, 0u64);
     let mut partial = false;
     let mut left = VecDeque::from([(root.to_path_buf(), true)]);
@@ -99,7 +125,12 @@ pub fn walk(root: &Path, count: Count, limit: Limit, cancel: &AtomicBool) -> Fol
             };
             counted += u64::from(kept);
             if md.is_dir() {
-                left.push_back((entry.path(), false));
+                let path = entry.path();
+                if rules.not_downloaded(&path, &md) {
+                    (partial, away) = (true, true);
+                } else {
+                    left.push_back((path, false));
+                }
             }
         }
     }
@@ -107,6 +138,7 @@ pub fn walk(root: &Path, count: Count, limit: Limit, cancel: &AtomicBool) -> Fol
         bytes,
         count: counted,
         partial,
+        away,
     }
 }
 
@@ -129,6 +161,7 @@ fn no_permission() -> &'static str {
 /// The trash folders as one: none there is an empty trash.
 pub fn combine(list: impl IntoIterator<Item = Folder>) -> Folder {
     let (mut bytes, mut count, mut partial) = (0u64, 0u64, false);
+    let mut away = false;
     let mut read = false;
     let mut unread = None;
     for f in list {
@@ -137,7 +170,9 @@ pub fn combine(list: impl IntoIterator<Item = Folder>) -> Folder {
                 bytes: b,
                 count: c,
                 partial: p,
+                away: a,
             } => {
+                away |= a;
                 read = true;
                 bytes = bytes.saturating_add(b);
                 count += c;
@@ -153,6 +188,7 @@ pub fn combine(list: impl IntoIterator<Item = Folder>) -> Folder {
             bytes,
             count,
             partial: partial || unread.is_some(),
+            away,
         },
     }
 }
@@ -164,6 +200,7 @@ pub fn recycle(hr: i32, bytes: i64, items: i64) -> Folder {
             bytes,
             count,
             partial: false,
+            away: false,
         },
         _ => Folder::Unknown(format!("0x{hr:08X}")),
     }
@@ -178,11 +215,11 @@ one() {
   if [ ! -r "$2" ] || [ ! -x "$2" ]; then echo denied; return; fi
   $T du -sk "$2/." 2>/dev/null
   echo "du $?"
-  if [ "$1" = trash ]; then
-    n=$($T find "$2/." ! -name . -prune 2>/dev/null | head -n 200001 | wc -l)
-  else
-    n=$($T find "$2/." ! -type d 2>/dev/null | head -n 200001 | wc -l)
-  fi
+  # one NUL for each, so that a name with a newline counts once; how find
+  # ended goes past the pipe
+  exec 3>&1
+  if [ "$1" = trash ]; then set -- "$2/." ! -name . -prune; else set -- "$2/." ! -type d; fi
+  n=$({ $T find "$@" -print0 2>/dev/null; echo "find $?" >&3; } | LC_ALL=C tr -dc '\000' | head -c 200001 | wc -c)
   echo "count $n"
 }
 one trash "${XDG_DATA_HOME:-$HOME/.local/share}/Trash/files"
@@ -218,13 +255,15 @@ pub fn parse_server(out: &str) -> Option<Sizes> {
                 crate::tr!("du 실패 ({status})", "du failed ({status})")
             }));
         };
-        let count = value("count ")?;
+        let (count, found) = (value("count ")?, value("find ")?);
+        let whole = status == 0 && found == 0;
         // nothing in it: the folder's own blocks are not something kept there
-        let empty = count == 0 && status == 0;
+        let empty = count == 0 && whole;
         Some(Folder::Size {
             bytes: if empty { 0 } else { kib.saturating_mul(1024) },
             count: count.min(LIMIT.entries),
-            partial: status != 0 || count > LIMIT.entries,
+            partial: !whole || count > LIMIT.entries,
+            away: false,
         })
     };
     Some(Sizes {
@@ -301,6 +340,7 @@ mod tests {
                 bytes,
                 count,
                 partial,
+                ..
             } => (*bytes, *count, *partial),
             other => panic!("{other:?}"),
         }
@@ -356,6 +396,58 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_not_downloaded_is_not_entered_and_the_answer_says_so() {
+        use crate::cloud::Marks;
+        use std::sync::Arc;
+        let dir = tree();
+        fs::create_dir_all(dir.path().join("away 폴더/below")).unwrap();
+        fs::write(dir.path().join("away 폴더/below/big"), vec![1u8; 4 << 20]).unwrap();
+        let rules = Rules::new(
+            crate::cloud::here(),
+            None,
+            Arc::new(|_| Marks::default()),
+            Arc::new(|p: &Path, _: &fs::Metadata| p.ends_with("away 폴더")),
+        );
+        let not = AtomicBool::new(false);
+        let got = walk_with(dir.path(), Count::Files, WIDE, &not, &rules);
+        let Folder::Size {
+            bytes,
+            count,
+            partial,
+            away,
+        } = got
+        else {
+            panic!("{got:?}")
+        };
+        assert!(bytes < 1 << 20, "{bytes}");
+        assert_eq!((count, partial, away), (2, true, true));
+        // the folder asked for itself is not listed either
+        let root = dir.path().join("away 폴더");
+        let got = walk_with(&root, Count::Files, WIDE, &not, &rules);
+        assert!(matches!(got, Folder::Unknown(_)), "{got:?}");
+    }
+
+    /// A junction is somewhere else: its target is not counted.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_inside_the_folder_is_not_followed() {
+        let dir = tree();
+        let big = tempfile::tempdir().unwrap();
+        fs::write(big.path().join("big"), vec![1u8; 4 << 20]).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.path().join("out"))
+            .arg(big.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink: {made:?}");
+        let not = AtomicBool::new(false);
+        let (bytes, count, _) = size(&walk(dir.path(), Count::Files, WIDE, &not));
+        assert!(bytes < 1 << 20, "{bytes}");
+        assert_eq!(count, 3, "the junction is one entry");
+    }
+
+    #[test]
     fn the_cap_makes_a_partial_answer_and_cancel_stops() {
         let dir = tree();
         let not = AtomicBool::new(false);
@@ -395,6 +487,7 @@ mod tests {
             bytes,
             count,
             partial,
+            away: false,
         };
         assert_eq!(
             combine([s(1, 2, false), Folder::Missing, s(3, 4, true)]),
@@ -413,6 +506,7 @@ mod tests {
             bytes: 1234,
             count: 5,
             partial: false,
+            away: false,
         };
         assert_eq!(recycle(0, 1234, 5), want);
         let failed = recycle(0x8000_4005_u32 as i32, 0, 0);
@@ -424,31 +518,40 @@ mod tests {
 
     #[test]
     fn a_server_s_du_and_find_are_read() {
-        let out = "@@hdir:trash\n1024\t/home/u/.local/share/Trash/files/.\ndu 0\ncount 3\n\
+        let out = "@@hdir:trash\n1024\t/home/u/.local/share/Trash/files/.\ndu 0\nfind 0\ncount 3\n\
 @@hdir:downloads\nmissing\n@@hdir:end\n";
         let got = parse_server(out).unwrap();
         let trash = Folder::Size {
             bytes: 1024 * 1024,
             count: 3,
             partial: false,
+            away: false,
         };
         assert_eq!(got.trash, trash);
         assert_eq!(got.downloads, Folder::Missing);
-        let out = "@@hdir:trash\ndenied\n@@hdir:downloads\n8\t/h/Downloads/.\ndu 1\ncount 200001\n@@hdir:end\n";
+        let out = "@@hdir:trash\ndenied\n@@hdir:downloads\n8\t/h/Downloads/.\ndu 1\nfind 0\ncount 200001\n@@hdir:end\n";
         let got = parse_server(out).unwrap();
         assert!(matches!(got.trash, Folder::Unknown(_)), "{got:?}");
         assert_eq!(size(&got.downloads), (8192, 200_000, true));
-        let out = "@@hdir:trash\ndu 124\ncount 0\n@@hdir:downloads\nmissing\n@@hdir:end\n";
+        let out = "@@hdir:trash\ndu 124\nfind 0\ncount 0\n@@hdir:downloads\nmissing\n@@hdir:end\n";
         assert!(matches!(
             parse_server(out).unwrap().trash,
             Folder::Unknown(_)
         ));
         // an empty folder's own blocks are not something in the trash
-        let out =
-            "@@hdir:trash\n4\t/h/files/.\ndu 0\ncount 0\n@@hdir:downloads\nmissing\n@@hdir:end\n";
+        let out = "@@hdir:trash\n4\t/h/files/.\ndu 0\nfind 0\ncount 0\n@@hdir:downloads\nmissing\n@@hdir:end\n";
         assert_eq!(size(&parse_server(out).unwrap().trash), (0, 0, false));
+        // `find` that was stopped says nothing about an empty folder
+        let out = "@@hdir:trash\n4\t/h/files/.\ndu 0\nfind 124\ncount 0\n@@hdir:downloads\nmissing\n@@hdir:end\n";
+        assert_eq!(size(&parse_server(out).unwrap().trash), (4096, 0, true));
         // cut short
         assert!(parse_server("@@hdir:trash\nmissing\n").is_none());
+    }
+
+    #[test]
+    fn the_count_is_of_bytes_whatever_a_name_holds() {
+        // (BSD `tr` gives up on a name that is no UTF-8)
+        assert!(SERVER_SCRIPT.contains("| LC_ALL=C tr -dc"));
     }
 
     #[cfg(unix)]
@@ -460,6 +563,7 @@ mod tests {
         fs::create_dir_all(&down).unwrap();
         fs::write(down.join("한 글.txt"), [1u8; 5000]).unwrap();
         fs::write(home.join("Downloads/b"), "b").unwrap();
+        fs::write(home.join("Downloads/two\nlines"), "c").unwrap();
         let argv = server_args();
         let out = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -471,7 +575,7 @@ mod tests {
         assert_eq!(got.trash, Folder::Missing);
         let (bytes, count, partial) = size(&got.downloads);
         assert!(bytes >= 5000, "{bytes}");
-        assert_eq!((count, partial), (2, false));
+        assert_eq!((count, partial), (3, false), "a name with a newline is one");
     }
 
     #[test]

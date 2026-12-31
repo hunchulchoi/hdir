@@ -67,8 +67,10 @@ impl App {
         self.settle_update(offline);
         self.settle_offline_offer(offline);
         self.settle_plugin_repo(offline);
+        let blind = self.starts_blind();
         if let Some(pane) = self.monitor.as_mut() {
             pane.set_offline(offline);
+            pane.set_blind(blind);
         }
         if let Some(pane) = self.companion.as_mut() {
             pane.set_offline(offline);

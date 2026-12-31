@@ -93,6 +93,8 @@ pub struct Extra {
     /// Which computer the answers in `memory` are about.
     key: String,
     offline: bool,
+    /// The settings are not known: no vendor is asked.
+    blind: bool,
     readers: Arc<()>,
     /// The overview has been shown.
     entered: bool,
@@ -110,6 +112,7 @@ impl Extra {
             memory: Memory::default(),
             key: String::new(),
             offline: false,
+            blind: false,
             readers: Arc::default(),
             entered: false,
             state: State::NotAsked,
@@ -129,6 +132,18 @@ impl Extra {
     pub fn offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         self
+    }
+
+    /// The settings have not been read: what they allow is not known.
+    pub fn blind(mut self, blind: bool) -> Self {
+        self.blind = blind;
+        self
+    }
+
+    /// The settings came (their `offline_mode` comes by
+    /// [`set_offline`](Self::set_offline)).
+    pub fn set_blind(&mut self, blind: bool) {
+        self.blind = blind;
     }
 
     pub fn counted(mut self, readers: &Arc<()>) -> Self {
@@ -207,6 +222,13 @@ impl Extra {
     pub fn ask(&mut self) -> Option<String> {
         match &self.updates {
             Updates::Never(why) => Some(why.clone()),
+            Updates::Asked(_) if self.blind => Some(
+                t(
+                    "설정을 읽는 중이라 업데이트를 확인하지 않음",
+                    "still reading the settings: updates are not checked",
+                )
+                .into(),
+            ),
             Updates::Asked(_) if self.offline => Some(crate::config::offline_msg(t(
                 "업데이트를 확인하지 않음",
                 "updates are not checked",
@@ -321,6 +343,10 @@ impl Extra {
             return (t("확인 중…", "checking…").into(), Vec::new());
         }
         let answer = match &self.state {
+            State::NotAsked if self.blind && matches!(self.updates, Updates::Asked(_)) => {
+                let wait = t("설정을 읽는 중", "still reading the settings");
+                return (wait.into(), Vec::new());
+            }
             State::NotAsked => {
                 let ask = t("u를 눌러 확인", "press u to check");
                 return (ask.into(), Vec::new());
@@ -373,6 +399,7 @@ fn folder_text(f: &Folder, unit: (&str, &str)) -> String {
             bytes,
             count,
             partial,
+            away,
         } => {
             let more = if partial { "≥" } else { "" };
             let count = crate::props_count::grouped(count);
@@ -382,7 +409,13 @@ fn folder_text(f: &Folder, unit: (&str, &str)) -> String {
                 format!("{more}{count} {}", unit.1)
             };
             let text = format!("{more}{} ({count})", human_size(bytes));
-            if partial {
+            if away {
+                let left = t(
+                    "일부만 셈 (내려받지 않은 폴더 제외)",
+                    "partial (folders not downloaded left out)",
+                );
+                format!("{text} · {left}")
+            } else if partial {
                 format!("{text} · {}", t("일부만 셈", "partial"))
             } else {
                 text
@@ -439,11 +472,13 @@ mod tests {
                     bytes: 1 << 30,
                     count: 340,
                     partial: false,
+                    away: false,
                 },
                 downloads: Folder::Size {
                     bytes: 5 << 30,
                     count: 1203,
                     partial: true,
+                    away: false,
                 },
             }
         });
@@ -620,6 +655,37 @@ mod tests {
         x.enter();
         assert!(x.lines(200)[0].contains("왜 because"));
         assert_eq!(x.ask().as_deref(), Some("왜 because"));
+    }
+
+    #[test]
+    fn while_the_settings_are_not_read_no_vendor_is_asked() {
+        let (u, asked) = job(Ok(found(1, 0)));
+        let mut x = Extra::new(Updates::Asked(u), sizes().0).blind(true);
+        x.enter();
+        let why = x.ask().expect("why not");
+        assert!(why.contains("설정") || why.contains("settings"), "{why}");
+        assert!(text(&x).contains("설정") || text(&x).contains("settings"));
+        settle(&mut x);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        x.set_blind(false);
+        assert_eq!(x.ask(), None);
+        settle(&mut x);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn folders_left_out_are_said() {
+        let size = Folder::Size {
+            bytes: 1,
+            count: 2,
+            partial: true,
+            away: true,
+        };
+        let out = folder_text(&size, ("개", "files"));
+        assert!(
+            out.contains("내려받지") || out.contains("downloaded"),
+            "{out}"
+        );
     }
 
     #[test]

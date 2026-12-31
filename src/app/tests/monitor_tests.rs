@@ -1592,3 +1592,158 @@ fn the_mouse_goes_to_a_row_of_the_monitor_and_brings_the_keys() {
         super::job_window::advance(1000);
     }
 }
+
+// ------------------------------- OS updates and folder sizes (HDIR-560/561)
+
+use crate::app::monitor_glue::MonitorChecks;
+use crate::folder_sizes::{Folder, Sizes};
+use crate::monitor_extra::{Extra, UpdateJob, Updates};
+use crate::os_updates::Found;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The app's monitor with `job` as the vendor's check: nothing real is asked.
+fn checked_env(job: UpdateJob) -> (TempDir, App) {
+    let (t, mut app, _f) = fixture_trash();
+    app.monitor_checks = Some(MonitorChecks {
+        memory: Default::default(),
+        make: Arc::new(move |_| {
+            let none = Sizes {
+                trash: Folder::Missing,
+                downloads: Folder::Missing,
+            };
+            Extra::new(
+                Updates::Asked(Arc::clone(&job)),
+                Arc::new(move |_: &AtomicBool| none.clone()),
+            )
+        }),
+    });
+    app.monitor_tab = Tab::Overview;
+    (t, app)
+}
+
+fn counting_job() -> (UpdateJob, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let job: UpdateJob = Arc::new(move |_: &AtomicBool| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(Found {
+            count: 1,
+            security: Some(0),
+            index: None,
+        })
+    });
+    (job, calls)
+}
+
+fn until(app: &mut App, what: &str, ok: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn press_u(app: &mut App) -> Option<String> {
+    app.status = None;
+    app.handle_monitor_key(key(KeyCode::Char('u'), KeyEventKind::Press));
+    app.status.clone()
+}
+
+#[test]
+fn in_the_offline_mode_the_monitor_s_key_asks_no_vendor() {
+    let (job, calls) = counting_job();
+    let (_t, mut app) = checked_env(job);
+    app.settings.offline = true;
+    app.toggle_monitor_of(None);
+    let said = press_u(&mut app).expect("why not");
+    assert!(said.contains("offline_mode"), "{said}");
+    // (time for a worker that should not be there)
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn turning_the_offline_mode_on_stops_the_check_that_runs() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let (go, end) = (Arc::clone(&started), Arc::clone(&stopped));
+    let slow: UpdateJob = Arc::new(move |c: &AtomicBool| {
+        go.fetch_add(1, Ordering::SeqCst);
+        let began = Instant::now();
+        while !c.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if c.load(Ordering::SeqCst) {
+            end.fetch_add(1, Ordering::SeqCst);
+        }
+        Err("stopped".into())
+    });
+    let (_t, mut app) = checked_env(slow);
+    app.toggle_monitor_of(None);
+    assert_eq!(press_u(&mut app), None);
+    until(&mut app, "started", || started.load(Ordering::SeqCst) == 1);
+    app.settings.offline = true;
+    app.settle_offline();
+    until(&mut app, "stopped", || stopped.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn each_server_has_its_own_remembered_answer() {
+    let (job, calls) = counting_job();
+    let (_t, mut app) = checked_env(job);
+    let cmd = crate::testutil::FakeStreamCmd::new();
+    let (one, two) = (cmd.session_at("one"), cmd.session_at("two"));
+    let open = |app: &mut App, s: &Arc<RemoteSession>| {
+        app.toggle_monitor_of(Some(Arc::clone(s)));
+        assert!(app.monitor.is_some());
+    };
+    let close = |app: &mut App| {
+        app.handle_monitor_key(key(KeyCode::Esc, KeyEventKind::Press));
+        assert!(app.monitor.is_none());
+    };
+    let remembered = |app: &App| {
+        let checks = app.monitor_checks.as_ref().unwrap();
+        checks.memory.lock().unwrap().len()
+    };
+    for (n, server) in [&one, &two].into_iter().enumerate() {
+        open(&mut app, server);
+        press_u(&mut app);
+        let start = Instant::now();
+        while remembered(&app) <= n {
+            assert!(start.elapsed() < Duration::from_secs(10), "server {n}");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        close(&mut app);
+    }
+    assert_eq!(remembered(&app), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_server_with_sftp_only_is_never_checked() {
+    let fs = crate::sftp_fake::FakeFs::new("/C:/Users/x", &[]);
+    let cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+    let session = crate::testutil::sftp_session(cmd, &fs);
+    let mut extra = (MonitorChecks::real().make)(Some(&session));
+    let why = extra.ask().expect("it cannot be learnt");
+    assert!(why.contains("sh"), "{why}");
+}
+
+#[test]
+fn until_the_settings_are_read_the_monitor_asks_no_vendor() {
+    let (job, calls) = counting_job();
+    let (_t, mut app) = checked_env(job);
+    app.start.settings = true;
+    app.toggle_monitor_of(None);
+    let said = press_u(&mut app).expect("why not");
+    assert!(said.contains("설정") || said.contains("settings"), "{said}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // they came
+    app.start.settings = false;
+    app.settle_offline();
+    assert_eq!(press_u(&mut app), None);
+    until(&mut app, "asked", || calls.load(Ordering::SeqCst) == 1);
+}
