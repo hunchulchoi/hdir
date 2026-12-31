@@ -579,3 +579,24 @@ fn a_container_has_the_name_that_docker_would_give() {
         assert!(!is_container(no), "{no}");
     }
 }
+
+/// It may have come with a repository: it says nothing about where on this
+/// computer, nor that nobody is to be asked.
+#[test]
+fn the_file_of_a_folder_is_about_that_folder_and_always_asks() {
+    let head = "[[recipes]]\nname = \"a\"\nserver = \"s\"\n";
+    let read = |extra: &str| {
+        let text = format!("{head}{extra}{}", step(COPY));
+        parse_folder(&text, &folder()).unwrap().remove(0).recipe
+    };
+    let plain = read("confirm = \"prod\"\n").unwrap();
+    assert_eq!((plain.base, plain.confirm), (folder(), Confirm::Always));
+    for base in ["~/x", "/etc", "."] {
+        let p = read(&format!("base = \"{base}\"\n")).unwrap_err();
+        assert_eq!(p.line, 4);
+        assert!(p.why.contains("base"), "{p:?}");
+    }
+    // the rest is as elsewhere
+    assert!(read("x = 1\n").is_err());
+    assert_eq!(read("ask = { v = \"V\" }\n").unwrap().ask.len(), 1);
+}

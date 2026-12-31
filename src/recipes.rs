@@ -154,9 +154,25 @@ impl Var {
 /// What `text` has; `folder` is where the file is (the `base` of a recipe
 /// that names none), `home` what `~` stands for.
 pub fn parse(text: &str, folder: &Path, home: Option<&Path>) -> Result<Vec<Entry>, Problem> {
+    entries(text, folder, Some(home))
+}
+
+/// What the file of a folder has (docs/recipes.md §7): it works in that
+/// folder and is always asked about, whatever it says.
+pub fn parse_folder(text: &str, folder: &Path) -> Result<Vec<Entry>, Problem> {
+    entries(text, folder, None)
+}
+
+/// `home`: what `~` stands for, if known; `None`: the file of a folder.
+fn entries(text: &str, folder: &Path, home: Option<Option<&Path>>) -> Result<Vec<Entry>, Problem> {
     // (a file written on Windows: `\r` would be a letter of a command)
     let text = &*text.replace("\r\n", "\n");
-    let read = Reading { text, folder, home };
+    let read = Reading {
+        text,
+        folder,
+        home: home.flatten(),
+        own: home.is_none(),
+    };
     let doc = Document::parse(text).map_err(|e| Problem {
         line: e.span().map_or(0, |s| read.line(s.start)),
         why: crate::tr!(
@@ -450,6 +466,8 @@ struct Reading<'a> {
     text: &'a str,
     folder: &'a Path,
     home: Option<&'a Path>,
+    /// The file is of the folder that it is in (docs/recipes.md §7).
+    own: bool,
 }
 
 /// The value of `T`, or the line and the reason.
@@ -582,9 +600,9 @@ impl Reading<'_> {
             return Err(self.no(t.0, "confirm", why.into()));
         }
         let words = [("always", Confirm::Always), ("prod", Confirm::Prod)];
-        let confirm = self
-            .word(t.0, "confirm", &words)?
-            .unwrap_or(Confirm::Always);
+        let confirm = self.word(t.0, "confirm", &words)?;
+        // (nor does somebody else's file say that nobody is asked)
+        let confirm = confirm.filter(|_| !self.own).unwrap_or(Confirm::Always);
         let ask = self.ask(t.0)?;
         let steps = match t.0.get("steps").map(tables) {
             None => return Err(self.missing(t, "steps")),
@@ -629,6 +647,13 @@ impl Reading<'_> {
         let Some(base) = self.text(t, "base")? else {
             return Ok(self.folder.to_path_buf());
         };
+        if self.own {
+            let must = crate::i18n::t(
+                "폴더의 레시피에는 적을 수 없음 (늘 그 폴더)",
+                "not in the recipes of a folder (it is always that folder)",
+            );
+            return Err(self.no(t, "base", wrong("base", must)));
+        }
         let below_home = match base {
             "~" => Some(""),
             _ => base.strip_prefix("~/"),

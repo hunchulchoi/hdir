@@ -903,7 +903,7 @@ fn danger_hints(yes: &str) -> [String; 3] {
 /// isolates, zero-width and format characters, filler letters, language tags.
 /// Combining marks are not in this list: decomposed Hangul and accented
 /// letters must still read.
-fn cell_unsafe(c: char) -> bool {
+pub(crate) fn cell_unsafe(c: char) -> bool {
     c.is_control()
         || c == crate::ui::CARET
         || matches!(
