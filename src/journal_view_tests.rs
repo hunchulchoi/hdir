@@ -105,16 +105,17 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
     assert!(screen[0].contains("작업 저널 1/4"), "{screen:#?}");
     assert!(screen[1].contains("오늘 1건 · 이번 주 3건"), "{screen:#?}");
     let at = |what: &str| screen.iter().position(|l| l.contains(what)).unwrap();
-    assert!(at("── 오늘 ──") < at("10:20 복사 2개"));
+    assert!(at("── 오늘 ──") < at("10:20 복사 a b.txt 외 1개"));
     assert!(at("10:20") < at("── 어제 ──"));
-    assert!(at("── 2026-12-28 ──") < at("08:00 휴지통 1개"));
-    assert!(at("── 2026-12-20 ──") < at("07:00 이동 1개"));
+    assert!(at("── 2026-12-28 ──") < at("08:00 휴지통 한's.txt"));
+    assert!(at("── 2026-12-20 ──") < at("07:00 이동 x → prod:/srv/to"));
     let copy = line(&screen, "10:20");
     assert!(
-        copy.contains("/home/me/from → prod:/srv/to") && copy.contains("[일부 실패]"),
+        copy.contains("외 1개 → prod:/srv/to") && copy.contains("[일부 실패]"),
         "{copy}"
     );
-    assert!(line(&screen, "09:00").contains("[영구 삭제]"));
+    let gone = line(&screen, "09:00 삭제 old.log · /home/me/from");
+    assert!(gone.contains("[영구 삭제]"), "{gone}");
     assert!(!line(&screen, "08:00").contains('['), "nothing to say");
 }
 
@@ -123,6 +124,24 @@ fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
     assert!(copy.contains("[일부 실패]") && copy.contains('…'), "{copy}");
+    // the name is what one looks for: of a long one both ends are kept, and
+    // the folder gives way
+    let mut p = pane();
+    let long = format!("{}끝.txt", "아주 긴 이름 ".repeat(9));
+    let mut e = record(9, "2026-12-31T11:00:00+09:00", Op::Move, &[(&long, true)]);
+    e.dst = Some(Place::new(
+        None,
+        Path::new("/a/very/long/way/to/the/folder"),
+    ));
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let screen = draw(&mut p, 64, 8);
+    let moved = line(&screen, "11:00 이동 아주");
+    assert!(moved.contains("끝.txt → /"), "{moved}");
+    assert!(moved.ends_with("folder"), "{moved}");
+    assert!(moved.width() <= 64, "{moved}");
     for w in 0..40 {
         for h in 0..8 {
             draw(&mut pane(), w.max(1), h.max(1));
@@ -224,7 +243,9 @@ fn journal_view_copy_remove_and_clear() {
         panic!("y")
     };
     assert!(
-        one.starts_with("2026-12-31 10:20:30+09:00 복사 2개 "),
+        one.starts_with(
+            "2026-12-31 10:20:30+09:00 복사 a b.txt 외 1개 /home/me/from → prod:/srv/to"
+        ),
         "{one}"
     );
     assert_eq!(one.lines().count(), 1);
@@ -309,4 +330,49 @@ fn journal_view_o_goes_where_each_item_is() {
     // a server's place without its name is not this computer's
     e.dst.as_mut().unwrap().host = None;
     assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+}
+
+#[test]
+fn journal_view_each_kind_of_record_names_its_item() {
+    let row_of = |op: Op, items: &[(&str, bool)], to: Option<&str>| {
+        let mut e = record(1, "2026-12-31T10:20:30+09:00", op, items);
+        if matches!(op, Op::Mkdir | Op::NewFile) {
+            e.dst = e.src.take();
+        }
+        if let (Some(to), Some(i)) = (to, e.items.first_mut()) {
+            i.to = Some(crate::journal::Stored::of(to));
+        }
+        row(&e, 90).trim().to_string()
+    };
+    let one = &[("a", true)][..];
+    let two = &[("a", true), ("b", true)][..];
+    assert_eq!(row_of(Op::Rename, one, Some("z")), "10:20 이름 변경 a → z");
+    assert_eq!(
+        row_of(Op::BatchRename, two, Some("z")),
+        "10:20 일괄 이름 변경 a → z 외 1개"
+    );
+    let made = "10:20 새 폴더 a · /home/me/from";
+    assert_eq!(row_of(Op::Mkdir, one, None), made);
+    assert_eq!(
+        row_of(Op::Trash, two, None),
+        "10:20 휴지통 a 외 1개 · /home/me/from"
+    );
+    // a line of the file that names nothing
+    assert_eq!(row_of(Op::Copy, &[], None), "10:20 복사 0개 → prod:/srv/to");
+}
+
+#[test]
+fn journal_view_the_detail_says_what_was_replaced_or_merged() {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::Copy,
+        &[("a", true), ("b", true), ("c", true)],
+    );
+    e.items[0].overwritten = true;
+    e.items[1].merged = true;
+    let lines: Vec<String> = e.items.iter().map(|i| item_line(&e, i)).collect();
+    assert_eq!(lines[0], "됨    a  있던 파일을 덮어씀");
+    assert_eq!(lines[1], "됨    b  있던 폴더에 합침");
+    assert_eq!(lines[2], "됨    c");
 }

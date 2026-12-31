@@ -524,29 +524,47 @@ fn folder(place: &Place, dir: Option<&journal::Stored>) -> String {
     }
 }
 
-/// Where from and where to, each in at most `width` columns.
-fn route(e: &Entry, width: usize) -> String {
-    let short = |s: String| crate::dialog::middle(&s, width.max(1));
+/// What it was done to: the first item, and how many more there are.
+fn what(e: &Entry) -> (String, String) {
+    let Some(first) = e.items.first() else {
+        return (count(e.count()), String::new());
+    };
+    let more = match e.count() - 1 {
+        0 => String::new(),
+        n => crate::tr!(" 외 {n}개", " and {n} more"),
+    };
+    (first.name.shown(), more)
+}
+
+/// Where it led: the new name, the folder it went to, or the one it was in;
+/// with what stands before it.
+fn whither(e: &Entry) -> (&'static str, String) {
     let first = e.items.first();
-    let src = e.src.as_ref().map(|p| short(folder(p, None)));
-    let dst = e
-        .dst
-        .as_ref()
-        .map(|p| short(folder(p, first.and_then(|i| i.to_dir.as_ref()))));
-    let name = |s: &journal::Stored| short(s.shown());
-    match (e.op, first) {
-        (Op::Rename, Some(i)) => {
-            let to = i.to.as_ref().map(name).unwrap_or_default();
-            format!("{} → {to}", name(&i.name))
-        }
-        (Op::Mkdir | Op::NewFile, Some(i)) => {
-            format!("{} · {}", name(&i.name), dst.unwrap_or_default())
-        }
-        _ => match (src, dst) {
-            (Some(src), Some(dst)) => format!("{src} → {dst}"),
-            (one, other) => one.or(other).unwrap_or_default(),
-        },
+    if let (Op::Rename | Op::BatchRename, Some(to)) = (e.op, first.and_then(|i| i.to.as_ref())) {
+        return (" → ", to.shown());
     }
+    let to_dir = first.and_then(|i| i.to_dir.as_ref());
+    match (e.op, &e.dst, &e.src) {
+        (Op::Copy | Op::Move, Some(dst), _) => (" → ", folder(dst, to_dir)),
+        (_, Some(at), _) | (_, None, Some(at)) => (" · ", folder(at, None)),
+        _ => ("", String::new()),
+    }
+}
+
+/// [`what`] and [`whither`] in at most `room` columns, as far as that goes:
+/// both are cut in their middle, and the name is given the better half.
+fn story(e: &Entry, room: usize) -> String {
+    let ((name, more), (sign, place)) = (what(e), whither(e));
+    // (of several renamed ones the first is shown with its new name)
+    let (more, tail) = match e.op {
+        Op::BatchRename => (String::new(), more),
+        _ => (more, String::new()),
+    };
+    let left = room.saturating_sub(more.width() + sign.width() + tail.width());
+    let for_name = left.saturating_sub(place.width()).max(left - left / 2);
+    let name = crate::dialog::middle(&name, for_name.max(1));
+    let place = crate::dialog::middle(&place, left.saturating_sub(name.width()).max(1));
+    format!("{name}{more}{sign}{place}{tail}")
 }
 
 /// `HH:MM` of the time as it was written.
@@ -557,11 +575,17 @@ fn clock(ts: &str) -> &str {
 /// A record as one line of text, to copy.
 pub fn one_line(e: &Entry) -> String {
     let mut out = format!(
-        "{} {} {} {}",
+        "{} {} {}",
         e.ts.replacen('T', " ", 1),
         op_word(e.op),
-        count(e.count()),
-        route(e, usize::MAX)
+        match (e.op, &e.src, &e.dst) {
+            // where from as well: there is room for it
+            (Op::Copy | Op::Move, Some(src), Some(_)) => {
+                let ((name, more), (sign, place)) = (what(e), whither(e));
+                format!("{name}{more} {}{sign}{place}", folder(src, None))
+            }
+            _ => story(e, usize::MAX),
+        }
     );
     let state = state(e);
     if !state.is_empty() {
@@ -618,6 +642,12 @@ fn item_line(e: &Entry, i: &Item) -> String {
     if let Some(files) = i.files {
         out.push_str(&crate::tr!("  파일 {files}개", "  {files} files"));
     }
+    if i.overwritten {
+        out.push_str(t("  있던 파일을 덮어씀", "  replaced a file"));
+    }
+    if i.merged {
+        out.push_str(t("  있던 폴더에 합침", "  merged into a folder"));
+    }
     if let Some(reason) = &i.reason {
         out.push_str(&format!(
             "  {}",
@@ -668,15 +698,14 @@ fn detail(e: &Entry, today: i64) -> Vec<String> {
 }
 
 fn row(e: &Entry, width: usize) -> String {
-    let head = format!(" {} {} {}  ", clock(&e.ts), op_word(e.op), count(e.count()));
+    let head = format!(" {} {} ", clock(&e.ts), op_word(e.op));
     let mut state = state(e);
     if !state.is_empty() {
         state = format!("  [{state}]");
     }
     let room = width.saturating_sub(head.width() + state.width());
-    // two folders and the arrow share the room
-    let route = fit_width(&route(e, room.saturating_sub(3) / 2), room);
-    fit_width(&format!("{head}{}{state}", route.trim_end()), width)
+    let story = fit_width(&story(e, room), room);
+    fit_width(&format!("{head}{}{state}", story.trim_end()), width)
 }
 
 /// The lines above the list: what the user should know of the file.
