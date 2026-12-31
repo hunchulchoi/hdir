@@ -800,7 +800,8 @@ pub const DELETE_PROTECTED: i32 = 42;
 /// the home or cwd cannot be resolved ([`DELETE_NO_HOME`], [`DELETE_NO_CWD`])
 /// or a target is protected ([`DELETE_PROTECTED`]). Every `$(pwd -P)` is
 /// followed by a sentinel (`echo x`, stripped with `${v%?x}`) so a path
-/// ending in a newline keeps it.
+/// ending in a newline keeps it. The `rm` ends when stdin closes
+/// ([`until_stdin_closes`]): what was stopped here stops there.
 pub fn delete_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
     let list = names
         .iter()
@@ -809,8 +810,8 @@ pub fn delete_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
         .join(&b' ');
     cat(&[
         &delete_check_cmd(cwd, names),
-        b"cd -- \"$c\" && rm -rf -- ",
-        &list,
+        b"cd -- \"$c\" || exit 1\n",
+        &until_stdin_closes(&cat(&[b"rm -rf -- ", &list])),
     ])
 }
 
@@ -1847,6 +1848,33 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             }
         }
 
+        /// `rm` is a stand-in that takes for ever; the names are those of a
+        /// temporary folder.
+        #[test]
+        fn a_delete_ends_with_its_connection() {
+            for shell in shells() {
+                let t = tempfile::tempdir().unwrap();
+                let dir = t.path().join("한 글 'd'");
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("x"), "").unwrap();
+                let bin = t.path().join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                let body = format!(
+                    "#!/bin/sh\necho $$ > '{}'\nexec sleep 90\n",
+                    t.path().join("pid").display()
+                );
+                crate::testutil::write_script(&bin.join("rm"), &body);
+                use std::os::unix::ffi::OsStrExt;
+                let script = delete_cmd(dir.as_os_str().as_bytes(), &[b"x"]);
+                let mut child = run_with(shell, &bin, &script);
+                let pid = pid_of(t.path());
+                drop(child.stdin.take());
+                assert_eq!(wait_within(&mut child, 60), Some(143), "{shell}");
+                assert!(unsafe { libc::kill(pid, 0) } != 0, "{shell}: it goes on");
+                assert!(dir.join("x").exists());
+            }
+        }
+
         #[test]
         fn a_missing_file_is_announced_and_followed_when_it_comes() {
             use std::io::BufRead;
@@ -2795,15 +2823,18 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         std::os::unix::fs::symlink(&homes, t.path().join("link")).unwrap();
         let delete = |home: &std::path::Path, cwd: &std::path::Path, names: &[&[u8]]| {
             let c = delete_cmd(cwd.as_os_str().as_bytes(), names);
-            std::process::Command::new("sh")
+            let mut child = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(std::ffi::OsStr::from_bytes(&c))
                 .env("HOME", home)
                 .current_dir(t.path())
+                .stdin(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .code()
+                .spawn()
+                .unwrap();
+            // (its stdin stays open: that is the connection)
+            let _open = child.stdin.take();
+            child.wait().unwrap().code()
         };
         let whole = || {
             assert_eq!(std::fs::read(home.join("docs/f")).unwrap(), b"kept");
@@ -2858,7 +2889,7 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert!(c.contains("case \"$h/\" in \"$t\"/*)"), "{c}");
         assert!(c.contains("exit 42"), "{c}");
         assert!(
-            c.ends_with("cd -- \"$c\" && rm -rf -- 'a b' '-r' 'x\ny'"),
+            c.contains("cd -- \"$c\" || exit 1\nexec 3<&0; ( exec rm -rf -- 'a b' '-r' 'x\ny' ) &"),
             "{c}"
         );
         let rm = c.find("rm -rf").unwrap();

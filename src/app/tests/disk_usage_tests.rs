@@ -600,13 +600,16 @@ fn f8_in_a_remote_pane_asks_the_permanent_delete_question_and_recounts_after() {
         other => panic!("a remote delete question: {:?}", other.is_some()),
     }
     let before = cmd.argvs.lock().unwrap().len();
-    let next = cmd.child();
+    let (delete, next) = (cmd.child(), cmd.child());
+    delete.end(Some(0));
     MS.with(|m| m.set(m.get() + 1000));
     press(&mut app, KeyCode::Enter);
     wait_idle(&mut app);
+    let delete = cmd.remote_cmds().remove(before);
+    assert!(delete.contains("rm -rf -- '-rf'"), "{delete}");
     // the pane counts again: its listing, then a new du
     let start = Instant::now();
-    while cmd.argvs.lock().unwrap().len() <= before {
+    while cmd.argvs.lock().unwrap().len() <= before + 1 {
         assert!(start.elapsed() < Duration::from_secs(30), "no new du");
         app.tick();
         std::thread::sleep(Duration::from_millis(2));

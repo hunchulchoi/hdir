@@ -151,15 +151,11 @@ fn names_in<'a>(line: &'a str, mut tell: impl FnMut(&'a str)) {
     }
 }
 
-/// How a line may tell of `path`: by its name, in full, or by a long name
-/// without its middle.
+/// How a line may tell of `path`: by its name, in full, or by the name as a
+/// failure has it.
 fn told_as(path: &Path) -> [Cow<'_, str>; 3] {
     let name = name_of(path).to_string_lossy();
-    let short = match name.len() {
-        // (a name is never wider than it has bytes)
-        0..=80 => name.clone(),
-        _ => crate::fs_ops::short_name(&name).into(),
-    };
+    let short = crate::fs_ops::short_name(&name).into();
     [name, crate::platform::shown(path).into(), short]
 }
 

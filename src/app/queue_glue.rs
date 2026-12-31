@@ -517,11 +517,10 @@ impl App {
             return;
         }
         let dir = cwd.clone();
-        // only the delete over SFTP has a way to stop part-way
-        let stop = session.is_sftp().then(|| Arc::new(AtomicBool::new(false)));
-        let flag = stop.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
         let ends = journal_glue::Ends::default();
-        self.journal_deleting(&session.name, &paths, &ends, stop.is_some());
+        self.journal_deleting(&session.name, &paths, &ends, session.is_sftp());
         self.task = Some(BgTask::spawn(
             BgKind::RemoteDelete {
                 panel,
@@ -530,13 +529,18 @@ impl App {
                 stop,
             },
             move || {
-                let flag = flag.unwrap_or_default();
                 BgResult::RemoteDelete(remote_ops::delete_telling(
                     &session, &dir, &names, &flag, &ends,
                 ))
             },
         ));
-        self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
+        self.status = Some(
+            crate::i18n::t(
+                "영구 삭제 중… (Esc 취소)",
+                "Deleting permanently… (Esc to cancel)",
+            )
+            .into(),
+        );
     }
 
     /// Put a confirmed job in the line; it starts now when nothing is ahead.

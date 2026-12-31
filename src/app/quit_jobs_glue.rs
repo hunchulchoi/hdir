@@ -729,8 +729,9 @@ impl App {
         loop {
             if Instant::now() >= half {
                 self.cut_finder();
+                self.stop_remote_delete();
             }
-            // a running delete cannot be stopped (but for the Finder, on a
+            // a running delete here cannot be stopped (but for the Finder, on a
             // Mac): it is waited for, within the same limit, and its end is
             // taken in
             if self.task_job.is_some() || self.remote_deleting() {
@@ -756,10 +757,9 @@ impl App {
         }
     }
 
-    /// Stop the delete over SFTP that is under way, when there is one.
+    /// Stop the delete on a server that is under way, when there is one.
     pub(super) fn stop_remote_delete(&self) -> bool {
-        let Some(BgKind::RemoteDelete { stop: Some(s), .. }) = self.task.as_ref().map(|t| &t.kind)
-        else {
+        let Some(BgKind::RemoteDelete { stop: s, .. }) = self.task.as_ref().map(|t| &t.kind) else {
             return false;
         };
         s.store(true, std::sync::atomic::Ordering::SeqCst);

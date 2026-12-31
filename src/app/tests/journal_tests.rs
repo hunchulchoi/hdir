@@ -1061,7 +1061,7 @@ fn journal_of_a_delete_whose_worker_died_all_may_be_partly_done() {
             panel: 0,
             cwd: "/srv".into(),
             paths,
-            stop: None,
+            stop: Default::default(),
         },
     });
     e.app.tick();
@@ -1111,6 +1111,23 @@ fn journal_the_job_stopped_at_an_item_with_a_long_name() {
         &["a", long, "c"],
         &report,
     );
+    let got = one(&mut e);
+    let whys: Vec<_> = got.items.iter().map(|i| i.reason.as_deref()).collect();
+    assert_eq!(whys, [None, Some(&*why), Some("시작하지 않음")]);
+}
+
+/// A failure shows a line break as `?`; the item is found all the same.
+#[cfg(unix)]
+#[test]
+fn journal_the_job_stopped_at_an_item_with_an_odd_name() {
+    let mut e = env();
+    let mut report = done(&[]);
+    let denied = std::io::Error::other("권한 없음");
+    let why = crate::fs_ops::failed_why(&denied, None, &e.src.path().join("a\nb"));
+    report.outcome = OpOutcome::Failed(why.clone());
+    report.done_sources = vec![e.src.path().join("a")];
+    let kind = crate::job::JobKind::Copy;
+    end_of(&mut e, kind, &["a", "a\nb", "c"], &report);
     let got = one(&mut e);
     let whys: Vec<_> = got.items.iter().map(|i| i.reason.as_deref()).collect();
     assert_eq!(whys, [None, Some(&*why), Some("시작하지 않음")]);
