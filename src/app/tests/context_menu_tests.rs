@@ -102,6 +102,126 @@ fn asked(app: &App) -> Vec<String> {
     paths.iter().map(name).collect()
 }
 
+/// The same with two logs beside `f.txt`, one of a hard name.
+fn with_logs() -> (TempDir, App) {
+    let (t, mut app) = two_folders();
+    for name in ["a.log", ROTATED] {
+        fs::write(t.path().join(name), "a line\n").unwrap();
+    }
+    app.panels[0].reload();
+    draw_app(&mut app, W, H);
+    (t, app)
+}
+
+const ROTATED: &str = "it's 한글 로그.log.1";
+const FOLLOW: &str = "로그 따라가기";
+const STOP: &str = "로그 따라가기 끝내기";
+
+fn follows(app: &App, name: &str) -> bool {
+    let path = app.panels[0].cwd.join(name);
+    (app.follow.as_ref()).is_some_and(|f| f.same_file(None, &path))
+}
+
+/// HDIR-566
+#[test]
+fn a_log_is_followed_from_its_menu() {
+    let (_t, mut app) = with_logs();
+    for (name, log) in [("f.txt", false), ("adir", false), ("..", false)]
+        .into_iter()
+        .chain([("a.log", true), (ROTATED, true)])
+    {
+        cursor_to(&mut app, name);
+        open(&mut app);
+        assert_eq!(has(&app, FOLLOW), log, "{name}");
+        assert!(!has(&app, STOP), "{name}");
+        press(&mut app, KeyCode::Esc);
+    }
+    for name in ["a.log", ROTATED] {
+        cursor_to(&mut app, name);
+        open(&mut app);
+        choose(&mut app, FOLLOW);
+        assert!(follows(&app, name), "{name}");
+        assert_eq!(app.status, None);
+    }
+    // the key of the followed one closes it, and the line says so
+    open(&mut app);
+    assert!(!has(&app, FOLLOW));
+    choose(&mut app, STOP);
+    assert!(app.follow.is_none());
+}
+
+/// It is for one file: with several selected it is not there, and the right
+/// button on another one leaves what is selected.
+#[test]
+fn a_log_is_followed_alone() {
+    let (_t, mut app) = with_logs();
+    select(&mut app, &["a.log", ROTATED]);
+    cursor_to(&mut app, "a.log");
+    open(&mut app);
+    assert!(!has(&app, FOLLOW), "{:?}", menu(&app));
+    press(&mut app, KeyCode::Esc);
+
+    app.panels[0].selected.clear();
+    select(&mut app, &["f.txt", ROTATED]);
+    draw_app(&mut app, W, H);
+    let row = row_of(&app, 0, "a.log");
+    right(&mut app, LEFT, row);
+    choose(&mut app, FOLLOW);
+    assert!(follows(&app, "a.log"));
+    assert_eq!(selected(&app, 0), 2);
+}
+
+/// On a narrow screen the log takes the whole of it, and the keys: the Enter
+/// that chose the line is not one for the log.
+#[test]
+fn a_log_followed_from_the_menu_of_a_narrow_screen() {
+    let (_t, mut app) = with_logs();
+    draw_app(&mut app, 50, H);
+    app.palette_settle = Duration::from_secs(3600);
+    cursor_to(&mut app, "a.log");
+    open(&mut app);
+    choose(&mut app, FOLLOW);
+    assert!(follows(&app, "a.log") && app.follow_takes_keys());
+    app.handle_key(key(KeyCode::Enter, KeyEventKind::Repeat));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.follow.as_ref().unwrap().full);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.follow.is_none() && app.running);
+}
+
+#[test]
+fn a_log_that_the_panel_cannot_follow_has_no_line_for_it() {
+    let offered = |app: &mut App| {
+        cursor_to(app, "a.log");
+        open(app);
+        let offered = has(app, FOLLOW);
+        press(app, KeyCode::Esc);
+        offered
+    };
+    let cmd = || crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+    let (_t, mut app) = with_logs();
+    app.panels[0].location = Location::Remote(crate::testutil::session(cmd()));
+    assert!(offered(&mut app), "a server with a shell");
+
+    let (_t, mut app) = with_logs();
+    let files = crate::sftp_fake::FakeFs::new("/srv", &[]);
+    let sftp = crate::testutil::sftp_session(cmd(), &files);
+    app.panels[0].location = Location::Remote(sftp);
+    assert!(!offered(&mut app), "a server for files only");
+
+    let (t, mut app) = with_logs();
+    let mut zip = zip::ZipWriter::new(fs::File::create(t.path().join("a.zip")).unwrap());
+    zip.start_file("a.log", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+    app.panels[0].reload();
+    cursor_to(&mut app, "a.zip");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    assert!(app.panels[0].location.is_archive());
+    assert!(!offered(&mut app), "in an archive");
+}
+
 #[test]
 fn the_bar_key_opens_it_in_every_preset_for_panel_and_trash() {
     for preset in ["mdir", "vim"] {
@@ -174,8 +294,8 @@ fn it_lists_what_can_be_done_with_the_entry_under_the_cursor() {
 #[test]
 fn it_is_in_english_too() {
     with_lang(Lang::En, || {
-        let (_t, mut app) = two_folders();
-        for name in ["f.txt", "adir", ".."] {
+        let (_t, mut app) = with_logs();
+        for name in ["f.txt", "adir", "..", "a.log"] {
             cursor_to(&mut app, name);
             open(&mut app);
             let (title, lines) = menu(&app);

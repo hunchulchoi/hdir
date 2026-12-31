@@ -127,8 +127,16 @@ impl App {
         };
         // listed only for what is all archive files
         let unpackable = !names.is_empty() && self.archives_among(side, names).is_ok();
+        // and this one only for what is a log by its name
+        let log = matches!(&of, Of::Row(name) if crate::logcolor::is_log_path(Path::new(name)));
         let acts = context_menu::lines(what, trash, |act| {
-            trash || (fits(act, &panel.location) && (act != Act::Run(Action::Unpack) || unpackable))
+            trash
+                || (fits(act, &panel.location)
+                    && match act {
+                        Act::Run(Action::Unpack) => unpackable,
+                        Act::Run(Action::FollowLog) => log,
+                        _ => true,
+                    })
         });
         let open = ContextMenu {
             side,
@@ -164,7 +172,14 @@ impl App {
                 Act::Run(action) => self.label_for(ctx, *action),
                 _ => None,
             };
-            crate::leader::with_keys(&name_of(*act, open.what, open.trash, archive), keys)
+            let name = match act {
+                // (the key is a switch: here it would close the log)
+                Act::Run(Action::FollowLog) if self.follows_this_file() => {
+                    crate::i18n::t("로그 따라가기 끝내기", "Stop following the log").into()
+                }
+                _ => name_of(*act, open.what, open.trash, archive),
+            };
+            crate::leader::with_keys(&name, keys)
         };
         let items = open.acts.iter().map(label).collect();
         let rules = open.acts.iter().map(Option::is_none).collect();
@@ -428,6 +443,12 @@ fn fits(act: Act, here: &Location) -> bool {
         Act::Reload => true,
         Act::Run(Action::ShowFolder) => here.is_list(),
         Act::Run(Action::LeaveServer) => here.is_remote(),
+        // (it reads a real file here, or runs `tail` on the server)
+        Act::Run(Action::FollowLog)
+            if here.is_archive() || here.session().is_some_and(|s| s.is_sftp()) =>
+        {
+            false
+        }
         // (refused there with a word of their own)
         Act::Run(Action::OpenTerminal) if here.is_list() || here.is_remote() => false,
         Act::Run(Action::Pack | Action::Unpack | Action::MultiRename) if here.is_remote() => false,

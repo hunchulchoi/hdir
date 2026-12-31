@@ -97,6 +97,15 @@ impl App {
         }
     }
 
+    /// Is the file under the cursor the one that is followed, so that the key
+    /// closes the pane?
+    pub(super) fn follows_this_file(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| {
+            let here = self.follow_target();
+            !f.can_reopen() && here.is_ok_and(|(s, path)| f.same_file(s.as_ref(), &path))
+        })
+    }
+
     fn close_follow(&mut self) {
         self.follow = None;
     }
