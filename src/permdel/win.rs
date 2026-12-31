@@ -69,10 +69,7 @@ pub(super) fn remove_folder(
         .open(path)
         .map_err(RemoveAt::Unopened)?;
     let info = by_handle(&top).map_err(RemoveAt::Unopened)?;
-    let id = FileId(
-        u64::from(info.dwVolumeSerialNumber),
-        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-    );
+    let id = id_in(&info);
     let tag = reparse_tag(&top, info.dwFileAttributes).map_err(RemoveAt::Unopened)?;
     if id != expect || !is_real_folder(info.dwFileAttributes, tag) {
         return Err(RemoveAt::Changed);
@@ -88,23 +85,57 @@ pub(super) fn remove_folder(
 }
 
 /// Remove the folder `hold` is open on and all in it, wherever it is by now:
-/// its path is not asked. `hold` may keep it in its place (no
-/// FILE_SHARE_DELETE), so it is opened once more, by itself, and let go;
-/// `let_go` is called then.
-pub(super) fn remove_held(hold: File, let_go: &dyn Fn()) -> io::Result<()> {
+/// what is at `path` is not asked. `hold` may keep it in its place (no
+/// FILE_SHARE_DELETE; a file server finds what is in it by the path): it is
+/// let go only when the folder is empty, and `let_go` is called then.
+///
+/// A handle that is of no use any longer (the connection to the server was
+/// lost) leaves only the path: what is there goes if it still is `id`.
+pub(super) fn remove_held(
+    hold: File,
+    path: &Path,
+    id: Option<FileId>,
+    let_go: &dyn Fn(),
+) -> io::Result<()> {
+    let (never, mut quiet) = (|| false, |_| {});
+    let mut watch = Watch::new(&never, &mut quiet);
     let access = SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
-    let top = open_relative(&hold, &[], access, FILE_SYNCHRONOUS_IO_NONALERT)?;
-    drop(hold);
-    let_go();
-    let Some(top) = top else {
-        return Ok(()); // gone, or about to be
+    let top = match open_relative(&hold, &[], access, FILE_SYNCHRONOUS_IO_NONALERT) {
+        Ok(Some(top)) => top,
+        Ok(None) => return walk::folder_gone(state(&hold)),
+        Err(e) => {
+            drop(hold);
+            return match id.map(|id| remove_folder(path, id, &mut watch)) {
+                Some(Ok(())) => Ok(()),
+                _ => Err(e),
+            };
+        }
     };
-    match empty(top, 1, &mut Watch::new(&|| false, &mut |_| {})) {
+    let mut hold = Some(hold);
+    let emptied = empty_then(top, 1, &mut watch, &mut || {
+        hold = None;
+        let_go();
+    });
+    match emptied {
         Ok(()) => Ok(()),
         Err(RemoveAt::Unopened(e) | RemoveAt::Io(e)) => Err(e),
         // (neither can be: nothing is compared, nobody cancels)
         Err(RemoveAt::Changed | RemoveAt::Cancelled) => Err(io::ErrorKind::Other.into()),
     }
+}
+
+/// What tells the folder `f` is open on from others; `None` where the file
+/// system has nothing of the kind.
+pub(super) fn id_of(f: &File) -> Option<FileId> {
+    let id = id_in(&by_handle(f).ok()?);
+    (id.1 != 0).then_some(id)
+}
+
+fn id_in(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
+    FileId(
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    )
 }
 
 /// A folder of its own: not a link, junction or mount point. One with another
@@ -177,6 +208,16 @@ impl Frame {
 
 /// Empty the folder `top` and remove it. A stack of handles, not recursion.
 fn empty(top: File, threads: usize, watch: &mut Watch<'_>) -> Result<(), RemoveAt> {
+    empty_then(top, threads, watch, &mut || {})
+}
+
+/// The same; `emptied` is called when there is only `top` itself left to go.
+fn empty_then(
+    top: File,
+    threads: usize,
+    watch: &mut Watch<'_>,
+    emptied: &mut dyn FnMut(),
+) -> Result<(), RemoveAt> {
     let old = watch.old_disposition;
     let mut buffer = vec![0u64; BUFFER];
     let mut stack = vec![Frame::new(top)];
@@ -224,6 +265,12 @@ fn empty(top: File, threads: usize, watch: &mut Watch<'_>) -> Result<(), RemoveA
             }
             continue;
         }
+        if stack.len() == 1 {
+            emptied();
+        }
+        let Some(frame) = stack.last_mut() else {
+            break;
+        };
         // all listed and gone: the folder itself, by the empty name. Files may
         // take a moment to leave it.
         let removed =

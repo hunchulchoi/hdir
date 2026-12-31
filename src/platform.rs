@@ -2886,6 +2886,7 @@ mod private_win {
         path: PathBuf,
         private: bool,
         hold: Option<fs::File>,
+        id: Option<crate::permdel::FileId>,
     }
 
     impl PrivateDir {
@@ -2986,6 +2987,7 @@ mod private_win {
             Ok(Self {
                 path,
                 private,
+                id: crate::permdel::id_of(&hold),
                 hold: Some(hold),
             })
         }
@@ -3006,7 +3008,7 @@ mod private_win {
             let Some(hold) = self.hold.take() else {
                 return Ok(()); // it is to stay
             };
-            crate::permdel::remove_held(hold, &|| {
+            crate::permdel::remove_held(hold, &long_path(&self.path), self.id, &|| {
                 #[cfg(test)]
                 LET_GO.with_borrow(|then| {
                     if let Some(then) = then {
@@ -3018,6 +3020,11 @@ mod private_win {
 
         pub fn close(mut self) -> io::Result<()> {
             self.remove()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_hold(&mut self, hold: fs::File) {
+            self.hold = Some(hold);
         }
 
         /// Not removed, but held in its place as long as the file lives.
@@ -3373,7 +3380,10 @@ mod dacl_name_tests {
             assert!(o.status.success(), "{o:?}");
             let away = t.path().join("away");
             let to = away.clone();
+            let left = std::rc::Rc::new(std::cell::Cell::new(None));
+            let seen = left.clone();
             LET_GO.set(Some(Box::new(move |old| {
+                seen.set(Some(fs::read_dir(old).unwrap().count()));
                 fs::rename(old, &to).unwrap();
                 fs::rename(&other, old).unwrap();
             })));
@@ -3383,7 +3393,35 @@ mod dacl_name_tests {
             assert_eq!(fs::read(path.join("mine")).unwrap(), b"x", "{private}");
             assert_eq!(fs::read(outside.join("mine")).unwrap(), b"x");
             assert!(!away.exists(), "the folder itself is gone");
+            assert_eq!(left.get(), Some(0), "held until it was empty");
         }
+    }
+
+    /// The connection to a file server was lost and is there again: the handle
+    /// is of no use, but the folder still goes, and only that one.
+    #[test]
+    fn a_folder_whose_handle_is_dead_goes_if_it_is_still_the_one() {
+        let dead = || {
+            let thread = std::thread::spawn(|| ());
+            fs::File::from(std::os::windows::io::OwnedHandle::from(thread))
+        };
+        let t = tempfile::tempdir().unwrap();
+        let mut made = PrivateDir::create_in("s-", t.path()).unwrap();
+        let path = made.path().to_path_buf();
+        fs::write(path.join("part"), "x").unwrap();
+        made.set_hold(dead());
+        made.close().unwrap();
+        assert!(!path.exists());
+
+        let mut made = PrivateDir::create_in("s-", t.path()).unwrap();
+        let path = made.path().to_path_buf();
+        made.set_hold(dead());
+        fs::rename(&path, t.path().join("away")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("mine"), "x").unwrap();
+        assert!(made.close().is_err(), "told");
+        assert!(path.join("mine").exists());
+        assert!(t.path().join("away").exists());
     }
 
     /// In a folder with a long path; and not in one that is not there.

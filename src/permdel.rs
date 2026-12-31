@@ -89,11 +89,23 @@ mod walk;
 #[cfg(windows)]
 mod win;
 
-/// Remove the folder that `hold` is open on, not what is at its path by then.
-/// `let_go` is called when it is held in its place no longer.
+/// Remove the folder that `hold` is open on, not what is at its `path` by then
+/// (unless `hold` is of no use any longer and that still is `id`). `let_go` is
+/// called when it is empty and held in its place no longer.
 #[cfg(windows)]
-pub(crate) fn remove_held(hold: fs::File, let_go: &dyn Fn()) -> io::Result<()> {
-    win::remove_held(hold, let_go)
+pub(crate) fn remove_held(
+    hold: fs::File,
+    path: &Path,
+    id: Option<FileId>,
+    let_go: &dyn Fn(),
+) -> io::Result<()> {
+    win::remove_held(hold, path, id, let_go)
+}
+
+/// What tells the folder `f` is open on from others, if anything does.
+#[cfg(windows)]
+pub(crate) fn id_of(f: &fs::File) -> Option<FileId> {
+    win::id_of(f)
 }
 use walk::Watch;
 
