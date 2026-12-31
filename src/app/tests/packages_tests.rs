@@ -599,6 +599,29 @@ fn packages_y_is_the_only_letter_that_chooses_yes() {
 }
 
 #[test]
+fn packages_f8_and_delete_ask_as_d_does() {
+    let keys: [&[KeyCode]; 5] = [
+        &[KeyCode::Char('d')],
+        &[KeyCode::F(8)],
+        &[KeyCode::Delete],
+        &[KeyCode::Char('\\'), KeyCode::Char('d')],
+        &[KeyCode::Char('\\'), KeyCode::Char('8')],
+    ];
+    for way in keys {
+        let (_f, shell, _t, mut app) = changing();
+        for key in way {
+            press(&mut app, *key);
+        }
+        wait_for(&mut app, "the question", asking);
+        // Cancel comes first
+        later();
+        press(&mut app, KeyCode::Enter);
+        assert!(!asking(&app) && !app.has_pending_run(), "{way:?}");
+        assert!(shell.log().is_empty(), "{way:?}");
+    }
+}
+
+#[test]
 fn packages_the_question_waits_for_the_filter_to_be_closed() {
     let (fake, shell, _t, mut app) = changing();
     fake.hold.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2608,6 +2631,8 @@ fn why_check(app: &App, state: &str, want: [Option<&str>; 12]) {
     for (c, want) in WHY_LETTERS.iter().zip(want) {
         assert_eq!(why(app, *c).as_deref(), want, "{state}: {c}");
     }
+    let f8 = app.why_not_cmd(Context::Packages, crate::leader::Cmd::Key(8));
+    assert_eq!(f8.as_deref(), want[2], "{state}: F8 is `d`");
     assert_eq!(why_details(app).as_deref(), want[11], "{state}: details");
 }
 

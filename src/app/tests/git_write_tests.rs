@@ -1841,7 +1841,7 @@ fn changes_are_stashed_taken_out_and_dropped() {
     git(d, &["stash", "push", "-q", "-m", "old"]);
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
-    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+    for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
         stand_on(&mut app, "old");
         press(&mut app, key);
         shows(&mut app, 80, 24, "버릴까요");
@@ -2011,7 +2011,7 @@ fn d_asks_and_puts_the_change_in_the_trash() {
     assert!(app.hangul_notice.is_some() && !app.git_write.running());
     app.hangul_notice = None;
     super::git_pane::later(&mut app);
-    for key in [KeyCode::Char('d'), KeyCode::F(8)] {
+    for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
         press(&mut app, key);
         done(&mut app);
         for (w, h) in [(40, 24), (80, 24), (120, 24), (40, 14)] {

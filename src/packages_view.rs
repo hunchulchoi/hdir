@@ -1249,6 +1249,7 @@ impl PackagesPane {
     /// Why a command of the leader menu does nothing now.
     pub fn why_not(&self, cmd: Cmd) -> Option<String> {
         match cmd {
+            Cmd::Key(8) => self.why_no_request(Verb::Remove),
             Cmd::Letter(c) => match c {
                 'u' => self.why_no_request(Verb::Upgrade),
                 'U' => self.why_no_request(Verb::UpgradeAll),
@@ -1563,7 +1564,9 @@ impl PackagesPane {
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('u') => self.request(Verb::Upgrade),
             KeyCode::Char('U') => self.request(Verb::UpgradeAll),
-            KeyCode::Char('d') => self.request(Verb::Remove),
+            KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete => {
+                self.request(Verb::Remove);
+            }
             KeyCode::Char('R') => self.request(Verb::Refresh),
             KeyCode::Char('m') => self.next_manager(),
             KeyCode::Char('a') => self.toggle_all(),

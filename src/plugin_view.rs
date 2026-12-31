@@ -427,6 +427,7 @@ impl PluginPane {
             return Outcome::Notice(why);
         }
         match cmd {
+            Cmd::Key(8) => self.remove_row(),
             Cmd::Letter('a') => {
                 if let Some(table) = self.open.as_mut() {
                     table.list_actions();
@@ -441,6 +442,10 @@ impl PluginPane {
 
     /// Why an entry of the leader menu does nothing now.
     pub fn why_not(&self, cmd: Cmd) -> Option<String> {
+        let cmd = match cmd {
+            Cmd::Key(8) => Cmd::Letter('d'),
+            cmd => cmd,
+        };
         let Cmd::Letter(c @ ('a' | '/' | '<' | '>' | '=' | 'y' | 'o' | 'i' | 'u' | 'd')) = cmd
         else {
             return None;
@@ -499,7 +504,9 @@ impl PluginPane {
             // (in a table these are the plugin's own keys)
             KeyCode::Char('i') if self.open.is_none() => return Some(self.install_row()),
             KeyCode::Char('u') if self.open.is_none() => return Some(self.update_row()),
-            KeyCode::Char('d') if self.open.is_none() => return Some(self.remove_row()),
+            KeyCode::Char('d') | KeyCode::F(8) | KeyCode::Delete if self.open.is_none() => {
+                return Some(self.remove_row());
+            }
             KeyCode::Char(c @ ('/' | '<' | '>' | '=')) => {
                 // the list of plugins has nothing to sort
                 self.open.as_mut()?.command(c);

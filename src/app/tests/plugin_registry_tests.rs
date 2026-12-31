@@ -604,12 +604,16 @@ fn d_is_refused_while_the_registry_is_at_work() {
     press(&mut s.app, KeyCode::Char('r'));
     let web = s.web.clone();
     tick_until(&mut s.app, "the fetch", |_| web.waiting() == 1);
-    press(&mut s.app, KeyCode::Char('d'));
-    assert_eq!(
-        s.app.status.as_deref(),
-        Some("플러그인 저장소 작업이 진행 중")
-    );
-    assert!(s.app.dialog.is_none() && script(&s).is_file());
+    for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
+        s.app.status = None;
+        press(&mut s.app, key);
+        assert_eq!(
+            s.app.status.as_deref(),
+            Some("플러그인 저장소 작업이 진행 중"),
+            "{key}"
+        );
+        assert!(s.app.dialog.is_none() && script(&s).is_file());
+    }
     s.web.release();
     settle(&mut s.app);
 }
