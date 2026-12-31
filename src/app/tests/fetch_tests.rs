@@ -25,6 +25,7 @@ fn modified_f_txt(_d: &Path, _n: &[OsString]) -> Fetched<Badge> {
         complete: true,
         active: true,
         label: Some("main".into()),
+        pieces: Vec::new(),
         note: None,
     }
 }
@@ -93,6 +94,7 @@ fn only_the_visible_names_are_requested_and_scrolling_asks_for_the_new_ones() {
         complete: false,
         active: true,
         label: None,
+        pieces: Vec::new(),
         note: None,
     });
     app.set_badge_provider(Some(p));
@@ -150,6 +152,7 @@ fn an_answer_for_the_folder_left_behind_is_dropped() {
             complete: true,
             active: true,
             label: None,
+            pieces: Vec::new(),
             note: None,
         }
     });
@@ -325,4 +328,43 @@ fn scrolling_after_a_complete_answer_asks_nothing() {
     }
     tick_some(&mut app);
     assert_eq!(names_for(&calls, &a).len(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_repository_puts_its_counts_and_upstream_in_the_title() {
+    use crate::gitstat::testgit;
+    if !testgit::git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, bare) = (tmp.path().join("repo"), tmp.path().join("up.git"));
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&bare).unwrap();
+    testgit::git(&bare, &["init", "-q", "--bare"]);
+    let git = |args: &[&str]| testgit::git(&a, args);
+    let commit = |name: &str| {
+        fs::write(a.join(name), "1").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", name]);
+    };
+    git(&["init", "-q", "-b", "main"]);
+    commit("first");
+    commit("tracked.txt");
+    git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&["push", "-q", "-u", "origin", "main"]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    commit("second");
+    commit("third");
+    fs::write(a.join("staged file.txt"), "x").unwrap();
+    git(&["add", "staged file.txt"]);
+    fs::write(a.join("second"), "2").unwrap();
+    fs::write(a.join("새 파일"), "x").unwrap();
+    let mut app = App::new(a, tmp.path().join("up.git"));
+    app.set_badge_provider(Some(testgit::provider()));
+    tick_until(&mut app, |x| x.panels[0].marks.active());
+    assert_eq!(
+        app.panels[0].marks.pieces(),
+        ["main", "⇡2", "⇣1", "+1", "!1", "?1"]
+    );
 }

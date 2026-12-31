@@ -16,7 +16,7 @@ use crate::app::App;
 /// font. A name on the screen is replaced too (`a·b` is shown as `a|b`), so
 /// the plain one is, where one reads well, a character that no file name of
 /// Windows can have.
-pub const PLAIN: [(char, char); 59] = [
+pub const PLAIN: [(char, char); 61] = [
     ('·', '|'),
     ('…', '>'),
     ('⋯', '>'),
@@ -24,6 +24,9 @@ pub const PLAIN: [(char, char); 59] = [
     ('←', '<'),
     ('↑', '^'),
     ('↓', 'v'),
+    // ahead of and behind the upstream, in a panel's title
+    ('⇡', '^'),
+    ('⇣', 'v'),
     ('⇧', 'S'),
     ('⇄', ':'),
     ('↔', ':'),
@@ -228,6 +231,12 @@ mod tests {
         assert!(wide_by(|_| Some(1)).is_empty());
         let wide = wide_by(|c| Some(if "·→".contains(c) { 2 } else { 1 }));
         assert_eq!(wide, [('·', '|'), ('→', '>')]);
+    }
+
+    #[test]
+    fn the_arrows_of_the_git_title_have_plain_ones() {
+        let wide = wide_by(|c| Some(if "⇡⇣".contains(c) { 2 } else { 1 }));
+        assert_eq!(wide, [('⇡', '^'), ('⇣', 'v')]);
     }
 
     #[test]
