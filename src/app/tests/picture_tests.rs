@@ -390,15 +390,16 @@ fn a_window_over_the_picture_takes_it_away_and_closing_brings_it_back() {
     assert_eq!(app.picture_shown(), Some(&shown));
 }
 
-/// (the file's menu opens beside the cursor, in the other panel)
+/// (the file's menu opens beside the cursor; it is as wide as the reason why
+/// nothing is copied beside a quick view, so the screen is a wide one)
 #[test]
 fn a_menu_beside_the_picture_leaves_it() {
     let (_t, _cfg, mut app) = pixel_app();
     quick_view(&mut app, "big.png");
-    draw_app(&mut app, 100, 30);
+    draw_app(&mut app, 160, 30);
     let shown = app.picture_shown().expect("shown").clone();
     press(&mut app, KeyCode::Char('|'));
-    let drawn = draw_app(&mut app, 100, 30).join("\n");
+    let drawn = draw_app(&mut app, 160, 30).join("\n");
     assert!(app.menu.is_some(), "{drawn}");
     assert_eq!(app.picture_shown(), Some(&shown), "{drawn}");
 }
