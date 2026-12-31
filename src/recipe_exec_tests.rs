@@ -115,10 +115,12 @@ mod commands {
             let (went, mut lines) = go(t.path(), &run(place, command, LONG));
             assert_eq!(went, Went::Done, "{lines:?}");
             let pwd = t.path().canonicalize().unwrap().join(dir);
-            assert_eq!(lines.remove(0), pwd.to_string_lossy());
-            // (the two outputs of a command here are two pipes)
-            lines.sort();
-            assert_eq!(lines, ["", "a 'b' $(touch hacked)", "err"], "{place:?}");
+            // (the two outputs of a command here are two pipes: "err" may be
+            // read before the rest)
+            let err = lines.iter().position(|l| l == "err").expect("err");
+            lines.remove(err);
+            let pwd = pwd.to_string_lossy();
+            assert_eq!(lines, [&pwd, "a 'b' $(touch hacked)", ""], "{place:?}");
             assert_eq!(std::fs::read_dir(t.path().join(dir)).unwrap().count(), 0);
         }
     }
