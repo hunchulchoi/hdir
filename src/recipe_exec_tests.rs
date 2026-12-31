@@ -31,6 +31,18 @@ fn the_last_lines_are_kept_without_what_moves_the_cursor() {
     }
 }
 
+#[test]
+fn the_shell_here_stops_at_a_failure_and_knows_the_names() {
+    let env = [("HDIR_DATE".to_string(), OsString::from("a'b"))];
+    let argv = |shell: &str| local_argv(OsStr::new(shell), "x \"$HDIR_DATE\"", &env);
+    assert_eq!(argv("/bin/sh"), ["/bin/sh", "-ec", "x \"$HDIR_DATE\""]);
+    // never the value itself
+    let command = "$HDIR_DATE=$env:HDIR_DATE;x \"$HDIR_DATE\"";
+    for shell in ["pwsh", "powershell.exe"] {
+        assert_eq!(argv(shell), [shell, "-NoProfile", "-Command", command]);
+    }
+}
+
 /// The real `sh`, in folders of the test's own; the server is this computer.
 #[cfg(unix)]
 mod commands {
@@ -79,7 +91,20 @@ mod commands {
         }
     }
 
+    fn code(code: i32) -> String {
+        crate::tr!("종료 코드 {code}", "exit code {code}")
+    }
+
     const BOTH: [Place; 2] = [Place::Local, Place::Remote];
+
+    #[test]
+    fn a_command_that_fails_is_not_followed_by_the_next_line() {
+        let t = tempfile::tempdir().unwrap();
+        for place in BOTH {
+            let (went, lines) = go(t.path(), &run(place, "echo a\n(exit 5)\necho b", LONG));
+            assert_eq!((why(went), lines), (code(5), vec!["a".into()]), "{place:?}");
+        }
+    }
 
     #[test]
     fn a_command_runs_in_its_folder_with_its_variables_and_nothing_to_read() {
@@ -102,7 +127,7 @@ mod commands {
         let t = tempfile::tempdir().unwrap();
         for place in BOTH {
             let (went, lines) = go(t.path(), &run(place, "echo a; printf b; exit 7", LONG));
-            assert!(why(went).contains('7'));
+            assert_eq!(why(went), code(7));
             assert_eq!(lines, ["a", "b"], "{place:?}");
             // what it wrote is not repeated: it is on the screen, and the
             // reason goes into the record of failures
@@ -130,7 +155,8 @@ mod commands {
         }
     }
 
-    const BEAT: &str = "(while :; do echo x >> beat; sleep 0.05; done) & sleep 600";
+    const BEAT: &str =
+        "(i=0; while [ $i -lt 1200 ]; do i=$((i+1)); echo x >> beat; sleep 0.05; done) & sleep 60";
 
     #[test]
     fn a_command_that_takes_too_long_is_ended_with_what_it_started() {
@@ -138,7 +164,7 @@ mod commands {
         for (place, dir) in [(Place::Local, "here"), (Place::Remote, "server")] {
             let start = Instant::now();
             let (went, _) = go(t.path(), &run(place, BEAT, Duration::from_secs(2)));
-            assert!(why(went).contains('2'), "{place:?}");
+            assert!(why(went).contains("2s"), "{place:?}");
             assert!(start.elapsed() < Duration::from_secs(30));
             assert_ended(&t.path().join(dir).join("beat"));
         }
@@ -171,7 +197,7 @@ mod commands {
     fn what_a_command_leaves_running_does_not_hold_the_step() {
         let t = tempfile::tempdir().unwrap();
         for (place, dir) in [(Place::Local, "here"), (Place::Remote, "server")] {
-            let command = "(while [ ! -e stop ]; do sleep 0.05; done; echo x > gone) & echo up";
+            let command = "(i=0; while [ ! -e stop ] && [ $i -lt 1200 ]; do i=$((i+1)); sleep 0.05; done; echo x > gone) & echo up";
             let start = Instant::now();
             let (went, lines) = go(t.path(), &run(place, command, LONG));
             assert_eq!((went, lines), (Went::Done, vec!["up".into()]), "{place:?}");
@@ -231,7 +257,7 @@ mod commands {
             let start = Instant::now();
             let what = check(command, Duration::from_secs(1), Duration::from_millis(100));
             let why = why(go(t.path(), &what).0);
-            assert!(why.contains('1'), "{command}: {why}");
+            assert!(why.contains("1s"), "{command}: {why}");
             assert!(start.elapsed() < Duration::from_secs(15), "{command}");
         }
         // no try that could not end in time any more
@@ -241,7 +267,7 @@ mod commands {
             Duration::from_millis(300),
             Duration::from_secs(60),
         );
-        assert!(why(go(t.path(), &what).0).contains('4'));
+        assert!(why(go(t.path(), &what).0).contains(&code(4)));
         assert!(start.elapsed() < Duration::from_secs(15));
     }
 
@@ -343,6 +369,10 @@ mod windows {
             "{went:?}"
         );
         assert_eq!(lines, ["same", "here.txt"]);
+        // as in the other shells, and as the document has it
+        let (went, lines) = go(t.path(), "\"<$HDIR_VERSION>\"", &AtomicBool::new(false));
+        assert_eq!(went, Went::Done);
+        assert!(lines[0].starts_with("<a 'b' $(1+1); "), "{lines:?}");
         let (went, lines) = go(t.path(), "'ok'", &AtomicBool::new(false));
         assert_eq!((went, lines), (Went::Done, vec!["ok".into()]));
     }
@@ -361,7 +391,7 @@ mod windows {
             c.store(true, Ordering::Relaxed);
         });
         // the inner one is a program of its own
-        let command = "powershell -NoProfile -Command 'while ($true) { [IO.File]::AppendAllText(\"$pwd\\beat\", \"x\"); Start-Sleep -Milliseconds 50 }'";
+        let command = "powershell -NoProfile -Command 'foreach ($i in 1..1200) { Add-Content beat x; Start-Sleep -Milliseconds 50 }'";
         let (went, lines) = go(t.path(), command, &cancel);
         later.join().unwrap();
         assert!(beat.exists(), "it never ran: {lines:?}");

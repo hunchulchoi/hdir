@@ -120,7 +120,19 @@ fn a_service_with_a_value_is_looked_at_as_a_whole() {
     let unit = Template(vec![text("app@"), version()]);
     assert_eq!(values().unit(&unit).unwrap(), "app@1.2.service");
     for no in ["a b", "x;y", "$(x)", "a/b"] {
-        never(saying(no).unit(&unit));
+        let why = never(saying(no).unit(&unit));
+        assert!(!why.contains(no), "a value in a reason: {why}");
+    }
+}
+
+/// A place on another drive, or a part of a name.
+#[test]
+fn a_value_with_a_colon_is_no_way_to_another_drive() {
+    let found = saying("D:x").pattern(&Template(vec![version()]));
+    if cfg!(windows) {
+        assert!(never(found).contains("version"));
+    } else {
+        assert!(found.is_ok());
     }
 }
 
@@ -369,6 +381,14 @@ mod script {
             ("cat; echo end", "end\n", 0),
             ("echo one\n# a note\necho two\n", "one\ntwo\n", 0),
             ("no-such-program-here 2>/dev/null", "", 127),
+            // what comes after a failure is not done
+            ("false\necho on", "", 1),
+            ("echo a; (exit 4); echo b", "a\n", 4),
+            (
+                "false || echo no; if false; then :; fi; echo end",
+                "no\nend\n",
+                0,
+            ),
             // no end of line: the last line is still the mark's alone
             ("printf x", "x\n", 0),
         ] {
@@ -386,7 +406,8 @@ mod script {
     fn it_ends_with_all_it_started_when_the_connection_does() {
         let t = tempfile::tempdir().unwrap();
         // the child of a child writes on as long as it lives
-        let command = "(while :; do echo x >> beat; sleep 0.05; done) & wait";
+        let command =
+            "(i=0; while [ $i -lt 1200 ]; do i=$((i+1)); echo x >> beat; sleep 0.05; done) & wait";
         let mut c = start(t.path(), command, &values());
         let beat = t.path().join("beat");
         let size = || fs::metadata(&beat).map_or(0, |m| m.len());
@@ -404,11 +425,38 @@ mod script {
         assert_eq!(size(), then, "it still runs");
     }
 
+    /// The shell of the command is gone at the first signal, and what does not
+    /// listen to it is still there.
+    #[test]
+    fn a_child_that_ignores_the_first_signal_is_ended_too() {
+        let t = tempfile::tempdir().unwrap();
+        let deaf = "trap '' TERM; i=0; while [ $i -lt 600 ]; do i=$((i+1)); echo x >> beat; sleep 0.05; done";
+        let mut c = start(t.path(), &format!("({deaf}) & wait"), &values());
+        let beat = t.path().join("beat");
+        let size = || fs::metadata(&beat).map_or(0, |m| m.len());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while size() < 4 {
+            assert!(std::time::Instant::now() < until, "did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(c.stdin.take());
+        c.wait().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let then = size();
+            std::thread::sleep(Duration::from_millis(500));
+            if size() == then {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "it still runs");
+        }
+    }
+
     /// A server started by the step: it stays, and the step is over.
     #[test]
     fn what_it_leaves_running_on_purpose_stays_and_does_not_hold_the_step() {
         let t = tempfile::tempdir().unwrap();
-        let command = "(while [ ! -e stop ]; do echo x >> beat; sleep 0.05; done) & echo started";
+        let command = "(i=0; while [ ! -e stop ] && [ $i -lt 1200 ]; do i=$((i+1)); echo x >> beat; sleep 0.05; done) & echo started";
         let mut c = start(t.path(), command, &values());
         let mut stdin = c.stdin.take().unwrap();
         let mut out = Vec::new();

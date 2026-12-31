@@ -2,6 +2,7 @@
 //! in where no shell reads them, the files a `copy` finds, and the commands as
 //! they are run. Nothing here changes anything.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,11 +151,13 @@ impl Values {
         if crate::services::valid_unit(&unit) {
             Ok(unit)
         } else {
-            let unit = crate::compare_view::sanitize(&unit);
-            Err(No::Never(crate::tr!(
-                "서비스 이름이 아님: {unit}",
-                "not the name of a service: {unit}"
-            )))
+            // (without it: a value may be in it, and this goes into the
+            // record of failures)
+            let why = t(
+                "값을 넣은 이름이 서비스 이름이 아님",
+                "with its values this is not the name of a service",
+            );
+            Err(No::Never(why.into()))
         }
     }
 
@@ -180,7 +183,16 @@ impl Values {
                     }
                 }
                 Part::Var(v) => {
-                    for c in self.in_a_name(v)?.to_string_lossy().chars() {
+                    let value = self.in_a_name(v)?.to_string_lossy();
+                    // (`D:x` is a place on another drive)
+                    if cfg!(windows) && value.contains(':') {
+                        let name = name_of(v);
+                        return Err(No::Never(crate::tr!(
+                            "{{{name}}}의 값에 : 는 쓸 수 없음",
+                            "the value of {{{name}}} cannot have a :"
+                        )));
+                    }
+                    for c in value.chars() {
                         last(&mut parts, Tok::Is(c));
                     }
                 }
@@ -282,7 +294,7 @@ fn fits(part: &[Tok], name: &[char]) -> bool {
 }
 
 /// A file that a `copy` found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Found {
     pub path: PathBuf,
     pub len: u64,
@@ -407,8 +419,9 @@ impl Look {
 
 /// Whether `now` is what was shown before the run; else what differs.
 pub fn same(shown_then: &[Found], now: &[Found]) -> Result<(), String> {
-    let changed = (shown_then.iter().filter(|f| !now.contains(f)))
-        .chain(now.iter().filter(|f| !shown_then.contains(f)))
+    let [then_all, now_all] = [shown_then, now].map(|all| all.iter().collect::<HashSet<_>>());
+    let changed = (shown_then.iter().filter(|f| !now_all.contains(f)))
+        .chain(now.iter().filter(|f| !then_all.contains(f)))
         .next();
     match changed {
         None => Ok(()),
@@ -432,6 +445,9 @@ pub fn same(shown_then: &[Found], now: &[Found]) -> Result<(), String> {
 /// `dash` has only on a terminal. (Off again at once: with it the shell writes
 /// each job that ends, values and all. What it says itself goes nowhere: the
 /// `bash` of macOS complains now and then of a group that is there already.)
+///
+/// What ends the group goes on when the command is gone, and then takes no
+/// signal itself: a child that did not listen to the first one is still there.
 pub fn remote_script(command: &str, env: &[(String, OsString)], mark: &str) -> Vec<u8> {
     let quoted = |b: &[u8]| crate::remote::sh_quote(b);
     let mut s = b"exec 3<&0 4>&1 2>/dev/null; \
@@ -444,7 +460,8 @@ if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; set -m; fi; \
         s.push(b'=');
         s.extend_from_slice(&quoted(value.as_encoded_bytes()));
     }
-    s.extend_from_slice(b" sh -c ");
+    // (`-e`: what comes after a failure is not done)
+    s.extend_from_slice(b" sh -ec ");
     s.extend_from_slice(&quoted(command.as_bytes()));
     // (`dash` knows `--` only after `-s`, others only the short form)
     let group =
@@ -452,7 +469,7 @@ if command -v setsid >/dev/null 2>&1; then s=setsid; else s=; set -m; fi; \
     s.extend_from_slice(
         format!(
             " ) </dev/null >&4 2>&4 3<&- 4>&- & p=$!; exec 4>&-; set +m; \
-{{ while read -r x <&3; do :; done; {}; sleep 2; {}; }} >/dev/null 2>&1 & c=$!; \
+{{ while read -r x <&3; do :; done; trap '' TERM; {}; sleep 2; {}; }} >/dev/null 2>&1 & c=$!; \
 wait $p; r=$?; kill $c 2>/dev/null; printf '\\n%s %s\\n' ",
             group("TERM"),
             group("KILL"),

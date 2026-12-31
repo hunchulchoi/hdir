@@ -146,6 +146,8 @@ impl Var {
 /// What `text` has; `folder` is where the file is (the `base` of a recipe
 /// that names none), `home` what `~` stands for.
 pub fn parse(text: &str, folder: &Path, home: Option<&Path>) -> Result<Vec<Entry>, Problem> {
+    // (a file written on Windows: `\r` would be a letter of a command)
+    let text = &*text.replace("\r\n", "\n");
     let read = Reading { text, folder, home };
     let doc = Document::parse(text).map_err(|e| Problem {
         line: e.span().map_or(0, |s| read.line(s.start)),

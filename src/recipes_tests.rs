@@ -47,10 +47,32 @@ fn text(s: &str) -> Template {
 
 const SECS: fn(u64) -> Duration = Duration::from_secs;
 
+/// Written with Notepad: a `\r` at the end of a line would be a part of the
+/// command, and of the last name in it.
+#[test]
+fn the_line_ends_of_windows_are_no_part_of_a_command() {
+    let text = "[[recipes]]\nname = \"a\"\nserver = \"s\"\n[[recipes.steps]]\nrun = \"\"\"\none\ntwo\"\"\"\nwhere = \"remote\"\ntimeout = \"5s\"\n[[recipes.steps]]\nrun = '''\nthree\nfour\n'''\nwhere = \"local\"\ntimeout = \"5s\"\n";
+    let commands = |text: &str| -> Vec<String> {
+        let r = entries(text).remove(0).recipe.unwrap();
+        let command = |s: &Step| match s {
+            Step::Run { command, .. } => command.clone(),
+            other => panic!("{other:?}"),
+        };
+        r.steps.iter().map(command).collect()
+    };
+    assert_eq!(commands(text), ["one\ntwo", "three\nfour\n"]);
+    assert_eq!(commands(&text.replace('\n', "\r\n")), commands(text));
+    // and the line of a mistake is the same
+    let line = |text: &str| entries(text).remove(0).recipe.unwrap_err().line;
+    let wrong = text.replace("local", "there");
+    assert_eq!(line(&wrong.replace('\n', "\r\n")), line(&wrong));
+}
+
 /// The example of docs/recipes.md is one that works.
 #[test]
 fn the_example_of_the_document_is_read() {
-    let doc = include_str!("../docs/recipes.md");
+    // (git may write it with the line ends of Windows)
+    let doc = include_str!("../docs/recipes.md").replace("\r\n", "\n");
     let (_, rest) = doc.split_once("```toml\n").unwrap();
     let (example, _) = rest.split_once("```").unwrap();
     let mut all = entries(example);

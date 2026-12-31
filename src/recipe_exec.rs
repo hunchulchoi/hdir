@@ -4,7 +4,7 @@
 //! app's jobs, a log to its window.
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
@@ -221,7 +221,9 @@ fn follow(
         }
         if let Some((code, at)) = ended {
             let silent = heard.max(at).elapsed() >= QUIET;
-            if open == 0 || silent || at.elapsed() >= GRACE {
+            // (what a server sent is all here soon: nobody holds its pipe)
+            let held = mark.is_none() && at.elapsed() >= GRACE;
+            if open == 0 || silent || held {
                 return match mark {
                     None => Ended::Code { code, sudo },
                     Some(_) => Ended::Lost(words),
@@ -270,6 +272,26 @@ fn on_the_server(
     Ok(follow(stream, Some(&mark), limit, cancel, out))
 }
 
+/// `command` for `shell`: ended by its first line that fails, as on the
+/// server (of PowerShell only the last one counts), and with the variables
+/// under the names that a recipe has for them.
+fn local_argv(shell: &OsStr, command: &str, env: &[(String, OsString)]) -> Vec<OsString> {
+    use crate::cmdline::{ShellKind, shell_argv, shell_kind};
+    match shell_kind(shell) {
+        // `$HDIR_FILE` is a variable of its own there, and nothing would be
+        // in it
+        ShellKind::PowerShell => {
+            let own = env.iter().map(|(name, _)| format!("${name}=$env:{name};"));
+            shell_argv(shell, &format!("{}{command}", own.collect::<String>()))
+        }
+        ShellKind::Posix => {
+            let argv = [shell, OsStr::new("-ec"), OsStr::new(command)];
+            argv.map(OsStr::to_os_string).to_vec()
+        }
+        _ => shell_argv(shell, command),
+    }
+}
+
 fn here(
     command: &str,
     env: &[(String, OsString)],
@@ -278,7 +300,7 @@ fn here(
     cancel: &AtomicBool,
     out: &Output,
 ) -> Result<Ended, String> {
-    let argv = crate::cmdline::shell_argv(&hands.shell, command);
+    let argv = local_argv(&hands.shell, command, env);
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .current_dir(&hands.base)
