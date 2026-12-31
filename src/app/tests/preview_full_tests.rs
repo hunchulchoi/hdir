@@ -90,6 +90,8 @@ fn f_gives_quick_view_the_whole_screen_and_names_the_place() {
 fn f_again_and_esc_give_the_screen_from_before_back() {
     for back in [KeyCode::Char('f'), KeyCode::Esc] {
         let (_t, mut app) = quick();
+        // the screens compared below show the time: no minute may pass
+        app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         // (the message of Quick View would have gone with any command)
         app.status = None;
         let before = screen(&mut app, 100, 30);

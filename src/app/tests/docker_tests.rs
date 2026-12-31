@@ -958,6 +958,8 @@ fn docker_the_mouse_goes_to_a_row_and_two_presses_show_its_log() {
 #[test]
 fn docker_rows_are_not_pressed_beside_a_failure() {
     let (_fake, _t, mut app) = env();
+    // the screens compared below show the time: no minute may pass
+    app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     app.mono = super::job_window::fake_mono;
     draw_app(&mut app, 100, 24);
     let lines = app.mouse.spots.lines();
