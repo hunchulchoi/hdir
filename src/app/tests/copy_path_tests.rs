@@ -353,8 +353,28 @@ fn xclip_copies_where_wl_copy_does_not_answer() {
         crate::clipboard::PathFormat::Relative,
         crate::clipboard::JoinSep::Newline,
     );
+    assert!(says(&app).contains("복사 중"), "{}", says(&app));
     until_copied(&mut app);
     assert_eq!(*runner.calls.lock().unwrap(), ["xclip"]);
+    assert_eq!(says(&app), "1개 경로 복사");
+}
+
+fn says(app: &App) -> &str {
+    app.status.as_deref().unwrap_or_default()
+}
+
+/// The window has no terminal to send it to: what went wrong stays on the
+/// status line.
+#[test]
+fn a_failure_in_the_window_is_not_sent_to_a_terminal() {
+    let (_t, _c, mut app, _) = desktop(&["wl-copy"], &["wl-copy"], "");
+    app.show_in_window();
+    alt_c(&mut app);
+    until_copied(&mut app);
+    assert!(app.take_osc52().is_none());
+    let said = says(&app);
+    assert!(said.contains("wl-copy: timeout"), "{said}");
+    assert!(!said.contains("OSC 52"), "{said}");
 }
 
 #[test]
@@ -363,7 +383,7 @@ fn with_no_program_that_answers_the_terminal_gets_it_and_the_user_is_told_what_h
     alt_c(&mut app);
     until_copied(&mut app);
     let said = app.status.clone().unwrap();
-    for text in ["wl-copy: timeout", "apt install xclip", "OSC 52"] {
+    for text in ["wl-copy: timeout", "apt/dnf install xclip", "OSC 52"] {
         assert!(said.contains(text), "{said}");
     }
     assert!(app.take_osc52().is_some());
@@ -384,7 +404,7 @@ fn with_no_program_that_answers_the_terminal_gets_it_and_the_user_is_told_what_h
     until_copied(&mut app);
     let said = app.status.clone().unwrap();
     assert!(
-        said.contains("apt install xclip") && !said.contains("OSC 52"),
+        said.contains("install xclip") && !said.contains("OSC 52"),
         "{said}"
     );
     assert!(app.take_osc52().is_none());

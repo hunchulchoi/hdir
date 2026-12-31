@@ -9,7 +9,7 @@ struct Copying {
     cmds: Vec<OsCommand>,
     runner: Arc<dyn clip::ClipRunner>,
     slow: Arc<clip::Slow>,
-    /// Not where the setting is to use only programs.
+    /// Not where the setting is to use only programs, nor in the window.
     terminal: Option<Wrap>,
     to_terminal: Sender<(Vec<u8>, String)>,
     misses_xclip: bool,
@@ -17,16 +17,16 @@ struct Copying {
 }
 
 impl Copying {
-    /// Blocking. Says nothing when it is done.
-    fn copy(&self, text: &str) {
+    /// Blocking. Says why, when it is not done.
+    fn copy(&self, text: &str) -> bool {
         let Err(e) = clip::copy(&*self.runner, &self.cmds, text, &self.slow) else {
-            return;
+            return true;
         };
         let mut said = crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}");
         if self.misses_xclip {
             said += crate::i18n::t(
-                " · xclip을 설치하면 됩니다 (sudo apt install xclip)",
-                " · installing xclip helps (sudo apt install xclip)",
+                " · xclip을 설치하면 됩니다 (apt/dnf install xclip)",
+                " · installing xclip helps (apt/dnf install xclip)",
             );
         }
         // (a terminal does not tell whether it took it)
@@ -41,6 +41,7 @@ impl Copying {
             }
             None => self.say.send(said).is_ok(),
         };
+        false
     }
 }
 
@@ -59,7 +60,7 @@ impl App {
             true => Wrap::Tmux,
             false => Wrap::Plain,
         };
-        let too = self.settings.clipboard != Mode::Off;
+        let too = self.settings.clipboard != Mode::Off && !self.in_window;
         Copying {
             cmds,
             runner: Arc::clone(&self.clip_runner),
@@ -304,7 +305,15 @@ impl App {
                                 );
                             }
                         },
-                        Method::Os(_) => copying.copy(&text),
+                        Method::Os(_) => {
+                            if copying.copy(&text) {
+                                let n = formatted.len();
+                                let _ = tx.send(crate::tr!(
+                                    "{n}개 경로 복사",
+                                    "Copied {n} path(s)"
+                                ));
+                            }
+                        }
                     }
                 });
             self.status = Some(match started {

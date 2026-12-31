@@ -18,7 +18,8 @@ pub const MAX_BASE64: usize = 74994;
 /// How long an OS clipboard command may run before it is killed.
 pub const OS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The same for one that has another behind it: what works is done at once.
+/// The same for the ones of Wayland, which may wait for good (see
+/// [`misses_xclip`]), when there is another behind: what works is done at once.
 const SOON: Duration = Duration::from_secs(1);
 
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -237,9 +238,10 @@ pub fn copy(
     let mut why = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let data = encode_stdin(cmd.encoding, text);
-        let done = match i + 1 == cmds.len() {
-            true => runner.run(cmd, data),
-            false => runner.run_soon(cmd, data),
+        let last = i + 1 == cmds.len();
+        let done = match cmd.program == "wl-copy" && !last {
+            true => runner.run_soon(cmd, data),
+            false => runner.run(cmd, data),
         };
         let Err(e) = done else {
             return Ok(());
@@ -361,18 +363,28 @@ pub fn read_commands(copy: &[OsCommand]) -> Vec<OsCommand> {
     copy.iter().filter_map(read_command).collect()
 }
 
-/// [`read`] with the first of `cmds` that answers: one that has another
-/// behind it is not waited for long.
+/// How long `program` may take. `last`: there is none behind it.
+fn read_time(program: &str, last: bool, timeout: Duration) -> Duration {
+    match program == "wl-paste" && !last {
+        true => timeout.min(SOON),
+        false => timeout,
+    }
+}
+
+/// [`read`] with the first of `cmds` that has text. (Nothing there and a tool
+/// that cannot read here look the same.)
 pub fn read_first(cmds: &[OsCommand], timeout: Duration) -> Result<String, String> {
-    let mut why = Err("?".into());
+    let mut came = Err("?".into());
     for (i, cmd) in cmds.iter().enumerate() {
         let last = i + 1 == cmds.len();
-        why = read(cmd, if last { timeout } else { timeout.min(SOON) });
-        if why.is_ok() {
-            break;
+        match read(cmd, read_time(cmd.program, last, timeout)) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            // (it is empty, whatever the next one fails at)
+            Err(_) if came.is_ok() => {}
+            other => came = other,
         }
     }
-    why
+    came
 }
 
 /// The most text taken from the clipboard at once.
@@ -1019,20 +1031,23 @@ mod tests {
         };
         let asked = |with: &Known| std::mem::take(&mut *with.asked.lock().unwrap());
         assert_eq!(copy(&with, &cmds, "x", &slow), Ok(()));
-        // (nobody waits long for one that has another behind it)
-        assert_eq!(asked(&with), [("wl-copy", true), ("xclip", true)]);
-        // it is not waited for again
+        // (nobody waits long for the one that may never answer)
+        assert_eq!(asked(&with), [("wl-copy", true), ("xclip", false)]);
+        // it is not asked first again
         assert_eq!(copy(&with, &cmds, "x", &slow), Ok(()));
-        assert_eq!(asked(&with), [("xclip", true)]);
+        assert_eq!(asked(&with), [("xclip", false)]);
         // and all are asked before it is given up
         with.fail = vec!["wl-copy", "xclip", "xsel"];
         let why = copy(&with, &cmds, "x", &slow).unwrap_err();
-        assert_eq!(
-            asked(&with),
-            [("xclip", true), ("xsel", true), ("wl-copy", false)]
-        );
+        let last = [("xclip", false), ("xsel", false), ("wl-copy", false)];
+        assert_eq!(asked(&with), last);
         assert_eq!(why, "xclip: timeout, xsel: timeout, wl-copy: timeout");
         assert!(copy(&with, &[], "x", &slow).is_err());
+        // that of Windows may need a while to start from Linux
+        let wsl = os_commands(Platform::Linux, true, true, |_| true);
+        with.fail = vec!["clip.exe"];
+        assert_eq!(copy(&with, &wsl, "x", &Slow::default()), Ok(()));
+        assert_eq!(asked(&with), [("clip.exe", false), ("wl-copy", true)]);
     }
 
     #[cfg(unix)]
@@ -1045,22 +1060,25 @@ mod tests {
             env: &[],
             unset: &[],
         };
-        let start = Instant::now();
-        let long = Duration::from_secs(60);
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(300));
         let cmds = [sh("exec sleep 50"), sh("printf b"), sh("printf c")];
-        assert_eq!(read_first(&cmds, long).as_deref(), Ok("b"));
-        assert!(start.elapsed() < Duration::from_secs(30));
-        // (nothing on the clipboard is an answer)
+        assert_eq!(read_first(&cmds, short).as_deref(), Ok("b"));
+        // one that has nothing may be one that cannot read here
+        let none = || sh("exit 1");
         assert_eq!(
-            read_first(&[sh("exit 1"), sh("printf c")], long).as_deref(),
-            Ok("")
+            read_first(&[none(), sh("printf c")], long).as_deref(),
+            Ok("c")
         );
-        let short = Duration::from_millis(50);
-        assert!(
-            read_first(&[sh("exec sleep 50")], short)
-                .unwrap_err()
-                .contains("timeout")
-        );
+        assert_eq!(read_first(&[none(), none()], long).as_deref(), Ok(""));
+        let cmds = [none(), sh("exec sleep 50")];
+        assert_eq!(read_first(&cmds, short).as_deref(), Ok(""));
+        let why = read_first(&[sh("exec sleep 50")], short).unwrap_err();
+        assert!(why.contains("timeout"), "{why}");
+        // only the one of Wayland may never answer
+        assert_eq!(read_time("wl-paste", false, long), SOON);
+        assert_eq!(read_time("wl-paste", true, long), long);
+        assert_eq!(read_time("xclip", false, long), long);
+        assert_eq!(read_time("wl-paste", false, short), short);
     }
 
     /// In tmux the passthrough form (needs `allow-passthrough`) is followed
