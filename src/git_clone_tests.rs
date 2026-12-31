@@ -362,7 +362,8 @@ fn a_failure_says_why_without_the_login_and_leaves_nothing() {
     let End::Failed { why, .. } = end else {
         panic!("{end:?}");
     };
-    assert!(why.contains("does not exist"), "{why}");
+    // (git says it in other words on Windows)
+    assert!(why.contains("none'"), "{why}");
     assert_eq!(std::fs::read_dir(into.path()).unwrap().count(), 0);
 }
 
