@@ -1,7 +1,8 @@
 //! The folders for what hdir puts in the temp folder: the copy of a server's
 //! file that an editor or a program is given, the old content while a save
-//! writes, a package to upload, the draft of a wiki page, the text of a commit
-//! and the scripts that programs are started with. Only this user (on Windows
+//! writes, a package to upload, the draft of a wiki page, the text of a commit,
+//! what git and ssh are given or write in a file, and the scripts that programs
+//! are started with. Only this user (on Windows
 //! SYSTEM and administrators, too) can look into them from the moment they are
 //! there, whoever the temp folder lets in.
 
@@ -15,6 +16,9 @@ pub const ORIGINAL: &str = "hdir-original-";
 /// The draft of a wiki page, or the text of a commit, for an editor.
 pub const WIKI: &str = "hdir-wiki-";
 pub const COMMIT: &str = "hdir-commit-";
+/// What git reads from a file, or writes to one; and the log of ssh.
+pub const GIT: &str = "hdir-git-";
+pub const SSH_LOG: &str = "hdir-ssh-";
 /// What `tar` packs for an upload.
 pub const PACKAGE: &str = "hdir-pkg-";
 /// The scripts of [`Scripts`](crate::assoc::Scripts).
@@ -56,6 +60,38 @@ pub fn folder(prefix: &str, parent: &Path) -> io::Result<Folder> {
         }
         b.tempdir_in(parent)
     }
+}
+
+/// A file that another program is to read or to write, in a [`Folder`] of its
+/// own. Both go with this.
+#[derive(Debug)]
+pub struct PrivateFile {
+    path: std::path::PathBuf,
+    _folder: Folder,
+}
+
+impl std::ops::Deref for PrivateFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A [`PrivateFile`] with `text`, in a new folder in `parent`. It is closed:
+/// Windows does not let git open it otherwise.
+pub fn file(prefix: &str, parent: &Path, text: &[u8]) -> io::Result<PrivateFile> {
+    use std::io::Write as _;
+    let folder = folder(prefix, parent)?;
+    let path = folder.path().join("text");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&path)?.write_all(text)?;
+    Ok(PrivateFile {
+        path,
+        _folder: folder,
+    })
 }
 
 /// A folder that stays when this goes. Until then it is held in its place
