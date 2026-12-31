@@ -347,6 +347,33 @@ fn a_follow_that_ended_is_opened_again_by_the_same_key() {
     assert!(sess.is_alive());
 }
 
+/// The file menu says what the key would do now, also when the log ends
+/// while the menu is open.
+#[test]
+fn the_file_menu_offers_a_log_that_ended_again() {
+    let (_t, mut app) = env();
+    let (cmd, _sess) = on_server(&mut app);
+    let child = cmd.child();
+    open_key(&mut app);
+    press(&mut app, KeyCode::Char('|'));
+    let line = |app: &mut App| {
+        cols(app, 100, 24, 0, 100);
+        let items = &app.menu.as_ref().expect("a menu").menu.items;
+        let mut lines = items.iter().filter(|l| l.starts_with("로그 따라가기"));
+        let line = lines.next().expect("the line").clone();
+        assert_eq!(lines.next(), None);
+        line
+    };
+    assert!(line(&mut app).starts_with("로그 따라가기 끝내기"));
+    child.end(Some(255));
+    let gone = worker_exit(&mut app);
+    wait_exited(&gone);
+    app.tick();
+    assert!(app.follow.as_ref().unwrap().can_reopen());
+    let now = line(&mut app);
+    assert!(!now.contains("끝내기"), "{now}");
+}
+
 #[test]
 fn a_lost_follow_is_closed_by_the_key_while_the_panel_is_disconnected() {
     let (_t, mut app) = env();

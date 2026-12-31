@@ -239,6 +239,8 @@ impl App {
             let widest = off.iter().flatten().map(|why| why.width()).max();
             menu.menu.room = widest.unwrap_or(0).min(REASON);
             menu.menu.off = off;
+            // (a log that ended meanwhile is started again, not closed)
+            menu.menu.items = self.context_menu_of(open).items;
         }
         self.menu = Some(menu);
     }

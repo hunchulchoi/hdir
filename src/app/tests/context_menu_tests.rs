@@ -183,8 +183,9 @@ fn a_log_followed_from_the_menu_of_a_narrow_screen() {
     choose(&mut app, FOLLOW);
     assert!(follows(&app, "a.log") && app.follow_takes_keys());
     app.handle_key(key(KeyCode::Enter, KeyEventKind::Repeat));
+    assert!(!app.follow.as_ref().unwrap().full, "held");
     press(&mut app, KeyCode::Enter);
-    assert!(!app.follow.as_ref().unwrap().full);
+    assert!(!app.follow.as_ref().unwrap().full, "pressed twice");
     press(&mut app, KeyCode::Esc);
     assert!(app.follow.is_none() && app.running);
 }
@@ -202,6 +203,15 @@ fn a_log_that_the_panel_cannot_follow_has_no_line_for_it() {
     let (_t, mut app) = with_logs();
     app.panels[0].location = Location::Remote(crate::testutil::session(cmd()));
     assert!(offered(&mut app), "a server with a shell");
+
+    let (t, mut app) = with_logs();
+    app.panels[0].location = Location::List(Arc::new(crate::feed::ListSession::new(
+        t.path().to_path_buf(),
+        "q".into(),
+        false,
+        None,
+    )));
+    assert!(offered(&mut app), "a list of found files");
 
     let (_t, mut app) = with_logs();
     let files = crate::sftp_fake::FakeFs::new("/srv", &[]);
@@ -303,6 +313,10 @@ fn it_is_in_english_too() {
             assert!(!lines.iter().chain([&title]).any(hangul), "{lines:?}");
             press(&mut app, KeyCode::Esc);
         }
+        open(&mut app);
+        choose(&mut app, "Follow log");
+        open(&mut app);
+        assert!(has(&app, "Stop following the log"), "{:?}", menu(&app));
     });
 }
 
