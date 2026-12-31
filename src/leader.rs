@@ -4867,7 +4867,9 @@ d = "none"
     fn the_readme_names_every_key_of_the_menus() {
         let readme = crate::BUNDLED_README;
         let named = |place: &str, text: &str, g: &Group| {
-            for i in g.items.iter().filter(|i| !i.key.is_ascii_digit()) {
+            // (the panel's digits stand there as ranges: F1~F10, `1`~`9`)
+            let digits = place != "panel" && !place.contains('▸');
+            for i in (g.items.iter()).filter(|i| digits || !i.key.is_ascii_digit()) {
                 let key = format!("`{}`", i.key);
                 assert!(text.contains(&key), "{place}: README does not name {key}");
             }

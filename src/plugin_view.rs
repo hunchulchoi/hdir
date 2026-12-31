@@ -452,7 +452,13 @@ impl PluginPane {
         };
         if matches!(c, 'i' | 'u' | 'd') {
             let inside = t("플러그인 목록에서만 됨", "Only on the list of plugins");
-            return self.open.is_some().then(|| inside.into());
+            if self.open.is_some() {
+                return Some(inside.into());
+            }
+            return match self.remove_row() {
+                Outcome::Notice(why) if c == 'd' => Some(why),
+                _ => None,
+            };
         }
         if c == '/' && self.open.is_none() {
             return None;

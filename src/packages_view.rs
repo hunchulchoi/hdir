@@ -1631,6 +1631,8 @@ impl PackagesPane {
             KeyCode::Char(c) if plain && !c.is_control() => text.push(c),
             // Ctrl and F keys act
             KeyCode::Char(_) => return None,
+            // it asks to remove: not in the press that ends the typing
+            KeyCode::F(8) => self.prompt = None,
             KeyCode::F(_) => {
                 self.prompt = None;
                 return None;

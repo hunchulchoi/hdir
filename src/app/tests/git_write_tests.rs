@@ -1841,6 +1841,16 @@ fn changes_are_stashed_taken_out_and_dropped() {
     git(d, &["stash", "push", "-q", "-m", "old"]);
     press(&mut app, KeyCode::Char('r'));
     loaded(&mut app);
+    // (while a filter is typed the key only ends that)
+    for key in [KeyCode::F(8), KeyCode::Delete] {
+        stand_on(&mut app, "old");
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, key);
+        assert!(app.dialog.is_none(), "{key}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.git.is_some(), "{key}");
+    }
     for key in [KeyCode::Char('d'), KeyCode::F(8), KeyCode::Delete] {
         stand_on(&mut app, "old");
         press(&mut app, key);

@@ -621,6 +621,25 @@ fn packages_f8_and_delete_ask_as_d_does() {
     }
 }
 
+/// The first press only ends what is typed.
+#[test]
+fn packages_f8_and_delete_ask_nothing_while_a_text_is_typed() {
+    for (open, key) in [
+        ('/', KeyCode::F(8)),
+        ('/', KeyCode::Delete),
+        ('i', KeyCode::F(8)),
+        ('i', KeyCode::Delete),
+    ] {
+        let (_f, shell, _t, mut app) = changing();
+        press(&mut app, KeyCode::Char(open));
+        assert!(app.packages.as_ref().unwrap().typing());
+        press(&mut app, key);
+        let pane = app.packages.as_ref().unwrap();
+        assert!(!pane.checking() && !asking(&app), "{open} {key}");
+        assert!(shell.log().is_empty(), "{open} {key}");
+    }
+}
+
 #[test]
 fn packages_the_question_waits_for_the_filter_to_be_closed() {
     let (fake, shell, _t, mut app) = changing();
