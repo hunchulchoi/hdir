@@ -2293,6 +2293,8 @@ pub struct App {
     pub(super) tool_session: Option<Arc<RemoteSession>>,
     /// The tab it had last (a new pane opens on it).
     pub monitor_tab: monitor_view::Tab,
+    /// What the monitor's checks answered; `None`: it makes none.
+    monitor_memory: Option<crate::monitor_extra::Memory>,
     /// The size each tool window was left in.
     tool_sizes: crate::toolwin::Sizes,
     /// The Docker pane was left as one list, not under stacks (`s`).
@@ -3097,6 +3099,7 @@ impl App {
             monitor: None,
             tool_session: None,
             monitor_tab: monitor_view::Tab::default(),
+            monitor_memory: None,
             tool_sizes: Default::default(),
             docker_flat: false,
             tool_away: false,

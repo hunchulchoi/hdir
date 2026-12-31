@@ -5,6 +5,7 @@
 //! `ports` and `netinfo`.
 
 use super::*;
+use crate::monitor_extra::{Extra, Memory};
 use crate::ports_view::{self, Outcome, Reply};
 use crate::toolwin::Kind;
 
@@ -39,8 +40,33 @@ impl App {
             ),
             None => MonitorPane::open(self.monitor_tab),
         };
+        let pane = match &self.monitor_memory {
+            Some(memory) => {
+                let extra = self.monitor_extra(server.as_ref(), memory);
+                pane.with_extra(extra)
+            }
+            None => pane,
+        };
         self.monitor = Some(pane);
         self.tool_opened_for(Kind::Monitor, server);
+    }
+
+    /// Ask the system about updates and folder sizes in the monitor; `new`
+    /// leaves it off, so tests read nothing of this computer.
+    pub fn enable_monitor_checks(&mut self) {
+        self.monitor_memory = Some(Default::default());
+    }
+
+    /// The overview's lines about the monitor's computer.
+    fn monitor_extra(&self, server: Option<&Arc<RemoteSession>>, memory: &Memory) -> Extra {
+        let (extra, key) = match server {
+            Some(s) => (Extra::server(s), format!("{:?}", s.target)),
+            None => (Extra::local(), String::new()),
+        };
+        extra
+            .remembering(memory, key)
+            .offline(self.settings.offline)
+            .counted(&self.list_readers)
     }
 
     pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {

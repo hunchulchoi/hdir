@@ -442,10 +442,9 @@ const DNF_CHATTER: [&str; 8] = [
     "Security:",
 ];
 
-/// Mark the packages that `dnf check-update` names: `name.arch version
-/// repository`, which may go on indented lines. How many of them were not
-/// understood or name nothing installed.
-pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
+/// The words of each entry of `dnf check-update`, a wrapped one joined; what
+/// follows the updates and what is no package left out.
+pub fn dnf_update_records(out: &[u8]) -> Vec<Vec<String>> {
     let mut records: Vec<Vec<String>> = Vec::new();
     for line in lines(out) {
         // what follows is what replaces what, not updates
@@ -463,6 +462,14 @@ pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
             _ => records.push(found.collect()),
         }
     }
+    records
+}
+
+/// Mark the packages that `dnf check-update` names: `name.arch version
+/// repository`, which may go on indented lines. How many of them were not
+/// understood or name nothing installed.
+pub fn mark_dnf_updates(packages: &mut [Package], out: &[u8]) -> usize {
+    let records = dnf_update_records(out);
     let at = by_id(packages);
     let mut unread = 0;
     for r in records {
