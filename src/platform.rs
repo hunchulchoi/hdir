@@ -2153,7 +2153,6 @@ pub fn tar_reads(_: &OsStr) -> bool {
 #[cfg(windows)]
 mod private_win {
     use super::{long_path, verbatim_form};
-    use std::ffi::OsString;
     use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
