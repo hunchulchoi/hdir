@@ -1455,3 +1455,224 @@ fn sftp_cancelled_upload_names_the_item_that_could_not_be_planned() {
     );
     assert!(r.warnings.contains(&want), "{r:?}");
 }
+
+// ---- what others may not read on the server ----
+
+/// As `find ! -perm -004` / `-005` tells it for a server with `sh`.
+#[test]
+fn sftp_what_others_cannot_read_is_closed() {
+    for (mode, folder, file) in [
+        (0o755, false, false),
+        (0o705, false, false),
+        (0o644, true, false),
+        (0o751, true, true),
+        (0o750, true, true),
+        (0o700, true, true),
+        (0o640, true, true),
+        (0o600, true, true),
+        (0o100_600, true, true),
+        (0o100_604, true, false),
+        (0o041_777, false, false),
+        (0, true, true),
+    ] {
+        assert_eq!(down::closed(Some(mode), true), folder, "folder {mode:o}");
+        assert_eq!(down::closed(Some(mode), false), file, "file {mode:o}");
+    }
+    // a server that tells none (Windows)
+    assert!(!down::closed(None, true) && !down::closed(None, false));
+}
+
+#[test]
+fn sftp_what_is_in_a_closed_folder_goes_with_it() {
+    let list = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let got = down::outermost(list(&["d/k/in/x", "d/k-2", "d/a", "d/k/y", "d/k", "d/k"]));
+    assert_eq!(got, list(&["d/a", "d/k", "d/k-2"]));
+    assert_eq!(down::outermost(Vec::new()), Vec::<PathBuf>::new());
+}
+
+/// Modes of a server as access rules of Windows. The destination lets
+/// everyone in, so that what keeps to this user is seen to do so.
+#[cfg(windows)]
+mod closed_on_windows {
+    use super::*;
+    use crate::platform::test_lets_everyone_in as everyone;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const TOLD_ALL: &str = "서버의 권한을 모두 확인하지 못해";
+    const TOLD_NONE: &str = "권한을 지정할 수 없어";
+
+    fn open_env(fs_: &FakeFs) -> Env {
+        let e = env(fs_);
+        let o = std::process::Command::new("icacls")
+            .arg(&e.here)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(F)"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        e.put("probe", b"");
+        assert!(everyone(&e.here.join("probe")));
+        fs::remove_file(e.here.join("probe")).unwrap();
+        e
+    }
+
+    fn chmod(fs_: &FakeFs, modes: &[(&str, u32)]) {
+        let mut tree = fs_.tree.lock().unwrap();
+        for (at, mode) in modes {
+            tree.modes.insert((*at).into(), *mode);
+        }
+    }
+
+    /// Asserts who may read each; this user may read all of them.
+    fn check(e: &Env, want: &[(&str, bool)]) {
+        for (name, open) in want {
+            let p = e.here.join(name);
+            assert_eq!(everyone(&p), *open, "{name}");
+            if p.is_file() {
+                fs::read(&p).unwrap();
+            } else {
+                fs::read_dir(&p).unwrap();
+            }
+        }
+    }
+
+    fn tree() -> FakeFs {
+        let fs_ = unix(&[
+            ("/srv/d/key", file("key")),
+            ("/srv/d/pub", file("pub")),
+            ("/srv/d/p/in/f", file("in")),
+            ("/srv/one", file("one")),
+            ("/srv/two", file("two")),
+        ]);
+        chmod(
+            &fs_,
+            &[
+                ("/srv/d/key", 0o600),
+                ("/srv/d/p", 0o700),
+                ("/srv/one", 0o640),
+            ],
+        );
+        fs_
+    }
+
+    const WANT: [(&str, bool); 8] = [
+        ("d", true),
+        ("d/key", false),
+        ("d/pub", true),
+        ("d/p", false),
+        ("d/p/in", false),
+        ("d/p/in/f", false),
+        ("one", false),
+        ("two", true),
+    ];
+
+    #[test]
+    fn sftp_down_keeps_closed_what_others_could_not_read() {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let fs_ = tree();
+            let e = open_env(&fs_);
+            let r = e.down(kind, &["d", "one", "two"], &mut Ctl::new());
+            done(&r);
+            assert!(r.warnings.is_empty(), "{r:?}");
+            check(&e, &WANT);
+            assert_eq!(e.listing(), ["d", "one", "two"]);
+            assert_eq!(fs_.file("/srv/one").is_none(), kind == JobKind::Move);
+        }
+    }
+
+    /// Closed over an open file, and open over a closed one.
+    #[test]
+    fn sftp_down_over_a_file_goes_by_the_new_one() {
+        let fs_ = tree();
+        let e = open_env(&fs_);
+        e.put("one", b"old");
+        e.put("two", b"old");
+        crate::platform::make_private(&e.here.join("two")).unwrap();
+        let mut ctl = Ctl::answering(&[ConflictAction::Overwrite, ConflictAction::Overwrite]);
+        done(&e.down(JobKind::Copy, &["one", "two"], &mut ctl));
+        assert_eq!(e.read("one").unwrap(), b"one");
+        check(&e, &[("one", false), ("two", true)]);
+    }
+
+    /// Nobody else can read it before it has its rules, nor after Esc.
+    #[test]
+    fn sftp_down_is_closed_while_it_fills_and_after_a_second_go() {
+        let fs_ = tree();
+        let e = open_env(&fs_);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (to, mut ctl) = (seen.clone(), Ctl::new());
+        ctl.hook = Some(Box::new(move |p| {
+            to.borrow_mut().push((p.to_path_buf(), everyone(p)));
+            p.ends_with("p/in/f")
+        }));
+        let r = e.down(JobKind::Copy, &["d", "one"], &mut ctl);
+        assert_eq!(r.outcome, OpOutcome::Cancelled, "{r:?}");
+        let seen = seen.borrow();
+        assert!(seen.iter().any(|(p, _)| p.ends_with("p/in/f")), "{seen:?}");
+        assert!(seen.iter().all(|(_, open)| !open), "{seen:?}");
+        assert!(e.listing().is_empty(), "nothing of it is left");
+        done(&e.down(JobKind::Copy, &["d", "one", "two"], &mut Ctl::new()));
+        check(&e, &WANT);
+    }
+
+    /// Closed on the server while it was read: as closed as one that was.
+    #[test]
+    fn sftp_down_sees_what_is_closed_meanwhile() {
+        let fs_ = unix(&[("/srv/d/a", file("a")), ("/srv/f", file("f"))]);
+        let e = open_env(&fs_);
+        let at = fs_.clone();
+        let mut ctl = Ctl::new();
+        ctl.hook = Some(Box::new(move |_| {
+            chmod(&at, &[("/srv/d", 0o700), ("/srv/f", 0o600)]);
+            false
+        }));
+        done(&e.down(JobKind::Copy, &["f", "d"], &mut ctl));
+        check(&e, &[("f", false), ("d", false), ("d/a", false)]);
+    }
+
+    #[test]
+    fn sftp_down_of_a_folder_not_seen_again_is_closed_and_told() {
+        let fs_ = unix(&[("/srv/d/a", file("a")), ("/srv/f", file("f"))]);
+        let e = open_env(&fs_);
+        let at = fs_.clone();
+        let mut ctl = Ctl::new();
+        ctl.hook = Some(Box::new(move |_| {
+            at.tree.lock().unwrap().denied.push("/srv/d".into());
+            false
+        }));
+        let r = e.down(JobKind::Copy, &["d", "f"], &mut ctl);
+        done(&r);
+        assert!(said(&r, TOLD_ALL), "{r:?}");
+        check(&e, &[("d", false), ("d/a", false), ("f", true)]);
+    }
+
+    /// A disk without access rules (FAT).
+    #[test]
+    fn sftp_down_to_where_nothing_can_be_closed_says_so() {
+        let e = open_env(&tree());
+        down::NO_RULES.set(true);
+        let r = e.down(JobKind::Copy, &["one"], &mut Ctl::new());
+        let open = e.down(JobKind::Copy, &["two"], &mut Ctl::new());
+        down::NO_RULES.set(false);
+        done(&r);
+        assert!(said(&r, TOLD_NONE) && said(&r, "one"), "{r:?}");
+        assert!(open.warnings.is_empty(), "{open:?}");
+        check(&e, &[("one", true), ("two", true)]);
+    }
+
+    /// The modes a Windows server shows are made up: not gone by.
+    #[test]
+    fn sftp_down_from_windows_follows_the_folder() {
+        let fs_ = windows(&[("/C:/srv/d/f", file("f"))]);
+        chmod(&fs_, &[("/C:/srv/d", 0o700), ("/C:/srv/d/f", 0o600)]);
+        let e = open_env(&fs_);
+        let here = e.here.to_str().unwrap();
+        let r = run(
+            &e.spec(JobKind::Copy, false, WIN, &["d"], here),
+            &mut Ctl::new(),
+        );
+        done(&r);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        check(&e, &[("d", true), ("d/f", true)]);
+    }
+}

@@ -3116,7 +3116,7 @@ fn behind_link(root: &Path, rel: &Path) -> bool {
 /// or done for every entry, the whole item is, with a warning. Only a warning
 /// where nothing can be private.
 #[cfg(windows)]
-fn keep_private(
+pub(crate) fn keep_private(
     private: Option<Vec<PathBuf>>,
     name: &OsString,
     stage: &LocalStage,
