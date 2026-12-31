@@ -766,6 +766,43 @@ mod here {
         assert!(e.screen().contains(no()));
     }
 
+    /// It counts again for the next window: so it is shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_that_cannot_be_taken_out_of_the_file_is_still_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut e = env(Some(TWO), Some(HERE));
+        e.allow();
+        let mode = |bits| {
+            let how = fs::Permissions::from_mode(bits);
+            fs::set_permissions(e.conf.path(), how).unwrap();
+        };
+        mode(0o500);
+        press(&mut e.pane, KeyCode::Char('X'));
+        waited(&mut e.pane, "tried", |p| !p.loading());
+        mode(0o700);
+        assert!(e.pane.take_said().is_some());
+        assert!(!e.screen().contains(no()));
+    }
+
+    /// The look that was on its way knows nothing of the yes taken back.
+    #[test]
+    fn an_older_look_does_not_bring_a_yes_back() {
+        let mut e = env(Some(TWO), Some(HERE));
+        e.allow();
+        press(&mut e.pane, KeyCode::Char('r'));
+        press(&mut e.pane, KeyCode::Char('X'));
+        let start = Instant::now();
+        while e.pane.yes_rx.is_some() {
+            assert!(!e.pane.found().is_some_and(|f| f.allowed));
+            assert!(start.elapsed() < Duration::from_secs(30));
+            e.pane.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waited(&mut e.pane, "taken back", |p| !p.loading());
+        assert!(e.screen().contains(no()));
+    }
+
     #[test]
     fn a_yes_can_be_looked_at_again_and_taken_back() {
         let mut e = env(Some(TWO), Some(HERE));

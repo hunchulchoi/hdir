@@ -89,6 +89,22 @@ fn each_step_is_a_line_with_the_values_in_it() {
     assert!(step_line(&r.steps[0], None).contains("/opt/{version}"));
 }
 
+/// Some files are there all the same: else nobody would miss the others.
+#[test]
+fn what_was_left_out_of_a_copy_is_said() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("app-7.jar"), [0; 2048]).unwrap();
+    let r = recipe(t.path(), ALL);
+    let mut p = plan(&r, true);
+    let says = |p: &[Planned]| texts(&preview_rows(&r, None, &values(), p));
+    let left_out = crate::i18n::t("폴더 밖으로 나가는", "lead out of the folder");
+    assert!(!says(&p).contains(left_out));
+    p[0].found.as_mut().unwrap().outside = 3;
+    let s = says(&p);
+    let row = s.lines().find(|l| l.contains(left_out)).expect(&s);
+    assert!(row.contains('3') && s.contains("app-7.jar"), "{s}");
+}
+
 #[test]
 fn the_preview_says_where_what_and_with_which_values() {
     let t = tempfile::tempdir().unwrap();

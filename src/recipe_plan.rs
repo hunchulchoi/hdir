@@ -225,6 +225,12 @@ impl Values {
     }
 }
 
+/// Whether `name` would lead elsewhere where the system takes more than `/`
+/// for a way.
+fn is_a_way(name: &str, windows: bool) -> bool {
+    windows && name.contains(['\\', ':'])
+}
+
 fn is_dots(part: &str) -> bool {
     part == "." || part == ".."
 }
@@ -326,7 +332,7 @@ pub struct Look {
     pub files: Vec<Found>,
     /// Things of such a name that are no files: folders, links.
     pub others: usize,
-    /// Folders that were left out: they are outside of the base.
+    /// Ways that were left out: they lead out of the base.
     pub outside: usize,
 }
 
@@ -374,6 +380,15 @@ pub fn look(
         for folder in &folders {
             let mut here = Vec::new();
             if let Some(name) = literal(part) {
+                // (before anything is asked for it: `\\server\x` would be a
+                // call there)
+                if inside && is_a_way(&name, cfg!(windows)) {
+                    let name = crate::compare_view::sanitize_upto(&name, 100);
+                    return Err(crate::tr!(
+                        "폴더의 레시피에서는 경로를 /로만 나눔 (\\와 : 는 쓸 수 없음): {name}",
+                        "in the recipe of a folder only / divides a path (no \\ or :): {name}"
+                    ));
+                }
                 here.push(folder.join(name));
             } else {
                 let part = folded(part);
@@ -402,6 +417,10 @@ pub fn look(
                     continue;
                 }
                 match std::fs::symlink_metadata(&path) {
+                    // (its folder was looked at: whatever else may lead away)
+                    Ok(m) if m.is_file() && leads_out(&path).map_err(|e| failed(&path, e))? => {
+                        out.outside += 1;
+                    }
                     Ok(m) if m.is_file() => out.files.push(Found {
                         path,
                         len: m.len(),

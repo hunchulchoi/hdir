@@ -257,6 +257,61 @@ fn nothing_outside_of_the_folder_is_found_for_its_own_file() {
     assert!(why.contains("폴더 밖"), "{why}");
 }
 
+#[test]
+fn a_name_that_is_a_way_elsewhere_on_windows() {
+    for way in ["C:\\x", "D:x", "a\\b", "\\\\server\\share\\x", "x:stream"] {
+        assert!(is_a_way(way, true), "{way}");
+        assert!(!is_a_way(way, false), "{way}");
+    }
+    assert!(!is_a_way("app-1.2 (3).jar", true));
+}
+
+/// There `\` and `:` are in no name, and lead anywhere without a link.
+#[cfg(windows)]
+#[test]
+fn nothing_outside_of_the_folder_is_found_by_what_windows_takes_for_a_way() {
+    let t = tempfile::tempdir().unwrap();
+    let id = touch(t.path(), "home/keys/id");
+    let real = touch(t.path(), "app/real/id");
+    let app = t.path().join("app");
+    let keys = t.path().join("home").join("keys");
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(app.join("keys"))
+        .arg(&keys)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let no = AtomicBool::new(false);
+    let pattern = |s: &str| values().pattern(&Template(vec![text(s)])).unwrap();
+    let whole = |p: &Path| format!("./{}", p.to_str().unwrap());
+    for out in [
+        &*whole(&id),
+        "keys\\id",
+        "real/D:x",
+        "keys/id",
+        "keys/*",
+        ".. /home/keys/id",
+    ] {
+        match look(&app, true, &pattern(out), &no) {
+            Ok(got) => assert!(got.files.is_empty(), "{out}: {got:?}"),
+            Err(why) => assert!(!why.is_empty()),
+        }
+    }
+    // (not even one that is in it: the file is for every system)
+    assert!(look(&app, true, &pattern(&whole(&real)), &no).is_err());
+    assert_eq!(
+        look(&app, true, &pattern("real/id"), &no)
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+    // one's own recipe may
+    let own = look(&app, false, &pattern(&whole(&id)), &no).unwrap();
+    assert_eq!(own.files.len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_is_not_sent_but_a_folder_may_be_reached_by_one() {

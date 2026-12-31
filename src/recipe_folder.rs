@@ -7,6 +7,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 use crate::checksum::Sha256;
 use crate::dialog::cell_unsafe;
 use crate::i18n::t;
@@ -145,14 +148,18 @@ impl Text {
         let line = |line: &str| {
             let line = line.strip_suffix('\r').unwrap_or(line);
             let (mut shown, mut odd) = (String::with_capacity(line.len()), false);
-            for c in line.chars() {
-                if c == '\t' {
-                    shown.push_str("    ");
-                } else if is_unsafe(c) || cell_unsafe(c) || is_unseen(c) {
-                    shown.extend(c.escape_default());
-                    odd = true;
-                } else {
-                    shown.push(c);
+            for g in line.graphemes(true) {
+                // drawn as one: in no cell at all, or more than there is room for
+                let hides = !matches!(g.width(), 1..=4) || g.chars().count() > 6;
+                for c in g.chars() {
+                    if c == '\t' {
+                        shown.push_str("    ");
+                    } else if hides || is_unsafe(c) || cell_unsafe(c) || is_unseen(c) {
+                        shown.extend(c.escape_default());
+                        odd = true;
+                    } else {
+                        shown.push(c);
+                    }
                 }
             }
             (shown, odd)

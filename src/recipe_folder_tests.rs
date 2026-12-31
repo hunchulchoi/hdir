@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use unicode_width::UnicodeWidthStr;
 
 const ONE: &str = "[[recipes]]\nname = \"a\"\nserver = \"s\"\n";
 
@@ -129,8 +130,34 @@ fn a_letter_that_is_not_seen_is_written_out() {
         let written = format!("rm{}x", c.escape_unicode());
         assert_eq!(text(t.path()).lines(), [(written, true)]);
     }
+    // what takes no cell is not drawn, and what takes a whole row is cut
+    let odd = [
+        "rm\u{1161}x",
+        "rm\u{11a8}x",
+        "rm\u{d7b0}x",
+        "\u{301}x",
+        &"\u{1100}".repeat(60),
+        &format!("a{}", "\u{301}".repeat(30)),
+    ];
+    for hides in odd {
+        let t = folder(hides);
+        let lines = text(t.path()).lines();
+        let (shown, odd) = &lines[0];
+        assert!(*odd && shown.contains("\\u{"), "{hides:?} {shown}");
+        assert!(shown.width() >= hides.chars().filter(|c| !c.is_ascii()).count() * 6);
+    }
     // letters that are seen stay: accents, Hangul in parts, an emoji
-    for seen in ["cafe\u{301}", "\u{1112}\u{1161}\u{11ab}", "배포 🚀", "a b"] {
+    let seen = [
+        "cafe\u{301}",
+        "\u{1112}\u{1161}\u{11ab}",
+        "배포 🚀",
+        "a b",
+        "🇰🇷",
+        "Vie\u{302}\u{323}t",
+        "ที่นี่",
+        "नमस्ते क्षेत्र",
+    ];
+    for seen in seen {
         let t = folder(seen);
         assert_eq!(text(t.path()).lines(), [(seen.to_string(), false)]);
     }

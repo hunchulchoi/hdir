@@ -438,6 +438,8 @@ impl RecipePane {
         if let Here::File(found) = &mut self.here {
             // (whether it could be written is seen when it is read again)
             found.allowed = false;
+            // (a look on its way does not know of it)
+            self.here_rx = None;
             let text = Arc::clone(&found.text);
             self.write_yes(move |dir| text.forbid(dir));
         }
@@ -494,15 +496,12 @@ impl RecipePane {
         }
         if let Some(wrote) = answer(&mut self.yes_rx) {
             match wrote.unwrap_or_else(|| Err(stopped())) {
-                Ok(()) => {
-                    if matches!(self.stage, Stage::Read(_)) {
-                        self.stage = Stage::List;
-                    }
-                    // (what the file has by now is another matter)
-                    self.reload();
-                }
+                Ok(()) if matches!(self.stage, Stage::Read(_)) => self.stage = Stage::List,
+                Ok(()) => {}
                 Err(why) => self.said = Some(why),
             }
+            // (what counts now, and what the file has by now)
+            self.reload();
             changed = true;
         }
         changed
