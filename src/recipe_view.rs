@@ -152,6 +152,9 @@ impl Preview {
             Outcome::Notice(why.into())
         } else if self.server.is_none() {
             Outcome::Connect(self.recipe.server.clone())
+        } else if self.address().is_none_or(str::is_empty) {
+            let why = crate::recipe_text::no_address();
+            Outcome::Notice(crate::tr!("{why} (r: 다시)", "{why} (r: again)"))
         } else if let Some((at, why)) = self.stop() {
             let (n, why) = (at + 1, sanitize(why));
             Outcome::Notice(crate::tr!(
@@ -678,6 +681,7 @@ pub fn render(
                 steps = steps.into_iter().skip(top).take(room).collect();
             } else if most > 0 {
                 let (shown, output) = run_window(room, steps.len(), at, tall, said.len());
+                pane.run_shown = shown.start;
                 steps.truncate(shown.end);
                 steps.drain(..shown.start);
                 // its heading, and the end

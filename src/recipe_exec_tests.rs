@@ -156,12 +156,17 @@ mod commands {
         let t = tempfile::tempdir().unwrap();
         let mut hands = hands(t.path());
         assert_eq!(hands.moved(), None, "nobody was told where it is");
-        hands.address = hands.session.address();
+        hands.address = hands.session.address().unwrap();
         assert_eq!(hands.moved(), None);
         hands.address = "deploy@elsewhere:22".into();
         let why = hands.moved().unwrap();
         assert!(why.contains("deploy@elsewhere:22"), "{why}");
-        assert!(why.contains(&hands.session.address()), "{why}");
+        assert!(why.contains(&hands.session.address().unwrap()), "{why}");
+        // ssh does not say: nothing goes there either
+        hands.session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+            crate::testutil::fail(1, "no")
+        }));
+        assert_eq!(hands.moved().unwrap(), crate::recipe_text::no_address());
     }
 
     #[test]

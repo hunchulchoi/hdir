@@ -93,8 +93,10 @@ impl Hands {
         if self.address.is_empty() {
             return None;
         }
-        let now = self.session.address();
         let was = &self.address;
+        let Some(now) = self.session.address() else {
+            return Some(crate::recipe_text::no_address().into());
+        };
         (now != *was).then(|| {
             crate::tr!(
                 "서버의 주소가 확인한 것과 다름: {now} (확인한 주소: {was})",

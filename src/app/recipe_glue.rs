@@ -282,7 +282,7 @@ impl App {
         let found = self.recipe_session(&recipe.server);
         let (can, session) = found.unzip();
         let leads_to = session.as_ref().map(|s| s.target.clone());
-        let address = move || session.map_or_else(String::new, |s| s.address());
+        let address = move || session.map_or_else(String::new, |s| s.address().unwrap_or_default());
         if let Some(pane) = self.recipes.as_mut() {
             let mut shown = Preview::new(name, recipe, values, can, address);
             shown.leads_to = leads_to;
@@ -521,12 +521,16 @@ impl App {
 
     /// The answer to whether `sudo` may have the terminal now.
     pub(super) fn recipe_may_ask(&mut self, yes: bool) {
-        let Some(r) = self.recipe.running.as_mut() else {
+        let running = self.recipe.running.as_mut();
+        let Some(r) = running.filter(|r| matches!(r.hand, Hand::Line(_))) else {
             return;
         };
+        r.hand = Hand::Nothing;
         r.may_ask = yes;
-        if !yes && matches!(r.hand, Hand::Line(_)) {
-            r.hand = Hand::Nothing;
+        if yes {
+            // the server may be another by now
+            r.job.look_again();
+        } else {
             let why = t("터미널에서 실행하지 않음", "not run on the terminal");
             r.job.ran(Err(why.into()));
         }
@@ -536,7 +540,12 @@ impl App {
     /// whether it waits for an answer.
     pub(super) fn recipe_blocker(&self) -> Option<(String, bool, bool)> {
         let r = self.recipe.running.as_ref()?;
-        (!r.job.run().is_over()).then(|| (r.name(), r.ending, r.failed().is_some()))
+        let mut name = r.name();
+        // (it is asked about once the question about quitting is gone)
+        if matches!(r.hand, Hand::Line(_)) {
+            name = crate::tr!("{name} (sudo를 기다림)", "{name} (waits for sudo)");
+        }
+        (!r.job.run().is_over()).then(|| (name, r.ending, r.failed().is_some()))
     }
 
     /// How the terminal's job for the step ended.
@@ -578,6 +587,8 @@ impl App {
         let news = want.is_some();
         let keep = want.is_none_or(|want| self.recipe_wants(&mut r, want));
         let changed = r.job.run().states() != before;
+        // (a yes is for one step)
+        r.may_ask &= !changed;
         let seen = r.job.output().count();
         let wrote = std::mem::replace(&mut r.seen, seen) != seen;
         if changed && self.recipes.is_none() && !news {
@@ -619,8 +630,6 @@ impl App {
                 }
             },
             Want::Terminal(argv) => {
-                // (a yes is for one step)
-                r.may_ask = false;
                 self.recipe_terminal(r, argv);
                 if matches!(r.hand, Hand::Line(_)) && self.dialog.is_none() {
                     let name = r.name();

@@ -240,6 +240,16 @@ impl Job {
         });
     }
 
+    /// What waits for the terminal is looked at once more by the worker: it
+    /// waited for long.
+    pub fn look_again(&mut self) {
+        if matches!(self.waits, Waits::Terminal)
+            && let Some(what @ Do::Service { .. }) = self.what.clone()
+        {
+            self.start(what);
+        }
+    }
+
     pub fn retry(&mut self) {
         self.told = None;
         self.run.retry();

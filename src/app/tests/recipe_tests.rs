@@ -720,10 +720,8 @@ fn a_name_that_means_another_server_since_the_preview_runs_nothing() {
     }
 }
 
-/// The alias of `~/.ssh/config` was turned to another host: the session is
-/// the same, its next command would go there.
-#[test]
-fn an_alias_that_leads_elsewhere_since_the_question_gets_nothing() {
+/// A server for `uid` that is at another address once it is told so.
+fn moving(uid: &'static str) -> (Arc<FakeCmd>, Arc<AtomicBool>) {
     let moved = Arc::new(AtomicBool::new(false));
     let m = Arc::clone(&moved);
     let cmd = FakeCmd::new(move |a| {
@@ -734,8 +732,16 @@ fn an_alias_that_leads_elsewhere_since_the_question_gets_nothing() {
             };
             return ok(&format!("user deploy\nhostname {host}\nport 22\n"));
         }
-        ok("0\n")
+        ok(&format!("{uid}\n"))
     });
+    (cmd, moved)
+}
+
+/// The alias of `~/.ssh/config` was turned to another host: the session is
+/// the same, its next command would go there.
+#[test]
+fn an_alias_that_leads_elsewhere_since_the_question_gets_nothing() {
+    let (cmd, moved) = moving("0");
     let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
     preview(&mut e.app);
     later(&mut e.app);
@@ -955,7 +961,7 @@ fn a_service_that_was_ended_early_never_gets_the_terminal() {
                 ended.code = None;
                 return ended;
             }
-            ok("")
+            ok("user deploy\nhostname web.example.com\nport 22\n")
         });
         let mut e = with(session(cmd), "", &recipe(&[RESTART]));
         preview(&mut e.app);
@@ -1030,6 +1036,35 @@ fn sudo_takes_the_terminal_from_someone_at_work_only_after_a_yes() {
             assert!(e.app.pending_monitor.is_none());
         }
     }
+}
+
+/// The answer may come long after the server was looked at.
+#[test]
+fn sudo_that_waited_for_a_yes_goes_only_to_the_server_of_the_question() {
+    let (cmd, moved) = moving("1000");
+    let mut e = with(session(cmd), "", &recipe(&[RESTART]));
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    until(&mut e.app, "its turn", |a| {
+        let r = a.recipe.running.as_ref();
+        r.is_some_and(Running::waits_in_line)
+    });
+    // who quits now is told what it waits for
+    let (what, _, asking) = e.app.recipe_blocker().unwrap();
+    assert!(what.contains("sudo") && !asking, "{what}");
+    later(&mut e.app);
+    until(&mut e.app, "the question", |a| a.dialog.is_some());
+    moved.store(true, Ordering::Relaxed);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    until(&mut e.app, "the step fails", |a| {
+        assert!(a.pending_monitor.is_none(), "sudo on another server");
+        a.recipe_blocker().is_some_and(|(_, _, asking)| asking)
+    });
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("other.example.com"), "{said}");
 }
 
 #[test]

@@ -95,8 +95,12 @@ fn values() -> Values {
 }
 
 fn shown(pane: &mut RecipePane, server: Option<Server>) {
+    shown_at(pane, server, "deploy@web.example.com:22");
+}
+
+fn shown_at(pane: &mut RecipePane, server: Option<Server>, address: &'static str) {
     let (name, recipe) = chosen(pane);
-    let address = || "deploy@web.example.com:22".to_string();
+    let address = || address.to_string();
     pane.show(Preview::new(name, recipe, values(), server, address));
     waited(pane, "the plan", |p| {
         p.preview().is_some_and(|p| p.plan().is_some())
@@ -386,6 +390,42 @@ fn a_long_preview_is_scrolled_and_the_list_pages() {
     // the mouse's window for it is the whole of it
     press(&mut pane, KeyCode::Char('f'));
     assert!(pane.full);
+}
+
+#[test]
+fn a_server_whose_address_nobody_knows_gets_nothing() {
+    let (_t, mut pane) = open(Some(TWO));
+    shown_at(&mut pane, Some(LINUX), "");
+    let s = screen(&mut pane, None, 100, 24);
+    assert!(s.contains(crate::recipe_text::no_address()), "{s}");
+    let Outcome::Notice(said) = press(&mut pane, KeyCode::Enter) else {
+        panic!("it was run")
+    };
+    assert!(said.contains(crate::recipe_text::no_address()), "{said}");
+}
+
+/// Up and Down go on from what is on the screen, wherever that is.
+#[test]
+fn scrolling_begins_at_the_step_under_way() {
+    let t = tempfile::tempdir().unwrap();
+    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let step = "[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
+    let mut job = job(t.path(), &format!("{FAILS}{}", step.repeat(29)));
+    until(&mut job, &crate::recipe_job::Want::Asks);
+    let first = |s: &str| {
+        let row = s.lines().nth(2).unwrap().to_string();
+        let words: Vec<&str> = row.split_whitespace().collect();
+        words
+            .get(2)
+            .and_then(|w| w.trim_end_matches('.').parse::<u32>().ok())
+    };
+    assert_eq!(first(&screen(&mut pane, Some(&job), 100, 12)), Some(1));
+    press_with(&mut pane, KeyCode::PageDown, Some(&job));
+    let there = first(&screen(&mut pane, Some(&job), 100, 12)).unwrap();
+    assert!((5..12).contains(&there), "{there}");
+    press_with(&mut pane, KeyCode::Up, Some(&job));
+    let up = first(&screen(&mut pane, Some(&job), 100, 12)).unwrap();
+    assert_eq!(up, there - 1);
 }
 
 /// Thirteen steps; the last failed for a reason of several lines.

@@ -1149,20 +1149,12 @@ impl RemoteSession {
         self.sftp.is_some()
     }
 
-    /// `user@host:port` as `ssh -G` names them; if it does not, what ssh was
-    /// told. Blocking.
-    pub fn address(&self) -> String {
+    /// `user@host:port` as `ssh -G` names them, if it does (in time). Blocking.
+    pub fn address(&self) -> Option<String> {
         let out = self
             .cmd
             .run_within(&crate::remote::config_argv(&self.target), QUICK_CHECK);
-        let named = (out.code == Some(0)).then(|| address_in(&out.stdout));
-        named.flatten().unwrap_or_else(|| {
-            let port = self
-                .target
-                .port
-                .map_or_else(String::new, |p| format!(":{p}"));
-            format!("{}{port}", self.target.host)
-        })
+        (out.code == Some(0)).then(|| address_in(&out.stdout))?
     }
 
     /// A connection for one job, so that a big copy does not hold up the

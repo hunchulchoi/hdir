@@ -8,6 +8,14 @@ use crate::recipe_run::{Do, Planned};
 use crate::recipes::{Check, Log, Part, Place, Recipe, Step, Template, Var, time_text};
 use crate::services::Scope;
 
+/// Why nothing is run on a server: nobody can tell where it is.
+pub fn no_address() -> &'static str {
+    t(
+        "서버의 주소를 확인하지 못함",
+        "the address of the server could not be found out",
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Plain,
@@ -77,6 +85,7 @@ pub fn starter() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     /// `user@host:port`, as ssh says it.
+    /// Empty: ssh did not say.
     pub address: String,
     pub prod: bool,
 }
@@ -277,6 +286,7 @@ pub fn preview_rows(
     let mut out = Vec::new();
     let named = |name: &str, text: &str| sanitize(&format!(" {name}: {text}"));
     let server = match target {
+        Some(at) if at.address.is_empty() => format!("{} ({})", recipe.server, no_address()),
         Some(at) => format!("{} ({})", recipe.server, at.address),
         None => {
             let not = t("연결되어 있지 않음", "not connected");

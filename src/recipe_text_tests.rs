@@ -165,7 +165,12 @@ fn nothing_that_moves_the_cursor_reaches_the_screen() {
 #[test]
 fn the_starter_is_an_example_that_does_nothing() {
     let text = starter();
-    let of = |text: &str| crate::recipes::parse(text, Path::new("/x"), Some(Path::new("/home/a")));
+    let home = Path::new(if cfg!(windows) {
+        "C:\\Users\\a"
+    } else {
+        "/home/a"
+    });
+    let of = |text: &str| crate::recipes::parse(text, Path::new("/x"), Some(home));
     assert_eq!(of(&text), Ok(Vec::new()), "all of it is a comment");
     assert!(!text.is_empty() && text.ends_with('\n'));
     // and what is in the comment is right
