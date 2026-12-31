@@ -87,6 +87,26 @@ pub(super) fn remove_folder(
     empty(top, threads, watch)
 }
 
+/// Remove the folder `hold` is open on and all in it, wherever it is by now:
+/// its path is not asked. `hold` may keep it in its place (no
+/// FILE_SHARE_DELETE), so it is opened once more, by itself, and let go;
+/// `let_go` is called then.
+pub(super) fn remove_held(hold: File, let_go: &dyn Fn()) -> io::Result<()> {
+    let access = SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    let top = open_relative(&hold, &[], access, FILE_SYNCHRONOUS_IO_NONALERT)?;
+    drop(hold);
+    let_go();
+    let Some(top) = top else {
+        return Ok(()); // gone, or about to be
+    };
+    match empty(top, 1, &mut Watch::new(&|| false, &mut |_| {})) {
+        Ok(()) => Ok(()),
+        Err(RemoveAt::Unopened(e) | RemoveAt::Io(e)) => Err(e),
+        // (neither can be: nothing is compared, nobody cancels)
+        Err(RemoveAt::Changed | RemoveAt::Cancelled) => Err(io::ErrorKind::Other.into()),
+    }
+}
+
 /// A folder of its own: not a link, junction or mount point. One with another
 /// kind of reparse point (a cloud placeholder) is a folder like any other.
 fn is_real_folder(attributes: u32, tag: u32) -> bool {

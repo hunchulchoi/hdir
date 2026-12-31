@@ -88,6 +88,13 @@ mod listing;
 mod walk;
 #[cfg(windows)]
 mod win;
+
+/// Remove the folder that `hold` is open on, not what is at its path by then.
+/// `let_go` is called when it is held in its place no longer.
+#[cfg(windows)]
+pub(crate) fn remove_held(hold: fs::File, let_go: &dyn Fn()) -> io::Result<()> {
+    win::remove_held(hold, let_go)
+}
 use walk::Watch;
 
 /// What a panel entry was when the user confirmed the delete.
