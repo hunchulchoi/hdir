@@ -650,9 +650,18 @@ fn git_title(place: &str, tail: &str, pieces: &[&str], note: Option<&str>, width
         return tail_width(&whole(&[]), width);
     };
     let least = place.width().min(PLACE_CELLS.max(width / 2)) + tail.width();
+    let fits = |shown: &str| least + in_parentheses(&[shown]).width() <= width;
+    // the note says that not all was counted: where it gives way, `…` does
+    let more = if note.is_some() { "…" } else { "" };
     for n in (2..=pieces.len()).rev() {
-        let shown = pieces[..n].join(" ");
-        if least + in_parentheses(&[&shown]).width() <= width {
+        let shown = format!("{}{more}", pieces[..n].join(" "));
+        if fits(&shown) {
+            return tail_width(&whole(&[&shown]), width);
+        }
+    }
+    if !more.is_empty() {
+        let shown = format!("{branch} {more}");
+        if fits(&shown) {
             return tail_width(&whole(&[&shown]), width);
         }
     }
@@ -3566,6 +3575,32 @@ mod tests {
     }
 
     #[test]
+    fn counts_that_are_partial_are_marked_where_the_note_does_not_fit() {
+        let (pa, _) = badge_panels();
+        let mut pa = with_pieces(pa, &["main", "?52113"]);
+        pa.marks.apply(crate::fetcher::FetchResult {
+            key: 0,
+            dir: pa.cwd.clone(),
+            generation: 1,
+            fetched: crate::fetcher::Fetched {
+                notes: Vec::new(),
+                complete: true,
+                active: true,
+                label: Some("main".into()),
+                pieces: vec!["main".into(), "?52113".into()],
+                note: Some("3개 제외".into()),
+            },
+        });
+        let full = "/tmp/a (main ?52113, 3개 제외)";
+        assert_eq!(title_for(&pa, full.width()), full);
+        let marked = "/tmp/a (main ?52113…)";
+        assert_eq!(title_for(&pa, full.width() - 1), marked);
+        assert_eq!(title_for(&pa, marked.width()), marked);
+        // the count gives way: that there is more is still told
+        assert_eq!(title_for(&pa, marked.width() - 1), "/tmp/a (main …)");
+    }
+
+    #[test]
     fn a_long_branch_is_shortened_and_stays() {
         let (pa, _) = badge_panels();
         let pa = with_pieces(pa, &["feature/very-long-branch-name", "+1"]);
@@ -3619,7 +3654,7 @@ mod tests {
         };
         let cells = |s: &str| unicode_width::UnicodeWidthStr::width(s);
         for (label, note, full, short) in [
-            (Some("main"), "3개 제외", " (main, 3개 제외)", " (main)"),
+            (Some("main"), "3개 제외", " (main, 3개 제외)", " (main …)"),
             (
                 None,
                 "git: 확인할 파일이 많음",

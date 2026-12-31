@@ -400,26 +400,37 @@ pub struct Probe {
 
 /// The answer of the probe, or `None` when the folder is not in a work tree.
 pub fn parse_probe(out: &[u8]) -> Option<Probe> {
-    let text = String::from_utf8_lossy(out);
-    let mut lines = text.splitn(3, '\n');
-    if lines.next()? != "true" {
+    let mut parts = out.splitn(3, |b| *b == b'\n');
+    if parts.next()? != b"true" {
         return None;
     }
-    let prefix = lines.next()?.to_string();
-    let rest = lines.next()?.trim_end_matches('\n');
-    // from the end: the top may have a line break in its name. The folder of
-    // git then has one too, and what is left of it is no absolute path: it
-    // would be looked for below hdir's own folder
-    let (root, git_dir) = match rest.rsplit_once('\n') {
-        Some((root, git_dir)) => (root, Some(PathBuf::from(git_dir))),
-        None => (rest, None),
+    let prefix = String::from_utf8_lossy(parts.next()?).into_owned();
+    let mut rest = parts.next()?;
+    while let Some(shorter) = rest.strip_suffix(b"\n") {
+        rest = shorter;
+    }
+    let lines: Vec<&[u8]> = rest.split(|b| *b == b'\n').collect();
+    let (root, git_dir) = match lines[..] {
+        [top, own] => (top, Some(own)),
+        _ => (top_of(rest), None),
     };
-    let git_dir = git_dir.filter(|d| d.is_absolute());
+    let git_dir = git_dir
+        .map(|d| PathBuf::from(crate::platform::os_from_bytes(d.to_vec())))
+        .filter(|d| d.is_absolute());
     (!root.is_empty()).then(|| Probe {
         prefix,
-        root: PathBuf::from(root),
+        root: PathBuf::from(String::from_utf8_lossy(root).into_owned()),
         git_dir,
     })
+}
+
+/// The top of the work tree in the last lines of a probe where a path has a
+/// line break of its own, so that they cannot be told apart by line: what the
+/// folder of git, which follows, begins with. All of it where that is not so.
+fn top_of(rest: &[u8]) -> &[u8] {
+    (1..rest.len())
+        .find(|&i| rest[i] == b'\n' && rest[i + 1..].starts_with(&rest[..i]))
+        .map_or(rest, |i| &rest[..i])
 }
 
 /// What `git status --porcelain=v1 -z --branch` said.
@@ -439,8 +450,6 @@ pub struct Status {
 pub struct Counts {
     pub ahead: u32,
     pub behind: u32,
-    /// The upstream branch is not there any more.
-    pub gone: bool,
     pub staged: u32,
     pub changed: u32,
     pub untracked: u32,
@@ -463,7 +472,8 @@ impl Counts {
     }
 }
 
-/// `[ahead 2, behind 1]` or `[gone]` at the end of a `## ` header.
+/// `[ahead 2, behind 1]` at the end of a `## ` header (`[gone]` counts
+/// nothing).
 fn read_upstream(head: &[u8], counts: &mut Counts) {
     let head = String::from_utf8_lossy(head);
     // (no branch name holds a space)
@@ -477,7 +487,7 @@ fn read_upstream(head: &[u8], counts: &mut Counts) {
         match part.split_once(' ') {
             Some(("ahead", n)) => counts.ahead = n.parse().unwrap_or(0),
             Some(("behind", n)) => counts.behind = n.parse().unwrap_or(0),
-            _ => counts.gone |= part == "gone",
+            _ => {}
         }
     }
 }
@@ -485,31 +495,53 @@ fn read_upstream(head: &[u8], counts: &mut Counts) {
 /// The operation under way in the work tree of `git_dir`, by the files git
 /// leaves there.
 pub fn operation(git_dir: &Path) -> Option<&'static str> {
+    let there = |file: &str| git_dir.join(file).symlink_metadata().is_ok();
     // a rebase that stopped may leave the files of a merge or a pick too
-    [
+    let stopped = [
         ("rebase-merge", "rebase"),
+        ("rebase-apply/applying", "am"),
         ("rebase-apply", "rebase"),
         ("MERGE_HEAD", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
-        ("BISECT_LOG", "bisect"),
     ]
     .into_iter()
-    .find(|(file, _)| git_dir.join(file).symlink_metadata().is_ok())
-    .map(|(_, name)| name)
+    .find(|(file, _)| there(file));
+    if let Some((_, name)) = stopped {
+        return Some(name);
+    }
+    // between two picks of a series (after a commit of the user's own)
+    if there("sequencer") {
+        let todo = read_start(&git_dir.join("sequencer/todo")).unwrap_or_default();
+        return Some(match todo.split_whitespace().next() {
+            Some("pick" | "p") => "cherry-pick",
+            Some("revert") => "revert",
+            _ => "sequencer",
+        });
+    }
+    there("BISECT_LOG").then_some("bisect")
+}
+
+/// The first bytes of the regular file at `path`. A pipe in its place is not
+/// waited for, and what was opened is what is looked at.
+fn read_start(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(128).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The first letters of the commit that `HEAD` in `git_dir` is detached on.
 fn detached_sha(git_dir: &Path) -> Option<String> {
-    use std::io::Read;
-    let head = git_dir.join("HEAD");
-    // opening a pipe would wait for its writer
-    if !head.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    let file = std::fs::File::open(head).ok()?;
-    file.take(128).read_to_string(&mut text).ok()?;
+    let text = read_start(&git_dir.join("HEAD"))?;
     let sha = text.trim_end();
     (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha[..7].to_string())
 }
@@ -1396,6 +1428,17 @@ pub(crate) mod testgit {
         assert!(st.success(), "git {args:?}");
     }
 
+    /// [`provider`](super::provider) with no settings but the repository's.
+    #[cfg(unix)]
+    pub fn provider() -> Provider<Badge> {
+        let runner: Runner = Arc::new(|args| {
+            let mut envs = alone();
+            envs.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+            run_capture_env(OsStr::new("git"), args, TIMEOUT * 10, OUTPUT_CAP, &envs)
+        });
+        provider_of(Git::new(runner, Arc::new(Instant::now)))
+    }
+
     /// The badges by the real git, with time for a busy computer.
     pub fn badges(dir: &Path) -> Fetched<Badge> {
         let runner: Runner = Arc::new(|args| {
@@ -1508,6 +1551,24 @@ mod tests {
         assert_eq!(parse_probe(b"true\n\n/top\n").unwrap().git_dir, None);
         let odd = parse_probe(b"true\n\n/a\nb\n/a\nb/.git\n").unwrap();
         assert_eq!(odd.git_dir, None, "not below the folder of hdir");
+        assert_eq!(odd.root, PathBuf::from("/a\nb"));
+        let odd = parse_probe(b"true\n\n/a\n/b\n/a\n/b/.git\n").unwrap();
+        assert_eq!(
+            (odd.root, odd.git_dir),
+            (PathBuf::from("/a\n/b"), None),
+            "a line break and a slash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_git_that_is_no_text_is_taken_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = parse_probe(b"true\n\n/t\xff\n/t\xff/.git\n").unwrap();
+        assert_eq!(
+            p.git_dir.unwrap().as_os_str(),
+            OsStr::from_bytes(b"/t\xff/.git")
+        );
     }
 
     #[test]
@@ -1639,18 +1700,18 @@ mod tests {
 
     #[test]
     fn ahead_behind_and_a_gone_upstream_are_read_from_the_header() {
-        for (head, ahead, behind, gone) in [
-            ("## main", 0, 0, false),
-            ("## main...origin/main", 0, 0, false),
-            ("## main...origin/main [ahead 2]", 2, 0, false),
-            ("## main...origin/main [behind 13]", 0, 13, false),
-            ("## feat/x...origin/feat/x [ahead 2, behind 1]", 2, 1, false),
-            ("## main...origin/main [gone]", 0, 0, true),
-            ("## No commits yet on main...origin/main [gone]", 0, 0, true),
-            ("## HEAD (no branch)", 0, 0, false),
+        for (head, ahead, behind) in [
+            ("## main", 0, 0),
+            ("## main...origin/main", 0, 0),
+            ("## main...origin/main [ahead 2]", 2, 0),
+            ("## main...origin/main [behind 13]", 0, 13),
+            ("## feat/x...origin/feat/x [ahead 2, behind 1]", 2, 1),
+            ("## main...origin/main [gone]", 0, 0),
+            ("## No commits yet on main...origin/main [gone]", 0, 0),
+            ("## HEAD (no branch)", 0, 0),
         ] {
             let c = parse_status(&z(&[head]), "").counts;
-            assert_eq!((c.ahead, c.behind, c.gone), (ahead, behind, gone), "{head}");
+            assert_eq!((c.ahead, c.behind), (ahead, behind), "{head}");
         }
     }
 
@@ -1683,6 +1744,7 @@ mod tests {
             ("AU", (0, 0, 0, 1)),
             ("UD", (0, 0, 0, 1)),
             ("DU", (0, 0, 0, 1)),
+            ("UA", (0, 0, 0, 1)),
         ] {
             let c = parse_status(&z(&[&format!("{code} f")]), "").counts;
             assert_eq!(
@@ -1725,7 +1787,6 @@ mod tests {
         let all = Counts {
             ahead: 2,
             behind: 1,
-            gone: false,
             staged: 3,
             changed: 2,
             untracked: 1,
@@ -1735,11 +1796,7 @@ mod tests {
             title_pieces("main", Some("merge"), &all).join(" "),
             "main merge ⇡2 ⇣1 +3 !2 ?1 ~4"
         );
-        let some = Counts {
-            gone: true,
-            changed: 5,
-            ..none
-        };
+        let some = Counts { changed: 5, ..none };
         assert_eq!(title_pieces("main", None, &some), ["main", "!5"]);
     }
 
@@ -1749,6 +1806,8 @@ mod tests {
             ("MERGE_HEAD", false, "merge"),
             ("rebase-merge", true, "rebase"),
             ("rebase-apply", true, "rebase"),
+            ("rebase-apply/applying", false, "am"),
+            ("sequencer", true, "sequencer"),
             ("CHERRY_PICK_HEAD", false, "cherry-pick"),
             ("REVERT_HEAD", false, "revert"),
             ("BISECT_LOG", false, "bisect"),
@@ -1756,6 +1815,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             assert_eq!(operation(tmp.path()), None);
             let at = tmp.path().join(made);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             if folder {
                 std::fs::create_dir(at).unwrap();
             } else {
@@ -1769,6 +1829,39 @@ mod tests {
         std::fs::write(tmp.path().join("MERGE_HEAD"), "x").unwrap();
         std::fs::write(tmp.path().join("CHERRY_PICK_HEAD"), "x").unwrap();
         assert_eq!(operation(tmp.path()), Some("rebase"));
+    }
+
+    #[test]
+    fn a_sequence_of_picks_that_stopped_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::fs::create_dir(d.join("sequencer")).unwrap();
+        for (todo, want) in [
+            ("pick abc1234 one\npick def5678 two\n", "cherry-pick"),
+            ("revert abc1234 one\n", "revert"),
+            ("", "sequencer"),
+        ] {
+            std::fs::write(d.join("sequencer/todo"), todo).unwrap();
+            assert_eq!(operation(d), Some(want), "{todo:?}");
+        }
+        std::fs::write(d.join("sequencer/todo"), "pick a b\n").unwrap();
+        std::fs::write(d.join("REVERT_HEAD"), "x").unwrap();
+        assert_eq!(operation(d), Some("revert"), "the head tells it first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_head_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let head = tmp.path().join("HEAD");
+        let c = std::ffi::CString::new(head.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a path of the test's own folder, ended by a zero.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = tmp.path().to_path_buf();
+        std::thread::spawn(move || tx.send(detached_sha(&d)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
     }
 
     #[test]

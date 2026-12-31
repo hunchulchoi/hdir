@@ -360,7 +360,7 @@ fn a_real_repository_puts_its_counts_and_upstream_in_the_title() {
     fs::write(a.join("second"), "2").unwrap();
     fs::write(a.join("새 파일"), "x").unwrap();
     let mut app = App::new(a, tmp.path().join("up.git"));
-    app.set_badge_provider(Some(crate::gitstat::provider()));
+    app.set_badge_provider(Some(testgit::provider()));
     tick_until(&mut app, |x| x.panels[0].marks.active());
     assert_eq!(
         app.panels[0].marks.pieces(),
