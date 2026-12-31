@@ -324,7 +324,7 @@ impl Scripts {
         match self.write_in(&mut folder, text) {
             // a temp folder that cannot hold it (a share, a RAM disk) was emptied
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && folder.is_some() => {
-                *folder = None;
+                remove_if_empty(folder.take());
                 self.write_in(&mut folder, text)
             }
             done => done,
@@ -375,9 +375,13 @@ impl Drop for Scripts {
     /// read its script yet.
     fn drop(&mut self) {
         let folder = self.folder.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(folder) = folder.take() {
-            let _ = std::fs::remove_dir(folder.keep());
-        }
+        remove_if_empty(folder.take());
+    }
+}
+
+fn remove_if_empty(folder: Option<crate::temp_copy::Folder>) {
+    if let Some(folder) = folder {
+        let _ = std::fs::remove_dir(folder.keep());
     }
 }
 

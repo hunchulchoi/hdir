@@ -153,6 +153,7 @@ Alice(`alice:ops`)가 만든 `pages/etc/nginx.md`(모드 `0664` 또는 `0660`)�
 - 따라서 `Drop` 시 자동 삭제되는 `tempfile::TempDir`를 붙잡고 있지 않는다.
 - HDIR-512(`src/app/upload_glue.rs`, `EditCopy` + `dir.keep()` + `failed_copies` + `finish_uploads`)와 같은 방식을 따른다:
   - 초안 디렉터리는 `std::env::temp_dir()` 아래에 소유자 전용(`0700`)으로 만들고 즉시 `keep()`으로 `PathBuf`로 전환한다(예: `<temp_dir>/hdir-wiki-<random>/<slug>.md`, 파일 모드 `0600`).
+  - Windows에서는 임시 폴더가 다른 사용자에게 열려 있어도 초안 폴더는 처음부터 이 사용자(와 SYSTEM, 관리자)만 볼 수 있다. 편집이 끝나 초안을 읽을 때까지 `temp_copy::Held`가 폴더를 제자리에 붙잡아 다른 폴더로 바꿔치기할 수 없다. `Held`는 `TempDir`와 달리 사라져도 초안을 지우지 않는다. 권한을 지정할 수 없는 디스크(FAT)에서는 임시 폴더의 권한을 따르고 그렇다고 알린다.
   - **저장이 성공하거나 "변경 없음"이 확인된 경우에만** 명시적으로 그 디렉터리와 파일을 삭제한다.
   - 저장 실패·충돌·중단·크래시 시에는 초안 파일이 디스크에 그대로 남고, 상태 줄·위키 창·실패 기록(`\ x h`) 및 종료 시 `finish_uploads` 보고에 초안 경로와 원격 대상을 함께 출력한다.
   - 충돌(`EXIT_CHANGED` / `EXIT_EXISTS`) 시에는 최신 문서를 즉시 다시 읽어 화면에 보여 준다.
@@ -176,7 +177,7 @@ Alice(`alice:ops`)가 만든 `pages/etc/nginx.md`(모드 `0664` 또는 `0660`)�
 1. **준비 (백그라운드 워커)**:
    - 편집(`e`): 원격(`remote_wiki_read_for_edit_cmd`) 또는 로컬(`local_wiki_read_for_edit`)에서 **원본 UTF-8 바이트**(정화 전 원문)와 `WikiStamp::Existing`을 한 번에 가져온다. 원본이 `MAX_WIKI_BYTES`(256 KiB)를 넘으면 잘린 채 저장되는 사고를 막기 위해 편집 자체를 거절한다.
    - 추가(`a`): 서버 `wiki_dir`가 없으면 관리자 명령을 안내하고 중단한다. 로컬 기본 `<config>/wiki`는 `0700`으로 생성한다. 대상이 없음을 확인하고 `WikiStamp::MustNotExist`와 기본 초안(`# <폴더명>\n\n`)을 준비한다.
-   - `<temp_dir>/hdir-wiki-<random>/<slug>.md`(모드 `0600`, `TempDir::keep()` 적용)에 원본 바이트를 쓰고 초기 해시(`initial_hash`)를 기록한다.
+   - `<temp_dir>/hdir-wiki-<random>/<slug>.md`(모드 `0600`, `temp_copy::Held`)에 원본 바이트를 쓰고 초기 해시(`initial_hash`)를 기록한다.
 2. **편집기 실행 (`edit_glue.rs`의 `Work::new`, `clear_for`)**:
    - `clear_for` 가드를 통과할 때만 편집기를 연다.
    - 기존 `editor_argv(visual, editor, &local_path)`로 실행한다.

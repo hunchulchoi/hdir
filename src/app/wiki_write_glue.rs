@@ -1209,6 +1209,7 @@ impl App {
             let bytes = match std::fs::read(&draft_file) {
                 Ok(b) => b,
                 Err(e) => {
+                    drop(held);
                     let _ = tx.send(WikiWriteDone::SaveFailed {
                         err: WikiWriteError::Other(crate::tr!(
                             "초안 파일을 읽을 수 없음: {e}",
@@ -1238,6 +1239,7 @@ impl App {
                 return;
             }
             if let Err(err) = validate_wiki_write_bytes(&bytes) {
+                drop(held);
                 let _ = tx.send(WikiWriteDone::SaveFailed {
                     err,
                     kept: draft_file,
@@ -1270,6 +1272,8 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    // (who is told of the draft may do with it what they like)
+                    drop(held);
                     let _ = tx.send(WikiWriteDone::SaveFailed {
                         err,
                         kept: draft_file,
