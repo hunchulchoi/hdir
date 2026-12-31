@@ -390,7 +390,8 @@ fn a_window_over_the_picture_takes_it_away_and_closing_brings_it_back() {
     assert_eq!(app.picture_shown(), Some(&shown));
 }
 
-/// (the file's menu opens beside the cursor, in the other panel)
+/// (the file's menu opens beside the cursor; it is as wide as the reason why
+/// nothing is copied beside a quick view, so the screen is a wide one)
 #[test]
 fn a_menu_beside_the_picture_leaves_it() {
     let (_t, _cfg, mut app) = pixel_app();

@@ -40,9 +40,12 @@ impl App {
 
     /// Why nothing can be done with the files of both panels (HDIR-559):
     /// something else stands on the other side, and the folder behind it is
-    /// not where the user sees files go. `None` where only the window is too
-    /// narrow for the other panel.
+    /// not where the user sees files go. `None` with one panel on the screen:
+    /// nothing stands beside it, and the question names the folder.
     pub(super) fn why_no_other_files(&self) -> Option<String> {
+        if self.one_panel() {
+            return None;
+        }
         let t = crate::i18n::t;
         let there = if self.trash_views[1 - self.active.min(1)].is_some() {
             t("휴지통", "the trash").to_string()
@@ -66,6 +69,16 @@ impl App {
             "반대편이 파일 패널이 아님: {there} 닫고 하세요",
             "No file panel on the other side: close {there} first"
         ))
+    }
+
+    /// Does `action` use the files, or the folder, of the other panel too?
+    pub(super) fn takes_both(&self, action: Action) -> bool {
+        match action {
+            Action::Copy | Action::Move | Action::CompareDirs | Action::CompareChecksum => true,
+            // two files of this panel are compared without the other
+            Action::CompareFiles => self.active_panel().selected.len() != 2,
+            _ => false,
+        }
     }
 
     /// The other panel is not on screen: one panel is shown, or a view (a
@@ -252,12 +265,15 @@ impl App {
             &self.third_situation(),
             &|a| {
                 let (here, other) = (self.active_panel(), self.other_panel());
-                let to_other = matches!(a, Action::Copy | Action::Move);
+                // (in the trash `Copy` is restoring)
+                let covered = self.trash_views[self.active].is_none()
+                    && self.takes_both(a)
+                    && self.why_no_other_files().is_some();
                 third_refused(
                     a,
                     (here.location.is_archive(), other.location.is_archive()),
                     (here.is_list(), other.is_list()),
-                ) || to_other && self.why_no_other_files().is_some()
+                ) || covered
             },
         )
     }

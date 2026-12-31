@@ -344,8 +344,8 @@ impl App {
         }
         let other_idx = 1 - self.active;
         let other = &self.panels[other_idx];
-        if let Some(why) = self.why_no_other_files() {
-            return Err(why);
+        if self.trash_views[other_idx].is_some() {
+            return Err(not_file());
         }
         let (Some(mine), Some(theirs)) = (active.current(), other.current()) else {
             return Err(not_file());

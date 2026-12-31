@@ -452,6 +452,45 @@ fn one_panel_alone_still_copies_to_the_other() {
     draw_text(&mut app, 60, 20);
     assert!(app.one_panel());
     on(&app);
+    // a trash list there is as much out of sight as the files behind it, and
+    // the question names the folder
+    app.active = 1;
+    enter_trash(&mut app);
+    app.active = 0;
+    draw_text(&mut app, 60, 20);
+    for action in [Action::Copy, Action::Move] {
+        assert_eq!(app.why_not(Context::Panel, action), None, "{action:?}");
+    }
+    // (there is no file of it to compare with)
+    assert!(app.why_not(Context::Panel, Action::CompareFiles).is_some());
+}
+
+/// The info column offers what can be done, no more and no less.
+#[test]
+fn the_info_column_leaves_out_what_takes_both_panels() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = two_folders();
+        draw_text(&mut app, 200, 60);
+        let has = |app: &App, action| {
+            let label = crate::leader::short_label(action);
+            app.third_commands().iter().any(|(_, l)| *l == label)
+        };
+        for (quick, offered) in [(false, true), (true, false)] {
+            app.quick_view = quick;
+            for action in [Action::Copy, Action::Move] {
+                assert_eq!(has(&app, action), offered, "{action:?}");
+            }
+            assert!(has(&app, Action::Rename));
+        }
+        // restoring from the trash needs nothing of the other side
+        app.quick_view = false;
+        enter_trash(&mut app);
+        let before = app.third_commands();
+        app.quick_view = true;
+        assert_eq!(app.third_commands(), before);
+        let restore = before.iter().any(|(_, l)| l == "복원");
+        assert!(restore, "{before:?}");
+    });
 }
 
 /// The key bar shows it before the key is pressed.
@@ -485,6 +524,18 @@ fn archives_and_links_are_suggested_here_while_the_other_folder_is_covered() {
             _ => panic!("{action:?}"),
         }
     };
+    super::archive_app::make_zip(&here.join("a.zip"));
+    app.panels[0].reload();
+    for (quick, base_of) in [(false, &other), (true, &here)] {
+        app.quick_view = quick;
+        cursor_to(&mut app, "a.zip");
+        app.panel_action(Action::Unpack);
+        match app.dialog.take() {
+            Some((_, PendingAction::Unpack { base, .. })) => assert_eq!(&base, base_of),
+            _ => panic!("{:?}", app.status),
+        }
+    }
+    cursor_to(&mut app, "f.txt");
     for action in [Action::Pack, Action::MakeSymlink] {
         app.quick_view = false;
         assert_eq!(suggested(&mut app, action), other, "{action:?}");

@@ -148,8 +148,7 @@ impl App {
     fn why_not_panel(&self, action: Action) -> Option<String> {
         use Action::*;
         let (here, other) = (self.active_panel(), self.other_panel());
-        // (`CompareFiles` may take two files of this panel: it asks itself)
-        if matches!(action, Copy | Move | CompareDirs | CompareChecksum)
+        if self.takes_both(action)
             && let Some(why) = self.why_no_other_files()
         {
             return Some(why);
