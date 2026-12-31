@@ -131,13 +131,34 @@ fn names(files: &[Found]) -> String {
 
 /// What kind of step it is: nothing of what is written in it.
 pub fn step_word(step: &Step) -> &'static str {
+    key_word(step_key(step)).unwrap_or_default()
+}
+
+/// The same as it is written into the journal.
+pub fn step_key(step: &Step) -> &'static str {
     match step {
-        Step::Copy { .. } => t("올리기", "send"),
-        Step::Run { place: at, .. } => place(*at),
-        Step::Service { .. } => t("서비스", "service"),
-        Step::Check { .. } => t("확인", "check"),
-        Step::Log(..) => t("로그", "log"),
+        Step::Copy { .. } => "copy",
+        Step::Run { place, .. } => match place {
+            Place::Local => "run_here",
+            Place::Remote => "run",
+        },
+        Step::Service { .. } => "service",
+        Step::Check { .. } => "check",
+        Step::Log(..) => "log",
     }
+}
+
+/// The word for a [`step_key`].
+pub fn key_word(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "copy" => t("올리기", "send"),
+        "run_here" => place(Place::Local),
+        "run" => place(Place::Remote),
+        "service" => t("서비스", "service"),
+        "check" => t("확인", "check"),
+        "log" => t("로그", "log"),
+        _ => return None,
+    })
 }
 
 /// `step` in one line, with the values where they are known.

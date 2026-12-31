@@ -277,7 +277,8 @@ mod commands {
         let out = Output::default();
         let what = run(Place::Remote, "echo a", LONG);
         let went = perform(&what, &h, &AtomicBool::new(false), &out);
-        assert!(matches!(went, Went::Failed(_)), "{went:?}");
+        // (it never got there: nothing was done)
+        assert!(matches!(went, Went::NotRun(_)), "{went:?}");
         assert!(out.lines().is_empty());
     }
 

@@ -111,6 +111,8 @@ impl Hands {
 pub enum Went {
     Done,
     Failed(String),
+    /// It could not be started: nothing was done.
+    NotRun(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
     Terminal(Vec<OsString>),
@@ -469,7 +471,8 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             };
             match ended.map(|e| failure(e, *timeout)) {
                 Ok(None) => Went::Done,
-                Ok(Some(why)) | Err(why) => Went::Failed(why),
+                Ok(Some(why)) => Went::Failed(why),
+                Err(why) => Went::NotRun(why),
             }
         }
         Do::Service { unit, op, scope } => {
@@ -483,7 +486,7 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
                 // (what the answer has is a command for the server)
                 Ok(Answer::NeedsTerminal(argv)) => match hands.services.tty_argv(&argv) {
                     Ok(argv) => Went::Terminal(argv),
-                    Err(why) => Went::Failed(why),
+                    Err(why) => Went::NotRun(why),
                 },
                 Err(why) => Went::Failed(why),
             }

@@ -113,6 +113,7 @@ impl App {
         self.say_waiting_failures(err);
         self.finish_shells();
         self.stop_list_readers(end);
+        self.journal_recipe();
         // (it tidies up while the others are waited for)
         self.stop_git_write();
         let left = end.saturating_duration_since(Instant::now());

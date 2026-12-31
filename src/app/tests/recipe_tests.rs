@@ -271,6 +271,162 @@ fn a_recipe_runs_to_its_end_after_a_yes() {
     planned(&mut e.app);
 }
 
+/// The records of the journal, newest first.
+fn journal(e: &mut Env) -> Vec<crate::journal::Entry> {
+    assert!(e.app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    crate::journal::read_report(e.cfg.path(), 30, now).entries
+}
+
+/// Each step of a record: its number and kind, what became of it, why.
+fn steps(of: &crate::journal::Entry) -> Vec<(String, &str, &str)> {
+    (of.items.iter().zip(ends(of)))
+        .map(|(i, (end, why))| {
+            let n = i.step.unwrap_or_default();
+            (format!("{n} {}", i.name.shown()), end, why)
+        })
+        .collect()
+}
+
+/// The only record of the journal.
+#[track_caller]
+fn the_record(e: &mut Env) -> crate::journal::Entry {
+    let mut got = journal(e);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    got.remove(0)
+}
+
+fn ends(of: &crate::journal::Entry) -> Vec<(&str, &str)> {
+    (of.items.iter())
+        .map(|i| (i.result.as_str(), i.reason.as_deref().unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn journal_a_recipe_is_one_record_with_its_steps() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    over(&mut e.app);
+    let got = the_record(&mut e);
+    assert_eq!(got.op, crate::journal::Op::Recipe);
+    assert_eq!(got.title.as_ref().unwrap().shown(), "app");
+    let to = got.dst.as_ref().and_then(|p| p.host.as_deref());
+    assert_eq!(to, Some("prod-web"));
+    let want = [("1 run_here", "ok", ""), ("2 service", "ok", "")];
+    assert_eq!(steps(&got), want.map(|(n, r, w)| (n.to_string(), r, w)));
+    assert!(got.items.iter().all(|i| i.no_undo), "{got:#?}");
+    // neither the command nor what it said
+    let text = fs::read_to_string(crate::journal::file(e.cfg.path())).unwrap();
+    assert!(!text.contains("echo") && !text.contains("built"), "{text}");
+    // once, however often it is looked at
+    for _ in 0..3 {
+        e.app.tick();
+    }
+    press(&mut e.app, KeyCode::Esc);
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    the_record(&mut e);
+}
+
+/// The record of a run whose second step failed, and `key` was the answer.
+fn answered(key: char) -> crate::journal::Entry {
+    let steps = recipe(&[SAYS, FAILS, RESTART]);
+    let mut e = with(session(server("0", 0)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char(key));
+    over(&mut e.app);
+    e.app.tick();
+    the_record(&mut e)
+}
+
+/// A command that failed may have done half of its work.
+#[test]
+fn journal_a_recipe_that_was_stopped_tells_how_far_it_came() {
+    let got = answered('x');
+    let want = [
+        ("ok", ""),
+        ("partial", "종료 코드 3"),
+        ("failed", "시작하지 않음"),
+    ];
+    assert_eq!(ends(&got), want);
+    let no_undo: Vec<_> = got.items.iter().map(|i| i.no_undo).collect();
+    assert_eq!(no_undo, [true, true, false]);
+}
+
+#[test]
+fn journal_a_step_that_was_passed_over_says_why() {
+    let want = [("ok", ""), ("partial", "종료 코드 3 (건너뜀)"), ("ok", "")];
+    assert_eq!(ends(&answered('n')), want);
+}
+
+/// Nothing of it was done: only the failure log has it.
+#[test]
+fn journal_a_recipe_that_never_got_to_do_anything_is_not_in_it() {
+    let (cmd, moved) = moving("0");
+    let mut e = with(session(cmd), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    moved.store(true, std::sync::atomic::Ordering::Relaxed);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    e.app.tick();
+    let got = journal(&mut e);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn journal_a_recipe_still_running_as_hdir_ends_is_recorded() {
+    let steps = recipe(&[SAYS, &long(), RESTART]);
+    let mut e = with(session(server("0", 0)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "the second step", |a| {
+        let r = a.recipe.running.as_ref().unwrap();
+        r.job.run().at() == 1 && r.job.run().states()[1] == crate::recipe_run::State::Running
+    });
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    let want = [
+        ("ok", ""),
+        ("partial", "끝나기 전에 hdir을 끝냄"),
+        ("failed", "시작하지 않음"),
+    ];
+    assert_eq!(ends(&the_record(&mut e)), want);
+}
+
+/// Nobody was there to take in the answer before hdir ended.
+#[test]
+fn journal_a_recipe_stopped_right_before_the_end_is_recorded() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[SAYS, FAILS]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    press(&mut e.app, KeyCode::Esc);
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    let want = [("ok", ""), ("partial", "종료 코드 3")];
+    assert_eq!(ends(&the_record(&mut e)), want);
+}
+
+#[test]
+fn journal_a_service_that_never_got_the_terminal_was_not_touched() {
+    let mut e = with(session(server("1000", 1)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "the terminal", |a| a.pending_monitor.is_some());
+    e.app.pending_monitor = None;
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    e.app.tick();
+    let got = the_record(&mut e);
+    assert_eq!(ends(&got)[1], ("failed", "터미널에서 실행되지 않음"));
+    assert!(!got.items[1].no_undo);
+}
+
 #[test]
 fn a_production_server_is_asked_about_in_red_with_cancel_first() {
     let cmd = server("0", 0);
@@ -1147,6 +1303,13 @@ mod copies {
         over(&mut e.app);
         assert_eq!(fs::read_to_string(to.join("app.jar")).unwrap(), "new");
         assert!(e.app.fail_box.is_empty(), "{:?}", e.app.status);
+        // the files have a record of their own, with what an undo needs
+        let got = journal(&mut e);
+        let ops: Vec<_> = got.iter().map(|e| e.op).collect();
+        assert_eq!(ops, [crate::journal::Op::Recipe, crate::journal::Op::Copy]);
+        let want = [("1 copy", "ok", ""), ("2 run", "ok", "")];
+        assert_eq!(steps(&got[0]), want.map(|(n, r, w)| (n.to_string(), r, w)));
+        assert!(!got[0].items[0].no_undo && got[0].items[1].no_undo);
     }
 
     #[test]

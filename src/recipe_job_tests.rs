@@ -277,3 +277,112 @@ fn a_cancel_ends_the_step_and_a_stop_what_follows() {
     three.stop_after();
     assert_eq!(want(&mut three), Want::Over(End::Stopped(1)));
 }
+
+fn fates(job: &Job) -> Vec<Fate> {
+    job.fates("ended")
+}
+
+#[test]
+fn a_step_that_failed_may_have_done_half_of_its_work() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &joined(&[&local("exit 3"), &local("exit 0")]));
+    assert_eq!(want(&mut j), Want::Asks);
+    let why = || crate::tr!("종료 코드 {}", "exit code {}", 3);
+    let not = || Fate::Nothing(crate::i18n::t("시작하지 않음", "not started").into());
+    assert_eq!(fates(&j), [Fate::Partly(why()), not()]);
+    j.skip();
+    assert!(matches!(want(&mut j), Want::Over(_)));
+    let passed = crate::tr!("{} (건너뜀)", "{} (passed over)", why());
+    assert_eq!(fates(&j), [Fate::Partly(passed), Fate::Done]);
+}
+
+/// What the first try did is not undone by a second that did not begin.
+#[test]
+fn a_second_try_that_does_not_begin_leaves_what_the_first_did() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 3"));
+    assert_eq!(want(&mut j), Want::Asks);
+    j.retry();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    // (the folder it runs in is gone)
+    fs::remove_dir_all(t.path().join("here")).unwrap();
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
+}
+
+#[test]
+fn a_step_that_could_not_begin_did_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 0"));
+    fs::remove_dir_all(t.path().join("here")).unwrap();
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Nothing(_)), "{:?}", fates(&j));
+}
+
+/// A check only looks, whatever it says.
+#[test]
+fn a_check_that_fails_did_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = "check = { port = 80 }\ntimeout = \"1s\"\nevery = \"1s\"";
+    let mut j = job(t.path(), steps);
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Nothing(_)), "{:?}", fates(&j));
+}
+
+/// Of the files of two folders the first went, the second did not.
+#[test]
+fn a_copy_that_sent_some_of_its_files_is_partly_done() {
+    for sent in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "x/a.jar");
+        file(t.path(), "y/b.jar");
+        let mut j = job(t.path(), "copy = \"*/*.jar\"\nto = \"/srv\"\nmany = true");
+        assert!(matches!(want(&mut j), Want::Copy(_)));
+        // (as hdir ends)
+        assert_eq!(fates(&j), [Fate::Nothing("ended".into())]);
+        if sent {
+            assert!(matches!(j.copied(Ok(())), Some(Want::Copy(_))));
+        }
+        j.copied(Err("no".into()));
+        assert_eq!(want(&mut j), Want::Asks);
+        let no = "no".to_string();
+        let expected = if sent {
+            Fate::Partly(no)
+        } else {
+            Fate::Nothing(no)
+        };
+        assert_eq!(fates(&j), [expected]);
+    }
+}
+
+/// Whatever became of the step before it.
+#[test]
+fn what_one_step_did_is_not_said_of_the_next() {
+    for first in [COPY, &local("exit 3")] {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.jar");
+        let mut j = job(t.path(), &joined(&[first, &local("exit 0")]));
+        match want(&mut j) {
+            Want::Copy(_) => {
+                j.copied(Ok(()));
+            }
+            _ => j.skip(),
+        }
+        fs::remove_dir_all(t.path().join("here")).unwrap();
+        assert_eq!(want(&mut j), Want::Asks);
+        assert!(matches!(&fates(&j)[1], Fate::Nothing(_)), "{:?}", fates(&j));
+    }
+}
+
+#[test]
+fn a_service_did_something_only_if_it_got_the_terminal() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), RESTART);
+    assert!(matches!(want(&mut j), Want::Terminal(_)));
+    j.ran(Err("no terminal".into()));
+    assert_eq!(fates(&j), [Fate::Nothing("no terminal".into())]);
+    j.retry();
+    assert!(matches!(want(&mut j), Want::Terminal(_)));
+    j.ran(Ok(1));
+    assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
+}
