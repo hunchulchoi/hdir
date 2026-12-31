@@ -261,6 +261,7 @@ impl App {
             (Location::Remote(a), Location::Remote(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
+        let same_side = same_side && self.why_no_other_files().is_none();
         let (dest_dir, suggested) = if same_side && other.cwd != active.cwd {
             (other.cwd.clone(), entry.name.clone())
         } else {
