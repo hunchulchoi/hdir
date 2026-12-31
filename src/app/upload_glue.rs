@@ -34,6 +34,7 @@ impl App {
             stamp,
             remote: remote_st,
         } = copy;
+        let open_copy = !crate::temp_copy::is_private(&dir);
         let (tx, rx) = mpsc::channel();
         let abandon = Arc::new(AtomicBool::new(false));
         let (s2, r2, l2) = (Arc::clone(&session), remote.clone(), local.clone());
@@ -84,6 +85,7 @@ impl App {
             abandon,
             edited,
             editor_status,
+            open_copy,
             hold,
         });
     }
@@ -178,9 +180,10 @@ impl App {
                 remote,
                 edited,
                 editor_status,
+                open_copy,
                 ..
             } = u;
-            self.status = Some(match &d.result {
+            let told = match &d.result {
                 Ok(()) if d.unchanged && edited => crate::tr!(
                     "편집 완료: {name} (변경 없음)",
                     "Edited: {name} (unchanged)"
@@ -201,15 +204,19 @@ impl App {
                         .map(|k| crate::tr!(" · 임시 복사본: {}", " · temp copy: {}", k.display()))
                         .unwrap_or_default();
                     if let Some(k) = &d.kept {
-                        self.failed_copies.push(crate::tr!(
+                        let failed = crate::tr!(
                             "업로드 실패: {}: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
                             "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
                             crate::search_view::clean(&name),
                             crate::search_view::clean(e),
-                            crate::search_view::clean(&k.display().to_string()),
+                            crate::temp_copy::with_note(
+                                crate::search_view::clean(&k.display().to_string()),
+                                open_copy
+                            ),
                             crate::search_view::clean(&session.target.host),
                             crate::search_view::clean(&remote.display().to_string())
-                        ));
+                        );
+                        self.failed_copies.push(failed);
                     }
                     let mut details = vec![e.clone()];
                     if let Some(k) = &d.kept {
@@ -240,7 +247,8 @@ impl App {
                         "Upload failed: {name}: {e}{kept}"
                     )
                 }
-            });
+            };
+            self.status = Some(crate::temp_copy::with_note(told, open_copy));
             let dir = remote.parent().map(Path::to_path_buf).unwrap_or_default();
             for i in 0..2 {
                 let same = self.panels[i]
@@ -312,7 +320,10 @@ impl App {
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}{}",
                 crate::search_view::clean(&u.name),
-                crate::search_view::clean(&u.local.display().to_string()),
+                crate::temp_copy::with_note(
+                    crate::search_view::clean(&u.local.display().to_string()),
+                    u.open_copy
+                ),
                 crate::search_view::clean(&u.session.target.host),
                 crate::search_view::clean(&u.remote.display().to_string()),
                 half
@@ -351,6 +362,7 @@ impl App {
             abandon: Arc::new(AtomicBool::new(false)),
             edited: true,
             editor_status: String::new(),
+            open_copy: false,
             hold: None,
         });
     }

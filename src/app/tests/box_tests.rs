@@ -535,7 +535,7 @@ fn a_paste_goes_to_the_program_as_it_wants_it() {
 #[test]
 fn a_downloaded_copy_lives_as_long_as_its_program() {
     let (_tmp, mut app, starts) = app_of(80, 24);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::temp_copy::folder("hdir-test-", &std::env::temp_dir()).unwrap();
     let path = dir.path().to_path_buf();
     app.pending_run = Some(RunJob {
         plan: assoc::Plan::from(vec![OsString::from("less")]),

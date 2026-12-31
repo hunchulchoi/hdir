@@ -1619,7 +1619,8 @@ fn toolwin_the_commit_form_gets_its_own_editor_and_nothing_else_does() {
         queue_terminal_work(&mut e.app);
         assert_eq!(takes_the_terminal(&e.app), [false; 4]);
         // as the form's editor button leaves it
-        e.app.git_write.editing = Some(tempfile::tempdir().unwrap());
+        e.app.git_write.editing =
+            crate::temp_copy::folder("hdir-test-", &std::env::temp_dir()).ok();
         assert_eq!(takes_the_terminal(&e.app), [true, false, false, false]);
     });
 }

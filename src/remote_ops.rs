@@ -700,9 +700,9 @@ impl FileStamp {
 /// A private local copy of a remote file.
 #[derive(Debug)]
 pub struct EditCopy {
-    /// Owner-only (0700) temp directory holding the copy; removing it
-    /// removes the copy.
-    pub dir: tempfile::TempDir,
+    /// The folder of the copy, for this user only
+    /// ([`temp_copy`](crate::temp_copy)); removing it removes the copy.
+    pub dir: crate::temp_copy::Folder,
     pub local: PathBuf,
     /// Fingerprint of the downloaded copy (only when fetched for editing:
     /// a copy that is only opened is never read in full).
@@ -759,19 +759,22 @@ pub fn edit_denied(s: &RemoteSession, path: &Path) -> Result<bool, String> {
 /// is stamped first (so a change during the download also counts as a
 /// change); a copy that is only opened skips that full read.
 pub fn fetch(s: &RemoteSession, remote: &Path, for_edit: bool) -> Result<EditCopy, String> {
+    let copy = fetch_in(s, remote, for_edit, &std::env::temp_dir())?;
+    crate::temp_copy::close_old_once(&copy.dir);
+    Ok(copy)
+}
+
+/// [`fetch`] into a new folder of `temp`.
+pub(crate) fn fetch_in(
+    s: &RemoteSession,
+    remote: &Path,
+    for_edit: bool,
+    temp: &Path,
+) -> Result<EditCopy, String> {
     let name = remote
         .file_name()
         .ok_or_else(|| crate::tr!("잘못된 경로", "Invalid path"))?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("hdir-remote-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Owner-only, whatever the umask: the copy may be confidential.
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let dir = builder
-        .tempdir()
+    let dir = crate::temp_copy::folder(crate::temp_copy::COPY, temp)
         .map_err(|e| crate::tr!("임시 폴더 생성 실패: {e}", "Cannot create temp folder: {e}"))?;
     let mut remote_st = if for_edit && !s.is_sftp() {
         remote_stamp(s, remote)?

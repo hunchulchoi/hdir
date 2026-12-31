@@ -191,6 +191,10 @@ pub mod props_remote;
 pub mod props_view;
 pub mod props_xattr;
 pub mod pwalk;
+pub mod recipe_exec;
+pub mod recipe_plan;
+pub mod recipe_run;
+pub mod recipes;
 pub mod record_file;
 pub mod record_reads;
 pub mod recycle;
@@ -240,6 +244,7 @@ pub mod sysinfo_tab;
 pub mod sysinfo_view;
 pub mod sysmon;
 pub mod tasks;
+pub mod temp_copy;
 pub mod term;
 pub mod term_mouse;
 #[cfg(test)]

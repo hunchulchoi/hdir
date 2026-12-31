@@ -4,7 +4,6 @@
 //! failure) is that of [`crate::git_do`].
 
 use std::ffi::OsString;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::git::{self, Change, Oid, Section, Status};
@@ -13,6 +12,7 @@ use crate::git_forms::Draft;
 use crate::git_run::{Doing, PLAIN, Reader, Repo, Stop, Trouble, WIDE};
 use crate::git_write::{self, Commands};
 use crate::i18n::t;
+use crate::temp_copy;
 
 /// What a commit would hold and where it would go, as the form showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,11 +294,9 @@ impl Writer {
         if signs && commit.place == Place::Worker {
             return Ok(End::Sign);
         }
-        // (only the user may read it, and `ps` does not show it)
-        let file = tempfile::NamedTempFile::new().and_then(|mut file| {
-            file.write_all(commit.draft.message().as_bytes())?;
-            Ok(file.into_temp_path())
-        });
+        // (only the user may read or change it, and `ps` does not show it)
+        let text = commit.draft.message();
+        let file = temp_copy::file(temp_copy::COMMIT, &self.temp, text.as_bytes());
         let file =
             file.map_err(|e| Trouble::Failed(crate::tr!("임시 파일: {e}", "temporary file: {e}")))?;
         let args = args(&repo.top, &file);
@@ -448,6 +446,47 @@ mod tests {
         write(d, "b", "22\n");
         git(d, &["add", "a"]);
         Some(tmp)
+    }
+
+    /// Git reads the message while its folder is held, in a temp folder that
+    /// is open to all; also git with a console of its own.
+    #[cfg(windows)]
+    #[test]
+    fn git_commits_a_message_that_nobody_else_can_change() {
+        use std::os::windows::process::CommandExt;
+        let (_t, temp) = crate::temp_copy::tests::open_temp();
+        let writer = Writer::alone(Duration::from_secs(20)).with_temp(&temp);
+        for place in [Place::Terminal, Place::Worker] {
+            let Some(tmp) = staged() else { return };
+            let d = tmp.path();
+            let mut o = order(d, "제목 'q'", "본문");
+            o.commit.as_mut().unwrap().place = place;
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(0));
+            let to = seen.clone();
+            let terminal = move |argv: Vec<OsString>, set: &[(OsString, OsString)], _: &[&str]| {
+                crate::temp_copy::tests::assert_closed(Path::new(argv.last().unwrap()));
+                *to.lock().unwrap() += 1;
+                let mut cmd = std::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]).envs(set.iter().cloned());
+                // (CREATE_NO_WINDOW: a console other than that of the tests)
+                let out = cmd.creation_flags(0x0800_0000).output().unwrap();
+                Ok::<_, String>(out.status.code())
+            };
+            let mut progress = Progress::default();
+            progress.terminal = Some(std::sync::Arc::new(terminal));
+            let r = reader();
+            let made = made(writer.carry_out(
+                &r,
+                &|stop| r.open(d, &|_| true, stop),
+                &o,
+                &|_| true,
+                &progress,
+            ));
+            assert!(made.clean);
+            assert_eq!(*seen.lock().unwrap(), usize::from(place == Place::Terminal));
+            assert_eq!(ask(d, &["log", "-1", "--format=%s|%b"]), "제목 'q'|본문");
+            assert_eq!(temp.read_dir().unwrap().count(), 1, "the probe");
+        }
     }
 
     #[test]

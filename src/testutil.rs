@@ -317,6 +317,18 @@ pub fn fail(c: i32, stderr: &str) -> CmdOutput {
     }
 }
 
+/// Everyone may do everything in the folder `d` of a test, and in what is
+/// made there.
+#[cfg(windows)]
+pub fn open_to_everyone(d: &std::path::Path) {
+    let o = std::process::Command::new("icacls")
+        .arg(d)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(F)"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+}
+
 pub fn session(cmd: Arc<FakeCmd>) -> Arc<RemoteSession> {
     session_mode(cmd, ScpMode::Sftp)
 }
@@ -490,6 +502,25 @@ impl Cmd for LocalSh {
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
     }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        use std::process::Stdio;
+        let argv = self.here(argv);
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(Stream {
+            stdout: Box::new(child.stdout.take().unwrap()),
+            stderr: Box::new(child.stderr.take().unwrap()),
+            handle: Arc::new(OverSsh {
+                stdin: Mutex::new(child.stdin.take()),
+                child: Mutex::new(child),
+            }),
+        })
+    }
     /// An `ssh ... -- host CMD` end runs here as well, a local one as it is.
     fn run_pipe(
         &self,
@@ -508,6 +539,36 @@ impl Cmd for LocalSh {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<CmdOutput, String> {
         crate::session::SystemCmd.run_with_stdin(&self.here(argv), stdin, limit, cancel)
+    }
+}
+
+/// A program of [`LocalSh`]: the end of the `ssh` here sends it no signal, it
+/// only finds its stdin closed.
+#[cfg(unix)]
+struct OverSsh {
+    child: Mutex<std::process::Child>,
+    stdin: Mutex<Option<std::process::ChildStdin>>,
+}
+
+#[cfg(unix)]
+impl StreamHandle for OverSsh {
+    fn kill(&self) {
+        self.stdin.lock().unwrap().take();
+    }
+    fn wait(&self) -> Option<i32> {
+        self.child.lock().unwrap().wait().ok()?.code()
+    }
+    fn wait_for(&self, limit: Duration) -> Option<Option<i32>> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(Some(s)) = self.child.lock().unwrap().try_wait() {
+                return Some(s.code());
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 

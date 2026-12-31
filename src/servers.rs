@@ -28,6 +28,8 @@ pub struct ServerConfig {
     pub path: Option<String>,
     pub theme: Option<String>,
     pub wiki_dir: Option<String>,
+    /// A production server: what is run there is always asked about.
+    pub prod: Option<bool>,
     #[serde(rename = "match")]
     pub match_glob: Option<String>,
     /// Line of the entry in `config.toml` (from 1; 0 = unknown).
@@ -447,6 +449,30 @@ fn set_for<'a>(
 pub fn own_theme_for(server: &Server, cfg: &[ServerConfig], hosts: &[SshHost]) -> Option<String> {
     let (name, host) = (&server.name, &server.host);
     set_for(name, host, server.port, cfg, hosts, |c| c.theme.as_deref()).map(str::to_string)
+}
+
+/// Whether `server` is a production server (`prod = true`). Unlike the theme,
+/// any entry that means it is enough, the host name alone tells the machine
+/// (not the port, nor the user), and no `prod = false` takes it back: to be
+/// asked once too often is the better mistake.
+pub fn is_prod(server: &Server, cfg: &[ServerConfig], hosts: &[SshHost]) -> bool {
+    let line = crate::cmdline::parse_ssh_line(&server.name);
+    let bare = line.as_ref().map_or(&server.name, |l| &l.server);
+    let of = |dest: &str| machine(dest, None, hosts).0;
+    let here = of(&server.host);
+    let plain = server.host.rsplit_once('@').map_or("", |(_, h)| h);
+    // every name that leads there
+    let mut names = vec![&*server.name, bare, &*server.host, plain, &*here];
+    names.extend(hosts.iter().map(|h| &*h.alias).filter(|a| of(a) == here));
+    cfg.iter().filter(|c| c.prod == Some(true)).any(|c| {
+        let named = c
+            .name
+            .as_deref()
+            .is_some_and(|n| n == server.name || n == bare);
+        let leads = c.host.as_deref().is_some_and(|h| of(h) == here);
+        let glob = c.match_glob.as_deref();
+        named || leads || glob.is_some_and(|g| names.iter().any(|n| glob_match(g, n)))
+    })
 }
 
 /// Default shared wiki folder on a remote Unix server when `wiki_dir` is unset.
@@ -885,6 +911,59 @@ mod tests {
         assert_eq!(theme_for(&server("stg-web"), &cfg, "g"), "red");
         assert_eq!(theme_for(&server("stg-db"), &cfg, "g"), "green");
         assert_eq!(theme_for(&server("prod"), &cfg, "g"), "g");
+    }
+
+    #[test]
+    fn a_production_server_is_one_under_every_name_it_has() {
+        let prod = |c: ServerConfig, prod| ServerConfig {
+            prod: Some(prod),
+            ..c
+        };
+        let named = || entry(Some("web"), Some("deploy@web.example.com"), None, None);
+        let rule = || entry(None, None, Some("prod-*"), None);
+        let hosts = [
+            SshHost {
+                hostname: Some("WEB.example.com".into()),
+                ..ssh("w")
+            },
+            SshHost {
+                hostname: Some("db.example.com".into()),
+                ..ssh("prod-db")
+            },
+        ];
+        let at = |name: &str, host: &str, port| Server {
+            host: host.into(),
+            port,
+            ..server(name)
+        };
+        let cfg = [prod(named(), true), prod(rule(), true)];
+        for s in [
+            at("web", "deploy@web.example.com", None),
+            at("web", "elsewhere", None),
+            at("web -p 2222", "web", Some(2222)),
+            at("w", "w", None),
+            at("x", "root@web.example.com", Some(2222)),
+            at("prod-db", "prod-db", None),
+            at("x", "me@prod-db", None),
+        ] {
+            assert!(is_prod(&s, &cfg, &hosts), "{s:?}");
+        }
+        for s in [
+            at("db", "db", None),
+            at("webs", "webs", None),
+            at("web.example.org", "web.example.org", None),
+        ] {
+            assert!(!is_prod(&s, &cfg, &hosts), "{s:?}");
+        }
+        // one entry says no and another yes
+        let s = at("web", "deploy@web.example.com", None);
+        let both = [prod(named(), false), prod(named(), true)];
+        assert!(is_prod(&s, &both, &[]));
+        assert!(!is_prod(&s, &both[..1], &[]));
+        assert!(!is_prod(&s, &[named()], &[]));
+        // the rule means a machine that is only called otherwise here
+        let s = at("d", "db.example.com", None);
+        assert!(is_prod(&s, &cfg, &hosts), "prod-db leads there");
     }
 
     /// A server opened by its address (`:ssh user@host`) or with options

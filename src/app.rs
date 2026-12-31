@@ -950,7 +950,7 @@ struct RunJob {
     /// What the user configured, for error messages.
     label: String,
     /// Downloaded copy of a remote file; removed when the run is over.
-    temp: Option<tempfile::TempDir>,
+    temp: Option<crate::temp_copy::Folder>,
 }
 
 /// What to do with a remote file once it is downloaded.
@@ -1039,6 +1039,8 @@ struct Upload {
     edited: bool,
     /// What to show when the content turns out unchanged after an editor error.
     editor_status: String,
+    /// The local copy is not closed to others.
+    open_copy: bool,
     /// The worker writes nothing until it is told so here: the job that runs
     /// still reads the file. See [`Upload::go_on`].
     hold: Option<mpsc::Sender<()>>,
@@ -2277,7 +2279,9 @@ pub struct App {
     failed_copies: Vec<String>,
     /// Downloaded copies a background program may still be reading; they
     /// are removed with the app.
-    keep_temp: Vec<tempfile::TempDir>,
+    keep_temp: Vec<crate::temp_copy::Folder>,
+    /// The program being started gets a copy that is not closed to others.
+    open_copy: bool,
     pub preview: PreviewState,
     pub preview_runner: PreviewRunner,
     /// How the terminal shows pixels; `None`: half blocks only.
@@ -2413,6 +2417,8 @@ pub struct App {
     pub menu: Option<OpenMenu>,
     /// Starts association programs; tests inject a fake.
     pub launcher: SharedLauncher,
+    /// Where the scripts it starts lie.
+    scripts: Arc<crate::assoc::Scripts>,
     /// Text detection for Enter on a file without a rule; tests inject fakes.
     pub text_probe: TextProbe,
     /// Reads plain text from the OS clipboard (injectable for tests).
@@ -3115,6 +3121,7 @@ impl App {
             uploader: Arc::new(remote_ops::upload_replace),
             failed_copies: Vec::new(),
             keep_temp: Vec::new(),
+            open_copy: false,
             preview: PreviewState::new(),
             preview_runner: Arc::new(preview::preview_path),
             pixels: None,
@@ -3180,6 +3187,7 @@ impl App {
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
             launcher: launcher::system_launcher(),
+            scripts: Arc::new(crate::assoc::Scripts::new(std::env::temp_dir())),
             text_probe: Arc::new(probe_text),
             clipboard_read: crate::clipboard::read_text,
             pending_run: None,

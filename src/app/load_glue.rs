@@ -235,6 +235,7 @@ impl App {
                 return;
             }
         };
+        let open = !crate::temp_copy::is_private(&copy.dir);
         match purpose {
             FetchPurpose::Edit => self.begin_remote_edit(session, remote, copy, panel, false),
             FetchPurpose::ViewerEdit => {
@@ -242,12 +243,16 @@ impl App {
             }
             FetchPurpose::Rule(rule) => {
                 let EditCopy { dir, local, .. } = copy;
+                self.open_copy = open;
                 let queued = self.run_rule(&rule, local);
+                self.open_copy = false;
                 self.adopt_temp(dir, queued);
             }
             FetchPurpose::System => {
                 let EditCopy { dir, local, .. } = copy;
+                self.open_copy = open;
                 let queued = self.run_system(local);
+                self.open_copy = false;
                 self.adopt_temp(dir, queued);
             }
         }
@@ -256,7 +261,7 @@ impl App {
     /// Tie a downloaded copy's lifetime to the program started on it: a
     /// foreground run removes it afterwards, a background opener keeps it
     /// until the app exits, a failed start removes it right away.
-    fn adopt_temp(&mut self, dir: tempfile::TempDir, started: bool) {
+    fn adopt_temp(&mut self, dir: crate::temp_copy::Folder, started: bool) {
         if !started {
             return;
         }

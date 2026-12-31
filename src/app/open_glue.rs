@@ -305,12 +305,14 @@ impl App {
             let launcher = Arc::clone(&self.launcher);
             let tx = self.spawn_tx.clone();
             let shown = shown_override.unwrap_or_else(|| name.to_string_lossy().into_owned());
+            let open_copy = self.open_copy;
+            let scripts = Arc::clone(&self.scripts);
             let err_label = label.clone();
             let failures = Arc::clone(&self.launch_failures);
             let spawned = std::thread::Builder::new()
                 .name("hdir-spawn".into())
                 .spawn(move || {
-                    let started = plan.prepare().and_then(|(argv, script)| {
+                    let started = plan.prepare(&scripts).and_then(|(argv, script)| {
                         let (tx, label, left) = (tx.clone(), err_label.clone(), script.clone());
                         let failures = Arc::clone(&failures);
                         let on_exit = move |code: Option<i32>| {
@@ -339,7 +341,11 @@ impl App {
                             crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}")
                         }
                     };
-                    let _ = tx.send(msg);
+                    let msg = match scripts.note() {
+                        Some(note) => format!("{msg} · {note}"),
+                        None => msg,
+                    };
+                    let _ = tx.send(crate::temp_copy::with_note(msg, open_copy));
                 });
             if let Err(e) = spawned {
                 self.tell_not_started(&label, &e.to_string());
@@ -461,6 +467,7 @@ impl App {
             return self.update_work();
         };
         let title = format!("{}: {}", job.label, job.name.to_string_lossy());
+        let scripts = Arc::clone(&self.scripts);
         let work = Work::new(
             job,
             move |job, hands| {
@@ -469,7 +476,7 @@ impl App {
                 }
                 let launcher = &hands.launcher;
                 // nothing ran: no output to wait for
-                let (argv, script) = match job.plan.clone().prepare() {
+                let (argv, script) = match job.plan.clone().prepare(&scripts) {
                     Ok(a) => a,
                     Err(e) => return (Err(e.clone()), Some(e)),
                 };
@@ -522,10 +529,16 @@ impl App {
         if let Some(why) = not_started {
             self.tell_not_started(&job.label, &why);
         }
-        self.status = Some(match outcome {
+        let told = match outcome {
             Ok(Ok(())) => crate::tr!("실행 완료: {name}", "Finished: {name}"),
             Ok(Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
             Err(e) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
-        });
+        };
+        let told = match self.scripts.note() {
+            Some(note) => format!("{told} · {note}"),
+            None => told,
+        };
+        let open_copy = (job.temp.as_ref()).is_some_and(|d| !crate::temp_copy::is_private(d));
+        self.status = Some(crate::temp_copy::with_note(told, open_copy));
     }
 }
