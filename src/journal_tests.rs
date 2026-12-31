@@ -370,6 +370,7 @@ fn undo_item(path: &str, result: &str) -> UndoItem {
         path: Stored::of(path),
         result: result.to_string(),
         reason: None,
+        at: None,
     }
 }
 
@@ -449,7 +450,7 @@ fn journal_undo_lines_that_failed_or_name_nothing_known_count_for_nothing() {
 fn journal_a_merged_folder_is_back_when_all_is_and_partly_when_some_of_it_is() {
     let mut e = moved_record(&["d"]);
     e.items[0].merged = true;
-    e.undone.done = vec![Path::new("/from/d/x").to_path_buf()];
+    e.undone.add(Path::new("/from/d/x").to_path_buf());
     assert_eq!(e.item_back(&e.items[0]), Back::Partly);
     e.undone.all = true;
     assert_eq!(e.item_back(&e.items[0]), Back::Yes);
@@ -457,7 +458,7 @@ fn journal_a_merged_folder_is_back_when_all_is_and_partly_when_some_of_it_is() {
     // what did nothing is not waited for
     e.undone = Undone::default();
     e.items.push(Item::new("bad", Some("no")));
-    e.undone.done = vec![Path::new("/from/d").to_path_buf()];
+    e.undone.add(Path::new("/from/d").to_path_buf());
     assert_eq!(e.back(), Back::Yes);
     // (the rest are not named: not surely all)
     e.items_truncated = 3;
@@ -487,10 +488,8 @@ fn journal_removing_a_record_takes_its_undo_lines_and_clear_takes_all() {
 #[test]
 fn journal_all_of_a_line_does_not_speak_for_an_item_it_does_not_name() {
     let mut e = moved_record(&["a", "b"]);
-    e.undone = Undone {
-        all: true,
-        done: vec![Path::new("/from/b").to_path_buf()],
-    };
+    e.undone.all = true;
+    e.undone.add(Path::new("/from/b").to_path_buf());
     assert_eq!(e.item_back(&e.items[0]), Back::No);
     assert_eq!(e.back(), Back::Partly);
 }
@@ -596,4 +595,40 @@ fn journal_an_undo_line_stays_when_the_file_is_cut_back() {
     add_undo(t.path(), &UndoLine::new(&e.id, Vec::new(), true));
     let text = fs::read(file(t.path())).unwrap();
     assert_eq!(trimmed(&text, 0, MAX_ENTRIES, TRIM_TO), text);
+}
+
+/// The lines are joined whatever their order, and both go with a clear.
+#[test]
+fn journal_clear_takes_an_undo_line_that_stands_before_its_record() {
+    let t = tempdir().unwrap();
+    let e = moved_record(&["a"]);
+    add_undo(
+        t.path(),
+        &UndoLine::new(&e.id, vec![undo_item("/from/a", OK)], false),
+    );
+    add(t.path(), &e);
+    let got = read_now(t.path());
+    assert_eq!(got.entries[0].back(), Back::Yes);
+    assert!(clear_seen(t.path(), &got.seen).unwrap());
+    assert_eq!(fs::read_to_string(file(t.path())).unwrap(), "");
+}
+
+/// An undo that left an item under another name says where it is.
+#[test]
+fn journal_an_undo_line_says_where_an_item_was_left() {
+    let t = tempdir().unwrap();
+    let mut e = moved_record(&["a"]);
+    e.op = Op::Rename;
+    e.dst = None;
+    e.items[0].to = Some(Stored::of("b"));
+    add(t.path(), &e);
+    let mut item = undo_item("/from/a", FAILED);
+    item.at = Some(Stored::of("/from/.hdir-tmp-1-0-a"));
+    add_undo(t.path(), &UndoLine::new(&e.id, vec![item], false));
+    let got = &read_now(t.path()).entries[0];
+    assert_eq!(
+        got.current(&got.items[0]),
+        Some(Path::new("/from/.hdir-tmp-1-0-a").to_path_buf())
+    );
+    assert_eq!(got.back(), Back::No);
 }

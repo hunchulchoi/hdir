@@ -125,13 +125,34 @@ pub enum Change {
 pub(crate) struct Listed {
     report: Report,
     texts: Vec<String>,
+    /// The state of each entry, worked out once: not on every redraw.
+    states: Option<Vec<State>>,
+}
+
+impl Listed {
+    fn read(report: Report, trash_view: bool) -> Self {
+        let states = states(&report, trash_view);
+        Listed {
+            states: Some(states),
+            ..report.into()
+        }
+    }
+}
+
+fn states(report: &Report, trash_view: bool) -> Vec<State> {
+    let state = |e| journal_undo::state(e, trash_view);
+    report.entries.iter().map(state).collect()
 }
 
 impl From<Report> for Listed {
     fn from(report: Report) -> Self {
         let text = |e: &Entry| search_text(e).to_lowercase();
         let texts = report.entries.iter().map(text).collect();
-        Listed { report, texts }
+        Listed {
+            report,
+            texts,
+            states: None,
+        }
     }
 }
 
@@ -200,6 +221,8 @@ pub struct JournalPane {
     pub full: bool,
     /// The trash of this computer can be listed and restored here.
     pub trash_view: bool,
+    /// Of each entry of the report, in order.
+    states: Vec<State>,
 }
 
 impl JournalPane {
@@ -231,6 +254,7 @@ impl JournalPane {
             return true;
         };
         let writes = !matches!(change, Change::None);
+        let trash_view = self.trash_view;
         let work = move || {
             wait();
             let failed = match change {
@@ -253,7 +277,7 @@ impl JournalPane {
             let now = crate::clock::unix_secs(SystemTime::now());
             let report = journal::read_report(&dir, keep_days, now);
             Done {
-                listed: report.into(),
+                listed: Listed::read(report, trash_view),
                 failed,
             }
         };
@@ -306,7 +330,12 @@ impl JournalPane {
 
     /// List what was read; the cursor stays on its record.
     pub(crate) fn show(&mut self, listed: impl Into<Listed>) {
-        let Listed { report, texts } = listed.into();
+        let Listed {
+            report,
+            texts,
+            states: read,
+        } = listed.into();
+        self.states = read.unwrap_or_else(|| states(&report, self.trash_view));
         let on = self.current().map(|e| e.id.clone());
         self.read = report.problem.is_none();
         (self.report, self.texts) = (report, texts);
@@ -523,14 +552,16 @@ pub fn op_word(op: Op) -> &'static str {
 }
 
 /// Whether a record can be undone and how it ended, in words.
-fn state(e: &Entry, trash_view: bool) -> String {
-    let forever = (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"));
-    let undo = journal_undo::state(e, trash_view).word();
-    let words: Vec<_> = (forever.into_iter())
-        .chain([undo])
+fn state(e: &Entry, undo: State) -> String {
+    let words: Vec<_> = (forever(e).into_iter())
+        .chain([undo.word()])
         .chain(failure(e))
         .collect();
     words.join(" · ")
+}
+
+fn forever(e: &Entry) -> Option<&'static str> {
+    (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"))
 }
 
 fn failure(e: &Entry) -> Option<&'static str> {
@@ -631,7 +662,8 @@ pub fn one_line(e: &Entry, trash_view: bool) -> String {
             _ => story(e, usize::MAX),
         }
     );
-    out.push_str(&format!(" [{}]", state(e, trash_view)));
+    let undo = journal_undo::state(e, trash_view);
+    out.push_str(&format!(" [{}]", state(e, undo)));
     out
 }
 
@@ -712,7 +744,7 @@ fn item_line(e: &Entry, i: &Item) -> String {
 }
 
 /// What is said above the items of a record.
-fn head(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
+fn head(e: &Entry, today: i64, undo: State) -> Vec<String> {
     let at = e.ts.get(11..19).unwrap_or("");
     let mut out = vec![format!(
         "{} {at} · {} · {}",
@@ -726,7 +758,7 @@ fn head(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
     if let Some(dst) = &e.dst {
         out.push(format!("{}: {}", t("대상", "To"), folder(dst, None)));
     }
-    let state = state(e, trash_view);
+    let state = state(e, undo);
     out.push(format!("{}: {state}", t("상태", "State")));
     out
 }
@@ -740,7 +772,7 @@ fn more_line(n: usize) -> String {
 
 /// A record in full, as it is copied.
 fn detail(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
-    let mut out = head(e, today, trash_view);
+    let mut out = head(e, today, journal_undo::state(e, trash_view));
     out.push(String::new());
     out.extend(e.items.iter().map(|i| item_line(e, i)));
     if e.items_truncated > 0 {
@@ -749,28 +781,19 @@ fn detail(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
     out
 }
 
-fn row(e: &Entry, width: usize, trash_view: bool) -> String {
+fn row(e: &Entry, width: usize, undo: State) -> String {
     let head = format!(" {} {} ", clock(&e.ts), op_word(e.op));
-    let in_brackets = |words: &str| match words {
-        "" => String::new(),
-        _ => format!("  [{words}]"),
-    };
-    let mut state = in_brackets(&state(e, trash_view));
+    let in_brackets = |words: String| format!("  [{words}]");
     let room_beside = |state: &str| width.saturating_sub(head.width() + state.width());
-    let undo = journal_undo::state(e, trash_view);
-    // (that a delete is for good, the word for it says already)
-    if room_beside(&state) < story_needs(e) && e.op == Op::Delete {
-        let words: Vec<_> = [undo.word()].into_iter().chain(failure(e)).collect();
-        state = in_brackets(&words.join(" · "));
-    }
-    // (one word: of what cannot be undone, that it failed says more)
-    if room_beside(&state) < story_needs(e) {
-        let word = match undo {
-            State::Cannot => failure(e).or((e.op != Op::Delete).then(|| undo.word())),
-            _ => Some(undo.word()),
-        };
-        state = in_brackets(word.unwrap_or_default());
-    }
+    let fits = |state: &String| room_beside(state) >= story_needs(e);
+    // the failure goes first, then that a delete is for good (the word for it
+    // says so): whether it can be undone is always told
+    let without_failure: Vec<_> = forever(e).into_iter().chain([undo.word()]).collect();
+    let state = [state(e, undo), without_failure.join(" · ")]
+        .into_iter()
+        .map(in_brackets)
+        .find(fits)
+        .unwrap_or_else(|| in_brackets(undo.word().to_string()));
     let room = room_beside(&state);
     let story = fit_width(&story(e, room), room);
     fit_width(&format!("{head}{}{state}", story.trim_end()), width)
@@ -938,7 +961,7 @@ pub fn render(
                 all.push((part, on));
             }
         };
-        for l in head(e, today, pane.trash_view) {
+        for l in head(e, today, pane.states[pane.shown[pane.cursor]]) {
             wrap(&mut all, &l, false);
         }
         all.push((String::new(), false));
@@ -1012,14 +1035,14 @@ pub fn render(
                 ),
                 Row::Entry(at) => {
                     let e = &pane.report.entries[pane.shown[at]];
-                    let grey =
-                        journal_undo::state(e, pane.trash_view) == journal_undo::State::Cannot;
+                    let undo = pane.states[pane.shown[at]];
+                    let grey = undo == State::Cannot;
                     let style = match (at == pane.cursor, grey) {
                         (true, _) => on_cursor,
                         (false, true) => base.add_modifier(Modifier::DIM),
                         (false, false) => base,
                     };
-                    Line::styled(row(e, w, pane.trash_view), style)
+                    Line::styled(row(e, w, undo), style)
                 }
             });
         }

@@ -119,7 +119,7 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
     let gone = line(&screen, "09:00 삭제 old.log · /home/me/from");
     assert!(gone.contains("[영구 삭제 · 되돌릴 수 없음]"), "{gone}");
     assert!(
-        line(&screen, "08:00").contains("[되돌릴 수 없음]"),
+        line(&screen, "08:00").contains("[Finder에서 되돌리기]"),
         "no trash view here"
     );
 }
@@ -128,8 +128,11 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
 fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
-    // (no room for the folder)
-    assert!(copy.contains("a b.txt 외 1개  [일부 실패]"), "{copy}");
+    // (no room for the folder; the name gives a column to the state)
+    assert!(
+        copy.contains('…') && copy.contains("외 1개  [되돌릴 수 없음]"),
+        "{copy}"
+    );
     // the name is what one looks for: of a long one both ends are kept, and
     // the folder gives way
     let mut p = pane();
@@ -340,6 +343,11 @@ fn journal_view_o_goes_where_each_item_is() {
 
 // ---- HDIR-569: what can be undone ----
 
+/// [`super::row`] with the state the record has.
+fn row(e: &Entry, width: usize, trash_view: bool) -> String {
+    super::row(e, width, crate::journal_undo::state(e, trash_view))
+}
+
 fn known(mut e: Entry) -> Entry {
     for i in &mut e.items {
         (i.dev, i.ino, i.mtime) = (Some(1), Some(2), Some(3));
@@ -354,9 +362,9 @@ fn journal_view_every_record_says_in_words_whether_it_can_be_undone() {
     let mut partly = known(record(2, &at(2), Op::Rename, &[("a", true), ("m", true)]));
     partly.items[1].merged = true;
     let mut done = known(record(3, &at(3), Op::Rename, &[("a", true)]));
-    done.undone.done = vec![done.original(&done.items[0])];
+    done.undone.add(done.original(&done.items[0]));
     let mut some = known(record(4, &at(4), Op::Rename, &[("a", true), ("b", true)]));
-    some.undone.done = vec![some.original(&some.items[0])];
+    some.undone.add(some.original(&some.items[0]));
     let cannot = record(5, &at(5), Op::Copy, &[("a", true)]);
     let mut p = JournalPane::new(None, Arc::default());
     p.set_today(today_is());
@@ -570,7 +578,7 @@ fn journal_view_a_narrow_line_keeps_the_name() {
         for width in [58, 50, 46] {
             let line = row(&e, width, false);
             assert!(line.contains("gone and 2 more"), "{width}: {line}");
-            assert!(line.contains("partly failed"), "{width}: {line}");
+            assert!(line.contains("[cannot undo]"), "{width}: {line}");
             assert!(line.width() <= width, "{width}: {line}");
         }
         // no folder that is nothing but a `…`
@@ -579,4 +587,69 @@ fn journal_view_a_narrow_line_keeps_the_name() {
             assert!(!line.contains("· …"), "{width}: {line}");
         }
     });
+}
+
+#[test]
+fn journal_view_a_narrow_row_keeps_the_undo_word() {
+    let at = "2026-12-31T11:00:00+09:00";
+    let can = known(record(1, at, Op::Rename, &[("a.txt", true), ("b", false)]));
+    let cannot = record(2, at, Op::Copy, &[("a.txt", false)]);
+    let gone = record(3, at, Op::Delete, &[("a.txt", true)]);
+    for (e, word) in [
+        (&can, "[되돌리기 가능]"),
+        (&cannot, "[되돌릴 수 없음]"),
+        (&gone, "[되돌릴 수 없음]"),
+    ] {
+        // the narrowest line that holds the head and the word
+        let line = row(e, 36, false);
+        assert!(line.contains(word), "{line}");
+        assert!(
+            !line.contains("일부 실패") && !line.contains("영구"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn journal_view_the_states_are_worked_out_once_when_read() {
+    let names: Vec<String> = (0..1000).map(|n| format!("f{n}")).collect();
+    let items: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), true)).collect();
+    let mut e = known(record(1, "2026-12-31T11:00:00+09:00", Op::Rename, &items));
+    for i in 0..999 {
+        e.undone.add(e.original(&e.items[i]));
+    }
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let count = || crate::journal_undo::STATES.with(std::cell::Cell::get);
+    draw(&mut p, 100, 10);
+    let before = count();
+    for _ in 0..3 {
+        let screen = draw(&mut p, 100, 10);
+        assert!(
+            line(&screen, "11:00").contains("[일부 되돌림]"),
+            "{screen:#?}"
+        );
+    }
+    assert_eq!(count(), before, "worked out again while drawing");
+}
+
+/// No list of the trash on macOS: the record can still be put back, there.
+#[test]
+fn journal_view_a_trash_record_without_a_trash_view_points_to_finder() {
+    let e = record(1, "2026-12-31T11:00:00+09:00", Op::Trash, &[("a", true)]);
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let screen = draw(&mut p, 100, 10);
+    assert!(
+        line(&screen, "11:00").contains("[Finder에서 되돌리기]"),
+        "{screen:#?}"
+    );
 }

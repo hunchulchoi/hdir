@@ -26,7 +26,7 @@
 //! thread; the records behind it wait, and are lost if hdir ends first or more
 //! than [`QUEUE`] of them wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -272,6 +272,10 @@ pub struct UndoItem {
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Where an item that did not go back is now: an undo left it under
+    /// another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Stored>,
 }
 
 /// The line added when a record is undone; its record's line never changes.
@@ -313,7 +317,20 @@ impl UndoLine {
 pub struct Undone {
     pub all: bool,
     /// Where the items that are back were before the operation.
-    pub done: Vec<PathBuf>,
+    pub done: HashSet<PathBuf>,
+    /// The folders above those: an item with something of it back.
+    above: HashSet<PathBuf>,
+    /// Where an item was left, by where it was.
+    pub at: HashMap<PathBuf, PathBuf>,
+}
+
+impl Undone {
+    /// What was at `was` is back.
+    pub fn add(&mut self, was: PathBuf) {
+        let above = was.ancestors().skip(1);
+        self.above.extend(above.map(Path::to_path_buf));
+        self.done.insert(was);
+    }
 }
 
 /// How much of a record, or of an item, is back.
@@ -337,6 +354,12 @@ impl Entry {
     /// Where `item` is now as far as the record tells; `None`: not said (the
     /// trash, a delete).
     pub fn current(&self, item: &Item) -> Option<PathBuf> {
+        // (an undo may have left it under another name)
+        if !self.undone.at.is_empty()
+            && let Some(at) = self.undone.at.get(&self.original(item))
+        {
+            return Some(at.clone());
+        }
         let there = self.dst.as_ref().map(|p| &p.dir);
         let here = item.dir.as_ref().or(self.src.as_ref().map(|p| &p.dir));
         let (dir, name) = match self.op {
@@ -355,7 +378,7 @@ impl Entry {
         let was = self.original(item);
         if (self.undone.all && item.merged) || self.undone.done.contains(&was) {
             Back::Yes
-        } else if self.undone.done.iter().any(|p| p.starts_with(&was)) {
+        } else if self.undone.above.contains(&was) {
             Back::Partly
         } else {
             Back::No
@@ -729,8 +752,17 @@ pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
                     Line::Undo(l) => {
                         let of = undone.entry(l.undoes).or_default();
                         of.all |= l.all;
-                        let done = l.items.into_iter().filter(|i| i.result == OK);
-                        of.done.extend(done.map(|i| PathBuf::from(i.path.os())));
+                        for i in l.items {
+                            let was = PathBuf::from(i.path.os());
+                            match i.at {
+                                _ if i.result == OK => of.add(was),
+                                // (read from the newest: the first one stands)
+                                Some(at) => {
+                                    of.at.entry(was).or_insert_with(|| at.os().into());
+                                }
+                                None => {}
+                            }
+                        }
                     }
                     Line::Entry(e) => {
                         if report.entries.len() < MAX_ENTRIES
@@ -851,6 +883,12 @@ impl Writer {
             self.hurry.store(true, Ordering::Relaxed);
         }
         done || self.flush(max / 2)
+    }
+
+    /// What is still to be written, for a test to hold the readers up.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending)
     }
 
     /// [`Self::flush`] for another thread to do.

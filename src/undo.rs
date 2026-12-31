@@ -115,11 +115,70 @@ impl UndoOp {
     }
 }
 
+impl UndoOp {
+    /// Does reversing this put something back at `was`, or below it?
+    pub fn puts_back(&self, was: &Path) -> bool {
+        let under = |p: &Path| p.starts_with(was);
+        match self {
+            UndoOp::Move { pairs, .. } => pairs.iter().any(|(old, _)| under(old)),
+            UndoOp::Trash { items } => items.iter().any(|i| under(&i.path)),
+            UndoOp::Rename { from, .. } => under(from),
+            UndoOp::Mkdir { path } | UndoOp::NewFile { path } => under(path),
+            UndoOp::BatchRename { dir, pairs, .. } => {
+                pairs.iter().any(|(old, _)| under(&dir.join(old)))
+            }
+            UndoOp::BatchRenameIn { groups, .. } => {
+                groups.iter().any(|g| g.paths().any(|(old, _)| under(&old)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Forget what would be put back at one of `was` or below: it is back.
+    /// `false`: nothing is left to do.
+    fn forget(&mut self, was: &[PathBuf]) -> bool {
+        let gone = |p: &Path| was.iter().any(|w| p.starts_with(w));
+        match self {
+            UndoOp::Move {
+                pairs,
+                removed_dirs,
+                ..
+            } => {
+                pairs.retain(|(old, _)| !gone(old));
+                removed_dirs.retain(|d| !gone(d));
+                !pairs.is_empty() || !removed_dirs.is_empty()
+            }
+            UndoOp::Trash { items } => {
+                items.retain(|i| !gone(&i.path));
+                !items.is_empty()
+            }
+            UndoOp::Rename { from, .. } => !gone(from),
+            UndoOp::Mkdir { path } | UndoOp::NewFile { path } => !gone(path),
+            UndoOp::BatchRename { dir, pairs, .. } => {
+                pairs.retain(|(old, _)| !gone(&dir.join(old)));
+                !pairs.is_empty()
+            }
+            UndoOp::BatchRenameIn { groups, .. } => {
+                for g in groups.iter_mut() {
+                    let dir = g.dir.clone();
+                    g.pairs.retain(|(old, _)| !gone(&dir.join(old)));
+                }
+                groups.retain(|g| !g.pairs.is_empty());
+                !groups.is_empty()
+            }
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct UndoStack {
     ops: Vec<UndoOp>,
     /// For each op, the id of its record in the journal, if it has one.
     ids: Vec<Option<String>>,
+    /// Records of which an undo gave something up: what is left of them
+    /// cannot make them whole.
+    short: HashSet<String>,
     cap: usize,
 }
 
@@ -129,6 +188,7 @@ impl Default for UndoStack {
             ops: Vec::new(),
             cap: CAP,
             ids: Vec::new(),
+            short: HashSet::new(),
         }
     }
 }
@@ -222,8 +282,41 @@ impl UndoStack {
         Some(self.ops.remove(at))
     }
 
+    /// The op of the record `id`, and whether Ctrl+Z reaches it next.
+    pub fn of_id(&self, id: &str) -> Option<(&UndoOp, bool)> {
+        let at = self.ids.iter().position(|i| i.as_deref() == Some(id))?;
+        Some((&self.ops[at], at + 1 == self.ops.len()))
+    }
+
+    /// What is at `was` of the record `id` is back: Ctrl+Z is not to try it.
+    pub fn forget_returned(&mut self, id: &str, was: &[PathBuf]) {
+        let Some(at) = self.ids.iter().position(|i| i.as_deref() == Some(id)) else {
+            return;
+        };
+        if !self.ops[at].forget(was) {
+            self.ids.remove(at);
+            self.ops.remove(at);
+        }
+    }
+
+    /// Put `op` where the one of the record `id` was.
+    pub fn replace_id(&mut self, id: &str, op: UndoOp) {
+        if let Some(at) = self.ids.iter().position(|i| i.as_deref() == Some(id)) {
+            self.ops[at] = op;
+        }
+    }
+
+    pub fn mark_short(&mut self, id: &str) {
+        self.short.insert(id.to_string());
+    }
+
+    pub fn is_short(&self, id: &str) -> bool {
+        self.short.contains(id)
+    }
+
     /// Take the `newer` entries on top.
     pub fn extend(&mut self, newer: UndoStack) {
+        self.short.extend(newer.short);
         for (op, id) in newer.ops.into_iter().zip(newer.ids) {
             self.push_with_id(op, id);
         }

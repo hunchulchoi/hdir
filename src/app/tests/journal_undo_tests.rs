@@ -593,7 +593,7 @@ fn journal_undo_run_puts_swapped_names_back_and_stops_when_cancelled() {
     let go = std::collections::HashSet::from([0, 1]);
     let stopped = AtomicBool::new(true);
     let ran = crate::journal_undo::run(&entry, &go, &store, &stopped);
-    assert_eq!((ran.done.len(), ran.skipped.len()), (0, 2));
+    assert_eq!((ran.done.len(), ran.cancelled), (0, 2));
     assert_eq!(read(d.join("a")), "was b");
     let ran = crate::journal_undo::run(&entry, &go, &store, &AtomicBool::new(false));
     assert_eq!(ran.done.len(), 2, "{ran:?}");
@@ -618,4 +618,136 @@ fn journal_undo_the_red_box_still_says_what_a_later_operation_did() {
         shown.contains("이후 작업이 이 파일을 다시 옮겼습니다"),
         "{shown}"
     );
+}
+
+/// `폴더` on both sides, so that moving the left one merges it.
+fn there_already(e: &mut Env) {
+    fs::create_dir(e.dst.path().join("폴더")).unwrap();
+    fs::write(e.dst.path().join("폴더/keep"), "keep").unwrap();
+    e.app.reload_both();
+    settle(&mut e.app);
+}
+
+/// F6 of `names`, saying yes to merge.
+fn merge_move(e: &mut Env, names: &[&str]) {
+    use_fake_time(&mut e.app);
+    select(&mut e.app, names);
+    press(&mut e.app, KeyCode::F(6));
+    press(&mut e.app, KeyCode::Enter);
+    answer(&mut e.app, "o");
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+}
+
+/// The notice of a failure goes, once it has been on screen.
+fn dismiss(e: &mut Env) {
+    screen(e, 120, 40);
+    later(1000);
+    press(&mut e.app, KeyCode::Esc);
+}
+
+#[test]
+fn journal_undo_a_part_leaves_the_rest_to_ctrl_z() {
+    let mut e = env();
+    there_already(&mut e);
+    merge_move(&mut e, &["a b.txt", "폴더"]);
+    let shown = ask(&mut e);
+    assert!(
+        shown.contains("2개 중 1개") && shown.contains("Ctrl+Z로만 되돌릴 수 있음"),
+        "{shown}"
+    );
+    run(&mut e);
+    assert!(e.src.path().join("a b.txt").exists());
+    assert_eq!(e.app.undo.len(), 1, "the merged folder is still to undo");
+    ctrl_undo(&mut e);
+    let status = e.app.status.clone().unwrap_or_default();
+    assert!(e.app.dialog.is_none(), "no failure box: {status}");
+    // (the file that was merged, and the folder it was in, made again)
+    assert_eq!(status, "되돌림: 이동 2개");
+    assert_eq!(read(e.src.path().join("폴더/inner.txt")), "abc");
+    assert!(e.app.undo.is_empty());
+    assert_eq!(back_of(&mut e), [Back::Yes]);
+}
+
+/// What a first Ctrl+Z gave up on never comes back: the retry that works does
+/// not make the record whole.
+#[test]
+fn journal_undo_a_retry_of_ctrl_z_does_not_speak_for_what_was_given_up() {
+    let mut e = env();
+    fs::write(e.src.path().join("폴더/more.txt"), "more").unwrap();
+    there_already(&mut e);
+    merge_move(&mut e, &["폴더"]);
+    // one is another file by now, the other one's old place is taken
+    let other = e.dst.path().join("폴더/new");
+    fs::write(&other, "theirs").unwrap();
+    fs::rename(&other, e.dst.path().join("폴더/inner.txt")).unwrap();
+    let blocker = e.src.path().join("폴더/more.txt");
+    fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    fs::write(&blocker, "block").unwrap();
+    ctrl_undo(&mut e);
+    assert_eq!(e.app.undo.len(), 1, "kept for a retry");
+    dismiss(&mut e);
+    fs::remove_file(&blocker).unwrap();
+    ctrl_undo(&mut e);
+    assert_eq!(read(blocker), "more");
+    assert_eq!(back_of(&mut e), [Back::Partly]);
+}
+
+#[test]
+fn journal_undo_ctrl_z_writes_its_line_after_what_still_waits() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    move_these(&mut e, &["a b.txt"]);
+    assert!(e.app.flush_journal(LONG));
+    let pending = e.app.journal_log.pending_for_test();
+    pending.fetch_add(1, Ordering::SeqCst);
+    press_mods(&mut e.app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    std::thread::sleep(Duration::from_millis(500));
+    let text = read(e.cfg.path().join("log/journal.jsonl"));
+    pending.fetch_sub(1, Ordering::SeqCst);
+    assert!(
+        !text.contains("\"op\":\"undo\""),
+        "written too soon: {text}"
+    );
+    wait_idle(&mut e.app);
+    let text = read(e.cfg.path().join("log/journal.jsonl"));
+    assert!(text.contains("\"op\":\"undo\""), "{text}");
+}
+
+#[test]
+fn journal_undo_a_cancelled_move_opens_no_failure_box() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    move_these(&mut e, &["a b.txt"]);
+    ask(&mut e);
+    let pending = e.app.journal_log.pending_for_test();
+    pending.fetch_add(1, Ordering::SeqCst);
+    yes(&mut e);
+    let row = e.app.journal_run.as_ref().unwrap();
+    row.1.store(true, Ordering::SeqCst);
+    pending.fetch_sub(1, Ordering::SeqCst);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    assert!(e.app.dialog.is_none(), "{:?}", e.app.status);
+    assert_eq!(e.app.status.as_deref(), Some("취소함: 되돌림 0/1"));
+    assert!(e.dst.path().join("a b.txt").exists());
+    assert_eq!(e.app.undo.len(), 1);
+}
+
+#[test]
+fn journal_undo_the_preview_lists_the_folders_to_make() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    cursor_to(&mut e.app, "폴더");
+    press(&mut e.app, KeyCode::Enter);
+    settle(&mut e.app);
+    move_these(&mut e, &["inner.txt"]);
+    fs::remove_dir(e.src.path().join("폴더")).unwrap();
+    let shown = ask(&mut e);
+    assert!(
+        shown.contains("만들 폴더(기본 권한)") && shown.contains("1개 중 1개"),
+        "{shown}"
+    );
+    run(&mut e);
+    assert_eq!(read(e.src.path().join("폴더/inner.txt")), "abc");
 }

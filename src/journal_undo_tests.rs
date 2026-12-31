@@ -24,6 +24,7 @@ fn file(ino: u64, len: u64) -> Found {
         len,
         mtime: Some(7),
         empty: len == 0,
+        link: false,
     }
 }
 
@@ -35,6 +36,7 @@ fn folder(ino: u64, empty: bool) -> Found {
         len: 4096,
         mtime: Some(7),
         empty,
+        link: false,
     }
 }
 
@@ -86,7 +88,7 @@ fn journal_undo_which_records_cannot_be_undone() {
     remote.dst = Some(Place::new(Some("서버"), &p("to")));
     assert_eq!(cannot(&remote), Some(Cannot::Server));
     let mut done = record(Op::Move, one());
-    done.undone.done = vec![p("from").join("a")];
+    done.undone.add(p("from").join("a"));
     assert_eq!(cannot(&done), Some(Cannot::AlreadyUndone));
     let failed = vec![Item::new("a", Some("no"))];
     assert_eq!(cannot(&record(Op::Move, failed)), Some(Cannot::Nothing));
@@ -223,7 +225,7 @@ fn journal_undo_a_later_record_of_the_same_file_is_told() {
     let got = plan(&e, &[away], &Fake::default(), &Bin::NoView, None);
     assert!(got.rows.iter().all(|r| r.later));
     // one that was undone again does not count
-    later.undone.done = vec![p("to").join("a")];
+    later.undone.add(p("to").join("a"));
     let got = plan(&e, &[later], &Fake::default(), &Bin::NoView, None);
     assert!(got.rows.iter().all(|r| !r.later));
 }
@@ -282,9 +284,9 @@ fn journal_undo_the_states_of_the_list() {
     e.items_truncated = 1;
     assert_eq!(state(&e, true), State::Partly);
     let mut e = can.clone();
-    e.undone.done = vec![p("from").join("a")];
+    e.undone.add(p("from").join("a"));
     assert_eq!(state(&e, true), State::PartlyUndone);
-    e.undone.done.push(p("from").join("b"));
+    e.undone.add(p("from").join("b"));
     assert_eq!(state(&e, true), State::Undone);
     assert_eq!(
         state(&record(Op::Copy, vec![item("a", &f)]), true),
@@ -295,7 +297,8 @@ fn journal_undo_the_states_of_the_list() {
     assert_eq!(state(&e, true), State::Cannot);
     let (bin, _, _) = trashed(false, 100);
     assert_eq!(state(&bin, true), State::CanUndo);
-    assert_eq!(state(&bin, false), State::Cannot);
+    // no list of the trash here: the system's trash alone can
+    assert_eq!(state(&bin, false), State::Finder);
 }
 
 /// What did not get to its end is recorded as partly done, every item of it: a
@@ -320,4 +323,199 @@ fn journal_undo_skips_what_did_not_get_to_its_end() {
     )]));
     assert_eq!(state(&e, true), State::Cannot);
     assert_eq!(planned(&e, &disk), [Some(Why::Partial)]);
+}
+
+/// A link to the folder `target` at `l`: a junction on Windows, which needs no
+/// privilege.
+fn link_dir(l: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, l).unwrap();
+    #[cfg(windows)]
+    {
+        let o = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(l)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "mklink /J: {o:?}");
+    }
+}
+
+/// A move of `a b` out of `from` below `root`, as it lies on the disk now.
+fn real_move(root: &Path, from: &Path, names: &[&str]) -> Entry {
+    let to = root.join("to");
+    std::fs::create_dir_all(&to).unwrap();
+    let mut e = Entry::new(Op::Move);
+    e.src = Some(Place::new(None, from));
+    e.dst = Some(Place::new(None, &to));
+    for name in names {
+        std::fs::write(to.join(name), format!("moved {name}")).unwrap();
+        let mut item = Item::new(*name, None);
+        crate::journal::look_at(&mut item, &to.join(name));
+        e.items.push(item);
+    }
+    e
+}
+
+#[test]
+fn journal_undo_a_parent_that_became_a_link_is_not_moved_into() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+    // the folder itself, and one further up
+    for from in [root.join("from"), root.join("from").join("sub")] {
+        let e = real_move(&root, &from, &["a b"]);
+        link_dir(&root.join("from"), &elsewhere);
+        let store = crate::trash::FakeTrash::new();
+        let got = plan_now(&e, &[], &RealDisk, &store, None);
+        assert_eq!(skips(&got), [Some(Why::LinkParent)], "{from:?}");
+        let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+        assert!(ran.done.is_empty(), "{ran:?}");
+        assert!(root.join("to").join("a b").exists());
+        assert!(!elsewhere.join("a b").exists() && !elsewhere.join("sub/a b").exists());
+        #[cfg(unix)]
+        std::fs::remove_file(root.join("from")).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(root.join("from")).unwrap();
+    }
+}
+
+#[test]
+fn journal_undo_lists_the_folders_it_has_to_make() {
+    let f = file(1, 5);
+    let mut e = record(Op::Move, vec![item("a", &f)]);
+    e.src = Some(Place::new(None, &p("from").join("x").join("y")));
+    let mut disk = Fake::default();
+    disk.0.insert(p("to").join("a"), f);
+    disk.0.insert(p(""), folder(8, false));
+    disk.0.insert(p("from"), folder(9, false));
+    let got = plan(&e, &[], &disk, &Bin::NoView, None);
+    assert_eq!(skips(&got), [None]);
+    assert_eq!(
+        got.rows[0].make,
+        [p("from").join("x"), p("from").join("x").join("y")]
+    );
+}
+
+/// The real disk, but for `gone`, which is there only the first time.
+struct Once {
+    gone: PathBuf,
+    seen: std::cell::Cell<usize>,
+}
+
+impl Disk for Once {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        if path == self.gone {
+            self.seen.set(self.seen.get() + 1);
+            if self.seen.get() > 1 {
+                return Ok(None);
+            }
+        }
+        RealDisk.look(path)
+    }
+}
+
+#[test]
+fn journal_undo_run_looks_at_each_item_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let from = root.join("from");
+    std::fs::create_dir(&from).unwrap();
+    let e = real_move(&root, &from, &["a", "b"]);
+    let disk = Once {
+        gone: root.join("to").join("b"),
+        seen: Default::default(),
+    };
+    let store = crate::trash::FakeTrash::new();
+    let ran = run_with(
+        &e,
+        &HashSet::from([0, 1]),
+        &store,
+        &AtomicBool::new(false),
+        &disk,
+    );
+    assert_eq!(ran.done, [from.join("a")], "{ran:?}");
+    assert_eq!(ran.skipped.len(), 1);
+    assert!(root.join("to").join("b").exists() && !from.join("b").exists());
+}
+
+#[test]
+fn journal_undo_another_inode_with_the_same_size_and_time_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let from = root.join("from");
+    std::fs::create_dir(&from).unwrap();
+    let e = real_move(&root, &from, &["a"]);
+    let there = root.join("to").join("a");
+    let at = std::fs::metadata(&there).unwrap().modified().unwrap();
+    // made while the old one is still there, so it has a number of its own
+    let new = root.join("to").join("new");
+    std::fs::write(&new, "other a").unwrap();
+    let f = std::fs::File::options().write(true).open(&new).unwrap();
+    f.set_modified(at).unwrap();
+    drop(f);
+    std::fs::rename(&new, &there).unwrap();
+    let store = crate::trash::FakeTrash::new();
+    let got = plan_now(&e, &[], &RealDisk, &store, None);
+    assert_eq!(skips(&got), [Some(Why::OtherFile)]);
+}
+
+/// hdir killed after it moved and before it wrote the line.
+#[test]
+fn journal_undo_after_a_kill_there_is_nothing_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let from = root.join("from");
+    std::fs::create_dir(&from).unwrap();
+    let e = real_move(&root, &from, &["a"]);
+    let store = crate::trash::FakeTrash::new();
+    let go = HashSet::from([0]);
+    assert_eq!(run(&e, &go, &store, &AtomicBool::new(false)).done.len(), 1);
+    // the record says nothing of it
+    let got = plan_now(&e, &[], &RealDisk, &store, None);
+    assert_eq!(skips(&got), [Some(Why::Gone)]);
+    let again = run(&e, &go, &store, &AtomicBool::new(false));
+    assert!(again.done.is_empty(), "{again:?}");
+    assert_eq!(std::fs::read_to_string(from.join("a")).unwrap(), "moved a");
+}
+
+#[test]
+fn journal_undo_a_cancel_is_not_a_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let from = root.join("from");
+    std::fs::create_dir(&from).unwrap();
+    let e = real_move(&root, &from, &["a", "b"]);
+    let store = crate::trash::FakeTrash::new();
+    let ran = run(&e, &HashSet::from([0, 1]), &store, &AtomicBool::new(true));
+    assert_eq!((ran.cancelled, ran.skipped.len()), (2, 0), "{ran:?}");
+}
+
+#[test]
+fn journal_undo_a_name_left_half_way_is_kept() {
+    let row = |was: &str, now: &str| Row {
+        index: 0,
+        name: was.to_string(),
+        now: p(now),
+        was: p(was),
+        skip: None,
+        later: false,
+        size: None,
+        make: Vec::new(),
+    };
+    let (a, b) = (row("a", "A"), row("b", "B"));
+    let moved = [(p("A"), p(".hdir-tmp-1-0-a")), (p("B"), p("b"))];
+    let stuck = stuck_of(&[&a, &b], &moved);
+    assert_eq!(stuck, [(p("a"), p(".hdir-tmp-1-0-a"))]);
+    let ran = Ran {
+        done: vec![p("b")],
+        stuck,
+        ..Ran::default()
+    };
+    let items = ran.items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].result, crate::journal::FAILED);
+    assert_eq!(items[1].at, Some(Stored::of(p(".hdir-tmp-1-0-a"))));
 }

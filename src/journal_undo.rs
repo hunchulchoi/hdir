@@ -9,6 +9,12 @@
 //! **Known limit:** the undo line is written once, when a run ends. If hdir is
 //! killed while one runs, no line is written: the record still says it can be
 //! undone, and only the checks of each item keep it from being done again.
+//!
+//! **Known limit:** the checks and the step that acts are apart, by path, as
+//! with Ctrl+Z: what another program puts there in between is not seen.
+//!
+//! A folder that was removed is made again with the default permissions, not
+//! those it had.
 
 use std::collections::HashSet;
 use std::io;
@@ -36,10 +42,17 @@ pub struct Found {
     pub mtime: Option<i64>,
     /// A folder with nothing in it, or a file with no byte.
     pub empty: bool,
+    /// A symlink or a junction.
+    pub link: bool,
 }
 
 pub trait Disk {
     fn look(&self, path: &Path) -> io::Result<Option<Found>>;
+
+    /// What a folder on the way is: `Some(true)` a link, `None` not there.
+    fn folder(&self, path: &Path) -> io::Result<Option<bool>> {
+        Ok(self.look(path)?.map(|f| f.link))
+    }
 }
 
 /// What is known of the trash.
@@ -76,6 +89,7 @@ pub enum Why {
     NoTrashEntry,
     UseFinder,
     ChangedSince,
+    LinkParent,
     Unreadable(String),
 }
 
@@ -93,6 +107,8 @@ pub struct Row {
     pub later: bool,
     /// Size of a file.
     pub size: Option<u64>,
+    /// Folders that have to be made again, the outermost first.
+    pub make: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -116,6 +132,8 @@ pub enum State {
     Undone,
     PartlyUndone,
     Cannot,
+    /// What the system's trash alone can put back.
+    Finder,
 }
 
 impl Cannot {
@@ -170,6 +188,7 @@ impl Why {
                 "restore it in Finder with 'Put Back'",
             ),
             Why::ChangedSince => t("바뀜", "changed since"),
+            Why::LinkParent => t("원래 폴더가 링크로 바뀜", "its folder is now a link"),
             Why::Unreadable(e) => return crate::compare_view::sanitize(e),
         }
         .to_string()
@@ -184,6 +203,7 @@ impl State {
             State::Undone => t("되돌림 완료", "undone"),
             State::PartlyUndone => t("일부 되돌림", "partly undone"),
             State::Cannot => t("되돌릴 수 없음", "cannot undo"),
+            State::Finder => t("Finder에서 되돌리기", "put back in Finder"),
         }
     }
 }
@@ -192,13 +212,24 @@ impl State {
 pub struct RealDisk;
 
 impl Disk for RealDisk {
+    /// (nothing is listed: a folder on the way may not allow it)
+    fn folder(&self, path: &Path) -> io::Result<Option<bool>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta.file_type().is_symlink())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn look(&self, path: &Path) -> io::Result<Option<Found>> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let empty = if meta.is_dir() {
+        // (a junction, too, and nothing behind a link is listed)
+        let link = meta.file_type().is_symlink();
+        let empty = if meta.is_dir() && !link {
             std::fs::read_dir(path)?.next().is_none()
         } else {
             meta.is_file() && meta.len() == 0
@@ -212,6 +243,7 @@ impl Disk for RealDisk {
             len: meta.len(),
             mtime: meta.modified().ok().and_then(crate::journal::nanos),
             empty,
+            link,
         }))
     }
 }
@@ -260,6 +292,12 @@ pub struct Ran {
     pub back: Vec<(PathBuf, PathBuf)>,
     pub anew: Vec<PathBuf>,
     pub stranded: Vec<(String, String)>,
+    /// Items left under another name: `(where it was, where it is)`.
+    pub stuck: Vec<(PathBuf, PathBuf)>,
+    /// Items not begun because the undo was cancelled.
+    pub cancelled: usize,
+    /// The rename that gives a name left half way its old one.
+    pub retry: Option<UndoOp>,
 }
 
 impl Ran {
@@ -268,6 +306,9 @@ impl Ran {
         self.back.extend(done.back);
         self.anew.extend(done.anew);
         self.stranded.extend(done.stranded);
+        if matches!(done.retry, Some(UndoOp::Rename { .. })) {
+            self.retry = done.retry;
+        }
         done.message.map(drop)
     }
 
@@ -277,14 +318,16 @@ impl Ran {
 
     /// The items for the undo line.
     pub fn items(&self) -> Vec<UndoItem> {
-        self.done
-            .iter()
-            .map(|p| UndoItem {
-                path: Stored::of(p),
-                result: crate::journal::OK.to_string(),
-                reason: None,
-            })
-            .collect()
+        let item = |path: &Path, result: &str, at: Option<&PathBuf>| UndoItem {
+            path: Stored::of(path),
+            result: result.to_string(),
+            reason: None,
+            at: at.map(Stored::of),
+        };
+        let done = self.done.iter().map(|p| item(p, crate::journal::OK, None));
+        let stuck =
+            (self.stuck.iter()).map(|(was, at)| item(was, crate::journal::FAILED, Some(at)));
+        done.chain(stuck).collect()
     }
 }
 
@@ -305,6 +348,16 @@ fn noted(paths: &[&Row]) -> Marks {
     marks
 }
 
+/// The rows that `moved` (of [`UndoApplied`]) left under another name:
+/// `(where it was, where it is)`.
+fn stuck_of(rows: &[&Row], moved: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let left = |row: &&Row| {
+        let (_, at) = moved.iter().find(|(from, _)| *from == row.now)?;
+        (*at != row.was).then(|| (row.was.clone(), at.clone()))
+    };
+    rows.iter().filter_map(left).collect()
+}
+
 /// Undo the items `go` of `entry`, the ones the preview showed. Each is looked
 /// at again right before. `cancel` stops it between two items. Blocking.
 pub fn run(
@@ -313,8 +366,19 @@ pub fn run(
     store: &dyn TrashBackend,
     cancel: &AtomicBool,
 ) -> Ran {
+    run_with(entry, go, store, cancel, &RealDisk)
+}
+
+/// [`run`] on a disk that a test gives.
+pub fn run_with(
+    entry: &Entry,
+    go: &HashSet<usize>,
+    store: &dyn TrashBackend,
+    cancel: &AtomicBool,
+    disk: &dyn Disk,
+) -> Ran {
     let mut ran = Ran::default();
-    let plan = plan_now(entry, &[], &RealDisk, store, Some(go));
+    let plan = plan_now(entry, &[], disk, store, Some(go));
     let mut rows = Vec::new();
     for row in plan.rows.iter().filter(|r| go.contains(&r.index)) {
         match &row.skip {
@@ -330,16 +394,15 @@ pub fn run(
             .collect(),
     };
     let stopped = || cancel.load(Ordering::Relaxed);
-    let halted = || t("취소함", "cancelled").to_string();
     match entry.op {
         Op::Move | Op::Mkdir | Op::NewFile => {
             for (n, row) in rows.iter().enumerate() {
                 if stopped() {
-                    ran.skip(row, halted());
+                    ran.cancelled += 1;
                     continue;
                 }
                 let only = HashSet::from([row.index]);
-                let again = plan_now(entry, &[], &RealDisk, store, Some(&only));
+                let again = plan_now(entry, &[], disk, store, Some(&only));
                 let why = again.rows.iter().find(|r| r.index == row.index);
                 if let Some(why) = why.and_then(|r| r.skip.as_ref()) {
                     ran.skip(row, changed(why));
@@ -379,7 +442,7 @@ pub fn run(
         }
         Op::Trash => {
             if stopped() {
-                rows.iter().for_each(|row| ran.skip(row, halted()));
+                ran.cancelled += rows.len();
             } else if !rows.is_empty() {
                 let items = rows
                     .iter()
@@ -421,8 +484,7 @@ fn undo_names(
         return;
     }
     if stopped {
-        let why = t("취소함", "cancelled");
-        rows.iter().for_each(|row| ran.skip(row, why.to_string()));
+        ran.cancelled += rows.len();
         return;
     }
     let marks = noted(rows);
@@ -470,6 +532,7 @@ fn undo_names(
             .collect();
         (ran.take(done), back)
     };
+    ran.stuck = stuck_of(rows, &ran.moved);
     let why = said.err().unwrap_or_default();
     for ((row, ok), spelled) in rows.iter().zip(back).zip(spelled) {
         if ok {
@@ -502,8 +565,16 @@ fn told_enough(entry: &Entry, item: &Item, trash_view: bool) -> bool {
     item.ok() && !item.merged && known
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many states this thread worked out.
+    pub(crate) static STATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cheap: no file is looked at.
 pub fn state(entry: &Entry, trash_view: bool) -> State {
+    #[cfg(test)]
+    STATES.with(|n| n.set(n.get() + 1));
     match cannot(entry) {
         Some(Cannot::AlreadyUndone) => return State::Undone,
         Some(_) => return State::Cannot,
@@ -511,6 +582,9 @@ pub fn state(entry: &Entry, trash_view: bool) -> State {
     }
     if entry.back() == Back::Partly {
         return State::PartlyUndone;
+    }
+    if entry.op == Op::Trash && !trash_view && entry.items.iter().any(Item::ok) {
+        return State::Finder;
     }
     let did = || entry.items.iter().filter(|i| i.did());
     let can = did().filter(|i| told_enough(entry, i, trash_view)).count();
@@ -607,6 +681,26 @@ fn moved_later(later: &[Entry], now: &Path) -> bool {
             })
 }
 
+/// The folders that have to be made again for `was` to be there, the
+/// outermost first; `Err`: one on the way is a link, which would carry the
+/// item elsewhere.
+fn parents(was: &Path, disk: &dyn Disk) -> Result<Vec<PathBuf>, Why> {
+    let mut make = Vec::new();
+    for folder in was.ancestors().skip(1) {
+        if folder.as_os_str().is_empty() {
+            break;
+        }
+        match disk.folder(folder) {
+            Ok(Some(true)) => return Err(Why::LinkParent),
+            Ok(Some(false)) => {}
+            Ok(None) => make.push(folder.to_path_buf()),
+            Err(e) => return Err(Why::Unreadable(e.to_string())),
+        }
+    }
+    make.reverse();
+    Ok(make)
+}
+
 /// What undoing `entry` would do now. `later`: the records made after it.
 /// `only`: no other item may be moved. Ask [`cannot`] first.
 pub fn plan(
@@ -629,6 +723,14 @@ pub fn plan(
             Back::No if entry.op == Op::Trash => check_trashed(item, &was, disk, bin),
             Back::No => check_there(entry.op, item, &now, disk),
         };
+        let checked = checked.and_then(|()| match entry.op {
+            Op::Move | Op::Trash => parents(&was, disk),
+            _ => Ok(Vec::new()),
+        });
+        let (skip, make) = match checked {
+            Ok(make) => (None, make),
+            Err(why) => (Some(why), Vec::new()),
+        };
         rows.push(Row {
             index,
             name: item.name.shown(),
@@ -636,7 +738,8 @@ pub fn plan(
             size: item.size,
             now,
             was,
-            skip: checked.err(),
+            skip,
+            make,
         });
     }
     if matches!(entry.op, Op::Move | Op::Rename | Op::BatchRename) {

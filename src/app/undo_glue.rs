@@ -51,6 +51,8 @@ impl App {
         let (host, gone) = op.takes_away();
         let local = host.is_none();
         self.undone_gone = (host.map(str::to_string), gone.clone());
+        // (its line comes after what of the operation still waits)
+        let wait = (mark.is_some()).then(|| self.journal_log.waiter(Duration::from_secs(2)));
         let runner = Arc::clone(&self.undo_runner);
         let older = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.undo)));
         self.undo_older = Some(Arc::clone(&older));
@@ -64,10 +66,17 @@ impl App {
                 false => gone,
             };
             let done = runner(op);
-            if let Some(mark) = mark {
+            if let Some(wait) = wait {
+                wait();
+            }
+            let gave_up = mark.as_ref().is_some_and(|m| m.gave_up(&done));
+            if let Some(mark) = &mark {
                 mark.write(&done);
             }
             if let Ok(mut older) = older.lock() {
+                if let Some(mark) = mark.filter(|_| gave_up) {
+                    older.mark_short(mark.id());
+                }
                 older.made_anew(&done.anew);
             }
             BgResult::Undo(done, gone)

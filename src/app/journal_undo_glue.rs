@@ -71,9 +71,23 @@ pub(super) struct Mark {
     dirs: Vec<PathBuf>,
     /// A restore from the trash.
     restores: bool,
+    /// Something of the record was given up before.
+    short: bool,
 }
 
 impl Mark {
+    /// Did this undo give up pairs of a move that it keeps none of?
+    pub(super) fn gave_up(&self, done: &UndoApplied) -> bool {
+        match &done.retry {
+            Some(UndoOp::Move { pairs, .. }) => done.back.len() + pairs.len() < self.expected,
+            _ => false,
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Add the line for what `done` says came back; none when nothing did.
     /// Blocking.
     pub(super) fn write(&self, done: &UndoApplied) {
@@ -97,13 +111,14 @@ impl Mark {
         if back.is_empty() {
             return;
         }
-        let all = ok && back.len() >= self.expected;
+        let all = ok && !self.short && back.len() >= self.expected;
         let items = back
             .iter()
             .map(|p| UndoItem {
                 path: journal::Stored::of(p),
                 result: journal::OK.to_string(),
                 reason: None,
+                at: None,
             })
             .collect();
         let line = UndoLine::new(&self.id, items, all);
@@ -118,7 +133,9 @@ impl App {
         if self.start.settings {
             return None;
         }
+        let short = self.undo.is_short(&id);
         let mut mark = Mark {
+            short,
             config_dir: self.config_dir.clone()?,
             keep_days: self.settings.journal_keep_days,
             id,
@@ -199,7 +216,8 @@ impl App {
     fn show_undo_box(&mut self, entry: &Entry, plan: &Plan) {
         let go: HashSet<usize> = plan.go().map(|r| r.index).collect();
         let finder = go.is_empty() && plan.rows.iter().any(|r| r.skip == Some(Why::UseFinder));
-        let (mut message, mut list) = preview_lines(entry, plan);
+        let ctrl_z = self.undo.of_id(&entry.id);
+        let (mut message, mut list) = preview_lines(entry, plan, ctrl_z);
         let red = !go.is_empty() && matches!(entry.op, Op::Mkdir | Op::NewFile);
         // (a red box has no list; a new folder or file is one item)
         if red {
@@ -267,21 +285,29 @@ impl App {
         self.undo_older = Some(Arc::clone(&older));
         self.task = Some(BgTask::spawn(BgKind::JournalUndo, move || {
             wait();
-            let ran = match read(&dir, keep, &ask.id) {
-                Ok((entry, _)) => match journal_undo::cannot(&entry) {
-                    None => journal_undo::run(&entry, &ask.go, &*store, &cancel),
-                    Some(why) => failed(why),
-                },
+            let mut read_entry = None;
+            let mut ran = match read(&dir, keep, &ask.id) {
+                Ok((entry, _)) => {
+                    let ran = match journal_undo::cannot(&entry) {
+                        None => journal_undo::run(&entry, &ask.go, &*store, &cancel),
+                        Some(why) => failed(why),
+                    };
+                    read_entry = Some(entry);
+                    ran
+                }
                 Err(e) => Ran {
                     errors: vec![e],
                     ..Ran::default()
                 },
             };
-            if !ran.done.is_empty() {
+            if let Some(mut entry) = read_entry
+                && !(ran.done.is_empty() && ran.stuck.is_empty())
+            {
                 // (here, not on the UI thread: also when hdir is quitting)
                 write_line(&dir, keep, &UndoLine::new(&ask.id, ran.items(), false));
+                ran.done.iter().for_each(|p| entry.undone.add(p.clone()));
                 if let Ok(mut older) = older.lock() {
-                    older.take_id(&ask.id);
+                    keep_the_rest(&mut older, &entry, &mut ran);
                     older.made_anew(&ran.anew);
                 }
             }
@@ -324,6 +350,12 @@ impl App {
             .chain(ran.errors.iter().cloned())
             .collect();
         let msg = match problems.first() {
+            _ if ran.cancelled > 0 => {
+                crate::tr!(
+                    "취소함: 되돌림 {n}/{asked}",
+                    "Cancelled: undone {n}/{asked}"
+                )
+            }
             None => crate::tr!("되돌림: {n}개", "Undone: {n}"),
             Some(first) => crate::tr!(
                 "일부만 되돌림 ({n}/{asked}): {first}",
@@ -332,6 +364,7 @@ impl App {
         };
         let msg = crate::search_view::clean(&msg);
         let state = match (problems.is_empty(), n) {
+            _ if ran.cancelled > 0 => tasks::State::Cancelled,
             (true, _) => tasks::State::Done,
             (false, 0) => tasks::State::Failed,
             (false, _) => tasks::State::Partial,
@@ -351,6 +384,25 @@ impl App {
     }
 }
 
+/// What Ctrl+Z is left with after `ran` undid some or all of `entry`, which
+/// counts that as back.
+fn keep_the_rest(older: &mut UndoStack, entry: &Entry, ran: &mut Ran) {
+    let id = &entry.id;
+    if entry.back() == journal::Back::Yes {
+        older.take_id(id);
+        return;
+    }
+    older.forget_returned(id, &ran.done);
+    if let Some(retry) = ran.retry.take() {
+        older.replace_id(id, retry);
+    } else if !ran.stuck.is_empty() {
+        // (under another name: the journal knows it, the op does not)
+        let was: Vec<PathBuf> = ran.stuck.iter().map(|(was, _)| was.clone()).collect();
+        older.forget_returned(id, &was);
+        older.mark_short(id);
+    }
+}
+
 /// A record that can no longer be undone, found when the run began.
 fn failed(why: Cannot) -> Ran {
     Ran {
@@ -360,7 +412,13 @@ fn failed(why: Cannot) -> Ran {
 }
 
 /// The lines of the box, and those of its list.
-fn preview_lines(entry: &Entry, plan: &Plan) -> (Vec<String>, Vec<String>) {
+/// `ctrl_z`: the op of the record that Ctrl+Z still has, and whether it is
+/// the next one.
+fn preview_lines(
+    entry: &Entry,
+    plan: &Plan,
+    ctrl_z: Option<(&UndoOp, bool)>,
+) -> (Vec<String>, Vec<String>) {
     let go: Vec<_> = plan.go().collect();
     let (all, can) = (plan.rows.len() + plan.unnamed, go.len());
     let skipped = all - can;
@@ -413,10 +471,50 @@ fn preview_lines(entry: &Entry, plan: &Plan) -> (Vec<String>, Vec<String>) {
         );
     }
     let name = |n: &str| crate::compare_view::sanitize(&n.replace(['\r', '\n'], " "));
-    let mut list = Vec::new();
+    // what only Ctrl+Z, which knows each file, can still do
+    let by_ctrl_z = |row: &journal_undo::Row| {
+        matches!(row.skip, Some(Why::Merged | Why::Partial | Why::NoIdentity))
+            && ctrl_z.is_some_and(|(op, _)| op.puts_back(&row.was))
+    };
+    let only =
+        plan.rows.iter().filter(|r| by_ctrl_z(r)).count() + ctrl_z.map_or(0, |_| plan.unnamed);
+    if only > 0 {
+        let mut line = crate::tr!(
+            "Ctrl+Z로만 되돌릴 수 있음: {only}개",
+            "Only Ctrl+Z can still undo: {only}"
+        );
+        if ctrl_z.is_some_and(|(_, next)| !next) {
+            line.push_str(t(
+                " (그 뒤의 작업을 먼저 되돌린 다음)",
+                " (after the operations made later)",
+            ));
+        }
+        message.push(line);
+    }
+    let mut make: Vec<&PathBuf> = go.iter().flat_map(|r| &r.make).collect();
+    make.sort();
+    make.dedup();
+    if !make.is_empty() {
+        let n = make.len();
+        message.push(crate::tr!(
+            "만들 폴더(기본 권한): {n}개",
+            "Folders to make (default permissions): {n}"
+        ));
+    }
+    let mut list: Vec<String> = make
+        .iter()
+        .map(|p| {
+            let path = name(&crate::platform::shown(p));
+            crate::tr!("만들 폴더: {path}", "To make: {path}")
+        })
+        .collect();
     for row in &plan.rows {
         if let Some(why) = &row.skip {
-            list.push(format!("{} — {}", name(&row.name), why.text()));
+            let mut line = format!("{} — {}", name(&row.name), why.text());
+            if by_ctrl_z(row) {
+                line.push_str(t(" · Ctrl+Z로 가능", " · Ctrl+Z can"));
+            }
+            list.push(line);
         }
         if row.later {
             list.push(format!(
