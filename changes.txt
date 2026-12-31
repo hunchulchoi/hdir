@@ -6,6 +6,14 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.65
+ko: Git 창에서 n을 누르면 주소와 폴더 이름을 묻고 저장소를 받습니다(clone). 진행률이 보이고 Esc로 멈춥니다.
+en: In the Git pane, n asks for an address and a folder name and clones the repository. It shows its percentage; Esc stops it.
+ko: 우분투 등에서 wl-copy가 답하지 않으면 xclip이나 xsel로 복사하고, 없으면 무엇을 설치할지 알립니다.
+en: Where wl-copy does not answer, as on Ubuntu, xclip or xsel copies; with neither, hdir says what to install.
+ko: WSL에서는 Windows의 clip.exe로 복사합니다.
+en: In WSL the clip.exe of Windows does the copying.
+
 ## 0.1.64
 ko: 시스템 모니터(Alt+M)의 시스템 탭이 개요 다음에 있고, 그 컴퓨터(서버 패널이면 서버)의 시간이 흐르며 나옵니다.
 en: The system tab of the monitor (Alt+M) is next to the overview, with the running clock of that computer or server.
