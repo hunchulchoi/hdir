@@ -40,7 +40,8 @@ impl App {
             return;
         };
         // (an undo to be tried again keeps it)
-        self.undone_id = id;
+        self.undone_id = id.clone();
+        let mark = self.undo_mark(id, &op);
         // saying that nothing brings a permanent delete back is no failure
         self.undo_refused = matches!(op, UndoOp::PermanentDelete { .. });
         self.undone_rename = match &op {
@@ -63,6 +64,9 @@ impl App {
                 false => gone,
             };
             let done = runner(op);
+            if let Some(mark) = mark {
+                mark.write(&done);
+            }
             if let Ok(mut older) = older.lock() {
                 older.made_anew(&done.anew);
             }

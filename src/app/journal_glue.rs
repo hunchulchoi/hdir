@@ -638,7 +638,8 @@ impl App {
         }
         self.status = None;
         self.close_tools();
-        let pane = JournalPane::new(self.config_dir.clone(), Arc::clone(&self.journal_threads));
+        let mut pane = JournalPane::new(self.config_dir.clone(), Arc::clone(&self.journal_threads));
+        pane.trash_view = self.trash.supports_view();
         self.journal_win = Some(pane);
         self.tool_opened(Kind::Journal);
         self.load_journal(Change::None);
@@ -678,6 +679,7 @@ impl App {
                 self.copy_raw_text(&text, t("작업 저널 복사", "Journal copied").into());
             }
             Outcome::Go(goto) => self.journal_go(goto),
+            Outcome::Undo(id) => self.ask_undo_record(id),
             Outcome::AskClear {
                 seen,
                 total,
@@ -841,8 +843,9 @@ impl App {
     }
 
     pub(super) fn tick_journal(&mut self) -> bool {
+        let asked = self.tick_undo_preview();
         let Some(pane) = self.journal_win.as_mut() else {
-            return false;
+            return asked;
         };
         let slow = pane.turned_slow((self.mono)());
         let done = pane.tick();
@@ -860,7 +863,7 @@ impl App {
         if again {
             self.load_journal(Change::None);
         }
-        changed || again
+        asked || changed || again
     }
 
     pub(super) fn journal_takes_keys(&self) -> bool {

@@ -3,6 +3,7 @@ use crate::journal::{Entry, Item, Op, Place, Report};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Modifier;
 use std::path::Path;
 
 /// 2026-12-31 (a Thursday).
@@ -111,18 +112,22 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
     assert!(at("── 2026-12-20 ──") < at("07:00 이동 1개"));
     let copy = line(&screen, "10:20");
     assert!(
-        copy.contains("/home/me/from → prod:/srv/to") && copy.contains("[일부 실패]"),
+        copy.contains("/home/me/from → prod:/srv/to")
+            && copy.contains("[되돌릴 수 없음 · 일부 실패]"),
         "{copy}"
     );
-    assert!(line(&screen, "09:00").contains("[영구 삭제]"));
-    assert!(!line(&screen, "08:00").contains('['), "nothing to say");
+    assert!(line(&screen, "09:00").contains("[영구 삭제 · 되돌릴 수 없음]"));
+    assert!(
+        line(&screen, "08:00").contains("[되돌릴 수 없음]"),
+        "no trash view here"
+    );
 }
 
 #[test]
 fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
-    assert!(copy.contains("[일부 실패]") && copy.contains('…'), "{copy}");
+    assert!(copy.contains("일부 실패]") && copy.contains('…'), "{copy}");
     for w in 0..40 {
         for h in 0..8 {
             draw(&mut pane(), w.max(1), h.max(1));
@@ -269,7 +274,7 @@ fn journal_view_where_o_leads() {
 fn journal_view_a_partial_item_is_said_to_be_partial() {
     let mut e = record(1, "2026-12-31T00:00:00+09:00", Op::Move, &[("half", true)]);
     e.items[0].result = crate::journal::PARTIAL.to_string();
-    let text = detail(&e, today_is()).join("\n");
+    let text = detail(&e, today_is(), true).join("\n");
     assert!(text.contains("일부  half"), "{text}");
 }
 
@@ -309,4 +314,119 @@ fn journal_view_o_goes_where_each_item_is() {
     // a server's place without its name is not this computer's
     e.dst.as_mut().unwrap().host = None;
     assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
+}
+
+// ---- HDIR-569: what can be undone ----
+
+fn known(mut e: Entry) -> Entry {
+    for i in &mut e.items {
+        (i.dev, i.ino, i.mtime) = (Some(1), Some(2), Some(3));
+    }
+    e
+}
+
+#[test]
+fn journal_view_every_record_says_in_words_whether_it_can_be_undone() {
+    let at = |n: usize| format!("2026-12-31T1{n}:00:00+09:00");
+    let can = known(record(1, &at(1), Op::Rename, &[("a", true)]));
+    let mut partly = known(record(2, &at(2), Op::Rename, &[("a", true), ("m", true)]));
+    partly.items[1].merged = true;
+    let mut done = known(record(3, &at(3), Op::Rename, &[("a", true)]));
+    done.undone.done = vec![done.original(&done.items[0])];
+    let mut some = known(record(4, &at(4), Op::Rename, &[("a", true), ("b", true)]));
+    some.undone.done = vec![some.original(&some.items[0])];
+    let cannot = record(5, &at(5), Op::Copy, &[("a", true)]);
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![cannot, some, done, partly, can],
+        ..Report::default()
+    });
+    let words = [
+        ("15:00", "[되돌릴 수 없음]"),
+        ("14:00", "[일부 되돌림]"),
+        ("13:00", "[되돌림 완료]"),
+        ("12:00", "[일부만 가능]"),
+        ("11:00", "[되돌리기 가능]"),
+    ];
+    for width in [100, 44] {
+        let screen = draw(&mut p, width, 16);
+        for (time, word) in words {
+            assert!(line(&screen, time).contains(word), "{width}: {screen:#?}");
+        }
+    }
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let screen = draw(&mut p, 100, 16);
+        for (time, word) in [
+            ("15:00", "[cannot undo]"),
+            ("14:00", "[partly undone]"),
+            ("13:00", "[undone]"),
+            ("12:00", "[partly]"),
+            ("11:00", "[can undo]"),
+        ] {
+            assert!(line(&screen, time).contains(word), "{screen:#?}");
+        }
+    });
+}
+
+#[test]
+fn journal_view_u_asks_to_undo_the_record_and_the_hint_says_so() {
+    let mut p = pane();
+    assert!(hint(100, false).contains("u:되돌리기"));
+    assert!(hint(100, true).contains("u 되돌리기"));
+    for _ in 0..2 {
+        assert!(matches!(press(&mut p, KeyCode::Char('u')), Outcome::Undo(id) if id == "id4"));
+        press(&mut p, KeyCode::Enter);
+    }
+}
+
+#[test]
+fn journal_view_what_cannot_be_undone_is_greyed() {
+    let can = known(record(
+        1,
+        "2026-12-31T11:00:00+09:00",
+        Op::Rename,
+        &[("a", true)],
+    ));
+    let cannot = record(2, "2026-12-31T12:00:00+09:00", Op::Copy, &[("a", true)]);
+    let third = known(record(
+        3,
+        "2026-12-31T13:00:00+09:00",
+        Op::Rename,
+        &[("a", true)],
+    ));
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![third, cannot, can],
+        ..Report::default()
+    });
+    let theme = crate::theme::builtin("mdir").unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        render(
+            f,
+            area,
+            &mut p,
+            &theme,
+            "",
+            false,
+            Instant::now(),
+            today_is(),
+        );
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let dim = |time: &str| {
+        let y = (0..10)
+            .find(|&y| {
+                let row: String = (0..100).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains(time)
+            })
+            .unwrap();
+        buf[(3, y)].modifier.contains(Modifier::DIM)
+    };
+    assert!(dim("12:00"), "the copy");
+    assert!(!dim("11:00") && !dim("13:00"));
 }

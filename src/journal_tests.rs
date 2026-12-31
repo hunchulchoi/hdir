@@ -61,7 +61,7 @@ fn journal_broken_lines_unknown_ops_and_fields_are_tolerated() {
     append(t.path(), &sample(1, NOW - 9), KEEP_DAYS, NOW).unwrap();
     let mut text = fs::read_to_string(file(t.path())).unwrap();
     text.push_str("not json\n{}\n\n");
-    text.push_str("{\"op\":\"undo\",\"undoes\":\"id1\"}\n");
+    text.push_str("{\"op\":\"later\",\"undoes\":\"id1\"}\n");
     text.push_str(&format!(
         "{{\"id\":\"new\",\"ts\":\"{}\",\"op\":\"mkdir\",\"later\":[1],\"items\":[{{\"name\":\"d\",\"result\":\"ok\",\"x\":1}}]}}\n",
         at(NOW)
@@ -75,7 +75,7 @@ fn journal_broken_lines_unknown_ops_and_fields_are_tolerated() {
     let kept = trimmed(&fs::read(file(t.path())).unwrap(), 0, 100, 1 << 20);
     let kept = String::from_utf8(kept).unwrap();
     assert!(
-        kept.contains("\"undo\"") && !kept.contains("not json"),
+        kept.contains("\"later\"") && !kept.contains("not json"),
         "{kept}"
     );
 }
@@ -293,12 +293,12 @@ fn journal_clearing_keeps_the_ops_it_does_not_know() {
     let t = tempdir().unwrap();
     append(t.path(), &sample(1, NOW - 9), KEEP_DAYS, NOW).unwrap();
     let mut text = fs::read_to_string(file(t.path())).unwrap();
-    text.push_str("{\"op\":\"undo\",\"undoes\":\"id1\"}\nbroken\n");
+    text.push_str("{\"op\":\"later\",\"undoes\":\"id1\"}\nbroken\n");
     fs::write(file(t.path()), text).unwrap();
     let seen = read(t.path()).seen;
     assert!(clear_seen(t.path(), &seen).unwrap());
     let left = fs::read_to_string(file(t.path())).unwrap();
-    assert_eq!(left, "{\"op\":\"undo\",\"undoes\":\"id1\"}\n");
+    assert_eq!(left, "{\"op\":\"later\",\"undoes\":\"id1\"}\n");
 }
 
 #[cfg(unix)]
@@ -339,4 +339,159 @@ fn journal_removing_one_keeps_what_is_written_meanwhile() {
     writer.join().unwrap();
     let report = read(t.path());
     assert_eq!((report.entries.len(), report.damaged), (50, 0));
+}
+
+// ---- HDIR-569: undo lines ----
+
+fn moved_record(names: &[&str]) -> Entry {
+    let mut e = Entry::new(Op::Move);
+    e.src = Some(Place::new(None, Path::new("/from")));
+    e.dst = Some(Place::new(None, Path::new("/to")));
+    e.items = names.iter().map(|n| Item::new(n, None)).collect();
+    e
+}
+
+fn undo_item(path: &str, result: &str) -> UndoItem {
+    UndoItem {
+        path: Stored::of(path),
+        result: result.to_string(),
+        reason: None,
+    }
+}
+
+fn read_now(dir: &Path) -> Report {
+    read_report(dir, 30, crate::clock::unix_secs(SystemTime::now()))
+}
+
+fn add(dir: &Path, e: &Entry) {
+    append(dir, e, 30, crate::clock::unix_secs(SystemTime::now())).unwrap();
+}
+
+fn add_undo(dir: &Path, l: &UndoLine) {
+    append_undo(dir, l, 30, crate::clock::unix_secs(SystemTime::now())).unwrap();
+}
+
+#[test]
+fn journal_the_places_of_an_item_before_and_after() {
+    let mut e = moved_record(&["a b"]);
+    assert_eq!(e.original(&e.items[0]), Path::new("/from").join("a b"));
+    assert_eq!(e.current(&e.items[0]), Some(Path::new("/to").join("a b")));
+    e.op = Op::Rename;
+    e.dst = None;
+    e.items[0].to = Some(Stored::of("새 '이름'"));
+    assert_eq!(
+        e.current(&e.items[0]),
+        Some(Path::new("/from").join("새 '이름'"))
+    );
+    e.op = Op::Mkdir;
+    e.src = None;
+    e.dst = Some(Place::new(None, Path::new("/to")));
+    assert_eq!(e.original(&e.items[0]), Path::new("/to").join("a b"));
+    assert_eq!(e.current(&e.items[0]), Some(Path::new("/to").join("a b")));
+}
+
+#[test]
+fn journal_undo_lines_join_their_record_and_leave_its_line_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = moved_record(&["a", "b"]);
+    add(dir.path(), &e);
+    let before = std::fs::read(file(dir.path())).unwrap();
+    add_undo(
+        dir.path(),
+        &UndoLine::new(&e.id, vec![undo_item("/from/a", OK)], false),
+    );
+    let after = std::fs::read(file(dir.path())).unwrap();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+    let got = read_now(dir.path());
+    assert_eq!((got.entries.len(), got.damaged), (1, 0));
+    let got = &got.entries[0];
+    assert_eq!(got.item_back(&got.items[0]), Back::Yes);
+    assert_eq!(got.item_back(&got.items[1]), Back::No);
+    assert_eq!(got.back(), Back::Partly);
+    // a second line for the same record adds to it
+    add_undo(
+        dir.path(),
+        &UndoLine::new(&e.id, vec![undo_item("/from/b", OK)], false),
+    );
+    assert_eq!(read_now(dir.path()).entries[0].back(), Back::Yes);
+}
+
+#[test]
+fn journal_undo_lines_that_failed_or_name_nothing_known_count_for_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = moved_record(&["a"]);
+    add(dir.path(), &e);
+    add_undo(
+        dir.path(),
+        &UndoLine::new(&e.id, vec![undo_item("/from/a", FAILED)], false),
+    );
+    add_undo(dir.path(), &UndoLine::new("gone", Vec::new(), true));
+    let got = read_now(dir.path());
+    assert_eq!((got.entries.len(), got.damaged), (1, 0));
+    assert_eq!(got.entries[0].back(), Back::No);
+}
+
+#[test]
+fn journal_a_merged_folder_is_back_when_all_is_and_partly_when_some_of_it_is() {
+    let mut e = moved_record(&["d"]);
+    e.items[0].merged = true;
+    e.undone.done = vec![Path::new("/from/d/x").to_path_buf()];
+    assert_eq!(e.item_back(&e.items[0]), Back::Partly);
+    e.undone.all = true;
+    assert_eq!(e.item_back(&e.items[0]), Back::Yes);
+    assert_eq!(e.back(), Back::Yes);
+    // what did nothing is not waited for
+    e.undone = Undone::default();
+    e.items.push(Item::new("bad", Some("no")));
+    e.undone.done = vec![Path::new("/from/d").to_path_buf()];
+    assert_eq!(e.back(), Back::Yes);
+    // (the rest are not named: not surely all)
+    e.items_truncated = 3;
+    assert_eq!(e.back(), Back::Partly);
+}
+
+#[test]
+fn journal_removing_a_record_takes_its_undo_lines_and_clear_takes_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (moved_record(&["a"]), moved_record(&["b"]));
+    add(dir.path(), &a);
+    add(dir.path(), &b);
+    add_undo(dir.path(), &UndoLine::new(&a.id, Vec::new(), true));
+    add_undo(dir.path(), &UndoLine::new(&a.id, Vec::new(), true));
+    assert!(remove(dir.path(), &a.id).unwrap());
+    let text = std::fs::read_to_string(file(dir.path())).unwrap();
+    assert!(!text.contains(&a.id) && text.contains(&b.id), "{text}");
+    add_undo(dir.path(), &UndoLine::new(&b.id, Vec::new(), true));
+    let seen = read_now(dir.path()).seen;
+    assert!(clear_seen(dir.path(), &seen).unwrap());
+    assert_eq!(std::fs::read_to_string(file(dir.path())).unwrap(), "");
+}
+
+/// A retry of Ctrl+Z is whole for what it had, not for what was left alone
+/// before it: only a merged folder, whose files the line cannot name, goes by
+/// `all`.
+#[test]
+fn journal_all_of_a_line_does_not_speak_for_an_item_it_does_not_name() {
+    let mut e = moved_record(&["a", "b"]);
+    e.undone = Undone {
+        all: true,
+        done: vec![Path::new("/from/b").to_path_buf()],
+    };
+    assert_eq!(e.item_back(&e.items[0]), Back::No);
+    assert_eq!(e.back(), Back::Partly);
+}
+
+#[test]
+fn journal_an_undo_line_of_another_shape_is_passed_over_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    add(dir.path(), &moved_record(&["a"]));
+    let path = file(dir.path());
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let odd = "{\"op\":\"undo\",\"undoes\":7}\n";
+    text.push_str(odd);
+    std::fs::write(&path, text).unwrap();
+    let got = read_now(dir.path());
+    assert_eq!((got.entries.len(), got.damaged), (1, 0));
+    assert!(clear_seen(dir.path(), &got.seen).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), odd);
 }

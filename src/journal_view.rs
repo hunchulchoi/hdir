@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::journal::{self, Entry, Item, Op, Place, Report};
+use crate::journal_undo;
 use crate::keymap::{Action, Context, Keymap};
 use crate::record_file::Snapshot;
 use crate::record_reads::Reads;
@@ -45,6 +46,8 @@ pub enum Outcome {
     },
     AskRemove(Box<Entry>),
     Reload,
+    /// Undo the record with this id.
+    Undo(String),
 }
 
 /// Where the item of a record is now.
@@ -177,6 +180,8 @@ pub struct JournalPane {
     /// The file was read.
     read: bool,
     pub full: bool,
+    /// The trash of this computer can be listed and restored here.
+    pub trash_view: bool,
 }
 
 impl JournalPane {
@@ -408,15 +413,17 @@ impl JournalPane {
         }
         match key.code {
             KeyCode::Char('y') if !chord => match self.current() {
-                Some(e) if self.inside => Outcome::Copy(detail(e, self.today).join("\n")),
-                Some(e) => Outcome::Copy(one_line(e)),
+                Some(e) if self.inside => {
+                    Outcome::Copy(detail(e, self.today, self.trash_view).join("\n"))
+                }
+                Some(e) => Outcome::Copy(one_line(e, self.trash_view)),
                 None => Outcome::None,
             },
             KeyCode::Char('Y') if !chord => {
                 let all: Vec<String> = self
                     .shown
                     .iter()
-                    .map(|&i| one_line(&self.report.entries[i]))
+                    .map(|&i| one_line(&self.report.entries[i], self.trash_view))
                     .collect();
                 if all.is_empty() {
                     Outcome::None
@@ -425,6 +432,9 @@ impl JournalPane {
                 }
             }
             KeyCode::Char('o') if !chord => self.goto().map_or(Outcome::None, Outcome::Go),
+            KeyCode::Char('u') if !chord => self
+                .current()
+                .map_or(Outcome::None, |e| Outcome::Undo(e.id.clone())),
             // (the tabs of the other windows)
             KeyCode::Char(c @ ('[' | ']')) if !chord && !self.inside => {
                 self.period = match (self.period, c) {
@@ -497,12 +507,13 @@ pub fn op_word(op: Op) -> &'static str {
     }
 }
 
-/// What the user should know of a record, in words; empty: nothing.
-fn state(e: &Entry) -> String {
+/// Whether a record can be undone and how it ended, in words.
+fn state(e: &Entry, trash_view: bool) -> String {
     let mut words = Vec::new();
     if e.op == Op::Delete {
-        words.push(t("영구 삭제", "cannot undo"));
+        words.push(t("영구 삭제", "deleted for good"));
     }
+    words.push(journal_undo::state(e, trash_view).word());
     if e.failed_some() {
         words.push(t("일부 실패", "partly failed"));
     }
@@ -555,7 +566,7 @@ fn clock(ts: &str) -> &str {
 }
 
 /// A record as one line of text, to copy.
-pub fn one_line(e: &Entry) -> String {
+pub fn one_line(e: &Entry, trash_view: bool) -> String {
     let mut out = format!(
         "{} {} {} {}",
         e.ts.replacen('T', " ", 1),
@@ -563,10 +574,7 @@ pub fn one_line(e: &Entry) -> String {
         count(e.count()),
         route(e, usize::MAX)
     );
-    let state = state(e);
-    if !state.is_empty() {
-        out.push_str(&format!(" [{state}]"));
-    }
+    out.push_str(&format!(" [{}]", state(e, trash_view)));
     out
 }
 
@@ -628,7 +636,7 @@ fn item_line(e: &Entry, i: &Item) -> String {
 }
 
 /// What is said above the items of a record.
-fn head(e: &Entry, today: i64) -> Vec<String> {
+fn head(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
     let at = e.ts.get(11..19).unwrap_or("");
     let mut out = vec![format!(
         "{} {at} · {} · {}",
@@ -642,10 +650,8 @@ fn head(e: &Entry, today: i64) -> Vec<String> {
     if let Some(dst) = &e.dst {
         out.push(format!("{}: {}", t("대상", "To"), folder(dst, None)));
     }
-    let state = state(e);
-    if !state.is_empty() {
-        out.push(format!("{}: {state}", t("상태", "State")));
-    }
+    let state = state(e, trash_view);
+    out.push(format!("{}: {state}", t("상태", "State")));
     out
 }
 
@@ -657,8 +663,8 @@ fn more_line(n: usize) -> String {
 }
 
 /// A record in full, as it is copied.
-fn detail(e: &Entry, today: i64) -> Vec<String> {
-    let mut out = head(e, today);
+fn detail(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
+    let mut out = head(e, today, trash_view);
     out.push(String::new());
     out.extend(e.items.iter().map(|i| item_line(e, i)));
     if e.items_truncated > 0 {
@@ -667,11 +673,15 @@ fn detail(e: &Entry, today: i64) -> Vec<String> {
     out
 }
 
-fn row(e: &Entry, width: usize) -> String {
-    let head = format!(" {} {} {}  ", clock(&e.ts), op_word(e.op), count(e.count()));
-    let mut state = state(e);
-    if !state.is_empty() {
-        state = format!("  [{state}]");
+fn row(e: &Entry, width: usize, trash_view: bool) -> String {
+    let mut state = format!("  [{}]", state(e, trash_view));
+    let mut head = format!(" {} {} {}  ", clock(&e.ts), op_word(e.op), count(e.count()));
+    // (the state matters more than the count)
+    if head.width() + state.width() > width {
+        head = format!(" {} {}  ", clock(&e.ts), op_word(e.op));
+    }
+    if head.width() + state.width() > width {
+        state = state.replace(" · ", "·");
     }
     let room = width.saturating_sub(head.width() + state.width());
     // two folders and the arrow share the room
@@ -740,6 +750,7 @@ pub fn hint(width: usize, inside: bool) -> String {
     let items = if inside {
         vec![
             (1, "o", t("가기", "go")),
+            (1, "u", t("되돌리기", "undo")),
             (2, "y", t("복사", "copy")),
             (3, "f", t("전체", "full")),
             (4, "↑↓", t("항목", "item")),
@@ -749,6 +760,7 @@ pub fn hint(width: usize, inside: bool) -> String {
         vec![
             (2, "Enter", t("보기", "view")),
             (1, "o", t("가기", "go")),
+            (1, "u", t("되돌리기", "undo")),
             (3, "/", t("거르기", "filter")),
             (4, "[ ]", t("기간", "period")),
             (5, "y", t("복사", "copy")),
@@ -839,7 +851,7 @@ pub fn render(
                 all.push((part, on));
             }
         };
-        for l in head(e, today) {
+        for l in head(e, today, pane.trash_view) {
             wrap(&mut all, &l, false);
         }
         all.push((String::new(), false));
@@ -913,8 +925,14 @@ pub fn render(
                 ),
                 Row::Entry(at) => {
                     let e = &pane.report.entries[pane.shown[at]];
-                    let style = if at == pane.cursor { on_cursor } else { base };
-                    Line::styled(row(e, w), style)
+                    let grey =
+                        journal_undo::state(e, pane.trash_view) == journal_undo::State::Cannot;
+                    let style = match (at == pane.cursor, grey) {
+                        (true, _) => on_cursor,
+                        (false, true) => base.add_modifier(Modifier::DIM),
+                        (false, false) => base,
+                    };
+                    Line::styled(row(e, w, pane.trash_view), style)
                 }
             });
         }

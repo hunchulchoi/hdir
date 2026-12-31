@@ -960,6 +960,8 @@ impl App {
             (PendingAction::JournalClear(_), _) => {}
             (PendingAction::JournalRemove(id), DialogResult::Chosen(0)) => self.remove_record(id),
             (PendingAction::JournalRemove(_), _) => {}
+            (PendingAction::JournalUndo(ask), DialogResult::Chosen(0)) => self.undo_record(*ask),
+            (PendingAction::JournalUndo(_), _) => {}
             (PendingAction::PluginStop(id), answer) => {
                 self.answer_plugin_stop(id, answer == DialogResult::Chosen(0))
             }

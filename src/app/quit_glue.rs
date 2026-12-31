@@ -115,7 +115,7 @@ fn task_name(kind: &BgKind) -> &'static str {
     use crate::i18n::t;
     match kind {
         BgKind::Trash => t("휴지통으로 보내기", "Move to trash"),
-        BgKind::Undo => t("되돌리기", "Undo"),
+        BgKind::Undo | BgKind::JournalUndo => t("되돌리기", "Undo"),
         BgKind::Mkdir { .. } | BgKind::RemoteMkdir { .. } => t("새 폴더 만들기", "New folder"),
         BgKind::NewFile { .. } => t("새 파일 만들기", "New file"),
         BgKind::Rename { .. } | BgKind::RemoteRename { .. } => t("이름 바꾸기", "Rename"),
@@ -138,6 +138,12 @@ impl Blocker {
 }
 
 impl App {
+    /// The names of what is in the way of quitting.
+    #[cfg(test)]
+    pub(super) fn blocker_names(&self) -> Vec<String> {
+        self.blockers().into_iter().map(|b| b.name).collect()
+    }
+
     /// What holds `refused` up: an update or a change of packages leaves the
     /// panel shell alone.
     fn holding(&self, refused: Refused) -> Vec<Blocker> {

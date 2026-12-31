@@ -934,11 +934,17 @@ impl App {
                     ));
                 }
             },
+            (BgKind::JournalUndo, done) => self.record_undone(match done {
+                Some(BgResult::JournalUndo(done)) => Some(*done),
+                _ => None,
+            }),
             (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.disk_changed();
                 self.older_undo_back();
+                let id = self.undone_id.take();
+                // (the worker has written its line)
+                self.load_journal(crate::journal_view::Change::None);
                 if let Some(retry) = done.retry {
-                    let id = self.undone_id.take();
                     self.undo.push_with_id(retry, id);
                 }
                 // a list names its entries by path: after a rename was undone

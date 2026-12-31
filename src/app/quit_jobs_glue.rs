@@ -65,6 +65,10 @@ impl App {
         if let Some(new) = self.new_copy.as_ref() {
             new.reins.cancel.store(true, Ordering::Relaxed);
         }
+        // it stops after the item it is at, and writes what is back
+        if let Some((_, cancel)) = self.journal_run.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The quit question is open: nothing may take over the terminal now.
@@ -467,6 +471,7 @@ impl App {
             || self.new_copy.is_some()
             || self.git_write.writes()
             || (self.task_job.is_some() && self.task.is_some())
+            || self.journal_run.is_some()
             || self.remote_deleting();
         let ending = crate::startup::longest_end_wait(
             self.config_dir.is_some(),
@@ -732,12 +737,14 @@ impl App {
             // a running delete cannot be stopped (but for the Finder, on a
             // Mac): it is waited for, within the same limit, and its end is
             // taken in
-            if self.task_job.is_some() || self.remote_deleting() {
+            let waited = self.task_job.is_some() || self.journal_run.is_some();
+            if waited || self.remote_deleting() {
                 self.tick_task();
             }
             let job_over = self.job.as_ref().is_none_or(|j| j.handle.is_finished());
-            let delete_over =
-                (self.task_job.is_none() || self.task.is_none()) && !self.remote_deleting();
+            let delete_over = (self.task_job.is_none() || self.task.is_none())
+                && self.journal_run.is_none()
+                && !self.remote_deleting();
             if job_over && delete_over {
                 return true;
             }

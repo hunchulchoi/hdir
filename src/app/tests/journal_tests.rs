@@ -304,7 +304,7 @@ fn journal_off_still_shows_what_is_there() {
 }
 
 #[test]
-fn journal_an_undo_writes_no_record() {
+fn journal_ctrl_z_marks_its_record_and_leaves_the_line_alone() {
     let mut e = env();
     cursor_to(&mut e.app, "한's.txt");
     press(&mut e.app, KeyCode::F(8));
@@ -331,7 +331,13 @@ fn journal_an_undo_writes_no_record() {
     }
     assert!(e.src.path().join("a b.txt").exists(), "moved back");
     assert!(e.src.path().join("폴더").exists(), "named back");
-    assert_eq!(recorded(&mut e), before);
+    // no new record, the lines as they were, each marked undone
+    let mut after = recorded(&mut e);
+    for got in &mut after {
+        assert_eq!(got.back(), crate::journal::Back::Yes, "{got:?}");
+        got.undone = Default::default();
+    }
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -838,3 +844,6 @@ fn journal_the_path_on_a_server_is_joined_with_a_slash() {
     let at = recorded_remote_path(Path::new("/srv/data"), "a b".as_ref());
     assert_eq!(at.to_str(), Some("/srv/data/a b"));
 }
+
+#[path = "journal_undo_tests.rs"]
+mod undo;

@@ -214,6 +214,14 @@ impl UndoStack {
         Some((op, self.ids.pop().flatten()))
     }
 
+    /// Take out the op whose record in the journal is `id`: it was undone
+    /// from there.
+    pub fn take_id(&mut self, id: &str) -> Option<UndoOp> {
+        let at = self.ids.iter().position(|i| i.as_deref() == Some(id))?;
+        self.ids.remove(at);
+        Some(self.ops.remove(at))
+    }
+
     /// Take the `newer` entries on top.
     pub fn extend(&mut self, newer: UndoStack) {
         for (op, id) in newer.ops.into_iter().zip(newer.ids) {
