@@ -138,7 +138,7 @@ fn the_window_version_pushes_and_pulls_without_a_terminal() {
 }
 
 /// A server on this computer that wants a login.
-fn wants_a_login() -> String {
+pub(super) fn wants_a_login() -> String {
     use std::io::{Read as _, Write as _};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}/x", server.local_addr().unwrap());

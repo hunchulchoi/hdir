@@ -84,6 +84,7 @@ pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
+pub mod git_clone;
 pub mod git_commit;
 pub mod git_diff;
 pub mod git_discard;

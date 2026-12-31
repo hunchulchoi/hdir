@@ -136,8 +136,7 @@ fn packages_y_copies_the_name_and_says_so() {
         let (_fake, _t, mut app) = open();
         app.clip_env = crate::clipboard::ClipEnv {
             ssh: true,
-            tmux: false,
-            os: None,
+            ..Default::default()
         };
         keys(&mut app, "y");
         let said = app.status.clone().unwrap_or_default();

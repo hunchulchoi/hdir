@@ -131,7 +131,11 @@ impl App {
             Context::Services => self.services.as_ref()?.why_not(cmd),
             Context::Packages => self.packages.as_ref()?.why_not(cmd),
             Context::Cron => self.cron.as_ref()?.why_not(cmd),
-            Context::Git => (self.git.as_ref()?).why_not(cmd, self.git_write.running()),
+            Context::Git => {
+                let place = (cmd == Cmd::Letter('n')).then(|| self.why_no_clone());
+                let pane = self.git.as_ref()?;
+                (place.flatten()).or_else(|| pane.why_not(cmd, self.git_write.running()))
+            }
             Context::Plugin => self.plugin.as_ref()?.why_not(cmd),
             Context::Wiki => self.wiki_why_not(cmd),
             Context::Search => self.why_not_search(cmd),

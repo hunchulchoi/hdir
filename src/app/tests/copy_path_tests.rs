@@ -26,14 +26,17 @@ fn env(ssh: bool, os: bool, toml: &str) -> (TempDir, TempDir, App, Arc<FakeRunne
     app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
     app.clip_env = ClipEnv {
         ssh,
-        tmux: false,
-        os: os.then_some(OsCommand {
-            program: "fakeclip",
-            args: &[],
-            encoding: Encoding::Utf8,
-            env: &[],
-            unset: &[],
-        }),
+        os: os
+            .then_some(OsCommand {
+                program: "fakeclip",
+                args: &[],
+                encoding: Encoding::Utf8,
+                env: &[],
+                unset: &[],
+            })
+            .into_iter()
+            .collect(),
+        ..Default::default()
     };
     let fake = Arc::new(FakeRunner::default());
     app.clip_runner = fake.clone();
@@ -288,6 +291,123 @@ fn a_failing_command_is_reported_on_the_status_line() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// GNOME gives `wl-copy` no focus, and it waits for that for good.
+struct NoAnswer {
+    from: Vec<&'static str>,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl ClipRunner for NoAnswer {
+    fn run(&self, cmd: &OsCommand, _: Vec<u8>) -> Result<(), String> {
+        self.calls.lock().unwrap().push(cmd.program);
+        match self.from.contains(&cmd.program) {
+            true => Err(format!("{}: timeout", cmd.program)),
+            false => Ok(()),
+        }
+    }
+}
+
+/// A Linux desktop with `tools`, of which `from` do not answer.
+fn desktop(
+    tools: &[&str],
+    from: &[&'static str],
+    toml: &str,
+) -> (TempDir, TempDir, App, Arc<NoAnswer>) {
+    use crate::clipboard::{Platform, misses_xclip, os_commands};
+    let (t, c, mut app, _) = env(false, false, toml);
+    app.clip_env.os = os_commands(Platform::Linux, true, true, |p| tools.contains(&p));
+    app.clip_env.misses_xclip = misses_xclip(&app.clip_env.os, true);
+    let runner = Arc::new(NoAnswer {
+        from: from.to_vec(),
+        calls: Mutex::default(),
+    });
+    app.clip_runner = runner.clone();
+    cursor_to(&mut app, "f.txt");
+    (t, c, app, runner)
+}
+
+fn until_copied(app: &mut App) {
+    let start = Instant::now();
+    while app.clip_busy.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+}
+
+#[test]
+fn xclip_copies_where_wl_copy_does_not_answer() {
+    let (_t, _c, mut app, runner) = desktop(&["wl-copy", "xclip"], &["wl-copy"], "");
+    for asked in [&["wl-copy", "xclip"][..], &["xclip"]] {
+        alt_c(&mut app);
+        until_copied(&mut app);
+        assert_eq!(std::mem::take(&mut *runner.calls.lock().unwrap()), asked);
+        let said = app.status.clone().unwrap();
+        assert!(!said.contains("실패"), "{said}");
+        assert!(app.take_osc52().is_none());
+    }
+    // the way through a worker (a relative path) as well
+    app.copy_paths_as(
+        crate::clipboard::PathFormat::Relative,
+        crate::clipboard::JoinSep::Newline,
+    );
+    assert!(says(&app).contains("복사 중"), "{}", says(&app));
+    until_copied(&mut app);
+    assert_eq!(*runner.calls.lock().unwrap(), ["xclip"]);
+    assert_eq!(says(&app), "1개 경로 복사");
+}
+
+fn says(app: &App) -> &str {
+    app.status.as_deref().unwrap_or_default()
+}
+
+/// The window has no terminal to send it to: what went wrong stays on the
+/// status line.
+#[test]
+fn a_failure_in_the_window_is_not_sent_to_a_terminal() {
+    let (_t, _c, mut app, _) = desktop(&["wl-copy"], &["wl-copy"], "");
+    app.show_in_window();
+    alt_c(&mut app);
+    until_copied(&mut app);
+    assert!(app.take_osc52().is_none());
+    let said = says(&app);
+    assert!(said.contains("wl-copy: timeout"), "{said}");
+    assert!(!said.contains("OSC 52"), "{said}");
+}
+
+#[test]
+fn with_no_program_that_answers_the_terminal_gets_it_and_the_user_is_told_what_helps() {
+    let (_t, _c, mut app, _) = desktop(&["wl-copy"], &["wl-copy"], "");
+    alt_c(&mut app);
+    until_copied(&mut app);
+    let said = app.status.clone().unwrap();
+    for text in ["wl-copy: timeout", "apt/dnf install xclip", "OSC 52"] {
+        assert!(said.contains(text), "{said}");
+    }
+    assert!(app.take_osc52().is_some());
+    // both are there: it is not told to install what is
+    let all = ["wl-copy", "xclip"];
+    let (_t, _c, mut app, _) = desktop(&all, &all, "");
+    alt_c(&mut app);
+    until_copied(&mut app);
+    let said = app.status.clone().unwrap();
+    assert!(
+        !said.contains("install") && said.contains("OSC 52"),
+        "{said}"
+    );
+    // `off`: only programs
+    let off = "clipboard = \"off\"\n";
+    let (_t, _c, mut app, _) = desktop(&["wl-copy"], &["wl-copy"], off);
+    alt_c(&mut app);
+    until_copied(&mut app);
+    let said = app.status.clone().unwrap();
+    assert!(
+        said.contains("install xclip") && !said.contains("OSC 52"),
+        "{said}"
+    );
+    assert!(app.take_osc52().is_none());
 }
 
 #[test]

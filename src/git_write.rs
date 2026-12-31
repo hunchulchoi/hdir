@@ -628,7 +628,7 @@ fn shown(settings: &[Setting], top: &Path) -> Vec<String> {
 }
 
 /// Those in `settings`, all of git's list.
-fn commands(settings: &[Setting], top: &Path) -> Commands {
+pub(crate) fn commands(settings: &[Setting], top: &Path) -> Commands {
     let only_git = !settings.iter().any(|s| {
         let key = String::from_utf8_lossy(&s.key);
         is_command(&key) || key.eq_ignore_ascii_case("core.hookspath")

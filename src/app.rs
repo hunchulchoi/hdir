@@ -450,6 +450,15 @@ pub enum PendingAction {
     GitRemote(Box<crate::git_do::Order>, Vec<String>),
     /// Fetch, pull or push.
     GitTalk,
+    /// The address of a repository that is to go into this folder.
+    GitCloneFrom {
+        into: PathBuf,
+    },
+    /// The name of its folder.
+    GitCloneTo {
+        address: String,
+        into: PathBuf,
+    },
     /// The name of a new branch, for the repository with this top.
     GitBranch(PathBuf),
     /// The message of a new stash, for the repository with this top; `true`:
@@ -2455,8 +2464,11 @@ pub struct App {
     /// An OS clipboard command is running: one at a time, so a held key
     /// cannot pile up processes and the newest copy is never overtaken.
     clip_busy: Arc<AtomicBool>,
-    clip_osc_rx: Receiver<(Vec<u8>, usize)>,
-    clip_osc_tx: Sender<(Vec<u8>, usize)>,
+    /// The clipboard programs that did not answer.
+    clip_slow: Arc<crate::clipboard::Slow>,
+    /// From a worker: an OSC 52 sequence, and what to say of it.
+    clip_osc_rx: Receiver<(Vec<u8>, String)>,
+    clip_osc_tx: Sender<(Vec<u8>, String)>,
     spawn_rx: Receiver<String>,
     pack: Option<PackJob>,
     perm: Option<PermJob>,
@@ -3176,11 +3188,7 @@ impl App {
             probe_next: None,
             probe_gen: 0,
             clip_env: if cfg!(test) {
-                crate::clipboard::ClipEnv {
-                    ssh: false,
-                    tmux: false,
-                    os: None,
-                }
+                crate::clipboard::ClipEnv::default()
             } else {
                 crate::clipboard::ClipEnv::detect()
             },
@@ -3189,6 +3197,7 @@ impl App {
             }),
             osc_out: std::collections::VecDeque::new(),
             clip_busy: Arc::new(AtomicBool::new(false)),
+            clip_slow: Arc::default(),
             clip_osc_rx,
             clip_osc_tx,
             spawn_tx,
@@ -3765,6 +3774,7 @@ mod find_glue;
 mod finder_glue;
 mod follow_glue;
 mod gather_glue;
+mod git_clone_glue;
 mod git_glue;
 mod git_write_glue;
 mod go_on_glue;
