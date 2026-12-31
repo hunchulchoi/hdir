@@ -733,6 +733,15 @@ fn journal_a_reason_is_the_items_own() {
     assert!(reason("data.txt").contains("권한"));
 }
 
+/// Where the rest of a source is that was being deleted on its server.
+#[test]
+fn journal_a_reason_keeps_the_place_that_it_names() {
+    let mut report = done(&[]);
+    let line = "a: 취소함 · 남은 원본: /srv/.hdir-del.Q1/a";
+    report.warnings = vec![line.into()];
+    assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
+}
+
 #[test]
 fn journal_reasons_are_found_in_one_pass() {
     const N: usize = 20_000;

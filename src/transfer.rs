@@ -4366,20 +4366,30 @@ fn delete_remote_source(
     let ends = std::sync::Mutex::new(Vec::new());
     if let Err(e) = remote_ops::delete_telling(s, &qdir, std::slice::from_ref(name), cancel, &ends)
     {
+        let left = crate::sftp_ops::End::Left;
+        let began = ends
+            .lock()
+            .is_ok_and(|ends| ends.iter().any(|e| *e != left));
         // Half of a folder under its old name would pass for the whole.
-        if cancelled() && ends.lock().is_ok_and(|ends| !ends.is_empty()) {
+        if cancelled() && began {
             return keep(crate::tr!(
-                "취소함: {} · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: {}",
-                "Cancelled: {} · it was copied, and its source may be partly or wholly gone · what is left of it: {}",
+                "{}: 취소함 · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: {}",
+                "{}: cancelled · it was copied, and its source may be partly or wholly gone · what is left of it: {}",
                 lossy(name),
                 qdir.join(name).to_string_lossy()
             ));
         }
-        let why = crate::tr!(
-            "원본을 지우지 못함: {} ({e})",
-            "Cannot delete the source: {} ({e})",
+        let mut why = crate::tr!(
+            "{}: 원본을 지우지 못함 ({e})",
+            "{}: cannot delete the source ({e})",
             lossy(name)
         );
+        if began {
+            why.push_str(crate::i18n::t(
+                " · 일부는 이미 지워졌을 수 있음",
+                " · some of it may be gone already",
+            ));
+        }
         return keep(put_back(s, spec, &qdir, name, why, lost));
     }
     // The item is gone; an empty dir left behind is only cosmetic.
@@ -11688,7 +11698,7 @@ mod tests {
         let w = &r.warnings[0];
         assert_eq!(
             w,
-            "취소함: a · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: /srv/.hdir-del.Q1/a"
+            "a: 취소함 · 복사는 끝났고 원본은 일부나 전부가 지워졌을 수 있음 · 남은 원본: /srv/.hdir-del.Q1/a"
         );
         let cmds = f.remote_cmds();
         let back = |c: &String| c.starts_with("if [ -e '/srv/a' ]");
@@ -11723,7 +11733,9 @@ mod tests {
             let r = run(&s, &mut Ctl::new());
             assert_eq!((r.outcome, r.partial), (OpOutcome::Done, 1));
             let w = &r.warnings[0];
-            assert!(w.starts_with("원본을 지우지 못함: a"), "{w}");
+            // (`rm` may have deleted some of it before it failed)
+            let why = "a: 원본을 지우지 못함 (rm: busy) · 일부는 이미 지워졌을 수 있음";
+            assert!(w.starts_with(why), "{w}");
             assert_eq!(
                 w.contains("원본이 격리 폴더에 남음: /srv/.hdir-del.Q1/a"),
                 !put_back_ok,
