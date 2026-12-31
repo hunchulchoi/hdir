@@ -25,6 +25,9 @@ pub struct Fetched<T> {
     pub active: bool,
     /// A short text for the panel (the branch).
     pub label: Option<String>,
+    /// What the title says after the place, the most important first (none:
+    /// only the label).
+    pub pieces: Vec<String>,
     /// What the notes leave out, or why there are none.
     pub note: Option<String>,
 }
@@ -37,6 +40,7 @@ impl<T> Fetched<T> {
             complete: true,
             active: false,
             label: None,
+            pieces: Vec::new(),
             note: None,
         }
     }
@@ -68,6 +72,7 @@ pub struct Notes<T> {
     refreshed: bool,
     active: bool,
     label: Option<String>,
+    pieces: Vec<String>,
     note: Option<String>,
     map: HashMap<OsString, T>,
 }
@@ -82,6 +87,7 @@ impl<T> Default for Notes<T> {
             refreshed: false,
             active: false,
             label: None,
+            pieces: Vec::new(),
             note: None,
             map: HashMap::new(),
         }
@@ -135,11 +141,13 @@ impl<T> Notes<T> {
         let changed = next != self.map
             || self.active != f.active
             || self.label != f.label
+            || self.pieces != f.pieces
             || self.note != f.note
             || !self.refreshed && !self.map.is_empty();
         self.map = next;
         self.active = f.active;
         self.label = f.label;
+        self.pieces = f.pieces;
         self.note = f.note;
         self.complete |= f.complete;
         self.refreshed = true;
@@ -161,6 +169,10 @@ impl<T> Notes<T> {
 
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    pub fn pieces(&self) -> &[String] {
+        &self.pieces
     }
 
     pub fn note(&self) -> Option<&str> {
@@ -310,9 +322,27 @@ mod tests {
                 complete,
                 active: true,
                 label: None,
+                pieces: Vec::new(),
                 note: None,
             },
         }
+    }
+
+    #[test]
+    fn a_change_of_the_title_pieces_alone_is_a_change() {
+        let mut n = Notes::<u8>::default();
+        let d = Path::new("/d");
+        n.plan(d, 1, &names(&["a"]));
+        let with = |count: &str| {
+            // (ahead of the upstream: no entry has a note for that)
+            let mut r = answer("/d", 1, &[], false);
+            r.fetched.pieces = vec!["main".into(), count.into()];
+            r
+        };
+        assert!(n.apply(with("!1")));
+        assert!(!n.apply(with("!1")));
+        assert!(n.apply(with("!2")));
+        assert_eq!(n.pieces(), ["main", "!2"]);
     }
 
     #[test]
@@ -412,6 +442,7 @@ mod tests {
                     complete: false,
                     active: true,
                     label: None,
+                    pieces: Vec::new(),
                     note: None,
                 }
             },
