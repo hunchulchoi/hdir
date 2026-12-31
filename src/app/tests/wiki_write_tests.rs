@@ -601,6 +601,7 @@ fn make_remote_wiki_app(cmd: Arc<RemoteWikiFake>, draft_dir: &Path) -> (App, Arc
         wiki_dir: Some("/srv/wiki".into()),
         match_glob: None,
         line: 0,
+        ..ServerConfig::default()
     });
     app.panels[0].set_location(Location::Remote(Arc::clone(&sess)), PathBuf::from("/etc/a"));
     app.toggle_wiki();
