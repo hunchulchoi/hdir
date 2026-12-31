@@ -376,6 +376,40 @@ mod commands {
     }
 
     #[test]
+    fn a_service_that_could_not_begin_is_told_from_one_that_failed() {
+        use crate::services_run::fake::Fake;
+        let t = tempfile::tempdir().unwrap();
+        let go = |unit: &str, alive: bool, cancelled: bool, scope: Scope| {
+            let fake = Fake::new(|_| crate::testutil::fail(5, "no")).as_root(Some(true));
+            let what = Do::Service {
+                unit: unit.into(),
+                op: Op::Restart,
+                scope,
+            };
+            let h = Hands {
+                services: fake.clone(),
+                ..hands(t.path())
+            };
+            h.session.set_alive(alive);
+            let went = perform(&what, &h, &AtomicBool::new(cancelled), &Output::default());
+            (went, fake.calls.lock().unwrap().len())
+        };
+        for scope in [Scope::User, Scope::System] {
+            let (went, calls) = go("app.service", true, false, scope);
+            assert!(matches!(went, Went::Failed(_)) && calls == 1, "{went:?}");
+            for (unit, alive, cancelled) in [
+                ("app.service", false, false),
+                ("app.service", true, true),
+                ("-x", true, false),
+            ] {
+                let (went, calls) = go(unit, alive, cancelled, scope);
+                assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+                assert_eq!(calls, 0);
+            }
+        }
+    }
+
+    #[test]
     fn a_copy_and_a_log_are_not_done_here() {
         let t = tempfile::tempdir().unwrap();
         let log = Do::LogPath("/x".into());

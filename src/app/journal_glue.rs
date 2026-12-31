@@ -474,10 +474,10 @@ impl App {
     }
 
     /// hdir ends and the job `id` is still running.
-    pub(super) fn journal_job_unheard(&mut self, id: JobId) {
-        if let Some(plan) = self.journal_job.take_if(|p| p.id == id) {
-            self.journal_unknown(&plan, hdir_ended(), false);
-        }
+    /// Whether it is in the journal.
+    pub(super) fn journal_job_unheard(&mut self, id: JobId) -> bool {
+        let plan = self.journal_job.take_if(|p| p.id == id);
+        plan.is_some_and(|plan| self.journal_unknown(&plan, hdir_ended(), false).is_some())
     }
 
     /// What became of the delete `id` to the trash is not known.

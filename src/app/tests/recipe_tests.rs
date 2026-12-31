@@ -1345,6 +1345,66 @@ mod copies {
         assert!(!to.join("app.jar").exists());
     }
 
+    /// `to` has the second of two files already.
+    fn half_there() -> (Env, TempDir, PathBuf) {
+        let (e, t, to) = here(|to| vec![format!("{}\nmany = true", copy(to))]);
+        fs::write(e.cfg.path().join("app-2.jar"), "new").unwrap();
+        fs::write(to.join("app-2.jar"), "old").unwrap();
+        (e, t, to)
+    }
+
+    #[test]
+    fn journal_a_copy_that_sent_a_part_is_partly_done() {
+        let (mut e, _t, to) = half_there();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('s'));
+        asks(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(to.join("app-2.jar")).unwrap(), "old");
+        press(&mut e.app, KeyCode::Char('x'));
+        e.app.tick();
+        let got = journal(&mut e);
+        let ops: Vec<_> = got.iter().map(|e| e.op).collect();
+        assert_eq!(ops, [crate::journal::Op::Recipe, crate::journal::Op::Copy]);
+        assert_eq!(ends(&got[0])[0].0, "partial");
+    }
+
+    #[test]
+    fn journal_a_copy_that_sent_nothing_did_nothing() {
+        let (mut e, _t, to) = here(|to| vec![copy(to)]);
+        fs::write(to.join("app-1.jar"), "old").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('s'));
+        asks(&mut e.app);
+        press(&mut e.app, KeyCode::Char('x'));
+        e.app.tick();
+        assert!(e.app.recipe_blocker().is_none());
+        assert!(journal(&mut e).is_empty());
+    }
+
+    /// hdir ends while the copy is under way: the run is there if the copy is.
+    #[test]
+    fn journal_a_copy_cut_short_by_the_end_of_hdir_is_in_both_records_or_none() {
+        for wait in [Duration::ZERO, Duration::from_secs(60)] {
+            let (mut e, _t, _to) = half_there();
+            preview(&mut e.app);
+            run(&mut e.app);
+            wait_dialog(&mut e.app);
+            e.app.dialog = None;
+            e.app.quit_jobs(wait, &mut Vec::new());
+            let got = journal(&mut e);
+            let of = |op| got.iter().find(|e| e.op == op);
+            let run = of(crate::journal::Op::Recipe);
+            let copied = of(crate::journal::Op::Copy).is_some();
+            assert_eq!(run.is_some(), copied, "{wait:?}: {got:#?}");
+            assert!(run.is_none_or(|r| ends(r)[0].0 == "partial"));
+        }
+    }
+
     #[test]
     fn ending_the_step_ends_its_copy() {
         let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);

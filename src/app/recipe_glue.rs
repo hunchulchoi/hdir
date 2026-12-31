@@ -700,6 +700,17 @@ impl App {
             .ok_or_else(|| full(self))
     }
 
+    /// The job `id` ended. `noted`: it has a record in the journal, so
+    /// something of it was done.
+    pub(super) fn recipe_copy_noted(&mut self, id: JobId, noted: bool) {
+        if noted
+            && let Some(r) = self.recipe.running.as_mut()
+            && matches!(r.hand, Hand::Copy(of) if of == id)
+        {
+            r.job.sent_some();
+        }
+    }
+
     /// How the copy went, once it is over. All of it, or it failed: what
     /// comes next counts on the new files.
     fn recipe_copy_end(&self, id: JobId) -> Option<Result<(), String>> {

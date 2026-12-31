@@ -111,7 +111,12 @@ impl Job {
             State::Done => Fate::Done,
             State::Failed(why) => self.fate(self.touched, why.clone()),
             State::Running => self.fate(self.touched || works, ended.into()),
-            State::Waiting if i == self.run.at() && self.touched => Fate::Partly(ended.into()),
+            State::Waiting if i == self.run.at() && self.touched => {
+                // (to be done again, and then the run was stopped)
+                let stopped = t("여기서 멈춤", "stopped here");
+                let why = if self.run.is_over() { stopped } else { ended };
+                Fate::Partly(why.into())
+            }
             State::Waiting => Fate::Nothing(t("시작하지 않음", "not started").into()),
             State::Skipped => {
                 let why = self.passed.iter().find(|(at, _)| *at == i);
@@ -260,6 +265,11 @@ impl Job {
         };
         self.waits = Waits::Copy(rest, file);
         Some(Want::Copy(batch))
+    }
+
+    /// Something of the copy under way is on the server, however it ends.
+    pub fn sent_some(&mut self) {
+        self.touched |= matches!(self.waits, Waits::Copy(..));
     }
 
     /// How the copy that was asked for ended. What there is to do next comes

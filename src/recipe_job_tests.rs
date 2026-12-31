@@ -386,3 +386,38 @@ fn a_service_did_something_only_if_it_got_the_terminal() {
     j.ran(Ok(1));
     assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
 }
+
+/// The jobs know better than their end what of a copy is on the server.
+#[test]
+fn a_copy_that_ended_early_did_something_if_the_jobs_say_so() {
+    let t = tempfile::tempdir().unwrap();
+    file(t.path(), "a.jar");
+    let mut j = job(t.path(), COPY);
+    j.sent_some();
+    assert!(matches!(want(&mut j), Want::Copy(_)));
+    // (said too early, of nothing)
+    assert_eq!(fates(&j), [Fate::Nothing("ended".into())]);
+    j.sent_some();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    j.copied(Err("no".into()));
+    assert_eq!(want(&mut j), Want::Asks);
+    assert_eq!(fates(&j), [Fate::Partly("no".into())]);
+}
+
+/// Stopped after `r`, before the step began once more: hdir goes on.
+#[test]
+fn a_run_that_was_stopped_does_not_say_that_hdir_ended() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 3"));
+    assert_eq!(want(&mut j), Want::Asks);
+    j.retry();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    j.stop_after();
+    assert_eq!(want(&mut j), Want::Over(End::Stopped(0)));
+    let why = t2("여기서 멈춤", "stopped here");
+    assert_eq!(fates(&j), [Fate::Partly(why)]);
+}
+
+fn t2(ko: &'static str, en: &'static str) -> String {
+    crate::i18n::t(ko, en).into()
+}

@@ -306,6 +306,21 @@ pub fn run_op(
     unit: &str,
     cancel: &AtomicBool,
 ) -> Result<Answer, String> {
+    match prepare(t, op, scope, unit, cancel)? {
+        Plan::Terminal(argv) => Ok(Answer::NeedsTerminal(argv)),
+        Plan::Worker(argv) => carry_out(t, &argv, cancel).map(Answer::Done),
+    }
+}
+
+/// The first half of [`run_op`]: how it is done, or why it is not. Nothing is
+/// changed yet.
+pub fn prepare(
+    t: &dyn Transport,
+    op: Op,
+    scope: Scope,
+    unit: &str,
+    cancel: &AtomicBool,
+) -> Result<Plan, String> {
     // the user's own units need no rights: nothing to ask
     let root = if scope == Scope::System {
         t.is_root(cancel)
@@ -316,20 +331,23 @@ pub fn run_op(
     if cancel.load(Ordering::Relaxed) {
         return Err(crate::session::cancelled_msg().into());
     }
-    match plan(op, scope, unit, root)? {
-        Plan::Terminal(argv) => Ok(Answer::NeedsTerminal(argv)),
-        Plan::Worker(argv) => {
-            let out = t.run_action(&argv, OP_TIMEOUT, cancel);
-            if out.code == Some(0) {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let first = text.lines().map(str::trim).find(|l| !l.is_empty());
-                Ok(Answer::Done(
-                    first.unwrap_or("").chars().take(200).collect(),
-                ))
-            } else {
-                Err(failure(&out).message())
-            }
-        }
+    plan(op, scope, unit, root)
+}
+
+/// The second half of [`run_op`], for the worker: the first line of what it
+/// said, or why it failed.
+pub fn carry_out(
+    t: &dyn Transport,
+    argv: &[String],
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let out = t.run_action(argv, OP_TIMEOUT, cancel);
+    if out.code == Some(0) {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty());
+        Ok(first.unwrap_or("").chars().take(200).collect())
+    } else {
+        Err(failure(&out).message())
     }
 }
 
