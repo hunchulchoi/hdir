@@ -266,7 +266,7 @@ impl Follow {
     pub fn marker(&mut self, text: &str) -> bool {
         let before = self.signature();
         self.unmount_open();
-        self.close_open();
+        self.close_open(false);
         self.pending.clear();
         self.esc = Seq::None;
         self.cr = false;
@@ -336,8 +336,8 @@ impl Follow {
         }
     }
 
-    /// The open line (if any) is complete.
-    fn close_open(&mut self) {
+    /// The open line (if any) is complete; `whole`: as it was written.
+    fn close_open(&mut self, whole: bool) {
         let Some(line) = self.lines.back_mut() else {
             return;
         };
@@ -346,7 +346,11 @@ impl Follow {
         }
         line.open = false;
         if !self.secrets.is_empty() {
-            line.text = self.secrets.blot(&line.text);
+            line.text = match line.text.strip_suffix('…').filter(|_| self.cut) {
+                Some(text) => self.secrets.blot_cut(text) + "…",
+                None if whole => self.secrets.blot(&line.text),
+                None => self.secrets.blot_cut(&line.text),
+            };
         }
         self.bytes += line.text.len();
         self.scans += 1;
@@ -359,18 +363,18 @@ impl Follow {
 
     fn newline(&mut self) {
         self.cr = false;
-        self.cut = false;
         self.cur_w = 0;
         if self.has_open() {
-            self.close_open();
+            self.close_open(true);
         } else {
             self.lines.push_back(Line {
                 text: String::new(),
                 kind: LineKind::Text,
                 open: true,
             });
-            self.close_open();
+            self.close_open(true);
         }
+        self.cut = false;
     }
 
     fn trim(&mut self) {
@@ -1092,9 +1096,18 @@ mod tests {
         while f.refilter(10) {}
         assert!(f.texts().is_empty(), "{:?}", f.texts());
         // the end of the stream
+        f.feed(b"sec");
         f.marker("the end");
         f.set_filter("").unwrap();
-        assert_eq!(f.texts().last().unwrap(), "the end");
+        assert_eq!(f.texts()[3..], ["four ***", "the end"]);
+        f.feed(b"no more q7");
+        f.marker("again");
+        assert_eq!(f.texts()[5..], ["no more q7", "again"]);
+        // one that is too long is cut anywhere
+        let room = MAX_LINE_BYTES - '…'.len_utf8() - 6;
+        f.feed(format!("{} q7-secret\n", "x".repeat(room - 1)).as_bytes());
+        let last = f.texts().pop().unwrap();
+        assert!(last.ends_with("x ***…"), "{:?}", &last[last.len() - 20..]);
     }
 
     #[test]

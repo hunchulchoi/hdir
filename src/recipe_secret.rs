@@ -56,7 +56,10 @@ const OF_POWERSHELL: &str = "HOST PID ERROR TRUE FALSE NULL SHELLID PSHOME PSCUL
         PSEDITION PSSTYLE PSDEFAULTPARAMETERVALUES EXECUTIONCONTEXT CONSOLEFILENAME ISWINDOWS \
         ISLINUX ISMACOS ISCORECLR ENABLEDEXPERIMENTALFEATURES OUTPUTENCODING \
         MAXIMUMHISTORYCOUNT VERBOSEPREFERENCE DEBUGPREFERENCE CONFIRMPREFERENCE \
-        ERRORACTIONPREFERENCE";
+        ERRORACTIONPREFERENCE PROGRESSPREFERENCE WARNINGPREFERENCE INFORMATIONPREFERENCE \
+        ERRORVIEW PSNATIVECOMMANDARGUMENTPASSING PSNATIVECOMMANDUSEERRORACTIONPREFERENCE \
+        MAXIMUMALIASCOUNT MAXIMUMDRIVECOUNT MAXIMUMERRORCOUNT MAXIMUMFUNCTIONCOUNT \
+        MAXIMUMVARIABLECOUNT";
 /// All that begin like this.
 const FAMILIES: [&str; 6] = ["HDIR_", "LD_", "DYLD_", "BASH", "KSH", "LC_"];
 
@@ -155,6 +158,26 @@ impl Secrets {
             .map(|(_, v)| line(v))
             .collect::<String>()
             .into()
+    }
+
+    /// The same of a text that was cut off somewhere: a value may have begun
+    /// at its end.
+    pub fn blot_cut(&self, text: &str) -> String {
+        let mut out = self.blot(text);
+        let lines = self.0.iter().filter_map(|(_, v)| match v {
+            Value::Known(v) => Some(v.lines().map(str::trim)),
+            _ => None,
+        });
+        // (fewer letters of one tell nothing)
+        let begun = |line: &str| {
+            let ends = line.char_indices().map(|(at, _)| at).skip(LEAST);
+            ends.filter(|at| out.ends_with(&line[..*at])).max()
+        };
+        if let Some(n) = lines.flatten().filter_map(begun).max() {
+            out.truncate(out.len() - n);
+            out.push_str(BLOT);
+        }
+        out
     }
 
     /// `text` without the values, or any line of one.
