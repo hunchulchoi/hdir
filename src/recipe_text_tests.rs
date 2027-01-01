@@ -301,6 +301,7 @@ fn a_sync_says_what_it_would_do_and_what_it_deletes_is_red() {
         bytes: 2048,
         some: vec![b"new.js".to_vec()],
         gone: names(25),
+        replaced: Vec::new(),
     };
     let it = rows("\ndelete = true", Some(Ok(some.clone())));
     let text = texts(&it);
@@ -325,6 +326,17 @@ fn a_sync_says_what_it_would_do_and_what_it_deletes_is_red() {
         text.contains("지움: 1개") && !text.contains("0개"),
         "{text}"
     );
+    // what gives way is red too, also without `delete`
+    let instead = Counts {
+        new: 1,
+        replaced: vec![b"uploads".to_vec()],
+        ..Counts::default()
+    };
+    let it = rows("", Some(Ok(instead)));
+    let text = texts(&it);
+    let title = "같은 이름의 다른 것(링크, 파일)이 있어 지우고 바꿈: 1개";
+    assert!(text.contains(title) && text.contains("uploads"), "{text}");
+    assert_eq!(it.iter().filter(|(tone, _)| *tone == Tone::Red).count(), 2);
     // without `delete`
     let kept = Counts {
         gone: Vec::new(),

@@ -216,7 +216,7 @@ pub fn deletes(plan: &[Planned]) -> usize {
     let counted = plan
         .iter()
         .filter_map(|p| p.counted.as_ref()?.as_ref().ok());
-    counted.map(|c| c.gone.len()).sum()
+    counted.map(|c| c.lost().count()).sum()
 }
 
 /// Every step as it would be done now. Looks for files on this computer, and
@@ -272,7 +272,7 @@ pub fn preview(
         if let (Ok(Do::Sync { sync, known }), None, Some(count)) = (&mut p.what, &p.stop, count) {
             p.counted = match count(sync, cancel) {
                 Ok(counts) => {
-                    known.clone_from(&counts.gone);
+                    *known = counts.lost().cloned().collect();
                     Some(Ok(counts))
                 }
                 Err(sync::No::Here(why)) if may_change => Some(Err(why)),

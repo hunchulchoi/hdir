@@ -300,6 +300,7 @@ fn sync_rows(counts: &Counts, out: &mut Vec<Row>) {
         }
     };
     let (new, changed, gone) = (counts.new, counts.changed, counts.gone.len());
+    let replaced = counts.replaced.len();
     if new + changed + gone == 0 {
         let text = t("바뀔 것이 없음", "nothing would change");
         out.push((Tone::Plain, format!("     {text}")));
@@ -324,6 +325,15 @@ fn sync_rows(counts: &Counts, out: &mut Vec<Row>) {
         out.push((Tone::Red, text));
         named(&counts.gone, Tone::Red, out);
         more(gone.saturating_sub(FILES), Tone::Red, out);
+    }
+    if replaced > 0 {
+        let text = crate::tr!(
+            "     같은 이름의 다른 것(링크, 파일)이 있어 지우고 바꿈: {replaced}개",
+            "     Deleted for something else of that name (a link, a file): {replaced}"
+        );
+        out.push((Tone::Red, text));
+        named(&counts.replaced, Tone::Red, out);
+        more(replaced.saturating_sub(FILES), Tone::Red, out);
     }
 }
 

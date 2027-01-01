@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::i18n::t;
 use crate::platform::remote_bytes;
 use crate::recipe_exec::{Hands, Output, Went};
+use crate::remote::{batches, sh_quote};
 use crate::rsync::{self, BuildError, RemoteArgsMode, RunOutcome};
 use crate::session::{SessionError, cancelled_msg};
 
@@ -58,6 +59,16 @@ pub struct Counts {
     pub some: Vec<Vec<u8>>,
     /// All that is deleted on the server, folders with a `/` at the end.
     pub gone: Vec<Vec<u8>>,
+    /// What of the server gives way to something of another kind: a link or a
+    /// file where a folder comes, say. rsync does not say so.
+    pub replaced: Vec<Vec<u8>>,
+}
+
+impl Counts {
+    /// All that the server loses: the person has to agree to each of it.
+    pub fn lost(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.gone.iter().chain(&self.replaced)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +122,25 @@ fn read(line: &[u8], into: &mut Counts) {
     }
 }
 
+/// Of the `new` names those that something may stand in the way of: what is
+/// in a new folder comes into an empty one.
+fn tops(new: &[Vec<u8>]) -> Vec<&[u8]> {
+    let folders: HashSet<&[u8]> = new
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|n| n.ends_with(b"/"))
+        .collect();
+    let in_new = |name: &[u8]| {
+        let end = name.len().saturating_sub(1);
+        let above = name[..end].iter().rposition(|b| *b == b'/');
+        above.is_some_and(|at| folders.contains(&name[..=at]))
+    };
+    new.iter()
+        .map(Vec::as_slice)
+        .filter(|n| !in_new(n))
+        .collect()
+}
+
 /// Whether what is in `path` of the server may be deleted: not `/`, nothing
 /// directly below it, not the home folder nor what that is in.
 pub fn may_delete(path: &[u8], home: &[u8]) -> bool {
@@ -147,26 +177,28 @@ enum Kind {
     Other,
 }
 
-/// Prints what [`there`] reads.
+/// Prints what [`there`] reads. (A path comes straight from `pwd`: a `$(…)`
+/// would lose a line break at its end, and name another folder.)
 fn there_cmd(to: &[u8]) -> Vec<u8> {
     let mut s = b"t=".to_vec();
-    s.extend_from_slice(&crate::remote::sh_quote(to));
+    s.extend_from_slice(&sh_quote(to));
     s.extend_from_slice(
-        b"; k=none; r=; \
-if [ -d \"$t\" ]; then k=folder; r=$(CDPATH= cd \"$t\" 2>/dev/null && pwd -P) || k=closed; \
+        b"; k=none; printf '.\\0'; \
+if [ -d \"$t\" ]; then k=folder; (cd \"$t\" 2>/dev/null && pwd -P) || k=closed; \
 elif [ -e \"$t\" ] || [ -L \"$t\" ]; then k=other; \
 elif [ -d \"$(dirname \"$t\")\" ]; then k=new; fi; \
-h=$(cd 2>/dev/null && pwd -P); v=$(rsync --version 2>/dev/null | head -n 1); \
-printf '%s\\0' \"$k\" \"$r\" \"$h\" \"$v\"",
+printf '\\0%s\\0' \"$k\"; (cd 2>/dev/null && pwd -P) || printf '%s\\n' \"$HOME\"; \
+printf '\\0%s\\0' \"$(rsync --version 2>/dev/null | head -n 1)\"",
     );
     s
 }
 
 fn there(out: &[u8]) -> Option<There> {
     let parts: Vec<&[u8]> = out.split(|b| *b == 0).collect();
-    let [kind, real, home, rsync, b""] = parts[..] else {
+    let [b".", real, kind, home, rsync, b""] = parts[..] else {
         return None;
     };
+    let line = |path: &[u8]| path.strip_suffix(b"\n").unwrap_or(path).to_vec();
     let kind = match kind {
         b"folder" if real.starts_with(b"/") => Kind::Folder,
         b"closed" => Kind::Closed,
@@ -177,10 +209,102 @@ fn there(out: &[u8]) -> Option<There> {
     };
     Some(There {
         kind,
-        real: real.to_vec(),
-        home: home.to_vec(),
+        real: line(real),
+        home: line(home),
         rsync: String::from_utf8_lossy(rsync).into_owned(),
     })
+}
+
+/// `work` done in `folder` of the server for each `$n` of `names`; a dot at
+/// the end of what it prints says that it got there.
+fn for_each(folder: &[u8], names: &[&[u8]], work: &str) -> Vec<u8> {
+    let mut s = b"cd ".to_vec();
+    s.extend_from_slice(&sh_quote(folder));
+    s.extend_from_slice(b" || exit 1; for n in");
+    for name in names {
+        s.push(b' ');
+        // (no name is an option, nor a link that is followed)
+        let name = name.strip_suffix(b"/").unwrap_or(name);
+        s.extend_from_slice(&sh_quote(&[b"./", name].concat()));
+    }
+    s.extend_from_slice(b"; do ");
+    s.extend_from_slice(work.as_bytes());
+    s.extend_from_slice(b" done; printf '.\\0'");
+    s
+}
+
+/// Do `work` for all the `names`: what it printed, also when it did not get to
+/// the end.
+fn done_there(
+    to: &Path,
+    names: &[&[u8]],
+    work: &str,
+    hands: &Hands,
+    cancel: &AtomicBool,
+) -> (Vec<Vec<u8>>, Result<(), String>) {
+    let folder = remote_bytes(to.as_os_str());
+    let mut all = Vec::new();
+    for some in batches(names, |names| for_each(&folder, names, work)) {
+        let cmd = for_each(&folder, &some, work);
+        let out = match hands.session.exec_cancellable(&cmd, cancel) {
+            _ if cancel.load(Ordering::Relaxed) => return (all, Err(cancelled_msg().into())),
+            Ok(out) => out,
+            Err(e) => return (all, Err(e.message())),
+        };
+        let mut said: Vec<Vec<u8>> = out.stdout.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+        // (what stands after the last end is no whole name)
+        said.pop();
+        let whole = out.code == Some(0) && said.pop().is_some_and(|dot| dot == b".");
+        all.extend(said);
+        if !whole {
+            return (
+                all,
+                Err(crate::session::first_line(&out.stderr, unreadable())),
+            );
+        }
+    }
+    (all, Ok(()))
+}
+
+fn unreadable() -> &'static str {
+    t(
+        "서버의 답을 읽을 수 없음",
+        "the server's answer cannot be read",
+    )
+}
+
+/// What of `new` has the place of something on the server.
+fn replaced(
+    to: &Path,
+    new: &[Vec<u8>],
+    hands: &Hands,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u8>>, No> {
+    const WORK: &str = "if [ -L \"$n\" ]; then k=l; elif [ -d \"$n\" ]; then k=d; \
+elif [ -e \"$n\" ]; then k=f; else continue; fi; printf '%s%s\\0' \"$k\" \"$n\";";
+    let folders: HashSet<&[u8]> = new.iter().filter_map(|n| n.strip_suffix(b"/")).collect();
+    let mut all = Vec::new();
+    let (said, end) = done_there(to, &tops(new), WORK, hands, cancel);
+    end.map_err(No::There)?;
+    for said in said {
+        let (kind, name) = match &said[..] {
+            [kind @ (b'l' | b'd' | b'f'), b'.', b'/', name @ ..] => (*kind, name),
+            _ => return Err(No::There(unreadable().into())),
+        };
+        match (kind, folders.contains(name)) {
+            // (made there since it was counted)
+            (b'd', true) => {}
+            (b'd', false) => {
+                let name = crate::compare_view::sanitize(&String::from_utf8_lossy(name));
+                return Err(No::There(crate::tr!(
+                    "서버에서는 폴더인데 보낼 것은 아님: {name} (서버의 폴더를 먼저 옮기거나 지워야 함)",
+                    "a folder on the server, but not here: {name} (move or delete that one first)"
+                )));
+            }
+            _ => all.push(name.to_vec()),
+        }
+    }
+    Ok(all)
 }
 
 fn shown(path: &Path) -> String {
@@ -211,7 +335,7 @@ fn folder(base: &Path, inside: bool, from: &OsStr) -> Result<PathBuf, String> {
     Ok(to)
 }
 
-/// Whether there is a file anywhere in `dir`.
+/// Whether there is a file anywhere in `dir`. What only marks a folder is none.
 fn has_a_file(dir: &Path, cancel: &AtomicBool) -> Result<bool, String> {
     let mut left = vec![dir.to_path_buf()];
     while let Some(dir) = left.pop() {
@@ -225,7 +349,8 @@ fn has_a_file(dir: &Path, cancel: &AtomicBool) -> Result<bool, String> {
             }
             let entry = entry.map_err(failed)?;
             let kind = entry.file_type().map_err(failed)?;
-            if kind.is_file() {
+            let marks = [".DS_Store", ".gitkeep"];
+            if kind.is_file() && !marks.iter().any(|m| entry.file_name() == *m) {
                 return Ok(true);
             }
             if kind.is_dir() {
@@ -280,15 +405,8 @@ fn ready(step: &Sync, hands: &Hands, cancel: &AtomicBool) -> Result<Ready, No> {
         return Err(high());
     }
     let out = hands.session.exec(&there_cmd(&to));
-    let it = there(&out.map_err(|e| No::There(e.message()))?.stdout).ok_or_else(|| {
-        No::There(
-            t(
-                "서버의 답을 읽을 수 없음",
-                "the server's answer cannot be read",
-            )
-            .into(),
-        )
-    })?;
+    let it = there(&out.map_err(|e| No::There(e.message()))?.stdout);
+    let it = it.ok_or_else(|| No::There(unreadable().into()))?;
     if it.rsync.is_empty() {
         let why = t("서버에 rsync가 없음", "there is no rsync on the server");
         return Err(No::Never(why.into()));
@@ -328,8 +446,9 @@ fn ready(step: &Sync, hands: &Hands, cancel: &AtomicBool) -> Result<Ready, No> {
 enum How {
     /// Nothing is changed.
     Count { delete: bool },
-    /// So many may be deleted.
-    Do { most: usize },
+    /// rsync is never told to delete: it would go by what stands there when it
+    /// gets to it, not by what the person was shown (see [`delete`]).
+    Send,
 }
 
 fn argv(r: &Ready, hands: &Hands, how: &How) -> Result<Vec<OsString>, No> {
@@ -354,20 +473,11 @@ fn argv(r: &Ready, hands: &Hands, how: &How) -> Result<Vec<OsString>, No> {
         } => args.push("--old-args".into()),
         RemoteArgsMode::OldArgs { .. } => {}
     }
-    let delete = match how {
-        How::Count { delete } => {
-            args.push("-n".into());
-            *delete
+    if let How::Count { delete } = how {
+        args.push("-n".into());
+        if *delete {
+            args.push("--delete-after".into());
         }
-        How::Do { most: 0 } => false,
-        How::Do { most } => {
-            // (what came there after the count is not to go with the rest)
-            args.push(format!("--max-delete={most}").into());
-            true
-        }
-    };
-    if delete {
-        args.push("--delete-after".into());
     }
     let target = &hands.session.target;
     args.push("-e".into());
@@ -383,9 +493,13 @@ fn argv(r: &Ready, hands: &Hands, how: &How) -> Result<Vec<OsString>, No> {
 fn counted(r: &Ready, delete: bool, hands: &Hands, cancel: &AtomicBool) -> Result<Counts, No> {
     let args = argv(r, hands, &How::Count { delete })?;
     let mut counts = Counts::default();
+    let mut new = Vec::new();
     let end = rsync::run_program_lines(&hands.rsync, &args, |line| {
         if let Some(line) = line {
             read(line, &mut counts);
+            if let (Some((What::New, _, name)), false) = (said(line), r.new) {
+                new.push(name);
+            }
         }
         counts.gone.len() > MOST || cancel.load(Ordering::Relaxed)
     });
@@ -402,7 +516,10 @@ fn counted(r: &Ready, delete: bool, hands: &Hands, cancel: &AtomicBool) -> Resul
             changed: 0,
             ..counts
         }),
-        RunOutcome::Done { .. } => Ok(counts),
+        RunOutcome::Done { .. } => {
+            counts.replaced = replaced(&r.to, &new, hands, cancel)?;
+            Ok(counts)
+        }
         RunOutcome::Cancelled => Err(No::Never(cancelled_msg().into())),
         RunOutcome::Vanished { message, .. }
         | RunOutcome::Partial { message, .. }
@@ -415,8 +532,56 @@ pub fn count(step: &Sync, hands: &Hands, cancel: &AtomicBool) -> Result<Counts, 
     counted(&ready(step, hands, cancel)?, step.delete, hands, cancel)
 }
 
-/// The exit code of rsync when there was more to delete than it may.
-const TOO_MANY: i32 = 25;
+/// Delete on the server what of `known` has to go now, by name: whatever else
+/// has come there stays, and so does a folder with something else in it.
+fn delete(
+    r: &Ready,
+    known: &HashSet<&[u8]>,
+    hands: &Hands,
+    cancel: &AtomicBool,
+    out: &Output,
+) -> Result<(), String> {
+    // each prints what it deleted; `=`: it stays
+    const FILE: &str = "[ -e \"$n\" ] || [ -L \"$n\" ] || continue; \
+rm -f \"$n\" || exit 1; printf '%s\\0' \"-$n\";";
+    const FOLDER: &str = "[ -d \"$n\" ] || continue; \
+if [ -n \"$(ls -A \"$n\")\" ]; then k==; else rmdir \"$n\" || exit 1; k=-; fi; \
+printf '%s\\0' \"$k$n\";";
+    // (the folder that was sent may have changed since the first count)
+    let now = counted(r, true, hands, cancel).map_err(No::why)?;
+    let tell = |sign: &str, name: &[u8], why: &str| {
+        let name = String::from_utf8_lossy(name).replace(['\n', '\r'], "?");
+        out.push(format!("{sign} {name}{why}").as_bytes());
+    };
+    let (gone, kept): (Vec<&[u8]>, Vec<&[u8]>) =
+        (now.gone.iter().map(Vec::as_slice)).partition(|g| known.contains(g));
+    let (mut folders, files): (Vec<&[u8]>, Vec<&[u8]>) =
+        gone.into_iter().partition(|g| g.ends_with(b"/"));
+    // (what is in a folder has the longer name)
+    folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    for (names, work) in [(files, FILE), (folders, FOLDER)] {
+        let (said, end) = done_there(&r.to, &names, work, hands, cancel);
+        for name in &said {
+            match name.strip_prefix(b"-./") {
+                Some(name) => tell("-", name, ""),
+                None => tell(
+                    "=",
+                    name.strip_prefix(b"=./").unwrap_or(name),
+                    t(" (비어 있지 않아 남김)", " (stays: not empty)"),
+                ),
+            }
+        }
+        end?;
+    }
+    for name in kept {
+        tell(
+            "=",
+            name,
+            t(" (그 사이에 생겨 남김)", " (stays: it came since)"),
+        );
+    }
+    Ok(())
+}
 
 /// Do `step`. `known`: what the person agreed to have deleted; with anything
 /// else to delete nothing is done, and [`Went::Deletes`] says what it is.
@@ -436,14 +601,13 @@ pub fn perform(
         Err(no) => return Went::NotRun(no.why()),
     };
     let known: HashSet<&[u8]> = known.iter().map(Vec::as_slice).collect();
-    if !counts.gone.iter().all(|g| known.contains(&g[..])) {
+    if !counts.lost().all(|g| known.contains(&g[..])) {
         return Went::Deletes(counts);
     }
     if !hands.session.is_alive() {
         return Went::NotRun(SessionError::Disconnected.message());
     }
-    let most = counts.gone.len();
-    let args = match argv(&r, hands, &How::Do { most }) {
+    let args = match argv(&r, hands, &How::Send) {
         Ok(args) => args,
         Err(no) => return Went::NotRun(no.why()),
     };
@@ -466,18 +630,12 @@ pub fn perform(
         cancel.load(Ordering::Relaxed)
     });
     match end {
-        RunOutcome::Done { .. } => Went::Done,
+        RunOutcome::Done { .. } if counts.gone.is_empty() => Went::Done,
+        RunOutcome::Done { .. } => match delete(&r, &known, hands, cancel, out) {
+            Ok(()) => Went::Done,
+            Err(why) => Went::Failed(why),
+        },
         RunOutcome::Cancelled => Went::Failed(cancelled_msg().into()),
-        RunOutcome::Failed {
-            code: Some(TOO_MANY),
-            ..
-        } => {
-            let why = t(
-                "서버에서 지울 것이 센 것보다 많아 멈춤 (그 사이에 생긴 것이 있음)",
-                "stopped: there is more to delete on the server than was counted (something new came there)",
-            );
-            Went::Failed(why.into())
-        }
         RunOutcome::Vanished { message, .. }
         | RunOutcome::Partial { message, .. }
         | RunOutcome::Failed { message, .. } => Went::Failed(message),

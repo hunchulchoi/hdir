@@ -277,15 +277,15 @@ impl Job {
                     return None;
                 };
                 let known: HashSet<&Vec<u8>> = known.iter().collect();
-                let unseen = counts.gone.iter().filter(|g| !known.contains(g));
+                let unseen = counts.lost().filter(|g| !known.contains(g));
                 let want = Want::Deletes(Deletes {
                     to: sync.to.to_string_lossy().into_owned(),
-                    all: counts.gone.len(),
+                    all: counts.lost().count(),
                     unseen: unseen
                         .map(|g| String::from_utf8_lossy(g).into_owned())
                         .collect(),
                 });
-                self.gone = Some(counts.gone);
+                self.gone = Some(counts.lost().cloned().collect());
                 self.waits = Waits::Answer;
                 return Some(want);
             }

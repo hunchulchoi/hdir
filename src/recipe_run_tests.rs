@@ -451,6 +451,17 @@ fn what_a_sync_would_delete_is_known_before_the_run() {
     run.came(0, Came::Failed("x".into()));
     run.retry();
     assert_eq!(known(&mut run), gone(&["c"]).gone);
+    // what gives way to another kind is deleted as well
+    let count = |_: &Sync, _: &AtomicBool| {
+        Ok(Counts {
+            replaced: vec![b"link".to_vec()],
+            ..gone(&["a"])
+        })
+    };
+    let p = preview(&r, &values(), LINUX, Some(&count), &cancel);
+    assert_eq!(deletes(&p), 2);
+    let mut run = Run::new(Arc::new(r.clone()), values(), &p);
+    assert_eq!(known(&mut run), gone(&["a", "link"]).gone);
     // not connected: nothing is counted, and nothing is known
     let p = preview(&r, &values(), LINUX, None, &cancel);
     assert_eq!((&p[0].counted, deletes(&p)), (&None, 0));

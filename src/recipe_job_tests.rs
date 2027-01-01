@@ -527,21 +527,20 @@ fn a_container_that_failed_may_have_done_something() {
 #[cfg(unix)]
 mod syncs {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::testutil::program;
 
     fn start(t: &Path, known: &[&str]) -> Job {
         fs::create_dir_all(t.join("server/www")).unwrap();
         file(t, "dist/a");
         let rsync = t.join("rsync");
         let text = format!(
-            "#!/bin/sh\ncd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
-*' -n '*) while read -r n; do echo \"@@*deleting  |0|$n\"; done < gone;;\n\
+            "cd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
+*' -n '*) while read -r n; do [ ! -e \"server/www/$n\" ] || echo \"@@*deleting  |0|$n\"; done < gone;;\n\
 *) echo \"$*\" >> ran; echo '@@<f+++++++++|1|a'; [ ! -e fails ] || exit 11;;\nesac\n",
             t.display()
         );
-        fs::write(&rsync, text).unwrap();
-        fs::set_permissions(&rsync, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(t.join("gone"), "one\ntwo\n").unwrap();
+        program(&rsync, &text);
+        gone(t, &["one", "two"]);
         let steps = format!(
             "sync = \"dist\"\nto = \"{}\"\ndelete = true\n",
             t.join("server/www").display()
@@ -552,6 +551,17 @@ mod syncs {
         let known = known.iter().map(|k| k.as_bytes().to_vec()).collect();
         job.run.agree(known);
         job
+    }
+
+    fn gone(t: &Path, names: &[&str]) {
+        fs::write(t.join("gone"), names.join("\n") + "\n").unwrap();
+        for name in names {
+            fs::write(t.join("server/www").join(name), "").unwrap();
+        }
+    }
+
+    fn left(t: &Path) -> usize {
+        fs::read_dir(t.join("server/www")).unwrap().count()
     }
 
     fn ran(t: &Path) -> usize {
@@ -571,13 +581,13 @@ mod syncs {
         assert!(job.is_asking() && ran(t.path()) == 0);
         assert!(job.tick().is_none() && job.tick().is_none(), "asked once");
         // one more came while the question stood there
-        fs::write(t.path().join("gone"), "one\ntwo\nthree\n").unwrap();
+        gone(t.path(), &["one", "two", "three"]);
         job.answered(true);
         let Want::Deletes(ask) = want(&mut job) else {
             panic!("{:?}", job.run)
         };
         assert_eq!((ask.all, &ask.unseen[..]), (3, &["three".to_string()][..]));
-        assert_eq!(ran(t.path()), 0);
+        assert_eq!((ran(t.path()), left(t.path()) > 1), (0, true));
         // it fails on the way: another try does not ask for the same again
         fs::write(t.path().join("fails"), "").unwrap();
         job.answered(true);
@@ -591,8 +601,7 @@ mod syncs {
         job.retry();
         assert_eq!(want(&mut job), Want::Question("ok?".into()));
         assert_eq!((ran(t.path()), fates(&job)[0].clone()), (2, Fate::Done));
-        let text = fs::read_to_string(t.path().join("ran")).unwrap();
-        assert!(text.contains("--max-delete=3"), "{text}");
+        assert_eq!(left(t.path()), 0);
         assert!(job.output().lines().is_empty(), "that of the next step");
     }
 
@@ -603,7 +612,7 @@ mod syncs {
         assert!(matches!(want(&mut job), Want::Deletes(_)));
         job.answered(false);
         assert_eq!(want(&mut job), Want::Over(End::Stopped(0)));
-        assert_eq!(ran(t.path()), 0);
+        assert_eq!((ran(t.path()), left(t.path()) > 1), (0, true));
         assert!(matches!(fates(&job)[0], Fate::Nothing(_)));
     }
 
@@ -613,8 +622,7 @@ mod syncs {
         let t = tempfile::tempdir().unwrap();
         let mut job = start(t.path(), &["one", "two", "three"]);
         assert_eq!(want(&mut job), Want::Question("ok?".into()));
-        let text = fs::read_to_string(t.path().join("ran")).unwrap();
-        assert!(text.contains("--max-delete=2"), "{text}");
+        assert_eq!((ran(t.path()), left(t.path())), (1, 0));
         // a yes to the next question is no yes to deleting
         job.answered(true);
         assert_eq!(want(&mut job), Want::Over(End::Done));
@@ -630,7 +638,7 @@ mod syncs {
         job.stop_after();
         job.cancel_step();
         assert_eq!(want(&mut job), Want::Over(End::Stopped(0)));
-        assert_eq!(ran(t.path()), 0);
+        assert_eq!((ran(t.path()), left(t.path()) > 1), (0, true));
         // it was counted just before the end
         let mut job = start(t.path(), &[]);
         assert!(job.tick().is_none());

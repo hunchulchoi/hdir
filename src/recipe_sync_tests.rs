@@ -88,6 +88,7 @@ fn nothing_is_deleted_near_the_root_nor_around_the_home_folder() {
 #[cfg(unix)]
 mod here {
     use super::*;
+    use crate::testutil::program;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
@@ -97,11 +98,6 @@ mod here {
     struct Env {
         t: tempfile::TempDir,
         hands: Hands,
-    }
-
-    fn script(at: &Path, text: &str) {
-        std::fs::write(at, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     const SSH: &str = "while :; do case $1 in -o|-p|-l) shift 2;; *) break;; esac; done; \
@@ -122,9 +118,9 @@ shift; exec sh -c \"$*\"";
         let at = t.path().canonicalize().unwrap();
         std::fs::create_dir_all(at.join("bin")).unwrap();
         std::fs::create_dir_all(at.join("server")).unwrap();
-        script(&at.join("bin/ssh"), SSH);
+        program(&at.join("bin/ssh"), SSH);
         let path = at.join("bin");
-        script(
+        program(
             &at.join("rsync"),
             &format!(
                 "echo \"$*\" >> '{}/calls'; PATH='{}':$PATH exec rsync \"$@\"",
@@ -136,7 +132,7 @@ shift; exec sh -c \"$*\"";
         put(at.join("here/dist/sub/b"), "b");
         let hands = Hands {
             docker: Arc::new(crate::docker_run::Unavailable),
-            session: crate::testutil::local_session(&at.join("server")),
+            session: crate::testutil::local_session_at(&at.join("server"), "web.invalid"),
             services: Arc::new(crate::services_run::Unavailable),
             base: at.join("here"),
             of_folder: false,
@@ -229,7 +225,6 @@ shift; exec sh -c \"$*\"";
         all.extend(["sub/".into(), "sub/b".into()]);
         assert_eq!(e.there(), sorted(all));
         assert_eq!(std::fs::read_to_string(e.at("server/www/a")).unwrap(), "a");
-        assert!(!e.calls().contains("--delete\n") && !e.calls().contains("--max-delete"));
         let (went, lines) = e.go(&e.step(true), &gone);
         assert_eq!(went, Went::Done);
         assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
@@ -252,19 +247,168 @@ shift; exec sh -c \"$*\"";
             assert_eq!(sorted(names(&c.gone)), ["one", "two"]);
             assert_eq!(e.there(), before, "nothing was sent either");
         }
-        assert!(!e.calls().contains("--max-delete"), "{}", e.calls());
+        let sent = |e: &Env| {
+            e.calls()
+                .lines()
+                .filter(|l| l.contains(" -- ") && !l.contains(" -n "))
+                .count()
+        };
+        assert_eq!(sent(&e), 0, "{}", e.calls());
         // less than was said is fine, and never more than there was
         let (went, _) = e.go(&e.step(true), &["one", "two", "three"]);
         assert_eq!(went, Went::Done);
         assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
-        assert!(e.calls().contains("--max-delete=2"), "{}", e.calls());
-        // nothing to delete: rsync is not told to
-        put(e.at("here/dist/c"), "c");
-        std::fs::remove_file(e.at("calls")).unwrap();
-        assert_eq!(e.go(&e.step(true), &[]).0, Went::Done);
-        let calls = e.calls();
-        let last = calls.lines().last().unwrap();
-        assert!(!last.contains("--delete"), "{last}");
+        assert_eq!(sent(&e), 1);
+        // rsync deletes nothing: it would go by what it finds at the end
+        for call in e.calls().lines().filter(|l| l.contains("--delete")) {
+            assert!(call.contains(" -n "), "{call}");
+        }
+    }
+
+    /// (as in a folder that visitors put files into)
+    #[test]
+    fn what_comes_there_while_it_sends_stays() {
+        let Some(e) = env() else { return };
+        for name in ["one", "old/1", "old/sub/2", "gone/3"] {
+            put(e.at("server/www").join(name), "x");
+        }
+        let c = e.count(&e.step(true)).unwrap();
+        assert_eq!(c.gone.len(), 7);
+        let known: Vec<String> = names(&c.gone);
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        // the program sends, and at the same time others are at work
+        let (rsync, www) = (
+            std::fs::read_to_string(e.at("rsync")).unwrap(),
+            e.at("server/www"),
+        );
+        let late = format!(
+            "case \"$*\" in *' -n '*|--version) ;; *) cd '{}' && echo l > zzz && echo l > old/late && rm -f gone/3;; esac\n",
+            www.display()
+        );
+        program(
+            &e.at("rsync"),
+            &(late + rsync.trim_start_matches("#!/bin/sh\n")),
+        );
+        let (went, lines) = e.go(&e.step(true), &known);
+        assert_eq!(went, Went::Done, "{lines:?}");
+        assert_eq!(e.there(), ["a", "old/", "old/late", "sub/", "sub/b", "zzz"]);
+        for want in ["- one", "- old/sub", "= zzz", "= old/"] {
+            let said = lines.iter().any(|l| l.starts_with(want));
+            assert!(said, "{want} {lines:?}");
+        }
+    }
+
+    /// Without `delete` as well: a link to a folder that others fill is gone
+    /// when a real folder comes in its place.
+    #[test]
+    fn what_gives_way_to_something_of_another_kind_is_told_of() {
+        let Some(e) = env() else { return };
+        put(e.at("here/dist/uploads/x"), "x");
+        put(e.at("here/dist/conf/y"), "y");
+        put(e.at("here/dist/all/new/z"), "z");
+        symlink("a", e.at("here/dist/ln")).unwrap();
+        put(e.at("server/shared/photo"), "p");
+        // (found through the link only: that one stays)
+        put(e.at("server/shared/x"), "p");
+        put(e.at("server/www/conf"), "old");
+        put(e.at("server/www/ln"), "old");
+        put(e.at("server/www/all/other"), "o");
+        symlink("../shared", e.at("server/www/uploads")).unwrap();
+        symlink("../shared/photo", e.at("server/www/a")).unwrap();
+        let before = e.there();
+        let want = ["a", "conf", "ln", "uploads"];
+        for delete in [false, true] {
+            let c = e.count(&e.step(delete)).unwrap();
+            assert_eq!(sorted(names(&c.replaced)), want);
+            assert_eq!(names(&c.gone), ["all/other"][usize::from(!delete)..]);
+            let (went, _) = e.go(&e.step(delete), &["a", "conf", "all/other"]);
+            assert!(matches!(went, Went::Deletes(_)), "{went:?}");
+            assert_eq!(e.there(), before);
+        }
+        assert_eq!(e.go(&e.step(false), &want).0, Went::Done);
+        assert!(e.at("server/www/uploads/x").exists());
+        assert!(!e.at("server/www/uploads").is_symlink());
+        for stays in ["photo", "x"] {
+            let text = std::fs::read_to_string(e.at("server/shared").join(stays));
+            assert_eq!(text.unwrap(), "p");
+        }
+        assert_eq!(e.count(&e.step(false)).unwrap(), Counts::default());
+        // a folder that would have to go for a file is the person's to move
+        std::fs::remove_file(e.at("server/www/a")).unwrap();
+        put(e.at("server/www/a/in"), "x");
+        for delete in [false, true] {
+            let c = e.count(&e.step(delete));
+            assert!(matches!(c, Err(No::There(_))), "{c:?}");
+            let (went, _) = e.go(&e.step(delete), &["a", "a/in"]);
+            assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        }
+        assert!(e.at("server/www/a/in").exists());
+    }
+
+    #[test]
+    fn only_just_what_was_named_is_deleted() {
+        let Some(e) = env() else { return };
+        let odd = [
+            "-rf",
+            "it's",
+            "$(touch hacked)",
+            " lead",
+            "a\nb",
+            "지울 것",
+            "*",
+            "x\\#012y",
+            "q\"`",
+        ];
+        for name in odd {
+            put(e.at("server/www").join(name), "x");
+        }
+        put(e.at("server/www/-d/-f"), "x");
+        symlink("../outside", e.at("server/www/link")).unwrap();
+        symlink("nowhere", e.at("server/www/dead")).unwrap();
+        put(e.at("server/www/deep/er/still/x"), "x");
+        put(e.at("server/outside/keep"), "x");
+        let c = e.count(&e.step(true)).unwrap();
+        assert_eq!(c.gone.len(), odd.len() + 8);
+        let known: Vec<String> = names(&c.gone);
+        // all but one were shown: nothing is done at all
+        let some: Vec<&str> = known.iter().skip(1).map(String::as_str).collect();
+        assert!(matches!(e.go(&e.step(true), &some).0, Went::Deletes(_)));
+        assert!(e.at("server/www/it's").exists());
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        let (went, lines) = e.go(&e.step(true), &known);
+        assert_eq!(went, Went::Done, "{lines:?}");
+        assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
+        assert!(e.at("server/outside/keep").exists());
+        assert!(!e.at("server/hacked").exists() && !e.at("server/www/hacked").exists());
+    }
+
+    /// More names than one command holds.
+    #[test]
+    fn many_are_deleted_in_several_commands() {
+        let Some(e) = env() else { return };
+        let long = "n".repeat(200);
+        for i in 0..900 {
+            put(e.at("server/www").join(format!("d{}/{long}{i}", i % 7)), "");
+        }
+        let c = e.count(&e.step(true)).unwrap();
+        assert_eq!(c.gone.len(), 907);
+        let known: Vec<String> = names(&c.gone);
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert_eq!(e.go(&e.step(true), &known).0, Went::Done);
+        assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
+    }
+
+    /// What the system leaves in a folder is no build.
+    #[test]
+    fn a_folder_with_only_marks_in_it_is_empty() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/one"), "x");
+        std::fs::remove_dir_all(e.at("here/dist")).unwrap();
+        put(e.at("here/dist/.DS_Store"), "x");
+        put(e.at("here/dist/assets/.gitkeep"), "");
+        assert!(matches!(e.count(&e.step(true)), Err(No::Here(_))));
+        put(e.at("here/dist/assets/.htaccess"), "");
+        assert!(e.count(&e.step(true)).is_ok());
     }
 
     /// A build that failed leaves an empty folder.
@@ -410,7 +554,27 @@ shift; exec sh -c \"$*\"";
             let it = ask(name);
             assert_eq!((it.kind, it.real.len()), (kind, 0), "{name}");
         }
-        assert!(there(b"").is_none() && there(b"what\0/x\0/home\0\0").is_none());
+        for no in [
+            &b""[..],
+            b"what",
+            b"hi\n.\0/x\n\0folder\0/h\n\0v\0",
+            b".\0/x\n\0what\0/h\n\0v\0",
+        ] {
+            assert!(there(no).is_none());
+        }
+        // a name that ends with a line break is another folder's
+        std::fs::create_dir(at.join("www")).unwrap();
+        std::fs::create_dir(at.join("www\n")).unwrap();
+        let real = at.join("www\n").as_os_str().as_bytes().to_vec();
+        assert_eq!(ask("www\n").real, real);
+        // a home folder that is not there is still known by its name
+        let cmd = there_cmd(at.join("www").as_os_str().as_bytes());
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(OsStr::from_bytes(&cmd))
+            .env("HOME", "/no/such/home")
+            .output();
+        assert_eq!(there(&out.unwrap().stdout).unwrap().home, b"/no/such/home");
     }
 
     /// Programs that only say something and end: what becomes of it.
@@ -425,10 +589,12 @@ shift; exec sh -c \"$*\"";
             )
         };
         let go = |run: &str| {
-            script(&e.at("rsync"), &real(run));
+            program(&e.at("rsync"), &real(run));
             e.go(&e.step(true), &["one"])
         };
         assert_eq!(go("echo '@@<f+++++++++|3|new'").0, Went::Done);
+        assert!(e.there().is_empty());
+        put(e.at("server/www/one"), "x");
         for (code, words) in [
             (23, "no permission"),
             (24, "gone by now"),
@@ -440,13 +606,32 @@ shift; exec sh -c \"$*\"";
             };
             assert!(why.contains(words), "{why}");
         }
-        let (went, _) = go("echo 'Deletions stopped' >&2; exit 25");
-        let Went::Failed(why) = went else {
-            panic!("{went:?}")
-        };
-        assert!(!why.contains("Deletions"), "in words of our own: {why}");
+        // what cannot be counted again is not deleted
+        let sent = e.at("sent").display().to_string();
+        let text = real(&format!("touch '{sent}'")).replace(
+            "*' -n '*)",
+            &format!("*' -n '*) [ ! -e '{sent}' ] || exit 12;"),
+        );
+        program(&e.at("rsync"), &text);
+        assert!(matches!(e.go(&e.step(true), &["one"]).0, Went::Failed(_)));
+        assert_eq!(e.there(), ["one"]);
+        // one that is refused: those before it are told of
+        put(e.at("server/www/two/in"), "x");
+        program(
+            &e.at("rsync"),
+            &real("true").replace("one'", "one'; echo '@@*deleting  |0|two'"),
+        );
+        let (went, lines) = e.go(&e.step(true), &["one", "two"]);
+        assert!(
+            matches!(&went, Went::Failed(why) if why.contains("two")),
+            "{went:?}"
+        );
+        assert_eq!(lines, ["- one"]);
+        assert_eq!(e.there(), ["two/", "two/in"]);
+        std::fs::remove_dir_all(e.at("server/www/two")).unwrap();
+        put(e.at("server/www/one"), "x");
         // one that cannot be counted does nothing
-        script(
+        program(
             &e.at("rsync"),
             "case $1 in --version) exit 0;; *) exit 12;; esac",
         );
@@ -467,7 +652,7 @@ shift; exec sh -c \"$*\"";
 *) touch '{}'; exec sleep 60;; esac",
             begun.display()
         );
-        script(&e.at("rsync"), &text);
+        program(&e.at("rsync"), &text);
         let cancel = Arc::new(AtomicBool::new(false));
         let (step, hands, flag) = (e.step(false), e.hands.clone(), Arc::clone(&cancel));
         let (tx, rx) = std::sync::mpsc::channel();

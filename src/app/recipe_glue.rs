@@ -42,7 +42,7 @@ pub(super) struct State {
     /// The program for a `sync`; `None`: `rsync`.
     pub(super) rsync: Option<OsString>,
     /// What the question before the run was about.
-    asked: Option<Vec<Planned>>,
+    asked: Option<(Vec<Planned>, Option<SshTarget>)>,
 }
 
 /// The recipe under way.
@@ -464,8 +464,8 @@ impl App {
                 return self.show_recipe_again();
             }
         };
-        let plan = p.plan().unwrap_or_default().to_vec();
-        let gone = deletes(&plan);
+        let plan = (p.plan().unwrap_or_default().to_vec(), p.leads_to.clone());
+        let gone = deletes(&plan.0);
         if !asks(&recipe, can) && gone == 0 {
             self.recipe.asked = Some(plan);
             return self.run_recipe();
@@ -516,7 +516,8 @@ impl App {
                 return self.show_recipe_again();
             }
         };
-        if asked.as_deref() != Some(plan) {
+        let same = |(was, to): (Vec<Planned>, _)| was == plan && to == p.leads_to;
+        if !asked.is_some_and(same) {
             let why = t(
                 "그 사이에 달라진 것이 있어 실행하지 않음: 다시 확인",
                 "Something has changed since: not run, look again",

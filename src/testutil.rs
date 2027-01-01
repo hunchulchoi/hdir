@@ -637,10 +637,16 @@ pub fn local_os() -> RemoteOs {
 
 #[cfg(unix)]
 pub fn local_session(home: &std::path::Path) -> Arc<RemoteSession> {
+    local_session_at(home, "prod-web")
+}
+
+/// The same with another name for the server.
+#[cfg(unix)]
+pub fn local_session_at(home: &std::path::Path, host: &str) -> Arc<RemoteSession> {
     Arc::new(RemoteSession::new(
         "prod".into(),
         SshTarget {
-            host: "prod-web".into(),
+            host: host.into(),
             port: None,
             control_path: PathBuf::from("/tmp/hdir-1/cm-%C"),
         },
@@ -1158,4 +1164,24 @@ pub(crate) fn accepted(server: &std::net::TcpListener) -> Option<std::net::TcpSt
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     None
+}
+
+/// A program of the test's own: the script `text` of `sh`. It says nothing
+/// that matters to `--version`, and can be started when this returns: another
+/// test that forks may hold the file open for writing until its own `exec`.
+#[cfg(unix)]
+pub fn program(at: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(at, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        match std::process::Command::new(at).arg("--version").output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                assert!(start.elapsed() < Duration::from_secs(30), "{at:?}: {e}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return drop(other.unwrap()),
+        }
+    }
 }

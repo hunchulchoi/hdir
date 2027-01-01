@@ -1376,7 +1376,7 @@ mod secrets {
 #[cfg(unix)]
 mod syncs {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::testutil::program;
 
     /// The program counts what stands in `gone`, and deletes nothing: it
     /// writes into `ran` what it was told.
@@ -1385,14 +1385,13 @@ mod syncs {
         let at = |name: &str| t.path().join(name);
         fs::create_dir_all(at("server/www")).unwrap();
         let text = format!(
-            "#!/bin/sh\ncd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
-*' -n '*) while read -r n; do echo \"@@*deleting  |0|$n\"; done < gone;;\n\
+            "cd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
+*' -n '*) while read -r n; do [ ! -e \"server/www/$n\" ] || echo \"@@*deleting  |0|$n\"; done < gone;;\n\
 *) echo \"$*\" >> ran;;\nesac\n",
             t.path().display()
         );
-        fs::write(at("rsync"), text).unwrap();
-        fs::set_permissions(at("rsync"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(at("gone"), "one\ntwo\n").unwrap();
+        program(&at("rsync"), &text);
+        gone(&t, &["one", "two"]);
         let session = crate::testutil::local_session(&at("server"));
         let to = at("server/www");
         let mut e = with(session, "", &recipes(&to.to_string_lossy()));
@@ -1408,6 +1407,17 @@ mod syncs {
 
     fn quiet(to: &str) -> String {
         recipe(&[&step(to)]).replacen("server =", "confirm = \"prod\"\nserver =", 1)
+    }
+
+    fn gone(t: &TempDir, names: &[&str]) {
+        fs::write(t.path().join("gone"), names.join("\n") + "\n").unwrap();
+        for name in names {
+            fs::write(t.path().join("server/www").join(name), "").unwrap();
+        }
+    }
+
+    fn left(t: &TempDir) -> usize {
+        fs::read_dir(t.path().join("server/www")).unwrap().count()
     }
 
     fn ran(t: &TempDir) -> String {
@@ -1431,7 +1441,7 @@ mod syncs {
         assert_eq!(ran(&t), "");
         run(&mut e.app);
         over(&mut e.app);
-        assert!(ran(&t).contains("--max-delete=2"), "{}", ran(&t));
+        assert_eq!((ran(&t).lines().count(), left(&t)), (1, 0));
         let of = the_record(&mut e);
         assert_eq!(steps(&of)[0].0, "1 sync");
         assert!(of.items[0].no_undo);
@@ -1455,7 +1465,7 @@ mod syncs {
         for yes in [true, false] {
             let (mut e, t) = start(|to| recipe(&[&step(to)]));
             preview(&mut e.app);
-            fs::write(t.path().join("gone"), "one\ntwo\nlate.txt\n").unwrap();
+            gone(&t, &["one", "two", "late.txt"]);
             run(&mut e.app);
             until(&mut e.app, "the question", |a| a.dialog.is_some());
             assert!(red(&e.app));
@@ -1483,8 +1493,10 @@ mod syncs {
             }
             press(&mut e.app, KeyCode::Enter);
             over(&mut e.app);
-            assert_eq!(ran(&t).contains("--max-delete=3"), yes, "{}", ran(&t));
-            assert_eq!(ran(&t).is_empty(), !yes);
+            assert_eq!(
+                (ran(&t).is_empty(), left(&t)),
+                if yes { (false, 0) } else { (true, 3) }
+            );
         }
     }
 
@@ -1496,7 +1508,7 @@ mod syncs {
         later(&mut e.app);
         press(&mut e.app, KeyCode::Enter);
         assert!(red(&e.app));
-        fs::write(t.path().join("gone"), "one\ntwo\nlate.txt\n").unwrap();
+        gone(&t, &["one", "two", "late.txt"]);
         let asked = e.app.dialog.take();
         e.app.show_recipe_again();
         planned(&mut e.app);
@@ -1509,7 +1521,7 @@ mod syncs {
             e.app.tick();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(ran(&t), "");
+        assert_eq!((ran(&t).len(), left(&t)), (0, 3));
         assert!(e.app.recipe_blocker().is_none(), "{:?}", e.app.status);
     }
 }

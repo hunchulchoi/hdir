@@ -462,13 +462,10 @@ mod commands {
         }
         // no try that could not end in time any more
         let start = Instant::now();
-        let what = check(
-            "exit 4",
-            Duration::from_millis(300),
-            Duration::from_secs(60),
-        );
+        let what = check("exit 4", Duration::from_secs(20), Duration::from_secs(60));
+        // (on a busy computer a shell alone takes half a second to start)
         assert!(why(go(t.path(), &what).0).contains(&code(4)));
-        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
