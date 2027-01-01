@@ -6,6 +6,16 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.72
+ko: 저널(\ x J)에서 u를 누르면 그 작업을 통째로 되돌립니다(이동, 이름 변경, 새 폴더·파일, 휴지통. macOS의 휴지통은 Finder에서). 무엇이 돌아오는지 먼저 보이고 묻습니다.
+en: Journal (\ x J): u undoes a whole operation (moves, renames, new items, trash; on macOS in the Finder). It shows what comes back first.
+ko: 배포 레시피에 폴더 맞추기(sync)가 생겼습니다. 바뀐 것만 rsync로 보내고, 서버에서 지울 것은 이름을 보이고 묻습니다.
+en: Deploy recipes can sync a folder: only what changed is sent by rsync, and what it would delete on the server is named and asked about.
+ko: 배포 레시피의 명령이 비밀 값을 셸의 환경 변수에서 읽을 수 있습니다. 화면과 기록에는 이름만 나오고, 명령이 값을 출력하면 ***로 가립니다.
+en: Commands of deploy recipes can read secrets from your environment. Screen and logs show only the name, and *** where one is printed.
+ko: 프로젝트 폴더에 든 배포 레시피(.hdir-recipe.toml)도 씁니다. 처음과 내용이 바뀐 뒤에는 읽어 보고 허락해야 실행됩니다.
+en: Deploy recipes of a project folder (.hdir-recipe.toml) work too, once you have read and allowed them; again after each change.
+
 ## 0.1.71
 ko: 작업 저널(\ x J): hdir에서 한 복사, 이동, 삭제, 이름 변경, 새 폴더·파일을 30일 동안 이 컴퓨터에만 기록합니다. o를 누르면 그 항목이 있는 폴더로 갑니다.
 en: Journal (\ x J): copies, moves, deletes, renames, new folders and files, kept 30 days here only. o goes to where an item is now.
