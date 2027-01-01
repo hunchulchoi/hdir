@@ -40,6 +40,8 @@ pub enum Kind {
     Checksum,
     /// A new version of hdir is fetched.
     Update,
+    /// A record of the journal is undone. Nothing else starts meanwhile.
+    Undo,
 }
 
 impl Kind {
@@ -47,7 +49,7 @@ impl Kind {
     pub fn beside(self) -> bool {
         matches!(
             self,
-            Kind::Archive | Kind::Perm | Kind::Checksum | Kind::Update
+            Kind::Archive | Kind::Perm | Kind::Checksum | Kind::Update | Kind::Undo
         )
     }
 
@@ -64,6 +66,7 @@ impl Kind {
             Kind::Perm => t("권한·링크", "Perm/link"),
             Kind::Checksum => t("체크섬", "Checksum"),
             Kind::Update => t("새 버전", "Update"),
+            Kind::Undo => t("되돌리기", "Undo"),
         }
     }
 }

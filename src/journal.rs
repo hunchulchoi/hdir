@@ -5,8 +5,12 @@
 //! Names and paths are kept exactly (undo and `o` need them); only the reason
 //! of a failure is masked. The text shown is built when the record is read.
 //! The file is only appended to and cut back: lines of an operation this
-//! version does not know (an undo, later) are passed over and kept, also by a
-//! clear of the list, until they are too old.
+//! version does not know are passed over and kept, also by a clear of the
+//! list, until they are too old.
+//!
+//! An undo (from the window, or Ctrl+Z) adds a line of its own that names the
+//! record ([`UndoLine`]); the record's line is never changed. A version from
+//! before passes that line over.
 //!
 //! An item is `ok`, `partial` (some of it was done) or `failed`; an operation
 //! with nothing done is not written (the failure log has it).
@@ -22,6 +26,7 @@
 //! thread; the records behind it wait, and are lost if hdir ends first or more
 //! than [`QUEUE`] of them wait.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -263,6 +268,159 @@ pub struct Entry {
     /// The entry of the undo stack that reverses this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_id: Option<String>,
+    /// What the undo lines of the file say of it; not on its own line.
+    #[serde(skip)]
+    pub undone: Undone,
+}
+
+/// The `op` of the line an undo adds. Older versions pass it over and keep it.
+const UNDO: &str = "undo";
+
+/// One item an undo dealt with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoItem {
+    /// Where it was before the operation: what names it in the record.
+    pub path: Stored,
+    /// [`OK`] or [`FAILED`].
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where an item that did not go back is now: an undo left it under
+    /// another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Stored>,
+}
+
+/// The line added when a record is undone; its record's line never changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoLine {
+    pub id: String,
+    pub ts: String,
+    #[serde(default)]
+    pub version: String,
+    pub op: String,
+    /// The record it undoes.
+    pub undoes: String,
+    #[serde(default)]
+    pub items: Vec<UndoItem>,
+    /// All the undo had to do was done, also what is not named here: the
+    /// files of a folder that was merged, and items past those named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+impl UndoLine {
+    /// A line made now for the record `undoes`.
+    pub fn new(undoes: &str, items: Vec<UndoItem>, all: bool) -> UndoLine {
+        let e = Entry::new(Op::default());
+        UndoLine {
+            id: e.id,
+            ts: e.ts,
+            version: e.version,
+            op: UNDO.to_string(),
+            undoes: undoes.to_string(),
+            items,
+            all,
+        }
+    }
+}
+
+/// What was undone of a record, from all its undo lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Undone {
+    pub all: bool,
+    /// Where the items that are back were before the operation.
+    pub done: HashSet<PathBuf>,
+    /// The folders above those: an item with something of it back.
+    above: HashSet<PathBuf>,
+    /// Where an item was left, by where it was.
+    pub at: HashMap<PathBuf, PathBuf>,
+}
+
+impl Undone {
+    /// What was at `was` is back.
+    pub fn add(&mut self, was: PathBuf) {
+        let above = was.ancestors().skip(1);
+        self.above.extend(above.map(Path::to_path_buf));
+        self.done.insert(was);
+    }
+}
+
+/// How much of a record, or of an item, is back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Back {
+    #[default]
+    No,
+    Partly,
+    Yes,
+}
+
+impl Entry {
+    /// Where `item` was before the operation (where it was made, for a new
+    /// folder or file).
+    pub fn original(&self, item: &Item) -> PathBuf {
+        let place = self.src.as_ref().or(self.dst.as_ref());
+        let dir = item.dir.as_ref().or(place.map(|p| &p.dir));
+        under(dir, &item.name)
+    }
+
+    /// Where `item` is now as far as the record tells; `None`: not said (the
+    /// trash, a delete).
+    pub fn current(&self, item: &Item) -> Option<PathBuf> {
+        // (an undo may have left it under another name)
+        if !self.undone.at.is_empty()
+            && let Some(at) = self.undone.at.get(&self.original(item))
+        {
+            return Some(at.clone());
+        }
+        let there = self.dst.as_ref().map(|p| &p.dir);
+        let here = item.dir.as_ref().or(self.src.as_ref().map(|p| &p.dir));
+        let (dir, name) = match self.op {
+            Op::Copy | Op::Move => (item.to_dir.as_ref().or(there), &item.name),
+            Op::Rename | Op::BatchRename => (item.to_dir.as_ref().or(here), item.to.as_ref()?),
+            Op::Mkdir | Op::NewFile => (there, &item.name),
+            Op::Trash | Op::Delete | Op::Recipe => return None,
+        };
+        Some(under(Some(dir?), name))
+    }
+
+    pub fn item_back(&self, item: &Item) -> Back {
+        if !item.did() {
+            return Back::No;
+        }
+        let was = self.original(item);
+        if (self.undone.all && item.merged) || self.undone.done.contains(&was) {
+            Back::Yes
+        } else if self.undone.above.contains(&was) {
+            Back::Partly
+        } else {
+            Back::No
+        }
+    }
+
+    /// How much of what it did is back.
+    pub fn back(&self) -> Back {
+        let each = || {
+            let did = self.items.iter().filter(|i| i.did());
+            did.map(|i| self.item_back(i))
+        };
+        let all = each().next().is_some() && each().all(|b| b == Back::Yes);
+        if all && (self.items_truncated == 0 || self.undone.all) {
+            Back::Yes
+        } else if each().any(|b| b != Back::No) {
+            Back::Partly
+        } else {
+            Back::No
+        }
+    }
+}
+
+fn under(dir: Option<&Stored>, name: &Stored) -> PathBuf {
+    let name = name.os();
+    match dir {
+        Some(dir) => crate::platform::join_exact(Path::new(&dir.os()), &name),
+        None => name.into(),
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -459,8 +617,12 @@ pub fn parse_stamp(ts: &str) -> Option<i64> {
 
 /// One line of the file, with its line break.
 pub fn line(entry: &Entry) -> String {
+    json_line(entry)
+}
+
+fn json_line(value: &impl Serialize) -> String {
     // (strings, numbers and lists of them: it cannot fail)
-    let mut line = serde_json::to_string(entry).unwrap_or_default();
+    let mut line = serde_json::to_string(value).unwrap_or_default();
     line.push('\n');
     line
 }
@@ -468,6 +630,7 @@ pub fn line(entry: &Entry) -> String {
 /// What a line of the file is.
 enum Line {
     Entry(Box<Entry>),
+    Undo(Box<UndoLine>),
     /// A sound line that is not listed: an operation this version does not
     /// know.
     Other,
@@ -490,6 +653,10 @@ fn read_line(line: &str) -> Line {
     let Some(op) = value.get("op").and_then(|op| op.as_str()) else {
         return Line::Damaged;
     };
+    if op == UNDO {
+        // (one that cannot be read may be another version's)
+        return serde_json::from_value(value).map_or(Line::Other, |l| Line::Undo(Box::new(l)));
+    }
     if serde_json::from_value::<Op>(op.into()).is_err() {
         return Line::Other;
     }
@@ -530,6 +697,17 @@ fn append_with(
     wait: Duration,
     counted: &mut Counted,
 ) -> io::Result<()> {
+    append_text(config_dir, &line(entry), keep_days, now, wait, counted)
+}
+
+fn append_text(
+    config_dir: &Path,
+    text: &str,
+    keep_days: u32,
+    now: i64,
+    wait: Duration,
+    counted: &mut Counted,
+) -> io::Result<()> {
     let cutoff = cutoff(keep_days, now);
     // the oldest come first: the first time told is looked at, with a day of
     // slack
@@ -554,7 +732,7 @@ fn append_with(
         stale: &stale,
         trim: &|bytes| trimmed(bytes, cutoff, MAX_ENTRIES, TRIM_TO),
     };
-    record_file::append(config_dir, &rules, &line(entry), wait, counted)
+    record_file::append(config_dir, &rules, text, wait, counted)
 }
 
 /// The record as it could be read.
@@ -580,8 +758,25 @@ pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
                 seen,
                 ..Report::default()
             };
+            let mut undone: HashMap<String, Undone> = HashMap::new();
             for line in text.lines().rev().filter(|l| !l.trim().is_empty()) {
                 match read_line(line) {
+                    // (a record's lines may stand before or after its own)
+                    Line::Undo(l) => {
+                        let of = undone.entry(l.undoes).or_default();
+                        of.all |= l.all;
+                        for i in l.items {
+                            let was = PathBuf::from(i.path.os());
+                            match i.at {
+                                _ if i.result == OK => of.add(was),
+                                // (read from the newest: the first one stands)
+                                Some(at) => {
+                                    of.at.entry(was).or_insert_with(|| at.os().into());
+                                }
+                                None => {}
+                            }
+                        }
+                    }
                     Line::Entry(e) => {
                         if report.entries.len() < MAX_ENTRIES
                             && parse_stamp(&e.ts).is_some_and(|t| t >= cutoff)
@@ -593,6 +788,9 @@ pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
                     Line::Damaged => report.damaged += 1,
                 }
             }
+            for e in &mut report.entries {
+                e.undone = undone.remove(&e.id).unwrap_or_default();
+            }
             report
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Report::default(),
@@ -603,15 +801,29 @@ pub fn read_report(config_dir: &Path, keep_days: u32, now: i64) -> Report {
     }
 }
 
-/// Take the record `id` out; `false`: it was not there. The files it is about
-/// are not touched. Blocking.
-pub fn remove(config_dir: &Path, id: &str) -> io::Result<bool> {
-    record_file::remove_line(
+/// Add the line of an undo. Blocking.
+pub fn append_undo(config_dir: &Path, line: &UndoLine, keep_days: u32, now: i64) -> io::Result<()> {
+    append_text(
         config_dir,
-        FILE,
-        LOCK,
-        |l| matches!(read_line(String::from_utf8_lossy(l).trim_end()), Line::Entry(e) if e.id == id),
+        &json_line(line),
+        keep_days,
+        now,
+        LOCK_WAIT,
+        &mut Counted::default(),
     )
+}
+
+/// Take the record `id` out, with its undo lines; `false`: it was not there.
+/// The files it is about are not touched. Blocking.
+pub fn remove(config_dir: &Path, id: &str) -> io::Result<bool> {
+    let read = |l: &[u8]| read_line(String::from_utf8_lossy(l).trim_end());
+    let remove = |is: &dyn Fn(Line) -> bool| {
+        record_file::remove_line(config_dir, FILE, LOCK, |l| is(read(l)))
+    };
+    let gone = remove(&|l| matches!(l, Line::Entry(e) if e.id == id))?;
+    // (one a call)
+    while gone && remove(&|l| matches!(l, Line::Undo(u) if u.undoes == id))? {}
+    Ok(gone)
 }
 
 /// Throw away what was in the file at the look `seen`. Blocking.
@@ -684,6 +896,12 @@ impl Writer {
             self.hurry.store(true, Ordering::Relaxed);
         }
         done || self.flush(max / 2)
+    }
+
+    /// What is still to be written, for a test to hold the readers up.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending)
     }
 
     /// [`Self::flush`] for another thread to do.

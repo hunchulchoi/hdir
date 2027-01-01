@@ -573,6 +573,12 @@ struct OverSsh {
 
 #[cfg(unix)]
 impl StreamHandle for OverSsh {
+    fn feed(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let mut stdin = self.stdin.lock().unwrap();
+        let wrote = stdin.as_mut().ok_or("closed")?.write_all(bytes);
+        wrote.map_err(|e| e.to_string())
+    }
     fn kill(&self) {
         self.stdin.lock().unwrap().take();
     }

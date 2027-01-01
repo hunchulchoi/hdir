@@ -25,6 +25,7 @@ fn values() -> Values {
         file: None,
         date: "20270101-000000".into(),
         ask: vec![("v".into(), "1".into())],
+        secrets: Default::default(),
     }
 }
 

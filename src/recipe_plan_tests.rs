@@ -6,6 +6,7 @@ fn values() -> Values {
         file: Some("app 1.jar".into()),
         date: "20270101-093000".into(),
         ask: vec![("version".into(), "1.2".into())],
+        secrets: Default::default(),
     }
 }
 
@@ -412,7 +413,7 @@ mod script {
     const MARK: &str = "@@end-7f3a";
 
     fn start(dir: &Path, command: &str, v: &Values) -> Child {
-        let script = remote_script(command, &v.env(), MARK);
+        let script = remote_script(command, &v.env(), &Secrets::default(), MARK);
         // what sshd gives the login shell
         let sent = crate::platform::os_from_bytes(crate::remote::login_safe(&script));
         Command::new("/bin/sh")
