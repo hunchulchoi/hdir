@@ -47,15 +47,21 @@ fn purge_verified(store: &dyn TrashBackend, wanted: &[TrashEntry]) -> PurgeRepor
             ..Default::default()
         };
     }
+    let tried: Vec<PathBuf> = keep
+        .iter()
+        .map(|e| e.original_path().unwrap_or_else(|| e.name().into()))
+        .collect();
     match store.purge(&keep) {
         Ok(()) => PurgeReport {
             purged: keep.len(),
             skipped,
             error: None,
+            tried,
         },
         Err(e) => PurgeReport {
             skipped,
             error: Some(e),
+            tried,
             ..Default::default()
         },
     }
@@ -808,6 +814,7 @@ impl App {
                 let rec = spec.recursive;
                 let what = perm_what(&format!("chmod {mode:04o}"), &paths);
                 let log = Arc::clone(&self.perm_failed);
+                let noted = Arc::clone(&self.perm_noted);
                 self.spawn_perm(
                     crate::tr!(
                         "권한 변경 중 ({:04o})…",
@@ -817,7 +824,14 @@ impl App {
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::remote_ops::chmod(&sess, mode, rec, &paths, &cancel),
+                            crate::perm_journal::noted_server(
+                                &noted,
+                                crate::journal::Op::Chmod,
+                                &sess.name,
+                                &paths,
+                                rec,
+                                || crate::remote_ops::chmod(&sess, mode, rec, &paths, &cancel),
+                            ),
                             "권한 변경",
                             "chmod",
                             crate::tr!(
@@ -829,7 +843,13 @@ impl App {
                         None => local_perm_end(
                             fail_glue::keep_failed(
                                 &log,
-                                crate::perms::local_chmod(&paths, mode, rec, &cancel)?,
+                                crate::perm_journal::noted(
+                                    &noted,
+                                    crate::journal::Op::Chmod,
+                                    &paths,
+                                    rec,
+                                    || crate::perms::local_chmod(&paths, mode, rec, &cancel),
+                                )?,
                             ),
                             "권한 변경",
                             "chmod",
@@ -853,12 +873,20 @@ impl App {
                 let n = paths.len();
                 let what = perm_what(&format!("chown {arg}"), &paths);
                 let log = Arc::clone(&self.perm_failed);
+                let noted = Arc::clone(&self.perm_noted);
                 self.spawn_perm(
                     crate::tr!("소유자 변경 중 ({arg})…", "Changing owner ({arg})…"),
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::remote_ops::chown(&sess, &arg, rec, &paths, &cancel),
+                            crate::perm_journal::noted_server(
+                                &noted,
+                                crate::journal::Op::Chown,
+                                &sess.name,
+                                &paths,
+                                rec,
+                                || crate::remote_ops::chown(&sess, &arg, rec, &paths, &cancel),
+                            ),
                             "소유자 변경",
                             "chown",
                             crate::tr!(
@@ -869,7 +897,13 @@ impl App {
                         None => local_perm_end(
                             fail_glue::keep_failed(
                                 &log,
-                                crate::perms::local_chown(&paths, &spec, &cancel)?,
+                                crate::perm_journal::noted(
+                                    &noted,
+                                    crate::journal::Op::Chown,
+                                    &paths,
+                                    rec,
+                                    || crate::perms::local_chown(&paths, &spec, &cancel),
+                                )?,
                             ),
                             "소유자 변경",
                             "chown",

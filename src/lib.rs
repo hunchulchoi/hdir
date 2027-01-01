@@ -167,6 +167,7 @@ pub mod palette;
 pub mod panel;
 pub mod panels_layout;
 pub mod pattern;
+pub mod perm_journal;
 pub mod permdel;
 pub mod perms;
 pub mod picture;

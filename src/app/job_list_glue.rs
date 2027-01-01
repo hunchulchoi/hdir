@@ -27,7 +27,7 @@ impl App {
         let new = self.new_copy.as_ref();
         let undo = self.journal_run.as_ref();
         [
-            undo.map(|(row, cancel)| job(row, cancel, Kind::Undo)),
+            undo.map(|(row, wait)| job(row, &wait.watch().cancel, Kind::Undo)),
             pack.map(|j| job(&j.row, &j.cancel, Kind::Archive)),
             perm.map(|j| job(&j.row, &j.cancel, Kind::Perm)),
             sum.map(|j| job(&j.row, &j.cancel, Kind::Checksum)),
@@ -67,8 +67,10 @@ impl App {
         } else if let Some(j) = self.new_copy.as_ref().filter(|j| j.row.id == id) {
             let told = t("새 버전 받기 취소 중…", "Cancelling the download…");
             (&j.reins.cancel, told)
-        } else if let Some((_, cancel)) = self.journal_run.as_ref().filter(|r| r.0.id == id) {
-            (cancel, t("되돌리기 취소 중…", "Cancelling the undo…"))
+        } else if let Some((_, wait)) = self.journal_run.as_ref().filter(|r| r.0.id == id) {
+            wait.watch().cancel();
+            self.status = Some(t("되돌리기 취소 중…", "Cancelling the undo…").into());
+            return true;
         } else {
             return false;
         };

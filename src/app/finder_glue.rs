@@ -55,9 +55,20 @@ impl FinderWait {
         self.tick(now)
     }
 
+    pub(super) fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
     pub(super) fn is_slow(&self) -> bool {
         self.slow && !self.watch.cancelled()
     }
+}
+
+fn waiting_note() -> &'static str {
+    crate::i18n::t(
+        "Finder의 답을 기다리는 중 · Finder가 띄운 창(암호·오류)이 가려져 있을 수 있음",
+        "Waiting for the Finder · a box of its own (password, error) may be hidden behind this window",
+    )
 }
 
 /// How a move ended.
@@ -88,7 +99,26 @@ impl App {
         let now = (self.mono)();
         let run = self.finder.as_mut().is_some_and(|r| r.wait.tick(now));
         let job = self.job.as_mut();
-        job.is_some_and(|j| j.finder.tick_stoppable(now, j.cancelling)) || run
+        let job = job.is_some_and(|j| j.finder.tick_stoppable(now, j.cancelling));
+        let undo = self.tick_undo_wait(now);
+        job || run || undo
+    }
+
+    /// The same of the undo of a record. It has no window: the status line
+    /// tells of the wait, and when it is over.
+    fn tick_undo_wait(&mut self, now: Instant) -> bool {
+        let Some((_, wait)) = self.journal_run.as_mut() else {
+            return false;
+        };
+        if !wait.tick(now) || wait.watch.cancelled() {
+            return false;
+        }
+        let note = match wait.slow {
+            true => waiting_note(),
+            false => journal_undo_glue::undoing(),
+        };
+        self.status = Some(note.into());
+        true
     }
 
     /// The run of job `id`, once its cancel is offered.
@@ -116,11 +146,7 @@ impl App {
         if wait.offered && wait.watch.cancelled() {
             face.cancelling = true;
         } else if wait.slow {
-            let note = crate::i18n::t(
-                "Finder의 답을 기다리는 중 · Finder가 띄운 창(암호·오류)이 가려져 있을 수 있음",
-                "Waiting for the Finder · a box of its own (password, error) may be hidden behind this window",
-            );
-            face.note = Some(note.to_string());
+            face.note = Some(waiting_note().to_string());
         }
     }
 
@@ -154,6 +180,9 @@ impl App {
     pub(super) fn cut_finder(&self) {
         if let Some(run) = &self.finder {
             run.wait.watch.cut();
+        }
+        if let Some((_, undo)) = &self.journal_run {
+            undo.watch.cut();
         }
     }
 

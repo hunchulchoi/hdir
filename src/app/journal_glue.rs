@@ -11,7 +11,14 @@
 //!   the `…_unheard` functions, every item as `partial`;
 //! - trash, rename, batch rename, new folder, new file and the delete on a
 //!   server: their arms of `tick_task`;
-//! - delete with sudo: `sudo_delete_ran`.
+//! - delete with sudo: `sudo_delete_ran`;
+//! - chmod, chown and the execute toggle: [`App::journal_perm`], with what
+//!   the worker noted ([`crate::perm_journal`]);
+//! - restore and purge in the trash view: their arms of `tick_task`.
+//!
+//! **Known limit:** not recorded are what the shell, outside programs and
+//! plugins do, packing and unpacking, making links, and the permission key of
+//! the `.env` window.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -76,6 +83,28 @@ pub(super) fn look_before_trash(into: &Trashed, paths: &[PathBuf]) {
             into.insert(path.clone(), item);
         }
     }
+}
+
+/// How long the folders that were restored may be counted, all together: one
+/// that was not is left as it is by an undo.
+const COUNT_LIMIT: Duration = Duration::from_secs(3);
+
+/// What is at the `restored` paths, for the journal, in their order: looked at
+/// by the worker that has just put them back, before anyone works in them.
+/// Blocking.
+pub(super) fn look_at_restored(restored: &[PathBuf]) -> Vec<Item> {
+    let end = Instant::now() + COUNT_LIMIT;
+    look_at_restored_until(restored, &|| Instant::now() >= end)
+}
+
+pub(super) fn look_at_restored_until(restored: &[PathBuf], stop: &dyn Fn() -> bool) -> Vec<Item> {
+    let look = |path: &PathBuf| {
+        let mut item = Item::default();
+        journal::count_at(&mut item, path, stop);
+        item
+    };
+    let named = restored.iter().take(journal::MAX_ITEMS);
+    named.map(look).collect()
 }
 
 fn name_of(path: &Path) -> &std::ffi::OsStr {
@@ -407,18 +436,8 @@ impl App {
             named.iter().map(|&i| {
                 let (path, to) = &plan.items[i];
                 let failed = (!is_done(i)).then(|| reasons.of(i, path));
-                let arrived = failed.is_none() || partly.contains(path);
-                // (a move's is taken from the marks; a folder that was there
-                // is not what was copied)
-                let look = match to {
-                    Some(to)
-                        if local && plan.op == Op::Copy && arrived && !merged.contains(path) =>
-                    {
-                        Look::At(to.join(name_of(path)))
-                    }
-                    _ => Look::No,
-                };
-                (path.as_path(), to.as_deref(), failed, look)
+                // (what arrived is known by the marks, taken as it landed)
+                (path.as_path(), to.as_deref(), failed, Look::No)
             }),
         );
         draft.entry.items_truncated = more;
@@ -431,10 +450,14 @@ impl App {
             let did = item.did();
             item.merged = did && merged.contains(path);
             item.overwritten = did && replaced.contains(path);
-            if local && plan.op == Op::Move && !item.merged {
-                let mark = went
-                    .get(path.as_path())
-                    .and_then(|to| report.marks.seen(to));
+            // (a folder that was there is not what was copied)
+            if local && !item.merged {
+                let at = match (plan.op, &plan.items[i].1) {
+                    (Op::Move, _) => went.get(path.as_path()).map(|to| to.to_path_buf()),
+                    (Op::Copy, Some(to)) if did => Some(to.join(name_of(path))),
+                    _ => None,
+                };
+                let mark = at.and_then(|at| report.marks.seen(&at));
                 if let Some(seen) = mark {
                     (item.dev, item.ino) = (Some(seen.id.0), Some(seen.id.1));
                     item.size = (!seen.dir).then_some(seen.len);
@@ -447,9 +470,13 @@ impl App {
         if let [item] = draft.entry.items.as_mut_slice()
             && plan.op == Op::Copy
             && item.ok()
+            // (a file has none)
+            && item.size.is_none()
             && !item.merged
             && report.outcome == OpOutcome::Done
             && local
+            // a download counts the items it was given, not their files
+            && plan.src_host.is_none()
         {
             (item.files, item.bytes) = (Some(copied.0), Some(copied.1));
         }
@@ -764,6 +791,65 @@ impl App {
         draft.entry.undo_id = id.clone();
         self.journal_send(draft);
         id
+    }
+
+    /// Record the permission or owner change that ended, or that is not
+    /// waited for.
+    pub(super) fn journal_perm(&mut self) {
+        let noted = self.perm_noted.lock().ok().and_then(|mut n| n.take());
+        if let Some(draft) = noted {
+            self.journal_record(draft);
+        }
+    }
+
+    /// The trash view put items back; `seen`: [`look_at_restored`].
+    pub(super) fn journal_restored(&mut self, result: &RestoreResult, seen: &[Item]) {
+        let back = result.restored.iter().map(|p| (p, None));
+        let taken = trash::collision_msg();
+        let stayed = result.collisions.iter().map(|p| (p, Some(taken)));
+        let all: Vec<_> = back.chain(stayed).collect();
+        let (named, more) = journal::named(all.len(), |i| all[i].1.is_none());
+        let mut draft = record_of(
+            Op::Restore,
+            None,
+            None,
+            named.iter().map(|&i| {
+                let (path, failed) = all[i];
+                (path.as_path(), None, failed.map(str::to_string), Look::No)
+            }),
+        );
+        draft.entry.items_truncated = more;
+        // (what is back stands first, in the order of `seen`)
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
+            if let Some(seen) = seen.get(i) {
+                (item.size, item.mtime) = (seen.size, seen.mtime);
+                (item.dev, item.ino) = (seen.dev, seen.ino);
+                (item.files, item.bytes) = (seen.files, seen.bytes);
+            }
+        }
+        self.journal_record(draft);
+    }
+
+    /// The trash view deleted for good, or may have.
+    pub(super) fn journal_purged(&mut self, report: &PurgeReport) {
+        let (named, more) = journal::named(report.tried.len(), |_| true);
+        let mut draft = record_of(
+            Op::Purge,
+            None,
+            None,
+            named.iter().map(|&i| {
+                let path = report.tried[i].as_path();
+                (path, None, report.error.clone(), Look::No)
+            }),
+        );
+        draft.entry.items_truncated = more;
+        // (how far it came is not known)
+        if report.error.is_some() {
+            for item in &mut draft.entry.items {
+                item.result = journal::PARTIAL.to_string();
+            }
+        }
+        self.journal_record(draft);
     }
 
     // ---- the window ----

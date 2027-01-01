@@ -750,3 +750,52 @@ fn journal_view_a_recipe_in_a_narrow_window_keeps_its_name() {
         "{narrow}"
     );
 }
+
+#[test]
+fn journal_view_the_new_records_say_what_and_whether_they_go_back() {
+    let mut chmod = known(record(
+        1,
+        "2026-12-31T11:00:00+09:00",
+        Op::Chmod,
+        &[("a b", true)],
+    ));
+    (chmod.items[0].mode_was, chmod.items[0].mode_now) = (Some(0o644), Some(0o600));
+    let mut below = known(record(
+        2,
+        "2026-12-31T12:00:00+09:00",
+        Op::Chown,
+        &[("dir", true)],
+    ));
+    (below.items[0].owner_was, below.items[0].owner_now) = (Some((1, 2)), Some((3, 4)));
+    below.items[0].recursive = true;
+    let restore = known(record(
+        3,
+        "2026-12-31T13:00:00+09:00",
+        Op::Restore,
+        &[("r", true)],
+    ));
+    let mut restore = restore;
+    restore.items[0].size = Some(1); // a file: a folder would need counts
+    let purge = record(4, "2026-12-31T14:00:00+09:00", Op::Purge, &[("p", true)]);
+    assert_eq!(item_line(&chmod, &chmod.items[0]), "됨    a b  0644 → 0600");
+    assert_eq!(
+        item_line(&below, &below.items[0]),
+        "됨    dir  1:2 → 3:4  하위 폴더까지"
+    );
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![purge, restore, below, chmod],
+        ..Report::default()
+    });
+    let screen = draw(&mut p, 100, 16);
+    for (time, op, word) in [
+        ("14:00", "휴지통에서 삭제", "[영구 삭제 · 되돌릴 수 없음]"),
+        ("13:00", "복원", "[되돌리기 가능]"),
+        ("12:00", "소유자 변경", "[되돌릴 수 없음]"),
+        ("11:00", "권한 변경", "[되돌리기 가능]"),
+    ] {
+        let line = line(&screen, time);
+        assert!(line.contains(op) && line.contains(word), "{screen:#?}");
+    }
+}

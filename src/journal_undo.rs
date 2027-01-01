@@ -4,7 +4,14 @@
 //! and what cannot be told for sure is left alone and said. A record may be
 //! days old, so [`plan`] looks at every item, and [`run`] looks again right
 //! before it acts. What is moved, renamed and restored goes through
-//! [`UndoStack::apply_with_store`]; a new folder or file goes to the trash.
+//! [`UndoStack::apply_with_store`]; a new folder or file goes to the trash,
+//! and so does a copy. A change of permissions or of the owner puts the old
+//! value back, only while the item still has the new one.
+//!
+//! **A copy** is only ever sent to the trash, never deleted for good. A
+//! copied folder is counted again, as its own time says nothing of what was
+//! added deep inside. **Known limit:** a file in it that was changed and
+//! kept its size is not seen; it is in the trash, not gone.
 //!
 //! **Known limit:** the undo line is written once, when a run ends. If hdir is
 //! killed while one runs, no line is written: the record still says it can be
@@ -13,21 +20,28 @@
 //! **Known limit:** the checks and the step that acts are apart, by path, as
 //! with Ctrl+Z: what another program puts there in between is not seen.
 //!
+//! **Known limit (macOS):** copies go to the Finder up to
+//! [`TrashBackend::batch`] at a time, looked at once before. While its box (a
+//! password) waits, the rest of them wait with it, and what changes then is
+//! not seen; they go to the trash, not for good. A Finder that was cut off may
+//! still move some: those are recorded as not undone.
+//!
 //! A folder that was removed is made again with the default permissions, not
 //! those it had.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::trash::TrashItem;
 
 use crate::i18n::t;
 use crate::journal::{Back, Entry, Item, Op, PARTIAL, Place, Stored, UndoItem};
 use crate::mark::Marks;
+use crate::perms::PutBack;
 use crate::rename::Group;
-use crate::trash::{TrashBackend, TrashedItem};
+use crate::trash::{TrashBackend, TrashedItem, Watch};
 use crate::undo::{UndoApplied, UndoOp, UndoStack};
 
 /// What is at a path (no link followed).
@@ -40,10 +54,16 @@ pub struct Found {
     pub file: bool,
     pub len: u64,
     pub mtime: Option<i64>,
+    /// Permission bits (Unix).
+    pub mode: u32,
+    /// User and group (Unix).
+    pub owner: (u32, u32),
     /// A folder with nothing in it, or a file with no byte.
     pub empty: bool,
     /// A symlink or a junction.
     pub link: bool,
+    /// Status change time (Unix).
+    pub ctime: Option<i64>,
 }
 
 pub trait Disk {
@@ -52,6 +72,23 @@ pub trait Disk {
     /// What a folder on the way is: `Some(true)` a link, `None` not there.
     fn folder(&self, path: &Path) -> io::Result<Option<bool>> {
         Ok(self.look(path)?.map(|f| f.link))
+    }
+
+    /// Files and bytes a folder holds, as a copy counts them. Blocking.
+    /// `stop` ends it with [`io::ErrorKind::Interrupted`].
+    fn count(&self, _path: &Path, _stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Is what is at `path`, found as `found`, a folder with nothing in it or
+    /// a file with no byte?
+    fn empty(&self, _path: &Path, found: &Found) -> io::Result<bool> {
+        Ok(found.empty)
+    }
+
+    /// May whoever runs hdir give an item of the user `now` back to `was`?
+    fn may_give(&self, _was: u32, _now: u32) -> bool {
+        true
     }
 }
 
@@ -66,10 +103,11 @@ pub enum Bin<'a> {
 /// Why a record as a whole cannot be undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cannot {
-    Copy,
     Permanent,
     Server,
     Recipe,
+    /// Below folders the values before are not kept.
+    Recursive,
     AlreadyUndone,
     Nothing,
 }
@@ -91,6 +129,21 @@ pub enum Why {
     UseFinder,
     ChangedSince,
     LinkParent,
+    /// A copy replaced a file: trashing the copy would not bring it back.
+    Overwritten,
+    /// A download recorded without [`Entry::knows_replaced`].
+    ReplaceUnknown,
+    /// The source of a copy went after the preview, which did not say so.
+    SourceGone,
+    /// The set-id bits of an item that changed since.
+    SetId,
+    /// A copied folder that holds another number of files or bytes, or was
+    /// never counted.
+    MaybeChanged,
+    SameAsSource,
+    NoTrash,
+    Recursive,
+    NeedsRoot,
     Unreadable(String),
 }
 
@@ -110,10 +163,16 @@ pub struct Row {
     pub size: Option<u64>,
     /// Folders that have to be made again, the outermost first.
     pub make: Vec<PathBuf>,
+    /// A copy whose source is not at its place any more: it may be the last.
+    pub source_gone: bool,
+    /// Of permissions or an owner: what it is now and would be again.
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
+    /// The folders counted, to spare the run a second walk.
+    pub counted: Counts,
     pub rows: Vec<Row>,
     /// Items the record only counted.
     pub unnamed: usize,
@@ -123,6 +182,25 @@ impl Plan {
     pub fn go(&self) -> impl Iterator<Item = &Row> {
         self.rows.iter().filter(|r| r.skip.is_none())
     }
+
+    /// What the one who answers the preview has been told.
+    pub fn told(&self) -> Told {
+        Told {
+            counts: self.counted.clone(),
+            gone: (self.go().filter(|r| r.source_gone))
+                .map(|r| r.index)
+                .collect(),
+        }
+    }
+}
+
+/// What a preview found and said, for the run that follows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The folders it counted.
+    pub counts: Counts,
+    /// The items whose source is gone.
+    pub gone: HashSet<usize>,
 }
 
 /// The word a record has in the list.
@@ -140,10 +218,13 @@ pub enum State {
 impl Cannot {
     pub fn text(self) -> &'static str {
         match self {
-            Cannot::Copy => t("복사는 아직 되돌릴 수 없음", "A copy cannot be undone yet"),
             Cannot::Permanent => t(
                 "영구 삭제는 되돌릴 수 없음",
                 "A permanent delete cannot be undone",
+            ),
+            Cannot::Recursive => t(
+                "되돌릴 수 없음: 하위 항목의 이전 값을 모름",
+                "cannot undo: the previous values below are not known",
             ),
             Cannot::Recipe => t(
                 "배포 레시피 실행은 되돌릴 수 없음",
@@ -194,6 +275,30 @@ impl Why {
             ),
             Why::ChangedSince => t("바뀜", "changed since"),
             Why::LinkParent => t("원래 폴더가 링크로 바뀜", "its folder is now a link"),
+            Why::Overwritten => t("덮어쓴 파일은 되돌릴 수 없음", "it replaced a file"),
+            Why::ReplaceUnknown => t(
+                "덮어썼는지 알 수 없는 예전 기록",
+                "an older record: it may have replaced a file",
+            ),
+            Why::SourceGone => t("원본이 이제 없음", "the original is gone"),
+            Why::SetId => t(
+                "그 뒤에 바뀌어 setuid·setgid는 되돌리지 않음",
+                "changed since: setuid/setgid bits are not given back",
+            ),
+            Why::MaybeChanged => t(
+                "그 뒤에 바뀌었을 수 있음",
+                "may have changed after the operation",
+            ),
+            Why::SameAsSource => t("원본 자체임", "it is the source itself"),
+            Why::NoTrash => t("휴지통이 없는 곳", "no trash there"),
+            Why::Recursive => t(
+                "되돌릴 수 없음: 하위 항목의 이전 값을 모름",
+                "cannot undo: the previous values below are not known",
+            ),
+            Why::NeedsRoot => t(
+                "관리자 권한(sudo)이 있어야 소유자를 되돌림",
+                "only an administrator (sudo) can give it back",
+            ),
             Why::Unreadable(e) => return crate::compare_view::sanitize(e),
         }
         .to_string()
@@ -213,6 +318,39 @@ impl State {
     }
 }
 
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::mode(meta) & 0o7777
+}
+
+#[cfg(unix)]
+fn ctime_of(meta: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = meta.ctime().checked_mul(1_000_000_000)?;
+    secs.checked_add(meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn ctime_of(_: &std::fs::Metadata) -> Option<i64> {
+    None
+}
+
+#[cfg(unix)]
+fn owner_of(meta: &std::fs::Metadata) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid(), meta.gid())
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &std::fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(not(unix))]
+fn owner_of(_: &std::fs::Metadata) -> (u32, u32) {
+    (0, 0)
+}
+
 /// The filesystem.
 pub struct RealDisk;
 
@@ -226,6 +364,32 @@ impl Disk for RealDisk {
         }
     }
 
+    fn may_give(&self, was: u32, now: u32) -> bool {
+        #[cfg(unix)]
+        // SAFETY: no arguments, cannot fail
+        return was == now || unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        {
+            let _ = (was, now);
+            true
+        }
+    }
+
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        let all = [path.to_path_buf()];
+        let held = crate::fs_ops::measure_cancellable(&all, stop)?;
+        held.map(|t| (t.files, t.bytes))
+            .ok_or_else(|| io::ErrorKind::Interrupted.into())
+    }
+
+    fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
+        // (a junction, too: nothing behind a link is listed)
+        if found.dir && !found.link {
+            return Ok(std::fs::read_dir(path)?.next().is_none());
+        }
+        Ok(found.empty)
+    }
+
     fn look(&self, path: &Path) -> io::Result<Option<Found>> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
@@ -234,11 +398,8 @@ impl Disk for RealDisk {
         };
         // (a junction, too, and nothing behind a link is listed)
         let link = meta.file_type().is_symlink();
-        let empty = if meta.is_dir() && !link {
-            std::fs::read_dir(path)?.next().is_none()
-        } else {
-            meta.is_file() && meta.len() == 0
-        };
+        // (a folder is not listed here: it may not allow it)
+        let empty = meta.is_file() && meta.len() == 0;
         Ok(Some(Found {
             id: crate::permdel::file_id(path, false)
                 .ok()
@@ -247,8 +408,11 @@ impl Disk for RealDisk {
             file: meta.is_file(),
             len: meta.len(),
             mtime: meta.modified().ok().and_then(crate::journal::nanos),
+            mode: mode_of(&meta),
+            owner: owner_of(&meta),
             empty,
             link,
+            ctime: ctime_of(&meta),
         }))
     }
 }
@@ -363,92 +527,125 @@ fn stuck_of(rows: &[&Row], moved: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBu
     rows.iter().filter_map(left).collect()
 }
 
-/// Undo the items `go` of `entry`, the ones the preview showed. Each is looked
-/// at again right before. `cancel` stops it between two items. Blocking.
+/// Undo the items `go` of `entry`, the ones the preview showed, which said
+/// what is in `told`. Each is looked at again right before. A cancel of
+/// `watch` stops it between two items. Blocking.
 pub fn run(
     entry: &Entry,
     go: &HashSet<usize>,
     store: &dyn TrashBackend,
-    cancel: &AtomicBool,
+    watch: &Watch,
+    told: Told,
 ) -> Ran {
-    run_with(entry, go, store, cancel, &RealDisk)
+    run_counted(entry, go, store, watch, told, &RealDisk)
 }
 
-/// [`run`] on a disk that a test gives.
-pub fn run_with(
+/// What folders held at a count, and what they looked like then.
+pub type Counts = HashMap<PathBuf, (Stamp, (u64, u64))>;
+
+/// Which item, and when it was modified.
+pub type Stamp = (Option<(u64, u64)>, Option<i64>);
+
+/// [`run`] on a disk that a test gives. A folder that is still the same as
+/// the preview counted it, modified at the same time, is not walked again.
+pub fn run_counted(
     entry: &Entry,
     go: &HashSet<usize>,
     store: &dyn TrashBackend,
-    cancel: &AtomicBool,
+    watch: &Watch,
+    told: Told,
     disk: &dyn Disk,
 ) -> Ran {
-    let mut ran = Ran::default();
-    let plan = plan_now(entry, &[], disk, store, Some(go));
-    let mut rows = Vec::new();
-    for row in plan.rows.iter().filter(|r| go.contains(&r.index)) {
-        match &row.skip {
-            None => rows.push(row),
-            Some(why) => ran.skip(row, changed(why)),
-        }
-    }
-    let spelled: Vec<PathBuf> = match entry.op {
-        Op::Trash => Vec::new(),
-        _ => rows
-            .iter()
-            .map(|r| crate::platform::spelled_out(&r.now))
-            .collect(),
+    let stop = || watch.cancelled();
+    let undo = Undo {
+        entry,
+        store,
+        watch,
+        disk: &Kept::new(disk, told.counts, &stop),
+        gone: told.gone,
     };
-    let stopped = || cancel.load(Ordering::Relaxed);
-    match entry.op {
-        Op::Move | Op::Mkdir | Op::NewFile => {
-            for (n, row) in rows.iter().enumerate() {
-                if stopped() {
+    undo.run(go)
+}
+
+/// An undo that runs.
+struct Undo<'a> {
+    entry: &'a Entry,
+    store: &'a dyn TrashBackend,
+    watch: &'a Watch,
+    disk: &'a dyn Disk,
+    /// See [`Told::gone`].
+    gone: HashSet<usize>,
+}
+
+impl Undo<'_> {
+    /// Look at the items `of` now: those that may go, as rows. The others are
+    /// noted in `ran`.
+    fn look(&self, of: &HashSet<usize>, ran: &mut Ran) -> Vec<Row> {
+        let plan = plan_now(self.entry, &[], self.disk, self.store, Some(of));
+        let mut rows = Vec::new();
+        for row in plan.rows.into_iter().filter(|r| of.contains(&r.index)) {
+            let why = match &row.skip {
+                None if row.source_gone && !self.gone.contains(&row.index) => Why::SourceGone,
+                None => {
+                    rows.push(row);
+                    continue;
+                }
+                // (a count that was stopped says nothing of the item)
+                Some(_) if self.watch.cancelled() => {
                     ran.cancelled += 1;
                     continue;
                 }
-                let only = HashSet::from([row.index]);
-                let again = plan_now(entry, &[], disk, store, Some(&only));
-                let why = again.rows.iter().find(|r| r.index == row.index);
-                if let Some(why) = why.and_then(|r| r.skip.as_ref()) {
-                    ran.skip(row, changed(why));
-                    continue;
+                Some(why) => why.clone(),
+            };
+            ran.skip(&row, changed(&why));
+        }
+        rows
+    }
+
+    /// [`Self::look`] right before `rows` go.
+    fn still(&self, rows: &[&Row], ran: &mut Ran) -> Vec<Row> {
+        if self.watch.cancelled() {
+            ran.cancelled += rows.len();
+            return Vec::new();
+        }
+        let rows = self.look(&rows.iter().map(|r| r.index).collect(), ran);
+        if self.watch.cancelled() {
+            ran.cancelled += rows.len();
+            return Vec::new();
+        }
+        rows
+    }
+
+    fn run(&self, go: &HashSet<usize>) -> Ran {
+        let (entry, store) = (self.entry, self.store);
+        let mut ran = Ran::default();
+        let found = self.look(go, &mut ran);
+        let mut rows: Vec<&Row> = found.iter().collect();
+        let stopped = || self.watch.cancelled();
+        match entry.op {
+            Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile => self.to_trash(&rows, &mut ran),
+            Op::Move | Op::Chmod | Op::Chown => {
+                // (what was changed last first: a folder that is closed again
+                // would keep from what is in it)
+                if entry.op != Op::Move {
+                    rows.reverse();
                 }
-                let done = if entry.op == Op::Move {
-                    let op = UndoOp::Move {
-                        pairs: vec![(row.was.clone(), row.now.clone())],
-                        removed_dirs: Vec::new(),
-                        marks: noted(&[row]),
-                    };
-                    let applied = UndoStack::apply_with_store(op, store);
-                    let back = applied.back.iter().any(|(from, _)| *from == row.now);
-                    match ran.take(applied) {
-                        Err(e) if !back => Err(e),
-                        // (copied back, the old place not clean)
-                        said => {
-                            ran.errors.extend(said.err());
-                            Ok(())
-                        }
+                for row in rows {
+                    let spelled = crate::platform::spelled_out(&row.now);
+                    for row in self.still(&[row], &mut ran) {
+                        self.one(&row, spelled.clone(), &mut ran);
                     }
-                } else {
-                    let mut results = store.delete(std::slice::from_ref(&row.now));
-                    results.pop().map_or(Ok(()), |(_, r)| r)
-                };
-                match done {
-                    Ok(()) => {
-                        ran.done.push(row.was.clone());
-                        ran.gone.push(spelled[n].clone());
-                    }
-                    Err(e) => ran.skip(row, e),
                 }
             }
-        }
-        Op::Rename | Op::BatchRename => {
-            undo_names(entry, &rows, &spelled, store, &mut ran, stopped())
-        }
-        Op::Trash => {
-            if stopped() {
-                ran.cancelled += rows.len();
-            } else if !rows.is_empty() {
+            Op::Rename | Op::BatchRename => {
+                let spelled: Vec<PathBuf> = (rows.iter())
+                    .map(|r| crate::platform::spelled_out(&r.now))
+                    .collect();
+                undo_names(entry, &rows, &spelled, store, &mut ran, stopped())
+            }
+            Op::Trash if stopped() => ran.cancelled += rows.len(),
+            Op::Trash if rows.is_empty() => {}
+            Op::Trash => {
                 let items = rows
                     .iter()
                     .filter_map(|row| {
@@ -470,10 +667,103 @@ pub fn run_with(
                     }
                 }
             }
+            Op::Delete | Op::Recipe | Op::Purge => {}
         }
-        Op::Copy | Op::Delete | Op::Recipe => {}
+        ran
     }
-    ran
+
+    /// Move `row` back, or give it its old permissions or owner.
+    fn one(&self, row: &Row, spelled: PathBuf, ran: &mut Ran) {
+        let entry = self.entry;
+        if entry.op != Op::Move {
+            // (it takes nothing away)
+            match put_back(entry.op, &entry.items[row.index], &row.now) {
+                Ok(()) => ran.done.push(row.was.clone()),
+                Err(e) => ran.skip(row, e),
+            }
+            return;
+        }
+        let op = UndoOp::Move {
+            pairs: vec![(row.was.clone(), row.now.clone())],
+            removed_dirs: Vec::new(),
+            marks: noted(&[row]),
+        };
+        let applied = UndoStack::apply_with_store(op, self.store);
+        let back = applied.back.iter().any(|(from, _)| *from == row.now);
+        match ran.take(applied) {
+            Err(e) if !back => ran.skip(row, e),
+            // (copied back, the old place not clean)
+            said => {
+                ran.errors.extend(said.err());
+                ran.done.push(row.was.clone());
+                ran.gone.push(spelled);
+            }
+        }
+    }
+
+    /// Send `rows` to the trash, never past it: where there is none, they
+    /// stay. As many at a time as [`TrashBackend::batch`] says, each looked at
+    /// right before its batch.
+    fn to_trash(&self, rows: &[&Row], ran: &mut Ran) {
+        // one for all: sent one after the other, they must not push each
+        // other out of a bin that takes only so much
+        let mut load = crate::recycle::Load::default();
+        for batch in rows.chunks(self.store.batch().max(1)) {
+            let rows = self.still(batch, ran);
+            if rows.is_empty() {
+                continue;
+            }
+            let spelled: Vec<PathBuf> = (rows.iter())
+                .map(|r| crate::platform::spelled_out(&r.now))
+                .collect();
+            let paths: Vec<PathBuf> = rows.iter().map(|r| r.now.clone()).collect();
+            let results = self.store.delete_watched(&paths, &mut load, self.watch);
+            let mut ends: HashMap<PathBuf, Result<(), String>> = results.into_iter().collect();
+            for (row, spelled) in rows.iter().zip(spelled) {
+                match ends.remove(&row.now) {
+                    Some(Ok(())) => {
+                        ran.done.push(row.was.clone());
+                        ran.gone.push(spelled);
+                    }
+                    Some(Err(e)) if crate::recycle::is_no_trash(&e) => {
+                        ran.skip(row, Why::NoTrash.text());
+                    }
+                    Some(Err(e))
+                        if self.watch.cancelled() && e == crate::trash::finder_cancelled_msg() =>
+                    {
+                        ran.cancelled += 1;
+                    }
+                    Some(Err(e)) => ran.skip(row, e),
+                    None => ran.skip(
+                        row,
+                        t("휴지통 이동 결과 없음", "No result from moving to trash").into(),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn put_back(op: Op, item: &Item, path: &Path) -> Result<(), String> {
+    let id = item.dev.zip(item.ino);
+    let back = match op {
+        Op::Chown => item
+            .owner_now
+            .zip(item.owner_was)
+            .map(|(now, was)| PutBack::Owner { now, was }),
+        _ => item
+            .mode_now
+            .zip(item.mode_was)
+            .map(|(now, was)| PutBack::Mode {
+                now,
+                was,
+                times: item.mtime.zip(item.ctime),
+            }),
+    };
+    let (Some(id), Some(back)) = (id, back) else {
+        return Err(Why::NoIdentity.text());
+    };
+    crate::perms::put_back(path, id, back)
 }
 
 /// Names go back in one step, so that swaps and chains come out right.
@@ -552,24 +842,38 @@ fn undo_names(
 pub fn cannot(entry: &Entry) -> Option<Cannot> {
     let remote = |p: &Option<Place>| p.as_ref().is_some_and(|p| p.kind != "local");
     match entry.op {
-        Op::Copy => Some(Cannot::Copy),
+        // (a download's copy is here, an upload's on the server)
+        Op::Copy if remote(&entry.dst) => Some(Cannot::Server),
         Op::Delete => Some(Cannot::Permanent),
         // (a recipe that copies has records of its own for what it copied)
         Op::Recipe => Some(Cannot::Recipe),
-        _ if remote(&entry.src) || remote(&entry.dst) => Some(Cannot::Server),
+        op if op != Op::Copy && (remote(&entry.src) || remote(&entry.dst)) => Some(Cannot::Server),
+        Op::Purge => Some(Cannot::Permanent),
         _ if entry.back() == Back::Yes => Some(Cannot::AlreadyUndone),
         _ if !entry.wrote() => Some(Cannot::Nothing),
+        Op::Chmod | Op::Chown if entry.items.iter().all(|i| !i.did() || i.recursive) => {
+            Some(Cannot::Recursive)
+        }
         _ => None,
     }
 }
 
 /// Could this item be undone, as far as the record itself tells?
 fn told_enough(entry: &Entry, item: &Item, trash_view: bool) -> bool {
+    let same = item.dev.is_some() && item.ino.is_some();
     let known = match entry.op {
+        Op::Chmod => same && item.mode_was.is_some() && item.mode_now.is_some(),
+        Op::Chown => same && item.owner_was.is_some() && item.owner_now.is_some(),
         Op::Trash => trash_view && item.trash_id.is_some() && item.trashed_at.is_some(),
         _ => item.dev.is_some() && item.ino.is_some() && item.mtime.is_some(),
     };
-    item.ok() && !item.merged && known
+    let replaced = entry.op == Op::Copy && item.overwritten;
+    // (a folder without counts is left as it is)
+    let uncounted = matches!(entry.op, Op::Copy | Op::Restore)
+        && item.size.is_none()
+        && (item.files.is_none() || item.bytes.is_none());
+    let replaced = replaced || replace_unknown(entry);
+    item.ok() && !item.merged && !replaced && !item.recursive && !uncounted && known
 }
 
 #[cfg(test)]
@@ -635,7 +939,8 @@ fn check_there(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), W
     if !kind {
         return Err(Why::OtherFile);
     }
-    if matches!(op, Op::Mkdir | Op::NewFile) && !found.empty {
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    if matches!(op, Op::Mkdir | Op::NewFile) && !disk.empty(now, &found).map_err(unread)? {
         return Err(Why::NotEmpty);
     }
     let size = match item.size {
@@ -645,6 +950,45 @@ fn check_there(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), W
     };
     if size || found.mtime != Some(mtime) {
         return Err(Why::Changed);
+    }
+    Ok(())
+}
+
+/// Is it still the item that was changed, with the value the change left?
+/// Its content may be another by now.
+fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Why> {
+    let (Some(dev), Some(ino)) = (item.dev, item.ino) else {
+        return Err(Why::NoIdentity);
+    };
+    let found = disk
+        .look(now)
+        .map_err(|e| Why::Unreadable(e.to_string()))?
+        .ok_or(Why::Gone)?;
+    if found.id != Some((dev, ino)) {
+        return Err(Why::OtherFile);
+    }
+    if op == Op::Chown {
+        let (Some(was), Some(left)) = (item.owner_was, item.owner_now) else {
+            return Err(Why::Partial);
+        };
+        if found.owner != left {
+            return Err(Why::Changed);
+        }
+        if !disk.may_give(was.0, left.0) {
+            return Err(Why::NeedsRoot);
+        }
+    } else {
+        let (Some(_), Some(left)) = (item.mode_was, item.mode_now) else {
+            return Err(Why::Partial);
+        };
+        if found.link || found.mode != left {
+            return Err(Why::Changed);
+        }
+        // (they run a file as another: only on what has not been touched)
+        let untouched = (found.mtime, found.ctime) == (item.mtime, item.ctime);
+        if item.mode_was.is_some_and(|was| was & 0o6000 != 0) && !untouched {
+            return Err(Why::SetId);
+        }
     }
     Ok(())
 }
@@ -669,6 +1013,133 @@ fn check_trashed(item: &Item, was: &Path, disk: &dyn Disk, bin: &Bin) -> Result<
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(Why::Taken),
         Err(e) => Err(Why::Unreadable(e.to_string())),
+    }
+}
+
+/// What trashing a copy needs on top of [`check_there`]: it is not the
+/// source, it is not reached through a link, and a folder holds what the copy
+/// counted. `true`: nothing is at the source's place any more.
+fn check_copy(
+    entry: &Entry,
+    item: &Item,
+    now: &Path,
+    was: &Path,
+    disk: &dyn Disk,
+) -> Result<bool, Why> {
+    let look = |p: &Path| disk.look(p).map_err(|e| Why::Unreadable(e.to_string()));
+    let found = look(now)?.ok_or(Why::Gone)?;
+    let mut gone = false;
+    // (of a download, the source is a path of the server)
+    if entry.src.as_ref().is_some_and(|p| p.kind == "local") {
+        let source = look(was)?;
+        gone = source.is_none();
+        if now == was || source.is_some_and(|s| s.id.is_some() && s.id == found.id) {
+            return Err(Why::SameAsSource);
+        }
+    }
+    parents(now, disk)?;
+    check_counted(item, now, &found, disk)?;
+    Ok(gone)
+}
+
+/// What undoing a change of permissions or of the owner does to `item`, which
+/// still has what the change left. Blocking (the names of users).
+fn value_back(op: Op, item: &Item) -> Option<String> {
+    if op == Op::Chown {
+        let shown =
+            |(user, group): (u32, u32)| format!("{}:{group}", crate::panel::owner_for(user));
+        return Some(format!(
+            "{} → {}",
+            shown(item.owner_now?),
+            shown(item.owner_was?)
+        ));
+    }
+    Some(format!("{:04o} → {:04o}", item.mode_now?, item.mode_was?))
+}
+
+/// A folder holds what was counted when it arrived, and is the same one
+/// after it has been counted again.
+fn check_counted(item: &Item, now: &Path, found: &Found, disk: &dyn Disk) -> Result<(), Why> {
+    if !found.dir {
+        return Ok(());
+    }
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    let (Some(files), Some(bytes)) = (item.files, item.bytes) else {
+        return Err(Why::MaybeChanged);
+    };
+    if disk.count(now, &|| false).map_err(unread)? != (files, bytes) {
+        return Err(Why::MaybeChanged);
+    }
+    let after = disk.look(now).map_err(unread)?.ok_or(Why::Gone)?;
+    if (after.id, after.mtime) != (found.id, found.mtime) {
+        return Err(Why::MaybeChanged);
+    }
+    Ok(())
+}
+
+/// A restored item is trashed only as it was restored.
+fn check_restored(item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Why> {
+    parents(now, disk)?;
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    let found = disk.look(now).map_err(unread)?.ok_or(Why::Gone)?;
+    check_counted(item, now, &found, disk)
+}
+
+/// A download recorded by a version that did not always say what it replaced.
+fn replace_unknown(entry: &Entry) -> bool {
+    entry.op == Op::Copy
+        && !entry.knows_replaced
+        && entry.src.as_ref().is_some_and(|p| p.kind != "local")
+}
+
+/// A disk that keeps what it counted, and does not walk a folder again while
+/// it is the same one, modified at the same time.
+struct Kept<'a> {
+    disk: &'a dyn Disk,
+    counts: RefCell<Counts>,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Kept<'a> {
+    fn new(disk: &'a dyn Disk, counts: Counts, stop: &'a dyn Fn() -> bool) -> Self {
+        Kept {
+            disk,
+            counts: RefCell::new(counts),
+            stop,
+        }
+    }
+}
+
+impl Disk for Kept<'_> {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.disk.look(path)
+    }
+
+    fn folder(&self, path: &Path) -> io::Result<Option<bool>> {
+        self.disk.folder(path)
+    }
+
+    fn may_give(&self, was: u32, now: u32) -> bool {
+        self.disk.may_give(was, now)
+    }
+
+    fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
+        self.disk.empty(path, found)
+    }
+
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        let found = self.disk.look(path)?;
+        let stamp = found.map_or((None, None), |f| (f.id, f.mtime));
+        if let Some((then, held)) = self.counts.borrow().get(path)
+            && *then == stamp
+        {
+            return Ok(*held);
+        }
+        let held = self.disk.count(path, &|| stop() || (self.stop)())?;
+        self.counts
+            .borrow_mut()
+            .insert(path.to_path_buf(), (stamp, held));
+        Ok(held)
     }
 }
 
@@ -717,6 +1188,8 @@ pub fn plan(
     bin: &Bin,
     only: Option<&HashSet<usize>>,
 ) -> Plan {
+    let never = || false;
+    let disk = &Kept::new(disk, Counts::default(), &never);
     let mut rows = Vec::new();
     for (index, item) in entry.items.iter().enumerate().filter(|(_, i)| i.did()) {
         let was = entry.original(item);
@@ -727,22 +1200,39 @@ pub fn plan(
             Back::Partly => Err(Why::Partial),
             Back::No if item.result == PARTIAL => Err(Why::Partial),
             Back::No if item.merged => Err(Why::Merged),
+            Back::No if entry.op == Op::Copy && item.overwritten => Err(Why::Overwritten),
+            Back::No if replace_unknown(entry) => Err(Why::ReplaceUnknown),
             Back::No if entry.op == Op::Trash => check_trashed(item, &was, disk, bin),
+            Back::No if item.recursive => Err(Why::Recursive),
+            Back::No if matches!(entry.op, Op::Chmod | Op::Chown) => {
+                check_perm(entry.op, item, &now, disk)
+            }
             Back::No => check_there(entry.op, item, &now, disk),
         };
+        let mut source_gone = false;
         let checked = checked.and_then(|()| match entry.op {
             Op::Move | Op::Trash => parents(&was, disk),
+            Op::Copy => check_copy(entry, item, &now, &was, disk).map(|gone| {
+                source_gone = gone;
+                Vec::new()
+            }),
+            // (reached through a link, it may be another's)
+            Op::Restore => check_restored(item, &now, disk).map(|()| Vec::new()),
+            Op::Chmod | Op::Chown => parents(&now, disk).map(|_| Vec::new()),
             _ => Ok(Vec::new()),
         });
         let (skip, make) = match checked {
             Ok(make) => (None, make),
             Err(why) => (Some(why), Vec::new()),
         };
+        let perm = skip.is_none() && matches!(entry.op, Op::Chmod | Op::Chown);
         rows.push(Row {
             index,
+            source_gone,
+            value: perm.then(|| value_back(entry.op, item)).flatten(),
             name: item.name.shown(),
             later: moved_later(later, &now),
-            size: item.size,
+            size: item.size.or(item.bytes),
             now,
             was,
             skip,
@@ -755,6 +1245,7 @@ pub fn plan(
     Plan {
         rows,
         unnamed: entry.items_truncated,
+        counted: disk.counts.borrow().clone(),
     }
 }
 

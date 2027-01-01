@@ -1755,9 +1755,14 @@ enum BgResult {
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     ThemeImported(Result<(Vec<crate::theme::Theme>, String), theme_paste_glue::NoTheme>),
-    /// Restore result, how many selected items had no known original
-    /// location, plus the refreshed listing.
-    TrashRestore(RestoreResult, usize, TrashListing),
+    /// Restore result, what is there now (for the journal), how many selected
+    /// items had no known original location, plus the refreshed listing.
+    TrashRestore(
+        RestoreResult,
+        Vec<crate::journal::Item>,
+        usize,
+        TrashListing,
+    ),
     /// Purge result plus the refreshed listing.
     TrashPurge(PurgeReport, TrashListing),
     /// With what it took away, as the panels spell it.
@@ -2053,9 +2058,9 @@ pub struct App {
     /// What is going to the trash, looked at before it goes.
     journal_trashed_before: journal_glue::Trashed,
     /// The worker reading what `u` in the journal would undo.
-    journal_preview: Option<Receiver<journal_undo_glue::Preview>>,
+    journal_preview: Option<(Receiver<journal_undo_glue::Preview>, Arc<AtomicBool>)>,
     /// The undo of a record that is running, for the job list.
-    journal_run: Option<(BesideRow, Arc<AtomicBool>)>,
+    journal_run: Option<(BesideRow, finder_glue::FinderWait)>,
     /// The id of the entry the running undo took off the stack.
     undone_id: Option<String>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
@@ -2077,6 +2082,7 @@ pub struct App {
     pub(crate) failure_log: crate::failure_log::Writer,
     /// Every item the running permission change could not do.
     perm_failed: Arc<std::sync::Mutex<Vec<String>>>,
+    perm_noted: Arc<crate::perm_journal::Slot>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -3031,6 +3037,7 @@ impl App {
             failure_log: Default::default(),
             undo_refused: false,
             perm_failed: Default::default(),
+            perm_noted: Default::default(),
             job: None,
             task: None,
             queue: tasks::Queue::new(),

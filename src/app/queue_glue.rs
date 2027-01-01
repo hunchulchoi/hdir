@@ -52,7 +52,11 @@ impl App {
     /// Something runs or waits: what changes files in place (rename, undo,
     /// restore, remote ops) is refused until it is over.
     pub(super) fn busy(&self) -> bool {
-        self.job.is_some() || self.task.is_some() || self.queue.active() > 0
+        self.job.is_some()
+            || self.task.is_some()
+            || self.queue.active() > 0
+            // (the journal's preview walks folders)
+            || self.journal_preview.is_some()
     }
 
     pub(super) fn open_transfer(&mut self, kind: JobKind) {

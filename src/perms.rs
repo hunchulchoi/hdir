@@ -21,6 +21,8 @@
 //!   For a chosen (top-level) item that parent is the folder it is in,
 //!   outside the chosen tree. The folder is checked again only when the
 //!   new mode lets it be opened, and the change has been made by then.
+//! - [`put_back`] (the journal's undo) on macOS and other Unixes looks at an
+//!   item and changes it by name: the same window as Ctrl+Z has.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -468,8 +470,14 @@ mod by_fd {
         if id(&stat_fd(&fd)?) != id(st) {
             return Err(swapped());
         }
+        change_held(&fd, dir, name, change)
+    }
+
+    /// Change what the `O_PATH` fd `fd` holds, opened as `name` in `dir`.
+    #[cfg(target_os = "linux")]
+    fn change_held(fd: &OwnedFd, dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
         match change {
-            Change::Mode(m) => match chmod_proc_fd(&fd, m) {
+            Change::Mode(m) => match chmod_proc_fd(fd, m) {
                 // no /proc here
                 Err(e) if e.kind() == io::ErrorKind::NotFound => change_at(dir, name, change),
                 r => r,
@@ -561,6 +569,63 @@ mod by_fd {
             }
         })
         .map(drop)
+    }
+
+    /// See [`super::put_back`].
+    pub fn put_back(
+        path: &Path,
+        expect: (u64, u64),
+        back: super::PutBack,
+        meddle: impl FnOnce(),
+    ) -> io::Result<()> {
+        let (parent, name) = split(path)?;
+        let dir = open_parent(parent)?;
+        // Linux: one handle to look at and to change
+        #[cfg(target_os = "linux")]
+        let held = open_at(&dir, &name, libc::O_PATH)?;
+        #[cfg(target_os = "linux")]
+        let st = stat_fd(&held)?;
+        #[cfg(not(target_os = "linux"))]
+        let st = stat_at(&dir, &name)?;
+        #[allow(clippy::useless_conversion)] // u16 on macOS
+        let mode = u32::from(st.st_mode) & 0o7777;
+        let found = id(&st);
+        let (same, change) = match back {
+            super::PutBack::Mode { now, was, .. } => {
+                (!is_link(&st) && mode == now, Change::Mode(was))
+            }
+            super::PutBack::Owner { now, was } => {
+                ((st.st_uid, st.st_gid) == now, Change::Owner(was.0, was.1))
+            }
+        };
+        if (found.0, found.1) != expect || !same {
+            return Err(io::Error::other(crate::i18n::t(
+                "그 뒤에 바뀜",
+                "changed after the operation",
+            )));
+        }
+        // (they run a file as another: only on what has not been touched)
+        if let super::PutBack::Mode { was, times, .. } = back
+            && was & 0o6000 != 0
+            && (times.is_none() || times != times_of(&st))
+        {
+            return Err(io::Error::other(crate::journal_undo::Why::SetId.text()));
+        }
+        meddle();
+        #[cfg(target_os = "linux")]
+        return change_held(&held, &dir, &name, change);
+        #[cfg(not(target_os = "linux"))]
+        change_at(&dir, &name, change)
+    }
+
+    /// When it was modified and its status changed, in unix nanoseconds.
+    #[allow(clippy::unnecessary_cast)] // not 64 bits everywhere
+    fn times_of(st: &libc::stat) -> Option<(i64, i64)> {
+        let nanos = |s: i64, n: i64| s.checked_mul(1_000_000_000)?.checked_add(n);
+        Some((
+            nanos(st.st_mtime as i64, st.st_mtime_nsec as i64)?,
+            nanos(st.st_ctime as i64, st.st_ctime_nsec as i64)?,
+        ))
     }
 
     /// Flip the execute bits of `path` (not a link: `Ok(false)`).
@@ -804,6 +869,53 @@ mod by_fd {
             }
         }
     }
+}
+
+/// What an undo gives back: `was`, only while the item still has `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBack {
+    Mode {
+        now: u32,
+        was: u32,
+        /// Modified and status changed after the change, in unix nanoseconds:
+        /// set-id bits go back only while these are the same.
+        times: Option<(i64, i64)>,
+    },
+    Owner {
+        now: (u32, u32),
+        was: (u32, u32),
+    },
+}
+
+/// Give `path` its permission bits or owner back (Unix): only while it is the
+/// item `id` (device, inode) with the value the change left, never through a
+/// link. Linux looks at and changes one handle of it; elsewhere it is looked
+/// at and changed by name in the open folder (see the module doc).
+pub fn put_back(path: &Path, id: (u64, u64), back: PutBack) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        by_fd::put_back(path, id, back, || {}).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, id, back);
+        Err(crate::i18n::t(
+            "Windows 로컬에서는 권한을 바꿀 수 없음",
+            "Permissions cannot be changed on local Windows panels",
+        )
+        .to_string())
+    }
+}
+
+/// [`put_back`] with something done between the look and the change.
+#[cfg(all(test, target_os = "linux"))]
+pub fn put_back_meddled(
+    path: &Path,
+    id: (u64, u64),
+    back: PutBack,
+    meddle: impl FnOnce(),
+) -> Result<(), String> {
+    by_fd::put_back(path, id, back, meddle).map_err(|e| e.to_string())
 }
 
 /// Change permissions on local paths (Unix). Skips symlinks without following them,

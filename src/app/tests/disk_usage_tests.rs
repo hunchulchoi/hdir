@@ -328,6 +328,7 @@ fn a_restore_from_the_trash_counts_the_folder_again() {
     });
     tx.send(BgResult::TrashRestore(
         crate::trash::RestoreResult::default(),
+        Vec::new(),
         0,
         Ok(Vec::new()),
     ))

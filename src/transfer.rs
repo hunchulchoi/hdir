@@ -3999,6 +3999,7 @@ fn finish_item<'a>(
             r.warnings.extend(w);
             if let Some(path) = &received {
                 incoming.take_in(path, ctl);
+                r.marks.note(&dest);
             }
         }
         Ok(Placed::Server {
@@ -5742,6 +5743,10 @@ fn run_all(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         if matches!(spec.dst, Side::Local) {
             let dir = checked.real.as_deref().unwrap_or(&spec.dest_dir);
             settle_rsync(dir, checked.since.get(), &mut report, ctl);
+            // (rsync tells nothing of one item until all have landed)
+            let names = report.done_sources.iter().filter_map(|s| s.file_name());
+            let landed: Vec<PathBuf> = names.map(|n| spec.dest_dir.join(n)).collect();
+            landed.iter().for_each(|p| report.marks.note(p));
         }
         return report;
     }
@@ -7522,6 +7527,8 @@ mod tests {
             (r.outcome, r.copied, r.overwritten),
             (OpOutcome::Done, 1, 1)
         );
+        assert_eq!(r.tops.replaced.len(), 1, "the journal knows");
+        assert!(r.marks.seen(&dest.join("a")).is_some(), "what landed");
         assert_eq!(
             c.totals,
             Some(Totals {
