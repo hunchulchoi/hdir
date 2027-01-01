@@ -1371,6 +1371,149 @@ mod secrets {
     }
 }
 
+/// A folder that is brought into line with one of the server: both in folders
+/// of the test's own, with a program of its own in the place of rsync.
+#[cfg(unix)]
+mod syncs {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The program counts what stands in `gone`, and deletes nothing: it
+    /// writes into `ran` what it was told.
+    fn start(recipes: impl Fn(&str) -> String) -> (Env, TempDir) {
+        let t = tempfile::tempdir().unwrap();
+        let at = |name: &str| t.path().join(name);
+        fs::create_dir_all(at("server/www")).unwrap();
+        let text = format!(
+            "#!/bin/sh\ncd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
+*' -n '*) while read -r n; do echo \"@@*deleting  |0|$n\"; done < gone;;\n\
+*) echo \"$*\" >> ran;;\nesac\n",
+            t.path().display()
+        );
+        fs::write(at("rsync"), text).unwrap();
+        fs::set_permissions(at("rsync"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(at("gone"), "one\ntwo\n").unwrap();
+        let session = crate::testutil::local_session(&at("server"));
+        let to = at("server/www");
+        let mut e = with(session, "", &recipes(&to.to_string_lossy()));
+        fs::create_dir(e.cfg.path().join("dist")).unwrap();
+        fs::write(e.cfg.path().join("dist/a"), "a").unwrap();
+        e.app.recipe.rsync = Some(at("rsync").into());
+        (e, t)
+    }
+
+    fn step(to: &str) -> String {
+        format!("sync = \"dist\"\nto = \"{to}\"\ndelete = true")
+    }
+
+    fn quiet(to: &str) -> String {
+        recipe(&[&step(to)]).replacen("server =", "confirm = \"prod\"\nserver =", 1)
+    }
+
+    fn ran(t: &TempDir) -> String {
+        fs::read_to_string(t.path().join("ran")).unwrap_or_default()
+    }
+
+    #[test]
+    fn what_is_deleted_is_asked_about_in_red_also_where_nothing_else_is() {
+        let (mut e, t) = start(quiet);
+        preview(&mut e.app);
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(s.contains("서버에서 지움: 2개") && s.contains("two"), "{s}");
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(red(&e.app));
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(s.contains("서버에서 2개를 지움"), "{s}");
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+        assert_eq!(ran(&t), "");
+        run(&mut e.app);
+        over(&mut e.app);
+        assert!(ran(&t).contains("--max-delete=2"), "{}", ran(&t));
+        let of = the_record(&mut e);
+        assert_eq!(steps(&of)[0].0, "1 sync");
+        assert!(of.items[0].no_undo);
+        // with nothing to delete there is nothing to ask
+        let (mut e, t) = start(quiet);
+        fs::write(t.path().join("gone"), "").unwrap();
+        preview(&mut e.app);
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_none());
+        over(&mut e.app);
+        assert!(
+            !ran(&t).is_empty() && !ran(&t).contains("delete"),
+            "{}",
+            ran(&t)
+        );
+    }
+
+    #[test]
+    fn something_new_to_delete_is_asked_about_on_the_way() {
+        for yes in [true, false] {
+            let (mut e, t) = start(|to| recipe(&[&step(to)]));
+            preview(&mut e.app);
+            fs::write(t.path().join("gone"), "one\ntwo\nlate.txt\n").unwrap();
+            run(&mut e.app);
+            until(&mut e.app, "the question", |a| a.dialog.is_some());
+            assert!(red(&e.app));
+            let dialog = e.app.dialog.as_ref().map(|(d, _)| d);
+            assert!(matches!(dialog, Some(Dialog::Choice { danger: true, .. })));
+            let s = draw_text(&mut e.app, 120, 30);
+            assert!(s.contains("late.txt") && s.contains("3개"), "{s}");
+            assert!(!s.contains("  one"), "{s}");
+            // put off, and asked again
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Esc);
+            assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_some());
+            for _ in 0..5 {
+                e.app.tick();
+            }
+            assert!(e.app.dialog.is_none());
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Enter);
+            assert!(red(&e.app));
+            assert_eq!(ran(&t), "");
+            later(&mut e.app);
+            if yes {
+                press(&mut e.app, KeyCode::Left);
+                later(&mut e.app);
+            }
+            press(&mut e.app, KeyCode::Enter);
+            over(&mut e.app);
+            assert_eq!(ran(&t).contains("--max-delete=3"), yes, "{}", ran(&t));
+            assert_eq!(ran(&t).is_empty(), !yes);
+        }
+    }
+
+    /// The plan was made anew while the question stood there.
+    #[test]
+    fn a_yes_is_for_what_the_question_was_about() {
+        let (mut e, t) = start(quiet);
+        preview(&mut e.app);
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(red(&e.app));
+        fs::write(t.path().join("gone"), "one\ntwo\nlate.txt\n").unwrap();
+        let asked = e.app.dialog.take();
+        e.app.show_recipe_again();
+        planned(&mut e.app);
+        e.app.dialog = asked;
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Left);
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        for _ in 0..50 {
+            e.app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ran(&t), "");
+        assert!(e.app.recipe_blocker().is_none(), "{:?}", e.app.status);
+    }
+}
+
 #[cfg(unix)]
 mod copies {
     use super::*;

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::recipe_plan::{Found, Look, No, Pattern, Values, look};
 use crate::recipe_secret::Secrets;
+use crate::recipe_sync::{self as sync, Counts, Sync};
 use crate::recipes::{Check, Confirm, Log, Place, Recipe, Step, Var};
 use crate::services::{Op, Scope};
 
@@ -24,6 +25,11 @@ pub enum Do {
         /// What was shown before the run and has to be the same now; `None`: a
         /// step before this one may make it.
         shown: Option<Vec<Found>>,
+    },
+    Sync {
+        sync: Sync,
+        /// What the person agreed to have deleted on the server.
+        known: Vec<Vec<u8>>,
     },
     Run {
         command: String,
@@ -90,6 +96,8 @@ pub struct Planned {
     pub what: Result<Do, No>,
     /// What a `copy` finds now.
     pub found: Option<Look>,
+    /// What a `sync` would do now, or why that cannot be told yet.
+    pub counted: Option<Result<Counts, String>>,
     /// Why the recipe cannot be run.
     pub stop: Option<String>,
 }
@@ -119,6 +127,14 @@ fn resolve(step: &Step, values: &Values, shown: Option<&Vec<Found>>) -> Result<D
             to: values.path(to)?,
             many: *many,
             shown: shown.cloned(),
+        },
+        Step::Sync { from, to, delete } => Do::Sync {
+            sync: Sync {
+                from: values.path(from)?,
+                to: values.path(to)?,
+                delete: *delete,
+            },
+            known: Vec::new(),
         },
         Step::Run {
             command,
@@ -192,22 +208,37 @@ fn cannot(step: &Step, server: Server) -> Option<String> {
     }
 }
 
-/// Every step as it would be done now. Looks for files on this computer:
-/// a worker only.
+/// How a `sync` is counted.
+pub type Count<'a> = dyn Fn(&Sync, &AtomicBool) -> Result<Counts, sync::No> + 'a;
+
+/// How much of the server the plan deletes.
+pub fn deletes(plan: &[Planned]) -> usize {
+    let counted = plan
+        .iter()
+        .filter_map(|p| p.counted.as_ref()?.as_ref().ok());
+    counted.map(|c| c.gone.len()).sum()
+}
+
+/// Every step as it would be done now. Looks for files on this computer, and
+/// with `count` (there is a connection) at the server: a worker only.
 pub fn preview(
     recipe: &Recipe,
     values: &Values,
     server: Server,
+    count: Option<&Count>,
     cancel: &AtomicBool,
 ) -> Vec<Planned> {
     let mut values = values.clone();
-    // a command on this computer may make the files that are sent after it
+    // a command on this computer may make the files that are sent after it,
     let mut may_change = false;
+    // and any work before it what a step needs on the server
+    let mut may_change_there = false;
     let mut out = Vec::new();
     for step in &recipe.steps {
         let mut p = Planned {
             what: resolve(step, &values, None),
             found: None,
+            counted: None,
             stop: cannot(step, server).or_else(|| values.secrets.problem(step)),
         };
         if let Err(No::Never(why)) = &p.what {
@@ -238,7 +269,22 @@ pub fn preview(
                 p.found = looked.ok();
             }
         }
+        if let (Ok(Do::Sync { sync, known }), None, Some(count)) = (&mut p.what, &p.stop, count) {
+            p.counted = match count(sync, cancel) {
+                Ok(counts) => {
+                    known.clone_from(&counts.gone);
+                    Some(Ok(counts))
+                }
+                Err(sync::No::Here(why)) if may_change => Some(Err(why)),
+                Err(sync::No::There(why)) if may_change_there => Some(Err(why)),
+                Err(no) => {
+                    p.stop = Some(no.why());
+                    None
+                }
+            };
+        }
         may_change |= step.is_local();
+        may_change_there |= !matches!(step, Step::Confirm(_) | Step::Check { .. } | Step::Log(_));
         out.push(p);
     }
     out
@@ -302,6 +348,8 @@ pub struct Run {
     values: Values,
     /// What the preview found for each step.
     shown: Vec<Option<Vec<Found>>>,
+    /// What each step may delete on the server: the person was told of it.
+    known: Vec<Vec<Vec<u8>>>,
     states: Vec<State>,
     at: usize,
     stopping: bool,
@@ -315,9 +363,14 @@ impl Run {
             Some(Ok(Do::Copy { shown, .. })) => shown.clone(),
             _ => None,
         };
+        let known = |i: usize| match plan.get(i).map(|p| &p.what) {
+            Some(Ok(Do::Sync { known, .. })) => known.clone(),
+            _ => Vec::new(),
+        };
         Run {
             states: vec![State::Waiting; recipe.steps.len()],
             shown: (0..recipe.steps.len()).map(shown).collect(),
+            known: (0..recipe.steps.len()).map(known).collect(),
             recipe,
             values,
             at: 0,
@@ -342,6 +395,11 @@ impl Run {
         &self.states
     }
 
+    /// The person agrees that the step under way deletes this on the server.
+    pub fn agree(&mut self, gone: Vec<Vec<u8>>) {
+        self.known[self.at] = gone;
+    }
+
     /// The number of the step that is next, under way or failed.
     pub fn at(&self) -> usize {
         self.at
@@ -359,7 +417,10 @@ impl Run {
             Some(_) => {
                 let shown = self.shown.get(self.at).and_then(Option::as_ref);
                 match resolve(&self.recipe.steps[self.at], &self.values, shown) {
-                    Ok(what) => {
+                    Ok(mut what) => {
+                        if let Do::Sync { known, .. } = &mut what {
+                            known.clone_from(&self.known[self.at]);
+                        }
                         self.states[self.at] = State::Running;
                         Next::Do(self.at, what)
                     }

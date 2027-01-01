@@ -30,7 +30,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         ask: Vec::new(),
         secrets: Secrets::read(&recipe.steps, |_| Some("q7-secret".into())),
     };
-    let plan = preview(&recipe, &values, LINUX, &AtomicBool::new(false));
+    let plan = preview(&recipe, &values, LINUX, None, &AtomicBool::new(false));
     let session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
         crate::testutil::fail(1, "not here")
     }));
@@ -42,6 +42,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         of_folder: false,
         shell: crate::recipe_exec::local_shell(),
         address: String::new(),
+        rsync: "rsync".into(),
     };
     Job::new(
         "a".into(),
@@ -518,5 +519,126 @@ fn a_container_that_failed_may_have_done_something() {
         assert_eq!(want(&mut job), Want::Asks);
         let got = fates(&job);
         assert_eq!(matches!(got[0], Fate::Partly(_)), partly, "{got:?}");
+    }
+}
+
+/// A `sync` with a program of the test's own in the place of rsync: it counts
+/// what stands in `gone`, and writes into `ran` what it was told to do.
+#[cfg(unix)]
+mod syncs {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn start(t: &Path, known: &[&str]) -> Job {
+        fs::create_dir_all(t.join("server/www")).unwrap();
+        file(t, "dist/a");
+        let rsync = t.join("rsync");
+        let text = format!(
+            "#!/bin/sh\ncd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
+*' -n '*) while read -r n; do echo \"@@*deleting  |0|$n\"; done < gone;;\n\
+*) echo \"$*\" >> ran; echo '@@<f+++++++++|1|a'; [ ! -e fails ] || exit 11;;\nesac\n",
+            t.display()
+        );
+        fs::write(&rsync, text).unwrap();
+        fs::set_permissions(&rsync, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(t.join("gone"), "one\ntwo\n").unwrap();
+        let steps = format!(
+            "sync = \"dist\"\nto = \"{}\"\ndelete = true\n",
+            t.join("server/www").display()
+        );
+        let mut job = job(t, &format!("{steps}--\nconfirm = \"ok?\"\n"));
+        job.hands.rsync = rsync.into();
+        job.hands.session = crate::testutil::local_session(&t.join("server"));
+        let known = known.iter().map(|k| k.as_bytes().to_vec()).collect();
+        job.run.agree(known);
+        job
+    }
+
+    fn ran(t: &Path) -> usize {
+        let text = fs::read_to_string(t.join("ran")).unwrap_or_default();
+        text.lines().count()
+    }
+
+    #[test]
+    fn what_was_not_shown_is_asked_about_before_anything_is_sent() {
+        let t = tempfile::tempdir().unwrap();
+        let mut job = start(t.path(), &["one"]);
+        let Want::Deletes(ask) = want(&mut job) else {
+            panic!("{:?}", job.run)
+        };
+        assert_eq!((ask.all, &ask.unseen[..]), (2, &["two".to_string()][..]));
+        assert!(ask.to.ends_with("server/www"), "{}", ask.to);
+        assert!(job.is_asking() && ran(t.path()) == 0);
+        assert!(job.tick().is_none() && job.tick().is_none(), "asked once");
+        // one more came while the question stood there
+        fs::write(t.path().join("gone"), "one\ntwo\nthree\n").unwrap();
+        job.answered(true);
+        let Want::Deletes(ask) = want(&mut job) else {
+            panic!("{:?}", job.run)
+        };
+        assert_eq!((ask.all, &ask.unseen[..]), (3, &["three".to_string()][..]));
+        assert_eq!(ran(t.path()), 0);
+        // it fails on the way: another try does not ask for the same again
+        fs::write(t.path().join("fails"), "").unwrap();
+        job.answered(true);
+        assert_eq!(want(&mut job), Want::Asks);
+        assert!(
+            matches!(fates(&job)[0], Fate::Partly(_)),
+            "{:?}",
+            fates(&job)
+        );
+        fs::remove_file(t.path().join("fails")).unwrap();
+        job.retry();
+        assert_eq!(want(&mut job), Want::Question("ok?".into()));
+        assert_eq!((ran(t.path()), fates(&job)[0].clone()), (2, Fate::Done));
+        let text = fs::read_to_string(t.path().join("ran")).unwrap();
+        assert!(text.contains("--max-delete=3"), "{text}");
+        assert!(job.output().lines().is_empty(), "that of the next step");
+    }
+
+    #[test]
+    fn a_no_deletes_nothing_and_sends_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut job = start(t.path(), &[]);
+        assert!(matches!(want(&mut job), Want::Deletes(_)));
+        job.answered(false);
+        assert_eq!(want(&mut job), Want::Over(End::Stopped(0)));
+        assert_eq!(ran(t.path()), 0);
+        assert!(matches!(fates(&job)[0], Fate::Nothing(_)));
+    }
+
+    /// What was shown is not asked about, also when there is less of it.
+    #[test]
+    fn what_was_shown_goes_without_another_question() {
+        let t = tempfile::tempdir().unwrap();
+        let mut job = start(t.path(), &["one", "two", "three"]);
+        assert_eq!(want(&mut job), Want::Question("ok?".into()));
+        let text = fs::read_to_string(t.path().join("ran")).unwrap();
+        assert!(text.contains("--max-delete=2"), "{text}");
+        // a yes to the next question is no yes to deleting
+        job.answered(true);
+        assert_eq!(want(&mut job), Want::Over(End::Done));
+        assert_eq!(ran(t.path()), 1);
+    }
+
+    /// The step was ended while it counted: nobody is asked.
+    #[test]
+    fn an_end_while_it_counts_asks_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut job = start(t.path(), &[]);
+        assert!(job.tick().is_none());
+        job.stop_after();
+        job.cancel_step();
+        assert_eq!(want(&mut job), Want::Over(End::Stopped(0)));
+        assert_eq!(ran(t.path()), 0);
+        // it was counted just before the end
+        let mut job = start(t.path(), &[]);
+        assert!(job.tick().is_none());
+        job.cancel_step();
+        job.waits = Waits::Nothing;
+        let counts = crate::recipe_sync::Counts::default();
+        assert!(job.did(Did::Went(Went::Deletes(counts))).is_none());
+        assert!(!job.is_asking());
+        assert_eq!(job.tick(), Some(Want::Asks));
     }
 }

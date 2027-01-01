@@ -1103,6 +1103,10 @@ mod tests {
         f.feed(b"no more q7");
         f.marker("again");
         assert_eq!(f.texts()[5..], ["no more q7", "again"]);
+        // one value is how another begins
+        f.feed(b"five q7-secret-tw");
+        f.marker("cut");
+        assert_eq!(f.texts()[7..], ["five ***", "cut"]);
         // one that is too long is cut anywhere
         let room = MAX_LINE_BYTES - '…'.len_utf8() - 6;
         f.feed(format!("{} q7-secret\n", "x".repeat(room - 1)).as_bytes());

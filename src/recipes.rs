@@ -75,6 +75,13 @@ pub enum Step {
         to: Template,
         many: bool,
     },
+    /// The content of a folder, made the same on the server.
+    Sync {
+        from: Template,
+        to: Template,
+        /// What is only on the server is deleted there.
+        delete: bool,
+    },
     Run {
         command: String,
         place: Place,
@@ -746,8 +753,9 @@ impl Reading<'_> {
     }
 
     fn step(&self, t: &Table, known: &Known) -> Read<Step> {
-        const KINDS: [(&str, &[&str]); 7] = [
+        const KINDS: [(&str, &[&str]); 8] = [
             ("copy", &["to", "many"]),
+            ("sync", &["to", "delete"]),
             ("run", &["where", "timeout", "secret"]),
             ("service", &["action", "scope"]),
             ("docker", &["action"]),
@@ -785,6 +793,7 @@ impl Reading<'_> {
         self.only(t.0, &keys)?;
         match *kind {
             "copy" => self.copy(t, known),
+            "sync" => self.sync(t, known),
             "run" => {
                 let command = self.command(t.0, "run", known)?;
                 let words = [("local", Place::Local), ("remote", Place::Remote)];
@@ -930,29 +939,64 @@ impl Reading<'_> {
         Ok(path)
     }
 
-    fn copy(&self, t: &Table, known: &Known) -> Read<Step> {
-        let from = self.template(t.0, "copy", known)?;
-        let text = t.0.get("copy").and_then(Item::as_str).unwrap_or_default();
+    /// A path below `base` and the `to` on the server.
+    fn both_paths(&self, t: &Table, key: &str, known: &Known) -> Read<(Template, Template)> {
+        let from = self.template(t.0, key, known)?;
+        let text = t.0.get(key).and_then(Item::as_str).unwrap_or_default();
         let drive = matches!(text.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
         if text.starts_with(['/', '\\', '~']) || drive || has_parent(text) {
             let must = crate::i18n::t(
                 "base 아래의 이름이어야 함 (/나 ~로 시작하지 않고, .. 없이)",
                 "must be a name below base (not from / or ~, without ..)",
             );
-            return Err(self.no(t.0, "copy", wrong("copy", must)));
+            return Err(self.no(t.0, key, wrong(key, must)));
         }
         if t.0.get("to").is_none() {
             return Err(self.missing(t, "to"));
         }
         let to = self.server_path(t.0, "to", known)?;
-        let many = match t.0.get("many") {
-            None => false,
+        Ok((from, to))
+    }
+
+    fn yes_no(&self, t: &Table, key: &str) -> Read<bool> {
+        match t.0.get(key) {
+            None => Ok(false),
             Some(v) => v.as_bool().ok_or_else(|| {
                 let must = crate::i18n::t("true나 false여야 함", "must be true or false");
-                self.no(t.0, "many", wrong("many", must))
-            })?,
-        };
+                self.no(t.0, key, wrong(key, must))
+            }),
+        }
+    }
+
+    fn copy(&self, t: &Table, known: &Known) -> Read<Step> {
+        let (from, to) = self.both_paths(t, "copy", known)?;
+        let many = self.yes_no(t, "many")?;
         Ok(Step::Copy { from, to, many })
+    }
+
+    fn sync(&self, t: &Table, known: &Known) -> Read<Step> {
+        let (from, to) = self.both_paths(t, "sync", known)?;
+        let text = t.0.get("sync").and_then(Item::as_str).unwrap_or_default();
+        let named = text.split('/').any(|n| !n.is_empty() && n != ".");
+        if !named || text.contains(['*', '?']) {
+            let must = crate::i18n::t(
+                "base 아래의 폴더 하나의 이름이어야 함 (*와 ? 없이)",
+                "must be the name of one folder below base (no * or ?)",
+            );
+            return Err(self.no(t.0, "sync", wrong("sync", must)));
+        }
+        let delete = self.yes_no(t, "delete")?;
+        // (with a value in it, it is looked at when that is known)
+        if let ([Part::Text(path)], true) = (&to.0[..], delete)
+            && !crate::recipe_sync::may_delete(path.as_bytes(), b"")
+        {
+            let why = crate::i18n::t(
+                "delete: /나 그 바로 아래의 폴더에는 쓸 수 없음",
+                "delete: not for / nor a folder directly below it",
+            );
+            return Err(self.no(t.0, "delete", why.into()));
+        }
+        Ok(Step::Sync { from, to, delete })
     }
 
     fn check(&self, t: &Table, known: &Known) -> Read<Step> {

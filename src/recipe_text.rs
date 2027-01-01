@@ -5,6 +5,7 @@ use crate::compare_view::{sanitize, sanitize_upto};
 use crate::i18n::t;
 use crate::recipe_plan::{Found, Look, Values};
 use crate::recipe_run::{Do, Planned};
+use crate::recipe_sync::Counts;
 use crate::recipes::{Check, Log, Part, Place, Recipe, Step, Template, Var, time_text};
 use crate::services::Scope;
 
@@ -138,6 +139,7 @@ pub fn step_word(step: &Step) -> &'static str {
 pub fn step_key(step: &Step) -> &'static str {
     match step {
         Step::Copy { .. } => "copy",
+        Step::Sync { .. } => "sync",
         Step::Run { place, .. } => match place {
             Place::Local => "run_here",
             Place::Remote => "run",
@@ -154,6 +156,7 @@ pub fn step_key(step: &Step) -> &'static str {
 pub fn key_word(key: &str) -> Option<&'static str> {
     Some(match key {
         "copy" => t("올리기", "send"),
+        "sync" => t("맞추기", "sync"),
         "run_here" => place(Place::Local),
         "run" => place(Place::Remote),
         "service" => t("서비스", "service"),
@@ -188,6 +191,16 @@ pub fn step_line(step: &Step, planned: Option<&Planned>) -> String {
                 _ => (written(from), written(to)),
             };
             format!("{} {from} → {to}", t("올리기", "send"))
+        }
+        Step::Sync { from, to, .. } => {
+            let (from, to) = match known {
+                Some(Do::Sync { sync, .. }) => (
+                    sync.from.to_string_lossy().into_owned(),
+                    sync.to.to_string_lossy().into_owned(),
+                ),
+                _ => (written(from), written(to)),
+            };
+            format!("{} {from} → {to}", t("맞추기", "sync"))
         }
         Step::Run {
             command, place: at, ..
@@ -269,6 +282,51 @@ fn files_rows(look: &Look, out: &mut Vec<Row>) {
     }
 }
 
+/// What a `sync` would do.
+fn sync_rows(counts: &Counts, out: &mut Vec<Row>) {
+    let named = |names: &[Vec<u8>], tone: Tone, out: &mut Vec<Row>| {
+        let name = |n: &Vec<u8>| {
+            (
+                tone,
+                sanitize(&format!("       {}", String::from_utf8_lossy(n))),
+            )
+        };
+        out.extend(names.iter().take(FILES).map(name));
+    };
+    let more = |n: usize, tone: Tone, out: &mut Vec<Row>| {
+        if n > 0 {
+            let text = crate::tr!("       외 {n}개", "       and {n} more");
+            out.push((tone, text));
+        }
+    };
+    let (new, changed, gone) = (counts.new, counts.changed, counts.gone.len());
+    if new + changed + gone == 0 {
+        let text = t("바뀔 것이 없음", "nothing would change");
+        out.push((Tone::Plain, format!("     {text}")));
+        return;
+    }
+    if new + changed > 0 {
+        let size = crate::ui::human_size(counts.bytes);
+        let size = size.trim();
+        let text = crate::tr!(
+            "     새로 {new}개 · 바뀜 {changed}개 · {size}",
+            "     {new} new · {changed} changed · {size}"
+        );
+        out.push((Tone::Plain, text));
+    }
+    named(&counts.some, Tone::Plain, out);
+    more(new + changed - counts.some.len(), Tone::Dim, out);
+    if gone > 0 {
+        let text = crate::tr!(
+            "     서버에서 지움: {gone}개",
+            "     Deleted on the server: {gone}"
+        );
+        out.push((Tone::Red, text));
+        named(&counts.gone, Tone::Red, out);
+        more(gone.saturating_sub(FILES), Tone::Red, out);
+    }
+}
+
 /// What stands below the line of a step.
 fn step_rows(step: &Step, planned: Option<&Planned>, out: &mut Vec<Row>) {
     let whole = |command: &str, out: &mut Vec<Row>| {
@@ -300,6 +358,39 @@ fn step_rows(step: &Step, planned: Option<&Planned>, out: &mut Vec<Row>) {
             if let Some(look) = planned.and_then(|p| p.found.as_ref()) {
                 files_rows(look, out);
             }
+        }
+        Step::Sync { delete, .. } => {
+            let later = t("실행할 때 셈", "counted when it runs");
+            match planned {
+                Some(p) if p.stop.is_some() => return,
+                Some(Planned {
+                    counted: Some(Ok(counts)),
+                    ..
+                }) => sync_rows(counts, out),
+                Some(Planned {
+                    counted: Some(Err(why)),
+                    ..
+                }) => limit(format!("{later} ({})", sanitize(why)), out),
+                Some(Planned { what: Err(_), .. }) => limit(later.into(), out),
+                _ => {
+                    let text = t(
+                        "서버에 연결한 뒤에 셈",
+                        "counted when the server is connected",
+                    );
+                    limit(text.into(), out);
+                }
+            }
+            let text = match delete {
+                true => t(
+                    "실행할 때 다시 셈 · 미리보기에 없던 것을 지우게 되면 먼저 물음",
+                    "counted again when it runs · asks before it deletes what is not shown here",
+                ),
+                false => t(
+                    "실행할 때 다시 셈 · 서버에만 있는 것은 그대로 둠",
+                    "counted again when it runs · what only the server has stays",
+                ),
+            };
+            limit(text.into(), out);
         }
         Step::Run {
             command,

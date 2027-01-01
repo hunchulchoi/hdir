@@ -1,6 +1,7 @@
 use super::*;
 use crate::recipe_run::{Server, preview};
 use crate::recipe_secret::Secrets;
+use crate::recipe_sync::{self as sync, Counts, Sync};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -30,7 +31,7 @@ fn plan(r: &Recipe, linux: bool) -> Vec<Planned> {
         sh: true,
         prod: false,
     };
-    preview(r, &values(), server, &AtomicBool::new(false))
+    preview(r, &values(), server, None, &AtomicBool::new(false))
 }
 
 const ALL: &str = r#"copy = "app-*.jar"
@@ -108,7 +109,7 @@ fn the_preview_names_the_secrets_and_says_what_is_wrong_with_them() {
             sh: true,
             prod: false,
         };
-        let p = preview(&r, &v, server, &AtomicBool::new(false));
+        let p = preview(&r, &v, server, None, &AtomicBool::new(false));
         let rows = preview_rows(&r, None, &v, &p);
         assert!(!texts(&rows).contains("q7"), "{rows:?}");
         (rows, p[0].stop.clone())
@@ -262,4 +263,83 @@ fn a_container_and_a_question_are_read_before_they_come() {
         ["docker", "confirm"]
     );
     assert!(r.steps.iter().all(|s| !step_word(s).is_empty()));
+}
+
+#[test]
+fn a_sync_says_what_it_would_do_and_what_it_deletes_is_red() {
+    let t = tempfile::tempdir().unwrap();
+    let rows = |more: &str, counted: Option<Result<Counts, sync::No>>| {
+        let steps = format!(
+            "run = \"make\"\nwhere = \"local\"\ntimeout = \"5s\"\n--\nsync = \"dist\"\nto = \"/srv/{{version}}/www\"{more}\n"
+        );
+        let r = recipe(t.path(), &steps);
+        let server = Server {
+            linux: true,
+            sh: true,
+            prod: false,
+        };
+        let count = |_: &Sync, _: &AtomicBool| counted.clone().unwrap();
+        let count: Option<&crate::recipe_run::Count> = match counted {
+            Some(_) => Some(&count),
+            None => None,
+        };
+        let p = preview(&r, &values(), server, count, &AtomicBool::new(false));
+        preview_rows(&r, Some(&target(false)), &values(), &p)
+    };
+    let red = |rows: &[Row]| -> Vec<String> {
+        let red = rows.iter().filter(|(tone, _)| *tone == Tone::Red);
+        red.map(|(_, t)| t.trim().to_string()).collect()
+    };
+    let names = |n: usize| {
+        (0..n)
+            .map(|i| format!("old-{i}\u{1b}").into_bytes())
+            .collect()
+    };
+    let some = Counts {
+        new: 3,
+        changed: 1,
+        bytes: 2048,
+        some: vec![b"new.js".to_vec()],
+        gone: names(25),
+    };
+    let it = rows("\ndelete = true", Some(Ok(some.clone())));
+    let text = texts(&it);
+    for want in [
+        "2. 맞추기 dist → /srv/1.2/www",
+        "새로 3개 · 바뀜 1개 · 2.0K",
+        "new.js",
+        "미리보기에 없던 것을 지우게 되면 먼저 물음",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    let red = red(&it);
+    assert_eq!(red[0], "서버에서 지움: 25개");
+    assert!(red[1].starts_with("old-0") && !red[1].contains('\u{1b}'));
+    assert_eq!((red.len(), &*red[21]), (22, "외 5개"), "{red:?}");
+    let only = Counts {
+        gone: names(1),
+        ..Counts::default()
+    };
+    let text = texts(&rows("\ndelete = true", Some(Ok(only))));
+    assert!(
+        text.contains("지움: 1개") && !text.contains("0개"),
+        "{text}"
+    );
+    // without `delete`
+    let kept = Counts {
+        gone: Vec::new(),
+        ..some
+    };
+    let text = texts(&rows("", Some(Ok(kept))));
+    assert!(text.contains("서버에만 있는 것은 그대로 둠"), "{text}");
+    assert!(!text.contains("지움") && !text.contains("지우게"), "{text}");
+    let text = texts(&rows("\ndelete = true", Some(Ok(Counts::default()))));
+    assert!(
+        text.contains("바뀔 것이 없음") && !text.contains("지움:"),
+        "{text}"
+    );
+    let text = texts(&rows("", Some(Err(sync::No::Here("no dist".into())))));
+    assert!(text.contains("실행할 때 셈 (no dist)"), "{text}");
+    let text = texts(&rows("", None));
+    assert!(text.contains("서버에 연결한 뒤에 셈"), "{text}");
 }

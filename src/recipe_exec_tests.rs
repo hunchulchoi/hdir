@@ -76,6 +76,7 @@ mod commands {
             of_folder: false,
             shell: "/bin/sh".into(),
             address: String::new(),
+            rsync: "rsync".into(),
         }
     }
 
@@ -700,6 +701,7 @@ mod windows {
             of_folder: false,
             shell: "powershell".into(),
             address: String::new(),
+            rsync: "rsync".into(),
         };
         let what = Do::Run {
             command: command.into(),

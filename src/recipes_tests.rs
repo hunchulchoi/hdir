@@ -227,6 +227,31 @@ fn what_is_not_known_is_said_with_its_line_and_never_run() {
         (step("copy = \"a\"\nto = \"rel\""), 9, "to"),
         (step("copy = \"a\"\nto = \"~/x\""), 9, "to"),
         (step("copy = \"\"\nto = \"/x\""), 8, "copy"),
+        (step("sync = \"\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \"/etc\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \"../a\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \"a/*\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \"a?\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \".\"\nto = \"/x\""), 8, "sync"),
+        (step("sync = \"a\""), 7, "to"),
+        (step("sync = \"a\"\nto = \"x\""), 9, "to"),
+        (step("sync = \"a\"\nto = \"/x/../y\""), 9, "to"),
+        (
+            step("sync = \"a\"\nto = \"/x/y\"\ndelete = \"yes\""),
+            10,
+            "delete",
+        ),
+        (
+            step("sync = \"a\"\nto = \"/x\"\ndelete = true"),
+            10,
+            "delete",
+        ),
+        (
+            step("sync = \"a\"\nto = \"/\"\ndelete = true"),
+            10,
+            "delete",
+        ),
+        (step("sync = \"a\"\nto = \"/x/y\"\nmany = true"), 10, "many"),
         (step("copy = \"/etc/passwd\"\nto = \"/x\""), 8, "copy"),
         (step("copy = \"../a\"\nto = \"/x\""), 8, "copy"),
         (step("copy = \"a/../../b\"\nto = \"/x\""), 8, "copy"),
@@ -636,4 +661,25 @@ fn the_file_of_a_folder_is_about_that_folder_and_always_asks() {
     // the rest is as elsewhere
     assert!(read("x = 1\n").is_err());
     assert_eq!(read("ask = { v = \"V\" }\n").unwrap().ask.len(), 1);
+}
+
+#[test]
+fn a_folder_to_sync_is_read() {
+    let read = |more: &str| {
+        let text = step(&format!("sync = \"dist/{{v}}\"\nto = \"/srv/{{v}}\"{more}"));
+        let head = "[[recipes]]\nname = \"a\"\nserver = \"s\"\nask = { v = \"V\" }\n";
+        let text = format!("{head}{text}");
+        let mut all = parse(&text, Path::new("/"), None).unwrap();
+        all.remove(0).recipe.unwrap().steps.remove(0)
+    };
+    for (more, want) in [
+        ("", false),
+        ("\ndelete = false", false),
+        ("\ndelete = true", true),
+    ] {
+        let Step::Sync { from, to, delete } = read(more) else {
+            panic!("no sync")
+        };
+        assert_eq!((from.0.len(), to.0.len(), delete), (2, 2, want));
+    }
 }

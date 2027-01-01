@@ -1,0 +1,487 @@
+use super::*;
+
+fn counted(lines: &[&str]) -> Counts {
+    let mut c = Counts::default();
+    for l in lines {
+        read(l.as_bytes(), &mut c);
+    }
+    c
+}
+
+fn names(of: &[Vec<u8>]) -> Vec<String> {
+    let name = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
+    of.iter().map(name).collect()
+}
+
+/// As rsync 3.2.7 and the openrsync of macOS 27 wrote it on 2027-01-01.
+#[test]
+fn what_both_kinds_of_rsync_say_is_counted() {
+    let gnu = counted(&[
+        "created directory /srv/app/static",
+        "@@cd+++++++++|4096|./",
+        "@@>f+++++++++|2|a",
+        "@@<f.st......|15|sub/changed",
+        "@@<f..t......|7|same content",
+        "@@cL+++++++++|1|in",
+        "@@cd+++++++++|4096|new folder/",
+        "@@.d..t......|4096|sub/",
+        "@@*deleting  |0|x|y",
+        "@@*deleting  |0| lead",
+        "@@*deleting  |0|sub/gone/",
+        r"@@*deleting  |0|sub/\#354\#247\#200.txt",
+        "",
+    ]);
+    assert_eq!((gnu.new, gnu.changed, gnu.bytes), (3, 2, 24));
+    assert_eq!(
+        names(&gnu.gone),
+        ["x|y", " lead", "sub/gone/", "sub/지.txt"]
+    );
+    let some = ["a", "sub/changed", "same content", "in", "new folder/"];
+    assert_eq!(names(&gnu.some), some);
+    let open = counted(&[
+        "@@<f.st....|15|changed",
+        "@@<f+++++++|9|new.txt",
+        "@@cd+++++++|64|./",
+        "*deleting gone.js",
+        "*deleting a|b",
+        "*deleting  lead",
+        "*deleting sub/old-dir/",
+        "skipping non-regular file \"fifo\"",
+    ]);
+    assert_eq!((open.new, open.changed, open.bytes), (1, 1, 24));
+    assert_eq!(
+        names(&open.gone),
+        ["gone.js", "a|b", " lead", "sub/old-dir/"]
+    );
+}
+
+#[test]
+fn nothing_is_deleted_near_the_root_nor_around_the_home_folder() {
+    for no in [
+        "",
+        "/",
+        "//",
+        "/srv",
+        "/srv/",
+        "//srv//",
+        "/srv/.",
+        "srv/a",
+        "/home/me",
+        "/home/me/",
+        "/home",
+        "/home//me/.",
+        "/srv/app/..",
+        "/srv/../etc/x",
+    ] {
+        assert!(!may_delete(no.as_bytes(), b"/home/me"), "{no}");
+    }
+    for yes in ["/srv/app", "/home/me/www", "/home/mea", "/home/other/www"] {
+        assert!(may_delete(yes.as_bytes(), b"/home/me"), "{yes}");
+    }
+    assert!(!may_delete(b"/var/home", b"/var/home/me"));
+    // (no home folder is known)
+    assert!(may_delete(b"/srv/app", b""));
+}
+
+/// The real `sh` and the real rsync, in folders of the test's own: a program
+/// in the place of `ssh` runs what it is given on this computer.
+#[cfg(unix)]
+mod here {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Env {
+        t: tempfile::TempDir,
+        hands: Hands,
+    }
+
+    fn script(at: &Path, text: &str) {
+        std::fs::write(at, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const SSH: &str = "while :; do case $1 in -o|-p|-l) shift 2;; *) break;; esac; done; \
+shift; exec sh -c \"$*\"";
+
+    fn put(at: PathBuf, text: &str) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+
+    /// `None`: no rsync on this computer. `here/dist` has `a`, `sub/b`.
+    fn env() -> Option<Env> {
+        if Command::new("rsync").arg("--version").output().is_err() {
+            eprintln!("no rsync here: not tested");
+            return None;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(at.join("bin")).unwrap();
+        std::fs::create_dir_all(at.join("server")).unwrap();
+        script(&at.join("bin/ssh"), SSH);
+        let path = at.join("bin");
+        script(
+            &at.join("rsync"),
+            &format!(
+                "echo \"$*\" >> '{}/calls'; PATH='{}':$PATH exec rsync \"$@\"",
+                at.display(),
+                path.display()
+            ),
+        );
+        put(at.join("here/dist/a"), "a");
+        put(at.join("here/dist/sub/b"), "b");
+        let hands = Hands {
+            docker: Arc::new(crate::docker_run::Unavailable),
+            session: crate::testutil::local_session(&at.join("server")),
+            services: Arc::new(crate::services_run::Unavailable),
+            base: at.join("here"),
+            of_folder: false,
+            shell: "/bin/sh".into(),
+            address: String::new(),
+            rsync: at.join("rsync").into(),
+        };
+        Some(Env { t, hands })
+    }
+
+    impl Env {
+        fn at(&self, name: &str) -> PathBuf {
+            self.t.path().canonicalize().unwrap().join(name)
+        }
+
+        fn step(&self, delete: bool) -> Sync {
+            Sync {
+                from: "dist".into(),
+                to: self.at("server/www").into(),
+                delete,
+            }
+        }
+
+        fn count(&self, step: &Sync) -> Result<Counts, No> {
+            count(step, &self.hands, &AtomicBool::new(false))
+        }
+
+        fn go(&self, step: &Sync, known: &[&str]) -> (Went, Vec<String>) {
+            let known: Vec<Vec<u8>> = known.iter().map(|k| k.as_bytes().to_vec()).collect();
+            let out = Output::default();
+            let went = perform(step, &known, &self.hands, &AtomicBool::new(false), &out);
+            (went, out.lines())
+        }
+
+        /// All that is in `server/www`, links with an `@`.
+        fn there(&self) -> Vec<String> {
+            fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+                let Ok(all) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for e in all {
+                    let p = e.unwrap().path();
+                    let name = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                    let m = p.symlink_metadata().unwrap();
+                    match (m.is_dir(), m.is_symlink()) {
+                        (true, _) => {
+                            out.push(name + "/");
+                            walk(&p, base, out);
+                        }
+                        (_, true) => out.push(name + "@"),
+                        _ => out.push(name),
+                    }
+                }
+            }
+            let (at, mut out) = (self.at("server/www"), Vec::new());
+            walk(&at, &at, &mut out);
+            out.sort();
+            out
+        }
+
+        fn calls(&self) -> String {
+            std::fs::read_to_string(self.at("calls")).unwrap_or_default()
+        }
+    }
+
+    fn sorted(mut all: Vec<String>) -> Vec<String> {
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_count_changes_nothing_and_a_run_does_what_was_counted() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/a"), "older");
+        put(e.at("server/www/gone.js"), "x");
+        put(e.at("server/www/old/1 2"), "x");
+        put(e.at("server/www/old/지울 것"), "x");
+        let before = e.there();
+        let c = e.count(&e.step(true)).unwrap();
+        assert_eq!((c.new, c.changed, c.bytes), (2, 1, 2));
+        let gone = ["gone.js", "old/", "old/1 2", "old/지울 것"];
+        assert_eq!(sorted(names(&c.gone)), gone);
+        assert_eq!(e.there(), before);
+        // without `delete` they are not even looked for
+        let c = e.count(&e.step(false)).unwrap();
+        assert_eq!((c.new, c.changed, c.gone.len()), (2, 1, 0));
+        let (went, lines) = e.go(&e.step(false), &[]);
+        assert_eq!(went, Went::Done, "{lines:?}");
+        let mut all = before.clone();
+        all.extend(["sub/".into(), "sub/b".into()]);
+        assert_eq!(e.there(), sorted(all));
+        assert_eq!(std::fs::read_to_string(e.at("server/www/a")).unwrap(), "a");
+        assert!(!e.calls().contains("--delete\n") && !e.calls().contains("--max-delete"));
+        let (went, lines) = e.go(&e.step(true), &gone);
+        assert_eq!(went, Went::Done);
+        assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
+        assert!(lines.contains(&"- gone.js".to_string()), "{lines:?}");
+        // all is as it should be
+        assert_eq!(e.count(&e.step(true)).unwrap(), Counts::default());
+    }
+
+    #[test]
+    fn what_the_person_was_not_told_of_is_not_deleted() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/one"), "x");
+        put(e.at("server/www/two"), "x");
+        let before = e.there();
+        for known in [&[][..], &["one"], &["one", "three"]] {
+            let (went, _) = e.go(&e.step(true), known);
+            let Went::Deletes(c) = went else {
+                panic!("{went:?}")
+            };
+            assert_eq!(sorted(names(&c.gone)), ["one", "two"]);
+            assert_eq!(e.there(), before, "nothing was sent either");
+        }
+        assert!(!e.calls().contains("--max-delete"), "{}", e.calls());
+        // less than was said is fine, and never more than there was
+        let (went, _) = e.go(&e.step(true), &["one", "two", "three"]);
+        assert_eq!(went, Went::Done);
+        assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
+        assert!(e.calls().contains("--max-delete=2"), "{}", e.calls());
+        // nothing to delete: rsync is not told to
+        put(e.at("here/dist/c"), "c");
+        std::fs::remove_file(e.at("calls")).unwrap();
+        assert_eq!(e.go(&e.step(true), &[]).0, Went::Done);
+        let calls = e.calls();
+        let last = calls.lines().last().unwrap();
+        assert!(!last.contains("--delete"), "{last}");
+    }
+
+    /// A build that failed leaves an empty folder.
+    #[test]
+    fn an_empty_folder_does_not_empty_the_server() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/one"), "x");
+        std::fs::remove_dir_all(e.at("here/dist")).unwrap();
+        std::fs::create_dir_all(e.at("here/dist/only/folders")).unwrap();
+        assert!(matches!(e.count(&e.step(true)), Err(No::Here(_))));
+        let (went, _) = e.go(&e.step(true), &["one"]);
+        assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        assert!(e.count(&e.step(false)).is_ok());
+        std::fs::remove_dir_all(e.at("here/dist")).unwrap();
+        for delete in [true, false] {
+            assert!(matches!(e.count(&e.step(delete)), Err(No::Here(_))));
+            let (went, _) = e.go(&e.step(delete), &["one"]);
+            assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        }
+        assert_eq!(e.there(), ["one"]);
+        assert_eq!(e.calls().matches("--server").count(), 0);
+    }
+
+    /// What cannot be read looks as if it were not there.
+    #[test]
+    fn a_folder_that_cannot_be_read_deletes_nothing() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/sub/b"), "b");
+        let sub = e.at("here/dist/sub");
+        let may = |mode| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode));
+        may(0o000).unwrap();
+        // (root reads everything)
+        let hidden = std::fs::read_dir(&sub).is_err();
+        let count = e.count(&e.step(true));
+        let (went, _) = e.go(&e.step(true), &["sub/b", "sub/"]);
+        may(0o755).unwrap();
+        if hidden {
+            assert!(matches!(count, Err(No::There(_))), "{count:?}");
+            assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        }
+        assert!(e.at("server/www/sub/b").exists());
+    }
+
+    #[test]
+    fn links_stay_links_and_do_not_lead_out() {
+        let Some(mut e) = env() else { return };
+        put(e.at("here/secret"), "s");
+        symlink("a", e.at("here/dist/in")).unwrap();
+        symlink(e.at("here/secret"), e.at("here/dist/out")).unwrap();
+        symlink("../secret", e.at("here/dist/up")).unwrap();
+        assert_eq!(e.go(&e.step(false), &[]).0, Went::Done);
+        assert_eq!(e.there(), ["a", "in@", "sub/", "sub/b"]);
+        // the folder itself by way of a link
+        put(e.at("other/x"), "x");
+        symlink(e.at("other"), e.at("here/link")).unwrap();
+        let mut step = e.step(false);
+        step.from = "link".into();
+        assert!(e.count(&step).is_ok());
+        e.hands.of_folder = true;
+        assert!(matches!(e.count(&step), Err(No::Here(_))));
+        assert!(e.count(&e.step(false)).is_ok());
+        // a file is no folder
+        step.from = "dist/a".into();
+        assert!(matches!(e.count(&step), Err(No::Here(_))));
+    }
+
+    #[test]
+    fn the_folder_on_the_server_is_looked_at_first() {
+        let Some(e) = env() else { return };
+        let to = |to: PathBuf, delete: bool| Sync {
+            to: to.into(),
+            ..e.step(delete)
+        };
+        // it is made where there is one to make it in
+        let c = e.count(&to(e.at("server/new"), true)).unwrap();
+        assert_eq!((c.new, c.changed, c.gone.len()), (3, 0, 0));
+        assert!(!e.at("server/new").exists());
+        let none = e.count(&to(e.at("server/no/new"), false));
+        assert!(matches!(none, Err(No::There(_))), "{none:?}");
+        put(e.at("server/file"), "x");
+        let file = e.count(&to(e.at("server/file"), false));
+        assert!(matches!(file, Err(No::There(_))), "{file:?}");
+        // a link to where nothing may be deleted: the home folder on the
+        // server, here one of the test's own
+        symlink("../server", e.at("server/up")).unwrap();
+        let home = e.count(&to(e.at("server/up"), true));
+        assert!(matches!(home, Err(No::Never(_))), "{home:?}");
+        assert!(!e.calls().contains("server/up") && !e.calls().contains("server/ "));
+        assert!(e.count(&to(e.at("server/up"), false)).is_ok());
+        // (only counted: nothing is there, and nothing is made)
+        let high = e.count(&to("/hdir-test-no-such-folder".into(), true));
+        assert!(matches!(high, Err(No::Never(_))), "{high:?}");
+        // rsync is given the folder itself: a link may lead elsewhere by then
+        std::fs::create_dir_all(e.at("server/v1")).unwrap();
+        symlink("v1", e.at("server/now")).unwrap();
+        assert!(e.count(&to(e.at("server/now"), true)).is_ok());
+        let calls = e.calls();
+        assert!(
+            calls.contains("server/v1") && !calls.contains("server/now"),
+            "{calls}"
+        );
+        // letters that rsync takes for a pattern
+        std::fs::create_dir_all(e.at("server/w[1]")).unwrap();
+        let odd = e.count(&to(e.at("server/w[1]"), false));
+        assert!(matches!(odd, Err(No::Never(_))), "{odd:?}");
+        // and those that only a shell would take for something
+        let odd = to(e.at("server/it's $(touch hacked) 폴더"), false);
+        assert_eq!(e.go(&odd, &[]).0, Went::Done);
+        assert!(Path::new(&odd.to).join("sub/b").exists());
+    }
+
+    /// What is asked of the server, without rsync.
+    #[test]
+    fn the_server_says_what_stands_there() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().canonicalize().unwrap();
+        std::fs::create_dir(at.join("it's a 폴더")).unwrap();
+        std::fs::write(at.join("file"), "x").unwrap();
+        symlink("it's a 폴더", at.join("link")).unwrap();
+        symlink("nowhere", at.join("dead")).unwrap();
+        let ask = |name: &str| {
+            let cmd = there_cmd(at.join(name).as_os_str().as_bytes());
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(OsStr::from_bytes(&cmd))
+                .output();
+            there(&out.unwrap().stdout).expect(name)
+        };
+        let real = at.join("it's a 폴더").as_os_str().as_bytes().to_vec();
+        for folder in ["it's a 폴더", "link", "link/"] {
+            let it = ask(folder);
+            assert_eq!((it.kind, &it.real), (Kind::Folder, &real), "{folder}");
+            assert!(it.home.starts_with(b"/"), "{it:?}");
+        }
+        for (name, kind) in [
+            ("file", Kind::Other),
+            ("dead", Kind::Other),
+            ("new", Kind::New),
+            ("new/", Kind::New),
+            ("no/new", Kind::NoParent),
+            ("file/new", Kind::NoParent),
+        ] {
+            let it = ask(name);
+            assert_eq!((it.kind, it.real.len()), (kind, 0), "{name}");
+        }
+        assert!(there(b"").is_none() && there(b"what\0/x\0/home\0\0").is_none());
+    }
+
+    /// Programs that only say something and end: what becomes of it.
+    #[test]
+    fn how_rsync_ended_is_told() {
+        let Some(e) = env() else { return };
+        put(e.at("server/www/one"), "x");
+        let real = |run: &str| {
+            format!(
+                "case \"$*\" in --version) echo 'rsync  version 3.2.7  protocol version 31';; \
+*' -n '*) echo '@@*deleting  |0|one';; *) {run};; esac"
+            )
+        };
+        let go = |run: &str| {
+            script(&e.at("rsync"), &real(run));
+            e.go(&e.step(true), &["one"])
+        };
+        assert_eq!(go("echo '@@<f+++++++++|3|new'").0, Went::Done);
+        for (code, words) in [
+            (23, "no permission"),
+            (24, "gone by now"),
+            (11, "disk full"),
+        ] {
+            let (went, _) = go(&format!("echo 'rsync: {words}' >&2; exit {code}"));
+            let Went::Failed(why) = went else {
+                panic!("{code}: {went:?}")
+            };
+            assert!(why.contains(words), "{why}");
+        }
+        let (went, _) = go("echo 'Deletions stopped' >&2; exit 25");
+        let Went::Failed(why) = went else {
+            panic!("{went:?}")
+        };
+        assert!(!why.contains("Deletions"), "in words of our own: {why}");
+        // one that cannot be counted does nothing
+        script(
+            &e.at("rsync"),
+            "case $1 in --version) exit 0;; *) exit 12;; esac",
+        );
+        let (went, _) = e.go(&e.step(true), &["one"]);
+        assert!(matches!(went, Went::NotRun(_)), "{went:?}");
+        std::fs::remove_file(e.at("rsync")).unwrap();
+        let none = e.count(&e.step(true));
+        assert!(matches!(none, Err(No::Never(_))), "{none:?}");
+        assert_eq!(e.there(), ["one"]);
+    }
+
+    #[test]
+    fn a_run_is_ended_on_the_way() {
+        let Some(e) = env() else { return };
+        let begun = e.at("begun");
+        let text = format!(
+            "case \"$*\" in --version) echo 'rsync  version 3.2.7';; *' -n '*) ;; \
+*) touch '{}'; exec sleep 60;; esac",
+            begun.display()
+        );
+        script(&e.at("rsync"), &text);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (step, hands, flag) = (e.step(false), e.hands.clone(), Arc::clone(&cancel));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(perform(&step, &[], &hands, &flag, &Output::default()));
+        });
+        let long = Duration::from_secs(30);
+        let start = std::time::Instant::now();
+        while !begun.exists() {
+            assert!(start.elapsed() < long);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let went = rx.recv_timeout(long).expect("it goes on");
+        assert_eq!(went, Went::Failed(crate::session::cancelled_msg().into()));
+    }
+}

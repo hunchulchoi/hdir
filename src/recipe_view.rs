@@ -18,10 +18,12 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::recipe_exec::Hands;
 use crate::recipe_folder::{FOLDER_FILE, Found, Here, Text, look};
 use crate::recipe_job::Job;
 use crate::recipe_plan::Values;
-use crate::recipe_run::{Planned, Server, State, preview};
+use crate::recipe_run::{Count, Planned, Server, State, preview};
+use crate::recipe_sync::Sync;
 use crate::recipe_text::{Row, Target, Tone, preview_rows, step_line};
 use crate::recipes::{Entry, FILE, Problem, Recipe};
 use crate::remote::SshTarget;
@@ -104,13 +106,15 @@ fn stranger() -> &'static str {
 }
 
 impl Preview {
-    /// `address`: where the server is, asked on the worker.
+    /// `address`: where the server is, asked on the worker. `hands`: what a
+    /// `sync` is counted with, when a panel is on the server.
     pub fn new(
         name: String,
         recipe: Arc<Recipe>,
         values: Values,
         server: Option<Server>,
         address: impl FnOnce() -> String + Send + 'static,
+        hands: Option<Hands>,
     ) -> Preview {
         let cancel: Arc<AtomicBool> = Arc::default();
         let (tx, rx) = sync_channel(1);
@@ -124,7 +128,11 @@ impl Preview {
                     sh: true,
                     prod: false,
                 });
-                let plan = preview(&recipe, &values, to, &cancel);
+                let count = hands.map(|h| {
+                    move |s: &Sync, cancel: &AtomicBool| crate::recipe_sync::count(s, &h, cancel)
+                });
+                let count = count.as_ref().map(|c| c as &Count);
+                let plan = preview(&recipe, &values, to, count, &cancel);
                 let target = server.map(|s| Target {
                     address: address(),
                     prod: s.prod,
