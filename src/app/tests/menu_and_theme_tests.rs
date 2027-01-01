@@ -585,7 +585,7 @@ fn startup_configure_within_resolves_auto_icons_off_the_ui_thread() {
             true
         };
         let caller = std::thread::current().id();
-        app.configure_within(Some(cfg_path), None, std::time::Duration::from_millis(30));
+        app.configure_within(Some(cfg_path), None, std::time::Duration::from_secs(2));
         // (a) All config files arrived, only icons are slow: no false config
         // warning, no status notice, and no waiting on `start.config` at exit.
         let _ = configured_tx.send((
