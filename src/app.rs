@@ -431,6 +431,8 @@ pub enum PendingAction {
     JournalClear(crate::record_file::Snapshot),
     /// Remove one record of the journal, by its id.
     JournalRemove(String),
+    /// Undo what the preview showed of a record.
+    JournalUndo(Box<journal_undo_glue::Ask>),
     /// Allow the plugin with these files to run.
     PluginRun {
         serial: u64,
@@ -1609,6 +1611,8 @@ impl BgKind {
 enum BgKind {
     Trash,
     Undo,
+    /// A record of the journal is undone (`u` in its window).
+    JournalUndo,
     Mkdir {
         panel: usize,
         parent: PathBuf,
@@ -1715,6 +1719,7 @@ impl BgKind {
         match self {
             BgKind::Trash
             | BgKind::Undo
+            | BgKind::JournalUndo
             | BgKind::Mkdir { .. }
             | BgKind::Rename { .. }
             | BgKind::MultiRename { .. }
@@ -1757,6 +1762,7 @@ enum BgResult {
     TrashPurge(PurgeReport, TrashListing),
     /// With what it took away, as the panels spell it.
     Undo(UndoApplied, Vec<PathBuf>),
+    JournalUndo(Box<journal_undo_glue::Done>),
     Mkdir(std::io::Result<PathBuf>),
     /// Its new path, and what it was then.
     Rename(std::io::Result<(PathBuf, crate::mark::Marks)>),
@@ -2046,6 +2052,10 @@ pub struct App {
     journal_deleting: Option<journal_glue::Deleting>,
     /// What is going to the trash, looked at before it goes.
     journal_trashed_before: journal_glue::Trashed,
+    /// The worker reading what `u` in the journal would undo.
+    journal_preview: Option<Receiver<journal_undo_glue::Preview>>,
+    /// The undo of a record that is running, for the job list.
+    journal_run: Option<(BesideRow, Arc<AtomicBool>)>,
     /// The id of the entry the running undo took off the stack.
     undone_id: Option<String>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).
@@ -3014,6 +3024,8 @@ impl App {
             journal_job: None,
             journal_deleting: None,
             journal_trashed_before: Default::default(),
+            journal_preview: None,
+            journal_run: None,
             undone_id: None,
             launch_failures: Default::default(),
             failure_log: Default::default(),
@@ -3844,6 +3856,7 @@ mod job_end_glue;
 mod job_list_glue;
 mod jobwin_glue;
 mod journal_glue;
+mod journal_undo_glue;
 mod jump_glue;
 mod leader_glue;
 mod load_glue;

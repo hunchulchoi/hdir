@@ -4,6 +4,7 @@ use crate::journal::{Entry, Item, Op, Place, Report};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Modifier;
 use std::path::Path;
 
 /// 2026-12-31 (a Thursday).
@@ -112,20 +113,26 @@ fn journal_view_wide_has_day_headings_states_and_counts() {
     assert!(at("── 2026-12-20 ──") < at("07:00 이동 x → prod:/srv/to"));
     let copy = line(&screen, "10:20");
     assert!(
-        copy.contains("외 1개 → prod:/srv/to") && copy.contains("[일부 실패]"),
+        copy.contains("외 1개 → prod:/srv/to") && copy.contains("[되돌릴 수 없음 · 일부 실패]"),
         "{copy}"
     );
     let gone = line(&screen, "09:00 삭제 old.log · /home/me/from");
-    assert!(gone.contains("[영구 삭제]"), "{gone}");
-    assert!(!line(&screen, "08:00").contains('['), "nothing to say");
+    assert!(gone.contains("[영구 삭제 · 되돌릴 수 없음]"), "{gone}");
+    assert!(
+        line(&screen, "08:00").contains("[Finder에서 되돌리기]"),
+        "no trash view here"
+    );
 }
 
 #[test]
 fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut pane(), 44, 14);
     let copy = line(&screen, "10:20");
-    // (no room for the folder)
-    assert!(copy.contains("a b.txt 외 1개  [일부 실패]"), "{copy}");
+    // (no room for the folder; the name gives a column to the state)
+    assert!(
+        copy.contains('…') && copy.contains("외 1개  [되돌릴 수 없음]"),
+        "{copy}"
+    );
     // the name is what one looks for: of a long one both ends are kept, and
     // the folder gives way
     let mut p = pane();
@@ -142,7 +149,7 @@ fn journal_view_narrow_keeps_the_state_and_does_not_panic() {
     let screen = draw(&mut p, 64, 8);
     let moved = line(&screen, "11:00 이동 아주");
     assert!(moved.contains("끝.txt → /"), "{moved}");
-    assert!(moved.ends_with("folder"), "{moved}");
+    assert!(moved.contains("folder  [되돌릴 수 없음]"), "{moved}");
     assert!(moved.width() <= 64, "{moved}");
     for w in 0..40 {
         for h in 0..8 {
@@ -292,7 +299,7 @@ fn journal_view_where_o_leads() {
 fn journal_view_a_partial_item_is_said_to_be_partial() {
     let mut e = record(1, "2026-12-31T00:00:00+09:00", Op::Move, &[("half", true)]);
     e.items[0].result = crate::journal::PARTIAL.to_string();
-    let text = detail(&e, today_is()).join("\n");
+    let text = detail(&e, today_is(), true).join("\n");
     assert!(text.contains("일부  half"), "{text}");
 }
 
@@ -334,6 +341,126 @@ fn journal_view_o_goes_where_each_item_is() {
     assert_eq!(goto_of(&e, &e.items[0]), Goto::Unknown);
 }
 
+// ---- HDIR-569: what can be undone ----
+
+/// [`super::row`] with the state the record has.
+fn row(e: &Entry, width: usize, trash_view: bool) -> String {
+    super::row(e, width, crate::journal_undo::state(e, trash_view))
+}
+
+fn known(mut e: Entry) -> Entry {
+    for i in &mut e.items {
+        (i.dev, i.ino, i.mtime) = (Some(1), Some(2), Some(3));
+    }
+    e
+}
+
+#[test]
+fn journal_view_every_record_says_in_words_whether_it_can_be_undone() {
+    let at = |n: usize| format!("2026-12-31T1{n}:00:00+09:00");
+    let can = known(record(1, &at(1), Op::Rename, &[("a", true)]));
+    let mut partly = known(record(2, &at(2), Op::Rename, &[("a", true), ("m", true)]));
+    partly.items[1].merged = true;
+    let mut done = known(record(3, &at(3), Op::Rename, &[("a", true)]));
+    done.undone.add(done.original(&done.items[0]));
+    let mut some = known(record(4, &at(4), Op::Rename, &[("a", true), ("b", true)]));
+    some.undone.add(some.original(&some.items[0]));
+    let cannot = record(5, &at(5), Op::Copy, &[("a", true)]);
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![cannot, some, done, partly, can],
+        ..Report::default()
+    });
+    let words = [
+        ("15:00", "[되돌릴 수 없음]"),
+        ("14:00", "[일부 되돌림]"),
+        ("13:00", "[되돌림 완료]"),
+        ("12:00", "[일부만 가능]"),
+        ("11:00", "[되돌리기 가능]"),
+    ];
+    for width in [100, 44] {
+        let screen = draw(&mut p, width, 16);
+        for (time, word) in words {
+            assert!(line(&screen, time).contains(word), "{width}: {screen:#?}");
+        }
+    }
+    crate::i18n::with_lang(crate::i18n::Lang::En, || {
+        let screen = draw(&mut p, 100, 16);
+        for (time, word) in [
+            ("15:00", "[cannot undo]"),
+            ("14:00", "[partly undone]"),
+            ("13:00", "[undone]"),
+            ("12:00", "[partly]"),
+            ("11:00", "[can undo]"),
+        ] {
+            assert!(line(&screen, time).contains(word), "{screen:#?}");
+        }
+    });
+}
+
+#[test]
+fn journal_view_u_asks_to_undo_the_record_and_the_hint_says_so() {
+    let mut p = pane();
+    assert!(hint(100, false).contains("u:되돌리기"));
+    assert!(hint(100, true).contains("u 되돌리기"));
+    for _ in 0..2 {
+        assert!(matches!(press(&mut p, KeyCode::Char('u')), Outcome::Undo(id) if id == "id4"));
+        press(&mut p, KeyCode::Enter);
+    }
+}
+
+#[test]
+fn journal_view_what_cannot_be_undone_is_greyed() {
+    let can = known(record(
+        1,
+        "2026-12-31T11:00:00+09:00",
+        Op::Rename,
+        &[("a", true)],
+    ));
+    let cannot = record(2, "2026-12-31T12:00:00+09:00", Op::Copy, &[("a", true)]);
+    let third = known(record(
+        3,
+        "2026-12-31T13:00:00+09:00",
+        Op::Rename,
+        &[("a", true)],
+    ));
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![third, cannot, can],
+        ..Report::default()
+    });
+    let theme = crate::theme::builtin("mdir").unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        render(
+            f,
+            area,
+            &mut p,
+            &theme,
+            "",
+            false,
+            Instant::now(),
+            today_is(),
+        );
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let dim = |time: &str| {
+        let y = (0..10)
+            .find(|&y| {
+                let row: String = (0..100).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains(time)
+            })
+            .unwrap();
+        buf[(3, y)].modifier.contains(Modifier::DIM)
+    };
+    assert!(dim("12:00"), "the copy");
+    assert!(!dim("11:00") && !dim("13:00"));
+}
+
 #[test]
 fn journal_view_each_kind_of_record_names_its_item() {
     let row_of = |op: Op, items: &[(&str, bool)], to: Option<&str>| {
@@ -344,7 +471,13 @@ fn journal_view_each_kind_of_record_names_its_item() {
         if let (Some(to), Some(i)) = (to, e.items.first_mut()) {
             i.to = Some(crate::journal::Stored::of(to));
         }
-        row(&e, 90).trim().to_string()
+        // (the words of the state are told by another test)
+        let line = row(&e, 90, false);
+        line.split("  [")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let one = &[("a", true)][..];
     let two = &[("a", true), ("b", true)][..];
@@ -436,21 +569,89 @@ fn journal_view_a_narrow_line_keeps_the_name() {
     }
     e.src = Some(Place::new(Some("web-1"), Path::new("/srv/t")));
     with_lang(Lang::En, || {
-        let wide = row(&e, 100);
+        let wide = row(&e, 100, false);
         assert!(wide.contains("gone and 2 more · web-1:/srv/t"), "{wide}");
-        assert!(wide.contains("[cannot undo · partly failed]"), "{wide}");
+        assert!(
+            wide.contains("[deleted for good · cannot undo · partly failed]"),
+            "{wide}"
+        );
         for width in [58, 50, 46] {
-            let line = row(&e, width);
+            let line = row(&e, width, false);
             assert!(line.contains("gone and 2 more"), "{width}: {line}");
-            assert!(line.contains("partly failed"), "{width}: {line}");
+            assert!(line.contains("[cannot undo]"), "{width}: {line}");
             assert!(line.width() <= width, "{width}: {line}");
         }
         // no folder that is nothing but a `…`
         for width in 20..100 {
-            let line = row(&e, width);
+            let line = row(&e, width, false);
             assert!(!line.contains("· …"), "{width}: {line}");
         }
     });
+}
+
+#[test]
+fn journal_view_a_narrow_row_keeps_the_undo_word() {
+    let at = "2026-12-31T11:00:00+09:00";
+    let can = known(record(1, at, Op::Rename, &[("a.txt", true), ("b", false)]));
+    let cannot = record(2, at, Op::Copy, &[("a.txt", false)]);
+    let gone = record(3, at, Op::Delete, &[("a.txt", true)]);
+    for (e, word) in [
+        (&can, "[되돌리기 가능]"),
+        (&cannot, "[되돌릴 수 없음]"),
+        (&gone, "[되돌릴 수 없음]"),
+    ] {
+        // the narrowest line that holds the head and the word
+        let line = row(e, 36, false);
+        assert!(line.contains(word), "{line}");
+        assert!(
+            !line.contains("일부 실패") && !line.contains("영구"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn journal_view_the_states_are_worked_out_once_when_read() {
+    let names: Vec<String> = (0..1000).map(|n| format!("f{n}")).collect();
+    let items: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), true)).collect();
+    let mut e = known(record(1, "2026-12-31T11:00:00+09:00", Op::Rename, &items));
+    for i in 0..999 {
+        e.undone.add(e.original(&e.items[i]));
+    }
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let count = || crate::journal_undo::STATES.with(std::cell::Cell::get);
+    draw(&mut p, 100, 10);
+    let before = count();
+    for _ in 0..3 {
+        let screen = draw(&mut p, 100, 10);
+        assert!(
+            line(&screen, "11:00").contains("[일부 되돌림]"),
+            "{screen:#?}"
+        );
+    }
+    assert_eq!(count(), before, "worked out again while drawing");
+}
+
+/// No list of the trash on macOS: the record can still be put back, there.
+#[test]
+fn journal_view_a_trash_record_without_a_trash_view_points_to_finder() {
+    let e = record(1, "2026-12-31T11:00:00+09:00", Op::Trash, &[("a", true)]);
+    let mut p = JournalPane::new(None, Arc::default());
+    p.set_today(today_is());
+    p.show(Report {
+        entries: vec![e],
+        ..Report::default()
+    });
+    let screen = draw(&mut p, 100, 10);
+    assert!(
+        line(&screen, "11:00").contains("[Finder에서 되돌리기]"),
+        "{screen:#?}"
+    );
 }
 
 /// Two steps, the second failed.
@@ -475,17 +676,17 @@ fn recipe() -> Entry {
 fn journal_view_a_recipe_shows_its_name_its_server_and_its_steps() {
     let e = recipe();
     assert_eq!(
-        row(&e, 100).trim(),
+        row(&e, 100, false).trim(),
         "10:20 레시피 배포?[31m · 단계 2개 → web-1  [되돌릴 수 없음 · 일부 실패]"
     );
     assert_eq!(
-        one_line(&e),
+        one_line(&e, false),
         "2026-12-31 10:20:30+09:00 레시피 배포?[31m · 단계 2개 → web-1 [되돌릴 수 없음 · 일부 실패]"
     );
     let first = item_line(&e, &e.items[0]);
     assert_eq!(first, "됨    1단계 이 컴퓨터에서 실행  되돌릴 수 없음");
     assert_eq!(item_line(&e, &e.items[1]), "실패  2단계 확인  권한 없음");
-    let head = head(&e, today_is());
+    let head = head(&e, today_is(), crate::journal_undo::state(&e, false));
     assert!(
         head[0].ends_with("레시피 · 배포?[31m · 단계 2개"),
         "{head:?}"
@@ -496,7 +697,7 @@ fn journal_view_a_recipe_shows_its_name_its_server_and_its_steps() {
     }
     with_lang(Lang::En, || {
         assert_eq!(
-            row(&e, 100).trim(),
+            row(&e, 100, false).trim(),
             "10:20 Recipe 배포?[31m · 2 steps → web-1  [cannot undo · partly failed]"
         );
         let first = item_line(&e, &e.items[0]);
@@ -534,10 +735,18 @@ fn journal_view_a_recipe_is_found_by_its_name_and_its_steps() {
 fn journal_view_a_recipe_in_a_narrow_window_keeps_its_name() {
     let mut e = recipe();
     e.title = Some(journal::Stored::of("nightly-build"));
-    let of = |width| row(&e, width).trim().to_string();
+    let of = |width| row(&e, width, false).trim().to_string();
+    assert_eq!(
+        of(70),
+        "10:20 레시피 nightly-build → web-1  [되돌릴 수 없음 · 일부 실패]"
+    );
     assert_eq!(
         of(60),
-        "10:20 레시피 nightly-build · 단계 2개 → web-1  [일부 실패]"
+        "10:20 레시피 nightly-build → web-1  [되돌릴 수 없음]"
     );
-    assert_eq!(of(48), "10:20 레시피 nightly-build → web-1  [일부 실패]");
+    let narrow = of(48);
+    assert!(
+        narrow.contains('…') && narrow.ends_with("→ web-1  [되돌릴 수 없음]"),
+        "{narrow}"
+    );
 }
