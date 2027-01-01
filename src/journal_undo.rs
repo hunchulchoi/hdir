@@ -20,6 +20,12 @@
 //! **Known limit:** the checks and the step that acts are apart, by path, as
 //! with Ctrl+Z: what another program puts there in between is not seen.
 //!
+//! **Known limit (macOS):** copies go to the Finder up to
+//! [`TrashBackend::batch`] at a time, looked at once before. While its box (a
+//! password) waits, the rest of them wait with it, and what changes then is
+//! not seen; they go to the trash, not for good. A Finder that was cut off may
+//! still move some: those are recorded as not undone.
+//!
 //! A folder that was removed is made again with the default permissions, not
 //! those it had.
 

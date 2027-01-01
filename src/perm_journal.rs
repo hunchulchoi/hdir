@@ -173,12 +173,21 @@ pub fn nothing_done(error: &str, paths: &[PathBuf], recursive: bool) -> bool {
     if recursive {
         return false;
     }
-    let mut named = HashSet::new();
-    error.lines().for_each(|l| paths_in(l, &mut named));
-    paths.iter().all(|p| {
-        let sent = crate::platform::remote_bytes(p.as_os_str());
-        std::str::from_utf8(&sent).is_ok_and(|p| named.contains(p))
-    })
+    let sent: Vec<_> = (paths.iter())
+        .map(|p| crate::platform::remote_bytes(p.as_os_str()))
+        .collect();
+    let sent: Option<HashSet<&str>> = (sent.iter()).map(|p| std::str::from_utf8(p).ok()).collect();
+    let Some(sent) = sent else {
+        return false;
+    };
+    let named: HashSet<&str> = (error.lines())
+        .filter_map(|line| {
+            let told = paths_in(line).into_iter().filter(|p| sent.contains(p));
+            // (a line is about one item, and a name may end in another's)
+            told.max_by_key(|p| p.len())
+        })
+        .collect();
+    named.len() == sent.len()
 }
 
 /// Where a path in a line may begin, and where it may end.
@@ -187,7 +196,7 @@ const MOST_ENDS: usize = 16;
 /// The paths `line` may tell of: from a `/` in quotes to where they may
 /// close, or from one after a space to a `:` or the end. A line with very
 /// many of those tells of none.
-fn paths_in<'a>(line: &'a str, named: &mut HashSet<&'a str>) {
+fn paths_in(line: &str) -> Vec<&str> {
     let quote = |c: char| matches!(c, '\'' | '"' | '`' | '‘' | '’');
     let starts: Vec<(usize, bool)> = (line.match_indices('/'))
         .filter_map(|(at, _)| {
@@ -201,12 +210,14 @@ fn paths_in<'a>(line: &'a str, named: &mut HashSet<&'a str>) {
         .chain([(line.len(), false)])
         .collect();
     if starts.len().max(ends.len()) > MOST_ENDS {
-        return;
+        return Vec::new();
     }
+    let mut told = Vec::new();
     for &(from, quoted) in &starts {
         let close = ends.iter().filter(|e| e.0 > from && e.1 == quoted);
-        named.extend(close.map(|&(to, _)| &line[from..to]));
+        told.extend(close.map(|&(to, _)| &line[from..to]));
     }
+    told
 }
 
 fn put(slot: &Slot, draft: Option<Draft>) {

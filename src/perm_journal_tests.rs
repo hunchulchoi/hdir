@@ -284,6 +284,27 @@ fn journal_perm_a_line_about_a_longer_path_is_not_about_this_one() {
     assert!(!nothing_done(line, &paths[1..], false));
 }
 
+/// One line is about one item: the longest name it can tell of.
+#[test]
+fn journal_perm_a_line_is_not_about_two_items() {
+    for (paths, line) in [
+        (
+            ["/a/b", "/a/b's"],
+            "chmod: changing permissions of \"/a/b's\": Operation not permitted",
+        ),
+        (
+            ["/a/b", "/a/b: c"],
+            "chmod: /a/b: c: Operation not permitted",
+        ),
+    ] {
+        let paths = paths.map(PathBuf::from);
+        assert!(!nothing_done(line, &paths, false), "{line}");
+        assert!(nothing_done(line, &paths[1..], false), "{line}");
+        let both = format!("{line}\nchmod: cannot access '/a/b': Input/output error");
+        assert!(nothing_done(&both, &paths, false), "{both}");
+    }
+}
+
 /// The first failure at or below a folder is told, and a file's own alone.
 #[test]
 fn journal_perm_a_failure_is_told_of_what_it_is_below() {
