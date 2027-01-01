@@ -1040,6 +1040,8 @@ struct Long<'a> {
     /// The lines that wrap at any character, when every line has to be whole
     /// ([`Dialog::must_show_whole`]).
     whole_of: Option<&'a [usize]>,
+    /// See [`Dialog::with_list`].
+    list: Option<&'a List>,
 }
 
 /// Box width and body of a red two-button question in `area`: the first
@@ -1057,18 +1059,24 @@ fn danger_plan(
     colors: &Colors,
     long: Long<'_>,
 ) -> Option<(u16, Vec<Line<'static>>)> {
-    let Long { reflow, whole_of } = long;
+    let Long {
+        reflow,
+        whole_of,
+        list,
+    } = long;
     let buttons_w =
         options.iter().map(|o| o.width() + 4).sum::<usize>() + options.len().saturating_sub(1);
     let max_w = (area.width as usize).saturating_sub(4);
     let hints = danger_hints(options.first().map_or("", String::as_str));
+    let listed = list.map_or(0, |l| l.lines.iter().map(|l| l.width()).max().unwrap_or(0));
     let wanted = message
         .iter()
         .map(|m| clean(m).width())
         .max()
         .unwrap_or(0)
         .max(buttons_w)
-        .max(hints[0].width());
+        .max(hints[0].width())
+        .max(listed.min(LIST_WIDTH));
     let box_w = (wanted + 4).max(40).min(max_w);
     let inner_w = box_w.saturating_sub(4);
     let hint = hints.iter().find(|h| h.width() <= inner_w)?;
@@ -1115,9 +1123,15 @@ fn danger_plan(
                 .collect::<Vec<_>>()
         })
         .filter(|rows| rows.len() <= room);
-    let rest = all
+    let mut rest: Vec<String> = all
         .or(whole)
         .unwrap_or_else(|| rest.iter().take(room).map(|m| middle(m, inner_w)).collect());
+    // [`Dialog::with_list`]: in what the question leaves, under its first line
+    if let Some(list) = list {
+        let mut rows = list.rows(room.saturating_sub(rest.len()), inner_w, !rest.is_empty());
+        rows.append(&mut rest);
+        rest = rows;
+    }
     let mut lines: Vec<Line<'static>> = first
         .into_iter()
         .chain(rest)
@@ -1179,6 +1193,7 @@ pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
             reflow,
             exact,
             whole,
+            list,
             ..
         } => {
             let theme = theme::builtin("mdir").expect("mdir is built in");
@@ -1187,6 +1202,7 @@ pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
             let long = Long {
                 reflow: *reflow,
                 whole_of: whole.then_some(exact.as_slice()),
+                list: Some(list),
             };
             danger_plan(message, options, *selected, area, style, &colors, long).is_some()
         }
@@ -1513,6 +1529,7 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             reflow,
             exact,
             whole,
+            list,
             ..
         } => match danger_plan(
             message,
@@ -1524,6 +1541,7 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             Long {
                 reflow: *reflow,
                 whole_of: whole.then_some(exact.as_slice()),
+                list: Some(list),
             },
         ) {
             Some(p) => p,
@@ -3145,6 +3163,7 @@ mod wrap_tests {
             Long {
                 reflow: false,
                 whole_of: Some(&[1]),
+                list: None,
             },
         );
         let rows: Vec<String> = plan

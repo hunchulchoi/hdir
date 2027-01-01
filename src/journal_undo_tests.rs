@@ -23,6 +23,8 @@ fn file(ino: u64, len: u64) -> Found {
         file: true,
         len,
         mtime: Some(7),
+        mode: 0o644,
+        owner: (500, 500),
         empty: len == 0,
         link: false,
     }
@@ -35,6 +37,8 @@ fn folder(ino: u64, empty: bool) -> Found {
         file: false,
         len: 4096,
         mtime: Some(7),
+        mode: 0o755,
+        owner: (500, 500),
         empty,
         link: false,
     }
@@ -82,7 +86,7 @@ fn journal_undo_which_records_cannot_be_undone() {
     ] {
         assert_eq!(cannot(&record(op, one())), None, "{op:?}");
     }
-    assert_eq!(cannot(&record(Op::Copy, one())), Some(Cannot::Copy));
+    assert_eq!(cannot(&record(Op::Copy, one())), None);
     assert_eq!(cannot(&record(Op::Delete, one())), Some(Cannot::Permanent));
     let mut remote = record(Op::Move, one());
     remote.dst = Some(Place::new(Some("서버"), &p("to")));
@@ -290,7 +294,7 @@ fn journal_undo_the_states_of_the_list() {
     assert_eq!(state(&e, true), State::Undone);
     assert_eq!(
         state(&record(Op::Copy, vec![item("a", &f)]), true),
-        State::Cannot
+        State::CanUndo
     );
     let mut e = can.clone();
     e.items.iter_mut().for_each(|i| i.merged = true);
@@ -534,4 +538,255 @@ fn journal_undo_a_recipe_run_cannot_be_undone() {
     assert_eq!(cannot(&e), Some(Cannot::Recipe));
     assert_eq!(state(&e, true), State::Cannot);
     assert_eq!(state(&e, false), State::Cannot);
+}
+
+/// [`Fake`] that also says what folders hold.
+#[derive(Default)]
+struct Counted(Fake, HashMap<PathBuf, (u64, u64)>);
+
+impl Disk for Counted {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.0.look(path)
+    }
+
+    fn count(&self, path: &Path) -> io::Result<(u64, u64)> {
+        let held = self.1.get(path).copied();
+        held.ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+#[test]
+fn journal_undo_a_copy_goes_unless_it_replaced_merged_or_changed() {
+    let f = file(1, 5);
+    let mut replaced = item("r", &f);
+    replaced.overwritten = true;
+    let mut merged = item("m", &folder(2, false));
+    merged.merged = true;
+    let e = record(Op::Copy, vec![item("a b", &f), replaced, merged]);
+    assert_eq!(cannot(&e), None);
+    let mut disk = Fake::default();
+    for n in ["a b", "r", "m"] {
+        disk.0.insert(p("to").join(n), f.clone());
+    }
+    assert_eq!(
+        planned(&e, &disk),
+        [None, Some(Why::Overwritten), Some(Why::Merged)]
+    );
+    let got = plan(&e, &[], &disk, &Bin::NoView, None);
+    assert_eq!(got.rows[0].now, p("to").join("a b"));
+    disk.0.insert(p("to").join("a b"), file(1, 6));
+    assert_eq!(planned(&e, &disk)[0], Some(Why::Changed));
+    disk.0.insert(p("to").join("a b"), file(2, 5));
+    assert_eq!(planned(&e, &disk)[0], Some(Why::OtherFile));
+}
+
+#[test]
+fn journal_undo_a_copied_folder_is_counted_again() {
+    let dir = folder(3, false);
+    let mut counted = item("d", &dir);
+    (counted.files, counted.bytes) = (Some(2), Some(10));
+    let at = p("to").join("d");
+    let mut disk = Counted::default();
+    disk.0.0.insert(at.clone(), dir.clone());
+    let e = record(Op::Copy, vec![counted]);
+    let why = |disk: &Counted| skips(&plan(&e, &[], disk, &Bin::NoView, None));
+    disk.1.insert(at.clone(), (2, 10));
+    assert_eq!(why(&disk), [None]);
+    let got = plan(&e, &[], &disk, &Bin::NoView, None);
+    assert_eq!(got.rows[0].size, Some(10), "the folder's size is known");
+    for held in [(3, 10), (2, 11), (1, 10)] {
+        disk.1.insert(at.clone(), held);
+        assert_eq!(why(&disk), [Some(Why::MaybeChanged)], "{held:?}");
+    }
+    // one that was never counted is not taken on its word
+    let never = record(Op::Copy, vec![item("d", &dir)]);
+    disk.1.insert(at.clone(), (2, 10));
+    assert_eq!(
+        skips(&plan(&never, &[], &disk, &Bin::NoView, None)),
+        [Some(Why::MaybeChanged)]
+    );
+    // nor one that cannot be counted now
+    disk.1.clear();
+    assert!(matches!(why(&disk)[..], [Some(Why::Unreadable(_))]));
+}
+
+#[test]
+fn journal_undo_a_copy_never_takes_its_own_source() {
+    let f = file(1, 5);
+    let mut e = record(Op::Copy, vec![item("a", &f)]);
+    let mut disk = Fake::default();
+    // the destination is the source, as it is written and by another way
+    e.dst = e.src.clone();
+    disk.0.insert(p("from").join("a"), f.clone());
+    assert_eq!(planned(&e, &disk), [Some(Why::SameAsSource)]);
+    e.dst = Some(Place::new(None, &p("to")));
+    disk.0.insert(p("to").join("a"), f);
+    assert_eq!(planned(&e, &disk), [Some(Why::SameAsSource)]);
+}
+
+#[test]
+fn journal_undo_a_download_can_be_undone_and_an_upload_not() {
+    let one = || vec![item("a", &file(1, 1))];
+    let mut down = record(Op::Copy, one());
+    down.src = Some(Place::new(Some("서버"), &p("srv")));
+    assert_eq!(cannot(&down), None);
+    assert_eq!(state(&down, true), State::CanUndo);
+    let mut up = record(Op::Copy, one());
+    up.dst = Some(Place::new(Some("서버"), &p("srv")));
+    assert_eq!(cannot(&up), Some(Cannot::Server));
+    let mut replaced = one();
+    replaced[0].overwritten = true;
+    assert_eq!(state(&record(Op::Copy, replaced), true), State::Cannot);
+}
+
+#[test]
+fn journal_undo_a_copy_below_a_link_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (to, away) = (root.join("to"), root.join("away"));
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join("a"), "x").unwrap();
+    let mut e = Entry::new(Op::Copy);
+    e.src = Some(Place::new(None, &root.join("from")));
+    e.dst = Some(Place::new(None, &to));
+    let mut copied = Item::new("a", None);
+    crate::journal::look_at(&mut copied, &to.join("a"));
+    e.items = vec![copied];
+    let now = |e: &Entry| skips(&plan(e, &[], &RealDisk, &Bin::NoView, None));
+    assert_eq!(now(&e), [None]);
+    // the same file, now reached through a link
+    std::fs::rename(&to, &away).unwrap();
+    link_dir(&to, &away);
+    assert_eq!(now(&e), [Some(Why::LinkParent)]);
+}
+
+/// A record of a change of permissions of the file `a` in `from`.
+fn changed_mode(found: &Found) -> Entry {
+    let mut i = item("a", found);
+    (i.mode_was, i.mode_now) = (Some(0o600), Some(found.mode));
+    record(Op::Chmod, vec![i])
+}
+
+#[test]
+fn journal_undo_a_mode_goes_back_only_while_it_is_the_new_one() {
+    let f = file(1, 5);
+    let e = changed_mode(&f);
+    assert_eq!((cannot(&e), state(&e, true)), (None, State::CanUndo));
+    let at = p("from").join("a");
+    let mut disk = Fake::default();
+    assert_eq!(planned(&e, &disk), [Some(Why::Gone)]);
+    // its content may have changed: that is no matter of its permissions
+    disk.0.insert(
+        at.clone(),
+        Found {
+            len: 9,
+            mtime: Some(99),
+            ..f.clone()
+        },
+    );
+    assert_eq!(planned(&e, &disk), [None]);
+    let mode = 0o700;
+    disk.0.insert(at.clone(), Found { mode, ..f.clone() });
+    assert_eq!(planned(&e, &disk), [Some(Why::Changed)]);
+    disk.0.insert(at, file(2, 5));
+    assert_eq!(planned(&e, &disk), [Some(Why::OtherFile)]);
+}
+
+/// [`Fake`] of one who is not root.
+struct NotRoot(Fake);
+
+impl Disk for NotRoot {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.0.look(path)
+    }
+
+    fn may_give(&self, was: u32, now: u32) -> bool {
+        was == now
+    }
+}
+
+#[test]
+fn journal_undo_an_owner_goes_back_where_it_may_be_given() {
+    let f = file(1, 5);
+    let changed = |was: (u32, u32)| {
+        let mut i = item("a", &f);
+        (i.owner_was, i.owner_now) = (Some(was), Some(f.owner));
+        record(Op::Chown, vec![i])
+    };
+    let mut disk = NotRoot(Fake::default());
+    disk.0.0.insert(p("from").join("a"), f.clone());
+    let why = |e: &Entry, disk: &NotRoot| skips(&plan(e, &[], disk, &Bin::NoView, None));
+    // the group alone, and the user too
+    assert_eq!(why(&changed((500, 20)), &disk), [None]);
+    assert_eq!(why(&changed((0, 500)), &disk), [Some(Why::NeedsRoot)]);
+    let owner = (500, 7);
+    disk.0
+        .0
+        .insert(p("from").join("a"), Found { owner, ..f.clone() });
+    assert_eq!(why(&changed((500, 20)), &disk), [Some(Why::Changed)]);
+}
+
+#[test]
+fn journal_undo_below_a_folder_the_old_values_are_not_known() {
+    let mut e = changed_mode(&folder(1, false));
+    e.items[0].recursive = true;
+    assert_eq!(cannot(&e), Some(Cannot::Recursive));
+    assert_eq!(state(&e, true), State::Cannot);
+    assert!(
+        Cannot::Recursive
+            .text()
+            .contains("하위 항목의 이전 값을 모름")
+    );
+    // a file beside such a folder still goes back
+    let f = file(2, 1);
+    e.items.push(changed_mode(&f).items.remove(0));
+    e.items[1].name = Stored::of("b");
+    assert_eq!(cannot(&e), None);
+    assert_eq!(state(&e, true), State::Partly);
+    let mut disk = Fake::default();
+    disk.0.insert(p("from").join("a"), folder(1, false));
+    disk.0.insert(p("from").join("b"), f);
+    assert_eq!(planned(&e, &disk), [Some(Why::Recursive), None]);
+}
+
+#[test]
+fn journal_undo_a_server_change_and_a_purge_cannot() {
+    let mut e = changed_mode(&file(1, 1));
+    e.src = Some(Place::new(Some("서버"), &p("srv")));
+    assert_eq!(cannot(&e), Some(Cannot::Server));
+    let purged = record(Op::Purge, vec![Item::new("a", None)]);
+    assert_eq!(cannot(&purged), Some(Cannot::Permanent));
+    assert_eq!(state(&purged, true), State::Cannot);
+}
+
+#[test]
+fn journal_undo_a_restore_goes_back_to_the_trash_while_it_is_the_same() {
+    let f = file(1, 5);
+    let e = record(Op::Restore, vec![item("a b", &f)]);
+    assert_eq!((cannot(&e), state(&e, true)), (None, State::CanUndo));
+    let at = p("from").join("a b");
+    let mut disk = Fake::default();
+    assert_eq!(planned(&e, &disk), [Some(Why::Gone)]);
+    disk.0.insert(at.clone(), f.clone());
+    assert_eq!(planned(&e, &disk), [None]);
+    disk.0.insert(at, file(1, 6));
+    assert_eq!(planned(&e, &disk), [Some(Why::Changed)]);
+}
+
+#[test]
+fn journal_undo_running_a_download_undo_trashes_the_copy_here() {
+    let tmp = tempfile::tempdir().unwrap();
+    let to = tmp.path().canonicalize().unwrap();
+    std::fs::write(to.join("받은 it's"), "x").unwrap();
+    let mut e = Entry::new(Op::Copy);
+    e.src = Some(Place::new(Some("서버"), Path::new("/srv")));
+    e.dst = Some(Place::new(None, &to));
+    let mut got = Item::new("받은 it's", None);
+    crate::journal::look_at(&mut got, &to.join("받은 it's"));
+    e.items = vec![got];
+    let store = crate::trash::FakeTrash::new();
+    let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+    assert_eq!((ran.done.len(), ran.skipped.len()), (1, 0), "{ran:?}");
+    assert!(!to.join("받은 it's").exists());
+    assert_eq!(store.count(), 1);
 }

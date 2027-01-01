@@ -354,17 +354,28 @@ fn journal_undo_says_a_later_operation_moved_the_file_again() {
 }
 
 #[test]
-fn journal_undo_copies_and_permanent_deletes_are_refused_at_once() {
+fn journal_undo_permanent_deletes_are_refused_at_once() {
     let mut e = env();
     use_fake_time(&mut e.app);
     cursor_to(&mut e.app, "a b.txt");
-    press(&mut e.app, KeyCode::F(5));
+    e.app.panel_action(Action::DeletePermanent);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Char('y'));
+    let start = Instant::now();
+    while e.app.dialog.is_some() && !e.app.perm_ready() {
+        assert!(start.elapsed() < Duration::from_secs(30), "scan");
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    later(1000);
+    e.app.palette_guard_until = None;
     press(&mut e.app, KeyCode::Enter);
     wait_idle(&mut e.app);
     ask(&mut e);
     assert!(e.app.dialog.is_none());
     assert!(
-        e.app.status.as_deref().unwrap().contains("복사"),
+        e.app.status.as_deref().unwrap().contains("영구 삭제"),
         "{:?}",
         e.app.status
     );
@@ -750,4 +761,357 @@ fn journal_undo_the_preview_lists_the_folders_to_make() {
     );
     run(&mut e);
     assert_eq!(read(e.src.path().join("폴더/inner.txt")), "abc");
+}
+
+fn copy_these(e: &mut Env, names: &[&str]) {
+    select(&mut e.app, names);
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+}
+
+fn sent(e: &Env) -> usize {
+    e.fake.trashed.lock().unwrap().len()
+}
+
+#[test]
+fn journal_undo_a_copy_of_files_goes_to_the_trash() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    copy_these(&mut e, &["a b.txt", "한's.txt"]);
+    let shown = ask(&mut e);
+    assert!(
+        shown.contains("2개 중 2개 되돌릴 수 있음, 0개 건너뜀"),
+        "{shown}"
+    );
+    assert!(shown.contains("휴지통으로 보낼 것: 2개"), "{shown}");
+    assert!(shown.contains("파일 6B"), "the size: {shown}");
+    assert_eq!(sent(&e), 0, "not before the answer");
+    run(&mut e);
+    assert_eq!(e.app.status.as_deref(), Some("되돌림: 2개"));
+    assert_eq!(sent(&e), 2);
+    assert_eq!(fs::read_dir(e.dst.path()).unwrap().count(), 0);
+    assert_eq!(read(e.src.path().join("a b.txt")), "12345");
+    assert_eq!(back_of(&mut e), [Back::Yes]);
+}
+
+#[test]
+fn journal_undo_a_copied_folder_goes_only_while_it_holds_the_same() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    fs::create_dir_all(e.src.path().join("폴더/sub")).unwrap();
+    copy_these(&mut e, &["폴더"]);
+    let file = e.dst.path().join("폴더/sub/new");
+    // deep inside: the folder's own time says nothing of it
+    fs::write(&file, "n").unwrap();
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 0개"), "{shown}");
+    assert!(shown.contains("복사 뒤 바뀌었을 수 있음"), "{shown}");
+    later(1000);
+    e.app.palette_guard_until = None;
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.dst.path().join("폴더/inner.txt").exists());
+    assert_eq!(sent(&e), 0);
+    fs::remove_file(&file).unwrap();
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 1개"), "{shown}");
+    assert!(shown.contains("파일 3B"), "{shown}");
+    run(&mut e);
+    assert!(!e.dst.path().join("폴더").exists());
+    assert!(e.src.path().join("폴더/inner.txt").exists());
+}
+
+#[test]
+fn journal_undo_a_copy_skips_what_changed_and_what_it_replaced() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    fs::write(e.dst.path().join("한's.txt"), "older").unwrap();
+    select(&mut e.app, &["a b.txt", "한's.txt"]);
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    let start = Instant::now();
+    while !matches!(e.app.dialog, Some((_, PendingAction::Conflict))) {
+        assert!(start.elapsed() < Duration::from_secs(30), "conflict");
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    later(1000);
+    press(&mut e.app, KeyCode::Char('o'));
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    assert_eq!(read(e.dst.path().join("한's.txt")), "x");
+    fs::write(e.dst.path().join("a b.txt"), "edited since").unwrap();
+    let shown = ask(&mut e);
+    assert!(shown.contains("2개 중 0개"), "{shown}");
+    assert!(shown.contains("덮어쓴 파일은 되돌릴 수 없음"), "{shown}");
+    assert!(shown.contains("그 뒤에 바뀜"), "{shown}");
+    assert_eq!(sent(&e), 0);
+}
+
+#[test]
+fn journal_undo_a_copy_where_there_is_no_trash_keeps_it() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    copy_these(&mut e, &["a b.txt"]);
+    let at = e.app.panels[1].cwd.join("a b.txt");
+    let why = crate::recycle::may_have_no_trash().to_string();
+    e.fake.fail_paths.lock().unwrap().insert(at, why);
+    ask(&mut e);
+    run(&mut e);
+    assert_eq!(
+        read(e.dst.path().join("a b.txt")),
+        "12345",
+        "never for good"
+    );
+    let status = e.app.status.clone().unwrap();
+    assert!(status.contains("휴지통이 없는 곳"), "{status}");
+    assert_eq!(back_of(&mut e), [Back::No]);
+}
+
+/// The red box of a copy gives every skipped item its reason, in a list that
+/// scrolls, and keeps its answer on a narrow screen.
+#[test]
+fn journal_undo_the_red_box_of_a_copy_lists_the_skipped() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let names: Vec<String> = (0..30).map(|n| format!("긴 이름 '{n:02}'.txt")).collect();
+    for name in &names {
+        fs::write(e.src.path().join(name), "x").unwrap();
+    }
+    e.app.reload_both();
+    settle(&mut e.app);
+    press_mods(&mut e.app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    for name in &names[1..] {
+        fs::write(e.dst.path().join(name), "edited").unwrap();
+    }
+    let shown = ask(&mut e);
+    assert!(shown.contains("그 뒤에 바뀜"), "{shown}");
+    assert!(shown.contains("↑↓ 1–"), "{shown}");
+    for (w, h) in [(100, 30), (44, 16)] {
+        let shown = screen(&mut e, w, h);
+        assert!(shown.contains("되돌리기 ]"), "{w}x{h}: {shown}");
+        assert!(shown.contains("취소 ]"), "{w}x{h}: {shown}");
+    }
+    press(&mut e.app, KeyCode::End);
+    assert!(e.app.dialog.is_some(), "the list takes the key");
+}
+
+// ---- permissions and owners ----
+
+#[cfg(unix)]
+mod perms {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn mode(p: &std::path::Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(p: &std::path::Path, mode: u32) {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Answer the dialog `action` opens with `text`, and wait for the change.
+    fn change(e: &mut Env, action: Action, names: &[&str], text: &str) {
+        select(&mut e.app, names);
+        e.app.panel_action(action);
+        for _ in 0..40 {
+            press(&mut e.app, KeyCode::Delete);
+            press(&mut e.app, KeyCode::Backspace);
+        }
+        type_str(&mut e.app, text);
+        press(&mut e.app, KeyCode::Enter);
+        let start = Instant::now();
+        while e.app.perm.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(30), "perm");
+            e.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        settle(&mut e.app);
+    }
+
+    #[test]
+    fn journal_undo_a_chmod_puts_the_old_modes_back() {
+        let mut e = env();
+        use_fake_time(&mut e.app);
+        let (a, b) = (e.src.path().join("a b.txt"), e.src.path().join("한's.txt"));
+        set_mode(&a, 0o644);
+        set_mode(&b, 0o640);
+        change(&mut e, Action::Chmod, &["a b.txt", "한's.txt"], "600");
+        let got = one(&mut e);
+        assert_eq!(got.op, Op::Chmod);
+        let mut modes: Vec<_> = got.items.iter().map(|i| (i.mode_was, i.mode_now)).collect();
+        modes.sort();
+        assert_eq!(
+            modes,
+            [(Some(0o640), Some(0o600)), (Some(0o644), Some(0o600))]
+        );
+        let shown = ask(&mut e);
+        assert!(shown.contains("2개 중 2개"), "{shown}");
+        assert!(shown.contains("권한을 되돌릴 것: 2개"), "{shown}");
+        run(&mut e);
+        assert_eq!((mode(&a), mode(&b)), (0o644, 0o640));
+        assert_eq!(back_of(&mut e), [Back::Yes]);
+    }
+
+    #[test]
+    fn journal_undo_a_chmod_that_was_changed_again_is_left() {
+        let mut e = env();
+        use_fake_time(&mut e.app);
+        let a = e.src.path().join("a b.txt");
+        set_mode(&a, 0o644);
+        change(&mut e, Action::Chmod, &["a b.txt"], "600");
+        set_mode(&a, 0o666);
+        let shown = ask(&mut e);
+        assert!(shown.contains("1개 중 0개"), "{shown}");
+        assert!(shown.contains("그 뒤에 바뀜"), "{shown}");
+        assert_eq!(mode(&a), 0o666);
+    }
+
+    #[test]
+    fn journal_undo_a_recursive_chmod_is_recorded_and_cannot_be_undone() {
+        let mut e = env();
+        use_fake_time(&mut e.app);
+        change(&mut e, Action::Chmod, &["폴더"], "700 -R");
+        let got = one(&mut e);
+        assert_eq!(names(&got), ["폴더"]);
+        assert!(got.items[0].recursive && got.items[0].ok());
+        ask(&mut e);
+        assert!(e.app.dialog.is_none());
+        let said = e.app.status.clone().unwrap();
+        assert!(said.contains("하위 항목의 이전 값을 모름"), "{said}");
+    }
+
+    #[test]
+    fn journal_undo_the_execute_toggle_is_a_permission_change() {
+        let mut e = env();
+        use_fake_time(&mut e.app);
+        let a = e.src.path().join("a b.txt");
+        set_mode(&a, 0o644);
+        cursor_to(&mut e.app, "a b.txt");
+        e.app.panel_action(Action::ToggleExec);
+        let start = Instant::now();
+        while e.app.perm.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(30), "perm");
+            e.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        settle(&mut e.app);
+        assert_eq!(mode(&a), 0o755);
+        ask(&mut e);
+        run(&mut e);
+        assert_eq!(mode(&a), 0o644);
+    }
+
+    /// Needs a second group the test user is in; without one there is nothing
+    /// it may chown to.
+    #[test]
+    fn journal_undo_a_chown_gives_the_old_group_back() {
+        let mut groups = vec![0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many as it is said to
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        groups.truncate(n.max(0) as usize);
+        let mut e = env();
+        use_fake_time(&mut e.app);
+        let a = e.src.path().join("a b.txt");
+        let was = fs::metadata(&a).unwrap().gid();
+        let Some(other) = groups.into_iter().find(|&g| g != was) else {
+            eprintln!("skipped: the test user is in one group only");
+            return;
+        };
+        change(&mut e, Action::Chown, &["a b.txt"], &format!(":{other}"));
+        assert_eq!(fs::metadata(&a).unwrap().gid(), other);
+        let got = one(&mut e);
+        assert_eq!(got.op, Op::Chown);
+        assert_eq!(got.items[0].owner_was.map(|o| o.1), Some(was));
+        assert_eq!(got.items[0].owner_now.map(|o| o.1), Some(other));
+        ask(&mut e);
+        run(&mut e);
+        assert_eq!(fs::metadata(&a).unwrap().gid(), was);
+    }
+}
+
+// ---- the trash view ----
+
+/// Trash `a b.txt` unrecorded, then open the trash view on it.
+fn in_the_trash_view(e: &mut Env) {
+    e.app.settings.journal = false;
+    trash_these(e, &["a b.txt"]);
+    e.app.settings.journal = true;
+    e.app.open_trash_view();
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+}
+
+fn leave_trash_view(e: &mut Env) {
+    press(&mut e.app, KeyCode::Esc);
+    settle(&mut e.app);
+}
+
+#[test]
+fn journal_undo_a_restore_from_the_trash_view_goes_back() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    in_the_trash_view(&mut e);
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    assert!(e.src.path().join("a b.txt").exists());
+    let got = one(&mut e);
+    assert_eq!((got.op, names(&got)), (Op::Restore, vec!["a b.txt".into()]));
+    assert!(got.items[0].ino.is_some());
+    leave_trash_view(&mut e);
+    let before = sent(&e);
+    let shown = ask(&mut e);
+    assert!(shown.contains("휴지통으로 보낼 것: 1개"), "{shown}");
+    run(&mut e);
+    assert!(!e.src.path().join("a b.txt").exists());
+    assert_eq!(sent(&e), before + 1);
+    assert_eq!(e.fake.count(), 1);
+}
+
+#[test]
+fn journal_undo_a_purge_of_the_trash_is_recorded_and_cannot() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    in_the_trash_view(&mut e);
+    press(&mut e.app, KeyCode::F(8));
+    press(&mut e.app, KeyCode::Char('y'));
+    later(1000);
+    e.app.palette_guard_until = None;
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    assert_eq!(e.fake.count(), 0);
+    let got = one(&mut e);
+    assert_eq!((got.op, names(&got)), (Op::Purge, vec!["a b.txt".into()]));
+    assert!(got.items[0].ok());
+    leave_trash_view(&mut e);
+    ask(&mut e);
+    assert!(e.app.dialog.is_none());
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("영구 삭제"), "{said}");
+}
+
+#[test]
+fn journal_undo_a_copy_does_as_many_as_the_preview_said() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    copy_these(&mut e, &["a b.txt", "한's.txt"]);
+    fs::write(e.dst.path().join("a b.txt"), "edited since").unwrap();
+    let shown = ask(&mut e);
+    assert!(
+        shown.contains("2개 중 1개 되돌릴 수 있음, 1개 건너뜀"),
+        "{shown}"
+    );
+    run(&mut e);
+    assert_eq!(e.app.status.as_deref(), Some("되돌림: 1개"));
+    assert_eq!(sent(&e), 1);
+    assert_eq!(read(e.dst.path().join("a b.txt")), "edited since");
+    assert_eq!(back_of(&mut e), [Back::Partly]);
 }

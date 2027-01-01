@@ -744,6 +744,7 @@ impl App {
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
                 self.disk_changed();
                 let _ = self.apply_trash_listing_all(panel, &list);
+                self.journal_purged(&report);
                 let skipped = report.skipped;
                 if report.error.is_some() || skipped > 0 {
                     let purged = report.purged;

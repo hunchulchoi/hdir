@@ -11,7 +11,14 @@
 //!   the `…_unheard` functions, every item as `partial`;
 //! - trash, rename, batch rename, new folder, new file and the delete on a
 //!   server: their arms of `tick_task`;
-//! - delete with sudo: `sudo_delete_ran`.
+//! - delete with sudo: `sudo_delete_ran`;
+//! - chmod, chown and the execute toggle: [`App::journal_perm`], with what
+//!   the worker noted ([`crate::perm_journal`]);
+//! - restore and purge in the trash view: their arms of `tick_task`.
+//!
+//! **Known limit:** not recorded are what the shell, outside programs and
+//! plugins do, packing and unpacking, making links, and the permission key of
+//! the `.env` window.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -437,6 +444,8 @@ impl App {
             && !item.merged
             && report.outcome == OpOutcome::Done
             && local
+            // a download counts the items it was given, not their files
+            && plan.src_host.is_none()
         {
             (item.files, item.bytes) = (Some(copied.0), Some(copied.1));
         }
@@ -751,6 +760,61 @@ impl App {
         draft.entry.undo_id = id.clone();
         self.journal_send(draft);
         id
+    }
+
+    /// Record the permission or owner change that ended, or that is not
+    /// waited for.
+    pub(super) fn journal_perm(&mut self) {
+        let noted = self.perm_noted.lock().ok().and_then(|mut n| n.take());
+        if let Some(draft) = noted {
+            self.journal_record(draft);
+        }
+    }
+
+    /// The trash view put items back.
+    pub(super) fn journal_restored(&mut self, result: &RestoreResult) {
+        let back = result.restored.iter().map(|p| (p, None));
+        let taken = trash::collision_msg();
+        let stayed = result.collisions.iter().map(|p| (p, Some(taken)));
+        let all: Vec<_> = back.chain(stayed).collect();
+        let (named, more) = journal::named(all.len(), |i| all[i].1.is_none());
+        let mut draft = record_of(
+            Op::Restore,
+            None,
+            None,
+            named.iter().map(|&i| {
+                let (path, failed) = all[i];
+                let look = match failed {
+                    None => Look::At(path.clone()),
+                    Some(_) => Look::No,
+                };
+                (path.as_path(), None, failed.map(str::to_string), look)
+            }),
+        );
+        draft.entry.items_truncated = more;
+        self.journal_record(draft);
+    }
+
+    /// The trash view deleted for good, or may have.
+    pub(super) fn journal_purged(&mut self, report: &PurgeReport) {
+        let (named, more) = journal::named(report.tried.len(), |_| true);
+        let mut draft = record_of(
+            Op::Purge,
+            None,
+            None,
+            named.iter().map(|&i| {
+                let path = report.tried[i].as_path();
+                (path, None, report.error.clone(), Look::No)
+            }),
+        );
+        draft.entry.items_truncated = more;
+        // (how far it came is not known)
+        if report.error.is_some() {
+            for item in &mut draft.entry.items {
+                item.result = journal::PARTIAL.to_string();
+            }
+        }
+        self.journal_record(draft);
     }
 
     // ---- the window ----

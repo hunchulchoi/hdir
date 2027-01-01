@@ -218,9 +218,11 @@ impl App {
         let finder = go.is_empty() && plan.rows.iter().any(|r| r.skip == Some(Why::UseFinder));
         let ctrl_z = self.undo.of_id(&entry.id);
         let (mut message, mut list) = preview_lines(entry, plan, ctrl_z);
-        let red = !go.is_empty() && matches!(entry.op, Op::Mkdir | Op::NewFile);
-        // (a red box has no list; a new folder or file is one item)
-        if red {
+        // what goes to the trash is asked about in red
+        let trashes = matches!(entry.op, Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile);
+        let red = !go.is_empty() && trashes;
+        // (a new folder or file is one item: its lines stand in the question)
+        if red && matches!(entry.op, Op::Mkdir | Op::NewFile) {
             message.append(&mut list);
         }
         let title = t("작업 되돌리기", "Undo an operation");
@@ -439,7 +441,15 @@ fn preview_lines(
                 "휴지통에서 복원할 것: {can}개",
                 "To restore from the trash: {can}"
             ),
-            Op::Mkdir | Op::NewFile => {
+            Op::Chmod => crate::tr!(
+                "권한을 되돌릴 것: {can}개",
+                "To set the old permissions: {can}"
+            ),
+            Op::Chown => crate::tr!(
+                "소유자를 되돌릴 것: {can}개",
+                "To give the old owner: {can}"
+            ),
+            Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile => {
                 crate::tr!("휴지통으로 보낼 것: {can}개", "To go to the trash: {can}")
             }
             Op::Rename | Op::BatchRename => {
@@ -447,7 +457,7 @@ fn preview_lines(
             }
             _ => crate::tr!("옮길 것: {can}개", "To move: {can}"),
         };
-        if !matches!(entry.op, Op::Mkdir | Op::NewFile) {
+        if !matches!(entry.op, Op::Mkdir | Op::NewFile | Op::Chmod | Op::Chown) {
             let bytes: u64 = go.iter().filter_map(|r| r.size).sum();
             let size = crate::ui::human_size(bytes);
             what.push_str(&crate::tr!(" · 파일 {size}", " · files {size}"));

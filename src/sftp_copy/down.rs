@@ -460,6 +460,10 @@ impl Job<'_> {
             }
         }
         self.r.overwritten += usize::from(replace);
+        if replace {
+            let src = self.spec.src_dir.join(&node.name);
+            self.r.tops.replaced.push(src);
+        }
         self.placed.extend(id_of(&dest));
         self.placed_names.insert(fold(&remote_bytes(&name)));
         incoming.take_in(&dest, self.ctl);

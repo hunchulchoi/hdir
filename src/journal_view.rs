@@ -70,7 +70,7 @@ pub enum Goto {
 pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
     match entry.op {
         // (what was not deleted is still where it was)
-        Op::Delete if item.ok() => return Goto::Deleted,
+        Op::Delete | Op::Purge if item.ok() => return Goto::Deleted,
         Op::Trash if item.ok() => return Goto::Trash,
         _ => {}
     }
@@ -549,6 +549,10 @@ pub fn op_word(op: Op) -> &'static str {
         Op::Mkdir => t("새 폴더", "New folder"),
         Op::NewFile => t("새 파일", "New file"),
         Op::Recipe => t("레시피", "Recipe"),
+        Op::Chmod => t("권한 변경", "Permissions"),
+        Op::Chown => t("소유자 변경", "Owner"),
+        Op::Restore => t("복원", "Restore"),
+        Op::Purge => t("휴지통에서 삭제", "Delete from trash"),
     }
 }
 
@@ -562,7 +566,7 @@ fn state(e: &Entry, undo: State) -> String {
 }
 
 fn forever(e: &Entry) -> Option<&'static str> {
-    (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"))
+    matches!(e.op, Op::Delete | Op::Purge).then(|| t("영구 삭제", "deleted for good"))
 }
 
 /// Said of a step that nothing takes back.
@@ -767,6 +771,15 @@ fn item_line(e: &Entry, i: &Item) -> String {
     }
     if let Some(files) = i.files {
         out.push_str(&crate::tr!("  파일 {files}개", "  {files} files"));
+    }
+    if let (Some(was), Some(now)) = (i.mode_was, i.mode_now) {
+        out.push_str(&format!("  {was:04o} → {now:04o}"));
+    }
+    if let (Some((u, g)), Some((nu, ng))) = (i.owner_was, i.owner_now) {
+        out.push_str(&format!("  {u}:{g} → {nu}:{ng}"));
+    }
+    if i.recursive {
+        out.push_str(t("  하위 폴더까지", "  and all below"));
     }
     if i.overwritten {
         out.push_str(t("  있던 파일을 덮어씀", "  replaced a file"));

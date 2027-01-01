@@ -127,6 +127,8 @@ pub struct PurgeReport {
     /// Selected items that were no longer in the trash.
     pub skipped: usize,
     pub error: Option<String>,
+    /// Where the items that were to go had been, for the journal.
+    pub tried: Vec<PathBuf>,
 }
 
 /// The OS trash as the app sees it.

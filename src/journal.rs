@@ -205,6 +205,20 @@ pub struct Item {
     /// Nothing can take it back: a command, a service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_undo: bool,
+    /// Permission bits before and after a change of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_was: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_now: Option<u32>,
+    /// User and group before and after a change of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_was: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_now: Option<(u32, u32)>,
+    /// A folder that was changed with all below it: only its own values are
+    /// kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
 }
 
 impl Item {
@@ -244,6 +258,14 @@ pub enum Op {
     /// A deploy recipe that was run; its items are its steps. The files it
     /// copied have records of their own.
     Recipe,
+    /// A change of permissions.
+    Chmod,
+    /// A change of the owner or group.
+    Chown,
+    /// Items put back from the trash view.
+    Restore,
+    /// Items deleted for good from the trash view.
+    Purge,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,7 +401,8 @@ impl Entry {
             Op::Copy | Op::Move => (item.to_dir.as_ref().or(there), &item.name),
             Op::Rename | Op::BatchRename => (item.to_dir.as_ref().or(here), item.to.as_ref()?),
             Op::Mkdir | Op::NewFile => (there, &item.name),
-            Op::Trash | Op::Delete | Op::Recipe => return None,
+            Op::Chmod | Op::Chown | Op::Restore => (here, &item.name),
+            Op::Trash | Op::Delete | Op::Recipe | Op::Purge => return None,
         };
         Some(under(Some(dir?), name))
     }

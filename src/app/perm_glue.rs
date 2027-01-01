@@ -20,6 +20,9 @@ impl App {
         if let Ok(mut log) = self.perm_failed.lock() {
             log.clear();
         }
+        if let Ok(mut noted) = self.perm_noted.lock() {
+            *noted = None;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -59,6 +62,7 @@ impl App {
         let Some(row) = self.perm.take().map(|p| p.row) else {
             return false;
         };
+        self.journal_perm();
         let mut left = 0;
         let (state, msg) = match res {
             Some(Ok(PermEnd::Done(m))) => (tasks::State::Done, m),
@@ -178,6 +182,7 @@ impl App {
         let n = paths.len();
         let what = perm_what("+x/-x", &paths);
         let log = Arc::clone(&self.perm_failed);
+        let noted = Arc::clone(&self.perm_noted);
         self.spawn_perm(
             crate::i18n::t("실행 권한 변경 중…", "Toggling execute permission…").into(),
             what,
@@ -185,7 +190,13 @@ impl App {
                 let (ko, en) = ("실행 권한 전환", "Execute toggle");
                 match remote {
                     Some(sess) => server_perm_end(
-                        crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
+                        crate::perm_journal::noted_server(
+                            &noted,
+                            crate::journal::Op::Chmod,
+                            &sess.name,
+                            &paths,
+                            || crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
+                        ),
                         ko,
                         en,
                         crate::tr!(
@@ -194,7 +205,16 @@ impl App {
                         ),
                     ),
                     None => local_perm_end(
-                        fail_glue::keep_failed(&log, crate::perms::local_toggle_exec(&paths)?),
+                        fail_glue::keep_failed(
+                            &log,
+                            crate::perm_journal::noted(
+                                &noted,
+                                crate::journal::Op::Chmod,
+                                &paths,
+                                false,
+                                || crate::perms::local_toggle_exec(&paths),
+                            )?,
+                        ),
                         ko,
                         en,
                     ),

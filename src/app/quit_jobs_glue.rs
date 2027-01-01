@@ -240,6 +240,8 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             Ok(r) => Ok(r),
         };
+        // (one that is still running is there as not ended)
+        self.journal_perm();
         let (text, clean) = match end {
             Ok(Ok(PermEnd::Done(_))) => return true,
             Ok(Ok(PermEnd::Cancelled(m))) => (m, true),

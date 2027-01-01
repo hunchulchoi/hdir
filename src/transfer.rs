@@ -7522,6 +7522,7 @@ mod tests {
             (r.outcome, r.copied, r.overwritten),
             (OpOutcome::Done, 1, 1)
         );
+        assert_eq!(r.tops.replaced.len(), 1, "the journal knows");
         assert_eq!(
             c.totals,
             Some(Totals {

@@ -2077,6 +2077,7 @@ pub struct App {
     pub(crate) failure_log: crate::failure_log::Writer,
     /// Every item the running permission change could not do.
     perm_failed: Arc<std::sync::Mutex<Vec<String>>>,
+    perm_noted: Arc<crate::perm_journal::Slot>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -3031,6 +3032,7 @@ impl App {
             failure_log: Default::default(),
             undo_refused: false,
             perm_failed: Default::default(),
+            perm_noted: Default::default(),
             job: None,
             task: None,
             queue: tasks::Queue::new(),

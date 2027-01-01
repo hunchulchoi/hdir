@@ -563,6 +563,29 @@ mod by_fd {
         .map(drop)
     }
 
+    /// See [`super::put_back`].
+    pub fn put_back(path: &Path, expect: (u64, u64), back: super::PutBack) -> io::Result<()> {
+        let (parent, name) = split(path)?;
+        let dir = open_parent(parent)?;
+        let st = stat_at(&dir, &name)?;
+        #[allow(clippy::useless_conversion)] // u16 on macOS
+        let mode = u32::from(st.st_mode) & 0o7777;
+        let found = id(&st);
+        let (same, change) = match back {
+            super::PutBack::Mode { now, was } => (!is_link(&st) && mode == now, Change::Mode(was)),
+            super::PutBack::Owner { now, was } => {
+                ((st.st_uid, st.st_gid) == now, Change::Owner(was.0, was.1))
+            }
+        };
+        if (found.0, found.1) != expect || !same {
+            return Err(io::Error::other(crate::i18n::t(
+                "그 뒤에 바뀜",
+                "changed after the operation",
+            )));
+        }
+        change_at(&dir, &name, change)
+    }
+
     /// Flip the execute bits of `path` (not a link: `Ok(false)`).
     pub fn toggle_exec(path: &Path) -> io::Result<bool> {
         let (parent, name) = split(path)?;
@@ -803,6 +826,32 @@ mod by_fd {
                 Err(e) => self.fail(path, e),
             }
         }
+    }
+}
+
+/// What an undo gives back: `was`, only while the item still has `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBack {
+    Mode { now: u32, was: u32 },
+    Owner { now: (u32, u32), was: (u32, u32) },
+}
+
+/// Give `path` its permission bits or owner back (Unix): only while it is the
+/// item `id` (device, inode) with the value the change left, looked at and
+/// changed in the same open folder, never through a link.
+pub fn put_back(path: &Path, id: (u64, u64), back: PutBack) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        by_fd::put_back(path, id, back).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, id, back);
+        Err(crate::i18n::t(
+            "Windows 로컬에서는 권한을 바꿀 수 없음",
+            "Permissions cannot be changed on local Windows panels",
+        )
+        .to_string())
     }
 }
 

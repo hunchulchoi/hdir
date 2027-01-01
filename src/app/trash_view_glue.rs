@@ -363,6 +363,7 @@ impl App {
         list: TrashListing,
     ) {
         let _ = self.apply_trash_listing_all(panel, &list);
+        self.journal_restored(&result);
         let dirs: Vec<PathBuf> = result
             .restored
             .iter()

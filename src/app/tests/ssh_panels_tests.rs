@@ -4800,3 +4800,36 @@ fn remote_delete_is_stopped_as_hdir_ends() {
     let results: Vec<_> = got[0].items.iter().map(|i| i.result.as_str()).collect();
     assert_eq!(results, [crate::journal::PARTIAL; 2]);
 }
+
+/// A download counts the items it was given, not the files they hold: such
+/// numbers must not stand for a folder's, as undo would trust them.
+#[test]
+fn journal_records_no_folder_counts_for_a_download() {
+    use crate::job::JobKind;
+    let (t, mut app, _f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    connect_prod(&mut app);
+    let session = app.panels[1].location.session().cloned().unwrap();
+    fs::create_dir(t.path().join("받은 폴더")).unwrap();
+    let spec = crate::transfer::TransferSpec {
+        kind: JobKind::Copy,
+        src: crate::transfer::Side::Remote(session),
+        src_dir: "/srv/data".into(),
+        names: vec!["받은 폴더".into()],
+        dst: crate::transfer::Side::Local,
+        dest_dir: t.path().to_path_buf(),
+        trash: Arc::new(FakeTrash::new()),
+        rsync: Default::default(),
+    };
+    let expect = Vec::new();
+    app.journal_job = App::journal_plan(7, &What::Transfer { spec, expect });
+    let mut report = crate::fs_ops::OpReport::failed("");
+    report.outcome = crate::fs_ops::OpOutcome::Done;
+    report.done_sources = vec![Path::new("/srv/data").join("받은 폴더")];
+    assert!(app.journal_job_end(7, &report, (1, 10), false).is_some());
+    let got = journal_of(&mut app, &cfg);
+    let item = &got[0].items[0];
+    assert!(item.ino.is_some(), "the copy here was looked at");
+    assert_eq!((item.files, item.bytes), (None, None));
+}
