@@ -401,18 +401,8 @@ impl App {
             named.iter().map(|&i| {
                 let (path, to) = &plan.items[i];
                 let failed = (!is_done(i)).then(|| reasons.of(i, path));
-                let arrived = failed.is_none() || partly.contains(path);
-                // (a move's is taken from the marks; a folder that was there
-                // is not what was copied)
-                let look = match to {
-                    Some(to)
-                        if local && plan.op == Op::Copy && arrived && !merged.contains(path) =>
-                    {
-                        Look::At(to.join(name_of(path)))
-                    }
-                    _ => Look::No,
-                };
-                (path.as_path(), to.as_deref(), failed, look)
+                // (what arrived is known by the marks, taken as it landed)
+                (path.as_path(), to.as_deref(), failed, Look::No)
             }),
         );
         draft.entry.items_truncated = more;
@@ -425,10 +415,14 @@ impl App {
             let did = item.did();
             item.merged = did && merged.contains(path);
             item.overwritten = did && replaced.contains(path);
-            if local && plan.op == Op::Move && !item.merged {
-                let mark = went
-                    .get(path.as_path())
-                    .and_then(|to| report.marks.seen(to));
+            // (a folder that was there is not what was copied)
+            if local && !item.merged {
+                let at = match (plan.op, &plan.items[i].1) {
+                    (Op::Move, _) => went.get(path.as_path()).map(|to| to.to_path_buf()),
+                    (Op::Copy, Some(to)) if did => Some(to.join(name_of(path))),
+                    _ => None,
+                };
+                let mark = at.and_then(|at| report.marks.seen(&at));
                 if let Some(seen) = mark {
                     (item.dev, item.ino) = (Some(seen.id.0), Some(seen.id.1));
                     item.size = (!seen.dir).then_some(seen.len);
@@ -441,6 +435,8 @@ impl App {
         if let [item] = draft.entry.items.as_mut_slice()
             && plan.op == Op::Copy
             && item.ok()
+            // (a file has none)
+            && item.size.is_none()
             && !item.merged
             && report.outcome == OpOutcome::Done
             && local
@@ -785,7 +781,7 @@ impl App {
             named.iter().map(|&i| {
                 let (path, failed) = all[i];
                 let look = match failed {
-                    None => Look::At(path.clone()),
+                    None => Look::Counted(path.clone()),
                     Some(_) => Look::No,
                 };
                 (path.as_path(), None, failed.map(str::to_string), look)

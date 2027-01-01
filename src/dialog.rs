@@ -109,6 +109,8 @@ pub struct List {
     lines: Vec<String>,
     /// The first row that shows.
     top: usize,
+    /// The message line that stays on a short screen ([`Dialog::keeping`]).
+    keep: Option<usize>,
     /// The furthest `top` and the rows of a page, as last drawn.
     reach: Cell<(usize, usize)>,
 }
@@ -336,6 +338,15 @@ impl Dialog {
     pub fn with_list(mut self, lines: Vec<String>) -> Self {
         if let Dialog::Choice { list, .. } = &mut self {
             list.lines = lines;
+        }
+        self
+    }
+
+    /// Of a red question with a list: message line `line` (after the first)
+    /// stays, also where the lines before it must go for want of height.
+    pub fn keeping(mut self, line: usize) -> Self {
+        if let Dialog::Choice { list, .. } = &mut self {
+            list.keep = Some(line);
         }
         self
     }
@@ -1123,9 +1134,16 @@ fn danger_plan(
                 .collect::<Vec<_>>()
         })
         .filter(|rows| rows.len() <= room);
-    let mut rest: Vec<String> = all
-        .or(whole)
-        .unwrap_or_else(|| rest.iter().take(room).map(|m| middle(m, inner_w)).collect());
+    let mut rest: Vec<String> = all.or(whole).unwrap_or_else(|| {
+        let mut cut: Vec<&String> = rest.iter().take(room).collect();
+        let keep = list.and_then(|l| l.keep).and_then(|l| l.checked_sub(1));
+        if let Some(line) = keep.filter(|&k| k >= room).and_then(|k| rest.get(k))
+            && let Some(last) = cut.last_mut()
+        {
+            *last = line;
+        }
+        cut.iter().map(|m| middle(m, inner_w)).collect()
+    });
     // [`Dialog::with_list`]: in what the question leaves, under its first line
     if let Some(list) = list {
         let mut rows = list.rows(room.saturating_sub(rest.len()), inner_w, !rest.is_empty());

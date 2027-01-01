@@ -27,6 +27,7 @@ fn file(ino: u64, len: u64) -> Found {
         owner: (500, 500),
         empty: len == 0,
         link: false,
+        ctime: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn folder(ino: u64, empty: bool) -> Found {
         owner: (500, 500),
         empty,
         link: false,
+        ctime: None,
     }
 }
 
@@ -549,7 +551,7 @@ impl Disk for Counted {
         self.0.look(path)
     }
 
-    fn count(&self, path: &Path) -> io::Result<(u64, u64)> {
+    fn count(&self, path: &Path, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
         let held = self.1.get(path).copied();
         held.ok_or_else(|| io::ErrorKind::PermissionDenied.into())
     }
@@ -789,4 +791,221 @@ fn journal_undo_running_a_download_undo_trashes_the_copy_here() {
     assert_eq!((ran.done.len(), ran.skipped.len()), (1, 0), "{ran:?}");
     assert!(!to.join("받은 it's").exists());
     assert_eq!(store.count(), 1);
+}
+
+#[test]
+fn journal_undo_a_restored_folder_is_counted_again() {
+    let dir = folder(3, false);
+    let mut counted = item("d", &dir);
+    (counted.files, counted.bytes) = (Some(2), Some(10));
+    let at = p("from").join("d");
+    let mut disk = Counted::default();
+    disk.0.0.insert(at.clone(), dir.clone());
+    let e = record(Op::Restore, vec![counted]);
+    let why = |disk: &Counted, e: &Entry| skips(&plan(e, &[], disk, &Bin::NoView, None));
+    disk.1.insert(at.clone(), (2, 10));
+    assert_eq!(why(&disk, &e), [None]);
+    disk.1.insert(at, (3, 10));
+    assert_eq!(why(&disk, &e), [Some(Why::MaybeChanged)]);
+    // without counts it cannot be told
+    let old = record(Op::Restore, vec![item("d", &dir)]);
+    assert_eq!(why(&disk, &old), [Some(Why::MaybeChanged)]);
+}
+
+/// A copied or restored folder that was never counted is not said to be one
+/// that can be undone.
+#[test]
+fn journal_undo_the_list_says_what_the_preview_will_of_uncounted_folders() {
+    for op in [Op::Copy, Op::Restore] {
+        let mut e = record(op, vec![item("d", &folder(3, false))]);
+        assert_eq!(state(&e, true), State::Cannot, "{op:?}");
+        e.items.push(item("f", &file(4, 1)));
+        assert_eq!(state(&e, true), State::Partly, "{op:?}");
+        (e.items[0].files, e.items[0].bytes) = (Some(0), Some(0));
+        assert_eq!(state(&e, true), State::CanUndo, "{op:?}");
+    }
+}
+
+#[test]
+fn journal_undo_an_old_download_may_have_replaced_a_file() {
+    let f = file(1, 5);
+    let mut e = record(Op::Copy, vec![item("a b", &f)]);
+    e.src = Some(Place::new(Some("서버"), &p("srv")));
+    let mut disk = Fake::default();
+    disk.0.insert(p("to").join("a b"), f.clone());
+    assert_eq!(planned(&e, &disk), [None]);
+    // as an older version wrote it
+    let mut line = serde_json::to_value(&e).unwrap();
+    line.as_object_mut().unwrap().remove("knows_replaced");
+    let old: Entry = serde_json::from_value(line).unwrap();
+    assert_eq!(planned(&old, &disk), [Some(Why::ReplaceUnknown)]);
+    assert_eq!(state(&old, true), State::Cannot);
+    // a copy made here always said so
+    let mut here = old.clone();
+    here.src = Some(Place::new(None, &p("from")));
+    assert_eq!(planned(&here, &disk), [None]);
+}
+
+/// A folder that is another one by the time it is counted.
+struct Moving {
+    at: PathBuf,
+    before: Found,
+    after: Found,
+    counted: std::cell::Cell<bool>,
+}
+
+impl Disk for Moving {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        let now = match self.counted.get() {
+            true => &self.after,
+            false => &self.before,
+        };
+        Ok((path == self.at).then(|| now.clone()))
+    }
+
+    fn folder(&self, _: &Path) -> io::Result<Option<bool>> {
+        Ok(Some(false))
+    }
+
+    fn count(&self, _: &Path, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        self.counted.set(true);
+        Ok((1, 1))
+    }
+}
+
+#[test]
+fn journal_undo_a_folder_that_changed_while_counted_is_left() {
+    let before = folder(3, false);
+    let mut counted = item("d", &before);
+    (counted.files, counted.bytes) = (Some(1), Some(1));
+    let e = record(Op::Copy, vec![counted]);
+    let later = Found {
+        mtime: before.mtime.map(|t| t + 1),
+        ..before.clone()
+    };
+    for after in [folder(9, false), later] {
+        let disk = Moving {
+            at: p("to").join("d"),
+            before: before.clone(),
+            after,
+            counted: Default::default(),
+        };
+        let got = skips(&plan(&e, &[], &disk, &Bin::NoView, None));
+        assert_eq!(got, [Some(Why::MaybeChanged)]);
+    }
+}
+
+#[test]
+fn journal_undo_setid_bits_only_while_nothing_changed() {
+    let mut found = file(1, 5);
+    (found.mode, found.ctime) = (0o755, Some(900));
+    let mut it = item("a", &found);
+    (it.mode_was, it.mode_now) = (Some(0o4755), Some(0o755));
+    it.ctime = found.ctime;
+    let e = record(Op::Chmod, vec![it]);
+    let why = |found: &Found| {
+        let mut disk = Fake::default();
+        disk.0.insert(p("from").join("a"), found.clone());
+        planned(&e, &disk)[0].clone()
+    };
+    assert_eq!(why(&found), None);
+    let written = Found {
+        mtime: found.mtime.map(|t| t + 1),
+        ..found.clone()
+    };
+    let touched = Found {
+        ctime: Some(901),
+        ..found.clone()
+    };
+    assert_eq!(why(&written), Some(Why::SetId));
+    assert_eq!(why(&touched), Some(Why::SetId));
+    // other bits go back all the same
+    let mut plain = e.clone();
+    plain.items[0].mode_was = Some(0o700);
+    let mut disk = Fake::default();
+    disk.0.insert(p("from").join("a"), touched);
+    assert_eq!(planned(&plain, &disk), [None]);
+}
+
+/// The real disk, counting how often a folder is walked.
+#[derive(Default)]
+struct Walks(std::cell::Cell<usize>);
+
+impl Disk for Walks {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        RealDisk.look(path)
+    }
+
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        self.0.set(self.0.get() + 1);
+        RealDisk.count(path, stop)
+    }
+}
+
+#[test]
+fn journal_undo_run_walks_a_folder_again_only_when_it_changed() {
+    for (changed, walks) in [(false, 0), (true, 1)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(tmp.path()).unwrap();
+        let to = root.join("복사 it's");
+        std::fs::create_dir_all(to.join("d")).unwrap();
+        std::fs::write(to.join("d").join("x"), "x").unwrap();
+        let mut e = Entry::new(Op::Copy);
+        e.src = Some(Place::new(None, &root));
+        e.dst = Some(Place::new(None, &to));
+        let mut got = Item::new("d", None);
+        crate::journal::look_at(&mut got, &to.join("d"));
+        (got.files, got.bytes) = (Some(1), Some(1));
+        e.items = vec![got];
+        let store = crate::trash::FakeTrash::new();
+        let disk = Walks::default();
+        let mut plan = plan_now(&e, &[], &disk, &store, None);
+        assert_eq!((skips(&plan), disk.0.get()), (vec![None], 1));
+        if changed {
+            // as one counted when the folder was modified at another time
+            for (stamp, _) in plan.counted.values_mut() {
+                stamp.1 = stamp.1.map(|t| t - 1);
+            }
+        }
+        disk.0.set(0);
+        let go = HashSet::from([0]);
+        let cancel = AtomicBool::new(false);
+        let ran = run_counted(&e, &go, &store, &cancel, plan.counted, &disk);
+        assert_eq!(ran.done.len(), 1, "{ran:?}");
+        assert_eq!(disk.0.get(), walks, "changed: {changed}");
+    }
+}
+
+#[test]
+fn journal_undo_a_count_stops_when_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a"), "x").unwrap();
+    let stopped = RealDisk.count(tmp.path(), &|| true);
+    assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(RealDisk.count(tmp.path(), &|| false).unwrap(), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_undo_a_mode_000_folder_can_be_given_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let dir = root.join("잠근 it's");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("x"), "x").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let slot = crate::perm_journal::Slot::default();
+    let paths = [dir.clone()];
+    crate::perm_journal::noted(&slot, Op::Chmod, &paths, false, || {
+        crate::perms::local_chmod(&paths, 0, false, &AtomicBool::new(false))
+    })
+    .unwrap();
+    let e = slot.lock().unwrap().take().unwrap().entry;
+    let store = crate::trash::FakeTrash::new();
+    let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+    // (so that the temporary folder can be removed)
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!((ran.done.len(), mode), (1, 0o750), "{ran:?}");
 }

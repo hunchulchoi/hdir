@@ -467,6 +467,7 @@ impl Job<'_> {
         self.placed.extend(id_of(&dest));
         self.placed_names.insert(fold(&remote_bytes(&name)));
         incoming.take_in(&dest, self.ctl);
+        self.r.marks.note(&self.spec.dest_dir.join(&node.name));
         if self.spec.kind == JobKind::Move && item.failed.is_empty() {
             // the sources go only once the copy is on the disk
             if !incoming.flush_or_end(self.ctl, &mut self.r) {

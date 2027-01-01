@@ -11,6 +11,8 @@ fn seen(ino: u64, mode: u32, dir: bool) -> Option<Seen> {
         owner: (500, 500),
         id: (1, ino),
         dir,
+        mtime: None,
+        ctime: None,
     })
 }
 
@@ -129,4 +131,120 @@ fn journal_perm_notes_the_change_before_it_is_made() {
     });
     assert!(report.is_err());
     assert!(slot.lock().unwrap().is_none(), "nothing was begun");
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_perm_records_the_times_after_the_change() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a b");
+    std::fs::write(&file, "x").unwrap();
+    let slot = Slot::default();
+    let paths = [file.clone()];
+    noted(&slot, Op::Chmod, &paths, false, || {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Ok(crate::perms::BatchReport::default())
+    })
+    .unwrap();
+    let item = slot.lock().unwrap().take().unwrap().entry.items.remove(0);
+    let m = std::fs::metadata(&file).unwrap();
+    let nanos = |s: i64, n: i64| s * 1_000_000_000 + n;
+    assert_eq!(item.mtime, Some(nanos(m.mtime(), m.mtime_nsec())));
+    assert_eq!(item.ctime, Some(nanos(m.ctime(), m.ctime_nsec())));
+}
+
+/// [`crate::perms::put_back`] looks for itself, whatever was checked before.
+#[cfg(unix)]
+#[test]
+fn journal_perm_put_back_guards_the_item_the_value_and_links() {
+    use crate::perms::{PutBack, put_back};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a b");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    let id = see(&file).unwrap().id;
+    let back = PutBack::Mode {
+        now: 0o600,
+        was: 0o644,
+    };
+    assert!(put_back(&file, (id.0, id.1 + 1), back).is_err(), "another");
+    let stale = PutBack::Mode {
+        now: 0o640,
+        was: 0o644,
+    };
+    assert!(put_back(&file, id, stale).is_err(), "changed");
+    let link = tmp.path().join("link");
+    symlink(&file, &link).unwrap();
+    let of_link = see(&link).unwrap();
+    let through = PutBack::Mode {
+        now: of_link.mode,
+        was: 0o777,
+    };
+    assert!(put_back(&link, of_link.id, through).is_err(), "a link");
+    assert_eq!(mode(), 0o600);
+    put_back(&file, id, back).unwrap();
+    assert_eq!(mode(), 0o644);
+}
+
+/// Another item under the name between the look and the change.
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_perm_put_back_changes_the_item_it_looked_at() {
+    use crate::perms::{PutBack, put_back_meddled};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, kept) = (tmp.path().join("a"), tmp.path().join("kept"));
+    std::fs::write(&file, "x").unwrap();
+    let set = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    set(&file, 0o600).unwrap();
+    let id = see(&file).unwrap().id;
+    let back = PutBack::Mode {
+        now: 0o600,
+        was: 0o644,
+    };
+    put_back_meddled(&file, id, back, || {
+        std::fs::rename(&file, &kept).unwrap();
+        std::fs::write(&file, "another").unwrap();
+        set(&file, 0o600).unwrap();
+    })
+    .unwrap();
+    assert_eq!((mode(&kept), mode(&file)), (0o644, 0o600));
+}
+
+#[test]
+fn journal_perm_a_server_change_that_did_nothing_is_told() {
+    let paths = [p("a b"), p("ab")];
+    let denied = "chmod: changing permissions of '/d/a b': Operation not permitted\n\
+                  chmod: cannot access '/d/ab': No such file or directory";
+    assert!(nothing_done(denied, &paths, false));
+    // one of them is not named: it may be done
+    let one = "chmod: changing permissions of '/d/ab': Operation not permitted";
+    assert!(!nothing_done(one, &paths, false));
+    // below a folder there is no telling
+    assert!(!nothing_done(denied, &paths, true));
+    // refused before anything was touched
+    assert!(nothing_done("chown: invalid user: 'x'", &paths, true));
+    assert!(!nothing_done("연결이 끊김", &paths, false));
+    assert!(!nothing_done("", &paths, false));
+}
+
+#[test]
+fn journal_perm_a_server_change_that_failed_outright_leaves_no_record() {
+    let paths = [p("a")];
+    let slot = Slot::default();
+    let all = "chown: changing ownership of '/d/a': Operation not permitted";
+    let done = noted_server(&slot, Op::Chown, "prod", &paths, false, || Err(all.into()));
+    assert!(done.is_err());
+    assert!(slot.lock().unwrap().is_none());
+    // lost on the way: how far it came is not known
+    let done = noted_server(&slot, Op::Chown, "prod", &paths, false, || {
+        Err("끊김".into())
+    });
+    assert!(done.is_err());
+    let left = slot.lock().unwrap().take().unwrap().entry;
+    assert_eq!(left.items[0].result, PARTIAL);
 }

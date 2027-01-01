@@ -774,6 +774,8 @@ fn journal_view_the_new_records_say_what_and_whether_they_go_back() {
         Op::Restore,
         &[("r", true)],
     ));
+    let mut restore = restore;
+    restore.items[0].size = Some(1); // a file: a folder would need counts
     let purge = record(4, "2026-12-31T14:00:00+09:00", Op::Purge, &[("p", true)]);
     assert_eq!(item_line(&chmod, &chmod.items[0]), "됨    a b  0644 → 0600");
     assert_eq!(

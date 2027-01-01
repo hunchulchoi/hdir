@@ -23,7 +23,8 @@
 //! A folder that was removed is made again with the default permissions, not
 //! those it had.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +57,8 @@ pub struct Found {
     pub empty: bool,
     /// A symlink or a junction.
     pub link: bool,
+    /// Status change time (Unix).
+    pub ctime: Option<i64>,
 }
 
 pub trait Disk {
@@ -67,8 +70,15 @@ pub trait Disk {
     }
 
     /// Files and bytes a folder holds, as a copy counts them. Blocking.
-    fn count(&self, _path: &Path) -> io::Result<(u64, u64)> {
+    /// `stop` ends it with [`io::ErrorKind::Interrupted`].
+    fn count(&self, _path: &Path, _stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Is what is at `path`, found as `found`, a folder with nothing in it or
+    /// a file with no byte?
+    fn empty(&self, _path: &Path, found: &Found) -> io::Result<bool> {
+        Ok(found.empty)
     }
 
     /// May whoever runs hdir give an item of the user `now` back to `was`?
@@ -116,6 +126,10 @@ pub enum Why {
     LinkParent,
     /// A copy replaced a file: trashing the copy would not bring it back.
     Overwritten,
+    /// A download recorded without [`Entry::knows_replaced`].
+    ReplaceUnknown,
+    /// The set-id bits of an item that changed since.
+    SetId,
     /// A copied folder that holds another number of files or bytes, or was
     /// never counted.
     MaybeChanged,
@@ -146,6 +160,8 @@ pub struct Row {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
+    /// The folders counted, to spare the run a second walk.
+    pub counted: Counts,
     pub rows: Vec<Row>,
     /// Items the record only counted.
     pub unnamed: usize,
@@ -230,6 +246,14 @@ impl Why {
             Why::ChangedSince => t("바뀜", "changed since"),
             Why::LinkParent => t("원래 폴더가 링크로 바뀜", "its folder is now a link"),
             Why::Overwritten => t("덮어쓴 파일은 되돌릴 수 없음", "it replaced a file"),
+            Why::ReplaceUnknown => t(
+                "덮어썼는지 알 수 없는 예전 기록",
+                "an older record: it may have replaced a file",
+            ),
+            Why::SetId => t(
+                "그 뒤에 바뀌어 setuid·setgid는 되돌리지 않음",
+                "changed since: setuid/setgid bits are not given back",
+            ),
             Why::MaybeChanged => t(
                 "복사 뒤 바뀌었을 수 있음",
                 "may have changed since the copy",
@@ -266,6 +290,18 @@ impl State {
 #[cfg(unix)]
 fn mode_of(meta: &std::fs::Metadata) -> u32 {
     std::os::unix::fs::MetadataExt::mode(meta) & 0o7777
+}
+
+#[cfg(unix)]
+fn ctime_of(meta: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = meta.ctime().checked_mul(1_000_000_000)?;
+    secs.checked_add(meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn ctime_of(_: &std::fs::Metadata) -> Option<i64> {
+    None
 }
 
 #[cfg(unix)]
@@ -308,9 +344,19 @@ impl Disk for RealDisk {
         }
     }
 
-    fn count(&self, path: &Path) -> io::Result<(u64, u64)> {
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
         let all = [path.to_path_buf()];
-        crate::fs_ops::measure(&all).map(|t| (t.files, t.bytes))
+        let held = crate::fs_ops::measure_cancellable(&all, stop)?;
+        held.map(|t| (t.files, t.bytes))
+            .ok_or_else(|| io::ErrorKind::Interrupted.into())
+    }
+
+    fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
+        // (a junction, too: nothing behind a link is listed)
+        if found.dir && !found.link {
+            return Ok(std::fs::read_dir(path)?.next().is_none());
+        }
+        Ok(found.empty)
     }
 
     fn look(&self, path: &Path) -> io::Result<Option<Found>> {
@@ -321,11 +367,8 @@ impl Disk for RealDisk {
         };
         // (a junction, too, and nothing behind a link is listed)
         let link = meta.file_type().is_symlink();
-        let empty = if meta.is_dir() && !link {
-            std::fs::read_dir(path)?.next().is_none()
-        } else {
-            meta.is_file() && meta.len() == 0
-        };
+        // (a folder is not listed here: it may not allow it)
+        let empty = meta.is_file() && meta.len() == 0;
         Ok(Some(Found {
             id: crate::permdel::file_id(path, false)
                 .ok()
@@ -338,6 +381,7 @@ impl Disk for RealDisk {
             owner: owner_of(&meta),
             empty,
             link,
+            ctime: ctime_of(&meta),
         }))
     }
 }
@@ -460,7 +504,28 @@ pub fn run(
     store: &dyn TrashBackend,
     cancel: &AtomicBool,
 ) -> Ran {
-    run_with(entry, go, store, cancel, &RealDisk)
+    run_counted(entry, go, store, cancel, Counts::default(), &RealDisk)
+}
+
+/// What folders held at a count, and what they looked like then.
+pub type Counts = HashMap<PathBuf, (Stamp, (u64, u64))>;
+
+/// Which item, and when it was modified.
+pub type Stamp = (Option<(u64, u64)>, Option<i64>);
+
+/// [`run`] with what the preview counted: a folder that is still the same,
+/// modified at the same time, is not walked again.
+pub fn run_counted(
+    entry: &Entry,
+    go: &HashSet<usize>,
+    store: &dyn TrashBackend,
+    cancel: &AtomicBool,
+    counts: Counts,
+    disk: &dyn Disk,
+) -> Ran {
+    let stop = || cancel.load(Ordering::Relaxed);
+    let kept = Kept::new(disk, counts, &stop);
+    run_with(entry, go, store, cancel, &kept)
 }
 
 /// [`run`] on a disk that a test gives.
@@ -477,6 +542,8 @@ pub fn run_with(
     for row in plan.rows.iter().filter(|r| go.contains(&r.index)) {
         match &row.skip {
             None => rows.push(row),
+            // (a count that was stopped says nothing of the item)
+            Some(_) if cancel.load(Ordering::Relaxed) => ran.cancelled += 1,
             Some(why) => ran.skip(row, changed(why)),
         }
     }
@@ -500,6 +567,10 @@ pub fn run_with(
                 }
                 let only = HashSet::from([row.index]);
                 let again = plan_now(entry, &[], disk, store, Some(&only));
+                if stopped() {
+                    ran.cancelled += 1;
+                    continue;
+                }
                 let why = again.rows.iter().find(|r| r.index == row.index);
                 if let Some(why) = why.and_then(|r| r.skip.as_ref()) {
                     ran.skip(row, changed(why));
@@ -698,7 +769,12 @@ fn told_enough(entry: &Entry, item: &Item, trash_view: bool) -> bool {
         _ => item.dev.is_some() && item.ino.is_some() && item.mtime.is_some(),
     };
     let replaced = entry.op == Op::Copy && item.overwritten;
-    item.ok() && !item.merged && !replaced && !item.recursive && known
+    // (a folder without counts is left as it is)
+    let uncounted = matches!(entry.op, Op::Copy | Op::Restore)
+        && item.size.is_none()
+        && (item.files.is_none() || item.bytes.is_none());
+    let replaced = replaced || replace_unknown(entry);
+    item.ok() && !item.merged && !replaced && !item.recursive && !uncounted && known
 }
 
 #[cfg(test)]
@@ -764,7 +840,8 @@ fn check_there(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), W
     if !kind {
         return Err(Why::OtherFile);
     }
-    if matches!(op, Op::Mkdir | Op::NewFile) && !found.empty {
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    if matches!(op, Op::Mkdir | Op::NewFile) && !disk.empty(now, &found).map_err(unread)? {
         return Err(Why::NotEmpty);
     }
     let size = match item.size {
@@ -807,6 +884,11 @@ fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Wh
         };
         if found.link || found.mode != left {
             return Err(Why::Changed);
+        }
+        // (they run a file as another: only on what has not been touched)
+        let untouched = (found.mtime, found.ctime) == (item.mtime, item.ctime);
+        if item.mode_was.is_some_and(|was| was & 0o6000 != 0) && !untouched {
+            return Err(Why::SetId);
         }
     }
     Ok(())
@@ -854,18 +936,93 @@ fn check_copy(
         return Err(Why::SameAsSource);
     }
     parents(now, disk)?;
-    if found.dir {
-        let (Some(files), Some(bytes)) = (item.files, item.bytes) else {
-            return Err(Why::MaybeChanged);
-        };
-        let held = disk
-            .count(now)
-            .map_err(|e| Why::Unreadable(e.to_string()))?;
-        if held != (files, bytes) {
-            return Err(Why::MaybeChanged);
-        }
+    check_counted(item, now, &found, disk)
+}
+
+/// A folder holds what was counted when it arrived, and is the same one
+/// after it has been counted again.
+fn check_counted(item: &Item, now: &Path, found: &Found, disk: &dyn Disk) -> Result<(), Why> {
+    if !found.dir {
+        return Ok(());
+    }
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    let (Some(files), Some(bytes)) = (item.files, item.bytes) else {
+        return Err(Why::MaybeChanged);
+    };
+    if disk.count(now, &|| false).map_err(unread)? != (files, bytes) {
+        return Err(Why::MaybeChanged);
+    }
+    let after = disk.look(now).map_err(unread)?.ok_or(Why::Gone)?;
+    if (after.id, after.mtime) != (found.id, found.mtime) {
+        return Err(Why::MaybeChanged);
     }
     Ok(())
+}
+
+/// A restored item is trashed only as it was restored.
+fn check_restored(item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Why> {
+    parents(now, disk)?;
+    let unread = |e: io::Error| Why::Unreadable(e.to_string());
+    let found = disk.look(now).map_err(unread)?.ok_or(Why::Gone)?;
+    check_counted(item, now, &found, disk)
+}
+
+/// A download recorded by a version that did not always say what it replaced.
+fn replace_unknown(entry: &Entry) -> bool {
+    entry.op == Op::Copy
+        && !entry.knows_replaced
+        && entry.src.as_ref().is_some_and(|p| p.kind != "local")
+}
+
+/// A disk that keeps what it counted, and does not walk a folder again while
+/// it is the same one, modified at the same time.
+struct Kept<'a> {
+    disk: &'a dyn Disk,
+    counts: RefCell<Counts>,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Kept<'a> {
+    fn new(disk: &'a dyn Disk, counts: Counts, stop: &'a dyn Fn() -> bool) -> Self {
+        Kept {
+            disk,
+            counts: RefCell::new(counts),
+            stop,
+        }
+    }
+}
+
+impl Disk for Kept<'_> {
+    fn look(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.disk.look(path)
+    }
+
+    fn folder(&self, path: &Path) -> io::Result<Option<bool>> {
+        self.disk.folder(path)
+    }
+
+    fn may_give(&self, was: u32, now: u32) -> bool {
+        self.disk.may_give(was, now)
+    }
+
+    fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
+        self.disk.empty(path, found)
+    }
+
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+        let found = self.disk.look(path)?;
+        let stamp = found.map_or((None, None), |f| (f.id, f.mtime));
+        if let Some((then, held)) = self.counts.borrow().get(path)
+            && *then == stamp
+        {
+            return Ok(*held);
+        }
+        let held = self.disk.count(path, &|| stop() || (self.stop)())?;
+        self.counts
+            .borrow_mut()
+            .insert(path.to_path_buf(), (stamp, held));
+        Ok(held)
+    }
 }
 
 /// Did one of the records made after take `now` (or a folder above it) away?
@@ -913,6 +1070,8 @@ pub fn plan(
     bin: &Bin,
     only: Option<&HashSet<usize>>,
 ) -> Plan {
+    let never = || false;
+    let disk = &Kept::new(disk, Counts::default(), &never);
     let mut rows = Vec::new();
     for (index, item) in entry.items.iter().enumerate().filter(|(_, i)| i.did()) {
         let was = entry.original(item);
@@ -924,6 +1083,7 @@ pub fn plan(
             Back::No if item.result == PARTIAL => Err(Why::Partial),
             Back::No if item.merged => Err(Why::Merged),
             Back::No if entry.op == Op::Copy && item.overwritten => Err(Why::Overwritten),
+            Back::No if replace_unknown(entry) => Err(Why::ReplaceUnknown),
             Back::No if entry.op == Op::Trash => check_trashed(item, &was, disk, bin),
             Back::No if item.recursive => Err(Why::Recursive),
             Back::No if matches!(entry.op, Op::Chmod | Op::Chown) => {
@@ -935,7 +1095,8 @@ pub fn plan(
             Op::Move | Op::Trash => parents(&was, disk),
             Op::Copy => check_copy(entry, item, &now, &was, disk).map(|()| Vec::new()),
             // (reached through a link, it may be another's)
-            Op::Restore | Op::Chmod | Op::Chown => parents(&now, disk).map(|_| Vec::new()),
+            Op::Restore => check_restored(item, &now, disk).map(|()| Vec::new()),
+            Op::Chmod | Op::Chown => parents(&now, disk).map(|_| Vec::new()),
             _ => Ok(Vec::new()),
         });
         let (skip, make) = match checked {
@@ -959,6 +1120,7 @@ pub fn plan(
     Plan {
         rows,
         unnamed: entry.items_truncated,
+        counted: disk.counts.borrow().clone(),
     }
 }
 

@@ -195,6 +195,7 @@ impl App {
                             crate::journal::Op::Chmod,
                             &sess.name,
                             &paths,
+                            false,
                             || crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
                         ),
                         ko,

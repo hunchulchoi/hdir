@@ -4827,6 +4827,8 @@ fn journal_records_no_folder_counts_for_a_download() {
     let mut report = crate::fs_ops::OpReport::failed("");
     report.outcome = crate::fs_ops::OpOutcome::Done;
     report.done_sources = vec![Path::new("/srv/data").join("받은 폴더")];
+    // as the transfer notes what landed
+    report.marks.note(&t.path().join("받은 폴더"));
     assert!(app.journal_job_end(7, &report, (1, 10), false).is_some());
     let got = journal_of(&mut app, &cfg);
     let item = &got[0].items[0];

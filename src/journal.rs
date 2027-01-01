@@ -219,6 +219,10 @@ pub struct Item {
     /// kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recursive: bool,
+    /// Status change time after a change of permissions, in unix nanoseconds
+    /// (Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime: Option<i64>,
 }
 
 impl Item {
@@ -283,6 +287,10 @@ pub struct Entry {
     pub src: Option<Place>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst: Option<Place>,
+    /// Every item that replaced a file says so. Without it (versions before
+    /// did not for an SFTP download) that cannot be told of a download.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knows_replaced: bool,
     #[serde(default)]
     pub items: Vec<Item>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -460,6 +468,7 @@ impl Entry {
             ts: crate::failure_log::stamp(ts, crate::clock::local(ts)),
             version: crate::VERSION.to_string(),
             op,
+            knows_replaced: true,
             ..Entry::default()
         }
     }
@@ -519,6 +528,8 @@ pub enum Look {
     No,
     /// Size, time and identity of what is there.
     At(PathBuf),
+    /// [`Look::At`], and what a folder holds (a restore from the trash).
+    Counted(PathBuf),
     /// It was to go: ok when nothing is there, else failed.
     Gone(PathBuf),
 }
@@ -548,6 +559,7 @@ impl Draft {
                 Look::No => {}
                 Look::At(path) if !hurry.load(Ordering::Relaxed) => look_at(item, &path),
                 Look::At(_) => {}
+                Look::Counted(path) => count_at(item, &path, hurry),
                 Look::Gone(path) => {
                     let gone = matches!(
                         std::fs::symlink_metadata(&path),
@@ -606,6 +618,28 @@ pub fn look_at(item: &mut Item, path: &Path) {
     item.mtime = meta.modified().ok().and_then(nanos);
     if let Ok(id) = crate::permdel::file_id(path, false) {
         (item.dev, item.ino) = (Some(id.0), Some(id.1));
+    }
+}
+
+/// [`look_at`], with the files and bytes of a folder; none when `hurry`.
+/// Blocking.
+fn count_at(item: &mut Item, path: &Path, hurry: &AtomicBool) {
+    let stop = || hurry.load(Ordering::Relaxed);
+    if stop() {
+        return;
+    }
+    look_at(item, path);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        // (a link has one too: without, it would be taken for a folder)
+        item.size = Some(meta.len());
+        return;
+    }
+    let all = [path.to_path_buf()];
+    if let Ok(Some(held)) = crate::fs_ops::measure_cancellable(&all, &stop) {
+        (item.files, item.bytes) = (Some(held.files), Some(held.bytes));
     }
 }
 

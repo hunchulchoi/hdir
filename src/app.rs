@@ -2053,7 +2053,7 @@ pub struct App {
     /// What is going to the trash, looked at before it goes.
     journal_trashed_before: journal_glue::Trashed,
     /// The worker reading what `u` in the journal would undo.
-    journal_preview: Option<Receiver<journal_undo_glue::Preview>>,
+    journal_preview: Option<(Receiver<journal_undo_glue::Preview>, Arc<AtomicBool>)>,
     /// The undo of a record that is running, for the job list.
     journal_run: Option<(BesideRow, Arc<AtomicBool>)>,
     /// The id of the entry the running undo took off the stack.

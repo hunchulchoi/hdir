@@ -1746,6 +1746,10 @@ fn copy_loop(
         let named = acc.unfinished.len() != named_before;
         let done = step == Step::Done && acc.skipped == skipped_before;
         before.note(src, done, acc.landed > before.landed, acc);
+        // what landed is known as it is now: later it may be another's
+        if step == Step::Done || acc.landed > before.landed {
+            acc.marks.note(dest);
+        }
         match step {
             Step::Cancelled => return Ok(OpOutcome::Cancelled),
             // A directory whose children were skipped is incomplete.

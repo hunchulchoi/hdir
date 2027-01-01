@@ -21,6 +21,8 @@
 //!   For a chosen (top-level) item that parent is the folder it is in,
 //!   outside the chosen tree. The folder is checked again only when the
 //!   new mode lets it be opened, and the change has been made by then.
+//! - [`put_back`] (the journal's undo) on macOS and other Unixes looks at an
+//!   item and changes it by name: the same window as Ctrl+Z has.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -468,8 +470,14 @@ mod by_fd {
         if id(&stat_fd(&fd)?) != id(st) {
             return Err(swapped());
         }
+        change_held(&fd, dir, name, change)
+    }
+
+    /// Change what the `O_PATH` fd `fd` holds, opened as `name` in `dir`.
+    #[cfg(target_os = "linux")]
+    fn change_held(fd: &OwnedFd, dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
         match change {
-            Change::Mode(m) => match chmod_proc_fd(&fd, m) {
+            Change::Mode(m) => match chmod_proc_fd(fd, m) {
                 // no /proc here
                 Err(e) if e.kind() == io::ErrorKind::NotFound => change_at(dir, name, change),
                 r => r,
@@ -564,9 +572,20 @@ mod by_fd {
     }
 
     /// See [`super::put_back`].
-    pub fn put_back(path: &Path, expect: (u64, u64), back: super::PutBack) -> io::Result<()> {
+    pub fn put_back(
+        path: &Path,
+        expect: (u64, u64),
+        back: super::PutBack,
+        meddle: impl FnOnce(),
+    ) -> io::Result<()> {
         let (parent, name) = split(path)?;
         let dir = open_parent(parent)?;
+        // Linux: one handle to look at and to change
+        #[cfg(target_os = "linux")]
+        let held = open_at(&dir, &name, libc::O_PATH)?;
+        #[cfg(target_os = "linux")]
+        let st = stat_fd(&held)?;
+        #[cfg(not(target_os = "linux"))]
         let st = stat_at(&dir, &name)?;
         #[allow(clippy::useless_conversion)] // u16 on macOS
         let mode = u32::from(st.st_mode) & 0o7777;
@@ -583,6 +602,10 @@ mod by_fd {
                 "changed after the operation",
             )));
         }
+        meddle();
+        #[cfg(target_os = "linux")]
+        return change_held(&held, &dir, &name, change);
+        #[cfg(not(target_os = "linux"))]
         change_at(&dir, &name, change)
     }
 
@@ -837,12 +860,13 @@ pub enum PutBack {
 }
 
 /// Give `path` its permission bits or owner back (Unix): only while it is the
-/// item `id` (device, inode) with the value the change left, looked at and
-/// changed in the same open folder, never through a link.
+/// item `id` (device, inode) with the value the change left, never through a
+/// link. Linux looks at and changes one handle of it; elsewhere it is looked
+/// at and changed by name in the open folder (see the module doc).
 pub fn put_back(path: &Path, id: (u64, u64), back: PutBack) -> Result<(), String> {
     #[cfg(unix)]
     {
-        by_fd::put_back(path, id, back).map_err(|e| e.to_string())
+        by_fd::put_back(path, id, back, || {}).map_err(|e| e.to_string())
     }
     #[cfg(not(unix))]
     {
@@ -853,6 +877,17 @@ pub fn put_back(path: &Path, id: (u64, u64), back: PutBack) -> Result<(), String
         )
         .to_string())
     }
+}
+
+/// [`put_back`] with something done between the look and the change.
+#[cfg(all(test, target_os = "linux"))]
+pub fn put_back_meddled(
+    path: &Path,
+    id: (u64, u64),
+    back: PutBack,
+    meddle: impl FnOnce(),
+) -> Result<(), String> {
+    by_fd::put_back(path, id, back, meddle).map_err(|e| e.to_string())
 }
 
 /// Change permissions on local paths (Unix). Skips symlinks without following them,

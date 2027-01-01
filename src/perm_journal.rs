@@ -14,6 +14,9 @@ pub struct Seen {
     pub owner: (u32, u32),
     pub id: (u64, u64),
     pub dir: bool,
+    /// Modified and status changed, in unix nanoseconds.
+    pub mtime: Option<i64>,
+    pub ctime: Option<i64>,
 }
 
 /// Where the worker leaves its record for the app to take.
@@ -25,11 +28,14 @@ pub fn see(path: &Path) -> Option<Seen> {
     {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(path).ok()?;
+        let nanos = |s: i64, n: i64| s.checked_mul(1_000_000_000)?.checked_add(n);
         Some(Seen {
             mode: m.mode() & 0o7777,
             owner: (m.uid(), m.gid()),
             id: (m.dev(), m.ino()),
             dir: m.is_dir(),
+            mtime: nanos(m.mtime(), m.mtime_nsec()),
+            ctime: nanos(m.ctime(), m.ctime_nsec()),
         })
     }
     #[cfg(not(unix))]
@@ -100,6 +106,8 @@ pub fn draft(
             _ => {
                 item.mode_was = Some(before.mode);
                 item.mode_now = now.map(|n| n.mode);
+                // (to tell whether set-id bits may be given back)
+                (item.mtime, item.ctime) = (now.and_then(|n| n.mtime), now.and_then(|n| n.ctime));
             }
         }
         let from = path.parent().unwrap_or(path);
@@ -141,6 +149,32 @@ pub fn server_draft(op: Op, host: &str, paths: &[PathBuf], done: bool) -> Draft 
         draft.add(item, Look::No);
     }
     draft
+}
+
+/// Did a server's change with these lines of `error` do nothing at all?
+/// Only what the tools' own lines prove: each item named as failed (below a
+/// folder that cannot be told), or the whole command refused.
+pub fn nothing_done(error: &str, paths: &[PathBuf], recursive: bool) -> bool {
+    let told = |l: &str| l.starts_with("chmod: ") || l.starts_with("chown: ");
+    if error.is_empty() || !error.lines().all(told) {
+        return false;
+    }
+    let refused = ["invalid user", "invalid group", "invalid spec"];
+    if error.lines().any(|l| refused.iter().any(|r| l.contains(r))) {
+        return true;
+    }
+    // (a longer name that starts the same is another item)
+    let names = |line: &str, path: &str| {
+        line.match_indices(path).any(|(at, _)| {
+            let after = line[at + path.len()..].chars().next();
+            matches!(after, None | Some('\'' | '’' | ':'))
+        })
+    };
+    !recursive
+        && paths.iter().all(|p| {
+            let sent = crate::platform::remote_bytes(p.as_os_str());
+            std::str::from_utf8(&sent).is_ok_and(|p| error.lines().any(|l| names(l, p)))
+        })
 }
 
 fn put(slot: &Slot, draft: Option<Draft>) {
@@ -185,12 +219,16 @@ pub fn noted_server(
     op: Op,
     host: &str,
     paths: &[PathBuf],
+    recursive: bool,
     change: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     put(slot, Some(server_draft(op, host, paths, false)));
     let done = change();
-    if done.is_ok() {
-        put(slot, Some(server_draft(op, host, paths, true)));
+    match &done {
+        Ok(()) => put(slot, Some(server_draft(op, host, paths, true))),
+        // (an operation where nothing was done is in the failure log only)
+        Err(e) if nothing_done(e, paths, recursive) => put(slot, None),
+        Err(_) => {}
     }
     done
 }

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::*;
 use crate::i18n::t;
 use crate::journal::{self, Entry, Op, UndoItem, UndoLine};
-use crate::journal_undo::{self, Cannot, Plan, Ran, Why};
+use crate::journal_undo::{self, Cannot, Counts, Disk, Plan, Ran, Why};
 use crate::journal_view::Change;
 
 /// What the answer to the preview is about.
@@ -17,6 +17,34 @@ pub struct Ask {
     go: HashSet<usize>,
     /// Nothing can be restored here: open the system's trash.
     finder: bool,
+    /// The folders the preview counted.
+    counted: Counts,
+}
+
+/// The disk of a preview: its counts end when `.0` is set.
+struct Stoppable<'a>(&'a AtomicBool);
+
+impl Disk for Stoppable<'_> {
+    fn look(&self, path: &Path) -> std::io::Result<Option<journal_undo::Found>> {
+        journal_undo::RealDisk.look(path)
+    }
+
+    fn folder(&self, path: &Path) -> std::io::Result<Option<bool>> {
+        journal_undo::RealDisk.folder(path)
+    }
+
+    fn may_give(&self, was: u32, now: u32) -> bool {
+        journal_undo::RealDisk.may_give(was, now)
+    }
+
+    fn empty(&self, path: &Path, found: &journal_undo::Found) -> std::io::Result<bool> {
+        journal_undo::RealDisk.empty(path, found)
+    }
+
+    fn count(&self, path: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<(u64, u64)> {
+        let stopped = || stop() || self.0.load(Ordering::Relaxed);
+        journal_undo::RealDisk.count(path, &stopped)
+    }
 }
 
 /// What the preview's worker read.
@@ -173,27 +201,36 @@ impl App {
         let keep = self.settings.journal_keep_days;
         let store = Arc::clone(&self.trash);
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         std::thread::spawn(move || {
             wait();
             let preview = read(&dir, keep, &id).and_then(|(entry, later)| {
                 if let Some(why) = journal_undo::cannot(&entry) {
                     return Err(why.text().to_string());
                 }
-                let disk = journal_undo::RealDisk;
+                let disk = Stoppable(&stopped);
                 let plan = journal_undo::plan_now(&entry, &later, &disk, &*store, None);
                 Ok((entry, plan))
             });
             let _ = tx.send(preview);
         });
-        self.journal_preview = Some(rx);
+        self.journal_preview = Some((rx, stop));
         self.status = Some(t("되돌릴 것을 확인하는 중…", "Looking at what can be undone…").into());
     }
 
     /// Open the box once the preview is read; `true`: something changed.
     pub(super) fn tick_undo_preview(&mut self) -> bool {
-        let Some(rx) = self.journal_preview.as_ref() else {
+        let Some((rx, stop)) = self.journal_preview.as_ref() else {
             return false;
         };
+        // (the window was closed: nobody waits for it)
+        if self.journal_win.is_none() {
+            stop.store(true, Ordering::Relaxed);
+            self.journal_preview = None;
+            self.status = None;
+            return true;
+        }
         let preview = match rx.try_recv() {
             Ok(p) => p,
             Err(TryRecvError::Empty) => return false,
@@ -241,12 +278,17 @@ impl App {
         };
         // (a list shows only in a box that fits its lines)
         let mut dialog = dialog.cut_lines(vec![0]).with_list(list);
+        // (how many go to the trash, the third line, stays on a short screen)
+        if red {
+            dialog = dialog.keeping(2);
+        }
         dialog.note_key(self.mono_ms());
         self.status = None;
         let ask = Ask {
             id: entry.id.clone(),
             go,
             finder,
+            counted: plan.counted.clone(),
         };
         self.dialog = Some((dialog, PendingAction::JournalUndo(Box::new(ask))));
         self.guard_new_question(KeyCode::Char('u'));
@@ -283,6 +325,7 @@ impl App {
         );
         let row = self.beside_row(what);
         self.journal_run = Some((row, Arc::clone(&cancel)));
+        let asked = ask.go.len();
         let older = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.undo)));
         self.undo_older = Some(Arc::clone(&older));
         self.task = Some(BgTask::spawn(BgKind::JournalUndo, move || {
@@ -291,7 +334,14 @@ impl App {
             let mut ran = match read(&dir, keep, &ask.id) {
                 Ok((entry, _)) => {
                     let ran = match journal_undo::cannot(&entry) {
-                        None => journal_undo::run(&entry, &ask.go, &*store, &cancel),
+                        None => journal_undo::run_counted(
+                            &entry,
+                            &ask.go,
+                            &*store,
+                            &cancel,
+                            ask.counted,
+                            &journal_undo::RealDisk,
+                        ),
                         Some(why) => failed(why),
                     };
                     read_entry = Some(entry);
@@ -313,10 +363,7 @@ impl App {
                     older.made_anew(&ran.anew);
                 }
             }
-            BgResult::JournalUndo(Box::new(Done {
-                asked: ask.go.len(),
-                ran,
-            }))
+            BgResult::JournalUndo(Box::new(Done { asked, ran }))
         }));
         self.status = Some(t("되돌리는 중…", "Undoing…").into());
     }
@@ -435,6 +482,7 @@ fn preview_lines(
             "{can} of {all} can be undone, {skipped} skipped"
         ),
     ];
+    let trashed = matches!(entry.op, Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile);
     if can > 0 {
         let mut what = match entry.op {
             Op::Trash => crate::tr!(
@@ -471,7 +519,9 @@ fn preview_lines(
         }
         message.push(what);
     }
-    if go.iter().any(|r| entry.items[r.index].overwritten) {
+    // (of a copy it is said whatever the record knows of it)
+    let copy = entry.op == Op::Copy && can > 0;
+    if copy || go.iter().any(|r| entry.items[r.index].overwritten) {
         message.push(
             t(
                 "덮어써서 없어진 파일은 돌아오지 않음",
@@ -511,13 +561,16 @@ fn preview_lines(
             "Folders to make (default permissions): {n}"
         ));
     }
-    let mut list: Vec<String> = make
+    // what goes to the trash is named, each one
+    let mut list: Vec<String> = go
         .iter()
-        .map(|p| {
-            let path = name(&crate::platform::shown(p));
-            crate::tr!("만들 폴더: {path}", "To make: {path}")
-        })
+        .filter(|_| trashed)
+        .map(|r| format!("- {}", name(&r.name)))
         .collect();
+    list.extend(make.iter().map(|p| {
+        let path = name(&crate::platform::shown(p));
+        crate::tr!("만들 폴더: {path}", "To make: {path}")
+    }));
     for row in &plan.rows {
         if let Some(why) = &row.skip {
             let mut line = format!("{} — {}", name(&row.name), why.text());

@@ -1115,3 +1115,118 @@ fn journal_undo_a_copy_does_as_many_as_the_preview_said() {
     assert_eq!(read(e.dst.path().join("a b.txt")), "edited since");
     assert_eq!(back_of(&mut e), [Back::Partly]);
 }
+
+/// An item of a copy is known by what landed, not by what is there when the
+/// job ends.
+#[test]
+fn journal_undo_a_copy_replaced_while_the_job_still_ran_is_left() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    fs::write(e.dst.path().join("한's.txt"), "older").unwrap();
+    select(&mut e.app, &["a b.txt", "한's.txt"]);
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    let start = Instant::now();
+    while !matches!(e.app.dialog, Some((_, PendingAction::Conflict))) {
+        assert!(start.elapsed() < Duration::from_secs(30), "conflict");
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // saved as an editor saves: another file under the name
+    let new = e.dst.path().join("new");
+    fs::write(&new, "edits").unwrap();
+    fs::rename(&new, e.dst.path().join("a b.txt")).unwrap();
+    later(1000);
+    press(&mut e.app, KeyCode::Char('o'));
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    let shown = ask(&mut e);
+    assert!(shown.contains("2개 중 0개"), "{shown}");
+    assert_eq!(sent(&e), 0);
+    assert_eq!(read(e.dst.path().join("a b.txt")), "edits");
+}
+
+#[test]
+fn journal_undo_a_restored_folder_with_more_in_it_since_is_left() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    fs::create_dir(e.src.path().join("폴더/깊이")).unwrap();
+    e.app.settings.journal = false;
+    trash_these(&mut e, &["폴더"]);
+    e.app.settings.journal = true;
+    e.app.open_trash_view();
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    let got = one(&mut e);
+    assert_eq!((got.items[0].files, got.items[0].bytes), (Some(1), Some(3)));
+    leave_trash_view(&mut e);
+    fs::write(e.src.path().join("폴더/깊이/new"), "work").unwrap();
+    let before = sent(&e);
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 0개"), "{shown}");
+    assert!(shown.contains("복사 뒤 바뀌었을 수 있음"), "{shown}");
+    assert_eq!(sent(&e), before);
+}
+
+/// The red box names what goes to the trash, and says once that a replaced
+/// file does not come back.
+#[test]
+fn journal_undo_the_red_box_lists_what_goes_to_the_trash() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let names: Vec<String> = (0..30).map(|n| format!("긴 이름 '{n:02}'.txt")).collect();
+    for name in &names {
+        fs::write(e.src.path().join(name), "x").unwrap();
+    }
+    e.app.reload_both();
+    settle(&mut e.app);
+    copy_these(
+        &mut e,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let shown = ask(&mut e);
+    assert!(shown.contains("긴 이름 '00'.txt"), "{shown}");
+    assert!(shown.contains("↑↓ 1–"), "{shown}");
+    assert_eq!(
+        shown
+            .matches("덮어써서 없어진 파일은 돌아오지 않음")
+            .count(),
+        1,
+        "{shown}"
+    );
+    press(&mut e.app, KeyCode::End);
+    assert!(screen(&mut e, 120, 40).contains("긴 이름 '29'.txt"));
+    // on a short screen the count stays
+    for h in 7..16 {
+        let shown = screen(&mut e, 80, h);
+        if shown.contains("되돌리기 ]") {
+            assert!(shown.contains("휴지통으로 보낼 것: 30개"), "{h}: {shown}");
+        }
+    }
+}
+
+/// `u` again while the record is still being looked at does nothing.
+#[test]
+fn journal_undo_one_preview_at_a_time() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    copy_these(&mut e, &["a b.txt"]);
+    assert!(e.app.flush_journal(LONG));
+    open_window(&mut e);
+    later(1000);
+    press(&mut e.app, KeyCode::Char('u'));
+    assert!(e.app.busy(), "a preview counts");
+    press(&mut e.app, KeyCode::Char('u'));
+    assert_eq!(e.app.status.as_deref(), Some("작업 진행 중"));
+    let start = Instant::now();
+    while e.app.journal_preview.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "preview");
+        e.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!e.app.busy());
+    assert!(e.app.dialog.is_some());
+}

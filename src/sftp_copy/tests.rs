@@ -570,6 +570,8 @@ fn sftp_down_replaces_only_after_the_answer() {
     // (by the very path the journal knows the item by)
     assert_eq!(r.tops.replaced.len(), 1);
     assert_eq!(r.tops.replaced, r.done_sources);
+    // and which file landed, as it landed
+    assert!(r.marks.seen(&e.here.join("f")).is_some());
 }
 
 #[test]
