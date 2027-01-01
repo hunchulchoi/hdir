@@ -4078,18 +4078,18 @@ fn finish_item<'a>(
     let lost = match xattrs {
         XattrPlan::None | XattrPlan::Keep | XattrPlan::KeepMac(_) => None,
         XattrPlan::Lost => Some(crate::tr!(
-            "확장 속성(user.*)은 옮겨지지 않음: {}",
-            "Extended attributes (user.*) did not travel: {}",
+            "{}: 확장 속성(user.*)은 옮겨지지 않음",
+            "{}: extended attributes (user.*) did not travel",
             lossy(name)
         )),
         XattrPlan::LostMac => Some(crate::tr!(
-            "리소스 포크·확장 속성이 옮겨지지 않음: {}",
-            "Resource forks and extended attributes did not travel: {}",
+            "{}: 리소스 포크·확장 속성이 옮겨지지 않음",
+            "{}: resource forks and extended attributes did not travel",
             lossy(name)
         )),
         XattrPlan::UnknownMac => Some(crate::tr!(
-            "리소스 포크·확장 속성이 옮겨졌는지 확인하지 못함: {}",
-            "Could not check whether resource forks and extended attributes travelled: {}",
+            "{}: 리소스 포크·확장 속성이 옮겨졌는지 확인하지 못함",
+            "{}: could not check whether resource forks and extended attributes travelled",
             lossy(name)
         )),
     };
@@ -15168,7 +15168,7 @@ mod windows_place_tests {
             let name = OsString::from("한글 'a'.txt");
             assert_eq!(
                 changed_msg(&name),
-                "Source kept: it changed during the transfer or is the same file as the target: 한글 'a'.txt"
+                "한글 'a'.txt: source kept, it changed during the transfer or is the same file as the target"
             );
             let d = tempfile::tempdir().unwrap();
             let gone = d.path().join("none");

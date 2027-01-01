@@ -155,6 +155,21 @@ impl Item {
     }
 }
 
+fn shown_name(src: &Path) -> String {
+    let name = src.file_name().unwrap_or_default().to_string_lossy();
+    crate::search_view::clean(&name)
+}
+
+/// `lines` with the chosen item they are about in front, where the journal
+/// looks for it: they name what they found in it in full.
+fn told_of(name: &str, lines: Vec<String>) -> impl Iterator<Item = String> {
+    let front = format!("{name}: ");
+    (lines.into_iter()).map(move |line| match line.starts_with(&front) {
+        true => line,
+        false => front.clone() + &line,
+    })
+}
+
 struct Job<'a> {
     spec: &'a TransferSpec,
     sftp: Sftp,
@@ -335,20 +350,19 @@ impl Job<'_> {
 
     /// Record how one chosen item ended; `false`: the job ends.
     fn settle(&mut self, src: PathBuf, item: Item, halt: Option<Halt>) -> bool {
-        let name = src.file_name().unwrap_or_default().to_string_lossy();
-        let name = crate::search_view::clean(&name);
+        let name = shown_name(&src);
         let mut item = item;
         match halt {
             Some(Halt::Entry(why) | Halt::Full(why)) => item.failed.push(format!("{name}: {why}")),
             Some(Halt::Job(why)) => {
                 self.ctl.on_line(Mark::Failed, &src);
-                self.tell(item);
+                self.tell(&name, item);
                 let why = format!("{name}: {why}");
                 self.r.outcome = OpOutcome::Failed(why);
                 return false;
             }
             Some(Halt::Cancelled) => {
-                self.tell(item);
+                self.tell(&name, item);
                 self.r.outcome = OpOutcome::Cancelled;
                 return false;
             }
@@ -366,22 +380,22 @@ impl Job<'_> {
             self.r.partial += 1;
             self.failed.extend(item.failed.iter().cloned());
             self.r.warnings.extend(item.failed);
-            self.r.warnings.extend(item.left);
+            self.r.warnings.extend(told_of(&name, item.left));
         }
         self.ctl.on_item_done(&src);
         true
     }
 
     /// What an item that was not gone through had to tell.
-    fn tell(&mut self, item: Item) {
+    fn tell(&mut self, name: &str, item: Item) {
         self.r.skipped += item.skipped;
         self.r.warnings.extend(item.failed);
-        self.r.warnings.extend(item.left);
+        self.r.warnings.extend(told_of(name, item.left));
     }
 
     /// The same for one that was only planned.
     fn tell_planned<T>(&mut self, src: &Path, item: Item, planned: Result<T, Halt>) {
-        self.tell(item);
+        self.tell(&shown_name(src), item);
         if let Err(Halt::Entry(why) | Halt::Full(why) | Halt::Job(why)) = planned {
             let why = format!("{}: {why}", crate::platform::shown(src));
             self.r.warnings.push(why);

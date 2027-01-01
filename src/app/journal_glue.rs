@@ -169,7 +169,7 @@ pub(super) struct Reasons<'a> {
     /// By what stands before a `: ` (a name or a path), and by the top
     /// folder of a path inside it.
     named: HashMap<&'a str, &'a str>,
-    /// By what stands after the last `: ` (the lines of a transfer).
+    /// By what stands after a `: ` (the lines of a transfer).
     after: HashMap<&'a str, &'a str>,
     partly: HashSet<&'a Path>,
 }
@@ -185,7 +185,9 @@ impl<'a> Reasons<'a> {
             names_in(line, |name| {
                 named.entry(name).or_insert(line);
             });
-            if let Some((_, name)) = line.rsplit_once(": ") {
+            // (a name may have a `: ` in it)
+            for (at, sign) in line.match_indices(": ") {
+                let name = &line[at + sign.len()..];
                 after.entry(name).or_insert(line);
                 // `…: name (what the server said)`
                 if let Some((name, _)) = name.split_once(" (") {
@@ -219,7 +221,7 @@ impl<'a> Reasons<'a> {
         looked();
         let names = told_as(path);
         let line = (names.iter().find_map(|name| self.named.get(&**name)))
-            .or_else(|| self.after.get(&*names[0]));
+            .or_else(|| names.iter().find_map(|name| self.after.get(&**name)));
         let skipped = || t("건너뜀", "skipped").to_string();
         match (line, &self.report.outcome) {
             (Some(line), _) => line.to_string(),

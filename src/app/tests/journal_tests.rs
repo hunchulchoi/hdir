@@ -750,6 +750,18 @@ fn journal_a_reason_keeps_the_place_that_it_names() {
         report.warnings = vec![line.into()];
         assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
     }
+    // a name with a `: ` in it, and a path in full at the end
+    for (line, path) in [
+        ("취소되어 원본을 지우지 않음: Re: a.txt", "/srv/Re: a.txt"),
+        (
+            "원본을 지우지 못함: Re: a.txt (ssh: reset)",
+            "/srv/Re: a.txt",
+        ),
+        ("링크는 받지 않음: /srv/a", "/srv/a"),
+    ] {
+        report.warnings = vec![line.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new(path)), line);
+    }
 }
 
 #[test]
