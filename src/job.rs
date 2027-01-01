@@ -1009,10 +1009,14 @@ impl JobHandle {
             for (path, _) in &gone {
                 w.on_line(Mark::Skipped, path);
             }
+            let left = match noted {
+                true => transfer::note_leaving(&spec, &w.cancel),
+                false => transfer::Leaving::default(),
+            };
             let mut report = transfer::run(&spec, w);
             w.send_progress();
             if noted {
-                transfer::note_landed(&spec, &mut report, &w.cancel);
+                transfer::note_landed(&spec, &mut report, &left, &w.cancel);
             }
             note_changed(&mut report, gone);
             report

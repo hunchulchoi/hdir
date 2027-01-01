@@ -453,6 +453,7 @@ impl App {
             }),
         );
         draft.entry.items_truncated = more;
+        draft.entry.src_id = report.tops.left;
         // what is on a server, looked at by the job
         let landed: HashMap<&Path, &Found> = (report.tops.landed.iter())
             .map(|(source, found)| (source.as_path(), found))

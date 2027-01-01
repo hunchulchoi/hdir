@@ -9,10 +9,10 @@
 //! round trip lies between the two. Nothing is removed but an empty folder
 //! (`rmdir`), an empty file that the operation made, and an uploaded file.
 //!
-//! **A move** goes back by a rename: the old folder has to be there and on
-//! the same device (on another one `mv` would copy and delete), the old name
-//! free. Nothing is made and nothing overwritten, and an item that replaced
-//! something stays.
+//! **A move** goes back by a rename: the old folder has to be the same one
+//! (its path may lead to another release by now) and on the same device (on
+//! another one `mv` would copy and delete), the old name free. Nothing is made
+//! and nothing overwritten, and an item that replaced something stays.
 //!
 //! **An upload** is the one thing removed for good that had something in it,
 //! so it is narrow: a regular file only, still the recorded one with its size
@@ -46,7 +46,7 @@ use crate::i18n::t;
 use crate::journal::{Back, Entry, Item, Op, PARTIAL};
 use crate::platform::remote_bytes;
 use crate::remote::{NOT_EMPTY, RENAME_EXISTS, RemoteOs, rename_cmd, rm_empty_cmd, sh_quote};
-use crate::remote_look::{self, At};
+use crate::remote_look::{self, At, followed};
 use crate::session::{RemoteSession, first_line};
 use crate::trash::Watch;
 
@@ -59,7 +59,7 @@ pub const CHANGED: i32 = 82;
 /// It could not be looked at (said on stderr).
 pub const UNREAD: i32 = 83;
 
-/// The old folder of a move is not there.
+/// The old folder of a move is not there, or is another one.
 pub const OLD_GONE: i32 = 84;
 /// The old folder of a move is on another device.
 pub const DEVICE: i32 = 85;
@@ -167,12 +167,17 @@ pub fn plan_upload(
     }
 }
 
-/// Is the folder a move on a server came from still there, and on the device
-/// the item is on?
-pub(super) fn old_folder(item: &Item, was: &Path, disk: &dyn Disk) -> Result<(), Why> {
+/// Is the folder a move on a server came from still the one at its path, and
+/// on the device the item is on?
+pub(super) fn old_folder(
+    entry: &Entry,
+    item: &Item,
+    was: &Path,
+    disk: &dyn Disk,
+) -> Result<(), Why> {
     let dir = was.parent().ok_or(Why::OldFolder)?;
     let found = disk.target(dir).map_err(unread)?.ok_or(Why::OldFolder)?;
-    if !found.dir {
+    if !found.dir || entry.src_id.is_none() || found.id != entry.src_id {
         return Err(Why::OldFolder);
     }
     if found.id.map(|id| id.0) != item.dev {
@@ -267,13 +272,6 @@ impl Disk for ServerDisk {
     }
 }
 
-/// `dir/.`: `stat` follows a link to the folder there.
-fn followed(dir: &Path) -> PathBuf {
-    let mut through = dir.as_os_str().to_os_string();
-    through.push("/.");
-    through.into()
-}
-
 /// Look at all a plan of `entry` asks about, in one go. Blocking.
 pub fn disk(entry: &Entry, s: &RemoteSession, cancel: &AtomicBool) -> Result<ServerDisk, String> {
     let wanted = wanted(entry);
@@ -292,7 +290,14 @@ pub fn disk(entry: &Entry, s: &RemoteSession, cancel: &AtomicBool) -> Result<Ser
 /// The script that undoes `item`, which is at `now` and was at `was`: it
 /// checks and then acts. `None`: nothing may be done with what the record
 /// has.
-pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Option<Vec<u8>> {
+pub fn act_cmd(
+    os: &RemoteOs,
+    entry: &Entry,
+    item: &Item,
+    now: &Path,
+    was: &Path,
+) -> Option<Vec<u8>> {
+    let op = entry.op;
     let (dev, ino) = item.dev.zip(item.ino)?;
     let id = format!("{dev}:{ino}");
     let path = remote_bytes(now.as_os_str());
@@ -324,10 +329,12 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
         Op::Rename | Op::Move => {
             if op == Op::Move {
                 let dir = followed(was.parent()?);
+                let (folder_dev, folder_ino) = entry.src_id?;
                 cmd.extend(look_or(&remote_bytes(dir.as_os_str()), OLD_GONE));
                 cmd.extend_from_slice(
                     format!(
                         "[ $((0x$1 & 0170000)) = 16384 ] || exit {OLD_GONE}; \
+                         [ \"$2:$3\" = '{folder_dev}:{folder_ino}' ] || exit {OLD_GONE}; \
                          [ \"$2\" = '{dev}' ] || exit {DEVICE}; "
                     )
                     .as_bytes(),
@@ -486,7 +493,7 @@ pub fn run(entry: &Entry, go: &HashSet<usize>, s: &RemoteSession, watch: &Watch)
             ran.skip(row, changed(&why));
             continue;
         }
-        let Some(cmd) = act_cmd(&s.os, entry.op, item, &row.now, &row.was) else {
+        let Some(cmd) = act_cmd(&s.os, entry, item, &row.now, &row.was) else {
             ran.skip(row, Why::NoIdentity.text());
             continue;
         };

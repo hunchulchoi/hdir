@@ -1617,7 +1617,7 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | 서버의 이름 변경 | 옛 이름으로 | 그 자리에 없음, 다른 것, 옛 이름을 다른 것이 씀, 읽거나 들어갈 수 없음 |
 | 서버의 새 폴더, 새 파일 | 서버에서 지움 (빨간 확인 창, 휴지통 없음). 빈 폴더는 `rmdir`, 파일은 빈 일반 파일일 때만 | 비어 있지 않음, 다른 것 |
 | 서버의 권한·소유자 변경 | 전 값으로 | 지금 값이 바꾼 값이 아님, 다른 것, 링크, setuid·setgid를 돌려놓아야 함(서버에서는 언제나), `-R`, SFTP 서버 |
-| 서버 안에서의 이동 | 원래 폴더로 이름을 바꿔서 | 원래 이름을 다른 것이 씀, 원래 폴더가 없거나 다른 파일시스템, 지금 것이 다름, 무언가를 덮어썼거나 합쳐진 것 |
+| 서버 안에서의 이동 | 원래 폴더로 이름을 바꿔서 | 원래 이름을 다른 것이 씀, 원래 폴더가 없거나 다른 폴더임, 지금 것이 다름, 무언가를 덮어썼거나 합쳐진 것 |
 | 서버에 올린 파일 | 서버의 복사본을 **영구히** 지움 (빨간 확인 창) | 폴더, 링크, 덮어썼거나 합쳐졌거나 일부만 올린 것, 서버의 것이 다름, 이 컴퓨터의 원본이 없거나 바뀜 |
 | 영구 삭제, 휴지통의 영구 삭제·비우기, 서버의 그 밖의 작업(서버의 삭제, 서버 안의 복사, 서버에서 서버로), 배포 레시피 실행 자체, 플러그인 실행 기록 | 되돌릴 수 없음 | |
 
@@ -1635,7 +1635,7 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 - **접속**: 왼쪽이나 오른쪽 패널이 그 서버(기록의 서버 이름)에 접속해 있어야 합니다. hdir이 되돌리려고 새로 접속하지는 않으며, 없으면 `web1에 접속한 패널이 있어야 되돌릴 수 있음`처럼 알립니다. SFTP만 되는 서버(Windows 서버 포함)는 되돌릴 수 없습니다. 식별값 없이 적은 예전 기록도 같습니다.
 - **확인**: 미리보기에서 한 번에 살펴보고, 실행은 항목마다 한 번의 명령 안에서 확인하고 바로 바꿉니다(파일 식별값, 권한·소유자는 지금 값까지). 항목이 링크면 권한·소유자를 바꾸지 않고 따라가지도 않습니다. 위 폴더가 링크(`current` 같은 것)인 것은 괜찮으며, 링크가 다른 곳을 가리키게 되어 거기 있는 것이 다르면 그대로 둡니다. 읽을 수 없는 것은 `없음`이 아니라 오류로 알립니다.
 - **지우기**: 새로 만든 빈 폴더와 빈 파일, 그리고 올린 파일만 지웁니다. 서버에는 휴지통이 없어 그대로 없어집니다. 그 밖의 것은 지우지 않습니다.
-- **서버 안에서의 이동**: 같은 접속의 두 패널 사이에서 옮긴 파일과 폴더를 원래 폴더와 이름으로 돌려놓습니다. 원래 폴더가 그대로 있고 같은 파일시스템이며 이름이 비어 있을 때만 합니다(`mkdir`도 덮어쓰기도 하지 않음). Ctrl+Z로는 되돌리지 않습니다.
+- **서버 안에서의 이동**: 같은 서버의 두 패널 사이에서 옮긴 파일과 폴더를 원래 폴더와 이름으로 돌려놓습니다. 그 경로에 옮길 때의 그 폴더가 그대로 있고(`current` 같은 링크가 이제 다른 폴더를 가리키면 하지 않음) 같은 파일시스템이며 이름이 비어 있을 때만 합니다(`mkdir`도 덮어쓰기도 하지 않음). Ctrl+Z로는 되돌리지 않습니다.
 - **올린 파일**: `sh`가 있는 서버에 이 컴퓨터에서 올린 일반 파일(F5, 배포 레시피의 올리기)을 지웁니다. 확인 창에 `서버에서 영구히 지움 (휴지통 없음): N개`와 이름이 나오고 처음에는 취소가 골라져 있습니다. 서버의 파일이 올렸을 때의 그 파일(식별값·크기·수정 시각)이고 **이 컴퓨터의 원본이 같은 크기와 수정 시각으로 남아 있을 때만** 지웁니다. 미리보기와 항목마다 지우기 직전에 확인합니다. 폴더는 지우지 않습니다. 올린 직후에 서버의 것이 원본과 크기·시각이 다르면 식별값을 적지 않아 되돌릴 수 없습니다. 원본이 보낸 같은 초 안에 크기가 같게 바뀐 것은 알 수 없습니다.
 - **한계**: 서버의 시각은 초 단위라 같은 초 안에 크기가 같게 바뀐 것은 알 수 없고, setuid·setgid는 돌려놓지 않습니다. 서버는 hdir에 적은 이름으로 알아보므로, 같은 이름이 다른 컴퓨터를 가리키게 됐다면 식별값과 시각(권한·소유자는 식별값과 지금 값)으로만 구별합니다. 명령 안에서 확인과 변경 사이에 다른 프로그램이 바꾼 것은 알 수 없습니다. 실행 중에 연결이 끊기면 하던 항목은 `되돌렸는지 알 수 없음`으로 알리고 나머지는 하지 않으며, 확인된 것만 되돌렸다고 적습니다.
 - **Ctrl+Z**: 서버의 이름 변경·새 폴더·새 파일을 Ctrl+Z로 되돌려도 저널에 적히고, 저널에서 되돌리면 Ctrl+Z 목록에서 빠집니다.
@@ -1685,7 +1685,7 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | Rename on a server | the old name back | it is not there, it is something else, the old name is taken, it cannot be read or entered |
 | New folder, new file on a server | removed there (red question, no trash): `rmdir` for the folder, the file only while it is an empty regular file | not empty, something else |
 | Permission or owner change on a server | the old value back | the value is not the one that was set, it is something else, a link, setuid or setgid would be set again (always, on a server), `-R`, an SFTP server |
-| A move within one server | renamed back into the old folder | the old name is taken, the old folder is gone or on another file system, what is there differs, what replaced something or was merged |
+| A move within one server | renamed back into the old folder | the old name is taken, the old folder is gone or is another one, what is there differs, what replaced something or was merged |
 | A file uploaded to a server | the copy on the server is removed **for good** (red question) | a folder, a link, what replaced a file, was merged or went up in part, a copy that differs, an original here that is gone or changed |
 | Permanent delete, deleting or emptying in the trash view, anything else on a server (a delete there, a copy within it, server to server), a deploy recipe run itself, the record of a plugin run | cannot be undone | |
 
@@ -1703,7 +1703,7 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 - **Connection**: the left or the right panel has to be connected to that server (the server name of the record). hdir opens no connection for an undo; without one it says, for one, `Undoing needs a panel connected to web1`. A server with SFTP only (Windows servers among them) cannot undo, and neither can an older record without an identity.
 - **Checks**: the preview looks at everything at once; the run checks each item and changes it in one command (file identity, and for permissions and owners the value it has). The permissions and owner of a link are never changed, and it is not followed. A folder above may be a link (`current`, for one); when it leads somewhere else by now and something else is there, that is left alone. What cannot be read is an error, never `not there`.
 - **Removing**: only an empty folder and an empty file that were made, and an uploaded file. A server has no trash: they are gone. Nothing else is removed.
-- **A move within the server**: files and folders moved between two panels of one connection go back to their folder and name, only while that folder is still there, on the same file system, and the name is free (no `mkdir`, nothing is replaced). Ctrl+Z does not undo it.
+- **A move within the server**: files and folders moved between two panels of one server go back to their folder and name, only while the folder at that path is still the one they came from (not when a link like `current` leads to another one by now), on the same file system, and the name is free (no `mkdir`, nothing is replaced). Ctrl+Z does not undo it.
 - **Uploaded files**: a regular file sent from this computer to a server with `sh` (F5, or the upload of a deploy recipe) is removed. The question says `To remove from the server for good (no trash): N` with the names, and Cancel is the default. It is removed only while it is still the file that arrived (identity, size, time) **and the original is still on this computer with the same size and time**: looked at in the preview and again right before each item. No folder is removed. A file that does not have the size and time of the original right after it was sent is recorded without identity and cannot be undone. An original changed within the second it was sent in, its size as it was, is not noticed.
 - **Limits**: times on a server are whole seconds, so a change of the same size within the same second is not noticed, and setuid and setgid are not given back. A server is known by its name in hdir: if that leads to another computer by now, only the file identity and the time (for permissions and owners, the identity and the value) tell its items apart. What another program changes between the check and the change inside the command is not noticed. When the connection is lost during a run, the item in progress is told as `whether it was undone is not known`, the rest are not done, and only what is known to be back is recorded as undone.
 - **Ctrl+Z**: a rename, new folder or new file on a server that Ctrl+Z undoes is noted in the journal, and one undone in the journal leaves the Ctrl+Z list.
@@ -2300,7 +2300,7 @@ Alt+F1(왼쪽) / Alt+F2(오른쪽), 또는 활성 패널은 `\` `g` `d`(F9 메�
   | 출발 → 도착 | 방식 |
   |---|---|
   | 로컬 ↔ 서버 | tar 스트림 (`tar -c \| ssh 서버 tar -x`) |
-  | 같은 서버의 두 패널 | 서버 안에서 복사, 이동은 이름 바꾸기 |
+  | 같은 서버의 두 패널(따로 접속했어도) | 서버 안에서 복사, 이동은 이름 바꾸기 |
   | 서버 A → 서버 B | `ssh A tar -c \| ssh B tar -x` (각 서버의 기존 연결을 그대로 사용) |
 
   - 각 항목은 대상 폴더 안의 임시 폴더로 먼저 받고, 다 받은 뒤에 제자리로 옮깁니다. 그래서 Esc로 취소하거나 연결이 끊겨도 기존 파일은 그대로이고 부분 파일도 남지 않습니다.

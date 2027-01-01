@@ -304,6 +304,9 @@ pub struct Entry {
     pub src: Option<Place>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst: Option<Place>,
+    /// The folder `src` of a move within a server, by device and inode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_id: Option<(u64, u64)>,
     /// Every item that replaced a file says so. Without it (versions before
     /// did not for an SFTP download) that cannot be told of a download.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

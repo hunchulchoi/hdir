@@ -180,3 +180,27 @@ mod on_a_stand_in {
         assert!(there(&got[899]).file);
     }
 }
+
+/// The limit is for all commands of a look together.
+#[test]
+fn remote_look_has_one_limit_for_all_of_its_commands() {
+    let line = "F 81a4 1 2 3 4 5 6 7 - .\n";
+    let fake = crate::testutil::FakeCmd::new(move |argv| {
+        std::thread::sleep(Duration::from_millis(60));
+        let asked = argv.last().map_or(0, |cmd| cmd.matches("; l - ").count());
+        crate::testutil::ok(&line.repeat(asked))
+    });
+    let s = crate::testutil::session(std::sync::Arc::clone(&fake));
+    let paths: Vec<std::path::PathBuf> = (0..400)
+        .map(|i| format!("/srv/{}{i}", "d/".repeat(1500)).into())
+        .collect();
+    let asked: Vec<(&Path, bool)> = paths.iter().map(|p| (p.as_path(), false)).collect();
+    let never = AtomicBool::new(false);
+    let all = look(&s, &asked, &never, Duration::from_secs(600));
+    assert_eq!(all.unwrap().len(), 400);
+    let needed = fake.remote_cmds().len();
+    assert!(needed > 5, "{needed}");
+    assert!(look(&s, &asked, &never, Duration::from_millis(100)).is_err());
+    let begun = fake.remote_cmds().len() - needed;
+    assert!(begun < needed, "{begun} of {needed}");
+}
