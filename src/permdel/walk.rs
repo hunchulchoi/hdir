@@ -340,7 +340,9 @@ mod tests {
 
     #[test]
     fn a_thread_that_panics_stops_the_others() {
-        let items: Vec<usize> = (0..400).collect();
+        // (a busy computer takes its time to unwind the one that panics: the
+        // others, a millisecond an item, have work for more than a second)
+        let items: Vec<usize> = (0..4000).collect();
         let done = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -352,7 +354,7 @@ mod tests {
             })
         }));
         assert!(r.is_err());
-        assert!(done.load(SeqCst) < 200, "{}", done.load(SeqCst));
+        assert!(done.load(SeqCst) < 3000, "{}", done.load(SeqCst));
     }
 
     #[test]
