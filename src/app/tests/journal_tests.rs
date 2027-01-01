@@ -762,6 +762,23 @@ fn journal_a_reason_keeps_the_place_that_it_names() {
         report.warnings = vec![line.into()];
         assert_eq!(Reasons::new(&report, []).of(0, Path::new(path)), line);
     }
+    // the line that is about just this name comes first
+    for (other, own, path) in [
+        (
+            "지우지 않음: 보고서 (1)",
+            "지우지 못함: 보고서",
+            "/srv/보고서",
+        ),
+        ("지우지 않음: Re: a.txt", "지우지 못함: a.txt", "/srv/a.txt"),
+        (
+            "지우지 않음: Re: 보고서",
+            "지우지 못함: 보고서 (busy)",
+            "/srv/보고서",
+        ),
+    ] {
+        report.warnings = vec![other.into(), own.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new(path)), own);
+    }
 }
 
 #[test]
