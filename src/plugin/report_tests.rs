@@ -19,6 +19,8 @@ fn run_of(end: End) -> Run {
         action: "내려받기".into(),
         end,
         since: SystemTime::now(),
+        // (it goes on while the test makes its files)
+        until: SystemTime::now() + Duration::from_secs(600),
         hidden: Vec::new(),
     }
 }
@@ -55,7 +57,8 @@ fn made(p: &Path) -> String {
 fn records_of(text: &str, run: &Run, keep: &Keep) -> Vec<Entry> {
     let until = Instant::now() + Duration::from_secs(60);
     let (own, files) = sorted(run, parse(text.as_bytes()));
-    let files = files.into_iter().map(|b| b.looked_at(run, keep, until));
+    let kept = Kept::of(keep);
+    let files = files.into_iter().map(|b| b.looked_at(run, &kept, until));
     std::iter::once(own).chain(files).collect()
 }
 
@@ -149,14 +152,20 @@ fn plugin_report_a_link_or_a_fifo_in_its_place_is_not_read() {
 fn plugin_report_only_what_is_new_is_taken_for_made() {
     let since = secs(1000);
     let (old, new) = (Some(secs(500)), Some(secs(999)));
-    let made = |dir, c, b, m| fresh(false, dir, c, b, m, since, false);
+    let run = (since, secs(2000));
+    let at = |changed, born, modified| Times {
+        changed,
+        born,
+        modified,
+    };
+    let made = |dir, c, b, m| fresh(false, dir, at(c, b, m), run, false);
     // a file: changed since, and born since, or never written after its birth
     assert!(made(false, new, new, new));
     assert!(made(false, new, None, old));
     assert!(!made(false, new, old, old), "an old one, renamed or chmod");
     // macOS pulls the birth back to an older time that is given: a download
     // has whole seconds, what was written at once has not
-    let mac = |b, m| fresh(false, false, new, b, m, since, true);
+    let mac = |b, m| fresh(false, false, at(new, b, m), run, true);
     assert!(mac(old, old), "a download that keeps its time");
     let odd = old.map(|t| t + Duration::from_nanos(1200));
     assert!(!mac(odd, odd), "an old one, renamed or chmod");
@@ -175,7 +184,7 @@ fn plugin_report_only_what_is_new_is_taken_for_made() {
     assert!(!made(false, None, old, new));
     assert!(made(false, None, None, new));
     // moved: a change that is no write
-    let moved = |c, b, m| fresh(true, true, c, b, m, since, false);
+    let moved = |c, b, m| fresh(true, true, at(c, b, m), run, false);
     assert!(moved(new, old, old));
     assert!(!moved(old, old, old));
     assert!(
@@ -186,6 +195,12 @@ fn plugin_report_only_what_is_new_is_taken_for_made() {
     // (no change time: FAT on Windows)
     assert!(moved(None, new, old) && !moved(None, old, new));
     assert!(!moved(None, old, old));
+    // what was changed after the run is the user's
+    let (last, after) = (Some(secs(2000)), Some(secs(2001)));
+    assert!(made(false, last, new, last) && !made(false, after, new, after));
+    assert!(made(true, last, new, last) && !made(true, after, new, after));
+    assert!(moved(last, old, old) && !moved(after, old, old));
+    assert!(made(false, None, new, last) && !made(false, None, new, after));
 }
 
 #[test]
@@ -427,4 +442,19 @@ fn plugin_report_a_rename_and_a_write_differ_in_the_times_they_set() {
     fs::rename(&dir, &to).unwrap();
     let (changed, modified) = times(&to);
     assert!(changed > modified, "{changed:?} {modified:?}");
+}
+
+/// Between the end of the run and hdir's look the user may have saved it.
+#[test]
+fn plugin_report_what_was_changed_after_the_run_gets_no_identity() {
+    let (_t, keep, work) = places();
+    let (a, b) = (work.join("a"), work.join("b"));
+    let mut run = run_of(End::Ok);
+    fs::write(&a, "1").unwrap();
+    fs::write(&b, "1").unwrap();
+    run.until = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&b, "the user's").unwrap();
+    let got = records_of(&(made(&a) + &made(&b)), &run, &keep);
+    assert_eq!(identified(&got[1]), [true, false]);
 }

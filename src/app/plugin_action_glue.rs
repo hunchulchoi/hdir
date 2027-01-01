@@ -108,7 +108,7 @@ pub(super) struct State {
     looked: bool,
     /// A worker writes what a run left into the journal, and ends by a word
     /// if there was something.
-    noting: Vec<Receiver<()>>,
+    pub(super) noting: Vec<Receiver<()>>,
 }
 
 impl State {
@@ -362,14 +362,18 @@ impl App {
     }
 
     /// The journal's window shows what was written since.
-    fn tick_plugin_noted(&mut self) -> bool {
+    pub(super) fn tick_plugin_noted(&mut self) -> bool {
+        // (what it is reading may be older)
+        if self.journal_win.as_ref().is_some_and(|j| j.loading()) {
+            return false;
+        }
         let mut wrote = false;
         self.plugin_acts.noting.retain(|rx| {
             let got = rx.try_recv();
             wrote |= got.is_ok();
             matches!(got, Err(TryRecvError::Empty))
         });
-        let shown = self.journal_win.as_ref().is_some_and(|j| !j.loading());
+        let shown = self.journal_win.is_some();
         if wrote && shown {
             self.load_journal(crate::journal_view::Change::None);
         }
@@ -673,6 +677,7 @@ impl App {
         else {
             return;
         };
+        noted.run.until = std::time::SystemTime::now();
         if *code != 0 {
             noted.run.end = End::Failed(crate::tr!("종료 코드 {code}", "exit {code}"));
         }

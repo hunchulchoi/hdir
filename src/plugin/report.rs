@@ -65,6 +65,8 @@ pub struct Run {
     pub action: String,
     pub end: End,
     pub since: SystemTime,
+    /// When the command had ended.
+    pub until: SystemTime,
     /// What was typed for the action: blotted out of `did` lines.
     pub hidden: Vec<String>,
 }
@@ -145,8 +147,12 @@ impl Started {
                 End::Stopped(_) => STOPPED_LIMIT,
                 _ => COUNT_LIMIT,
             };
+        if files.is_empty() {
+            return;
+        }
+        let kept = Kept::of(&self.keep);
         for batch in files {
-            add(&batch.looked_at(&self.run, &self.keep, until));
+            add(&batch.looked_at(&self.run, &kept, until));
         }
     }
 }
@@ -233,22 +239,37 @@ pub fn parse(bytes: &[u8]) -> Parsed {
     out
 }
 
-/// Was it made (or, `moved`, moved) since `since`? The times of what is
-/// there: `changed` is the status change time, which FAT has not on Windows,
-/// `born` the creation time, which not every file system tells.
+/// The times of what is there: `changed` is the status change time, which FAT
+/// has not on Windows, `born` the creation time, which not every file system
+/// tells.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    pub changed: Option<SystemTime>,
+    pub born: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+}
+
+/// Was it made (or, `moved`, moved) by a run from `since` to `until`?
 /// `birth_follows`: a file that is given an older time gets that as its birth,
 /// too (macOS).
 pub fn fresh(
     moved: bool,
     dir: bool,
-    changed: Option<SystemTime>,
-    born: Option<SystemTime>,
-    modified: Option<SystemTime>,
-    since: SystemTime,
+    at: Times,
+    (since, until): (SystemTime, SystemTime),
     birth_follows: bool,
 ) -> bool {
+    let Times {
+        changed,
+        born,
+        modified,
+    } = at;
     let since = since.checked_sub(SLACK).unwrap_or(since);
     let new = |at: Option<SystemTime>| at.is_some_and(|at| at >= since);
+    // (the user may have written to it since)
+    if changed.or(modified).is_some_and(|at| at > until) {
+        return false;
+    }
     if moved {
         // a rename leaves the time of the last write. A write sets both to the
         // same, and so does what is put into a folder: that one was there
@@ -288,42 +309,58 @@ fn changed_at(path: &Path, meta: &std::fs::Metadata) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
-/// hdir's folders and the plugin's: nothing in them gets an identity, nor
-/// what would go back there.
-fn in_own(dir: &Path, keep: &Keep) -> bool {
-    let id = |p: &Path| file_id(p, true).ok().map(|id| (id.0, id.1));
-    let own = [&keep.config, &keep.plugin];
-    let own: HashSet<_> = own.into_iter().filter_map(|p| id(p)).collect();
-    // (of a folder that is gone, the one it was in)
-    let real = dir.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
-    real.is_none_or(|p| p.ancestors().filter_map(id).any(|a| own.contains(&a)))
+/// [`Keep`] by identity, looked up once for all items of a run.
+struct Kept {
+    /// hdir's folder and the plugin's.
+    own: HashSet<(u64, u64)>,
+    /// These, those of the user, and all above them.
+    above: HashSet<(u64, u64)>,
 }
 
-/// Is `path` a root, or (by its identity, by whatever way it is reached) one
-/// of the user's folders, hdir's or the plugin's, one above them, or in one of
-/// the last two?
-fn guarded(path: &Path, keep: &Keep) -> bool {
-    let id = |p: &Path| file_id(p, true).ok().map(|id| (id.0, id.1));
-    let mine = file_id(path, false).ok().map(|id| (id.0, id.1));
-    let (Some(mine), Some(_), Some(dir)) = (mine, path.file_name(), path.parent()) else {
-        return true;
-    };
-    let kept = [&keep.config, &keep.plugin].into_iter();
-    let mut above = kept.chain(&keep.folders).flat_map(|p| {
-        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        real.ancestors().filter_map(id).collect::<Vec<_>>()
-    });
-    above.any(|a| a == mine) || in_own(dir, keep)
+fn id_of(path: &Path, follow: bool) -> Option<(u64, u64)> {
+    file_id(path, follow).ok().map(|id| (id.0, id.1))
+}
+
+impl Kept {
+    fn of(keep: &Keep) -> Kept {
+        let own = [&keep.config, &keep.plugin];
+        let above = own.into_iter().chain(&keep.folders).flat_map(|p| {
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let ids = real.ancestors().filter_map(|p| id_of(p, true));
+            ids.collect::<Vec<_>>()
+        });
+        Kept {
+            above: above.collect(),
+            own: own.into_iter().filter_map(|p| id_of(p, true)).collect(),
+        }
+    }
+
+    /// Is `dir` hdir's folder or the plugin's, or in one of them, by whatever
+    /// way it is reached? Nothing in them gets an identity, nor what would go
+    /// back there.
+    fn has(&self, dir: &Path) -> bool {
+        // (of a folder that is gone, the one it was in)
+        let real = dir.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
+        real.is_none_or(|p| {
+            let mut ids = p.ancestors().filter_map(|p| id_of(p, true));
+            ids.any(|id| self.own.contains(&id))
+        })
+    }
+
+    /// Is `path` a root, or one of the kept folders or above one?
+    fn is(&self, path: &Path) -> bool {
+        let id = id_of(path, false);
+        path.parent().is_none() || id.is_none_or(|id| self.above.contains(&id))
+    }
 }
 
 /// Give `item` the identity of what is at `to`, if it may have one; `from` is
 /// where it was moved from.
 fn identify(
     item: &mut Item,
-    from: Option<&Path>,
-    to: &Path,
+    (from, to): (Option<&Path>, &Path),
     run: &Run,
-    keep: &Keep,
+    kept: &Kept,
     until: Instant,
 ) {
     let Ok(meta) = std::fs::symlink_metadata(to) else {
@@ -332,22 +369,22 @@ fn identify(
     let new = fresh(
         from.is_some(),
         meta.is_dir(),
-        changed_at(to, &meta),
-        meta.created().ok(),
-        meta.modified().ok(),
-        run.since,
+        Times {
+            changed: changed_at(to, &meta),
+            born: meta.created().ok(),
+            modified: meta.modified().ok(),
+        },
+        (run.since, run.until),
         cfg!(target_os = "macos"),
     );
-    if !new || guarded(to, keep) {
+    if !new || kept.is(to) {
         return;
     }
-    let Some(from) = from else {
-        return journal::count_at(item, to, &|| Instant::now() >= until);
-    };
-    // (what is still where it was did not move)
-    let stays = std::fs::symlink_metadata(from).is_ok();
-    if !stays && from.parent().is_some_and(|dir| !in_own(dir, keep)) {
-        journal::look_at(item, to);
+    match from {
+        None => journal::count_at(item, to, &|| Instant::now() >= until),
+        // (what is still where it was did not move)
+        Some(from) if std::fs::symlink_metadata(from).is_ok() => {}
+        Some(_) => journal::look_at(item, to),
     }
 }
 
@@ -414,9 +451,12 @@ impl Batch {
     }
 
     /// Its record, after a look at each item. Blocking.
-    fn looked_at(mut self, run: &Run, keep: &Keep, until: Instant) -> Entry {
-        for (item, (from, to)) in self.entry.items.iter_mut().zip(&self.at) {
-            identify(item, from.as_deref(), to, run, keep, until);
+    fn looked_at(mut self, run: &Run, kept: &Kept, until: Instant) -> Entry {
+        let mut dirs = std::iter::once(&self.dir).chain(&self.from);
+        if !dirs.any(|dir| kept.has(dir)) {
+            for (item, (from, to)) in self.entry.items.iter_mut().zip(&self.at) {
+                identify(item, (from.as_deref(), to), run, kept, until);
+            }
         }
         self.entry.cap();
         self.entry

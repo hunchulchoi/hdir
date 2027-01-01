@@ -459,11 +459,28 @@ fn plugin_journal_the_action_has_ended_before_its_record_is_written() {
     s.says("did\tx\n");
     advance(2000);
     press(&mut s.app, KeyCode::Char('b'));
-    let from = Instant::now();
     tick_until(&mut s.app, "the end of it", |a| !a.plugin_acts.acting());
-    let took = from.elapsed();
+    // (the writer still waits)
+    assert!(!s.app.plugin_acts.noting.is_empty());
     drop(lock);
-    assert!(took < Duration::from_secs(4), "{took:?}");
     settle(&mut s.app);
     assert_eq!(s.records().len(), 1);
+}
+
+/// The word that something was written, while the window reads the journal:
+/// that read may have begun before.
+#[test]
+fn plugin_journal_a_record_written_during_a_read_is_read_after_it() {
+    let mut s = setup();
+    s.app.plugin = None;
+    s.app.panel_action(Action::Journal);
+    assert!(s.app.journal_win.as_ref().unwrap().loading());
+    let (written, noting) = std::sync::mpsc::channel();
+    s.app.plugin_acts.noting.push(noting);
+    written.send(()).unwrap();
+    assert!(!s.app.tick_plugin_noted());
+    assert_eq!(s.app.plugin_acts.noting.len(), 1);
+    tick_until(&mut s.app, "the next read", |a| {
+        a.plugin_acts.noting.is_empty()
+    });
 }

@@ -342,6 +342,7 @@ fn note(
             action: order.action.title.clone(),
             end: report::End::Ok,
             since: std::time::SystemTime::now(),
+            until: std::time::SystemTime::now(),
             hidden: typed.map(|(_, value)| value.clone()).collect(),
         },
         report: file,
@@ -420,6 +421,9 @@ fn perform(
     let ran = start(&command, runner, cancel)?;
     // (what could not be started left nothing)
     if !matches!(&ran, Err(f) if matches!(f.error, RunError::Spawn(_))) {
+        if let Some(noted) = noted.as_mut() {
+            noted.run.until = std::time::SystemTime::now();
+        }
         if let (Some(noted), Err(f)) = (noted.as_mut(), &ran) {
             noted.run.end = end_of(f);
         }
