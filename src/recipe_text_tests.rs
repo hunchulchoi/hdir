@@ -1,5 +1,6 @@
 use super::*;
 use crate::recipe_run::{Server, preview};
+use crate::recipe_secret::Secrets;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -19,6 +20,7 @@ fn values() -> Values {
         file: None,
         date: "20270101-093000".into(),
         ask: vec![("version".into(), "1.2".into())],
+        secrets: Default::default(),
     }
 }
 
@@ -87,6 +89,48 @@ fn each_step_is_a_line_with_the_values_in_it() {
     // without the values: as it is written
     assert!(step_line(&r.steps[0], None).contains("app-*.jar"));
     assert!(step_line(&r.steps[0], None).contains("/opt/{version}"));
+}
+
+#[test]
+fn the_preview_names_the_secrets_and_says_what_is_wrong_with_them() {
+    let t = tempfile::tempdir().unwrap();
+    let run = |place: &str, names: &str| {
+        let run = format!("run = \"x\"\nwhere = \"{place}\"\ntimeout = \"5s\"\nsecret = [{names}]");
+        let r = recipe(t.path(), &run);
+        let mut v = values();
+        v.secrets = Secrets::read(&r.steps, |name| match name {
+            "TOKEN" => Some("q7-secret".into()),
+            "PIN" => Some("q7".into()),
+            _ => None,
+        });
+        let server = Server {
+            linux: true,
+            sh: true,
+            prod: false,
+        };
+        let p = preview(&r, &v, server, &AtomicBool::new(false));
+        let rows = preview_rows(&r, None, &v, &p);
+        assert!(!texts(&rows).contains("q7"), "{rows:?}");
+        (rows, p[0].stop.clone())
+    };
+    for place in ["local", "remote"] {
+        let (rows, stop) = run(place, "\"TOKEN\", \"PIN\"");
+        assert_eq!(stop, None);
+        let row = |name: &str| rows.iter().find(|(_, t)| t.contains(name)).unwrap();
+        assert_eq!(row("TOKEN").0, Tone::Dim);
+        // it can stand in the output as it is
+        let short = row("PIN");
+        assert!(
+            short.0 == Tone::Red && short.1 != row("TOKEN").1,
+            "{short:?}"
+        );
+        let (rows, stop) = run(place, "\"TOKEN\", \"NONE\"");
+        assert!(stop.unwrap().contains("NONE"));
+        assert!(
+            rows.iter()
+                .any(|(tone, t)| *tone == Tone::Red && t.contains("NONE"))
+        );
+    }
 }
 
 /// Some files are there all the same: else nobody would miss the others.

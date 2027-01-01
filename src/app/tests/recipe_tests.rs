@@ -1269,6 +1269,108 @@ fn the_last_step_opens_the_log_beside_the_files() {
 }
 
 /// Real `sh`, tar and files; the server is a folder of this computer.
+/// The value of a secret is on no screen and in no file.
+#[cfg(unix)]
+mod secrets {
+    use super::*;
+
+    const VALUE: &str = "q7-secret-value";
+
+    fn start(steps: &[&str]) -> (Env, TempDir) {
+        let there = tempfile::tempdir().unwrap();
+        let session = crate::testutil::local_session(there.path());
+        let mut e = with(session, "", &recipe(steps));
+        e.app.recipe.env = Some(|name| (name == "TOKEN").then(|| VALUE.into()));
+        (e, there)
+    }
+
+    fn nowhere(e: &mut Env) {
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(!s.contains("q7-"), "{s}");
+        let mut left = vec![e.cfg.path().to_path_buf()];
+        let mut files = 0;
+        while let Some(at) = left.pop() {
+            if at.is_dir() {
+                left.extend(fs::read_dir(at).unwrap().map(|f| f.unwrap().path()));
+            } else {
+                files += 1;
+                let has = String::from_utf8_lossy(&fs::read(&at).unwrap()).into_owned();
+                assert!(!has.contains("q7-"), "{at:?} {has}");
+            }
+        }
+        assert!(files > 0);
+    }
+
+    #[test]
+    fn a_secret_reaches_the_command_and_nothing_else() {
+        let run = |place: &str, end: &str| {
+            format!(
+                "run = 'echo \"got $TOKEN\"; test \"${{#TOKEN}}\" = 15 || exit 9; echo \"$TOKEN\" >&2; {end}'\nwhere = \"{place}\"\ntimeout = \"60s\"\nsecret = [\"TOKEN\"]"
+            )
+        };
+        for place in ["local", "remote"] {
+            let (fine, fails) = (run(place, "true"), run(place, "exit 7"));
+            let (mut e, _t) = start(&[&fine, &fails]);
+            preview(&mut e.app);
+            nowhere(&mut e);
+            run_it(&mut e);
+            let s = draw_text(&mut e.app, 120, 30);
+            assert!(s.contains("got ***") && s.contains('7'), "{place}\n{s}");
+            nowhere(&mut e);
+            press(&mut e.app, KeyCode::Char('x'));
+            over(&mut e.app);
+            e.app.tick();
+            nowhere(&mut e);
+        }
+    }
+
+    /// The window that the last step opens is of the run too.
+    #[test]
+    fn a_secret_in_the_log_that_is_followed_is_blotted_out() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("app.log");
+        let at = at.display();
+        let first = format!(
+            "run = 'echo \"got $TOKEN\" > {at}'\nwhere = \"local\"\ntimeout = \"60s\"\nsecret = [\"TOKEN\"]"
+        );
+        let (mut e, _t) = start(&[&first, &format!("log = {{ path = \"{at}\" }}")]);
+        preview(&mut e.app);
+        super::run(&mut e.app);
+        until(&mut e.app, "the log", |app| {
+            let lines = app.follow.as_ref().map(|f| f.core.texts());
+            lines.is_some_and(|l| l.iter().any(|l| l.contains("got")))
+        });
+        let f = e.app.follow.as_ref().unwrap();
+        assert!(
+            f.core.texts().contains(&"got ***".to_string()),
+            "{:?}",
+            f.core.texts()
+        );
+        nowhere(&mut e);
+    }
+
+    fn run_it(e: &mut Env) {
+        super::run(&mut e.app);
+        asks(&mut e.app);
+    }
+
+    #[test]
+    fn without_its_value_nothing_is_started() {
+        let first = "run = 'touch made'\nwhere = \"local\"\ntimeout = \"60s\"";
+        let then = "run = 'x'\nwhere = \"remote\"\ntimeout = \"60s\"\nsecret = [\"NOT_SET\"]";
+        let (mut e, _t) = start(&[first, then]);
+        preview(&mut e.app);
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(s.contains("NOT_SET"), "{s}");
+        later(&mut e.app);
+        press(&mut e.app, KeyCode::Enter);
+        assert!(e.app.dialog.is_none() && e.app.recipe_blocker().is_none());
+        let said = e.app.status.as_deref().unwrap_or("");
+        assert!(said.contains("NOT_SET"), "{said}");
+        assert!(!e.cfg.path().join("made").exists());
+    }
+}
+
 #[cfg(unix)]
 mod copies {
     use super::*;
