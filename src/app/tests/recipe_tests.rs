@@ -1587,6 +1587,37 @@ mod copies {
         assert!(!got[0].items[0].no_undo && got[0].items[1].no_undo);
     }
 
+    /// (HDIR-585) An uploaded file is known as any upload is: what replaced
+    /// another stays.
+    #[test]
+    fn the_record_of_a_sent_file_can_be_undone_like_any_upload() {
+        for replaces in [false, true] {
+            let (mut e, _t, to) = here(|to| vec![copy(to)]);
+            if replaces {
+                fs::write(to.join("app-1.jar"), "old").unwrap();
+            }
+            preview(&mut e.app);
+            run(&mut e.app);
+            if replaces {
+                wait_dialog(&mut e.app);
+                press(&mut e.app, KeyCode::Char('o'));
+            }
+            over(&mut e.app);
+            let got = journal(&mut e);
+            let sent = got.iter().find(|e| e.op == crate::journal::Op::Copy);
+            let sent = sent.expect("a copy record");
+            assert!(sent.items[0].ino.is_some(), "{sent:?}");
+            assert_eq!(sent.items[0].overwritten, replaces);
+            use crate::journal_undo::{State, state};
+            let want = if replaces {
+                State::Cannot
+            } else {
+                State::CanUndo
+            };
+            assert_eq!(state(sent, true), want);
+        }
+    }
+
     #[test]
     fn a_file_that_is_skipped_stops_the_recipe() {
         let (mut e, _t, to) = here(|to| vec![copy(to), link(to)]);

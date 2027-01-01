@@ -89,6 +89,12 @@ pub trait Disk {
         Ok(found.empty)
     }
 
+    /// What is at `path` with a link to a folder followed, where `path` is
+    /// the old folder of a move on a server.
+    fn target(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.look(path)
+    }
+
     /// May whoever runs hdir give an item of the user `now` back to `was`?
     fn may_give(&self, _was: u32, _now: u32) -> bool {
         true
@@ -144,6 +150,15 @@ pub enum Why {
     SetIdThere,
     /// On a server, a link has the name: it is never changed.
     IsLink,
+    /// A folder on a server, which has no trash.
+    ServerFolder,
+    /// The file here that was uploaded is not as it was sent.
+    NoOriginal,
+    /// The folder a move on a server came from is not there, or its path
+    /// leads to another one.
+    OldFolder,
+    /// That folder is on another file system now.
+    OtherDevice,
     /// A copied folder that holds another number of files or bytes, or was
     /// never counted.
     MaybeChanged,
@@ -297,6 +312,22 @@ impl Why {
                 "setuid/setgid bits are not given back on a server",
             ),
             Why::IsLink => t("링크는 바꾸지 않음", "a link is never changed"),
+            Why::ServerFolder => t(
+                "서버에는 휴지통이 없어 폴더는 지우지 않음",
+                "a server has no trash: folders are not removed",
+            ),
+            Why::NoOriginal => t(
+                "이 컴퓨터의 원본이 없거나 바뀌어, 서버의 복사본을 지우지 않음",
+                "the original here is gone or changed: the copy on the server stays",
+            ),
+            Why::OldFolder => t(
+                "원래 폴더가 없거나 다른 폴더임",
+                "its old folder is gone or is another one",
+            ),
+            Why::OtherDevice => t(
+                "원래 폴더가 다른 파일시스템에 있음",
+                "its old folder is on another file system",
+            ),
             Why::MaybeChanged => t(
                 "그 뒤에 바뀌었을 수 있음",
                 "may have changed after the operation",
@@ -855,10 +886,13 @@ fn undo_names(
     }
 }
 
-/// The server of a record that can be undone there: a rename, a new folder
-/// or file, or a change of permissions or of the owner, all on one server.
+/// The server of a record that can be undone there: a rename, a move, a new
+/// folder or file, or a change of permissions or of the owner, all on one
+/// server; or an upload to one.
 pub fn server_host(entry: &Entry) -> Option<&str> {
     let place = match (entry.op, &entry.src, &entry.dst) {
+        (Op::Move, Some(src), Some(dst)) if src.host == dst.host => src,
+        (Op::Copy, Some(src), Some(dst)) if src.kind == "local" => dst,
         (Op::Rename | Op::Chmod | Op::Chown, Some(src), None) => src,
         (Op::Mkdir | Op::NewFile, None, Some(dst)) => dst,
         _ => return None,
@@ -870,9 +904,19 @@ pub fn server_host(entry: &Entry) -> Option<&str> {
 
 pub fn cannot(entry: &Entry) -> Option<Cannot> {
     let remote = |p: &Option<Place>| p.as_ref().is_some_and(|p| p.kind != "local");
+    let identified = || {
+        let mut did = entry.items.iter().filter(|i| i.did());
+        did.any(|i| i.dev.is_some() && i.ino.is_some())
+    };
+    let there = || server_host(entry).is_some() && identified();
     match entry.op {
         // (a download's copy is here, an upload's on the server)
-        Op::Copy if remote(&entry.dst) => Some(Cannot::Server),
+        Op::Copy if remote(&entry.dst) && !there() => Some(Cannot::Server),
+        // (a move on a server needs what it was, as an upload does, and
+        // which folder it came from)
+        Op::Move if server_host(entry).is_some() && !(identified() && entry.src_id.is_some()) => {
+            Some(Cannot::Server)
+        }
         Op::Delete => Some(Cannot::Permanent),
         // (a recipe that copies has records of its own for what it copied)
         Op::Recipe => Some(Cannot::Recipe),
@@ -901,13 +945,20 @@ fn told_enough(entry: &Entry, item: &Item, trash_view: bool) -> bool {
         Op::Trash => trash_view && item.trash_id.is_some() && item.trashed_at.is_some(),
         _ => item.dev.is_some() && item.ino.is_some() && item.mtime.is_some(),
     };
-    let replaced = entry.op == Op::Copy && item.overwritten;
+    let replaced = stays_replaced(entry, item);
     // (a folder without counts is left as it is)
     let uncounted = matches!(entry.op, Op::Copy | Op::Restore)
         && item.size.is_none()
         && (item.files.is_none() || item.bytes.is_none());
     let replaced = replaced || replace_unknown(entry);
     item.ok() && !item.merged && !replaced && !item.recursive && !uncounted && known
+}
+
+/// It replaced something, and that keeps it where it is: a copy would not
+/// bring the old one back, nor would a move on a server.
+fn stays_replaced(entry: &Entry, item: &Item) -> bool {
+    let server_move = entry.op == Op::Move && server_host(entry).is_some();
+    item.overwritten && (entry.op == Op::Copy || server_move)
 }
 
 #[cfg(test)]
@@ -1171,6 +1222,10 @@ impl Disk for Kept<'_> {
         self.disk.may_give(was, now)
     }
 
+    fn target(&self, path: &Path) -> io::Result<Option<Found>> {
+        self.disk.target(path)
+    }
+
     fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
         self.disk.empty(path, found)
     }
@@ -1243,6 +1298,10 @@ pub fn plan(
     bin: &Bin,
     only: Option<&HashSet<usize>>,
 ) -> Plan {
+    // (an upload has two sides, and this one disk: nothing here is known)
+    if server::is_upload(entry) {
+        return server::plan_upload(entry, later, disk, &server::ServerDisk::default(), only);
+    }
     let never = || false;
     let disk = &Kept::new(disk, Counts::default(), &never);
     let host = server_host(entry);
@@ -1257,7 +1316,7 @@ pub fn plan(
             Back::Partly => Err(Why::Partial),
             Back::No if item.result == PARTIAL => Err(Why::Partial),
             Back::No if item.merged => Err(Why::Merged),
-            Back::No if entry.op == Op::Copy && item.overwritten => Err(Why::Overwritten),
+            Back::No if stays_replaced(entry, item) => Err(Why::Overwritten),
             Back::No if replace_unknown(entry) => Err(Why::ReplaceUnknown),
             Back::No if entry.op == Op::Trash => check_trashed(item, &was, disk, bin),
             Back::No if item.recursive => Err(Why::Recursive),
@@ -1268,6 +1327,7 @@ pub fn plan(
         };
         let mut source_gone = false;
         let checked = checked.and_then(|()| match entry.op {
+            Op::Move if server => server::old_folder(entry, item, &was, disk).map(|()| Vec::new()),
             Op::Move | Op::Trash => parents(&was, disk),
             Op::Copy => check_copy(entry, item, &now, &was, disk).map(|gone| {
                 source_gone = gone;

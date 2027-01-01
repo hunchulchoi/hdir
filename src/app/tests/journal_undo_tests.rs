@@ -334,6 +334,27 @@ fn journal_undo_leaves_what_changed_since_the_preview() {
     assert_eq!(back_of(&mut e), [Back::Partly]);
 }
 
+/// An item left under a third name is neither undone nor as it was.
+#[test]
+fn journal_undo_a_half_done_rename_is_told_as_partly() {
+    for (stuck, said) in [
+        (true, "일부만 되돌림 (0/1)"),
+        (false, "되돌리지 못함 (0/1)"),
+    ] {
+        let mut e = env();
+        let (was, at) = (e.src.path().join("a"), e.src.path().join(".hdir-a"));
+        let ran = crate::journal_undo::Ran {
+            stuck: stuck.then_some((was, at)).into_iter().collect(),
+            skipped: vec![("a".into(), "stopped".into())],
+            ..Default::default()
+        };
+        e.app
+            .record_undone(Some(crate::app::journal_undo_glue::Done { asked: 1, ran }));
+        let told = e.app.status.clone().unwrap_or_default();
+        assert!(told.starts_with(said), "{told}");
+    }
+}
+
 #[test]
 fn journal_undo_says_a_later_operation_moved_the_file_again() {
     let mut e = env();

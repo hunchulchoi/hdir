@@ -646,6 +646,9 @@ fn journal_undo_a_download_can_be_undone_and_an_upload_not() {
     assert_eq!(state(&down, true), State::CanUndo);
     let mut up = record(Op::Copy, one());
     up.dst = Some(Place::new(Some("서버"), &p("srv")));
+    // (HDIR-585: an upload that knows its file can remove it)
+    assert_eq!(cannot(&up), None);
+    up.items[0].ino = None;
     assert_eq!(cannot(&up), Some(Cannot::Server));
     let mut replaced = one();
     replaced[0].overwritten = true;
@@ -782,7 +785,11 @@ fn journal_undo_a_server_change_and_a_purge_cannot() {
         let there = Some(Place::new(Some("서버"), &p("srv")));
         match op {
             Op::Mkdir | Op::NewFile => (e.src, e.dst) = (None, there),
-            Op::Copy => e.dst = there,
+            // (between two servers; an upload is looked at elsewhere)
+            Op::Copy => {
+                e.src = Some(Place::new(Some("딴"), &p("srv")));
+                e.dst = there;
+            }
             _ => e.src = there,
         }
         let want = (!server).then_some(Cannot::Server);

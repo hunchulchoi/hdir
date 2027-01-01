@@ -70,6 +70,12 @@ pub struct Tops {
     pub merged: Vec<PathBuf>,
     /// It replaced a file (or a link) that was there.
     pub replaced: Vec<PathBuf>,
+    /// What a transfer put on a server, by its source: for the record
+    /// ([`crate::transfer::note_landed`]).
+    pub landed: Vec<(PathBuf, crate::journal_undo::Found)>,
+    /// The folder a move within a server took its items from, by device and
+    /// inode.
+    pub left: Option<(u64, u64)>,
 }
 
 impl Tops {
@@ -77,6 +83,8 @@ impl Tops {
         self.partly.extend(more.partly);
         self.merged.extend(more.merged);
         self.replaced.extend(more.replaced);
+        self.landed.extend(more.landed);
+        self.left = self.left.or(more.left);
     }
 }
 

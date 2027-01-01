@@ -16,7 +16,7 @@ use crate::session::RemoteSession;
 
 /// How long a look after an operation may take: the operation is done, and
 /// its record goes without the values rather than wait.
-const ONE_LIMIT: Duration = Duration::from_secs(10);
+pub const ONE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a look for a record or an undo may take.
 pub const LOOK_LIMIT: Duration = Duration::from_secs(60);
 
@@ -148,9 +148,16 @@ fn one_line(line: &str) -> Option<At> {
     Some(At::There { found, unlisted })
 }
 
+/// `dir/.`: a look follows a link to the folder there.
+pub fn followed(dir: &Path) -> std::path::PathBuf {
+    let mut through = dir.as_os_str().to_os_string();
+    through.push("/.");
+    through.into()
+}
+
 /// Look at `paths`, each with whether a folder's emptiness is asked for; as
-/// many commands as they need, each at most `limit` long. A lost connection
-/// does not mark the session dead. Blocking.
+/// many commands as they need, at most `limit` long together. A lost
+/// connection does not mark the session dead. Blocking.
 pub fn look(
     s: &RemoteSession,
     paths: &[(&Path, bool)],
@@ -171,9 +178,18 @@ pub fn look(
         script(&s.os, &run)
     };
     let mut all = Vec::with_capacity(paths.len());
+    let until = std::time::Instant::now() + limit;
     for run in crate::remote::batches(&refs, build) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(crate::i18n::t(
+                "서버가 제때 답하지 않음",
+                "The server did not answer in time",
+            )
+            .to_string());
+        }
         let out = s
-            .exec_cancellable_within_quiet(&build(&run), limit, cancel)
+            .exec_cancellable_within_quiet(&build(&run), left, cancel)
             .map_err(|e| e.message())?;
         if out.code != Some(0) {
             return Err(crate::session::first_line(

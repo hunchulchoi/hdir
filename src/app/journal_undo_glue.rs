@@ -56,8 +56,8 @@ pub(super) type Preview = Result<(Entry, Plan), String>;
 /// What the undo's worker did.
 pub(super) struct Done {
     /// The items the preview showed.
-    asked: usize,
-    ran: Ran,
+    pub(super) asked: usize,
+    pub(super) ran: Ran,
 }
 
 pub(super) fn undoing() -> &'static str {
@@ -452,7 +452,7 @@ impl App {
                 "Not known ({n}/{asked} known to be undone): {first}"
             ),
             None => crate::tr!("되돌림: {n}개", "Undone: {n}"),
-            Some(first) if n == 0 => crate::tr!(
+            Some(first) if n == 0 && ran.stuck.is_empty() => crate::tr!(
                 "되돌리지 못함 (0/{asked}): {first}",
                 "Not undone (0/{asked}): {first}"
             ),
@@ -466,7 +466,7 @@ impl App {
         let state = match (problems.is_empty(), n) {
             _ if ran.cancelled > 0 => tasks::State::Cancelled,
             (true, _) => tasks::State::Done,
-            (false, 0) => tasks::State::Failed,
+            (false, 0) if ran.stuck.is_empty() => tasks::State::Failed,
             (false, _) => tasks::State::Partial,
         };
         if let Some((row, _)) = row {
@@ -521,6 +521,11 @@ fn server_plan(
             .ok_or_else(|| server::needs_panel(host))?;
         server::disk(entry, s, stop)?
     };
+    if server::is_upload(entry) {
+        // (the copies are on the server, what they were sent from is here)
+        let here = journal_undo::RealDisk;
+        return Ok(server::plan_upload(entry, later, &disk, &here, None));
+    }
     let bin = journal_undo::Bin::NoView;
     Ok(journal_undo::plan(entry, later, &disk, &bin, None))
 }
@@ -584,6 +589,11 @@ pub(super) fn preview_lines(
             Op::NewFile if host.is_some() => crate::tr!(
                 "빈 파일을 서버에서 지움 (휴지통 없음): {can}개",
                 "Empty files to remove on the server (no trash): {can}"
+            ),
+            // (of the copies, those of a server: a download's are here)
+            Op::Copy if host.is_some() => crate::tr!(
+                "서버에서 영구히 지움 (휴지통 없음): {can}개",
+                "To remove from the server for good (no trash): {can}"
             ),
             Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile => {
                 crate::tr!("휴지통으로 보낼 것: {can}개", "To go to the trash: {can}")
