@@ -618,6 +618,7 @@ impl App {
                 let (p, n) = (parent.clone(), name.clone());
                 if let Some(session) = self.active_panel().location.session().cloned() {
                     let sess = Arc::clone(&session);
+                    let journaled = self.journal_on();
                     self.task = Some(BgTask::spawn(
                         BgKind::RemoteMkdir {
                             panel: self.active,
@@ -625,7 +626,10 @@ impl App {
                             name,
                             session,
                         },
-                        move || BgResult::RemoteMkdir(remote_ops::mkdir(&sess, &p, &n)),
+                        move || {
+                            let made = remote_ops::mkdir(&sess, &p, &n);
+                            BgResult::RemoteMkdir(seen_there(&sess, journaled, made))
+                        },
                     ));
                     self.status = Some(crate::i18n::t("폴더 생성 중…", "Creating folder…").into());
                     return;
@@ -649,6 +653,7 @@ impl App {
                 let parent = self.active_panel().cwd.clone();
                 let session = self.active_panel().location.session().cloned();
                 let (p, n, sess) = (parent.clone(), name.clone(), session.clone());
+                let journaled = self.journal_on();
                 self.task = Some(BgTask::spawn(
                     BgKind::NewFile {
                         panel: self.active,
@@ -658,8 +663,13 @@ impl App {
                     },
                     move || {
                         BgResult::NewFile(match sess {
-                            Some(s) => remote_ops::new_file(&s, &p, &n),
-                            None => fs_ops::make_file(&p, &n).map_err(|e| e.to_string()),
+                            Some(s) => {
+                                let made = remote_ops::new_file(&s, &p, &n);
+                                seen_there(&s, journaled, made)
+                            }
+                            None => fs_ops::make_file(&p, &n)
+                                .map(|path| (path, None))
+                                .map_err(|e| e.to_string()),
                         })
                     },
                 ));
@@ -678,6 +688,7 @@ impl App {
                         return;
                     }
                     let sess = Arc::clone(&session);
+                    let journaled = self.journal_on();
                     self.task = Some(BgTask::spawn(
                         BgKind::RemoteRename {
                             panel: self.active,
@@ -685,7 +696,10 @@ impl App {
                             name,
                             session,
                         },
-                        move || BgResult::RemoteRename(remote_ops::rename(&sess, &f, &n)),
+                        move || {
+                            let made = remote_ops::rename(&sess, &f, &n);
+                            BgResult::RemoteRename(seen_there(&sess, journaled, made))
+                        },
                     ));
                     self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
                     return;
@@ -815,6 +829,7 @@ impl App {
                 let what = perm_what(&format!("chmod {mode:04o}"), &paths);
                 let log = Arc::clone(&self.perm_failed);
                 let noted = Arc::clone(&self.perm_noted);
+                let journaled = self.journal_on();
                 self.spawn_perm(
                     crate::tr!(
                         "권한 변경 중 ({:04o})…",
@@ -824,12 +839,17 @@ impl App {
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::perm_journal::noted_server(
+                            crate::perm_journal::noted_server_looked(
                                 &noted,
                                 crate::journal::Op::Chmod,
                                 &sess.name,
                                 &paths,
                                 rec,
+                                &|| {
+                                    crate::perm_journal::look_server(
+                                        &sess, &paths, journaled, &cancel,
+                                    )
+                                },
                                 || crate::remote_ops::chmod(&sess, mode, rec, &paths, &cancel),
                             ),
                             "권한 변경",
@@ -874,17 +894,23 @@ impl App {
                 let what = perm_what(&format!("chown {arg}"), &paths);
                 let log = Arc::clone(&self.perm_failed);
                 let noted = Arc::clone(&self.perm_noted);
+                let journaled = self.journal_on();
                 self.spawn_perm(
                     crate::tr!("소유자 변경 중 ({arg})…", "Changing owner ({arg})…"),
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::perm_journal::noted_server(
+                            crate::perm_journal::noted_server_looked(
                                 &noted,
                                 crate::journal::Op::Chown,
                                 &sess.name,
                                 &paths,
                                 rec,
+                                &|| {
+                                    crate::perm_journal::look_server(
+                                        &sess, &paths, journaled, &cancel,
+                                    )
+                                },
                                 || crate::remote_ops::chown(&sess, &arg, rec, &paths, &cancel),
                             ),
                             "소유자 변경",

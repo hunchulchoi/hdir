@@ -1,4 +1,5 @@
-//! Undo of a whole record of the journal (HDIR-569), on this computer only.
+//! Undo of a whole record of the journal (HDIR-569), on this computer, and
+//! of some records of a server ([`server`], HDIR-585).
 //!
 //! The rules are those of Ctrl+Z ([`crate::undo`]): nothing is overwritten,
 //! and what cannot be told for sure is left alone and said. A record may be
@@ -43,6 +44,8 @@ use crate::perms::PutBack;
 use crate::rename::Group;
 use crate::trash::{TrashBackend, TrashedItem, Watch};
 use crate::undo::{UndoApplied, UndoOp, UndoStack};
+
+pub mod server;
 
 /// What is at a path (no link followed).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,6 +140,10 @@ pub enum Why {
     SourceGone,
     /// The set-id bits of an item that changed since.
     SetId,
+    /// The same on a server, where that cannot be told at all.
+    SetIdThere,
+    /// On a server, a link has the name: it is never changed.
+    IsLink,
     /// A copied folder that holds another number of files or bytes, or was
     /// never counted.
     MaybeChanged,
@@ -231,8 +238,8 @@ impl Cannot {
                 "The run of a deploy recipe cannot be undone",
             ),
             Cannot::Server => t(
-                "서버에서 한 작업은 되돌릴 수 없음",
-                "What was done on a server cannot be undone",
+                "서버에서 한 이 작업은 되돌릴 수 없음",
+                "This cannot be undone on a server",
             ),
             Cannot::AlreadyUndone => t("이미 되돌린 작업", "Already undone"),
             Cannot::Nothing => t("되돌릴 것이 없음", "Nothing to undo"),
@@ -285,6 +292,11 @@ impl Why {
                 "그 뒤에 바뀌어 setuid·setgid는 되돌리지 않음",
                 "changed since: setuid/setgid bits are not given back",
             ),
+            Why::SetIdThere => t(
+                "서버에서는 setuid·setgid를 되돌리지 않음",
+                "setuid/setgid bits are not given back on a server",
+            ),
+            Why::IsLink => t("링크는 바꾸지 않음", "a link is never changed"),
             Why::MaybeChanged => t(
                 "그 뒤에 바뀌었을 수 있음",
                 "may have changed after the operation",
@@ -467,6 +479,10 @@ pub struct Ran {
     pub cancelled: usize,
     /// The rename that gives a name left half way its old one.
     pub retry: Option<UndoOp>,
+    /// The server that it ran on (`None`: here).
+    pub host: Option<String>,
+    /// Items of which it is not known whether they are back.
+    pub unknown: usize,
 }
 
 impl Ran {
@@ -839,6 +855,19 @@ fn undo_names(
     }
 }
 
+/// The server of a record that can be undone there: a rename, a new folder
+/// or file, or a change of permissions or of the owner, all on one server.
+pub fn server_host(entry: &Entry) -> Option<&str> {
+    let place = match (entry.op, &entry.src, &entry.dst) {
+        (Op::Rename | Op::Chmod | Op::Chown, Some(src), None) => src,
+        (Op::Mkdir | Op::NewFile, None, Some(dst)) => dst,
+        _ => return None,
+    };
+    (place.kind != "local")
+        .then_some(place.host.as_deref())
+        .flatten()
+}
+
 pub fn cannot(entry: &Entry) -> Option<Cannot> {
     let remote = |p: &Option<Place>| p.as_ref().is_some_and(|p| p.kind != "local");
     match entry.op {
@@ -847,7 +876,12 @@ pub fn cannot(entry: &Entry) -> Option<Cannot> {
         Op::Delete => Some(Cannot::Permanent),
         // (a recipe that copies has records of its own for what it copied)
         Op::Recipe => Some(Cannot::Recipe),
-        op if op != Op::Copy && (remote(&entry.src) || remote(&entry.dst)) => Some(Cannot::Server),
+        op if op != Op::Copy
+            && (remote(&entry.src) || remote(&entry.dst))
+            && server_host(entry).is_none() =>
+        {
+            Some(Cannot::Server)
+        }
         Op::Purge => Some(Cannot::Permanent),
         _ if entry.back() == Back::Yes => Some(Cannot::AlreadyUndone),
         _ if !entry.wrote() => Some(Cannot::Nothing),
@@ -955,8 +989,9 @@ fn check_there(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), W
 }
 
 /// Is it still the item that was changed, with the value the change left?
-/// Its content may be another by now.
-fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Why> {
+/// Its content may be another by now. `server`: it is on a server, where
+/// times are too coarse to tell, and a link is never changed.
+fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk, server: bool) -> Result<(), Why> {
     let (Some(dev), Some(ino)) = (item.dev, item.ino) else {
         return Err(Why::NoIdentity);
     };
@@ -971,6 +1006,9 @@ fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Wh
         let (Some(was), Some(left)) = (item.owner_was, item.owner_now) else {
             return Err(Why::Partial);
         };
+        if server && found.link {
+            return Err(Why::IsLink);
+        }
         if found.owner != left {
             return Err(Why::Changed);
         }
@@ -981,12 +1019,19 @@ fn check_perm(op: Op, item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Wh
         let (Some(_), Some(left)) = (item.mode_was, item.mode_now) else {
             return Err(Why::Partial);
         };
+        if server && found.link {
+            return Err(Why::IsLink);
+        }
         if found.link || found.mode != left {
             return Err(Why::Changed);
         }
         // (they run a file as another: only on what has not been touched)
+        let set_id = item.mode_was.is_some_and(|was| was & 0o6000 != 0);
+        if set_id && server {
+            return Err(Why::SetIdThere);
+        }
         let untouched = (found.mtime, found.ctime) == (item.mtime, item.ctime);
-        if item.mode_was.is_some_and(|was| was & 0o6000 != 0) && !untouched {
+        if set_id && !untouched {
             return Err(Why::SetId);
         }
     }
@@ -1043,11 +1088,14 @@ fn check_copy(
 }
 
 /// What undoing a change of permissions or of the owner does to `item`, which
-/// still has what the change left. Blocking (the names of users).
-fn value_back(op: Op, item: &Item) -> Option<String> {
+/// still has what the change left. Blocking (the names of users, here only:
+/// those of a server are numbers).
+fn value_back(op: Op, item: &Item, server: bool) -> Option<String> {
     if op == Op::Chown {
-        let shown =
-            |(user, group): (u32, u32)| format!("{}:{group}", crate::panel::owner_for(user));
+        let shown = |(user, group): (u32, u32)| match server {
+            true => format!("{user}:{group}"),
+            false => format!("{}:{group}", crate::panel::owner_for(user)),
+        };
         return Some(format!(
             "{} → {}",
             shown(item.owner_now?),
@@ -1144,13 +1192,20 @@ impl Disk for Kept<'_> {
 }
 
 /// Did one of the records made after take `now` (or a folder above it) away?
-fn moved_later(later: &[Entry], now: &Path) -> bool {
+/// `host`: the server `now` is on.
+fn moved_later(later: &[Entry], host: Option<&str>, now: &Path) -> bool {
     use Op::*;
     !now.as_os_str().is_empty()
         && later
             .iter()
             .filter(|e| matches!(e.op, Move | Rename | BatchRename | Trash | Delete))
-            .filter(|e| e.src.as_ref().is_some_and(|p| p.kind == "local"))
+            .filter(|e| {
+                let there = |p: &Place| match host {
+                    None => p.kind == "local",
+                    Some(_) => p.host.as_deref() == host,
+                };
+                e.src.as_ref().is_some_and(there)
+            })
             .any(|e| {
                 e.items
                     .iter()
@@ -1190,6 +1245,8 @@ pub fn plan(
 ) -> Plan {
     let never = || false;
     let disk = &Kept::new(disk, Counts::default(), &never);
+    let host = server_host(entry);
+    let server = host.is_some();
     let mut rows = Vec::new();
     for (index, item) in entry.items.iter().enumerate().filter(|(_, i)| i.did()) {
         let was = entry.original(item);
@@ -1205,7 +1262,7 @@ pub fn plan(
             Back::No if entry.op == Op::Trash => check_trashed(item, &was, disk, bin),
             Back::No if item.recursive => Err(Why::Recursive),
             Back::No if matches!(entry.op, Op::Chmod | Op::Chown) => {
-                check_perm(entry.op, item, &now, disk)
+                check_perm(entry.op, item, &now, disk, server)
             }
             Back::No => check_there(entry.op, item, &now, disk),
         };
@@ -1218,7 +1275,7 @@ pub fn plan(
             }),
             // (reached through a link, it may be another's)
             Op::Restore => check_restored(item, &now, disk).map(|()| Vec::new()),
-            Op::Chmod | Op::Chown => parents(&now, disk).map(|_| Vec::new()),
+            Op::Chmod | Op::Chown if !server => parents(&now, disk).map(|_| Vec::new()),
             _ => Ok(Vec::new()),
         });
         let (skip, make) = match checked {
@@ -1229,9 +1286,9 @@ pub fn plan(
         rows.push(Row {
             index,
             source_gone,
-            value: perm.then(|| value_back(entry.op, item)).flatten(),
+            value: perm.then(|| value_back(entry.op, item, server)).flatten(),
             name: item.name.shown(),
-            later: moved_later(later, &now),
+            later: moved_later(later, host, &now),
             size: item.size.or(item.bytes),
             now,
             was,

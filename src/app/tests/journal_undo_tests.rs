@@ -1372,3 +1372,7 @@ fn journal_undo_one_preview_at_a_time() {
     assert!(!e.app.busy());
     assert!(e.app.dialog.is_some());
 }
+
+#[cfg(unix)]
+#[path = "journal_undo_server_tests.rs"]
+mod server;

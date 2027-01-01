@@ -764,9 +764,42 @@ fn journal_undo_below_a_folder_the_old_values_are_not_known() {
 
 #[test]
 fn journal_undo_a_server_change_and_a_purge_cannot() {
+    // (HDIR-585: one server only, and only what can be looked at there)
+    for (op, server) in [
+        (Op::Rename, true),
+        (Op::Mkdir, true),
+        (Op::NewFile, true),
+        (Op::Chmod, true),
+        (Op::Chown, true),
+        (Op::Copy, false),
+        (Op::Move, false),
+        (Op::BatchRename, false),
+        (Op::Trash, false),
+        (Op::Restore, false),
+    ] {
+        let mut e = changed_mode(&file(1, 1));
+        e.op = op;
+        let there = Some(Place::new(Some("서버"), &p("srv")));
+        match op {
+            Op::Mkdir | Op::NewFile => (e.src, e.dst) = (None, there),
+            Op::Copy => e.dst = there,
+            _ => e.src = there,
+        }
+        let want = (!server).then_some(Cannot::Server);
+        assert_eq!(cannot(&e), want, "{op:?}");
+        assert_eq!(server_host(&e), server.then_some("서버"), "{op:?}");
+        // two places, never
+        if server {
+            e.src = Some(Place::new(Some("서버"), &p("srv")));
+            e.dst = Some(Place::new(Some("서버"), &p("srv")));
+            assert_eq!(cannot(&e), Some(Cannot::Server), "{op:?}");
+        }
+    }
+    // without an identity, as any record without one
     let mut e = changed_mode(&file(1, 1));
     e.src = Some(Place::new(Some("서버"), &p("srv")));
-    assert_eq!(cannot(&e), Some(Cannot::Server));
+    (e.items[0].dev, e.items[0].ino) = (None, None);
+    assert_eq!(state(&e, true), State::Cannot);
     let purged = record(Op::Purge, vec![Item::new("a", None)]);
     assert_eq!(cannot(&purged), Some(Cannot::Permanent));
     assert_eq!(state(&purged, true), State::Cannot);

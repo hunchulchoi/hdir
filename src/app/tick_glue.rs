@@ -381,7 +381,7 @@ impl App {
                 Some(BgResult::Mkdir(res)),
             ) => match res {
                 Ok(path) => {
-                    let id = self.journal_made(crate::journal::Op::Mkdir, None, &path);
+                    let id = self.journal_made(crate::journal::Op::Mkdir, None, &path, None);
                     self.undo.push_with_id(UndoOp::Mkdir { path }, id);
                     self.after_fs_op(
                         panel,
@@ -414,7 +414,7 @@ impl App {
                     self.panels[1 - panel].list_moved(&moved);
                     self.follow_favorites(moved.to_vec());
                     let [(from, to)] = moved;
-                    let id = self.journal_renamed(None, &from, &to);
+                    let id = self.journal_renamed(None, &from, &to, None);
                     self.undo
                         .push_with_id(UndoOp::Rename { from, to, marks }, id);
                     self.after_fs_op(
@@ -540,9 +540,10 @@ impl App {
                 },
                 Some(BgResult::RemoteMkdir(res)),
             ) => match res {
-                Ok(path) => {
+                Ok((path, seen)) => {
                     let host = Some(session.name.as_str());
-                    let id = self.journal_made(crate::journal::Op::Mkdir, host, &path);
+                    let op = crate::journal::Op::Mkdir;
+                    let id = self.journal_made(op, host, &path, seen.as_ref());
                     self.undo
                         .push_with_id(UndoOp::RemoteMkdir { session, path }, id);
                     self.after_fs_op(
@@ -571,9 +572,10 @@ impl App {
                 },
                 Some(BgResult::NewFile(res)),
             ) => match res {
-                Ok(path) => {
+                Ok((path, seen)) => {
                     let host = session.as_ref().map(|s| s.name.as_str());
-                    let id = self.journal_made(crate::journal::Op::NewFile, host, &path);
+                    let op = crate::journal::Op::NewFile;
+                    let id = self.journal_made(op, host, &path, seen.as_ref());
                     let op = match session {
                         Some(session) => UndoOp::RemoteNewFile { session, path },
                         None => UndoOp::NewFile { path },
@@ -605,9 +607,10 @@ impl App {
                 },
                 Some(BgResult::RemoteRename(res)),
             ) => match res {
-                Ok(to) => {
+                Ok((to, seen)) => {
                     let parent = from.parent().map(PathBuf::from).unwrap_or_default();
-                    let id = self.journal_renamed(Some(&session.name), &from, &to);
+                    let host = Some(session.name.as_str());
+                    let id = self.journal_renamed(host, &from, &to, seen.as_ref());
                     self.undo
                         .push_with_id(UndoOp::RemoteRename { session, from, to }, id);
                     self.after_fs_op(

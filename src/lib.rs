@@ -207,6 +207,7 @@ pub mod record_file;
 pub mod record_reads;
 pub mod recycle;
 pub mod remote;
+pub mod remote_look;
 pub mod remote_ops;
 pub mod rename;
 pub mod rename_view;

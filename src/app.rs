@@ -1745,6 +1745,20 @@ impl BgKind {
 
 type TrashListing = Result<Vec<TrashEntry>, String>;
 
+/// The path an operation made, and on a server what is there.
+type Made = Result<(PathBuf, Option<crate::journal_undo::Found>), String>;
+
+/// `made` on the server `s`, with what is there when a record is to have it
+/// (`journaled`). A failed look leaves the operation as it was. Blocking.
+fn seen_there(s: &RemoteSession, journaled: bool, made: Result<PathBuf, String>) -> Made {
+    made.map(|path| {
+        let seen = journaled
+            .then(|| crate::remote_look::one(s, &path))
+            .flatten();
+        (path, seen)
+    })
+}
+
 enum BgResult {
     Trash(TrackedDelete),
     TrashList(TrashListing),
@@ -1772,9 +1786,9 @@ enum BgResult {
     /// Its new path, and what it was then.
     Rename(std::io::Result<(PathBuf, crate::mark::Marks)>),
     MultiRename(Result<crate::mark::Marks, crate::rename::BatchError>),
-    RemoteMkdir(Result<PathBuf, String>),
-    NewFile(Result<PathBuf, String>),
-    RemoteRename(Result<PathBuf, String>),
+    RemoteMkdir(Made),
+    NewFile(Made),
+    RemoteRename(Made),
     RemoteDelete(Result<(), String>),
     RemoteFetch(Result<EditCopy, String>),
     /// Whether the server says the file may not be edited by this person.

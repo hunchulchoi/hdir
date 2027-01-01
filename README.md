@@ -1590,7 +1590,7 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | `c` | 모든 기록 지우기 (빨간 확인 창, 기본은 취소). 파일은 건드리지 않습니다 |
 | `r` / `f` / Esc | 다시 읽기 / 전체 화면 전환 / 필터 지우기, 내용에서 나가기, 닫기 |
 
-- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7), 권한 변경(chmod, 실행 권한 켜고 끄기)과 소유자 변경(chown), 휴지통 보기의 복원·영구 삭제·비우기. 권한·소유자 변경은 이 컴퓨터의 것은 항목마다 전 값과 후 값을 적고(바뀌지 않은 항목은 적지 않음), `-R`로 바꾼 폴더는 그 폴더의 값만 적으며, 서버의 것은 값 없이 적습니다. 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 된 것과 안 된 것을 골고루 1000개까지 이름으로 적고 나머지는 개수만 셉니다.
+- **적는 것**: 복사·이동(이 컴퓨터끼리, 서버를 오가는 것), 휴지통으로 삭제, 영구 삭제(Shift+F8, `sudo`로 지운 것, 서버의 삭제), 이름 변경과 일괄 이름 변경, 새 폴더(F7)·새 파일(Shift+F7), 권한 변경(chmod, 실행 권한 켜고 끄기)과 소유자 변경(chown), 휴지통 보기의 복원·영구 삭제·비우기. 권한·소유자 변경은 이 컴퓨터의 것은 항목마다 전 값과 후 값을 적고(바뀌지 않은 항목은 적지 않음), `-R`로 바꾼 폴더는 그 폴더의 값만 적습니다. `sh`가 있는 서버에서 바꾼 것도 같게 적고(바꾸기 앞뒤로 한 번씩 더 살펴봅니다), SFTP만 되는 서버와 살펴보지 못한 것은 값 없이 적습니다. 서버의 이름 변경·새 폴더·새 파일은 한 직후에 식별값을 읽어 둡니다(저널을 꺼 두면 읽지 않음). 한 작업이 한 줄이고, 고른 최상위 항목만 적습니다(폴더 안의 파일은 늘어놓지 않음). 항목마다 결과(실패 이유는 비밀번호 꼴을 가려서), 뒷날 되돌리기 위한 값(크기, 수정 시각, 파일 식별값, 휴지통 항목 ID, 새 이름), 원래 있던 폴더에 합쳐졌는지·파일을 덮어썼는지, 서버 이름과 양쪽 폴더, hdir 버전이 들어갑니다. 1000개를 넘으면 된 것과 안 된 것을 골고루 1000개까지 이름으로 적고 나머지는 개수만 셉니다.
 - **배포 레시피**: 실행 한 번이 한 건입니다. 레시피 이름, 서버, 단계마다 종류(`2단계 서비스`)와 결과를 적고, 명령과 출력, 물어서 받은 값은 적지 않습니다. 실패한 단계의 이유는 [실패 기록](#실패-기록)과 같아서, 파일이나 서비스, 컨테이너의 이름에 넣은 값은 이유에 보일 수 있습니다. 명령, 폴더 맞추기, 서비스, 컨테이너 단계에는 `되돌릴 수 없음`이 붙고, 레시피 실행 한 건은 통째로 `u`로 되돌릴 수 없습니다(올린 파일의 복사 기록도 같습니다). 도중에 실패한 명령, 폴더 맞추기, 서비스, 컨테이너 단계는 어디까지 했는지 알 수 없어 `일부`로 적습니다. 올린 파일은 복사로 따로 한 건이 남습니다.
 - **적지 않는 것**: 읽기(보기, 둘러보기, 검색), 셸과 바깥 프로그램(편집기 등)이 한 일(hdir은 그것들이 무엇을 했는지 모릅니다), 플러그인, 압축 만들기·풀기, 심볼릭 링크 만들기, `.env` 창의 권한 줄이기(`P`). 되돌리기(Ctrl+Z, 저널의 `u`)는 새 기록이 아니라 그 기록에 "되돌렸다"는 줄을 덧붙입니다. 아무것도 되지 않은 작업은 [실패 기록](#실패-기록)에만 남고, 일부만 되면(한 항목이 반만 된 것도 포함) 저널에 `일부`로 남습니다.
 - **서버의 삭제**: SFTP로 지울 때는 항목마다 지워졌는지 알 수 있어, 취소했거나 실패해도 지워진 것을 적습니다. 지우는 중에 hdir을 끝내면 그때까지 안 것을 적고 작업 중이던 항목은 `일부`로 적습니다. `sh`가 있는 서버(`rm -rf`)에서 취소했거나 실패하면 무엇이 지워졌는지 알 수 없어 이유와 함께 `일부`로 적습니다(이름이 아주 많아 명령을 여러 번에 나눴으면 그 명령의 항목만). 시작하기 전에 거부된 것은 적지 않습니다.
@@ -1602,7 +1602,7 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 
 #### 저널에서 되돌리기
 
-저널 창에서 `u`를 누르면 커서의 작업 전체를 되돌립니다. 이 컴퓨터에서 한 작업과 서버에서 이 컴퓨터로 받은 복사만 됩니다. 규칙은 Ctrl+Z와 같습니다: 덮어쓰지 않고, 확실하지 않으면 그대로 두고 알립니다. 며칠 지난 작업일 수 있으므로 항목마다 다시 확인합니다.
+저널 창에서 `u`를 누르면 커서의 작업 전체를 되돌립니다. 이 컴퓨터에서 한 작업, 서버에서 이 컴퓨터로 받은 복사, 그리고 서버에서 한 [이름 변경·새 폴더·새 파일·권한과 소유자 변경](#저널에서-되돌리기-서버)이 됩니다. 규칙은 Ctrl+Z와 같습니다: 덮어쓰지 않고, 확실하지 않으면 그대로 두고 알립니다. 며칠 지난 작업일 수 있으므로 항목마다 다시 확인합니다.
 
 | 작업 | 되돌리면 | 건너뛰는 경우 |
 |---|---|---|
@@ -1613,7 +1613,10 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 | 복사(이 컴퓨터끼리, 서버에서 받은 것) | 복사본을 휴지통으로 (빨간 확인 창). 영구 삭제는 하지 않습니다 | 덮어썼는지 알 수 없는 예전의 서버에서 받은 기록(`덮어썼는지 알 수 없는 예전 기록`), 덮어쓴 파일(`덮어쓴 파일은 되돌릴 수 없음`: 옛 파일은 돌아오지 않음), 있던 폴더에 합쳐진 폴더, 지금 것이 다름(파일 식별값·크기·수정 시각), 복사본의 위 폴더가 링크(junction)로 바뀜, 폴더 안의 파일 수나 크기 합이 복사 때와 다르거나 세어 두지 않음(`그 뒤에 바뀌었을 수 있음`), 휴지통이 없는 곳(`휴지통이 없는 곳`: 그대로 둠) |
 | 권한·소유자 변경 | 전 값으로 | 지금 값이 바꾼 값이 아님, 다른 것, 위 폴더가 링크, setuid·setgid를 돌려놓아야 하는데 그 뒤에 수정·상태 변경 시각이 달라짐(`그 뒤에 바뀌어 setuid·setgid는 되돌리지 않음`), `-R`로 바꾼 폴더(`하위 항목의 이전 값을 모름`), 다른 사용자에게서 받아 올 권한이 없음(소유자) |
 | 휴지통에서 복원 | 다시 휴지통으로 (빨간 확인 창) | 지금 것이 다름(파일 식별값·크기·수정 시각), 위 폴더가 링크, 폴더 안의 파일 수나 크기 합이 복원 때와 다르거나 세어 두지 않음(`그 뒤에 바뀌었을 수 있음`), 휴지통이 없는 곳 |
-| 영구 삭제, 휴지통의 영구 삭제·비우기, 서버의 작업(올린 복사, 서버의 권한 변경 포함), 배포 레시피 실행 | 되돌릴 수 없음 | |
+| 서버의 이름 변경 | 옛 이름으로 | 그 자리에 없음, 다른 것, 옛 이름을 다른 것이 씀, 읽거나 들어갈 수 없음 |
+| 서버의 새 폴더, 새 파일 | 서버에서 지움 (빨간 확인 창, 휴지통 없음). 빈 폴더는 `rmdir`, 파일은 빈 일반 파일일 때만 | 비어 있지 않음, 다른 것 |
+| 서버의 권한·소유자 변경 | 전 값으로 | 지금 값이 바꾼 값이 아님, 다른 것, 링크, setuid·setgid를 돌려놓아야 함(서버에서는 언제나), `-R`, SFTP 서버 |
+| 영구 삭제, 휴지통의 영구 삭제·비우기, 서버의 그 밖의 작업(올린 복사, 서버의 삭제·이동), 배포 레시피 실행 | 되돌릴 수 없음 | |
 
 - **복사한 폴더**: 파일 수와 크기 합은 이 컴퓨터끼리의 복사에서 폴더 하나만 골랐을 때에만 적어 둡니다. 여러 개를 함께 복사했거나 서버에서 받은 폴더는 세어 두지 않아 건너뜁니다(받은 파일은 되돌립니다). 안의 파일이 크기가 같은 채 바뀐 것은 알 수 없으며, 그래도 휴지통으로 갈 뿐 지워지지 않습니다. 휴지통에서 복원한 폴더는 복원한 직후에 세며, 3초 안에 다 세지 못하면 세어 두지 않습니다.
 - **휴지통이 없는 곳**(Windows 네트워크 드라이브 등)은 실제로 보내 봐야 알 수 있어, 미리보기에는 되돌릴 수 있는 것으로 나오고 실행에서 `휴지통이 없는 곳`으로 건너뜁니다.
@@ -1623,6 +1626,14 @@ hdir에서 한 파일 작업(복사·이동·삭제·이름 바꾸기·새 폴�
 - **일부만 처리된 항목**은 어디까지 됐는지 알 수 없어 건너뜁니다. 1000개를 넘어 이름을 적지 않은 항목도 건너뜁니다. 폴더는 안의 항목이 늘거나 줄면 수정 시각이 바뀌므로 `그 뒤에 바뀜`으로 둡니다.
 - **Ctrl+Z와 함께**: 저널에서 다 되돌린 작업은 Ctrl+Z 목록에서도 빠집니다. 일부만 되돌렸으면 남은 것은 Ctrl+Z에 그대로 있습니다. Ctrl+Z로 되돌린 작업은 저널에 `되돌림 완료`나 `일부 되돌림`으로 보입니다. 두 번 되돌리지 않도록 둘이 같은 기록 ID를 쓰며, 되돌리는 도중에 hdir이 강제 종료되면 항목마다의 확인만이 이를 막습니다. 저널에서 되돌리다가 이름이 반만 바뀐 채 남으면 `u`를 다시 눌러 원래 이름을 줄 수 있습니다.
 - **기록**: 원래 줄은 바꾸지 않고 `{"op":"undo","undoes":"<id>",…}` 줄을 덧붙입니다.
+
+##### 저널에서 되돌리기: 서버
+
+- **접속**: 왼쪽이나 오른쪽 패널이 그 서버(기록의 서버 이름)에 접속해 있어야 합니다. hdir이 되돌리려고 새로 접속하지는 않으며, 없으면 `web1에 접속한 패널이 있어야 되돌릴 수 있음`처럼 알립니다. SFTP만 되는 서버(Windows 서버 포함)는 되돌릴 수 없습니다. 식별값 없이 적은 예전 기록도 같습니다.
+- **확인**: 미리보기에서 한 번에 살펴보고, 실행은 항목마다 한 번의 명령 안에서 확인하고 바로 바꿉니다(파일 식별값, 권한·소유자는 지금 값까지). 항목이 링크면 권한·소유자를 바꾸지 않고 따라가지도 않습니다. 위 폴더가 링크(`current` 같은 것)인 것은 괜찮으며, 링크가 다른 곳을 가리키게 되어 거기 있는 것이 다르면 그대로 둡니다. 읽을 수 없는 것은 `없음`이 아니라 오류로 알립니다.
+- **지우기**: 새로 만든 빈 폴더와 빈 파일만 지웁니다. 서버에는 휴지통이 없어 그대로 없어집니다. 그 밖의 것은 지우지 않습니다.
+- **한계**: 서버의 시각은 초 단위라 같은 초 안에 크기가 같게 바뀐 것은 알 수 없고, setuid·setgid는 돌려놓지 않습니다. 명령 안에서 확인과 변경 사이에 다른 프로그램이 바꾼 것은 알 수 없습니다. 실행 중에 연결이 끊기면 하던 항목은 `되돌렸는지 알 수 없음`으로 알리고 나머지는 하지 않으며, 확인된 것만 되돌렸다고 적습니다.
+- **Ctrl+Z**: 서버의 이름 변경·새 폴더·새 파일을 Ctrl+Z로 되돌려도 저널에 적히고, 저널에서 되돌리면 Ctrl+Z 목록에서 빠집니다.
 
 ### Journal
 
@@ -1642,7 +1653,7 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | `c` | Clear all records (red question). No file is touched |
 | `r` / `f` / Esc | Read again / full screen / clear the filter, leave the record, close |
 
-- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file, permission changes (chmod, the execute toggle) and owner changes (chown), and restoring, deleting and emptying in the trash view. A permission or owner change on this computer keeps each item's value before and after (an item that did not change is left out), a folder changed with `-R` keeps its own values only, and one on a server is recorded without values. One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items, a thousand are named, some of those that were done and some of those that were not, and the rest are counted.
+- **Recorded**: copy and move (on this computer and to, from or between servers), delete to the trash, permanent delete (Shift+F8, with `sudo`, on a server), rename and batch rename, new folder and new file, permission changes (chmod, the execute toggle) and owner changes (chown), and restoring, deleting and emptying in the trash view. A permission or owner change on this computer keeps each item's value before and after (an item that did not change is left out), a folder changed with `-R` keeps its own values only. A change on a server with `sh` is recorded the same way (with one more look before and after it); one on an SFTP-only server, or one that could not be looked at, is recorded without values. A rename, new folder or new file on a server has its identity read right after it (not while the journal is off). One operation is one line, with the top-level items you chose only, each with its result (the reason of a failure has credentials masked) and what a later undo needs (size, modified time, file identity, trash entry id, new name), whether a folder was merged into one that was there or a file replaced, the server's name and both folders, and the hdir version. Past 1000 items, a thousand are named, some of those that were done and some of those that were not, and the rest are counted.
 - **Deploy recipes**: one run is one record: the name of the recipe, the server, and of each step its kind (`step 2, service`) and how it ended. Commands, their output and the values you were asked for are not in it. Why a step failed is told as in the [failure log](#failure-log): a value that is part of the name of a file, a service or a container may show there. Commands, services and containers are marked `cannot undo`, and `u` undoes nothing of a recipe run as a whole (nor of the copy records of what it sent). One that failed midway is `partly`: how far it came is not known. The files that were sent have a copy record of their own.
 - **Not recorded**: reading; the shell and outside programs (hdir does not know what they did); plugins; making and extracting archives; making symbolic links; tightening permissions in the `.env` window (`P`). An undo (Ctrl+Z, or `u` here) is not a record of its own: it adds a line that says the record was undone. An operation where nothing was done is in the failure log only; one that was partly done (an item done by half, too) is here, marked `partly`.
 - **Deletes on a server**: over SFTP what became of each item is known, so what is gone is recorded also after a cancel or a failure. If hdir quits while it runs, what is known by then is recorded and the item being worked on is `partly`. On a server with `sh` (`rm -rf`) what went is not known after a cancel or a failure: its items are recorded as `partly` with the reason (of very many names, sent in several commands, those of the command that failed). One that was refused before it began is not recorded.
@@ -1654,7 +1665,7 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 
 #### Undo from the journal
 
-`u` in the journal window undoes the whole operation under the cursor, for what was done on this computer and for copies downloaded to it. The rules are those of Ctrl+Z: nothing is overwritten, and what cannot be told for sure is left alone and said. The operation may be days old, so every item is checked again.
+`u` in the journal window undoes the whole operation under the cursor, for what was done on this computer, for copies downloaded to it, and for [renames, new folders and files and permission or owner changes on a server](#undo-from-the-journal-servers). The rules are those of Ctrl+Z: nothing is overwritten, and what cannot be told for sure is left alone and said. The operation may be days old, so every item is checked again.
 
 | Operation | Undone by | Skipped when |
 |---|---|---|
@@ -1665,7 +1676,10 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 | Copy (on this computer, or downloaded from a server) | the copies go to the trash (red question); nothing is ever deleted for good | a download recorded by an older version that may not have noted a replaced file (`an older record: it may have replaced a file`), it replaced a file (the old one would not come back), a folder merged into one that was there, what is there is not what was recorded (file identity, size, modified time), a folder above the copy is a link or junction now, a folder holds another number of files or bytes than were copied or was never counted (`may have changed after the operation`), the place has no trash (`no trash there`: it stays) |
 | Permission or owner change | the old value back | the value is not the one that was set, it is something else, a folder above is a link, a folder changed with `-R` (`the previous values below are not known`), setuid or setgid would be set again on something modified or changed since (`changed since: setuid/setgid bits are not given back`), no right to take it back from another user (owner) |
 | Restore from the trash view | to the trash again (red question) | what is there is not what was restored (file identity, size, modified time), a folder above is a link, a folder holds another number of files or bytes than were restored or was never counted (`may have changed after the operation`), the place has no trash |
-| Permanent delete, deleting or emptying in the trash view, anything on a server (an upload, a permission change there), a deploy recipe run | cannot be undone | |
+| Rename on a server | the old name back | it is not there, it is something else, the old name is taken, it cannot be read or entered |
+| New folder, new file on a server | removed there (red question, no trash): `rmdir` for the folder, the file only while it is an empty regular file | not empty, something else |
+| Permission or owner change on a server | the old value back | the value is not the one that was set, it is something else, a link, setuid or setgid would be set again (always, on a server), `-R`, an SFTP server |
+| Permanent delete, deleting or emptying in the trash view, anything else on a server (an upload, a delete or move there), a deploy recipe run | cannot be undone | |
 
 - **Copied folders**: the number of files and their size are kept only for a copy on this computer of one folder chosen alone. Folders copied with other items, and downloaded folders, were never counted and are skipped (downloaded files are undone). A file inside that was changed and kept its size is not noticed; it goes to the trash all the same, not for good. Folders restored from the trash are counted right after they were restored; what cannot be counted within 3 seconds stays uncounted.
 - **A place without a trash** (a Windows network drive, for one) is only known by trying: the preview shows the item as one that can be undone, and the run skips it as `no trash there`.
@@ -1675,6 +1689,14 @@ hdir keeps a record of what you do: each file operation done in hdir adds one li
 - **Partly done items** are skipped, as how far they went cannot be told, and so are items past 1000, which were not named. A folder's modified time changes when something is added to or removed from it, so such a folder is left as `changed after the operation`.
 - **With Ctrl+Z**: an operation undone here in full leaves the Ctrl+Z list too; of one undone in part, what is left stays for Ctrl+Z. One undone with Ctrl+Z shows as `undone` or `partly undone`. The two share the id of the record so that nothing is undone twice; if hdir is killed while an undo runs, only the check of each item guards that. A name that an undo from the journal left half way can be given its old name with `u` again.
 - **Record**: the original line is not changed; a line `{"op":"undo","undoes":"<id>",…}` is added.
+
+##### Undo from the journal: servers
+
+- **Connection**: the left or the right panel has to be connected to that server (the server name of the record). hdir opens no connection for an undo; without one it says, for one, `Undoing needs a panel connected to web1`. A server with SFTP only (Windows servers among them) cannot undo, and neither can an older record without an identity.
+- **Checks**: the preview looks at everything at once; the run checks each item and changes it in one command (file identity, and for permissions and owners the value it has). The permissions and owner of a link are never changed, and it is not followed. A folder above may be a link (`current`, for one); when it leads somewhere else by now and something else is there, that is left alone. What cannot be read is an error, never `not there`.
+- **Removing**: only an empty folder and an empty file that were made. A server has no trash: they are gone. Nothing else is removed.
+- **Limits**: times on a server are whole seconds, so a change of the same size within the same second is not noticed, and setuid and setgid are not given back. What another program changes between the check and the change inside the command is not noticed. When the connection is lost during a run, the item in progress is told as `whether it was undone is not known`, the rest are not done, and only what is known to be back is recorded as undone.
+- **Ctrl+Z**: a rename, new folder or new file on a server that Ctrl+Z undoes is noted in the journal, and one undone in the journal leaves the Ctrl+Z list.
 
 ### `.env` 값 가리기
 
