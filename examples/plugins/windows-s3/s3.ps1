@@ -66,6 +66,19 @@ function Invoke-Aws([string[]]$words) {
     if ($run.ExitCode -ne 0) { exit $run.ExitCode }
 }
 
+# For the journal of hdir, which names a file for it from 0.1.74 on. What was
+# made here can be undone there, by way of the trash. (A name from a bucket may
+# hold a line break, and would be a line of its own.)
+function Add-Told([string]$kind, [string]$text) {
+    if (-not $env:HDIR_JOURNAL) { return }
+    $line = $text.Split([char[]]"`r`n")[0]
+    if ($line.Length -ne $text.Length) {
+        if ($kind -cne 'did') { return }
+        $line += [char]0x2026
+    }
+    try { [IO.File]::AppendAllText($env:HDIR_JOURNAL, "$kind`t$line`n") } catch { }
+}
+
 # (`EndsWith` alone and `-ceq` go by the rules of a language, which pass over
 # some characters.)
 function Test-Ending([string]$text, [string]$end) {
@@ -387,7 +400,13 @@ function Save-Row([string]$id, [string]$dir) {
         }
         $words += '--recursive'
     }
-    Invoke-Aws $words
+    try {
+        Invoke-Aws $words
+    } finally {
+        # (a folder that came only in part is there, too; a look that fails
+        # must not change how this ends)
+        try { if (Test-There $to) { Add-Told 'made' $to } } catch { }
+    }
 }
 
 # Is there a name that begins with <prefix>, and is it <key>? (Of all that begin
@@ -425,10 +444,12 @@ function Send-Files([string[]]$files) {
     foreach ($file in $files) {
         $to = "s3://$Bucket/$Prefix$([IO.Path]::GetFileName($file))"
         if ([IO.Directory]::Exists($file)) {
-            Invoke-Aws @('s3', 'cp', '--recursive', '--no-follow-symlinks', '--only-show-errors', $file, "$to/")
+            $to += '/'
+            Invoke-Aws @('s3', 'cp', '--recursive', '--no-follow-symlinks', '--only-show-errors', $file, $to)
         } else {
             Invoke-Aws @('s3', 'cp', '--only-show-errors', $file, $to)
         }
+        Add-Told 'did' ((Word '\uc62c\ub9bc: ' 'uploaded: ') + $to)
     }
 }
 
@@ -471,6 +492,10 @@ switch ($Verb) {
     'info' { Invoke-Aws @('s3api', 'head-object', "--bucket=$Bucket", "--key=$(Get-Key $Rest[0])", '--output', 'json') }
     'get' { Save-Row $Rest[0] $Rest[1] }
     'put' { Send-Files $Rest }
-    'delete' { $null = Read-Json @('s3api', 'delete-object', "--bucket=$Bucket", "--key=$(Get-Key $Rest[0])") }
+    'delete' {
+        $key = Get-Key $Rest[0]
+        $null = Read-Json @('s3api', 'delete-object', "--bucket=$Bucket", "--key=$key")
+        Add-Told 'did' ((Word '\uc0ad\uc81c\ud568: ' 'deleted: ') + "s3://$Bucket/$key")
+    }
     default { Fail 'unknown verb' 'unknown verb' }
 }

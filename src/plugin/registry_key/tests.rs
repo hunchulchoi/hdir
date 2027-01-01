@@ -44,7 +44,7 @@ fn a_key_id_that_is_not_in_the_list_is_refused() {
 
 #[test]
 fn the_real_signature_is_accepted_and_gives_its_serial() {
-    assert_eq!(verify(INDEX, SIG), Ok(2026122901));
+    assert_eq!(verify(INDEX, SIG), Ok(2027010101));
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn a_changed_byte_of_the_index_is_refused() {
 
 #[test]
 fn a_changed_serial_in_the_signed_comment_is_refused() {
-    let other = SIG.replace("serial=2026122901", "serial=2026122902");
+    let other = SIG.replace("serial=2027010101", "serial=2027010102");
     assert_ne!(other, SIG);
     assert!(verify(INDEX, &other).is_err());
 }
@@ -107,7 +107,7 @@ fn what_is_no_signature_or_another_key_is_refused() {
     assert!(verify_with(&[&other], INDEX, SIG).is_err());
     // any of several is enough, whatever the others are
     let keys = [other.as_str(), "junk", KEYS[0]];
-    assert_eq!(verify_with(&keys, INDEX, SIG), Ok(2026122901));
+    assert_eq!(verify_with(&keys, INDEX, SIG), Ok(2027010101));
     assert!(verify_with(&[], INDEX, SIG).is_err());
 }
 
