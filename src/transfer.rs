@@ -4215,14 +4215,14 @@ fn delete_local_source(
     match delete_source(spec, name, ctl.finder()) {
         Ok(()) => Step::Done,
         Err(e) if e == crate::trash::finder_cancelled_msg() => Step::Partial(crate::tr!(
-            "복사는 끝났고 원본은 그대로 둠({e}): {}{}",
-            "Copied, and the source stays ({e}): {}{}",
+            "{}: 복사는 끝났고 원본은 그대로 둠 ({e}){}",
+            "{}: copied, and the source stays ({e}){}",
             lossy(name),
             ctl.finder().box_note()
         )),
         Err(e) => Step::Partial(crate::tr!(
-            "원본을 지우지 못함: {} ({e})",
-            "Cannot delete the source: {} ({e})",
+            "{}: 원본을 지우지 못함 ({e})",
+            "{}: cannot delete the source ({e})",
             lossy(name)
         )),
     }
@@ -4259,8 +4259,8 @@ fn put_back(
 
 fn changed_msg(name: &OsString) -> String {
     crate::tr!(
-        "원본이 전송 중 바뀌었거나 대상과 같은 파일이라 원본을 지우지 않음: {}",
-        "Source kept: it changed during the transfer or is the same file as the target: {}",
+        "{}: 원본이 전송 중 바뀌었거나 대상과 같은 파일이라 원본을 지우지 않음",
+        "{}: source kept, it changed during the transfer or is the same file as the target",
         lossy(name)
     )
 }
@@ -4302,8 +4302,8 @@ fn delete_remote_source(
         }
         Ok(o) => {
             return keep(crate::tr!(
-                "원본을 지우지 못함: {} ({})",
-                "Cannot delete the source: {} ({})",
+                "{}: 원본을 지우지 못함 ({})",
+                "{}: cannot delete the source ({})",
                 lossy(name),
                 code_err(&o)
             ));
@@ -4312,8 +4312,8 @@ fn delete_remote_source(
             *lost = true;
             // the answer may be what was lost, after the source was set aside
             return keep(crate::tr!(
-                "원본을 지우지 못함: {} ({}) · {}의 격리 폴더(.hdir-del.*)에 있을 수 있음",
-                "Cannot delete the source: {} ({}) · it may be in a quarantine folder (.hdir-del.*) in {}",
+                "{}: 원본을 지우지 못함 ({}) · {}의 격리 폴더(.hdir-del.*)에 있을 수 있음",
+                "{}: cannot delete the source ({}) · it may be in a quarantine folder (.hdir-del.*) in {}",
                 lossy(name),
                 e.message(),
                 spec.src_dir.display()
@@ -4322,8 +4322,8 @@ fn delete_remote_source(
     };
     let Some(q) = parse_quarantine(&out.stdout) else {
         return keep(crate::tr!(
-            "원본을 지우지 못함: {} (격리 폴더를 알 수 없음)",
-            "Cannot delete the source: {} (quarantine folder unknown)",
+            "{}: 원본을 지우지 못함 (격리 폴더를 알 수 없음)",
+            "{}: cannot delete the source (quarantine folder unknown)",
             lossy(name)
         ));
     };
@@ -4337,8 +4337,8 @@ fn delete_remote_source(
             // no point in asking for it back: nothing answers
             *lost = true;
             return keep(crate::tr!(
-                "원본을 지우지 못함: {} ({}) · 원본이 격리 폴더에 남음: {}",
-                "Cannot delete the source: {} ({}) · The source stayed in the quarantine folder: {}",
+                "{}: 원본을 지우지 못함 ({}) · 원본이 격리 폴더에 남음: {}",
+                "{}: cannot delete the source ({}) · The source stayed in the quarantine folder: {}",
                 lossy(name),
                 e.message(),
                 qdir.join(name).to_string_lossy()
@@ -4354,8 +4354,8 @@ fn delete_remote_source(
     if cancelled() || tree != Some(t0) {
         let why = if cancelled() {
             crate::tr!(
-                "취소되어 원본을 지우지 않음: {}",
-                "Cancelled, source kept: {}",
+                "{}: 취소되어 원본을 지우지 않음",
+                "{}: cancelled, source kept",
                 lossy(name)
             )
         } else {
@@ -5542,8 +5542,8 @@ fn delete_sent(
                     "Cancelled. Copied, source kept: {name}"
                 )),
                 None => Step::Partial(crate::tr!(
-                    "받은 항목을 확인하지 못해 원본을 지우지 않음: {name}{why}",
-                    "Source kept: what was received could not be checked: {name}{why}"
+                    "{name}: 받은 항목을 확인하지 못해 원본을 지우지 않음{why}",
+                    "{name}: source kept, what was received could not be checked{why}"
                 )),
                 Some((id, ctime, count))
                     if Some(count) != w.count
@@ -8944,7 +8944,7 @@ mod tests {
             assert_eq!((r.copied, r.partial), (0, 1));
             assert!(t.path().join("a").exists());
             let told = r.warnings.join(" ");
-            let kept = told.contains("복사는 끝났고 원본은 그대로 둠(취소함): a");
+            let kept = told.contains("a: 복사는 끝났고 원본은 그대로 둠 (취소함)");
             assert!(kept, "{told}");
             // (only one that was cut off has left a box)
             let boxed = told.contains(crate::trash::finder_box_msg());
@@ -9428,7 +9428,7 @@ mod tests {
         assert_eq!(r.outcome, OpOutcome::Done);
         assert_eq!((r.copied, r.partial), (0, 1));
         assert!(r.done_sources.is_empty(), "the source stays selected");
-        assert_eq!(r.warnings, vec!["원본을 지우지 못함: a (busy)".to_string()]);
+        assert_eq!(r.warnings, vec!["a: 원본을 지우지 못함 (busy)".to_string()]);
     }
 
     #[test]
@@ -9468,7 +9468,7 @@ mod tests {
         assert_eq!(
             r.warnings,
             vec![
-                "원본이 전송 중 바뀌었거나 대상과 같은 파일이라 원본을 지우지 않음: a".to_string()
+                "a: 원본이 전송 중 바뀌었거나 대상과 같은 파일이라 원본을 지우지 않음".to_string()
             ]
         );
         assert!(trash.trashed.lock().unwrap().is_empty());
@@ -12677,6 +12677,7 @@ mod tests {
             assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
             // the first may have been set aside before the answer was lost
             assert!(r.warnings[0].contains(".hdir-del."), "{r:?}");
+            assert!(r.warnings[0].starts_with("a: "), "{r:?}");
             assert!(!r.warnings[1].contains(".hdir-del."), "{r:?}");
         }
 
@@ -12692,6 +12693,24 @@ mod tests {
             assert_eq!(r.partial, 3, "{r:?}");
             assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
             assert!(r.warnings[0].contains("/srv/.hdir-del.Q1/a"), "{r:?}");
+            assert!(r.warnings[0].starts_with("a: "), "{r:?}");
+        }
+
+        /// The journal finds the reason of an item by the name before the
+        /// first `: `; here the line ends with where the source is.
+        #[test]
+        fn what_tells_of_a_source_left_behind_begins_with_its_name() {
+            let t = tempfile::tempdir().unwrap();
+            let f = FakeCmd::new(|_| fail(1, "no"));
+            let s = download(JobKind::Move, &f, &["a"], t.path());
+            let there = s.src.session().unwrap();
+            let name = OsString::from("a");
+            let why = changed_msg(&name);
+            let line = put_back(there, &s, Path::new("/srv/q"), &name, why, &mut false);
+            assert!(
+                line.starts_with("a: ") && line.ends_with("/srv/q/a"),
+                "{line}"
+            );
         }
 
         #[test]

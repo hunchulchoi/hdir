@@ -737,9 +737,13 @@ fn journal_a_reason_is_the_items_own() {
 #[test]
 fn journal_a_reason_keeps_the_place_that_it_names() {
     let mut report = done(&[]);
-    let line = "a: 취소함 · 남은 원본: /srv/.hdir-del.Q1/a";
-    report.warnings = vec![line.into()];
-    assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
+    for line in [
+        "a: 취소함 · 남은 원본: /srv/.hdir-del.Q1/a",
+        "a: 원본을 지우지 못함 (ssh: read: reset) · 원본이 격리 폴더에 남음: /srv/.hdir-del.Q1/a",
+    ] {
+        report.warnings = vec![line.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
+    }
 }
 
 #[test]
