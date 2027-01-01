@@ -431,7 +431,7 @@ pub fn run_with(
                     }
                 } else {
                     let mut results = store.delete(std::slice::from_ref(&row.now));
-                    results.pop().map_or_else(|| Ok(()), |(_, r)| r)
+                    results.pop().map_or(Ok(()), |(_, r)| r)
                 };
                 match done {
                     Ok(()) => {
