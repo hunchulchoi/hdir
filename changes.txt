@@ -6,6 +6,16 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.73
+ko: 저널(\ x J)에서 u로 복사도 되돌립니다. 복사본을 휴지통으로 보내며, 그 뒤에 바뀐 것과 덮어쓴 파일은 그대로 둡니다.
+en: Journal (\ x J): u undoes copies too. They go to the trash; what changed since, and what replaced a file, stays.
+ko: 복사를 되돌릴 때 원본이 이미 없으면 알려 줍니다. 복사본이 마지막일 수 있기 때문입니다.
+en: Undoing a copy tells you when its original is gone, as the copy may be the last one.
+ko: 권한과 소유자를 바꾼 것도 저널에 남고, u로 전 값을 돌려놓습니다. 하위까지(-R) 바꾼 것과 서버에서 바꾼 것은 되돌릴 수 없습니다.
+en: Changes of permissions and owner are in the journal too, and u sets the old values back; not for -R and not on a server.
+ko: 휴지통 보기에서 복원한 것과 영구 삭제한 것도 저널에 남습니다. 복원한 것은 u로 다시 휴지통에 넣습니다.
+en: The journal also records what you restore or delete for good in the trash view; u sends a restored item back to the trash.
+
 ## 0.1.72
 ko: 저널(\ x J)에서 u를 누르면 그 작업을 통째로 되돌립니다(이동, 이름 변경, 새 폴더·파일, 휴지통. macOS의 휴지통은 Finder에서). 무엇이 돌아오는지 먼저 보이고 묻습니다.
 en: Journal (\ x J): u undoes a whole operation (moves, renames, new items, trash; on macOS in the Finder). It shows what comes back first.
