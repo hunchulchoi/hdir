@@ -307,6 +307,20 @@ fn journal_undo_server_a_chown_records_the_numbers() {
     assert_eq!(fs::metadata(&file).unwrap().gid(), was.1, "{}", status(&e));
 }
 
+/// Nothing came back: that is not "partly".
+#[test]
+fn journal_undo_server_says_that_nothing_was_undone() {
+    let (mut e, srv) = on_a_server();
+    new_folder(&mut e, "d");
+    ask(&mut e);
+    assert!(e.app.dialog.is_some(), "{}", status(&e));
+    std::fs::write(srv.dir.join("d/theirs"), "1").unwrap();
+    run(&mut e);
+    let said = status(&e);
+    assert!(said.starts_with("되돌리지 못함 (0/1): d: "), "{said}");
+    assert!(srv.dir.join("d/theirs").exists());
+}
+
 #[test]
 fn journal_undo_server_a_recursive_change_cannot_be_undone() {
     let (mut e, srv) = on_a_server();

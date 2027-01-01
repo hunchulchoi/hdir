@@ -452,6 +452,10 @@ impl App {
                 "Not known ({n}/{asked} known to be undone): {first}"
             ),
             None => crate::tr!("되돌림: {n}개", "Undone: {n}"),
+            Some(first) if n == 0 => crate::tr!(
+                "되돌리지 못함 (0/{asked}): {first}",
+                "Not undone (0/{asked}): {first}"
+            ),
             Some(first) => crate::tr!(
                 "일부만 되돌림 ({n}/{asked}): {first}",
                 "Partly undone ({n}/{asked}): {first}"
