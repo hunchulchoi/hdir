@@ -66,6 +66,7 @@ mod commands {
             session: crate::testutil::local_session(&home),
             services: Arc::new(Unavailable),
             base,
+            of_folder: false,
             shell: "/bin/sh".into(),
             address: String::new(),
         }
@@ -551,6 +552,7 @@ mod windows {
             })),
             services: Arc::new(crate::services_run::Unavailable),
             base: dir.to_path_buf(),
+            of_folder: false,
             shell: "powershell".into(),
             address: String::new(),
         };

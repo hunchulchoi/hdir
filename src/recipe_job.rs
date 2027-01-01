@@ -399,7 +399,7 @@ fn files(what: &Do, hands: &Hands, cancel: &AtomicBool) -> Result<Vec<Found>, St
     else {
         return Ok(Vec::new());
     };
-    let looked = look(&hands.base, pattern, cancel)?;
+    let looked = look(&hands.base, hands.of_folder, pattern, cancel)?;
     if let Some(shown) = shown {
         same(shown, &looked.files)?;
     }

@@ -30,9 +30,9 @@ pub(super) const LETTERS: &str = "yn";
 #[derive(Default)]
 pub(super) struct State {
     pub(super) running: Option<Running>,
-    /// What was typed for the values of a recipe, by its name: until hdir
-    /// ends, in memory only.
-    typed: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// What was typed for the values of a recipe, by its name and where it
+    /// works (each folder has its own): until hdir ends, in memory only.
+    typed: std::collections::HashMap<(String, PathBuf), Vec<(String, String)>>,
     /// Until then a key may be the one that led to what is on the screen now,
     /// still held.
     early: Option<Instant>,
@@ -118,9 +118,20 @@ impl App {
         self.status = None;
         self.close_tools();
         let runs = self.recipe.running.is_some();
-        let pane = RecipePane::open(self.config_dir.clone(), std::env::home_dir(), runs);
+        let folder = self.recipe_folder();
+        let pane = RecipePane::open(self.config_dir.clone(), std::env::home_dir(), folder, runs);
         self.recipes = Some(pane);
         self.tool_opened(Kind::Recipes);
+    }
+
+    /// The folder whose own recipes are shown: that of the panel in use, else
+    /// of the other one, whichever shows a folder of this computer.
+    fn recipe_folder(&self) -> Option<PathBuf> {
+        let shown = [self.active, 1 - self.active].map(|i| &self.panels[i]);
+        let here = shown
+            .into_iter()
+            .find(|p| matches!(p.location, Location::Local));
+        here.map(|p| p.cwd.clone())
     }
 
     pub(super) fn recipes_hint(&self, width: usize) -> String {
@@ -161,6 +172,11 @@ impl App {
             Outcome::Close => self.tool_closes(Kind::Recipes),
             Outcome::Notice(said) => self.status = Some(said),
             Outcome::Edit(line) => self.edit_recipes(line, false),
+            Outcome::EditHere(file, line) => {
+                let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+                self.edit_recipe_file(&file, line, dir, false);
+            }
+            Outcome::Allow => self.ask_allow_recipes(key.code),
             Outcome::Create => self.edit_recipes(0, true),
             Outcome::Choose(name, recipe) => self.choose_recipe(name, recipe),
             Outcome::Connect(server) => self.connect_for_recipe(&server),
@@ -211,17 +227,54 @@ impl App {
     /// `recipes.toml` in the editor at `line` (0: none); `create`: it is made
     /// as the editor starts, with an example in it.
     fn edit_recipes(&mut self, line: usize, create: bool) {
-        let Some(dir) = self.config_dir.clone() else {
-            return;
-        };
+        if let Some(dir) = self.config_dir.clone() {
+            self.edit_recipe_file(&dir.join(FILE), line, dir, create);
+        }
+    }
+
+    fn edit_recipe_file(&mut self, file: &Path, line: usize, dir: PathBuf, create: bool) {
         self.pending_edit = None;
-        self.queue_edit_at(&dir.join(FILE), (line > 0).then_some(line));
+        self.queue_edit_at(file, (line > 0).then_some(line));
         if let Some(job) = self.pending_edit.as_mut() {
             job.config = Some(ConfigEdit {
                 dir,
                 create,
                 recipes: true,
             });
+        }
+    }
+
+    /// The folder's file was read to its end, and `a` pressed.
+    fn ask_allow_recipes(&mut self, code: KeyCode) {
+        if self.pasted_key_refused() {
+            return;
+        }
+        let lines = vec![
+            t(
+                "이 폴더의 레시피를 실행할 수 있게 합니다. 실행할 때는 다시 묻습니다.",
+                "The recipes of this folder may be run. Each run is asked about again.",
+            )
+            .into(),
+            t(
+                "파일이 한 글자라도 바뀌면 다시 읽고 허락해야 합니다.",
+                "Once a letter of the file changes, it has to be read and allowed again.",
+            )
+            .into(),
+        ];
+        let title = t("이 폴더의 레시피 허락", "Allow the recipes of this folder");
+        let buttons = vec![t("허락", "Allow").into(), t("취소", "Cancel").into()];
+        let mut dialog = Dialog::choice_with_default(title, lines, buttons, 1)
+            .yes_by_y()
+            .guarded(crate::dialog::SETTLE_MS);
+        dialog.note_key(self.mono_ms());
+        self.dialog = Some((dialog, PendingAction::RecipeAllow));
+        self.guard_new_question(code);
+    }
+
+    /// The person said yes to what the window shows.
+    pub(super) fn allow_recipes(&mut self) {
+        if let Some(pane) = self.recipes.as_mut() {
+            pane.allow();
         }
     }
 
@@ -253,7 +306,8 @@ impl App {
             required: true,
         };
         let fields = recipe.ask.iter().map(field).collect();
-        let last = self.recipe.typed.get(&name).cloned().unwrap_or_default();
+        let whose = (name.clone(), recipe.base.clone());
+        let last = self.recipe.typed.get(&whose).cloned().unwrap_or_default();
         self.open_recipe_form(name, recipe, fields, &last, why);
     }
 
@@ -265,7 +319,8 @@ impl App {
         typed: Vec<(String, String)>,
     ) {
         let wrong = (recipe.ask.iter().zip(&typed)).find_map(|(a, (_, v))| answer(a, v).err());
-        self.recipe.typed.insert(name.clone(), typed.clone());
+        let whose = (name.clone(), recipe.base.clone());
+        self.recipe.typed.insert(whose, typed.clone());
         match wrong {
             Some(why) => self.ask_recipe_values(name, recipe, Some(why)),
             None => self.show_recipe(name, recipe, typed),
@@ -308,12 +363,15 @@ impl App {
             ask,
         };
         let found = self.recipe_session(&recipe.server);
+        let stranger =
+            recipe.of_folder && !(self.servers().iter()).any(|s| s.name == recipe.server);
         let (can, session) = found.unzip();
         let leads_to = session.as_ref().map(|s| s.target.clone());
         let address = move || session.map_or_else(String::new, |s| s.address().unwrap_or_default());
         if let Some(pane) = self.recipes.as_mut() {
             let mut shown = Preview::new(name, recipe, values, can, address);
             shown.leads_to = leads_to;
+            shown.stranger = stranger;
             pane.show(shown);
         }
     }
@@ -694,6 +752,9 @@ impl App {
         };
         let was = planned(self);
         let read = self.recipes.as_mut().is_some_and(RecipePane::tick);
+        if let Some(said) = self.recipes.as_mut().and_then(RecipePane::take_said) {
+            self.status = Some(sanitize(&said));
+        }
         if !was && planned(self) {
             self.recipe_shows_new();
         }
@@ -1050,6 +1111,7 @@ fn recipe_hands(
         services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
         docker: Arc::new(docker),
         base: recipe.base.clone(),
+        of_folder: recipe.of_folder,
         shell: crate::recipe_exec::local_shell(),
         address: address.into(),
     }

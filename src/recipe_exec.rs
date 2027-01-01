@@ -81,6 +81,8 @@ pub struct Hands {
     pub docker: Arc<dyn crate::docker_run::Transport>,
     /// Where a command on this computer starts.
     pub base: PathBuf,
+    /// See [`crate::recipes::Recipe::of_folder`].
+    pub of_folder: bool,
     /// What runs it.
     pub shell: OsString,
     /// Where the server was when the person was asked; empty: not known.

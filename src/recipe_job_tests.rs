@@ -37,6 +37,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         session,
         services,
         base,
+        of_folder: false,
         shell: crate::recipe_exec::local_shell(),
         address: String::new(),
     };
