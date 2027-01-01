@@ -386,7 +386,8 @@ shift; exec sh -c \"$*\"";
             }
             let again = format!("|| r=1; echo new > '{}';", one.display());
             let text = text.replace("|| r=1;", &again);
-            let out = Command::new("sh").arg("-c").arg(text).output().unwrap();
+            let mut run = Command::new("sh");
+            let out = run.arg("-c").arg(text).current_dir(&home).output().unwrap();
             crate::session::CmdOutput {
                 code: out.status.code(),
                 stdout: out.stdout,
