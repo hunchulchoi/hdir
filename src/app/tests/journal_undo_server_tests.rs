@@ -385,3 +385,158 @@ fn journal_undo_server_a_look_that_fails_leaves_the_record_as_before() {
         );
     }
 }
+
+// ---- uploads and moves on the server (HDIR-585, part 2)
+
+/// The server in the right panel, the files of this computer in the left.
+fn beside_a_server() -> (Env, Server) {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let srv = server();
+    connect(&mut e, 1, &srv.session, &srv.dir);
+    (e, srv)
+}
+
+/// F5 or F6 of `names`, and the end of the job.
+fn send(e: &mut Env, key: KeyCode, names: &[&str]) {
+    select(&mut e.app, names);
+    press(&mut e.app, key);
+    press(&mut e.app, KeyCode::Enter);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+}
+
+#[test]
+fn journal_undo_server_an_upload_is_removed_for_good_after_a_red_question() {
+    let (mut e, srv) = beside_a_server();
+    send(&mut e, KeyCode::F(5), &["a b.txt", "한's.txt"]);
+    let got = one(&mut e);
+    for item in &got.items {
+        let name = item.name.os();
+        let m = fs::metadata(srv.dir.join(&name)).unwrap();
+        assert_eq!(
+            (item.dev, item.ino),
+            (Some(m.dev()), Some(m.ino())),
+            "{got:?}"
+        );
+        assert_eq!(item.size, Some(m.len()));
+        assert_eq!(item.mtime, Some(m.mtime() * 1_000_000_000));
+        let here = fs::metadata(e.src.path().join(&name)).unwrap();
+        assert_eq!(m.mtime(), here.mtime(), "tar keeps the time");
+    }
+    let shown = ask(&mut e);
+    assert!(shown.contains("2개 중 2개"), "{shown}");
+    assert!(
+        shown.contains("서버에서 영구히 지움 (휴지통 없음): 2개"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("- a b.txt") && shown.contains("- 한's.txt"),
+        "{shown}"
+    );
+    assert!(shown.contains("· prod"), "{shown}");
+    // the default is Cancel
+    later(1000);
+    e.app.palette_guard_until = None;
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none());
+    assert!(srv.dir.join("a b.txt").exists());
+    ask(&mut e);
+    run(&mut e);
+    assert_eq!(status(&e), "되돌림: 2개");
+    assert!(!srv.dir.join("a b.txt").exists() && !srv.dir.join("한's.txt").exists());
+    assert_eq!(read(e.src.path().join("a b.txt")), "12345");
+    assert_eq!(back_of(&mut e), [Back::Yes]);
+}
+
+#[test]
+fn journal_undo_server_an_uploaded_folder_and_a_replaced_file_stay() {
+    let (mut e, srv) = beside_a_server();
+    send(&mut e, KeyCode::F(5), &["폴더"]);
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 0개"), "{shown}");
+    assert!(shown.contains("폴더는 지우지 않음"), "{shown}");
+    assert!(srv.dir.join("폴더/inner.txt").exists());
+    press(&mut e.app, KeyCode::Esc);
+    e.app.journal_win = None;
+    fs::write(srv.dir.join("a b.txt"), "old").unwrap();
+    connect(&mut e, 1, &srv.session, &srv.dir);
+    cursor_to(&mut e.app, "a b.txt");
+    press(&mut e.app, KeyCode::F(5));
+    press(&mut e.app, KeyCode::Enter);
+    wait_dialog(&mut e.app);
+    press(&mut e.app, KeyCode::Char('o'));
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    assert_eq!(read(srv.dir.join("a b.txt")), "12345");
+    assert!(recorded(&mut e)[0].items[0].overwritten);
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 0개"), "{shown}");
+    assert!(shown.contains("덮어쓴 파일은 되돌릴 수 없음"), "{shown}");
+    assert!(srv.dir.join("a b.txt").exists());
+}
+
+#[test]
+fn journal_undo_server_an_upload_that_is_not_as_sent_has_no_identity() {
+    let (mut e, srv) = beside_a_server();
+    // (as if somebody wrote to it before hdir looked)
+    let text = "case \"$*\" in *'%u %g'*) /usr/bin/stat \"$@\" | awk '{ $5 = $5 + 7; print }'; \
+                exit;; esac\nexec /usr/bin/stat \"$@\"";
+    crate::testutil::server_program(&srv.dir, "stat", text);
+    send(&mut e, KeyCode::F(5), &["a b.txt"]);
+    assert!(srv.dir.join("a b.txt").exists());
+    let got = one(&mut e);
+    assert_eq!(
+        (got.items[0].ino, got.items[0].size),
+        (None, None),
+        "{got:?}"
+    );
+    ask(&mut e);
+    assert!(e.app.dialog.is_none());
+    assert!(status(&e).contains("되돌릴 수 없음"), "{}", status(&e));
+}
+
+#[test]
+fn journal_undo_server_uploads_are_not_looked_at_with_the_journal_off() {
+    for on in [true, false] {
+        let (mut e, srv) = beside_a_server();
+        watched_stat(&srv, ":");
+        e.app.settings.journal = on;
+        send(&mut e, KeyCode::F(5), &["a b.txt"]);
+        assert!(srv.dir.join("a b.txt").exists());
+        assert_eq!(srv.dir.join("looked").exists(), on);
+    }
+}
+
+#[test]
+fn journal_undo_server_a_move_on_the_server_goes_back() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let srv = server();
+    let (old, new) = (srv.dir.join("old"), srv.dir.join("new"));
+    fs::create_dir_all(old.join("폴더")).unwrap();
+    fs::create_dir(&new).unwrap();
+    fs::write(old.join("a b.txt"), "12345").unwrap();
+    connect(&mut e, 0, &srv.session, &old);
+    connect(&mut e, 1, &srv.session, &new);
+    send(&mut e, KeyCode::F(6), &["a b.txt", "폴더"]);
+    assert!(new.join("a b.txt").exists() && new.join("폴더").exists());
+    let got = one(&mut e);
+    assert_eq!(got.op, Op::Move);
+    for item in &got.items {
+        let m = fs::metadata(new.join(item.name.os())).unwrap();
+        assert_eq!(
+            (item.dev, item.ino),
+            (Some(m.dev()), Some(m.ino())),
+            "{got:?}"
+        );
+    }
+    let shown = ask(&mut e);
+    assert!(shown.contains("2개 중 2개"), "{shown}");
+    assert!(shown.contains("옮길 것: 2개"), "{shown}");
+    run(&mut e);
+    assert_eq!(status(&e), "되돌림: 2개");
+    assert!(old.join("a b.txt").exists() && old.join("폴더").exists());
+    assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
+    assert_eq!(back_of(&mut e), [Back::Yes]);
+}

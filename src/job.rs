@@ -991,16 +991,19 @@ impl JobHandle {
 
     /// [`spawn_transfer`](Self::spawn_transfer) that first checks the local
     /// sources like [`spawn_checked`](Self::spawn_checked).
+    /// With `noted`, what arrived on a server is then looked at, for the
+    /// journal ([`transfer::note_landed`]).
     pub fn spawn_transfer_checked(
         spec: TransferSpec,
         expect: Vec<(PathBuf, tasks::SrcKind)>,
+        noted: bool,
     ) -> JobHandle {
         Self::spawn_worker(true, None, move |w| {
             let gone = tasks::changed_since(&expect);
             let mut spec = spec;
             spec.names
                 .retain(|n| !gone.iter().any(|(p, _)| p == &spec.src_dir.join(n)));
-            if spec.names.is_empty() {
+            if spec.names.is_empty() && !gone.is_empty() {
                 return all_changed(&gone);
             }
             for (path, _) in &gone {
@@ -1008,6 +1011,9 @@ impl JobHandle {
             }
             let mut report = transfer::run(&spec, w);
             w.send_progress();
+            if noted {
+                transfer::note_landed(&spec, &mut report, &w.cancel);
+            }
             note_changed(&mut report, gone);
             report
         })

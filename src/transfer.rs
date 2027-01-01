@@ -5649,6 +5649,66 @@ fn settle_rsync(
     incoming.finish(ctl, r);
 }
 
+/// How [`note_landed`] looks: whether the job's cancel stops it, and for how
+/// long at most. A job already cancelled has put what it put, so it is still
+/// looked at, but only briefly (hdir waits 5 seconds for a job as it quits).
+pub fn look_terms(cancelled: bool) -> (bool, std::time::Duration) {
+    match cancelled {
+        true => (false, std::time::Duration::from_secs(3)),
+        false => (true, crate::remote_look::ONE_LIMIT),
+    }
+}
+
+/// Look at what the job put on a server, for its record (HDIR-585): the
+/// files and folders uploaded to it, and what a move within it put in
+/// another folder. An uploaded file is known only while it has the size and
+/// the time (whole seconds) of the file here: else somebody wrote to one of
+/// them since. A failed look leaves the record as it was. `cancel` is the
+/// job's: it stops the look, and a job already cancelled (or quit) waits for
+/// it only briefly. Blocking.
+pub fn note_landed(spec: &TransferSpec, report: &mut OpReport, cancel: &AtomicBool) {
+    let Side::Remote(dst) = &spec.dst else {
+        return;
+    };
+    let upload = spec.kind == JobKind::Copy && matches!(spec.src, Side::Local);
+    let within = spec.kind == JobKind::Move
+        && matches!(&spec.src, Side::Remote(src) if Arc::ptr_eq(src, dst));
+    if !(upload || within) || !crate::remote_look::can_look(dst) {
+        return;
+    }
+    let partly: std::collections::HashSet<&PathBuf> =
+        (report.tops.partly.iter().chain(&report.tops.merged)).collect();
+    let (sources, paths): (Vec<PathBuf>, Vec<PathBuf>) = (report.done_sources.iter())
+        .filter(|source| !partly.contains(source))
+        .filter_map(|source| Some((source.clone(), spec.dest_dir.join(source.file_name()?))))
+        .unzip();
+    let asked: Vec<(&Path, bool)> = paths.iter().map(|p| (p.as_path(), false)).collect();
+    let (stops, limit) = look_terms(cancel.load(Ordering::Relaxed));
+    let never = AtomicBool::new(false);
+    let cancel = if stops { cancel } else { &never };
+    let Ok(got) = crate::remote_look::look(dst, &asked, cancel, limit) else {
+        return;
+    };
+    for (source, at) in sources.into_iter().zip(got) {
+        let crate::remote_look::At::There { found, .. } = at else {
+            continue;
+        };
+        if upload && found.file && !as_sent(&source, &found) {
+            continue;
+        }
+        report.tops.landed.push((source, found));
+    }
+}
+
+/// Has `copy` the size and the time of the file `source` of this computer?
+fn as_sent(source: &Path, copy: &crate::journal_undo::Found) -> bool {
+    let secs = |nanos: i64| nanos.div_euclid(1_000_000_000);
+    std::fs::symlink_metadata(source).is_ok_and(|m| {
+        let time = m.modified().ok().and_then(crate::journal::nanos);
+        m.is_file() && m.len() == copy.len && time.map(secs) == copy.mtime.map(secs)
+    })
+}
+
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     let Some((spec, along)) = without_companions(spec) else {

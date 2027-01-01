@@ -963,11 +963,8 @@ impl App {
             }
             What::Transfer { spec, expect } => {
                 let expect = checked(expect);
-                let h = if expect.is_empty() {
-                    JobHandle::spawn_transfer(spec)
-                } else {
-                    JobHandle::spawn_transfer_checked(spec, expect)
-                };
+                let noted = self.journal_on();
+                let h = JobHandle::spawn_transfer_checked(spec, expect, noted);
                 self.job = Some(running(h));
             }
             What::Extract(spec) => {

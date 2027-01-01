@@ -16,7 +16,7 @@ use crate::session::RemoteSession;
 
 /// How long a look after an operation may take: the operation is done, and
 /// its record goes without the values rather than wait.
-const ONE_LIMIT: Duration = Duration::from_secs(10);
+pub const ONE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a look for a record or an undo may take.
 pub const LOOK_LIMIT: Duration = Duration::from_secs(60);
 

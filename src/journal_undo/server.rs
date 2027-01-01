@@ -1,12 +1,25 @@
-//! Undo of a record of a server (HDIR-585): a rename, a new folder, a new
-//! empty file and a change of permissions or of the owner. It needs the
-//! connection of a panel on that server; none is opened for it.
+//! Undo of a record of a server (HDIR-585): a rename, a move within it, a new
+//! folder, a new empty file, a change of permissions or of the owner, and an
+//! upload to it. It needs the connection of a panel on that server; none is
+//! opened for it.
 //!
 //! The rules are those of [`super`]: [`disk`] looks once at all that
 //! [`super::plan`] asks about, and [`run`] looks again before it acts. Each
 //! item is then checked and acted on in one script ([`act_cmd`]), so that no
 //! round trip lies between the two. Nothing is removed but an empty folder
-//! (`rmdir`) and an empty file that the operation made.
+//! (`rmdir`), an empty file that the operation made, and an uploaded file.
+//!
+//! **A move** goes back by a rename: the old folder has to be there and on
+//! the same device (on another one `mv` would copy and delete), the old name
+//! free. Nothing is made and nothing overwritten, and an item that replaced
+//! something stays.
+//!
+//! **An upload** is the one thing removed for good that had something in it,
+//! so it is narrow: a regular file only, still the recorded one with its size
+//! and time, and only while the file it was sent from is still on this
+//! computer with that size and time ([`plan_upload`]). The two sides have a
+//! disk each: no path is looked up on the other. `rm -f` of that one file,
+//! without `-r`.
 //!
 //! **Known limits:** times are whole seconds, so a setuid or setgid bit is
 //! never given back. A script checks and acts by path: what another program
@@ -15,16 +28,22 @@
 //! in its folder, and the item is known by its device and inode. A server is
 //! known by its name in hdir: where that leads to another machine by now, only
 //! the device, the inode and the time (of a change of permissions or the
-//! owner, the value) tell its items apart.
+//! owner, the value) tell its items apart. A file here that was changed
+//! within the second it was sent in, its size as it was, is not told apart.
+//! Where its path leads to the copy itself through a mount of the server,
+//! that is seen only while device and inode are the same on both sides. A
+//! bind mount is on the same device, and `mv` between two of them copies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use super::{Bin, Disk, Found, Ran, Row, Why, changed, plan, server_host};
+use super::{
+    Bin, Disk, Found, Plan, Ran, RealDisk, Row, Why, changed, moved_later, plan, server_host,
+};
 use crate::i18n::t;
-use crate::journal::{Entry, Item, Op};
+use crate::journal::{Back, Entry, Item, Op, PARTIAL};
 use crate::platform::remote_bytes;
 use crate::remote::{NOT_EMPTY, RENAME_EXISTS, RemoteOs, rename_cmd, rm_empty_cmd, sh_quote};
 use crate::remote_look::{self, At};
@@ -40,6 +59,140 @@ pub const CHANGED: i32 = 82;
 /// It could not be looked at (said on stderr).
 pub const UNREAD: i32 = 83;
 
+/// The old folder of a move is not there.
+pub const OLD_GONE: i32 = 84;
+/// The old folder of a move is on another device.
+pub const DEVICE: i32 = 85;
+
+/// Is `entry` an upload that can be undone by removing the copies?
+pub fn is_upload(entry: &Entry) -> bool {
+    entry.op == Op::Copy && server_host(entry).is_some()
+}
+
+fn unread(e: io::Error) -> Why {
+    Why::Unreadable(e.to_string())
+}
+
+fn secs(nanos: Option<i64>) -> Option<i64> {
+    nanos.map(|n| n.div_euclid(1_000_000_000))
+}
+
+/// Is what is at `now` of the server still the file that was uploaded?
+fn check_copy(item: &Item, now: &Path, copies: &dyn Disk) -> Result<(), Why> {
+    let (Some(dev), Some(ino)) = (item.dev, item.ino) else {
+        return Err(Why::NoIdentity);
+    };
+    let found = copies.look(now).map_err(unread)?.ok_or(Why::Gone)?;
+    if found.id != Some((dev, ino)) {
+        return Err(Why::OtherFile);
+    }
+    if found.link {
+        return Err(Why::IsLink);
+    }
+    if found.dir {
+        return Err(Why::ServerFolder);
+    }
+    if !found.file {
+        return Err(Why::OtherFile);
+    }
+    if item.size != Some(found.len) || secs(item.mtime) != secs(found.mtime) {
+        return Err(Why::Changed);
+    }
+    Ok(())
+}
+
+/// Is the file at `was` of this computer still the one that was sent?
+fn check_original(item: &Item, was: &Path, originals: &dyn Disk) -> Result<(), Why> {
+    let found = originals
+        .look(was)
+        .map_err(unread)?
+        .ok_or(Why::NoOriginal)?;
+    if !found.file || found.link {
+        return Err(Why::NoOriginal);
+    }
+    if item.size != Some(found.len) || secs(item.mtime) != secs(found.mtime) {
+        return Err(Why::NoOriginal);
+    }
+    // (the path may lead to the copy by now: a server that is this computer)
+    if found.id.is_some() && found.id == item.dev.zip(item.ino) {
+        return Err(Why::SameAsSource);
+    }
+    Ok(())
+}
+
+/// What undoing an upload would do. `copies`: the disk of the server, asked
+/// about where the files arrived only. `originals`: this computer, asked
+/// about where they were sent from only.
+pub fn plan_upload(
+    entry: &Entry,
+    later: &[Entry],
+    copies: &dyn Disk,
+    originals: &dyn Disk,
+    only: Option<&HashSet<usize>>,
+) -> Plan {
+    let host = server_host(entry);
+    let rows = (entry.items.iter().enumerate())
+        .filter(|(_, i)| i.did())
+        .map(|(index, item)| {
+            let was = entry.original(item);
+            let now = entry.current(item).unwrap_or_default();
+            let checked = match entry.item_back(item) {
+                Back::Yes => Err(Why::AlreadyUndone),
+                _ if only.is_some_and(|o| !o.contains(&index)) => Err(Why::ChangedSince),
+                Back::Partly => Err(Why::Partial),
+                Back::No if item.result == PARTIAL => Err(Why::Partial),
+                Back::No if item.merged => Err(Why::Merged),
+                Back::No if item.overwritten => Err(Why::Overwritten),
+                Back::No => check_copy(item, &now, copies)
+                    .and_then(|()| check_original(item, &was, originals)),
+            };
+            Row {
+                index,
+                name: item.name.shown(),
+                later: moved_later(later, host, &now),
+                size: item.size,
+                skip: checked.err(),
+                now,
+                was,
+                source_gone: false,
+                value: None,
+                make: Vec::new(),
+            }
+        })
+        .collect();
+    Plan {
+        rows,
+        unnamed: entry.items_truncated,
+        counted: Default::default(),
+    }
+}
+
+/// Is the folder a move on a server came from still there, and on the device
+/// the item is on?
+pub(super) fn old_folder(item: &Item, was: &Path, disk: &dyn Disk) -> Result<(), Why> {
+    let dir = was.parent().ok_or(Why::OldFolder)?;
+    let found = disk.target(dir).map_err(unread)?.ok_or(Why::OldFolder)?;
+    if !found.dir {
+        return Err(Why::OldFolder);
+    }
+    if found.id.map(|id| id.0) != item.dev {
+        return Err(Why::OtherDevice);
+    }
+    Ok(())
+}
+
+/// The old folders of a move on a server, which are looked at with a link
+/// to a folder followed.
+fn old_folders(entry: &Entry) -> BTreeSet<PathBuf> {
+    if entry.op != Op::Move {
+        return BTreeSet::new();
+    }
+    let known = entry.items.iter().filter(|i| i.did() && i.ino.is_some());
+    known
+        .filter_map(|i| Some(entry.original(i).parent()?.to_path_buf()))
+        .collect()
+}
+
 /// Can the connection `s` undo a record of the server `host`?
 pub fn usable(s: &RemoteSession, host: &str) -> bool {
     s.name == host && s.is_alive() && remote_look::can_look(s)
@@ -54,8 +207,9 @@ pub fn needs_panel(host: &str) -> String {
     )
 }
 
-/// The paths a plan of `entry` asks about, each with whether its emptiness
-/// is asked for: every item with an identity, and its old place.
+/// The paths of the server that a plan of `entry` asks about, each with
+/// whether its emptiness is asked for: every item with an identity, and its
+/// old place (of an upload that is on this computer: not asked there).
 pub fn wanted(entry: &Entry) -> Vec<(PathBuf, bool)> {
     let mut out = BTreeMap::new();
     for item in entry.items.iter().filter(|i| i.did()) {
@@ -65,8 +219,9 @@ pub fn wanted(entry: &Entry) -> Vec<(PathBuf, bool)> {
         let Some(now) = entry.current(item) else {
             continue;
         };
-        for path in [&now, &entry.original(item)] {
-            out.entry(path.clone()).or_insert(false);
+        out.entry(now.clone()).or_insert(false);
+        if !is_upload(entry) {
+            out.entry(entry.original(item)).or_insert(false);
         }
         if entry.op == Op::Mkdir {
             out.insert(now, true);
@@ -77,20 +232,32 @@ pub fn wanted(entry: &Entry) -> Vec<(PathBuf, bool)> {
 
 /// What one look said of the paths of a record.
 #[derive(Debug, Default)]
-pub struct ServerDisk(HashMap<PathBuf, At>);
+pub struct ServerDisk {
+    paths: HashMap<PathBuf, At>,
+    /// See [`old_folders`].
+    folders: HashMap<PathBuf, At>,
+}
+
+fn answer(at: Option<&At>) -> io::Result<Option<Found>> {
+    match at {
+        Some(At::Gone) => Ok(None),
+        Some(At::There { found, .. }) => Ok(Some(found.clone())),
+        Some(At::Unread(why)) => Err(io::Error::other(why.clone())),
+        None => Err(io::Error::other(t("살펴보지 않음", "not looked at"))),
+    }
+}
 
 impl Disk for ServerDisk {
     fn look(&self, path: &Path) -> io::Result<Option<Found>> {
-        match self.0.get(path) {
-            Some(At::Gone) => Ok(None),
-            Some(At::There { found, .. }) => Ok(Some(found.clone())),
-            Some(At::Unread(why)) => Err(io::Error::other(why.clone())),
-            None => Err(io::Error::other(t("살펴보지 않음", "not looked at"))),
-        }
+        answer(self.paths.get(path))
+    }
+
+    fn target(&self, path: &Path) -> io::Result<Option<Found>> {
+        answer(self.folders.get(path))
     }
 
     fn empty(&self, path: &Path, found: &Found) -> io::Result<bool> {
-        match self.0.get(path) {
+        match self.paths.get(path) {
             Some(At::There { unlisted: true, .. }) => Err(io::Error::other(t(
                 "폴더를 읽을 수 없음",
                 "the folder cannot be read",
@@ -100,14 +267,26 @@ impl Disk for ServerDisk {
     }
 }
 
+/// `dir/.`: `stat` follows a link to the folder there.
+fn followed(dir: &Path) -> PathBuf {
+    let mut through = dir.as_os_str().to_os_string();
+    through.push("/.");
+    through.into()
+}
+
 /// Look at all a plan of `entry` asks about, in one go. Blocking.
 pub fn disk(entry: &Entry, s: &RemoteSession, cancel: &AtomicBool) -> Result<ServerDisk, String> {
     let wanted = wanted(entry);
-    let asked: Vec<(&Path, bool)> = wanted.iter().map(|(p, l)| (p.as_path(), *l)).collect();
-    let got = remote_look::look(s, &asked, cancel, remote_look::LOOK_LIMIT)?;
-    Ok(ServerDisk(
-        wanted.into_iter().map(|(p, _)| p).zip(got).collect(),
-    ))
+    let folders: Vec<PathBuf> = old_folders(entry).into_iter().collect();
+    let through: Vec<PathBuf> = folders.iter().map(|d| followed(d)).collect();
+    let mut asked: Vec<(&Path, bool)> = wanted.iter().map(|(p, l)| (p.as_path(), *l)).collect();
+    asked.extend(through.iter().map(|p| (p.as_path(), false)));
+    let mut got = remote_look::look(s, &asked, cancel, remote_look::LOOK_LIMIT)?;
+    let of_folders = got.split_off(wanted.len());
+    Ok(ServerDisk {
+        paths: wanted.into_iter().map(|(p, _)| p).zip(got).collect(),
+        folders: folders.into_iter().zip(of_folders).collect(),
+    })
 }
 
 /// The script that undoes `item`, which is at `now` and was at `was`: it
@@ -120,12 +299,12 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
     let old = remote_bytes(was.as_os_str());
     let stat = remote_look::stat_format(os);
     // `$1`..`$8` of the item, in the order of `stat_format`
-    let look = |p: &[u8]| {
+    let look_or = |p: &[u8], gone: i32| {
         let mut o = format!("s=$(LC_ALL=C {stat} -- ").into_bytes();
         o.extend(sh_quote(p));
         o.extend_from_slice(
             format!(
-                " 2>&1) || {{ case $s in {}) exit {GONE};; esac; \
+                " 2>&1) || {{ case $s in {}) exit {gone};; esac; \
                  printf '%s\\n' \"$s\" >&2; exit {UNREAD}; }}; set -- $s; ",
                 remote_look::NOT_THERE
             )
@@ -133,6 +312,7 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
         );
         o
     };
+    let look = |p: &[u8]| look_or(p, GONE);
     let mut cmd = Vec::new();
     cmd.extend(look(&path));
     cmd.extend_from_slice(format!("[ \"$2:$3\" = '{id}' ] || exit {OTHER}; ").as_bytes());
@@ -141,7 +321,18 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
     let no_link = format!("[ $((0x$1 & 0170000)) = 40960 ] && exit {CHANGED}; ");
     let quoted = sh_quote(&path);
     match op {
-        Op::Rename => {
+        Op::Rename | Op::Move => {
+            if op == Op::Move {
+                let dir = followed(was.parent()?);
+                cmd.extend(look_or(&remote_bytes(dir.as_os_str()), OLD_GONE));
+                cmd.extend_from_slice(
+                    format!(
+                        "[ $((0x$1 & 0170000)) = 16384 ] || exit {OLD_GONE}; \
+                         [ \"$2\" = '{dev}' ] || exit {DEVICE}; "
+                    )
+                    .as_bytes(),
+                );
+            }
             cmd.extend(rename_cmd(&path, &old));
             cmd.extend_from_slice(b" || exit $?; ");
             // (`mv -n` may leave it and say nothing)
@@ -149,6 +340,16 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
             cmd.extend_from_slice(
                 format!("[ \"$2:$3\" = '{id}' ] || exit {RENAME_EXISTS}").as_bytes(),
             );
+        }
+        // an upload: the one file, and nothing with it
+        Op::Copy => {
+            let (size, mtime) = item.size.zip(secs(item.mtime))?;
+            cmd.extend_from_slice(kind(0o100000).as_bytes());
+            cmd.extend_from_slice(
+                format!("[ \"$4:$5\" = '{size}:{mtime}' ] || exit {CHANGED}; ").as_bytes(),
+            );
+            cmd.extend_from_slice(b"rm -f -- ");
+            cmd.extend(quoted);
         }
         Op::Mkdir => {
             cmd.extend_from_slice(kind(0o040000).as_bytes());
@@ -210,6 +411,8 @@ fn refused(code: Option<i32>, stderr: &[u8]) -> String {
         Some(CHANGED) => Why::Changed,
         Some(RENAME_EXISTS) => Why::Taken,
         Some(NOT_EMPTY) => Why::NotEmpty,
+        Some(OLD_GONE) => Why::OldFolder,
+        Some(DEVICE) => Why::OtherDevice,
         Some(UNREAD) => Why::Unreadable(said()),
         _ => return said(),
     };
@@ -238,7 +441,11 @@ pub fn run(entry: &Entry, go: &HashSet<usize>, s: &RemoteSession, watch: &Watch)
             return ran;
         }
     };
-    let found = plan(entry, &[], &disk, &Bin::NoView, Some(go));
+    let upload = is_upload(entry);
+    let found = match upload {
+        true => plan_upload(entry, &[], &disk, &RealDisk, Some(go)),
+        false => plan(entry, &[], &disk, &Bin::NoView, Some(go)),
+    };
     let mut rows: Vec<&Row> = Vec::new();
     for row in found.rows.iter().filter(|r| go.contains(&r.index)) {
         match &row.skip {
@@ -274,6 +481,11 @@ pub fn run(entry: &Entry, go: &HashSet<usize>, s: &RemoteSession, watch: &Watch)
             continue;
         }
         let item = &entry.items[row.index];
+        // (the server's script cannot see this computer: looked at again)
+        if upload && let Err(why) = check_original(item, &row.was, &RealDisk) {
+            ran.skip(row, changed(&why));
+            continue;
+        }
         let Some(cmd) = act_cmd(&s.os, entry.op, item, &row.now, &row.was) else {
             ran.skip(row, Why::NoIdentity.text());
             continue;

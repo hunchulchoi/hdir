@@ -453,8 +453,15 @@ impl App {
             }),
         );
         draft.entry.items_truncated = more;
+        // what is on a server, looked at by the job
+        let landed: HashMap<&Path, &Found> = (report.tops.landed.iter())
+            .map(|(source, found)| (source.as_path(), found))
+            .collect();
         for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
             let path = &plan.items[i].0;
+            if item.ok() {
+                identify(item, landed.get(path.as_path()).copied());
+            }
             if partly.contains(path) {
                 item.result = journal::PARTIAL.to_string();
             }

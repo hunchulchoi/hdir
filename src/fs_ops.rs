@@ -70,6 +70,9 @@ pub struct Tops {
     pub merged: Vec<PathBuf>,
     /// It replaced a file (or a link) that was there.
     pub replaced: Vec<PathBuf>,
+    /// What a transfer put on a server, by its source: for the record
+    /// ([`crate::transfer::note_landed`]).
+    pub landed: Vec<(PathBuf, crate::journal_undo::Found)>,
 }
 
 impl Tops {
@@ -77,6 +80,7 @@ impl Tops {
         self.partly.extend(more.partly);
         self.merged.extend(more.merged);
         self.replaced.extend(more.replaced);
+        self.landed.extend(more.landed);
     }
 }
 
