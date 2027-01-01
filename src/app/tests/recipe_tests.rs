@@ -1391,6 +1391,8 @@ mod syncs {
             t.path().display()
         );
         program(&at("rsync"), &text);
+        let version = "echo 'rsync  version 3.2.7'";
+        crate::testutil::server_program(&at("server"), "rsync", version);
         gone(&t, &["one", "two"]);
         let session = crate::testutil::local_session(&at("server"));
         let to = at("server/www");

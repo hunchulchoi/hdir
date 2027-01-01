@@ -541,6 +541,8 @@ mod syncs {
             t.display()
         );
         program(&rsync, &text);
+        let version = "echo 'rsync  version 3.2.7'";
+        crate::testutil::server_program(&t.join("server"), "rsync", version);
         gone(t, &["one", "two"]);
         let steps = format!(
             "sync = \"dist\"\nto = \"{}\"\ndelete = true\n",

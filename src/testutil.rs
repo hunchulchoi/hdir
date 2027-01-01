@@ -513,6 +513,7 @@ impl Cmd for LocalSh {
                     .arg("-c")
                     .arg(c)
                     .env("HOME", &self.home)
+                    .env("PATH", self.path())
                     .current_dir(self.stands_in())
                     .output()
                     .unwrap(),
@@ -607,6 +608,15 @@ impl LocalSh {
             true => self.home.clone(),
             false => std::env::temp_dir(),
         }
+    }
+
+    /// The programs that a test gave the server (see [`server_program`])
+    /// before those of this machine.
+    fn path(&self) -> OsString {
+        let mut path = self.home.join(PROGRAMS).into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path
     }
 
     /// The command of an `ssh` for this machine, in its home like
@@ -1164,6 +1174,17 @@ pub(crate) fn accepted(server: &std::net::TcpListener) -> Option<std::net::TcpSt
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     None
+}
+
+#[cfg(unix)]
+const PROGRAMS: &str = ".programs-of-the-test";
+
+/// The script `text` as the program `name` of a [`LocalSh`] with the home
+/// folder `home`: this machine may not have it.
+#[cfg(unix)]
+pub fn server_program(home: &std::path::Path, name: &str, text: &str) {
+    std::fs::create_dir_all(home.join(PROGRAMS)).unwrap();
+    program(&home.join(PROGRAMS).join(name), text);
 }
 
 /// A program of the test's own: the script `text` of `sh`. It says nothing
