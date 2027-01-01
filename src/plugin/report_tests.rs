@@ -32,12 +32,12 @@ fn places() -> (tempfile::TempDir, Keep, PathBuf) {
         false => fs::canonicalize(t.path()).unwrap(),
     };
     let keep = Keep {
-        home: Some(at.join("users/me")),
+        folders: vec![at.join("users/me"), at.join("users/me/Downloads")],
         config: at.join("config"),
         plugin: at.join("config/plugins/s3"),
     };
     let work = at.join("work");
-    for d in [keep.home.as_ref().unwrap(), &keep.plugin, &work] {
+    for d in [&keep.folders[1], &keep.plugin, &work] {
         fs::create_dir_all(d).unwrap();
     }
     (t, keep, work)
@@ -51,8 +51,22 @@ fn made(p: &Path) -> String {
     line(&["made", p.to_str().unwrap()])
 }
 
+/// The run's own record first.
 fn records_of(text: &str, run: &Run, keep: &Keep) -> Vec<Entry> {
-    records(run, parse(text.as_bytes()), keep)
+    let until = Instant::now() + Duration::from_secs(60);
+    let (own, files) = sorted(run, parse(text.as_bytes()));
+    let files = files.into_iter().map(|b| b.looked_at(run, keep, until));
+    std::iter::once(own).chain(files).collect()
+}
+
+/// A file that was there for a while comes to `to` by a rename.
+fn comes_from(from: &Path, to: &Path) {
+    fs::write(from, "1").unwrap();
+    let file = fs::File::options().write(true).open(from).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(90))
+        .unwrap();
+    drop(file);
+    fs::rename(from, to).unwrap();
 }
 
 fn identified(e: &Entry) -> Vec<bool> {
@@ -135,14 +149,18 @@ fn plugin_report_a_link_or_a_fifo_in_its_place_is_not_read() {
 fn plugin_report_only_what_is_new_is_taken_for_made() {
     let since = secs(1000);
     let (old, new) = (Some(secs(500)), Some(secs(999)));
-    let made = |dir, c, b, m| fresh(false, dir, c, b, m, since);
+    let made = |dir, c, b, m| fresh(false, dir, c, b, m, since, false);
     // a file: changed since, and born since, or never written after its birth
     assert!(made(false, new, new, new));
     assert!(made(false, new, None, old));
-    assert!(
-        made(false, new, old, old),
-        "a download that keeps its time, macOS"
-    );
+    assert!(!made(false, new, old, old), "an old one, renamed or chmod");
+    // macOS pulls the birth back to an older time that is given: a download
+    // has whole seconds, what was written at once has not
+    let mac = |b, m| fresh(false, false, new, b, m, since, true);
+    assert!(mac(old, old), "a download that keeps its time");
+    let odd = old.map(|t| t + Duration::from_nanos(1200));
+    assert!(!mac(odd, odd), "an old one, renamed or chmod");
+    assert!(!mac(old, new) && !mac(old, Some(secs(600))));
     assert!(!made(false, new, old, new), "an old file that was added to");
     assert!(!made(false, new, old, Some(secs(600))), "an old one, chmod");
     assert!(!made(false, old, old, old));
@@ -156,11 +174,17 @@ fn plugin_report_only_what_is_new_is_taken_for_made() {
     assert!(made(false, None, new, old));
     assert!(!made(false, None, old, new));
     assert!(made(false, None, None, new));
-    // moved: a move is a change, not a birth
-    let moved = |c, b, m| fresh(true, true, c, b, m, since);
+    // moved: a change that is no write
+    let moved = |c, b, m| fresh(true, true, c, b, m, since, false);
     assert!(moved(new, old, old));
     assert!(!moved(old, old, old));
-    assert!(moved(None, new, old) && moved(None, old, new));
+    assert!(
+        !moved(new, old, new),
+        "written to, or something was put in it"
+    );
+    assert!(moved(Some(secs(1001)), old, new), "written, then moved");
+    // (no change time: FAT on Windows)
+    assert!(moved(None, new, old) && !moved(None, old, new));
     assert!(!moved(None, old, old));
 }
 
@@ -221,10 +245,12 @@ fn plugin_report_what_was_made_is_a_copy_from_the_plugin() {
     .map(|p| made(p))
     .concat();
     let got = records_of(&text, &run, &keep);
-    // one a folder, the run's own last
+    // the run's own, then one a folder
     let ops: Vec<_> = got.iter().map(|e| e.op).collect();
-    assert_eq!(ops, [Op::Copy, Op::Copy, Op::Plugin]);
-    let first = &got[0];
+    assert_eq!(ops, [Op::Plugin, Op::Copy, Op::Copy]);
+    let first = &got[1];
+    // (hdir did not see whether the plugin replaced one)
+    assert!(!first.knows_replaced);
     assert_eq!(first.src.as_ref().unwrap().kind, "plugin");
     assert_eq!(first.src.as_ref().unwrap().host.as_deref(), Some("s3"));
     assert_eq!(first.by.as_ref().unwrap().title.shown(), "버킷");
@@ -247,19 +273,20 @@ fn plugin_report_what_was_made_is_a_copy_from_the_plugin() {
 #[test]
 fn plugin_report_an_old_file_and_the_folders_of_the_user_get_no_identity() {
     let (_t, keep, work) = places();
-    let home = keep.home.clone().unwrap();
+    let home = keep.folders[0].clone();
     fs::write(work.join("old"), "1").unwrap();
     let mut run = run_of(End::Ok);
     // (as if it had been there for a while when the run began)
     run.since = SystemTime::now() + Duration::from_secs(60);
     let got = records_of(&made(&work.join("old")), &run, &keep);
-    assert_eq!(identified(&got[0]), [false]);
+    assert_eq!(identified(&got[1]), [false]);
     // new, but not to be taken
     let run = run_of(End::Ok);
     fs::write(keep.config.join("config.toml"), "").unwrap();
     fs::write(keep.plugin.join("list.sh"), "").unwrap();
     let all = [
         home.clone(),
+        keep.folders[1].clone(),
         home.parent().unwrap().to_path_buf(),
         keep.config.clone(),
         keep.plugin.clone(),
@@ -269,14 +296,14 @@ fn plugin_report_an_old_file_and_the_folders_of_the_user_get_no_identity() {
     ];
     for path in &all {
         let got = records_of(&made(path), &run, &keep);
-        assert_eq!(identified(&got[0]), [false], "{path:?}");
+        assert_eq!(identified(&got[1]), [false], "{path:?}");
     }
     // also by another way to it
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(home.parent().unwrap(), work.join("way")).unwrap();
         let got = records_of(&made(&work.join("way/me")), &run, &keep);
-        assert_eq!(identified(&got[0]), [false]);
+        assert_eq!(identified(&got[1]), [false]);
     }
 }
 
@@ -285,11 +312,11 @@ fn plugin_report_a_move_is_a_move_record() {
     let (_t, keep, work) = places();
     let to = work.join("to");
     fs::create_dir(&to).unwrap();
-    fs::write(to.join("same"), "1").unwrap();
-    fs::write(to.join("new name"), "1").unwrap();
+    comes_from(&work.join("same"), &to.join("same"));
+    comes_from(&work.join("old name"), &to.join("new name"));
     // (what is still at its old place was not moved)
+    comes_from(&work.join("stays"), &to.join("stays"));
     fs::write(work.join("stays"), "1").unwrap();
-    fs::write(to.join("stays"), "1").unwrap();
     let moved = |a: &str, b: &str| {
         let (a, b) = (work.join(a), to.join(b));
         line(&["moved", a.to_str().unwrap(), b.to_str().unwrap()])
@@ -297,12 +324,65 @@ fn plugin_report_a_move_is_a_move_record() {
     let text = moved("same", "same") + &moved("old name", "new name") + &moved("stays", "stays");
     let got = records_of(&text, &run_of(End::Ok), &keep);
     assert_eq!(got.len(), 2);
-    let e = &got[0];
+    let e = &got[1];
     assert_eq!(e.op, Op::Move);
     assert_eq!(e.by.as_ref().unwrap().name, "s3");
     assert_eq!(e.original(&e.items[1]), work.join("old name"));
     assert_eq!(e.current(&e.items[1]), Some(to.join("new name")));
     assert_eq!(identified(e), [true, true, false]);
+}
+
+/// A plugin that names the folder it moved a file into: that one was there.
+#[test]
+fn plugin_report_a_folder_that_got_a_file_was_not_moved() {
+    let (_t, keep, work) = places();
+    let (old, dir) = (work.join("a"), work.join("dir"));
+    fs::create_dir(&dir).unwrap();
+    fs::write(&old, "1").unwrap();
+    fs::rename(&old, dir.join("a")).unwrap();
+    let text = line(&["moved", old.to_str().unwrap(), dir.to_str().unwrap()]);
+    let got = records_of(&text, &run_of(End::Ok), &keep);
+    assert_eq!(identified(&got[1]), [false]);
+}
+
+/// `u` would put a file there.
+#[test]
+fn plugin_report_what_came_out_of_a_kept_folder_does_not_go_back() {
+    let (_t, keep, work) = places();
+    let moved = |from: &Path| {
+        let to = work.join("x");
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        comes_from(from, &to);
+        let text = line(&["moved", from.to_str().unwrap(), to.to_str().unwrap()]);
+        identified(&records_of(&text, &run_of(End::Ok), &keep)[1])
+    };
+    assert_eq!(moved(&keep.config.join("config.toml")), [false]);
+    assert_eq!(moved(&keep.plugin.join("list.sh")), [false]);
+    assert_eq!(moved(&keep.folders[1].join("x")), [true]);
+    // (its folder went, too)
+    let gone = work.join("gone/x");
+    let to = work.join("y");
+    comes_from(&work.join("z"), &to);
+    let text = line(&["moved", gone.to_str().unwrap(), to.to_str().unwrap()]);
+    let got = records_of(&text, &run_of(End::Ok), &keep);
+    assert_eq!(identified(&got[1]), [true]);
+}
+
+/// A value that is the beginning of another leaves nothing of that one.
+#[test]
+fn plugin_report_the_longer_value_is_hidden_first() {
+    let hidden = ["abcd".to_string(), "abcdefgh".to_string()];
+    assert_eq!(kept_text("used abcdefgh", &hidden), "used ***");
+}
+
+/// To look there would log in on the other computer.
+#[cfg(windows)]
+#[test]
+fn plugin_report_a_path_on_another_computer_is_not_looked_at() {
+    for path in [r"\\host\share\x", r"\\?\UNC\host\share\x", r"\\.\pipe\x"] {
+        assert_eq!(path_of(path), None, "{path}");
+    }
+    assert!(path_of(r"C:\a\b").is_some());
 }
 
 #[test]
@@ -313,5 +393,38 @@ fn plugin_report_past_so_many_records_the_rest_is_counted() {
         .collect();
     let got = records_of(&text, &run_of(End::Ok), &keep);
     assert_eq!(got.len(), MAX_RECORDS + 1);
-    assert_eq!(got.last().unwrap().items_truncated, 3);
+    assert_eq!(got[0].items_truncated, 3);
+}
+
+/// What the rule for `moved` stands on, on Windows too: a rename changes only
+/// the change time, a write both times to the same.
+#[test]
+fn plugin_report_a_rename_and_a_write_differ_in_the_times_they_set() {
+    use std::io::Write as _;
+    let t = tempfile::tempdir().unwrap();
+    let (a, b, dir) = (t.path().join("a"), t.path().join("b"), t.path().join("dir"));
+    let times = |p: &Path| {
+        let meta = fs::symlink_metadata(p).unwrap();
+        (changed_at(p, &meta).unwrap(), meta.modified().unwrap())
+    };
+    let from = SystemTime::now() - SLACK;
+    comes_from(&a, &b);
+    let (changed, modified) = times(&b);
+    assert!(changed >= from && changed <= SystemTime::now() + SLACK);
+    assert!(modified < from);
+    let mut file = fs::File::options().append(true).open(&b).unwrap();
+    file.write_all(b"2").unwrap();
+    drop(file);
+    let (changed, modified) = times(&b);
+    assert_eq!(changed, modified);
+    // a folder: something is put in it, then it is renamed
+    fs::create_dir(&dir).unwrap();
+    fs::rename(&b, dir.join("b")).unwrap();
+    let (changed, modified) = times(&dir);
+    assert_eq!(changed, modified);
+    std::thread::sleep(Duration::from_millis(50));
+    let to = t.path().join("to");
+    fs::rename(&dir, &to).unwrap();
+    let (changed, modified) = times(&to);
+    assert!(changed > modified, "{changed:?} {modified:?}");
 }

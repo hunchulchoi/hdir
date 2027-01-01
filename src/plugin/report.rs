@@ -30,6 +30,8 @@ const MAX_TEXT: usize = 200;
 const SLACK: Duration = Duration::from_secs(2);
 /// How long the folders a plugin made are counted, all together.
 const COUNT_LIMIT: Duration = Duration::from_secs(3);
+/// The same after a run that was stopped: it may be hdir that ends.
+const STOPPED_LIMIT: Duration = Duration::from_millis(300);
 /// A typed value this short is a word like any other.
 const HIDE_FROM: usize = 4;
 
@@ -70,9 +72,27 @@ pub struct Run {
 /// What must never get an identity.
 #[derive(Debug, Clone, Default)]
 pub struct Keep {
-    pub home: Option<PathBuf>,
+    /// The home folder and those every user has in it.
+    pub folders: Vec<PathBuf>,
     pub config: PathBuf,
     pub plugin: PathBuf,
+}
+
+/// The home folder, and those that every user has: nothing moves them.
+pub fn folders_of_user() -> Vec<PathBuf> {
+    [
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::picture_dir(),
+        dirs::audio_dir(),
+        dirs::video_dir(),
+        dirs::public_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The folder of one run's report, for this user alone; both go when this
@@ -104,7 +124,9 @@ pub struct Started {
 
 impl Started {
     /// Read what was told, remove the file and write the records into the
-    /// journal of `config`. Blocking; a failure to write says nothing.
+    /// journal of `config`. The run's own comes first: to look at what it
+    /// made may take long, and hdir may be about to end. Blocking; a failure
+    /// to write says nothing.
     pub fn finish(self, config: &Path, keep_days: u32) {
         let said = self
             .report
@@ -113,8 +135,18 @@ impl Started {
         let said = parse(&said);
         drop(self.report);
         let now = crate::clock::unix_secs(SystemTime::now());
-        for entry in records(&self.run, said, &self.keep) {
-            let _ = journal::append(config, &entry, keep_days, now);
+        let add = |entry: &Entry| {
+            let _ = journal::append(config, entry, keep_days, now);
+        };
+        let (own, files) = sorted(&self.run, said);
+        add(&own);
+        let until = Instant::now()
+            + match &self.run.end {
+                End::Stopped(_) => STOPPED_LIMIT,
+                _ => COUNT_LIMIT,
+            };
+        for batch in files {
+            add(&batch.looked_at(&self.run, &self.keep, until));
         }
     }
 }
@@ -146,11 +178,17 @@ pub fn read(path: &Path) -> Vec<u8> {
 }
 
 /// An absolute path with no `..`, as its parts spell it (a `/` at the end
-/// would follow a link).
+/// would follow a link). On Windows one of a drive: to look at `\\host\share`
+/// would log in there.
 fn path_of(text: &str) -> Option<PathBuf> {
+    use std::path::Prefix::{Disk, VerbatimDisk};
     let path = Path::new(text);
-    let up = path.components().any(|c| c == Component::ParentDir);
-    (path.is_absolute() && !up).then(|| path.components().collect())
+    let bad = path.components().any(|c| match c {
+        Component::ParentDir => true,
+        Component::Prefix(p) => !matches!(p.kind(), Disk(_) | VerbatimDisk(_)),
+        _ => false,
+    });
+    (path.is_absolute() && !bad).then(|| path.components().collect())
 }
 
 fn line_of(line: &str) -> Option<Said> {
@@ -196,8 +234,10 @@ pub fn parse(bytes: &[u8]) -> Parsed {
 }
 
 /// Was it made (or, `moved`, moved) since `since`? The times of what is
-/// there: `changed` is the status change time, which Windows has not, `born`
-/// the creation time, which not every file system tells.
+/// there: `changed` is the status change time, which FAT has not on Windows,
+/// `born` the creation time, which not every file system tells.
+/// `birth_follows`: a file that is given an older time gets that as its birth,
+/// too (macOS).
 pub fn fresh(
     moved: bool,
     dir: bool,
@@ -205,13 +245,16 @@ pub fn fresh(
     born: Option<SystemTime>,
     modified: Option<SystemTime>,
     since: SystemTime,
+    birth_follows: bool,
 ) -> bool {
     let since = since.checked_sub(SLACK).unwrap_or(since);
     let new = |at: Option<SystemTime>| at.is_some_and(|at| at >= since);
     if moved {
+        // a rename leaves the time of the last write. A write sets both to the
+        // same, and so does what is put into a folder: that one was there
         return match changed {
-            Some(_) => new(changed),
-            None => new(born) || new(modified),
+            Some(_) => new(changed) && changed != modified,
+            None => new(born),
         };
     }
     // a folder changes with each thing put in it: only its birth says that
@@ -220,9 +263,13 @@ pub fn fresh(
         return new(born) && (changed.is_none() || new(changed));
     }
     match changed {
-        // (an old file that was added to is changed too; one that was given
-        // an older time has that as its birth on macOS)
-        Some(_) => new(changed) && (born.is_none() || new(born) || born == modified),
+        // (an old file that was added to or renamed is changed, too. A time
+        // that was given, as a download's, has whole seconds; that of a file
+        // written at once has not)
+        Some(_) => {
+            let given = || birth_follows && born == modified && whole_secs(modified);
+            new(changed) && (born.is_none() || new(born) || given())
+        }
         None => match born {
             Some(_) => new(born),
             None => new(modified),
@@ -230,60 +277,77 @@ pub fn fresh(
     }
 }
 
-#[cfg(unix)]
-fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    let secs = u64::try_from(meta.ctime()).ok()?;
-    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+fn whole_secs(at: Option<SystemTime>) -> bool {
+    at.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.subsec_nanos() == 0)
 }
 
-#[cfg(not(unix))]
-fn changed_at(_: &std::fs::Metadata) -> Option<SystemTime> {
-    None
+fn changed_at(path: &Path, meta: &std::fs::Metadata) -> Option<SystemTime> {
+    let (secs, nanos) = crate::platform::change_time_at(path, meta)?;
+    let since = Duration::new(u64::try_from(secs).ok()?, u32::try_from(nanos).ok()?);
+    SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
-/// Is `path` a root, or (by its identity, by whatever way it is reached) the
-/// home folder, hdir's or the plugin's, one above them, or in one of the last
-/// two?
-fn guarded(path: &Path, keep: &Keep) -> bool {
+/// hdir's folders and the plugin's: nothing in them gets an identity, nor
+/// what would go back there.
+fn in_own(dir: &Path, keep: &Keep) -> bool {
     let id = |p: &Path| file_id(p, true).ok().map(|id| (id.0, id.1));
-    let mine = file_id(path, false).ok().map(|id| (id.0, id.1));
-    let (Some(mine), Some(_)) = (mine, path.file_name()) else {
-        return true;
-    };
     let own = [&keep.config, &keep.plugin];
-    let mut above = own.into_iter().chain(&keep.home).flat_map(|p| {
-        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        real.ancestors().filter_map(id).collect::<Vec<_>>()
-    });
-    if above.any(|a| a == mine) {
-        return true;
-    }
     let own: HashSet<_> = own.into_iter().filter_map(|p| id(p)).collect();
-    let real = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
+    // (of a folder that is gone, the one it was in)
+    let real = dir.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
     real.is_none_or(|p| p.ancestors().filter_map(id).any(|a| own.contains(&a)))
 }
 
-/// Give `item` the identity of what is at `path`, if it may have one.
-fn identify(item: &mut Item, path: &Path, moved: bool, run: &Run, keep: &Keep, until: Instant) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+/// Is `path` a root, or (by its identity, by whatever way it is reached) one
+/// of the user's folders, hdir's or the plugin's, one above them, or in one of
+/// the last two?
+fn guarded(path: &Path, keep: &Keep) -> bool {
+    let id = |p: &Path| file_id(p, true).ok().map(|id| (id.0, id.1));
+    let mine = file_id(path, false).ok().map(|id| (id.0, id.1));
+    let (Some(mine), Some(_), Some(dir)) = (mine, path.file_name(), path.parent()) else {
+        return true;
+    };
+    let kept = [&keep.config, &keep.plugin].into_iter();
+    let mut above = kept.chain(&keep.folders).flat_map(|p| {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        real.ancestors().filter_map(id).collect::<Vec<_>>()
+    });
+    above.any(|a| a == mine) || in_own(dir, keep)
+}
+
+/// Give `item` the identity of what is at `to`, if it may have one; `from` is
+/// where it was moved from.
+fn identify(
+    item: &mut Item,
+    from: Option<&Path>,
+    to: &Path,
+    run: &Run,
+    keep: &Keep,
+    until: Instant,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(to) else {
         return;
     };
     let new = fresh(
-        moved,
+        from.is_some(),
         meta.is_dir(),
-        changed_at(&meta),
+        changed_at(to, &meta),
         meta.created().ok(),
         meta.modified().ok(),
         run.since,
+        cfg!(target_os = "macos"),
     );
-    if !new || guarded(path, keep) {
+    if !new || guarded(to, keep) {
         return;
     }
-    match moved {
-        true => journal::look_at(item, path),
-        false => journal::count_at(item, path, &|| Instant::now() >= until),
+    let Some(from) = from else {
+        return journal::count_at(item, to, &|| Instant::now() >= until);
+    };
+    // (what is still where it was did not move)
+    let stays = std::fs::symlink_metadata(from).is_ok();
+    if !stays && from.parent().is_some_and(|dir| !in_own(dir, keep)) {
+        journal::look_at(item, to);
     }
 }
 
@@ -291,7 +355,13 @@ fn identify(item: &mut Item, path: &Path, moved: bool, run: &Run, keep: &Keep, u
 /// one harmless line.
 fn kept_text(text: &str, hidden: &[String]) -> String {
     let mut text = text.to_string();
-    for value in hidden.iter().filter(|v| v.chars().count() >= HIDE_FROM) {
+    let mut hidden: Vec<&String> = hidden
+        .iter()
+        .filter(|v| v.chars().count() >= HIDE_FROM)
+        .collect();
+    // (one may be the beginning of another)
+    hidden.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    for value in hidden {
         text = text.replace(value.as_str(), "***");
     }
     let text = crate::failure_log::mask(&text);
@@ -312,9 +382,49 @@ fn folder_of(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
     Some((path.parent()?, path.file_name()?))
 }
 
-/// The records of `run`, the run's own last. Blocking.
-pub fn records(run: &Run, said: Parsed, keep: &Keep) -> Vec<Entry> {
-    let until = Instant::now() + COUNT_LIMIT;
+/// The items of one verb and one pair of folders: a record of its own.
+struct Batch {
+    from: Option<PathBuf>,
+    dir: PathBuf,
+    entry: Entry,
+    /// Where each item was, and where it is.
+    at: Vec<(Option<PathBuf>, PathBuf)>,
+}
+
+impl Batch {
+    fn new(from: Option<PathBuf>, dir: &Path, run: &Run) -> Batch {
+        let mut entry = entry_of(if from.is_some() { Op::Move } else { Op::Copy }, run);
+        entry.src = Some(match &from {
+            Some(from) => Place::new(None, from),
+            None => Place {
+                kind: "plugin".into(),
+                host: Some(run.name.clone()),
+                dir: Stored::of(dir),
+            },
+        });
+        entry.dst = Some(Place::new(None, dir));
+        // (whether it replaced something, only the plugin knows)
+        entry.knows_replaced = false;
+        Batch {
+            from,
+            dir: dir.to_path_buf(),
+            entry,
+            at: Vec::new(),
+        }
+    }
+
+    /// Its record, after a look at each item. Blocking.
+    fn looked_at(mut self, run: &Run, keep: &Keep, until: Instant) -> Entry {
+        for (item, (from, to)) in self.entry.items.iter_mut().zip(&self.at) {
+            identify(item, from.as_deref(), to, run, keep, until);
+        }
+        self.entry.cap();
+        self.entry
+    }
+}
+
+/// The record of the run itself, and what it made and moved. Looks at no file.
+fn sorted(run: &Run, said: Parsed) -> (Entry, Vec<Batch>) {
     let (result, reason) = match &run.end {
         End::Ok => (OK, None),
         End::Failed(why) => (FAILED, Some(why.clone())),
@@ -327,11 +437,9 @@ pub fn records(run: &Run, said: Parsed, keep: &Keep) -> Vec<Entry> {
     (action.result, action.reason) = (result.to_string(), reason);
     action.no_undo = action.did();
     own.items.push(action);
-    // one record a verb and pair of folders
-    let mut files: Vec<(Option<PathBuf>, PathBuf, Entry)> = Vec::new();
+    let mut files: Vec<Batch> = Vec::new();
     let mut seen = HashSet::new();
     for line in said.said {
-        let mut stays = false;
         let (from, to) = match line {
             Said::Did(text) => {
                 let text = kept_text(&text, &run.hidden);
@@ -343,29 +451,21 @@ pub fn records(run: &Run, said: Parsed, keep: &Keep) -> Vec<Entry> {
                 continue;
             }
             Said::Made(path) => (None, path),
-            Said::Moved(from, to) => {
-                // (what is still where it was did not move)
-                stays = std::fs::symlink_metadata(&from).is_ok();
-                (Some(from), to)
-            }
+            Said::Moved(from, to) => (Some(from), to),
         };
         if !seen.insert((from.clone(), to.clone())) {
             continue;
         }
-        let moved = from.is_some();
-        let (Some((dir, name)), from) = (folder_of(&to), from.as_deref().and_then(folder_of))
-        else {
+        let was = from.as_deref().map(folder_of);
+        let (Some((dir, name)), None | Some(Some(_))) = (folder_of(&to), was) else {
             own.malformed += 1;
             continue;
         };
-        if moved && from.is_none() {
-            own.malformed += 1;
-            continue;
-        }
-        let from_dir = from.map(|f| f.0.to_path_buf());
+        let was = was.flatten();
+        let from_dir = was.map(|(dir, _)| dir.to_path_buf());
         let at = files
             .iter()
-            .position(|(f, d, _)| *f == from_dir && d == dir);
+            .position(|b| b.from == from_dir && b.dir == dir);
         let at = match at {
             Some(at) => at,
             None if files.len() == MAX_RECORDS => {
@@ -373,38 +473,19 @@ pub fn records(run: &Run, said: Parsed, keep: &Keep) -> Vec<Entry> {
                 continue;
             }
             None => {
-                let mut entry = entry_of(if moved { Op::Move } else { Op::Copy }, run);
-                entry.src = Some(match &from_dir {
-                    Some(from) => Place::new(None, from),
-                    None => Place {
-                        kind: "plugin".into(),
-                        host: Some(run.name.clone()),
-                        dir: Stored::of(dir),
-                    },
-                });
-                entry.dst = Some(Place::new(None, dir));
-                files.push((from_dir, dir.to_path_buf(), entry));
+                files.push(Batch::new(from_dir, dir, run));
                 files.len() - 1
             }
         };
-        let mut item = match from {
-            // (named as it was; `to` where its name changed)
-            Some((_, was)) => {
-                let mut item = Item::new(was, None);
-                item.to = (was != name).then(|| Stored::of(name));
-                item
-            }
-            None => Item::new(name, None),
-        };
-        if !stays {
-            identify(&mut item, &to, moved, run, keep, until);
-        }
-        files[at].2.items.push(item);
+        // (named as it was; `to` where its name changed)
+        let first = was.map_or(name, |(_, was)| was);
+        let mut item = Item::new(first, None);
+        item.to = (first != name).then(|| Stored::of(name));
+        files[at].entry.items.push(item);
+        files[at].at.push((from, to));
     }
-    let mut out: Vec<Entry> = files.into_iter().map(|f| f.2).collect();
-    out.push(own);
-    out.iter_mut().for_each(Entry::cap);
-    out
+    own.cap();
+    (own, files)
 }
 
 #[cfg(test)]

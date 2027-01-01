@@ -346,7 +346,7 @@ fn note(
         },
         report: file,
         keep: report::Keep {
-            home: std::env::home_dir(),
+            folders: report::folders_of_user(),
             config: job.config_dir.clone(),
             plugin: job.plugin_dir.clone(),
         },

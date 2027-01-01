@@ -106,6 +106,9 @@ pub(super) struct State {
     pub(super) titles: Vec<(PathBuf, String)>,
     looking: Option<Receiver<Vec<(PathBuf, String)>>>,
     looked: bool,
+    /// A worker writes what a run left into the journal, and ends by a word
+    /// if there was something.
+    noting: Vec<Receiver<()>>,
 }
 
 impl State {
@@ -126,7 +129,10 @@ impl State {
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
         // (a quiet one in the test's hands does not end by itself)
-        self.running.is_some() || self.place.is_some() || self.looking.is_some()
+        self.running.is_some()
+            || self.place.is_some()
+            || self.looking.is_some()
+            || !self.noting.is_empty()
     }
 
     /// The title of the action whose command is running: not while it is
@@ -252,21 +258,27 @@ impl App {
         let (mut job, order) = (pending.job.clone(), pending.order.clone());
         job.journal = self.journal_on();
         let keep = self.settings.journal_keep_days;
+        let (written, noting) = mpsc::channel();
+        self.plugin_acts.noting.push(noting);
         std::thread::spawn(move || {
             let _alive = alive;
             let mut started = None;
             let acted = run::act_noting(&job, &order, &*runner, &stop, &mut started);
-            // (written here: hdir may end before the app sees the end of it;
-            // a screen command has yet to run)
-            let mut screen = None;
-            match started {
-                Some(s) if matches!(acted, Acted::Screen(_)) => screen = Some(Box::new(s)),
-                Some(s) => s.finish(&job.config_dir, keep),
-                None => {}
-            }
+            let config = job.config_dir.clone();
             // (let go before the end of it is seen)
             drop(job);
+            // (a screen command has yet to run)
+            let screen = match &acted {
+                Acted::Screen(_) => started.take().map(Box::new),
+                _ => None,
+            };
             let _ = tx.send((acted, screen));
+            // (here: hdir may end before the app sees the end of the action.
+            // Nobody waits for it)
+            if let Some(started) = started {
+                started.finish(&config, keep);
+                let _ = written.send(());
+            }
         });
         self.plugin_acts.last_id += 1;
         self.plugin_acts.running = Some(Running {
@@ -342,10 +354,26 @@ impl App {
     pub(super) fn tick_plugin_actions(&mut self) -> bool {
         let mut changed = self.tick_plugin_form();
         changed |= self.tick_plugin_running();
+        changed |= self.tick_plugin_noted();
         changed |= self.tick_plugin_held();
         changed |= self.tick_plugin_place();
         changed |= self.tick_plugin_titles();
         changed
+    }
+
+    /// The journal's window shows what was written since.
+    fn tick_plugin_noted(&mut self) -> bool {
+        let mut wrote = false;
+        self.plugin_acts.noting.retain(|rx| {
+            let got = rx.try_recv();
+            wrote |= got.is_ok();
+            matches!(got, Err(TryRecvError::Empty))
+        });
+        let shown = self.journal_win.as_ref().is_some_and(|j| !j.loading());
+        if wrote && shown {
+            self.load_journal(crate::journal_view::Change::None);
+        }
+        wrote && shown
     }
 
     fn tick_plugin_running(&mut self) -> bool {
@@ -383,7 +411,6 @@ impl App {
         let Some(running) = self.plugin_acts.running.take() else {
             return false;
         };
-        self.load_journal(crate::journal_view::Change::None);
         // (one that ended by itself first is told as it ended)
         match acted {
             Acted::Failed(_) if running.stopped => {
@@ -653,9 +680,12 @@ impl App {
             Arc::clone(&self.list_readers),
             self.settings.journal_keep_days,
         );
+        let (written, noting) = mpsc::channel();
+        self.plugin_acts.noting.push(noting);
         std::thread::spawn(move || {
             let _alive = alive;
             noted.finish(&config, keep);
+            let _ = written.send(());
         });
     }
 

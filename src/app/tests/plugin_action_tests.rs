@@ -659,6 +659,8 @@ fn one_quiet_action_at_a_time_and_the_window_says_that_it_runs() {
     until(&mut s.app, "started", || {
         held.started.lock().unwrap().len() == 2
     });
+    // (the command may have begun before the first tick, which tells the window)
+    s.app.tick();
     let text = screen(&mut s.app);
     assert!(
         text.contains("실행 중") && text.contains("바로함"),

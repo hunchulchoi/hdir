@@ -90,7 +90,8 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         return Goto::Unknown;
     }
     let name = match &item.to {
-        Some(to) if renames => to,
+        // (a plugin may have renamed what it moved)
+        Some(to) if renames || entry.op == Op::Move && arrived => to,
         _ => &item.name,
     };
     match dir.or(place.map(|p| &p.dir)).map(journal::Stored::os) {

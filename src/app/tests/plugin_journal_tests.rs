@@ -58,6 +58,8 @@ struct Script {
     report: Mutex<String>,
     /// Files to make while it "runs".
     makes: Mutex<Vec<(PathBuf, String)>>,
+    /// Files to rename.
+    moves: Mutex<Vec<(PathBuf, PathBuf)>>,
     ends: Mutex<Option<Ends>>,
     /// `HDIR_JOURNAL` of each run: `None` not given.
     told: Mutex<Vec<Option<PathBuf>>>,
@@ -82,6 +84,9 @@ impl Runner for Script {
             .map(PathBuf::from);
         for (path, text) in self.makes.lock().unwrap().iter() {
             fs::write(path, text).unwrap();
+        }
+        for (from, to) in self.moves.lock().unwrap().iter() {
+            fs::rename(from, to).unwrap();
         }
         if let Some(at) = &told {
             fs::write(at, self.report.lock().unwrap().as_bytes()).unwrap();
@@ -290,7 +295,7 @@ fn plugin_journal_a_made_file_goes_to_the_trash_and_a_changed_one_stays() {
     let got = s.records();
     assert_eq!(
         got.iter().map(|e| e.op).collect::<Vec<_>>(),
-        [Op::Copy, Op::Plugin]
+        [Op::Plugin, Op::Copy]
     );
     fs::write(&b, "changed").unwrap();
     s.app.plugin = None;
@@ -298,8 +303,7 @@ fn plugin_journal_a_made_file_goes_to_the_trash_and_a_changed_one_stays() {
     tick_until(&mut s.app, "the journal", |a| {
         a.journal_win.as_ref().is_some_and(|j| !j.loading())
     });
-    // (the newest is the plugin's own: one down is the copy)
-    press(&mut s.app, KeyCode::Down);
+    // (the newest is the copy, the plugin's own is below)
     press(&mut s.app, KeyCode::Char('u'));
     tick_until(&mut s.app, "the preview", |a| {
         a.journal_preview.is_none() && a.dialog.is_some()
@@ -307,6 +311,7 @@ fn plugin_journal_a_made_file_goes_to_the_trash_and_a_changed_one_stays() {
     let shown = draw_text(&mut s.app, 100, 30);
     assert!(shown.contains("2개 중 1개"), "{shown}");
     assert!(!shown.contains("원본"), "{shown}");
+    assert!(shown.contains("덮어써서 없어진"), "{shown}");
     advance(2000);
     press(&mut s.app, KeyCode::Left);
     advance(2000);
@@ -328,8 +333,8 @@ fn plugin_journal_an_old_file_named_as_made_stays() {
     s.says(&format!("made\t{}\n", old.display()));
     s.key('b');
     let got = s.records();
-    assert_eq!(got[0].op, Op::Copy);
-    assert_eq!(got[0].items[0].ino, None, "{got:?}");
+    assert_eq!(got[1].op, Op::Copy);
+    assert_eq!(got[1].items[0].ino, None, "{got:?}");
 }
 
 #[test]
@@ -410,7 +415,12 @@ fn plugin_journal_a_renaming_move_is_shown_with_its_plugin_and_goes_back() {
     let to = s.here("to");
     fs::create_dir(&to).unwrap();
     let (was, now) = (s.here("old name"), to.join("new name"));
-    *s.script.makes.lock().unwrap() = vec![(now.clone(), "1".into())];
+    fs::write(&was, "1").unwrap();
+    let file = fs::File::options().write(true).open(&was).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(90);
+    file.set_modified(old).unwrap();
+    drop(file);
+    *s.script.moves.lock().unwrap() = vec![(was.clone(), now.clone())];
     s.says(&format!("moved\t{}\t{}\n", was.display(), now.display()));
     s.key('b');
     s.app.plugin = None;
@@ -424,7 +434,6 @@ fn plugin_journal_a_renaming_move_is_shown_with_its_plugin_and_goes_back() {
         shown.contains("이동 도구") && shown.contains("old name"),
         "{shown}"
     );
-    press(&mut s.app, KeyCode::Down);
     press(&mut s.app, KeyCode::Char('u'));
     tick_until(&mut s.app, "the preview", |a| {
         a.journal_preview.is_none() && a.dialog.is_some()
@@ -436,4 +445,25 @@ fn plugin_journal_a_renaming_move_is_shown_with_its_plugin_and_goes_back() {
     let back = was.clone();
     tick_until(&mut s.app, "the undo", move |_| back.exists());
     assert!(!now.exists());
+}
+
+/// Writing it may take long (here: another hdir has the file), and is not
+/// what the user waits for.
+#[test]
+fn plugin_journal_the_action_has_ended_before_its_record_is_written() {
+    let mut s = setup();
+    let log = journal::file(s.cfg.path()).parent().unwrap().to_path_buf();
+    fs::create_dir_all(&log).unwrap();
+    let lock = fs::File::create(log.join("journal.lock")).unwrap();
+    lock.lock().unwrap();
+    s.says("did\tx\n");
+    advance(2000);
+    press(&mut s.app, KeyCode::Char('b'));
+    let from = Instant::now();
+    tick_until(&mut s.app, "the end of it", |a| !a.plugin_acts.acting());
+    let took = from.elapsed();
+    drop(lock);
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    settle(&mut s.app);
+    assert_eq!(s.records().len(), 1);
 }
