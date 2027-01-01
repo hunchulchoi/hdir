@@ -4744,7 +4744,7 @@ fn try_rsync_with_bin(
                     ctl.on_progress(delta, &current);
                 }
             }
-            Some(RsyncEvent::Other) | None => {}
+            Some(RsyncEvent::Other | RsyncEvent::Line(_)) | None => {}
         }
         ctl.is_cancelled()
     });

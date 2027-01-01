@@ -234,3 +234,25 @@ fn a_value_is_found_without_the_blanks_around_it() {
     assert!(s.is_short("A"));
     assert_eq!(s.blot("a      b"), "a      b");
 }
+
+#[test]
+fn the_end_of_a_text_that_was_cut_off_may_be_the_start_of_a_value() {
+    let steps = [step(Place::Remote, &["A", "B"])];
+    let both = |a: &'static str, b: &'static str, text: &str| {
+        let value = |n: &str| if n == "A" { a } else { b };
+        Secrets::read(&steps, |n| Some(value(n).into())).blot_cut(text)
+    };
+    let cut = |text: &str| both("q7-secret", "q7-secret-two", text);
+    assert_eq!(cut("x q7-sec"), "x ***");
+    assert_eq!(cut("x q7-"), "x q7-", "too little to tell");
+    assert_eq!(cut("x q7-secret-tw"), "x ***");
+    assert_eq!(cut("q7-secret q7-se"), "*** ***");
+    assert_eq!(cut("q7-sec x"), "q7-sec x", "not at the end");
+    // a whole value at the end, the end of which is how another begins
+    assert_eq!(both("q7-secret", "cret-other", "x q7-secret"), "x ***");
+    assert_eq!(
+        both("비밀번호는 이것", "x\ny-and-more", "한 비밀번호"),
+        "한 ***"
+    );
+    assert_eq!(both("aaaa-first", "b\nsecond-line", "x second-l"), "x ***");
+}

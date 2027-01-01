@@ -24,6 +24,17 @@ pub struct Batch {
     pub to: OsString,
 }
 
+/// What a `sync` is about to delete on the server, not all of which the
+/// person was told of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletes {
+    /// The folder on the server.
+    pub to: String,
+    pub all: usize,
+    /// The names of what was not shown before.
+    pub unseen: Vec<String>,
+}
+
 /// What the app is to do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Want {
@@ -36,6 +47,8 @@ pub enum Want {
     Follow(Do),
     /// Ask the person this, then [`Job::answered`].
     Question(String),
+    /// The same, before a `sync` deletes this.
+    Deletes(Deletes),
     /// The step under way failed: [`Job::retry`], [`Job::skip`] or
     /// [`Job::give_up`].
     Asks,
@@ -79,12 +92,16 @@ pub struct Job {
     out: Output,
     cancel: Arc<AtomicBool>,
     what: Option<Do>,
+    /// What the person is asked about now: whether it may be deleted.
+    gone: Option<Vec<Vec<u8>>>,
     waits: Waits,
     /// The step under way, or the one that failed, may have changed something
     /// (also in an earlier try).
     touched: bool,
     /// Of the failed steps that were passed over, why they failed.
     passed: Vec<(usize, Fate)>,
+    /// What a `sync` left on the server, by step (see [`Went::Left`]).
+    left: Vec<(usize, Vec<String>)>,
     /// What the app was told last of what it is to decide.
     told: Option<Want>,
 }
@@ -99,9 +116,11 @@ impl Job {
             hands,
             cancel: Arc::default(),
             what: None,
+            gone: None,
             waits: Waits::Nothing,
             touched: false,
             passed: Vec::new(),
+            left: Vec::new(),
             told: None,
         }
     }
@@ -137,12 +156,18 @@ impl Job {
         }
     }
 
-    /// The step is a command, a service or a container: once it began, it may
-    /// have changed something. (Of a copy the app hands back what was sent.)
+    /// What step `at` found on the server to delete, and left there.
+    pub fn left(&self, at: usize) -> &[String] {
+        let of = self.left.iter().find(|(step, _)| *step == at);
+        of.map_or(&[], |(_, names)| names)
+    }
+
+    /// The step is a command, a folder to sync, a service or a container: once
+    /// it began, it may have changed something. (Of a copy the app hands back what was sent.)
     fn acts(&self) -> bool {
         matches!(
             self.what,
-            Some(Do::Run { .. } | Do::Service { .. } | Do::Docker { .. })
+            Some(Do::Sync { .. } | Do::Run { .. } | Do::Service { .. } | Do::Docker { .. })
         )
     }
 
@@ -239,6 +264,12 @@ impl Job {
     fn did(&mut self, did: Did) -> Option<Want> {
         match did {
             Did::Went(Went::Done) => self.came(Came::Done { file: None }),
+            Did::Went(Went::Left(names)) => {
+                let text = |n: &Vec<u8>| self.out.blot(&String::from_utf8_lossy(n));
+                let names = names.iter().map(text).collect();
+                self.left.push((self.run.at(), names));
+                self.came(Came::Done { file: None });
+            }
             Did::Went(Went::Failed(why)) => {
                 self.touched |= self.acts();
                 self.came(Came::Failed(why));
@@ -251,6 +282,27 @@ impl Job {
             Did::Went(Went::Terminal(argv)) => {
                 self.waits = Waits::Terminal;
                 return Some(Want::Terminal(argv));
+            }
+            // (ended while it counted)
+            Did::Went(Went::Deletes(_)) if self.cancel.load(Ordering::Relaxed) => {
+                self.came(Came::Failed(crate::session::cancelled_msg().into()));
+            }
+            Did::Went(Went::Deletes(counts)) => {
+                let Some(Do::Sync { sync, known }) = &self.what else {
+                    return None;
+                };
+                let known: HashSet<&Vec<u8>> = known.iter().collect();
+                let unseen = counts.lost().filter(|g| !known.contains(g));
+                let want = Want::Deletes(Deletes {
+                    to: sync.to.to_string_lossy().into_owned(),
+                    all: counts.lost().count(),
+                    unseen: unseen
+                        .map(|g| String::from_utf8_lossy(g).into_owned())
+                        .collect(),
+                });
+                self.gone = Some(counts.lost().cloned().collect());
+                self.waits = Waits::Answer;
+                return Some(want);
             }
             Did::Went(Went::NotHere) => {
                 let why = t("여기서 할 수 없는 단계", "a step that is not for a worker");
@@ -333,16 +385,23 @@ impl Job {
         matches!(self.waits, Waits::Answer)
     }
 
-    /// The answer to a [`Want::Question`]; `false`: the run ends before it.
+    /// The answer to a [`Want::Question`] or [`Want::Deletes`]; `false`: the
+    /// run ends before it.
     pub fn answered(&mut self, yes: bool) {
         if !self.is_asking() {
             return;
         }
-        if yes {
-            self.came(Came::Done { file: None });
-        } else {
-            self.waits = Waits::Nothing;
-            self.run.refuse();
+        self.waits = Waits::Nothing;
+        match (yes, self.gone.take()) {
+            (false, _) => self.run.refuse(),
+            (true, None) => self.came(Came::Done { file: None }),
+            // (it counts once more: this may have taken long)
+            (true, Some(gone)) => {
+                self.run.agree(gone.clone());
+                if let Some(Do::Sync { sync, .. }) = self.what.clone() {
+                    self.start(Do::Sync { sync, known: gone });
+                }
+            }
         }
     }
 

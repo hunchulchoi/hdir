@@ -198,6 +198,7 @@ pub mod recipe_job;
 pub mod recipe_plan;
 pub mod recipe_run;
 pub mod recipe_secret;
+pub mod recipe_sync;
 pub mod recipe_text;
 pub mod recipe_view;
 pub mod recipes;

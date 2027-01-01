@@ -14,9 +14,9 @@ use crate::i18n::t;
 use crate::journal::{Draft, Entry, Item, PARTIAL, Place, Stored};
 use crate::plugin::fields::Field;
 use crate::recipe_exec::Hands;
-use crate::recipe_job::{Batch, Fate, Job, Want};
+use crate::recipe_job::{Batch, Deletes, Fate, Job, Want};
 use crate::recipe_plan::{Values, answer, date};
-use crate::recipe_run::{Do, Run, Server as Can, State as Stands, asks};
+use crate::recipe_run::{Do, Planned, Run, Server as Can, State as Stands, asks, deletes};
 use crate::recipe_secret::Secrets;
 use crate::recipe_text::{step_key, step_word};
 use crate::recipe_view::{self, Outcome, Preview, RecipePane};
@@ -39,6 +39,10 @@ pub(super) struct State {
     early: Option<Instant>,
     /// Where the secrets are looked up; `None`: hdir's own environment.
     pub(super) env: Option<fn(&str) -> Option<OsString>>,
+    /// The program for a `sync`; `None`: `rsync`.
+    pub(super) rsync: Option<OsString>,
+    /// What the question before the run was about.
+    asked: Option<(Vec<Planned>, Option<SshTarget>)>,
 }
 
 /// The recipe under way.
@@ -73,10 +77,18 @@ enum Hand {
     Terminal(Weak<()>),
     /// The question of a step.
     Question {
-        text: String,
+        what: Asked,
         /// It was on the screen: it does not come back by itself.
         asked: bool,
     },
+}
+
+/// What a step asks before it goes on.
+#[derive(Clone)]
+enum Asked {
+    Text(String),
+    /// Whether this may be deleted on the server.
+    Deletes(Deletes),
 }
 
 impl Running {
@@ -372,9 +384,10 @@ impl App {
             recipe.of_folder && !(self.servers().iter()).any(|s| s.name == recipe.server);
         let (can, session) = found.unzip();
         let leads_to = session.as_ref().map(|s| s.target.clone());
+        let hands = (session.as_ref()).map(|s| self.recipe_hands(s, &recipe, ""));
         let address = move || session.map_or_else(String::new, |s| s.address().unwrap_or_default());
         if let Some(pane) = self.recipes.as_mut() {
-            let mut shown = Preview::new(name, recipe, values, can, address);
+            let mut shown = Preview::new(name, recipe, values, can, address, hands);
             shown.leads_to = leads_to;
             shown.stranger = stranger;
             pane.show(shown);
@@ -398,7 +411,7 @@ impl App {
         Ok((can, session))
     }
 
-    fn show_recipe_again(&mut self) {
+    pub(super) fn show_recipe_again(&mut self) {
         let shown = self.recipes.as_ref().and_then(RecipePane::preview);
         if let Some(p) = shown {
             let (name, recipe) = (p.name.clone(), Arc::clone(&p.recipe));
@@ -451,24 +464,37 @@ impl App {
                 return self.show_recipe_again();
             }
         };
-        if !asks(&recipe, can) {
+        let plan = (p.plan().unwrap_or_default().to_vec(), p.leads_to.clone());
+        let gone = deletes(&plan.0);
+        if !asks(&recipe, can) && gone == 0 {
+            self.recipe.asked = Some(plan);
             return self.run_recipe();
         }
         let address = p.address().unwrap_or_default();
         let (name, server) = (sanitize(&name), sanitize(&recipe.server));
         let n = recipe.steps.len();
-        let lines = vec![
+        let mut lines = vec![
             crate::tr!("레시피: {name} ({n}단계)", "Recipe: {name} ({n} steps)"),
             crate::tr!("서버: {server} ({address})", "Server: {server} ({address})"),
         ];
+        if gone > 0 {
+            lines.push(crate::tr!(
+                "서버에서 {gone}개를 지움 (되돌릴 수 없음)",
+                "Deletes {gone} on the server (cannot be undone)"
+            ));
+        }
         let (run, cancel) = (t("실행", "Run"), t("취소", "Cancel"));
         let mut dialog = if can.prod {
             let title = t("운영 서버에서 실행", "Run on a production server");
             Dialog::danger_choice(title, lines, run, cancel)
         } else {
             let title = t("배포 레시피 실행", "Run the deploy recipe");
-            Dialog::choice(title, lines, vec![run.into(), cancel.into()])
+            match gone {
+                0 => Dialog::choice(title, lines, vec![run.into(), cancel.into()]),
+                _ => Dialog::danger_choice(title, lines, run, cancel),
+            }
         };
+        self.recipe.asked = Some(plan);
         dialog.note_key(self.mono_ms());
         self.dialog = Some((dialog, PendingAction::RecipeStart));
         self.guard_new_question(code);
@@ -476,6 +502,7 @@ impl App {
 
     /// Run what the window shows.
     pub(super) fn run_recipe(&mut self) {
+        let asked = self.recipe.asked.take();
         let shown = self.recipes.as_ref().and_then(RecipePane::preview);
         let Some((p, plan)) = shown.and_then(|p| Some((p, p.plan()?))) else {
             self.status = Some(t("창이 닫혀 실행하지 않음", "The window closed: not run").into());
@@ -489,10 +516,19 @@ impl App {
                 return self.show_recipe_again();
             }
         };
+        let same = |(was, to): (Vec<Planned>, _)| was == plan && to == p.leads_to;
+        if !asked.is_some_and(same) {
+            let why = t(
+                "그 사이에 달라진 것이 있어 실행하지 않음: 다시 확인",
+                "Something has changed since: not run, look again",
+            );
+            self.status = Some(why.into());
+            return;
+        }
         let run = Run::new(Arc::clone(&p.recipe), p.values.clone(), plan);
         let address = p.address().unwrap_or_default().to_string();
         let prod = p.target().is_some_and(|at| at.prod);
-        let hands = recipe_hands(&session, &p.recipe, &address, &self.settings.docker);
+        let hands = self.recipe_hands(&session, &p.recipe, &address);
         let job = Job::new(p.name.clone(), p.recipe.server.clone(), run, hands);
         self.recipe.running = Some(Running {
             job,
@@ -536,13 +572,14 @@ impl App {
                 }
             },
         };
-        let docker = &self.settings.docker;
+        let renewed = session.map(|session| {
+            let hands = self.recipe_hands(&session, r.job.run().recipe(), &r.address);
+            (session, hands)
+        });
         let Some(r) = self.recipe.running.as_mut() else {
             return;
         };
-        if let Some(session) = session {
-            let recipe = r.job.run().recipe();
-            let hands = recipe_hands(&session, recipe, &r.address, docker);
+        if let Some((session, hands)) = renewed {
             r.job.set_hands(hands);
             r.session = session;
         }
@@ -684,21 +721,29 @@ impl App {
 
     /// The question of the step under way; `code`: the key that opens it, if
     /// one does.
-    fn put_recipe_question(&mut self, r: &Running, text: &str, code: Option<KeyCode>) {
+    fn put_recipe_question(&mut self, r: &Running, what: &Asked, code: Option<KeyCode>) {
         let (name, n) = (r.name(), r.job.run().at() + 1);
-        let lines = vec![
+        let mut lines = vec![
             crate::tr!("{name}: {n}단계", "{name}: step {n}"),
             String::new(),
-            sanitize(text),
         ];
-        let lines = lines.into_iter().chain([
+        let (title, go, red) = match what {
+            Asked::Text(text) => {
+                lines.push(sanitize(text));
+                (t("계속할지 확인", "Go on?"), t("계속", "Go on"), r.prod)
+            }
+            Asked::Deletes(what) => {
+                lines.extend(deletes_lines(what));
+                let title = t("서버에서 지울지 확인", "Delete on the server?");
+                (title, t("지우고 계속", "Delete, go on"), true)
+            }
+        };
+        lines.extend([
             String::new(),
             t("(Esc, n: 나중에 답함)", "(Esc, n: answer later)").into(),
         ]);
-        let lines = lines.collect();
-        let title = t("계속할지 확인", "Go on?");
-        let (go, stop) = (t("계속", "Go on"), t("여기서 멈춤", "Stop here"));
-        let mut dialog = if r.prod {
+        let stop = t("여기서 멈춤", "Stop here");
+        let mut dialog = if red {
             Dialog::danger_choice(title, lines, go, stop)
         } else {
             let buttons = vec![go.into(), stop.into()];
@@ -719,10 +764,10 @@ impl App {
         let Some(mut r) = self.recipe.running.take() else {
             return;
         };
-        if let Hand::Question { text, asked } = &mut r.hand {
+        if let Hand::Question { what, asked } = &mut r.hand {
             *asked = true;
-            let text = text.clone();
-            self.put_recipe_question(&r, &text, Some(code));
+            let what = what.clone();
+            self.put_recipe_question(&r, &what, Some(code));
         }
         self.recipe.running = Some(r);
     }
@@ -811,15 +856,15 @@ impl App {
                 r.job.ran(Err(why.into()));
             }
             hand @ Hand::Terminal(_) => r.hand = hand,
-            Hand::Question { text, mut asked } => {
+            Hand::Question { what, mut asked } => {
                 // what is typed for something else must not answer it
                 let looks = self.tool_window() == Some(Kind::Recipes) && self.nothing_on_top();
                 let now = self.staying() && self.calm() && (looks || self.person_pauses());
                 if !asked && now {
                     asked = true;
-                    self.put_recipe_question(r, &text, None);
+                    self.put_recipe_question(r, &what, None);
                 }
-                r.hand = Hand::Question { text, asked };
+                r.hand = Hand::Question { what, asked };
             }
         }
         None
@@ -848,8 +893,13 @@ impl App {
                 let how = self.recipe_follow(r, what);
                 r.job.ran(how.map(|()| 0));
             }
-            Want::Question(text) => {
-                r.hand = Hand::Question { text, asked: false };
+            want @ (Want::Question(_) | Want::Deletes(_)) => {
+                let what = match want {
+                    Want::Deletes(what) => Asked::Deletes(what),
+                    Want::Question(text) => Asked::Text(text),
+                    _ => return true,
+                };
+                r.hand = Hand::Question { what, asked: false };
                 if self.recipes.is_none() {
                     let name = r.name();
                     self.status = Some(crate::tr!(
@@ -1007,8 +1057,7 @@ impl App {
                 FollowPane::open_on(Some(Arc::clone(&r.session)), PathBuf::from(path))
             }
             Do::LogUnit { unit, scope } => {
-                let docker = &self.settings.docker;
-                let hands = recipe_hands(&r.session, r.job.run().recipe(), &r.address, docker);
+                let hands = self.recipe_hands(&r.session, r.job.run().recipe(), &r.address);
                 let follower = crate::services_logs::spawn(hands.services, scope, &unit)?;
                 let title = format!("journalctl {}", unit.replace(['/', '\\'], "_"));
                 FollowPane::with_follower(PathBuf::from(title), follower)
@@ -1092,7 +1141,7 @@ fn recipe_record(job: &Job) -> Draft {
         item.no_undo = item.did()
             && matches!(
                 step,
-                Step::Run { .. } | Step::Service { .. } | Step::Docker { .. }
+                Step::Sync { .. } | Step::Run { .. } | Step::Service { .. } | Step::Docker { .. }
             );
         item
     };
@@ -1104,21 +1153,39 @@ fn recipe_record(job: &Job) -> Draft {
     }
 }
 
-/// What does the steps of `recipe`, on `session` at `address`, and here.
-fn recipe_hands(
-    session: &Arc<RemoteSession>,
-    recipe: &Recipe,
-    address: &str,
-    docker: &crate::docker::DockerConfig,
-) -> Hands {
-    let docker = DockerTransport::new(Arc::clone(session), docker, b"/".to_vec());
-    Hands {
-        session: Arc::clone(session),
-        services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
-        docker: Arc::new(docker),
-        base: recipe.base.clone(),
-        of_folder: recipe.of_folder,
-        shell: crate::recipe_exec::local_shell(),
-        address: address.into(),
+/// What of the server a step is about to delete, for the question.
+fn deletes_lines(what: &Deletes) -> Vec<String> {
+    const NAMED: usize = 8;
+    let (to, all, n) = (sanitize(&what.to), what.all, what.unseen.len());
+    let mut lines = vec![
+        crate::tr!(
+            "{to}에서 {all}개를 지웁니다. 되돌릴 수 없습니다.",
+            "Deletes {all} in {to}. This cannot be undone."
+        ),
+        crate::tr!("미리보기에 없던 것 {n}개:", "Not in the preview ({n}):"),
+    ];
+    let name = |n: &String| format!("  {}", sanitize(n));
+    lines.extend(what.unseen.iter().take(NAMED).map(name));
+    if let more @ 1.. = n.saturating_sub(NAMED) {
+        lines.push(crate::tr!("  외 {more}개", "  and {more} more"));
+    }
+    lines
+}
+
+impl App {
+    /// What does the steps of `recipe`, on `session` at `address`, and here.
+    fn recipe_hands(&self, session: &Arc<RemoteSession>, recipe: &Recipe, address: &str) -> Hands {
+        let docker = &self.settings.docker;
+        let docker = DockerTransport::new(Arc::clone(session), docker, b"/".to_vec());
+        Hands {
+            session: Arc::clone(session),
+            services: Arc::new(RemoteTransport::new(Arc::clone(session), b"/".to_vec())),
+            docker: Arc::new(docker),
+            base: recipe.base.clone(),
+            of_folder: recipe.of_folder,
+            shell: crate::recipe_exec::local_shell(),
+            address: address.into(),
+            rsync: self.recipe.rsync.clone().unwrap_or_else(|| "rsync".into()),
+        }
     }
 }

@@ -163,7 +163,10 @@ impl Secrets {
     /// The same of a text that was cut off somewhere: a value may have begun
     /// at its end.
     pub fn blot_cut(&self, text: &str) -> String {
-        let mut out = self.blot(text);
+        let out = self.blot(text);
+        if out.ends_with(BLOT) {
+            return out;
+        }
         let lines = self.0.iter().filter_map(|(_, v)| match v {
             Value::Known(v) => Some(v.lines().map(str::trim)),
             _ => None,
@@ -171,13 +174,12 @@ impl Secrets {
         // (fewer letters of one tell nothing)
         let begun = |line: &str| {
             let ends = line.char_indices().map(|(at, _)| at).skip(LEAST);
-            ends.filter(|at| out.ends_with(&line[..*at])).max()
+            ends.filter(|at| text.ends_with(&line[..*at])).max()
         };
-        if let Some(n) = lines.flatten().filter_map(begun).max() {
-            out.truncate(out.len() - n);
-            out.push_str(BLOT);
+        match lines.flatten().filter_map(begun).max() {
+            Some(n) => self.blot(&text[..text.len() - n]) + BLOT,
+            None => out,
         }
-        out
     }
 
     /// `text` without the values, or any line of one.
