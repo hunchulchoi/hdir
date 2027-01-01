@@ -102,7 +102,7 @@ fn shown(pane: &mut RecipePane, server: Option<Server>) {
 fn shown_at(pane: &mut RecipePane, server: Option<Server>, address: &'static str) {
     let (name, recipe) = chosen(pane);
     let address = || address.to_string();
-    pane.show(Preview::new(name, recipe, values(), server, address));
+    pane.show(Preview::new(name, recipe, values(), server, address, None));
     waited(pane, "the plan", |p| {
         p.preview().is_some_and(|p| p.plan().is_some())
     });
@@ -180,7 +180,14 @@ fn a_recipe_is_run_only_from_its_whole_preview() {
         let _ = rx.recv();
         "deploy@web.example.com:22".to_string()
     };
-    pane.show(Preview::new(name, recipe, values(), Some(LINUX), slow));
+    pane.show(Preview::new(
+        name,
+        recipe,
+        values(),
+        Some(LINUX),
+        slow,
+        None,
+    ));
     // it is not known yet what would be done
     assert!(matches!(
         press(&mut pane, KeyCode::Enter),
@@ -232,7 +239,7 @@ fn job(dir: &Path, steps: &str) -> Job {
     let text = format!("[[recipes]]\nname = \"a\"\nserver = \"s\"\n{steps}");
     let mut all = crate::recipes::parse(&text, dir, None).unwrap();
     let recipe = Arc::new(all.remove(0).recipe.unwrap());
-    let plan = preview(&recipe, &values(), LINUX, &AtomicBool::new(false));
+    let plan = preview(&recipe, &values(), LINUX, None, &AtomicBool::new(false));
     let hands = Hands {
         docker: Arc::new(crate::docker_run::Unavailable),
         session: session(FakeCmd::new(|_| fail(1, "no"))),
@@ -241,6 +248,7 @@ fn job(dir: &Path, steps: &str) -> Job {
         of_folder: false,
         shell: crate::recipe_exec::local_shell(),
         address: String::new(),
+        rsync: "rsync".into(),
     };
     let run = Run::new(recipe, values(), &plan);
     Job::new("a".into(), "s".into(), run, hands)

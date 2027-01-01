@@ -106,6 +106,8 @@ pub struct Hands {
     pub shell: OsString,
     /// Where the server was when the person was asked; empty: not known.
     pub address: String,
+    /// The program of a `sync`.
+    pub rsync: OsString,
 }
 
 impl Hands {
@@ -133,12 +135,18 @@ impl Hands {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Went {
     Done,
+    /// Done, but these stay on the server: they came while a `sync` was under
+    /// way, or are folders with something else in them.
+    Left(Vec<Vec<u8>>),
     Failed(String),
     /// It could not be started: nothing was done.
     NotRun(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
     Terminal(Vec<OsString>),
+    /// A `sync` found something to delete on the server that the person was
+    /// not told of, and did nothing.
+    Deletes(crate::recipe_sync::Counts),
     /// A copy or a log: not for a worker.
     NotHere,
 }
@@ -544,6 +552,7 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
     match what {
         Do::Copy { .. } | Do::Confirm(_) | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
         Do::Docker { name, op } => container(hands, name, *op, cancel, out),
+        Do::Sync { sync, known } => crate::recipe_sync::perform(sync, known, hands, cancel, out),
         Do::Run {
             command,
             place,

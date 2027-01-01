@@ -429,6 +429,8 @@ pub enum RsyncEvent {
     Progress(Progress),
     /// Any other line: a header, a summary, a name that is not UTF-8.
     Other,
+    /// A line as it came ([`run_program_lines`]).
+    Line(Vec<u8>),
 }
 
 /// Parse one line/segment of `rsync --progress` output such as
@@ -648,12 +650,36 @@ const DRAIN_MAX: Duration = Duration::from_secs(10);
 pub fn run_program_polling(
     program: impl AsRef<OsStr>,
     args: &[OsString],
+    poll: impl FnMut(Option<RsyncEvent>) -> bool,
+) -> RunOutcome {
+    let classify = |line: &[u8]| classify_line(line).unwrap_or(RsyncEvent::Other);
+    run_program_reading(program.as_ref(), args, classify, poll)
+}
+
+/// The same with an output of another form (`--out-format`): `poll` is given
+/// every line that is not empty. `true`: end it.
+pub fn run_program_lines(
+    program: &OsStr,
+    args: &[OsString],
+    mut poll: impl FnMut(Option<&[u8]>) -> bool,
+) -> RunOutcome {
+    let as_it_is = |line: &[u8]| RsyncEvent::Line(line.to_vec());
+    run_program_reading(program, args, as_it_is, |ev| match ev {
+        Some(RsyncEvent::Line(line)) => poll(Some(&line)),
+        _ => poll(None),
+    })
+}
+
+fn run_program_reading(
+    program: &OsStr,
+    args: &[OsString],
+    classify: impl Fn(&[u8]) -> RsyncEvent + Send + 'static,
     mut poll: impl FnMut(Option<RsyncEvent>) -> bool,
 ) -> RunOutcome {
     if poll(None) {
         return RunOutcome::Cancelled;
     }
-    let mut cmd = Command::new(program.as_ref());
+    let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -668,7 +694,7 @@ pub fn run_program_polling(
         Err(e) => {
             return RunOutcome::Failed {
                 code: None,
-                message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+                message: format!("{}: {e}", program.to_string_lossy()),
             };
         }
     };
@@ -682,7 +708,7 @@ pub fn run_program_polling(
         let mut cur = Vec::new();
         let emit = |buf: &[u8], tx: &std::sync::mpsc::Sender<RsyncEvent>| {
             if !buf.is_empty() {
-                let _ = tx.send(classify_line(buf).unwrap_or(RsyncEvent::Other));
+                let _ = tx.send(classify(buf));
             }
         };
         while let Ok(n) = out.read(&mut buf) {
@@ -739,7 +765,7 @@ pub fn run_program_polling(
                 terminate_child(&mut child, false);
                 return RunOutcome::Failed {
                     code: None,
-                    message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+                    message: format!("{}: {e}", program.to_string_lossy()),
                 };
             }
         }

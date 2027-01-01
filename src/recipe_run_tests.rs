@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
@@ -30,7 +31,7 @@ fn values() -> Values {
 }
 
 fn plan(r: &Recipe, server: Server) -> Vec<Planned> {
-    preview(r, &values(), server, &AtomicBool::new(false))
+    preview(r, &values(), server, None, &AtomicBool::new(false))
 }
 
 const COPY: &str = "copy = \"app-*.jar\"\nto = \"/opt/{v}\"\n";
@@ -160,7 +161,7 @@ fn what_the_server_cannot_do_is_said_before_the_run() {
         ask: vec![("v".into(), "../etc".into())],
         ..values()
     };
-    let p = preview(&r, &bad, LINUX, &AtomicBool::new(false));
+    let p = preview(&r, &bad, LINUX, None, &AtomicBool::new(false));
     assert_eq!(stops(&p), [false, true, false, false, false, false]);
 }
 
@@ -306,7 +307,7 @@ fn a_value_that_makes_no_name_of_a_container_stops_the_recipe() {
     let mut values = values();
     for bad in ["1 -f", "a/b", "$(x)"] {
         values.ask = vec![("v".into(), bad.into())];
-        let p = preview(&r, &values, LINUX, &AtomicBool::new(false));
+        let p = preview(&r, &values, LINUX, None, &AtomicBool::new(false));
         let why = p[0].stop.clone().expect(bad);
         // (it goes into the record of failures)
         assert!(!why.contains(bad), "{why}");
@@ -413,4 +414,107 @@ fn an_answer_of_another_step_changes_nothing() {
     run.came(0, Came::Failed("x".into()));
     run.came(0, ok());
     assert_eq!(run.advance(), Next::Asks);
+}
+
+const SYNC: &str = "sync = \"dist\"\nto = \"/srv/{v}/www\"\ndelete = true\n";
+
+fn gone(names: &[&str]) -> Counts {
+    Counts {
+        new: 2,
+        gone: names.iter().map(|n| n.as_bytes().to_vec()).collect(),
+        ..Counts::default()
+    }
+}
+
+#[test]
+fn what_a_sync_would_delete_is_known_before_the_run() {
+    let r = recipe(Path::new("/"), &joined(&[SYNC, RESTART]));
+    let count = |s: &Sync, _: &AtomicBool| {
+        assert_eq!(
+            (&*s.from, &*s.to),
+            (OsStr::new("dist"), OsStr::new("/srv/1/www"))
+        );
+        Ok(gone(&["a", "b"]))
+    };
+    let cancel = AtomicBool::new(false);
+    let p = preview(&r, &values(), LINUX, Some(&count), &cancel);
+    assert_eq!(p[0].counted, Some(Ok(gone(&["a", "b"]))));
+    assert_eq!((stops(&p), deletes(&p)), (vec![false, false], 2));
+    let mut run = Run::new(Arc::new(r.clone()), values(), &p);
+    let known = |run: &mut Run| match doing(run) {
+        (0, Do::Sync { known, .. }) => known,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(known(&mut run), gone(&["a", "b"]).gone);
+    // what was agreed to while it ran holds for another try as well
+    run.agree(gone(&["c"]).gone);
+    run.came(0, Came::Failed("x".into()));
+    run.retry();
+    assert_eq!(known(&mut run), gone(&["c"]).gone);
+    // what gives way to another kind is deleted as well
+    let count = |_: &Sync, _: &AtomicBool| {
+        Ok(Counts {
+            replaced: vec![b"link".to_vec()],
+            ..gone(&["a"])
+        })
+    };
+    let p = preview(&r, &values(), LINUX, Some(&count), &cancel);
+    assert_eq!(deletes(&p), 2);
+    let mut run = Run::new(Arc::new(r.clone()), values(), &p);
+    assert_eq!(known(&mut run), gone(&["a", "link"]).gone);
+    // not connected: nothing is counted, and nothing is known
+    let p = preview(&r, &values(), LINUX, None, &cancel);
+    assert_eq!((&p[0].counted, deletes(&p)), (&None, 0));
+    let mut run = Run::new(Arc::new(r.clone()), values(), &p);
+    assert!(known(&mut run).is_empty());
+    // no shell, no rsync
+    let server = Server { sh: false, ..LINUX };
+    let count = |_: &Sync, _: &AtomicBool| panic!("asked");
+    let p = preview(&r, &values(), server, Some(&count), &cancel);
+    assert_eq!(stops(&p), [true, true]);
+}
+
+/// A step before it may still make what is missing.
+#[test]
+fn what_cannot_be_counted_yet_stops_only_when_nothing_can_change_it() {
+    let t = folder(&["app-1.jar"]);
+    const HERE: &str = "run = \"make\"\nwhere = \"local\"\ntimeout = \"5s\"\n";
+    const THERE: &str = "run = \"mkdir x\"\nwhere = \"remote\"\ntimeout = \"5s\"\n";
+    let here: fn() -> sync::No = || sync::No::Here("h".into());
+    let there: fn() -> sync::No = || sync::No::There("t".into());
+    let never: fn() -> sync::No = || sync::No::Never("n".into());
+    for (before, no, stops) in [
+        (&[][..], here, true),
+        (&[], there, true),
+        (&[], never, true),
+        (&[ASKS], here, true),
+        (&[ASKS], there, true),
+        (&[HERE], here, false),
+        (&[HERE], there, false),
+        (&[HERE], never, true),
+        (&[THERE], here, true),
+        (&[THERE], there, false),
+        (&[THERE], never, true),
+        (&[COPY], there, false),
+        (&[COPY], here, true),
+        (&[DOCKER], there, false),
+        (&[RESTART], there, false),
+    ] {
+        let r = recipe(t.path(), &joined(&[before, &[SYNC]].concat()));
+        let count = |_: &Sync, _: &AtomicBool| Err(no());
+        let p = preview(&r, &values(), LINUX, Some(&count), &AtomicBool::new(false));
+        let last = p.last().unwrap();
+        assert_eq!(last.stop.is_some(), stops, "{before:?} {:?}", no());
+        assert_eq!(last.counted.is_some(), !stops, "{before:?} {:?}", no());
+        assert_eq!(deletes(&p), 0);
+    }
+    // a sync before it may make the folder as well
+    let two = SYNC.replace("/www", "/www/sub");
+    let r = recipe(t.path(), &joined(&[SYNC, &two]));
+    let count = |s: &Sync, _: &AtomicBool| match s.to.to_string_lossy().ends_with("sub") {
+        true => Err(there()),
+        false => Ok(Counts::default()),
+    };
+    let p = preview(&r, &values(), LINUX, Some(&count), &AtomicBool::new(false));
+    assert_eq!(stops(&p), [false, false]);
 }
