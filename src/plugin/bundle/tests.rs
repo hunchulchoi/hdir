@@ -278,20 +278,24 @@ fn the_real_signature_and_hashes_over_the_bundled_examples() {
         }
     };
     copy("tests/fixtures/plugin-registry", "");
-    for (example, dir) in [
+    let examples = [
         ("s3", "s3"),
         ("windows-s3", "s3-windows"),
         ("k8s-pods", "k8s-pods"),
         ("windows-services", "windows-services"),
-    ] {
+    ];
+    for (example, dir) in examples {
         let from = format!("examples/plugins/{example}");
         copy(&from, &format!("plugins/{dir}"));
     }
     let b = open(tmp.path()).unwrap_or_else(|why| panic!("{why}\n{ORDER}"));
-    assert_eq!(b.index.serial, 2026122901);
+    assert_eq!(b.index.serial, 2027010101);
     assert_eq!(b.index.warnings, Vec::<String>::new());
-    assert_eq!(b.index.entries.len(), 4);
-    for entry in &b.index.entries {
+    // (the registry has more than hdir brings)
+    let bundled = |dir: &str| examples.iter().any(|e| dir == format!("plugins/{}", e.1));
+    let entries = b.index.entries.iter().filter(|e| bundled(&e.dir));
+    assert_eq!(entries.clone().count(), examples.len());
+    for entry in entries {
         let files = b
             .read(entry)
             .unwrap_or_else(|why| panic!("{}: {why}\n{ORDER}", entry.dir));

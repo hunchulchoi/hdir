@@ -1,6 +1,6 @@
 {
  "format": 1,
- "serial": 2026122901,
+ "serial": 2027010101,
  "plugins": [
   {
    "name": "s3",
@@ -8,7 +8,7 @@
     "linux",
     "macos"
    ],
-   "version": "1.0.0",
+   "version": "1.1.0",
    "plugin_api": 1,
    "title": "S3",
    "about": {
@@ -28,8 +28,8 @@
     },
     {
      "path": "s3.sh",
-     "size": 12849,
-     "sha256": "9a661d0051c41433506e6fc60b25d4ec94f87b5cc2bcc5208f079a4807ed0d5a",
+     "size": 13651,
+     "sha256": "6115c1247e00e49d8358801c1a47c6d8b4457de3fdf3544f0e8fa5084b1f6f38",
      "exec": true
     }
    ],
@@ -43,7 +43,7 @@
    "os": [
     "windows"
    ],
-   "version": "1.0.0",
+   "version": "1.1.0",
    "plugin_api": 1,
    "title": "S3",
    "about": {
@@ -63,8 +63,8 @@
     },
     {
      "path": "s3.ps1",
-     "size": 20247,
-     "sha256": "199273b7baaa9af126c254c66ba992e630fb4ebb5849b654d4b1ef887f46ba52",
+     "size": 21229,
+     "sha256": "9dbd7fdc2dd50a9dcfb69c03f667d4982222f088b71afd99d119fabd86d1be1b",
      "exec": false
     }
    ],
@@ -147,6 +147,77 @@
    "withdrawn": null,
    "min_hdir": "0.1.46",
    "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/windows-services",
+   "license": "MIT"
+  },
+  {
+   "name": "curl",
+   "os": [
+    "linux",
+    "macos"
+   ],
+   "version": "1.1.0",
+   "plugin_api": 1,
+   "title": "HTTP 요청",
+   "about": {
+    "ko": "HTTP 요청: 양식에 메서드, 주소, 헤더, 본문을 적어 보내기. .http 파일의 요청도 골라 보내고, curl 명령으로 복사, 내려받기",
+    "en": "HTTP requests: type method, address, headers and body into a form and send. Requests of .http files too: send, copy as a curl command, download"
+   },
+   "needs": [
+    "curl"
+   ],
+   "dir": "plugins/curl",
+   "files": [
+    {
+     "path": "curl.sh",
+     "size": 40895,
+     "sha256": "4fb3935471f1bb8e1e0a2ff2762c93c7f283a795822fab02382d082d97c2d27e",
+     "exec": true
+    },
+    {
+     "path": "plugin.toml",
+     "size": 2843,
+     "sha256": "31ee9b8d860260a1049549106660ec5d68ef03323b144afbef78856549a9748e",
+     "exec": false
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.64",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/curl",
+   "license": "MIT"
+  },
+  {
+   "name": "curl",
+   "os": [
+    "windows"
+   ],
+   "version": "1.1.0",
+   "plugin_api": 1,
+   "title": "HTTP 요청",
+   "about": {
+    "ko": "HTTP 요청: 양식에 메서드, 주소, 헤더, 본문을 적어 보내기. .http 파일의 요청도 골라 보내고, curl 명령으로 복사, 내려받기",
+    "en": "HTTP requests: type method, address, headers and body into a form and send. Requests of .http files too: send, copy as a curl command, download"
+   },
+   "needs": [
+    "curl.exe"
+   ],
+   "dir": "plugins/curl-windows",
+   "files": [
+    {
+     "path": "curl.ps1",
+     "size": 54894,
+     "sha256": "e18fce80251e709128d0d162f31dd08efc44d1923de62c0bba28962452571f94",
+     "exec": false
+    },
+    {
+     "path": "plugin.toml",
+     "size": 3632,
+     "sha256": "37e9968b134c13fba975e6d6a4f3abba58613d440ca3ce26f355aba780bf00f3",
+     "exec": false
+    }
+   ],
+   "withdrawn": null,
+   "min_hdir": "0.1.64",
+   "homepage": "https://github.com/hunchulchoi/hdir_plugins/tree/main/plugins/curl-windows",
    "license": "MIT"
   }
  ]
