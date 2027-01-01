@@ -66,8 +66,8 @@ impl App {
             new.reins.cancel.store(true, Ordering::Relaxed);
         }
         // it stops after the item it is at, and writes what is back
-        if let Some((_, cancel)) = self.journal_run.as_ref() {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some((_, wait)) = self.journal_run.as_ref() {
+            wait.watch().cancel();
         }
     }
 
@@ -732,9 +732,9 @@ impl App {
         let start = Instant::now();
         // the others may have used it all up; a moment is enough to cut the
         // Finder off and to take in what it did
-        let end = match self.finder {
-            Some(_) => end.max(start + PERM_STOP_MIN),
-            None => end,
+        let end = match self.finder.is_some() || self.journal_run.is_some() {
+            true => end.max(start + PERM_STOP_MIN),
+            false => end,
         };
         let half = start + end.saturating_duration_since(start) / 2;
         loop {

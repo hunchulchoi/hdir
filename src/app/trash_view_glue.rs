@@ -249,11 +249,16 @@ impl App {
         }
         let skipped = unknown.len() + risky.len();
         let store = Arc::clone(&self.trash);
+        let noted = self.journal_on();
         self.task = Some(BgTask::spawn(
             BgKind::TrashRestore { panel: idx },
             move || {
                 let result = trash::restore_verified(&*store, &known);
-                BgResult::TrashRestore(result, skipped, store.list())
+                let seen = match noted {
+                    true => journal_glue::look_at_restored(&result.restored),
+                    false => Vec::new(),
+                };
+                BgResult::TrashRestore(result, seen, skipped, store.list())
             },
         ));
         self.status = Some(crate::i18n::t("복원 중…", "Restoring…").into());
@@ -359,11 +364,12 @@ impl App {
         &mut self,
         panel: usize,
         result: RestoreResult,
+        seen: &[crate::journal::Item],
         unknown: usize,
         list: TrashListing,
     ) {
         let _ = self.apply_trash_listing_all(panel, &list);
-        self.journal_restored(&result);
+        self.journal_restored(&result, seen);
         let dirs: Vec<PathBuf> = result
             .restored
             .iter()

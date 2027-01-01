@@ -1755,9 +1755,14 @@ enum BgResult {
     SettingsKept(config::Unread, bool),
     ThemeSaved(Result<(), String>),
     ThemeImported(Result<(Vec<crate::theme::Theme>, String), theme_paste_glue::NoTheme>),
-    /// Restore result, how many selected items had no known original
-    /// location, plus the refreshed listing.
-    TrashRestore(RestoreResult, usize, TrashListing),
+    /// Restore result, what is there now (for the journal), how many selected
+    /// items had no known original location, plus the refreshed listing.
+    TrashRestore(
+        RestoreResult,
+        Vec<crate::journal::Item>,
+        usize,
+        TrashListing,
+    ),
     /// Purge result plus the refreshed listing.
     TrashPurge(PurgeReport, TrashListing),
     /// With what it took away, as the panels spell it.
@@ -2055,7 +2060,7 @@ pub struct App {
     /// The worker reading what `u` in the journal would undo.
     journal_preview: Option<(Receiver<journal_undo_glue::Preview>, Arc<AtomicBool>)>,
     /// The undo of a record that is running, for the job list.
-    journal_run: Option<(BesideRow, Arc<AtomicBool>)>,
+    journal_run: Option<(BesideRow, finder_glue::FinderWait)>,
     /// The id of the entry the running undo took off the stack.
     undone_id: Option<String>,
     /// What ended badly, until it is read (`app/fail_glue.rs`).

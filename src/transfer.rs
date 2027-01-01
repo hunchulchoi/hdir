@@ -5660,11 +5660,6 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     let along: Vec<PathBuf> = (along.into_iter())
         .filter_map(|(companion, of)| done.contains(&of).then_some(companion))
         .collect();
-    if matches!(spec.dst, Side::Local) {
-        let names = along.iter().filter_map(|s| s.file_name());
-        let landed: Vec<PathBuf> = names.map(|n| spec.dest_dir.join(n)).collect();
-        landed.iter().for_each(|p| r.marks.note(p));
-    }
     r.done_sources.extend(along);
     r
 }

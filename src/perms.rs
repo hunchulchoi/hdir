@@ -591,7 +591,9 @@ mod by_fd {
         let mode = u32::from(st.st_mode) & 0o7777;
         let found = id(&st);
         let (same, change) = match back {
-            super::PutBack::Mode { now, was } => (!is_link(&st) && mode == now, Change::Mode(was)),
+            super::PutBack::Mode { now, was, .. } => {
+                (!is_link(&st) && mode == now, Change::Mode(was))
+            }
             super::PutBack::Owner { now, was } => {
                 ((st.st_uid, st.st_gid) == now, Change::Owner(was.0, was.1))
             }
@@ -602,11 +604,28 @@ mod by_fd {
                 "changed after the operation",
             )));
         }
+        // (they run a file as another: only on what has not been touched)
+        if let super::PutBack::Mode { was, times, .. } = back
+            && was & 0o6000 != 0
+            && (times.is_none() || times != times_of(&st))
+        {
+            return Err(io::Error::other(crate::journal_undo::Why::SetId.text()));
+        }
         meddle();
         #[cfg(target_os = "linux")]
         return change_held(&held, &dir, &name, change);
         #[cfg(not(target_os = "linux"))]
         change_at(&dir, &name, change)
+    }
+
+    /// When it was modified and its status changed, in unix nanoseconds.
+    #[allow(clippy::unnecessary_cast)] // not 64 bits everywhere
+    fn times_of(st: &libc::stat) -> Option<(i64, i64)> {
+        let nanos = |s: i64, n: i64| s.checked_mul(1_000_000_000)?.checked_add(n);
+        Some((
+            nanos(st.st_mtime as i64, st.st_mtime_nsec as i64)?,
+            nanos(st.st_ctime as i64, st.st_ctime_nsec as i64)?,
+        ))
     }
 
     /// Flip the execute bits of `path` (not a link: `Ok(false)`).
@@ -855,8 +874,17 @@ mod by_fd {
 /// What an undo gives back: `was`, only while the item still has `now`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutBack {
-    Mode { now: u32, was: u32 },
-    Owner { now: (u32, u32), was: (u32, u32) },
+    Mode {
+        now: u32,
+        was: u32,
+        /// Modified and status changed after the change, in unix nanoseconds:
+        /// set-id bits go back only while these are the same.
+        times: Option<(i64, i64)>,
+    },
+    Owner {
+        now: (u32, u32),
+        was: (u32, u32),
+    },
 }
 
 /// Give `path` its permission bits or owner back (Unix): only while it is the

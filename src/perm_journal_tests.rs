@@ -169,11 +169,13 @@ fn journal_perm_put_back_guards_the_item_the_value_and_links() {
     let back = PutBack::Mode {
         now: 0o600,
         was: 0o644,
+        times: None,
     };
     assert!(put_back(&file, (id.0, id.1 + 1), back).is_err(), "another");
     let stale = PutBack::Mode {
         now: 0o640,
         was: 0o644,
+        times: None,
     };
     assert!(put_back(&file, id, stale).is_err(), "changed");
     let link = tmp.path().join("link");
@@ -182,11 +184,45 @@ fn journal_perm_put_back_guards_the_item_the_value_and_links() {
     let through = PutBack::Mode {
         now: of_link.mode,
         was: 0o777,
+        times: None,
     };
     assert!(put_back(&link, of_link.id, through).is_err(), "a link");
     assert_eq!(mode(), 0o600);
     put_back(&file, id, back).unwrap();
     assert_eq!(mode(), 0o644);
+}
+
+/// Set-id bits go back only on what is as the change left it, by the look of
+/// the one that gives them.
+#[cfg(unix)]
+#[test]
+fn journal_perm_put_back_gives_setid_bits_only_to_what_was_not_touched() {
+    use crate::perms::{PutBack, put_back};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a b");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    let now = see(&file).unwrap();
+    let times = now.mtime.zip(now.ctime);
+    let back = |was, times| PutBack::Mode {
+        now: 0o700,
+        was,
+        times,
+    };
+    let (mtime, ctime) = times.unwrap();
+    for other in [None, Some((mtime + 1, ctime)), Some((mtime, ctime + 1))] {
+        let said = put_back(&file, now.id, back(0o4700, other)).unwrap_err();
+        assert!(said.contains("setuid"), "{said}");
+        assert_eq!(mode(), 0o700);
+    }
+    put_back(&file, now.id, back(0o4700, times)).unwrap();
+    assert_eq!(mode(), 0o4700);
+    // other bits do not ask for the times
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    put_back(&file, now.id, back(0o640, None)).unwrap();
+    assert_eq!(mode(), 0o640);
 }
 
 /// Another item under the name between the look and the change.
@@ -205,6 +241,7 @@ fn journal_perm_put_back_changes_the_item_it_looked_at() {
     let back = PutBack::Mode {
         now: 0o600,
         was: 0o644,
+        times: None,
     };
     put_back_meddled(&file, id, back, || {
         std::fs::rename(&file, &kept).unwrap();
@@ -230,6 +267,48 @@ fn journal_perm_a_server_change_that_did_nothing_is_told() {
     assert!(nothing_done("chown: invalid user: 'x'", &paths, true));
     assert!(!nothing_done("연결이 끊김", &paths, false));
     assert!(!nothing_done("", &paths, false));
+}
+
+/// A line names an item by its whole path, not by the end of another's.
+#[test]
+fn journal_perm_a_line_about_a_longer_path_is_not_about_this_one() {
+    let paths = [PathBuf::from("/b"), PathBuf::from("/a/b")];
+    let of_the_other = "chmod: changing permissions of '/a/b': Operation not permitted";
+    assert!(!nothing_done(of_the_other, &paths, false), "/b was changed");
+    let both = format!("{of_the_other}\nchmod: /b: Operation not permitted");
+    assert!(nothing_done(&both, &paths, false));
+    // a name with what ends a name in it
+    let odd = [PathBuf::from("/a/b: c")];
+    let line = "chmod: changing permissions of '/a/b: c': Operation not permitted";
+    assert!(nothing_done(line, &odd, false));
+    assert!(!nothing_done(line, &paths[1..], false));
+}
+
+/// The first failure at or below a folder is told, and a file's own alone.
+#[test]
+fn journal_perm_a_failure_is_told_of_what_it_is_below() {
+    let items = [
+        (p("dir"), seen(1, 0o755, true), seen(1, 0o755, true)),
+        (p("dir2"), seen(2, 0o755, true), seen(2, 0o755, true)),
+        (p("file"), seen(3, 0o644, false), seen(3, 0o644, false)),
+    ];
+    let failed = vec![
+        (p("dir").join("x"), "first".to_string()),
+        (p("dir").join("y"), "second".to_string()),
+        (p("file"), "own".to_string()),
+    ];
+    let ended = Some(Ended {
+        failed: &failed,
+        cancelled: false,
+    });
+    let e = draft(Op::Chmod, &items, true, ended).entry;
+    let got: Vec<_> = (e.items.iter())
+        .map(|i| (i.result.as_str(), i.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [(PARTIAL, Some("first")), (OK, None), (FAILED, Some("own"))]
+    );
 }
 
 #[test]

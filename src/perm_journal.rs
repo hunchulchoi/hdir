@@ -2,6 +2,7 @@
 //! owner before and after, for the journal. Looking is [`see`], what is
 //! written of it is [`draft`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -66,6 +67,14 @@ pub fn draft(
         entry: Entry::new(op),
         look: Vec::new(),
     };
+    // why each item failed, and of a folder the first thing below it that did
+    let mut told: HashMap<&Path, &str> = HashMap::new();
+    for (path, why) in ended.iter().flat_map(|end| end.failed) {
+        let above = if recursive { usize::MAX } else { 1 };
+        for at in path.ancestors().take(above) {
+            told.entry(at).or_insert(why);
+        }
+    }
     for (path, before, now) in items {
         let Some(before) = before else { continue };
         let recursive = recursive && before.dir;
@@ -77,11 +86,9 @@ pub fn draft(
         let (result, reason) = match ended {
             None => (PARTIAL, None),
             Some(end) => {
-                let failed = (end.failed.iter())
-                    .find(|(p, _)| p == path || (recursive && p.starts_with(path)));
-                let reason = failed.map(|(_, why)| why.as_str());
+                let reason = told.get(path.as_path()).copied();
                 if recursive {
-                    let whole = failed.is_none() && !end.cancelled;
+                    let whole = reason.is_none() && !end.cancelled;
                     (if whole { OK } else { PARTIAL }, reason)
                 } else if changed {
                     (OK, None)
@@ -163,18 +170,43 @@ pub fn nothing_done(error: &str, paths: &[PathBuf], recursive: bool) -> bool {
     if error.lines().any(|l| refused.iter().any(|r| l.contains(r))) {
         return true;
     }
-    // (a longer name that starts the same is another item)
-    let names = |line: &str, path: &str| {
-        line.match_indices(path).any(|(at, _)| {
-            let after = line[at + path.len()..].chars().next();
-            matches!(after, None | Some('\'' | '’' | ':'))
+    if recursive {
+        return false;
+    }
+    let mut named = HashSet::new();
+    error.lines().for_each(|l| paths_in(l, &mut named));
+    paths.iter().all(|p| {
+        let sent = crate::platform::remote_bytes(p.as_os_str());
+        std::str::from_utf8(&sent).is_ok_and(|p| named.contains(p))
+    })
+}
+
+/// Where a path in a line may begin, and where it may end.
+const MOST_ENDS: usize = 16;
+
+/// The paths `line` may tell of: from a `/` in quotes to where they may
+/// close, or from one after a space to a `:` or the end. A line with very
+/// many of those tells of none.
+fn paths_in<'a>(line: &'a str, named: &mut HashSet<&'a str>) {
+    let quote = |c: char| matches!(c, '\'' | '"' | '`' | '‘' | '’');
+    let starts: Vec<(usize, bool)> = (line.match_indices('/'))
+        .filter_map(|(at, _)| {
+            let before = line[..at].chars().next_back()?;
+            (quote(before) || before == ' ').then_some((at, quote(before)))
         })
-    };
-    !recursive
-        && paths.iter().all(|p| {
-            let sent = crate::platform::remote_bytes(p.as_os_str());
-            std::str::from_utf8(&sent).is_ok_and(|p| error.lines().any(|l| names(l, p)))
-        })
+        .collect();
+    let ends: Vec<(usize, bool)> = (line.char_indices())
+        .filter(|&(_, c)| quote(c) || c == ':')
+        .map(|(at, c)| (at, quote(c)))
+        .chain([(line.len(), false)])
+        .collect();
+    if starts.len().max(ends.len()) > MOST_ENDS {
+        return;
+    }
+    for &(from, quoted) in &starts {
+        let close = ends.iter().filter(|e| e.0 > from && e.1 == quoted);
+        named.extend(close.map(|&(to, _)| &line[from..to]));
+    }
 }
 
 fn put(slot: &Slot, draft: Option<Draft>) {

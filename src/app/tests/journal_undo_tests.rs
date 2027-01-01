@@ -430,6 +430,31 @@ fn journal_undo_is_a_job_in_the_list_and_in_the_way_of_quitting() {
     assert!(e.app.blocker_names().is_empty());
 }
 
+/// The Finder that does not answer: it is said, and a cancel does not wait
+/// for it.
+#[test]
+fn journal_undo_a_finder_that_does_not_answer_can_be_left() {
+    let mut e = env();
+    e.fake.cuts.store(true, Ordering::SeqCst);
+    let _gate = held_undo(&mut e);
+    e.app.tick();
+    later(4000);
+    e.app.tick();
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("Finder의 답을 기다리는 중"), "{said}");
+    assert!(screen(&mut e, 120, 40).contains("Finder의 답을"));
+    let id = e.app.beside()[0].id;
+    assert!(e.app.cancel_beside(id));
+    assert!(e.app.beside()[0].cancelling);
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    let said = e.app.status.clone().unwrap();
+    assert!(said.starts_with("취소함: 되돌림 0/1"), "{said}");
+    assert!(said.contains("Finder가 띄운 창"), "{said}");
+    assert!(e.src.path().join("붙잡힘").is_dir());
+    assert!(e.app.dialog.is_none());
+}
+
 #[test]
 fn journal_undo_quitting_waits_and_the_undo_is_written() {
     let mut e = env();
@@ -602,11 +627,13 @@ fn journal_undo_run_puts_swapped_names_back_and_stops_when_cancelled() {
         entry.items.push(item);
     }
     let go = std::collections::HashSet::from([0, 1]);
-    let stopped = AtomicBool::new(true);
-    let ran = crate::journal_undo::run(&entry, &go, &store, &stopped);
+    let stopped = crate::trash::Watch::default();
+    stopped.cancel();
+    let run = |watch| crate::journal_undo::run(&entry, &go, &store, watch, Default::default());
+    let ran = run(&stopped);
     assert_eq!((ran.done.len(), ran.cancelled), (0, 2));
     assert_eq!(read(d.join("a")), "was b");
-    let ran = crate::journal_undo::run(&entry, &go, &store, &AtomicBool::new(false));
+    let ran = run(&Default::default());
     assert_eq!(ran.done.len(), 2, "{ran:?}");
     assert_eq!(read(d.join("a")), "was a");
     assert_eq!(read(d.join("b")), "was b");
@@ -735,7 +762,7 @@ fn journal_undo_a_cancelled_move_opens_no_failure_box() {
     pending.fetch_add(1, Ordering::SeqCst);
     yes(&mut e);
     let row = e.app.journal_run.as_ref().unwrap();
-    row.1.store(true, Ordering::SeqCst);
+    row.1.watch().cancel();
     pending.fetch_sub(1, Ordering::SeqCst);
     wait_idle(&mut e.app);
     settle(&mut e.app);
@@ -807,7 +834,7 @@ fn journal_undo_a_copied_folder_goes_only_while_it_holds_the_same() {
     fs::write(&file, "n").unwrap();
     let shown = ask(&mut e);
     assert!(shown.contains("1개 중 0개"), "{shown}");
-    assert!(shown.contains("복사 뒤 바뀌었을 수 있음"), "{shown}");
+    assert!(shown.contains("그 뒤에 바뀌었을 수 있음"), "{shown}");
     later(1000);
     e.app.palette_guard_until = None;
     press(&mut e.app, KeyCode::Enter);
@@ -954,6 +981,9 @@ mod perms {
         let shown = ask(&mut e);
         assert!(shown.contains("2개 중 2개"), "{shown}");
         assert!(shown.contains("권한을 되돌릴 것: 2개"), "{shown}");
+        // what each has, and what it gets back
+        assert!(shown.contains("- a b.txt: 0600 → 0644"), "{shown}");
+        assert!(shown.contains("- 한's.txt: 0600 → 0640"), "{shown}");
         run(&mut e);
         assert_eq!((mode(&a), mode(&b)), (0o644, 0o640));
         assert_eq!(back_of(&mut e), [Back::Yes]);
@@ -1030,7 +1060,10 @@ mod perms {
         assert_eq!(got.op, Op::Chown);
         assert_eq!(got.items[0].owner_was.map(|o| o.1), Some(was));
         assert_eq!(got.items[0].owner_now.map(|o| o.1), Some(other));
-        ask(&mut e);
+        let shown = ask(&mut e);
+        let user = crate::panel::owner_for(fs::metadata(&a).unwrap().uid());
+        let value = format!("- a b.txt: {user}:{other} → {user}:{was}");
+        assert!(shown.contains(&value), "{value}: {shown}");
         run(&mut e);
         assert_eq!(fs::metadata(&a).unwrap().gid(), was);
     }
@@ -1146,6 +1179,56 @@ fn journal_undo_a_copy_replaced_while_the_job_still_ran_is_left() {
     assert_eq!(read(e.dst.path().join("a b.txt")), "edits");
 }
 
+/// What is put into a restored folder before its record is written is not
+/// taken for a part of it.
+#[test]
+fn journal_undo_a_restored_folder_is_counted_by_who_restored_it() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    e.app.settings.journal = false;
+    trash_these(&mut e, &["폴더"]);
+    e.app.settings.journal = true;
+    e.app.open_trash_view();
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    let start = Instant::now();
+    let dir = e.src.path().join("폴더");
+    // (the worker is through; the app has not heard of it yet)
+    let task = e.app.task.take().unwrap();
+    let result = task.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(30));
+    fs::write(dir.join("mine.txt"), "work").unwrap();
+    let (tx, rx) = mpsc::channel();
+    tx.send(result).unwrap();
+    e.app.task = Some(BgTask {
+        rx,
+        kind: task.kind,
+    });
+    wait_idle(&mut e.app);
+    settle(&mut e.app);
+    let got = one(&mut e);
+    assert_eq!((got.items[0].files, got.items[0].bytes), (Some(1), Some(3)));
+    leave_trash_view(&mut e);
+    let shown = ask(&mut e);
+    assert!(shown.contains("1개 중 0개"), "{shown}");
+    assert!(dir.join("mine.txt").exists());
+}
+
+/// Too many to count in time: known as what it is, and not counted.
+#[test]
+fn journal_undo_a_restored_folder_may_go_uncounted() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a"), "x").unwrap();
+    let paths = [t.path().to_path_buf()];
+    let look = super::super::journal_glue::look_at_restored_until;
+    let got = look(&paths, &|| true).remove(0);
+    assert!(got.ino.is_some());
+    assert_eq!((got.files, got.bytes), (None, None));
+    let got = look(&paths, &|| false).remove(0);
+    assert_eq!((got.files, got.bytes), (Some(1), Some(1)));
+}
+
 #[test]
 fn journal_undo_a_restored_folder_with_more_in_it_since_is_left() {
     let mut e = env();
@@ -1167,12 +1250,11 @@ fn journal_undo_a_restored_folder_with_more_in_it_since_is_left() {
     let before = sent(&e);
     let shown = ask(&mut e);
     assert!(shown.contains("1개 중 0개"), "{shown}");
-    assert!(shown.contains("복사 뒤 바뀌었을 수 있음"), "{shown}");
+    assert!(shown.contains("그 뒤에 바뀌었을 수 있음"), "{shown}");
     assert_eq!(sent(&e), before);
 }
 
-/// The red box names what goes to the trash, and says once that a replaced
-/// file does not come back.
+/// The red box names what goes to the trash.
 #[test]
 fn journal_undo_the_red_box_lists_what_goes_to_the_trash() {
     let mut e = env();
@@ -1190,13 +1272,8 @@ fn journal_undo_the_red_box_lists_what_goes_to_the_trash() {
     let shown = ask(&mut e);
     assert!(shown.contains("긴 이름 '00'.txt"), "{shown}");
     assert!(shown.contains("↑↓ 1–"), "{shown}");
-    assert_eq!(
-        shown
-            .matches("덮어써서 없어진 파일은 돌아오지 않음")
-            .count(),
-        1,
-        "{shown}"
-    );
+    // (nothing was, and the record knows)
+    assert!(!shown.contains("덮어써서"), "{shown}");
     press(&mut e.app, KeyCode::End);
     assert!(screen(&mut e, 120, 40).contains("긴 이름 '29'.txt"));
     // on a short screen the count stays
@@ -1206,6 +1283,71 @@ fn journal_undo_the_red_box_lists_what_goes_to_the_trash() {
             assert!(shown.contains("휴지통으로 보낼 것: 30개"), "{h}: {shown}");
         }
     }
+}
+
+/// The box for `entry`, as its lines and its list.
+fn lines_of(entry: &Entry) -> (Vec<String>, Vec<String>) {
+    let store = FakeTrash::new();
+    let disk = crate::journal_undo::RealDisk;
+    let plan = crate::journal_undo::plan_now(entry, &[], &disk, &store, None);
+    super::super::journal_undo_glue::preview_lines(entry, &plan, None)
+}
+
+#[test]
+fn journal_undo_the_red_box_says_when_the_copy_may_be_the_last() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    copy_these(&mut e, &["a b.txt", "한's.txt"]);
+    fs::remove_file(e.src.path().join("한's.txt")).unwrap();
+    let shown = ask(&mut e);
+    for line in [
+        "휴지통으로 보낼 것: 2개",
+        "원본 없음 1개",
+        "원본이 이제 없음: 1개 (복사본이 마지막일 수 있음)",
+        "- 한's.txt — 원본이 이제 없음",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    assert!(!shown.contains("서버"), "{shown}");
+    // the other source goes while the question is up
+    fs::remove_file(e.src.path().join("a b.txt")).unwrap();
+    run(&mut e);
+    assert_eq!(read(e.dst.path().join("a b.txt")), "12345");
+    assert!(!e.dst.path().join("한's.txt").exists());
+    let said = e.app.status.clone().unwrap();
+    assert!(said.contains("a b.txt: 바뀜: 원본이 이제 없음"), "{said}");
+}
+
+#[test]
+fn journal_undo_the_box_of_a_copy_says_only_what_is_not_known() {
+    use crate::journal::{Item, Place};
+    let t = tempfile::tempdir().unwrap();
+    let dir = crate::platform::canonicalize(t.path()).unwrap();
+    fs::write(dir.join("a"), "x").unwrap();
+    let mut item = Item::new("a", None);
+    journal::look_at(&mut item, &dir.join("a"));
+    let mut entry = Entry::new(Op::Copy);
+    entry.src = Some(Place::new(Some("서버"), std::path::Path::new("/srv")));
+    entry.dst = Some(Place::new(None, &dir));
+    entry.items = vec![item];
+    let said = lines_of(&entry).0.join("\n");
+    assert!(
+        said.contains("서버의 원본이 남아 있는지는 확인하지 않음"),
+        "{said}"
+    );
+    assert!(!said.contains("원본이 이제 없음"), "{said}");
+    assert!(!said.contains("덮어써서"), "{said}");
+    // a version before, of a copy on this computer
+    fs::create_dir(dir.join("from")).unwrap();
+    fs::write(dir.join("from/a"), "x").unwrap();
+    entry.src = Some(Place::new(None, &dir.join("from")));
+    entry.knows_replaced = false;
+    let said = lines_of(&entry).0.join("\n");
+    assert!(
+        said.contains("덮어써서 없어진 파일은 돌아오지 않음"),
+        "{said}"
+    );
+    assert!(!said.contains("서버"), "{said}");
 }
 
 /// `u` again while the record is still being looked at does nothing.

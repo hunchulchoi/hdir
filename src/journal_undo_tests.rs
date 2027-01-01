@@ -377,7 +377,13 @@ fn journal_undo_a_parent_that_became_a_link_is_not_moved_into() {
         let store = crate::trash::FakeTrash::new();
         let got = plan_now(&e, &[], &RealDisk, &store, None);
         assert_eq!(skips(&got), [Some(Why::LinkParent)], "{from:?}");
-        let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+        let ran = run(
+            &e,
+            &HashSet::from([0]),
+            &store,
+            &Watch::default(),
+            Told::default(),
+        );
         assert!(ran.done.is_empty(), "{ran:?}");
         assert!(root.join("to").join("a b").exists());
         assert!(!elsewhere.join("a b").exists() && !elsewhere.join("sub/a b").exists());
@@ -435,13 +441,8 @@ fn journal_undo_run_looks_at_each_item_again() {
         seen: Default::default(),
     };
     let store = crate::trash::FakeTrash::new();
-    let ran = run_with(
-        &e,
-        &HashSet::from([0, 1]),
-        &store,
-        &AtomicBool::new(false),
-        &disk,
-    );
+    let (go, watch) = (HashSet::from([0, 1]), Watch::default());
+    let ran = run_counted(&e, &go, &store, &watch, Told::default(), &disk);
     assert_eq!(ran.done, [from.join("a")], "{ran:?}");
     assert_eq!(ran.skipped.len(), 1);
     assert!(root.join("to").join("b").exists() && !from.join("b").exists());
@@ -478,11 +479,16 @@ fn journal_undo_after_a_kill_there_is_nothing_left() {
     let e = real_move(&root, &from, &["a"]);
     let store = crate::trash::FakeTrash::new();
     let go = HashSet::from([0]);
-    assert_eq!(run(&e, &go, &store, &AtomicBool::new(false)).done.len(), 1);
+    assert_eq!(
+        run(&e, &go, &store, &Watch::default(), Told::default())
+            .done
+            .len(),
+        1
+    );
     // the record says nothing of it
     let got = plan_now(&e, &[], &RealDisk, &store, None);
     assert_eq!(skips(&got), [Some(Why::Gone)]);
-    let again = run(&e, &go, &store, &AtomicBool::new(false));
+    let again = run(&e, &go, &store, &Watch::default(), Told::default());
     assert!(again.done.is_empty(), "{again:?}");
     assert_eq!(std::fs::read_to_string(from.join("a")).unwrap(), "moved a");
 }
@@ -495,7 +501,10 @@ fn journal_undo_a_cancel_is_not_a_failure() {
     std::fs::create_dir(&from).unwrap();
     let e = real_move(&root, &from, &["a", "b"]);
     let store = crate::trash::FakeTrash::new();
-    let ran = run(&e, &HashSet::from([0, 1]), &store, &AtomicBool::new(true));
+    let watch = Watch::default();
+    watch.cancel();
+    let go = HashSet::from([0, 1]);
+    let ran = run(&e, &go, &store, &watch, Told::default());
     assert_eq!((ran.cancelled, ran.skipped.len()), (2, 0), "{ran:?}");
 }
 
@@ -510,6 +519,8 @@ fn journal_undo_a_name_left_half_way_is_kept() {
         later: false,
         size: None,
         make: Vec::new(),
+        source_gone: false,
+        value: None,
     };
     let (a, b) = (row("a", "A"), row("b", "B"));
     let moved = [(p("A"), p(".hdir-tmp-1-0-a")), (p("B"), p("b"))];
@@ -787,7 +798,13 @@ fn journal_undo_running_a_download_undo_trashes_the_copy_here() {
     crate::journal::look_at(&mut got, &to.join("받은 it's"));
     e.items = vec![got];
     let store = crate::trash::FakeTrash::new();
-    let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+    let ran = run(
+        &e,
+        &HashSet::from([0]),
+        &store,
+        &Watch::default(),
+        Told::default(),
+    );
     assert_eq!((ran.done.len(), ran.skipped.len()), (1, 0), "{ran:?}");
     assert!(!to.join("받은 it's").exists());
     assert_eq!(store.count(), 1);
@@ -969,11 +986,107 @@ fn journal_undo_run_walks_a_folder_again_only_when_it_changed() {
         }
         disk.0.set(0);
         let go = HashSet::from([0]);
-        let cancel = AtomicBool::new(false);
-        let ran = run_counted(&e, &go, &store, &cancel, plan.counted, &disk);
+        let ran = run_counted(&e, &go, &store, &Watch::default(), plan.told(), &disk);
         assert_eq!(ran.done.len(), 1, "{ran:?}");
         assert_eq!(disk.0.get(), walks, "changed: {changed}");
     }
+}
+
+/// A record of a copy of `names` from `from` to `to`, in `root`.
+fn real_copy(root: &Path, names: &[String]) -> Entry {
+    let (from, to) = (root.join("from"), root.join("복사 it's"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    let mut e = Entry::new(Op::Copy);
+    e.src = Some(Place::new(None, &from));
+    e.dst = Some(Place::new(None, &to));
+    for name in names {
+        for dir in [&from, &to] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let mut got = Item::new(name, None);
+        crate::journal::look_at(&mut got, &to.join(name));
+        e.items.push(got);
+    }
+    e
+}
+
+/// Where a call is slow, one is made for many items; each is looked at right
+/// before its own batch, and a cancel lets no other begin.
+#[test]
+fn journal_undo_goes_to_the_trash_in_batches_that_can_be_cancelled() {
+    use std::sync::atomic::Ordering;
+    let names: Vec<String> = (0..7).map(|n| format!("a b{n}")).collect();
+    let go: HashSet<usize> = (0..7).collect();
+    for (cancel_at, calls, done, cancelled) in
+        [(None, vec![3, 3, 1], 7, 0), (Some(1), vec![3], 3, 4)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(tmp.path()).unwrap();
+        let e = real_copy(&root, &names);
+        let store = crate::trash::FakeTrash::new();
+        store.batch.store(3, Ordering::SeqCst);
+        *store.cancel_at.lock().unwrap() = cancel_at;
+        let ran = run(&e, &go, &store, &Watch::default(), Told::default());
+        assert_eq!(*store.delete_calls.lock().unwrap(), calls);
+        assert_eq!(
+            (ran.done.len(), ran.cancelled, ran.skipped.len()),
+            (done, cancelled, 0),
+            "{ran:?}"
+        );
+        assert_eq!(ran.gone.len(), done);
+        assert_eq!(store.count(), done);
+    }
+}
+
+#[test]
+fn journal_undo_an_item_the_trash_says_nothing_of_is_not_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let e = real_copy(&root, &["a".to_string(), "b".to_string()]);
+    let store = crate::trash::FakeTrash::new();
+    store.batch.store(50, std::sync::atomic::Ordering::SeqCst);
+    *store.silent.lock().unwrap() = e.current(&e.items[0]);
+    let go = HashSet::from([0, 1]);
+    let ran = run(&e, &go, &store, &Watch::default(), Told::default());
+    assert_eq!(ran.done, [root.join("from").join("b")], "{ran:?}");
+    assert_eq!(ran.skipped.len(), 1);
+    assert!(ran.skipped[0].1.contains("결과 없음"), "{ran:?}");
+}
+
+/// The copy may be the last one: that is said, and one whose source went
+/// after it was said stays.
+#[test]
+fn journal_undo_a_copy_without_its_source_goes_only_when_that_was_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let e = real_copy(&root, &["a".to_string(), "b".to_string()]);
+    let store = crate::trash::FakeTrash::new();
+    std::fs::remove_file(root.join("from").join("a")).unwrap();
+    let said = plan_now(&e, &[], &RealDisk, &store, None);
+    let gone: Vec<bool> = said.rows.iter().map(|r| r.source_gone).collect();
+    assert_eq!((skips(&said), gone), (vec![None, None], vec![true, false]));
+    assert_eq!(said.told().gone, HashSet::from([0]));
+    std::fs::remove_file(root.join("from").join("b")).unwrap();
+    let go = HashSet::from([0, 1]);
+    let ran = run(&e, &go, &store, &Watch::default(), said.told());
+    assert_eq!(ran.done, [root.join("from").join("a")], "{ran:?}");
+    let why = [("b".to_string(), "바뀜: 원본이 이제 없음".to_string())];
+    assert_eq!(ran.skipped, why);
+    assert!(root.join("복사 it's").join("b").exists());
+}
+
+/// The source of a download is on the server: not looked at, and not said to
+/// be gone.
+#[test]
+fn journal_undo_a_download_does_not_look_for_its_source_here() {
+    let f = file(1, 5);
+    let mut e = record(Op::Copy, vec![item("a", &f)]);
+    e.src = Some(Place::new(Some("서버"), &p("from")));
+    let mut disk = Fake::default();
+    disk.0.insert(p("to").join("a"), f);
+    let got = plan(&e, &[], &disk, &Bin::NoView, None);
+    assert_eq!((skips(&got), got.rows[0].source_gone), (vec![None], false));
 }
 
 #[test]
@@ -983,6 +1096,52 @@ fn journal_undo_a_count_stops_when_asked() {
     let stopped = RealDisk.count(tmp.path(), &|| true);
     assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(RealDisk.count(tmp.path(), &|| false).unwrap(), (1, 1));
+}
+
+/// The folder was opened first and then its file changed: closed first, the
+/// file could not be reached any more.
+#[cfg(unix)]
+#[test]
+fn journal_undo_a_file_gets_its_mode_back_before_its_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonicalize(tmp.path()).unwrap();
+    let (dir, file) = (root.join("잠근 it's"), root.join("잠근 it's/a b"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    let set = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let see = crate::perm_journal::see;
+    // in the order of a list with its folders open: the folder, its file
+    set(&file, 0o644).unwrap();
+    set(&dir, 0o600).unwrap();
+    let dir_was = see(&dir);
+    set(&dir, 0o700).unwrap();
+    let file_was = see(&file);
+    set(&file, 0o700).unwrap();
+    let items = [
+        (dir.clone(), dir_was, see(&dir)),
+        (file.clone(), file_was, see(&file)),
+    ];
+    let ended = crate::perm_journal::Ended {
+        failed: &[],
+        cancelled: false,
+    };
+    let e = crate::perm_journal::draft(Op::Chmod, &items, false, Some(ended)).entry;
+    assert_eq!(e.items.len(), 2);
+    let store = crate::trash::FakeTrash::new();
+    let ran = run(
+        &e,
+        &HashSet::from([0, 1]),
+        &store,
+        &Watch::default(),
+        Told::default(),
+    );
+    let folder = mode(&dir);
+    // (so that the temporary folder can be removed)
+    set(&dir, 0o700).unwrap();
+    assert_eq!((folder, mode(&file)), (0o600, 0o644), "{ran:?}");
+    assert_eq!(ran.done.len(), 2);
 }
 
 #[cfg(unix)]
@@ -998,12 +1157,19 @@ fn journal_undo_a_mode_000_folder_can_be_given_back() {
     let slot = crate::perm_journal::Slot::default();
     let paths = [dir.clone()];
     crate::perm_journal::noted(&slot, Op::Chmod, &paths, false, || {
-        crate::perms::local_chmod(&paths, 0, false, &AtomicBool::new(false))
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::perms::local_chmod(&paths, 0, false, &never)
     })
     .unwrap();
     let e = slot.lock().unwrap().take().unwrap().entry;
     let store = crate::trash::FakeTrash::new();
-    let ran = run(&e, &HashSet::from([0]), &store, &AtomicBool::new(false));
+    let ran = run(
+        &e,
+        &HashSet::from([0]),
+        &store,
+        &Watch::default(),
+        Told::default(),
+    );
     let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
     // (so that the temporary folder can be removed)
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -159,6 +159,8 @@ struct Acc {
     /// Entries that have arrived so far: files, links, folders made and
     /// items renamed.
     landed: usize,
+    /// Folders so far whose items went into one that was there.
+    joined: usize,
     /// The innermost source an error came from.
     failed_at: Option<PathBuf>,
     /// See [`OpReport::unfinished`].
@@ -1386,6 +1388,7 @@ fn copy_dir(
         if approved && exists(dest) {
             if is_real_dir(dest) {
                 created = false;
+                acc.joined += 1;
                 break;
             }
             // Park the existing file; it is deleted only once the copy succeeded.
@@ -1689,11 +1692,14 @@ impl CopyRun {
     }
 }
 
-/// What was at an item's place before it was copied or moved there.
+/// What an item met at its place: what was there before it was copied or
+/// moved, and what came meanwhile.
 struct Before {
     there: bool,
     folders: bool,
     landed: usize,
+    overwritten: usize,
+    joined: usize,
 }
 
 impl Before {
@@ -1703,7 +1709,16 @@ impl Before {
             there,
             folders: there && is_real_dir(dest) && is_real_dir(src),
             landed: acc.landed,
+            overwritten: acc.overwritten,
+            joined: acc.joined,
         }
+    }
+
+    /// The item has just been worked on: take in what came after [`Self::of`]
+    /// looked. Before the next item, whose counts are not this one's.
+    fn met(&mut self, acc: &Acc) {
+        self.there |= acc.overwritten > self.overwritten;
+        self.folders |= acc.joined > self.joined;
     }
 
     /// Note in [`Acc::tops`] what became of `src`; `done`: all of it did,
@@ -1733,8 +1748,10 @@ fn copy_loop(
         let skipped_before = acc.skipped;
         let named_before = acc.unfinished.len();
         acc.top = Some(src.clone());
-        let before = Before::of(src, dest, acc);
-        let step = match copy_entry(src, dest, ctl, true, false, acc) {
+        let mut before = Before::of(src, dest, acc);
+        let copied = copy_entry(src, dest, ctl, true, false, acc);
+        before.met(acc);
+        let step = match copied {
             Ok(step) => step,
             Err(e) => {
                 before.note(src, false, acc.landed > before.landed, acc);
@@ -1896,8 +1913,9 @@ fn move_loop(
             ctl.on_item_done(src);
             continue;
         }
-        let before = Before::of(src, dest, acc);
+        let mut before = Before::of(src, dest, acc);
         let moved = move_entry(src, dest, ctl, r, acc);
+        before.met(acc);
         if acc.landed > before.landed || matches!(moved, Ok(Step::Done)) {
             arrived.push((src, before));
         }
@@ -2014,6 +2032,7 @@ fn move_one(
         let dest_dir = is_real_dir(dest);
         if src_dir && dest_dir {
             // Merge: cannot rename over a directory. Move children one by one.
+            acc.joined += 1;
             let stop = || ctl.is_cancelled();
             let Some(children) = list_names(None, src, &stop)? else {
                 return Ok(Step::Cancelled);
@@ -5186,6 +5205,78 @@ mod tests {
         assert_eq!(r.outcome, OpOutcome::Cancelled);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "INTRUDER");
         assert_eq!(names(&d), vec!["x"]);
+    }
+
+    /// What came while the copy ran is told as what was there before.
+    #[test]
+    fn what_came_meanwhile_and_was_replaced_or_joined_is_told() {
+        let (_t, s, d) = two_dirs();
+        for name in ["a b", "한's"] {
+            fs::write(s.join(name), "NEW").unwrap();
+        }
+        let sources = [s.join("a b"), s.join("한's")];
+        let late = d.join("a b");
+        let mut h = Hook::new(ConflictAction::Overwrite, move || {
+            fs::write(&late, "ANOTHER'S").unwrap();
+        });
+        let r = copy_items(&sources, &d, &mut h);
+        assert_eq!((r.copied, r.overwritten), (2, 1));
+        assert_eq!(r.tops.replaced, sources[..1]);
+
+        // a folder that came: its items went into it
+        let (_t, s, d, mut h) = dir_race_setup(ConflictAction::Overwrite, false);
+        let r = copy_items(&[s.join("x")], &d, &mut h);
+        assert_eq!(r.copied, 1);
+        assert_eq!(r.tops.merged, [s.join("x")]);
+
+        // a file that came where the folder goes
+        let (_t, s, d, mut h) = dir_race_setup(ConflictAction::Overwrite, true);
+        let r = copy_items(&[s.join("x")], &d, &mut h);
+        assert_eq!((r.copied, r.overwritten), (1, 1));
+        assert_eq!(r.tops.replaced, [s.join("x")]);
+
+        // a file that came inside a new folder and was replaced there
+        let (_t, s, d) = two_dirs();
+        fs::create_dir(s.join("x")).unwrap();
+        fs::write(s.join("x/f"), "NEW").unwrap();
+        let late = d.join("x").join("f");
+        let mut h = Hook::new(ConflictAction::Overwrite, move || {
+            fs::write(&late, "ANOTHER'S").unwrap();
+        });
+        let r = copy_items(&[s.join("x")], &d, &mut h);
+        assert_eq!((r.copied, r.overwritten), (1, 1));
+        assert_eq!(r.tops.replaced, [s.join("x")]);
+    }
+
+    /// The same of a move to another disk, where only one of two met a file.
+    #[test]
+    fn a_move_tells_just_the_item_that_replaced_what_came_meanwhile() {
+        let (_t, s, d) = two_dirs();
+        for name in ["a", "b"] {
+            fs::write(s.join(name), "NEW").unwrap();
+        }
+        let sources = [s.join("a"), s.join("b")];
+        let late = d.join("b");
+        let polls = std::cell::Cell::new(0);
+        // `b` comes when its own copy is under way
+        struct Late<'a>(&'a std::cell::Cell<usize>, PathBuf);
+        impl OpControl for Late<'_> {
+            fn on_progress(&mut self, _: u64, at: &Path) {
+                if at.ends_with("b") && self.0.replace(1) == 0 {
+                    fs::write(&self.1, "ANOTHER'S").unwrap();
+                }
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+                ConflictAction::Overwrite
+            }
+        }
+        let mut h = Late(&polls, late);
+        let r = move_items_with(&sources, &d, &mut h, &exdev_err);
+        assert_eq!((r.copied, r.overwritten, polls.get()), (2, 1, 1), "{r:?}");
+        assert_eq!(r.tops.replaced, sources[1..]);
     }
 
     #[test]

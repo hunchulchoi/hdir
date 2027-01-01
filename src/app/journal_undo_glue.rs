@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::*;
 use crate::i18n::t;
 use crate::journal::{self, Entry, Op, UndoItem, UndoLine};
-use crate::journal_undo::{self, Cannot, Counts, Disk, Plan, Ran, Why};
+use crate::journal_undo::{self, Cannot, Disk, Plan, Ran, Told, Why};
 use crate::journal_view::Change;
 
 /// What the answer to the preview is about.
@@ -17,8 +17,8 @@ pub struct Ask {
     go: HashSet<usize>,
     /// Nothing can be restored here: open the system's trash.
     finder: bool,
-    /// The folders the preview counted.
-    counted: Counts,
+    /// What the preview found and said.
+    told: Told,
 }
 
 /// The disk of a preview: its counts end when `.0` is set.
@@ -55,6 +55,10 @@ pub(super) struct Done {
     /// The items the preview showed.
     asked: usize,
     ran: Ran,
+}
+
+pub(super) fn undoing() -> &'static str {
+    t("되돌리는 중…", "Undoing…")
 }
 
 /// Why `u` does nothing, for a record that is gone.
@@ -288,7 +292,7 @@ impl App {
             id: entry.id.clone(),
             go,
             finder,
-            counted: plan.counted.clone(),
+            told: plan.told(),
         };
         self.dialog = Some((dialog, PendingAction::JournalUndo(Box::new(ask))));
         self.guard_new_question(KeyCode::Char('u'));
@@ -317,14 +321,15 @@ impl App {
         };
         let wait = self.journal_log.waiter(Duration::from_secs(2));
         let keep = self.settings.journal_keep_days;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let watch = Arc::new(crate::trash::Watch::default());
         let what = crate::tr!(
             "작업 저널 {}개 항목",
             "{} items of the journal",
             ask.go.len()
         );
         let row = self.beside_row(what);
-        self.journal_run = Some((row, Arc::clone(&cancel)));
+        let waits = finder_glue::FinderWait::new(Arc::clone(&watch));
+        self.journal_run = Some((row, waits));
         let asked = ask.go.len();
         let older = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.undo)));
         self.undo_older = Some(Arc::clone(&older));
@@ -334,14 +339,7 @@ impl App {
             let mut ran = match read(&dir, keep, &ask.id) {
                 Ok((entry, _)) => {
                     let ran = match journal_undo::cannot(&entry) {
-                        None => journal_undo::run_counted(
-                            &entry,
-                            &ask.go,
-                            &*store,
-                            &cancel,
-                            ask.counted,
-                            &journal_undo::RealDisk,
-                        ),
+                        None => journal_undo::run(&entry, &ask.go, &*store, &watch, ask.told),
                         Some(why) => failed(why),
                     };
                     read_entry = Some(entry);
@@ -365,7 +363,7 @@ impl App {
             }
             BgResult::JournalUndo(Box::new(Done { asked, ran }))
         }));
-        self.status = Some(t("되돌리는 중…", "Undoing…").into());
+        self.status = Some(undoing().into());
     }
 
     /// The undo of a record ended; `None`: its worker died.
@@ -411,7 +409,8 @@ impl App {
                 "Partly undone ({n}/{asked}): {first}"
             ),
         };
-        let msg = crate::search_view::clean(&msg);
+        let box_note = row.as_ref().map(|(_, wait)| wait.watch().box_note());
+        let msg = crate::search_view::clean(&msg) + &box_note.unwrap_or_default();
         let state = match (problems.is_empty(), n) {
             _ if ran.cancelled > 0 => tasks::State::Cancelled,
             (true, _) => tasks::State::Done,
@@ -463,7 +462,7 @@ fn failed(why: Cannot) -> Ran {
 /// The lines of the box, and those of its list.
 /// `ctrl_z`: the op of the record that Ctrl+Z still has, and whether it is
 /// the next one.
-fn preview_lines(
+pub(super) fn preview_lines(
     entry: &Entry,
     plan: &Plan,
     ctrl_z: Option<(&UndoOp, bool)>,
@@ -471,6 +470,7 @@ fn preview_lines(
     let go: Vec<_> = plan.go().collect();
     let (all, can) = (plan.rows.len() + plan.unnamed, go.len());
     let skipped = all - can;
+    let gone = go.iter().filter(|r| r.source_gone).count();
     let mut message = vec![
         format!(
             "{} {}",
@@ -517,11 +517,33 @@ fn preview_lines(
                 ));
             }
         }
+        // (in the line that stays on a short screen)
+        if gone > 0 {
+            what.push_str(&crate::tr!(
+                " · 원본 없음 {gone}개",
+                " · {gone} without an original"
+            ));
+        }
         message.push(what);
     }
-    // (of a copy it is said whatever the record knows of it)
-    let copy = entry.op == Op::Copy && can > 0;
-    if copy || go.iter().any(|r| entry.items[r.index].overwritten) {
+    if gone > 0 {
+        message.push(crate::tr!(
+            "원본이 이제 없음: {gone}개 (복사본이 마지막일 수 있음)",
+            "The original is gone: {gone} (the copy may be the last one)"
+        ));
+    }
+    if entry.op == Op::Copy && can > 0 && entry.src.as_ref().is_some_and(|p| p.kind != "local") {
+        message.push(
+            t(
+                "서버의 원본이 남아 있는지는 확인하지 않음",
+                "Whether the originals are still on the server was not looked at",
+            )
+            .into(),
+        );
+    }
+    // (a version before may have replaced one without a word)
+    let unsaid = entry.op == Op::Copy && can > 0 && !entry.knows_replaced;
+    if unsaid || go.iter().any(|r| entry.items[r.index].overwritten) {
         message.push(
             t(
                 "덮어써서 없어진 파일은 돌아오지 않음",
@@ -561,11 +583,21 @@ fn preview_lines(
             "Folders to make (default permissions): {n}"
         ));
     }
-    // what goes to the trash is named, each one
+    // what goes to the trash is named, each one, and what gets an old value
     let mut list: Vec<String> = go
         .iter()
-        .filter(|_| trashed)
-        .map(|r| format!("- {}", name(&r.name)))
+        .filter(|r| trashed || r.value.is_some())
+        .map(|r| {
+            let mut line = format!("- {}", name(&r.name));
+            if let Some(value) = &r.value {
+                line.push_str(&format!(": {}", name(value)));
+            }
+            if r.source_gone {
+                line.push_str(" — ");
+                line.push_str(&Why::SourceGone.text());
+            }
+            line
+        })
         .collect();
     list.extend(make.iter().map(|p| {
         let path = name(&crate::platform::shown(p));

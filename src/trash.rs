@@ -155,6 +155,11 @@ pub trait TrashBackend: Send + Sync {
     ) -> Vec<(PathBuf, Result<(), String>)> {
         self.delete_after(paths, load)
     }
+    /// How many items to hand over in one call where each is looked at right
+    /// before. More than one only where a call is slow (the Finder of macOS).
+    fn batch(&self) -> usize {
+        1
+    }
     /// Newest first. Only meaningful when [`supports_view`](Self::supports_view).
     fn list(&self) -> Result<Vec<TrashEntry>, String>;
     /// Cheap identity listing (no per-entry metadata), for matching only.
@@ -999,6 +1004,11 @@ impl TrashBackend for SystemTrash {
         trash_watched(paths, watch)
     }
 
+    #[cfg(target_os = "macos")]
+    fn batch(&self) -> usize {
+        50
+    }
+
     #[cfg(windows)]
     fn delete_after(
         &self,
@@ -1433,6 +1443,17 @@ pub mod fake {
         items: Mutex<Vec<(TrashEntry, PathBuf)>>,
         /// Every path handed to `delete`.
         pub trashed: Mutex<Vec<PathBuf>>,
+        /// How many each call of `delete` was handed.
+        pub delete_calls: Mutex<Vec<usize>>,
+        /// See [`TrashBackend::batch`].
+        pub batch: AtomicUsize,
+        /// Cancelled (by the person) while this call of `delete` runs: what
+        /// it was handed stays.
+        pub cancel_at: Mutex<Option<usize>>,
+        /// As the Finder: a call that waits at `gate` can be cut off.
+        pub cuts: AtomicBool,
+        /// It answers nothing for this path, which stays.
+        pub silent: Mutex<Option<PathBuf>>,
         /// While set and false, `delete` blocks (up to 2 s).
         pub gate: Mutex<Option<Arc<AtomicBool>>>,
         /// While set and false, `open_os_trash` blocks (up to 2 s).
@@ -1478,6 +1499,11 @@ pub mod fake {
                 reverse_list: AtomicBool::new(false),
                 items: Mutex::new(Vec::new()),
                 trashed: Mutex::new(Vec::new()),
+                delete_calls: Mutex::new(Vec::new()),
+                batch: AtomicUsize::new(1),
+                cancel_at: Mutex::new(None),
+                cuts: AtomicBool::new(false),
+                silent: Mutex::new(None),
                 gate: Mutex::new(None),
                 open_gate: Mutex::new(None),
                 fail_paths: Mutex::new(HashMap::new()),
@@ -1589,8 +1615,11 @@ pub mod fake {
                 }
             }
             self.trashed.lock().unwrap().extend(paths.iter().cloned());
+            self.delete_calls.lock().unwrap().push(paths.len());
+            let silent = self.silent.lock().unwrap().clone();
             paths
                 .iter()
+                .filter(|p| Some(*p) != silent.as_ref())
                 .map(|p| {
                     if let Some(msg) = self.fail_paths.lock().unwrap().get(p) {
                         return (p.clone(), Err(msg.clone()));
@@ -1620,6 +1649,38 @@ pub mod fake {
                     (p.clone(), Ok(()))
                 })
                 .collect()
+        }
+
+        fn delete_watched(
+            &self,
+            paths: &[PathBuf],
+            _load: &mut crate::recycle::Load,
+            watch: &Watch,
+        ) -> Vec<(PathBuf, Result<(), String>)> {
+            let call = self.delete_calls.lock().unwrap().len();
+            if *self.cancel_at.lock().unwrap() == Some(call) {
+                watch.cancel();
+            } else if !self.cuts.load(Ordering::SeqCst) {
+                return self.delete(paths);
+            } else {
+                let gate = self.gate.lock().unwrap().clone();
+                let shut = || gate.as_ref().is_some_and(|g| !g.load(Ordering::SeqCst));
+                let start = std::time::Instant::now();
+                watch.asking(|| {
+                    while shut() && !watch.is_cut() && start.elapsed().as_secs() < 60 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                if !watch.is_cut() {
+                    return self.delete(paths);
+                }
+            }
+            let stays = |p: &PathBuf| (p.clone(), Err(finder_cancelled_msg().to_string()));
+            paths.iter().map(stays).collect()
+        }
+
+        fn batch(&self) -> usize {
+            self.batch.load(Ordering::SeqCst)
         }
 
         fn list(&self) -> Result<Vec<TrashEntry>, String> {

@@ -85,6 +85,28 @@ pub(super) fn look_before_trash(into: &Trashed, paths: &[PathBuf]) {
     }
 }
 
+/// How long the folders that were restored may be counted, all together: one
+/// that was not is left as it is by an undo.
+const COUNT_LIMIT: Duration = Duration::from_secs(3);
+
+/// What is at the `restored` paths, for the journal, in their order: looked at
+/// by the worker that has just put them back, before anyone works in them.
+/// Blocking.
+pub(super) fn look_at_restored(restored: &[PathBuf]) -> Vec<Item> {
+    let end = Instant::now() + COUNT_LIMIT;
+    look_at_restored_until(restored, &|| Instant::now() >= end)
+}
+
+pub(super) fn look_at_restored_until(restored: &[PathBuf], stop: &dyn Fn() -> bool) -> Vec<Item> {
+    let look = |path: &PathBuf| {
+        let mut item = Item::default();
+        journal::count_at(&mut item, path, stop);
+        item
+    };
+    let named = restored.iter().take(journal::MAX_ITEMS);
+    named.map(look).collect()
+}
+
 fn name_of(path: &Path) -> &std::ffi::OsStr {
     path.file_name().unwrap_or(path.as_os_str())
 }
@@ -780,8 +802,8 @@ impl App {
         }
     }
 
-    /// The trash view put items back.
-    pub(super) fn journal_restored(&mut self, result: &RestoreResult) {
+    /// The trash view put items back; `seen`: [`look_at_restored`].
+    pub(super) fn journal_restored(&mut self, result: &RestoreResult, seen: &[Item]) {
         let back = result.restored.iter().map(|p| (p, None));
         let taken = trash::collision_msg();
         let stayed = result.collisions.iter().map(|p| (p, Some(taken)));
@@ -793,14 +815,18 @@ impl App {
             None,
             named.iter().map(|&i| {
                 let (path, failed) = all[i];
-                let look = match failed {
-                    None => Look::Counted(path.clone()),
-                    Some(_) => Look::No,
-                };
-                (path.as_path(), None, failed.map(str::to_string), look)
+                (path.as_path(), None, failed.map(str::to_string), Look::No)
             }),
         );
         draft.entry.items_truncated = more;
+        // (what is back stands first, in the order of `seen`)
+        for (item, &i) in draft.entry.items.iter_mut().zip(&named) {
+            if let Some(seen) = seen.get(i) {
+                (item.size, item.mtime) = (seen.size, seen.mtime);
+                (item.dev, item.ino) = (seen.dev, seen.ino);
+                (item.files, item.bytes) = (seen.files, seen.bytes);
+            }
+        }
         self.journal_record(draft);
     }
 

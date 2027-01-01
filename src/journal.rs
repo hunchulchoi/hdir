@@ -528,8 +528,6 @@ pub enum Look {
     No,
     /// Size, time and identity of what is there.
     At(PathBuf),
-    /// [`Look::At`], and what a folder holds (a restore from the trash).
-    Counted(PathBuf),
     /// It was to go: ok when nothing is there, else failed.
     Gone(PathBuf),
 }
@@ -559,7 +557,6 @@ impl Draft {
                 Look::No => {}
                 Look::At(path) if !hurry.load(Ordering::Relaxed) => look_at(item, &path),
                 Look::At(_) => {}
-                Look::Counted(path) => count_at(item, &path, hurry),
                 Look::Gone(path) => {
                     let gone = matches!(
                         std::fs::symlink_metadata(&path),
@@ -621,13 +618,9 @@ pub fn look_at(item: &mut Item, path: &Path) {
     }
 }
 
-/// [`look_at`], with the files and bytes of a folder; none when `hurry`.
-/// Blocking.
-fn count_at(item: &mut Item, path: &Path, hurry: &AtomicBool) {
-    let stop = || hurry.load(Ordering::Relaxed);
-    if stop() {
-        return;
-    }
+/// [`look_at`], with the files and bytes of a folder, unless `stop` ends the
+/// count. Blocking.
+pub fn count_at(item: &mut Item, path: &Path, stop: &dyn Fn() -> bool) {
     look_at(item, path);
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
@@ -638,7 +631,7 @@ fn count_at(item: &mut Item, path: &Path, hurry: &AtomicBool) {
         return;
     }
     let all = [path.to_path_buf()];
-    if let Ok(Some(held)) = crate::fs_ops::measure_cancellable(&all, &stop) {
+    if let Ok(Some(held)) = crate::fs_ops::measure_cancellable(&all, stop) {
         (item.files, item.bytes) = (Some(held.files), Some(held.bytes));
     }
 }

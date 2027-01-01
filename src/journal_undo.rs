@@ -27,7 +27,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::trash::TrashItem;
 
@@ -36,7 +35,7 @@ use crate::journal::{Back, Entry, Item, Op, PARTIAL, Place, Stored, UndoItem};
 use crate::mark::Marks;
 use crate::perms::PutBack;
 use crate::rename::Group;
-use crate::trash::{TrashBackend, TrashedItem};
+use crate::trash::{TrashBackend, TrashedItem, Watch};
 use crate::undo::{UndoApplied, UndoOp, UndoStack};
 
 /// What is at a path (no link followed).
@@ -128,6 +127,8 @@ pub enum Why {
     Overwritten,
     /// A download recorded without [`Entry::knows_replaced`].
     ReplaceUnknown,
+    /// The source of a copy went after the preview, which did not say so.
+    SourceGone,
     /// The set-id bits of an item that changed since.
     SetId,
     /// A copied folder that holds another number of files or bytes, or was
@@ -156,6 +157,10 @@ pub struct Row {
     pub size: Option<u64>,
     /// Folders that have to be made again, the outermost first.
     pub make: Vec<PathBuf>,
+    /// A copy whose source is not at its place any more: it may be the last.
+    pub source_gone: bool,
+    /// Of permissions or an owner: what it is now and would be again.
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,6 +176,25 @@ impl Plan {
     pub fn go(&self) -> impl Iterator<Item = &Row> {
         self.rows.iter().filter(|r| r.skip.is_none())
     }
+
+    /// What the one who answers the preview has been told.
+    pub fn told(&self) -> Told {
+        Told {
+            counts: self.counted.clone(),
+            gone: (self.go().filter(|r| r.source_gone))
+                .map(|r| r.index)
+                .collect(),
+        }
+    }
+}
+
+/// What a preview found and said, for the run that follows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The folders it counted.
+    pub counts: Counts,
+    /// The items whose source is gone.
+    pub gone: HashSet<usize>,
 }
 
 /// The word a record has in the list.
@@ -250,13 +274,14 @@ impl Why {
                 "덮어썼는지 알 수 없는 예전 기록",
                 "an older record: it may have replaced a file",
             ),
+            Why::SourceGone => t("원본이 이제 없음", "the original is gone"),
             Why::SetId => t(
                 "그 뒤에 바뀌어 setuid·setgid는 되돌리지 않음",
                 "changed since: setuid/setgid bits are not given back",
             ),
             Why::MaybeChanged => t(
-                "복사 뒤 바뀌었을 수 있음",
-                "may have changed since the copy",
+                "그 뒤에 바뀌었을 수 있음",
+                "may have changed after the operation",
             ),
             Why::SameAsSource => t("원본 자체임", "it is the source itself"),
             Why::NoTrash => t("휴지통이 없는 곳", "no trash there"),
@@ -496,15 +521,17 @@ fn stuck_of(rows: &[&Row], moved: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBu
     rows.iter().filter_map(left).collect()
 }
 
-/// Undo the items `go` of `entry`, the ones the preview showed. Each is looked
-/// at again right before. `cancel` stops it between two items. Blocking.
+/// Undo the items `go` of `entry`, the ones the preview showed, which said
+/// what is in `told`. Each is looked at again right before. A cancel of
+/// `watch` stops it between two items. Blocking.
 pub fn run(
     entry: &Entry,
     go: &HashSet<usize>,
     store: &dyn TrashBackend,
-    cancel: &AtomicBool,
+    watch: &Watch,
+    told: Told,
 ) -> Ran {
-    run_counted(entry, go, store, cancel, Counts::default(), &RealDisk)
+    run_counted(entry, go, store, watch, told, &RealDisk)
 }
 
 /// What folders held at a count, and what they looked like then.
@@ -513,115 +540,106 @@ pub type Counts = HashMap<PathBuf, (Stamp, (u64, u64))>;
 /// Which item, and when it was modified.
 pub type Stamp = (Option<(u64, u64)>, Option<i64>);
 
-/// [`run`] with what the preview counted: a folder that is still the same,
-/// modified at the same time, is not walked again.
+/// [`run`] on a disk that a test gives. A folder that is still the same as
+/// the preview counted it, modified at the same time, is not walked again.
 pub fn run_counted(
     entry: &Entry,
     go: &HashSet<usize>,
     store: &dyn TrashBackend,
-    cancel: &AtomicBool,
-    counts: Counts,
+    watch: &Watch,
+    told: Told,
     disk: &dyn Disk,
 ) -> Ran {
-    let stop = || cancel.load(Ordering::Relaxed);
-    let kept = Kept::new(disk, counts, &stop);
-    run_with(entry, go, store, cancel, &kept)
+    let stop = || watch.cancelled();
+    let undo = Undo {
+        entry,
+        store,
+        watch,
+        disk: &Kept::new(disk, told.counts, &stop),
+        gone: told.gone,
+    };
+    undo.run(go)
 }
 
-/// [`run`] on a disk that a test gives.
-pub fn run_with(
-    entry: &Entry,
-    go: &HashSet<usize>,
-    store: &dyn TrashBackend,
-    cancel: &AtomicBool,
-    disk: &dyn Disk,
-) -> Ran {
-    let mut ran = Ran::default();
-    let plan = plan_now(entry, &[], disk, store, Some(go));
-    let mut rows = Vec::new();
-    for row in plan.rows.iter().filter(|r| go.contains(&r.index)) {
-        match &row.skip {
-            None => rows.push(row),
-            // (a count that was stopped says nothing of the item)
-            Some(_) if cancel.load(Ordering::Relaxed) => ran.cancelled += 1,
-            Some(why) => ran.skip(row, changed(why)),
+/// An undo that runs.
+struct Undo<'a> {
+    entry: &'a Entry,
+    store: &'a dyn TrashBackend,
+    watch: &'a Watch,
+    disk: &'a dyn Disk,
+    /// See [`Told::gone`].
+    gone: HashSet<usize>,
+}
+
+impl Undo<'_> {
+    /// Look at the items `of` now: those that may go, as rows. The others are
+    /// noted in `ran`.
+    fn look(&self, of: &HashSet<usize>, ran: &mut Ran) -> Vec<Row> {
+        let plan = plan_now(self.entry, &[], self.disk, self.store, Some(of));
+        let mut rows = Vec::new();
+        for row in plan.rows.into_iter().filter(|r| of.contains(&r.index)) {
+            let why = match &row.skip {
+                None if row.source_gone && !self.gone.contains(&row.index) => Why::SourceGone,
+                None => {
+                    rows.push(row);
+                    continue;
+                }
+                // (a count that was stopped says nothing of the item)
+                Some(_) if self.watch.cancelled() => {
+                    ran.cancelled += 1;
+                    continue;
+                }
+                Some(why) => why.clone(),
+            };
+            ran.skip(&row, changed(&why));
         }
+        rows
     }
-    let spelled: Vec<PathBuf> = match entry.op {
-        Op::Trash => Vec::new(),
-        _ => rows
-            .iter()
-            .map(|r| crate::platform::spelled_out(&r.now))
-            .collect(),
-    };
-    let stopped = || cancel.load(Ordering::Relaxed);
-    // one for all that goes to the trash here: sent one at a time, they must
-    // not push each other out of a bin that takes only so much
-    let mut load = crate::recycle::Load::default();
-    match entry.op {
-        Op::Copy | Op::Move | Op::Mkdir | Op::NewFile | Op::Restore | Op::Chmod | Op::Chown => {
-            for (n, row) in rows.iter().enumerate() {
-                if stopped() {
-                    ran.cancelled += 1;
-                    continue;
+
+    /// [`Self::look`] right before `rows` go.
+    fn still(&self, rows: &[&Row], ran: &mut Ran) -> Vec<Row> {
+        if self.watch.cancelled() {
+            ran.cancelled += rows.len();
+            return Vec::new();
+        }
+        let rows = self.look(&rows.iter().map(|r| r.index).collect(), ran);
+        if self.watch.cancelled() {
+            ran.cancelled += rows.len();
+            return Vec::new();
+        }
+        rows
+    }
+
+    fn run(&self, go: &HashSet<usize>) -> Ran {
+        let (entry, store) = (self.entry, self.store);
+        let mut ran = Ran::default();
+        let found = self.look(go, &mut ran);
+        let mut rows: Vec<&Row> = found.iter().collect();
+        let stopped = || self.watch.cancelled();
+        match entry.op {
+            Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile => self.to_trash(&rows, &mut ran),
+            Op::Move | Op::Chmod | Op::Chown => {
+                // (what was changed last first: a folder that is closed again
+                // would keep from what is in it)
+                if entry.op != Op::Move {
+                    rows.reverse();
                 }
-                let only = HashSet::from([row.index]);
-                let again = plan_now(entry, &[], disk, store, Some(&only));
-                if stopped() {
-                    ran.cancelled += 1;
-                    continue;
-                }
-                let why = again.rows.iter().find(|r| r.index == row.index);
-                if let Some(why) = why.and_then(|r| r.skip.as_ref()) {
-                    ran.skip(row, changed(why));
-                    continue;
-                }
-                let done = if entry.op == Op::Move {
-                    let op = UndoOp::Move {
-                        pairs: vec![(row.was.clone(), row.now.clone())],
-                        removed_dirs: Vec::new(),
-                        marks: noted(&[row]),
-                    };
-                    let applied = UndoStack::apply_with_store(op, store);
-                    let back = applied.back.iter().any(|(from, _)| *from == row.now);
-                    match ran.take(applied) {
-                        Err(e) if !back => Err(e),
-                        // (copied back, the old place not clean)
-                        said => {
-                            ran.errors.extend(said.err());
-                            Ok(())
-                        }
+                for row in rows {
+                    let spelled = crate::platform::spelled_out(&row.now);
+                    for row in self.still(&[row], &mut ran) {
+                        self.one(&row, spelled.clone(), &mut ran);
                     }
-                } else if matches!(entry.op, Op::Chmod | Op::Chown) {
-                    put_back(entry.op, &entry.items[row.index], &row.now)
-                } else {
-                    // never past the trash: where there is none, it stays
-                    let mut results = store.delete_after(std::slice::from_ref(&row.now), &mut load);
-                    let done = results.pop().map_or(Ok(()), |(_, r)| r);
-                    done.map_err(|e| match crate::recycle::is_no_trash(&e) {
-                        true => Why::NoTrash.text(),
-                        false => e,
-                    })
-                };
-                match done {
-                    Ok(()) => {
-                        ran.done.push(row.was.clone());
-                        // (a change of permissions takes nothing away)
-                        if !matches!(entry.op, Op::Chmod | Op::Chown) {
-                            ran.gone.push(spelled[n].clone());
-                        }
-                    }
-                    Err(e) => ran.skip(row, e),
                 }
             }
-        }
-        Op::Rename | Op::BatchRename => {
-            undo_names(entry, &rows, &spelled, store, &mut ran, stopped())
-        }
-        Op::Trash => {
-            if stopped() {
-                ran.cancelled += rows.len();
-            } else if !rows.is_empty() {
+            Op::Rename | Op::BatchRename => {
+                let spelled: Vec<PathBuf> = (rows.iter())
+                    .map(|r| crate::platform::spelled_out(&r.now))
+                    .collect();
+                undo_names(entry, &rows, &spelled, store, &mut ran, stopped())
+            }
+            Op::Trash if stopped() => ran.cancelled += rows.len(),
+            Op::Trash if rows.is_empty() => {}
+            Op::Trash => {
                 let items = rows
                     .iter()
                     .filter_map(|row| {
@@ -643,10 +661,81 @@ pub fn run_with(
                     }
                 }
             }
+            Op::Delete | Op::Recipe | Op::Purge => {}
         }
-        Op::Delete | Op::Recipe | Op::Purge => {}
+        ran
     }
-    ran
+
+    /// Move `row` back, or give it its old permissions or owner.
+    fn one(&self, row: &Row, spelled: PathBuf, ran: &mut Ran) {
+        let entry = self.entry;
+        if entry.op != Op::Move {
+            // (it takes nothing away)
+            match put_back(entry.op, &entry.items[row.index], &row.now) {
+                Ok(()) => ran.done.push(row.was.clone()),
+                Err(e) => ran.skip(row, e),
+            }
+            return;
+        }
+        let op = UndoOp::Move {
+            pairs: vec![(row.was.clone(), row.now.clone())],
+            removed_dirs: Vec::new(),
+            marks: noted(&[row]),
+        };
+        let applied = UndoStack::apply_with_store(op, self.store);
+        let back = applied.back.iter().any(|(from, _)| *from == row.now);
+        match ran.take(applied) {
+            Err(e) if !back => ran.skip(row, e),
+            // (copied back, the old place not clean)
+            said => {
+                ran.errors.extend(said.err());
+                ran.done.push(row.was.clone());
+                ran.gone.push(spelled);
+            }
+        }
+    }
+
+    /// Send `rows` to the trash, never past it: where there is none, they
+    /// stay. As many at a time as [`TrashBackend::batch`] says, each looked at
+    /// right before its batch.
+    fn to_trash(&self, rows: &[&Row], ran: &mut Ran) {
+        // one for all: sent one after the other, they must not push each
+        // other out of a bin that takes only so much
+        let mut load = crate::recycle::Load::default();
+        for batch in rows.chunks(self.store.batch().max(1)) {
+            let rows = self.still(batch, ran);
+            if rows.is_empty() {
+                continue;
+            }
+            let spelled: Vec<PathBuf> = (rows.iter())
+                .map(|r| crate::platform::spelled_out(&r.now))
+                .collect();
+            let paths: Vec<PathBuf> = rows.iter().map(|r| r.now.clone()).collect();
+            let results = self.store.delete_watched(&paths, &mut load, self.watch);
+            let mut ends: HashMap<PathBuf, Result<(), String>> = results.into_iter().collect();
+            for (row, spelled) in rows.iter().zip(spelled) {
+                match ends.remove(&row.now) {
+                    Some(Ok(())) => {
+                        ran.done.push(row.was.clone());
+                        ran.gone.push(spelled);
+                    }
+                    Some(Err(e)) if crate::recycle::is_no_trash(&e) => {
+                        ran.skip(row, Why::NoTrash.text());
+                    }
+                    Some(Err(e))
+                        if self.watch.cancelled() && e == crate::trash::finder_cancelled_msg() =>
+                    {
+                        ran.cancelled += 1;
+                    }
+                    Some(Err(e)) => ran.skip(row, e),
+                    None => ran.skip(
+                        row,
+                        t("휴지통 이동 결과 없음", "No result from moving to trash").into(),
+                    ),
+                }
+            }
+        }
+    }
 }
 
 fn put_back(op: Op, item: &Item, path: &Path) -> Result<(), String> {
@@ -659,7 +748,11 @@ fn put_back(op: Op, item: &Item, path: &Path) -> Result<(), String> {
         _ => item
             .mode_now
             .zip(item.mode_was)
-            .map(|(now, was)| PutBack::Mode { now, was }),
+            .map(|(now, was)| PutBack::Mode {
+                now,
+                was,
+                times: item.mtime.zip(item.ctime),
+            }),
     };
     let (Some(id), Some(back)) = (id, back) else {
         return Err(Why::NoIdentity.text());
@@ -919,24 +1012,43 @@ fn check_trashed(item: &Item, was: &Path, disk: &dyn Disk, bin: &Bin) -> Result<
 
 /// What trashing a copy needs on top of [`check_there`]: it is not the
 /// source, it is not reached through a link, and a folder holds what the copy
-/// counted.
+/// counted. `true`: nothing is at the source's place any more.
 fn check_copy(
     entry: &Entry,
     item: &Item,
     now: &Path,
     was: &Path,
     disk: &dyn Disk,
-) -> Result<(), Why> {
+) -> Result<bool, Why> {
     let look = |p: &Path| disk.look(p).map_err(|e| Why::Unreadable(e.to_string()));
     let found = look(now)?.ok_or(Why::Gone)?;
+    let mut gone = false;
     // (of a download, the source is a path of the server)
-    if entry.src.as_ref().is_some_and(|p| p.kind == "local")
-        && (now == was || look(was)?.is_some_and(|s| s.id.is_some() && s.id == found.id))
-    {
-        return Err(Why::SameAsSource);
+    if entry.src.as_ref().is_some_and(|p| p.kind == "local") {
+        let source = look(was)?;
+        gone = source.is_none();
+        if now == was || source.is_some_and(|s| s.id.is_some() && s.id == found.id) {
+            return Err(Why::SameAsSource);
+        }
     }
     parents(now, disk)?;
-    check_counted(item, now, &found, disk)
+    check_counted(item, now, &found, disk)?;
+    Ok(gone)
+}
+
+/// What undoing a change of permissions or of the owner does to `item`, which
+/// still has what the change left. Blocking (the names of users).
+fn value_back(op: Op, item: &Item) -> Option<String> {
+    if op == Op::Chown {
+        let shown =
+            |(user, group): (u32, u32)| format!("{}:{group}", crate::panel::owner_for(user));
+        return Some(format!(
+            "{} → {}",
+            shown(item.owner_now?),
+            shown(item.owner_was?)
+        ));
+    }
+    Some(format!("{:04o} → {:04o}", item.mode_now?, item.mode_was?))
 }
 
 /// A folder holds what was counted when it arrived, and is the same one
@@ -1091,9 +1203,13 @@ pub fn plan(
             }
             Back::No => check_there(entry.op, item, &now, disk),
         };
+        let mut source_gone = false;
         let checked = checked.and_then(|()| match entry.op {
             Op::Move | Op::Trash => parents(&was, disk),
-            Op::Copy => check_copy(entry, item, &now, &was, disk).map(|()| Vec::new()),
+            Op::Copy => check_copy(entry, item, &now, &was, disk).map(|gone| {
+                source_gone = gone;
+                Vec::new()
+            }),
             // (reached through a link, it may be another's)
             Op::Restore => check_restored(item, &now, disk).map(|()| Vec::new()),
             Op::Chmod | Op::Chown => parents(&now, disk).map(|_| Vec::new()),
@@ -1103,8 +1219,11 @@ pub fn plan(
             Ok(make) => (None, make),
             Err(why) => (Some(why), Vec::new()),
         };
+        let perm = skip.is_none() && matches!(entry.op, Op::Chmod | Op::Chown);
         rows.push(Row {
             index,
+            source_gone,
+            value: perm.then(|| value_back(entry.op, item)).flatten(),
             name: item.name.shown(),
             later: moved_later(later, &now),
             size: item.size.or(item.bytes),

@@ -736,10 +736,10 @@ impl App {
             }
             (
                 BgKind::TrashRestore { panel },
-                Some(BgResult::TrashRestore(result, unknown, list)),
+                Some(BgResult::TrashRestore(result, seen, unknown, list)),
             ) => {
                 self.disk_changed();
-                self.finish_trash_restore(panel, result, unknown, list);
+                self.finish_trash_restore(panel, result, &seen, unknown, list);
             }
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
                 self.disk_changed();
