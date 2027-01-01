@@ -13,7 +13,7 @@ use super::find::{self, Plugin};
 use super::manifest::{Action, Manifest, QUIET_TIMEOUT, Show};
 use super::output::{self, Listing};
 use super::trust::{self, Program};
-use super::{API, approval, data, drawable, fields, install};
+use super::{API, approval, data, drawable, fields, install, report};
 use crate::companion::check_windows_path;
 use crate::i18n::t;
 use crate::packages_run::{LocalRunner, Runner as _};
@@ -88,6 +88,8 @@ pub struct Job {
     /// Held by every copy of the job: the plugin is not updated or removed
     /// while one is there.
     pub held: Option<install::InUse>,
+    /// The journal is on: a run that changes something is recorded.
+    pub journal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +205,8 @@ fn command(
     // `None` takes an inherited one out
     let data = data::dir(&job.config_dir, plugin_name(job));
     env.push((data::VAR.into(), data.map(PathBuf::into_os_string)));
+    // (only an action that is recorded is given one: never an inherited one)
+    env.push((report::VAR.into(), None));
     Ok(Command {
         argv,
         cwd: job.plugin_dir.clone(),
@@ -296,9 +300,71 @@ pub enum Acted {
 /// What [`read`] does before a list, then the action. `job.approve` is not
 /// used here: an action allows nothing.
 pub fn act(job: &Job, order: &Order, runner: &dyn Runner, cancel: &AtomicBool) -> Acted {
+    act_noting(job, order, runner, cancel, &mut None)
+}
+
+/// [`act`] that says, for the journal, what was started: a `quiet` command
+/// that ran, or the `screen` command it gives back.
+pub fn act_noting(
+    job: &Job,
+    order: &Order,
+    runner: &dyn Runner,
+    cancel: &AtomicBool,
+    started: &mut Option<report::Started>,
+) -> Acted {
     let name = job.plugin_dir.file_name().unwrap_or_default();
     let plugin = find::load(&job.plugin_dir, name);
-    perform(job, &plugin, order, runner, cancel).unwrap_or_else(Acted::Failed)
+    perform(job, &plugin, order, runner, cancel, started).unwrap_or_else(Acted::Failed)
+}
+
+/// Make the report's file and tell `command` of it. `None`: this run is not
+/// recorded.
+fn note(
+    job: &Job,
+    plugin: &Plugin,
+    order: &Order,
+    command: &mut Command,
+) -> Option<report::Started> {
+    if !job.journal || order.action.show == Show::View {
+        return None;
+    }
+    let file = report::Report::new();
+    let told = command.env.iter_mut().filter(|(n, _)| n == report::VAR);
+    let path = file.as_ref().map(|f| f.path().as_os_str().to_os_string());
+    told.for_each(|(_, value)| value.clone_from(&path));
+    let title = plugin.manifest.as_ref().ok().map(|m| m.title.clone());
+    let asked = order.action.fields.iter().zip(&order.answers);
+    let typed = asked.filter(|(field, _)| field.choices.is_empty());
+    Some(report::Started {
+        run: report::Run {
+            name: plugin_name(job).to_string_lossy().into_owned(),
+            title: title.unwrap_or_default(),
+            action: order.action.title.clone(),
+            end: report::End::Ok,
+            since: std::time::SystemTime::now(),
+            hidden: typed.map(|(_, value)| value.clone()).collect(),
+        },
+        report: file,
+        keep: report::Keep {
+            home: std::env::home_dir(),
+            config: job.config_dir.clone(),
+            plugin: job.plugin_dir.clone(),
+        },
+    })
+}
+
+/// How a run that did not end well ended, for the journal: nothing it said.
+fn end_of(failed: &Failed) -> report::End {
+    match &failed.error {
+        RunError::Exit(Some(code)) => {
+            report::End::Failed(crate::tr!("종료 코드 {code}", "exit {code}"))
+        }
+        RunError::Timeout => report::End::Stopped(t("시간 초과", "timed out").into()),
+        RunError::Cancelled => report::End::Stopped(t("취소됨", "cancelled").into()),
+        RunError::Exit(None) | RunError::Empty | RunError::Spawn(_) => {
+            report::End::Failed(t("실패", "failed").into())
+        }
+    }
 }
 
 fn perform(
@@ -307,6 +373,7 @@ fn perform(
     order: &Order,
     runner: &dyn Runner,
     cancel: &AtomicBool,
+    started: &mut Option<report::Started>,
 ) -> Result<Acted, String> {
     let job = Job {
         approve: None,
@@ -345,19 +412,27 @@ fn perform(
     // (without a folder: the list, which ran before, has said so)
     make_data(&job, &mut command, cancel)?;
     if action.show == Show::Screen {
+        *started = note(&job, plugin, order, &mut command);
         return Ok(Acted::Screen(command));
     }
     let step = t("동작 명령", "The action's command");
-    start(&command, runner, cancel)?
-        .map(Acted::Ran)
-        .map_err(|f| {
-            let why = failure(&f, command.timeout, step);
-            if action.show == Show::Quiet && f.error == RunError::Timeout {
-                let part = t("중간에 멈췄을 수 있음", "it may have stopped part-way");
-                return format!("{why} · {part}");
-            }
-            why
-        })
+    let mut noted = note(&job, plugin, order, &mut command);
+    let ran = start(&command, runner, cancel)?;
+    // (what could not be started left nothing)
+    if !matches!(&ran, Err(f) if matches!(f.error, RunError::Spawn(_))) {
+        if let (Some(noted), Err(f)) = (noted.as_mut(), &ran) {
+            noted.run.end = end_of(f);
+        }
+        *started = noted;
+    }
+    ran.map(Acted::Ran).map_err(|f| {
+        let why = failure(&f, command.timeout, step);
+        if action.show == Show::Quiet && f.error == RunError::Timeout {
+            let part = t("중간에 멈췄을 수 있음", "it may have stopped part-way");
+            return format!("{why} · {part}");
+        }
+        why
+    })
 }
 
 /// A command as it will run, to be read before it is allowed: every word, with

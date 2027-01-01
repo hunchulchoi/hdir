@@ -1,0 +1,412 @@
+//! What a `quiet` or `screen` action leaves in the journal (docs/plugins.md
+//! 3.5): one record of the run, and what the plugin wrote into the file named
+//! by [`VAR`] before it ended.
+//!
+//! Nothing in that file is trusted. It is read once, without following a link
+//! and never from anything but a regular file; hdir looks at every path
+//! itself; and an identity, without which nothing is ever undone, is given
+//! only to what is new since the run began and is no folder of the user,
+//! of hdir or of the plugin. Never in a record: the command, its output, the
+//! row, or what was typed.
+
+use std::collections::HashSet;
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::journal::{self, By, Entry, FAILED, Item, OK, Op, PARTIAL, Place, Stored};
+use crate::permdel::file_id;
+
+/// The variable a `quiet` or `screen` action finds its report file in.
+pub const VAR: &str = "HDIR_JOURNAL";
+/// Bytes and lines of a report that are read.
+pub const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_LINES: usize = 1000;
+/// Records one run may add beside its own.
+pub const MAX_RECORDS: usize = 20;
+/// Characters of a `did` line that are kept.
+const MAX_TEXT: usize = 200;
+/// The clock of a file system may lag behind.
+const SLACK: Duration = Duration::from_secs(2);
+/// How long the folders a plugin made are counted, all together.
+const COUNT_LIMIT: Duration = Duration::from_secs(3);
+/// A typed value this short is a word like any other.
+const HIDE_FROM: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Made(PathBuf),
+    Moved(PathBuf, PathBuf),
+    Did(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub said: Vec<Said>,
+    pub malformed: usize,
+    /// Lines past what is read.
+    pub over: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    Ok,
+    Failed(String),
+    Stopped(String),
+}
+
+/// One run that was started.
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub name: String,
+    pub title: String,
+    pub action: String,
+    pub end: End,
+    pub since: SystemTime,
+    /// What was typed for the action: blotted out of `did` lines.
+    pub hidden: Vec<String>,
+}
+
+/// What must never get an identity.
+#[derive(Debug, Clone, Default)]
+pub struct Keep {
+    pub home: Option<PathBuf>,
+    pub config: PathBuf,
+    pub plugin: PathBuf,
+}
+
+/// The folder of one run's report, for this user alone; both go when this
+/// does.
+#[derive(Debug)]
+pub struct Report(crate::temp_copy::PrivateFile);
+
+impl Report {
+    /// `None`: it cannot be made, and the action runs without it.
+    pub fn new() -> Option<Report> {
+        let temp = std::path::absolute(std::env::temp_dir()).ok()?;
+        crate::temp_copy::file("hdir-journal-", &temp, b"")
+            .ok()
+            .map(Report)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// A run that was started, and where its plugin tells of it.
+#[derive(Debug)]
+pub struct Started {
+    pub run: Run,
+    pub report: Option<Report>,
+    pub keep: Keep,
+}
+
+impl Started {
+    /// Read what was told, remove the file and write the records into the
+    /// journal of `config`. Blocking; a failure to write says nothing.
+    pub fn finish(self, config: &Path, keep_days: u32) {
+        let said = self
+            .report
+            .as_ref()
+            .map_or_else(Vec::new, |r| read(r.path()));
+        let said = parse(&said);
+        drop(self.report);
+        let now = crate::clock::unix_secs(SystemTime::now());
+        for entry in records(&self.run, said, &self.keep) {
+            let _ = journal::append(config, &entry, keep_days, now);
+        }
+    }
+}
+
+/// At most [`MAX_BYTES`] and one of the regular file at `path`; nothing of
+/// anything else. Never waits for a writer.
+pub fn read(path: &Path) -> Vec<u8> {
+    let read = || -> io::Result<Vec<u8>> {
+        let regular = |m: std::fs::Metadata| m.is_file() && !crate::cleanup::is_link(&m);
+        if !regular(std::fs::symlink_metadata(path)?) {
+            return Ok(Vec::new());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // (one put there since the look)
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let mut bytes = Vec::new();
+        if file.metadata()?.is_file() {
+            file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    };
+    read().unwrap_or_default()
+}
+
+/// An absolute path with no `..`, as its parts spell it (a `/` at the end
+/// would follow a link).
+fn path_of(text: &str) -> Option<PathBuf> {
+    let path = Path::new(text);
+    let up = path.components().any(|c| c == Component::ParentDir);
+    (path.is_absolute() && !up).then(|| path.components().collect())
+}
+
+fn line_of(line: &str) -> Option<Said> {
+    let (verb, rest) = line.split_once('\t')?;
+    if verb == "did" {
+        // (cleaned when it is kept)
+        return (!rest.trim().is_empty()).then(|| Said::Did(rest.to_string()));
+    }
+    if rest.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    match (verb, rest.split('\t').collect::<Vec<_>>().as_slice()) {
+        ("made", [path]) => path_of(path).map(Said::Made),
+        ("moved", [from, to]) => Some(Said::Moved(path_of(from)?, path_of(to)?)),
+        _ => None,
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> Parsed {
+    let mut out = Parsed::default();
+    let cut = bytes.len() > MAX_BYTES;
+    let bytes = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    // (the line that was cut, and how many after it nobody knows)
+    if cut {
+        lines.pop();
+        out.over += 1;
+    }
+    let lines = lines
+        .into_iter()
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    for (n, line) in lines.filter(|l| !l.is_empty()).enumerate() {
+        if n >= MAX_LINES {
+            out.over += 1;
+            continue;
+        }
+        match std::str::from_utf8(line).ok().and_then(line_of) {
+            Some(said) => out.said.push(said),
+            None => out.malformed += 1,
+        }
+    }
+    out
+}
+
+/// Was it made (or, `moved`, moved) since `since`? The times of what is
+/// there: `changed` is the status change time, which Windows has not, `born`
+/// the creation time, which not every file system tells.
+pub fn fresh(
+    moved: bool,
+    dir: bool,
+    changed: Option<SystemTime>,
+    born: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    since: SystemTime,
+) -> bool {
+    let since = since.checked_sub(SLACK).unwrap_or(since);
+    let new = |at: Option<SystemTime>| at.is_some_and(|at| at >= since);
+    if moved {
+        return match changed {
+            Some(_) => new(changed),
+            None => new(born) || new(modified),
+        };
+    }
+    // a folder changes with each thing put in it: only its birth says that
+    // it is new
+    if dir {
+        return new(born) && (changed.is_none() || new(changed));
+    }
+    match changed {
+        // (an old file that was added to is changed too; one that was given
+        // an older time has that as its birth on macOS)
+        Some(_) => new(changed) && (born.is_none() || new(born) || born == modified),
+        None => match born {
+            Some(_) => new(born),
+            None => new(modified),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+#[cfg(not(unix))]
+fn changed_at(_: &std::fs::Metadata) -> Option<SystemTime> {
+    None
+}
+
+/// Is `path` a root, or (by its identity, by whatever way it is reached) the
+/// home folder, hdir's or the plugin's, one above them, or in one of the last
+/// two?
+fn guarded(path: &Path, keep: &Keep) -> bool {
+    let id = |p: &Path| file_id(p, true).ok().map(|id| (id.0, id.1));
+    let mine = file_id(path, false).ok().map(|id| (id.0, id.1));
+    let (Some(mine), Some(_)) = (mine, path.file_name()) else {
+        return true;
+    };
+    let own = [&keep.config, &keep.plugin];
+    let mut above = own.into_iter().chain(&keep.home).flat_map(|p| {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        real.ancestors().filter_map(id).collect::<Vec<_>>()
+    });
+    if above.any(|a| a == mine) {
+        return true;
+    }
+    let own: HashSet<_> = own.into_iter().filter_map(|p| id(p)).collect();
+    let real = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
+    real.is_none_or(|p| p.ancestors().filter_map(id).any(|a| own.contains(&a)))
+}
+
+/// Give `item` the identity of what is at `path`, if it may have one.
+fn identify(item: &mut Item, path: &Path, moved: bool, run: &Run, keep: &Keep, until: Instant) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let new = fresh(
+        moved,
+        meta.is_dir(),
+        changed_at(&meta),
+        meta.created().ok(),
+        meta.modified().ok(),
+        run.since,
+    );
+    if !new || guarded(path, keep) {
+        return;
+    }
+    match moved {
+        true => journal::look_at(item, path),
+        false => journal::count_at(item, path, &|| Instant::now() >= until),
+    }
+}
+
+/// `text` as it is kept: nothing typed, no secret that is known by its shape,
+/// one harmless line.
+fn kept_text(text: &str, hidden: &[String]) -> String {
+    let mut text = text.to_string();
+    for value in hidden.iter().filter(|v| v.chars().count() >= HIDE_FROM) {
+        text = text.replace(value.as_str(), "***");
+    }
+    let text = crate::failure_log::mask(&text);
+    let text = crate::compare_view::sanitize(&text.replace(['\r', '\n', '\t'], " "));
+    text.trim().chars().take(MAX_TEXT).collect()
+}
+
+fn entry_of(op: Op, run: &Run) -> Entry {
+    let mut entry = Entry::new(op);
+    entry.by = Some(By {
+        name: run.name.clone(),
+        title: Stored::of(&run.title),
+    });
+    entry
+}
+
+fn folder_of(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+    Some((path.parent()?, path.file_name()?))
+}
+
+/// The records of `run`, the run's own last. Blocking.
+pub fn records(run: &Run, said: Parsed, keep: &Keep) -> Vec<Entry> {
+    let until = Instant::now() + COUNT_LIMIT;
+    let (result, reason) = match &run.end {
+        End::Ok => (OK, None),
+        End::Failed(why) => (FAILED, Some(why.clone())),
+        End::Stopped(why) => (PARTIAL, Some(why.clone())),
+    };
+    let mut own = entry_of(Op::Plugin, run);
+    own.malformed = said.malformed;
+    own.items_truncated = said.over;
+    let mut action = Item::new(&run.action, None);
+    (action.result, action.reason) = (result.to_string(), reason);
+    action.no_undo = action.did();
+    own.items.push(action);
+    // one record a verb and pair of folders
+    let mut files: Vec<(Option<PathBuf>, PathBuf, Entry)> = Vec::new();
+    let mut seen = HashSet::new();
+    for line in said.said {
+        let mut stays = false;
+        let (from, to) = match line {
+            Said::Did(text) => {
+                let text = kept_text(&text, &run.hidden);
+                if !text.is_empty() {
+                    let mut item = Item::new(text, None);
+                    item.no_undo = true;
+                    own.items.push(item);
+                }
+                continue;
+            }
+            Said::Made(path) => (None, path),
+            Said::Moved(from, to) => {
+                // (what is still where it was did not move)
+                stays = std::fs::symlink_metadata(&from).is_ok();
+                (Some(from), to)
+            }
+        };
+        if !seen.insert((from.clone(), to.clone())) {
+            continue;
+        }
+        let moved = from.is_some();
+        let (Some((dir, name)), from) = (folder_of(&to), from.as_deref().and_then(folder_of))
+        else {
+            own.malformed += 1;
+            continue;
+        };
+        if moved && from.is_none() {
+            own.malformed += 1;
+            continue;
+        }
+        let from_dir = from.map(|f| f.0.to_path_buf());
+        let at = files
+            .iter()
+            .position(|(f, d, _)| *f == from_dir && d == dir);
+        let at = match at {
+            Some(at) => at,
+            None if files.len() == MAX_RECORDS => {
+                own.items_truncated += 1;
+                continue;
+            }
+            None => {
+                let mut entry = entry_of(if moved { Op::Move } else { Op::Copy }, run);
+                entry.src = Some(match &from_dir {
+                    Some(from) => Place::new(None, from),
+                    None => Place {
+                        kind: "plugin".into(),
+                        host: Some(run.name.clone()),
+                        dir: Stored::of(dir),
+                    },
+                });
+                entry.dst = Some(Place::new(None, dir));
+                files.push((from_dir, dir.to_path_buf(), entry));
+                files.len() - 1
+            }
+        };
+        let mut item = match from {
+            // (named as it was; `to` where its name changed)
+            Some((_, was)) => {
+                let mut item = Item::new(was, None);
+                item.to = (was != name).then(|| Stored::of(name));
+                item
+            }
+            None => Item::new(name, None),
+        };
+        if !stays {
+            identify(&mut item, &to, moved, run, keep, until);
+        }
+        files[at].2.items.push(item);
+    }
+    let mut out: Vec<Entry> = files.into_iter().map(|f| f.2).collect();
+    out.push(own);
+    out.iter_mut().for_each(Entry::cap);
+    out
+}
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod tests;

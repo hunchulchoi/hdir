@@ -630,7 +630,8 @@ pub(super) fn preview_lines(
             "The original is gone: {gone} (the copy may be the last one)"
         ));
     }
-    if entry.op == Op::Copy && can > 0 && entry.src.as_ref().is_some_and(|p| p.kind != "local") {
+    // (a plugin that made a file is no server with originals)
+    if entry.op == Op::Copy && can > 0 && entry.src.as_ref().is_some_and(|p| p.kind == "remote") {
         message.push(
             t(
                 "서버의 원본이 남아 있는지는 확인하지 않음",
