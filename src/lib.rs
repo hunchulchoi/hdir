@@ -116,6 +116,7 @@ pub mod info_windows;
 pub mod job;
 pub mod job_window;
 pub mod journal;
+pub mod journal_undo;
 pub mod journal_view;
 pub mod jump;
 mod jump_host;

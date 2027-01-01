@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::journal::{self, Entry, Item, Op, Place, Report};
+use crate::journal_undo::{self, State};
 use crate::keymap::{Action, Context, Keymap};
 use crate::record_file::Snapshot;
 use crate::record_reads::Reads;
@@ -45,6 +46,8 @@ pub enum Outcome {
     },
     AskRemove(Box<Entry>),
     Reload,
+    /// Undo the record with this id.
+    Undo(String),
 }
 
 /// Where the item of a record is now.
@@ -122,13 +125,34 @@ pub enum Change {
 pub(crate) struct Listed {
     report: Report,
     texts: Vec<String>,
+    /// The state of each entry, worked out once: not on every redraw.
+    states: Option<Vec<State>>,
+}
+
+impl Listed {
+    fn read(report: Report, trash_view: bool) -> Self {
+        let states = states(&report, trash_view);
+        Listed {
+            states: Some(states),
+            ..report.into()
+        }
+    }
+}
+
+fn states(report: &Report, trash_view: bool) -> Vec<State> {
+    let state = |e| journal_undo::state(e, trash_view);
+    report.entries.iter().map(state).collect()
 }
 
 impl From<Report> for Listed {
     fn from(report: Report) -> Self {
         let text = |e: &Entry| search_text(e).to_lowercase();
         let texts = report.entries.iter().map(text).collect();
-        Listed { report, texts }
+        Listed {
+            report,
+            texts,
+            states: None,
+        }
     }
 }
 
@@ -195,6 +219,10 @@ pub struct JournalPane {
     /// The file was read.
     read: bool,
     pub full: bool,
+    /// The trash of this computer can be listed and restored here.
+    pub trash_view: bool,
+    /// Of each entry of the report, in order.
+    states: Vec<State>,
 }
 
 impl JournalPane {
@@ -226,6 +254,7 @@ impl JournalPane {
             return true;
         };
         let writes = !matches!(change, Change::None);
+        let trash_view = self.trash_view;
         let work = move || {
             wait();
             let failed = match change {
@@ -248,7 +277,7 @@ impl JournalPane {
             let now = crate::clock::unix_secs(SystemTime::now());
             let report = journal::read_report(&dir, keep_days, now);
             Done {
-                listed: report.into(),
+                listed: Listed::read(report, trash_view),
                 failed,
             }
         };
@@ -301,7 +330,12 @@ impl JournalPane {
 
     /// List what was read; the cursor stays on its record.
     pub(crate) fn show(&mut self, listed: impl Into<Listed>) {
-        let Listed { report, texts } = listed.into();
+        let Listed {
+            report,
+            texts,
+            states: read,
+        } = listed.into();
+        self.states = read.unwrap_or_else(|| states(&report, self.trash_view));
         let on = self.current().map(|e| e.id.clone());
         self.read = report.problem.is_none();
         (self.report, self.texts) = (report, texts);
@@ -423,15 +457,17 @@ impl JournalPane {
         }
         match key.code {
             KeyCode::Char('y') if !chord => match self.current() {
-                Some(e) if self.inside => Outcome::Copy(detail(e, self.today).join("\n")),
-                Some(e) => Outcome::Copy(one_line(e)),
+                Some(e) if self.inside => {
+                    Outcome::Copy(detail(e, self.today, self.trash_view).join("\n"))
+                }
+                Some(e) => Outcome::Copy(one_line(e, self.trash_view)),
                 None => Outcome::None,
             },
             KeyCode::Char('Y') if !chord => {
                 let all: Vec<String> = self
                     .shown
                     .iter()
-                    .map(|&i| one_line(&self.report.entries[i]))
+                    .map(|&i| one_line(&self.report.entries[i], self.trash_view))
                     .collect();
                 if all.is_empty() {
                     Outcome::None
@@ -440,6 +476,9 @@ impl JournalPane {
                 }
             }
             KeyCode::Char('o') if !chord => self.goto().map_or(Outcome::None, Outcome::Go),
+            KeyCode::Char('u') if !chord => self
+                .current()
+                .map_or(Outcome::None, |e| Outcome::Undo(e.id.clone())),
             // (the tabs of the other windows)
             KeyCode::Char(c @ ('[' | ']')) if !chord && !self.inside => {
                 self.period = match (self.period, c) {
@@ -513,17 +552,20 @@ pub fn op_word(op: Op) -> &'static str {
     }
 }
 
-/// What the user should know of a record, in words; empty: nothing.
-fn state(e: &Entry) -> String {
-    let forever = match e.op {
-        Op::Delete => Some(t("영구 삭제", "cannot undo")),
-        _ if e.items.iter().any(|i| i.no_undo) => Some(no_undo()),
-        _ => None,
-    };
-    let words: Vec<_> = forever.into_iter().chain(failure(e)).collect();
+/// Whether a record can be undone and how it ended, in words.
+fn state(e: &Entry, undo: State) -> String {
+    let words: Vec<_> = (forever(e).into_iter())
+        .chain([undo.word()])
+        .chain(failure(e))
+        .collect();
     words.join(" · ")
 }
 
+fn forever(e: &Entry) -> Option<&'static str> {
+    (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"))
+}
+
+/// Said of a step that nothing takes back.
 fn no_undo() -> &'static str {
     t("되돌릴 수 없음", "cannot undo")
 }
@@ -603,7 +645,12 @@ const PLACE_MIN: usize = 8;
 /// The columns [`story`] needs to say what a record is about.
 fn story_needs(e: &Entry) -> usize {
     let ((name, more), (sign, place)) = (what(e), whither(e));
-    name.width().min(24) + more.width() + sign.width() + place.width().min(PLACE_MIN)
+    // (the number of a recipe's steps is left out first: it asks for no room)
+    let more = match e.title {
+        Some(_) => 0,
+        None => more.width(),
+    };
+    name.width().min(24) + more + sign.width() + place.width().min(PLACE_MIN)
 }
 
 /// [`what`] and [`whither`] in at most `room` columns, as far as that goes:
@@ -612,7 +659,8 @@ fn story_needs(e: &Entry) -> usize {
 fn story(e: &Entry, room: usize) -> String {
     let ((name, mut more), (sign, place)) = (what(e), whither(e));
     // (which recipe it was, and where, says more than its number of steps)
-    if e.title.is_some() && name.width() + more.width() > room {
+    let beside = sign.width() + place.width().min(PLACE_MIN);
+    if e.title.is_some() && name.width() + more.width() + beside > room {
         more.clear();
     }
     // (of several renamed ones the first is shown with its new name)
@@ -639,7 +687,7 @@ fn clock(ts: &str) -> &str {
 }
 
 /// A record as one line of text, to copy.
-pub fn one_line(e: &Entry) -> String {
+pub fn one_line(e: &Entry, trash_view: bool) -> String {
     let mut out = format!(
         "{} {} {}",
         e.ts.replacen('T', " ", 1),
@@ -653,10 +701,8 @@ pub fn one_line(e: &Entry) -> String {
             _ => story(e, usize::MAX),
         }
     );
-    let state = state(e);
-    if !state.is_empty() {
-        out.push_str(&format!(" [{state}]"));
-    }
+    let undo = journal_undo::state(e, trash_view);
+    out.push_str(&format!(" [{}]", state(e, undo)));
     out
 }
 
@@ -741,7 +787,7 @@ fn item_line(e: &Entry, i: &Item) -> String {
 }
 
 /// What is said above the items of a record.
-fn head(e: &Entry, today: i64) -> Vec<String> {
+fn head(e: &Entry, today: i64, undo: State) -> Vec<String> {
     let at = e.ts.get(11..19).unwrap_or("");
     let mut out = vec![format!(
         "{} {at} · {} · {}",
@@ -758,10 +804,8 @@ fn head(e: &Entry, today: i64) -> Vec<String> {
     if let Some(dst) = &e.dst {
         out.push(format!("{}: {}", t("대상", "To"), folder(dst, None)));
     }
-    let state = state(e);
-    if !state.is_empty() {
-        out.push(format!("{}: {state}", t("상태", "State")));
-    }
+    let state = state(e, undo);
+    out.push(format!("{}: {state}", t("상태", "State")));
     out
 }
 
@@ -773,8 +817,8 @@ fn more_line(n: usize) -> String {
 }
 
 /// A record in full, as it is copied.
-fn detail(e: &Entry, today: i64) -> Vec<String> {
-    let mut out = head(e, today);
+fn detail(e: &Entry, today: i64, trash_view: bool) -> Vec<String> {
+    let mut out = head(e, today, journal_undo::state(e, trash_view));
     out.push(String::new());
     out.extend(e.items.iter().map(|i| item_line(e, i)));
     if e.items_truncated > 0 {
@@ -783,18 +827,19 @@ fn detail(e: &Entry, today: i64) -> Vec<String> {
     out
 }
 
-fn row(e: &Entry, width: usize) -> String {
+fn row(e: &Entry, width: usize, undo: State) -> String {
     let head = format!(" {} {} ", clock(&e.ts), op_word(e.op));
-    let in_brackets = |words: &str| match words {
-        "" => String::new(),
-        _ => format!("  [{words}]"),
-    };
-    let mut state = in_brackets(&state(e));
+    let in_brackets = |words: String| format!("  [{words}]");
     let room_beside = |state: &str| width.saturating_sub(head.width() + state.width());
-    // (that a delete is for good, the word for it says already)
-    if room_beside(&state) < story_needs(e) {
-        state = in_brackets(failure(e).unwrap_or_default());
-    }
+    let fits = |state: &String| room_beside(state) >= story_needs(e);
+    // the failure goes first, then that a delete is for good (the word for it
+    // says so): whether it can be undone is always told
+    let without_failure: Vec<_> = forever(e).into_iter().chain([undo.word()]).collect();
+    let state = [state(e, undo), without_failure.join(" · ")]
+        .into_iter()
+        .map(in_brackets)
+        .find(fits)
+        .unwrap_or_else(|| in_brackets(undo.word().to_string()));
     let room = room_beside(&state);
     let story = fit_width(&story(e, room), room);
     fit_width(&format!("{head}{}{state}", story.trim_end()), width)
@@ -861,6 +906,7 @@ pub fn hint(width: usize, inside: bool) -> String {
     let items = if inside {
         vec![
             (1, "o", t("가기", "go")),
+            (1, "u", t("되돌리기", "undo")),
             (2, "y", t("복사", "copy")),
             (3, "f", t("전체", "full")),
             (4, "↑↓", t("항목", "item")),
@@ -870,6 +916,7 @@ pub fn hint(width: usize, inside: bool) -> String {
         vec![
             (2, "Enter", t("보기", "view")),
             (1, "o", t("가기", "go")),
+            (1, "u", t("되돌리기", "undo")),
             (3, "/", t("거르기", "filter")),
             (4, "[ ]", t("기간", "period")),
             (5, "y", t("복사", "copy")),
@@ -960,7 +1007,7 @@ pub fn render(
                 all.push((part, on));
             }
         };
-        for l in head(e, today) {
+        for l in head(e, today, pane.states[pane.shown[pane.cursor]]) {
             wrap(&mut all, &l, false);
         }
         all.push((String::new(), false));
@@ -1034,8 +1081,14 @@ pub fn render(
                 ),
                 Row::Entry(at) => {
                     let e = &pane.report.entries[pane.shown[at]];
-                    let style = if at == pane.cursor { on_cursor } else { base };
-                    Line::styled(row(e, w), style)
+                    let undo = pane.states[pane.shown[at]];
+                    let grey = undo == State::Cannot;
+                    let style = match (at == pane.cursor, grey) {
+                        (true, _) => on_cursor,
+                        (false, true) => base.add_modifier(Modifier::DIM),
+                        (false, false) => base,
+                    };
+                    Line::styled(row(e, w, undo), style)
                 }
             });
         }
