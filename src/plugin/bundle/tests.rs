@@ -300,6 +300,8 @@ fn the_real_signature_and_hashes_over_the_bundled_examples() {
             .read(entry)
             .unwrap_or_else(|why| panic!("{}: {why}\n{ORDER}", entry.dir));
         assert_eq!(files.len(), entry.files.len(), "{}", entry.name);
+        let there = fs::read_dir(tmp.path().join(&entry.dir)).unwrap().count();
+        assert_eq!(there, files.len(), "{}: one too many\n{ORDER}", entry.dir);
     }
 }
 

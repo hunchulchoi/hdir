@@ -14,8 +14,8 @@ use crate::testutil::write_script;
 /// Its words, one a line, and an empty line. What it prints is in a file each:
 /// `answer` for the first name that begins with a text, `odd` for the names that
 /// lead out of a folder, `size` for that of an object, `list` for the rest. It
-/// gives no part of an object. With a file `makes` it makes what is copied here;
-/// with a file `fails` a copy fails after that.
+/// gives no part of an object. With a file `makes` it makes what is copied here,
+/// in the folder of the test only; with a file `fails` a copy fails after that.
 const AWS: &str = r#"#!/bin/sh
 printf '%s\n' "$@" '' >> "$FAKE/log"
 case "$*" in
@@ -28,8 +28,10 @@ case "$*" in
   [ -e "$FAKE/makes" ] || to=s3://
   case $to in
   s3://*) ;;
-  */) /bin/mkdir "$to" && echo x > "${to}x" ;;
-  *) echo x > "$to" ;;
+  *..*) exit 9 ;;
+  "$FAKE"/panel/*/) /bin/mkdir "$to" && echo x > "${to}x" ;;
+  "$FAKE"/panel/*) echo x > "$to" ;;
+  *) exit 9 ;;
   esac
   [ ! -e "$FAKE/fails" ] || exit 7 ;;
 *) exec /bin/cat "$FAKE/list" ;;
@@ -476,7 +478,10 @@ fn what_was_done_in_the_bucket_is_told_to_the_journal() {
     let (out, told) = b.tells(&args);
     assert!(!out.status.success() && told.is_empty(), "{told}");
     // what only reads tells nothing
+    fs::remove_file(b.tmp.path().join("fails")).unwrap();
+    b.prints("size", "0\n");
     for verb in ["view", "tail", "info"] {
-        assert_eq!(b.tells(&[verb, "--", "work/logs/x/", "a.txt"]).1, "");
+        let (out, told) = b.tells(&[verb, "--", "work/logs/x/", "a.txt"]);
+        assert!(out.status.success() && told.is_empty(), "{verb}: {out:?}");
     }
 }
