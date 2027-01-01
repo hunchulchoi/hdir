@@ -4149,6 +4149,32 @@ mod tests {
         assert_eq!(stream.handle.wait().is_none(), cfg!(unix));
     }
 
+    /// More than a pipe holds, for a program that reads nothing.
+    #[test]
+    fn a_child_is_killed_while_its_input_is_being_written() {
+        let argv: Vec<OsString> = if cfg!(windows) {
+            ["ping", "-n", "60", "127.0.0.1"]
+                .map(OsString::from)
+                .to_vec()
+        } else {
+            ["sleep", "60"].map(OsString::from).to_vec()
+        };
+        let stream = SystemCmd.spawn_stream(&argv).unwrap();
+        let handle = Arc::clone(&stream.handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(handle.feed(&vec![b'x'; 1 << 20])));
+        let short = Duration::from_millis(100);
+        assert!(rx.recv_timeout(short).is_err(), "nobody reads it");
+        let (handle, (killed, done)) = (Arc::clone(&stream.handle), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            handle.kill();
+            let _ = killed.send(());
+        });
+        let long = Duration::from_secs(20);
+        done.recv_timeout(long).expect("kill waits for the writer");
+        assert!(rx.recv_timeout(long).expect("still writing").is_err());
+    }
+
     #[test]
     fn a_child_that_ends_by_itself_gives_its_exit_code() {
         let argv: Vec<OsString> = if cfg!(windows) {

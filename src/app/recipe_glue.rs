@@ -1002,7 +1002,7 @@ impl App {
         if self.recipes.is_none() {
             return Ok(());
         }
-        let pane = match what {
+        let mut pane = match what {
             Do::LogPath(path) => {
                 FollowPane::open_on(Some(Arc::clone(&r.session)), PathBuf::from(path))
             }
@@ -1015,6 +1015,7 @@ impl App {
             }
             _ => return Ok(()),
         };
+        pane.core.hide(r.job.run().secrets().clone());
         let keys = self.tool_window() == Some(Kind::Recipes);
         self.close_tools();
         self.follow = Some(pane);

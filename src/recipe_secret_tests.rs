@@ -110,6 +110,8 @@ fn names_that_mean_something_to_a_shell_or_the_system_are_none() {
         "DEPLOY_TOKEN_2",
         "AWS_SECRET_ACCESS_KEY",
         "GH_TOKEN",
+        "PSQL_PASSWORD",
+        "HOST_KEY",
     ] {
         assert!(may_be_named(good), "{good}");
     }
@@ -130,6 +132,50 @@ fn names_that_mean_something_to_a_shell_or_the_system_are_none() {
         "DYLD_INSERT_LIBRARIES",
         "BASH_ENV",
         "BASH_FUNC_X",
+        "GROUPS",
+        "FUNCNAME",
+        "DIRSTACK",
+        "PIPESTATUS",
+        "HISTCMD",
+        "SRANDOM",
+        "EPOCHSECONDS",
+        "EPOCHREALTIME",
+        "POSIXLY_CORRECT",
+        "PGRP",
+        "USER_ID",
+        "KSH_VERSION",
+        "KSHUID",
+        "ERRNO",
+        "HISTSIZE",
+        "SAVEHIST",
+        "COLUMNS",
+        "LINES",
+        "MAILCHECK",
+        "USERNAME",
+        "LANG",
+        "LC_ALL",
+        "HOST",
+        "PID",
+        "ERROR",
+        "TRUE",
+        "FALSE",
+        "NULL",
+        "SHELLID",
+        "PSHOME",
+        "PSCULTURE",
+        "PSUICULTURE",
+        "PSVERSIONTABLE",
+        "PSEDITION",
+        "EXECUTIONCONTEXT",
+        "CONSOLEFILENAME",
+        "ISWINDOWS",
+        "ISLINUX",
+        "ISMACOS",
+        "ISCORECLR",
+        "PSSTYLE",
+        "OUTPUTENCODING",
+        "ERRORACTIONPREFERENCE",
+        "VERBOSEPREFERENCE",
         "PATH",
         "HOME",
         "SHELL",
@@ -159,4 +205,21 @@ fn names_that_mean_something_to_a_shell_or_the_system_are_none() {
     ] {
         assert!(!may_be_named(bad), "{bad}");
     }
+}
+
+/// `set TOKEN=abcd1234 && hdir` of Windows leaves a blank at the end, and a
+/// shell takes those at both ends away where a command does not quote.
+#[test]
+fn a_value_is_found_without_the_blanks_around_it() {
+    let s = Secrets::read(&[step(Place::Local, &["A", "B"])], |name| match name {
+        "A" => Some("  abcd1234 ".into()),
+        _ => Some(" ab ".into()),
+    });
+    assert_eq!(s.blot("x abcd1234"), "x ***");
+    assert_eq!(s.blot("[  abcd1234 ]"), "[***]");
+    assert!(s.is_short("B") && !s.is_short("A"));
+    // (blanks alone are in every line)
+    let s = Secrets::read(&[step(Place::Local, &["A"])], |_| Some("      ".into()));
+    assert!(s.is_short("A"));
+    assert_eq!(s.blot("a      b"), "a      b");
 }

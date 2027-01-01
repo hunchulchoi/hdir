@@ -43,50 +43,33 @@ pub fn names(step: &Step) -> &[String] {
     }
 }
 
+/// What shells keep for themselves: `read` fails there, or something else is
+/// in it afterwards, or the shell behaves otherwise. Measured with dash, bash,
+/// the ash of busybox, mksh, ksh of OpenBSD and macOS, zsh (2027-01-01).
+const OF_SHELLS: &str = "_ PATH HOME SHELL USER USERNAME LOGNAME TERM LANG IFS ENV CDPATH GLOBIGNORE TMOUT \
+        PROMPT_COMMAND PS1 PS2 PS3 PS4 PWD OLDPWD SHELLOPTS SHLVL UID EUID GID EGID PPID PGRP \
+        USER_ID GROUPS OPTIND OPTARG RANDOM SRANDOM SECONDS EPOCHSECONDS EPOCHREALTIME LINENO \
+        REPLY ERRNO FUNCNAME DIRSTACK PIPESTATUS HISTCMD HISTSIZE SAVEHIST MAILCHECK COLUMNS \
+        LINES POSIXLY_CORRECT";
+/// The same of PowerShell, to which the case of a name means nothing.
+const OF_POWERSHELL: &str = "HOST PID ERROR TRUE FALSE NULL SHELLID PSHOME PSCULTURE PSUICULTURE PSVERSIONTABLE \
+        PSEDITION PSSTYLE PSDEFAULTPARAMETERVALUES EXECUTIONCONTEXT CONSOLEFILENAME ISWINDOWS \
+        ISLINUX ISMACOS ISCORECLR ENABLEDEXPERIMENTALFEATURES OUTPUTENCODING \
+        MAXIMUMHISTORYCOUNT VERBOSEPREFERENCE DEBUGPREFERENCE CONFIRMPREFERENCE \
+        ERRORACTIONPREFERENCE";
+/// All that begin like this.
+const FAMILIES: [&str; 6] = ["HDIR_", "LD_", "DYLD_", "BASH", "KSH", "LC_"];
+
 /// Whether a secret may have this name: not what a shell or the system reads
 /// for itself, nor hdir's own.
 pub fn may_be_named(name: &str) -> bool {
-    const TAKEN: [&str; 32] = [
-        "_",
-        "PATH",
-        "HOME",
-        "SHELL",
-        "USER",
-        "LOGNAME",
-        "TERM",
-        "IFS",
-        "ENV",
-        "CDPATH",
-        "GLOBIGNORE",
-        "TMOUT",
-        "PROMPT_COMMAND",
-        "PS1",
-        "PS2",
-        "PS3",
-        "PS4",
-        "PWD",
-        "OLDPWD",
-        "SHELLOPTS",
-        "SHLVL",
-        "UID",
-        "EUID",
-        "GID",
-        "EGID",
-        "PPID",
-        "OPTIND",
-        "OPTARG",
-        "RANDOM",
-        "SECONDS",
-        "LINENO",
-        "REPLY",
-    ];
     let mut letters = name.chars();
     let word = letters
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_uppercase())
         && letters.all(|c| c == '_' || c.is_ascii_uppercase() || c.is_ascii_digit());
-    let theirs = ["HDIR_", "LD_", "DYLD_", "BASH"];
-    word && !TAKEN.contains(&name) && !theirs.iter().any(|t| name.starts_with(t))
+    let mut taken = OF_SHELLS.split(' ').chain(OF_POWERSHELL.split(' '));
+    word && !taken.any(|t| t == name) && !FAMILIES.iter().any(|t| name.starts_with(t))
 }
 
 impl Secrets {
@@ -142,7 +125,7 @@ impl Secrets {
     /// Whether `name` is, or has a line, too short to be found in what a
     /// command writes.
     pub fn is_short(&self, name: &str) -> bool {
-        let short = |v: &str| v.lines().any(|l| l.chars().count() < LEAST);
+        let short = |v: &str| v.lines().any(|l| l.trim().chars().count() < LEAST);
         self.0
             .iter()
             .any(|(n, v)| n == name && matches!(v, Value::Known(v) if short(v)))
@@ -181,8 +164,10 @@ impl Secrets {
             _ => None,
         };
         let values: Vec<Arc<str>> = self.0.iter().filter_map(|(_, v)| known(v)).collect();
+        // (a command that does not quote it writes it without the blanks around)
         let mut parts: Vec<&str> = (values.iter().flat_map(|v| v.lines()))
-            .filter(|l| l.chars().count() >= LEAST)
+            .filter(|l| l.trim().chars().count() >= LEAST)
+            .flat_map(|l| [l, l.trim()])
             .collect();
         // (one may be the beginning of another)
         parts.sort_by_key(|p| std::cmp::Reverse(p.len()));

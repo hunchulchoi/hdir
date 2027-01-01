@@ -1324,6 +1324,31 @@ mod secrets {
         }
     }
 
+    /// The window that the last step opens is of the run too.
+    #[test]
+    fn a_secret_in_the_log_that_is_followed_is_blotted_out() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("app.log");
+        let at = at.display();
+        let first = format!(
+            "run = 'echo \"got $TOKEN\" > {at}'\nwhere = \"local\"\ntimeout = \"60s\"\nsecret = [\"TOKEN\"]"
+        );
+        let (mut e, _t) = start(&[&first, &format!("log = {{ path = \"{at}\" }}")]);
+        preview(&mut e.app);
+        super::run(&mut e.app);
+        until(&mut e.app, "the log", |app| {
+            let lines = app.follow.as_ref().map(|f| f.core.texts());
+            lines.is_some_and(|l| l.iter().any(|l| l.contains("got")))
+        });
+        let f = e.app.follow.as_ref().unwrap();
+        assert!(
+            f.core.texts().contains(&"got ***".to_string()),
+            "{:?}",
+            f.core.texts()
+        );
+        nowhere(&mut e);
+    }
+
     fn run_it(e: &mut Env) {
         super::run(&mut e.app);
         asks(&mut e.app);
