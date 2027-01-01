@@ -2,7 +2,7 @@
 //! a folder made the same on the server by rsync. What it would do is counted
 //! first, and nothing is deleted there that the person was not told of.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,13 +215,14 @@ fn there(out: &[u8]) -> Option<There> {
     })
 }
 
-/// `work` done in `folder` of the server for each `$n` of `names`; a dot at
+/// `work` done in `folder` of the server for each `$n` of `names` (two with a
+/// NUL between them come one after the other, `$a` is empty at first); a dot at
 /// the end of what it prints says that it got there.
 fn for_each(folder: &[u8], names: &[&[u8]], work: &str) -> Vec<u8> {
     let mut s = b"cd ".to_vec();
     s.extend_from_slice(&sh_quote(folder));
-    s.extend_from_slice(b" || exit 1; for n in");
-    for name in names {
+    s.extend_from_slice(b" || exit 1; a=; for n in");
+    for name in names.iter().flat_map(|n| n.split(|b| *b == 0)) {
         s.push(b' ');
         // (no name is an option, nor a link that is followed)
         let name = name.strip_suffix(b"/").unwrap_or(name);
@@ -246,9 +247,11 @@ fn done_there(
     let mut all = Vec::new();
     for some in batches(names, |names| for_each(&folder, names, work)) {
         let cmd = for_each(&folder, &some, work);
-        let out = match hands.session.exec_cancellable(&cmd, cancel) {
-            _ if cancel.load(Ordering::Relaxed) => return (all, Err(cancelled_msg().into())),
+        let out = hands.session.exec_cancellable(&cmd, cancel);
+        let ended = cancel.load(Ordering::Relaxed);
+        let out = match out {
             Ok(out) => out,
+            Err(_) if ended => return (all, Err(cancelled_msg().into())),
             Err(e) => return (all, Err(e.message())),
         };
         let mut said: Vec<Vec<u8>> = out.stdout.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
@@ -256,6 +259,9 @@ fn done_there(
         said.pop();
         let whole = out.code == Some(0) && said.pop().is_some_and(|dot| dot == b".");
         all.extend(said);
+        if ended {
+            return (all, Err(cancelled_msg().into()));
+        }
         if !whole {
             return (
                 all,
@@ -271,6 +277,67 @@ fn unreadable() -> &'static str {
         "서버의 답을 읽을 수 없음",
         "the server's answer cannot be read",
     )
+}
+
+/// A name as a disk that tells neither upper from lower case nor the two ways
+/// to write 한 has it (macOS).
+fn folded(name: &[u8]) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let name = name.strip_suffix(b"/").unwrap_or(name);
+    String::from_utf8_lossy(name)
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// What of `gone` is, on the server, the same file as something that is sent:
+/// rsync goes by the names and would delete what it has just written.
+fn same(
+    r: &Ready,
+    gone: &[Vec<u8>],
+    hands: &Hands,
+    cancel: &AtomicBool,
+) -> Result<HashSet<Vec<u8>>, No> {
+    const WORK: &str = "if [ -z \"$a\" ]; then a=$n; continue; fi; \
+[ ! \"$a\" -ef \"$n\" ] || printf '%s\\0' \"$a\"; a=;";
+    let mut by_fold: HashMap<String, Vec<&[u8]>> = HashMap::new();
+    for name in gone {
+        by_fold.entry(folded(name)).or_default().push(name);
+    }
+    let mut pairs = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        if by_fold.is_empty() {
+            break;
+        }
+        let at = r.from.join(&folder);
+        let failed = |e: std::io::Error| {
+            let p = shown(&at);
+            No::Here(crate::tr!(
+                "{p}: 읽을 수 없음: {e}",
+                "{p}: cannot be read: {e}"
+            ))
+        };
+        for entry in std::fs::read_dir(&at).map_err(failed)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(No::Never(cancelled_msg().into()));
+            }
+            let entry = entry.map_err(failed)?;
+            let name = folder.join(entry.file_name());
+            let sent = remote_bytes(name.as_os_str());
+            for other in by_fold.get(&folded(&sent)).into_iter().flatten() {
+                pairs.push([other.strip_suffix(b"/").unwrap_or(other), &sent[..]].join(&0));
+            }
+            if entry.file_type().map_err(failed)?.is_dir() {
+                folders.push(name);
+            }
+        }
+    }
+    let pairs: Vec<&[u8]> = pairs.iter().map(Vec::as_slice).collect();
+    let (said, end) = done_there(&r.to, &pairs, WORK, hands, cancel);
+    end.map_err(No::There)?;
+    let name = |n: &Vec<u8>| n.strip_prefix(b"./").map(<[u8]>::to_vec);
+    Ok(said.iter().filter_map(name).collect())
 }
 
 /// What of `new` has the place of something on the server.
@@ -517,6 +584,9 @@ fn counted(r: &Ready, delete: bool, hands: &Hands, cancel: &AtomicBool) -> Resul
             ..counts
         }),
         RunOutcome::Done { .. } => {
+            let same = same(r, &counts.gone, hands, cancel)?;
+            let other = |g: &Vec<u8>| !same.contains(g.strip_suffix(b"/").unwrap_or(g));
+            counts.gone.retain(other);
             counts.replaced = replaced(&r.to, &new, hands, cancel)?;
             Ok(counts)
         }
@@ -533,14 +603,15 @@ pub fn count(step: &Sync, hands: &Hands, cancel: &AtomicBool) -> Result<Counts, 
 }
 
 /// Delete on the server what of `known` has to go now, by name: whatever else
-/// has come there stays, and so does a folder with something else in it.
+/// has come there stays, and so does a folder with something else in it: those
+/// are handed back.
 fn delete(
     r: &Ready,
     known: &HashSet<&[u8]>,
     hands: &Hands,
     cancel: &AtomicBool,
     out: &Output,
-) -> Result<(), String> {
+) -> Result<Vec<Vec<u8>>, String> {
     // each prints what it deleted; `=`: it stays
     const FILE: &str = "[ -e \"$n\" ] || [ -L \"$n\" ] || continue; \
 rm -f \"$n\" || exit 1; printf '%s\\0' \"-$n\";";
@@ -559,28 +630,43 @@ printf '%s\\0' \"$k$n\";";
         gone.into_iter().partition(|g| g.ends_with(b"/"));
     // (what is in a folder has the longer name)
     folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    let mut full = Vec::new();
+    let (all, mut done) = (files.len() + folders.len(), 0);
     for (names, work) in [(files, FILE), (folders, FOLDER)] {
         let (said, end) = done_there(&r.to, &names, work, hands, cancel);
         for name in &said {
-            match name.strip_prefix(b"-./") {
-                Some(name) => tell("-", name, ""),
-                None => tell(
+            if let Some(name) = name.strip_prefix(b"-./") {
+                tell("-", name, "");
+                done += 1;
+            } else if let Some(name) = name.strip_prefix(b"=./") {
+                tell(
                     "=",
-                    name.strip_prefix(b"=./").unwrap_or(name),
+                    name,
                     t(" (비어 있지 않아 남김)", " (stays: not empty)"),
-                ),
+                );
+                full.push([name, b"/"].concat());
             }
         }
-        end?;
+        // (what the server did before the connection broke, say, is not known)
+        end.map_err(|why| {
+            crate::tr!(
+                "{why} (지운 것으로 확인된 것: {done}/{all}개)",
+                "{why} (known to be deleted: {done}/{all})"
+            )
+        })?;
     }
-    for name in kept {
+    for name in &kept {
         tell(
             "=",
             name,
             t(" (그 사이에 생겨 남김)", " (stays: it came since)"),
         );
     }
-    Ok(())
+    let mut left: Vec<Vec<u8>> = kept.iter().map(|k| k.to_vec()).collect();
+    // (a folder that one of those is in says nothing more)
+    full.retain(|f| !kept.iter().any(|k| k.starts_with(f)));
+    left.append(&mut full);
+    Ok(left)
 }
 
 /// Do `step`. `known`: what the person agreed to have deleted; with anything
@@ -632,7 +718,8 @@ pub fn perform(
     match end {
         RunOutcome::Done { .. } if counts.gone.is_empty() => Went::Done,
         RunOutcome::Done { .. } => match delete(&r, &known, hands, cancel, out) {
-            Ok(()) => Went::Done,
+            Ok(left) if left.is_empty() => Went::Done,
+            Ok(left) => Went::Left(left),
             Err(why) => Went::Failed(why),
         },
         RunOutcome::Cancelled => Went::Failed(cancelled_msg().into()),

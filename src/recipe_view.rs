@@ -981,6 +981,16 @@ fn run_rows(job: &Job) -> (Row, Vec<Vec<Row>>, Vec<Row>) {
         if let State::Failed(why) = state {
             rows.push((Tone::Red, format!("            {}", sanitize(why))));
         }
+        if let left @ [_, ..] = job.left(i) {
+            let n = left.len();
+            let some = left[..n.min(3)].join(", ");
+            let more = if n > 3 { ", …" } else { "" };
+            let text = crate::tr!(
+                "서버에 남김 {n}개 (그 사이에 생겼거나 비어 있지 않음): {some}{more}",
+                "stays on the server: {n} (came since, or is not empty): {some}{more}"
+            );
+            rows.push((Tone::Head, format!("            {}", sanitize(&text))));
+        }
         steps.push(rows);
     }
     let line = |l: String| (Tone::Plain, format!("  {}", sanitize(&l)));

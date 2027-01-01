@@ -536,7 +536,8 @@ mod syncs {
         let text = format!(
             "cd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
 *' -n '*) while read -r n; do [ ! -e \"server/www/$n\" ] || echo \"@@*deleting  |0|$n\"; done < gone;;\n\
-*) echo \"$*\" >> ran; echo '@@<f+++++++++|1|a'; [ ! -e fails ] || exit 11;;\nesac\n",
+*) echo \"$*\" >> ran; echo '@@<f+++++++++|1|a'; [ ! -e fails ] || exit 11;
+[ ! -e late ] || {{ echo late >> gone; cp late server/www/late; }};;\nesac\n",
             t.display()
         );
         program(&rsync, &text);
@@ -627,6 +628,24 @@ mod syncs {
         job.answered(true);
         assert_eq!(want(&mut job), Want::Over(End::Done));
         assert_eq!(ran(t.path()), 1);
+    }
+
+    /// What came while it was sent stays, and that is said as long as the run
+    /// is looked at.
+    #[test]
+    fn what_stays_on_the_server_is_told() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("late"), "").unwrap();
+        let mut job = start(t.path(), &["one", "two"]);
+        assert_eq!(want(&mut job), Want::Question("ok?".into()));
+        assert_eq!(
+            (left(t.path()), job.left(0)),
+            (1, &["late".to_string()][..])
+        );
+        assert_eq!(fates(&job)[0], Fate::Done);
+        job.answered(true);
+        assert_eq!(want(&mut job), Want::Over(End::Done));
+        assert_eq!((job.left(0).len(), job.left(1).len()), (1, 0));
     }
 
     /// The step was ended while it counted: nobody is asked.

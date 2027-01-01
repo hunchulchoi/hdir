@@ -1387,7 +1387,7 @@ mod syncs {
         let text = format!(
             "cd '{}' || exit 9\ncase \"$*\" in\n--version) echo 'rsync  version 3.2.7';;\n\
 *' -n '*) while read -r n; do [ ! -e \"server/www/$n\" ] || echo \"@@*deleting  |0|$n\"; done < gone;;\n\
-*) echo \"$*\" >> ran;;\nesac\n",
+*) echo \"$*\" >> ran; [ ! -e late ] || {{ echo late.jpg >> gone; cp late server/www/late.jpg; }};;\nesac\n",
             t.path().display()
         );
         program(&at("rsync"), &text);
@@ -1498,6 +1498,21 @@ mod syncs {
                 if yes { (false, 0) } else { (true, 3) }
             );
         }
+    }
+
+    #[test]
+    fn what_came_while_it_was_sent_is_said_to_be_there_still() {
+        let (mut e, t) = start(quiet);
+        fs::write(t.path().join("late"), "").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        over(&mut e.app);
+        assert_eq!(left(&t), 1);
+        let s = draw_text(&mut e.app, 120, 30);
+        assert!(
+            s.contains("서버에 남김 1개") && s.contains("late.jpg"),
+            "{s}"
+        );
     }
 
     /// The plan was made anew while the question stood there.

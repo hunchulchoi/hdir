@@ -290,12 +290,73 @@ shift; exec sh -c \"$*\"";
             &(late + rsync.trim_start_matches("#!/bin/sh\n")),
         );
         let (went, lines) = e.go(&e.step(true), &known);
-        assert_eq!(went, Went::Done, "{lines:?}");
+        let Went::Left(left) = went else {
+            panic!("{went:?} {lines:?}")
+        };
+        assert_eq!(sorted(names(&left)), ["old/late", "zzz"]);
         assert_eq!(e.there(), ["a", "old/", "old/late", "sub/", "sub/b", "zzz"]);
         for want in ["- one", "- old/sub", "= zzz", "= old/"] {
             let said = lines.iter().any(|l| l.starts_with(want));
             assert!(said, "{want} {lines:?}");
         }
+    }
+
+    /// A disk of macOS takes `Logo.png` and `logo.png` for one name: rsync
+    /// writes into the file, and then deletes it by its other name.
+    #[test]
+    fn what_was_just_sent_is_not_deleted_by_its_other_name() {
+        let Some(e) = env() else { return };
+        put(e.at("here/dist/logo.png"), "sent now");
+        put(e.at("here/dist/한글/x"), "sent now");
+        put(e.at("server/www/Logo.png"), "old");
+        put(e.at("server/www/한글/X"), "old");
+        put(e.at("server/www/gone"), "old");
+        // the same on any disk: two names of one file
+        put(e.at("here/dist/two"), "sent now");
+        put(e.at("server/www/two"), "old");
+        std::fs::hard_link(e.at("server/www/two"), e.at("server/www/TWO")).ok();
+        let one_name = e.at("server/www/LOGO.PNG").exists();
+        let c = e.count(&e.step(true)).unwrap();
+        let mut want = vec!["gone"];
+        if !one_name {
+            want.extend(["Logo.png", "한글/X"]);
+        }
+        assert_eq!(
+            sorted(names(&c.gone)),
+            sorted(want.iter().map(|w| w.to_string()).collect())
+        );
+        // (rsync puts a new file in the place of one of the two names)
+        if !one_name {
+            want.push("TWO");
+        }
+        let (went, lines) = e.go(&e.step(true), &want);
+        assert_eq!(went, Went::Done, "{lines:?}");
+        for sent in ["logo.png", "한글/x", "two"] {
+            let text = std::fs::read_to_string(e.at("server/www").join(sent));
+            assert_eq!(text.unwrap(), "sent now", "{sent}");
+        }
+        assert!(!e.at("server/www/gone").exists());
+        assert_eq!(e.at("server/www/Logo.png").exists(), one_name);
+    }
+
+    /// Ended while it deletes: what the server said by then is told.
+    #[test]
+    fn what_was_deleted_by_the_end_is_known() {
+        let Some(mut e) = env() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let cmd = crate::testutil::FakeCmd::new(move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::session::CmdOutput {
+                code: Some(0),
+                stdout: b"-./one\0.\0".to_vec(),
+                stderr: Vec::new(),
+            }
+        });
+        e.hands.session = crate::testutil::session(cmd);
+        let (said, end) = done_there(Path::new("/srv/x/www"), &[b"one"], "", &e.hands, &cancel);
+        assert_eq!(said, [b"-./one"]);
+        assert_eq!(end, Err(crate::session::cancelled_msg().into()));
     }
 
     /// Without `delete` as well: a link to a folder that others fill is gone
@@ -627,6 +688,10 @@ shift; exec sh -c \"$*\"";
             "{went:?}"
         );
         assert_eq!(lines, ["- one"]);
+        assert!(
+            matches!(&went, Went::Failed(why) if why.contains("1/2")),
+            "{went:?}"
+        );
         assert_eq!(e.there(), ["two/", "two/in"]);
         std::fs::remove_dir_all(e.at("server/www/two")).unwrap();
         put(e.at("server/www/one"), "x");

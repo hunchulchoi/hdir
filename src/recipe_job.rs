@@ -100,6 +100,8 @@ pub struct Job {
     touched: bool,
     /// Of the failed steps that were passed over, why they failed.
     passed: Vec<(usize, Fate)>,
+    /// What a `sync` left on the server, by step (see [`Went::Left`]).
+    left: Vec<(usize, Vec<String>)>,
     /// What the app was told last of what it is to decide.
     told: Option<Want>,
 }
@@ -118,6 +120,7 @@ impl Job {
             waits: Waits::Nothing,
             touched: false,
             passed: Vec::new(),
+            left: Vec::new(),
             told: None,
         }
     }
@@ -151,6 +154,12 @@ impl Job {
             true => Fate::Partly(why),
             false => Fate::Nothing(why),
         }
+    }
+
+    /// What step `at` found on the server to delete, and left there.
+    pub fn left(&self, at: usize) -> &[String] {
+        let of = self.left.iter().find(|(step, _)| *step == at);
+        of.map_or(&[], |(_, names)| names)
     }
 
     /// The step is a command, a folder to sync, a service or a container: once
@@ -255,6 +264,12 @@ impl Job {
     fn did(&mut self, did: Did) -> Option<Want> {
         match did {
             Did::Went(Went::Done) => self.came(Came::Done { file: None }),
+            Did::Went(Went::Left(names)) => {
+                let text = |n: &Vec<u8>| self.out.blot(&String::from_utf8_lossy(n));
+                let names = names.iter().map(text).collect();
+                self.left.push((self.run.at(), names));
+                self.came(Came::Done { file: None });
+            }
             Did::Went(Went::Failed(why)) => {
                 self.touched |= self.acts();
                 self.came(Came::Failed(why));

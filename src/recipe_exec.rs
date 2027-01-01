@@ -135,6 +135,9 @@ impl Hands {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Went {
     Done,
+    /// Done, but these stay on the server: they came while a `sync` was under
+    /// way, or are folders with something else in them.
+    Left(Vec<Vec<u8>>),
     Failed(String),
     /// It could not be started: nothing was done.
     NotRun(String),
