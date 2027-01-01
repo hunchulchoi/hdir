@@ -173,6 +173,44 @@ pub fn change_time(_md: &fs::Metadata) -> Option<ChangeTime> {
     None
 }
 
+/// [`change_time`] of what is at `path` itself (a link is not followed),
+/// looked at as `md`. Windows tells it of an open file only.
+#[cfg(unix)]
+pub fn change_time_at(_path: &Path, md: &fs::Metadata) -> Option<ChangeTime> {
+    change_time(md)
+}
+
+#[cfg(windows)]
+pub fn change_time_at(path: &Path, _md: &fs::Metadata) -> Option<ChangeTime> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    /// 1970 in steps of 100 ns since 1601.
+    const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // SAFETY: plain data, filled in by the call; a live handle, and the size
+    // of the struct that goes with the class.
+    let info = unsafe {
+        let mut info: FILE_BASIC_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        );
+        (ok != 0).then_some(info)?
+    };
+    // (0: the file system keeps none)
+    let at = (info.ChangeTime > 0).then(|| info.ChangeTime - UNIX_EPOCH)?;
+    Some((at.div_euclid(10_000_000), at.rem_euclid(10_000_000) * 100))
+}
+
 /// Which file an open handle is: volume and file number (Unix: device and
 /// inode), the same numbers `permdel::file_id` gives for a path.
 #[cfg(unix)]

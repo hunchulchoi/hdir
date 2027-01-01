@@ -799,3 +799,20 @@ fn journal_view_the_new_records_say_what_and_whether_they_go_back() {
         assert!(line.contains(op) && line.contains(word), "{screen:#?}");
     }
 }
+
+/// A plugin may move a file and rename it at once.
+#[test]
+fn goto_a_moved_item_by_the_name_it_got() {
+    let mut e = Entry::new(Op::Move);
+    e.src = Some(Place::new(None, Path::new("/home/me/from")));
+    e.dst = Some(Place::new(None, Path::new("/home/me/to")));
+    let mut item = Item::new("old", None);
+    item.to = Some(journal::Stored::of("new"));
+    e.items.push(item);
+    let want = Goto::Folder {
+        host: None,
+        dir: "/home/me/to".into(),
+        name: "new".into(),
+    };
+    assert_eq!(goto_of(&e, &e.items[0]), want);
+}

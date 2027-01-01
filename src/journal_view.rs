@@ -90,7 +90,8 @@ pub fn goto_of(entry: &Entry, item: &Item) -> Goto {
         return Goto::Unknown;
     }
     let name = match &item.to {
-        Some(to) if renames => to,
+        // (a plugin may have renamed what it moved)
+        Some(to) if renames || entry.op == Op::Move && arrived => to,
         _ => &item.name,
     };
     match dir.or(place.map(|p| &p.dir)).map(journal::Stored::os) {
@@ -553,6 +554,7 @@ pub fn op_word(op: Op) -> &'static str {
         Op::Chown => t("소유자 변경", "Owner"),
         Op::Restore => t("복원", "Restore"),
         Op::Purge => t("휴지통에서 삭제", "Delete from trash"),
+        Op::Plugin => t("플러그인", "Plugin"),
     }
 }
 
@@ -575,6 +577,13 @@ fn no_undo() -> &'static str {
 }
 
 fn failure(e: &Entry) -> Option<&'static str> {
+    if e.op == Op::Plugin {
+        return match e.items.first().map(|i| i.result.as_str()) {
+            Some(journal::FAILED) => Some(t("실패", "failed")),
+            Some(journal::PARTIAL) => Some(t("일부", "partly")),
+            _ => None,
+        };
+    }
     e.failed_some().then(|| t("일부 실패", "partly failed"))
 }
 
@@ -605,6 +614,10 @@ fn name_of(i: &Item) -> String {
 }
 
 fn folder(place: &Place, dir: Option<&journal::Stored>) -> String {
+    // (what a plugin made has no folder it came from)
+    if place.kind == "plugin" {
+        return sanitize(place.host.as_deref().unwrap_or_default());
+    }
     let dir = dir.unwrap_or(&place.dir).shown();
     match &place.host {
         Some(host) if dir.is_empty() => sanitize(host),
@@ -621,11 +634,20 @@ fn what(e: &Entry) -> (String, String) {
     let Some(first) = e.items.first() else {
         return (count(e.count()), String::new());
     };
-    let more = match e.count() - 1 {
+    // (a run is one thing, whatever it says it did)
+    let n = match e.op {
+        Op::Plugin => 0,
+        _ => e.count() - 1,
+    };
+    let more = match n {
         0 => String::new(),
         n => crate::tr!(" 외 {n}개", " and {n} more"),
     };
-    (first.name.shown(), more)
+    let name = match &e.by {
+        Some(by) => format!("{}: {}", by.title.shown(), first.name.shown()),
+        None => first.name.shown(),
+    };
+    (name, more)
 }
 
 /// Where it led: the new name, the folder it went to, or the one it was in;
@@ -721,6 +743,9 @@ fn search_text(e: &Entry) -> String {
     TEXTS.with(|n| n.set(n.get() + 1));
     let mut out = vec![op_word(e.op).to_string()];
     out.extend(e.title.as_ref().map(journal::Stored::shown));
+    if let Some(by) = &e.by {
+        out.extend([sanitize(&by.name), by.title.shown()]);
+    }
     for place in [&e.src, &e.dst].into_iter().flatten() {
         out.push(folder(place, None));
     }
@@ -811,6 +836,21 @@ fn head(e: &Entry, today: i64, undo: State) -> Vec<String> {
             None => count(e.count()),
         }
     )];
+    if let Some(by) = &e.by {
+        out.push(format!(
+            "{}: {} ({})",
+            t("플러그인", "Plugin"),
+            by.title.shown(),
+            sanitize(&by.name)
+        ));
+    }
+    if e.malformed > 0 {
+        out.push(crate::tr!(
+            "잘못 적은 줄: {}",
+            "Lines that could not be read: {}",
+            e.malformed
+        ));
+    }
     if let Some(src) = &e.src {
         out.push(format!("{}: {}", t("원래", "From"), folder(src, None)));
     }

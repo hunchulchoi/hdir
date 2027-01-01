@@ -270,6 +270,17 @@ pub enum Op {
     Restore,
     /// Items deleted for good from the trash view.
     Purge,
+    /// A `quiet` or `screen` action of a plugin that was run. Its first item
+    /// is the action, the others are what the plugin said it did.
+    Plugin,
+}
+
+/// The plugin a record is of.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct By {
+    /// Its folder's name.
+    pub name: String,
+    pub title: Stored,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +294,12 @@ pub struct Entry {
     /// The name of the recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Stored>,
+    /// Who did it, when that was a plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<By>,
+    /// Lines of a plugin's report that could not be read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub malformed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src: Option<Place>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,11 +426,16 @@ impl Entry {
         let there = self.dst.as_ref().map(|p| &p.dir);
         let here = item.dir.as_ref().or(self.src.as_ref().map(|p| &p.dir));
         let (dir, name) = match self.op {
-            Op::Copy | Op::Move => (item.to_dir.as_ref().or(there), &item.name),
+            Op::Copy => (item.to_dir.as_ref().or(there), &item.name),
+            // (a plugin may have renamed what it moved)
+            Op::Move => (
+                item.to_dir.as_ref().or(there),
+                item.to.as_ref().unwrap_or(&item.name),
+            ),
             Op::Rename | Op::BatchRename => (item.to_dir.as_ref().or(here), item.to.as_ref()?),
             Op::Mkdir | Op::NewFile => (there, &item.name),
             Op::Chmod | Op::Chown | Op::Restore => (here, &item.name),
-            Op::Trash | Op::Delete | Op::Recipe | Op::Purge => return None,
+            Op::Trash | Op::Delete | Op::Recipe | Op::Purge | Op::Plugin => return None,
         };
         Some(under(Some(dir?), name))
     }
@@ -494,8 +516,9 @@ impl Entry {
     }
 
     /// Something was done: such a record is written.
+    /// A run of a plugin's action is one also when it failed.
     pub fn wrote(&self) -> bool {
-        self.items.iter().any(Item::did)
+        self.op == Op::Plugin && !self.items.is_empty() || self.items.iter().any(Item::did)
     }
 
     pub fn failed_some(&self) -> bool {

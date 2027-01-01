@@ -193,6 +193,7 @@ impl Table {
             session: self.session.clone(),
             search: std::env::var_os("PATH"),
             held: self.held.clone(),
+            journal: false,
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
