@@ -785,7 +785,7 @@ fn sftp_down_move_deletes_only_what_is_still_as_it_was() {
     assert!(fs_.file("/srv/d/a").is_some(), "changed: kept");
     assert_eq!(fs_.file("/srv/d/b"), None);
     assert!(fs_.node("/srv/d").is_some());
-    let kept = "원본을 지우지 않음: /srv/d/a: 바뀌었음".to_string();
+    let kept = "d: 원본을 지우지 않음: /srv/d/a: 바뀌었음".to_string();
     assert!(r.warnings.contains(&kept), "{r:?}");
     assert_eq!((r.partial, r.done_sources.len()), (1, 0));
 }

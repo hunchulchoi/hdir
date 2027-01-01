@@ -176,8 +176,9 @@ pub(super) struct Reasons<'a> {
     /// By what stands before a `: ` (a name or a path), and by the top
     /// folder of a path inside it.
     named: HashMap<&'a str, &'a str>,
-    /// By what stands after the last `: ` (the lines of a transfer).
-    after: HashMap<&'a str, &'a str>,
+    /// By what stands after a `: ` (the lines of a transfer), with how
+    /// unlikely it is that just this is the name.
+    after: HashMap<&'a str, (usize, &'a str)>,
     partly: HashSet<&'a Path>,
 }
 
@@ -192,11 +193,19 @@ impl<'a> Reasons<'a> {
             names_in(line, |name| {
                 named.entry(name).or_insert(line);
             });
-            if let Some((_, name)) = line.rsplit_once(": ") {
-                after.entry(name).or_insert(line);
+            let mut told = |name, doubt| {
+                let of = after.entry(name).or_insert((doubt, line));
+                if doubt < of.0 {
+                    *of = (doubt, line);
+                }
+            };
+            // (a name may have a `: ` in it)
+            for (n, (at, sign)) in line.match_indices(": ").enumerate() {
+                let (name, doubt) = (&line[at + sign.len()..], n.min(1) * 2);
+                told(name, doubt);
                 // `…: name (what the server said)`
                 if let Some((name, _)) = name.split_once(" (") {
-                    after.entry(name).or_insert(line);
+                    told(name, doubt + 1);
                 }
             }
         }
@@ -225,8 +234,12 @@ impl<'a> Reasons<'a> {
     pub(super) fn of(&self, at: usize, path: &Path) -> String {
         looked();
         let names = told_as(path);
-        let line = (names.iter().find_map(|name| self.named.get(&**name)))
-            .or_else(|| self.after.get(&*names[0]));
+        let line = (names.iter().find_map(|name| self.named.get(&**name))).or_else(|| {
+            names
+                .iter()
+                .find_map(|name| self.after.get(&**name))
+                .map(|(_, line)| line)
+        });
         let skipped = || t("건너뜀", "skipped").to_string();
         match (line, &self.report.outcome) {
             (Some(line), _) => line.to_string(),

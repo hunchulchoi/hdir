@@ -743,9 +743,42 @@ fn journal_a_reason_is_the_items_own() {
 #[test]
 fn journal_a_reason_keeps_the_place_that_it_names() {
     let mut report = done(&[]);
-    let line = "a: 취소함 · 남은 원본: /srv/.hdir-del.Q1/a";
-    report.warnings = vec![line.into()];
-    assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
+    for line in [
+        "a: 취소함 · 남은 원본: /srv/.hdir-del.Q1/a",
+        "a: 원본을 지우지 못함 (ssh: read: reset) · 원본이 격리 폴더에 남음: /srv/.hdir-del.Q1/a",
+    ] {
+        report.warnings = vec![line.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new("/srv/a")), line);
+    }
+    // a name with a `: ` in it, and a path in full at the end
+    for (line, path) in [
+        ("취소되어 원본을 지우지 않음: Re: a.txt", "/srv/Re: a.txt"),
+        (
+            "원본을 지우지 못함: Re: a.txt (ssh: reset)",
+            "/srv/Re: a.txt",
+        ),
+        ("링크는 받지 않음: /srv/a", "/srv/a"),
+    ] {
+        report.warnings = vec![line.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new(path)), line);
+    }
+    // the line that is about just this name comes first
+    for (other, own, path) in [
+        (
+            "지우지 않음: 보고서 (1)",
+            "지우지 못함: 보고서",
+            "/srv/보고서",
+        ),
+        ("지우지 않음: Re: a.txt", "지우지 못함: a.txt", "/srv/a.txt"),
+        (
+            "지우지 않음: Re: 보고서",
+            "지우지 못함: 보고서 (busy)",
+            "/srv/보고서",
+        ),
+    ] {
+        report.warnings = vec![other.into(), own.into()];
+        assert_eq!(Reasons::new(&report, []).of(0, Path::new(path)), own);
+    }
 }
 
 #[test]
