@@ -115,6 +115,7 @@ pub enum Cannot {
     Permanent,
     Server,
     Recipe,
+    Plugin,
     /// Below folders the values before are not kept.
     Recursive,
     AlreadyUndone,
@@ -251,6 +252,10 @@ impl Cannot {
             Cannot::Recipe => t(
                 "배포 레시피 실행은 되돌릴 수 없음",
                 "The run of a deploy recipe cannot be undone",
+            ),
+            Cannot::Plugin => t(
+                "플러그인이 한 일은 hdir가 되돌릴 수 없음",
+                "What a plugin did cannot be undone by hdir",
             ),
             Cannot::Server => t(
                 "서버에서 한 이 작업은 되돌릴 수 없음",
@@ -714,7 +719,7 @@ impl Undo<'_> {
                     }
                 }
             }
-            Op::Delete | Op::Recipe | Op::Purge => {}
+            Op::Delete | Op::Recipe | Op::Purge | Op::Plugin => {}
         }
         ran
     }
@@ -920,6 +925,7 @@ pub fn cannot(entry: &Entry) -> Option<Cannot> {
         Op::Delete => Some(Cannot::Permanent),
         // (a recipe that copies has records of its own for what it copied)
         Op::Recipe => Some(Cannot::Recipe),
+        Op::Plugin => Some(Cannot::Plugin),
         op if op != Op::Copy
             && (remote(&entry.src) || remote(&entry.dst))
             && server_host(entry).is_none() =>
@@ -1188,7 +1194,7 @@ fn check_restored(item: &Item, now: &Path, disk: &dyn Disk) -> Result<(), Why> {
 fn replace_unknown(entry: &Entry) -> bool {
     entry.op == Op::Copy
         && !entry.knows_replaced
-        && entry.src.as_ref().is_some_and(|p| p.kind != "local")
+        && entry.src.as_ref().is_some_and(|p| p.kind == "remote")
 }
 
 /// A disk that keeps what it counted, and does not walk a folder again while

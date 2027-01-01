@@ -14,7 +14,8 @@ use crate::testutil::write_script;
 /// Its words, one a line, and an empty line. What it prints is in a file each:
 /// `answer` for the first name that begins with a text, `odd` for the names that
 /// lead out of a folder, `size` for that of an object, `list` for the rest. It
-/// gives no part of an object.
+/// gives no part of an object. With a file `makes` it makes what is copied here,
+/// in the folder of the test only; with a file `fails` a copy fails after that.
 const AWS: &str = r#"#!/bin/sh
 printf '%s\n' "$@" '' >> "$FAKE/log"
 case "$*" in
@@ -22,6 +23,17 @@ case "$*" in
 *--max-keys=1\ *) exec /bin/cat "$FAKE/answer" ;;
 *head-object*) exec /bin/cat "$FAKE/size" ;;
 *--range=*) printf '\nno part\n' >&2; exit 254 ;;
+*\ s3\ cp\ *)
+  for to; do :; done
+  [ -e "$FAKE/makes" ] || to=s3://
+  case $to in
+  s3://*) ;;
+  *..*) exit 9 ;;
+  "$FAKE"/panel/*/) /bin/mkdir "$to" && echo x > "${to}x" ;;
+  "$FAKE"/panel/*) echo x > "$to" ;;
+  *) exit 9 ;;
+  esac
+  [ ! -e "$FAKE/fails" ] || exit 7 ;;
 *) exec /bin/cat "$FAKE/list" ;;
 esac
 "#;
@@ -73,8 +85,25 @@ impl Sandbox {
             .env("PATH", &bin)
             .env("HOME", self.tmp.path())
             .env("FAKE", self.tmp.path())
+            .envs(
+                self.journal()
+                    .is_file()
+                    .then(|| ("HDIR_JOURNAL", self.journal())),
+            )
             .output()
             .unwrap()
+    }
+
+    /// What hdir gives an action to tell its journal in, once a test made it.
+    fn journal(&self) -> PathBuf {
+        self.tmp.path().join("journal")
+    }
+
+    /// What `args` told.
+    fn tells<S: AsRef<OsStr>>(&self, args: &[S]) -> (Output, String) {
+        fs::write(self.journal(), "").unwrap();
+        let out = self.run(args);
+        (out, fs::read_to_string(self.journal()).unwrap())
     }
 
     /// The answer to a listing: a JSON text a line, as aws writes them.
@@ -394,4 +423,65 @@ fn what_is_in_the_bucket_is_not_written_over() {
     fs::write(&end, "x").unwrap();
     b.prints("answer", "x/end\n.\n");
     assert!(said(&put(&[&end])).contains("already"));
+}
+
+#[test]
+fn what_was_downloaded_is_told_to_the_journal() {
+    let b = sandbox();
+    let panel = b.tmp.path().join("panel");
+    let dir = panel.to_str().unwrap();
+    b.prints("makes", "");
+    let get = |id: &str| b.tells(&["get", "--", "work/logs/x/", id, dir]);
+    let (out, told) = get("-b 한글.txt");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(told, format!("made\t{dir}/-b 한글.txt\n"));
+    assert_eq!(get("묶음/").1, format!("made\t{dir}/묶음\n"));
+    // what was there is not written over, and not told
+    assert_eq!(get("-b 한글.txt").1, "");
+    // a name of two lines would be two lines
+    let (out, told) = get("a\nmade\t/etc/x");
+    assert!(!out.status.success() && told.is_empty(), "{told}");
+    // (hdir takes a carriage return before the line's end for a part of it)
+    for id in ["a\nmade\tb", "a\n", "a\r"] {
+        let (out, told) = get(id);
+        assert!(out.status.success() && told.is_empty(), "{id:?}: {told}");
+    }
+    // a folder that came in part is there, too
+    b.prints("fails", "");
+    let (out, told) = get("part/");
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(told, format!("made\t{dir}/part\n"));
+}
+
+#[test]
+fn what_was_done_in_the_bucket_is_told_to_the_journal() {
+    let b = sandbox();
+    let panel = b.tmp.path().join("panel");
+    fs::create_dir(panel.join("묶음")).unwrap();
+    fs::write(panel.join("-a b.txt"), "x").unwrap();
+    let files = ["-a b.txt", "묶음"].map(|n| panel.join(n).to_str().unwrap().to_string());
+    let mut args = ["put", "--", "work/logs/x/"].map(String::from).to_vec();
+    args.extend(files);
+    let (out, told) = b.tells(&args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        told,
+        "did\tuploaded: s3://logs/x/-a b.txt\ndid\tuploaded: s3://logs/x/묶음/\n"
+    );
+    let delete = |id: &str| b.tells(&["delete", "--", "work/logs/x/", id]).1;
+    assert_eq!(delete("a.txt"), "did\tdeleted: s3://logs/x/a.txt\n");
+    for id in ["a\nmade\t/etc/x", "a\n", "a\r"] {
+        assert_eq!(delete(id), "did\tdeleted: s3://logs/x/a…\n", "{id:?}");
+    }
+    // what failed was not done
+    b.prints("fails", "");
+    let (out, told) = b.tells(&args);
+    assert!(!out.status.success() && told.is_empty(), "{told}");
+    // what only reads tells nothing
+    fs::remove_file(b.tmp.path().join("fails")).unwrap();
+    b.prints("size", "0\n");
+    for verb in ["view", "tail", "info"] {
+        let (out, told) = b.tells(&[verb, "--", "work/logs/x/", "a.txt"]);
+        assert!(out.status.success() && told.is_empty(), "{verb}: {out:?}");
+    }
 }

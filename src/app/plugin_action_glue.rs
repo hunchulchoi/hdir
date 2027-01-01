@@ -19,6 +19,7 @@ use crate::plugin::args;
 use crate::plugin::install::InUse;
 use crate::plugin::manifest::Show;
 use crate::plugin::output::MAX_ROWS;
+use crate::plugin::report::{End, Started};
 use crate::plugin::run::{self, Acted, Command, Job, Order, System};
 use crate::preview_hook::{Captured, RunError};
 
@@ -52,7 +53,7 @@ struct Running {
     /// The user had it stopped.
     stopped: bool,
     pending: Pending,
-    rx: Receiver<Acted>,
+    rx: Receiver<(Acted, Option<Box<Started>>)>,
     cancel: Arc<AtomicBool>,
     /// It was said that the window's closing does not end it.
     told: bool,
@@ -61,7 +62,7 @@ struct Running {
 /// Something a worker made that waits until nothing is in its way.
 enum Held {
     Confirm(Pending, Vec<OsString>),
-    Screen(Pending, Command),
+    Screen(Pending, Command, Option<Box<Started>>),
     View(Pending, Captured),
     /// The form again, and why the command took nothing of it.
     Form(Pending, String),
@@ -70,7 +71,7 @@ enum Held {
 impl Held {
     fn pending(&self) -> &Pending {
         match self {
-            Held::Confirm(p, _) | Held::Screen(p, _) | Held::View(p, _) | Held::Form(p, _) => p,
+            Held::Confirm(p, _) | Held::Screen(p, ..) | Held::View(p, _) | Held::Form(p, _) => p,
         }
     }
 }
@@ -82,6 +83,8 @@ pub(super) struct ScreenRun {
     command: Command,
     /// Until the command has had the terminal.
     _held: Option<InUse>,
+    /// For the journal.
+    noted: Option<Started>,
 }
 
 #[derive(Default)]
@@ -103,6 +106,9 @@ pub(super) struct State {
     pub(super) titles: Vec<(PathBuf, String)>,
     looking: Option<Receiver<Vec<(PathBuf, String)>>>,
     looked: bool,
+    /// A worker writes what a run left into the journal, and ends by a word
+    /// if there was something.
+    pub(super) noting: Vec<Receiver<()>>,
 }
 
 impl State {
@@ -123,7 +129,10 @@ impl State {
     #[cfg(test)]
     pub(super) fn busy(&self) -> bool {
         // (a quiet one in the test's hands does not end by itself)
-        self.running.is_some() || self.place.is_some() || self.looking.is_some()
+        self.running.is_some()
+            || self.place.is_some()
+            || self.looking.is_some()
+            || !self.noting.is_empty()
     }
 
     /// The title of the action whose command is running: not while it is
@@ -199,6 +208,7 @@ impl App {
             session: pane.session(),
             search: std::env::var_os("PATH"),
             held: pane.held(),
+            journal: false,
         };
         let pending = Pending {
             serial: pane.serial,
@@ -245,13 +255,30 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, alive) = (cancel.clone(), Arc::clone(&self.list_readers));
-        let (job, order) = (pending.job.clone(), pending.order.clone());
+        let (mut job, order) = (pending.job.clone(), pending.order.clone());
+        job.journal = self.journal_on();
+        let keep = self.settings.journal_keep_days;
+        let (written, noting) = mpsc::channel();
+        self.plugin_acts.noting.push(noting);
         std::thread::spawn(move || {
             let _alive = alive;
-            let acted = run::act(&job, &order, &*runner, &stop);
+            let mut started = None;
+            let acted = run::act_noting(&job, &order, &*runner, &stop, &mut started);
+            let config = job.config_dir.clone();
             // (let go before the end of it is seen)
             drop(job);
-            let _ = tx.send(acted);
+            // (a screen command has yet to run)
+            let screen = match &acted {
+                Acted::Screen(_) => started.take().map(Box::new),
+                _ => None,
+            };
+            let _ = tx.send((acted, screen));
+            // (here: hdir may end before the app sees the end of the action.
+            // Nobody waits for it)
+            if let Some(started) = started {
+                started.finish(&config, keep);
+                let _ = written.send(());
+            }
         });
         self.plugin_acts.last_id += 1;
         self.plugin_acts.running = Some(Running {
@@ -327,10 +354,30 @@ impl App {
     pub(super) fn tick_plugin_actions(&mut self) -> bool {
         let mut changed = self.tick_plugin_form();
         changed |= self.tick_plugin_running();
+        changed |= self.tick_plugin_noted();
         changed |= self.tick_plugin_held();
         changed |= self.tick_plugin_place();
         changed |= self.tick_plugin_titles();
         changed
+    }
+
+    /// The journal's window shows what was written since.
+    pub(super) fn tick_plugin_noted(&mut self) -> bool {
+        // (what it is reading may be older)
+        if self.journal_win.as_ref().is_some_and(|j| j.loading()) {
+            return false;
+        }
+        let mut wrote = false;
+        self.plugin_acts.noting.retain(|rx| {
+            let got = rx.try_recv();
+            wrote |= got.is_ok();
+            matches!(got, Err(TryRecvError::Empty))
+        });
+        let shown = self.journal_win.is_some();
+        if wrote && shown {
+            self.load_journal(crate::journal_view::Change::None);
+        }
+        wrote && shown
     }
 
     fn tick_plugin_running(&mut self) -> bool {
@@ -344,10 +391,11 @@ impl App {
             self.plugin_acts.running = None;
             return true;
         }
-        let acted = match running.rx.try_recv() {
-            Ok(acted) => acted,
+        let (acted, noted) = match running.rx.try_recv() {
+            Ok(got) => got,
             Err(TryRecvError::Disconnected) => {
-                Acted::Failed(t("실행 중 내부 오류", "internal error while running it").into())
+                let why = t("실행 중 내부 오류", "internal error while running it");
+                (Acted::Failed(why.into()), None)
             }
             Err(TryRecvError::Empty) => {
                 if there || running.told {
@@ -381,12 +429,12 @@ impl App {
                     "{name}: stopped (it may have run part-way)"
                 ));
             }
-            acted => self.plugin_acted(running.pending, acted),
+            acted => self.plugin_acted(running.pending, acted, noted),
         }
         true
     }
 
-    fn plugin_acted(&mut self, pending: Pending, acted: Acted) {
+    fn plugin_acted(&mut self, pending: Pending, acted: Acted, noted: Option<Box<Started>>) {
         let name = pending.name();
         let dir = pending.job.plugin_dir.clone();
         match acted {
@@ -404,7 +452,7 @@ impl App {
                 self.plugin_acts.held = Some(Held::Confirm(pending, argv));
             }
             Acted::Screen(command) => {
-                self.plugin_acts.held = Some(Held::Screen(pending, command));
+                self.plugin_acts.held = Some(Held::Screen(pending, command, noted));
             }
             Acted::Ask { print, commands } => {
                 match self.plugin.as_mut().filter(|p| p.serial == pending.serial) {
@@ -473,8 +521,9 @@ impl App {
         }
         match self.plugin_acts.held.take() {
             Some(Held::Confirm(pending, argv)) => self.ask_plugin_action(pending, argv),
-            Some(Held::Screen(pending, command)) => {
+            Some(Held::Screen(pending, command, noted)) => {
                 self.plugin_acts.screen = Some(ScreenRun {
+                    noted: noted.map(|n| *n),
                     name: pending.name(),
                     dir: pending.job.plugin_dir,
                     command,
@@ -585,6 +634,10 @@ impl App {
             return None;
         }
         let title = job.name.clone();
+        let mut job = job;
+        if let Some(noted) = job.noted.as_mut() {
+            noted.run.since = std::time::SystemTime::now();
+        }
         let work = Work::new(
             job,
             |job, hands| {
@@ -609,9 +662,36 @@ impl App {
                 }
                 ran
             },
-            |app, job, came, left| app.plugin_screen_ran(&job.name, &job.dir, came, left),
+            |app, mut job, came, left| {
+                app.plugin_screen_noted(job.noted.take(), &came);
+                app.plugin_screen_ran(&job.name, &job.dir, came, left);
+            },
         );
         Some(work.titled(title))
+    }
+
+    /// Record a screen command that ran, off this thread.
+    fn plugin_screen_noted(&mut self, noted: Option<Started>, came: &Option<Result<i32, String>>) {
+        let (Some(mut noted), Some(Ok(code)), Some(config)) =
+            (noted, came, self.config_dir.clone())
+        else {
+            return;
+        };
+        noted.run.until = std::time::SystemTime::now();
+        if *code != 0 {
+            noted.run.end = End::Failed(crate::tr!("종료 코드 {code}", "exit {code}"));
+        }
+        let (alive, keep) = (
+            Arc::clone(&self.list_readers),
+            self.settings.journal_keep_days,
+        );
+        let (written, noting) = mpsc::channel();
+        self.plugin_acts.noting.push(noting);
+        std::thread::spawn(move || {
+            let _alive = alive;
+            noted.finish(&config, keep);
+            let _ = written.send(());
+        });
     }
 
     fn plugin_screen_ran(
