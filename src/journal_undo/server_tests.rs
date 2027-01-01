@@ -530,6 +530,14 @@ mod on_a_stand_in {
         (m.dev(), m.ino())
     }
 
+    fn found_at(srv: &Srv, rel: &str) -> Found {
+        let at = srv.home.join(rel);
+        let never = AtomicBool::new(false);
+        remote_look::all_there(&srv.s, &[&at], &never)
+            .unwrap()
+            .remove(0)
+    }
+
     /// `names` of `old/` are in `new/` now, moved there.
     fn moved(srv: &Srv, names: &[&str]) -> Entry {
         let (old, new) = (srv.home.join("old"), srv.home.join("new"));
@@ -673,7 +681,7 @@ mod on_a_stand_in {
         report.done_sources = vec![srv.home.join("old/f")];
         let left = crate::transfer::Leaving {
             folder: Some((1, 1)),
-            items: [(srv.home.join("old/f"), id_of(&srv.home.join("new/f")))].into(),
+            items: [(srv.home.join("old/f"), found_at(&srv, "new/f"))].into(),
         };
         crate::transfer::note_landed(&spec, &mut report, &left, &AtomicBool::new(true));
         assert_eq!(report.tops.landed.len(), 1);

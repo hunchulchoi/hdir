@@ -2210,15 +2210,38 @@ fn same_address(a: &RemoteSession, b: &RemoteSession) -> bool {
     a.target.host == b.target.host && a.target.port == b.target.port
 }
 
-/// Do two connections lead to one server? Panels connected one after the
-/// other have one each. The same address, and the machine tells the same boot
-/// ([`HOST_ID_CMD`]); where it tells none, they count as two.
-fn one_server(a: &RemoteSession, b: &RemoteSession) -> bool {
-    std::ptr::eq(a, b)
-        || (same_address(a, b)
-            && !a.is_sftp()
-            && !b.is_sftp()
-            && session_host_id(a).is_some_and(|id| Some(id) == session_host_id(b)))
+/// Do two connections lead to one server, for a transfer to `dest`? Panels
+/// connected one after the other have one each. The address is the same, and
+/// on both the machine tells the same boot ([`HOST_ID_CMD`]), the user is the
+/// same and `dest` is the same folder: two containers of one computer share
+/// its boot. What cannot be told counts as two.
+fn one_server(a: &RemoteSession, b: &RemoteSession, dest: &Path) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    if !same_address(a, b) || a.os != b.os || a.is_sftp() || b.is_sftp() {
+        return false;
+    }
+    let told = |s: &RemoteSession| {
+        s.exec(&where_cmd(&s.os, dest))
+            .ok()
+            .filter(|o| o.code == Some(0))
+    };
+    told(a).is_some_and(|one| told(b).is_some_and(|two| one.stdout == two.stdout))
+}
+
+/// The boot of the machine, the user and the folder `dir`, for
+/// [`one_server`]; fails where one of them cannot be told.
+fn where_cmd(os: &RemoteOs, dir: &Path) -> Vec<u8> {
+    let dir = b(&crate::remote_look::followed(dir));
+    cat(&[
+        b"b=$(",
+        HOST_ID_CMD,
+        b") && [ -n \"$b\" ] && u=$(id -u) && d=$(",
+        dir_id_fmt(os),
+        &sh_quote(&dir),
+        b") && printf '%s\\n' \"$b\" \"$u\" \"$d\"",
+    ])
 }
 
 fn route(spec: &TransferSpec) -> Result<Route<'_>, String> {
@@ -2231,7 +2254,7 @@ fn route(spec: &TransferSpec) -> Result<Route<'_>, String> {
         }
         (None, Some(d)) => Route::Up(d),
         (Some(s), None) => Route::Down(s),
-        (Some(s), Some(d)) if one_server(s, d) => Route::SameHost(s),
+        (Some(s), Some(d)) if one_server(s, d, &spec.dest_dir) => Route::SameHost(s),
         (Some(s), Some(d)) => Route::Between(s, d),
     })
 }
@@ -2420,15 +2443,11 @@ fn host_id_of(ok: bool, stdout: &[u8]) -> Option<String> {
 fn host_id(side: &Side) -> Option<String> {
     match side {
         Side::Local => local_host_id(),
-        Side::Remote(s) => session_host_id(s),
+        Side::Remote(s) => s.host_id(|| {
+            let o = s.exec(HOST_ID_CMD).ok()?;
+            host_id_of(o.code == Some(0), &o.stdout)
+        }),
     }
-}
-
-fn session_host_id(s: &RemoteSession) -> Option<String> {
-    s.host_id(|| {
-        let o = s.exec(HOST_ID_CMD).ok()?;
-        host_id_of(o.code == Some(0), &o.stdout)
-    })
 }
 
 /// Whether two sides may be one machine: only different known boot ids
@@ -5679,13 +5698,25 @@ pub fn look_terms(cancelled: bool) -> (bool, std::time::Duration) {
     }
 }
 
-/// What a move within one server is about to take, by device and inode: a
-/// rename keeps them, so what has another one later is not what was moved.
+/// What a move within one server is about to take. A rename keeps the device
+/// and inode, and the size and time of a file: what differs in one of them
+/// later is not what was moved.
 #[derive(Debug, Default)]
 pub struct Leaving {
     /// The folder it is taken from, a link to it followed.
     pub folder: Option<(u64, u64)>,
-    pub items: std::collections::HashMap<PathBuf, (u64, u64)>,
+    pub items: std::collections::HashMap<PathBuf, crate::journal_undo::Found>,
+}
+
+impl Leaving {
+    /// Is `found` the item that left as `source`? (A freed inode may be given
+    /// to another file at once. The time of a folder is not looked at.)
+    fn is(&self, source: &Path, found: &crate::journal_undo::Found) -> bool {
+        self.items.get(source).is_some_and(|was| {
+            let same_file = (was.len, was.mtime) == (found.len, found.mtime);
+            was.id == found.id && was.dir == found.dir && (found.dir || same_file)
+        })
+    }
 }
 
 /// The server of a move within it that can be looked at.
@@ -5694,7 +5725,7 @@ fn moved_within(spec: &TransferSpec) -> Option<&Arc<RemoteSession>> {
         (Side::Remote(from), Side::Remote(to))
             if spec.kind == JobKind::Move
                 && crate::remote_look::can_look(from)
-                && one_server(from, to) =>
+                && one_server(from, to, &spec.dest_dir) =>
         {
             Some(from)
         }
@@ -5717,14 +5748,14 @@ pub fn note_leaving(spec: &TransferSpec, cancel: &AtomicBool) -> Leaving {
     let Ok(got) = crate::remote_look::look(server, &asked, cancel, limit) else {
         return Leaving::default();
     };
-    let mut ids = got.into_iter().map(|at| match at {
-        crate::remote_look::At::There { found, .. } => found.id,
+    let mut got = got.into_iter().map(|at| match at {
+        crate::remote_look::At::There { found, .. } => Some(found),
         _ => None,
     });
     Leaving {
-        folder: ids.next().flatten(),
-        items: (items.into_iter().zip(ids))
-            .filter_map(|(path, id)| Some((path, id?)))
+        folder: got.next().flatten().and_then(|found| found.id),
+        items: (items.into_iter().zip(got))
+            .filter_map(|(path, found)| Some((path, found?)))
             .collect(),
     }
 }
@@ -5734,8 +5765,8 @@ pub fn note_leaving(spec: &TransferSpec, cancel: &AtomicBool) -> Leaving {
 /// another folder. Only what is surely this job's gets an identity:
 /// - an uploaded file while it has the size and the time (whole seconds) of
 ///   the file here: else somebody wrote to one of them since;
-/// - a moved item that is still the one that `left`: a rename keeps the
-///   inode, and another program may have put its own file there;
+/// - a moved item that is still the one that `left`: another program may have
+///   put its own file there;
 /// - no companion that went along unsent, and no item that two sources
 ///   became (a disk that folds case).
 ///
@@ -5788,7 +5819,7 @@ pub fn note_landed(
             continue;
         };
         let ours = match within {
-            true => left.items.get(source).copied() == found.id,
+            true => left.is(source, &found),
             false => !found.file || as_sent(source, &found),
         };
         if ours && times[&found.id] == 1 {
@@ -10841,34 +10872,38 @@ mod tests {
         assert_eq!(r.tops.landed[0].0, src.join("c"));
     }
 
-    /// Two connections to one server are one server; to two machines behind
-    /// one name, or where the machine does not tell, they are two.
+    /// Two connections to one server are one server; to two machines, two
+    /// containers or two users behind one address, or where the machine does
+    /// not tell, they are two.
     #[test]
     fn two_connections_are_one_server_when_the_machine_says_so() {
+        use crate::testutil::{local_session_at, server_program};
         let t = tempfile::tempdir().unwrap();
-        let at = |host: &str| crate::testutil::local_session_at(t.path(), host);
-        let same = |a: &str, b: &str| {
+        let dest = private_dir(t.path(), "dest");
+        // `of` are the programs of the second login that answer otherwise
+        let same = |host: &str, of: &[(&str, &str)]| {
+            let other = tempfile::tempdir().unwrap();
+            for (name, text) in of {
+                server_program(other.path(), name, text);
+            }
             let s = spec(
                 JobKind::Move,
-                Side::Remote(at(a)),
+                Side::Remote(local_session_at(t.path(), "web")),
                 t.path(),
                 &["x"],
-                Side::Remote(at(b)),
-                t.path(),
+                Side::Remote(local_session_at(other.path(), host)),
+                &dest,
             );
             matches!(route(&s).unwrap(), Route::SameHost(_))
         };
-        assert!(same("web", "web"));
-        assert!(!same("web", "db"));
-        let (a, b) = (at("web"), at("web"));
-        b.host_id(|| Some("another boot".into()));
-        assert!(!one_server(&a, &b));
-        let (a, b) = (at("web"), at("web"));
-        for s in [&a, &b] {
-            s.host_id(|| None);
-        }
-        assert!(!one_server(&a, &b));
-        assert!(one_server(&a, &a));
+        assert!(same("web", &[]));
+        assert!(!same("db", &[]), "another address");
+        assert!(!same("web", &[("cat", "echo another-boot")]));
+        assert!(!same("web", &[("id", "echo 4711")]), "another user");
+        // a container beside the other: one kernel, another disk
+        let stat = "echo 9:9";
+        assert!(!same("web", &[("stat", stat)]));
+        assert!(!same("web", &[("cat", "exit 1"), ("sysctl", "exit 1")]));
     }
 
     /// Real exFAT: what macOS puts beside each file there is neither sent, by
